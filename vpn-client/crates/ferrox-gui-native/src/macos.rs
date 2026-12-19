@@ -1337,8 +1337,120 @@ impl Controller {
         let client_version_value = fields.as_ref().map_or_else(String::new, |fields| {
             fields.param("client_version").to_owned()
         });
+        // Tunnel protocols carry their settings as a raw outbound: prefill the generic fields from it so sni/transport/path/security show the values they will save back (server name / network / data ciphers / auth digest for OpenVPN).
+        let (userinfo_value, sni_value, transport_value, path_value, security_value) =
+            if protocol == Protocol::OpenVpn {
+                match profile
+                    .and_then(|profile| profile.raw.as_deref())
+                    .and_then(ferrox_client::config::openvpn_form_from_raw)
+                {
+                    Some(form) => (
+                        ferrox_client::config::join_user_pass(&form.username, &form.password),
+                        form.server_name,
+                        form.network,
+                        form.data_ciphers,
+                        form.auth,
+                    ),
+                    None => (
+                        userinfo_value,
+                        sni_value,
+                        transport_value,
+                        path_value,
+                        security_value,
+                    ),
+                }
+            } else if protocol == Protocol::OpenConnect {
+                match profile
+                    .and_then(|profile| profile.raw.as_deref())
+                    .and_then(ferrox_client::config::openconnect_form_from_raw)
+                {
+                    Some(form) => (
+                        ferrox_client::config::join_user_pass(&form.username, &form.password),
+                        sni_value,
+                        transport_value,
+                        path_value,
+                        security_value,
+                    ),
+                    None => (
+                        userinfo_value,
+                        sni_value,
+                        transport_value,
+                        path_value,
+                        security_value,
+                    ),
+                }
+            } else {
+                (
+                    userinfo_value,
+                    sni_value,
+                    transport_value,
+                    path_value,
+                    security_value,
+                )
+            };
+        let (
+            ca_cert_value,
+            auth_key_value,
+            auth_key_path_value,
+            auth_direction_value,
+            auth_group_value,
+            cookie_value,
+        ) = if protocol == Protocol::OpenVpn {
+            match profile
+                .and_then(|profile| profile.raw.as_deref())
+                .and_then(ferrox_client::config::openvpn_form_from_raw)
+            {
+                Some(form) => (
+                    form.ca_cert,
+                    form.auth_key,
+                    form.auth_key_path,
+                    form.auth_direction,
+                    String::new(),
+                    String::new(),
+                ),
+                None => (
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                ),
+            }
+        } else if protocol == Protocol::OpenConnect {
+            match profile
+                .and_then(|profile| profile.raw.as_deref())
+                .and_then(ferrox_client::config::openconnect_form_from_raw)
+            {
+                Some(form) => (
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    form.auth_group,
+                    form.cookie,
+                ),
+                None => (
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                ),
+            }
+        } else {
+            (
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            )
+        };
 
-        let accessory = NSView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 600.0, 560.0));
+        let accessory = NSView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 600.0, 760.0));
         let name_label = NSTextField::labelWithString(&NSString::from_str("Name"), mtm);
         name_label.setFrame(rect(0.0, 304.0, 80.0, 18.0));
         let name = NSTextField::textFieldWithString(&NSString::from_str(&name_value), mtm);
@@ -1425,6 +1537,44 @@ impl Controller {
         let client_version =
             NSTextField::textFieldWithString(&NSString::from_str(&client_version_value), mtm);
         client_version.setFrame(rect(90.0, 326.0, 510.0, 26.0));
+        let tunnel_label =
+            NSTextField::labelWithString(&NSString::from_str("OpenVPN / OpenConnect"), mtm);
+        tunnel_label.setFrame(rect(0.0, 734.0, 300.0, 18.0));
+        tunnel_label.setFont(Some(NSFont::boldSystemFontOfSize(13.0)));
+        let ca_label =
+            NSTextField::labelWithString(&NSString::from_str("CA certificate (PEM)"), mtm);
+        ca_label.setFrame(rect(0.0, 712.0, 160.0, 18.0));
+        let ca_scroll = NSScrollView::initWithFrame(mtm.alloc(), rect(90.0, 614.0, 510.0, 96.0));
+        ca_scroll.setHasVerticalScroller(true);
+        let ca_view = NSTextView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 510.0, 96.0));
+        ca_view.setEditable(true);
+        ca_view.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(11.0, 0.0)));
+        ca_view.setString(&NSString::from_str(&ca_cert_value));
+        ca_scroll.setDocumentView(Some(&ca_view));
+        let auth_key_path_label =
+            NSTextField::labelWithString(&NSString::from_str("TLS-auth key path"), mtm);
+        auth_key_path_label.setFrame(rect(0.0, 590.0, 120.0, 18.0));
+        let auth_key_path =
+            NSTextField::textFieldWithString(&NSString::from_str(&auth_key_path_value), mtm);
+        auth_key_path.setFrame(rect(90.0, 584.0, 240.0, 26.0));
+        auth_key_path.setPlaceholderString(Some(&NSString::from_str("/path/to/tls-auth.key")));
+        let auth_direction_label =
+            NSTextField::labelWithString(&NSString::from_str("TLS-auth direction"), mtm);
+        auth_direction_label.setFrame(rect(340.0, 590.0, 130.0, 18.0));
+        let auth_direction =
+            NSTextField::textFieldWithString(&NSString::from_str(&auth_direction_value), mtm);
+        auth_direction.setFrame(rect(400.0, 584.0, 200.0, 26.0));
+        auth_direction.setPlaceholderString(Some(&NSString::from_str("client / server")));
+        let auth_key_label =
+            NSTextField::labelWithString(&NSString::from_str("TLS-auth key (inline)"), mtm);
+        auth_key_label.setFrame(rect(0.0, 558.0, 180.0, 18.0));
+        let auth_key = NSTextField::textFieldWithString(&NSString::from_str(&auth_key_value), mtm);
+        auth_key.setFrame(rect(90.0, 552.0, 240.0, 26.0));
+        let auth_group_label = NSTextField::labelWithString(&NSString::from_str("Auth group"), mtm);
+        auth_group_label.setFrame(rect(340.0, 558.0, 100.0, 18.0));
+        let auth_group =
+            NSTextField::textFieldWithString(&NSString::from_str(&auth_group_value), mtm);
+        auth_group.setFrame(rect(400.0, 552.0, 200.0, 26.0));
         let enabled = unsafe {
             NSButton::buttonWithTitle_target_action(&NSString::from_str("Enabled"), None, None, mtm)
         };
@@ -1471,6 +1621,17 @@ impl Controller {
             &host_key_algorithms,
             &client_version_label,
             &client_version,
+            &tunnel_label,
+            &ca_label,
+            &ca_scroll,
+            &auth_key_path_label,
+            &auth_key_path,
+            &auth_direction_label,
+            &auth_direction,
+            &auth_key_label,
+            &auth_key,
+            &auth_group_label,
+            &auth_group,
             &enabled,
             &hint,
         ] {
@@ -1510,6 +1671,77 @@ impl Controller {
         }
         let new_name = name.stringValue().to_string();
         let new_enabled = enabled.state() == NSControlStateValueOn;
+        let selected = protocol_at(protocol_box.indexOfSelectedItem());
+        if selected == Protocol::OpenVpn || selected == Protocol::OpenConnect {
+            if address.stringValue().to_string().trim().is_empty() {
+                show_warning(mtm, "a server address is required");
+                return;
+            }
+            let (username, password) =
+                ferrox_client::config::split_user_pass(&userinfo.stringValue().to_string());
+            let raw = if selected == Protocol::OpenVpn {
+                let extra_servers = existing
+                    .as_ref()
+                    .and_then(|profile| profile.raw.as_deref())
+                    .and_then(ferrox_client::config::openvpn_form_from_raw)
+                    .map_or_else(Vec::new, |form| form.extra_servers);
+                ferrox_client::config::openvpn_outbound_json(&ferrox_client::config::OpenVpnForm {
+                    server: address.stringValue().to_string().trim().to_owned(),
+                    port: port.stringValue().to_string().parse().unwrap_or(0),
+                    network: transport
+                        .stringValue()
+                        .to_string()
+                        .trim()
+                        .to_ascii_lowercase(),
+                    username,
+                    password,
+                    server_name: sni.stringValue().to_string().trim().to_owned(),
+                    ca_cert: ca_view.string().to_string().trim().to_owned(),
+                    auth_key: auth_key.stringValue().to_string().trim().to_owned(),
+                    auth_key_path: auth_key_path.stringValue().to_string().trim().to_owned(),
+                    auth_direction: auth_direction
+                        .stringValue()
+                        .to_string()
+                        .trim()
+                        .to_ascii_lowercase(),
+                    data_ciphers: path.stringValue().to_string().trim().to_owned(),
+                    auth: security.stringValue().to_string().trim().to_owned(),
+                    extra_servers,
+                    ..ferrox_client::config::OpenVpnForm::default()
+                })
+            } else {
+                let cookie = existing
+                    .as_ref()
+                    .and_then(|profile| profile.raw.as_deref())
+                    .and_then(ferrox_client::config::openconnect_form_from_raw)
+                    .map_or_else(String::new, |form| form.cookie);
+                ferrox_client::config::openconnect_outbound_json(
+                    &ferrox_client::config::OpenConnectForm {
+                        server: address.stringValue().to_string().trim().to_owned(),
+                        username,
+                        password,
+                        auth_group: auth_group.stringValue().to_string().trim().to_owned(),
+                        cookie,
+                    },
+                )
+            };
+            let is_new = existing.is_none();
+            let mut updated = existing.unwrap_or_else(|| Profile::new(new_name.clone(), selected));
+            updated.name = new_name;
+            updated.protocol = selected;
+            updated.address = address.stringValue().to_string().trim().to_owned();
+            updated.port = port.stringValue().to_string().parse().unwrap_or(0);
+            updated.link = None;
+            updated.raw = Some(raw);
+            updated.enabled = new_enabled;
+            let command = if is_new {
+                Command::AddProfile(Box::new(updated))
+            } else {
+                Command::UpdateProfile(Box::new(updated))
+            };
+            let _ = self.ivars().handle.send(command);
+            return;
+        }
         if let Some(profile) = &existing
             && profile.link.is_none()
             && profile.raw.is_some()
@@ -4821,7 +5053,7 @@ fn route_kind_from_index(index: isize) -> RouteKind {
     }
 }
 
-const PROTOCOLS: [Protocol; 16] = [
+const PROTOCOLS: [Protocol; 18] = [
     Protocol::Vless,
     Protocol::Vmess,
     Protocol::Trojan,
@@ -4838,6 +5070,8 @@ const PROTOCOLS: [Protocol; 16] = [
     Protocol::Ssh,
     Protocol::Socks,
     Protocol::Http,
+    Protocol::OpenVpn,
+    Protocol::OpenConnect,
 ];
 
 fn protocol_index(protocol: Protocol) -> isize {

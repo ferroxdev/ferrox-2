@@ -1699,6 +1699,23 @@ fn tag_tun_inbounds(inbounds: &mut [Value]) -> Vec<String> {
     tags
 }
 
+/// Join a username/password pair for the single credential field every editor shares.
+pub fn join_user_pass(user: &str, pass: &str) -> String {
+    if pass.is_empty() {
+        user.to_owned()
+    } else {
+        format!("{user}:{pass}")
+    }
+}
+
+/// Split the shared credential field on the first colon (passwords may contain colons).
+pub fn split_user_pass(value: &str) -> (String, String) {
+    match value.split_once(':') {
+        Some((user, pass)) => (user.trim().to_owned(), pass.to_owned()),
+        None => (value.trim().to_owned(), String::new()),
+    }
+}
+
 /// The editable OpenVPN fields every GUI form shares. Profiles carry the built outbound in `raw` (there is no share-link spelling for the CA/key material), so the form ⇄ JSON mapping lives here once for all three frontends.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OpenVpnForm {

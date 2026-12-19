@@ -534,7 +534,9 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
                 .as_deref()
                 .and_then(ferrox_client::config::openvpn_form_from_raw)
         {
-            ui.set_edit_userinfo(join_user_pass(&form.username, &form.password).into());
+            ui.set_edit_userinfo(
+                ferrox_client::config::join_user_pass(&form.username, &form.password).into(),
+            );
             ui.set_edit_sni(form.server_name.into());
             ui.set_edit_transport(form.network.into());
             ui.set_edit_path(form.data_ciphers.into());
@@ -550,7 +552,9 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
                 .as_deref()
                 .and_then(ferrox_client::config::openconnect_form_from_raw)
         {
-            ui.set_edit_userinfo(join_user_pass(&form.username, &form.password).into());
+            ui.set_edit_userinfo(
+                ferrox_client::config::join_user_pass(&form.username, &form.password).into(),
+            );
             ui.set_edit_auth_group(form.auth_group.into());
             ui.set_edit_cookie(form.cookie.into());
         }
@@ -586,7 +590,7 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
                 );
                 return false;
             }
-            let (username, password) = split_user_pass(&form.userinfo);
+            let (username, password) = ferrox_client::config::split_user_pass(&form.userinfo);
             let raw = if selected == Protocol::OpenVpn {
                 let extra_servers = existing
                     .as_ref()
@@ -1968,21 +1972,6 @@ fn protocol_index(protocol: Protocol) -> i32 {
         .iter()
         .position(|candidate| *candidate == protocol)
         .map_or(0, |index| i32::try_from(index).unwrap_or(0))
-}
-
-fn join_user_pass(user: &str, pass: &str) -> String {
-    if pass.is_empty() {
-        user.to_owned()
-    } else {
-        format!("{user}:{pass}")
-    }
-}
-
-fn split_user_pass(value: &str) -> (String, String) {
-    match value.split_once(':') {
-        Some((user, pass)) => (user.trim().to_owned(), pass.to_owned()),
-        None => (value.trim().to_owned(), String::new()),
-    }
 }
 
 fn optional(value: &str) -> Option<String> {
