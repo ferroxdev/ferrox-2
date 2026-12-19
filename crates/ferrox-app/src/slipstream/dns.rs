@@ -376,15 +376,15 @@ pub(super) fn append_response(
     max: usize,
 ) -> Vec<u8> {
     let mut response = Vec::new();
-    append_response_into(txn, question, rd, cd, rcode, payload, max, &mut response);
+    let flags = u8::from(rd) | (u8::from(cd) << 1);
+    append_response_into(txn, question, flags, rcode, payload, max, &mut response);
     response
 }
 
 pub(super) fn append_response_into(
     txn: u16,
     question: &[u8],
-    rd: bool,
-    cd: bool,
+    flags: u8,
     rcode: u8,
     payload: &[u8],
     max: usize,
@@ -401,8 +401,8 @@ pub(super) fn append_response_into(
     }
     response.reserve(fixed + take + take.div_ceil(255));
     response.extend_from_slice(&txn.to_be_bytes());
-    response.push(0x84 | u8::from(rd));
-    response.push((u8::from(cd) << 4) | (rcode & 0x0f));
+    response.push(0x84 | (flags & 1));
+    response.push(((flags & 2) << 3) | (rcode & 0x0f));
     response.extend_from_slice(&((!question.is_empty()) as u16).to_be_bytes());
     response.extend_from_slice(&((take > 0) as u16).to_be_bytes());
     response.extend_from_slice(&0u16.to_be_bytes());
