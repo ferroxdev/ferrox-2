@@ -70,6 +70,18 @@ jobs:
           } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: identity, then deterministic properties, then timings
         run: cargo run --locked --release -p ferrox-bench
+      - name: the vision framed read's seconds
+        if: always() && matrix.name == 'linux x86_64'
+        shell: bash
+        run: |
+          cargo test --locked --release -p ferrox-app --lib vision::tests::the_framed_read_timing -- --ignored --nocapture 2>&1 | tee target/framed-read.txt
+          {
+            echo
+            echo '### xtls-rprx-vision framed read'
+            echo '```'
+            grep -E 'frames:|seconds-per-framed-read|nanoseconds-per-framed-read' target/framed-read.txt || echo "no framed-read timing"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: the record layer's aead against ring
         if: always()
         run: cargo run --locked --release -p ferrox-bench --bin record-aead
@@ -88,7 +100,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: bench-report-${{ matrix.name }}-${{ github.run_id }}
-          path: target/bench-report.md
+          path: |
+            target/bench-report.md
+            target/framed-read.txt
           retention-days: 30
           if-no-files-found: warn
 

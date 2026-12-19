@@ -184,7 +184,7 @@ trojan mux-udp-carriers-holding-an-association 4 ferrox-app-proxy::tests::a_troj
 # --- XTLS Vision ------------------------------------------------------------
 xtls-vision ops-retired-instructions 26304 scripts/count-ops.sh
 xtls-vision syscalls-per-framed-read UNBLESSED scripts/count-ops.sh
-xtls-vision seconds-per-framed-read UNBLESSED CI bench.yml (no cell yet)
+xtls-vision seconds-per-framed-read 8.995e-9 CI bench.yml
 xtls-vision padding-command-bytes 5 ferrox-app-vision::tests::writing_frames_the_payload_and_heads_the_first_with_the_uuid
 xtls-vision first-frame-uuid-bytes 16 ferrox-app-vision::tests::writing_frames_the_payload_and_heads_the_first_with_the_uuid
 xtls-vision largest-framed-block-bytes 8171 ferrox-app-vision::tests::a_bulk_write_frames_every_block_inside_the_bound
