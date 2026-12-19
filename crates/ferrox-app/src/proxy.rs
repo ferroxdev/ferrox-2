@@ -36876,10 +36876,26 @@ fn dial_slipstream(
         Destination::Address(address) => address.to_string(),
         Destination::Name(host, port) => format!("{host}:{port}"),
     };
+    let Ok(mut writer) = client.try_clone() else {
+        return;
+    };
+    let Ok(mut reader) = client.try_clone() else {
+        return;
+    };
+    let mut buf = [0u8; 16384];
+    let mut pending = Vec::new();
+    match reader.read(&mut buf) {
+        Ok(0) | Err(_) => {
+            let _ = client.shutdown(std::net::Shutdown::Both);
+            return;
+        }
+        Ok(n) => pending.extend_from_slice(&buf[..n]),
+    }
     let (tunnel, id) = match out.link.open_queued(&dest) {
         Ok(opened) => opened,
         Err(reason) => {
             eprintln!("slipstream: {reason}");
+            let _ = client.shutdown(std::net::Shutdown::Both);
             return;
         }
     };
@@ -36888,23 +36904,6 @@ fn dial_slipstream(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     };
-    let Ok(mut writer) = client.try_clone() else {
-        return;
-    };
-    let Ok(mut reader) = client.try_clone() else {
-        lock().reset(id);
-        return;
-    };
-    let mut buf = [0u8; 16384];
-    let mut pending = Vec::new();
-    match reader.read(&mut buf) {
-        Ok(0) | Err(_) => {
-            let _ = lock().close_write(id);
-            let _ = client.shutdown(std::net::Shutdown::Both);
-            return;
-        }
-        Ok(n) => pending.extend_from_slice(&buf[..n]),
-    }
     if lock().flush(id, &pending).is_err() {
         lock().reset(id);
         out.link.invalidate(&tunnel);
@@ -36914,29 +36913,7 @@ fn dial_slipstream(
     pending.clear();
     let waker = lock().waker();
     let (tx, rx) = std::sync::mpsc::sync_channel::<Option<Vec<u8>>>(32);
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 16384];
-        let wake = || {
-            if let Some(waker) = &waker {
-                waker.wake();
-            }
-        };
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) | Err(_) => {
-                    let _ = tx.send(None);
-                    wake();
-                    return;
-                }
-                Ok(n) => {
-                    if tx.send(Some(buf[..n].to_vec())).is_err() {
-                        return;
-                    }
-                    wake();
-                }
-            }
-        }
-    });
+    spawn_slipstream_reader(reader, waker, tx);
     let mut half_closed = false;
     let mut aborted = false;
     let mut buf = [0u8; 16384];
@@ -36988,6 +36965,36 @@ fn dial_slipstream(
         out.link.invalidate(&tunnel);
     }
     let _ = client.shutdown(std::net::Shutdown::Both);
+}
+
+fn spawn_slipstream_reader(
+    mut reader: Connection,
+    waker: Option<crate::slipstream::Waker>,
+    tx: std::sync::mpsc::SyncSender<Option<Vec<u8>>>,
+) {
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 16384];
+        let wake = || {
+            if let Some(waker) = &waker {
+                waker.wake();
+            }
+        };
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => {
+                    let _ = tx.send(None);
+                    wake();
+                    return;
+                }
+                Ok(n) => {
+                    if tx.send(Some(buf[..n].to_vec())).is_err() {
+                        return;
+                    }
+                    wake();
+                }
+            }
+        }
+    });
 }
 
 fn dial_socks_outbound(
