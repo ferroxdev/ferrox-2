@@ -10,6 +10,7 @@ import dev.ferrox.client.model.RouteAction
 import dev.ferrox.client.model.RouteKind
 import dev.ferrox.client.model.RoutingRule
 import dev.ferrox.client.model.Settings
+import dev.ferrox.client.model.effectiveTunMtu
 import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -151,7 +152,7 @@ fun buildLane(
         put("settings", buildJsonObject {})
     }
     rules.addAll(routingRules(settings.routing))
-    val dns = dnsOrDefaultTun(settings.dns, lane.kind != LaneKind.VEEPN, tunFd != null)
+    val dns = dnsBlockOrDefault(settings.dns, lane.kind != LaneKind.VEEPN)
     if (tunFd != null) routeDns(outbounds, rules, listOf("tun-in"))
     val document = buildJsonObject {
         put("log", buildJsonObject { put("loglevel", settings.logLevel.label) })
@@ -1426,7 +1427,7 @@ private fun xrayDocument(
     }
     if (settings.dns.fakeDns) inbounds = applyFakeSniffing(inbounds)
     val rules = routingRules(settings.routing).toMutableList()
-    val dns = dnsOrDefaultTun(settings.dns, true, tunFd != null)
+    val dns = dnsBlockOrDefault(settings.dns, true)
     if (tunFd != null) routeDns(outbounds, rules, listOf("tun-in"))
     val map = mutableMapOf<String, JsonElement>()
     map["log"] = buildJsonObject { put("loglevel", settings.logLevel.label) }
@@ -1615,7 +1616,7 @@ private fun withoutTunFd(inbound: JsonObject, settings: Settings): JsonObject {
     // The Builder owns routes and MTU on Android, and only the native (hev) stack can open the inherited fd: an imported userspace stack name (`gvisor`/`system`/...) with its fd stripped could never open, and imported excludes are inert (the service applies settings.tunExclude at the Builder), so the kept inbound is normalized to the generated shape.
     tunSettings["stack"] = JsonPrimitive("hev")
     tunSettings["auto_route"] = JsonPrimitive(false)
-    tunSettings["mtu"] = JsonPrimitive(settings.tunMtu.coerceIn(576, 9000))
+    tunSettings["mtu"] = JsonPrimitive(settings.effectiveTunMtu().coerceIn(576, 9000))
     copy["settings"] = JsonObject(tunSettings)
     if (copy["tag"] == null) copy["tag"] = JsonPrimitive("tun-in")
     return JsonObject(copy)
@@ -1652,7 +1653,7 @@ private fun tunInbound(settings: Settings, forceHijack: Boolean = false): JsonOb
     if (settings.tunIpv6) addresses += "fd00::2/128"
     val settingsObject = buildJsonObject {
         put("name", "")
-        put("mtu", settings.tunMtu.coerceIn(576, 9000))
+        put("mtu", settings.effectiveTunMtu().coerceIn(576, 9000))
         put("address", buildJsonArray { addresses.forEach { add(it) } })
         put("auto_route", false)
         put("stack", "hev")
@@ -1769,14 +1770,17 @@ private fun dnsBlock(dns: DnsSettings, udpLane: Boolean): JsonObject? {
     }
 }
 
-private fun dnsOrDefaultTun(dns: DnsSettings, udpLane: Boolean, tun: Boolean): JsonObject? {
-    val block = dnsBlock(dns, udpLane) ?: return if (tun) defaultTunDns() else null
-    if (!tun) return block
+private fun dnsBlockOrDefault(dns: DnsSettings, udpLane: Boolean): JsonObject {
+    // No DNS block at all leaves resolution to the LAN stub (leak + poisoning on filtered networks), in proxy mode too: always install the encrypted default.
+    val block = dnsBlock(dns, udpLane) ?: return defaultTunDns()
     val servers = block["servers"] as? JsonArray
-    if (!servers.isNullOrEmpty()) return block
+    val onlySplitLocalhost = !servers.isNullOrEmpty() && servers.all {
+        ((it as? JsonObject)?.get("address") as? JsonPrimitive)?.contentOrNull == "localhost"
+    }
+    if (!servers.isNullOrEmpty() && !onlySplitLocalhost) return block
     return buildJsonObject {
         block.forEach { (key, value) -> put(key, value) }
-        put("servers", defaultTunDns()["servers"] as JsonArray)
+        put("servers", JsonArray(servers.orEmpty() + (defaultTunDns()["servers"] as JsonArray)))
     }
 }
 

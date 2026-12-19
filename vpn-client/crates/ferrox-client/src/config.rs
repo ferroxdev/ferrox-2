@@ -1532,10 +1532,8 @@ fn tun_inbound(
 
 /// The document DNS block, with a default resolver injected for TUN mode when the user's DNS settings are cleared or migrated empty: a TUN with no resolver at all sends port-53 traffic to the LAN stub through the exit.
 fn dns_or_default_tun(settings: &Settings, udp_lane: bool) -> Option<Value> {
+    // No DNS block at all leaves resolution to the LAN stub (leak + poisoning on filtered networks), in proxy mode too: always install the encrypted default.
     let mut dns = dns_block(&settings.dns, udp_lane);
-    if !settings.tun {
-        return dns;
-    }
     let default = json!({
         "servers": [{"address": "https://cloudflare-dns.com/dns-query"}],
         "queryStrategy": "UseIP",
@@ -1544,12 +1542,21 @@ fn dns_or_default_tun(settings: &Settings, udp_lane: bool) -> Option<Value> {
     match dns.as_mut() {
         None => Some(default),
         Some(block) => {
-            let empty = block
-                .get("servers")
-                .and_then(Value::as_array)
-                .is_none_or(Vec::is_empty);
-            if empty {
-                block["servers"] = default["servers"].clone();
+            let servers = block.get("servers").and_then(Value::as_array);
+            let only_split_localhost = servers.is_some_and(|list| {
+                !list.is_empty() && list.iter().all(|server| server["address"] == "localhost")
+            });
+            if servers.is_none_or(Vec::is_empty) || only_split_localhost {
+                // Keep any split-localhost entry ahead of the default so local names still answer locally.
+                let mut filled = servers.cloned().unwrap_or_default();
+                filled.extend(
+                    default["servers"]
+                        .as_array()
+                        .expect("default servers")
+                        .iter()
+                        .cloned(),
+                );
+                block["servers"] = json!(filled);
                 if block.get("queryStrategy").is_none() {
                     block["queryStrategy"] = default["queryStrategy"].clone();
                 }
@@ -2944,6 +2951,55 @@ mod tests {
         );
     }
 
+    /// Cleared DNS settings in proxy mode still produce a resolver block: without one the engine falls back to the LAN stub resolver.
+    #[test]
+    fn a_proxy_document_with_cleared_dns_settings_still_resolves() {
+        let mut settings = settings();
+        settings.tun = false;
+        settings.dns = crate::model::DnsSettings::default();
+        let profile = Profile {
+            link: Some(
+                "vless://11111111-1111-1111-1111-111111111111@example.com:443?security=tls#N"
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings, 9999).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(
+            value["dns"]["servers"][0]["address"],
+            "https://cloudflare-dns.com/dns-query"
+        );
+    }
+
+    /// Split DNS with every remote server cleared keeps its localhost entry ahead of the default resolver instead of resolving only local names.
+    #[test]
+    fn split_dns_with_cleared_servers_keeps_localhost_and_adds_a_default() {
+        let mut settings = settings();
+        settings.tun = false;
+        settings.dns = crate::model::DnsSettings {
+            split: true,
+            hosts: vec!["10.0.0.5 nas.local".to_owned()],
+            ..crate::model::DnsSettings::default()
+        };
+        let profile = Profile {
+            link: Some(
+                "vless://11111111-1111-1111-1111-111111111111@example.com:443?security=tls#N"
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings, 9999).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(value["dns"]["servers"][0]["address"], "localhost");
+        assert_eq!(
+            value["dns"]["servers"][1]["address"],
+            "https://cloudflare-dns.com/dns-query"
+        );
+    }
+
     #[test]
     fn a_raw_document_in_tun_mode_keeps_its_tun_and_captures() {
         let mut settings = settings();
@@ -3607,7 +3663,12 @@ mod tests {
         let config = build_lane(&lane, &settings, 1000).expect("lane config");
         let value: Value = serde_json::from_str(&config.json).expect("json");
         assert_eq!(value["dns"]["hosts"]["nas.local"][0], "10.0.0.5");
-        assert_eq!(value["dns"]["servers"].as_array().map(Vec::len), Some(0));
+        // Proxy mode installs the same encrypted default as TUN mode: a hosts-only block must not resolve through the LAN stub.
+        assert_eq!(value["dns"]["servers"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            value["dns"]["servers"][0]["address"],
+            "https://cloudflare-dns.com/dns-query"
+        );
         settings.tun = true;
         let config = build_lane(&lane, &settings, 1000).expect("lane config");
         let value: Value = serde_json::from_str(&config.json).expect("json");

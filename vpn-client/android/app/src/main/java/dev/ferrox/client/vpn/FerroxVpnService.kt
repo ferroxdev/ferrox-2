@@ -27,6 +27,7 @@ import dev.ferrox.client.model.ConnectionState
 import dev.ferrox.client.model.LaneKind
 import dev.ferrox.client.model.ProxyMode
 import dev.ferrox.client.model.Settings
+import dev.ferrox.client.model.effectiveTunMtu
 import java.net.InetAddress
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -228,7 +229,7 @@ class FerroxVpnService : VpnService() {
             val builder = Builder()
                 .setSession("Ferrox")
                 .setBlocking(true)
-                .setMtu(settings.tunMtu.coerceIn(576, 9000))
+                .setMtu(settings.effectiveTunMtu().coerceIn(576, 9000))
                 .addAddress("10.0.0.2", 32)
             if (Build.VERSION.SDK_INT >= 29) {
                 builder.setMetered(false)

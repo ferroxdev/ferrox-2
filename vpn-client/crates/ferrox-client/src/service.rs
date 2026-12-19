@@ -152,6 +152,10 @@ impl Service {
                 crate::model::Store::default()
             }
         };
+        if store.settings.system_proxy {
+            // A previous process may have died connected with the OS proxy pointed at its (now dead) front ports; this process starts disconnected, so any app-installed proxy is stale and would blackhole system traffic until the next connect.
+            let _ = system::disable_proxy();
+        }
         Self {
             store,
             events,

@@ -1,6 +1,7 @@
 package dev.ferrox.client.data
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Test
 
@@ -30,6 +31,13 @@ class FrontAuthorityTest {
         assertEquals("host.example:80", requireNotNull(parseAuthority("host.example", 80)).label)
         assertNull(parseAuthority(""))
         assertNull(parseAuthority("user:pass@127.0.0.1:notaport"))
+    }
+
+    @Test
+    fun overlongAndControlCharDomainsAreRefusedNotTruncated() {
+        assertNull(parseAuthority("${"a".repeat(256)}:443"))
+        assertNull(parseAuthority("ho\u0001st.example:443"))
+        assertNotNull(parseAuthority("${"a".repeat(255)}:443"))
     }
 
     @Test
