@@ -68,6 +68,19 @@ impl Wire {
         }
     }
 
+    fn write_parts(&self, parts: &[&[u8]]) -> std::io::Result<()> {
+        match self {
+            Self::Server(stream) => {
+                let mut stream = stream.clone();
+                crate::proxy::write_all_parts::<2>(&mut stream, parts)
+            }
+            Self::Client(stream) => {
+                let mut stream = stream.clone();
+                crate::proxy::write_all_parts::<2>(&mut stream, parts)
+            }
+        }
+    }
+
     fn activity(&self) -> Arc<Activity> {
         match self {
             Self::Server(stream) => stream.activity(),
@@ -880,7 +893,6 @@ impl H3StreamOut {
 }
 
 thread_local! {
-    static DATA_FRAME: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     static FIELD_BLOCK: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     static FIELD_FRAME: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -906,19 +918,17 @@ fn stage_head(block: &[u8], frame: &mut Vec<u8>, body: &[u8]) {
     }
 }
 
+fn write_data_frame<F>(payload: &[u8], write: F) -> std::io::Result<()>
+where
+    F: FnOnce(&[u8], &[u8]) -> std::io::Result<()>,
+{
+    let mut head = [0u8; 9];
+    let len = frames::h3_data_header(&mut head, payload.len() as u64);
+    write(&head[..len], payload)
+}
+
 fn send_data(wire: &Wire, payload: &[u8]) -> bool {
-    let sent = DATA_FRAME.with(|slot| {
-        let Ok(mut frame) = slot.try_borrow_mut() else {
-            return None;
-        };
-        data_frame(&mut frame, payload);
-        Some(wire_ready(wire, &frame))
-    });
-    sent.unwrap_or_else(|| {
-        let mut frame = Vec::new();
-        data_frame(&mut frame, payload);
-        wire_ready(wire, &frame)
-    })
+    write_data_frame(payload, |head, body| wire.write_parts(&[head, body])).is_ok()
 }
 
 fn encode_fields(kind: u64, fields: &[(&str, &str)], block: &mut Vec<u8>, frame: &mut Vec<u8>) {
@@ -2751,6 +2761,25 @@ mod tests {
             "a frame of the same shape writes over the bytes it kept"
         );
         assert_eq!(&frame[3..], &[2u8; 100]);
+    }
+
+    #[test]
+    fn a_data_frame_hands_the_payload_to_the_wire_without_staging() {
+        let payload = vec![0x5au8; 96 * 1024];
+        let base = payload.as_ptr() as usize;
+        let capacity = payload.capacity();
+        let moved = std::cell::Cell::new(0usize);
+        write_data_frame(&payload, |head, body| {
+            assert_eq!(head[0], frames::H3_DATA as u8);
+            assert_eq!(body.as_ptr() as usize, base);
+            assert_eq!(body.len(), payload.len());
+            moved.set(body.len());
+            Ok(())
+        })
+        .expect("the frame writes");
+        assert_eq!(payload.as_ptr() as usize, base);
+        assert_eq!(payload.capacity(), capacity);
+        assert_eq!(moved.get(), payload.len());
     }
 
     /// The first pass that finds the pseudo-headers also measures the head, so a long field list
