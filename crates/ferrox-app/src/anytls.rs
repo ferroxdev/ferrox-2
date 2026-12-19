@@ -381,6 +381,44 @@ impl StreamState {
         }
     }
 
+    /// Blocks up to `turn` for the next whole frame, so a relay lane adopts it instead of reading through a copy.
+    fn wait_whole(&self, turn: Duration, alive: &AtomicBool) -> proxy::FrameWait<AdoptedFrame> {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if !inner.queue.is_empty() {
+                if inner.head != 0 {
+                    return proxy::FrameWait::Unsupported;
+                }
+                let (bytes, recycled) = inner
+                    .queue
+                    .pop_front()
+                    .expect("a nonempty queue has a front");
+                inner.queued -= bytes.len();
+                drop(inner);
+                self.budget.release(bytes.len());
+                self.wake.notify_all();
+                return proxy::FrameWait::Frame(AdoptedFrame { bytes, recycled });
+            }
+            if let Some(terminal) = &inner.terminal {
+                return match terminal {
+                    Terminal::Eof => proxy::FrameWait::Eof,
+                    Terminal::Failed(_) => proxy::FrameWait::Lost,
+                };
+            }
+            if !alive.load(Ordering::Relaxed) {
+                return proxy::FrameWait::Lost;
+            }
+            let (next, result) = self
+                .wake
+                .wait_timeout(inner, turn)
+                .unwrap_or_else(PoisonError::into_inner);
+            inner = next;
+            if result.timed_out() && inner.queue.is_empty() {
+                return proxy::FrameWait::Idle;
+            }
+        }
+    }
+
     /// Hands a whole queued frame to the relay: the allocation the session queued leaves as-is, so the payload never crosses a copy into the relay's own buffer. A front the read path already consumed a prefix of stays for that path.
     fn take_whole(&self) -> Option<AdoptedFrame> {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -921,6 +959,10 @@ impl AnyTlsStream {
     /// One whole queued frame, owned by the caller, so the relay hands it on without copying it.
     pub(crate) fn take_frame(&self) -> Option<AdoptedFrame> {
         self.state.take_whole()
+    }
+
+    pub(crate) fn wait_frame(&self, turn: Duration) -> proxy::FrameWait<AdoptedFrame> {
+        self.state.wait_whole(turn, &self.session.shared.alive)
     }
 }
 
@@ -2523,6 +2565,33 @@ mod tests {
         );
     }
 
+    /// A relay lane that drained the queue waits for the next whole frame and adopts its allocation, with the same base and capacity.
+    #[test]
+    fn a_waited_frame_is_adopted_without_a_copy() {
+        let state = StreamState::new(Arc::new(QueueBudget::new(SESSION_QUEUE_LIMIT)));
+        let alive = AtomicBool::new(true);
+        assert!(matches!(
+            state.wait_whole(Duration::from_millis(1), &alive),
+            proxy::FrameWait::Idle
+        ));
+        let mut frame = Vec::with_capacity(4096);
+        frame.extend_from_slice(&[0x5au8; 1024]);
+        let base = frame.as_ptr();
+        let capacity = frame.capacity();
+        state.push(frame, false, &alive);
+        let proxy::FrameWait::Frame(adopted) = state.wait_whole(Duration::from_millis(1), &alive)
+        else {
+            panic!("the queued frame is adopted");
+        };
+        assert_eq!(adopted.bytes().as_ptr(), base);
+        assert_eq!(adopted.capacity(), capacity);
+        assert_eq!(adopted.bytes().len(), 1024);
+        assert!(matches!(
+            state.wait_whole(Duration::from_millis(1), &alive),
+            proxy::FrameWait::Idle
+        ));
+    }
+
     /// A front the read path already consumed a prefix of cannot be adopted whole, or the relay would resend its prefix.
     #[test]
     fn a_partly_read_front_is_not_adopted() {
@@ -2535,6 +2604,10 @@ mod tests {
             state.take_whole().is_none(),
             "a consumed prefix stays for the read path"
         );
+        assert!(matches!(
+            state.wait_whole(Duration::from_millis(1), &alive),
+            proxy::FrameWait::Unsupported
+        ));
         let mut rest = [0u8; 7];
         assert_eq!(state.read(&mut rest, None, &alive).expect("reads"), 7);
         assert!(

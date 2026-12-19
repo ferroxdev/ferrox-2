@@ -144,6 +144,9 @@ impl Wake {
     pub(crate) fn take(&self) {
         self.pending.store(false, Ordering::Release);
         self.pipe.drain();
+        if self.pending.load(Ordering::Acquire) {
+            self.pipe.post();
+        }
     }
 
     #[cfg(unix)]
