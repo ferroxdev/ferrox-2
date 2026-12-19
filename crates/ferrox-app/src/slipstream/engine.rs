@@ -21,6 +21,7 @@ const MAX_STREAMS: u64 = 256;
 const MAX_INFLIGHT: usize = 32;
 const SEND_QUEUE: usize = 4 * 1024 * 1024;
 const ACK_WINDOW: u64 = 1024;
+const MIN_INITIAL_DATAGRAM: usize = 129;
 
 struct Stream {
     send: Vec<u8>,
@@ -735,6 +736,13 @@ impl Engine {
         let pn = self.next_pn[space];
         self.next_pn[space] += 1;
         let packet = self.seal(space, pn, &plain)?;
+        eprintln!(
+            "slipstream: emit space={} pn={} len={} plain={}",
+            space,
+            pn,
+            packet.len(),
+            plain.len()
+        );
         if acked {
             self.ack_pending[space] = false;
         }
@@ -854,6 +862,10 @@ impl Engine {
             );
             return Ok(false);
         };
+        eprintln!(
+            "slipstream: opened side={:?} space={} pn={} plain={} first={}",
+            self.side, space, pn, plain_len, packet[header_end]
+        );
         if !self.ack_seen[space].insert(pn) {
             return Ok(true);
         }
@@ -1373,6 +1385,27 @@ fn seal_packet(
     scid: &[u8],
 ) -> Res<Vec<u8>> {
     let pn_len = 4usize;
+    let mut padded = Vec::new();
+    let plain = if space == INITIAL {
+        let base = 1 + 4 + 1 + dcid.len() + 1 + scid.len() + 1 + 4 + 16;
+        let mut target = plain.len();
+        loop {
+            let total = base + varint_len((pn_len + target + 16) as u64) + target;
+            if total >= MIN_INITIAL_DATAGRAM {
+                break;
+            }
+            target += MIN_INITIAL_DATAGRAM - total;
+        }
+        if target > plain.len() {
+            padded.extend_from_slice(plain);
+            padded.resize(target, 0);
+            &padded[..]
+        } else {
+            plain
+        }
+    } else {
+        plain
+    };
     let mut packet = Vec::with_capacity(plain.len() + 64);
     if space == ONE_RTT {
         packet.push(0x40 | (pn_len as u8 - 1));
