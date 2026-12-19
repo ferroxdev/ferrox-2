@@ -19,6 +19,7 @@ use super::smux::{SmuxSession, Stream};
 use super::{DnsttDial, Res};
 
 const MAX_UDP_PAYLOAD: usize = 1232;
+const FAST_RESPONSE_OVERHEAD: usize = 35;
 const MAX_RESPONSE_DELAY: Duration = Duration::from_secs(1);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const SERVER_TIMEOUT: Duration = Duration::from_secs(240);
@@ -179,6 +180,11 @@ fn compute_max_encoded_payload(limit: usize) -> usize {
     low
 }
 
+fn response_payload_limit(limit: usize, question_len: usize) -> usize {
+    let budget = limit.saturating_sub(FAST_RESPONSE_OVERHEAD + question_len);
+    budget.saturating_sub(budget.div_ceil(256))
+}
+
 fn enqueue_record(events: &Sender<Event>, pending: &AtomicUsize, record: Record) -> bool {
     if pending
         .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
@@ -221,6 +227,12 @@ fn handle_query(bytes: &[u8], addr: SocketAddr, context: &QueryContext<'_>, scra
             owned_payload = payload;
             (Reply::Full(resp), owned_payload.as_slice())
         };
+    let query_mtu = match &reply {
+        Reply::Fast { question_len, .. } => {
+            Some(response_payload_limit(MAX_UDP_PAYLOAD, *question_len).saturating_sub(2))
+        }
+        Reply::Full(_) => None,
+    };
     let mut client_id = ClientId::default();
     let copied = payload.len().min(8);
     client_id.0[..copied].copy_from_slice(&payload[..copied]);
@@ -243,13 +255,20 @@ fn handle_query(bytes: &[u8], addr: SocketAddr, context: &QueryContext<'_>, scra
                 let packet = &rest[..len];
                 rest = &rest[len..];
                 let queue_sink = Arc::clone(context.queue);
-                context.listener.input(packet, client_id.0, move |_conv| {
+                let sink = move |_conv| {
                     let queue = Arc::clone(&queue_sink);
                     let sink: KcpSink = Arc::new(move |data| {
                         queue.push_outgoing(client_id, data);
                     });
                     sink
-                });
+                };
+                if let Some(mtu) = query_mtu {
+                    context
+                        .listener
+                        .input_with_mtu(packet, client_id.0, sink, mtu);
+                } else {
+                    context.listener.input(packet, client_id.0, sink);
+                }
             }
         }
     } else if let Reply::Full(resp) = &mut reply
@@ -298,7 +317,13 @@ fn send_loop(
         };
         payload.clear();
         if wants_answer {
-            let mut limit = max_encoded as i64;
+            let record_limit = match &record.reply {
+                Reply::Fast { question_len, .. } => {
+                    response_payload_limit(MAX_UDP_PAYLOAD, *question_len)
+                }
+                Reply::Full(_) => max_encoded,
+            };
+            let mut limit = record_limit as i64;
             let mut got_packet = false;
             let deadline = Instant::now() + MAX_RESPONSE_DELAY;
             loop {
@@ -326,8 +351,10 @@ fn send_loop(
                 };
                 got_packet = true;
                 limit -= 2 + packet.len() as i64;
-                if !payload.is_empty() && limit < 0 {
-                    queue.stash(record.client_id, packet);
+                if limit < 0 {
+                    if let Some(packet) = queue.stash(record.client_id, packet) {
+                        queue.push_outgoing(record.client_id, packet);
+                    }
                     break;
                 }
                 if packet.len() > u16::MAX as usize {
@@ -572,6 +599,25 @@ mod tests {
             }],
             ..Message::default()
         }
+    }
+
+    #[test]
+    fn response_budget_matches_the_fast_wire_limit() {
+        for question_len in 0..=MAX_QUESTION_WIRE {
+            let limit = response_payload_limit(MAX_UDP_PAYLOAD, question_len);
+            let question = vec![b'q'; question_len];
+            let payload = vec![0u8; limit];
+            let mut wire = Vec::new();
+            assert!(dns::write_response_wire(1, &question, &payload, &mut wire).is_some());
+            assert!(wire.len() <= MAX_UDP_PAYLOAD);
+            let payload = vec![0u8; limit + 1];
+            assert!(dns::write_response_wire(1, &question, &payload, &mut wire).is_some());
+            assert!(wire.len() > MAX_UDP_PAYLOAD);
+        }
+        assert_eq!(
+            response_payload_limit(MAX_UDP_PAYLOAD, MAX_QUESTION_WIRE),
+            compute_max_encoded_payload(MAX_UDP_PAYLOAD)
+        );
     }
 
     #[test]

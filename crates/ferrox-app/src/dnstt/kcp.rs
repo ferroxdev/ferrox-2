@@ -806,6 +806,11 @@ impl KcpConn {
         self.state.lock().unwrap().kcp.conv
     }
 
+    pub(crate) fn set_mtu(&self, mtu: usize) {
+        let mut state = self.state.lock().unwrap();
+        state.kcp.set_mtu(mtu);
+    }
+
     pub(crate) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
@@ -932,6 +937,16 @@ impl KcpListener {
         remote: [u8; 8],
         sink: impl Fn(u32) -> KcpSink + Send + Sync,
     ) {
+        self.input_with_mtu(data, remote, sink, self.mtu);
+    }
+
+    pub(crate) fn input_with_mtu(
+        &self,
+        data: &[u8],
+        remote: [u8; 8],
+        sink: impl Fn(u32) -> KcpSink + Send + Sync,
+        mtu: usize,
+    ) {
         if data.len() < OVERHEAD || self.closed.load(Ordering::Acquire) {
             return;
         }
@@ -967,6 +982,7 @@ impl KcpListener {
                 if let Some(session) = state.sessions.get_mut(&remote) {
                     session.last_seen = now;
                 }
+                session.conn.set_mtu(mtu);
                 session.conn.input(data);
                 return;
             }
@@ -979,7 +995,7 @@ impl KcpListener {
         if state.accepts.len() >= ACCEPT_BACKLOG {
             return;
         }
-        let conn = KcpConn::new(conv, self.mtu, sink(conv));
+        let conn = KcpConn::new(conv, mtu, sink(conv));
         conn.input(data);
         state.sessions.insert(
             remote,
@@ -1061,6 +1077,23 @@ mod tests {
         kcp.input(&incoming, true, false, 0, &mut |_| {});
         assert!(std::ptr::eq(kcp.rcv_queue[0].data.as_ptr(), recv_ptr));
         assert_eq!(kcp.rcv_queue[0].data.capacity(), recv_capacity);
+    }
+
+    #[test]
+    fn set_mtu_bounds_new_packets() {
+        let packets = Arc::new(Mutex::new(Vec::new()));
+        let sink_packets = Arc::clone(&packets);
+        let conn = KcpConn::new(
+            7,
+            1400,
+            Arc::new(move |data| sink_packets.lock().unwrap().push(data)),
+        );
+        conn.set_mtu(932);
+        let data = vec![b'x'; 2000];
+        conn.write_some(&data).unwrap();
+        let packets = packets.lock().unwrap();
+        assert!(!packets.is_empty());
+        assert!(packets.iter().all(|packet| packet.len() <= 932));
     }
 
     #[test]
