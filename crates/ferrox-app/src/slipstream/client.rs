@@ -32,6 +32,7 @@ pub(crate) struct SlipstreamClient {
     last_payload: Option<Instant>,
     empty_polls: u8,
     pipeline: u8,
+    pending_polls: u8,
     wake: Arc<AtomicBool>,
     packet: Vec<u8>,
     recv: Vec<u8>,
@@ -103,6 +104,7 @@ impl SlipstreamClient {
             last_payload: None,
             empty_polls: 0,
             pipeline: 0,
+            pending_polls: 0,
             wake: Arc::new(AtomicBool::new(false)),
             packet: vec![0u8; 4096],
             recv: Vec::new(),
@@ -264,7 +266,15 @@ impl SlipstreamClient {
     }
 
     fn pump(&mut self, deadline: Instant) -> Res<()> {
-        self.emit(false)?;
+        let polls = std::mem::take(&mut self.pending_polls);
+        if polls == 0 {
+            self.emit(false)?;
+        } else {
+            for _ in 0..polls {
+                self.engine.queue_poll();
+                self.emit(false)?;
+            }
+        }
         let now = Instant::now();
         if self.pending.is_empty() && now.saturating_duration_since(self.last_send) >= IDLE_POLL {
             self.engine.queue_poll();
@@ -300,19 +310,10 @@ impl SlipstreamClient {
                     self.last_payload = Some(Instant::now());
                     self.empty_polls = 0;
                     self.engine.receive_mut(&mut self.recv, Instant::now())?;
-                    if self.emit(false)? == 0 {
-                        self.engine.queue_poll();
-                        self.emit(true)?;
-                    }
                     if self.recv.len() >= PIPELINE_MIN_RESPONSE {
-                        while self.pipeline > 0 {
-                            self.pipeline -= 1;
-                            self.engine.queue_poll();
-                            self.emit(false)?;
-                        }
-                    } else {
-                        self.pipeline = 0;
+                        self.pending_polls += self.pipeline;
                     }
+                    self.pipeline = 0;
                 } else if probed
                     && self.empty_polls < 2
                     && self
