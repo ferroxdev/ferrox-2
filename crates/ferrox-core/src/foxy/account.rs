@@ -1,6 +1,7 @@
 //! Foxy's account authorisation — Firefox Accounts in, a Guardian proxy pass out — as arithmetic over bytes (stretched password, Hawk MAC, request bodies, expiry) provable against the RFCs without a socket, and nothing here formats or prints a credential.
 
 use std::borrow::Cow;
+use std::sync::OnceLock;
 
 use crate::b64;
 use ring::{digest, hmac, pbkdf2};
@@ -46,13 +47,14 @@ pub fn auth_pw(email: &str, password: &str) -> String {
         password.as_bytes(),
         &mut quick,
     );
-    let prk = hkdf_extract(&quick, &NO_SALT);
+    let prk = hkdf_extract_no_salt(&quick);
     hex_encode(&hkdf_expand_array::<32>(&prk, AUTH_PW))
 }
 
 const NO_SALT: [u8; 32] = [0u8; 32];
 const AUTH_PW: &[u8] = b"identity.mozilla.com/picl/v1/authPW";
 const SESSION_TOKEN: &[u8] = b"identity.mozilla.com/picl/v1/sessionToken";
+static NO_SALT_KEY: OnceLock<hmac::Key> = OnceLock::new();
 
 /// HKDF-SHA256 extract: one HMAC, because that is all it is.
 #[must_use]
@@ -64,10 +66,36 @@ pub fn hkdf_extract(ikm: &[u8], salt: &[u8]) -> [u8; 32] {
     out
 }
 
+fn hkdf_extract_no_salt(ikm: &[u8]) -> [u8; 32] {
+    let key = NO_SALT_KEY.get_or_init(|| hmac::Key::new(hmac::HMAC_SHA256, &NO_SALT));
+    let tag = hmac::sign(key, ikm);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(tag.as_ref());
+    out
+}
+
 /// Hawk credentials from a session token: the id is the expansion's first half in hex, the MAC key its second half.
 #[must_use]
 pub fn hawk_credentials(session_token: &str) -> Option<(String, [u8; HAWK_KEY_LEN])> {
     let bytes = session_token.as_bytes();
+    match bytes.len() {
+        64 => {
+            if let Some(raw) = crate::hex::decode_into::<32>(bytes) {
+                return hawk_credentials_from(&raw);
+            }
+        }
+        128 => {
+            if let Some(raw) = crate::hex::decode_into::<64>(bytes) {
+                return hawk_credentials_from(&raw);
+            }
+        }
+        256 => {
+            if let Some(raw) = crate::hex::decode_into::<128>(bytes) {
+                return hawk_credentials_from(&raw);
+            }
+        }
+        _ => {}
+    }
     if bytes.len() / 2 > 128 {
         let owned = hex_to_bytes(session_token);
         return hawk_credentials_from(&owned);
@@ -89,7 +117,7 @@ fn hawk_credentials_from(raw: &[u8]) -> Option<(String, [u8; HAWK_KEY_LEN])> {
     if raw.len() < 32 {
         return None;
     }
-    let prk = hkdf_extract(raw, &NO_SALT);
+    let prk = hkdf_extract_no_salt(raw);
     let expanded = hkdf_expand_array::<64>(&prk, SESSION_TOKEN);
     Some((
         hex_encode(&expanded[..32]),
@@ -763,6 +791,9 @@ mod escape_cost {
     fn the_plain_identity_costs_the_copy() {
         let plain = "a".repeat(512);
         assert_eq!(escape_fast(&plain, 4), escape_byte(&plain, 4));
+        let controls: String = (0u8..0x20).map(char::from).collect();
+        let unicode = "é\u{1f}\"😀\\\n\t".repeat(9);
+        let mixed = format!("{}é\u{0}{}", "a".repeat(31), "😀".repeat(7));
         for value in [
             "",
             "a\"b",
@@ -771,9 +802,16 @@ mod escape_cost {
             "\u{1}",
             "€",
             "a😀b",
+            controls.as_str(),
+            unicode.as_str(),
+            mixed.as_str(),
             plain.as_str(),
         ] {
             assert_eq!(super::escape_json(value), escape_old(value));
+            let mut appended = String::from("prefix:");
+            appended.push_str(value);
+            super::escape_json_into(value, &mut appended);
+            assert_eq!(appended, format!("prefix:{value}{}", escape_old(value)));
         }
     }
 }
@@ -1121,27 +1159,50 @@ mod tests {
         assert_ne!(&two[..32], &two[32..]);
         assert_eq!(two.len(), 64);
         assert_eq!(hkdf_expand(&prk, b"other", 32).len(), 32);
+        for want in [
+            0usize, 1, 31, 32, 33, 63, 64, 65, 95, 96, 97, 255, 256, 257, 1_000,
+        ] {
+            let mut reference = Vec::with_capacity(want);
+            let key = hmac::Key::new(hmac::HMAC_SHA256, &prk);
+            let mut previous = [0u8; 32];
+            let mut chained = false;
+            while reference.len() < want {
+                let mut data = Vec::new();
+                if chained {
+                    data.extend_from_slice(&previous);
+                }
+                data.extend_from_slice(b"info");
+                data.push(u8::try_from(reference.len() / 32 + 1).unwrap_or(255));
+                let tag = hmac::sign(&key, &data);
+                previous.copy_from_slice(tag.as_ref());
+                chained = true;
+                reference.extend_from_slice(&previous);
+            }
+            reference.truncate(want);
+            assert_eq!(hkdf_expand(&prk, b"info", want), reference, "want {want}");
+        }
     }
 
     #[test]
     fn hawk_credentials_are_two_halves_of_one_expansion() {
-        let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let (id, mac) = hawk_credentials(token).expect("expands");
-        assert_eq!(id.len(), 64, "32 bytes as hex");
-        let prk = hkdf_extract(&hex_to_bytes(token), &[0u8; 32]);
-        let expanded = hkdf_expand(&prk, b"identity.mozilla.com/picl/v1/sessionToken", 64);
-        assert_eq!(id, hex_encode(&expanded[..32]));
-        assert_eq!(mac.to_vec(), expanded[32..]);
-        for repeat in [8usize, 12] {
+        for repeat in 0..=17usize {
             let token = "0123456789abcdef".repeat(repeat);
-            let (id, mac) = hawk_credentials(&token).expect("long token expands");
-            let prk = hkdf_extract(&hex_to_bytes(&token), &[0u8; 32]);
+            let raw = hex_to_bytes(&token);
+            let got = hawk_credentials(&token);
+            if raw.len() < 32 {
+                assert!(got.is_none(), "token repeat {repeat} is too short");
+                continue;
+            }
+            let (id, mac) = got.expect("token expands");
+            assert_eq!(id.len(), 64, "32 bytes as hex");
+            let prk = hkdf_extract(&raw, &[0u8; 32]);
             let expanded = hkdf_expand(&prk, b"identity.mozilla.com/picl/v1/sessionToken", 64);
-            assert_eq!(id, hex_encode(&expanded[..32]));
-            assert_eq!(mac.to_vec(), expanded[32..]);
+            assert_eq!(id, hex_encode(&expanded[..32]), "repeat {repeat}");
+            assert_eq!(mac.to_vec(), expanded[32..], "repeat {repeat}");
         }
         assert!(hawk_credentials("zzzz").is_none());
         assert!(hawk_credentials("00").is_none(), "too short to be a token");
+        assert!(hawk_credentials(&format!("{}zz", "0".repeat(62))).is_none());
     }
 
     #[test]
@@ -1180,6 +1241,46 @@ mod tests {
         let key = hmac::Key::new(hmac::HMAC_SHA256, &mac);
         let want = b64::encode(hmac::sign(&key, empty.normalised().as_bytes()).as_ref());
         assert!(without.contains(&want), "{without} should carry {want}");
+    }
+
+    #[test]
+    fn the_hawk_mac_matches_the_normalised_string_on_short_and_long_fields() {
+        let mac = [7u8; 32];
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &mac);
+        let long_host = "H".repeat(600);
+        for (method, path, host, port, timestamp, nonce, body) in [
+            (
+                "pOsT",
+                "/é/😀",
+                "ÄPi.Example.COM",
+                443,
+                1,
+                "n",
+                b"" as &[u8],
+            ),
+            (
+                "GET",
+                "/p",
+                long_host.as_str(),
+                443,
+                u64::MAX,
+                "n",
+                b"" as &[u8],
+            ),
+            ("POST", "/p", "h", 1, 0, "", b"body" as &[u8]),
+        ] {
+            let signed = Signed {
+                method,
+                path,
+                host,
+                port,
+                body,
+                timestamp,
+                nonce,
+            };
+            let want = b64::encode(hmac::sign(&key, signed.normalised().as_bytes()).as_ref());
+            assert!(signed.header("id", &mac).contains(&want), "{method} {host}");
+        }
     }
 
     #[test]
