@@ -47,14 +47,15 @@ const LANES_PER_KEY: usize = 8;
 #[cfg(unix)]
 const MAX_TUIC_SERVER_WORKERS: usize = 32;
 
-/// Concurrent lanes a burst may occupy. A connection's driver processes every datagram on one
-/// pump, so a burst spreads across one lane per available core before further flows multiplex
-/// onto the lanes it has.
+/// Concurrent lanes a burst may occupy. A duplex transfer's two directions serialize on one
+/// connection's single pump, so a burst spreads across lanes to use more than one core; a
+/// co-located server shares this machine's cores, so the client claims half of them and
+/// multiplexes further flows onto the lanes it has.
 fn lanes_for_burst() -> usize {
     static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let cores = *CORES
         .get_or_init(|| std::thread::available_parallelism().map_or(1, std::num::NonZero::get));
-    cores.clamp(1, LANES_PER_KEY)
+    (cores / 2).clamp(1, LANES_PER_KEY)
 }
 const MAX_RESOLVING_PER_SESSION: usize = 32;
 const MAX_RESOLVE_PAYLOADS: usize = 4;
@@ -576,32 +577,28 @@ impl TuicOut {
         Some(lane)
     }
 
-    fn client_cc(&self) -> &str {
-        self.cc.as_deref().unwrap_or("bbr")
-    }
-
     fn client_config(&self) -> Option<quiche::Config> {
         let roots = self.roots.as_deref().unwrap_or(&[]);
         let mut config = if !self.cert_pins.is_empty() {
             let mut config = pinned_config(Arc::clone(&self.cert_pins), self.host.clone())?;
             config.set_application_protos(&[wire::ALPN]).ok()?;
-            config.set_cc_algorithm_name(self.client_cc()).ok()?;
+            if let Some(name) = self.cc.as_deref() {
+                config.set_cc_algorithm_name(name).ok()?;
+            }
             config
         } else if self.insecure {
             let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION).ok()?;
             config.verify_peer(false);
             config.set_application_protos(&[wire::ALPN]).ok()?;
-            config.set_cc_algorithm_name(self.client_cc()).ok()?;
+            if let Some(name) = self.cc.as_deref() {
+                config.set_cc_algorithm_name(name).ok()?;
+            }
             config
         } else {
             if roots.is_empty() {
                 return None;
             }
-            quic::quiche_config_alpn_without_early_data(
-                roots,
-                Some(self.client_cc()),
-                &[wire::ALPN],
-            )?
+            quic::quiche_config_alpn_without_early_data(roots, self.cc.as_deref(), &[wire::ALPN])?
         };
         quic::tune_transport_without_early_data(&mut config);
         config.enable_dgram(true, quic::MAX_DATAGRAM, DGRAM_SEND_QUEUE);
@@ -4001,20 +3998,6 @@ mod tests {
             .expect("the outbound is read")
             .expect("a tuic outbound");
         assert_eq!(out.cert_pins.len(), 1);
-        assert!(out.client_config().is_some());
-    }
-
-    #[test]
-    fn an_unset_tuic_controller_defaults_to_the_references_bbr() {
-        let root = crate::json::parse(
-            r#"{"outbounds":[{"protocol":"tuic","settings":{"address":"tuic.test","port":443,"uuid":"00112233-4455-6677-8899-aabbccddeeff","password":"secret"},"streamSettings":{"security":"tls","tlsSettings":{"allowInsecure":true}}}]}"#,
-        )
-        .expect("parses");
-        let out = outbound(&root)
-            .expect("the outbound is read")
-            .expect("a tuic outbound");
-        assert_eq!(out.cc, None, "the config names no controller");
-        assert_eq!(out.client_cc(), "bbr", "the reference client runs BBR");
         assert!(out.client_config().is_some());
     }
 

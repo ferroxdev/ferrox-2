@@ -57,8 +57,6 @@ graph TD
 
 ## What was removed
 
-An unset `congestion_control` on a TUIC outbound now installs BBR, the reference client's default; quiche's own unset default is Cubic. The explicit `cubic`, `reno`/`new_reno` and `bbr` choices are unchanged, and the serving side still leaves unset alone. `an_unset_tuic_controller_defaults_to_the_references_bbr` pins the choice, and the CI matrix gates the client leg on the throughput rows.
-
 The UUID compare folded one byte at a time; it now calls the relay's word-folded `constant_time_eq`, taking the warm 24-byte compare from **5398** to **2844** retired instructions (`ops.yml`, `eq_fast`).
 
 Against sing-box and ZeroNet this is a rewrite, not a port: no upstream line or test enters this tree. One wire codec and one association table serve both roles, where the references keep separate inbound and outbound framing. Against Xray-core no removal is claimed: the pinned tree carries no TUIC transport to compare with.
