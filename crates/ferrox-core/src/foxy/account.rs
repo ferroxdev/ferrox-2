@@ -1,5 +1,7 @@
 //! Foxy's account authorisation — Firefox Accounts in, a Guardian proxy pass out — as arithmetic over bytes (stretched password, Hawk MAC, request bodies, expiry) provable against the RFCs without a socket, and nothing here formats or prints a credential.
 
+use std::borrow::Cow;
+
 use crate::b64;
 use crate::foxy::inline::{InlineBytes, InlineString, InlineWriter};
 use ring::{digest, hmac, pbkdf2};
