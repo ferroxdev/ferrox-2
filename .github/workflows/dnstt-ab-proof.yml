@@ -21,15 +21,71 @@ jobs:
   bench:
     name: A/B ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: linux x86_64
+          - name: x86_503
             os: ubuntu-latest
-          - name: linux aarch64
+            arch: x86_64
+            comp: "503"
+            before: ""
+            after: 665d1d919c9f8552e318ad3ee115658a6b4ce63f
+          - name: arm_503
             os: ubuntu-24.04-arm
+            arch: aarch64
+            comp: "503"
+            before: ""
+            after: 665d1d919c9f8552e318ad3ee115658a6b4ce63f
+          - name: x86_511
+            os: ubuntu-latest
+            arch: x86_64
+            comp: "511"
+            before: c4dce3057e8a4e8fdf8b836e2b6259ba533b09d1
+            after: 80872bb0a49c131a78e24259bfa63aa7565473ac
+          - name: arm_511
+            os: ubuntu-24.04-arm
+            arch: aarch64
+            comp: "511"
+            before: c4dce3057e8a4e8fdf8b836e2b6259ba533b09d1
+            after: 80872bb0a49c131a78e24259bfa63aa7565473ac
+          - name: x86_519
+            os: ubuntu-latest
+            arch: x86_64
+            comp: "519"
+            before: bd9b4a4f5b87df80538379c850fc413b89e9212f
+            after: 7357b4f3da8ee24b6e795d280a708c5cf29fbb04
+          - name: arm_519
+            os: ubuntu-24.04-arm
+            arch: aarch64
+            comp: "519"
+            before: bd9b4a4f5b87df80538379c850fc413b89e9212f
+            after: 7357b4f3da8ee24b6e795d280a708c5cf29fbb04
+          - name: x86_524
+            os: ubuntu-latest
+            arch: x86_64
+            comp: "524"
+            before: e1f48fa15a2c5297cab1fcad75c24284c089d880
+            after: 6fcb8b8a46adf520a51b6ee22dbd8ff2d75f266b
+          - name: arm_524
+            os: ubuntu-24.04-arm
+            arch: aarch64
+            comp: "524"
+            before: e1f48fa15a2c5297cab1fcad75c24284c089d880
+            after: 6fcb8b8a46adf520a51b6ee22dbd8ff2d75f266b
+          - name: x86_527
+            os: ubuntu-latest
+            arch: x86_64
+            comp: "527"
+            before: 424a47196518d6550fef03509a80dcfb428bf142
+            after: 1a427d614ff0afd10e7d69c13958432c5268f07e
+          - name: arm_527
+            os: ubuntu-24.04-arm
+            arch: aarch64
+            comp: "527"
+            before: 424a47196518d6550fef03509a80dcfb428bf142
+            after: 1a427d614ff0afd10e7d69c13958432c5268f07e
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -40,7 +96,7 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
-          shared-key: dnstt-ab
+          shared-key: dnstt-ab-pair
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: "stable"
@@ -56,22 +112,21 @@ jobs:
           go build -o "$RUNNER_TEMP/dnstt-client" ./dnstt-client
           cd "$GITHUB_WORKSPACE/scripts/dnstt-parity"
           go build -o "$RUNNER_TEMP/dnstt-parity" .
-      - name: build each DNSTT commit
+      - name: build commits
         shell: bash
+        env:
+          BEFORE_SHA: ${{ matrix.before }}
+          AFTER_SHA: ${{ matrix.after }}
+          COMP: ${{ matrix.comp }}
         run: |
           set -euo pipefail
-          labels=(p503 p511_before p511_after p519_before p519_after p524_before p524_after p527_before p527_after)
-          shas=(
-            665d1d919c9f8552e318ad3ee115658a6b4ce63f
-            c4dce3057e8a4e8fdf8b836e2b6259ba533b09d1
-            80872bb0a49c131a78e24259bfa63aa7565473ac
-            bd9b4a4f5b87df80538379c850fc413b89e9212f
-            7357b4f3da8ee24b6e795d280a708c5cf29fbb04
-            e1f48fa15a2c5297cab1fcad75c24284c089d880
-            6fcb8b8a46adf520a51b6ee22dbd8ff2d75f266b
-            424a47196518d6550fef03509a80dcfb428bf142
-            1a427d614ff0afd10e7d69c13958432c5268f07e
-          )
+          if [ "$COMP" = "503" ]; then
+            labels=(p503)
+            shas=("$AFTER_SHA")
+          else
+            labels=("p${COMP}_before" "p${COMP}_after")
+            shas=("$BEFORE_SHA" "$AFTER_SHA")
+          fi
           for i in "${!labels[@]}"; do
             label="${labels[$i]}"
             sha="${shas[$i]}"
@@ -97,11 +152,17 @@ jobs:
             echo '```'
           } > "$RUNNER_TEMP/ab/machine.md"
           cat "$RUNNER_TEMP/ab/machine.md" >> "$GITHUB_STEP_SUMMARY"
-      - name: measure each commit against the reference
+      - name: measure commits against the reference
         shell: bash
+        env:
+          COMP: ${{ matrix.comp }}
         run: |
           set -uo pipefail
-          labels=(p503 p511_before p511_after p519_before p519_after p524_before p524_after p527_before p527_after)
+          if [ "$COMP" = "503" ]; then
+            labels=(p503)
+          else
+            labels=("p${COMP}_before" "p${COMP}_after")
+          fi
           PREFIX=()
           if [ "$RUNNER_OS" = "Linux" ] && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
             PREFIX=(sudo -n env)
