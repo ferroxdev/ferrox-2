@@ -340,7 +340,7 @@ fn readable<T>(_io: &T, _wake: &Wake, _timeout: Duration) -> io::Result<bool> {
     Ok(false)
 }
 
-fn extract_tcp_frame(incoming: &mut Vec<u8>, at: &mut usize) -> Option<Vec<u8>> {
+fn extract_tcp_frame(incoming: &mut [u8], at: &mut usize) -> Option<Vec<u8>> {
     let start = *at;
     if incoming.len() - start < TCP_FRAME_OVERHEAD {
         return None;
