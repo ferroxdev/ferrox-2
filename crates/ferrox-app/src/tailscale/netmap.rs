@@ -523,15 +523,15 @@ mod tests {
         crate::json::parse(
             r#"{
                 "Domain": "tail.example.ts.net",
-                "Node": {"ID": 1, "Name": "self.tail.example.ts.net.", "Addresses": ["100.64.0.1/32", "fd7a:115c:a1e0::1/128"]},
+                "Node": {"ID": 1, "Name": "self.tail.example.ts.net.", "Addresses": ["192.0.2.1/32", "fd7a:115c:a1e0::1/128"]},
                 "Peers": [
-                    {"ID": 2, "Name": "peer.tail.example.ts.net.", "Addresses": ["100.64.0.2/32", "fd7a:115c:a1e0::2/128"], "AllowedIPs": ["100.64.0.2/32", "10.20.0.0/16"]}
+                    {"ID": 2, "Name": "peer.tail.example.ts.net.", "Addresses": ["192.0.2.2/32", "fd7a:115c:a1e0::2/128"], "AllowedIPs": ["192.0.2.2/32", "10.20.0.0/16"]}
                 ],
                 "DNSConfig": {
                     "Domains": ["tail.example.ts.net", "corp.example"],
                     "Proxied": true,
                     "Routes": {"corp.example": [{"Addr": "10.0.0.1:53"}], "local.example": null},
-                    "ExtraRecords": [{"Name": "alias.tail.example.ts.net.", "Type": "A", "Value": "100.64.0.7"}]
+                    "ExtraRecords": [{"Name": "alias.tail.example.ts.net.", "Type": "A", "Value": "192.0.2.7"}]
                 }
             }"#,
         )

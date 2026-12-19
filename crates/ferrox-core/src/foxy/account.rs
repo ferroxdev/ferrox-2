@@ -334,7 +334,7 @@ const fn decimal_len(mut value: u64) -> usize {
     digits
 }
 
-fn push_u64<S: TextSink>(out: &mut S, value: u64) {
+fn push_u64<S: TextSink>(out: &mut S, mut value: u64) {
     let mut digits = [0u8; 20];
     let mut at = digits.len();
     loop {
@@ -663,6 +663,13 @@ fn escaped_len(value: &str) -> Option<usize> {
     (len != bytes.len()).then_some(len)
 }
 
+fn needs_escape(value: &str) -> bool {
+    value
+        .as_bytes()
+        .iter()
+        .any(|&byte| byte == b'"' || byte == b'\\' || byte < 0x20)
+}
+
 /// The escaped value written into an output that is already building JSON.
 #[inline]
 pub fn escape_json_into(value: &str, out: &mut String) {
@@ -784,13 +791,6 @@ impl<const N: usize> TextSink for InlineWriter<N> {
 }
 
 fn escape_into<S: TextSink>(value: &str, out: &mut S) {
-    if !value
-        .as_bytes()
-        .iter()
-        .any(|&byte| byte == b'"' || byte == b'\\' || byte < 0x20)
-}
-
-fn escape_into(value: &str, out: &mut String) {
     if !needs_escape(value) {
         out.push_str(value);
         return;
@@ -799,19 +799,47 @@ fn escape_into(value: &str, out: &mut String) {
 }
 
 fn escape_chars<S: TextSink>(value: &str, out: &mut S) {
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{00}'..='\u{1f}' => {
-                out.push_str("\\u00");
-                out.push_char(char::from_digit(ch as u32 >> 4, 16).unwrap_or('0'));
-                out.push_char(char::from_digit(ch as u32 & 0x0f, 16).unwrap_or('0'));
+    let bytes = value.as_bytes();
+    let mut start = 0usize;
+    for (at, &byte) in bytes.iter().enumerate() {
+        let escaped = match byte {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0..=0x1f => {
+                if at > start {
+                    if at - start == 1 {
+                        out.push_byte(bytes[start]);
+                    } else {
+                        out.push_str(&value[start..at]);
+                    }
+                }
+                // SAFETY: `CONTROL_ESCAPES` holds ASCII JSON escapes.
+                let control =
+                    unsafe { std::str::from_utf8_unchecked(&CONTROL_ESCAPES[usize::from(byte)]) };
+                out.push_str(control);
+                start = at + 1;
+                continue;
             }
-            _ => out.push_char(ch),
+            _ => continue,
+        };
+        if at > start {
+            if at - start == 1 {
+                out.push_byte(bytes[start]);
+            } else {
+                out.push_str(&value[start..at]);
+            }
+        }
+        out.push_str(escaped);
+        start = at + 1;
+    }
+    if bytes.len() > start {
+        if bytes.len() - start == 1 {
+            out.push_byte(bytes[start]);
+        } else {
+            out.push_str(&value[start..]);
         }
     }
 }

@@ -615,13 +615,13 @@ mod tests {
                 "Node": {
                     "ID": 1,
                     "Name": "self.tail.example.ts.net.",
-                    "Addresses": ["100.64.0.1/32"]
+                    "Addresses": ["192.0.2.1/32"]
                 },
                 "Peers": [{
                     "ID": 2,
                     "StableID": "n12345ABCDE",
                     "Name": "exit.tail.example.ts.net.",
-                    "Addresses": ["100.64.0.2/32"],
+                    "Addresses": ["192.0.2.2/32"],
                     "Key": "nodekey:2222222222222222222222222222222222222222222222222222222222222222"
                 }]
             }"#,
@@ -642,7 +642,7 @@ mod tests {
                 "Node": {
                     "ID": 1,
                     "Name": "self.tail.example.ts.net.",
-                    "Addresses": ["100.64.0.1/32"]
+                    "Addresses": ["192.0.2.1/32"]
                 },
                 "Peers": [{
                     "ID": 2,
@@ -674,22 +674,22 @@ mod tests {
             "Node": {
                 "ID": 1,
                 "Name": "self.tail.example.ts.net.",
-                "Addresses": ["100.64.0.1/32"]
+                "Addresses": ["192.0.2.1/32"]
             },
             "Peers": [
                 {
                     "ID": 9,
                     "Name": "nine.tail.example.ts.net.",
-                    "Addresses": ["100.64.0.9/32"],
-                    "AllowedIPs": ["100.64.0.9/32", "10.9.0.0/16"],
+                    "Addresses": ["192.0.2.9/32"],
+                    "AllowedIPs": ["192.0.2.9/32", "10.9.0.0/16"],
                     "Key": "__NINE__",
                     "Endpoints": ["192.0.2.9:41641"]
                 },
                 {
                     "ID": 2,
                     "Name": "two.tail.example.ts.net.",
-                    "Addresses": ["100.64.0.2/32"],
-                    "AllowedIPs": ["100.64.0.2/32", "10.2.0.0/16"],
+                    "Addresses": ["192.0.2.2/32"],
+                    "AllowedIPs": ["192.0.2.2/32", "10.2.0.0/16"],
                     "Key": "__TWO__",
                     "Endpoints": ["192.0.2.2:41641"]
                 }
