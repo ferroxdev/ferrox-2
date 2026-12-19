@@ -20,8 +20,8 @@ pub const HAWK_KEY_LEN: usize = 32;
 /// The stretched password the login carries: PBKDF2 over the password salted with the account and protocol, then HKDF to a fixed width.
 #[must_use]
 pub fn auth_pw(email: &str, password: &str) -> String {
-    let mut quick = [0u8; STRETCH_LEN];
     const PREFIX: &[u8] = b"quickStretch:";
+    let mut quick = [0u8; STRETCH_LEN];
     let needed = PROTOCOL.len() + PREFIX.len() + email.len();
     let mut stack = [0u8; 256];
     let salt: Cow<'_, [u8]> = if needed <= stack.len() {
@@ -140,16 +140,35 @@ fn hkdf_expand_blocks(prk: &[u8], info: &[u8], blocks: usize, mut write: impl Fn
     // `T(0)` is empty, not a block of zeros: only the blocks after the first carry the one before them.
     let mut previous = [0u8; 32];
     let mut chained = false;
-    for index in 1..=blocks {
-        let mut ctx = hmac::Context::with_key(&key);
-        if chained {
-            ctx.update(&previous);
+    let needed = info.len() + 1;
+    if needed + 32 <= 96 {
+        let mut block = [0u8; 96];
+        for index in 1..=blocks {
+            let at = if chained {
+                block[..32].copy_from_slice(&previous);
+                32
+            } else {
+                0
+            };
+            block[at..at + info.len()].copy_from_slice(info);
+            block[at + info.len()] = u8::try_from(index).unwrap_or(255);
+            previous.copy_from_slice(hmac::sign(&key, &block[..at + needed]).as_ref());
+            chained = true;
+            write(&previous);
         }
-        ctx.update(info);
-        ctx.update(&[u8::try_from(index).unwrap_or(255)]);
-        previous.copy_from_slice(ctx.sign().as_ref());
-        chained = true;
-        write(&previous);
+    } else {
+        let mut block = Vec::with_capacity(32 + needed);
+        for index in 1..=blocks {
+            block.clear();
+            if chained {
+                block.extend_from_slice(&previous);
+            }
+            block.extend_from_slice(info);
+            block.push(u8::try_from(index).unwrap_or(255));
+            previous.copy_from_slice(hmac::sign(&key, &block).as_ref());
+            chained = true;
+            write(&previous);
+        }
     }
 }
 
@@ -514,23 +533,39 @@ pub fn escape_json(value: &str) -> String {
     }
 }
 
-fn escaped_len(value: &str) -> Option<usize> {
-    let mut len = 0usize;
-    let mut escaped = false;
-    for &byte in value.as_bytes() {
-        len += match byte {
-            b'"' | b'\\' | b'\n' | b'\r' | b'\t' => {
-                escaped = true;
-                2
-            }
-            0..=0x1f => {
-                escaped = true;
-                6
-            }
-            _ => 1,
-        };
+const ESCAPE_LEN: [u8; 256] = {
+    let mut table = [1u8; 256];
+    let mut byte = 0usize;
+    while byte < 0x20 {
+        table[byte] = 6;
+        byte += 1;
     }
-    escaped.then_some(len)
+    table[b'"' as usize] = 2;
+    table[b'\\' as usize] = 2;
+    table[b'\n' as usize] = 2;
+    table[b'\r' as usize] = 2;
+    table[b'\t' as usize] = 2;
+    table
+};
+
+fn escaped_len(value: &str) -> Option<usize> {
+    let bytes = value.as_bytes();
+    let mut len = 0usize;
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        len += usize::from(ESCAPE_LEN[usize::from(chunk[0])])
+            + usize::from(ESCAPE_LEN[usize::from(chunk[1])])
+            + usize::from(ESCAPE_LEN[usize::from(chunk[2])])
+            + usize::from(ESCAPE_LEN[usize::from(chunk[3])])
+            + usize::from(ESCAPE_LEN[usize::from(chunk[4])])
+            + usize::from(ESCAPE_LEN[usize::from(chunk[5])])
+            + usize::from(ESCAPE_LEN[usize::from(chunk[6])])
+            + usize::from(ESCAPE_LEN[usize::from(chunk[7])]);
+    }
+    for &byte in chunks.remainder() {
+        len += usize::from(ESCAPE_LEN[usize::from(byte)]);
+    }
+    (len != bytes.len()).then_some(len)
 }
 
 /// The escaped value written into an output that is already building JSON.
@@ -557,8 +592,9 @@ fn escape_into(value: &str, out: &mut String) {
 
 fn escape_chars(value: &str, out: &mut String) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = value.as_bytes();
     let mut start = 0usize;
-    for (at, &byte) in value.as_bytes().iter().enumerate() {
+    for (at, &byte) in bytes.iter().enumerate() {
         let escaped = match byte {
             b'"' => "\\\"",
             b'\\' => "\\\\",
@@ -566,9 +602,7 @@ fn escape_chars(value: &str, out: &mut String) {
             b'\r' => "\\r",
             b'\t' => "\\t",
             0..=0x1f => {
-                if start < at {
-                    out.push_str(&value[start..at]);
-                }
+                push_plain(out, value, bytes, start, at);
                 out.push_str("\\u00");
                 out.push(char::from(HEX[usize::from(byte >> 4)]));
                 out.push(char::from(HEX[usize::from(byte & 0x0f)]));
@@ -577,14 +611,22 @@ fn escape_chars(value: &str, out: &mut String) {
             }
             _ => continue,
         };
-        if start < at {
-            out.push_str(&value[start..at]);
-        }
+        push_plain(out, value, bytes, start, at);
         out.push_str(escaped);
         start = at + 1;
     }
-    if start < value.len() {
-        out.push_str(&value[start..]);
+    push_plain(out, value, bytes, start, bytes.len());
+}
+
+#[inline]
+fn push_plain(out: &mut String, value: &str, bytes: &[u8], start: usize, end: usize) {
+    if start >= end {
+        return;
+    }
+    if end - start == 1 {
+        out.push(char::from(bytes[start]));
+    } else {
+        out.push_str(&value[start..end]);
     }
 }
 
