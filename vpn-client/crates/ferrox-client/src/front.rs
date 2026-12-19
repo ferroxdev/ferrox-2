@@ -2142,7 +2142,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("upstream captured the forwarded request");
         assert!(
-            forwarded.windows(3).any(|window| window == b"caf\xe9"),
+            forwarded.windows(4).any(|window| window == b"caf\xe9"),
             "obs-text header byte forwarded intact: {forwarded:?}"
         );
         assert!(

@@ -3663,7 +3663,12 @@ mod tests {
         let config = build_lane(&lane, &settings, 1000).expect("lane config");
         let value: Value = serde_json::from_str(&config.json).expect("json");
         assert_eq!(value["dns"]["hosts"]["nas.local"][0], "10.0.0.5");
-        assert_eq!(value["dns"]["servers"].as_array().map(Vec::len), Some(0));
+        // Proxy mode installs the same encrypted default as TUN mode: a hosts-only block must not resolve through the LAN stub.
+        assert_eq!(value["dns"]["servers"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            value["dns"]["servers"][0]["address"],
+            "https://cloudflare-dns.com/dns-query"
+        );
         settings.tun = true;
         let config = build_lane(&lane, &settings, 1000).expect("lane config");
         let value: Value = serde_json::from_str(&config.json).expect("json");
