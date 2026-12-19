@@ -44,6 +44,7 @@ const PENDING_TIMEOUT: Duration = Duration::from_secs(4);
 const EMPTY_RETRY_WINDOW: Duration = Duration::from_millis(10);
 const MAX_PENDING: usize = 256;
 const PIPELINE: u8 = 3;
+const PIPELINE_MIN_RESPONSE: usize = 900;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const IO_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -299,10 +300,14 @@ impl SlipstreamClient {
                         self.engine.queue_poll();
                         self.emit(true)?;
                     }
-                    while self.pipeline > 0 {
-                        self.pipeline -= 1;
-                        self.engine.queue_poll();
-                        self.emit(false)?;
+                    if self.recv.len() >= PIPELINE_MIN_RESPONSE {
+                        while self.pipeline > 0 {
+                            self.pipeline -= 1;
+                            self.engine.queue_poll();
+                            self.emit(false)?;
+                        }
+                    } else {
+                        self.pipeline = 0;
                     }
                 } else if probed
                     && self.empty_polls < 2
