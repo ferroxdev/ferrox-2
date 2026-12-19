@@ -110,9 +110,13 @@ def compare(base_path, head_path):
         base_hwm = median(base_rows, "hwm_kib")
         head_hwm = median(head_rows, "hwm_kib")
         speedup = base_time / head_time if head_time else 0.0
-        verdict = "proven" if not reasons else "; ".join(reasons)
         if reasons:
+            verdict = "; ".join(reasons)
             failures.append(f"{scenario}: {verdict}")
+        elif proven:
+            verdict = "proven"
+        else:
+            verdict = "unchanged"
         lines.append(
             f"| {scenario} | {same_bytes} | {base_allocs} -> {head_allocs} | "
             f"{base_bytes} -> {head_bytes} | {base_time / 1e6:.3} -> {head_time / 1e6:.3} ({speedup:.3}x) | "
