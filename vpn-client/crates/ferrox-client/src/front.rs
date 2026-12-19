@@ -663,6 +663,11 @@ fn socks_connect(upstream_port: u16, target: &Target) -> io::Result<TcpStream> {
     Ok(stream)
 }
 
+enum Bound {
+    Ip(IpAddr),
+    Name(String),
+}
+
 fn socks_udp_associate(upstream_port: u16) -> io::Result<(TcpStream, SocketAddr)> {
     let mut stream = TcpStream::connect_timeout(
         &SocketAddr::from((Ipv4Addr::LOCALHOST, upstream_port)),
@@ -688,10 +693,6 @@ fn socks_udp_associate(upstream_port: u16) -> io::Result<(TcpStream, SocketAddr)
             io::ErrorKind::ConnectionRefused,
             format!("the engine answered SOCKS status {}", head[1]),
         ));
-    }
-    enum Bound {
-        Ip(IpAddr),
-        Name(String),
     }
     let bound = match head[3] {
         1 => {
@@ -742,17 +743,15 @@ fn socks_udp_associate(upstream_port: u16) -> io::Result<(TcpStream, SocketAddr)
     Ok((stream, SocketAddr::new(host, port)))
 }
 
+#[allow(clippy::too_many_lines)]
 fn serve_socks_udp(
     client: &mut TcpStream,
     upstream_port: u16,
     meter: &Arc<Meter>,
 ) -> io::Result<()> {
-    let (control, relay) = match socks_udp_associate(upstream_port) {
-        Ok(pair) => pair,
-        Err(_) => {
-            let _ = client.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]);
-            return Ok(());
-        }
+    let Ok((control, relay)) = socks_udp_associate(upstream_port) else {
+        let _ = client.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]);
+        return Ok(());
     };
     let local_ip = client.local_addr()?.ip();
     let client_udp = Arc::new(UdpSocket::bind(SocketAddr::new(local_ip, 0))?);
@@ -976,7 +975,8 @@ fn serve_http(
         let lower: Vec<u8> = line
             .iter()
             .take("proxy-authorization:".len())
-            .map(|byte| byte.to_ascii_lowercase())
+            .copied()
+            .map(u8::to_ascii_lowercase)
             .collect();
         if lower.starts_with(b"proxy-connection:") || lower.starts_with(b"proxy-authorization:") {
             continue;

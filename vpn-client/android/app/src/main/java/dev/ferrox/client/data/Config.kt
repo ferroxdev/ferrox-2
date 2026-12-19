@@ -1774,12 +1774,12 @@ private fun dnsBlockOrDefault(dns: DnsSettings, udpLane: Boolean): JsonObject {
     val block = dnsBlock(dns, udpLane) ?: return defaultTunDns()
     val servers = block["servers"] as? JsonArray
     val onlySplitLocalhost = !servers.isNullOrEmpty() && servers.all {
-        (it as? JsonObject)?.get("address")?.jsonPrimitive?.contentOrNull == "localhost"
+        ((it as? JsonObject)?.get("address") as? JsonPrimitive)?.contentOrNull == "localhost"
     }
     if (!servers.isNullOrEmpty() && !onlySplitLocalhost) return block
     return buildJsonObject {
         block.forEach { (key, value) -> put(key, value) }
-        put("servers", JsonArray(servers.orEmpty() + defaultTunDns()["servers"]!!.jsonArray))
+        put("servers", JsonArray(servers.orEmpty() + (defaultTunDns()["servers"] as JsonArray)))
     }
 }
 
