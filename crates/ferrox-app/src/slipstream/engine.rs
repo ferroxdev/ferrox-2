@@ -165,6 +165,7 @@ pub(super) struct Engine {
     ready: bool,
     stream_rr: u64,
     ack_scratch: Vec<u8>,
+    ack_ranges: Vec<(u64, u64)>,
 }
 
 impl Engine {
@@ -264,6 +265,7 @@ impl Engine {
             ready: false,
             stream_rr: 0,
             ack_scratch: Vec::new(),
+            ack_ranges: Vec::new(),
         };
         engine.pump_tls()?;
         Ok(engine)
@@ -445,7 +447,9 @@ impl Engine {
     }
 
     pub(super) fn stream_send_buffered(&self, id: u64) -> usize {
-        self.streams.get(&id).map_or(0, |stream| stream.send_pending())
+        self.streams
+            .get(&id)
+            .map_or(0, |stream| stream.send_pending())
     }
 
     pub(super) fn take_new_streams(&mut self) -> Vec<u64> {
@@ -954,7 +958,8 @@ impl Engine {
                     let count = usize::try_from(count)
                         .unwrap_or(usize::MAX)
                         .min(payload.len() / 2);
-                    let mut ranges = Vec::with_capacity(count + 1);
+                    let mut ranges = std::mem::take(&mut self.ack_ranges);
+                    ranges.clear();
                     let mut low = largest.saturating_sub(first);
                     ranges.push((low, largest));
                     for _ in 0..count {
@@ -974,6 +979,7 @@ impl Engine {
                         let _ = get_varint(payload, &mut at);
                     }
                     self.ack(space, &ranges, now);
+                    self.ack_ranges = ranges;
                 }
                 0x04 => {
                     let Some(id) = get_varint(payload, &mut at) else {
@@ -1446,15 +1452,15 @@ fn seal_packet(
             target += MIN_INITIAL_DATAGRAM - total;
         }
         if target > frames.len() + ack.len() {
-            padded.extend_from_slice(frames);
             padded.extend_from_slice(ack);
+            padded.extend_from_slice(frames);
             padded.resize(target, 0);
             (&padded[..], &[][..])
         } else {
-            (frames, ack)
+            (ack, frames)
         }
     } else {
-        (frames, ack)
+        (ack, frames)
     };
     let plain_len = plain_a.len() + plain_b.len();
     let mut packet = Vec::with_capacity(plain_len + 64);

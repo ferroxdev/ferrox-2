@@ -23,12 +23,15 @@ const MAX_CONNS: usize = 4096;
 const MAX_PENDING: usize = 256;
 const STREAM_QUEUE_ROOM: usize = 64 * 1024;
 const WRITE_BACKLOG: usize = 256 * 1024;
+const COMPACT_FLOOR: usize = 32 * 1024;
 
 struct Bridge {
     stream: Connection,
     buf: Vec<u8>,
     pending_write: Vec<u8>,
+    write_start: usize,
     pending_read: Vec<u8>,
+    read_start: usize,
     read_closed: bool,
     local_closed: bool,
     failed: bool,
@@ -41,12 +44,55 @@ impl Bridge {
             stream,
             buf: vec![0u8; 8192],
             pending_write: Vec::new(),
+            write_start: 0,
             pending_read: Vec::new(),
+            read_start: 0,
             read_closed: false,
             local_closed: false,
             failed: false,
             done: false,
         }
+    }
+
+    fn pending_write_len(&self) -> usize {
+        self.pending_write.len() - self.write_start
+    }
+
+    fn pending_read_len(&self) -> usize {
+        self.pending_read.len() - self.read_start
+    }
+
+    fn compact_write(&mut self) {
+        let start = self.write_start;
+        if start == self.pending_write.len() {
+            self.pending_write.clear();
+            self.write_start = 0;
+        } else if start >= COMPACT_FLOOR && start * 2 >= self.pending_write.len() {
+            self.pending_write.copy_within(start.., 0);
+            let remaining = self.pending_write.len() - start;
+            self.pending_write.truncate(remaining);
+            self.write_start = 0;
+        }
+    }
+
+    fn compact_read(&mut self) {
+        let start = self.read_start;
+        if start == self.pending_read.len() {
+            self.pending_read.clear();
+            self.read_start = 0;
+        } else if start >= COMPACT_FLOOR && start * 2 >= self.pending_read.len() {
+            self.pending_read.copy_within(start.., 0);
+            let remaining = self.pending_read.len() - start;
+            self.pending_read.truncate(remaining);
+            self.read_start = 0;
+        }
+    }
+
+    fn clear_pending(&mut self) {
+        self.pending_write.clear();
+        self.write_start = 0;
+        self.pending_read.clear();
+        self.read_start = 0;
     }
 }
 
@@ -54,6 +100,7 @@ struct Conn {
     engine: Engine,
     pending: VecDeque<Vec<u8>>,
     bridges: HashMap<u64, Bridge>,
+    ids: Vec<u64>,
     last_seen: Instant,
 }
 
@@ -66,6 +113,7 @@ pub(crate) struct SlipstreamServer {
     conns: Vec<Option<Conn>>,
     routes: HashMap<Vec<u8>, usize>,
     ticks: u64,
+    response: Vec<u8>,
 }
 
 impl SlipstreamServer {
@@ -102,6 +150,7 @@ impl SlipstreamServer {
             conns: Vec::new(),
             routes: HashMap::new(),
             ticks: 0,
+            response: Vec::new(),
         })
     }
 
@@ -157,16 +206,20 @@ impl SlipstreamServer {
                 }
             },
         };
-        let dial = Arc::clone(&self.dial);
         let packet = if let Some(conn) = self.conns.get_mut(index).and_then(Option::as_mut) {
             conn.last_seen = Instant::now();
-            if conn.engine.receive_mut(&mut query.payload, Instant::now()).is_err() {
+            if conn
+                .engine
+                .receive_mut(&mut query.payload, Instant::now())
+                .is_err()
+            {
                 conn.pending.clear();
                 conn.bridges.clear();
             }
             let fresh = conn.engine.take_new_streams();
             if !fresh.is_empty() {
                 let target = self.target.clone();
+                let dial = Arc::clone(&self.dial);
                 for id in fresh {
                     let stream =
                         dial(&target).filter(|stream| stream.set_nonblocking(true).is_ok());
@@ -223,6 +276,7 @@ impl SlipstreamServer {
             engine,
             pending: VecDeque::new(),
             bridges: HashMap::new(),
+            ids: Vec::new(),
             last_seen: Instant::now(),
         });
         self.routes.insert(initial_dcid, index);
@@ -282,9 +336,9 @@ impl SlipstreamServer {
         Ok(())
     }
 
-    fn respond(&self, address: SocketAddr, query: &Query, payload: Option<&[u8]>) {
+    fn respond(&mut self, address: SocketAddr, query: &Query, payload: Option<&[u8]>) {
         let payload = payload.unwrap_or(&[]);
-        let response = dns::append_response(
+        dns::append_response_into(
             query.txn,
             &query.question,
             query.rd,
@@ -292,12 +346,13 @@ impl SlipstreamServer {
             0,
             payload,
             1232,
+            &mut self.response,
         );
-        let _ = self.socket.send_to(&response, address);
+        let _ = self.socket.send_to(&self.response, address);
     }
 
-    fn respond_error(&self, address: SocketAddr, rejected: &dns::Rejected) {
-        let response = dns::append_response(
+    fn respond_error(&mut self, address: SocketAddr, rejected: &dns::Rejected) {
+        dns::append_response_into(
             rejected.txn,
             &rejected.question,
             rejected.rd,
@@ -305,8 +360,9 @@ impl SlipstreamServer {
             rejected.rcode,
             &[],
             1232,
+            &mut self.response,
         );
-        let _ = self.socket.send_to(&response, address);
+        let _ = self.socket.send_to(&self.response, address);
     }
 }
 
@@ -320,11 +376,13 @@ fn enqueue_packets(pending: &mut VecDeque<Vec<u8>>, packets: Vec<Vec<u8>>) {
 }
 
 fn pump_conn(conn: &mut Conn) {
-    let Conn {
-        engine, bridges, ..
-    } = conn;
-    let ids: Vec<u64> = bridges.keys().copied().collect();
-    for id in ids {
+    let Conn { engine, bridges, ids, .. } = conn;
+    ids.clear();
+    ids.extend(bridges.keys().copied());
+    let mut index = 0;
+    while index < ids.len() {
+        let id = ids[index];
+        index += 1;
         let Some(bridge) = bridges.get_mut(&id) else {
             continue;
         };
@@ -333,15 +391,15 @@ fn pump_conn(conn: &mut Conn) {
         }
         if engine.stream_reset(id) {
             bridge.failed = true;
-            bridge.pending_write.clear();
-            bridge.pending_read.clear();
+            bridge.clear_pending();
             let _ = bridge.stream.shutdown(Shutdown::Both);
             continue;
         }
-        if !bridge.pending_read.is_empty() {
-            match engine.write_stream(id, &bridge.pending_read) {
+        if bridge.pending_read_len() > 0 {
+            match engine.write_stream(id, &bridge.pending_read[bridge.read_start..]) {
                 Ok(count) => {
-                    bridge.pending_read.drain(..count);
+                    bridge.read_start += count;
+                    bridge.compact_read();
                 }
                 Err(_) => {
                     bridge.failed = true;
@@ -352,13 +410,12 @@ fn pump_conn(conn: &mut Conn) {
         }
         flush_writes(bridge);
         if bridge.failed {
-            bridge.pending_write.clear();
-            bridge.pending_read.clear();
+            bridge.clear_pending();
             engine.reset_stream(id);
             continue;
         }
         if !bridge.read_closed
-            && bridge.pending_read.is_empty()
+            && bridge.pending_read_len() == 0
             && engine.stream_send_buffered(id) < STREAM_QUEUE_ROOM
         {
             match bridge.stream.read(&mut bridge.buf) {
@@ -368,17 +425,29 @@ fn pump_conn(conn: &mut Conn) {
                     }
                     bridge.read_closed = true;
                 }
-                Ok(count) => bridge.pending_read.extend_from_slice(&bridge.buf[..count]),
+                Ok(count) => match engine.write_stream(id, &bridge.buf[..count]) {
+                    Ok(written) => {
+                        if written < count {
+                            bridge.pending_read.extend_from_slice(&bridge.buf[written..count]);
+                        }
+                    }
+                    Err(_) => {
+                        bridge.failed = true;
+                        engine.reset_stream(id);
+                        continue;
+                    }
+                },
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 Err(_) => {
                     bridge.failed = true;
                 }
             }
         }
-        if !bridge.pending_read.is_empty() {
-            match engine.write_stream(id, &bridge.pending_read) {
+        if bridge.pending_read_len() > 0 {
+            match engine.write_stream(id, &bridge.pending_read[bridge.read_start..]) {
                 Ok(count) => {
-                    bridge.pending_read.drain(..count);
+                    bridge.read_start += count;
+                    bridge.compact_read();
                 }
                 Err(_) => {
                     bridge.failed = true;
@@ -388,14 +457,13 @@ fn pump_conn(conn: &mut Conn) {
             }
         }
         if bridge.failed {
-            bridge.pending_write.clear();
-            bridge.pending_read.clear();
+            bridge.clear_pending();
             engine.reset_stream(id);
             continue;
         }
-        if bridge.pending_write.len() < WRITE_BACKLOG {
+        if bridge.pending_write_len() < WRITE_BACKLOG {
             for _ in 0..4 {
-                if bridge.pending_write.len() >= WRITE_BACKLOG {
+                if bridge.pending_write_len() >= WRITE_BACKLOG {
                     break;
                 }
                 match engine.read_stream(id, &mut bridge.buf) {
@@ -410,19 +478,18 @@ fn pump_conn(conn: &mut Conn) {
         }
         flush_writes(bridge);
         if bridge.failed {
-            bridge.pending_write.clear();
-            bridge.pending_read.clear();
+            bridge.clear_pending();
             engine.reset_stream(id);
             continue;
         }
-        if engine.stream_eof(id) && bridge.pending_write.is_empty() && !bridge.local_closed {
+        if engine.stream_eof(id) && bridge.pending_write_len() == 0 && !bridge.local_closed {
             let _ = bridge.stream.shutdown(Shutdown::Write);
             bridge.local_closed = true;
         }
         if bridge.read_closed
             && bridge.local_closed
-            && bridge.pending_write.is_empty()
-            && bridge.pending_read.is_empty()
+            && bridge.pending_write_len() == 0
+            && bridge.pending_read_len() == 0
         {
             bridge.done = true;
             let _ = bridge.stream.shutdown(Shutdown::Both);
@@ -432,14 +499,16 @@ fn pump_conn(conn: &mut Conn) {
 }
 
 fn flush_writes(bridge: &mut Bridge) {
-    while !bridge.pending_write.is_empty() {
-        match bridge.stream.write(&bridge.pending_write) {
+    while bridge.pending_write_len() > 0 {
+        let data = &bridge.pending_write[bridge.write_start..];
+        match bridge.stream.write(data) {
             Ok(0) => {
                 bridge.failed = true;
                 return;
             }
             Ok(count) => {
-                bridge.pending_write.drain(..count);
+                bridge.write_start += count;
+                bridge.compact_write();
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
             Err(_) => {

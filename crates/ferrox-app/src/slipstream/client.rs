@@ -34,6 +34,8 @@ pub(crate) struct SlipstreamClient {
     wake: Arc<AtomicBool>,
     packet: Vec<u8>,
     recv: Vec<u8>,
+    query: Vec<u8>,
+    read_wait: Option<Duration>,
 }
 
 const RECV_POLL: Duration = Duration::from_millis(10);
@@ -89,6 +91,8 @@ impl SlipstreamClient {
             wake: Arc::new(AtomicBool::new(false)),
             packet: vec![0u8; 4096],
             recv: Vec::new(),
+            query: Vec::new(),
+            read_wait: Some(RECV_POLL),
         };
         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
         while !client.engine.is_ready() {
@@ -217,13 +221,13 @@ impl SlipstreamClient {
         for packet in packets {
             let txn = self.txn;
             self.txn = self.txn.wrapping_add(1);
-            let query = dns::append_query(txn, &packet, &self.zone)?;
-            self.emit_query(txn, &query, probe)?;
+            dns::append_query_into(txn, &packet, &self.zone, &mut self.query)?;
+            self.emit_query(txn, probe)?;
         }
         Ok(sent)
     }
 
-    fn emit_query(&mut self, txn: u16, query: &[u8], probe: bool) -> Res<()> {
+    fn emit_query(&mut self, txn: u16, probe: bool) -> Res<()> {
         self.prune_pending();
         while self.pending.len() >= MAX_PENDING {
             let Some(oldest) = self
@@ -237,7 +241,7 @@ impl SlipstreamClient {
             self.pending.remove(&oldest);
         }
         self.socket
-            .send_to(query, self.resolver)
+            .send_to(&self.query, self.resolver)
             .map_err(io_string)?;
         self.pending.insert(
             txn,
@@ -273,9 +277,12 @@ impl SlipstreamClient {
             .saturating_duration_since(now)
             .min(RECV_POLL)
             .max(Duration::from_millis(1));
-        self.socket
-            .set_read_timeout(Some(wait))
-            .map_err(io_string)?;
+        if self.read_wait != Some(wait) {
+            self.socket
+                .set_read_timeout(Some(wait))
+                .map_err(io_string)?;
+            self.read_wait = Some(wait);
+        }
         match self.socket.recv_from(&mut self.packet) {
             Ok((count, from)) if from == self.resolver && count >= 2 => {
                 let txn = u16::from_be_bytes([self.packet[0], self.packet[1]]);
