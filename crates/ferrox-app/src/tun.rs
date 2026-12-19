@@ -4794,7 +4794,7 @@ mod tests {
         assert_eq!(tcp.destination_port, 80);
         assert_eq!(tcp.seq, 1000);
         assert_eq!(tcp.flags, FLAG_SYN);
-        assert_eq!(pl, []);
+        assert!(pl.is_empty(), "a SYN carries no payload");
     }
 
     #[test]
@@ -6535,7 +6535,7 @@ mod tests {
             let (rtcp, carried) = tcp_head(body).unwrap();
             assert_eq!(rtcp.flags, FLAG_SYN | FLAG_ACK, "an MTU of {mtu}");
             assert_eq!(rtcp.options, expected, "an MTU of {mtu}");
-            assert_eq!(carried, [], "an MTU of {mtu}");
+            assert!(carried.is_empty(), "an MTU of {mtu}");
             assert_eq!(
                 tcp_checksum(&[10, 0, 0, 1], &[10, 0, 0, 2], &reply[IPV4_HEADER..rn]),
                 0

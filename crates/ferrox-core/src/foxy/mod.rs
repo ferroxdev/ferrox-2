@@ -6,6 +6,7 @@ pub mod connectip;
 pub mod flow;
 pub mod frames;
 pub mod hpack;
+pub mod inline;
 pub mod link;
 pub mod masque;
 pub mod pin;
@@ -753,8 +754,8 @@ pub struct Candidate {
     /// The edge's name, shared rather than copied: a flow dials the edge many times and every one of them reads this name, so a lane that held it once and copied it per dial paid the copy per flow.
     pub host: std::sync::Arc<str>,
     pub port: u16,
-    pub country: String,
-    pub city: String,
+    pub country: inline::InlineString<16>,
+    pub city: inline::InlineString<16>,
 }
 
 impl Candidate {
@@ -766,17 +767,12 @@ impl Candidate {
 
 #[must_use]
 pub fn candidates_for_country(candidates: &[Candidate], country: &str) -> Vec<Candidate> {
-    let matched = candidates
-        .iter()
-        .filter(|candidate| candidate.country.eq_ignore_ascii_case(country))
-        .count();
-    let mut selected = Vec::with_capacity(matched);
-    selected.extend(
-        candidates
-            .iter()
-            .filter(|candidate| candidate.country.eq_ignore_ascii_case(country))
-            .cloned(),
-    );
+    let mut selected = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        if candidate.country.eq_ignore_ascii_case(country) {
+            selected.push(candidate.clone());
+        }
+    }
     selected
 }
 
@@ -1425,8 +1421,8 @@ mod tests {
         Candidate {
             host: std::sync::Arc::from(host),
             port: 443,
-            country: country.to_owned(),
-            city: city.to_owned(),
+            country: country.into(),
+            city: city.into(),
         }
     }
 
@@ -1530,7 +1526,7 @@ mod tests {
         ];
         let (kept, counts) = crate::alloc_count::measure(|| {
             let order = dial_order(&edges, "de", None, 3);
-            let kept = order.filtered(|edge| edge.city == "berlin");
+            let kept = order.filtered(|edge| edge.city.as_str() == "berlin");
             std::hint::black_box(kept.len());
             kept
         });
@@ -1599,7 +1595,7 @@ mod tests {
         assert!(pin::Pins::default().holds(&leaf));
         let other = "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
         assert!(!pin::Pins::parse([other.to_owned()]).holds(&leaf));
-        assert!(pin::Pins::parse(["nonsense".to_owned(), pin]).holds(&leaf));
+        assert!(pin::Pins::parse(["nonsense", pin.as_str()]).holds(&leaf));
         assert!(pin::Pins::parse(["sha256/".to_owned()]).is_empty());
         assert_eq!(pin::Pins::parse([other.to_owned()]).len(), 1);
     }

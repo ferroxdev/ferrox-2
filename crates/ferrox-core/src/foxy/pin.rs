@@ -1,6 +1,7 @@
 //! Leaf-key pinning, authoritative for the leaf it names: a pin is base64 of SHA-256 over the leaf's `SubjectPublicKeyInfo`, with an optional `sha256/` prefix, so a chain this device cannot build still verifies against that key; an empty set pins and refuses nothing.
 
 use crate::b64;
+use crate::foxy::inline::InlineString;
 use sha2::{Digest, Sha256};
 
 /// The DER of the leaf's `SubjectPublicKeyInfo`, or `None` when the certificate is not the X.509 structure this walk expects.
@@ -76,15 +77,12 @@ pub fn digest(leaf_der: &[u8]) -> Option<[u8; 32]> {
 }
 
 #[must_use]
-pub fn spki_pin(leaf_der: &[u8]) -> Option<String> {
+pub fn spki_pin(leaf_der: &[u8]) -> Option<InlineString<51>> {
     let digest = digest(leaf_der)?;
-    let mut encoded = [0u8; 44];
-    let length = b64::encode_parts_into(&[&digest], &mut encoded).ok()?;
-    let text = std::str::from_utf8(&encoded[..length]).ok()?;
-    let mut pin = String::with_capacity("sha256/".len() + length);
-    pin.push_str("sha256/");
-    pin.push_str(text);
-    Some(pin)
+    let mut pin = [0u8; 51];
+    pin[..7].copy_from_slice(b"sha256/");
+    let length = b64::encode_into(&digest, &mut pin[7..]).ok()?;
+    Some(InlineString::from_inline_array(pin, 7 + length))
 }
 
 /// The leaf keys a lane accepts, behind one allocation: a config names them and never changes them, and a dial copies this set per flow, so a copy that shared the bytes costs a reference count rather than a buffer.
@@ -95,10 +93,15 @@ pub struct Pins {
 
 impl Pins {
     #[must_use]
-    pub fn parse<I: IntoIterator<Item = String>>(pins: I) -> Self {
+    pub fn parse<I>(pins: I) -> Self
+    where
+        I: IntoIterator,
+        I::Item: AsRef<str>,
+    {
         let mut entries = Vec::new();
         for pin in pins {
-            let raw = pin.strip_prefix("sha256/").unwrap_or(&pin);
+            let pin = pin.as_ref();
+            let raw = pin.strip_prefix("sha256/").unwrap_or(pin);
             if let Some(bytes) = b64::decode(raw.as_bytes())
                 && let Ok(entry) = <[u8; 32]>::try_from(bytes.as_slice())
             {
@@ -112,10 +115,15 @@ impl Pins {
 
     /// Parse a configured set, refusing any entry that is not base64 over exactly 32 bytes: a mistyped pin must fail the dial, not silently unpin it.
     #[must_use]
-    pub fn parse_checked<I: IntoIterator<Item = String>>(pins: I) -> Option<Self> {
+    pub fn parse_checked<I>(pins: I) -> Option<Self>
+    where
+        I: IntoIterator,
+        I::Item: AsRef<str>,
+    {
         let mut entries = Vec::new();
         for pin in pins {
-            let raw = pin.strip_prefix("sha256/").unwrap_or(&pin);
+            let pin = pin.as_ref();
+            let raw = pin.strip_prefix("sha256/").unwrap_or(pin);
             let bytes = b64::decode(raw.as_bytes())?;
             entries.push(<[u8; 32]>::try_from(bytes.as_slice()).ok()?);
         }
@@ -238,7 +246,7 @@ mod tests {
     fn a_mistyped_pin_refuses_the_set_instead_of_unpinning() {
         let (leaf, _) = certificate(11);
         let good = spki_pin(&leaf).expect("pin");
-        assert!(Pins::parse_checked([good.clone(), String::new()]).is_none());
+        assert!(Pins::parse_checked([good.as_str(), ""]).is_none());
         assert!(Pins::parse_checked([good]).is_some());
         assert!(
             Pins::parse_checked(std::iter::empty::<String>()).is_some_and(|pins| pins.is_empty())
@@ -264,7 +272,7 @@ mod tests {
         let (leaf, _) = certificate(11);
         let prefixed = spki_pin(&leaf).expect("pin");
         let plain = prefixed.trim_start_matches("sha256/").to_owned();
-        let pins = Pins::parse([prefixed, plain]);
+        let pins = Pins::parse([prefixed.as_str(), plain.as_str()]);
         assert_eq!(pins.len(), 2);
         assert!(pins.holds(&leaf));
     }

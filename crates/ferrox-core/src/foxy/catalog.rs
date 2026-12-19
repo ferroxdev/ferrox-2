@@ -20,27 +20,24 @@ pub fn tier(
     max_alternates: usize,
 ) -> Vec<Candidate> {
     let cap = max_alternates.saturating_add(1);
-    let in_city = |edge: &Candidate| !city.is_empty() && edge.city.eq_ignore_ascii_case(city);
-    let matching = edges
-        .iter()
-        .filter(|edge| edge.country.eq_ignore_ascii_case(country))
-        .count();
-    let mut out: Vec<Candidate> = Vec::with_capacity(cap.min(matching));
+    let has_city = !city.is_empty();
+    let mut out: Vec<Candidate> = Vec::with_capacity(cap.min(edges.len()));
     for want_city in [true, false] {
         if out.len() >= cap {
             break;
         }
-        for edge in edges
-            .iter()
-            .filter(|edge| edge.country.eq_ignore_ascii_case(country))
-        {
+        for edge in edges {
             if out.len() >= cap {
                 break;
             }
-            if in_city(edge) != want_city
-                || out
-                    .iter()
-                    .any(|kept| kept.host == edge.host && kept.port == edge.port)
+            if !edge.country.eq_ignore_ascii_case(country)
+                || (has_city && edge.city.eq_ignore_ascii_case(city)) != want_city
+            {
+                continue;
+            }
+            if out
+                .iter()
+                .any(|kept| kept.host == edge.host && kept.port == edge.port)
             {
                 continue;
             }
@@ -58,8 +55,8 @@ mod tests {
         Candidate {
             host: std::sync::Arc::from(host),
             port: 443,
-            country: country.to_owned(),
-            city: city.to_owned(),
+            country: country.into(),
+            city: city.into(),
         }
     }
 
