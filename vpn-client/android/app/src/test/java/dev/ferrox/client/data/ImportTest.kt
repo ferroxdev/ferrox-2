@@ -296,6 +296,20 @@ class ImportTest {
     }
 
     @Test
+    fun wireGuardConfigRejectsAControlCharEndpointHost() {
+        val body = """
+            [Interface]
+            PrivateKey = private-key
+            Address = 10.0.0.2/32
+
+            [Peer]
+            PublicKey = public-key
+            Endpoint = ho${'\u0001'}st.example:51820
+        """.trimIndent()
+        assertTrue(importText(body) is ImportResult.Error)
+    }
+
+    @Test
     fun recognisesSubscriptionUrl() {
         val result = importText("https://example.com/sub?token=abc")
         assertTrue(result is ImportResult.SubscriptionUrl)

@@ -1101,8 +1101,8 @@ fn relay(
         false,
     );
     let _ = client_write.shutdown(Shutdown::Write);
-    // Wake the up pump's read on the client socket before joining: without it the join waits out the client's remaining handshake timeout (30 s) after the downstream already ended.
-    let _ = client_read_wake.shutdown(Shutdown::Read);
+    // Wake the up pump's read on the client socket before joining: without it the join waits out the client's remaining handshake timeout (30 s) after the downstream already ended. Both directions, because a receive-only shutdown does not reliably interrupt a blocked recv on Windows.
+    let _ = client_read_wake.shutdown(Shutdown::Both);
     let _ = up_handle.join();
     meter.end(id);
     moved_down

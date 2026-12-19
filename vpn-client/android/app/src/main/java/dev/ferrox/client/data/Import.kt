@@ -301,7 +301,9 @@ private fun parseWireGuardEndpoint(value: String): Pair<String, Int>? {
         portText = value.substring(colon + 1)
     }
     val port = portText.toIntOrNull() ?: return null
-    if (host.isBlank() || port !in 1..65535) return null
+    if (port !in 1..65535) return null
+    if (host.isEmpty() || host.any { it <= ' ' || it.isWhitespace() }) return null
+    if (host.toByteArray(Charsets.UTF_8).size > 255) return null
     return host to port
 }
 
