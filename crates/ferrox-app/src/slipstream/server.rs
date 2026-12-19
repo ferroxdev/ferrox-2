@@ -338,11 +338,11 @@ impl SlipstreamServer {
 
     fn respond(&mut self, address: SocketAddr, query: &Query, payload: Option<&[u8]>) {
         let payload = payload.unwrap_or(&[]);
+        let flags = u8::from(query.rd) | (u8::from(query.cd) << 1);
         dns::append_response_into(
             query.txn,
             &query.question,
-            query.rd,
-            query.cd,
+            flags,
             0,
             payload,
             1232,
@@ -352,11 +352,11 @@ impl SlipstreamServer {
     }
 
     fn respond_error(&mut self, address: SocketAddr, rejected: &dns::Rejected) {
+        let flags = u8::from(rejected.rd) | (u8::from(rejected.cd) << 1);
         dns::append_response_into(
             rejected.txn,
             &rejected.question,
-            rejected.rd,
-            rejected.cd,
+            flags,
             rejected.rcode,
             &[],
             1232,
