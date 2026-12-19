@@ -670,14 +670,18 @@ impl Service {
         let worker = thread::Builder::new()
             .name("ferrox-connect".to_owned())
             .spawn(move || {
-                let result = crate::engine::start_cancellable(
-                    built.kind,
-                    &built.json,
-                    &settings,
-                    port,
-                    &events,
-                    &cancel,
-                );
+                // A panic in startup must still report through ConnectDone: a worker dying silently would leave the service in Connecting forever (release builds abort on panic before this can matter).
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::engine::start_cancellable(
+                        built.kind,
+                        &built.json,
+                        &settings,
+                        port,
+                        &events,
+                        &cancel,
+                    )
+                }))
+                .unwrap_or_else(|_| Err("engine start panicked".to_owned()));
                 let _ = done_tx.send(ConnectDone {
                     generation,
                     result,

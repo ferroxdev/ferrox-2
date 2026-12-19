@@ -465,6 +465,7 @@ pub fn run() {
     let _ = app.run();
 }
 
+#[allow(clippy::too_many_lines)]
 fn build_ui(app: &Application, state: &Shared) {
     install_css();
     let geometry = state.borrow().settings.window;
