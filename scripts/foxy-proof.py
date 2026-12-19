@@ -6,27 +6,16 @@ import statistics
 import sys
 
 SCENARIOS = (
-    "escape_json_control",
-    "escape_json_unicode",
-    "escape_json_sparse",
-    "escape_json_into_ascii",
-    "escape_json_into_control",
-    "escape_json_into_unicode",
-    "escape_json_into_sparse",
-    "escape_json_control_long",
-    "escape_json_unicode_long",
-    "escape_json_sparse_long",
-    "escape_json_into_control_long",
-    "escape_json_into_unicode_long",
-    "escape_json_into_sparse_long",
-    "escape_json_unicode_short",
-    "escape_json_into_unicode_short",
-    "escape_json_sparse_short",
-    "allowance_line_limit",
-    "allowance_line_reset",
-    "allowance_line_limit_reset",
-    "health_timeout_repeat",
+    "hawk_credentials_64",
+    "hawk_credentials_128",
+    "hawk_credentials_256",
 )
+
+SPEED_ONLY = {
+    "hawk_credentials_64",
+    "hawk_credentials_128",
+    "hawk_credentials_256",
+}
 
 
 def load(path):
@@ -83,11 +72,15 @@ def compare(base_path, head_path):
             reasons.append("allocs increased")
         if head_bytes > base_bytes:
             reasons.append("alloc bytes increased")
-        if not (head_allocs < base_allocs or head_bytes < base_bytes):
+        speed_only = scenario in SPEED_ONLY
+        if not speed_only and not (head_allocs < base_allocs or head_bytes < base_bytes):
             reasons.append("no allocation saving")
         base_time = median(base_rows, "time_ns")
         head_time = median(head_rows, "time_ns")
-        if head_time >= base_time:
+        if speed_only:
+            if head_time * 1.02 >= base_time:
+                reasons.append("time gain below 1.02x")
+        elif head_time >= base_time:
             reasons.append("time not faster")
         base_cpu = median(base_rows, "cpu_ticks")
         head_cpu = median(head_rows, "cpu_ticks")
