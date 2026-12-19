@@ -222,15 +222,15 @@ fn peer_selected(peer: &NetNode, selector: &str, domain: &str) -> bool {
     if !peer.stable_id.is_empty() && peer.stable_id == selector {
         return true;
     }
-    if let Ok(id) = selector.parse::<i64>() {
-        if peer.id == id {
-            return true;
-        }
+    if let Ok(id) = selector.parse::<i64>()
+        && peer.id == id
+    {
+        return true;
     }
-    if let Ok(ip) = selector.parse::<IpAddr>() {
-        if peer.addresses.contains(&ip) {
-            return true;
-        }
+    if let Ok(ip) = selector.parse::<IpAddr>()
+        && peer.addresses.contains(&ip)
+    {
+        return true;
     }
     let wanted = selector.to_ascii_lowercase();
     if peer.name == wanted {
@@ -430,13 +430,10 @@ impl Runtime {
                 DnsLookup::Found(addresses) if !addresses.is_empty() => {
                     return Ok(SocketAddr::new(addresses[0], port));
                 }
-                DnsLookup::Found(_) | DnsLookup::NotFound => {
+                DnsLookup::Found(_) | DnsLookup::NotFound | DnsLookup::Failed => {
                     return Err(format!("tailscale: cannot resolve `{host}`"));
                 }
                 DnsLookup::Outside => {}
-                DnsLookup::Failed => {
-                    return Err(format!("tailscale: cannot resolve `{host}`"));
-                }
             },
             DnsLookup::Outside => {}
             DnsLookup::Failed => return Err(format!("tailscale: cannot resolve `{host}`")),

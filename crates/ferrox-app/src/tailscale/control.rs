@@ -30,6 +30,8 @@ const MAX_KEY_BODY: usize = 1 << 20;
 const MAX_MAP_FRAME: usize = 64 << 20;
 const MAX_TRAILERS: usize = 1024;
 
+type HeadRead = (u16, Vec<(String, String)>, Vec<u8>);
+
 #[derive(Clone, Debug)]
 pub(crate) struct Endpoint {
     pub(crate) tls: bool,
@@ -182,10 +184,7 @@ fn find_head_end(bytes: &[u8]) -> Option<usize> {
     bytes.windows(4).position(|window| window == b"\r\n\r\n")
 }
 
-fn read_head<R: Read + ?Sized>(
-    reader: &mut R,
-    deadline: Instant,
-) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
+fn read_head<R: Read + ?Sized>(reader: &mut R, deadline: Instant) -> Result<HeadRead, String> {
     let mut bytes = Vec::with_capacity(512);
     let mut chunk = [0u8; 512];
     let head_end = loop {

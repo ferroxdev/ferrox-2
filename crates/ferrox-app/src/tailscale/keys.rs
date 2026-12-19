@@ -77,7 +77,7 @@ fn hex_decode(text: &str) -> Option<[u8; 32]> {
         return None;
     }
     let mut out = [0u8; 32];
-    for (at, pair) in bytes.chunks_exact(2).enumerate() {
+    for (at, pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
         let high = nibble(pair[0])?;
         let low = nibble(pair[1])?;
         out[at] = (high << 4) | low;

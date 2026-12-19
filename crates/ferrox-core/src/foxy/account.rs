@@ -611,9 +611,11 @@ fn write_body<S: TextSink>(fields: &[(&str, &str)], out: &mut S) {
 #[must_use]
 #[inline]
 pub fn escape_json(value: &str) -> String {
-    let capacity = escaped_len(value).unwrap_or(value.len());
+    let Some(capacity) = escaped_len(value) else {
+        return value.to_owned();
+    };
     let mut out = String::with_capacity(capacity);
-    escape_into(value, &mut out);
+    escape_string(value, &mut out);
     out
 }
 
@@ -673,17 +675,12 @@ fn needs_escape(value: &str) -> bool {
 /// The escaped value written into an output that is already building JSON.
 #[inline]
 pub fn escape_json_into(value: &str, out: &mut String) {
-    if !needs_escape(value) {
+    let Some(capacity) = escaped_len(value) else {
         out.push_str(value);
         return;
-    }
-    out.reserve(
-        value
-            .len()
-            .checked_next_power_of_two()
-            .unwrap_or(value.len()),
-    );
-    escape_chars(value, out);
+    };
+    out.reserve(capacity);
+    escape_string(value, out);
 }
 
 trait TextSink {
@@ -787,6 +784,52 @@ impl<const N: usize> TextSink for InlineWriter<N> {
 
     fn push_ascii_lower(&mut self, text: &str) {
         self.push_ascii_case(text, false);
+    }
+}
+
+fn escape_string(value: &str, out: &mut String) {
+    let bytes = value.as_bytes();
+    let mut start = 0usize;
+    for (at, &byte) in bytes.iter().enumerate() {
+        let escaped = match byte {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0..=0x1f => {
+                if at > start {
+                    if at - start == 1 {
+                        out.push(char::from(bytes[start]));
+                    } else {
+                        out.push_str(&value[start..at]);
+                    }
+                }
+                // SAFETY: `CONTROL_ESCAPES` holds ASCII JSON escapes.
+                let control =
+                    unsafe { std::str::from_utf8_unchecked(&CONTROL_ESCAPES[usize::from(byte)]) };
+                out.push_str(control);
+                start = at + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        if at > start {
+            if at - start == 1 {
+                out.push(char::from(bytes[start]));
+            } else {
+                out.push_str(&value[start..at]);
+            }
+        }
+        out.push_str(escaped);
+        start = at + 1;
+    }
+    if bytes.len() > start {
+        if bytes.len() - start == 1 {
+            out.push(char::from(bytes[start]));
+        } else {
+            out.push_str(&value[start..]);
+        }
     }
 }
 

@@ -15,16 +15,13 @@ pub(crate) struct IpPrefix {
 
 impl IpPrefix {
     pub(crate) fn parse(text: &str) -> Option<Self> {
-        let (addr, bits) = match text.split_once('/') {
-            Some((addr, bits)) => {
-                let addr: IpAddr = addr.parse().ok()?;
-                let bits: u8 = bits.parse().ok()?;
-                (addr, bits)
-            }
-            None => {
-                let addr: IpAddr = text.parse().ok()?;
-                (addr, if addr.is_ipv4() { 32 } else { 128 })
-            }
+        let (addr, bits) = if let Some((addr, bits)) = text.split_once('/') {
+            let addr: IpAddr = addr.parse().ok()?;
+            let bits: u8 = bits.parse().ok()?;
+            (addr, bits)
+        } else {
+            let addr: IpAddr = text.parse().ok()?;
+            (addr, if addr.is_ipv4() { 32 } else { 128 })
         };
         let max = if addr.is_ipv4() { 32 } else { 128 };
         if bits > max {
@@ -183,10 +180,10 @@ fn parse_host_info(value: &Json, node: &mut NetNode) -> Result<(), String> {
     };
     as_object(info, "Hostinfo")?;
     if let Some(text) = opt_str(info, "Hostname")? {
-        node.hostname = text.to_owned();
+        text.clone_into(&mut node.hostname);
     }
     if let Some(text) = opt_str(info, "OS")? {
-        node.os = text.to_owned();
+        text.clone_into(&mut node.os);
     }
     Ok(())
 }
@@ -205,7 +202,9 @@ fn parse_node(value: &Json) -> Result<NetNode, String> {
         Some(_) => parse_addresses(value, "AllowedIPs")?,
     };
     node.endpoints = parse_endpoint_list(value.get("Endpoints"))?;
-    node.stable_id = opt_str(value, "StableID")?.unwrap_or("").to_owned();
+    if let Some(stable) = opt_str(value, "StableID")? {
+        stable.clone_into(&mut node.stable_id);
+    }
     node.key = opt_str(value, "Key")?.map(str::to_owned);
     node.disco_key = opt_str(value, "DiscoKey")?.map(str::to_owned);
     node.home_derp = match opt_i64(value, "HomeDERP")? {
@@ -247,8 +246,7 @@ fn parse_patch(value: &Json, peers: &mut HashMap<i64, NetNode>) -> Result<(), St
     };
     if value
         .get("Endpoints")
-        .filter(|value| !matches!(value, Json::Null))
-        .is_some()
+        .is_some_and(|value| !matches!(value, Json::Null))
     {
         peer.endpoints = parse_endpoint_list(value.get("Endpoints"))?;
     }
@@ -331,7 +329,7 @@ impl NetMap {
     pub(crate) fn apply(&mut self, response: &Json) -> Result<bool, String> {
         as_object(response, "MapResponse")?;
         if let Some(handle) = opt_str(response, "MapSessionHandle")? {
-            self.session_handle = handle.to_owned();
+            handle.clone_into(&mut self.session_handle);
         }
         if let Some(seq) = opt_i64(response, "Seq")? {
             self.seq = seq;
@@ -546,7 +544,7 @@ mod tests {
         assert_eq!(map.domain, "tail.example.ts.net");
         assert_eq!(
             map.lookup_dns("peer", false, true),
-            DnsLookup::Found(vec![IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2))])
+            DnsLookup::Found(vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))])
         );
         assert_eq!(
             map.lookup_dns("peer", true, true),
@@ -557,7 +555,7 @@ mod tests {
         assert_eq!(map.lookup_dns("peer", true, false), DnsLookup::Outside);
         assert_eq!(
             map.lookup_dns("alias", false, true),
-            DnsLookup::Found(vec![IpAddr::V4(Ipv4Addr::new(100, 64, 0, 7))])
+            DnsLookup::Found(vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7))])
         );
         assert_eq!(
             map.lookup_dns("unknown.tail.example.ts.net", false, true),

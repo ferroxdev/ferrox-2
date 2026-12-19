@@ -222,7 +222,7 @@ impl<R: Read> Read for NoiseReader<R> {
                 let len = usize::from(u16::from_be_bytes([self.record[1], self.record[2]]));
                 match kind {
                     MSG_RECORD => {
-                        if len < TAG || len > MAX_RECORD_WIRE - RECORD_HEADER {
+                        if !(TAG..=MAX_RECORD_WIRE - RECORD_HEADER).contains(&len) {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 "tailscale control: invalid record length",
@@ -439,7 +439,7 @@ mod tests {
             match reader.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(count) => decoded.extend_from_slice(&chunk[..count]),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 Err(error) => panic!("{error}"),
             }
         }
