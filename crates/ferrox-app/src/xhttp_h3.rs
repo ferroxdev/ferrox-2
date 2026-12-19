@@ -1376,6 +1376,74 @@ impl Write for ClientStream {
         Ok(buf.len())
     }
 
+    fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        let mut non_empty = bufs.iter().filter(|buf| !buf.is_empty());
+        let Some(first) = non_empty.next() else {
+            return Ok(0);
+        };
+        if non_empty.next().is_none() {
+            return self.write(first);
+        }
+        if self.owner.dead.load(Ordering::Relaxed) {
+            return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        }
+        let deadline = Instant::now() + crate::budgets::relay_stall();
+        loop {
+            let Ok(mut conn) = self.conn.lock() else {
+                return Err(std::io::Error::other("h3 connection lock poisoned"));
+            };
+            if self.owner.dead.load(Ordering::Relaxed)
+                || self.owner.rejected(self.id)
+                || conn.is_draining()
+                || conn.is_closed()
+            {
+                return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+            }
+            let mut written = 0usize;
+            'parts: for buf in bufs {
+                let mut data: &[u8] = buf;
+                while !data.is_empty() {
+                    match conn.stream_send(self.id, data, false) {
+                        Ok(0) => break 'parts,
+                        Ok(n) => {
+                            written += n;
+                            data = &data[n..];
+                        }
+                        Err(quiche::Error::Done) if conn.is_draining() || conn.is_closed() => {
+                            if written > 0 {
+                                self.activity.touch();
+                                quic::flush_egress(&mut conn, &self.sock);
+                                return Ok(written);
+                            }
+                            return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+                        }
+                        Err(quiche::Error::Done) => break 'parts,
+                        Err(error) => {
+                            if written > 0 {
+                                self.activity.touch();
+                                quic::flush_egress(&mut conn, &self.sock);
+                                return Ok(written);
+                            }
+                            return Err(std::io::Error::other(format!(
+                                "h3 stream send: {error:?}"
+                            )));
+                        }
+                    }
+                }
+            }
+            if written > 0 {
+                self.activity.touch();
+                quic::flush_egress(&mut conn, &self.sock);
+                return Ok(written);
+            }
+            if Instant::now() >= deadline {
+                return Err(std::io::Error::other("h3 stream send timed out"));
+            }
+            drop(conn);
+            std::thread::sleep(POLL);
+        }
+    }
+
     fn flush(&mut self) -> std::io::Result<()> {
         let Ok(mut conn) = self.conn.lock() else {
             return Err(std::io::Error::other("h3 connection lock poisoned"));
