@@ -19278,6 +19278,10 @@ pub(crate) fn write_wait_pending() -> bool {
     WAIT_WRITE.with(std::cell::Cell::get)
 }
 
+fn wait_fd_pending() -> bool {
+    WAIT_FD.with(|slot| slot.get().is_some())
+}
+
 pub(crate) fn forget_wait_fd() {
     WAIT_FD.with(|slot| slot.set(None));
     WAIT_WRITE.with(|slot| slot.set(false));
@@ -48152,8 +48156,8 @@ fn forward_flush(buffer: &RelayBuf, uplink: &impl CarrierSink, at: &mut Forward)
                 at.lost = true;
                 return Some(Next::Done);
             }
-            // A full socket hands the lane to the reactor, while a full window rejoins the queue at once.
-            Push::Took(_) | Push::Parked if crate::proxy::write_wait_pending() => {
+            // A full socket or a closed stream window hands the lane to the reactor, while a carrier with no wait rejoins the queue at once.
+            Push::Took(_) | Push::Parked if crate::proxy::wait_fd_pending() => {
                 return Some(Next::Idle);
             }
             Push::Took(_) | Push::Parked => {
@@ -60930,6 +60934,39 @@ mod tests {
             crate::proxy::take_wait_fd(),
             Some(fd),
             "the lane named the wrong descriptor"
+        );
+        drop(step);
+    }
+
+    #[test]
+    fn a_read_wait_parks_the_lane_on_the_reactor() {
+        #[derive(Clone)]
+        struct ParkedRead;
+        impl CarrierSink for ParkedRead {
+            fn send(&self, _: &[u8]) -> bool {
+                false
+            }
+            fn push_ready(&self, _: &[u8]) -> Push {
+                crate::proxy::note_wait_fd(1);
+                Push::Parked
+            }
+            fn close(&self) {}
+        }
+
+        let mut buffer = RelayBuf::with_len(64 * 1024);
+        buffer.as_mut()[..64].fill(1);
+        let mut at = Forward::new();
+        at.pending = 64;
+        let step = crate::proxy::RelayStep::enter();
+        assert_eq!(
+            forward_flush(&buffer, &ParkedRead, &mut at),
+            Some(Next::Idle),
+            "a closed window held the worker"
+        );
+        assert_eq!(
+            crate::proxy::take_wait_fd(),
+            Some(1),
+            "the lane did not keep the descriptor it parked on"
         );
         drop(step);
     }
