@@ -729,13 +729,6 @@ impl Engine {
         let pn = self.next_pn[space];
         self.next_pn[space] += 1;
         let packet = self.seal(space, pn, &plain)?;
-        eprintln!(
-            "slipstream: emit space={} pn={} len={} plain={}",
-            space,
-            pn,
-            packet.len(),
-            plain.len()
-        );
         if acked {
             self.ack_pending[space] = false;
         }
@@ -846,19 +839,8 @@ impl Engine {
         let Some((pn, header_end, plain_len)) =
             open_packet(keys, packet, pn_offset, self.largest[space])
         else {
-            eprintln!(
-                "slipstream: open failed side={:?} space={} pn_offset={} len={}",
-                self.side,
-                space,
-                pn_offset,
-                packet.len()
-            );
             return Ok(false);
         };
-        eprintln!(
-            "slipstream: opened side={:?} space={} pn={} plain={} first={}",
-            self.side, space, pn, plain_len, packet[header_end]
-        );
         if !self.ack_seen[space].insert(pn) {
             return Ok(true);
         }

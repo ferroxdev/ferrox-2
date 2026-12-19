@@ -119,24 +119,20 @@ impl SlipstreamServer {
 
     fn handle(&mut self, message: &[u8], address: SocketAddr) -> Res<()> {
         let Some(incoming) = dns::parse_query(message, &self.zone) else {
-            eprintln!("slipstream: unparsed query {} bytes", message.len());
             return Ok(());
         };
         let query = match incoming {
             dns::Incoming::Query(query) => query,
             dns::Incoming::Rejected(rejected) => {
-                eprintln!("slipstream: rejected query rcode {}", rejected.rcode);
                 self.respond_error(address, &rejected);
                 return Ok(());
             }
         };
         if query.payload.is_empty() {
-            eprintln!("slipstream: empty payload");
             self.respond(address, &query, None);
             return Ok(());
         }
         let Some(dcid) = engine::destination_cid(&query.payload) else {
-            eprintln!("slipstream: no destination cid ({} bytes)", query.payload.len());
             self.respond(address, &query, None);
             return Ok(());
         };
@@ -154,8 +150,7 @@ impl SlipstreamServer {
         let target = self.target.clone();
         let packet = if let Some(conn) = self.conns.get_mut(index).and_then(Option::as_mut) {
             conn.last_seen = Instant::now();
-            if let Err(error) = conn.engine.receive(&query.payload, Instant::now()) {
-                eprintln!("slipstream: receive: {error}");
+            if conn.engine.receive(&query.payload, Instant::now()).is_err() {
                 conn.pending.clear();
                 conn.bridges.clear();
             }
@@ -172,14 +167,7 @@ impl SlipstreamServer {
             pump_conn(conn);
             let packets = conn.engine.flush(Instant::now()).unwrap_or_default();
             enqueue_packets(&mut conn.pending, packets);
-            let packet = conn.pending.pop_front();
-            eprintln!(
-                "slipstream: reply ready={} pending={} packet={:?}",
-                conn.engine.is_ready(),
-                conn.pending.len(),
-                packet.as_ref().map(Vec::len)
-            );
-            packet
+            conn.pending.pop_front()
         } else {
             None
         };
@@ -188,32 +176,18 @@ impl SlipstreamServer {
     }
 
     fn accept(&mut self, packet: &[u8]) -> Option<usize> {
-        let Some((initial_dcid, client_scid, ptype)) = engine::long_cids(packet) else {
-            eprintln!("slipstream: no long header");
-            return None;
-        };
+        let (initial_dcid, client_scid, ptype) = engine::long_cids(packet)?;
         if ptype != 0 {
-            eprintln!("slipstream: not initial: {ptype}");
             return None;
         }
-        eprintln!(
-            "slipstream: accept dcid len {} scid len {}",
-            initial_dcid.len(),
-            client_scid.len()
-        );
         self.evict();
-        let engine = match Engine::server(
+        let engine = Engine::server(
             &initial_dcid,
-            client_scid.clone(),
+            client_scid,
             Arc::clone(&self.config),
             SERVER_SEND_LIMIT,
-        ) {
-            Ok(engine) => engine,
-            Err(error) => {
-                eprintln!("slipstream: accept {initial_dcid:?} {client_scid:?}: {error}");
-                return None;
-            }
-        };
+        )
+        .ok()?;
         let server_scid = engine.scid().to_vec();
         let index = self
             .conns
