@@ -12,19 +12,21 @@ use super::dns::{
     self, EXTENDED_RCODE_BADVERS, Message, Name, Question, RCODE_FORMAT, RCODE_NAME, RCODE_NOERROR,
     RCODE_NOTIMPL, Rr, TYPE_OPT, TYPE_TXT,
 };
-use super::kcp::{KcpListener, KcpSink};
+use super::kcp::{KcpListener, KcpSink, OVERHEAD};
 use super::noise;
 use super::queue::{ClientId, QueuePacketConn};
 use super::smux::{SmuxSession, Stream};
 use super::{DnsttDial, Res};
 
 const MAX_UDP_PAYLOAD: usize = 1232;
+const FAST_RESPONSE_OVERHEAD: usize = 35;
 const MAX_RESPONSE_DELAY: Duration = Duration::from_secs(1);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const SERVER_TIMEOUT: Duration = Duration::from_secs(240);
 const RESPONSE_TTL: u32 = 60;
 const RECORD_BACKLOG: usize = 100;
 const MAX_QUESTION_WIRE: usize = 259;
+const MIN_KCP_PACKET_COST: usize = 2 + OVERHEAD + 1;
 
 fn io_string(error: io::Error) -> String {
     error.to_string()
@@ -179,6 +181,11 @@ fn compute_max_encoded_payload(limit: usize) -> usize {
     low
 }
 
+fn response_payload_limit(limit: usize, question_len: usize) -> usize {
+    let budget = limit.saturating_sub(FAST_RESPONSE_OVERHEAD + question_len);
+    budget.saturating_sub(budget.div_ceil(256))
+}
+
 fn enqueue_record(events: &Sender<Event>, pending: &AtomicUsize, record: Record) -> bool {
     if pending
         .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
@@ -243,13 +250,14 @@ fn handle_query(bytes: &[u8], addr: SocketAddr, context: &QueryContext<'_>, scra
                 let packet = &rest[..len];
                 rest = &rest[len..];
                 let queue_sink = Arc::clone(context.queue);
-                context.listener.input(packet, client_id.0, move |_conv| {
+                let sink = move |_conv| {
                     let queue = Arc::clone(&queue_sink);
                     let sink: KcpSink = Arc::new(move |data| {
                         queue.push_outgoing(client_id, data);
                     });
                     sink
-                });
+                };
+                context.listener.input(packet, client_id.0, sink);
             }
         }
     } else if let Reply::Full(resp) = &mut reply
@@ -271,6 +279,7 @@ fn handle_query(bytes: &[u8], addr: SocketAddr, context: &QueryContext<'_>, scra
 fn send_loop(
     socket: UdpSocket,
     queue: Arc<QueuePacketConn>,
+    listener: Arc<KcpListener>,
     events: Receiver<Event>,
     max_encoded: usize,
     pending: Arc<AtomicUsize>,
@@ -298,43 +307,65 @@ fn send_loop(
         };
         payload.clear();
         if wants_answer {
-            let mut limit = max_encoded as i64;
+            let record_limit = match &record.reply {
+                Reply::Fast { question_len, .. } => {
+                    response_payload_limit(MAX_UDP_PAYLOAD, *question_len)
+                }
+                Reply::Full(_) => max_encoded,
+            };
+            let mut limit = record_limit as i64;
             let mut got_packet = false;
             let deadline = Instant::now() + MAX_RESPONSE_DELAY;
             loop {
-                let packet = queue
+                while let Some(packet) = queue
                     .unstash(record.client_id)
-                    .or_else(|| queue.pop_outgoing(record.client_id));
-                let Some(packet) = packet else {
-                    if got_packet {
-                        break;
-                    }
-                    let now = Instant::now();
-                    if now >= deadline {
-                        break;
-                    }
-                    match events.recv_timeout(deadline - now) {
-                        Ok(Some(record)) => {
-                            pending.fetch_sub(1, Ordering::AcqRel);
-                            next_rec = Some(record);
-                            break;
+                    .or_else(|| queue.pop_outgoing(record.client_id))
+                {
+                    let cost = 2 + packet.len() as i64;
+                    if cost > limit {
+                        if let Some(displaced) = queue.stash(record.client_id, packet) {
+                            queue.push_outgoing(record.client_id, displaced);
                         }
-                        Ok(None) => continue,
-                        Err(mpsc::RecvTimeoutError::Timeout) => break,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        break;
                     }
-                };
-                got_packet = true;
-                limit -= 2 + packet.len() as i64;
-                if !payload.is_empty() && limit < 0 {
-                    queue.stash(record.client_id, packet);
+                    if packet.len() > u16::MAX as usize {
+                        break;
+                    }
+                    got_packet = true;
+                    limit -= cost;
+                    payload.extend_from_slice(&(packet.len() as u16).to_be_bytes());
+                    payload.extend_from_slice(&packet);
+                }
+                if limit >= MIN_KCP_PACKET_COST as i64 {
+                    let mut appended = false;
+                    listener.flush_data(record.client_id.0, limit as usize, &mut |packet| {
+                        let cost = 2 + packet.len() as i64;
+                        debug_assert!(cost <= limit);
+                        debug_assert!(packet.len() <= u16::MAX as usize);
+                        limit -= cost;
+                        appended = true;
+                        payload.extend_from_slice(&(packet.len() as u16).to_be_bytes());
+                        payload.extend_from_slice(&packet);
+                    });
+                    got_packet = got_packet || appended;
+                }
+                if got_packet {
                     break;
                 }
-                if packet.len() > u16::MAX as usize {
+                let now = Instant::now();
+                if now >= deadline {
                     break;
                 }
-                payload.extend_from_slice(&(packet.len() as u16).to_be_bytes());
-                payload.extend_from_slice(&packet);
+                match events.recv_timeout(deadline - now) {
+                    Ok(Some(record)) => {
+                        pending.fetch_sub(1, Ordering::AcqRel);
+                        next_rec = Some(record);
+                        break;
+                    }
+                    Ok(None) => continue,
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
             }
         }
         let encoded = match record.reply {
@@ -491,7 +522,6 @@ impl DnsttServer {
     }
 
     pub(crate) fn run(&mut self) -> Res<()> {
-        let listener = Arc::new(KcpListener::new(self.mtu));
         let (events_tx, events_rx) = mpsc::channel::<Event>();
         let wake_tx = events_tx.clone();
         let mut queue = QueuePacketConn::new(Some(SERVER_TIMEOUT));
@@ -499,15 +529,23 @@ impl DnsttServer {
             let _ = wake_tx.send(None);
         });
         let queue = Arc::new(queue);
+        let mut listener = KcpListener::new(self.mtu);
+        let wake_listener = events_tx.clone();
+        listener.set_wake(move || {
+            let _ = wake_listener.send(None);
+        });
+        let listener = Arc::new(listener);
         let pending = Arc::new(AtomicUsize::new(0));
         let send_socket = self.socket.try_clone().map_err(io_string)?;
         let queue_send = Arc::clone(&queue);
+        let listener_send = Arc::clone(&listener);
         let pending_send = Arc::clone(&pending);
         let max_encoded = self.max_encoded;
         thread::spawn(move || {
             send_loop(
                 send_socket,
                 queue_send,
+                listener_send,
                 events_rx,
                 max_encoded,
                 pending_send,
@@ -575,6 +613,25 @@ mod tests {
     }
 
     #[test]
+    fn response_budget_matches_the_fast_wire_limit() {
+        for question_len in 0..=MAX_QUESTION_WIRE {
+            let limit = response_payload_limit(MAX_UDP_PAYLOAD, question_len);
+            let question = vec![b'q'; question_len];
+            let payload = vec![0u8; limit];
+            let mut wire = Vec::new();
+            assert!(dns::write_response_wire(1, &question, &payload, &mut wire).is_some());
+            assert!(wire.len() <= MAX_UDP_PAYLOAD);
+            let payload = vec![0u8; limit + 1];
+            assert!(dns::write_response_wire(1, &question, &payload, &mut wire).is_some());
+            assert!(wire.len() > MAX_UDP_PAYLOAD);
+        }
+        assert_eq!(
+            response_payload_limit(MAX_UDP_PAYLOAD, MAX_QUESTION_WIRE),
+            compute_max_encoded_payload(MAX_UDP_PAYLOAD)
+        );
+    }
+
+    #[test]
     fn response_for_carries_the_payload_and_refuses_bad_queries() {
         let domain = Name::parse("t.example").unwrap();
         let mut message = query("t.example", b"\x01\x02\x03");
@@ -626,11 +683,12 @@ mod tests {
         });
         let mut client = DnsttClient::session("t.example", public, address).unwrap();
         let id = client.open("echo").unwrap();
-        client.flush(id, b"dnstt-echo").unwrap();
+        let data: Vec<u8> = (0..3000).map(|i| (i % 251) as u8).collect();
+        client.flush(id, &data).unwrap();
         let mut echoed = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(15);
-        while echoed.len() < 10 && Instant::now() < deadline {
-            let mut buf = [0u8; 64];
+        while echoed.len() < data.len() && Instant::now() < deadline {
+            let mut buf = [0u8; 1024];
             let n = client
                 .read_timeout(id, &mut buf, Duration::from_millis(200))
                 .unwrap();
@@ -638,7 +696,7 @@ mod tests {
                 echoed.extend_from_slice(&buf[..n]);
             }
         }
-        assert_eq!(echoed, b"dnstt-echo");
+        assert_eq!(echoed, data);
         client.close();
     }
 }

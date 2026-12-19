@@ -3,7 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const RTO_NDL: u32 = 30;
@@ -101,6 +101,7 @@ pub(crate) struct Kcp {
     fastresend: i32,
     nocwnd: i32,
     stream: i32,
+    defer_new_data: bool,
     snd_queue: Vec<Segment>,
     rcv_queue: Vec<Segment>,
     snd_buf: Vec<Segment>,
@@ -140,6 +141,7 @@ impl Kcp {
             fastresend: 0,
             nocwnd: 0,
             stream: 0,
+            defer_new_data: false,
             snd_queue: Vec::new(),
             rcv_queue: Vec::new(),
             snd_buf: Vec::new(),
@@ -188,6 +190,103 @@ impl Kcp {
 
     fn wait_snd(&self) -> usize {
         self.snd_buf.len() + self.snd_queue.len()
+    }
+
+    fn defer_new_data(&mut self) {
+        self.defer_new_data = true;
+    }
+
+    fn take_queued(&mut self, max: usize) -> Option<(Vec<u8>, u8)> {
+        let (len, frg) = {
+            let first = self.snd_queue.first()?;
+            (first.data.len(), first.frg)
+        };
+        if len > max {
+            let mut chunk = self.data_pool.pop().unwrap_or_default();
+            chunk.clear();
+            chunk.extend_from_slice(&self.snd_queue[0].data[..max]);
+            self.snd_queue[0].data.drain(..max);
+            return Some((chunk, frg));
+        }
+        let mut segment = self.snd_queue.remove(0);
+        if self.stream != 0 {
+            while segment.data.len() < max {
+                let Some(next) = self.snd_queue.first() else {
+                    break;
+                };
+                let take = max - segment.data.len();
+                if next.data.len() <= take {
+                    let mut next = self.snd_queue.remove(0);
+                    segment.data.extend_from_slice(&next.data);
+                    next.data.clear();
+                    if self.data_pool.len() < DATA_POOL {
+                        self.data_pool.push(next.data);
+                    }
+                } else {
+                    let next = &mut self.snd_queue[0];
+                    segment.data.extend_from_slice(&next.data[..take]);
+                    next.data.drain(..take);
+                    break;
+                }
+            }
+        }
+        Some((segment.data, frg))
+    }
+
+    fn flush_data_budget(&mut self, mut budget: usize, now: u32, output: &mut dyn FnMut(Vec<u8>)) {
+        if !self.defer_new_data || self.snd_queue.is_empty() {
+            return;
+        }
+        let mut cwnd = self.snd_wnd.min(self.rmt_wnd);
+        if self.nocwnd == 0 {
+            cwnd = self.cwnd.min(cwnd);
+        }
+        let limit = self.snd_una.wrapping_add(cwnd);
+        let mut available = 0usize;
+        while available < self.snd_queue.len()
+            && timediff(self.snd_nxt.wrapping_add(available as u32), limit) < 0
+        {
+            available += 1;
+        }
+        let mss = self.mss as usize;
+        let wnd = self.wnd_unused();
+        let una = self.rcv_nxt;
+        while available > 0 {
+            let Some(desired) = budget.checked_sub(2 + OVERHEAD).filter(|&n| n > 0) else {
+                break;
+            };
+            let size = desired.min(mss);
+            let Some((data, frg)) = self.take_queued(size) else {
+                break;
+            };
+            if data.is_empty() {
+                break;
+            }
+            let segment = Segment {
+                conv: self.conv,
+                cmd: CMD_PUSH,
+                frg,
+                wnd,
+                ts: now,
+                sn: self.snd_nxt,
+                una,
+                rto: self.rx_rto,
+                xmit: 1,
+                resendts: now.wrapping_add(self.rx_rto),
+                data,
+                ..Segment::default()
+            };
+            self.snd_nxt = self.snd_nxt.wrapping_add(1);
+            let mut out = Vec::with_capacity(OVERHEAD + segment.data.len());
+            segment.encode(&mut out);
+            out.extend_from_slice(&segment.data);
+            debug_assert!(out.len() <= self.mtu as usize);
+            debug_assert!(2 + out.len() <= budget);
+            budget = budget.saturating_sub(2 + out.len());
+            available -= 1;
+            self.snd_buf.push(segment);
+            output(out);
+        }
     }
 
     fn wnd_unused(&self) -> u16 {
@@ -607,21 +706,23 @@ impl Kcp {
         if self.nocwnd == 0 {
             cwnd = self.cwnd.min(cwnd);
         }
-        let mut next = self.snd_nxt;
         let mut new_count = 0usize;
-        let limit = self.snd_una.wrapping_add(cwnd);
-        while new_count < self.snd_queue.len() && timediff(next, limit) < 0 {
-            next = next.wrapping_add(1);
-            new_count += 1;
-        }
-        if new_count > 0 {
-            for (i, mut seg) in self.snd_queue.drain(..new_count).enumerate() {
-                seg.conv = self.conv;
-                seg.cmd = CMD_PUSH;
-                seg.sn = self.snd_nxt.wrapping_add(i as u32);
-                self.snd_buf.push(seg);
+        if !self.defer_new_data {
+            let mut next = self.snd_nxt;
+            let limit = self.snd_una.wrapping_add(cwnd);
+            while new_count < self.snd_queue.len() && timediff(next, limit) < 0 {
+                next = next.wrapping_add(1);
+                new_count += 1;
             }
-            self.snd_nxt = next;
+            if new_count > 0 {
+                for (i, mut seg) in self.snd_queue.drain(..new_count).enumerate() {
+                    seg.conv = self.conv;
+                    seg.cmd = CMD_PUSH;
+                    seg.sn = self.snd_nxt.wrapping_add(i as u32);
+                    self.snd_buf.push(seg);
+                }
+                self.snd_nxt = next;
+            }
         }
         let resent = if self.fastresend <= 0 {
             u32::MAX
@@ -716,6 +817,7 @@ pub(crate) struct KcpConn {
     closed: AtomicBool,
     start: Instant,
     sink: KcpSink,
+    wake: OnceLock<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl KcpConn {
@@ -736,6 +838,7 @@ impl KcpConn {
             closed: AtomicBool::new(false),
             start: Instant::now(),
             sink,
+            wake: OnceLock::new(),
         });
         let scheduler = Arc::clone(&conn);
         std::thread::spawn(move || scheduler.schedule());
@@ -793,6 +896,7 @@ impl KcpConn {
         }
         let mut state = self.state.lock().unwrap();
         if !state.closed {
+            state.kcp.defer_new_data = false;
             let now = self.now_ms();
             let mut output = |buf: Vec<u8>| self.emit(buf);
             state.kcp.flush(false, now, &mut output);
@@ -804,6 +908,24 @@ impl KcpConn {
 
     pub(crate) fn get_conv(&self) -> u32 {
         self.state.lock().unwrap().kcp.conv
+    }
+
+    pub(crate) fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.wake.set(wake);
+    }
+
+    pub(crate) fn defer_new_data(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.kcp.defer_new_data();
+    }
+
+    pub(crate) fn flush_data_budget(&self, budget: usize, output: &mut dyn FnMut(Vec<u8>)) {
+        let mut state = self.state.lock().unwrap();
+        if state.closed {
+            return;
+        }
+        let now = self.now_ms();
+        state.kcp.flush_data_budget(budget, now, output);
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -884,10 +1006,15 @@ impl KcpConn {
                     state.kcp.send(&chunk[..size]);
                     chunk = &chunk[size..];
                 }
+                let deferred = state.kcp.defer_new_data;
                 let now = self.now_ms();
                 let mut output = |buf: Vec<u8>| self.emit(buf);
                 state.kcp.flush(false, now, &mut output);
                 self.cv.notify_all();
+                drop(state);
+                if deferred && let Some(wake) = self.wake.get() {
+                    wake();
+                }
                 return Ok(data.len());
             }
             state = self.cv.wait(state).unwrap();
@@ -911,6 +1038,7 @@ pub(crate) struct KcpListener {
     cv: Condvar,
     mtu: usize,
     closed: AtomicBool,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl KcpListener {
@@ -923,6 +1051,30 @@ impl KcpListener {
             cv: Condvar::new(),
             mtu,
             closed: AtomicBool::new(false),
+            wake: None,
+        }
+    }
+
+    pub(crate) fn set_wake(&mut self, wake: impl Fn() + Send + Sync + 'static) {
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
+        self.wake = Some(wake);
+    }
+
+    pub(crate) fn flush_data(
+        &self,
+        remote: [u8; 8],
+        budget: usize,
+        output: &mut dyn FnMut(Vec<u8>),
+    ) {
+        let conn = {
+            let state = self.state.lock().unwrap();
+            state
+                .sessions
+                .get(&remote)
+                .map(|session| Arc::clone(&session.conn))
+        };
+        if let Some(conn) = conn {
+            conn.flush_data_budget(budget, output);
         }
     }
 
@@ -980,6 +1132,10 @@ impl KcpListener {
             return;
         }
         let conn = KcpConn::new(conv, self.mtu, sink(conv));
+        conn.defer_new_data();
+        if let Some(wake) = &self.wake {
+            conn.set_wake(Arc::clone(wake));
+        }
         conn.input(data);
         state.sessions.insert(
             remote,
@@ -1061,6 +1217,168 @@ mod tests {
         kcp.input(&incoming, true, false, 0, &mut |_| {});
         assert!(std::ptr::eq(kcp.rcv_queue[0].data.as_ptr(), recv_ptr));
         assert_eq!(kcp.rcv_queue[0].data.capacity(), recv_capacity);
+    }
+
+    fn packet_data(packet: &[u8]) -> &[u8] {
+        let length = u32::from_le_bytes([packet[20], packet[21], packet[22], packet[23]]) as usize;
+        assert_eq!(packet.len(), OVERHEAD + length);
+        &packet[OVERHEAD..]
+    }
+
+    #[test]
+    fn deferred_data_packs_into_reply_budget_within_safe_mtu() {
+        let mut kcp = Kcp::new(7);
+        kcp.stream = 1;
+        kcp.no_delay(0, 0, 0, 1);
+        kcp.wnd_size(64, 64);
+        assert_eq!(kcp.set_mtu(932), 0);
+        kcp.defer_new_data();
+        let data: Vec<u8> = (0..2000).map(|i| (i % 251) as u8).collect();
+        assert_eq!(kcp.send(&data), 0);
+        assert_eq!(
+            kcp.snd_queue
+                .iter()
+                .map(|segment| segment.data.len())
+                .collect::<Vec<_>>(),
+            vec![908, 908, 184]
+        );
+
+        let mut normal = Vec::new();
+        kcp.flush(false, 0, &mut |packet| normal.push(packet));
+        assert!(normal.is_empty());
+        assert_eq!(kcp.snd_nxt, 0);
+
+        let mut packets = Vec::new();
+        kcp.flush_data_budget(1144, 0, &mut |packet| packets.push(packet));
+        assert_eq!(packets.len(), 2);
+        assert_eq!(packets[0].len(), 932);
+        assert_eq!(packets[1].len(), 208);
+        assert_eq!(
+            packets.iter().map(|packet| packet.len() + 2).sum::<usize>(),
+            1144
+        );
+        assert!(packets.iter().all(|packet| packet.len() <= 932));
+        let mut delivered = Vec::new();
+        for packet in &packets {
+            delivered.extend_from_slice(packet_data(packet));
+        }
+        assert_eq!(delivered.as_slice(), &data[..1092]);
+        assert_eq!(kcp.snd_nxt, 2);
+        assert_eq!(
+            kcp.snd_buf
+                .iter()
+                .map(|segment| segment.data.len())
+                .collect::<Vec<_>>(),
+            vec![908, 184]
+        );
+        assert_eq!(
+            kcp.snd_queue
+                .iter()
+                .map(|segment| segment.data.len())
+                .sum::<usize>(),
+            908
+        );
+
+        let mut packets = Vec::new();
+        kcp.flush_data_budget(1144, 1, &mut |packet| packets.push(packet));
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].len(), 932);
+        delivered.extend_from_slice(packet_data(&packets[0]));
+        assert_eq!(delivered, data);
+        assert_eq!(kcp.snd_nxt, 3);
+        assert!(kcp.snd_queue.is_empty());
+
+        let mut resent = Vec::new();
+        kcp.flush(false, 200, &mut |packet| resent.push(packet));
+        assert!(!resent.is_empty());
+        assert!(resent.iter().all(|packet| packet.len() <= 932));
+    }
+
+    #[test]
+    fn deferred_window_limits_new_segments() {
+        let mut kcp = Kcp::new(7);
+        kcp.stream = 1;
+        kcp.no_delay(0, 0, 0, 1);
+        kcp.wnd_size(1, 1);
+        kcp.rmt_wnd = 1;
+        assert_eq!(kcp.set_mtu(932), 0);
+        kcp.defer_new_data();
+        let data = vec![b'x'; 1500];
+        assert_eq!(kcp.send(&data), 0);
+
+        let mut packets = Vec::new();
+        kcp.flush_data_budget(1200, 0, &mut |packet| packets.push(packet));
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].len(), 932);
+        assert_eq!(kcp.snd_nxt, 1);
+        assert!(!kcp.snd_queue.is_empty());
+    }
+
+    #[test]
+    fn deferred_write_wakes_and_waits_for_budgeted_flush() {
+        let packets = Arc::new(Mutex::new(Vec::new()));
+        let sink_packets = Arc::clone(&packets);
+        let conn = KcpConn::new(
+            7,
+            932,
+            Arc::new(move |data| sink_packets.lock().unwrap().push(data)),
+        );
+        conn.defer_new_data();
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wake_count = Arc::clone(&wakes);
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            wake_count.fetch_add(1, Ordering::AcqRel);
+        });
+        conn.set_wake(wake);
+        let data: Vec<u8> = (0..2000).map(|i| (i % 251) as u8).collect();
+        conn.write_some(&data).unwrap();
+        assert!(packets.lock().unwrap().is_empty());
+        assert_eq!(wakes.load(Ordering::Acquire), 1);
+
+        conn.flush_data_budget(1200, &mut |packet| packets.lock().unwrap().push(packet));
+        conn.flush_data_budget(1200, &mut |packet| packets.lock().unwrap().push(packet));
+        let packets = packets.lock().unwrap();
+        assert!(packets.iter().all(|packet| packet.len() <= 932));
+        let delivered: Vec<u8> = packets
+            .iter()
+            .flat_map(|packet| packet_data(packet).iter().copied())
+            .collect();
+        assert_eq!(delivered, data);
+        drop(packets);
+        conn.close();
+    }
+
+    #[test]
+    fn listener_flushes_deferred_data_for_its_session() {
+        let mut listener = KcpListener::new(932);
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wake_count = Arc::clone(&wakes);
+        listener.set_wake(move || {
+            wake_count.fetch_add(1, Ordering::AcqRel);
+        });
+        let remote = [9u8; 8];
+        let mut incoming = push(7, 0, b"request");
+        incoming[6..8].copy_from_slice(&64u16.to_le_bytes());
+        let sink_packets = Arc::new(Mutex::new(Vec::new()));
+        let sink_sink = Arc::clone(&sink_packets);
+        listener.input(&incoming, remote, move |_| {
+            let sink_packets = Arc::clone(&sink_sink);
+            Arc::new(move |data| sink_packets.lock().unwrap().push(data))
+        });
+        let conn = listener.accept().unwrap();
+        let data = vec![b'z'; 500];
+        conn.write_some(&data).unwrap();
+        assert_eq!(wakes.load(Ordering::Acquire), 1);
+
+        let mut packets = Vec::new();
+        listener.flush_data(remote, 934, &mut |packet| packets.push(packet));
+        assert_eq!(packets.len(), 1);
+        assert!(packets[0].len() <= 932);
+        assert_eq!(packet_data(&packets[0]), data.as_slice());
+        let mut none = Vec::new();
+        listener.flush_data([8u8; 8], 934, &mut |packet| none.push(packet));
+        assert!(none.is_empty());
+        listener.close();
     }
 
     #[test]

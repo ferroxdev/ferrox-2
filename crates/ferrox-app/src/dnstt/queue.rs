@@ -113,16 +113,16 @@ impl QueuePacketConn {
         remote.outgoing.pop_front()
     }
 
-    pub(crate) fn stash(&self, client: ClientId, packet: Vec<u8>) -> bool {
+    pub(crate) fn stash(&self, client: ClientId, packet: Vec<u8>) -> Option<Vec<u8>> {
         let now = Instant::now();
         let mut state = self.state.lock().unwrap();
         let remote = self.entry(&mut state, client, now);
         remote.last_seen = now;
         if remote.stash.is_none() {
             remote.stash = Some(packet);
-            true
+            None
         } else {
-            false
+            Some(packet)
         }
     }
 
