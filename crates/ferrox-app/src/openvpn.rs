@@ -1060,6 +1060,7 @@ fn run_tunnel(
     let mut last_received = Instant::now();
     let mut outbound = Vec::new();
     let mut inbound = Vec::new();
+    let mut pending = VecDeque::new();
     loop {
         if stop.load(Ordering::Relaxed) {
             return Ok(());
@@ -1070,6 +1071,7 @@ fn run_tunnel(
                 "openvpn ping-restart expired",
             ));
         }
+        drain_packets(&mut pending, &tunnel.packets, tunnel.wake.as_deref());
         let identity_compression = compression.is_identity();
         outbound.clear();
         for _ in 0..64 {
@@ -1123,14 +1125,35 @@ fn run_tunnel(
                 &mut data,
                 compression,
                 fragments,
-                &tunnel.packets,
-                tunnel.wake.as_deref(),
+                &mut pending,
                 shared,
                 stop,
             );
             if stop.load(Ordering::Relaxed) {
                 return Ok(());
             }
+        }
+        drain_packets(&mut pending, &tunnel.packets, tunnel.wake.as_deref());
+    }
+}
+
+fn drain_packets(
+    pending: &mut VecDeque<Packet>,
+    packets: &SyncSender<Packet>,
+    wake: Option<&Wake>,
+) {
+    while let Some(packet) = pending.pop_front() {
+        match packets.try_send(packet) {
+            Ok(()) => {
+                if let Some(wake) = wake {
+                    wake.post();
+                }
+            }
+            Err(mpsc::TrySendError::Full(packet)) => {
+                pending.push_front(packet);
+                break;
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {}
         }
     }
 }
@@ -1141,8 +1164,7 @@ fn process_inbound(
     data: &mut DataChannel,
     compression: DataCompression,
     fragments: &mut Option<FragmentReassembler>,
-    packets: &SyncSender<Packet>,
-    wake: Option<&Wake>,
+    pending: &mut VecDeque<Packet>,
     shared: &Arc<Mutex<RawQueues>>,
     stop: &AtomicBool,
 ) {
@@ -1166,7 +1188,7 @@ fn process_inbound(
             Ok(Some(reassembled)) => {
                 buffer = reassembled;
                 let offset = 0usize;
-                return finish_inbound(buffer, offset, data, packets, wake, shared, stop);
+                return finish_inbound(buffer, offset, data, pending, shared, stop);
             }
             Ok(None) => return,
             Err(error) => {
@@ -1175,15 +1197,14 @@ fn process_inbound(
             }
         }
     }
-    finish_inbound(buffer, offset, data, packets, wake, shared, stop);
+    finish_inbound(buffer, offset, data, pending, shared, stop);
 }
 
 fn finish_inbound(
     buffer: Vec<u8>,
     offset: usize,
     data: &mut DataChannel,
-    packets: &SyncSender<Packet>,
-    wake: Option<&Wake>,
+    pending: &mut VecDeque<Packet>,
     shared: &Arc<Mutex<RawQueues>>,
     stop: &AtomicBool,
 ) {
@@ -1206,17 +1227,11 @@ fn finish_inbound(
         }
         return;
     }
-    if packets
-        .send(Packet {
-            peer: [0u8; 32],
-            bytes: Buf::Vec(buffer),
-            at: offset,
-        })
-        .is_ok()
-        && let Some(wake) = wake
-    {
-        wake.post();
-    }
+    pending.push_back(Packet {
+        peer: [0u8; 32],
+        bytes: Buf::Vec(buffer),
+        at: offset,
+    });
 }
 
 impl OpenVpnClientConfig {
