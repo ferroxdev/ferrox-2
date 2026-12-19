@@ -166,8 +166,8 @@ impl SlipstreamServer {
             if !fresh.is_empty() {
                 let target = self.target.clone();
                 for id in fresh {
-                    let stream = dial(&target)
-                        .filter(|stream| stream.set_nonblocking(true).is_ok());
+                    let stream =
+                        dial(&target).filter(|stream| stream.set_nonblocking(true).is_ok());
                     match stream {
                         Some(stream) => {
                             conn.bridges.insert(id, Bridge::new(stream));
