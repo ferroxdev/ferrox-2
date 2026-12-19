@@ -1896,7 +1896,7 @@ impl ShadowTlsOut {
         proxy::resolve_outbound(&self.address, self.port)
     }
 
-    pub(crate) fn can_stream(&self) -> bool {
+    pub(crate) fn can_stream() -> bool {
         true
     }
 
