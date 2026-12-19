@@ -96,10 +96,9 @@ android {
 val buildEngine = tasks.register<Exec>("buildEngine") {
     val script = rootProject.projectDir.resolve("../android/scripts/build-engine.sh").canonicalFile
     commandLine("sh", script.absolutePath, if (releaseRequested) "release" else "debug")
-    environment(
-        "ANDROID_NDK_HOME",
-        androidComponents.sdkComponents.ndkDirectory.get().asFile.absolutePath,
-    )
+    // No ANDROID_NDK_HOME override here: sdkComponents throws at configuration time when the
+    // NDK lives outside the SDK dir (CI sets the env var), so the script's env/local.properties
+    // fallback chain owns discovery.
     val repoRoot = rootProject.projectDir.parentFile.parentFile
     inputs.files(
         fileTree(repoRoot) {
