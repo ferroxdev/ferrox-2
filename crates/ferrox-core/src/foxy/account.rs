@@ -56,6 +56,7 @@ const SESSION_TOKEN: &[u8] = b"identity.mozilla.com/picl/v1/sessionToken";
 
 /// HKDF-SHA256 extract: one HMAC, because that is all it is.
 #[must_use]
+#[inline]
 pub fn hkdf_extract(ikm: &[u8], salt: &[u8]) -> [u8; 32] {
     let key = hmac::Key::new(hmac::HMAC_SHA256, salt);
     let tag = hmac::sign(&key, ikm);
@@ -66,6 +67,7 @@ pub fn hkdf_extract(ikm: &[u8], salt: &[u8]) -> [u8; 32] {
 
 /// Hawk credentials from a session token: the id is the expansion's first half in hex, the MAC key its second half.
 #[must_use]
+#[inline]
 pub fn hawk_credentials(session_token: &str) -> Option<(String, [u8; HAWK_KEY_LEN])> {
     let bytes = session_token.as_bytes();
     if bytes.len() / 2 > 64 {
@@ -85,6 +87,7 @@ pub fn hawk_credentials(session_token: &str) -> Option<(String, [u8; HAWK_KEY_LE
     hawk_credentials_from(raw)
 }
 
+#[inline]
 fn hawk_credentials_from(raw: &[u8]) -> Option<(String, [u8; HAWK_KEY_LEN])> {
     if raw.len() < 32 {
         return None;
@@ -147,6 +150,7 @@ macro_rules! hkdf_tag {
 
 /// HKDF-SHA256 expand: one HMAC per output block, chained.
 #[must_use]
+#[inline]
 pub fn hkdf_expand(prk: &[u8], info: &[u8], want: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(want);
     let key = hmac::Key::new(hmac::HMAC_SHA256, prk);
@@ -166,6 +170,7 @@ pub fn hkdf_expand(prk: &[u8], info: &[u8], want: usize) -> Vec<u8> {
     out
 }
 
+#[inline]
 fn hkdf_expand_array<const N: usize>(prk: &[u8], info: &[u8]) -> [u8; N] {
     let mut out = std::mem::MaybeUninit::<[u8; N]>::uninit();
     let ptr = out.as_mut_ptr().cast::<u8>();
@@ -558,6 +563,7 @@ pub fn body(fields: &[(&str, &str)]) -> Vec<u8> {
 
 /// Escapes one value into a JSON string body, without the quotes, under the same rules the app's writer uses.
 #[must_use]
+#[inline]
 pub fn escape_json(value: &str) -> String {
     if !needs_escape(value) {
         return value.to_owned();
@@ -614,6 +620,7 @@ fn escaped_len(value: &str) -> Option<usize> {
 }
 
 /// The escaped value written into an output that is already building JSON.
+#[inline]
 pub fn escape_json_into(value: &str, out: &mut String) {
     if !needs_escape(value) {
         out.push_str(value);
