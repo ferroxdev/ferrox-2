@@ -120,7 +120,7 @@ pub(super) struct Engine {
     srtt: Option<Duration>,
     rttvar: Duration,
     path_response: Option<[u8; 8]>,
-    ping_pending: bool,
+    poll_pending: bool,
     send_handshake_done: bool,
     discard_handshake: bool,
     ready: bool,
@@ -218,7 +218,7 @@ impl Engine {
             srtt: None,
             rttvar: Duration::ZERO,
             path_response: None,
-            ping_pending: false,
+            poll_pending: false,
             send_handshake_done: false,
             discard_handshake: false,
             ready: false,
@@ -415,8 +415,8 @@ impl Engine {
         }
     }
 
-    pub(super) fn queue_ping(&mut self) {
-        self.ping_pending = true;
+    pub(super) fn queue_poll(&mut self) {
+        self.poll_pending = true;
     }
 
     pub(super) fn flush(&mut self, now: Instant) -> Res<Vec<Vec<u8>>> {
@@ -457,7 +457,7 @@ impl Engine {
                 self.emit(space, frame, now, &mut out)?;
             }
         }
-        if !self.ready && self.ping_pending {
+        if !self.ready && self.poll_pending {
             let space = if self.keys[HANDSHAKE].is_some() {
                 HANDSHAKE
             } else if self.keys[INITIAL].is_some() {
@@ -468,7 +468,7 @@ impl Engine {
             if out.is_empty() {
                 self.emit(space, vec![0x01], now, &mut out)?;
             }
-            self.ping_pending = false;
+            self.poll_pending = false;
         }
         if self.keys[ONE_RTT].is_none() {
             return Ok(out);
@@ -491,10 +491,10 @@ impl Engine {
             if self.ready {
                 if self.append_stream(&mut frames, max_plain) {
                     data_sent = true;
-                    self.ping_pending = false;
-                } else if self.ping_pending && frames.len() < max_plain {
-                    frames.push(0x01);
-                    self.ping_pending = false;
+                    self.poll_pending = false;
+                } else if self.poll_pending && frames.len() < max_plain {
+                    frames.push(0x20);
+                    self.poll_pending = false;
                     data_sent = true;
                 }
             }

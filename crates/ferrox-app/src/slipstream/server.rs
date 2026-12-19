@@ -165,8 +165,10 @@ impl SlipstreamServer {
                 }
             }
             pump_conn(conn);
-            let packets = conn.engine.flush(Instant::now()).unwrap_or_default();
-            enqueue_packets(&mut conn.pending, packets);
+            if conn.pending.is_empty() {
+                let packets = conn.engine.flush(Instant::now()).unwrap_or_default();
+                enqueue_packets(&mut conn.pending, packets);
+            }
             conn.pending.pop_front()
         } else {
             None
@@ -242,6 +244,9 @@ impl SlipstreamServer {
                 continue;
             };
             pump_conn(conn);
+            if !conn.pending.is_empty() {
+                continue;
+            }
             match conn.engine.flush(now) {
                 Ok(flushed) => enqueue_packets(&mut conn.pending, flushed),
                 Err(_) => failed.push(index),

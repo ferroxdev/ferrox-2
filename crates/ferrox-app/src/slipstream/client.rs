@@ -23,12 +23,15 @@ pub(crate) struct SlipstreamClient {
     txn: u16,
     pending: HashMap<u16, Instant>,
     last_send: Instant,
+    last_payload: Option<Instant>,
+    empty_polls: u8,
     wake: Arc<AtomicBool>,
 }
 
 const RECV_POLL: Duration = Duration::from_millis(10);
 const IDLE_POLL: Duration = Duration::from_millis(50);
 const PENDING_TIMEOUT: Duration = Duration::from_secs(4);
+const EMPTY_RETRY_WINDOW: Duration = Duration::from_millis(10);
 const MAX_PENDING: usize = 256;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const IO_TIMEOUT: Duration = Duration::from_secs(60);
@@ -71,6 +74,8 @@ impl SlipstreamClient {
             txn: u16::from_be_bytes(crate::psiphon_ssh::random::<2>()),
             pending: HashMap::new(),
             last_send: Instant::now(),
+            last_payload: None,
+            empty_polls: 0,
             wake: Arc::new(AtomicBool::new(false)),
         };
         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
@@ -190,16 +195,17 @@ impl SlipstreamClient {
         })
     }
 
-    fn emit(&mut self) -> Res<()> {
+    fn emit(&mut self) -> Res<usize> {
         let now = Instant::now();
         let packets = self.engine.flush(now)?;
+        let sent = packets.len();
         for packet in packets {
             let txn = self.txn;
             self.txn = self.txn.wrapping_add(1);
             let query = dns::append_query(txn, &packet, &self.zone)?;
             self.emit_query(txn, &query)?;
         }
-        Ok(())
+        Ok(sent)
     }
 
     fn emit_query(&mut self, txn: u16, query: &[u8]) -> Res<()> {
@@ -233,7 +239,8 @@ impl SlipstreamClient {
         self.emit()?;
         let now = Instant::now();
         if self.pending.is_empty() && now.saturating_duration_since(self.last_send) >= IDLE_POLL {
-            self.engine.queue_ping();
+            self.engine.queue_poll();
+            self.empty_polls = 0;
             self.last_send = now;
             self.emit()?;
         }
@@ -253,9 +260,28 @@ impl SlipstreamClient {
             Ok((count, from)) if from == self.resolver && count >= 2 => {
                 let txn = u16::from_be_bytes([buf[0], buf[1]]);
                 let expected = self.pending.remove(&txn).is_some();
-                if expected && let Some(payload) = dns::parse_response(&buf[..count], txn) {
+                let payload = if expected {
+                    dns::parse_response(&buf[..count], txn)
+                } else {
+                    None
+                };
+                if let Some(payload) = payload {
+                    self.last_payload = Some(Instant::now());
+                    self.empty_polls = 0;
                     self.engine.receive(&payload, Instant::now())?;
+                    if self.emit()? == 0 {
+                        self.engine.queue_poll();
+                        self.emit()?;
+                    }
+                } else if expected
+                    && self.empty_polls < 2
+                    && self.last_payload.is_some_and(|at| at.elapsed() < EMPTY_RETRY_WINDOW)
+                {
+                    self.empty_polls += 1;
+                    self.engine.queue_poll();
                     self.emit()?;
+                } else if expected {
+                    self.empty_polls = 0;
                 }
             }
             Ok(_) => {}
