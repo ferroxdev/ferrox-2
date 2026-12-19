@@ -535,11 +535,15 @@ impl CodecStream {
         writer.batch.pending()
     }
 
-    /// Relay a record straight from the frame where one can decode in place; v1 and v2 take the
-    /// generic pump over their own decoded stream.
-    pub(crate) fn pump_to(&self, mut to: &Connection) -> usize {
+    /// Relay a v3 record straight from the frame, so the dialerProxy read leg does not copy each
+    /// payload through the relay window; this is the same `pump_to` the inbound already serves.
+    /// v1 and v2 keep the relay's copy, so their every read stays byte-for-byte the old loop.
+    pub(crate) fn pump_to(&self, mut to: &Connection) -> Option<usize> {
         let mut reader = self.reader.lock().unwrap_or_else(PoisonError::into_inner);
-        reader.pump_to(&mut to)
+        if reader.version != Version::V3 {
+            return None;
+        }
+        Some(reader.pump_to(&mut to))
     }
 
     /// Report the decoded bytes a following read would return, so an inbound sniffing its first
@@ -1135,7 +1139,11 @@ impl WriteBatch {
     ) -> io::Result<()> {
         let mut at = 0usize;
         let mut count = 0usize;
-        let limit = if version == Version::V3 { WRITE_BATCH } else { 1 };
+        let limit = if version == Version::V3 {
+            WRITE_BATCH
+        } else {
+            1
+        };
         while at < data.len() && count < limit {
             let take = (data.len() - at).min(MAX_PLAIN);
             let Some(framing) = encode_record(version, write, v2_sum, &data[at..at + take])? else {

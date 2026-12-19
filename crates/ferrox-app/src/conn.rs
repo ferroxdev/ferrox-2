@@ -2120,7 +2120,7 @@ impl Connection {
     /// charged the same payload it would have counted through `read`.
     pub(crate) fn codec_pump_to(&self, to: &Connection) -> Option<usize> {
         match self {
-            Connection::Codec { codec, .. } => Some(codec.pump_to(to)),
+            Connection::Codec { codec, .. } => codec.pump_to(to),
             Connection::Metered(metered) => {
                 let moved = metered.inner.codec_pump_to(to)?;
                 metered.meter.read(moved);
