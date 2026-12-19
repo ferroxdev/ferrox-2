@@ -158,7 +158,7 @@ fn hkdf_expand_array<const N: usize>(prk: &[u8], info: &[u8]) -> [u8; N] {
     unsafe { out.assume_init() }
 }
 
-#[inline(always)]
+#[inline]
 fn hkdf_tag(key: &hmac::Key, chained: bool, previous: &mut [u8; 32], info: &[u8], index: u8) {
     let needed = info.len() + 1;
     if needed + 32 <= 96 {
@@ -179,14 +179,26 @@ fn hkdf_tag(key: &hmac::Key, chained: bool, previous: &mut [u8; 32], info: &[u8]
             previous.copy_from_slice(hmac::sign(key, data).as_ref());
         }
     } else {
-        let mut block = Vec::with_capacity(32 + needed);
-        if chained {
-            block.extend_from_slice(previous);
-        }
-        block.extend_from_slice(info);
-        block.push(index);
-        previous.copy_from_slice(hmac::sign(key, &block).as_ref());
+        hkdf_tag_heap(key, chained, previous, info, index, needed);
     }
+}
+
+#[cold]
+fn hkdf_tag_heap(
+    key: &hmac::Key,
+    chained: bool,
+    previous: &mut [u8; 32],
+    info: &[u8],
+    index: u8,
+    needed: usize,
+) {
+    let mut block = Vec::with_capacity(32 + needed);
+    if chained {
+        block.extend_from_slice(previous);
+    }
+    block.extend_from_slice(info);
+    block.push(index);
+    previous.copy_from_slice(hmac::sign(key, &block).as_ref());
 }
 
 /// The Hawk header: `body` hashes under a fixed prefix into it only when there is a body — a hash field versus none, the difference the two grants rely on.
@@ -615,19 +627,47 @@ fn escape_into(value: &str, out: &mut String) {
 }
 
 fn escape_chars(value: &str, out: &mut String) {
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{00}'..='\u{1f}' => {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = value.as_bytes();
+    let mut start = 0usize;
+    for (at, &byte) in bytes.iter().enumerate() {
+        let escaped = match byte {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0..=0x1f => {
+                if at > start {
+                    if at - start == 1 {
+                        out.push(char::from(bytes[start]));
+                    } else {
+                        out.push_str(&value[start..at]);
+                    }
+                }
                 out.push_str("\\u00");
-                out.push(char::from_digit(ch as u32 >> 4, 16).unwrap_or('0'));
-                out.push(char::from_digit(ch as u32 & 0x0f, 16).unwrap_or('0'));
+                out.push(char::from(HEX[usize::from(byte >> 4)]));
+                out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+                start = at + 1;
+                continue;
             }
-            _ => out.push(ch),
+            _ => continue,
+        };
+        if at > start {
+            if at - start == 1 {
+                out.push(char::from(bytes[start]));
+            } else {
+                out.push_str(&value[start..at]);
+            }
+        }
+        out.push_str(escaped);
+        start = at + 1;
+    }
+    if bytes.len() > start {
+        if bytes.len() - start == 1 {
+            out.push(char::from(bytes[start]));
+        } else {
+            out.push_str(&value[start..]);
         }
     }
 }
