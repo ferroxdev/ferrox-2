@@ -800,7 +800,7 @@ fn combo(options: &[&str], active: usize) -> ComboBoxText {
     combo
 }
 
-const PROTOCOLS: [Protocol; 16] = [
+const PROTOCOLS: [Protocol; 18] = [
     Protocol::Vless,
     Protocol::Vmess,
     Protocol::Trojan,
@@ -817,6 +817,8 @@ const PROTOCOLS: [Protocol; 16] = [
     Protocol::Ssh,
     Protocol::Socks,
     Protocol::Http,
+    Protocol::OpenVpn,
+    Protocol::OpenConnect,
 ];
 
 fn protocol_index(protocol: Protocol) -> u32 {
@@ -3310,6 +3312,39 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
             .map_or_else(String::new, |fields| fields.param("security").to_owned()),
     );
     security_entry.set_placeholder_text(Some("tls, reality, none"));
+    // Tunnel protocols carry a raw outbound: prefill the generic fields from it (server name / network / data ciphers / auth digest for OpenVPN).
+    let openvpn_form = if protocol == Protocol::OpenVpn {
+        existing
+            .as_ref()
+            .and_then(|profile| profile.raw.as_deref())
+            .and_then(ferrox_client::config::openvpn_form_from_raw)
+    } else {
+        None
+    };
+    let openconnect_form = if protocol == Protocol::OpenConnect {
+        existing
+            .as_ref()
+            .and_then(|profile| profile.raw.as_deref())
+            .and_then(ferrox_client::config::openconnect_form_from_raw)
+    } else {
+        None
+    };
+    if let Some(form) = &openvpn_form {
+        userinfo_entry.set_text(&ferrox_client::config::join_user_pass(
+            &form.username,
+            &form.password,
+        ));
+        sni_entry.set_text(&form.server_name);
+        transport_entry.set_text(&form.network);
+        path_entry.set_text(&form.data_ciphers);
+        security_entry.set_text(&form.auth);
+    }
+    if let Some(form) = &openconnect_form {
+        userinfo_entry.set_text(&ferrox_client::config::join_user_pass(
+            &form.username,
+            &form.password,
+        ));
+    }
     let ssh_box = GtkBox::new(Orientation::Vertical, 8);
     let private_key_view = TextView::new();
     private_key_view.buffer().set_text(
@@ -3350,10 +3385,68 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
     }));
     ssh_box.append(&labeled_row("Client version", &client_version_entry));
     ssh_box.set_visible(protocol == Protocol::Ssh);
+    let openvpn_box = GtkBox::new(Orientation::Vertical, 8);
+    let ca_view = TextView::new();
+    ca_view.buffer().set_text(
+        &openvpn_form
+            .as_ref()
+            .map_or_else(String::new, |form| form.ca_cert.clone()),
+    );
+    ca_view.set_wrap_mode(gtk4::WrapMode::Char);
+    let ca_scroll = ScrolledWindow::new();
+    ca_scroll.set_child(Some(&ca_view));
+    ca_scroll.set_min_content_height(96);
+    openvpn_box.append(&labeled_row("CA certificate (PEM)", &ca_scroll));
+    let auth_key_path_entry = Entry::new();
+    auth_key_path_entry.set_text(
+        &openvpn_form
+            .as_ref()
+            .map_or_else(String::new, |form| form.auth_key_path.clone()),
+    );
+    auth_key_path_entry.set_placeholder_text(Some("/path/to/tls-auth.key"));
+    openvpn_box.append(&labeled_row("TLS-auth key path", &auth_key_path_entry));
+    let auth_direction_entry = Entry::new();
+    auth_direction_entry.set_text(
+        &openvpn_form
+            .as_ref()
+            .map_or_else(String::new, |form| form.auth_direction.clone()),
+    );
+    auth_direction_entry.set_placeholder_text(Some("client / server"));
+    openvpn_box.append(&labeled_row("TLS-auth direction", &auth_direction_entry));
+    let auth_key_entry = Entry::new();
+    auth_key_entry.set_text(
+        &openvpn_form
+            .as_ref()
+            .map_or_else(String::new, |form| form.auth_key.clone()),
+    );
+    openvpn_box.append(&labeled_row("TLS-auth key (inline)", &auth_key_entry));
+    openvpn_box.set_visible(protocol == Protocol::OpenVpn);
+    let openconnect_box = GtkBox::new(Orientation::Vertical, 8);
+    let auth_group_entry = Entry::new();
+    auth_group_entry.set_text(
+        &openconnect_form
+            .as_ref()
+            .map_or_else(String::new, |form| form.auth_group.clone()),
+    );
+    openconnect_box.append(&labeled_row("Auth group", &auth_group_entry));
+    let cookie_entry = Entry::new();
+    cookie_entry.set_text(
+        &openconnect_form
+            .as_ref()
+            .map_or_else(String::new, |form| form.cookie.clone()),
+    );
+    cookie_entry.set_visibility(false);
+    openconnect_box.append(&labeled_row("Cookie", &cookie_entry));
+    openconnect_box.set_visible(protocol == Protocol::OpenConnect);
     {
         let ssh_box = ssh_box.clone();
+        let openvpn_box = openvpn_box.clone();
+        let openconnect_box = openconnect_box.clone();
         protocol_combo.connect_changed(move |combo| {
-            ssh_box.set_visible(protocol_at(combo.active().unwrap_or(0)) == Protocol::Ssh);
+            let selected = protocol_at(combo.active().unwrap_or(0));
+            ssh_box.set_visible(selected == Protocol::Ssh);
+            openvpn_box.set_visible(selected == Protocol::OpenVpn);
+            openconnect_box.set_visible(selected == Protocol::OpenConnect);
         });
     }
     let enabled_sw = Switch::new();
@@ -3371,6 +3464,8 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
     content.append(&labeled_row("Path", &path_entry));
     content.append(&labeled_row("Security", &security_entry));
     content.append(&ssh_box);
+    content.append(&openvpn_box);
+    content.append(&openconnect_box);
     let enabled_row = GtkBox::new(Orientation::Horizontal, 8);
     enabled_row.append(&Label::new(Some("Enabled")));
     enabled_row.append(&enabled_sw);
@@ -3407,12 +3502,87 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
         let host_key_entry = host_key_entry.clone();
         let host_key_algorithms_entry = host_key_algorithms_entry.clone();
         let client_version_entry = client_version_entry.clone();
+        let ca_view = ca_view.clone();
+        let auth_key_path_entry = auth_key_path_entry.clone();
+        let auth_direction_entry = auth_direction_entry.clone();
+        let auth_key_entry = auth_key_entry.clone();
+        let auth_group_entry = auth_group_entry.clone();
         let enabled_sw = enabled_sw.clone();
         let existing = existing.clone();
         save.connect_clicked(move |_| {
             let protocol = protocol_at(protocol_combo.active().unwrap_or(0));
             let new_name = name_entry.text().to_string();
             let new_enabled = enabled_sw.is_active();
+            if protocol == Protocol::OpenVpn || protocol == Protocol::OpenConnect {
+                if address_entry.text().trim().is_empty() {
+                    error_dialog(&window, "a server address is required");
+                    return;
+                }
+                let (username, password) =
+                    ferrox_client::config::split_user_pass(&userinfo_entry.text());
+                let raw = if protocol == Protocol::OpenVpn {
+                    let extra_servers = existing
+                        .as_ref()
+                        .and_then(|profile| profile.raw.as_deref())
+                        .and_then(ferrox_client::config::openvpn_form_from_raw)
+                        .map_or_else(Vec::new, |form| form.extra_servers);
+                    let buffer = ca_view.buffer();
+                    let ca = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
+                    ferrox_client::config::openvpn_outbound_json(
+                        &ferrox_client::config::OpenVpnForm {
+                            server: address_entry.text().trim().to_owned(),
+                            port: spin_value(&port_spin),
+                            network: transport_entry.text().trim().to_ascii_lowercase(),
+                            username,
+                            password,
+                            server_name: sni_entry.text().trim().to_owned(),
+                            ca_cert: ca.trim().to_owned(),
+                            auth_key: auth_key_entry.text().trim().to_owned(),
+                            auth_key_path: auth_key_path_entry.text().trim().to_owned(),
+                            auth_direction: auth_direction_entry.text().trim().to_ascii_lowercase(),
+                            data_ciphers: path_entry.text().trim().to_owned(),
+                            auth: security_entry.text().trim().to_owned(),
+                            extra_servers,
+                            ..ferrox_client::config::OpenVpnForm::default()
+                        },
+                    )
+                } else {
+                    let cookie = existing
+                        .as_ref()
+                        .and_then(|profile| profile.raw.as_deref())
+                        .and_then(ferrox_client::config::openconnect_form_from_raw)
+                        .map_or_else(String::new, |form| form.cookie);
+                    ferrox_client::config::openconnect_outbound_json(
+                        &ferrox_client::config::OpenConnectForm {
+                            server: address_entry.text().trim().to_owned(),
+                            username,
+                            password,
+                            auth_group: auth_group_entry.text().trim().to_owned(),
+                            cookie,
+                        },
+                    )
+                };
+                let is_new = existing.is_none();
+                let mut updated = existing
+                    .clone()
+                    .unwrap_or_else(|| Profile::new(new_name.clone(), protocol));
+                updated.name = new_name;
+                updated.protocol = protocol;
+                updated.address.clear();
+                updated.address.push_str(address_entry.text().trim());
+                updated.port = spin_value(&port_spin);
+                updated.link = None;
+                updated.raw = Some(raw);
+                updated.enabled = new_enabled;
+                let command = if is_new {
+                    Command::AddProfile(Box::new(updated))
+                } else {
+                    Command::UpdateProfile(Box::new(updated))
+                };
+                shared.borrow().send(command);
+                window.close();
+                return;
+            }
             if let Some(profile) = &existing
                 && profile.link.is_none()
                 && profile.raw.is_some()
