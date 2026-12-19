@@ -32,6 +32,8 @@ pub(crate) struct SlipstreamClient {
     empty_polls: u8,
     pipeline: u8,
     wake: Arc<AtomicBool>,
+    packet: Vec<u8>,
+    recv: Vec<u8>,
 }
 
 const RECV_POLL: Duration = Duration::from_millis(10);
@@ -85,6 +87,8 @@ impl SlipstreamClient {
             empty_polls: 0,
             pipeline: 0,
             wake: Arc::new(AtomicBool::new(false)),
+            packet: vec![0u8; 4096],
+            recv: Vec::new(),
         };
         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
         while !client.engine.is_ready() {
@@ -108,6 +112,7 @@ impl SlipstreamClient {
         }
         let id = self.engine.open_stream()?;
         self.pipeline = PIPELINE;
+        self.last_send = Instant::now();
         Ok(id)
     }
 
@@ -271,22 +276,18 @@ impl SlipstreamClient {
         self.socket
             .set_read_timeout(Some(wait))
             .map_err(io_string)?;
-        let mut buf = [0u8; 4096];
-        match self.socket.recv_from(&mut buf) {
+        match self.socket.recv_from(&mut self.packet) {
             Ok((count, from)) if from == self.resolver && count >= 2 => {
-                let txn = u16::from_be_bytes([buf[0], buf[1]]);
+                let txn = u16::from_be_bytes([self.packet[0], self.packet[1]]);
                 let pending = self.pending.remove(&txn);
                 let expected = pending.is_some();
                 let probed = pending.is_some_and(|pending| pending.probe);
-                let payload = if expected {
-                    dns::parse_response(&buf[..count], txn)
-                } else {
-                    None
-                };
-                if let Some(payload) = payload {
+                let payload = expected
+                    && dns::parse_response_into(&self.packet[..count], txn, &mut self.recv);
+                if payload {
                     self.last_payload = Some(Instant::now());
                     self.empty_polls = 0;
-                    self.engine.receive(&payload, Instant::now())?;
+                    self.engine.receive_mut(&mut self.recv, Instant::now())?;
                     if self.emit(false)? == 0 {
                         self.engine.queue_poll();
                         self.emit(true)?;

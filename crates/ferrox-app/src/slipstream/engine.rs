@@ -164,6 +164,7 @@ pub(super) struct Engine {
     discard_handshake: bool,
     ready: bool,
     stream_rr: u64,
+    ack_scratch: Vec<u8>,
 }
 
 impl Engine {
@@ -262,6 +263,7 @@ impl Engine {
             discard_handshake: false,
             ready: false,
             stream_rr: 0,
+            ack_scratch: Vec::new(),
         };
         engine.pump_tls()?;
         Ok(engine)
@@ -676,18 +678,17 @@ impl Engine {
             if fin {
                 kind |= 0x01;
             }
-            let mut frame = Vec::with_capacity(take + header_base + varint_len(take as u64));
-            frame.push(kind);
-            put_varint(&mut frame, id);
-            if send_offset > 0 {
-                put_varint(&mut frame, send_offset);
-            }
-            put_varint(&mut frame, take as u64);
             let Some(stream) = self.streams.get_mut(&id) else {
                 return false;
             };
             let start = stream.send_start;
-            frame.extend_from_slice(&stream.send[start..start + take]);
+            frames.push(kind);
+            put_varint(frames, id);
+            if send_offset > 0 {
+                put_varint(frames, send_offset);
+            }
+            put_varint(frames, take as u64);
+            frames.extend_from_slice(&stream.send[start..start + take]);
             stream.send_start += take;
             stream.send_offset += take as u64;
             if fin {
@@ -701,29 +702,26 @@ impl Engine {
             }
             self.sent_data += take as u64;
             self.stream_rr = id;
-            frames.extend_from_slice(&frame);
             true
         } else if send_len == 0 && fin_queued && !fin_sent && header_base < remaining {
             let mut kind = 0x08 | 0x02 | 0x01;
             if send_offset > 0 {
                 kind |= 0x04;
             }
-            let mut frame = Vec::with_capacity(header_base + 1);
-            frame.push(kind);
-            put_varint(&mut frame, id);
-            if send_offset > 0 {
-                put_varint(&mut frame, send_offset);
-            }
-            put_varint(&mut frame, 0);
             let Some(stream) = self.streams.get_mut(&id) else {
                 return false;
             };
+            frames.push(kind);
+            put_varint(frames, id);
+            if send_offset > 0 {
+                put_varint(frames, send_offset);
+            }
+            put_varint(frames, 0);
             stream.fin_sent = true;
             stream.write_closed = true;
             stream.send = Vec::new();
             stream.send_start = 0;
             self.stream_rr = id;
-            frames.extend_from_slice(&frame);
             true
         } else {
             false
@@ -781,23 +779,22 @@ impl Engine {
         if frames.len() > max_plain {
             return Err("slipstream: frame exceeds packet limit".to_owned());
         }
-        let mut plain = Vec::with_capacity(max_plain);
         let mut acked = false;
+        self.ack_scratch.clear();
         if self.ack_pending[space] {
-            let mut ack = Vec::new();
-            put_ack(&mut ack, &self.ack_seen[space]);
-            if !ack.is_empty() && ack.len() + frames.len() <= max_plain {
-                plain.extend_from_slice(&ack);
+            put_ack(&mut self.ack_scratch, &self.ack_seen[space]);
+            if !self.ack_scratch.is_empty() && self.ack_scratch.len() + frames.len() <= max_plain {
                 acked = true;
+            } else {
+                self.ack_scratch.clear();
             }
         }
-        plain.extend_from_slice(&frames);
-        if plain.is_empty() {
+        if frames.is_empty() && self.ack_scratch.is_empty() {
             return Ok(());
         }
         let pn = self.next_pn[space];
         self.next_pn[space] += 1;
-        let packet = self.seal(space, pn, &plain)?;
+        let packet = self.seal(space, pn, &frames, &self.ack_scratch)?;
         if acked {
             self.ack_pending[space] = false;
         }
@@ -845,11 +842,11 @@ impl Engine {
             .max(Duration::from_millis(150))
     }
 
-    fn seal(&self, space: usize, pn: u64, plain: &[u8]) -> Res<Vec<u8>> {
+    fn seal(&self, space: usize, pn: u64, frames: &[u8], ack: &[u8]) -> Res<Vec<u8>> {
         let keys = self
             .keys(space)
             .ok_or_else(|| "slipstream: packet keys unavailable".to_owned())?;
-        seal_packet(&keys.local, space, pn, plain, &self.dcid, &self.scid)
+        seal_packet(&keys.local, space, pn, frames, ack, &self.dcid, &self.scid)
     }
 
     pub(super) fn receive(&mut self, datagram: &[u8], now: Instant) -> Res<()> {
@@ -857,7 +854,7 @@ impl Engine {
         self.receive_mut(&mut buf, now)
     }
 
-    fn receive_mut(&mut self, datagram: &mut [u8], now: Instant) -> Res<()> {
+    pub(super) fn receive_mut(&mut self, datagram: &mut [u8], now: Instant) -> Res<()> {
         let mut offset = 0usize;
         while offset < datagram.len() {
             let first = datagram[offset];
@@ -1395,29 +1392,31 @@ fn put_ack(buf: &mut Vec<u8>, seen: &BTreeSet<u64>) {
     let Some(&largest) = iter.next() else {
         return;
     };
-    let mut ranges = Vec::new();
+    let mut ranges = [(0u64, 0u64); 32];
+    let mut range_count = 0usize;
     let mut high = largest;
     let mut low = largest;
     for &pn in iter {
         if pn + 1 == low {
             low = pn;
-        } else if ranges.len() >= 31 {
+        } else if range_count >= 31 {
             break;
         } else {
-            ranges.push((low, high));
+            ranges[range_count] = (low, high);
+            range_count += 1;
             low = pn;
             high = pn;
         }
     }
-    ranges.push((low, high));
-    let (_, first_high) = ranges[0];
-    let first_low = ranges[0].0;
+    ranges[range_count] = (low, high);
+    range_count += 1;
+    let (first_low, first_high) = ranges[0];
     buf.push(0x02);
     put_varint(buf, first_high);
     put_varint(buf, 0);
-    put_varint(buf, (ranges.len() - 1) as u64);
+    put_varint(buf, (range_count - 1) as u64);
     put_varint(buf, first_high - first_low);
-    for pair in ranges.windows(2) {
+    for pair in ranges[..range_count].windows(2) {
         let (previous_low, _) = pair[0];
         let (low, high) = pair[1];
         put_varint(buf, previous_low.saturating_sub(high).saturating_sub(2));
@@ -1429,15 +1428,16 @@ fn seal_packet(
     local: &DirectionalKeys,
     space: usize,
     pn: u64,
-    plain: &[u8],
+    frames: &[u8],
+    ack: &[u8],
     dcid: &[u8],
     scid: &[u8],
 ) -> Res<Vec<u8>> {
     let pn_len = 4usize;
     let mut padded = Vec::new();
-    let plain = if space == INITIAL {
+    let (plain_a, plain_b) = if space == INITIAL {
         let base = 1 + 4 + 1 + dcid.len() + 1 + scid.len() + 1 + 4 + 16;
-        let mut target = plain.len();
+        let mut target = frames.len() + ack.len();
         loop {
             let total = base + varint_len((pn_len + target + 16) as u64) + target;
             if total >= MIN_INITIAL_DATAGRAM {
@@ -1445,17 +1445,19 @@ fn seal_packet(
             }
             target += MIN_INITIAL_DATAGRAM - total;
         }
-        if target > plain.len() {
-            padded.extend_from_slice(plain);
+        if target > frames.len() + ack.len() {
+            padded.extend_from_slice(frames);
+            padded.extend_from_slice(ack);
             padded.resize(target, 0);
-            &padded[..]
+            (&padded[..], &[][..])
         } else {
-            plain
+            (frames, ack)
         }
     } else {
-        plain
+        (frames, ack)
     };
-    let mut packet = Vec::with_capacity(plain.len() + 64);
+    let plain_len = plain_a.len() + plain_b.len();
+    let mut packet = Vec::with_capacity(plain_len + 64);
     if space == ONE_RTT {
         packet.push(0x40 | (pn_len as u8 - 1));
         packet.extend_from_slice(dcid);
@@ -1474,12 +1476,13 @@ fn seal_packet(
         if packet_type == 0 {
             put_varint(&mut packet, 0);
         }
-        put_varint(&mut packet, (pn_len + plain.len() + 16) as u64);
+        put_varint(&mut packet, (pn_len + plain_len + 16) as u64);
     }
     let pn_offset = packet.len();
     packet.extend_from_slice(&(pn as u32).to_be_bytes());
     let header_len = packet.len();
-    packet.extend_from_slice(plain);
+    packet.extend_from_slice(plain_a);
+    packet.extend_from_slice(plain_b);
     let (header, body) = packet.split_at_mut(header_len);
     let tag = local
         .packet
