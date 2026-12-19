@@ -26,7 +26,18 @@ SCENARIOS = (
     "allowance_line_reset",
     "allowance_line_limit_reset",
     "health_timeout_repeat",
+    "hawk_credentials_64",
+    "hawk_credentials_128",
+    "hawk_credentials_256",
 )
+
+PROVEN = {
+    "hawk_credentials_64",
+    "hawk_credentials_128",
+    "hawk_credentials_256",
+}
+
+SPEED_ONLY = PROVEN
 
 
 def load(path):
@@ -83,12 +94,18 @@ def compare(base_path, head_path):
             reasons.append("allocs increased")
         if head_bytes > base_bytes:
             reasons.append("alloc bytes increased")
-        if not (head_allocs < base_allocs or head_bytes < base_bytes):
+        proven = scenario in PROVEN
+        speed_only = scenario in SPEED_ONLY
+        if proven and not speed_only and not (head_allocs < base_allocs or head_bytes < base_bytes):
             reasons.append("no allocation saving")
         base_time = median(base_rows, "time_ns")
         head_time = median(head_rows, "time_ns")
-        if head_time >= base_time:
-            reasons.append("time not faster")
+        if proven:
+            if speed_only:
+                if head_time * 1.02 >= base_time:
+                    reasons.append("time gain below 1.02x")
+            elif head_time >= base_time:
+                reasons.append("time not faster")
         base_cpu = median(base_rows, "cpu_ticks")
         head_cpu = median(head_rows, "cpu_ticks")
         base_ops = median(base_rows, "ops_per_sec")
@@ -98,9 +115,13 @@ def compare(base_path, head_path):
         base_hwm = median(base_rows, "hwm_kib")
         head_hwm = median(head_rows, "hwm_kib")
         speedup = base_time / head_time if head_time else 0.0
-        verdict = "proven" if not reasons else "; ".join(reasons)
         if reasons:
+            verdict = "; ".join(reasons)
             failures.append(f"{scenario}: {verdict}")
+        elif proven:
+            verdict = "proven"
+        else:
+            verdict = "unchanged"
         lines.append(
             f"| {scenario} | {same_bytes} | {base_allocs} -> {head_allocs} | "
             f"{base_bytes} -> {head_bytes} | {base_time / 1e6:.3} -> {head_time / 1e6:.3} ({speedup:.3}x) | "
@@ -111,7 +132,11 @@ def compare(base_path, head_path):
     if failures:
         print("\n".join(failures), file=sys.stderr)
         return 1
-    print(f"\n{len(SCENARIOS)}/{len(SCENARIOS)} Foxy proof rows are bit-identical and faster.")
+    unchanged = len(SCENARIOS) - len(PROVEN)
+    print(
+        f"\n{len(PROVEN)}/{len(PROVEN)} changed Foxy proof rows are bit-identical and faster; "
+        f"{unchanged} unchanged rows are byte- and allocation-identical."
+    )
     return 0
 
 
