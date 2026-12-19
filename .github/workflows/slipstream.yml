@@ -1,0 +1,268 @@
+name: slipstream
+
+on:
+  workflow_dispatch:
+    inputs:
+      trials:
+        description: "warm fetches per size after the cold fetches"
+        required: false
+        type: string
+      sizes:
+        description: "comma-separated fetch sizes in bytes"
+        required: false
+        type: string
+      min_speed:
+        description: "fail when the reference's warm median over ours falls below this"
+        required: false
+        type: string
+      min_cpu_ratio:
+        description: "fail when the reference's CPU over ours falls below this"
+        required: false
+        type: string
+      min_mem_ratio:
+        description: "fail when the reference's resident anonymous memory over ours falls below this"
+        required: false
+        type: string
+      min_query_ratio:
+        description: "fail when the reference's queries per KiB over ours falls below this"
+        required: false
+        type: string
+      engines:
+        description: "comma-separated implementations to measure; empty means every registered one"
+        required: false
+        type: string
+
+concurrency:
+  group: slipstream-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUSTFLAGS: --cfg aes_armv8 --cfg polyval_armv8
+
+jobs:
+  reference:
+    name: build the pinned SlipStream reference
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: ./scripts/check-upstream-pins.sh
+      - run: ./scripts/fetch-upstream.sh --only slipstream
+      - name: install the Meson toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y meson ninja-build cmake pkg-config libssl-dev
+      - name: build the reference binaries
+        run: |
+          git -C upstream/slipstream submodule update --init --recursive
+          meson setup target/slipstream-build upstream/slipstream \
+            -Dbuildtype=release -Ddefault_library=static -Db_lto=true --warnlevel=0
+          ninja -C target/slipstream-build
+          mkdir -p target/slipstream-ref
+          cp target/slipstream-build/slipstream-client \
+             target/slipstream-build/slipstream-server \
+             upstream/slipstream/certs/cert.pem \
+             upstream/slipstream/certs/key.pem \
+             target/slipstream-ref/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: slipstream-ref
+          path: target/slipstream-ref
+          retention-days: 1
+          if-no-files-found: error
+
+  parity:
+    name: parity
+    runs-on: ubuntu-latest
+    needs: reference
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: slipstream
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: "stable"
+          cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: slipstream-ref
+          path: target/slipstream-ref
+      - run: chmod +x target/slipstream-ref/slipstream-server target/slipstream-ref/slipstream-client
+      - name: build the engine under test
+        run: cargo build --locked --release -p ferrox-app
+      - name: build the harness
+        working-directory: scripts/slipstream-parity
+        run: go build -o "$RUNNER_TEMP/slipstream-parity" .
+      - name: record the machine
+        shell: bash
+        run: |
+          echo "### machine" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo '```'
+            uname -a
+            rustc -vV
+            go version
+            nproc 2>/dev/null || echo "logical CPUs: unavailable"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: every pairing against the received bytes
+        shell: bash
+        env:
+          TRIALS: ${{ inputs.trials }}
+          SIZES: ${{ inputs.sizes }}
+        run: |
+          TRIALS=${TRIALS:-2}
+          SIZES=${SIZES:-4096,102400}
+          "$RUNNER_TEMP/slipstream-parity" parity \
+            -ferrox target/release/ferrox-app \
+            -ref-dir target/slipstream-ref \
+            -trials "$TRIALS" -sizes "$SIZES" \
+            -log target/slipstream-parity | tee target/slipstream-report.md
+      - name: publish the table
+        if: always()
+        shell: bash
+        run: |
+          if [ ! -s target/slipstream-report.md ]; then
+            echo "::error::no report at target/slipstream-report.md, so this run measured nothing"
+            exit 1
+          fi
+          {
+            echo
+            echo '```'
+            cat target/slipstream-report.md
+            echo '```'
+            echo
+            echo "The reference server and client are the pinned EndPositive/slipstream"
+            echo "build behind a scripted UDP resolver; a digest mismatch means a pairing"
+            echo "does not interoperate."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: upload the raw runs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: slipstream-parity-${{ github.run_id }}
+          path: |
+            target/slipstream-parity/*.log
+            target/slipstream-report.md
+          retention-days: 30
+          if-no-files-found: warn
+
+  bench:
+    name: bench
+    runs-on: ubuntu-latest
+    needs: reference
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: slipstream
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: "stable"
+          cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: slipstream-ref
+          path: target/slipstream-ref
+      - run: chmod +x target/slipstream-ref/slipstream-server target/slipstream-ref/slipstream-client
+      - name: build the engine under test
+        run: cargo build --locked --release -p ferrox-app
+      - name: build the harness
+        working-directory: scripts/slipstream-parity
+        run: go build -o "$RUNNER_TEMP/slipstream-parity" .
+      - name: record the machine
+        shell: bash
+        run: |
+          echo "### machine" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo '```'
+            uname -a
+            rustc -vV
+            go version
+            nproc 2>/dev/null || echo "logical CPUs: unavailable"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: speed, memory and query economy against the reference
+        shell: bash
+        env:
+          TRIALS: ${{ inputs.trials }}
+          SIZES: ${{ inputs.sizes }}
+          MIN_SPEED: ${{ inputs.min_speed }}
+          MIN_CPU: ${{ inputs.min_cpu_ratio }}
+          MIN_MEM: ${{ inputs.min_mem_ratio }}
+          MIN_QUERY: ${{ inputs.min_query_ratio }}
+          ENGINES: ${{ inputs.engines }}
+        run: |
+          TRIALS=${TRIALS:-6}
+          SIZES=${SIZES:-4096,102400}
+          MIN_SPEED=${MIN_SPEED:-1.0}
+          MIN_CPU=${MIN_CPU:-1.0}
+          MIN_MEM=${MIN_MEM:-1.0}
+          MIN_QUERY=${MIN_QUERY:-1.0}
+          ARGS=(-ferrox target/release/ferrox-app -ref-dir target/slipstream-ref
+            -trials "$TRIALS" -sizes "$SIZES"
+            -min-speed "$MIN_SPEED" -min-cpu-ratio "$MIN_CPU"
+            -min-mem-ratio "$MIN_MEM" -min-query-ratio "$MIN_QUERY"
+            -log target/slipstream-bench)
+          if [ -n "$ENGINES" ]; then ARGS+=(-engines "$ENGINES"); fi
+          "$RUNNER_TEMP/slipstream-parity" bench "${ARGS[@]}" | tee target/slipstream-bench-report.md
+      - name: publish the table
+        if: always()
+        shell: bash
+        run: |
+          if [ -s target/slipstream-bench-report.md ]; then
+            {
+              echo
+              echo '```'
+              cat target/slipstream-bench-report.md
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::no report at target/slipstream-bench-report.md, so this run measured nothing"
+          fi
+      - name: upload the raw runs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: slipstream-bench-${{ github.run_id }}
+          path: |
+            target/slipstream-bench/*.log
+            target/slipstream-bench-report.md
+          retention-days: 30
+          if-no-files-found: warn
+
+  result:
+    name: result
+    needs: [reference, parity, bench]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/result
+        with:
+          title: slipstream
+          needs: ${{ toJSON(needs) }}
+          artifacts: slipstream-*
