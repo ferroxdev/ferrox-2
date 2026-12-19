@@ -343,6 +343,16 @@ pub(super) fn append_response(
 }
 
 pub(super) fn parse_response(message: &[u8], txn: u16) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    parse_response_into(message, txn, &mut out).then_some(out)
+}
+
+pub(super) fn parse_response_into(message: &[u8], txn: u16, out: &mut Vec<u8>) -> bool {
+    out.clear();
+    parse_response_inner(message, txn, out).is_some() && !out.is_empty()
+}
+
+fn parse_response_inner(message: &[u8], txn: u16, out: &mut Vec<u8>) -> Option<()> {
     if message.len() < HDR + OPT_LEN || u16::from_be_bytes([message[0], message[1]]) != txn {
         return None;
     }
@@ -364,7 +374,6 @@ pub(super) fn parse_response(message: &[u8], txn: u16) -> Option<Vec<u8>> {
         at += len;
     }
     at += 1 + 4;
-    let mut out = Vec::new();
     for _ in 0..an {
         if *message.get(at)? & 0xc0 == 0xc0 {
             at += 2;
@@ -404,7 +413,7 @@ pub(super) fn parse_response(message: &[u8], txn: u16) -> Option<Vec<u8>> {
         }
         at += rdlen;
     }
-    if out.is_empty() { None } else { Some(out) }
+    Some(())
 }
 
 #[cfg(test)]
