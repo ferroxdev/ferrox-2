@@ -551,11 +551,11 @@ impl CodecStream {
             .peek(buf)
     }
 
-    /// Whether this codec is v3 over unmasked sockets, whose records a lane can decode and relay
-    /// without two live threads; a mask's encoded length keeps the blocking pair-thread copy.
+    /// Whether this codec is v2/v3 over unmasked sockets, whose framed records a lane can decode
+    /// and relay without two live threads; a mask's encoded length keeps the blocking pair-thread copy.
     pub(crate) fn can_lane(&self) -> bool {
         let reader = self.reader.lock().unwrap_or_else(PoisonError::into_inner);
-        if reader.version != Version::V3 || reader.io.inner.has_mask() {
+        if reader.version == Version::V1 || reader.io.inner.has_mask() {
             return false;
         }
         drop(reader);
@@ -563,7 +563,7 @@ impl CodecStream {
         !writer.io.has_mask()
     }
 
-    /// One decode lane step: offer the next v3 record's plaintext straight to `to`.
+    /// One decode lane step: offer the next framed record's plaintext straight to `to`.
     #[cfg(any(unix, windows))]
     pub(crate) fn pump_step(&self, to: &mut Connection) -> crate::proxy::lane_pool::Next {
         self.reader
@@ -614,13 +614,31 @@ pub(crate) fn v2_codec_for_test(io: Connection) -> io::Result<Connection> {
     })
 }
 
+const BULK_SPANS: usize = 8;
+
 #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
-#[derive(Default)]
 struct BulkRead {
     raw: Vec<u8>,
     at: usize,
     end: usize,
-    payload: usize,
+    spans: [(usize, usize); BULK_SPANS],
+    span_at: usize,
+    span_used: usize,
+    terminal: u8,
+}
+
+impl Default for BulkRead {
+    fn default() -> Self {
+        Self {
+            raw: Vec::new(),
+            at: 0,
+            end: 0,
+            spans: [(0, 0); BULK_SPANS],
+            span_at: 0,
+            span_used: 0,
+            terminal: 0,
+        }
+    }
 }
 
 struct Reader {
@@ -795,7 +813,8 @@ impl Reader {
     }
 
     /// One decode lane step: read ahead a socket block, verify every record it holds, and offer
-    /// those payloads straight from the read buffer to `to`, so one read feeds several records.
+    /// those payloads straight from the read buffer to `to`, so one read and one vectored write
+    /// carry several records.
     #[cfg(any(unix, windows))]
     #[allow(clippy::too_many_lines)]
     fn pump_step(&mut self, to: &mut Connection) -> crate::proxy::lane_pool::Next {
@@ -822,11 +841,41 @@ impl Reader {
                 self.pending_end = 0;
                 continue;
             }
-            if self.bulk.payload != 0 {
-                let payload = &self.bulk.raw[self.bulk.at..self.bulk.payload];
-                match to.write(payload) {
+            if self.bulk.span_at < self.bulk.span_used {
+                let written = {
+                    let mut slices: [std::io::IoSlice<'_>; BULK_SPANS] =
+                        std::array::from_fn(|_| std::io::IoSlice::new(&[]));
+                    let mut count = 0;
+                    for index in self.bulk.span_at..self.bulk.span_used {
+                        let (start, end) = self.bulk.spans[index];
+                        slices[count] = std::io::IoSlice::new(&self.bulk.raw[start..end]);
+                        count += 1;
+                    }
+                    to.write_vectored(&slices[..count])
+                };
+                match written {
                     Ok(0) => return Next::Idle,
-                    Ok(n) => self.bulk.at += n,
+                    Ok(mut n) => {
+                        while n > 0 && self.bulk.span_at < self.bulk.span_used {
+                            let (start, end) = &mut self.bulk.spans[self.bulk.span_at];
+                            let len = *end - *start;
+                            if n >= len {
+                                n -= len;
+                                *start = *end;
+                                self.bulk.span_at += 1;
+                            } else {
+                                *start += n;
+                                n = 0;
+                            }
+                        }
+                        if self.bulk.span_at == self.bulk.span_used {
+                            self.bulk.span_at = 0;
+                            self.bulk.span_used = 0;
+                        } else {
+                            return Next::Idle;
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(error) if is_timeout(&error) => {
                         #[cfg(unix)]
                         crate::proxy::note_wait_fd_write(crate::proxy::wait_key(&*to));
@@ -834,37 +883,69 @@ impl Reader {
                     }
                     Err(_) => return Next::Done,
                 }
-                if self.bulk.at < self.bulk.payload {
-                    return Next::Idle;
-                }
-                self.bulk.payload = 0;
                 continue;
             }
-            let available = self.bulk.end - self.bulk.at;
-            if available >= 5 {
-                let header = &self.bulk.raw[self.bulk.at..self.bulk.at + 5];
-                let total = 5 + usize::from(u16::from_be_bytes([header[3], header[4]]));
-                if available >= total {
-                    let start = self.bulk.at;
-                    let end = start + total;
-                    match verify_fields(
-                        &mut self.ignore,
-                        &mut self.read,
-                        &self.bulk.raw[start..end],
-                    ) {
-                        Ok(Verified::Payload) => {
-                            self.bulk.at = start + 9;
-                            self.bulk.payload = end;
-                        }
-                        Ok(Verified::Skip) => self.bulk.at = end,
-                        Ok(Verified::End) => return Next::Done,
-                        Err(()) => {
-                            send_alert(&mut self.io);
-                            return Next::Done;
-                        }
+            if self.bulk.terminal != 0 {
+                let alert = self.bulk.terminal == 2;
+                self.bulk.terminal = 0;
+                if alert {
+                    send_alert(&mut self.io);
+                }
+                return Next::Done;
+            }
+            while self.bulk.span_used < BULK_SPANS && self.bulk.end - self.bulk.at >= 5 {
+                let start = self.bulk.at;
+                let kind = self.bulk.raw[start];
+                let total = 5 + usize::from(u16::from_be_bytes([
+                    self.bulk.raw[start + 3],
+                    self.bulk.raw[start + 4],
+                ]));
+                if self.bulk.end - start < total {
+                    break;
+                }
+                let end = start + total;
+                if self.version == Version::V2 {
+                    if kind != 23 {
+                        self.bulk.at = end;
+                        self.bulk.terminal = 1;
+                        break;
+                    }
+                    self.bulk.at = end;
+                    if total > 5 {
+                        self.bulk.spans[self.bulk.span_used] = (start + 5, end);
+                        self.bulk.span_used += 1;
                     }
                     continue;
                 }
+                match verify_fields(&mut self.ignore, &mut self.read, &self.bulk.raw[start..end]) {
+                    Ok(Verified::Payload) => {
+                        self.bulk.spans[self.bulk.span_used] = (start + 9, end);
+                        self.bulk.span_used += 1;
+                        self.bulk.at = end;
+                    }
+                    Ok(Verified::Skip) => self.bulk.at = end,
+                    Ok(Verified::End) => {
+                        self.bulk.at = end;
+                        self.bulk.terminal = 1;
+                        break;
+                    }
+                    Err(()) => {
+                        self.bulk.at = end;
+                        self.bulk.terminal = 2;
+                        break;
+                    }
+                }
+            }
+            if self.bulk.span_used > 0 {
+                continue;
+            }
+            if self.bulk.terminal != 0 {
+                let alert = self.bulk.terminal == 2;
+                self.bulk.terminal = 0;
+                if alert {
+                    send_alert(&mut self.io);
+                }
+                return Next::Done;
             }
             if read_this_step {
                 return Next::More;
@@ -883,7 +964,9 @@ impl Reader {
             let end = self.bulk.end;
             match self.io.read(&mut self.bulk.raw[end..]) {
                 Ok(0) => {
-                    send_alert(&mut self.io);
+                    if self.version != Version::V2 {
+                        send_alert(&mut self.io);
+                    }
                     return Next::Done;
                 }
                 Ok(n) => {
@@ -896,7 +979,9 @@ impl Reader {
                     return Next::Idle;
                 }
                 Err(_) => {
-                    send_alert(&mut self.io);
+                    if self.version != Version::V2 {
+                        send_alert(&mut self.io);
+                    }
                     return Next::Done;
                 }
             }
@@ -3571,6 +3656,108 @@ mod tests {
         let mut peer = peer;
         peer.read_exact(&mut got).unwrap();
         assert_eq!(got.as_slice(), b"onetwothree");
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn a_v2_lane_step_reads_several_records_and_relays_them() {
+        let mut wire = Vec::new();
+        for chunk in [b"one".as_slice(), b"two".as_slice(), b"three".as_slice()] {
+            wire.extend_from_slice(&record(23, [3, 3], chunk));
+        }
+        let (mut source, server) = tcp_pair();
+        source.write_all(&wire).unwrap();
+        source.flush().unwrap();
+        let (mut out, peer) = tcp_pair();
+        let mut reader = Reader {
+            io: Prefixed {
+                inner: server,
+                prefix: Vec::new(),
+                at: 0,
+            },
+            version: Version::V2,
+            read: None,
+            ignore: None,
+            frame: Vec::new(),
+            init: 0,
+            bulk: BulkRead::default(),
+            at: 0,
+            pending_end: 0,
+            remaining: 0,
+            head: [0; 5],
+            head_at: 0,
+            body_at: 0,
+            filling: false,
+        };
+        assert!(matches!(
+            reader.pump_step(&mut out),
+            crate::proxy::lane_pool::Next::More
+        ));
+        assert_eq!(reader.bulk.at, reader.bulk.end);
+        drop(out);
+        let mut got = vec![0u8; 11];
+        let mut peer = peer;
+        peer.read_exact(&mut got).unwrap();
+        assert_eq!(got.as_slice(), b"onetwothree");
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn a_lane_step_flushes_payloads_before_a_terminal_record() {
+        let password = "secret";
+        let random = [7u8; 32];
+        let chunk = b"before";
+        let mut hmac = context(password);
+        hmac.update(&random);
+        hmac.update(b"S");
+        hmac.update(chunk);
+        let sum = tag(&hmac);
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&[23, 3, 3, 0, 0]);
+        let len = u16::try_from(TAG + chunk.len()).unwrap().to_be_bytes();
+        let end = wire.len();
+        wire[end - 2..].copy_from_slice(&len);
+        wire.extend_from_slice(&sum[..TAG]);
+        wire.extend_from_slice(chunk);
+        wire.extend_from_slice(&record(21, [3, 3], &[1, 0]));
+        let (mut source, server) = tcp_pair();
+        source.write_all(&wire).unwrap();
+        source.flush().unwrap();
+        let (mut out, peer) = tcp_pair();
+        let mut read = context(password);
+        read.update(&random);
+        read.update(b"S");
+        let mut reader = Reader {
+            io: Prefixed {
+                inner: server,
+                prefix: Vec::new(),
+                at: 0,
+            },
+            version: Version::V3,
+            read: Some(read),
+            ignore: None,
+            frame: Vec::new(),
+            init: 0,
+            bulk: BulkRead::default(),
+            at: 0,
+            pending_end: 0,
+            remaining: 0,
+            head: [0; 5],
+            head_at: 0,
+            body_at: 0,
+            filling: false,
+        };
+        assert!(matches!(
+            reader.pump_step(&mut out),
+            crate::proxy::lane_pool::Next::Done
+        ));
+        assert_eq!(reader.bulk.span_used, 0);
+        assert_eq!(reader.bulk.terminal, 0);
+        drop(out);
+        let mut got = vec![0u8; chunk.len()];
+        let mut peer = peer;
+        peer.read_exact(&mut got).unwrap();
+        assert_eq!(got.as_slice(), chunk);
     }
 
     #[test]

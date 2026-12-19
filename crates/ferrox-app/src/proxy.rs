@@ -42509,9 +42509,9 @@ fn poll_handoff(
     poll_copy::handoff(client_read, target_write, target_read, client_write)
 }
 
-/// A fused v3 codec splits into a decode lane (records to a plain socket) and an encode copy (plain
-/// bytes framed onto the codec); both park on their descriptors so an idle tunnel holds no thread
-/// per direction. v1/v2 and a host with no lane worker keep the blocking pair-thread copy.
+/// A fused framed codec splits into a decode lane (records to a plain socket) and an encode copy
+/// (plain bytes framed onto the codec); both park on their descriptors so an idle tunnel holds no
+/// thread per direction. v1 and a host with no lane worker keep the blocking pair-thread copy.
 fn relay_codec(
     client_read: Connection,
     target_write: Connection,
@@ -42549,8 +42549,8 @@ fn relay_codec(
     join(&done);
 }
 
-/// Decode one v3 record and offer its plaintext to `dst` without waiting; the reader keeps a partial
-/// record across a parked step, so the lane resumes the same record rather than a torn one.
+/// Decode one framed record and offer its plaintext to `dst` without waiting; the reader keeps a
+/// partial record across a parked step, so the lane resumes the same record rather than a torn one.
 #[cfg(any(unix, windows))]
 struct CodecPump {
     codec: Arc<crate::shadowtls::CodecStream>,
