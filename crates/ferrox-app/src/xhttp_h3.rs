@@ -14,7 +14,7 @@ use crate::xhttp::{XhttpMode, XhttpSettings};
 
 const TICK: Duration = Duration::from_millis(20);
 const POLL: Duration = Duration::from_millis(5);
-const READ_ROOM: usize = crate::proxy::RELAY_BUFFER + 16;
+const READ_ROOM: usize = crate::proxy::RELAY_BUFFER + 20;
 const H3_WRITE_CHUNK: usize = 16 * 1024;
 const H3_STREAM_CREATION_ERROR: u64 = 0x0103;
 const H3_CLOSED_CRITICAL_STREAM: u64 = 0x0104;
@@ -655,17 +655,52 @@ impl Read for H3Reader {
 
 impl crate::proxy::WindowRead for H3Reader {
     fn read_window(&mut self) -> std::io::Result<crate::proxy::Window<'_>> {
-        let more = self.advance()?;
-        status_ok(self.status)?;
-        if !more {
+        let mut spans = [(0, 0); crate::proxy::WINDOW_PARTS];
+        let mut parts = 0;
+        loop {
+            if parts == 0 {
+                let more = self.advance()?;
+                status_ok(self.status)?;
+                if !more {
+                    return Ok(crate::proxy::Window::empty());
+                }
+            } else if self.frame_left == 0 && !self.ended {
+                if self.expired() {
+                    return Err(std::io::Error::other("h3 request stalled"));
+                }
+                self.parse()?;
+                if self.frame_left == 0 {
+                    break;
+                }
+            }
+            if self.frame_left == 0 || self.buf_at >= self.buf.len() {
+                break;
+            }
+            let start = self.buf_at;
+            let n = (self.buf.len() - start).min(self.frame_left);
+            self.buf_at = start + n;
+            self.frame_left -= n;
+            spans[parts] = (start, n);
+            parts += 1;
+            if parts == crate::proxy::WINDOW_PARTS {
+                break;
+            }
+        }
+        if parts == 0 {
             return Ok(crate::proxy::Window::empty());
         }
-        let start = self.buf_at;
-        let n = (self.buf.len() - start).min(self.frame_left);
-        let end = start + n;
-        self.buf_at = end;
-        self.frame_left -= n;
-        Ok(crate::proxy::Window::one(&self.buf[start..end]))
+        let start = spans[0].0;
+        if parts == 1 {
+            return Ok(crate::proxy::Window::one(
+                &self.buf[start..start + spans[0].1],
+            ));
+        }
+        let base = &self.buf[start..];
+        let mut shifted = [(0, 0); crate::proxy::WINDOW_PARTS];
+        for (at, &(offset, len)) in spans[..parts].iter().enumerate() {
+            shifted[at] = (offset - start, len);
+        }
+        Ok(crate::proxy::Window::new(base, shifted, parts))
     }
 }
 
@@ -3463,7 +3498,7 @@ mod tests {
         let mut first = [0u8; 1];
         let n = reader.read(&mut first).expect("the first read");
         assert_eq!(
-            READ_ROOM, 65_552,
+            READ_ROOM, 65_556,
             "one read rooms a relay window and its head"
         );
         assert!(
@@ -3624,6 +3659,91 @@ mod tests {
         assert!(
             ptr >= base && ptr + len <= base + cap,
             "the window is the reader's own buffer"
+        );
+    }
+
+    #[test]
+    fn a_window_gathers_buffered_data_frames() {
+        let (identity, roots) = minted_identity("localhost");
+        let settings = settings();
+        let frames_count = 4;
+        let payload: Vec<u8> = (0..frames_count * H3_WRITE_CHUNK)
+            .map(|byte| (byte % 251) as u8)
+            .collect();
+        let expected = payload.clone();
+        let mut header = [0u8; 9];
+        let header_len = frames::h3_data_header(&mut header, H3_WRITE_CHUNK as u64);
+        let framed_len = frames_count * (header_len + H3_WRITE_CHUNK);
+        assert_eq!(
+            framed_len, READ_ROOM,
+            "one room holds four 16 KiB H3 DATA frames"
+        );
+        let port = serve_scripted(&identity, move |wire| {
+            assert!(send_fields(wire, frames::H3_HEADERS, &[(":status", "200")]));
+            for frame in payload.chunks(H3_WRITE_CHUNK) {
+                assert!(send_data(wire, frame));
+            }
+        });
+        let tls = ferrox_core::tls::TlsConfig {
+            server_name: "localhost".to_owned(),
+            roots: roots.into(),
+            ..Default::default()
+        };
+        let (mut reader, _writer) = connect_split(
+            SocketAddr::from(([127, 0, 0, 1], port)),
+            "localhost",
+            &settings,
+            &tls,
+        )
+        .expect("the h3 stream opens");
+        let (status, _) = reader
+            .read_response_head()
+            .expect("the response head reads")
+            .expect("the response has a status");
+        assert_eq!(status, 200);
+        let deadline = Instant::now() + crate::budgets::relay_stall();
+        while reader.buf.len() - reader.buf_at < framed_len {
+            assert!(Instant::now() < deadline, "the answer frames arrive");
+            assert!(!reader.ended, "the answer does not end early");
+            reader.fill_room().expect("the answer fills");
+        }
+        let base = reader.buf.as_ptr() as usize;
+        let capacity = reader.buf.capacity();
+        let mut got = Vec::with_capacity(expected.len());
+        let parts = {
+            let window =
+                crate::proxy::WindowRead::read_window(&mut reader).expect("the answer window");
+            for (index, &(start, len)) in window.parts().iter().enumerate() {
+                if index > 0 {
+                    let previous = window.parts()[index - 1];
+                    assert!(
+                        start >= previous.0 + previous.1,
+                        "the frame payloads stay in buffer order"
+                    );
+                    assert!(
+                        start > previous.0 + previous.1,
+                        "the DATA frame header stays out of the window"
+                    );
+                }
+                let at = window.bytes().as_ptr() as usize + start;
+                assert!(
+                    at >= base && at + len <= base + capacity,
+                    "the span stays inside the reader's buffer"
+                );
+                got.extend_from_slice(&window.bytes()[start..start + len]);
+            }
+            window.parts().len()
+        };
+        assert_eq!(parts, frames_count, "one window carries every DATA frame");
+        assert_eq!(
+            got, expected,
+            "the window carries the frame payloads in order"
+        );
+        assert_eq!(reader.buf.as_ptr() as usize, base);
+        assert_eq!(
+            reader.buf.capacity(),
+            capacity,
+            "gathering the frames does not move or grow the buffer"
         );
     }
 
