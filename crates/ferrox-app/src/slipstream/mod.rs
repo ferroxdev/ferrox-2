@@ -14,7 +14,7 @@ mod dns;
 mod engine;
 mod server;
 
-pub(crate) use client::SlipstreamLink;
+pub(crate) use client::{SlipstreamLink, Waker};
 pub(crate) use server::SlipstreamServer;
 
 /// The SlipStream outbound: the zone queries ride under and the resolver candidates.
