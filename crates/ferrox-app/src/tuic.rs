@@ -1121,12 +1121,6 @@ fn service(conn: &mut QuicheConnection, lane: &Lane) -> bool {
     !conn.is_closed()
 }
 
-fn client_wait(timeout: Option<Instant>, now: Instant) -> Duration {
-    timeout
-        .map_or(POLL, |at| at.saturating_duration_since(now).min(POLL))
-        .max(Duration::from_millis(1))
-}
-
 fn reply_worker(weak: &std::sync::Weak<Lane>) -> SyncSender<Reply> {
     let (replies, backlog) = std::sync::mpsc::sync_channel::<Reply>(MAX_CLIENT_REPLIES);
     let worker = weak.clone();
@@ -1167,11 +1161,6 @@ fn drive_client(weak: &std::sync::Weak<Lane>) {
         if lane.stop.load(Ordering::Relaxed) {
             break;
         }
-        let wait = match lane.conn.lock() {
-            Ok(conn) => client_wait(conn.timeout_instant(), Instant::now()),
-            Err(_) => break,
-        };
-        let _ = lane.sock.refresh_read_timeout(wait);
         let alive = match quic::recv_batch(&lane.sock, &mut batch) {
             quic::Drain::Read => {
                 let taken = batch.len();
@@ -3187,21 +3176,6 @@ mod tests {
             lanes: Mutex::new(HashMap::new()),
             session: Arc::new(Mutex::new(None)),
         }
-    }
-
-    #[test]
-    fn the_client_read_wait_follows_the_quic_timer() {
-        let now = Instant::now();
-        assert_eq!(client_wait(None, now), POLL);
-        assert_eq!(
-            client_wait(Some(now + Duration::from_millis(25)), now),
-            Duration::from_millis(25)
-        );
-        assert_eq!(client_wait(Some(now + Duration::from_secs(1)), now), POLL);
-        assert_eq!(
-            client_wait(Some(now - Duration::from_millis(1)), now),
-            Duration::from_millis(1)
-        );
     }
 
     #[test]
