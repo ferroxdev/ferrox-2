@@ -284,6 +284,19 @@ pub fn start(
     socks_port: u16,
     events: &EventSink,
 ) -> Result<Engine, String> {
+    let never = AtomicBool::new(false);
+    start_cancellable(kind, config_json, settings, socks_port, events, &never)
+}
+
+/// Start with a cancellation flag the ready-wait polls: setting it terminates the half-started child and returns `engine start cancelled` promptly instead of riding out the full ready timeout (a GUI Disconnect during a sudo prompt or a slow TUN open must not queue behind the wait).
+pub fn start_cancellable(
+    kind: EngineKind,
+    config_json: &str,
+    settings: &Settings,
+    socks_port: u16,
+    events: &EventSink,
+    cancel: &AtomicBool,
+) -> Result<Engine, String> {
     let binary = resolve_binary(kind, settings)?;
     let config_path = crate::storage::runtime_dir().join(crate::config::config_filename());
     write_private(&config_path, config_json.as_bytes())
@@ -300,6 +313,7 @@ pub fn start(
             settings,
             socks_port,
             events,
+            cancel,
         );
     }
     let (mut command, helper) = engine_command(&binary, &config_path, &stop_path, settings)
@@ -367,6 +381,15 @@ pub fn start(
     let deadline = Instant::now() + ready_timeout;
     let mut tun_seen = false;
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            terminate(&mut child);
+            kill_group(&mut child);
+            let _ = child.wait();
+            pump_live.store(false, Ordering::SeqCst);
+            reap_pumps(std::mem::take(&mut pumps), Duration::from_secs(1));
+            cleanup_run_files(&stop_path, &config_path, helper.as_ref());
+            return Err("engine start cancelled".to_owned());
+        }
         if let Ok(Some(status)) = child.try_wait() {
             let tail = recent_tail(&recent);
             pump_live.store(false, Ordering::SeqCst);
@@ -720,6 +743,7 @@ fn start_elevated_windows(
     settings: &Settings,
     socks_port: u16,
     events: &EventSink,
+    cancel: &AtomicBool,
 ) -> Result<Engine, String> {
     use windows_sys::Win32::Foundation::ERROR_CANCELLED;
     use windows_sys::Win32::System::Threading::GetProcessId;
@@ -823,6 +847,14 @@ fn start_elevated_windows(
     let deadline = Instant::now() + ready_timeout;
     let mut tun_seen = false;
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = fs::write(stop_path, b"stop");
+            let _ = child.wait();
+            pump_live.store(false, Ordering::SeqCst);
+            reap_pumps(std::mem::take(&mut pumps), Duration::from_secs(1));
+            cleanup_run_files_with_log(stop_path, config_path, None, Some(&log_path));
+            return Err("engine start cancelled".to_owned());
+        }
         if let Ok(Some(status)) = child.try_wait() {
             let tail = recent_tail(&recent);
             pump_live.store(false, Ordering::SeqCst);

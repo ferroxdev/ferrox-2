@@ -24,6 +24,7 @@ use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -57,6 +58,15 @@ const AUTO_UPDATE_EVERY: Duration = Duration::from_secs(60);
 
 type LatencyResult = (u64, Option<u32>);
 type SubscriptionResult = (u64, Result<Vec<Profile>, String>);
+
+/// One connect attempt's outcome, posted by its worker thread. The publish tail (front start, connected state) runs on the service thread in `finish_connect`, so the service loop stays responsive to Disconnect while startup runs.
+struct ConnectDone {
+    generation: u64,
+    result: Result<Engine, String>,
+    port: u16,
+    profile: Option<Profile>,
+    missing_assets: Vec<String>,
+}
 
 /// The GUI-facing client. Dropping it closes the command channel, which ends the
 /// service thread; [`Self::shutdown`] does the same thing and waits for it.
@@ -138,6 +148,11 @@ struct Service {
     stall_total: u64,
     stall_since: Option<Instant>,
     shutdown: bool,
+    connect_cancel: Arc<AtomicBool>,
+    connect_worker: Option<JoinHandle<()>>,
+    connect_generation: u64,
+    connect_tx: Sender<ConnectDone>,
+    connect_rx: Receiver<ConnectDone>,
 }
 
 impl Service {
@@ -156,6 +171,7 @@ impl Service {
             // A previous process may have died connected with the OS proxy pointed at its (now dead) front ports; this process starts disconnected, so any app-installed proxy is stale and would blackhole system traffic until the next connect.
             let _ = system::disable_proxy();
         }
+        let (connect_tx, connect_rx) = mpsc::channel();
         Self {
             store,
             events,
@@ -178,6 +194,11 @@ impl Service {
             stall_total: 0,
             stall_since: None,
             shutdown: false,
+            connect_cancel: Arc::new(AtomicBool::new(false)),
+            connect_worker: None,
+            connect_generation: 0,
+            connect_tx,
+            connect_rx,
         }
     }
 
@@ -192,6 +213,11 @@ impl Service {
                 Err(mpsc::RecvTimeoutError::Timeout) => self.tick(),
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
+        }
+        // Settle a still-starting connect before teardown: cancel and join its worker (bounded by the start loop's cancel poll) so no engine child outlives the service.
+        self.connect_cancel.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.connect_worker.take() {
+            let _ = worker.join();
         }
         self.disconnect();
         self.save();
@@ -224,7 +250,7 @@ impl Service {
             Command::Connect => self.connect(),
             Command::Disconnect => self.disconnect(),
             Command::Toggle => {
-                if self.state.is_connected() {
+                if self.state.is_connected() || self.connect_worker.is_some() {
                     self.disconnect();
                 } else {
                     self.connect();
@@ -316,7 +342,14 @@ impl Service {
         }
     }
 
+    fn drain_connects(&mut self) {
+        while let Ok(done) = self.connect_rx.try_recv() {
+            self.finish_connect(done);
+        }
+    }
+
     fn tick(&mut self) {
+        self.drain_connects();
         self.drain_latency();
         self.drain_subscriptions();
         if let Some(at) = self.reconnect_at
@@ -620,13 +653,60 @@ impl Service {
             "client",
             format!("starting {} for {target}", built.kind_name()),
         );
-        let engine = match crate::engine::start(
-            built.kind,
-            &built.json,
-            &self.store.settings,
+        // Startup runs on its own worker: engine start waits out the ready timeout (a sudo prompt ignored by the user, a slow TUN open), and holding the service thread through it queued Disconnect behind the wait for up to two minutes. The worker polls `connect_cancel`; completion posts back through `connect_rx` and the publish tail runs in `finish_connect`.
+        self.connect_generation += 1;
+        let generation = self.connect_generation;
+        self.connect_cancel.store(false, Ordering::Relaxed);
+        let cancel = Arc::clone(&self.connect_cancel);
+        let done_tx = self.connect_tx.clone();
+        let events = self.events.clone();
+        let settings = self.store.settings.clone();
+        let worker = thread::Builder::new()
+            .name("ferrox-connect".to_owned())
+            .spawn(move || {
+                let result = crate::engine::start_cancellable(
+                    built.kind,
+                    &built.json,
+                    &settings,
+                    port,
+                    &events,
+                    &cancel,
+                );
+                let _ = done_tx.send(ConnectDone {
+                    generation,
+                    result,
+                    port,
+                    profile,
+                    missing_assets,
+                });
+            });
+        match worker {
+            Ok(handle) => self.connect_worker = Some(handle),
+            Err(error) => self.fail(&format!("cannot start the connect worker: {error}")),
+        }
+    }
+
+    fn finish_connect(&mut self, done: ConnectDone) {
+        if let Some(worker) = self.connect_worker.take() {
+            let _ = worker.join();
+        }
+        if done.generation != self.connect_generation {
+            return;
+        }
+        let ConnectDone {
+            result,
             port,
-            &self.events,
-        ) {
+            profile,
+            missing_assets,
+        } = done;
+        if self.connect_cancel.load(Ordering::Relaxed) {
+            // A disconnect landed during startup (or startup finished after one): stop whatever came up and settle disconnected without an error toast.
+            drop(result);
+            self.state = ConnectionState::Disconnected;
+            self.events.emit(Event::State(self.state.clone()));
+            return;
+        }
+        let engine = match result {
             Ok(engine) => engine,
             Err(error) => {
                 self.fail(&error);
@@ -769,6 +849,15 @@ impl Service {
     }
 
     fn disconnect(&mut self) {
+        if self.connect_worker.is_some() {
+            // Startup is still running on its worker: cancel it and let `finish_connect` settle the state. Dropping through the busy guard here is what made Disconnect a no-op for the whole ready wait.
+            self.connect_cancel.store(true, Ordering::Relaxed);
+            if !matches!(self.state, ConnectionState::Disconnecting) {
+                self.state = ConnectionState::Disconnecting;
+                self.events.emit(Event::State(self.state.clone()));
+            }
+            return;
+        }
         if self.state.is_busy() {
             return;
         }
