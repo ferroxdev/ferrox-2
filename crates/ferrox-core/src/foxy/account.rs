@@ -56,7 +56,6 @@ const SESSION_TOKEN: &[u8] = b"identity.mozilla.com/picl/v1/sessionToken";
 
 /// HKDF-SHA256 extract: one HMAC, because that is all it is.
 #[must_use]
-#[inline]
 pub fn hkdf_extract(ikm: &[u8], salt: &[u8]) -> [u8; 32] {
     let key = hmac::Key::new(hmac::HMAC_SHA256, salt);
     let tag = hmac::sign(&key, ikm);
@@ -67,14 +66,13 @@ pub fn hkdf_extract(ikm: &[u8], salt: &[u8]) -> [u8; 32] {
 
 /// Hawk credentials from a session token: the id is the expansion's first half in hex, the MAC key its second half.
 #[must_use]
-#[inline]
 pub fn hawk_credentials(session_token: &str) -> Option<(String, [u8; HAWK_KEY_LEN])> {
     let bytes = session_token.as_bytes();
-    if bytes.len() / 2 > 64 {
+    if bytes.len() / 2 > 128 {
         let owned = hex_to_bytes(session_token);
         return hawk_credentials_from(&owned);
     }
-    let mut raw = [std::mem::MaybeUninit::<u8>::uninit(); 64];
+    let mut raw = [std::mem::MaybeUninit::<u8>::uninit(); 128];
     let mut len = 0usize;
     for pair in bytes.as_chunks::<2>().0 {
         let (Some(hi), Some(lo)) = (crate::hex::digit(pair[0]), crate::hex::digit(pair[1])) else {
@@ -87,7 +85,6 @@ pub fn hawk_credentials(session_token: &str) -> Option<(String, [u8; HAWK_KEY_LE
     hawk_credentials_from(raw)
 }
 
-#[inline]
 fn hawk_credentials_from(raw: &[u8]) -> Option<(String, [u8; HAWK_KEY_LEN])> {
     if raw.len() < 32 {
         return None;
@@ -150,13 +147,14 @@ macro_rules! hkdf_tag {
 
 /// HKDF-SHA256 expand: one HMAC per output block, chained.
 #[must_use]
-#[inline]
 pub fn hkdf_expand(prk: &[u8], info: &[u8], want: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(want);
     let key = hmac::Key::new(hmac::HMAC_SHA256, prk);
     // `T(0)` is empty, not a block of zeros: only the blocks after the first carry the one before them.
     let mut previous = [0u8; 32];
-    for index in 1..=want.div_ceil(32) {
+    let full = want / 32;
+    let remainder = want % 32;
+    for index in 1..=full {
         hkdf_tag!(
             &key,
             index > 1,
@@ -164,13 +162,22 @@ pub fn hkdf_expand(prk: &[u8], info: &[u8], want: usize) -> Vec<u8> {
             info,
             u8::try_from(index).unwrap_or(255)
         );
-        let take = (want - out.len()).min(32);
-        out.extend_from_slice(&previous[..take]);
+        out.extend_from_slice(&previous);
+    }
+    if remainder > 0 {
+        let index = full + 1;
+        hkdf_tag!(
+            &key,
+            index > 1,
+            &mut previous,
+            info,
+            u8::try_from(index).unwrap_or(255)
+        );
+        out.extend_from_slice(&previous[..remainder]);
     }
     out
 }
 
-#[inline]
 fn hkdf_expand_array<const N: usize>(prk: &[u8], info: &[u8]) -> [u8; N] {
     let mut out = std::mem::MaybeUninit::<[u8; N]>::uninit();
     let ptr = out.as_mut_ptr().cast::<u8>();
@@ -185,7 +192,7 @@ fn hkdf_expand_array<const N: usize>(prk: &[u8], info: &[u8]) -> [u8; N] {
             info,
             u8::try_from(index).unwrap_or(255)
         );
-        let take = (N - at).min(32);
+        let take = if N - at >= 32 { 32 } else { N - at };
         unsafe {
             std::ptr::copy_nonoverlapping(previous.as_ptr(), ptr.add(at), take);
         }
