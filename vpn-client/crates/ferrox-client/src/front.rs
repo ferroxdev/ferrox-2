@@ -520,6 +520,11 @@ fn serve_socks(
             return Ok(());
         }
     } else {
+        // No-auth must be one of the methods the client actually offered; selecting it anyway would let a client that only offered username/password in without credentials (and misanswer clients that offered nothing at all).
+        if !methods[..greeting[1] as usize].contains(&0) {
+            let _ = client.write_all(&[5, 0xff]);
+            return Ok(());
+        }
         client.write_all(&[5, 0])?;
     }
 
@@ -1947,6 +1952,29 @@ mod tests {
         let mut verdict = [0u8; 2];
         client.read_exact(&mut verdict).expect("verdict");
         assert_eq!(verdict, [1, 1]);
+    }
+
+    #[test]
+    fn a_no_auth_front_refuses_a_greeting_without_the_no_auth_method() {
+        let front = Front::start(
+            Listeners {
+                socks: Some(0),
+                http: None,
+                mixed: None,
+            },
+            false,
+            1,
+            None,
+        )
+        .expect("front");
+        let mut client = TcpStream::connect(("127.0.0.1", front.socks_port())).expect("client");
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        client.write_all(&[5, 1, 2]).expect("greeting");
+        let mut reply = [0u8; 2];
+        client.read_exact(&mut reply).expect("reply");
+        assert_eq!(reply, [5, 0xff]);
     }
 
     #[test]
