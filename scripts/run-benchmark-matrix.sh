@@ -15,6 +15,7 @@ exact=0
 gaps=0
 probe_only=0
 build_only=0
+build_engine=""
 no_build=0
 plan_engines=0
 plan_ids=""
@@ -43,6 +44,7 @@ while [[ $# -gt 0 ]]; do
     --gaps) gaps=1; shift ;;
     --probe-only) probe_only=1; shift ;;
     --build-only) build_only=1; shift ;;
+    --build-engine) build_engine="$2"; shift 2 ;;
     --plan-engines) plan_engines=1; shift ;;
     --plan-ids) plan_ids="$2"; shift 2 ;;
     --no-build) no_build=1; shift ;;
@@ -65,6 +67,16 @@ engine_build_dir="${FERROX_ENGINE_BUILD_DIR:-$PWD/.parity-build}"
 case "$engine_build_dir" in /*) ;; *) engine_build_dir="$PWD/$engine_build_dir" ;; esac
 source "$(dirname "$0")/lib-engines.sh"
 source "$(dirname "$0")/lib-matrix.sh"
+
+if [[ -n "$build_engine" ]]; then
+  mkdir -p "$engine_dir"
+  if ! engine_platform_supported "$build_engine"; then
+    note "$build_engine is not wired on this platform yet; skipped"
+    exit 0
+  fi
+  build "$build_engine"
+  exit $?
+fi
 
 gap_bases=()
 
@@ -104,7 +116,7 @@ scenario_kept() {
     keep=0
     for pattern in "${only[@]}"; do
       if ((exact)); then
-        [[ "$id" == "$pattern" ]] && { keep=1; break; }
+        [[ "$id" == "${pattern%%--srv-*}" ]] && { keep=1; break; }
       else
         scenario_matches "$id" "$pattern" && { keep=1; break; }
       fi
@@ -205,6 +217,9 @@ selftest_gaps() {
   scenario_kept vless-raw-down-16 && { echo "selftest: --only matched the down-16 neighbour" >&2; failed=1; }
   only=(vless-raw)
   scenario_kept vless-raw-down-16 || { echo "selftest: --only stopped matching a family" >&2; failed=1; }
+  only=(vless-raw-down-8--srv-ferrox)
+  scenario_kept vless-raw-down-8 || { echo "selftest: --only refused a cell id with a server suffix" >&2; failed=1; }
+  scenario_kept vless-raw-down-16 && { echo "selftest: --only matched a neighbour through a server suffix" >&2; failed=1; }
   only=(vless-raw-down-1 trojan-raw-down-8)
   scenario_kept vless-raw-down-1 || { echo "selftest: --only dropped its first family" >&2; failed=1; }
   scenario_kept trojan-raw-down-8 || { echo "selftest: --only dropped its second family" >&2; failed=1; }

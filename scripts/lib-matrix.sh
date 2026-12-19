@@ -106,7 +106,7 @@ matrix_reference_first() {
 # A filter names a whole rung: the id itself or a `-`-separated child of it, so
 # `vless-raw-down-1` never selects `vless-raw-down-16`.
 scenario_matches() {
-  local id="$1" pattern="$2"
+  local id="$1" pattern="${2%%--srv-*}"
   [[ "$id" == "$pattern" || "$id" == "$pattern"-* ]]
 }
 

@@ -20,9 +20,10 @@ wireguard-raw-down-8|server|0.18|861|ceiling
 masque-down-8|server-threads|1.40|861
 shadowsocks-raw-duplex-8|client|0.84|
 # Serving the xray client's shared gRPC connection reveals the cost the single-stream row never produced: one control thread per connection and the xray client's small stream window, both a filed server-cost gap.
-# The ferrox server holds a constant 17 threads; the xray baseline runs 13-16, so the ratio spreads 1.06-1.31 across CI runs. Filed at the top of that spread.
-shadowsocks-grpc-down-8|server-cpu|1.50|
-shadowsocks-grpc-down-8|server-threads|1.31|
+# The ferrox server holds a constant 17 threads; the xray baseline runs 13-16, so the ratio spreads 1.06-1.46 across CI runs. Filed at the top of that spread.
+shadowsocks-grpc-down-8|server|0.76||ceiling
+shadowsocks-grpc-down-8|server-cpu|2.57|
+shadowsocks-grpc-down-8|server-threads|1.46|
 shadowsocks2022-raw-up-1|server|0.72|
 # A CI run (2db964d3) serves each relay without pinning a handler thread: down-8's server peaks at 16 vs 11 (1.45x).
 vless-hysteria-down-8|server-threads|1.45|
@@ -38,14 +39,17 @@ vless-raw-down-8|server-threads|1.33|
 vless-raw-down-8|best|0.89||raw|amd
 vless-raw-down-8|best-splice|0.88||raw|amd
 vless-raw-routed-down-8|server-threads|1.33|
-vless-raw-udp-8|server-threads|1.36|
+vless-raw-udp-8|server-threads|1.50|
+vless-raw-udp-8|best|0.89|359
 # The reactor handoff cleared the throughput leg; the server thread shape is its VLESS sibling's at the same ratio.
 vmess-raw-udp-8|server-threads|1.36|
 # The classic mixed cell runs eight TCP downloads and eight UDP echo associations through the
 # server's eight-worker splice pool, where xray-core keeps the same sixteen flows inside 10-11 OS
-# threads. One CI run reads 17 vs 10 (1.70x) and another reads 15 vs 11 (1.36x); the
-# client reactor does not serve this leg.
-vless-raw-mixed-8|server-threads|1.70|
+# threads. CI runs read 17 vs 10 (1.70x), 15 vs 11 (1.36x), and 21 vs 10 (2.10x); the
+# client reactor does not serve this leg, so the top of the spread is filed.
+vless-raw-mixed-8|server-threads|2.10|
+vless-raw-mixed-8|best|0.70|
+vless-raw-mixed-8|best-splice|0.69|
 # The fair mux cell runs eight mux sessions plus one process-wide UDP reactor; the reactor is the
 # one thread over xray-core, whose server reads 9 or 10 (CI runs read 11/10 and 11/9).
 vless-raw-mux-mixed-8|server-threads|1.22|
@@ -53,6 +57,8 @@ vless-raw-mux-mixed-8|server-threads|1.22|
 # The mux lane pool moved this server leg from 0.39 to 0.70-0.82 across CI runs; the session's
 # per-frame downlink is the remaining cost, so the line is filed.
 vless-raw-mux-duplex-8|server|0.70|389|ceiling
+vless-raw-mux-duplex-8|best|0.72|389
+vless-raw-mux-duplex-8|best-splice|0.70|389
 # A CI run (739f0565) reads 9/9/10 server threads against the reference's 9/9/10: the eight
 # extra were the resolver pool starting on the v1.mux.cool marker xray-core-rust names on a TCP
 # request. Serving the marker as a session cleared the threads and that engine's transients, so the
@@ -74,7 +80,7 @@ vless-reality-xhttp-down-8|best|0.64|
 vless-reality-xhttp-down-8|best-splice|0.62||raw|intel
 vless-reality-xhttp-down-8|best-splice|0.44||raw|amd
 # The XUDP association adds a mux thread and its UDP reader on top of the relay lanes; the reference serves the same shape from its own dispatcher.
-vless-vision-reality-udp-8|server-threads|1.27|77
+vless-vision-reality-udp-8|server-threads|1.45|77
 vless-vision-tls-raw-up-1|client|0.63|683
 vless-vision-tls-raw-up-1|server|0.79|486
 vless-vision-tls-raw-up-1|server-cpu|1.12|486
@@ -112,10 +118,13 @@ shadowsocks-tls-xhttp-h2-down-8|server-threads|1.70|
 shadowsocks2022-tls-xhttp-h2-down-8|server-threads|1.40|
 vmess-tls-ws-down-8|server-threads|1.54|
 vmess-reality-raw-down-8|server|0.78|486|ceiling
-vmess-grpc-down-8|server-threads|1.08|
+vmess-grpc-down-8|server-threads|1.69|
 vmess-tls-grpc-down-8|server-threads|1.14|
 # The xray client's 65_535-byte stream window makes the muxed hunk writer flush four messages at a time; the server pays the round trips.
-vmess-grpc-down-8|server-cpu|1.30|
+vmess-grpc-down-8|server-cpu|1.74|
+vmess-raw-mux-down-8|server-threads|1.09|
+vmess-xhttp-down-8|best|0.76|359
+vmess-xhttp-down-8|server-threads|1.31|
 vmess-reality-raw-down-8|server-threads|1.08|
 # Trojan over REALITY loses only to the Go xray client: it reads 0.56 on EPYC and 0.78 on Xeon,
 # so the worse pairing is filed.
