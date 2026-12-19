@@ -210,8 +210,10 @@ fn percent_decode_into(text: &str, out: &mut InlineString<32>) {
         let base = buf.as_mut_ptr().cast::<u8>();
         let mut len = 0;
         let mut at = 0;
+        let mut high = 0u8;
         while at < bytes.len() {
             if let Some(byte) = escape_byte(bytes, at) {
+                high |= byte;
                 // SAFETY: every output consumes at least one input, so len < bytes.len() <= 64.
                 unsafe { base.add(len).write(byte) };
                 len += 1;
@@ -231,18 +233,21 @@ fn percent_decode_into(text: &str, out: &mut InlineString<32>) {
                 at += 1;
             }
             let run = &bytes[start..at];
+            if !run.is_ascii() {
+                high |= 0x80;
+            }
             // SAFETY: every output consumes at least one input, so len + run.len() <= bytes.len() <= 64.
             unsafe { std::ptr::copy_nonoverlapping(run.as_ptr(), base.add(len), run.len()) };
             len += run.len();
         }
         // SAFETY: the loop initialised bytes 0..len.
         let decoded = unsafe { std::slice::from_raw_parts(base, len) };
-        match std::str::from_utf8(decoded) {
-            Ok(text) => out.push_str(text),
-            Err(_) => {
-                *out = InlineString::from_owned(String::from_utf8_lossy(decoded).into_owned());
-            }
+        if high & 0x80 != 0 && std::str::from_utf8(decoded).is_err() {
+            *out = InlineString::from_owned(String::from_utf8_lossy(decoded).into_owned());
+            return;
         }
+        // SAFETY: ASCII output is UTF-8, and non-ASCII output was validated above.
+        out.push_str(unsafe { std::str::from_utf8_unchecked(decoded) });
         return;
     }
     let mut decoded = Vec::with_capacity(bytes.len());
@@ -253,7 +258,7 @@ fn percent_decode_into(text: &str, out: &mut InlineString<32>) {
         at += step;
     }
     match String::from_utf8(decoded) {
-        Ok(text) => out.push_str(&text),
+        Ok(text) => *out = InlineString::from_owned(text),
         Err(err) => {
             *out = InlineString::from_owned(String::from_utf8_lossy(err.as_bytes()).into_owned());
         }
