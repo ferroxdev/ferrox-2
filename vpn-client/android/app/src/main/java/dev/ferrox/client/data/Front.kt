@@ -820,9 +820,18 @@ private fun serveHttp(
         return
     }
     // Forward the original header bytes: the lossy text view above is for parsing only, and re-encoding it would corrupt obs-text values (bytes >= 0x80) into replacement characters.
+    val headBytes = head.toByteArray()
+    val rawLines = splitCrlf(headBytes)
     val rewritten = ByteArrayOutputStream()
-    rewritten.write("$method $path HTTP/1.1\r\n".toByteArray(Charsets.UTF_8))
-    for (raw in splitCrlf(head.toByteArray()).drop(1)) {
+    // The request line is rebuilt from the original bytes too: method and path keep any obs-text the lossy parse replaced.
+    val reqParts = (rawLines.firstOrNull() ?: ByteArray(0)).splitBytes()
+    val methodBytes = reqParts.getOrNull(0) ?: ByteArray(0)
+    val uriBytes = reqParts.getOrNull(1) ?: ByteArray(0)
+    rewritten.write(methodBytes)
+    rewritten.write(32)
+    rewritten.write(httpPathBytes(uriBytes))
+    rewritten.write(" HTTP/1.1\r\n".toByteArray(Charsets.UTF_8))
+    for (raw in rawLines.drop(1)) {
         if (raw.isEmpty()) break
         if (hasAsciiPrefixIgnoreCase(raw, "Proxy-Connection:")) continue
         if (hasAsciiPrefixIgnoreCase(raw, "Proxy-Authorization:")) continue
@@ -865,6 +874,38 @@ internal fun splitCrlf(bytes: ByteArray): List<ByteArray> {
     }
     lines += bytes.copyOfRange(start, bytes.size)
     return lines
+}
+
+internal fun ByteArray.splitBytes(): List<ByteArray> {
+    val parts = mutableListOf<ByteArray>()
+    var start = -1
+    for (at in indices) {
+        if (this[at] == 32.toByte() || this[at] == 9.toByte()) {
+            if (start >= 0) {
+                parts += copyOfRange(start, at)
+                start = -1
+            }
+        } else if (start < 0) {
+            start = at
+        }
+    }
+    if (start >= 0) parts += copyOfRange(start, size)
+    return parts
+}
+
+// The origin-form path of a request target, taken from the raw bytes so obs-text in the path survives forwarding.
+internal fun httpPathBytes(uri: ByteArray): ByteArray {
+    if (uri.size >= 7 && hasAsciiPrefixIgnoreCase(uri, "http://")) {
+        var at = 7
+        while (at < uri.size && uri[at] != 47.toByte() && uri[at] != 63.toByte()) at++
+        if (at >= uri.size) return byteArrayOf(47)
+        return if (uri[at] == 63.toByte()) {
+            byteArrayOf(47) + uri.copyOfRange(at, uri.size)
+        } else {
+            uri.copyOfRange(at, uri.size)
+        }
+    }
+    return uri
 }
 
 internal fun hasAsciiPrefixIgnoreCase(bytes: ByteArray, prefix: String): Boolean {

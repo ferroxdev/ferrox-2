@@ -74,7 +74,9 @@ class FrontWireTest {
                 client.connect(InetSocketAddress("127.0.0.1", front.httpPort), 5_000)
                 client.soTimeout = 5_000
                 val request = byteArrayOf(
-                    *("GET /path HTTP/1.1\r\nHost: example.test:8443\r\nX-Test: caf".toByteArray()),
+                    *("GET http://example.test:8443/caf".toByteArray()),
+                    0xE9.toByte(),
+                    *(" HTTP/1.1\r\nX-Test: caf".toByteArray()),
                     0xE9.toByte(),
                     *("\r\n\r\n".toByteArray()),
                 )
@@ -108,6 +110,18 @@ class FrontWireTest {
                 }
             }
             assertTrue("obs-text byte forwarded intact", sawObsText)
+            var sawPathObsText = false
+            for (index in 0 until forwarded.size - 4) {
+                if (forwarded[index] == 47.toByte() &&
+                    forwarded[index + 1] == 0x63.toByte() &&
+                    forwarded[index + 2] == 0x61.toByte() &&
+                    forwarded[index + 3] == 0x66.toByte() &&
+                    forwarded[index + 4] == 0xE9.toByte()
+                ) {
+                    sawPathObsText = true
+                }
+            }
+            assertTrue("obs-text path byte forwarded intact", sawPathObsText)
             assertTrue("no replacement character forwarded", !sawReplacement)
         } finally {
             front.stop()

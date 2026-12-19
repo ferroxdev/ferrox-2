@@ -78,6 +78,19 @@ class ConfigTest {
     }
 
     @Test
+    fun aStoredZeroTunMtuMeansAutomaticNotTheMinimum() {
+        val profile = Profile(
+            name = "test",
+            protocol = Protocol.TROJAN,
+            link = "trojan://secret@example.com:443#test",
+        )
+        val config = build(profile, Settings(tun = true, tunMtu = 0), 1080, 42)
+        val root = parser.parseToJsonElement(config.json).jsonObject
+        val tun = root["inbounds"]!!.jsonArray[1].jsonObject["settings"]!!.jsonObject
+        assertEquals(1500, tun["mtu"]!!.jsonPrimitive.content.toInt())
+    }
+
+    @Test
     fun routesTunDnsToTheDnsOutbound() {
         val profile = Profile(
             name = "test",

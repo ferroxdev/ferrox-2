@@ -10,6 +10,7 @@ import dev.ferrox.client.model.RouteAction
 import dev.ferrox.client.model.RouteKind
 import dev.ferrox.client.model.RoutingRule
 import dev.ferrox.client.model.Settings
+import dev.ferrox.client.model.effectiveTunMtu
 import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -1615,7 +1616,7 @@ private fun withoutTunFd(inbound: JsonObject, settings: Settings): JsonObject {
     // The Builder owns routes and MTU on Android, and only the native (hev) stack can open the inherited fd: an imported userspace stack name (`gvisor`/`system`/...) with its fd stripped could never open, and imported excludes are inert (the service applies settings.tunExclude at the Builder), so the kept inbound is normalized to the generated shape.
     tunSettings["stack"] = JsonPrimitive("hev")
     tunSettings["auto_route"] = JsonPrimitive(false)
-    tunSettings["mtu"] = JsonPrimitive(settings.tunMtu.coerceIn(576, 9000))
+    tunSettings["mtu"] = JsonPrimitive(settings.effectiveTunMtu().coerceIn(576, 9000))
     copy["settings"] = JsonObject(tunSettings)
     if (copy["tag"] == null) copy["tag"] = JsonPrimitive("tun-in")
     return JsonObject(copy)
@@ -1652,7 +1653,7 @@ private fun tunInbound(settings: Settings, forceHijack: Boolean = false): JsonOb
     if (settings.tunIpv6) addresses += "fd00::2/128"
     val settingsObject = buildJsonObject {
         put("name", "")
-        put("mtu", settings.tunMtu.coerceIn(576, 9000))
+        put("mtu", settings.effectiveTunMtu().coerceIn(576, 9000))
         put("address", buildJsonArray { addresses.forEach { add(it) } })
         put("auto_route", false)
         put("stack", "hev")

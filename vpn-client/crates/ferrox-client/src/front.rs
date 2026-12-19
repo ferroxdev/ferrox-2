@@ -936,7 +936,7 @@ fn serve_http(
             .filter(|(name, _)| name.eq_ignore_ascii_case("host"))
             .map(|(_, value)| value.trim().to_owned())
     });
-    let (target, path, authority) = if let Some(rest) = uri.strip_prefix("http://") {
+    let (target, _path, authority) = if let Some(rest) = uri.strip_prefix("http://") {
         let (authority, path) = match rest.find(['/', '?']) {
             Some(at) if rest[at..].starts_with('?') => {
                 (authority_host(&rest[..at]), format!("/{}", &rest[at..]))
@@ -967,7 +967,34 @@ fn serve_http(
         raw_lines.push(&head[start..start + at]);
         start += at + 2;
     }
-    let mut rewritten = format!("{method} {path} HTTP/1.1\r\n").into_bytes();
+    // The request line is rebuilt from the original bytes too: method and path keep any obs-text the lossy parse replaced.
+    let request_line = raw_lines.first().copied().unwrap_or_default();
+    let mut req_parts = request_line
+        .split(|byte| *byte == b' ' || *byte == b'\t')
+        .filter(|part| !part.is_empty());
+    let method_b = req_parts.next().unwrap_or_default();
+    let uri_b = req_parts.next().unwrap_or_default();
+    let path_b: Vec<u8> = if uri_b.len() >= 7 && uri_b[..7].eq_ignore_ascii_case(b"http://") {
+        match uri_b[7..]
+            .iter()
+            .position(|byte| *byte == b'/' || *byte == b'?')
+        {
+            Some(at) if uri_b[7 + at] == b'?' => {
+                let mut path = vec![b'/'];
+                path.extend_from_slice(&uri_b[7 + at..]);
+                path
+            }
+            Some(at) => uri_b[7 + at..].to_vec(),
+            None => b"/".to_vec(),
+        }
+    } else {
+        uri_b.to_vec()
+    };
+    let mut rewritten = Vec::new();
+    rewritten.extend_from_slice(method_b);
+    rewritten.push(b' ');
+    rewritten.extend_from_slice(&path_b);
+    rewritten.extend_from_slice(b" HTTP/1.1\r\n");
     let mut saw_host = false;
     for line in raw_lines.iter().skip(1) {
         if line.is_empty() {
@@ -2136,7 +2163,7 @@ mod tests {
         .expect("front");
         let mut client = TcpStream::connect(("127.0.0.1", front.http_port())).expect("client");
         client
-            .write_all(b"GET /path HTTP/1.1\r\nHost: example.test:8443\r\nX-Test: caf\xe9\r\n\r\n")
+            .write_all(b"GET http://example.test:8443/caf\xe9 HTTP/1.1\r\nX-Test: caf\xe9\r\n\r\n")
             .expect("request");
         let forwarded = seen_rx
             .recv_timeout(Duration::from_secs(5))
@@ -2144,6 +2171,10 @@ mod tests {
         assert!(
             forwarded.windows(4).any(|window| window == b"caf\xe9"),
             "obs-text header byte forwarded intact: {forwarded:?}"
+        );
+        assert!(
+            forwarded.windows(5).any(|window| window == b"/caf\xe9"),
+            "obs-text request-path byte forwarded intact: {forwarded:?}"
         );
         assert!(
             !forwarded.windows(3).any(|window| window == b"\xef\xbf\xbd"),
