@@ -835,7 +835,7 @@ impl Reader {
                     Err(_) => return Next::Done,
                 }
                 if self.at < self.pending_end {
-                    return Next::Idle;
+                    return Next::Retry;
                 }
                 self.at = 0;
                 self.pending_end = 0;
@@ -872,7 +872,7 @@ impl Reader {
                             self.bulk.span_at = 0;
                             self.bulk.span_used = 0;
                         } else {
-                            return Next::Idle;
+                            return Next::Retry;
                         }
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -1045,13 +1045,13 @@ impl Reader {
         let mut moved = 0usize;
         if self.at < self.pending_end {
             let take = self.pending_end - self.at;
-            moved += take;
             if to
                 .write_all(&self.frame[self.at..self.pending_end])
                 .is_err()
             {
                 return moved;
             }
+            moved += take;
             self.at = self.pending_end;
         }
         loop {
@@ -1084,10 +1084,10 @@ impl Reader {
                     if frame.len() == 9 {
                         continue;
                     }
-                    moved += frame.len() - 9;
                     if to.write_all(&frame[9..]).is_err() {
                         break;
                     }
+                    moved += frame.len() - 9;
                 }
                 _ => {
                     send_alert(&mut self.io);
