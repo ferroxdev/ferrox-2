@@ -728,6 +728,51 @@ fn escape_json_into_sparse_case() -> Bench {
     escape_json_into_case(&value, 100_000)
 }
 
+fn escape_json_control_long_case() -> Bench {
+    let value = "\u{0}\u{1}\u{1f}\t\n".repeat(128);
+    escape_json_case(&value, 100_000)
+}
+
+fn escape_json_unicode_long_case() -> Bench {
+    let value = "plain-€-😀-\"-line\n\t".repeat(96);
+    escape_json_case(&value, 100_000)
+}
+
+fn escape_json_sparse_long_case() -> Bench {
+    let value = format!("{}\"{}", "a".repeat(1024), "b".repeat(1024));
+    escape_json_case(&value, 100_000)
+}
+
+fn escape_json_into_control_long_case() -> Bench {
+    let value = "\u{0}\u{1}\u{1f}\t\n".repeat(128);
+    escape_json_into_case(&value, 100_000)
+}
+
+fn escape_json_into_unicode_long_case() -> Bench {
+    let value = "plain-€-😀-\"-line\n\t".repeat(96);
+    escape_json_into_case(&value, 100_000)
+}
+
+fn escape_json_into_sparse_long_case() -> Bench {
+    let value = format!("{}\"{}", "a".repeat(1024), "b".repeat(1024));
+    escape_json_into_case(&value, 100_000)
+}
+
+fn escape_json_unicode_short_case() -> Bench {
+    let value = "plain-€-😀-\"-line\n\t".repeat(8);
+    escape_json_case(&value, 100_000)
+}
+
+fn escape_json_into_unicode_short_case() -> Bench {
+    let value = "plain-€-😀-\"-line\n\t".repeat(8);
+    escape_json_into_case(&value, 100_000)
+}
+
+fn escape_json_sparse_short_case() -> Bench {
+    let value = format!("{}\"{}", "a".repeat(96), "b".repeat(96));
+    escape_json_case(&value, 100_000)
+}
+
 fn hkdf_expand_case(info: &str, want: usize, iters: u64) -> Bench {
     let prk = account::hkdf_extract(b"foxy hkdf proof ikm", b"foxy hkdf proof salt");
     stateless(
@@ -861,6 +906,51 @@ fn main() {
             "escape_json_into_sparse",
             100_000,
             escape_json_into_sparse_case(),
+        ),
+        "escape_json_control_long" => (
+            "escape_json_control_long",
+            100_000,
+            escape_json_control_long_case(),
+        ),
+        "escape_json_unicode_long" => (
+            "escape_json_unicode_long",
+            100_000,
+            escape_json_unicode_long_case(),
+        ),
+        "escape_json_sparse_long" => (
+            "escape_json_sparse_long",
+            100_000,
+            escape_json_sparse_long_case(),
+        ),
+        "escape_json_into_control_long" => (
+            "escape_json_into_control_long",
+            100_000,
+            escape_json_into_control_long_case(),
+        ),
+        "escape_json_into_unicode_long" => (
+            "escape_json_into_unicode_long",
+            100_000,
+            escape_json_into_unicode_long_case(),
+        ),
+        "escape_json_into_sparse_long" => (
+            "escape_json_into_sparse_long",
+            100_000,
+            escape_json_into_sparse_long_case(),
+        ),
+        "escape_json_unicode_short" => (
+            "escape_json_unicode_short",
+            100_000,
+            escape_json_unicode_short_case(),
+        ),
+        "escape_json_into_unicode_short" => (
+            "escape_json_into_unicode_short",
+            100_000,
+            escape_json_into_unicode_short_case(),
+        ),
+        "escape_json_sparse_short" => (
+            "escape_json_sparse_short",
+            100_000,
+            escape_json_sparse_short_case(),
         ),
         "hkdf_expand_32" => ("hkdf_expand_32", 100_000, hkdf_expand_32_case()),
         "hkdf_expand_64" => ("hkdf_expand_64", 100_000, hkdf_expand_64_case()),
