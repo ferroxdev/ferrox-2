@@ -256,9 +256,8 @@ jobs:
 
   result:
     name: result
-    if: github.ref != 'refs/heads/tmp-slipstream-profile'
     needs: [reference, parity, bench]
-    if: always()
+    if: always() && github.ref != 'refs/heads/tmp-slipstream-profile'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
