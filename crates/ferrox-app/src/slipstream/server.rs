@@ -21,7 +21,7 @@ const TICK: Duration = Duration::from_millis(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_CONNS: usize = 4096;
 const MAX_PENDING: usize = 256;
-const STREAM_QUEUE_ROOM: usize = 3 * 1024 * 1024;
+const STREAM_QUEUE_ROOM: usize = 64 * 1024;
 const WRITE_BACKLOG: usize = 256 * 1024;
 
 struct Bridge {
