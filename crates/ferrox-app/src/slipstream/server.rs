@@ -376,7 +376,12 @@ fn enqueue_packets(pending: &mut VecDeque<Vec<u8>>, packets: Vec<Vec<u8>>) {
 }
 
 fn pump_conn(conn: &mut Conn) {
-    let Conn { engine, bridges, ids, .. } = conn;
+    let Conn {
+        engine,
+        bridges,
+        ids,
+        ..
+    } = conn;
     ids.clear();
     ids.extend(bridges.keys().copied());
     let mut index = 0;
@@ -428,7 +433,9 @@ fn pump_conn(conn: &mut Conn) {
                 Ok(count) => match engine.write_stream(id, &bridge.buf[..count]) {
                     Ok(written) => {
                         if written < count {
-                            bridge.pending_read.extend_from_slice(&bridge.buf[written..count]);
+                            bridge
+                                .pending_read
+                                .extend_from_slice(&bridge.buf[written..count]);
                         }
                     }
                     Err(_) => {
