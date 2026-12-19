@@ -675,8 +675,8 @@ pub(crate) fn write_query<'a>(
     const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
     let mut encoded = [0u8; 255];
     let mut encoded_at = 0usize;
-    let mut chunks = decoded.chunks_exact(5);
-    for chunk in &mut chunks {
+    let (chunks, remainder) = decoded.as_chunks::<5>();
+    for chunk in chunks {
         let bits = u64::from(chunk[0]) << 32
             | u64::from(chunk[1]) << 24
             | u64::from(chunk[2]) << 16
@@ -694,7 +694,6 @@ pub(crate) fn write_query<'a>(
         ]);
         encoded_at += 8;
     }
-    let remainder = chunks.remainder();
     if !remainder.is_empty() {
         let mut buf = [0u8; 5];
         buf[..remainder.len()].copy_from_slice(remainder);

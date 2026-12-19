@@ -586,8 +586,9 @@ mod tests {
             .unwrap()
             .apply_keystream(&mut expected);
         let mut rng = QueryRng::with_seed(&seed);
-        for (index, chunk) in expected.chunks_exact(10).enumerate() {
-            assert_eq!(rng.fill_10().as_slice(), chunk, "chunk {index}");
+        let (chunks, _) = expected.as_chunks::<10>();
+        for (index, chunk) in chunks.iter().enumerate() {
+            assert_eq!(rng.fill_10().as_slice(), chunk.as_slice(), "chunk {index}");
         }
     }
 }
