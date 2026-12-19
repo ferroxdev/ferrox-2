@@ -1394,7 +1394,7 @@ impl Controller {
             auth_key_path_value,
             auth_direction_value,
             auth_group_value,
-            cookie_value,
+            _cookie_value,
         ) = if protocol == Protocol::OpenVpn {
             match profile
                 .and_then(|profile| profile.raw.as_deref())

@@ -1892,14 +1892,14 @@ pub fn openvpn_form_from_raw(raw: &str) -> Option<OpenVpnForm> {
     if let Some(wrap) = tls.get("control_wrap") {
         form.auth_key_path = first_text(wrap, "key_path");
         form.auth_direction = first_text(wrap, "direction");
-        if form.auth_key_path.is_empty() {
-            if let Some(list) = wrap.get("key").and_then(Value::as_array) {
-                form.auth_key = list
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join("\n");
-            }
+        if form.auth_key_path.is_empty()
+            && let Some(list) = wrap.get("key").and_then(Value::as_array)
+        {
+            form.auth_key = list
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join("\n");
         }
     }
     Some(form)
