@@ -6251,9 +6251,8 @@ impl QuicStream {
     }
 
     fn send_vectored_once(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
-        let mut conn = match self.conn.lock() {
-            Ok(conn) => conn,
-            Err(_) => return Err(std::io::Error::other("quic connection lock poisoned")),
+        let Ok(mut conn) = self.conn.lock() else {
+            return Err(std::io::Error::other("quic connection lock poisoned"));
         };
         if conn.is_closed() || conn.is_draining() {
             return Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset));

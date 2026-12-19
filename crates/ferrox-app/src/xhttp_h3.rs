@@ -1959,7 +1959,7 @@ impl H3Client {
         }
         reader.set_deadline(Instant::now() + crate::budgets::relay_stall());
         let mut answer = Vec::new();
-        let mut buf = [0u8; READ_ROOM];
+        let mut buf = vec![0u8; READ_ROOM];
         loop {
             match reader.read_answer(&mut buf) {
                 Ok(0) => break,
@@ -3770,7 +3770,14 @@ mod tests {
             .expect("the response has a status");
         assert_eq!(status, 200);
         let deadline = Instant::now() + crate::budgets::relay_stall();
-        while reader.buf.len() - reader.buf_at < framed_len {
+        let after_head = framed_len - header_len;
+        loop {
+            if reader.frame_left == 0 {
+                reader.parse().expect("the answer frames parse");
+            }
+            if reader.frame_left > 0 && reader.buf.len() - reader.buf_at >= after_head {
+                break;
+            }
             assert!(Instant::now() < deadline, "the answer frames arrive");
             assert!(!reader.ended, "the answer does not end early");
             reader.fill_room().expect("the answer fills");
