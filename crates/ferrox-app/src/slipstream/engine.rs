@@ -95,7 +95,6 @@ pub(super) struct Engine {
     scid: Vec<u8>,
     dcid_locked: bool,
     send_limit: usize,
-    peer_max_udp: Option<usize>,
     peer_params: bool,
     peer_max_data: u64,
     peer_bidi_local: u64,
@@ -194,7 +193,6 @@ impl Engine {
             scid,
             dcid_locked: false,
             send_limit: send_limit.max(80),
-            peer_max_udp: None,
             peer_params: false,
             peer_max_data: WINDOW,
             peer_bidi_local: WINDOW,
@@ -305,12 +303,7 @@ impl Engine {
                 .filter(|end| *end <= params.len())
                 .ok_or_else(|| "slipstream: bad transport parameter".to_owned())?;
             match id {
-                0x03 => {
-                    let value = get_varint(params, &mut at).unwrap_or(0);
-                    let value = usize::try_from(value).unwrap_or(usize::MAX).max(64);
-                    self.peer_max_udp = Some(value);
-                    self.send_limit = self.send_limit.min(value);
-                }
+                0x03 => {}
                 0x04 => self.peer_max_data = get_varint(params, &mut at).unwrap_or(0),
                 0x05 => self.peer_bidi_local = get_varint(params, &mut at).unwrap_or(0),
                 0x06 => self.peer_bidi_remote = get_varint(params, &mut at).unwrap_or(0),
