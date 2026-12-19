@@ -551,11 +551,11 @@ impl CodecStream {
             .peek(buf)
     }
 
-    /// Whether this codec is v2/v3 over unmasked sockets, whose framed records a lane can decode
-    /// and relay without two live threads; a mask's encoded length keeps the blocking pair-thread copy.
+    /// Whether this codec is v3 over unmasked sockets, whose records a lane can decode and relay
+    /// without two live threads; a mask's encoded length keeps the blocking pair-thread copy.
     pub(crate) fn can_lane(&self) -> bool {
         let reader = self.reader.lock().unwrap_or_else(PoisonError::into_inner);
-        if reader.version == Version::V1 || reader.io.inner.has_mask() {
+        if reader.version != Version::V3 || reader.io.inner.has_mask() {
             return false;
         }
         drop(reader);
@@ -563,7 +563,7 @@ impl CodecStream {
         !writer.io.has_mask()
     }
 
-    /// One decode lane step: offer the next framed record's plaintext straight to `to`.
+    /// One decode lane step: offer the next v3 record's plaintext straight to `to`.
     #[cfg(any(unix, windows))]
     pub(crate) fn pump_step(&self, to: &mut Connection) -> crate::proxy::lane_pool::Next {
         self.reader
@@ -895,7 +895,6 @@ impl Reader {
             }
             while self.bulk.span_used < BULK_SPANS && self.bulk.end - self.bulk.at >= 5 {
                 let start = self.bulk.at;
-                let kind = self.bulk.raw[start];
                 let total = 5 + usize::from(u16::from_be_bytes([
                     self.bulk.raw[start + 3],
                     self.bulk.raw[start + 4],
@@ -904,19 +903,6 @@ impl Reader {
                     break;
                 }
                 let end = start + total;
-                if self.version == Version::V2 {
-                    if kind != 23 {
-                        self.bulk.at = end;
-                        self.bulk.terminal = 1;
-                        break;
-                    }
-                    self.bulk.at = end;
-                    if total > 5 {
-                        self.bulk.spans[self.bulk.span_used] = (start + 5, end);
-                        self.bulk.span_used += 1;
-                    }
-                    continue;
-                }
                 match verify_fields(&mut self.ignore, &mut self.read, &self.bulk.raw[start..end]) {
                     Ok(Verified::Payload) => {
                         self.bulk.spans[self.bulk.span_used] = (start + 9, end);
@@ -964,9 +950,7 @@ impl Reader {
             let end = self.bulk.end;
             match self.io.read(&mut self.bulk.raw[end..]) {
                 Ok(0) => {
-                    if self.version != Version::V2 {
-                        send_alert(&mut self.io);
-                    }
+                    send_alert(&mut self.io);
                     return Next::Done;
                 }
                 Ok(n) => {
@@ -979,9 +963,7 @@ impl Reader {
                     return Next::Idle;
                 }
                 Err(_) => {
-                    if self.version != Version::V2 {
-                        send_alert(&mut self.io);
-                    }
+                    send_alert(&mut self.io);
                     return Next::Done;
                 }
             }
@@ -3650,49 +3632,6 @@ mod tests {
             crate::proxy::RELAY_BUFFER + 5,
             "the lane read ahead into one buffer"
         );
-        assert_eq!(reader.bulk.at, reader.bulk.end);
-        drop(out);
-        let mut got = vec![0u8; 11];
-        let mut peer = peer;
-        peer.read_exact(&mut got).unwrap();
-        assert_eq!(got.as_slice(), b"onetwothree");
-    }
-
-    #[test]
-    #[cfg(any(unix, windows))]
-    fn a_v2_lane_step_reads_several_records_and_relays_them() {
-        let mut wire = Vec::new();
-        for chunk in [b"one".as_slice(), b"two".as_slice(), b"three".as_slice()] {
-            wire.extend_from_slice(&record(23, [3, 3], chunk));
-        }
-        let (mut source, server) = tcp_pair();
-        source.write_all(&wire).unwrap();
-        source.flush().unwrap();
-        let (mut out, peer) = tcp_pair();
-        let mut reader = Reader {
-            io: Prefixed {
-                inner: server,
-                prefix: Vec::new(),
-                at: 0,
-            },
-            version: Version::V2,
-            read: None,
-            ignore: None,
-            frame: Vec::new(),
-            init: 0,
-            bulk: BulkRead::default(),
-            at: 0,
-            pending_end: 0,
-            remaining: 0,
-            head: [0; 5],
-            head_at: 0,
-            body_at: 0,
-            filling: false,
-        };
-        assert!(matches!(
-            reader.pump_step(&mut out),
-            crate::proxy::lane_pool::Next::More
-        ));
         assert_eq!(reader.bulk.at, reader.bulk.end);
         drop(out);
         let mut got = vec![0u8; 11];
