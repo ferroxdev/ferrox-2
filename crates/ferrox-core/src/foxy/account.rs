@@ -68,20 +68,21 @@ pub fn hkdf_extract(ikm: &[u8], salt: &[u8]) -> [u8; 32] {
 #[must_use]
 pub fn hawk_credentials(session_token: &str) -> Option<(String, [u8; HAWK_KEY_LEN])> {
     let bytes = session_token.as_bytes();
-    let mut raw = [0u8; 64];
-    if bytes.len() / 2 > raw.len() {
+    if bytes.len() / 2 > 64 {
         let owned = hex_to_bytes(session_token);
         return hawk_credentials_from(&owned);
     }
+    let mut raw = [std::mem::MaybeUninit::<u8>::uninit(); 64];
     let mut len = 0usize;
     for pair in bytes.as_chunks::<2>().0 {
         let (Some(hi), Some(lo)) = (crate::hex::digit(pair[0]), crate::hex::digit(pair[1])) else {
             continue;
         };
-        raw[len] = (hi << 4) | lo;
+        raw[len] = std::mem::MaybeUninit::new((hi << 4) | lo);
         len += 1;
     }
-    hawk_credentials_from(&raw[..len])
+    let raw = unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<u8>(), len) };
+    hawk_credentials_from(raw)
 }
 
 fn hawk_credentials_from(raw: &[u8]) -> Option<(String, [u8; HAWK_KEY_LEN])> {
@@ -117,58 +118,74 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 #[must_use]
 pub fn hkdf_expand(prk: &[u8], info: &[u8], want: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(want);
-    hkdf_expand_blocks(prk, info, want.div_ceil(32), |block| {
-        let take = (want - out.len()).min(block.len());
-        out.extend_from_slice(&block[..take]);
-    });
+    let key = hmac::Key::new(hmac::HMAC_SHA256, prk);
+    // `T(0)` is empty, not a block of zeros: only the blocks after the first carry the one before them.
+    let mut previous = [0u8; 32];
+    for index in 1..=want.div_ceil(32) {
+        hkdf_tag(
+            &key,
+            index > 1,
+            &mut previous,
+            info,
+            u8::try_from(index).unwrap_or(255),
+        );
+        let take = (want - out.len()).min(32);
+        out.extend_from_slice(&previous[..take]);
+    }
     out
 }
 
 fn hkdf_expand_array<const N: usize>(prk: &[u8], info: &[u8]) -> [u8; N] {
-    let mut out = [0u8; N];
+    let mut out = std::mem::MaybeUninit::<[u8; N]>::uninit();
+    let ptr = out.as_mut_ptr().cast::<u8>();
+    let key = hmac::Key::new(hmac::HMAC_SHA256, prk);
+    let mut previous = [0u8; 32];
     let mut at = 0usize;
-    hkdf_expand_blocks(prk, info, N.div_ceil(32), |block| {
-        let take = (N - at).min(block.len());
-        out[at..at + take].copy_from_slice(&block[..take]);
+    for index in 1..=N.div_ceil(32) {
+        hkdf_tag(
+            &key,
+            index > 1,
+            &mut previous,
+            info,
+            u8::try_from(index).unwrap_or(255),
+        );
+        let take = (N - at).min(32);
+        unsafe {
+            std::ptr::copy_nonoverlapping(previous.as_ptr(), ptr.add(at), take);
+        }
         at += take;
-    });
-    out
+    }
+    unsafe { out.assume_init() }
 }
 
-fn hkdf_expand_blocks(prk: &[u8], info: &[u8], blocks: usize, mut write: impl FnMut(&[u8; 32])) {
-    let key = hmac::Key::new(hmac::HMAC_SHA256, prk);
-    // `T(0)` is empty, not a block of zeros: only the blocks after the first carry the one before them.
-    let mut previous = [0u8; 32];
-    let mut chained = false;
+#[inline]
+fn hkdf_tag(key: &hmac::Key, chained: bool, previous: &mut [u8; 32], info: &[u8], index: u8) {
     let needed = info.len() + 1;
     if needed + 32 <= 96 {
-        let mut block = [0u8; 96];
-        for index in 1..=blocks {
-            let at = if chained {
-                block[..32].copy_from_slice(&previous);
-                32
-            } else {
-                0
-            };
-            block[at..at + info.len()].copy_from_slice(info);
-            block[at + info.len()] = u8::try_from(index).unwrap_or(255);
-            previous.copy_from_slice(hmac::sign(&key, &block[..at + needed]).as_ref());
-            chained = true;
-            write(&previous);
+        let mut block = [std::mem::MaybeUninit::<u8>::uninit(); 96];
+        let ptr = block.as_mut_ptr().cast::<u8>();
+        let at = if chained {
+            unsafe {
+                std::ptr::copy_nonoverlapping(previous.as_ptr(), ptr, 32);
+            }
+            32
+        } else {
+            0
+        };
+        unsafe {
+            std::ptr::copy_nonoverlapping(info.as_ptr(), ptr.add(at), info.len());
+            *ptr.add(at + needed - 1) = index;
+            let data = std::slice::from_raw_parts(ptr, at + needed);
+            previous.copy_from_slice(hmac::sign(key, data).as_ref());
         }
     } else {
         let mut block = Vec::with_capacity(32 + needed);
-        for index in 1..=blocks {
-            block.clear();
-            if chained {
-                block.extend_from_slice(&previous);
-            }
-            block.extend_from_slice(info);
-            block.push(u8::try_from(index).unwrap_or(255));
-            previous.copy_from_slice(hmac::sign(&key, &block).as_ref());
-            chained = true;
-            write(&previous);
+        if chained {
+            block.extend_from_slice(previous);
         }
+        block.extend_from_slice(info);
+        block.push(index);
+        previous.copy_from_slice(hmac::sign(key, &block).as_ref());
     }
 }
 
@@ -524,13 +541,12 @@ pub fn body(fields: &[(&str, &str)]) -> Vec<u8> {
 /// Escapes one value into a JSON string body, without the quotes, under the same rules the app's writer uses.
 #[must_use]
 pub fn escape_json(value: &str) -> String {
-    if let Some(len) = escaped_len(value) {
-        let mut out = String::with_capacity(len);
-        escape_chars(value, &mut out);
-        out
-    } else {
-        value.to_owned()
+    if !needs_escape(value) {
+        return value.to_owned();
     }
+    let mut out = String::with_capacity(value.len().saturating_mul(2));
+    escape_chars(value, &mut out);
+    out
 }
 
 const ESCAPE_LEN: [u8; 256] = {
@@ -551,8 +567,8 @@ const ESCAPE_LEN: [u8; 256] = {
 fn escaped_len(value: &str) -> Option<usize> {
     let bytes = value.as_bytes();
     let mut len = 0usize;
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in &mut chunks {
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for chunk in chunks {
         len += usize::from(ESCAPE_LEN[usize::from(chunk[0])])
             + usize::from(ESCAPE_LEN[usize::from(chunk[1])])
             + usize::from(ESCAPE_LEN[usize::from(chunk[2])])
@@ -562,7 +578,7 @@ fn escaped_len(value: &str) -> Option<usize> {
             + usize::from(ESCAPE_LEN[usize::from(chunk[6])])
             + usize::from(ESCAPE_LEN[usize::from(chunk[7])]);
     }
-    for &byte in chunks.remainder() {
+    for &byte in remainder {
         len += usize::from(ESCAPE_LEN[usize::from(byte)]);
     }
     (len != bytes.len()).then_some(len)
@@ -570,20 +586,28 @@ fn escaped_len(value: &str) -> Option<usize> {
 
 /// The escaped value written into an output that is already building JSON.
 pub fn escape_json_into(value: &str, out: &mut String) {
-    if let Some(len) = escaped_len(value) {
-        out.reserve(len);
-        escape_chars(value, out);
-    } else {
+    if !needs_escape(value) {
         out.push_str(value);
+        return;
     }
+    out.reserve(
+        value
+            .len()
+            .checked_next_power_of_two()
+            .unwrap_or(value.len()),
+    );
+    escape_chars(value, out);
 }
 
-fn escape_into(value: &str, out: &mut String) {
-    if !value
+fn needs_escape(value: &str) -> bool {
+    value
         .as_bytes()
         .iter()
         .any(|&byte| byte == b'"' || byte == b'\\' || byte < 0x20)
-    {
+}
+
+fn escape_into(value: &str, out: &mut String) {
+    if !needs_escape(value) {
         out.push_str(value);
         return;
     }
