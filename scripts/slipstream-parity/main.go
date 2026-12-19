@@ -213,6 +213,18 @@ func (p *process) stop() {
 
 func (p *process) usage() (time.Duration, int64) { return childUsage(p.cmd) }
 
+func waitLog(logDir, name, needle string, within time.Duration) error {
+	path := filepath.Join(logDir, name)
+	deadline := time.Now().Add(within)
+	for time.Now().Before(deadline) {
+		if raw, err := os.ReadFile(path); err == nil && strings.Contains(string(raw), needle) {
+			return nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return fmt.Errorf("%s never printed %q", path, needle)
+}
+
 func waitTCP(addr string, within time.Duration) error {
 	deadline := time.Now().Add(within)
 	for time.Now().Before(deadline) {
@@ -470,15 +482,25 @@ func startClient(p *pairConfig, ferrox, refDir, relayAddr, origin, workDir strin
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	if p.client == "ref" {
 		bin := filepath.Join(refDir, "slipstream-client")
-		peer, err := spawnQuiet(p.logDir, "client", bin,
+		args := []string{
 			fmt.Sprintf("--tcp-listen-port=%d", port),
-			"--resolver="+relayAddr,
-			"--domain="+zone,
-		)
+			"--resolver=" + relayAddr,
+			"--domain=" + zone,
+		}
+		var peer *process
+		wait := func() error { return waitTCP(addr, 15*time.Second) }
+		if _, lookErr := exec.LookPath("stdbuf"); lookErr == nil {
+			peer, err = spawnQuiet(p.logDir, "client", "stdbuf", append([]string{"-oL", bin}, args...)...)
+			wait = func() error {
+				return waitLog(p.logDir, "client.stdout.log", "Listening on port", 15*time.Second)
+			}
+		} else {
+			peer, err = spawnQuiet(p.logDir, "client", bin, args...)
+		}
 		if err != nil {
 			return "", nil, err
 		}
-		if err := waitTCP(addr, 15*time.Second); err != nil {
+		if err := wait(); err != nil {
 			peer.stop()
 			return "", nil, err
 		}
@@ -602,6 +624,7 @@ func serveOrigin(conn net.Conn) {
 		}
 		body = body[wrote:]
 	}
+	_, _ = io.Copy(io.Discard, conn)
 }
 
 type relayHop struct {
@@ -616,14 +639,14 @@ type relayCounters struct {
 }
 
 type relay struct {
-	front                             net.PacketConn
-	back                              *net.UDPConn
-	mu                                sync.Mutex
-	pending                           map[uint16]relayHop
-	next                              uint16
+	front                                net.PacketConn
+	back                                 *net.UDPConn
+	mu                                   sync.Mutex
+	pending                              map[uint16]relayHop
+	next                                 uint16
 	queries, answers, upBytes, downBytes atomic.Int64
-	wg                                  sync.WaitGroup
-	stopOnce                            sync.Once
+	wg                                   sync.WaitGroup
+	stopOnce                             sync.Once
 }
 
 func startRelay(serverAddr string) (*relay, error) {

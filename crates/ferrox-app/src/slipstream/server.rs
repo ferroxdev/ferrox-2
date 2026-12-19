@@ -119,20 +119,24 @@ impl SlipstreamServer {
 
     fn handle(&mut self, message: &[u8], address: SocketAddr) -> Res<()> {
         let Some(incoming) = dns::parse_query(message, &self.zone) else {
+            eprintln!("slipstream: unparsed query {} bytes", message.len());
             return Ok(());
         };
         let query = match incoming {
             dns::Incoming::Query(query) => query,
             dns::Incoming::Rejected(rejected) => {
+                eprintln!("slipstream: rejected query rcode {}", rejected.rcode);
                 self.respond_error(address, &rejected);
                 return Ok(());
             }
         };
         if query.payload.is_empty() {
+            eprintln!("slipstream: empty payload");
             self.respond(address, &query, None);
             return Ok(());
         }
         let Some(dcid) = engine::destination_cid(&query.payload) else {
+            eprintln!("slipstream: no destination cid ({} bytes)", query.payload.len());
             self.respond(address, &query, None);
             return Ok(());
         };
@@ -185,6 +189,11 @@ impl SlipstreamServer {
             eprintln!("slipstream: not initial: {ptype}");
             return None;
         }
+        eprintln!(
+            "slipstream: accept dcid len {} scid len {}",
+            initial_dcid.len(),
+            client_scid.len()
+        );
         self.evict();
         let engine = match Engine::server(
             &initial_dcid,
