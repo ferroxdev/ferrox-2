@@ -12,6 +12,12 @@ use crate::conn::Connection;
 use crate::json::Json;
 use crate::proxy::Destination;
 
+mod control;
+mod keys;
+mod netmap;
+mod noise;
+mod runtime;
+
 #[derive(Clone, Debug)]
 #[allow(clippy::struct_excessive_bools, dead_code)]
 struct TailscaleConfig {
@@ -22,9 +28,10 @@ struct TailscaleConfig {
     hostname: Option<String>,
     accept_routes: bool,
     exit_node: Option<String>,
-    advertise_routes: bool,
+    advertise_routes: Vec<String>,
     advertise_exit_node: bool,
     advertise_tags: Vec<String>,
+    listen_port: Option<u16>,
     ssh_server: bool,
     system_interface: bool,
     taildrop_disabled: Option<bool>,
@@ -34,6 +41,7 @@ struct TailscaleConfig {
 
 pub(crate) struct TailscaleOut {
     tag: String,
+    runtime: Option<Arc<runtime::Runtime>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -346,9 +354,7 @@ impl TailscaleConfig {
             );
         }
         let advertise_tags = parse_listable_string(settings, "advertise_tags")?;
-        if opt_port(settings, "listen_port")?.is_some() {
-            unsupported.push("listen_port");
-        }
+        let listen_port = opt_port(settings, "listen_port")?;
         if opt_port(settings, "relay_server_port")?.is_some() {
             unsupported.push("relay_server_port");
         }
@@ -385,9 +391,10 @@ impl TailscaleConfig {
             hostname,
             accept_routes,
             exit_node,
-            advertise_routes: !advertise_routes.is_empty(),
+            advertise_routes,
             advertise_exit_node,
             advertise_tags,
+            listen_port,
             ssh_server,
             system_interface,
             taildrop_disabled,
@@ -408,7 +415,7 @@ impl TailscaleOut {
             .unwrap_or("tailscale")
             .to_owned();
         if test {
-            return Ok(Arc::new(Self { tag }));
+            return Ok(Arc::new(Self { tag, runtime: None }));
         }
         if config.system_interface {
             eprintln!("tailscale: `system_interface` is not carried; using the userspace stack");
@@ -416,54 +423,83 @@ impl TailscaleOut {
         if config.ssh_server {
             eprintln!("tailscale: `ssh_server` is not carried");
         }
-        if config.exit_node.is_some() {
-            eprintln!(
-                "tailscale: exit node selection is not carried; routes follow peers' accepted routes"
-            );
-        }
-        if config.advertise_exit_node || config.advertise_routes {
-            eprintln!("tailscale: route advertisement is not carried");
-        }
         if config.taildrop_disabled == Some(false) {
             eprintln!("tailscale: Taildrop is not carried");
         }
         if config.on_demand {
             eprintln!("tailscale: `on_demand` is not carried");
         }
-        if config.accept_routes {
-            eprintln!("tailscale: `accept_routes` is not carried");
-        }
         for field in &config.unsupported {
             eprintln!("tailscale: `{field}` is not carried");
         }
         std::fs::create_dir_all(&config.state_directory)
             .map_err(|error| format!("create state directory: {error}"))?;
-        let out = Arc::new(Self { tag });
+        let keys = keys::load_or_create(&config.state_directory)?;
+        let runtime = Arc::new(runtime::Runtime::new(config, keys));
+        let out = Arc::new(Self {
+            tag,
+            runtime: Some(Arc::clone(&runtime)),
+        });
         register(&out.tag, &out);
+        runtime.start();
         Ok(out)
     }
 
-    pub(crate) fn serve_tcp(&self, _client: Connection, asked: &Destination, _prefix: &[u8]) {
-        eprintln!(
-            "tailscale: endpoint `{}` is not ready ({})",
-            self.tag,
-            asked.authority()
-        );
+    pub(crate) fn serve_tcp(&self, client: Connection, asked: &Destination, prefix: &[u8]) {
+        let Some(runtime) = &self.runtime else {
+            eprintln!(
+                "tailscale: endpoint `{}` is not ready ({})",
+                self.tag,
+                asked.authority()
+            );
+            return;
+        };
+        let Some(plane) = runtime.wait_dataplane(std::time::Duration::from_secs(5)) else {
+            eprintln!(
+                "tailscale: endpoint `{}` has no active peers ({})",
+                self.tag,
+                asked.authority()
+            );
+            return;
+        };
+        let target = match runtime::resolve_name(runtime, asked) {
+            Ok(target) => target,
+            Err(error) => {
+                eprintln!("tailscale: {error}");
+                return;
+            }
+        };
+        plane.serve_tcp(client, &target, prefix);
     }
 
     pub(crate) fn serve_udp(
         &self,
         relay: &UdpSocket,
-        _associate: Option<&Connection>,
-        _peer: Option<IpAddr>,
+        associate: Option<&Connection>,
+        peer: Option<IpAddr>,
         stop: Option<&AtomicBool>,
     ) {
-        eprintln!("tailscale: endpoint `{}` is not ready for UDP", self.tag);
+        let Some(runtime) = &self.runtime else {
+            drain_udp(relay, stop);
+            return;
+        };
+        if let Some(plane) = runtime.wait_dataplane(std::time::Duration::from_secs(5)) {
+            plane.serve_udp_resolving(relay, associate, peer, stop, &|host, port| {
+                runtime.resolve(host, port).into_iter().collect()
+            });
+            return;
+        }
         let _ = relay.set_read_timeout(Some(crate::budgets::SESSION_POLL));
         let mut buf = [0u8; 512];
         loop {
             if stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed)) {
-                break;
+                return;
+            }
+            if let Some(plane) = runtime.dataplane() {
+                plane.serve_udp_resolving(relay, associate, peer, stop, &|host, port| {
+                    runtime.resolve(host, port).into_iter().collect()
+                });
+                return;
             }
             match relay.recv_from(&mut buf) {
                 Ok(_) => {}
@@ -474,14 +510,37 @@ impl TailscaleOut {
                             | std::io::ErrorKind::TimedOut
                             | std::io::ErrorKind::Interrupted
                     ) => {}
-                Err(_) => break,
+                Err(_) => return,
             }
+        }
+    }
+}
+
+fn drain_udp(relay: &UdpSocket, stop: Option<&AtomicBool>) {
+    let _ = relay.set_read_timeout(Some(crate::budgets::SESSION_POLL));
+    let mut buf = [0u8; 512];
+    loop {
+        if stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed)) {
+            break;
+        }
+        if let Err(error) = relay.recv_from(&mut buf)
+            && !matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::Interrupted
+            )
+        {
+            break;
         }
     }
 }
 
 impl Drop for TailscaleOut {
     fn drop(&mut self) {
+        if let Some(runtime) = &self.runtime {
+            runtime.stop();
+        }
         if let Ok(mut entries) = registry().lock() {
             entries.remove(&self.tag);
         }
@@ -495,9 +554,14 @@ pub(crate) fn refusal(outbound: &Json) -> Option<String> {
         .map(|reason| format!("tailscale outbound: {reason}"))
 }
 
-pub(crate) fn lookup_dns(tag: &str, _name: &str, _v6: bool, _search: bool) -> DnsLookup {
-    let _ = registered(tag);
-    DnsLookup::Failed
+pub(crate) fn lookup_dns(tag: &str, name: &str, v6: bool, search: bool) -> DnsLookup {
+    let Some(out) = registered(tag) else {
+        return DnsLookup::Failed;
+    };
+    let Some(runtime) = &out.runtime else {
+        return DnsLookup::Failed;
+    };
+    runtime.lookup_dns(name, v6, search)
 }
 
 pub(crate) fn normalize_endpoints(root: &mut Json) -> Result<(), String> {
@@ -643,12 +707,12 @@ mod tailscale_config_tests {
         assert_eq!(config.hostname.as_deref(), Some("home"));
         assert_eq!(config.exit_node.as_deref(), Some("exit-1"));
         assert_eq!(config.advertise_tags, ["tag:server", "tag:home"]);
+        assert_eq!(config.listen_port, Some(41641));
         assert_eq!(config.taildrop_disabled, Some(true));
         assert_eq!(
             config.unsupported,
             [
                 "exit_node_allow_lan_access",
-                "listen_port",
                 "relay_server_port",
                 "relay_server_static_endpoints",
                 "system_interface_name",

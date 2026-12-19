@@ -241,9 +241,43 @@ impl Drop for DnsRouteGuard {
 }
 
 impl WireGuardOut {
+    pub(crate) fn matches_config(&self, next: &DeviceConfig) -> bool {
+        self.config.secret == next.secret
+            && self.config.addresses == next.addresses
+            && self.config.mtu == next.mtu
+            && self.config.dns == next.dns
+            && self.config.peers.len() == next.peers.len()
+            && self
+                .config
+                .peers
+                .iter()
+                .zip(&next.peers)
+                .all(|(have, want)| {
+                    have.public == want.public
+                        && have.preshared == want.preshared
+                        && have.endpoint == want.endpoint
+                        && have.endpoints == want.endpoints
+                        && have.keepalive == want.keepalive
+                        && have.allowed == want.allowed
+                })
+    }
+
     /// Build a client outbound that resolves names against the reference's default DNS port.
     pub(crate) fn new(config: DeviceConfig) -> Result<Self, String> {
         Self::with_dns_port(config, DNS_PORT)
+    }
+
+    /// Build a client outbound that listens on the configured Tailscale port.
+    pub(crate) fn new_with_bind_port(
+        config: DeviceConfig,
+        bind_port: Option<u16>,
+    ) -> Result<Self, String> {
+        Self::with_dns_port_and_noise_and_bind(
+            config,
+            DNS_PORT,
+            crate::noize::WireGuardNoize::off(),
+            bind_port,
+        )
     }
 
     /// Build the outbound and shape its `WireGuard` handshake with `noise`.
@@ -263,6 +297,15 @@ impl WireGuardOut {
         config: DeviceConfig,
         dns_port: u16,
         noise: crate::noize::WireGuardNoize,
+    ) -> Result<Self, String> {
+        Self::with_dns_port_and_noise_and_bind(config, dns_port, noise, None)
+    }
+
+    fn with_dns_port_and_noise_and_bind(
+        config: DeviceConfig,
+        dns_port: u16,
+        noise: crate::noize::WireGuardNoize,
+        bind_port: Option<u16>,
     ) -> Result<Self, String> {
         if config.is_client == Some(false) {
             return Err("a wireguard outbound must set `isClient: true`".to_owned());
@@ -292,7 +335,7 @@ impl WireGuardOut {
                 "wireguard: `noKernelTun` is false, but the kernel device is Linux-only; serving the userspace stack"
             );
         }
-        let socket = bind_socket(&config)?;
+        let socket = bind_socket_at(&config, bind_port.unwrap_or(0))?;
         Ok(Self::serve(
             config,
             Transport::Socket(socket),
@@ -483,6 +526,19 @@ impl WireGuardOut {
         peer: Option<IpAddr>,
         cancel: Option<&AtomicBool>,
     ) {
+        self.serve_udp_resolving(relay, associate, peer, cancel, &|host, port| {
+            self.destinations(&Destination::Name(host.to_owned(), port))
+        });
+    }
+
+    pub(crate) fn serve_udp_resolving(
+        &self,
+        relay: &UdpSocket,
+        associate: Option<&Connection>,
+        peer: Option<IpAddr>,
+        cancel: Option<&AtomicBool>,
+        resolve: &dyn Fn(&str, u16) -> Vec<SocketAddr>,
+    ) {
         if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
             return;
         }
@@ -491,6 +547,17 @@ impl WireGuardOut {
             self.serve_udp_kernel(kernel, relay, associate, peer, cancel);
             return;
         }
+        let resolved = |host: &str, port: u16| -> Vec<SocketAddr> {
+            resolve(host, port)
+                .into_iter()
+                .filter(|address| {
+                    self.config
+                        .peers
+                        .iter()
+                        .any(|peer| peer.routes(address.ip()))
+                })
+                .collect()
+        };
         if !wg_stack::client_udp(
             relay,
             &self.config,
@@ -498,7 +565,7 @@ impl WireGuardOut {
             &self.routes,
             associate,
             peer,
-            &|host, port| self.destinations(&Destination::Name(host.to_owned(), port)),
+            &resolved,
             WG_HEADER_SIZE,
             cancel,
         ) {
@@ -3217,7 +3284,12 @@ fn peer_for_scan<A: Allowed>(peers: &[A], destination: IpAddr) -> Option<usize> 
         .map(|(index, _)| index)
 }
 
+#[cfg(test)]
 fn bind_socket(config: &DeviceConfig) -> Result<UdpSocket, String> {
+    bind_socket_at(config, 0)
+}
+
+fn bind_socket_at(config: &DeviceConfig, port: u16) -> Result<UdpSocket, String> {
     let mut v4 = false;
     let mut v6 = false;
     let mut any = false;
@@ -3241,10 +3313,10 @@ fn bind_socket(config: &DeviceConfig) -> Result<UdpSocket, String> {
         return Err("wireguard client: no peer has an `endpoint`".to_owned());
     }
     if v4 && v6 {
-        match bind_dual_stack() {
+        match bind_dual_stack_at(port) {
             Ok(socket) => return Ok(socket),
             Err(dual) if v4 => {
-                let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+                let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
                 return UdpSocket::bind(address).map_err(|ipv4| {
                     format!("cannot bind wireguard's UDP socket: dual-stack: {dual}; IPv4: {ipv4}")
                 });
@@ -3253,22 +3325,27 @@ fn bind_socket(config: &DeviceConfig) -> Result<UdpSocket, String> {
         }
     }
     let unspecified = if v4 {
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port)
     } else {
-        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port)
     };
     UdpSocket::bind(unspecified)
         .map_err(|error| format!("cannot bind wireguard's UDP socket: {error}"))
 }
 
+#[cfg(test)]
 fn bind_dual_stack() -> Result<UdpSocket, String> {
+    bind_dual_stack_at(0)
+}
+
+fn bind_dual_stack_at(port: u16) -> Result<UdpSocket, String> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))
         .map_err(|error| format!("cannot create wireguard's dual-stack socket: {error}"))?;
     socket
         .set_only_v6(false)
         .map_err(|error| format!("cannot enable wireguard's dual-stack socket: {error}"))?;
-    let address = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
+    let address = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
     socket
         .bind(&address.into())
         .map_err(|error| format!("cannot bind wireguard's dual-stack socket: {error}"))?;
