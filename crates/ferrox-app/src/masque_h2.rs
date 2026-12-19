@@ -7,7 +7,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use ferrox_core::foxy::pin::Pins;
@@ -116,13 +116,13 @@ impl ferrox_core::finalmask::Deadline for Deadline {
 /// idle-to-busy edge keeps a burst to one descriptor write.
 pub(crate) struct Wake {
     pipe: crate::proxy::lane_pool::WakePipe,
-    pending: AtomicBool,
+    pending: Mutex<bool>,
 }
 
 impl std::fmt::Debug for Wake {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Wake")
-            .field("pending", &self.pending.load(Ordering::Relaxed))
+            .field("pending", &self.pending())
             .finish_non_exhaustive()
     }
 }
@@ -131,19 +131,26 @@ impl Wake {
     pub(crate) fn new() -> Option<Arc<Self>> {
         Some(Arc::new(Self {
             pipe: crate::proxy::lane_pool::WakePipe::new()?,
-            pending: AtomicBool::new(false),
+            pending: Mutex::new(false),
         }))
     }
 
     pub(crate) fn post(&self) {
-        if !self.pending.swap(true, Ordering::AcqRel) {
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        if !*pending {
             self.pipe.post();
+            *pending = true;
         }
     }
 
     pub(crate) fn take(&self) {
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         self.pipe.drain();
-        self.pending.store(false, Ordering::Release);
+        *pending = false;
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        *self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     #[cfg(unix)]
@@ -391,7 +398,7 @@ impl Read for DeadlineStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.prepare_read()?;
         if let Some(wake) = &self.wake {
-            if wake.pending.load(Ordering::Acquire) {
+            if wake.pending() {
                 wake.take();
                 return Err(std::io::ErrorKind::WouldBlock.into());
             }
@@ -408,7 +415,7 @@ impl Read for DeadlineStream {
                 // A timeout still reads: the TLS layer may hold plaintext the poll cannot see.
                 Readiness::Socket => {}
                 Readiness::Timeout => {
-                    if wake.pending.load(Ordering::Acquire) {
+                    if wake.pending() {
                         wake.take();
                         return Err(std::io::ErrorKind::WouldBlock.into());
                     }
@@ -4656,7 +4663,8 @@ mod tests {
             wake.take();
             wake.post();
             assert_eq!(
-                wake.wait_socket(stream.as_raw_fd(), Duration::ZERO).expect("poll"),
+                wake.wait_socket(stream.as_raw_fd(), Duration::ZERO)
+                    .expect("poll"),
                 Readiness::Wake,
                 "a post racing take was lost"
             );
