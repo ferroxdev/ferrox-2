@@ -1135,7 +1135,8 @@ impl WriteBatch {
     ) -> io::Result<()> {
         let mut at = 0usize;
         let mut count = 0usize;
-        while at < data.len() && count < WRITE_BATCH {
+        let limit = if version == Version::V3 { WRITE_BATCH } else { 1 };
+        while at < data.len() && count < limit {
             let take = (data.len() - at).min(MAX_PLAIN);
             let Some(framing) = encode_record(version, write, v2_sum, &data[at..at + take])? else {
                 return Err(io::Error::other(
@@ -3058,7 +3059,8 @@ fn serve_inner(
         (None, None, None)
     };
     let _ = upstream.shutdown(std::net::Shutdown::Both);
-    if let Some(tag) = config.detour.as_deref()
+    if version == Version::V3
+        && let Some(tag) = config.detour.as_deref()
         && detours.has(tag)
     {
         let inner = client;
@@ -4017,24 +4019,24 @@ mod tests {
     fn a_partial_batch_write_resumes_every_prepared_record() {
         let payload = vec![0x5au8; MAX_PLAIN * 2 + 7];
         let mut batch = WriteBatch::default();
-        let mut write: Option<Hmac> = None;
+        let mut write = Some(context("secret"));
         let mut sum: Option<[u8; V2_TAG]> = None;
         batch
-            .prepare(Version::V2, &mut write, &mut sum, &payload)
+            .prepare(Version::V3, &mut write, &mut sum, &payload)
             .unwrap();
         assert_eq!(batch.count, 3);
         let wire: usize = (0..batch.count)
             .map(|i| usize::from(batch.lens[i]) + batch.bodies[i])
             .sum();
-        assert_eq!(wire, payload.len() + batch.count * 5);
+        assert_eq!(wire, payload.len() + batch.count * (5 + TAG));
         assert_eq!(batch.advance(3), 0, "a torn header commits no body byte");
         assert!(batch.pending());
         assert_eq!(batch.head_at, 3);
-        let moved = batch.advance((5 - 3) + MAX_PLAIN + 2);
+        let moved = batch.advance((5 + TAG - 3) + MAX_PLAIN + 2);
         assert_eq!(moved, MAX_PLAIN);
         assert_eq!(batch.at, 1);
         assert_eq!(batch.head_at, 2);
-        let moved = batch.advance(wire - 3 - ((5 - 3) + MAX_PLAIN + 2));
+        let moved = batch.advance(wire - 3 - ((5 + TAG - 3) + MAX_PLAIN + 2));
         assert_eq!(moved, payload.len() - MAX_PLAIN);
         assert!(!batch.pending());
         assert_eq!(batch.at, 0);
