@@ -516,7 +516,18 @@ fn dns_queries_and_answers_match_the_wire() {
     let mut built = Vec::new();
     dns::append_answer(&mut built, &parsed, 0, Some(&body));
     assert_eq!(built, answer);
-    assert_eq!(dns::parse_answer(&answer).expect("answer").txt, body);
+    let base = answer.as_ptr();
+    let capacity = answer.capacity();
+    let (parsed_answer, counts) = ferrox_core::alloc_count::measure(|| dns::parse_answer(&answer));
+    let parsed_answer = parsed_answer.expect("answer");
+    assert_eq!(
+        counts.allocs, 1,
+        "parse_answer allocated more than the TXT body"
+    );
+    assert_eq!(parsed_answer.question.as_ptr(), answer[12..].as_ptr());
+    assert_eq!(answer.as_ptr(), base);
+    assert_eq!(answer.capacity(), capacity);
+    assert_eq!(parsed_answer.txt, body);
 
     let aaaa = dns::parse_query(
         &dns::append_query(9, &body, &zone, dns::TYPE_AAAA, 1232),
