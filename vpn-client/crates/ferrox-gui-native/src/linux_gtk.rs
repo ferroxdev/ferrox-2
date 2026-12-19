@@ -469,14 +469,15 @@ fn build_ui(app: &Application, state: &Shared) {
     install_css();
     let geometry = state.borrow().settings.window;
     let width = if geometry.width >= 480.0 {
-        geometry.width as i32
+        (geometry.width as i32).min(1600)
     } else {
         1180
     };
+    // Clamp restored height: a window saved on a large display must not resurrect taller than a small laptop screen (content below the fold reads as missing).
     let height = if geometry.height >= 360.0 {
-        geometry.height as i32
+        (geometry.height as i32).min(720)
     } else {
-        780
+        640
     };
     let window = ApplicationWindow::builder()
         .application(app)

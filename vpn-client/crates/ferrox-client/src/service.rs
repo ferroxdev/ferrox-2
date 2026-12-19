@@ -153,7 +153,7 @@ struct Service {
     connect_generation: u64,
     connect_tx: Sender<ConnectDone>,
     connect_rx: Receiver<ConnectDone>,
-    connect_supervisor: Option<Sender<()>>,
+    connect_supervisor: Option<std::sync::mpsc::SyncSender<()>>,
 }
 
 impl Service {
