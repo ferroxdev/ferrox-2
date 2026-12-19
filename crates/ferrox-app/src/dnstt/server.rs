@@ -12,7 +12,7 @@ use super::dns::{
     self, EXTENDED_RCODE_BADVERS, Message, Name, Question, RCODE_FORMAT, RCODE_NAME, RCODE_NOERROR,
     RCODE_NOTIMPL, Rr, TYPE_OPT, TYPE_TXT,
 };
-use super::kcp::{KcpListener, KcpSink};
+use super::kcp::{KcpListener, KcpSink, OVERHEAD};
 use super::noise;
 use super::queue::{ClientId, QueuePacketConn};
 use super::smux::{SmuxSession, Stream};
@@ -26,6 +26,7 @@ const SERVER_TIMEOUT: Duration = Duration::from_secs(240);
 const RESPONSE_TTL: u32 = 60;
 const RECORD_BACKLOG: usize = 100;
 const MAX_QUESTION_WIRE: usize = 259;
+const MIN_KCP_PACKET_COST: usize = 2 + OVERHEAD + 1;
 
 fn io_string(error: io::Error) -> String {
     error.to_string()
@@ -227,12 +228,6 @@ fn handle_query(bytes: &[u8], addr: SocketAddr, context: &QueryContext<'_>, scra
             owned_payload = payload;
             (Reply::Full(resp), owned_payload.as_slice())
         };
-    let query_mtu = match &reply {
-        Reply::Fast { question_len, .. } => {
-            Some(response_payload_limit(MAX_UDP_PAYLOAD, *question_len).saturating_sub(2))
-        }
-        Reply::Full(_) => None,
-    };
     let mut client_id = ClientId::default();
     let copied = payload.len().min(8);
     client_id.0[..copied].copy_from_slice(&payload[..copied]);
@@ -262,13 +257,7 @@ fn handle_query(bytes: &[u8], addr: SocketAddr, context: &QueryContext<'_>, scra
                     });
                     sink
                 };
-                if let Some(mtu) = query_mtu {
-                    context
-                        .listener
-                        .input_with_mtu(packet, client_id.0, sink, mtu);
-                } else {
-                    context.listener.input(packet, client_id.0, sink);
-                }
+                context.listener.input(packet, client_id.0, sink);
             }
         }
     } else if let Reply::Full(resp) = &mut reply
@@ -290,6 +279,7 @@ fn handle_query(bytes: &[u8], addr: SocketAddr, context: &QueryContext<'_>, scra
 fn send_loop(
     socket: UdpSocket,
     queue: Arc<QueuePacketConn>,
+    listener: Arc<KcpListener>,
     events: Receiver<Event>,
     max_encoded: usize,
     pending: Arc<AtomicUsize>,
@@ -327,41 +317,55 @@ fn send_loop(
             let mut got_packet = false;
             let deadline = Instant::now() + MAX_RESPONSE_DELAY;
             loop {
-                let packet = queue
+                while let Some(packet) = queue
                     .unstash(record.client_id)
-                    .or_else(|| queue.pop_outgoing(record.client_id));
-                let Some(packet) = packet else {
-                    if got_packet {
-                        break;
-                    }
-                    let now = Instant::now();
-                    if now >= deadline {
-                        break;
-                    }
-                    match events.recv_timeout(deadline - now) {
-                        Ok(Some(record)) => {
-                            pending.fetch_sub(1, Ordering::AcqRel);
-                            next_rec = Some(record);
-                            break;
+                    .or_else(|| queue.pop_outgoing(record.client_id))
+                {
+                    let cost = 2 + packet.len() as i64;
+                    if cost > limit {
+                        if let Some(displaced) = queue.stash(record.client_id, packet) {
+                            queue.push_outgoing(record.client_id, displaced);
                         }
-                        Ok(None) => continue,
-                        Err(mpsc::RecvTimeoutError::Timeout) => break,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        break;
                     }
-                };
-                got_packet = true;
-                limit -= 2 + packet.len() as i64;
-                if limit < 0 {
-                    if let Some(packet) = queue.stash(record.client_id, packet) {
-                        queue.push_outgoing(record.client_id, packet);
+                    if packet.len() > u16::MAX as usize {
+                        break;
                     }
+                    got_packet = true;
+                    limit -= cost;
+                    payload.extend_from_slice(&(packet.len() as u16).to_be_bytes());
+                    payload.extend_from_slice(&packet);
+                }
+                if limit >= MIN_KCP_PACKET_COST as i64 {
+                    let mut appended = false;
+                    listener.flush_data(record.client_id.0, limit as usize, &mut |packet| {
+                        let cost = 2 + packet.len() as i64;
+                        debug_assert!(cost <= limit);
+                        debug_assert!(packet.len() <= u16::MAX as usize);
+                        limit -= cost;
+                        appended = true;
+                        payload.extend_from_slice(&(packet.len() as u16).to_be_bytes());
+                        payload.extend_from_slice(&packet);
+                    });
+                    got_packet = got_packet || appended;
+                }
+                if got_packet {
                     break;
                 }
-                if packet.len() > u16::MAX as usize {
+                let now = Instant::now();
+                if now >= deadline {
                     break;
                 }
-                payload.extend_from_slice(&(packet.len() as u16).to_be_bytes());
-                payload.extend_from_slice(&packet);
+                match events.recv_timeout(deadline - now) {
+                    Ok(Some(record)) => {
+                        pending.fetch_sub(1, Ordering::AcqRel);
+                        next_rec = Some(record);
+                        break;
+                    }
+                    Ok(None) => continue,
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
             }
         }
         let encoded = match record.reply {
@@ -518,7 +522,6 @@ impl DnsttServer {
     }
 
     pub(crate) fn run(&mut self) -> Res<()> {
-        let listener = Arc::new(KcpListener::new(self.mtu));
         let (events_tx, events_rx) = mpsc::channel::<Event>();
         let wake_tx = events_tx.clone();
         let mut queue = QueuePacketConn::new(Some(SERVER_TIMEOUT));
@@ -526,15 +529,23 @@ impl DnsttServer {
             let _ = wake_tx.send(None);
         });
         let queue = Arc::new(queue);
+        let mut listener = KcpListener::new(self.mtu);
+        let wake_listener = events_tx.clone();
+        listener.set_wake(move || {
+            let _ = wake_listener.send(None);
+        });
+        let listener = Arc::new(listener);
         let pending = Arc::new(AtomicUsize::new(0));
         let send_socket = self.socket.try_clone().map_err(io_string)?;
         let queue_send = Arc::clone(&queue);
+        let listener_send = Arc::clone(&listener);
         let pending_send = Arc::clone(&pending);
         let max_encoded = self.max_encoded;
         thread::spawn(move || {
             send_loop(
                 send_socket,
                 queue_send,
+                listener_send,
                 events_rx,
                 max_encoded,
                 pending_send,
@@ -672,11 +683,12 @@ mod tests {
         });
         let mut client = DnsttClient::session("t.example", public, address).unwrap();
         let id = client.open("echo").unwrap();
-        client.flush(id, b"dnstt-echo").unwrap();
+        let data: Vec<u8> = (0..3000).map(|i| (i % 251) as u8).collect();
+        client.flush(id, &data).unwrap();
         let mut echoed = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(15);
-        while echoed.len() < 10 && Instant::now() < deadline {
-            let mut buf = [0u8; 64];
+        while echoed.len() < data.len() && Instant::now() < deadline {
+            let mut buf = [0u8; 1024];
             let n = client
                 .read_timeout(id, &mut buf, Duration::from_millis(200))
                 .unwrap();
@@ -684,7 +696,7 @@ mod tests {
                 echoed.extend_from_slice(&buf[..n]);
             }
         }
-        assert_eq!(echoed, b"dnstt-echo");
+        assert_eq!(echoed, data);
         client.close();
     }
 }
