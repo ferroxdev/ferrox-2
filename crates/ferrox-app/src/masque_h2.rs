@@ -142,8 +142,8 @@ impl Wake {
     }
 
     pub(crate) fn take(&self) {
-        self.pending.store(false, Ordering::Release);
         self.pipe.drain();
+        self.pending.store(false, Ordering::Release);
     }
 
     #[cfg(unix)]
@@ -4633,6 +4633,36 @@ mod tests {
         let mut frame = Vec::new();
         assert!(session.gather(&mut wire, &mut frame));
         assert!(session.end, "the closed lane left the session running");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_post_racing_take_is_not_lost() {
+        use std::os::fd::AsRawFd;
+
+        let wake = Wake::new().expect("wake");
+        let (stream, _peer) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        let stop = Arc::new(AtomicBool::new(false));
+        let poster = {
+            let wake = Arc::clone(&wake);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    wake.post();
+                }
+            })
+        };
+        for _ in 0..20_000 {
+            wake.take();
+            wake.post();
+            assert_eq!(
+                wake.wait_socket(stream.as_raw_fd(), Duration::ZERO).expect("poll"),
+                Readiness::Wake,
+                "a post racing take was lost"
+            );
+        }
+        stop.store(true, Ordering::Relaxed);
+        poster.join().expect("poster");
     }
 }
 
