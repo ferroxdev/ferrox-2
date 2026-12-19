@@ -837,8 +837,18 @@ impl<R: Read> Read for MuxReader<R> {
             if self.done {
                 return Ok(0);
             }
-            let mut sink = MuxSink(&mut self.pending);
+            let mut sink = MuxSink {
+                out: buf,
+                at: 0,
+                pending: &mut self.pending,
+            };
             let next = self.downlink.step(&mut sink, None);
+            if sink.at > 0 {
+                if matches!(next, crate::proxy::lane_pool::Next::Done) {
+                    self.done = true;
+                }
+                return Ok(sink.at);
+            }
             if self.pending.is_empty() {
                 match next {
                     crate::proxy::lane_pool::Next::Done => {
@@ -857,11 +867,21 @@ impl<R: Read> Read for MuxReader<R> {
     }
 }
 
-struct MuxSink<'a>(&'a mut Vec<u8>);
+struct MuxSink<'a> {
+    out: &'a mut [u8],
+    at: usize,
+    pending: &'a mut Vec<u8>,
+}
 
 impl Write for MuxSink<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.extend_from_slice(buf);
+        let room = self.out.len() - self.at;
+        let direct = room.min(buf.len());
+        self.out[self.at..self.at + direct].copy_from_slice(&buf[..direct]);
+        self.at += direct;
+        if direct < buf.len() {
+            self.pending.extend_from_slice(&buf[direct..]);
+        }
         Ok(buf.len())
     }
 
@@ -2927,6 +2947,53 @@ mod tests {
 
     /// Bytes one wire chunk can never exceed: what a single-chunk open is given room for.
     const WIRE_MAX: usize = MAX_CHUNK + TAG_LEN;
+
+    #[test]
+    fn a_mux_read_that_fits_the_caller_never_stages_the_payload() {
+        let method = Method::Aes256Gcm;
+        let psk = vec![7u8; 32];
+        let salt = vec![8u8; 32];
+        let mut send = Cipher::from_psk(method, &psk, &salt).expect("derives");
+        let plain: Vec<u8> = (0..28).map(|i| (i % 251) as u8).collect();
+        let mut msg = vec![0u8; SEAL_HEAD + plain.len() + TAG_LEN];
+        msg[SEAL_HEAD..SEAL_HEAD + plain.len()].copy_from_slice(&plain);
+        let mut wire = Vec::new();
+        seal_all(&mut send, &mut msg, plain.len(), &mut wire).expect("seals");
+        let recv = Cipher::from_psk(method, &psk, &salt).expect("derives");
+        let mut reader = MuxReader::new(std::io::Cursor::new(wire), Recv::Ready(recv));
+        let mut out = [0u8; 32];
+        assert_eq!(reader.read(&mut out).expect("read"), plain.len());
+        assert_eq!(&out[..plain.len()], &plain[..]);
+        assert_eq!(reader.pending.capacity(), 0, "no staging buffer was made");
+    }
+
+    #[test]
+    fn a_mux_read_fills_the_caller_before_it_keeps_a_remainder() {
+        let method = Method::Aes256Gcm;
+        let psk = vec![7u8; 32];
+        let salt = vec![8u8; 32];
+        let mut send = Cipher::from_psk(method, &psk, &salt).expect("derives");
+        let first: Vec<u8> = (0..17).map(|i| (i % 251) as u8).collect();
+        let second: Vec<u8> = (0..11).map(|i| (i % 241) as u8).collect();
+        let mut wire = Vec::new();
+        for plain in [&first, &second] {
+            let mut msg = vec![0u8; SEAL_HEAD + plain.len() + TAG_LEN];
+            msg[SEAL_HEAD..SEAL_HEAD + plain.len()].copy_from_slice(plain);
+            seal_all(&mut send, &mut msg, plain.len(), &mut wire).expect("seals");
+        }
+        let recv = Cipher::from_psk(method, &psk, &salt).expect("derives");
+        let mut reader = MuxReader::new(std::io::Cursor::new(wire), Recv::Ready(recv));
+        let mut out = [0u8; 10];
+        assert_eq!(reader.read(&mut out).expect("first read"), 10);
+        assert_eq!(out, first[..10], "the caller's buffer is the first target");
+        assert!(
+            !reader.pending.is_empty(),
+            "the rest waits in the remainder"
+        );
+        let mut rest = [0u8; 32];
+        let n = reader.read(&mut rest).expect("second read");
+        assert_eq!(&rest[..n], &[&first[10..], &second[..]].concat()[..]);
+    }
 
     #[test]
     fn an_empty_mux_read_does_not_touch_the_wire() {

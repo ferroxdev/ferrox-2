@@ -270,6 +270,37 @@ fn reachable_unrelated(count: usize) -> Vec<u8> {
     msg
 }
 
+fn reachable_a_only(count: usize) -> Vec<u8> {
+    let mut msg = response("n0.test", 1, count as u16);
+    for index in 0..count {
+        let owner = format!("a{index}.test");
+        push_record(
+            &mut msg,
+            &Owner::Name(&owner),
+            1,
+            60,
+            &[192, 0, 2, index as u8],
+        );
+    }
+    msg
+}
+
+fn reachable_cname_plus_a(count: usize) -> Vec<u8> {
+    let mut msg = response("n0.test", 1, (count + 1) as u16);
+    push_record(&mut msg, &Owner::Name("n0.test"), 5, 60, &cname("n1.test"));
+    for index in 0..count {
+        let owner = format!("a{index}.test");
+        push_record(
+            &mut msg,
+            &Owner::Name(&owner),
+            1,
+            60,
+            &[192, 0, 2, index as u8],
+        );
+    }
+    msg
+}
+
 fn parse_answer_case(message: &[u8], iters: u64) -> Bench {
     stateless(
         iters,
@@ -356,6 +387,16 @@ fn main() {
             "reachable_unrelated32",
             20_000,
             reachable_case(&reachable_unrelated(32), b"n0.test", 20_000),
+        ),
+        "reachable_a_only64" => (
+            "reachable_a_only64",
+            20_000,
+            reachable_case(&reachable_a_only(64), b"n0.test", 20_000),
+        ),
+        "reachable_cname_plus_a64" => (
+            "reachable_cname_plus_a64",
+            20_000,
+            reachable_case(&reachable_cname_plus_a(64), b"n0.test", 20_000),
         ),
         "build_query_edns_v4" => (
             "build_query_edns_v4",

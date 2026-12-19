@@ -1373,6 +1373,11 @@ fn skip_wire_name(msg: &[u8], at: &mut usize) -> Option<()> {
 /// The name at `*at`, following compression pointers the way `skip_wire_name` validates them, joined with dots and without a trailing dot.
 fn read_wire_name(msg: &[u8], at: &mut usize) -> Option<String> {
     let mut labels = [0u8; NAME_MAX];
+    let len = read_wire_name_into(msg, at, &mut labels)?;
+    Some(String::from_utf8_lossy(&labels[..len]).into_owned())
+}
+
+fn read_wire_name_into(msg: &[u8], at: &mut usize, labels: &mut [u8; NAME_MAX]) -> Option<usize> {
     let mut len = 0usize;
     let mut cursor = *at;
     let mut after = None;
@@ -1400,7 +1405,7 @@ fn read_wire_name(msg: &[u8], at: &mut usize) -> Option<String> {
         let span = usize::from(start);
         if span == 0 {
             *at = after.unwrap_or(cursor + 1);
-            return Some(String::from_utf8_lossy(&labels[..len]).into_owned());
+            return Some(len);
         }
         let end = cursor.checked_add(span + 1)?;
         if end > msg.len() || msg[cursor + 1..end].contains(&b'.') {
@@ -1433,46 +1438,55 @@ pub fn reachable_owners(msg: &[u8], queried: &[u8]) -> Option<std::collections::
         at = at.checked_add(4).filter(|end| *end <= msg.len())?;
     }
     let max_records = msg.len().saturating_sub(at) / 11;
-    let mut records: Vec<(String, u16, usize)> = Vec::with_capacity(answers.min(max_records));
-    let mut cname_count = 0usize;
+    let mut owners: Vec<(String, usize)> = Vec::new();
+    let mut owner_labels = [0u8; NAME_MAX];
     for _ in 0..answers {
-        let mut owner = read_wire_name(msg, &mut at)?;
-        owner.make_ascii_lowercase();
+        let owner_len = read_wire_name_into(msg, &mut at, &mut owner_labels)?;
         let kind = read_u16(msg, at)?;
         let length = usize::from(read_u16(msg, at.checked_add(8)?)?);
         let start = at.checked_add(10)?;
         let end = start.checked_add(length).filter(|end| *end <= msg.len())?;
         if kind == 5 {
-            cname_count += 1;
+            if owners.capacity() == 0 {
+                owners.reserve(answers.min(max_records));
+            }
+            let mut owner = String::from_utf8_lossy(&owner_labels[..owner_len]).into_owned();
+            owner.make_ascii_lowercase();
+            owners.push((owner, start));
         }
-        records.push((owner, kind, start));
         at = end;
     }
-    let mut cnames: std::collections::HashMap<&str, Vec<usize>> =
-        std::collections::HashMap::with_capacity(cname_count);
-    for (index, (owner, kind, _)) in records.iter().enumerate() {
-        if *kind == 5 {
-            cnames.entry(owner.as_str()).or_default().push(index);
-        }
+    let mut cnames: std::collections::HashMap<&str, u16> =
+        std::collections::HashMap::with_capacity(owners.len());
+    let mut next = if owners.is_empty() {
+        Vec::new()
+    } else {
+        vec![u16::MAX; owners.len()]
+    };
+    for (index, (owner, _)) in owners.iter().enumerate().rev() {
+        next[index] = cnames
+            .insert(owner.as_str(), index as u16)
+            .unwrap_or(u16::MAX);
     }
     let queried = String::from_utf8_lossy(queried)
         .trim_end_matches('.')
         .to_ascii_lowercase();
-    let mut reachable = std::collections::HashSet::new();
+    let mut reachable = std::collections::HashSet::with_capacity(cnames.len().min(64) + 1);
     let mut pending = vec![queried];
     while let Some(owner) = pending.pop() {
-        if !reachable.insert(owner.clone()) {
+        let first = cnames.get(owner.as_str()).copied().unwrap_or(u16::MAX);
+        if !reachable.insert(owner) {
             continue;
         }
-        if let Some(indices) = cnames.get(owner.as_str()) {
-            for &index in indices {
-                let mut cursor = records[index].2;
-                let mut target = read_wire_name(msg, &mut cursor)?;
-                target.make_ascii_lowercase();
-                if !reachable.contains(target.as_str()) {
-                    pending.push(target);
-                }
+        let mut index = first;
+        while index != u16::MAX {
+            let mut cursor = owners[usize::from(index)].1;
+            let mut target = read_wire_name(msg, &mut cursor)?;
+            target.make_ascii_lowercase();
+            if !reachable.contains(target.as_str()) {
+                pending.push(target);
             }
+            index = next[usize::from(index)];
         }
     }
     Some(reachable)

@@ -27,12 +27,20 @@ const READY_TIMEOUT: Duration = Duration::from_secs(60);
 const STOP_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Who owns the engine process: a direct child with stdio pipes, or (Windows TUN only) an elevated process whose output lands in a log file tailed by a pump thread. A medium-integrity GUI cannot terminate a high-integrity engine, so the elevated variant stops via the stop file only.
+#[cfg(windows)]
+#[derive(Debug)]
+struct ProcessHandle(windows_sys::Win32::Foundation::HANDLE);
+
+// The elevated handle moves between the connect worker thread and the service thread by design; every use is a Win32 call on an owned kernel handle, which transfers safely between threads (ownership, not shared access).
+#[cfg(windows)]
+unsafe impl Send for ProcessHandle {}
+
 #[derive(Debug)]
 enum EngineChild {
     Direct(Child),
     #[cfg(windows)]
     Elevated {
-        handle: windows_sys::Win32::Foundation::HANDLE,
+        handle: ProcessHandle,
     },
 }
 
@@ -41,7 +49,7 @@ impl EngineChild {
         match self {
             Self::Direct(child) => child.try_wait(),
             #[cfg(windows)]
-            Self::Elevated { handle, .. } => elevated_try_wait(*handle),
+            Self::Elevated { handle, .. } => elevated_try_wait(handle.0),
         }
     }
 
@@ -50,10 +58,10 @@ impl EngineChild {
             Self::Direct(child) => child.wait(),
             #[cfg(windows)]
             Self::Elevated { handle, .. } => {
-                let _ = elevated_try_wait(*handle);
+                let _ = elevated_try_wait(handle.0);
                 // The exit code is read by elevated_try_wait's poll; blocking wait here re-polls until signalled.
                 loop {
-                    if let Ok(Some(status)) = elevated_try_wait(*handle) {
+                    if let Ok(Some(status)) = elevated_try_wait(handle.0) {
                         return Ok(status);
                     }
                     thread::sleep(Duration::from_millis(20));
@@ -84,7 +92,7 @@ impl Drop for EngineChild {
     fn drop(&mut self) {
         if let Self::Elevated { handle, .. } = self {
             unsafe {
-                windows_sys::Win32::Foundation::CloseHandle(*handle);
+                windows_sys::Win32::Foundation::CloseHandle(handle.0);
             }
         }
     }
@@ -276,13 +284,26 @@ fn needs_elevation(settings: &Settings, kind: EngineKind) -> bool {
 }
 
 /// Spawns the engine and waits until its loopback inbound answers.
-#[allow(clippy::too_many_lines)]
 pub fn start(
     kind: EngineKind,
     config_json: &str,
     settings: &Settings,
     socks_port: u16,
     events: &EventSink,
+) -> Result<Engine, String> {
+    let never = AtomicBool::new(false);
+    start_cancellable(kind, config_json, settings, socks_port, events, &never)
+}
+
+/// Start with a cancellation flag the ready-wait polls: setting it terminates the half-started child and returns `engine start cancelled` promptly instead of riding out the full ready timeout (a GUI Disconnect during a sudo prompt or a slow TUN open must not queue behind the wait).
+#[allow(clippy::too_many_lines)]
+pub fn start_cancellable(
+    kind: EngineKind,
+    config_json: &str,
+    settings: &Settings,
+    socks_port: u16,
+    events: &EventSink,
+    cancel: &AtomicBool,
 ) -> Result<Engine, String> {
     let binary = resolve_binary(kind, settings)?;
     let config_path = crate::storage::runtime_dir().join(crate::config::config_filename());
@@ -300,6 +321,7 @@ pub fn start(
             settings,
             socks_port,
             events,
+            cancel,
         );
     }
     let (mut command, helper) = engine_command(&binary, &config_path, &stop_path, settings)
@@ -367,6 +389,15 @@ pub fn start(
     let deadline = Instant::now() + ready_timeout;
     let mut tun_seen = false;
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            terminate(&mut child);
+            kill_group(&mut child);
+            let _ = child.wait();
+            pump_live.store(false, Ordering::SeqCst);
+            reap_pumps(std::mem::take(&mut pumps), Duration::from_secs(1));
+            cleanup_run_files(&stop_path, &config_path, helper.as_ref());
+            return Err("engine start cancelled".to_owned());
+        }
         if let Ok(Some(status)) = child.try_wait() {
             let tail = recent_tail(&recent);
             pump_live.store(false, Ordering::SeqCst);
@@ -720,6 +751,7 @@ fn start_elevated_windows(
     settings: &Settings,
     socks_port: u16,
     events: &EventSink,
+    cancel: &AtomicBool,
 ) -> Result<Engine, String> {
     use windows_sys::Win32::Foundation::ERROR_CANCELLED;
     use windows_sys::Win32::System::Threading::GetProcessId;
@@ -783,7 +815,9 @@ fn start_elevated_windows(
                 Err(_) if Instant::now() < wait_until => thread::sleep(Duration::from_millis(50)),
                 Err(error) => {
                     let _ = fs::write(stop_path, b"stop");
-                    let mut child = EngineChild::Elevated { handle };
+                    let mut child = EngineChild::Elevated {
+                        handle: ProcessHandle(handle),
+                    };
                     let _ = child.wait();
                     cleanup_run_files_with_log(stop_path, config_path, None, Some(&log_path));
                     return Err(format!(
@@ -811,18 +845,30 @@ fn start_elevated_windows(
         Err(error) => {
             // Wait for the stop-file shutdown before cleanup deletes the file: deleting it first races the elevated engine's 100 ms watcher and orphans it.
             let _ = fs::write(stop_path, b"stop");
-            let mut child = EngineChild::Elevated { handle };
+            let mut child = EngineChild::Elevated {
+                handle: ProcessHandle(handle),
+            };
             let _ = child.wait();
             cleanup_run_files_with_log(stop_path, config_path, None, Some(&log_path));
             return Err(format!("cannot start engine log pump: {error}"));
         }
     };
-    let mut child = EngineChild::Elevated { handle };
+    let mut child = EngineChild::Elevated {
+        handle: ProcessHandle(handle),
+    };
     let needs_tun_line = settings.tun;
     let ready_timeout = Duration::from_secs(120);
     let deadline = Instant::now() + ready_timeout;
     let mut tun_seen = false;
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = fs::write(stop_path, b"stop");
+            let _ = child.wait();
+            pump_live.store(false, Ordering::SeqCst);
+            reap_pumps(std::mem::take(&mut pumps), Duration::from_secs(1));
+            cleanup_run_files_with_log(stop_path, config_path, None, Some(&log_path));
+            return Err("engine start cancelled".to_owned());
+        }
         if let Ok(Some(status)) = child.try_wait() {
             let tail = recent_tail(&recent);
             pump_live.store(false, Ordering::SeqCst);
@@ -888,7 +934,9 @@ fn start_elevated_windows(
         format!("{} serving as pid {pid}", binary.display()),
     );
     Ok(Engine {
-        child: EngineChild::Elevated { handle },
+        child: EngineChild::Elevated {
+            handle: ProcessHandle(handle),
+        },
         log_path: Some(log_path),
         pid,
         socks_port,

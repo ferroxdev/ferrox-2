@@ -54,6 +54,7 @@ const POOL_SIZE: usize = 10;
 const POOL_MAX_AGE: Duration = Duration::from_secs(180);
 const WAITING_DISCARD_LIMIT: usize = 0x80001;
 const MAX_CONNECTIONS: usize = 256;
+#[cfg(test)]
 const PUMP_BUFFER: usize = 16 * 1024;
 const PUMP_HEADROOM: usize = HEADER_CIPHER;
 
@@ -4228,14 +4229,13 @@ impl SnellOut {
             let leftover = parse_reply(&record)?;
             reader.set_cache(leftover);
             let mut client_write = client.try_clone().map_err(io::Error::other)?;
-            let mut relay = crate::proxy::RelayBuf::with_window(PUMP_BUFFER);
+            let mut relay = crate::proxy::RelayBuf::new();
             loop {
-                let buf = relay.as_mut();
-                let n = reader.read(buf)?;
+                let n = reader.read(relay.as_mut())?;
                 if n == 0 {
                     break;
                 }
-                client_write.write_all(&buf[..n])?;
+                client_write.write_all(relay.filled(n))?;
             }
             Ok(())
         })();
@@ -5033,10 +5033,9 @@ fn serve_plain_conn(session: &Arc<ServerSession>, dest: &Destination) {
     let Ok(pump) = std::thread::Builder::new()
         .name("ferrox-snell-plain-write".to_owned())
         .spawn(move || {
-            let mut relay = crate::proxy::RelayBuf::with_window(PUMP_BUFFER);
+            let mut relay = crate::proxy::RelayBuf::new();
             loop {
-                let buf = relay.as_mut();
-                match target_read.read(buf) {
+                match target_read.read(relay.as_mut()) {
                     Ok(0) => {
                         if !pump_written.load(Ordering::SeqCst) {
                             let _ = pump_session.write_error(0xff, "end of file");
@@ -5045,11 +5044,12 @@ fn serve_plain_conn(session: &Arc<ServerSession>, dest: &Destination) {
                         break;
                     }
                     Ok(n) => {
+                        let payload = relay.filled(n);
                         let first = !pump_written.swap(true, Ordering::SeqCst);
                         let result = if first {
-                            pump_session.write_response(&buf[..n])
+                            pump_session.write_response(payload)
                         } else {
-                            pump_session.write_data(&buf[..n])
+                            pump_session.write_data(payload)
                         };
                         if result.is_err() {
                             pump_session.close();
@@ -5068,18 +5068,17 @@ fn serve_plain_conn(session: &Arc<ServerSession>, dest: &Destination) {
         session.close();
         return;
     };
-    let mut relay = crate::proxy::RelayBuf::with_window(PUMP_BUFFER);
+    let mut relay = crate::proxy::RelayBuf::new();
     {
         let mut reader = session
             .reader
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         loop {
-            let buf = relay.as_mut();
-            match reader.read(buf) {
+            match reader.read(relay.as_mut()) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if target.write_all(&buf[..n]).is_err() {
+                    if target.write_all(relay.filled(n)).is_err() {
                         session.close();
                         break;
                     }
@@ -5192,10 +5191,9 @@ fn serve_reuse_conn(session: &Arc<ServerSession>, mut target: Connection) -> Reu
     let Ok(pump) = std::thread::Builder::new()
         .name("ferrox-snell-reuse-write".to_owned())
         .spawn(move || {
-            let mut relay = crate::proxy::RelayBuf::with_window(PUMP_BUFFER);
+            let mut relay = crate::proxy::RelayBuf::new();
             loop {
-                let buf = relay.as_mut();
-                match target_read.read(buf) {
+                match target_read.read(relay.as_mut()) {
                     Ok(0) => {
                         if !pump_written.load(Ordering::SeqCst) {
                             let _ = pump_session.write_error(0x65, "Remote EOF");
@@ -5208,11 +5206,12 @@ fn serve_reuse_conn(session: &Arc<ServerSession>, mut target: Connection) -> Reu
                         break;
                     }
                     Ok(n) => {
+                        let payload = relay.filled(n);
                         let first = !pump_written.swap(true, Ordering::SeqCst);
                         let result = if first {
-                            pump_session.write_response(&buf[..n])
+                            pump_session.write_response(payload)
                         } else {
-                            pump_session.write_data(&buf[..n])
+                            pump_session.write_data(payload)
                         };
                         if result.is_err() {
                             pump_session.aborted.store(true, Ordering::SeqCst);
@@ -5238,7 +5237,7 @@ fn serve_reuse_conn(session: &Arc<ServerSession>, mut target: Connection) -> Reu
     };
     let mut discarded = 0usize;
     let mut unexpected = false;
-    let mut relay = crate::proxy::RelayBuf::with_window(PUMP_BUFFER);
+    let mut relay = crate::proxy::RelayBuf::new();
     {
         let mut reader = session
             .reader
@@ -5248,8 +5247,7 @@ fn serve_reuse_conn(session: &Arc<ServerSession>, mut target: Connection) -> Reu
             if session.aborted.load(Ordering::SeqCst) {
                 break;
             }
-            let buf = relay.as_mut();
-            match reader.read(buf) {
+            match reader.read(relay.as_mut()) {
                 Ok(0) => {
                     if !reader.flag(FLAG_ZERO_CHUNK) || reader.flag(FLAG_TRANSPORT_EOF) {
                         unexpected = true;
@@ -5267,7 +5265,7 @@ fn serve_reuse_conn(session: &Arc<ServerSession>, mut target: Connection) -> Reu
                         }
                         continue;
                     }
-                    if target.write_all(&buf[..n]).is_err() {
+                    if target.write_all(relay.filled(n)).is_err() {
                         session.aborted.store(true, Ordering::SeqCst);
                         session.close();
                         break;
@@ -6682,11 +6680,11 @@ mod math_order11_pump_cost {
 
     #[test]
     fn the_relay_window_is_pooled() {
-        let mut first = crate::proxy::RelayBuf::with_window(PUMP_BUFFER);
+        let mut first = crate::proxy::RelayBuf::new();
         let first_ptr = first.as_mut().as_ptr();
         drop(first);
         let ((len, ptr), counts) = ferrox_core::alloc_count::measure(|| {
-            let mut relay = crate::proxy::RelayBuf::with_window(PUMP_BUFFER);
+            let mut relay = crate::proxy::RelayBuf::new();
             let window = relay.as_mut();
             (window.len(), window.as_ptr())
         });

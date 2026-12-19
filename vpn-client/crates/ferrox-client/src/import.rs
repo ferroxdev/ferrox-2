@@ -193,6 +193,9 @@ pub fn parse_link(link: &str) -> Result<Profile, ImportError> {
     if scheme == "vmess" {
         return parse_vmess(link);
     }
+    if scheme == "openconnect" {
+        return parse_openconnect(link);
+    }
     let share = split_share(link)?;
     let mut profile = match scheme.as_str() {
         "vless" => {
@@ -285,6 +288,200 @@ fn parse_vmess(link: &str) -> Result<Profile, ImportError> {
     profile.port = port;
     // Keep the original link: without it the editor decomposes an empty credential and a rename-only save silently destroys the profile.
     profile.link = Some(link.to_owned());
+    Ok(profile)
+}
+
+/// Whether the text carries the directives only an `OpenVPN` client profile has: at least one `remote` plus embedded material or user auth.
+pub fn looks_like_openvpn(text: &str) -> bool {
+    let mut remote = false;
+    let mut marker = false;
+    for line in text.lines() {
+        let line = line.trim_start();
+        if line.starts_with("remote ") {
+            remote = true;
+        }
+        if line.starts_with("<ca>")
+            || line.starts_with("<tls-auth>")
+            || line.starts_with("auth-user-pass")
+        {
+            marker = true;
+        }
+    }
+    remote && marker
+}
+
+/// Parse when the text looks like an `.ovpn` profile; `None` leaves the other importers in charge.
+pub fn parse_openvpn_if(text: &str) -> Option<Result<Profile, ImportError>> {
+    looks_like_openvpn(text).then(|| parse_openvpn(text))
+}
+
+/// Parses a pasted/file `.ovpn` client profile into a raw-outbound `OpenVPN` profile. Interactive credentials (`auth-user-pass`) stay empty for the editor to fill; embedded `<ca>`/`<cert>`/`<key>`/`<tls-auth>` blocks carry over verbatim.
+#[allow(clippy::too_many_lines)]
+pub fn parse_openvpn(text: &str) -> Result<Profile, ImportError> {
+    if text.len() > 1024 * 1024 {
+        return Err(ImportError("OpenVPN profile is too large".to_owned()));
+    }
+    let mut form = crate::config::OpenVpnForm::default();
+    let mut block: Option<(&str, String)> = None;
+    let mut network_directive = String::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if let Some((tag, body)) = &mut block {
+            if line == format!("</{tag}>") {
+                let body = body.trim_end().to_owned();
+                match *tag {
+                    "ca" => form.ca_cert = body,
+                    "cert" => form.client_cert = body,
+                    "key" => form.client_key = body,
+                    "tls-auth" => form.auth_key = body,
+                    _ => {}
+                }
+                block = None;
+            } else if !body.is_empty() {
+                body.push('\n');
+                body.push_str(line);
+            } else {
+                body.push_str(line);
+            }
+            continue;
+        }
+        if line.starts_with('<') && line.ends_with('>') && !line.starts_with("</") {
+            block = Some((
+                match line {
+                    "<ca>" => "ca",
+                    "<cert>" => "cert",
+                    "<key>" => "key",
+                    "<tls-auth>" => "tls-auth",
+                    _ => "",
+                },
+                String::new(),
+            ));
+            continue;
+        }
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let mut words = line.split_whitespace();
+        let Some(directive) = words.next() else {
+            continue;
+        };
+        let args: Vec<&str> = words.collect();
+        match directive {
+            "remote" => {
+                let Some(host) = args.first() else { continue };
+                let port = args
+                    .get(1)
+                    .and_then(|text| text.parse().ok())
+                    .unwrap_or(1194);
+                let network = args.get(2).map_or("", |proto| proto).to_owned();
+                if form.server.is_empty() {
+                    form.server.clear();
+                    form.server.push_str(host);
+                    form.port = port;
+                    if !network.is_empty() {
+                        form.network = network;
+                    }
+                } else {
+                    form.extra_servers.push(((*host).to_owned(), port, network));
+                }
+            }
+            "proto" => {
+                if let Some(proto) = args.first() {
+                    network_directive.clear();
+                    network_directive.push_str(proto);
+                }
+            }
+            "auth" => {
+                if let Some(digest) = args.first() {
+                    form.auth.clear();
+                    form.auth.push_str(digest);
+                }
+            }
+            "data-ciphers" => {
+                if let Some(list) = args.first() {
+                    form.data_ciphers.clear();
+                    form.data_ciphers.push_str(list);
+                }
+            }
+            "key-direction" => {
+                if let Some(dir) = args.first() {
+                    form.auth_direction.clear();
+                    form.auth_direction.push_str(dir);
+                }
+            }
+            _ => {}
+        }
+    }
+    if form.server.is_empty() {
+        return Err(ImportError(
+            "OpenVPN profile has no `remote` directive".to_owned(),
+        ));
+    }
+    if form.network.is_empty() {
+        form.network = network_directive;
+    }
+    let mut profile = Profile::new(format!("OpenVPN {}", form.server), Protocol::OpenVpn);
+    profile.address.clone_from(&form.server);
+    profile.port = form.port;
+    profile.raw = Some(crate::config::openvpn_outbound_json(&form));
+    Ok(profile)
+}
+
+fn parse_openconnect(link: &str) -> Result<Profile, ImportError> {
+    // `openconnect://[user[:pass]@]host[:port][/path][?group=G][#name]`
+    let rest = link.split_once("://").map_or("", |(_, rest)| rest);
+    let (rest, name) = match rest.split_once('#') {
+        Some((before, frag)) => (before, percent_decode(frag)),
+        None => (rest, String::new()),
+    };
+    let (before_query, query) = match rest.split_once('?') {
+        Some((before, q)) => (before, q),
+        None => (rest, ""),
+    };
+    let (userinfo, hostpath) = match before_query.rsplit_once('@') {
+        Some((info, hp)) => (percent_decode(info), hp),
+        None => (String::new(), before_query),
+    };
+    let (hostport, path) = match hostpath.split_once('/') {
+        Some((head, tail)) => (head, format!("/{tail}")),
+        None => (hostpath, String::new()),
+    };
+    let (host, port) = host_port(hostport, 443)?;
+    let (username, password) = match userinfo.split_once(':') {
+        Some((user, pass)) => (user.to_owned(), pass.to_owned()),
+        None => (userinfo, String::new()),
+    };
+    let mut auth_group = String::new();
+    for pair in query.split('&') {
+        if let Some((key, value)) = pair.split_once('=')
+            && key == "group"
+        {
+            auth_group = percent_decode(value);
+        }
+    }
+    let display_host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.clone()
+    };
+    let form = crate::config::OpenConnectForm {
+        server: format!("https://{display_host}:{port}{path}"),
+        username,
+        password,
+        auth_group,
+        cookie: String::new(),
+    };
+    let mut profile = Profile::new(
+        if name.is_empty() {
+            format!("OpenConnect {host}")
+        } else {
+            name
+        },
+        Protocol::OpenConnect,
+    );
+    profile.address = host;
+    profile.port = port;
+    profile.raw = Some(crate::config::openconnect_outbound_json(&form));
     Ok(profile)
 }
 
@@ -1220,6 +1417,59 @@ mod tests {
         assert!(!yaml_unsafe_shape(
             "proxies:\n  - &a\n    name: x\n  - *a\n"
         ));
+    }
+
+    #[test]
+    fn an_ovpn_profile_imports_its_remote_and_embedded_material() {
+        let text = "\
+client\ndev tun\nremote vpn.example.com 1194 udp\nauth-user-pass\n<ca>\n-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n</ca>\n<tls-auth>\nKEYLINE\n</tls-auth>\nkey-direction 1\n";
+        assert!(looks_like_openvpn(text));
+        let profile = parse_openvpn(text).expect("ovpn parses");
+        assert_eq!(profile.protocol, Protocol::OpenVpn);
+        assert_eq!(profile.address, "vpn.example.com");
+        assert_eq!(profile.port, 1194);
+        let raw = profile.raw.as_deref().expect("raw outbound carried");
+        let value: serde_json::Value = serde_json::from_str(raw).expect("raw json");
+        assert_eq!(value["protocol"], "openvpn");
+        assert_eq!(value["settings"]["server"], "vpn.example.com");
+        assert_eq!(value["settings"]["server_port"], 1194);
+        assert!(
+            value["settings"]["tls"]["certificate"][0]
+                .as_str()
+                .expect("ca pem")
+                .contains("BEGIN CERTIFICATE")
+        );
+        assert_eq!(value["settings"]["tls"]["control_wrap"]["type"], "tls_auth");
+        assert_eq!(value["settings"]["tls"]["control_wrap"]["direction"], "1");
+        // And the built document carries the outbound.
+        let settings = crate::model::Settings {
+            tun: false,
+            ..crate::model::Settings::default()
+        };
+        let built = crate::config::build(&profile, &settings, 1080).expect("builds");
+        let document: serde_json::Value = serde_json::from_str(&built.json).expect("document");
+        assert_eq!(document["outbounds"][0]["protocol"], "openvpn");
+    }
+
+    #[test]
+    fn an_openconnect_link_imports_as_a_raw_outbound_profile() {
+        let profile =
+            parse_link("openconnect://alice:s%40cret@vpn.example.com:8443/group?group=staff#Work")
+                .expect("openconnect link parses");
+        assert_eq!(profile.protocol, Protocol::OpenConnect);
+        assert_eq!(profile.name, "Work");
+        assert_eq!(profile.address, "vpn.example.com");
+        assert_eq!(profile.port, 8443);
+        let raw = profile.raw.as_deref().expect("raw outbound carried");
+        let value: serde_json::Value = serde_json::from_str(raw).expect("raw json");
+        assert_eq!(value["protocol"], "openconnect");
+        assert_eq!(
+            value["settings"]["server"],
+            "https://vpn.example.com:8443/group"
+        );
+        assert_eq!(value["settings"]["username"], "alice");
+        assert_eq!(value["settings"]["password"], "s@cret");
+        assert_eq!(value["settings"]["auth_group"], "staff");
     }
 
     #[test]

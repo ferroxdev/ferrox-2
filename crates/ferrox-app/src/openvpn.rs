@@ -24,13 +24,15 @@ use ferrox_core::tls::{TlsConfig, TlsError, TlsProvider};
 use crate::conn::{Connection, dial_tcp};
 use crate::json::Json;
 use crate::masque_h2::Wake;
-use crate::proxy::{Destination, resolve_endpoint};
+use crate::proxy::{Destination, resolve_endpoint, write_all_parts};
 use crate::wg_stack::{self, Buf, ClientFlow, Packet, ToTunnel, UdpRoutes};
 use crate::wireguard::DeviceConfig;
 
 const HANDSHAKE_WINDOW: Duration = Duration::from_secs(60);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const TCP_FRAME_OVERHEAD: usize = 2;
+const TCP_READ_CHUNK: usize = 65_536;
+const TCP_SEND_BATCH: usize = 32;
 const CONTROL_PAYLOAD: usize = 1024;
 const DEFAULT_PORT: u16 = 1194;
 const DEFAULT_DNS: [IpAddr; 2] = [
@@ -92,6 +94,8 @@ enum Wire {
     Tcp {
         stream: Connection,
         incoming: Vec<u8>,
+        at: usize,
+        init: usize,
         timeout: Option<Duration>,
     },
 }
@@ -149,6 +153,8 @@ impl Wire {
                     Self::Tcp {
                         stream,
                         incoming: Vec::new(),
+                        at: 0,
+                        init: 0,
                         timeout: None,
                     },
                     address,
@@ -193,6 +199,41 @@ impl Wire {
         }
     }
 
+    fn send_batch(&mut self, packets: &[Vec<u8>]) -> io::Result<()> {
+        if packets.is_empty() {
+            return Ok(());
+        }
+        match self {
+            Self::Udp { socket, .. } => {
+                for packet in packets {
+                    socket.send(packet)?;
+                }
+                Ok(())
+            }
+            Self::Tcp { stream, .. } => {
+                for chunk in packets.chunks(TCP_SEND_BATCH) {
+                    let mut headers = [[0u8; TCP_FRAME_OVERHEAD]; TCP_SEND_BATCH];
+                    for (index, packet) in chunk.iter().enumerate() {
+                        let length = u16::try_from(packet.len()).map_err(|_| {
+                            io::Error::other("openvpn TCP frame is longer than 65535 bytes")
+                        })?;
+                        headers[index] = length.to_be_bytes();
+                    }
+                    let mut parts: [&[u8]; TCP_SEND_BATCH * 2] = [&[]; TCP_SEND_BATCH * 2];
+                    for (index, packet) in chunk.iter().enumerate() {
+                        parts[index * 2] = &headers[index];
+                        parts[index * 2 + 1] = packet;
+                    }
+                    write_all_parts::<{ TCP_SEND_BATCH * 2 }>(
+                        &mut *stream,
+                        &parts[..chunk.len() * 2],
+                    )?;
+                }
+                stream.flush()
+            }
+        }
+    }
+
     fn receive(&mut self, timeout: Duration, wake: Option<&Wake>) -> io::Result<Option<Vec<u8>>> {
         match self {
             Self::Udp {
@@ -223,6 +264,8 @@ impl Wire {
             Self::Tcp {
                 stream,
                 incoming,
+                at,
+                init,
                 timeout: armed,
             } => {
                 if wake.is_none() && *armed != Some(timeout) {
@@ -230,23 +273,48 @@ impl Wire {
                     *armed = Some(timeout);
                 }
                 loop {
-                    if let Some(packet) = extract_tcp_frame(incoming) {
+                    if let Some(packet) = extract_tcp_frame(incoming, at) {
                         return Ok(Some(packet));
+                    }
+                    if *at > 0 {
+                        let consumed = *at;
+                        incoming.drain(..consumed);
+                        *at = 0;
+                        *init -= consumed;
                     }
                     if let Some(wake) = wake
                         && !readable(stream, wake, timeout)?
                     {
                         return Ok(None);
                     }
-                    let mut chunk = [0u8; 16_384];
-                    match stream.read(&mut chunk) {
-                        Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
-                        Ok(size) => incoming.extend_from_slice(&chunk[..size]),
-                        Err(error) if TlsError::is_timeout(&error) => return Ok(None),
-                        Err(error) => return Err(error),
+                    let base = incoming.len();
+                    let target = base + TCP_READ_CHUNK;
+                    // SAFETY: `init` tracks every initialised byte below `target`, so the read fills only initialised room and truncation restores the data length.
+                    unsafe { ferrox_core::read::init_room(incoming, init, target) };
+                    match stream.read(&mut incoming[base..target]) {
+                        Ok(0) => {
+                            incoming.truncate(base);
+                            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                        }
+                        Ok(size) => incoming.truncate(base + size),
+                        Err(error) if TlsError::is_timeout(&error) => {
+                            incoming.truncate(base);
+                            return Ok(None);
+                        }
+                        Err(error) => {
+                            incoming.truncate(base);
+                            return Err(error);
+                        }
                     }
                 }
             }
+        }
+    }
+
+    fn try_receive(&mut self) -> Option<Vec<u8>> {
+        match self {
+            Self::Tcp { incoming, at, .. } => extract_tcp_frame(incoming, at),
+            Self::Udp { .. } => None,
         }
     }
 }
@@ -272,17 +340,18 @@ fn readable<T>(_io: &T, _wake: &Wake, _timeout: Duration) -> io::Result<bool> {
     Ok(false)
 }
 
-fn extract_tcp_frame(incoming: &mut Vec<u8>) -> Option<Vec<u8>> {
-    if incoming.len() < TCP_FRAME_OVERHEAD {
+fn extract_tcp_frame(incoming: &mut [u8], at: &mut usize) -> Option<Vec<u8>> {
+    let start = *at;
+    if incoming.len() - start < TCP_FRAME_OVERHEAD {
         return None;
     }
-    let length = usize::from(u16::from_be_bytes([incoming[0], incoming[1]]));
-    let end = TCP_FRAME_OVERHEAD + length;
+    let length = usize::from(u16::from_be_bytes([incoming[start], incoming[start + 1]]));
+    let end = start + TCP_FRAME_OVERHEAD + length;
     if incoming.len() < end {
         return None;
     }
-    let packet = incoming[TCP_FRAME_OVERHEAD..end].to_vec();
-    incoming.drain(..end);
+    let packet = incoming[start + TCP_FRAME_OVERHEAD..end].to_vec();
+    *at = end;
     Some(packet)
 }
 
@@ -309,6 +378,8 @@ struct ControlStream {
     retransmit_interval: Duration,
     handshaking: Arc<AtomicBool>,
     protection_overhead: usize,
+    outbound_batch: Vec<Vec<u8>>,
+    inbound_batch: Vec<Vec<u8>>,
     closed: bool,
 }
 
@@ -349,6 +420,8 @@ impl ControlStream {
             retransmit_interval: RELIABLE_INITIAL_RETRANSMISSION_TIMEOUT,
             handshaking,
             protection_overhead,
+            outbound_batch: Vec::new(),
+            inbound_batch: Vec::new(),
             closed: false,
         }
     }
@@ -414,31 +487,28 @@ impl ControlStream {
     }
 
     fn flush_raw(&mut self) -> io::Result<()> {
-        let outbound: Vec<Vec<u8>> = {
+        {
             let mut shared = self
                 .shared
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            shared.outbound.drain(..).collect()
-        };
-        for packet in outbound {
-            self.wire.send(&packet)?;
+            self.outbound_batch.extend(shared.outbound.drain(..));
         }
-        Ok(())
+        if self.outbound_batch.is_empty() {
+            return Ok(());
+        }
+        let result = self.wire.send_batch(&self.outbound_batch);
+        self.outbound_batch.clear();
+        result
     }
 
-    fn process_packet(&mut self, raw: Vec<u8>) -> io::Result<()> {
+    fn process_packet(&mut self, raw: Vec<u8>) -> io::Result<Option<Vec<u8>>> {
         let Some(first) = raw.first().copied() else {
-            return Ok(());
+            return Ok(None);
         };
         let opcode = Opcode::from_byte(first);
         if matches!(opcode, Opcode::DATA_V1 | Opcode::DATA_V2) {
-            let mut shared = self
-                .shared
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            shared.inbound.push_back(raw);
-            return Ok(());
+            return Ok(Some(raw));
         }
         let now = now_seconds();
         if let Some(packet) = self.channel.decode(&raw, now)
@@ -453,7 +523,7 @@ impl ControlStream {
         {
             self.wire.send(&ack)?;
         }
-        Ok(())
+        Ok(None)
     }
 
     fn pump(&mut self, timeout: Duration) -> io::Result<()> {
@@ -464,7 +534,21 @@ impl ControlStream {
         self.flush_outgoing()?;
         self.flush_raw()?;
         if let Some(raw) = self.wire.receive(timeout, self.wake.as_deref())? {
-            self.process_packet(raw)?;
+            if let Some(raw) = self.process_packet(raw)? {
+                self.inbound_batch.push(raw);
+            }
+            while let Some(raw) = self.wire.try_receive() {
+                if let Some(raw) = self.process_packet(raw)? {
+                    self.inbound_batch.push(raw);
+                }
+            }
+            if !self.inbound_batch.is_empty() {
+                let mut shared = self
+                    .shared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                shared.inbound.extend(self.inbound_batch.drain(..));
+            }
             self.flush_outgoing()?;
             self.flush_raw()?;
         }
@@ -974,6 +1058,9 @@ fn run_tunnel(
     let mut plaintext = [0u8; 512];
     let mut last_ping = Instant::now();
     let mut last_received = Instant::now();
+    let mut outbound = Vec::new();
+    let mut inbound = Vec::new();
+    let mut pending = VecDeque::new();
     loop {
         if stop.load(Ordering::Relaxed) {
             return Ok(());
@@ -984,7 +1071,9 @@ fn run_tunnel(
                 "openvpn ping-restart expired",
             ));
         }
+        drain_packets(&mut pending, &tunnel.packets, tunnel.wake.as_deref());
         let identity_compression = compression.is_identity();
+        outbound.clear();
         for _ in 0..64 {
             match from_tunnel.try_recv() {
                 Ok(packet) => {
@@ -995,10 +1084,7 @@ fn run_tunnel(
                         data.encode(&framed)
                     };
                     if let Some(encoded) = encoded {
-                        let mut queues = shared
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        queues.outbound.push_back(encoded);
+                        outbound.push(encoded);
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
@@ -1007,12 +1093,15 @@ fn run_tunnel(
         }
         if ping_interval.is_some_and(|interval| last_ping.elapsed() >= interval) {
             if let Some(encoded) = data.encode(&DATA_CHANNEL_PING) {
-                let mut queues = shared
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                queues.outbound.push_back(encoded);
+                outbound.push(encoded);
             }
             last_ping = Instant::now();
+        }
+        if !outbound.is_empty() {
+            let mut queues = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            queues.outbound.extend(outbound.drain(..));
         }
         match session.read(&mut plaintext) {
             Ok(size) if size > 0 => {
@@ -1022,27 +1111,49 @@ fn run_tunnel(
             Err(error) if TlsError::is_timeout(&error) => {}
             Err(error) => return Err(error),
         }
-        let inbound: Vec<Vec<u8>> = {
+        inbound.clear();
+        {
             let mut queues = shared
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            queues.inbound.drain(..).collect()
-        };
-        for raw in inbound {
+            inbound.extend(queues.inbound.drain(..));
+        }
+        for raw in inbound.drain(..) {
             last_received = Instant::now();
             process_inbound(
                 raw,
                 &mut data,
                 compression,
                 fragments,
-                &tunnel.packets,
-                tunnel.wake.as_deref(),
+                &mut pending,
                 shared,
                 stop,
             );
             if stop.load(Ordering::Relaxed) {
                 return Ok(());
             }
+        }
+        drain_packets(&mut pending, &tunnel.packets, tunnel.wake.as_deref());
+    }
+}
+
+fn drain_packets(
+    pending: &mut VecDeque<Packet>,
+    packets: &SyncSender<Packet>,
+    wake: Option<&Wake>,
+) {
+    while let Some(packet) = pending.pop_front() {
+        match packets.try_send(packet) {
+            Ok(()) => {
+                if let Some(wake) = wake {
+                    wake.post();
+                }
+            }
+            Err(mpsc::TrySendError::Full(packet)) => {
+                pending.push_front(packet);
+                break;
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {}
         }
     }
 }
@@ -1053,8 +1164,7 @@ fn process_inbound(
     data: &mut DataChannel,
     compression: DataCompression,
     fragments: &mut Option<FragmentReassembler>,
-    packets: &SyncSender<Packet>,
-    wake: Option<&Wake>,
+    pending: &mut VecDeque<Packet>,
     shared: &Arc<Mutex<RawQueues>>,
     stop: &AtomicBool,
 ) {
@@ -1078,7 +1188,7 @@ fn process_inbound(
             Ok(Some(reassembled)) => {
                 buffer = reassembled;
                 let offset = 0usize;
-                return finish_inbound(buffer, offset, data, packets, wake, shared, stop);
+                return finish_inbound(buffer, offset, data, pending, shared, stop);
             }
             Ok(None) => return,
             Err(error) => {
@@ -1087,15 +1197,14 @@ fn process_inbound(
             }
         }
     }
-    finish_inbound(buffer, offset, data, packets, wake, shared, stop);
+    finish_inbound(buffer, offset, data, pending, shared, stop);
 }
 
 fn finish_inbound(
     buffer: Vec<u8>,
     offset: usize,
     data: &mut DataChannel,
-    packets: &SyncSender<Packet>,
-    wake: Option<&Wake>,
+    pending: &mut VecDeque<Packet>,
     shared: &Arc<Mutex<RawQueues>>,
     stop: &AtomicBool,
 ) {
@@ -1118,17 +1227,11 @@ fn finish_inbound(
         }
         return;
     }
-    if packets
-        .send(Packet {
-            peer: [0u8; 32],
-            bytes: Buf::Vec(buffer),
-            at: offset,
-        })
-        .is_ok()
-        && let Some(wake) = wake
-    {
-        wake.post();
-    }
+    pending.push_back(Packet {
+        peer: [0u8; 32],
+        bytes: Buf::Vec(buffer),
+        at: offset,
+    });
 }
 
 impl OpenVpnClientConfig {
@@ -1752,13 +1855,26 @@ mod tests {
     #[test]
     fn a_tcp_frame_keeps_each_packet_and_waits_for_the_rest() {
         let mut incoming = vec![0, 3, b'a', b'b'];
-        assert_eq!(extract_tcp_frame(&mut incoming), None);
+        let mut at = 0;
+        assert_eq!(extract_tcp_frame(&mut incoming, &mut at), None);
         incoming.push(b'c');
-        assert_eq!(extract_tcp_frame(&mut incoming), Some(b"abc".to_vec()));
-        assert_eq!(incoming.len(), 0);
+        assert_eq!(
+            extract_tcp_frame(&mut incoming, &mut at),
+            Some(b"abc".to_vec())
+        );
+        assert_eq!(at, incoming.len());
+        incoming.drain(..at);
+        at = 0;
         incoming.extend_from_slice(&[0, 1, b'd', 0, 1, b'e']);
-        assert_eq!(extract_tcp_frame(&mut incoming), Some(b"d".to_vec()));
-        assert_eq!(extract_tcp_frame(&mut incoming), Some(b"e".to_vec()));
+        assert_eq!(
+            extract_tcp_frame(&mut incoming, &mut at),
+            Some(b"d".to_vec())
+        );
+        assert_eq!(
+            extract_tcp_frame(&mut incoming, &mut at),
+            Some(b"e".to_vec())
+        );
+        assert_eq!(at, incoming.len());
     }
 
     #[test]

@@ -172,6 +172,13 @@ and reuses the client handshake's stack reads and key-source slice. What was
 not removed: the option strings and parsed values themselves, the reliable
 queue, and the TLS/client key material copies the handshake necessarily owns.
 
+The TCP data plane now pulls every complete frame already present in the read
+buffer before another socket read, batches up to 32 outbound frames into one
+`write_vectored` call with stack headers, advances a cursor instead of draining
+after each frame, and reads into the initialized tail of the receive buffer.
+TLS framing, the reliable control channel and the AEAD/CBC/stream data records
+are unchanged; the four count rows stay `UNBLESSED` until CI measures them.
+
 What was not removed, and is not carried: the server role, generating a
 `tls-crypt-v2` wrapped client key, the non-AES legacy ciphers
 (BF/CAST/DES/ARIA/CAMELLIA/SEED/SM4), the LZO and LZ4 codecs behind the
