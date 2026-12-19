@@ -357,7 +357,7 @@ mod tests {
         }
         .encode(true)
         .expect("a server message");
-        bytes.truncate(bytes.len() - 2);
+        bytes.truncate(bytes.len() - 3);
         bytes.extend_from_slice(format!("PUSH_REPLY,{push}\0").as_bytes());
         let mut stream = Duplex {
             input: Cursor::new(bytes),
