@@ -385,29 +385,62 @@ fn decode_base32(
     Some(out)
 }
 
+const fn decode_table(fold_case: bool) -> [u8; 256] {
+    let mut table = [0xffu8; 256];
+    let mut i = 0usize;
+    while i < 26 {
+        table[b'A' as usize + i] = i as u8;
+        if fold_case {
+            table[b'a' as usize + i] = i as u8;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < 6 {
+        table[b'2' as usize + i] = 26 + i as u8;
+        i += 1;
+    }
+    table[b'\r' as usize] = 32;
+    table[b'\n' as usize] = 32;
+    table
+}
+
+const DECODE_UPPER: [u8; 256] = decode_table(false);
+const DECODE_FOLD: [u8; 256] = decode_table(true);
+
 fn decode_base32_into(
     data: impl Iterator<Item = u8>,
     capacity: usize,
     fold_case: bool,
     out: &mut Vec<u8>,
 ) -> Option<()> {
+    let table = if fold_case {
+        &DECODE_FOLD
+    } else {
+        &DECODE_UPPER
+    };
     out.clear();
     out.reserve(capacity);
     let mut quantum = [0u8; 8];
     let mut filled = 0usize;
     for raw in data {
-        if raw == b'\r' || raw == b'\n' {
-            continue;
+        let value = table[usize::from(raw)];
+        if value >= 32 {
+            if value == 32 {
+                continue;
+            }
+            return None;
         }
-        quantum[filled] = match raw {
-            b'A'..=b'Z' => raw - b'A',
-            b'a'..=b'z' if fold_case => raw - b'a',
-            b'2'..=b'7' => raw - b'2' + 26,
-            _ => return None,
-        };
+        quantum[filled] = value;
         filled += 1;
         if filled == 8 {
-            push_base32_quantum(out, &quantum, 8);
+            out.extend_from_slice(&[
+                (quantum[0] << 3) | (quantum[1] >> 2),
+                (quantum[1] << 6) | (quantum[2] << 1) | (quantum[3] >> 4),
+                (quantum[3] << 4) | (quantum[4] >> 1),
+                (quantum[4] << 7) | (quantum[5] << 2) | (quantum[6] >> 3),
+                (quantum[6] << 5) | quantum[7],
+            ]);
             filled = 0;
         }
     }
@@ -639,32 +672,54 @@ pub(crate) fn write_query<'a>(
     let out = out
         .get_mut(..total)
         .ok_or_else(|| "name is longer than 255 octets".to_owned())?;
-    out[..2].copy_from_slice(&id.to_be_bytes());
-    out[2..12].copy_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 1]);
-    let mut pos = 12usize;
-    let mut label_left = 0usize;
-    let mut encoded_left = encoded_len;
-    for chunk in decoded.chunks(5) {
+    const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+    let mut encoded = [0u8; 255];
+    let mut encoded_at = 0usize;
+    let mut chunks = decoded.chunks_exact(5);
+    for chunk in &mut chunks {
+        let bits = u64::from(chunk[0]) << 32
+            | u64::from(chunk[1]) << 24
+            | u64::from(chunk[2]) << 16
+            | u64::from(chunk[3]) << 8
+            | u64::from(chunk[4]);
+        encoded[encoded_at..encoded_at + 8].copy_from_slice(&[
+            ALPHABET[((bits >> 35) & 31) as usize],
+            ALPHABET[((bits >> 30) & 31) as usize],
+            ALPHABET[((bits >> 25) & 31) as usize],
+            ALPHABET[((bits >> 20) & 31) as usize],
+            ALPHABET[((bits >> 15) & 31) as usize],
+            ALPHABET[((bits >> 10) & 31) as usize],
+            ALPHABET[((bits >> 5) & 31) as usize],
+            ALPHABET[(bits & 31) as usize],
+        ]);
+        encoded_at += 8;
+    }
+    let remainder = chunks.remainder();
+    if !remainder.is_empty() {
         let mut buf = [0u8; 5];
-        buf[..chunk.len()].copy_from_slice(chunk);
+        buf[..remainder.len()].copy_from_slice(remainder);
         let bits = u64::from(buf[0]) << 32
             | u64::from(buf[1]) << 24
             | u64::from(buf[2]) << 16
             | u64::from(buf[3]) << 8
             | u64::from(buf[4]);
-        let out_len = (chunk.len() * 8).div_ceil(5);
-        for i in 0..out_len {
-            if label_left == 0 {
-                label_left = encoded_left.min(63);
-                out[pos] = label_left as u8;
-                pos += 1;
-            }
-            let shift = 35 - i * 5;
-            out[pos] = b"abcdefghijklmnopqrstuvwxyz234567"[((bits >> shift) & 31) as usize];
-            pos += 1;
-            label_left -= 1;
-            encoded_left -= 1;
+        for i in 0..(remainder.len() * 8).div_ceil(5) {
+            encoded[encoded_at] = ALPHABET[((bits >> (35 - i * 5)) & 31) as usize];
+            encoded_at += 1;
         }
+    }
+    debug_assert_eq!(encoded_at, encoded_len);
+    out[..2].copy_from_slice(&id.to_be_bytes());
+    out[2..12].copy_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 1]);
+    let mut pos = 12usize;
+    let mut left = &encoded[..encoded_len];
+    while !left.is_empty() {
+        let take = left.len().min(63);
+        out[pos] = take as u8;
+        pos += 1;
+        out[pos..pos + take].copy_from_slice(&left[..take]);
+        pos += take;
+        left = &left[take..];
     }
     for label in &zone.0 {
         out[pos] = label.len() as u8;

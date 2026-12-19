@@ -29,6 +29,7 @@ const PROBE_INIT: u32 = 7000;
 const PROBE_LIMIT: u32 = 120000;
 pub(crate) const SN_OFFSET: usize = 12;
 const ACCEPT_BACKLOG: usize = 128;
+const DATA_POOL: usize = 8;
 const SESSION_IDLE: Duration = Duration::from_secs(240);
 
 #[derive(Clone, Debug, Default)]
@@ -105,6 +106,7 @@ pub(crate) struct Kcp {
     snd_buf: Vec<Segment>,
     rcv_buf: Vec<Segment>,
     acklist: Vec<AckItem>,
+    data_pool: Vec<Vec<u8>>,
 }
 
 impl Kcp {
@@ -143,6 +145,7 @@ impl Kcp {
             snd_buf: Vec::new(),
             rcv_buf: Vec::new(),
             acklist: Vec::new(),
+            data_pool: Vec::new(),
         }
     }
 
@@ -235,7 +238,12 @@ impl Kcp {
                 break;
             }
         }
-        self.rcv_queue.drain(..count);
+        for mut seg in self.rcv_queue.drain(..count) {
+            if !seg.data.is_empty() && self.data_pool.len() < DATA_POOL {
+                seg.data.clear();
+                self.data_pool.push(seg.data);
+            }
+        }
         let mut moved = 0usize;
         for seg in &self.rcv_buf {
             if seg.sn == self.rcv_nxt && self.rcv_queue.len() + moved < self.rcv_wnd as usize {
@@ -283,8 +291,11 @@ impl Kcp {
         }
         for i in 0..count {
             let size = buffer.len().min(mss);
+            let mut data = self.data_pool.pop().unwrap_or_default();
+            data.clear();
+            data.extend_from_slice(&buffer[..size]);
             let seg = Segment {
-                data: buffer[..size].to_vec(),
+                data,
                 frg: if self.stream == 0 {
                     (count - i - 1) as u8
                 } else {
@@ -357,18 +368,21 @@ impl Kcp {
             .iter()
             .take_while(|seg| timediff(una, seg.sn) > 0)
             .count();
-        if count > 0 {
-            self.snd_buf.drain(..count);
+        for mut seg in self.snd_buf.drain(..count) {
+            if !seg.data.is_empty() && self.data_pool.len() < DATA_POOL {
+                seg.data.clear();
+                self.data_pool.push(seg.data);
+            }
         }
         count
     }
 
-    fn parse_data(&mut self, newseg: Segment) -> bool {
+    fn parse_data(&mut self, newseg: Segment) -> Option<Vec<u8>> {
         let sn = newseg.sn;
         if timediff(sn, self.rcv_nxt.wrapping_add(self.rcv_wnd)) >= 0
             || timediff(sn, self.rcv_nxt) < 0
         {
-            return true;
+            return Some(newseg.data);
         }
         let mut insert_idx = 0usize;
         let mut repeat = false;
@@ -382,9 +396,10 @@ impl Kcp {
                 break;
             }
         }
-        if !repeat {
-            self.rcv_buf.insert(insert_idx, newseg);
+        if repeat {
+            return Some(newseg.data);
         }
+        self.rcv_buf.insert(insert_idx, newseg);
         let mut count = 0usize;
         for seg in &self.rcv_buf {
             if seg.sn == self.rcv_nxt && self.rcv_queue.len() + count < self.rcv_wnd as usize {
@@ -399,7 +414,7 @@ impl Kcp {
                 self.rcv_queue.push(seg);
             }
         }
-        repeat
+        None
     }
 
     pub(crate) fn input(
@@ -454,6 +469,9 @@ impl Kcp {
                 if timediff(sn, self.rcv_nxt.wrapping_add(self.rcv_wnd)) < 0 {
                     self.acklist.push(AckItem { sn, ts });
                     if timediff(sn, self.rcv_nxt) >= 0 {
+                        let mut payload = self.data_pool.pop().unwrap_or_default();
+                        payload.clear();
+                        payload.extend_from_slice(&data[pos + OVERHEAD..pos + OVERHEAD + length]);
                         let newseg = Segment {
                             conv,
                             cmd,
@@ -462,10 +480,16 @@ impl Kcp {
                             ts,
                             sn,
                             una,
-                            data: data[pos + OVERHEAD..pos + OVERHEAD + length].to_vec(),
+                            data: payload,
                             ..Segment::default()
                         };
-                        self.parse_data(newseg);
+                        if let Some(mut payload) = self.parse_data(newseg)
+                            && !payload.is_empty()
+                            && self.data_pool.len() < DATA_POOL
+                        {
+                            payload.clear();
+                            self.data_pool.push(payload);
+                        }
                     }
                 }
             } else if cmd == CMD_WASK {
@@ -1009,6 +1033,34 @@ mod tests {
         seg.encode(&mut out);
         out.extend_from_slice(data);
         out
+    }
+
+    #[test]
+    fn data_pool_reuses_segment_buffers_in_both_directions() {
+        let mut kcp = Kcp::new(7);
+        kcp.no_delay(1, 10, 0, 1);
+        let payload = vec![b'x'; 64];
+        assert_eq!(kcp.send(&payload), 0);
+        let send_ptr = kcp.snd_queue[0].data.as_ptr();
+        let send_capacity = kcp.snd_queue[0].data.capacity();
+        kcp.flush(false, 0, &mut |_| {});
+        assert_eq!(kcp.parse_una(1), 1);
+        assert_eq!(kcp.data_pool.len(), 1);
+        assert_eq!(kcp.send(&payload), 0);
+        assert!(std::ptr::eq(kcp.snd_queue[0].data.as_ptr(), send_ptr));
+        assert_eq!(kcp.snd_queue[0].data.capacity(), send_capacity);
+
+        let incoming = push(7, 0, &payload);
+        kcp.input(&incoming, true, false, 0, &mut |_| {});
+        let recv_ptr = kcp.rcv_queue[0].data.as_ptr();
+        let recv_capacity = kcp.rcv_queue[0].data.capacity();
+        let mut out = [0u8; 64];
+        assert_eq!(kcp.recv(&mut out), 64);
+        assert_eq!(out.as_slice(), payload.as_slice());
+        let incoming = push(7, 1, &payload);
+        kcp.input(&incoming, true, false, 0, &mut |_| {});
+        assert!(std::ptr::eq(kcp.rcv_queue[0].data.as_ptr(), recv_ptr));
+        assert_eq!(kcp.rcv_queue[0].data.capacity(), recv_capacity);
     }
 
     #[test]
