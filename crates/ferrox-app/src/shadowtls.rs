@@ -532,18 +532,14 @@ impl CodecStream {
     /// Whether the writer still owes framed head bytes or an unaccepted body remainder.
     pub(crate) fn writer_pending(&self) -> bool {
         let writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
-        writer.head_at < writer.head_len || writer.body_len > 0
+        writer.batch.pending()
     }
 
-    /// Relay a v3 record straight from the frame, so the dialerProxy read leg does not copy each
-    /// payload through the relay window; this is the same `pump_to` the inbound already serves.
-    /// v1 and v2 keep the relay's copy, so their every read stays byte-for-byte the old loop.
-    pub(crate) fn pump_to(&self, mut to: &Connection) -> Option<usize> {
+    /// Relay a record straight from the frame where one can decode in place; v1 and v2 take the
+    /// generic pump over their own decoded stream.
+    pub(crate) fn pump_to(&self, mut to: &Connection) -> usize {
         let mut reader = self.reader.lock().unwrap_or_else(PoisonError::into_inner);
-        if reader.version != Version::V3 {
-            return None;
-        }
-        Some(reader.pump_to(&mut to))
+        reader.pump_to(&mut to)
     }
 
     /// Report the decoded bytes a following read would return, so an inbound sniffing its first
@@ -591,6 +587,8 @@ pub(crate) fn v2_codec_for_test(io: Connection) -> io::Result<Connection> {
         read: None,
         ignore: None,
         frame: Vec::new(),
+        init: 0,
+        bulk: BulkRead::default(),
         at: 0,
         pending_end: 0,
         remaining: 0,
@@ -604,10 +602,7 @@ pub(crate) fn v2_codec_for_test(io: Connection) -> io::Result<Connection> {
         version: Version::V2,
         write: None,
         v2_sum: Some([0; V2_TAG]),
-        head: [0; 5 + V2_TAG],
-        head_len: 0,
-        head_at: 0,
-        body_len: 0,
+        batch: WriteBatch::default(),
         scratch: Vec::new(),
     };
     Ok(Connection::Codec {
@@ -619,12 +614,26 @@ pub(crate) fn v2_codec_for_test(io: Connection) -> io::Result<Connection> {
     })
 }
 
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
+#[derive(Default)]
+struct BulkRead {
+    raw: Vec<u8>,
+    at: usize,
+    end: usize,
+    payload: usize,
+}
+
 struct Reader {
     io: Prefixed<Connection>,
     version: Version,
     read: Option<Hmac>,
     ignore: Option<Hmac>,
     frame: Vec<u8>,
+    /// First byte of `frame`'s allocation a read has not yet defined.
+    init: usize,
+    /// Read-ahead for the decode lane: one socket read fills `raw` for every complete record it holds.
+    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
+    bulk: BulkRead,
     at: usize,
     pending_end: usize,
     /// The payload bytes of a v2 record still to read straight into a caller buffer.
@@ -685,6 +694,42 @@ enum Verified {
     End,
 }
 
+/// Check one framed record against the read/ignore keys; `Err` means the stream is corrupt and owes
+/// an alert.
+fn verify_fields(
+    ignore: &mut Option<Hmac>,
+    read: &mut Option<Hmac>,
+    frame: &[u8],
+) -> Result<Verified, ()> {
+    let kind = frame[0];
+    if kind == 21 {
+        return Ok(Verified::End);
+    }
+    if !(kind == 23 && frame.len() >= 9 && frame[1] == 3 && frame[2] == 3) {
+        return Err(());
+    }
+    if let Some(ignored) = ignore.as_mut() {
+        ignored.update(&frame[9..]);
+        if crate::proxy::constant_time_eq(&tag(ignored)[..TAG], &frame[5..9]) {
+            return Ok(Verified::Skip);
+        }
+        *ignore = None;
+    }
+    let Some(hash) = read.as_mut() else {
+        return Err(());
+    };
+    hash.update(&frame[9..]);
+    let sum = tag(hash);
+    if !crate::proxy::constant_time_eq(&sum[..TAG], &frame[5..9]) {
+        return Err(());
+    }
+    hash.update(&sum[..TAG]);
+    if frame.len() == 9 {
+        return Ok(Verified::Skip);
+    }
+    Ok(Verified::Payload)
+}
+
 impl Reader {
     /// Read one whole v3 record into `frame` a lane step at a time. A header or body the socket has
     /// not finished answers its timeout, leaving `head_at`/`body_at` where they stopped so the next
@@ -706,11 +751,13 @@ impl Reader {
             }
         }
         if !self.filling {
-            self.frame.extend_from_slice(&self.head);
+            let total = 5 + usize::from(u16::from_be_bytes([self.head[3], self.head[4]]));
+            // SAFETY: bytes below `init` are defined; `init_room` zeroes new room and head/body rewrite the frame before verify.
+            unsafe { ferrox_core::read::init_room(&mut self.frame, &mut self.init, total) };
+            self.frame[..5].copy_from_slice(&self.head);
             self.filling = true;
         }
-        let total = 5 + usize::from(u16::from_be_bytes([self.frame[3], self.frame[4]]));
-        self.frame.resize(total, 0);
+        let total = self.frame.len();
         while 5 + self.body_at < total {
             match self.io.read(&mut self.frame[5 + self.body_at..total]) {
                 Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
@@ -733,45 +780,28 @@ impl Reader {
     fn verify_record(&mut self) -> Verified {
         self.at = 0;
         self.pending_end = 0;
-        let kind = self.frame[0];
-        if kind == 21 {
-            return Verified::End;
-        }
-        if !(kind == 23 && self.frame.len() >= 9 && self.frame[1] == 3 && self.frame[2] == 3) {
-            send_alert(&mut self.io);
-            return Verified::End;
-        }
-        if let Some(ignore) = self.ignore.as_mut() {
-            ignore.update(&self.frame[9..]);
-            if crate::proxy::constant_time_eq(&tag(ignore)[..TAG], &self.frame[5..9]) {
-                return Verified::Skip;
+        match verify_fields(&mut self.ignore, &mut self.read, &self.frame) {
+            Ok(Verified::Payload) => {
+                self.at = 9;
+                self.pending_end = self.frame.len();
+                Verified::Payload
             }
-            self.ignore = None;
+            Ok(verified) => verified,
+            Err(()) => {
+                send_alert(&mut self.io);
+                Verified::End
+            }
         }
-        let Some(hash) = self.read.as_mut() else {
-            send_alert(&mut self.io);
-            return Verified::End;
-        };
-        hash.update(&self.frame[9..]);
-        let sum = tag(hash);
-        if !crate::proxy::constant_time_eq(&sum[..TAG], &self.frame[5..9]) {
-            send_alert(&mut self.io);
-            return Verified::End;
-        }
-        hash.update(&sum[..TAG]);
-        if self.frame.len() == 9 {
-            return Verified::Skip;
-        }
-        self.at = 9;
-        self.pending_end = self.frame.len();
-        Verified::Payload
     }
 
-    /// One decode lane step: read the next record over a short socket poll and offer its payload
-    /// straight to `to`, so a full socket parks the lane only after the poll finds it quiet.
+    /// One decode lane step: read ahead a socket block, verify every record it holds, and offer
+    /// those payloads straight from the read buffer to `to`, so one read feeds several records.
     #[cfg(any(unix, windows))]
+    #[allow(clippy::too_many_lines)]
     fn pump_step(&mut self, to: &mut Connection) -> crate::proxy::lane_pool::Next {
         use crate::proxy::lane_pool::Next;
+        const READ_AHEAD: usize = crate::proxy::RELAY_BUFFER + 5;
+        let mut read_this_step = false;
         loop {
             if self.at < self.pending_end {
                 let payload = &self.frame[self.at..self.pending_end];
@@ -790,19 +820,85 @@ impl Reader {
                 }
                 self.at = 0;
                 self.pending_end = 0;
+                continue;
+            }
+            if self.bulk.payload != 0 {
+                let payload = &self.bulk.raw[self.bulk.at..self.bulk.payload];
+                match to.write(payload) {
+                    Ok(0) => return Next::Idle,
+                    Ok(n) => self.bulk.at += n,
+                    Err(error) if is_timeout(&error) => {
+                        #[cfg(unix)]
+                        crate::proxy::note_wait_fd_write(crate::proxy::wait_key(&*to));
+                        return Next::Idle;
+                    }
+                    Err(_) => return Next::Done,
+                }
+                if self.bulk.at < self.bulk.payload {
+                    return Next::Idle;
+                }
+                self.bulk.payload = 0;
+                continue;
+            }
+            let available = self.bulk.end - self.bulk.at;
+            if available >= 5 {
+                let header = &self.bulk.raw[self.bulk.at..self.bulk.at + 5];
+                let total = 5 + usize::from(u16::from_be_bytes([header[3], header[4]]));
+                if available >= total {
+                    let start = self.bulk.at;
+                    let end = start + total;
+                    match verify_fields(
+                        &mut self.ignore,
+                        &mut self.read,
+                        &self.bulk.raw[start..end],
+                    ) {
+                        Ok(Verified::Payload) => {
+                            self.bulk.at = start + 9;
+                            self.bulk.payload = end;
+                        }
+                        Ok(Verified::Skip) => self.bulk.at = end,
+                        Ok(Verified::End) => return Next::Done,
+                        Err(()) => {
+                            send_alert(&mut self.io);
+                            return Next::Done;
+                        }
+                    }
+                    continue;
+                }
+            }
+            if read_this_step {
                 return Next::More;
             }
-            match self.fill_record() {
-                Ok(()) => {}
-                Err(error) if is_timeout(&error) => return Next::Idle,
+            if self.bulk.at > 0 {
+                let remaining = self.bulk.end - self.bulk.at;
+                if remaining > 0 {
+                    self.bulk.raw.copy_within(self.bulk.at..self.bulk.end, 0);
+                }
+                self.bulk.at = 0;
+                self.bulk.end = remaining;
+            }
+            if self.bulk.raw.len() < READ_AHEAD {
+                self.bulk.raw.resize(READ_AHEAD, 0);
+            }
+            let end = self.bulk.end;
+            match self.io.read(&mut self.bulk.raw[end..]) {
+                Ok(0) => {
+                    send_alert(&mut self.io);
+                    return Next::Done;
+                }
+                Ok(n) => {
+                    self.bulk.end += n;
+                    read_this_step = true;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if is_timeout(&error) => {
+                    note_wait(&self.io.inner, &error);
+                    return Next::Idle;
+                }
                 Err(_) => {
                     send_alert(&mut self.io);
                     return Next::Done;
                 }
-            }
-            match self.verify_record() {
-                Verified::Payload | Verified::Skip => {}
-                Verified::End => return Next::Done,
             }
         }
     }
@@ -834,6 +930,11 @@ impl Reader {
     fn peek(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
+        }
+        if self.at < self.pending_end {
+            let take = buf.len().min(self.pending_end - self.at);
+            buf[..take].copy_from_slice(&self.frame[self.at..self.at + take]);
+            return Ok(take);
         }
         match self.version {
             Version::V1 => {
@@ -868,8 +969,8 @@ impl Reader {
         }
     }
 
-    /// Relay records to `to` straight from the frame buffer, so a v3 payload is not copied through
-    /// a second buffer; v1 and v2 keep the generic pump.
+    /// Relay records to `to` straight from the frame buffer for v3, or through the generic pump for
+    /// v1/v2 whose payload is not framed in a frame buffer.
     fn pump_to(&mut self, to: &mut impl Write) -> usize {
         if self.version != Version::V3 {
             return pump(self, to);
@@ -932,17 +1033,105 @@ impl Reader {
     }
 }
 
+const WRITE_BATCH: usize = 8;
+
+/// Records framed ahead for one `writev`; the body bytes stay in the caller's slice.
+struct WriteBatch {
+    heads: [[u8; 5 + V2_TAG]; WRITE_BATCH],
+    lens: [u8; WRITE_BATCH],
+    bodies: [usize; WRITE_BATCH],
+    at: usize,
+    count: usize,
+    head_at: usize,
+}
+
+impl Default for WriteBatch {
+    fn default() -> Self {
+        Self {
+            heads: [[0u8; 5 + V2_TAG]; WRITE_BATCH],
+            lens: [0; WRITE_BATCH],
+            bodies: [0; WRITE_BATCH],
+            at: 0,
+            count: 0,
+            head_at: 0,
+        }
+    }
+}
+
+impl WriteBatch {
+    fn prepare(
+        &mut self,
+        version: Version,
+        write: &mut Option<Hmac>,
+        v2_sum: &mut Option<[u8; V2_TAG]>,
+        data: &[u8],
+    ) -> io::Result<()> {
+        let mut at = 0usize;
+        let mut count = 0usize;
+        while at < data.len() && count < WRITE_BATCH {
+            let take = (data.len() - at).min(MAX_PLAIN);
+            let Some(framing) = encode_record(version, write, v2_sum, &data[at..at + take])? else {
+                return Err(io::Error::other(
+                    "shadowtls: unmasked writer without framing",
+                ));
+            };
+            let hlen = 5 + framing.tag_len;
+            self.heads[count][..5].copy_from_slice(&framing.header);
+            self.heads[count][5..hlen].copy_from_slice(&framing.tag[..framing.tag_len]);
+            self.lens[count] = hlen as u8;
+            self.bodies[count] = take;
+            count += 1;
+            at += take;
+        }
+        self.at = 0;
+        self.count = count;
+        self.head_at = 0;
+        Ok(())
+    }
+
+    /// Advance across headers and caller bodies by `written` wire bytes, returning the body bytes
+    /// committed so the caller can advance its buffer.
+    fn advance(&mut self, mut written: usize) -> usize {
+        let mut committed = 0usize;
+        while written > 0 && self.at < self.count {
+            let hlen = usize::from(self.lens[self.at]);
+            let hleft = hlen - self.head_at;
+            if written < hleft {
+                self.head_at += written;
+                break;
+            }
+            written -= hleft;
+            self.head_at = hlen;
+            let take = written.min(self.bodies[self.at]);
+            self.bodies[self.at] -= take;
+            committed += take;
+            written -= take;
+            if self.bodies[self.at] == 0 {
+                self.at += 1;
+                self.head_at = 0;
+            } else {
+                break;
+            }
+        }
+        if self.at == self.count {
+            self.at = 0;
+            self.count = 0;
+            self.head_at = 0;
+        }
+        committed
+    }
+
+    fn pending(&self) -> bool {
+        self.count > 0
+    }
+}
+
 struct Writer {
     io: Connection,
     version: Version,
     write: Option<Hmac>,
     v2_sum: Option<[u8; V2_TAG]>,
-    /// The current record's framed header and tag, how much is out, and the body bytes still owed,
-    /// so a write the socket took in part resumes the same record instead of re-framing it.
-    head: [u8; 5 + V2_TAG],
-    head_len: usize,
-    head_at: usize,
-    body_len: usize,
+    batch: WriteBatch,
     /// A masked stream's encoded length is not the caller's count, so its whole record is staged here
     /// and written blocking, as before; an unmasked stream resumes straight from the caller's buffer.
     scratch: Vec<u8>,
@@ -1050,45 +1239,44 @@ impl Write for Writer {
         let mut data = buf;
         let mut committed = 0usize;
         loop {
-            if self.head_len == 0 {
+            if self.batch.count == 0 {
                 if data.is_empty() {
                     break;
                 }
-                let take = data.len().min(MAX_PLAIN);
-                let Some(framing) = encode_record(
-                    self.version,
-                    &mut self.write,
-                    &mut self.v2_sum,
-                    &data[..take],
-                )?
-                else {
-                    break;
-                };
-                self.head[..5].copy_from_slice(&framing.header);
-                self.head[5..5 + framing.tag_len].copy_from_slice(&framing.tag[..framing.tag_len]);
-                self.head_len = 5 + framing.tag_len;
-                self.head_at = 0;
-                self.body_len = take;
+                self.batch
+                    .prepare(self.version, &mut self.write, &mut self.v2_sum, data)?;
             }
-            let head = &self.head[self.head_at..self.head_len];
-            let body = &data[..self.body_len];
-            let slices = [IoSlice::new(head), IoSlice::new(body)];
-            let parts = match (head.is_empty(), body.is_empty()) {
-                (true, _) => &slices[1..],
-                (false, true) => &slices[..1],
-                (false, false) => &slices[..],
-            };
-            match self.io.write_vectored(parts) {
+            let first = self.batch.at;
+            let mut slices: [IoSlice<'_>; 2 * WRITE_BATCH] =
+                std::array::from_fn(|_| IoSlice::new(&[]));
+            let mut pieces = 0usize;
+            let mut offset = 0usize;
+            for i in first..self.batch.count {
+                if offset == data.len() {
+                    break;
+                }
+                let hlen = usize::from(self.batch.lens[i]);
+                let hoff = if i == first { self.batch.head_at } else { 0 };
+                if hoff < hlen {
+                    slices[pieces] = IoSlice::new(&self.batch.heads[i][hoff..hlen]);
+                    pieces += 1;
+                }
+                let take = (data.len() - offset).min(self.batch.bodies[i]);
+                if take > 0 {
+                    slices[pieces] = IoSlice::new(&data[offset..offset + take]);
+                    pieces += 1;
+                    offset += take;
+                }
+            }
+            if pieces == 0 {
+                break;
+            }
+            match self.io.write_vectored(&slices[..pieces]) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(n) => {
-                    let mut left = n;
-                    let take = left.min(self.head_len - self.head_at);
-                    self.head_at += take;
-                    left -= take;
-                    let take = left.min(self.body_len);
-                    self.body_len -= take;
-                    committed += take;
-                    data = &data[take..];
+                    let moved = self.batch.advance(n);
+                    committed += moved;
+                    data = &data[moved..];
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) if is_timeout(&error) => {
@@ -1100,22 +1288,25 @@ impl Write for Writer {
                 }
                 Err(error) => return Err(error),
             }
-            if self.head_at == self.head_len && self.body_len == 0 {
-                self.head_len = 0;
-                self.head_at = 0;
-            }
         }
         Ok(committed)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        // Drain the retained framed head before flushing the socket: a timeout-partial write leaves head bytes owed, and `io.flush` alone would report success with them unsent (the body remainder stays the caller's to re-offer, per the write contract).
-        while self.head_at < self.head_len {
-            match self.io.write(&self.head[self.head_at..self.head_len]) {
-                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-                Ok(n) => self.head_at += n,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
+        // Drain the current record's retained header; the body remainder stays the caller's to re-offer, per the write contract.
+        if self.batch.count > 0 {
+            let i = self.batch.at;
+            let hlen = usize::from(self.batch.lens[i]);
+            while self.batch.head_at < hlen {
+                match self
+                    .io
+                    .write(&self.batch.heads[i][self.batch.head_at..hlen])
+                {
+                    Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                    Ok(n) => self.batch.head_at += n,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error),
+                }
             }
         }
         self.io.flush()
@@ -1705,8 +1896,8 @@ impl ShadowTlsOut {
         proxy::resolve_outbound(&self.address, self.port)
     }
 
-    pub(crate) fn can_stream(&self) -> bool {
-        self.version != Version::V1
+    pub(crate) fn can_stream() -> bool {
+        true
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1789,6 +1980,8 @@ impl ShadowTlsOut {
                     read: read_hash,
                     ignore: read_ignore,
                     frame: Vec::new(),
+                    init: 0,
+                    bulk: BulkRead::default(),
                     at: 0,
                     pending_end: 0,
                     remaining: 0,
@@ -1816,10 +2009,7 @@ impl ShadowTlsOut {
                     version,
                     write: write_hash,
                     v2_sum,
-                    head: [0u8; 5 + V2_TAG],
-                    head_len: 0,
-                    head_at: 0,
-                    body_len: 0,
+                    batch: WriteBatch::default(),
                     scratch: Vec::new(),
                 };
                 pump(&mut input, &mut writer);
@@ -1836,9 +2026,6 @@ impl ShadowTlsOut {
     /// Establish the tunnel and return the plaintext stream a fused dialerProxy hands the relay,
     /// so the codec runs on the relay's leg instead of behind a loopback pipe and a second stage.
     pub(crate) fn dial_stream(self: &Arc<Self>, _target: &Destination) -> io::Result<Connection> {
-        if self.version == Version::V1 {
-            return Err(io::Error::other("shadowtls v1 has no framed stream"));
-        }
         let edge = self
             .edge()
             .ok_or_else(|| io::Error::other("shadowtls: cannot resolve the edge"))?;
@@ -1853,6 +2040,11 @@ impl ShadowTlsOut {
             return Err(io::Error::other(
                 "shadowtls outbound: strict mode needs TLS 1.3",
             ));
+        }
+        if state.version == Version::V1 && state.prefix.is_empty() {
+            let _ = state.io.set_read_timeout(None);
+            let _ = state.io.set_write_timeout(None);
+            return Ok(state.io);
         }
         let keys = if state.version == Version::V3 {
             state.post_keys()?
@@ -1894,6 +2086,8 @@ impl ShadowTlsOut {
             read: read_hash,
             ignore: read_ignore,
             frame: Vec::new(),
+            init: 0,
+            bulk: BulkRead::default(),
             at: 0,
             pending_end: 0,
             remaining: 0,
@@ -1907,10 +2101,7 @@ impl ShadowTlsOut {
             version,
             write: write_hash,
             v2_sum,
-            head: [0u8; 5 + V2_TAG],
-            head_len: 0,
-            head_at: 0,
-            body_len: 0,
+            batch: WriteBatch::default(),
             scratch: Vec::new(),
         };
         Ok(Connection::Codec {
@@ -2757,6 +2948,14 @@ fn serve_inner(
     let version = config.version;
     let first = leftover.unwrap_or_default();
     if version == Version::V1 {
+        if first.is_empty()
+            && let Some(tag) = config.detour.as_deref()
+            && detours.has(tag)
+        {
+            let _ = upstream.shutdown(std::net::Shutdown::Both);
+            detours.serve(tag, client);
+            return Ok(());
+        }
         let Some(detour) = dial_detour(&target, &client, upstream)? else {
             return Ok(());
         };
@@ -2794,8 +2993,7 @@ fn serve_inner(
         (None, None, None)
     };
     let _ = upstream.shutdown(std::net::Shutdown::Both);
-    if version == Version::V3
-        && let Some(tag) = config.detour.as_deref()
+    if let Some(tag) = config.detour.as_deref()
         && detours.has(tag)
     {
         let inner = client;
@@ -2812,6 +3010,8 @@ fn serve_inner(
             read: read_hash,
             ignore,
             frame: first,
+            init: 0,
+            bulk: BulkRead::default(),
             at: 0,
             pending_end: pending,
             remaining: 0,
@@ -2825,10 +3025,7 @@ fn serve_inner(
             version,
             write: write_hash,
             v2_sum: None,
-            head: [0u8; 5 + V2_TAG],
-            head_len: 0,
-            head_at: 0,
-            body_len: 0,
+            batch: WriteBatch::default(),
             scratch: Vec::new(),
         };
         let codec = Arc::new(CodecStream {
@@ -2870,6 +3067,8 @@ fn serve_inner(
                 read: read_hash,
                 ignore,
                 frame: Vec::new(),
+                init: 0,
+                bulk: BulkRead::default(),
                 at: 0,
                 pending_end: 0,
                 remaining: 0,
@@ -2890,10 +3089,7 @@ fn serve_inner(
                 version,
                 write: write_hash,
                 v2_sum: None,
-                head: [0u8; 5 + V2_TAG],
-                head_len: 0,
-                head_at: 0,
-                body_len: 0,
+                batch: WriteBatch::default(),
                 scratch: Vec::new(),
             };
             pump(&mut source, &mut writer);
@@ -3000,10 +3196,7 @@ mod tests {
             version: Version::V2,
             write: None,
             v2_sum: Some(sum),
-            head: [0u8; 5 + V2_TAG],
-            head_len: 0,
-            head_at: 0,
-            body_len: 0,
+            batch: WriteBatch::default(),
             scratch: Vec::new(),
         };
         writer.write_all(b"hello").unwrap();
@@ -3059,10 +3252,7 @@ mod tests {
             version: Version::V3,
             write: Some(write),
             v2_sum: None,
-            head: [0u8; 5 + V2_TAG],
-            head_len: 0,
-            head_at: 0,
-            body_len: 0,
+            batch: WriteBatch::default(),
             scratch: Vec::new(),
         };
         writer.write_all(b"world").unwrap();
@@ -3080,6 +3270,8 @@ mod tests {
             read: Some(read),
             ignore: None,
             frame: Vec::new(),
+            init: 0,
+            bulk: BulkRead::default(),
             at: 0,
             pending_end: 0,
             remaining: 0,
@@ -3106,10 +3298,7 @@ mod tests {
             version: Version::V3,
             write: Some(write),
             v2_sum: None,
-            head: [0u8; 5 + V2_TAG],
-            head_len: 0,
-            head_at: 0,
-            body_len: 0,
+            batch: WriteBatch::default(),
             scratch: Vec::new(),
         };
         writer.write_all(b"first").unwrap();
@@ -3129,6 +3318,8 @@ mod tests {
             read: Some(read),
             ignore: None,
             frame: Vec::new(),
+            init: 0,
+            bulk: BulkRead::default(),
             at: 0,
             pending_end: 0,
             remaining: 0,
@@ -3163,6 +3354,8 @@ mod tests {
             read: None,
             ignore: None,
             frame: Vec::new(),
+            init: 0,
+            bulk: BulkRead::default(),
             at: 0,
             pending_end: 0,
             remaining: 0,
@@ -3197,10 +3390,7 @@ mod tests {
             version: Version::V3,
             write: Some(write),
             v2_sum: None,
-            head: [0u8; 5 + V2_TAG],
-            head_len: 0,
-            head_at: 0,
-            body_len: 0,
+            batch: WriteBatch::default(),
             scratch: Vec::new(),
         };
         writer
@@ -3221,6 +3411,8 @@ mod tests {
             read: Some(read),
             ignore: None,
             frame: Vec::new(),
+            init: 0,
+            bulk: BulkRead::default(),
             at: 0,
             pending_end: 0,
             remaining: 0,
@@ -3271,10 +3463,7 @@ mod tests {
             version: Version::V3,
             write: Some(write),
             v2_sum: None,
-            head: [0u8; 5 + V2_TAG],
-            head_len: 0,
-            head_at: 0,
-            body_len: 0,
+            batch: WriteBatch::default(),
             scratch: Vec::new(),
         };
         writer.write_all(payload).unwrap();
@@ -3293,6 +3482,8 @@ mod tests {
             read: Some(read),
             ignore: None,
             frame: Vec::new(),
+            init: 0,
+            bulk: BulkRead::default(),
             at: 0,
             pending_end: 0,
             remaining: 0,
@@ -3318,6 +3509,71 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any(unix, windows))]
+    fn a_lane_step_reads_several_records_into_one_buffer_and_relays_them() {
+        let password = "secret";
+        let random = [7u8; 32];
+        let chunks: [&[u8]; 3] = [b"one", b"two", b"three"];
+        let mut hmac = context(password);
+        hmac.update(&random);
+        hmac.update(b"S");
+        let mut wire = Vec::new();
+        for chunk in chunks {
+            hmac.update(chunk);
+            let sum = tag(&hmac);
+            wire.extend_from_slice(&[23, 3, 3, 0, 0]);
+            let len = u16::try_from(TAG + chunk.len()).unwrap().to_be_bytes();
+            let end = wire.len();
+            wire[end - 2..].copy_from_slice(&len);
+            wire.extend_from_slice(&sum[..TAG]);
+            wire.extend_from_slice(chunk);
+            hmac.update(&sum[..TAG]);
+        }
+        let (mut source, server) = tcp_pair();
+        source.write_all(&wire).unwrap();
+        source.flush().unwrap();
+        let mut read = context(password);
+        read.update(&random);
+        read.update(b"S");
+        let (mut out, peer) = tcp_pair();
+        let mut reader = Reader {
+            io: Prefixed {
+                inner: server,
+                prefix: Vec::new(),
+                at: 0,
+            },
+            version: Version::V3,
+            read: Some(read),
+            ignore: None,
+            frame: Vec::new(),
+            init: 0,
+            bulk: BulkRead::default(),
+            at: 0,
+            pending_end: 0,
+            remaining: 0,
+            head: [0u8; 5],
+            head_at: 0,
+            body_at: 0,
+            filling: false,
+        };
+        assert!(matches!(
+            reader.pump_step(&mut out),
+            crate::proxy::lane_pool::Next::More
+        ));
+        assert_eq!(
+            reader.bulk.raw.len(),
+            crate::proxy::RELAY_BUFFER + 5,
+            "the lane read ahead into one buffer"
+        );
+        assert_eq!(reader.bulk.at, reader.bulk.end);
+        drop(out);
+        let mut got = vec![0u8; 11];
+        let mut peer = peer;
+        peer.read_exact(&mut got).unwrap();
+        assert_eq!(got.as_slice(), b"onetwothree");
+    }
+
+    #[test]
     fn a_partial_read_keeps_the_frame_instead_of_copying_it() {
         let password = "secret";
         let random = [7u8; 32];
@@ -3331,10 +3587,7 @@ mod tests {
             version: Version::V3,
             write: Some(write),
             v2_sum: None,
-            head: [0u8; 5 + V2_TAG],
-            head_len: 0,
-            head_at: 0,
-            body_len: 0,
+            batch: WriteBatch::default(),
             scratch: Vec::new(),
         };
         writer.write_all(payload).unwrap();
@@ -3352,6 +3605,8 @@ mod tests {
             read: Some(read),
             ignore: None,
             frame: Vec::with_capacity(9 + payload.len() + TAG),
+            init: 0,
+            bulk: BulkRead::default(),
             at: 0,
             pending_end: 0,
             remaining: 0,
@@ -3515,6 +3770,8 @@ mod tests {
             read: Some(context("secret")),
             ignore: None,
             frame: Vec::new(),
+            init: 0,
+            bulk: BulkRead::default(),
             at: 0,
             pending_end: 0,
             remaining: 0,
@@ -3605,16 +3862,13 @@ mod tests {
             version: Version::V2,
             write: None,
             v2_sum: None,
-            head: [0u8; 5 + V2_TAG],
-            head_len: 0,
-            head_at: 0,
-            body_len: 0,
+            batch: WriteBatch::default(),
             scratch: Vec::new(),
         };
         let ((), counts) =
             ferrox_core::alloc_count::measure(|| writer.write_all(&payload).unwrap());
         assert_eq!(counts.allocs, 0, "a full record copies the payload");
-        assert_eq!(writer.head_len, 0);
+        assert!(!writer.batch.pending());
     }
 
     #[test]
@@ -3625,10 +3879,7 @@ mod tests {
             version: Version::V2,
             write: None,
             v2_sum: None,
-            head: [0u8; 5 + V2_TAG],
-            head_len: 0,
-            head_at: 0,
-            body_len: 0,
+            batch: WriteBatch::default(),
             scratch: Vec::new(),
         };
         writer.write_all(&vec![0x5a; MAX_PLAIN + 1]).unwrap();
@@ -3636,6 +3887,88 @@ mod tests {
         assert_eq!(first.len() - 5, MAX_PLAIN);
         let second = read_frame(&mut server).unwrap();
         assert_eq!(second.len() - 5, 1);
+    }
+
+    #[test]
+    fn a_partial_batch_write_resumes_every_prepared_record() {
+        let payload = vec![0x5au8; MAX_PLAIN * 2 + 7];
+        let mut batch = WriteBatch::default();
+        let mut write: Option<Hmac> = None;
+        let mut sum: Option<[u8; V2_TAG]> = None;
+        batch
+            .prepare(Version::V2, &mut write, &mut sum, &payload)
+            .unwrap();
+        assert_eq!(batch.count, 3);
+        let wire: usize = (0..batch.count)
+            .map(|i| usize::from(batch.lens[i]) + batch.bodies[i])
+            .sum();
+        assert_eq!(wire, payload.len() + batch.count * 5);
+        assert_eq!(batch.advance(3), 0, "a torn header commits no body byte");
+        assert!(batch.pending());
+        assert_eq!(batch.head_at, 3);
+        let moved = batch.advance((5 - 3) + MAX_PLAIN + 2);
+        assert_eq!(moved, MAX_PLAIN);
+        assert_eq!(batch.at, 1);
+        assert_eq!(batch.head_at, 2);
+        let moved = batch.advance(wire - 3 - ((5 - 3) + MAX_PLAIN + 2));
+        assert_eq!(moved, payload.len() - MAX_PLAIN);
+        assert!(!batch.pending());
+        assert_eq!(batch.at, 0);
+        assert_eq!(batch.head_at, 0);
+    }
+
+    #[test]
+    fn a_batched_v3_write_keeps_the_record_chain_intact() {
+        let password = "secret";
+        let random = [7u8; 32];
+        let payload: Vec<u8> = (0..(MAX_PLAIN * 3 + 17))
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        let mut write = context(password);
+        write.update(&random);
+        write.update(b"S");
+        let (client, server) = tcp_pair();
+        let mut writer = Writer {
+            io: client,
+            version: Version::V3,
+            write: Some(write),
+            v2_sum: None,
+            batch: WriteBatch::default(),
+            scratch: Vec::new(),
+        };
+        writer.write_all(&payload).unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+        let mut read = context(password);
+        read.update(&random);
+        read.update(b"S");
+        let mut reader = Reader {
+            io: Prefixed {
+                inner: server,
+                prefix: Vec::new(),
+                at: 0,
+            },
+            version: Version::V3,
+            read: Some(read),
+            ignore: None,
+            frame: Vec::new(),
+            init: 0,
+            bulk: BulkRead::default(),
+            at: 0,
+            pending_end: 0,
+            remaining: 0,
+            head: [0u8; 5],
+            head_at: 0,
+            body_at: 0,
+            filling: false,
+        };
+        let mut got = vec![0u8; payload.len()];
+        reader.read_exact(&mut got).unwrap();
+        assert_eq!(got, payload);
+        assert!(
+            reader.bulk.raw.is_empty(),
+            "the frame reader path is untouched"
+        );
     }
 
     #[test]

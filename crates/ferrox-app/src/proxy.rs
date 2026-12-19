@@ -2943,7 +2943,7 @@ fn dial_through_pipe(
     };
     if codec
         && let Some(Outbound::ShadowTls(shadowtls)) = shared.outbound_ref(tag)
-        && shadowtls.can_stream()
+        && crate::shadowtls::ShadowTlsOut::can_stream()
     {
         let _deadline = ProbeDeadlineGuard::enter(deadline);
         let _source = SendThroughGuard::enter(source);
@@ -18359,6 +18359,19 @@ impl FrameSource for Half<crate::anytls::AnyTlsStream> {
         match self {
             Self::Split { read, .. } => read.lock().ok()?.take_frame(),
             Self::Shared { inner, .. } => Self::spin_lock(inner).ok()?.take_frame(),
+        }
+    }
+
+    fn wait_frame(&self, turn: Duration) -> FrameWait<Self::Frame> {
+        match self {
+            Self::Split { read, .. } => match read.lock() {
+                Ok(guard) => guard.wait_frame(turn),
+                Err(_) => FrameWait::Lost,
+            },
+            Self::Shared { inner, .. } => match Self::spin_lock(inner) {
+                Ok(guard) => guard.wait_frame(turn),
+                Err(()) => FrameWait::Lost,
+            },
         }
     }
 }
