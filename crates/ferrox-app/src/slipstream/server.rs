@@ -26,6 +26,7 @@ const WRITE_BACKLOG: usize = 256 * 1024;
 
 struct Bridge {
     stream: Connection,
+    buf: Vec<u8>,
     pending_write: Vec<u8>,
     pending_read: Vec<u8>,
     read_closed: bool,
@@ -38,6 +39,7 @@ impl Bridge {
     fn new(stream: Connection) -> Self {
         Bridge {
             stream,
+            buf: vec![0u8; 8192],
             pending_write: Vec::new(),
             pending_read: Vec::new(),
             read_closed: false,
@@ -130,7 +132,7 @@ impl SlipstreamServer {
         let Some(incoming) = dns::parse_query(message, &self.zone) else {
             return Ok(());
         };
-        let query = match incoming {
+        let mut query = match incoming {
             dns::Incoming::Query(query) => query,
             dns::Incoming::Rejected(rejected) => {
                 self.respond_error(address, &rejected);
@@ -158,7 +160,7 @@ impl SlipstreamServer {
         let dial = Arc::clone(&self.dial);
         let packet = if let Some(conn) = self.conns.get_mut(index).and_then(Option::as_mut) {
             conn.last_seen = Instant::now();
-            if conn.engine.receive(&query.payload, Instant::now()).is_err() {
+            if conn.engine.receive_mut(&mut query.payload, Instant::now()).is_err() {
                 conn.pending.clear();
                 conn.bridges.clear();
             }
@@ -359,15 +361,14 @@ fn pump_conn(conn: &mut Conn) {
             && bridge.pending_read.is_empty()
             && engine.stream_send_buffered(id) < STREAM_QUEUE_ROOM
         {
-            let mut buf = [0u8; 8192];
-            match bridge.stream.read(&mut buf) {
+            match bridge.stream.read(&mut bridge.buf) {
                 Ok(0) => {
                     if engine.close_write(id).is_err() {
                         bridge.failed = true;
                     }
                     bridge.read_closed = true;
                 }
-                Ok(count) => bridge.pending_read.extend_from_slice(&buf[..count]),
+                Ok(count) => bridge.pending_read.extend_from_slice(&bridge.buf[..count]),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 Err(_) => {
                     bridge.failed = true;
@@ -393,14 +394,13 @@ fn pump_conn(conn: &mut Conn) {
             continue;
         }
         if bridge.pending_write.len() < WRITE_BACKLOG {
-            let mut buf = [0u8; 8192];
             for _ in 0..4 {
                 if bridge.pending_write.len() >= WRITE_BACKLOG {
                     break;
                 }
-                match engine.read_stream(id, &mut buf) {
+                match engine.read_stream(id, &mut bridge.buf) {
                     Ok(0) => break,
-                    Ok(count) => bridge.pending_write.extend_from_slice(&buf[..count]),
+                    Ok(count) => bridge.pending_write.extend_from_slice(&bridge.buf[..count]),
                     Err(_) => {
                         bridge.failed = true;
                         break;
