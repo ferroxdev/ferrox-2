@@ -217,33 +217,18 @@ fn percent_decode_escaped_into(bytes: &[u8], out: &mut InlineString<32>) {
         let mut at = 0;
         let mut high = 0u8;
         while at < bytes.len() {
-            if let Some(byte) = escape_byte(bytes, at) {
-                high |= byte;
-                // SAFETY: every output consumes at least one input, so len < bytes.len() <= 64.
-                unsafe { base.add(len).write(byte) };
-                len += 1;
+            let byte = if let Some(decoded) = escape_byte(bytes, at) {
                 at += 3;
-                continue;
-            }
-            if bytes[at] == b'+' {
-                // SAFETY: every output consumes at least one input, so len < bytes.len() <= 64.
-                unsafe { base.add(len).write(b' ') };
-                len += 1;
+                decoded
+            } else {
+                let raw = bytes[at];
                 at += 1;
-                continue;
-            }
-            let start = at;
-            at += 1;
-            while at < bytes.len() && bytes[at] != b'+' && escape_byte(bytes, at).is_none() {
-                at += 1;
-            }
-            let run = &bytes[start..at];
-            if !run.is_ascii() {
-                high |= 0x80;
-            }
-            // SAFETY: every output consumes at least one input, so len + run.len() <= bytes.len() <= 64.
-            unsafe { std::ptr::copy_nonoverlapping(run.as_ptr(), base.add(len), run.len()) };
-            len += run.len();
+                if raw == b'+' { b' ' } else { raw }
+            };
+            high |= byte;
+            // SAFETY: every output consumes at least one input, so len < bytes.len() <= 64.
+            unsafe { base.add(len).write(byte) };
+            len += 1;
         }
         // SAFETY: the loop initialised bytes 0..len.
         let decoded = unsafe { std::slice::from_raw_parts(base, len) };
