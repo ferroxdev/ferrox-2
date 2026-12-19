@@ -165,10 +165,7 @@ impl SlipstreamServer {
                 }
             }
             pump_conn(conn);
-            let packets = match conn.engine.flush(Instant::now()) {
-                Ok(packets) => packets,
-                Err(_) => Vec::new(),
-            };
+            let packets = conn.engine.flush(Instant::now()).unwrap_or_default();
             enqueue_packets(&mut conn.pending, packets);
             conn.pending.pop_front()
         } else {

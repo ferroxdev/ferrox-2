@@ -489,7 +489,7 @@ impl Engine {
             }
             let mut frames = Vec::new();
             self.append_controls(&mut frames, max_plain);
-            if self.send_handshake_done && frames.len() + 1 <= max_plain {
+            if self.send_handshake_done && frames.len() < max_plain {
                 frames.push(0x1e);
                 self.send_handshake_done = false;
             }
@@ -498,7 +498,7 @@ impl Engine {
                 if self.append_stream(&mut frames, max_plain) {
                     data_sent = true;
                     self.ping_pending = false;
-                } else if self.ping_pending && frames.len() + 1 <= max_plain {
+                } else if self.ping_pending && frames.len() < max_plain {
                     frames.push(0x01);
                     self.ping_pending = false;
                     data_sent = true;
@@ -642,7 +642,7 @@ impl Engine {
             self.stream_rr = id;
             frames.extend_from_slice(&frame);
             true
-        } else if send_len == 0 && fin_queued && !fin_sent && header_base + 1 <= remaining {
+        } else if send_len == 0 && fin_queued && !fin_sent && header_base < remaining {
             let mut kind = 0x08 | 0x02 | 0x01;
             if send_offset > 0 {
                 kind |= 0x04;

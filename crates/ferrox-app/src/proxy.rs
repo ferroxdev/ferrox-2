@@ -286,7 +286,7 @@ fn soar_destination(authority: &str) -> Option<Destination> {
     Some(dokodemo_destination(host, port))
 }
 
-/// SlipStream's configured identity: settings-level PEM paths or inline PEM, else the standard
+/// `SlipStream`'s configured identity: settings-level PEM paths or inline PEM, else the standard
 /// streamSettings certificate block.
 fn slipstream_setting<'a>(settings: &'a Json, keys: &[&str]) -> Option<&'a str> {
     keys.iter()
@@ -4401,7 +4401,7 @@ pub(crate) enum Outbound {
     Soar(Arc<crate::soar::SoarOut>),
     /// The flow rides a DNSTT DNS tunnel: KCP, Noise NK and smux in DNS queries.
     Dnstt(Arc<crate::dnstt::DnsttOut>),
-    /// The flow rides a SlipStream DNS tunnel: small-packet QUIC over TXT answers.
+    /// The flow rides a `SlipStream` DNS tunnel: small-packet QUIC over TXT answers.
     Slipstream(Arc<crate::slipstream::SlipstreamOut>),
     /// WARP's two halves: `WireGuard` and MASQUE, with the first data-plane answer
     /// in auto mode deciding which one carries the flows.
@@ -51679,6 +51679,7 @@ fn find_outbound(root: &Json) -> Result<Option<Outbound>, String> {
     find_outbound_with(root, false)
 }
 
+#[allow(clippy::too_many_lines)]
 fn find_outbound_with(root: &Json, test: bool) -> Result<Option<Outbound>, String> {
     let Some(first) = root
         .get("outbounds")
@@ -52009,7 +52010,7 @@ fn find_soar_outbound(root: &Json) -> Result<Option<crate::soar::SoarOut>, Strin
     }))
 }
 
-/// The SlipStream outbound's zone and resolver candidates, read once so a bad address refuses the config.
+/// The `SlipStream` outbound's zone and resolver candidates, read once so a bad address refuses the config.
 fn find_slipstream_outbound(
     root: &Json,
 ) -> Result<Option<crate::slipstream::SlipstreamOut>, String> {
@@ -56714,7 +56715,7 @@ mod tests {
         );
     }
 
-    /// SlipStream normalizes address and resolver candidates, keeping custom resolver ports.
+    /// `SlipStream` normalizes address and resolver candidates, keeping custom resolver ports.
     #[test]
     fn the_slipstream_outbound_orders_its_resolver_candidates() {
         let root = crate::json::parse(
