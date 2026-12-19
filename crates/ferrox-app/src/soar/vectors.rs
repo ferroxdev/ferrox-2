@@ -499,10 +499,13 @@ fn dns_queries_and_answers_match_the_wire() {
     let parsed = dns::parse_query(&query, &zone).expect("query");
     assert!(parsed.in_zone && !parsed.apex);
     assert_eq!(parsed.payload.as_deref(), Some(payload.as_slice()));
-    assert_eq!(
-        dns::query_question(&query),
-        Some(parsed.question.as_slice())
-    );
+    let base = query.as_ptr();
+    let capacity = query.capacity();
+    let question = dns::query_question(&query).expect("question");
+    assert_eq!(question.as_ptr(), base.wrapping_add(12));
+    assert_eq!(query.as_ptr(), base);
+    assert_eq!(query.capacity(), capacity);
+    assert_eq!(question, parsed.question.as_slice());
     assert_eq!(dns::query_question(&query[..22]), None);
     let answer = h(
         "123485000001000100000001376161616962616d63716f63696c627568726365797663346d7277686937656572736b6a7a6a666d7773366d6a7467753374736f7a3568790174076578616d706c6503636f6d0000100001c00c0010000100000000006362000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606100002904d0000000000000",
