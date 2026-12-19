@@ -6048,7 +6048,7 @@ impl Write for QuicStream {
         let deadline = Instant::now() + SEND_WAIT;
         let mut sent = 0;
         while sent < buf.len() {
-            match self.send_once(&buf[sent..], true, false) {
+            match self.send_once(&buf[sent..], true) {
                 Ok(0) => {
                     if Instant::now() >= deadline {
                         if sent > 0 {
@@ -6213,7 +6213,7 @@ impl QuicStream {
         if self.stalled.load(Ordering::Relaxed) {
             return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
         }
-        let n = self.send_once(buf, self.blocking_send, true)?;
+        let n = self.send_once(buf, self.blocking_send)?;
         if n > 0 {
             self.meter.write(n);
             self.activity.touch();
@@ -6222,7 +6222,7 @@ impl QuicStream {
     }
 
     /// One send flight without holding the lock across the wait behind it.
-    fn send_once(&mut self, buf: &[u8], wait: bool, arm: bool) -> std::io::Result<usize> {
+    fn send_once(&mut self, buf: &[u8], wait: bool) -> std::io::Result<usize> {
         let mut conn = if wait {
             match self.conn.lock() {
                 Ok(conn) => conn,
@@ -6243,30 +6243,18 @@ impl QuicStream {
         if conn.is_closed() || conn.is_draining() {
             return Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
         }
-        let sent = match conn.stream_send(self.id, buf, false) {
+        match conn.stream_send(self.id, buf, false) {
             Ok(n) => {
                 flush_egress(&mut conn, &self.sock);
-                Ok(Some(n))
+                Ok(n)
             }
             Err(quiche::Error::Done) if conn.is_closed() || conn.is_draining() => {
                 Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
             }
-            Err(quiche::Error::Done) => Ok(None),
+            Err(quiche::Error::Done) => Ok(0),
             Err(error) => Err(std::io::Error::other(format!(
                 "quic stream send: {error:?}"
             ))),
-        };
-        drop(conn);
-        match sent {
-            Ok(Some(n)) => Ok(n),
-            Ok(None) => {
-                if arm {
-                    self.note_datagram_wait();
-                    crate::proxy::note_carrier_idle(STREAM_QUANTUM);
-                }
-                Ok(0)
-            }
-            Err(error) => Err(error),
         }
     }
 
@@ -9742,48 +9730,6 @@ mod tests {
             Some(waited),
             "the empty read left the lane on the clock instead of the socket"
         );
-    }
-
-    /// A closed send window hands the lane back on the datagram socket that will carry the peer's grant instead of keeping the worker.
-    #[test]
-    fn a_closed_stream_window_parks_the_lane_on_the_connection_socket() {
-        let (mut client, _server) = lane_pair();
-        client.conn.stream_send(0, b"", false).expect("opens");
-        let sock = std::sync::Arc::new(client.sock);
-        let waited = crate::proxy::wait_key(&*sock);
-        let mut stream = QuicStream {
-            conn: std::sync::Arc::new(std::sync::Mutex::new(client.conn)),
-            sock,
-            id: 0,
-            meter: crate::stats::Meter::default(),
-            peer_fin: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            fin_sent: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            prefaced: std::sync::Arc::new(std::sync::Mutex::new(true)),
-            activity: std::sync::Arc::new(Activity::new()),
-            stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            blocking_send: false,
-            window_poll: crate::budgets::RELAY_POLL,
-            owner: None,
-        };
-        let payload = [0x5au8; 8192];
-        while stream.try_write(&payload).expect("fills") > 0 {}
-        let step = crate::proxy::RelayStep::enter();
-        let pushed = crate::proxy::LaneWrite::push(&mut stream, &payload);
-        assert!(
-            matches!(pushed, crate::proxy::Push::Parked),
-            "a closed window did not park the lane"
-        );
-        assert_eq!(
-            crate::proxy::take_wait_fd(),
-            Some(waited),
-            "the closed window left the lane on the clock instead of the socket"
-        );
-        assert!(
-            !crate::proxy::write_wait_pending(),
-            "the read wait was armed as socket writability"
-        );
-        drop(step);
     }
 
     /// A write on a connection the peer closed returns at once; waiting `SEND_WAIT` for a
