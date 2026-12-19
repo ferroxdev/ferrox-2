@@ -443,9 +443,7 @@ impl Engine {
     }
 
     pub(super) fn stream_send_buffered(&self, id: u64) -> usize {
-        self.streams
-            .get(&id)
-            .map_or(0, |stream| stream.send_pending())
+        self.streams.get(&id).map_or(0, |stream| stream.send_pending())
     }
 
     pub(super) fn take_new_streams(&mut self) -> Vec<u64> {
@@ -733,9 +731,8 @@ impl Engine {
     }
 
     fn next_send_stream(&self) -> Option<u64> {
-        let pending = |stream: &Stream| {
-            stream.send_pending() > 0 || (stream.fin_queued && !stream.fin_sent)
-        };
+        let pending =
+            |stream: &Stream| stream.send_pending() > 0 || (stream.fin_queued && !stream.fin_sent);
         self.streams
             .range((
                 std::ops::Bound::Excluded(self.stream_rr),
