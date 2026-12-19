@@ -196,8 +196,8 @@ pub fn accept(
         config.client_session_id,
         config.server_session_id,
     );
-    if !peer_info_iv_proto(&client.peer_info)
-        .is_some_and(|proto| proto & TLS_IV_PROTO_REQUEST_PUSH != 0)
+    if peer_info_iv_proto(&client.peer_info)
+        .is_none_or(|proto| proto & TLS_IV_PROTO_REQUEST_PUSH == 0)
     {
         wait_for_push_request(stream)?;
     }
@@ -427,7 +427,7 @@ mod tests {
         let server =
             KeyMethod2Message::decode(&stream.output[..marker], true).expect("the server message");
         assert!(server.options_string.contains("tls-server"));
-        assert!(server.peer_info.is_empty());
+        assert_eq!(server.peer_info, "");
         assert_eq!(
             &stream.output[marker..],
             format!("{}\0", result.push_reply).as_bytes()

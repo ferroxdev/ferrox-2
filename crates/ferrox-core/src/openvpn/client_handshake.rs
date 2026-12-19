@@ -283,7 +283,7 @@ mod tests {
         let mut stream = Cursor::new(encoded.clone());
         let (raw, leftover) = read_key_method2_raw(&mut stream, false).expect("the record reads");
         assert_eq!(raw, encoded);
-        assert!(leftover.is_empty());
+        assert_eq!(leftover, Vec::new());
         let parsed = KeyMethod2Message::decode(&raw, false).expect("the client message decodes");
         assert_eq!(parsed, message);
     }
