@@ -286,6 +286,89 @@ fn soar_destination(authority: &str) -> Option<Destination> {
     Some(dokodemo_destination(host, port))
 }
 
+/// `SlipStream`'s configured identity: settings-level PEM paths or inline PEM, else the standard
+/// streamSettings certificate block.
+fn slipstream_setting<'a>(settings: &'a Json, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|key| settings.get(key).and_then(Json::as_str))
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+fn slipstream_cert_entry(inbound: &Json) -> Option<ferrox_core::tls::CertEntry> {
+    if let Some(settings) = inbound.get("settings") {
+        let cert = slipstream_setting(settings, &["cert", "certificateFile", "certificate"]);
+        let key = slipstream_setting(settings, &["key", "keyFile", "privateKey"]);
+        if let (Some(cert), Some(key)) = (cert, key) {
+            let read = |text: &str| {
+                if text.contains("-----BEGIN") {
+                    Some(text.as_bytes().to_vec())
+                } else {
+                    crate::config::read_cert_file(text)
+                }
+            };
+            if let (Some(certificate), Some(private_key)) = (read(cert), read(key))
+                && let Ok(entry) = ferrox_core::tls::parse_pem_entry(&certificate, &private_key)
+            {
+                return Some(entry);
+            }
+        }
+    }
+    crate::config::inbound_tls_identity(inbound)
+        .and_then(|identity| identity.certs.first().cloned())
+}
+
+/// A resolver candidate in Slipstream's `host[:port]` spelling, normalized to `host:port`.
+fn slipstream_resolver(value: &str, default_port: u16) -> Option<(String, u16, String)> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if let Ok(address) = value.parse::<SocketAddr>() {
+        return Some((
+            address.ip().to_string(),
+            address.port(),
+            address.to_string(),
+        ));
+    }
+    if let Some(rest) = value.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        let port = match tail {
+            "" => default_port,
+            tail => tail.strip_prefix(':')?.parse::<u16>().ok()?,
+        };
+        if host.is_empty() || port == 0 {
+            return None;
+        }
+        return Some((host.to_owned(), port, format!("[{host}]:{port}")));
+    }
+    if let Some((host, port)) = value.rsplit_once(':')
+        && !host.is_empty()
+        && !host.contains(':')
+        && let Ok(port) = port.parse::<u16>()
+    {
+        if port == 0 {
+            return None;
+        }
+        return Some((host.to_owned(), port, format!("{host}:{port}")));
+    }
+    if value.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Some((
+            value.to_owned(),
+            default_port,
+            format!("[{value}]:{default_port}"),
+        ));
+    }
+    if default_port == 0 {
+        return None;
+    }
+    Some((
+        value.to_owned(),
+        default_port,
+        format!("{value}:{default_port}"),
+    ))
+}
+
 fn dokodemo_with_port(dest: &Destination, port: u16) -> Destination {
     match dest {
         Destination::Name(host, _) => Destination::Name(host.clone(), port),
@@ -1324,6 +1407,101 @@ fn serve_inbounds_counted(
                             Err(reason) => eprintln!("soar inbound {address}: {reason}"),
                         }
                     }
+                    "slipstream" => {
+                        let settings = inbound.get("settings");
+                        let zone = settings
+                            .and_then(|s| s.get("domain").or_else(|| s.get("zone")))
+                            .and_then(Json::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_owned();
+                        let target = settings
+                            .and_then(|s| {
+                                s.get("targetAddress")
+                                    .or_else(|| s.get("target-address"))
+                                    .or_else(|| s.get("target"))
+                            })
+                            .and_then(Json::as_str)
+                            .map(str::trim)
+                            .filter(|target| !target.is_empty())
+                            .unwrap_or("127.0.0.1:5201")
+                            .to_owned();
+                        if soar_destination(&target).is_none() {
+                            eprintln!(
+                                "slipstream inbound {address}: target {target} is not host:port"
+                            );
+                            if fallible {
+                                bind_failed();
+                                bind_failure = true;
+                                break;
+                            }
+                            continue;
+                        }
+                        let entry = slipstream_cert_entry(inbound);
+                        let Some(zone) = Some(zone).filter(|zone| !zone.is_empty()) else {
+                            eprintln!("slipstream inbound {address}: settings need a domain");
+                            if fallible {
+                                bind_failed();
+                                bind_failure = true;
+                                break;
+                            }
+                            continue;
+                        };
+                        let Some(entry) = entry else {
+                            eprintln!(
+                                "slipstream inbound {address}: settings need a certificate and private key"
+                            );
+                            if fallible {
+                                bind_failed();
+                                bind_failure = true;
+                                break;
+                            }
+                            continue;
+                        };
+                        let Some(out) = routed(inbound, false) else {
+                            if fallible {
+                                bind_failed();
+                                bind_failure = true;
+                                break;
+                            }
+                            continue;
+                        };
+                        let dial: crate::slipstream::SlipstreamDial =
+                            std::sync::Arc::new(move |dest: &str| {
+                                let target = soar_destination(dest)?;
+                                let (lane, tag) = out.resolved_lane_with_protocol(
+                                    &target,
+                                    crate::router::Network::Tcp,
+                                    None,
+                                    FlowFacts::default(),
+                                );
+                                if let Some(stream) =
+                                    direct_freedom_stream(&lane, tag.as_ref(), &target)
+                                {
+                                    return Some(stream);
+                                }
+                                bridge_tunnel(
+                                    lane.into_owned(),
+                                    target,
+                                    tag.map(std::borrow::Cow::into_owned),
+                                )
+                            });
+                        match crate::slipstream::SlipstreamServer::bind_entry(
+                            &zone,
+                            entry,
+                            address.as_str(),
+                            &target,
+                            dial,
+                        ) {
+                            Ok(mut server) => {
+                                thread::spawn(move || {
+                                    let _ = server.run();
+                                });
+                                inbounds += 1;
+                            }
+                            Err(reason) => eprintln!("slipstream inbound {address}: {reason}"),
+                        }
+                    }
                     "dnstt" => {
                         let settings = inbound.get("settings");
                         let domain = settings
@@ -1543,7 +1721,7 @@ fn inbound_sockets(inbound: &Json, protocol: &str) -> (bool, bool) {
         "socks" | "http" | "mixed" | "anytls" | "shadowtls" | "snell" | "hc" | "blackhole"
         | "redirect" => (true, false),
         "naive" => crate::naive::inbound_sockets(inbound),
-        "hysteria" | "tuic" | "wireguard" | "soar" | "dnstt" => (false, true),
+        "hysteria" | "tuic" | "wireguard" | "soar" | "dnstt" | "slipstream" => (false, true),
         "masque" => {
             let security = inbound
                 .get("streamSettings")
@@ -1764,7 +1942,7 @@ fn refuse_inbound(protocol: &str, label: &str, inbound: &Json) {
 }
 
 /// Served inbounds; the `tun` device inbound opens a native interface and relays TCP flows.
-const SERVED_INBOUNDS: [&str; 23] = [
+const SERVED_INBOUNDS: [&str; 24] = [
     "vless",
     "trojan",
     "vmess",
@@ -1783,6 +1961,7 @@ const SERVED_INBOUNDS: [&str; 23] = [
     "masque",
     "soar",
     "dnstt",
+    "slipstream",
     "dokodemo-door",
     "redirect",
     "tproxy",
@@ -3060,6 +3239,7 @@ fn udp_lane_supported(out: &Outbound) -> bool {
         | Outbound::Block(_)
         | Outbound::Soar(_)
         | Outbound::Dnstt(_)
+        | Outbound::Slipstream(_)
         | Outbound::Metrics { .. }
         | Outbound::Api(_) => false,
     }
@@ -4221,6 +4401,8 @@ pub(crate) enum Outbound {
     Soar(Arc<crate::soar::SoarOut>),
     /// The flow rides a DNSTT DNS tunnel: KCP, Noise NK and smux in DNS queries.
     Dnstt(Arc<crate::dnstt::DnsttOut>),
+    /// The flow rides a `SlipStream` DNS tunnel: small-packet QUIC over TXT answers.
+    Slipstream(Arc<crate::slipstream::SlipstreamOut>),
     /// WARP's two halves: `WireGuard` and MASQUE, with the first data-plane answer
     /// in auto mode deciding which one carries the flows.
     Warp(Arc<crate::warp::WarpOut>),
@@ -4266,6 +4448,7 @@ impl Outbound {
             Self::Masque(masque) => masque.edge(),
             Self::Soar(soar) => resolve_outbound(&soar.address, soar.port),
             Self::Dnstt(dnstt) => resolve_outbound(&dnstt.address, dnstt.port),
+            Self::Slipstream(slipstream) => resolve_outbound(&slipstream.address, slipstream.port),
             Self::Warp(warp) => warp.edge(),
             Self::Psiphon(lane) => Some(lane.endpoint()),
             Self::Metrics { address } => Some(*address),
@@ -4333,6 +4516,13 @@ impl Outbound {
             }
             Self::Dnstt(dnstt) => {
                 for edge in dnstt.link.edges() {
+                    if !edges.contains(&edge) {
+                        edges.push(edge);
+                    }
+                }
+            }
+            Self::Slipstream(slipstream) => {
+                for edge in slipstream.link.edges() {
                     if !edges.contains(&edge) {
                         edges.push(edge);
                     }
@@ -6303,6 +6493,7 @@ fn chain_hop_can_dial_through(out: &Outbound) -> bool {
         | Outbound::Warp(_)
         | Outbound::Soar(_)
         | Outbound::Dnstt(_)
+        | Outbound::Slipstream(_)
         | Outbound::Hysteria(_)
         | Outbound::Tuic(_)
         | Outbound::Naive(_)
@@ -36579,6 +36770,112 @@ fn dial_dnstt(client: &Connection, out: &crate::dnstt::DnsttOut, target: &Destin
     lock().reset(id);
 }
 
+fn dial_slipstream(
+    client: &Connection,
+    out: &crate::slipstream::SlipstreamOut,
+    target: &Destination,
+) {
+    let dest = match target {
+        Destination::Address(address) => address.to_string(),
+        Destination::Name(host, port) => format!("{host}:{port}"),
+    };
+    let (tunnel, id) = match out.link.open_queued(&dest) {
+        Ok(opened) => opened,
+        Err(reason) => {
+            eprintln!("slipstream: {reason}");
+            return;
+        }
+    };
+    let lock = || {
+        tunnel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let waker = lock().waker();
+    let Ok(mut reader) = client.try_clone() else {
+        return;
+    };
+    let Ok(mut writer) = client.try_clone() else {
+        return;
+    };
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Option<Vec<u8>>>(32);
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 16384];
+        let wake = || {
+            if let Some(waker) = &waker {
+                waker.wake();
+            }
+        };
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => {
+                    let _ = tx.send(None);
+                    wake();
+                    return;
+                }
+                Ok(n) => {
+                    if tx.send(Some(buf[..n].to_vec())).is_err() {
+                        return;
+                    }
+                    wake();
+                }
+            }
+        }
+    });
+    let mut pending = Vec::new();
+    let mut half_closed = false;
+    let mut aborted = false;
+    let mut buf = [0u8; 16384];
+    'bridge: {
+        loop {
+            loop {
+                match rx.try_recv() {
+                    Ok(Some(chunk)) => pending.extend_from_slice(&chunk),
+                    Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        if !half_closed {
+                            let _ = lock().close_write(id);
+                            half_closed = true;
+                        }
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                }
+            }
+            if !pending.is_empty() {
+                let failed = lock().flush(id, &pending).is_err();
+                pending.clear();
+                if failed {
+                    aborted = true;
+                    break 'bridge;
+                }
+            }
+            match lock().read_timeout(id, &mut buf, Duration::from_millis(20)) {
+                Ok(0) => {}
+                Ok(n) => {
+                    if writer.write_all(&buf[..n]).is_err() {
+                        aborted = true;
+                        break 'bridge;
+                    }
+                }
+                Err(_) => {
+                    aborted = true;
+                    break 'bridge;
+                }
+            }
+            if lock().eof(id) {
+                break 'bridge;
+            }
+        }
+    }
+    if aborted {
+        lock().reset(id);
+        out.link.invalidate(&tunnel);
+    } else if lock().close_write(id).is_err() {
+        out.link.invalidate(&tunnel);
+    }
+    let _ = client.shutdown(std::net::Shutdown::Both);
+}
+
 fn dial_socks_outbound(
     client: &Connection,
     out: &Outbound,
@@ -36656,6 +36953,9 @@ fn dial_socks_outbound(
         }
         Outbound::Dnstt(dnstt) => {
             dial_dnstt(client, dnstt, target);
+        }
+        Outbound::Slipstream(slipstream) => {
+            dial_slipstream(client, slipstream, target);
         }
         Outbound::Foxy(_)
         | Outbound::Veepn(_)
@@ -51298,7 +51598,7 @@ fn outbound_refusal(outbound: &Json, protocol: &str) -> Option<String> {
         }
         // The chain's refusals carry their one line already; groups resolve before this.
         "foxy" | "veepn" | "psiphon" | "masque" | "shadowtls" | "snell" | "ssh" | "selector"
-        | "urltest" | "dnstt" => None,
+        | "urltest" | "dnstt" | "slipstream" => None,
         // A lane without an outbound this binary builds: the name is xray's, not a typo to diagnose.
         "hysteria" => hysteria_outbound_refusal(outbound),
         "openvpn" => crate::openvpn::refusal(settings),
@@ -51392,6 +51692,7 @@ fn find_outbound(root: &Json) -> Result<Option<Outbound>, String> {
     find_outbound_with(root, false)
 }
 
+#[allow(clippy::too_many_lines)]
 fn find_outbound_with(root: &Json, test: bool) -> Result<Option<Outbound>, String> {
     let Some(first) = root
         .get("outbounds")
@@ -51475,6 +51776,9 @@ fn find_outbound_with(root: &Json, test: bool) -> Result<Option<Outbound>, Strin
     }
     if let Some(dnstt) = find_dnstt_outbound(root)? {
         return Ok(Some(Outbound::Dnstt(Arc::new(dnstt))));
+    }
+    if let Some(slipstream) = find_slipstream_outbound(root)? {
+        return Ok(Some(Outbound::Slipstream(Arc::new(slipstream))));
     }
     if let Some(warp) = find_warp_outbound(root, test)? {
         return Ok(Some(Outbound::Warp(Arc::new(warp))));
@@ -51713,6 +52017,106 @@ fn find_soar_outbound(root: &Json) -> Result<Option<crate::soar::SoarOut>, Strin
     Ok(Some(crate::soar::SoarOut {
         zone,
         key,
+        address,
+        port,
+        link,
+    }))
+}
+
+/// The `SlipStream` outbound's zone and resolver candidates, read once so a bad address refuses the config.
+fn find_slipstream_outbound(
+    root: &Json,
+) -> Result<Option<crate::slipstream::SlipstreamOut>, String> {
+    let Some(outbound) = root
+        .get("outbounds")
+        .and_then(Json::as_arr)
+        .and_then(|outbounds| outbounds.first())
+    else {
+        return Ok(None);
+    };
+    if canonical_protocol(
+        outbound
+            .get("protocol")
+            .and_then(Json::as_str)
+            .unwrap_or(""),
+    ) != "slipstream"
+    {
+        return Ok(None);
+    }
+    let settings = outbound
+        .get("settings")
+        .ok_or("slipstream outbound has no settings")?;
+    let zone = settings
+        .get("domain")
+        .or_else(|| settings.get("zone"))
+        .and_then(Json::as_str)
+        .ok_or("slipstream outbound names no domain")?
+        .trim();
+    if zone.is_empty() {
+        return Err("slipstream outbound names no domain".to_owned());
+    }
+    crate::slipstream::check_zone(zone)?;
+    let default_port = match settings.get("port") {
+        None | Some(Json::Null) => 53,
+        Some(value) => {
+            let port = value
+                .as_u32()
+                .ok_or("slipstream outbound port must be an integer in 0..=65535")?;
+            u16::try_from(port)
+                .map_err(|_| format!("slipstream outbound port {port} is outside 0..=65535"))?
+        }
+    };
+    let mut candidates: Vec<String> = Vec::new();
+    let mut primary: Option<(String, u16)> = None;
+    let mut push = |parsed: (String, u16, String)| {
+        if !candidates.contains(&parsed.2) {
+            candidates.push(parsed.2);
+        }
+        if primary.is_none() {
+            primary = Some((parsed.0, parsed.1));
+        }
+    };
+    if let Some(address) = settings
+        .get("address")
+        .and_then(Json::as_str)
+        .map(str::trim)
+        .filter(|address| !address.is_empty())
+    {
+        let parsed = slipstream_resolver(address, default_port)
+            .ok_or("slipstream outbound address is not host[:port]")?;
+        push(parsed);
+    }
+    if let Some(listed) = settings
+        .get("resolvers")
+        .or_else(|| settings.get("resolver"))
+    {
+        let list: Vec<&Json> = match listed {
+            Json::Arr(items) => items.iter().collect(),
+            Json::Str(_) => vec![listed],
+            _ => return Err("slipstream outbound resolvers must be an array or string".to_owned()),
+        };
+        for resolver in list {
+            let resolver = resolver
+                .as_str()
+                .ok_or("slipstream outbound resolver must be a string")?
+                .trim();
+            if resolver.is_empty() {
+                continue;
+            }
+            let parsed = slipstream_resolver(resolver, default_port).ok_or_else(|| {
+                format!("slipstream outbound resolver `{resolver}` is not host[:port]")
+            })?;
+            push(parsed);
+        }
+    }
+    if candidates.is_empty() {
+        return Err("slipstream outbound names no resolver".to_owned());
+    }
+    let (address, port) = primary.unwrap_or_else(|| ("0.0.0.0".to_owned(), default_port));
+    let zone = zone.to_owned();
+    let link = std::sync::Arc::new(crate::slipstream::SlipstreamLink::new(&zone, candidates));
+    Ok(Some(crate::slipstream::SlipstreamOut {
+        zone,
         address,
         port,
         link,
@@ -56321,6 +56725,35 @@ mod tests {
         assert_eq!(
             candidates,
             ["192.0.2.1:53", "192.0.2.9:53", "dns.example:5353"]
+        );
+    }
+
+    /// `SlipStream` normalizes address and resolver candidates, keeping custom resolver ports.
+    #[test]
+    fn the_slipstream_outbound_orders_its_resolver_candidates() {
+        let root = crate::json::parse(
+            r#"{"outbounds":[{"protocol":"slipstream","settings":{"domain":"z.example",
+                "address":"192.0.2.1","port":53,
+                "resolvers":["192.0.2.9","dns.example:5353","[2001:db8::9]:5353",""]}}]}"#,
+        )
+        .expect("parses");
+        let slipstream = find_slipstream_outbound(&root)
+            .expect("parses")
+            .expect("some");
+        let candidates: Vec<&str> = slipstream
+            .link
+            .candidates()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            candidates,
+            [
+                "192.0.2.1:53",
+                "192.0.2.9:53",
+                "dns.example:5353",
+                "[2001:db8::9]:5353"
+            ]
         );
     }
 
