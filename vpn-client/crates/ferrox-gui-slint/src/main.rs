@@ -85,7 +85,7 @@ struct State {
     connected: Arc<std::sync::atomic::AtomicBool>,
     startup: Arc<std::sync::atomic::AtomicBool>,
     toast_seq: Arc<AtomicU64>,
-    last_log_refresh: Arc<Mutex<Instant>>,
+    last_log_refresh: Arc<Mutex<Option<Instant>>>,
 }
 
 impl State {
@@ -107,7 +107,7 @@ impl State {
             connected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             startup: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             toast_seq: Arc::new(AtomicU64::new(0)),
-            last_log_refresh: Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1))),
+            last_log_refresh: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -628,7 +628,8 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
                 existing.unwrap_or_else(|| Profile::new(form.name.to_string(), selected));
             updated.name = form.name.to_string();
             updated.protocol = selected;
-            updated.address = form.address.trim().to_owned();
+            updated.address.clear();
+            updated.address.push_str(form.address.trim());
             updated.port = u16::try_from(form.port).unwrap_or(0);
             updated.link = None;
             updated.raw = Some(raw);
@@ -1476,8 +1477,9 @@ fn refresh_logs_for_page(ui: &AppWindow, state: &State) {
         // The full log model rebuilds up to 600 rows: during a startup burst that lands on every event batch and thrashes layout. Coalesce to ~10 Hz; the next batch refreshes again.
         7 => {
             let mut last = state.last_log_refresh.lock().expect("log refresh lock");
-            if last.elapsed() >= Duration::from_millis(100) {
-                *last = Instant::now();
+            let due = last.is_none_or(|at| at.elapsed() >= Duration::from_millis(100));
+            if due {
+                *last = Some(Instant::now());
                 drop(last);
                 state.refresh_logs(ui);
             }

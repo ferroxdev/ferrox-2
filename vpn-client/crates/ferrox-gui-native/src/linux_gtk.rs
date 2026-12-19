@@ -3568,7 +3568,8 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
                     .unwrap_or_else(|| Profile::new(new_name.clone(), protocol));
                 updated.name = new_name;
                 updated.protocol = protocol;
-                updated.address = address_entry.text().trim().to_owned();
+                updated.address.clear();
+                updated.address.push_str(address_entry.text().trim());
                 updated.port = spin_value(&port_spin);
                 updated.link = None;
                 updated.raw = Some(raw);

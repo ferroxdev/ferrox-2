@@ -1729,7 +1729,10 @@ impl Controller {
             let mut updated = existing.unwrap_or_else(|| Profile::new(new_name.clone(), selected));
             updated.name = new_name;
             updated.protocol = selected;
-            updated.address = address.stringValue().to_string().trim().to_owned();
+            updated.address.clear();
+            updated
+                .address
+                .push_str(address.stringValue().to_string().trim());
             updated.port = port.stringValue().to_string().parse().unwrap_or(0);
             updated.link = None;
             updated.raw = Some(raw);
