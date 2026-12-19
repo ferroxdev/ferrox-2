@@ -1,0 +1,151 @@
+name: dnstt-ab-proof
+
+on:
+  push:
+    branches:
+      - proof/dnstt-ab
+
+concurrency:
+  group: dnstt-ab-proof
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUSTFLAGS: --cfg aes_armv8 --cfg polyval_armv8
+
+jobs:
+  bench:
+    name: A/B ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux x86_64
+            os: ubuntu-latest
+          - name: linux aarch64
+            os: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: dnstt-ab
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: "stable"
+          cache-dependency-path: scripts/dnstt-parity/go.mod
+      - name: fetch reference
+        run: ./scripts/fetch-upstream.sh --only dnstt
+      - name: prepare output directories
+        run: mkdir -p "$RUNNER_TEMP/ab/bin" "$RUNNER_TEMP/ab/reports"
+      - name: build reference and harness
+        run: |
+          cd upstream/dnstt
+          go build -o "$RUNNER_TEMP/dnstt-server" ./dnstt-server
+          go build -o "$RUNNER_TEMP/dnstt-client" ./dnstt-client
+          cd "$GITHUB_WORKSPACE/scripts/dnstt-parity"
+          go build -o "$RUNNER_TEMP/dnstt-parity" .
+      - name: build each DNSTT commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          labels=(p503 p511_before p511_after p519_before p519_after p524_before p524_after p527_before p527_after)
+          shas=(
+            665d1d919c9f8552e318ad3ee115658a6b4ce63f
+            c4dce3057e8a4e8fdf8b836e2b6259ba533b09d1
+            80872bb0a49c131a78e24259bfa63aa7565473ac
+            bd9b4a4f5b87df80538379c850fc413b89e9212f
+            7357b4f3da8ee24b6e795d280a708c5cf29fbb04
+            e1f48fa15a2c5297cab1fcad75c24284c089d880
+            6fcb8b8a46adf520a51b6ee22dbd8ff2d75f266b
+            424a47196518d6550fef03509a80dcfb428bf142
+            1a427d614ff0afd10e7d69c13958432c5268f07e
+          )
+          for i in "${!labels[@]}"; do
+            label="${labels[$i]}"
+            sha="${shas[$i]}"
+            src="$RUNNER_TEMP/ab/src-$label"
+            git worktree add --detach "$src" "$sha"
+            (
+              cd "$src"
+              CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo build --locked --release -p ferrox-app
+            )
+            cp "$GITHUB_WORKSPACE/target/release/ferrox-app" "$RUNNER_TEMP/ab/bin/$label"
+            git worktree remove --force "$src"
+          done
+      - name: record the machine
+        shell: bash
+        run: |
+          {
+            echo '### machine'
+            echo '```'
+            uname -a
+            rustc -vV
+            go version
+            nproc 2>/dev/null || echo "logical CPUs: unavailable"
+            echo '```'
+          } > "$RUNNER_TEMP/ab/machine.md"
+          cat "$RUNNER_TEMP/ab/machine.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: measure each commit against the reference
+        shell: bash
+        run: |
+          set -uo pipefail
+          labels=(p503 p511_before p511_after p519_before p519_after p524_before p524_after p527_before p527_after)
+          PREFIX=()
+          if [ "$RUNNER_OS" = "Linux" ] && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+            PREFIX=(sudo -n env)
+          fi
+          for label in "${labels[@]}"; do
+            report="$RUNNER_TEMP/ab/reports/$label.md"
+            "${PREFIX[@]}" "$RUNNER_TEMP/dnstt-parity" bench \
+              -ferrox "$RUNNER_TEMP/ab/bin/$label" \
+              -ref-dir "$RUNNER_TEMP" \
+              -trials 8 \
+              -sizes 4096,102400 \
+              -min-speed 1 \
+              -min-cpu-ratio 1 \
+              -min-mem-ratio 1 \
+              -min-query-ratio 1 \
+              -engines ferrox \
+              -log "$RUNNER_TEMP/ab/log-$label" > "$report" 2>&1
+            status=$?
+            printf '%s\n' "$status" > "$RUNNER_TEMP/ab/reports/$label.exit"
+            echo "### $label (exit $status)"
+            cat "$report"
+          done
+      - name: publish
+        if: always()
+        shell: bash
+        run: |
+          {
+            for f in "$RUNNER_TEMP"/ab/reports/*.md; do
+              [ -f "$f" ] || continue
+              echo
+              echo "### $(basename "$f" .md)"
+              echo '```'
+              cat "$f"
+              echo '```'
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: upload raw reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dnstt-ab-${{ matrix.name }}-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/ab/machine.md
+            ${{ runner.temp }}/ab/reports/*
+            ${{ runner.temp }}/ab/log-*/*.log
+          retention-days: 30
+          if-no-files-found: warn
