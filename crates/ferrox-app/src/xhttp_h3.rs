@@ -14,7 +14,6 @@ use crate::xhttp::{XhttpMode, XhttpSettings};
 
 const TICK: Duration = Duration::from_millis(20);
 const POLL: Duration = Duration::from_millis(5);
-const STREAM_QUANTUM: Duration = Duration::from_millis(100);
 const READ_ROOM: usize = crate::proxy::RELAY_BUFFER + 20;
 const H3_WRITE_CHUNK: usize = 16 * 1024;
 const H3_STREAM_CREATION_ERROR: u64 = 0x0103;
@@ -655,10 +654,6 @@ impl Read for H3Reader {
 }
 
 impl crate::proxy::WindowRead for H3Reader {
-    fn parks_on_timeout(&self) -> bool {
-        true
-    }
-
     fn read_window(&mut self) -> std::io::Result<crate::proxy::Window<'_>> {
         let mut spans = [(0, 0); crate::proxy::WINDOW_PARTS];
         let mut parts = 0;
@@ -1290,7 +1285,6 @@ impl Read for ClientStream {
         if self.peer_fin.load(Ordering::Relaxed) {
             return Ok(0);
         }
-        let relayed = crate::proxy::relay_step_owns_poll();
         let deadline = Instant::now() + crate::budgets::RELAY_POLL;
         loop {
             let Ok(mut conn) = self.conn.lock() else {
@@ -1308,9 +1302,7 @@ impl Read for ClientStream {
                     if n > 0 {
                         self.peer_fin.store(fin, Ordering::Relaxed);
                         self.activity.touch();
-                        if !relayed || n < buf.len() {
-                            quic::flush_egress(&mut conn, &self.sock);
-                        }
+                        quic::flush_egress(&mut conn, &self.sock);
                         return Ok(n);
                     }
                 }
@@ -1330,13 +1322,6 @@ impl Read for ClientStream {
                 return Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
             }
             drop(conn);
-            if relayed {
-                if let Some(sock) = self.sock.waits_here() {
-                    crate::proxy::note_wait_fd(crate::proxy::wait_key(sock));
-                }
-                crate::proxy::note_carrier_idle(STREAM_QUANTUM);
-                return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
-            }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
@@ -2594,9 +2579,9 @@ fn pump_connection(
             }
             match quic::recv_batch(sock, &mut batch) {
                 quic::Drain::Read => {
-                    let drained = drain_batch(conn, sock, local, &mut batch, moved);
-                    quic::drained_lanes(sock);
-                    if drained && sweep(conn, sock, local, moved, &mut control, draining, goaway) {
+                    if drain_batch(conn, sock, local, &mut batch, moved)
+                        && sweep(conn, sock, local, moved, &mut control, draining, goaway)
+                    {
                         continue;
                     }
                     break;
@@ -2616,10 +2601,8 @@ fn pump_connection(
         let fatal = false;
         #[cfg(not(target_os = "linux"))]
         let mut fatal = false;
-        let mut received = false;
         match sock.recv_from(&mut buf) {
             Ok((n, from)) => {
-                received = true;
                 if let Ok(mut conn) = conn.lock() {
                     let _ = conn.recv(&mut buf[..n], quiche::RecvInfo { from, to: local });
                     #[cfg(not(target_os = "linux"))]
@@ -2656,9 +2639,6 @@ fn pump_connection(
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) => {}
             Err(_) => break,
-        }
-        if received {
-            quic::drained_lanes(sock);
         }
         if fatal || !sweep(conn, sock, local, moved, &mut control, draining, goaway) {
             break;
@@ -3853,36 +3833,6 @@ mod tests {
         assert!(
             handed > 0,
             "a lane's empty h3 read never handed the lane back, so the reader slept a tick"
-        );
-    }
-
-    #[test]
-    fn an_empty_h3_relay_read_waits_on_the_client_socket() {
-        let (identity, roots) = minted_identity("localhost");
-        let port = serve_ignored_with_streams(&identity, 4, 1 << 20);
-        let client = client(port, roots);
-        let waited = crate::proxy::wait_key(&*client.sock);
-        let block = block_from_text(
-            "POST /x HTTP/1.1\r\nHost: localhost\r\n\r\n",
-            "localhost",
-            "https",
-        );
-        let (mut reader, _out) = client
-            .open_with(&block, false, Arc::new(Activity::new()), None)
-            .expect("the h3 stream opens");
-        let _step = crate::proxy::RelayStep::enter();
-        let error = reader
-            .read_window()
-            .expect_err("nothing answered the request yet");
-        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
-        assert!(
-            reader.parks_on_timeout(),
-            "an empty h3 read must park its lane instead of requeueing it"
-        );
-        assert_eq!(
-            crate::proxy::take_wait_fd(),
-            Some(waited),
-            "the empty read left the lane on the clock instead of the client's datagram socket"
         );
     }
 
