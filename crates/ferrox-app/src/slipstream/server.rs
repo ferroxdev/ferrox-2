@@ -150,7 +150,8 @@ impl SlipstreamServer {
         let target = self.target.clone();
         let packet = if let Some(conn) = self.conns.get_mut(index).and_then(Option::as_mut) {
             conn.last_seen = Instant::now();
-            if conn.engine.receive(&query.payload, Instant::now()).is_err() {
+            if let Err(error) = conn.engine.receive(&query.payload, Instant::now()) {
+                eprintln!("slipstream: receive: {error}");
                 conn.pending.clear();
                 conn.bridges.clear();
             }
@@ -176,18 +177,27 @@ impl SlipstreamServer {
     }
 
     fn accept(&mut self, packet: &[u8]) -> Option<usize> {
-        let (initial_dcid, client_scid, ptype) = engine::long_cids(packet)?;
+        let Some((initial_dcid, client_scid, ptype)) = engine::long_cids(packet) else {
+            eprintln!("slipstream: no long header");
+            return None;
+        };
         if ptype != 0 {
+            eprintln!("slipstream: not initial: {ptype}");
             return None;
         }
         self.evict();
-        let engine = Engine::server(
+        let engine = match Engine::server(
             &initial_dcid,
-            client_scid,
+            client_scid.clone(),
             Arc::clone(&self.config),
             SERVER_SEND_LIMIT,
-        )
-        .ok()?;
+        ) {
+            Ok(engine) => engine,
+            Err(error) => {
+                eprintln!("slipstream: accept {initial_dcid:?} {client_scid:?}: {error}");
+                return None;
+            }
+        };
         let server_scid = engine.scid().to_vec();
         let index = self
             .conns

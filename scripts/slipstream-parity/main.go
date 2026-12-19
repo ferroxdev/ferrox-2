@@ -236,6 +236,9 @@ func runPair(p *pairConfig) (report, error) {
 		return report{}, fmt.Errorf("-sizes names no size")
 	}
 	name := p.server + "-server/" + p.client + "-client"
+	logCopy := *p
+	logCopy.logDir = filepath.Join(p.logDir, p.server+"-server-"+p.client+"-client")
+	p = &logCopy
 	ferrox, err := filepath.Abs(p.ferrox)
 	if err != nil {
 		return report{}, err
