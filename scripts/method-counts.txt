@@ -393,6 +393,9 @@ carrier-xhttp user-space-copies-per-byte-written 1 ferrox-app-xhttp::tests::exch
 carrier-xhttp read-window-copies 0 ferrox-app-xhttp::tests::a_body_window_is_the_readers_own_buffer
 carrier-xhttp h2-frame-window-copies 0 ferrox-app-xhttp_h2::tests::a_frame_window_is_the_readers_own_allocation
 carrier-xhttp h3-data-window-copies 0 ferrox-app-xhttp_h3::tests::a_data_frame_window_is_the_readers_own_buffer
+carrier-xhttp h3-data-frame-staging-copies 0 ferrox-app-xhttp_h3::tests::a_data_frame_hands_the_payload_to_the_wire_without_staging
+carrier-xhttp h3-read-room-bytes 65556 ferrox-app-xhttp_h3::tests::a_read_targets_the_framing_buffer
+carrier-xhttp h3-data-frames-per-window 4 ferrox-app-xhttp_h3::tests::a_window_gathers_buffered_data_frames
 carrier-xhttp session-upload-window-copies 0 ferrox-app-xhttp::tests::a_windowed_upload_reads_without_a_copy
 carrier-xhttp packet-window-copies 0 ferrox-app-xhttp::tests::a_packet_window_is_the_sessions_own_buffer
 carrier-xhttp packet-map-allocations-per-pending-round 0 ferrox-app-xhttp::tests::a_pending_packet_map_reuses_its_table_across_rounds

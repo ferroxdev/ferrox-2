@@ -14,7 +14,7 @@ use crate::xhttp::{XhttpMode, XhttpSettings};
 
 const TICK: Duration = Duration::from_millis(20);
 const POLL: Duration = Duration::from_millis(5);
-const READ_ROOM: usize = 16 * 1024;
+const READ_ROOM: usize = crate::proxy::RELAY_BUFFER + 20;
 const H3_WRITE_CHUNK: usize = 16 * 1024;
 const H3_STREAM_CREATION_ERROR: u64 = 0x0103;
 const H3_CLOSED_CRITICAL_STREAM: u64 = 0x0104;
@@ -65,6 +65,19 @@ impl Wire {
         match self {
             Self::Server(stream) => stream.try_write(buf),
             Self::Client(stream) => stream.try_write(buf),
+        }
+    }
+
+    fn write_parts(&self, parts: &[&[u8]]) -> std::io::Result<()> {
+        match self {
+            Self::Server(stream) => {
+                let mut stream = stream.clone();
+                crate::proxy::write_all_parts::<2>(&mut stream, parts)
+            }
+            Self::Client(stream) => {
+                let mut stream = stream.clone();
+                crate::proxy::write_all_parts::<2>(&mut stream, parts)
+            }
         }
     }
 
@@ -642,17 +655,52 @@ impl Read for H3Reader {
 
 impl crate::proxy::WindowRead for H3Reader {
     fn read_window(&mut self) -> std::io::Result<crate::proxy::Window<'_>> {
-        let more = self.advance()?;
-        status_ok(self.status)?;
-        if !more {
+        let mut spans = [(0, 0); crate::proxy::WINDOW_PARTS];
+        let mut parts = 0;
+        loop {
+            if parts == 0 {
+                let more = self.advance()?;
+                status_ok(self.status)?;
+                if !more {
+                    return Ok(crate::proxy::Window::empty());
+                }
+            } else if self.frame_left == 0 && !self.ended {
+                if self.expired() {
+                    return Err(std::io::Error::other("h3 request stalled"));
+                }
+                self.parse()?;
+                if self.frame_left == 0 {
+                    break;
+                }
+            }
+            if self.frame_left == 0 || self.buf_at >= self.buf.len() {
+                break;
+            }
+            let start = self.buf_at;
+            let n = (self.buf.len() - start).min(self.frame_left);
+            self.buf_at = start + n;
+            self.frame_left -= n;
+            spans[parts] = (start, n);
+            parts += 1;
+            if parts == crate::proxy::WINDOW_PARTS {
+                break;
+            }
+        }
+        if parts == 0 {
             return Ok(crate::proxy::Window::empty());
         }
-        let start = self.buf_at;
-        let n = (self.buf.len() - start).min(self.frame_left);
-        let end = start + n;
-        self.buf_at = end;
-        self.frame_left -= n;
-        Ok(crate::proxy::Window::one(&self.buf[start..end]))
+        let start = spans[0].0;
+        if parts == 1 {
+            return Ok(crate::proxy::Window::one(
+                &self.buf[start..start + spans[0].1],
+            ));
+        }
+        let base = &self.buf[start..];
+        let mut shifted = [(0, 0); crate::proxy::WINDOW_PARTS];
+        for (at, &(offset, len)) in spans[..parts].iter().enumerate() {
+            shifted[at] = (offset - start, len);
+        }
+        Ok(crate::proxy::Window::new(base, shifted, parts))
     }
 }
 
@@ -880,7 +928,6 @@ impl H3StreamOut {
 }
 
 thread_local! {
-    static DATA_FRAME: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     static FIELD_BLOCK: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     static FIELD_FRAME: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -906,19 +953,17 @@ fn stage_head(block: &[u8], frame: &mut Vec<u8>, body: &[u8]) {
     }
 }
 
+fn write_data_frame<F>(payload: &[u8], write: F) -> std::io::Result<()>
+where
+    F: FnOnce(&[u8], &[u8]) -> std::io::Result<()>,
+{
+    let mut head = [0u8; 9];
+    let len = frames::h3_data_header(&mut head, payload.len() as u64);
+    write(&head[..len], payload)
+}
+
 fn send_data(wire: &Wire, payload: &[u8]) -> bool {
-    let sent = DATA_FRAME.with(|slot| {
-        let Ok(mut frame) = slot.try_borrow_mut() else {
-            return None;
-        };
-        data_frame(&mut frame, payload);
-        Some(wire_ready(wire, &frame))
-    });
-    sent.unwrap_or_else(|| {
-        let mut frame = Vec::new();
-        data_frame(&mut frame, payload);
-        wire_ready(wire, &frame)
-    })
+    write_data_frame(payload, |head, body| wire.write_parts(&[head, body])).is_ok()
 }
 
 fn encode_fields(kind: u64, fields: &[(&str, &str)], block: &mut Vec<u8>, frame: &mut Vec<u8>) {
@@ -1329,6 +1374,74 @@ impl Write for ClientStream {
             }
         }
         Ok(buf.len())
+    }
+
+    fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        let mut non_empty = bufs.iter().filter(|buf| !buf.is_empty());
+        let Some(first) = non_empty.next() else {
+            return Ok(0);
+        };
+        if non_empty.next().is_none() {
+            return self.write(first);
+        }
+        if self.owner.dead.load(Ordering::Relaxed) {
+            return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        }
+        let deadline = Instant::now() + crate::budgets::relay_stall();
+        loop {
+            let Ok(mut conn) = self.conn.lock() else {
+                return Err(std::io::Error::other("h3 connection lock poisoned"));
+            };
+            if self.owner.dead.load(Ordering::Relaxed)
+                || self.owner.rejected(self.id)
+                || conn.is_draining()
+                || conn.is_closed()
+            {
+                return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+            }
+            let mut written = 0usize;
+            'parts: for buf in bufs {
+                let mut data: &[u8] = buf;
+                while !data.is_empty() {
+                    match conn.stream_send(self.id, data, false) {
+                        Ok(0) => break 'parts,
+                        Ok(n) => {
+                            written += n;
+                            data = &data[n..];
+                        }
+                        Err(quiche::Error::Done) if conn.is_draining() || conn.is_closed() => {
+                            if written > 0 {
+                                self.activity.touch();
+                                quic::flush_egress(&mut conn, &self.sock);
+                                return Ok(written);
+                            }
+                            return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+                        }
+                        Err(quiche::Error::Done) => break 'parts,
+                        Err(error) => {
+                            if written > 0 {
+                                self.activity.touch();
+                                quic::flush_egress(&mut conn, &self.sock);
+                                return Ok(written);
+                            }
+                            return Err(std::io::Error::other(format!(
+                                "h3 stream send: {error:?}"
+                            )));
+                        }
+                    }
+                }
+            }
+            if written > 0 {
+                self.activity.touch();
+                quic::flush_egress(&mut conn, &self.sock);
+                return Ok(written);
+            }
+            if Instant::now() >= deadline {
+                return Err(std::io::Error::other("h3 stream send timed out"));
+            }
+            drop(conn);
+            std::thread::sleep(POLL);
+        }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -1846,7 +1959,7 @@ impl H3Client {
         }
         reader.set_deadline(Instant::now() + crate::budgets::relay_stall());
         let mut answer = Vec::new();
-        let mut buf = [0u8; READ_ROOM];
+        let mut buf = vec![0u8; READ_ROOM];
         loop {
             match reader.read_answer(&mut buf) {
                 Ok(0) => break,
@@ -2753,6 +2866,25 @@ mod tests {
         assert_eq!(&frame[3..], &[2u8; 100]);
     }
 
+    #[test]
+    fn a_data_frame_hands_the_payload_to_the_wire_without_staging() {
+        let payload = vec![0x5au8; 96 * 1024];
+        let base = payload.as_ptr() as usize;
+        let capacity = payload.capacity();
+        let moved = std::cell::Cell::new(0usize);
+        write_data_frame(&payload, |head, body| {
+            assert_eq!(head[0], frames::H3_DATA as u8);
+            assert_eq!(body.as_ptr() as usize, base);
+            assert_eq!(body.len(), payload.len());
+            moved.set(body.len());
+            Ok(())
+        })
+        .expect("the frame writes");
+        assert_eq!(payload.as_ptr() as usize, base);
+        assert_eq!(payload.capacity(), capacity);
+        assert_eq!(moved.get(), payload.len());
+    }
+
     /// The first pass that finds the pseudo-headers also measures the head, so a long field list
     /// opens the exact buffer instead of growing it a line at a time.
     #[test]
@@ -3433,11 +3565,19 @@ mod tests {
         let mut got = Vec::new();
         let mut first = [0u8; 1];
         let n = reader.read(&mut first).expect("the first read");
+        assert_eq!(
+            READ_ROOM, 65_556,
+            "one read rooms a relay window and its head"
+        );
         assert!(
             reader.read_target >= reader.buf.as_ptr() as usize
                 && reader.read_target + READ_ROOM
                     <= reader.buf.as_ptr() as usize + reader.buf.capacity(),
             "the wire read targets the framing buffer"
+        );
+        assert!(
+            reader.buf.capacity() >= READ_ROOM,
+            "the first fill allocated the read room"
         );
         got.extend_from_slice(&first[..n]);
         let base = reader.buf.as_ptr();
@@ -3587,6 +3727,98 @@ mod tests {
         assert!(
             ptr >= base && ptr + len <= base + cap,
             "the window is the reader's own buffer"
+        );
+    }
+
+    #[test]
+    fn a_window_gathers_buffered_data_frames() {
+        let (identity, roots) = minted_identity("localhost");
+        let settings = settings();
+        let frames_count = 4;
+        let payload: Vec<u8> = (0..frames_count * H3_WRITE_CHUNK)
+            .map(|byte| (byte % 251) as u8)
+            .collect();
+        let expected = payload.clone();
+        let mut header = [0u8; 9];
+        let header_len = frames::h3_data_header(&mut header, H3_WRITE_CHUNK as u64);
+        let framed_len = frames_count * (header_len + H3_WRITE_CHUNK);
+        assert_eq!(
+            framed_len, READ_ROOM,
+            "one room holds four 16 KiB H3 DATA frames"
+        );
+        let port = serve_scripted(&identity, move |wire| {
+            assert!(send_fields(wire, frames::H3_HEADERS, &[(":status", "200")]));
+            for frame in payload.chunks(H3_WRITE_CHUNK) {
+                assert!(send_data(wire, frame));
+            }
+        });
+        let tls = ferrox_core::tls::TlsConfig {
+            server_name: "localhost".to_owned(),
+            roots: roots.into(),
+            ..Default::default()
+        };
+        let (mut reader, _writer) = connect_split(
+            SocketAddr::from(([127, 0, 0, 1], port)),
+            "localhost",
+            &settings,
+            &tls,
+        )
+        .expect("the h3 stream opens");
+        let (status, _) = reader
+            .read_response_head()
+            .expect("the response head reads")
+            .expect("the response has a status");
+        assert_eq!(status, 200);
+        let deadline = Instant::now() + crate::budgets::relay_stall();
+        let after_head = framed_len - header_len;
+        loop {
+            if reader.frame_left == 0 {
+                reader.parse().expect("the answer frames parse");
+            }
+            if reader.frame_left > 0 && reader.buf.len() - reader.buf_at >= after_head {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the answer frames arrive");
+            assert!(!reader.ended, "the answer does not end early");
+            reader.fill_room().expect("the answer fills");
+        }
+        let base = reader.buf.as_ptr() as usize;
+        let capacity = reader.buf.capacity();
+        let mut got = Vec::with_capacity(expected.len());
+        let parts = {
+            let window =
+                crate::proxy::WindowRead::read_window(&mut reader).expect("the answer window");
+            for (index, &(start, len)) in window.parts().iter().enumerate() {
+                if index > 0 {
+                    let previous = window.parts()[index - 1];
+                    assert!(
+                        start >= previous.0 + previous.1,
+                        "the frame payloads stay in buffer order"
+                    );
+                    assert!(
+                        start > previous.0 + previous.1,
+                        "the DATA frame header stays out of the window"
+                    );
+                }
+                let at = window.bytes().as_ptr() as usize + start;
+                assert!(
+                    at >= base && at + len <= base + capacity,
+                    "the span stays inside the reader's buffer"
+                );
+                got.extend_from_slice(&window.bytes()[start..start + len]);
+            }
+            window.parts().len()
+        };
+        assert_eq!(parts, frames_count, "one window carries every DATA frame");
+        assert_eq!(
+            got, expected,
+            "the window carries the frame payloads in order"
+        );
+        assert_eq!(reader.buf.as_ptr() as usize, base);
+        assert_eq!(
+            reader.buf.capacity(),
+            capacity,
+            "gathering the frames does not move or grow the buffer"
         );
     }
 

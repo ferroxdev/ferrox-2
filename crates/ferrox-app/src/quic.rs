@@ -6075,6 +6075,35 @@ impl Write for QuicStream {
         Ok(buf.len())
     }
 
+    fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        if bufs.iter().all(|buf| buf.is_empty()) {
+            return Ok(0);
+        }
+        if self.stop.load(Ordering::Relaxed) {
+            return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        }
+        if self.stalled.load(Ordering::Relaxed) {
+            return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+        }
+        let deadline = Instant::now() + SEND_WAIT;
+        loop {
+            match self.send_vectored_once(bufs) {
+                Ok(0) => {
+                    if Instant::now() >= deadline {
+                        return Err(std::io::Error::other("quic stream send timed out"));
+                    }
+                    std::thread::sleep(SEND_POLL);
+                }
+                Ok(n) => {
+                    self.meter.write(n);
+                    self.activity.touch();
+                    return Ok(n);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     fn flush(&mut self) -> std::io::Result<()> {
         let Ok(mut conn) = self.conn.lock() else {
             return Err(std::io::Error::other("quic connection lock poisoned"));
@@ -6219,6 +6248,45 @@ impl QuicStream {
             self.activity.touch();
         }
         Ok(n)
+    }
+
+    fn send_vectored_once(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        let Ok(mut conn) = self.conn.lock() else {
+            return Err(std::io::Error::other("quic connection lock poisoned"));
+        };
+        if conn.is_closed() || conn.is_draining() {
+            return Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        }
+        let mut written = 0usize;
+        'parts: for buf in bufs {
+            let mut data: &[u8] = buf;
+            while !data.is_empty() {
+                match conn.stream_send(self.id, data, false) {
+                    Ok(0) => break 'parts,
+                    Ok(n) => {
+                        written += n;
+                        data = &data[n..];
+                    }
+                    Err(quiche::Error::Done) if conn.is_closed() || conn.is_draining() => {
+                        return Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+                    }
+                    Err(quiche::Error::Done) => break 'parts,
+                    Err(error) => {
+                        if written > 0 {
+                            flush_egress(&mut conn, &self.sock);
+                            return Ok(written);
+                        }
+                        return Err(std::io::Error::other(format!(
+                            "quic stream send: {error:?}"
+                        )));
+                    }
+                }
+            }
+        }
+        if written > 0 {
+            flush_egress(&mut conn, &self.sock);
+        }
+        Ok(written)
     }
 
     /// One send flight without holding the lock across the wait behind it.
