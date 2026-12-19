@@ -6,26 +6,12 @@ import statistics
 import sys
 
 SCENARIOS = (
-    "escape_json_control",
-    "escape_json_unicode",
-    "escape_json_sparse",
-    "escape_json_into_ascii",
-    "escape_json_into_control",
-    "escape_json_into_unicode",
-    "escape_json_into_sparse",
-    "escape_json_control_long",
-    "escape_json_unicode_long",
-    "escape_json_sparse_long",
-    "escape_json_into_control_long",
-    "escape_json_into_unicode_long",
-    "escape_json_into_sparse_long",
-    "escape_json_unicode_short",
-    "escape_json_into_unicode_short",
-    "escape_json_sparse_short",
-    "allowance_line_limit",
-    "allowance_line_reset",
-    "allowance_line_limit_reset",
-    "health_timeout_repeat",
+    "login_body",
+    "token_body",
+    "catalog_country",
+    "catalog_tier",
+    "link_percent_decode",
+    "spki_pin",
 )
 
 

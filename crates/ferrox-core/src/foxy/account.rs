@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use crate::b64;
-use crate::foxy::inline::{InlineBytes, InlineString, InlineWriter};
+use crate::foxy::inline::{InlineBytes, InlineWriter};
 use ring::{digest, hmac, pbkdf2};
 
 /// The OAuth origin serves the same account routes without the Fastly pat wall the API origin now answers with a bare 406.
@@ -222,25 +222,27 @@ fn hkdf_tag_heap(
 
 /// The Hawk header: `body` hashes under a fixed prefix into it only when there is a body — a hash field versus none, the difference the two grants rely on.
 #[must_use]
-pub fn hawk_payload_hash(body: &[u8]) -> InlineString<44> {
+pub fn hawk_payload_hash(body: &[u8]) -> String {
     if body.is_empty() {
-        return InlineString::new();
+        return String::new();
     }
     let mut encoded = [0u8; 44];
-    let length = payload_hash_into(body, &mut encoded);
-    InlineString::from_inline_array(encoded, length)
+    hawk_payload_hash_into(body, &mut encoded).to_owned()
 }
 
-fn payload_hash_into(body: &[u8], encoded: &mut [u8; 44]) -> usize {
+fn hawk_payload_hash_into<'a>(body: &[u8], out: &'a mut [u8; 44]) -> &'a str {
     if body.is_empty() {
-        return 0;
+        return "";
     }
     let mut ctx = digest::Context::new(&digest::SHA256);
     ctx.update(b"hawk.1.payload\napplication/json\n");
     ctx.update(body);
     ctx.update(b"\n");
-    let tag = ctx.finish();
-    b64::encode_into(tag.as_ref(), encoded).expect("a SHA-256 digest fits 44 base64 bytes")
+    let digest = ctx.finish();
+    let bytes: &[u8] = digest.as_ref();
+    let length = b64::encode_parts_into(&[bytes], &mut out[..])
+        .expect("44 bytes hold a 32-byte SHA-256 digest");
+    std::str::from_utf8(&out[..length]).expect("base64 output is ASCII")
 }
 
 /// The normalised string the MAC signs: ten lines, the last of them empty, and the payload hash empty or not.
@@ -254,75 +256,53 @@ pub fn hawk_normalised(
     timestamp: u64,
     nonce: &str,
 ) -> String {
-    let mut hash = [0u8; 44];
-    let len = payload_hash_into(body, &mut hash);
-    let capacity = hawk_capacity(method, path, host, port, timestamp, nonce, len);
-    let mut out = String::with_capacity(capacity);
-    write_hawk_normalised(
-        &mut out,
-        method,
-        path,
-        host,
-        port,
-        timestamp,
-        nonce,
-        &hash[..len],
+    let mut encoded = [0u8; 44];
+    let hash = hawk_payload_hash_into(body, &mut encoded);
+    hawk_normalised_with_hash(method, path, host, port, timestamp, nonce, hash)
+}
+
+fn hawk_normalised_with_hash(
+    method: &str,
+    path: &str,
+    host: &str,
+    port: u16,
+    timestamp: u64,
+    nonce: &str,
+    hash: &str,
+) -> String {
+    let mut out = String::with_capacity(
+        "hawk.1.header\n".len()
+            + decimal_len(timestamp)
+            + 1
+            + nonce.len()
+            + 1
+            + method.len()
+            + 1
+            + path.len()
+            + 1
+            + host.len()
+            + 1
+            + decimal_len(u64::from(port))
+            + 1
+            + hash.len()
+            + 2,
     );
-    out
-}
-
-fn hawk_capacity(
-    method: &str,
-    path: &str,
-    host: &str,
-    port: u16,
-    timestamp: u64,
-    nonce: &str,
-    hash_len: usize,
-) -> usize {
-    "hawk.1.header\n".len()
-        + decimal_len(timestamp)
-        + 1
-        + nonce.len()
-        + 1
-        + method.len()
-        + 1
-        + path.len()
-        + 1
-        + host.len()
-        + 1
-        + decimal_len(u64::from(port))
-        + 1
-        + hash_len
-        + 2
-}
-
-#[allow(clippy::too_many_arguments)]
-fn write_hawk_normalised<S: TextSink>(
-    out: &mut S,
-    method: &str,
-    path: &str,
-    host: &str,
-    port: u16,
-    timestamp: u64,
-    nonce: &str,
-    hash: &[u8],
-) {
     out.push_str("hawk.1.header\n");
-    push_u64(out, timestamp);
-    out.push_byte(b'\n');
+    push_u64(&mut out, timestamp);
+    out.push('\n');
     out.push_str(nonce);
-    out.push_byte(b'\n');
-    out.push_ascii_upper(method);
-    out.push_byte(b'\n');
+    out.push('\n');
+    push_ascii_upper(&mut out, method);
+    out.push('\n');
     out.push_str(path);
-    out.push_byte(b'\n');
-    out.push_ascii_lower(host);
-    out.push_byte(b'\n');
-    push_u64(out, u64::from(port));
-    out.push_byte(b'\n');
-    out.push_bytes(hash);
+    out.push('\n');
+    push_ascii_lower(&mut out, host);
+    out.push('\n');
+    push_u64(&mut out, u64::from(port));
+    out.push('\n');
+    out.push_str(hash);
     out.push_str("\n\n");
+    out
 }
 
 const fn decimal_len(mut value: u64) -> usize {
@@ -334,8 +314,7 @@ const fn decimal_len(mut value: u64) -> usize {
     digits
 }
 
-fn push_u64<S: TextSink>(out: &mut S, mut value: u64) {
-    let mut digits = [0u8; 20];
+fn decimal_digits(mut value: u64, digits: &mut [u8; 20]) -> &[u8] {
     let mut at = digits.len();
     loop {
         at -= 1;
@@ -345,7 +324,93 @@ fn push_u64<S: TextSink>(out: &mut S, mut value: u64) {
             break;
         }
     }
-    out.push_bytes(&digits[at..]);
+    &digits[at..]
+}
+
+fn push_u64(out: &mut String, value: u64) {
+    let mut digits = [0u8; 20];
+    out.push_str(
+        std::str::from_utf8(decimal_digits(value, &mut digits)).expect("decimal digits are ASCII"),
+    );
+}
+
+fn update_u64(ctx: &mut hmac::Context, value: u64) {
+    let mut digits = [0u8; 20];
+    ctx.update(decimal_digits(value, &mut digits));
+}
+
+fn push_ascii_upper(out: &mut String, value: &str) {
+    if !value.bytes().any(|byte| byte.is_ascii_lowercase()) {
+        out.push_str(value);
+        return;
+    }
+    for ch in value.chars() {
+        out.push(ch.to_ascii_uppercase());
+    }
+}
+
+fn push_ascii_lower(out: &mut String, value: &str) {
+    if !value.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        out.push_str(value);
+        return;
+    }
+    for ch in value.chars() {
+        out.push(ch.to_ascii_lowercase());
+    }
+}
+
+fn update_ascii_upper(ctx: &mut hmac::Context, value: &str) {
+    if !value.bytes().any(|byte| byte.is_ascii_lowercase()) {
+        ctx.update(value.as_bytes());
+        return;
+    }
+    update_ascii_case(ctx, value, true);
+}
+
+fn update_ascii_lower(ctx: &mut hmac::Context, value: &str) {
+    if !value.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        ctx.update(value.as_bytes());
+        return;
+    }
+    update_ascii_case(ctx, value, false);
+}
+
+fn update_ascii_case(ctx: &mut hmac::Context, value: &str, upper: bool) {
+    let mut buf = [0u8; 64];
+    let mut at = 0usize;
+    if value.is_ascii() {
+        for &byte in value.as_bytes() {
+            buf[at] = if upper {
+                byte.to_ascii_uppercase()
+            } else {
+                byte.to_ascii_lowercase()
+            };
+            at += 1;
+            if at == buf.len() {
+                ctx.update(&buf);
+                at = 0;
+            }
+        }
+    } else {
+        for ch in value.chars() {
+            let mapped = if upper {
+                ch.to_ascii_uppercase()
+            } else {
+                ch.to_ascii_lowercase()
+            };
+            let mut encoded = [0u8; 4];
+            let bytes = mapped.encode_utf8(&mut encoded).as_bytes();
+            if at + bytes.len() > buf.len() {
+                ctx.update(&buf[..at]);
+                at = 0;
+            }
+            buf[at..at + bytes.len()].copy_from_slice(bytes);
+            at += bytes.len();
+        }
+    }
+    if at > 0 {
+        ctx.update(&buf[..at]);
+    }
 }
 
 /// One request's worth of what Hawk signs: where it went and what it carried.
@@ -374,89 +439,59 @@ impl Signed<'_> {
         )
     }
 
+    fn hawk_mac(&self, hash: &str, key: &hmac::Key) -> hmac::Tag {
+        let mut ctx = hmac::Context::with_key(key);
+        ctx.update(b"hawk.1.header\n");
+        update_u64(&mut ctx, self.timestamp);
+        ctx.update(b"\n");
+        ctx.update(self.nonce.as_bytes());
+        ctx.update(b"\n");
+        update_ascii_upper(&mut ctx, self.method);
+        ctx.update(b"\n");
+        ctx.update(self.path.as_bytes());
+        ctx.update(b"\n");
+        update_ascii_lower(&mut ctx, self.host);
+        ctx.update(b"\n");
+        update_u64(&mut ctx, u64::from(self.port));
+        ctx.update(b"\n");
+        ctx.update(hash.as_bytes());
+        ctx.update(b"\n\n");
+        ctx.sign()
+    }
+
     #[must_use]
     pub fn header(&self, token_id: &str, mac_key: &[u8; HAWK_KEY_LEN]) -> String {
-        let mut hash_buf = [0u8; 44];
-        let hash_len = payload_hash_into(self.body, &mut hash_buf);
-        let hash = &hash_buf[..hash_len];
+        let mut encoded = [0u8; 44];
+        let hash = hawk_payload_hash_into(self.body, &mut encoded);
         let key = hmac::Key::new(hmac::HMAC_SHA256, mac_key);
-        let capacity = hawk_capacity(
-            self.method,
-            self.path,
-            self.host,
-            self.port,
-            self.timestamp,
-            self.nonce,
-            hash.len(),
+        let mac = b64::encode(self.hawk_mac(hash, &key).as_ref());
+        let mut header = String::with_capacity(
+            "Hawk id=\"\", ts=\"\", nonce=\"\", mac=\"\"".len()
+                + token_id.len()
+                + decimal_len(self.timestamp)
+                + self.nonce.len()
+                + mac.len()
+                + if hash.is_empty() {
+                    0
+                } else {
+                    ", hash=\"\"".len() + hash.len()
+                },
         );
-        let tag = if capacity <= 174 {
-            let mut normalised = InlineWriter::<174>::new();
-            write_hawk_normalised(
-                &mut normalised,
-                self.method,
-                self.path,
-                self.host,
-                self.port,
-                self.timestamp,
-                self.nonce,
-                hash,
-            );
-            hmac::sign(&key, normalised.as_bytes())
-        } else {
-            let mut normalised = String::with_capacity(capacity);
-            write_hawk_normalised(
-                &mut normalised,
-                self.method,
-                self.path,
-                self.host,
-                self.port,
-                self.timestamp,
-                self.nonce,
-                hash,
-            );
-            hmac::sign(&key, normalised.as_bytes())
-        };
-        let mut mac_buf = [0u8; 44];
-        let mac_len = b64::encode_into(tag.as_ref(), &mut mac_buf)
-            .expect("a SHA-256 digest fits 44 base64 bytes");
-        let mac = &mac_buf[..mac_len];
-        let capacity = "Hawk id=\"\", ts=\"\", nonce=\"\", mac=\"\"".len()
-            + token_id.len()
-            + decimal_len(self.timestamp)
-            + self.nonce.len()
-            + mac.len()
-            + if hash.is_empty() {
-                0
-            } else {
-                ", hash=\"\"".len() + hash.len()
-            };
-        let mut header = String::with_capacity(capacity);
-        write_hawk_header(&mut header, token_id, self.timestamp, self.nonce, mac, hash);
+        header.push_str("Hawk id=\"");
+        header.push_str(token_id);
+        header.push_str("\", ts=\"");
+        push_u64(&mut header, self.timestamp);
+        header.push_str("\", nonce=\"");
+        header.push_str(self.nonce);
+        header.push_str("\", mac=\"");
+        header.push_str(&mac);
+        header.push('"');
+        if !hash.is_empty() {
+            header.push_str(", hash=\"");
+            header.push_str(hash);
+            header.push('"');
+        }
         header
-    }
-}
-
-fn write_hawk_header<S: TextSink>(
-    out: &mut S,
-    token_id: &str,
-    timestamp: u64,
-    nonce: &str,
-    mac: &[u8],
-    hash: &[u8],
-) {
-    out.push_str("Hawk id=\"");
-    out.push_str(token_id);
-    out.push_str("\", ts=\"");
-    push_u64(out, timestamp);
-    out.push_str("\", nonce=\"");
-    out.push_str(nonce);
-    out.push_str("\", mac=\"");
-    out.push_bytes(mac);
-    out.push_byte(b'"');
-    if !hash.is_empty() {
-        out.push_str(", hash=\"");
-        out.push_bytes(hash);
-        out.push_byte(b'"');
     }
 }
 
@@ -611,11 +646,11 @@ fn write_body<S: TextSink>(fields: &[(&str, &str)], out: &mut S) {
 #[must_use]
 #[inline]
 pub fn escape_json(value: &str) -> String {
-    let Some(capacity) = escaped_len(value) else {
+    if !needs_escape(value) {
         return value.to_owned();
-    };
-    let mut out = String::with_capacity(capacity);
-    escape_string(value, &mut out);
+    }
+    let mut out = String::with_capacity(value.len().saturating_mul(2));
+    escape_chars(value, &mut out);
     out
 }
 
@@ -675,12 +710,17 @@ fn needs_escape(value: &str) -> bool {
 /// The escaped value written into an output that is already building JSON.
 #[inline]
 pub fn escape_json_into(value: &str, out: &mut String) {
-    let Some(capacity) = escaped_len(value) else {
+    if !needs_escape(value) {
         out.push_str(value);
         return;
-    };
-    out.reserve(capacity);
-    escape_string(value, out);
+    }
+    out.reserve(
+        value
+            .len()
+            .checked_next_power_of_two()
+            .unwrap_or(value.len()),
+    );
+    escape_chars(value, out);
 }
 
 trait TextSink {
@@ -784,52 +824,6 @@ impl<const N: usize> TextSink for InlineWriter<N> {
 
     fn push_ascii_lower(&mut self, text: &str) {
         self.push_ascii_case(text, false);
-    }
-}
-
-fn escape_string(value: &str, out: &mut String) {
-    let bytes = value.as_bytes();
-    let mut start = 0usize;
-    for (at, &byte) in bytes.iter().enumerate() {
-        let escaped = match byte {
-            b'"' => "\\\"",
-            b'\\' => "\\\\",
-            b'\n' => "\\n",
-            b'\r' => "\\r",
-            b'\t' => "\\t",
-            0..=0x1f => {
-                if at > start {
-                    if at - start == 1 {
-                        out.push(char::from(bytes[start]));
-                    } else {
-                        out.push_str(&value[start..at]);
-                    }
-                }
-                // SAFETY: `CONTROL_ESCAPES` holds ASCII JSON escapes.
-                let control =
-                    unsafe { std::str::from_utf8_unchecked(&CONTROL_ESCAPES[usize::from(byte)]) };
-                out.push_str(control);
-                start = at + 1;
-                continue;
-            }
-            _ => continue,
-        };
-        if at > start {
-            if at - start == 1 {
-                out.push(char::from(bytes[start]));
-            } else {
-                out.push_str(&value[start..at]);
-            }
-        }
-        out.push_str(escaped);
-        start = at + 1;
-    }
-    if bytes.len() > start {
-        if bytes.len() - start == 1 {
-            out.push(char::from(bytes[start]));
-        } else {
-            out.push_str(&value[start..]);
-        }
     }
 }
 

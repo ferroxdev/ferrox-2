@@ -4775,13 +4775,15 @@ mod resolver_tests {
         )
     }
 
-    /// Windows reserves separate TCP and UDP ephemeral ranges, so let TCP pick first and retry the rare collision.
+    /// Windows reserves separate TCP and UDP ephemeral ranges, so let TCP pick first and hold the failed listener so the next attempt draws a different port.
     fn same_port() -> (std::net::UdpSocket, std::net::TcpListener, u16) {
-        for _ in 0..64 {
+        let mut held = Vec::new();
+        for _ in 0..128 {
             let tcp = std::net::TcpListener::bind("127.0.0.1:0").expect("tcp bind");
             let port = tcp.local_addr().expect("addr").port();
-            if let Ok(udp) = std::net::UdpSocket::bind(("127.0.0.1", port)) {
-                return (udp, tcp, port);
+            match std::net::UdpSocket::bind(("127.0.0.1", port)) {
+                Ok(udp) => return (udp, tcp, port),
+                Err(_) => held.push(tcp),
             }
         }
         panic!("udp on the same port as tcp");
