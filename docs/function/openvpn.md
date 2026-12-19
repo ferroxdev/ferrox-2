@@ -10,7 +10,7 @@ OpenVPN PRF, the compression framing, the four-byte fragment header with its
 reassembler, the keepalive ping and OCC payloads, the typed options a
 `PUSH_REPLY` or `PUSH_UPDATE` carries, the reliable control-layer buffers, the
 session manager behind them, and the key-method-2 option string and peer-info a
-TLS client or server advertises. A config that names
+TLS client advertises. A config that names
 `protocol: openvpn` builds a client: it resolves `server` or `servers`, dials UDP
 or TCP, runs the control-channel TLS handshake and key-method 2, installs the
 pushed address, MTU and DNS on the userspace stack, and carries TCP and UDP
@@ -19,7 +19,8 @@ flows. A top-level `openvpn_server` loads `ca.pem`, `server.pem` and
 direction for the server role, binds the configured TCP or UDP transport, waits
 for the client hard reset, answers with the server hard reset,
 completes TLS with client-CA verification and key-method 2, answers
-`PUSH_REQUEST` with a subnet address, route and keepalive push, and runs every
+`PUSH_REQUEST`, or pushes immediately when the client advertises the
+request-push bit, with a subnet address, route and keepalive push, and runs every
 accepted connection through the same control channel, data channel and
 userspace stack.
 
@@ -198,7 +199,9 @@ official OpenVPN C server, ferrox, sing-box and [CoreVPN](https://github.com/qui
 serve them, with CoreVPN serving only the UDP cells. The official OpenVPN 3 client, ferrox,
 sing-box and CoreVPN act as clients, with CoreVPN skipping the official
 OpenVPN server because it requires post-quantum TLS groups OpenSSL does not
-offer, and OpenVPN 3 skipping the CoreVPN server. The lane is Linux-only
+offer, OpenVPN 3 skipping the CoreVPN server, and CoreVPN skipping the
+sing-box server because its client waits for a push while sing-box waits for a
+request. The lane is Linux-only
 because all three comparators need a real TUN device, so other runners report
 it skipped rather than green.
 

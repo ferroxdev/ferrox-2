@@ -286,6 +286,9 @@ selftest_gaps() {
     || { echo "selftest: the CoreVPN client skip against official OpenVPN lost its reason" >&2; failed=1; }
   matrix_engine_skip_reason corevpn openvpn-udp-down-8 client ferrox >/dev/null \
     && { echo "selftest: the CoreVPN client is skipped against ferrox" >&2; failed=1; }
+  matrix_engine_skip_reason corevpn openvpn-udp-down-8 client sing-box \
+    | grep -q "PUSH_REPLY" \
+    || { echo "selftest: the CoreVPN client skip against sing-box lost its reason" >&2; failed=1; }
   matrix_engine_skip_reason openvpn3 openvpn-udp-down-8 client corevpn \
     | grep -q "post-quantum" \
     || { echo "selftest: the OpenVPN 3 client skip against CoreVPN lost its reason" >&2; failed=1; }

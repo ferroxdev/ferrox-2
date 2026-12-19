@@ -5,8 +5,8 @@ use std::io::{Read, Write};
 use super::client_handshake::{KeyMethodReadError, read_key_method2_raw};
 use super::{
     CompressionSettings, KeyMethod2Message, KeySource, SessionId, TLS_IV_PROTO_CC_EXIT_NOTIFY,
-    TLS_IV_PROTO_DATA_V2, TlsProtocol, derive_key_material, peer_info_iv_proto, peer_info_mtu,
-    peer_info_value, server_peer_info, tls_options_string,
+    TLS_IV_PROTO_DATA_V2, TLS_IV_PROTO_REQUEST_PUSH, TlsProtocol, derive_key_material,
+    peer_info_iv_proto, peer_info_mtu, peer_info_value, tls_options_string,
 };
 
 /// The network options a server pushes to its client.
@@ -157,7 +157,7 @@ pub fn accept(
     stream: &mut (impl Read + Write),
     config: &ServerHandshakeConfig<'_>,
 ) -> Result<ServerHandshake, ServerHandshakeError> {
-    let client_payload = read_key_method2_raw(stream, false)?;
+    let (client_payload, _) = read_key_method2_raw(stream, false)?;
     let client = KeyMethod2Message::decode(&client_payload, false)
         .map_err(ServerHandshakeError::KeyMethod)?;
     let selected_cipher = negotiate_server_cipher(
@@ -180,7 +180,7 @@ pub fn accept(
         options_string: server_options,
         username: String::new(),
         password: String::new(),
-        peer_info: server_peer_info(config.data_ciphers),
+        peer_info: String::new(),
         key_source: server_key_source.clone(),
     }
     .encode(true)
@@ -196,7 +196,11 @@ pub fn accept(
         config.client_session_id,
         config.server_session_id,
     );
-    wait_for_push_request(stream)?;
+    if !peer_info_iv_proto(&client.peer_info)
+        .is_some_and(|proto| proto & TLS_IV_PROTO_REQUEST_PUSH != 0)
+    {
+        wait_for_push_request(stream)?;
+    }
     let peer_id = config.peer_id.filter(|_| {
         peer_info_iv_proto(&client.peer_info).is_some_and(|proto| proto & TLS_IV_PROTO_DATA_V2 != 0)
     });
@@ -353,7 +357,7 @@ mod tests {
             options_string: "V4,proto TCPv4_CLIENT,cipher AES-256-GCM".to_owned(),
             username: "user".to_owned(),
             password: "pass".to_owned(),
-            peer_info: "IV_PROTO=134\nIV_NCP=2\nIV_CIPHERS=AES-256-GCM:AES-128-GCM\nIV_MTU=1500\n"
+            peer_info: "IV_PROTO=130\nIV_NCP=2\nIV_CIPHERS=AES-256-GCM:AES-128-GCM\nIV_MTU=1500\n"
                 .to_owned(),
             key_source: client_key_source.clone(),
         }
@@ -398,7 +402,7 @@ mod tests {
         );
         assert_eq!(
             result.client_peer_info,
-            "IV_PROTO=134\nIV_NCP=2\nIV_CIPHERS=AES-256-GCM:AES-128-GCM\nIV_MTU=1500\n"
+            "IV_PROTO=130\nIV_NCP=2\nIV_CIPHERS=AES-256-GCM:AES-128-GCM\nIV_MTU=1500\n"
         );
         assert_eq!(result.username, "user");
         assert_eq!(result.password, "pass");
@@ -423,7 +427,7 @@ mod tests {
         let server =
             KeyMethod2Message::decode(&stream.output[..marker], true).expect("the server message");
         assert!(server.options_string.contains("tls-server"));
-        assert!(!server.peer_info.contains("tls-ekm"));
+        assert!(server.peer_info.is_empty());
         assert_eq!(
             &stream.output[marker..],
             format!("{}\0", result.push_reply).as_bytes()
@@ -438,6 +442,47 @@ mod tests {
             &SERVER,
         );
         assert_eq!(result.key_material, expected);
+    }
+
+    #[test]
+    fn a_client_that_asks_for_the_push_reply_gets_it_without_sending_a_request() {
+        let client_message = KeyMethod2Message {
+            options_string: "V4,proto TCPv4_CLIENT".to_owned(),
+            username: String::new(),
+            password: String::new(),
+            peer_info: "IV_PROTO=134\nIV_CIPHERS=AES-256-GCM\nIV_MTU=1500\n".to_owned(),
+            key_source: KeySource {
+                pre_master: vec![9; 48],
+                random1: [3; 32],
+                random2: [4; 32],
+            },
+        }
+        .encode(false)
+        .expect("client message");
+        let mut stream = Duplex {
+            input: Cursor::new(client_message),
+            output: Vec::new(),
+        };
+        let push = ServerPushConfig::default();
+        let result = accept(
+            &mut stream,
+            &ServerHandshakeConfig {
+                client_session_id: &CLIENT,
+                server_session_id: &SERVER,
+                protocol: TlsProtocol::Tcp4Server,
+                tls_auth: false,
+                compression: CompressionSettings::default(),
+                data_ciphers: &["AES-256-GCM"],
+                fallback_cipher: "AES-256-GCM",
+                auth: "SHA256",
+                mtu: 1500,
+                peer_id: None,
+                push: &push,
+            },
+        )
+        .expect("the server does not wait for a request");
+        assert!(result.push_reply.starts_with("PUSH_REPLY"));
+        assert!(stream.output.windows(10).any(|bytes| bytes == b"PUSH_REPLY"));
     }
 
     #[test]

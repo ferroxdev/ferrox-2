@@ -217,6 +217,10 @@ matrix_engine_skip_reason() {
             printf '%s\n' "CoreVPN's post-quantum TLS groups are not offered by the official OpenVPN server's OpenSSL"
             return 0
           fi
+          if [[ "$server" == sing-box ]]; then
+            printf '%s\n' "CoreVPN's client waits for PUSH_REPLY while sing-box's server waits for PUSH_REQUEST"
+            return 0
+          fi
           return 1
           ;;
         ferrox | sing-box) return 1 ;;
