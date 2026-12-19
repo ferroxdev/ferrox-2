@@ -19,18 +19,21 @@ pub(super) const CID_LEN: usize = 8;
 const WINDOW: u64 = 8 * 1024 * 1024;
 const MAX_STREAMS: u64 = 256;
 const MAX_INFLIGHT: usize = 32;
-const SEND_QUEUE: usize = 4 * 1024 * 1024;
+const SEND_QUEUE: usize = 256 * 1024;
+const COMPACT_FLOOR: usize = 32 * 1024;
 const ACK_WINDOW: u64 = 1024;
 const MIN_INITIAL_DATAGRAM: usize = 129;
 
 struct Stream {
     send: Vec<u8>,
+    send_start: usize,
     send_offset: u64,
     send_limit: u64,
     fin_queued: bool,
     fin_sent: bool,
     write_closed: bool,
     recv: Vec<u8>,
+    recv_start: usize,
     read_offset: u64,
     recv_map: BTreeMap<u64, Vec<u8>>,
     recv_max: u64,
@@ -44,12 +47,14 @@ impl Stream {
     fn new(send_limit: u64) -> Self {
         Stream {
             send: Vec::new(),
+            send_start: 0,
             send_offset: 0,
             send_limit,
             fin_queued: false,
             fin_sent: false,
             write_closed: false,
             recv: Vec::new(),
+            recv_start: 0,
             read_offset: 0,
             recv_map: BTreeMap::new(),
             recv_max: 0,
@@ -60,9 +65,43 @@ impl Stream {
         }
     }
 
+    fn send_pending(&self) -> usize {
+        self.send.len() - self.send_start
+    }
+
+    fn recv_pending(&self) -> usize {
+        self.recv.len() - self.recv_start
+    }
+
+    fn compact_send(&mut self) {
+        let start = self.send_start;
+        if start == self.send.len() {
+            self.send.clear();
+            self.send_start = 0;
+        } else if start >= COMPACT_FLOOR && start * 2 >= self.send.len() {
+            self.send.copy_within(start.., 0);
+            let remaining = self.send.len() - start;
+            self.send.truncate(remaining);
+            self.send_start = 0;
+        }
+    }
+
+    fn compact_recv(&mut self) {
+        let start = self.recv_start;
+        if start == self.recv.len() {
+            self.recv.clear();
+            self.recv_start = 0;
+        } else if start >= COMPACT_FLOOR && start * 2 >= self.recv.len() {
+            self.recv.copy_within(start.., 0);
+            let remaining = self.recv.len() - start;
+            self.recv.truncate(remaining);
+            self.recv_start = 0;
+        }
+    }
+
     fn finish_check(&mut self) {
         if let Some(fin) = self.fin_at
-            && self.read_offset + self.recv.len() as u64 >= fin
+            && self.read_offset + self.recv_pending() as u64 >= fin
             && self.recv_map.is_empty()
         {
             self.eof = true;
@@ -337,7 +376,7 @@ impl Engine {
         if stream.write_closed {
             return Err("slipstream: stream is closed for writing".to_owned());
         }
-        let room = SEND_QUEUE.saturating_sub(stream.send.len());
+        let room = SEND_QUEUE.saturating_sub(stream.send_pending());
         let count = room.min(data.len());
         stream.send.extend_from_slice(&data[..count]);
         Ok(count)
@@ -359,13 +398,16 @@ impl Engine {
                 .streams
                 .get_mut(&id)
                 .ok_or_else(|| "slipstream: unknown stream".to_owned())?;
-            let count = stream.recv.len().min(out.len());
-            out[..count].copy_from_slice(&stream.recv[..count]);
-            stream.recv.drain(..count);
+            let count = stream.recv_pending().min(out.len());
+            let start = stream.recv_start;
+            out[..count].copy_from_slice(&stream.recv[start..start + count]);
+            stream.recv_start += count;
             stream.read_offset += count as u64;
+            stream.compact_recv();
             stream.finish_check();
-            if stream.eof && stream.recv.is_empty() {
+            if stream.eof && stream.recv_pending() == 0 {
                 stream.recv = Vec::new();
+                stream.recv_start = 0;
             }
             let mut changed = None;
             if stream.read_offset + WINDOW / 2 > stream.local_limit {
@@ -401,7 +443,9 @@ impl Engine {
     }
 
     pub(super) fn stream_send_buffered(&self, id: u64) -> usize {
-        self.streams.get(&id).map_or(0, |stream| stream.send.len())
+        self.streams
+            .get(&id)
+            .map_or(0, |stream| stream.send_pending())
     }
 
     pub(super) fn take_new_streams(&mut self) -> Vec<u64> {
@@ -411,7 +455,9 @@ impl Engine {
     pub(super) fn reset_stream(&mut self, id: u64) {
         if let Some(stream) = self.streams.get_mut(&id) {
             stream.send = Vec::new();
+            stream.send_start = 0;
             stream.recv = Vec::new();
+            stream.recv_start = 0;
             stream.recv_map.clear();
             stream.fin_queued = false;
             stream.write_closed = true;
@@ -599,7 +645,7 @@ impl Engine {
         let (send_offset, send_len, fin_queued, fin_sent) = match self.streams.get(&id) {
             Some(stream) => (
                 stream.send_offset,
-                stream.send.len(),
+                stream.send_pending(),
                 stream.fin_queued,
                 stream.fin_sent,
             ),
@@ -642,15 +688,18 @@ impl Engine {
             let Some(stream) = self.streams.get_mut(&id) else {
                 return false;
             };
-            frame.extend_from_slice(&stream.send[..take]);
-            stream.send.drain(..take);
+            let start = stream.send_start;
+            frame.extend_from_slice(&stream.send[start..start + take]);
+            stream.send_start += take;
             stream.send_offset += take as u64;
             if fin {
                 stream.fin_sent = true;
                 stream.write_closed = true;
             }
-            if stream.send.is_empty() && stream.write_closed && stream.fin_sent {
+            stream.compact_send();
+            if stream.send_pending() == 0 && stream.write_closed && stream.fin_sent {
                 stream.send = Vec::new();
+                stream.send_start = 0;
             }
             self.sent_data += take as u64;
             self.stream_rr = id;
@@ -674,6 +723,7 @@ impl Engine {
             stream.fin_sent = true;
             stream.write_closed = true;
             stream.send = Vec::new();
+            stream.send_start = 0;
             self.stream_rr = id;
             frames.extend_from_slice(&frame);
             true
@@ -683,8 +733,9 @@ impl Engine {
     }
 
     fn next_send_stream(&self) -> Option<u64> {
-        let pending =
-            |stream: &Stream| !stream.send.is_empty() || (stream.fin_queued && !stream.fin_sent);
+        let pending = |stream: &Stream| {
+            stream.send_pending() > 0 || (stream.fin_queued && !stream.fin_sent)
+        };
         self.streams
             .range((
                 std::ops::Bound::Excluded(self.stream_rr),
@@ -940,6 +991,7 @@ impl Engine {
                         stream.reset = true;
                         stream.eof = true;
                         stream.recv = Vec::new();
+                        stream.recv_start = 0;
                         stream.recv_map.clear();
                     }
                 }
@@ -950,6 +1002,7 @@ impl Engine {
                     let _ = get_varint(payload, &mut at);
                     if let Some(stream) = self.streams.get_mut(&id) {
                         stream.send = Vec::new();
+                        stream.send_start = 0;
                         stream.write_closed = true;
                         stream.fin_queued = false;
                     }
@@ -1216,7 +1269,7 @@ impl Engine {
 fn stream_feed(stream: &mut Stream, offset: u64, data: &[u8]) {
     let mut offset = offset;
     let mut data = data;
-    let end = stream.read_offset + stream.recv.len() as u64;
+    let end = stream.read_offset + stream.recv_pending() as u64;
     if offset < end {
         let overlap = usize::try_from(end - offset).unwrap_or(usize::MAX);
         if overlap >= data.len() {
@@ -1235,7 +1288,7 @@ fn stream_feed(stream: &mut Stream, offset: u64, data: &[u8]) {
         }
     }
     loop {
-        let contiguous = stream.read_offset + stream.recv.len() as u64;
+        let contiguous = stream.read_offset + stream.recv_pending() as u64;
         let Some((&first, _)) = stream.recv_map.first_key_value() else {
             break;
         };
