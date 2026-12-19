@@ -1163,7 +1163,7 @@ pub fn resolve_binary(kind: EngineKind, settings: &Settings) -> Result<PathBuf, 
         }
     }
     Err(format!(
-        "cannot find `{}`; set its path in Settings",
+        "cannot find `{}` beside the client; build it with vpn-client/scripts/build.sh or set its path in Settings",
         names.join("` or `")
     ))
 }
