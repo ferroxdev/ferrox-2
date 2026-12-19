@@ -6,13 +6,38 @@ import statistics
 import sys
 
 SCENARIOS = (
+    "parse_answer_a_batch8",
+    "parse_answer_uppercase_batch8",
+    "parse_answer_root_owner",
+    "parse_answer_txt_batch12",
+    "parse_answer_cname_batch8",
     "reachable_cname_chain32",
     "reachable_unrelated8",
     "reachable_unrelated16",
     "reachable_unrelated32",
     "reachable_a_only64",
     "reachable_cname_plus_a64",
+    "build_query_edns_v4",
+    "build_query_edns_v6_padding",
+    "build_query_edns_padding",
+    "build_query_edns_v4_padding",
+    "build_query_edns_v6",
+    "build_query_edns_long_name",
+    "build_query_edns_root_name",
+    "build_query_edns_v4_padding_64",
+    "build_query_edns_v6_padding_64",
+    "build_query_edns_padding_128",
+    "build_query_edns_long_name_v6",
 )
+
+PROVEN = {
+    "reachable_cname_chain32",
+    "reachable_unrelated8",
+    "reachable_unrelated16",
+    "reachable_unrelated32",
+    "reachable_a_only64",
+    "reachable_cname_plus_a64",
+}
 
 
 def load(path):
@@ -69,11 +94,12 @@ def compare(base_path, head_path):
             reasons.append("allocs increased")
         if head_bytes > base_bytes:
             reasons.append("alloc bytes increased")
-        if not (head_allocs < base_allocs or head_bytes < base_bytes):
+        proven = scenario in PROVEN
+        if proven and not (head_allocs < base_allocs or head_bytes < base_bytes):
             reasons.append("no allocation saving")
         base_time = median(base_rows, "time_ns")
         head_time = median(head_rows, "time_ns")
-        if head_time >= base_time:
+        if proven and head_time >= base_time:
             reasons.append("time not faster")
         base_cpu = median(base_rows, "cpu_ticks")
         head_cpu = median(head_rows, "cpu_ticks")
@@ -97,7 +123,11 @@ def compare(base_path, head_path):
     if failures:
         print("\n".join(failures), file=sys.stderr)
         return 1
-    print(f"\n{len(SCENARIOS)}/{len(SCENARIOS)} DNS proof rows are bit-identical and faster.")
+    unchanged = len(SCENARIOS) - len(PROVEN)
+    print(
+        f"\n{len(PROVEN)}/{len(PROVEN)} changed DNS proof rows are bit-identical and faster; "
+        f"{unchanged} unchanged rows are byte- and allocation-identical."
+    )
     return 0
 
 
