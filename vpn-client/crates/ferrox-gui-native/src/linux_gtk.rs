@@ -465,18 +465,20 @@ pub fn run() {
     let _ = app.run();
 }
 
+#[allow(clippy::too_many_lines)]
 fn build_ui(app: &Application, state: &Shared) {
     install_css();
     let geometry = state.borrow().settings.window;
     let width = if geometry.width >= 480.0 {
-        geometry.width as i32
+        (geometry.width as i32).min(1600)
     } else {
         1180
     };
+    // Clamp restored height: a window saved on a large display must not resurrect taller than a small laptop screen (content below the fold reads as missing).
     let height = if geometry.height >= 360.0 {
-        geometry.height as i32
+        (geometry.height as i32).min(720)
     } else {
-        780
+        640
     };
     let window = ApplicationWindow::builder()
         .application(app)
@@ -504,7 +506,9 @@ fn build_ui(app: &Application, state: &Shared) {
     {
         let state = Rc::clone(state);
         header_connect.connect_clicked(move |_| {
-            state.borrow_mut().connect_clicked();
+            if let Ok(mut state) = state.try_borrow_mut() {
+                state.connect_clicked();
+            }
         });
     }
     header.pack_end(&header_connect);
@@ -517,8 +521,10 @@ fn build_ui(app: &Application, state: &Shared) {
         let state = Rc::clone(state);
         stack.connect_visible_child_name_notify(move |stack| {
             let detail = stack.visible_child_name().as_deref() == Some("traffic");
-            state.borrow_mut().traffic_visible = detail;
-            state.borrow().send(Command::SetStatsDetail(detail));
+            if let Ok(mut state) = state.try_borrow_mut() {
+                state.traffic_visible = detail;
+                state.send(Command::SetStatsDetail(detail));
+            }
         });
     }
     let sidebar = StackSidebar::new();
@@ -550,7 +556,9 @@ fn build_ui(app: &Application, state: &Shared) {
         let state = Rc::clone(state);
         let widgets = Rc::clone(&widgets);
         window.connect_close_request(move |_| {
-            let mut state = state.borrow_mut();
+            let Ok(mut state) = state.try_borrow_mut() else {
+                return gtk4::glib::Propagation::Proceed;
+            };
             if let Some(client) = state.client.take() {
                 client.shutdown();
             }
@@ -582,7 +590,9 @@ fn drain_and_refresh(state: &Shared, widgets: &Rc<Widgets>) {
     let mut shutdown = false;
     let mut dirty = false;
     {
-        let mut state = state.borrow_mut();
+        let Ok(mut state) = state.try_borrow_mut() else {
+            return;
+        };
         let Some(events) = state.events.take() else {
             return;
         };
@@ -850,7 +860,9 @@ fn home_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, HomeWidget
     {
         let state = Rc::clone(state);
         connect_btn.connect_clicked(move |_| {
-            state.borrow_mut().connect_clicked();
+            if let Ok(mut state) = state.try_borrow_mut() {
+                state.connect_clicked();
+            }
         });
     }
 
@@ -937,7 +949,9 @@ fn home_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, HomeWidget
         button.add_css_class("pill");
         let state = Rc::clone(state);
         button.connect_clicked(move |_| {
-            state.borrow_mut().quick_lane(kind);
+            if let Ok(mut state) = state.try_borrow_mut() {
+                state.quick_lane(kind);
+            }
         });
         lanes_row.append(&button);
     }
@@ -1002,15 +1016,19 @@ fn profiles_page(state: &Shared, window: &ApplicationWindow) -> (GtkBox, Profile
     {
         let state = Rc::clone(state);
         search.connect_search_changed(move |entry| {
-            state.borrow_mut().profile_search = entry.text().to_string();
-            state.borrow_mut().profiles_dirty = true;
+            if let Ok(mut state) = state.try_borrow_mut() {
+                state.profile_search = entry.text().to_string();
+                state.profiles_dirty = true;
+            }
         });
     }
     {
         let state = Rc::clone(state);
         sort.connect_changed(move |combo| {
             if let Some(index) = combo.active() {
-                let mut state = state.borrow_mut();
+                let Ok(mut state) = state.try_borrow_mut() else {
+                    return;
+                };
                 state.profile_sort = index as usize;
                 state.profiles_dirty = true;
             }
@@ -1519,7 +1537,9 @@ fn dns_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, DnsWidgets)
         let sys_hosts = sys_hosts.clone();
         let hosts = hosts.clone();
         save.connect_clicked(move |_| {
-            let mut state = state.borrow_mut();
+            let Ok(mut state) = state.try_borrow_mut() else {
+                return;
+            };
             state.settings.dns.servers = split_list(&servers.text());
             state.settings.dns.doh_servers = split_list(&doh.text());
             state.settings.dns.dot_servers = split_list(&dot.text());
@@ -1581,15 +1601,19 @@ fn logs_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, LogsWidget
     {
         let state = Rc::clone(state);
         search.connect_search_changed(move |entry| {
-            state.borrow_mut().log_search = entry.text().to_string();
-            state.borrow_mut().logs_dirty = true;
+            if let Ok(mut state) = state.try_borrow_mut() {
+                state.log_search = entry.text().to_string();
+                state.logs_dirty = true;
+            }
         });
     }
     {
         let state = Rc::clone(state);
         level.connect_changed(move |combo| {
             if let Some(index) = combo.active() {
-                let mut state = state.borrow_mut();
+                let Ok(mut state) = state.try_borrow_mut() else {
+                    return;
+                };
                 state.log_level = index as usize;
                 state.logs_dirty = true;
             }
@@ -1658,7 +1682,9 @@ fn lanes_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, LanesWidg
         let state = Rc::clone(state);
         kind.connect_changed(move |combo| {
             let kind = lane_kind_from_index(combo.active());
-            let mut state = state.borrow_mut();
+            let Ok(mut state) = state.try_borrow_mut() else {
+                return;
+            };
             if state.syncing {
                 return;
             }
@@ -1692,7 +1718,9 @@ fn lanes_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, LanesWidg
         let region = region.clone();
         regions.connect_changed(move |combo| {
             let Some(index) = combo.active() else { return };
-            let mut state = state.borrow_mut();
+            let Ok(mut state) = state.try_borrow_mut() else {
+                return;
+            };
             if index == 0 {
                 state.settings.lane.region.clear();
                 region.set_text("");
@@ -1709,7 +1737,9 @@ fn lanes_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, LanesWidg
     {
         let state = Rc::clone(state);
         region.connect_changed(move |entry| {
-            state.borrow_mut().settings.lane.region = entry.text().to_string();
+            if let Ok(mut state) = state.try_borrow_mut() {
+                state.settings.lane.region = entry.text().to_string();
+            }
         });
     }
     let city = Entry::new();
@@ -1721,7 +1751,9 @@ fn lanes_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, LanesWidg
     {
         let state = Rc::clone(state);
         city.connect_changed(move |entry| {
-            state.borrow_mut().settings.lane.city = entry.text().to_string();
+            if let Ok(mut state) = state.try_borrow_mut() {
+                state.settings.lane.city = entry.text().to_string();
+            }
         });
     }
     let carrier = combo(&["auto", "h2", "h1", "h3"], 0);
@@ -1761,31 +1793,39 @@ fn lanes_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, LanesWidg
     {
         let state = Rc::clone(state);
         psiphon.connect_changed(move |entry| {
-            state.borrow_mut().settings.lane.psiphon_protocol = entry.text().to_string();
+            if let Ok(mut state) = state.try_borrow_mut() {
+                state.settings.lane.psiphon_protocol = entry.text().to_string();
+            }
         });
     }
     {
         let state = Rc::clone(state);
         carrier.connect_changed(move |combo| {
             let index = combo.active().unwrap_or(0) as usize;
-            ["auto", "h2", "h1", "h3"][index.min(3)]
-                .clone_into(&mut state.borrow_mut().settings.lane.carrier);
+            if let Ok(mut state) = state.try_borrow_mut() {
+                ["auto", "h2", "h1", "h3"][index.min(3)]
+                    .clone_into(&mut state.settings.lane.carrier);
+            }
         });
     }
     {
         let state = Rc::clone(state);
         warp.connect_changed(move |combo| {
             let index = combo.active().unwrap_or(0) as usize;
-            ["auto", "wireguard", "masque", "gool", "gool-classic", "mim"][index.min(5)]
-                .clone_into(&mut state.borrow_mut().settings.lane.warp_mode);
+            if let Ok(mut state) = state.try_borrow_mut() {
+                ["auto", "wireguard", "masque", "gool", "gool-classic", "mim"][index.min(5)]
+                    .clone_into(&mut state.settings.lane.warp_mode);
+            }
         });
     }
     {
         let state = Rc::clone(state);
         udp.connect_changed(move |combo| {
             let index = combo.active().unwrap_or(0) as usize;
-            ["", "direct", "block", "warp", "psiphon", "psiphon-cdn"][index.min(5)]
-                .clone_into(&mut state.borrow_mut().settings.lane.udp_via);
+            if let Ok(mut state) = state.try_borrow_mut() {
+                ["", "direct", "block", "warp", "psiphon", "psiphon-cdn"][index.min(5)]
+                    .clone_into(&mut state.settings.lane.udp_via);
+            }
         });
     }
     let chain = Switch::new();
@@ -1796,7 +1836,9 @@ fn lanes_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, LanesWidg
     {
         let state = Rc::clone(state);
         chain.connect_active_notify(move |sw| {
-            state.borrow_mut().settings.lane.chain_warp = sw.is_active();
+            if let Ok(mut state) = state.try_borrow_mut() {
+                state.settings.lane.chain_warp = sw.is_active();
+            }
         });
     }
     let current = Label::new(Some("Current: Profiles"));
@@ -1956,7 +1998,9 @@ fn settings_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, Settin
     {
         let state = Rc::clone(state);
         mode_combo.connect_changed(move |combo| {
-            let state = state.borrow_mut();
+            let Ok(state) = state.try_borrow_mut() else {
+                return;
+            };
             if state.syncing {
                 return;
             }
@@ -2007,7 +2051,9 @@ fn settings_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, Settin
     {
         let state = Rc::clone(state);
         sysproxy_sw.connect_active_notify(move |sw| {
-            let state = state.borrow_mut();
+            let Ok(state) = state.try_borrow_mut() else {
+                return;
+            };
             if !state.syncing {
                 state.send(Command::SetSystemProxy(sw.is_active()));
             }
@@ -2016,7 +2062,9 @@ fn settings_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, Settin
     {
         let state = Rc::clone(state);
         tun_sw.connect_active_notify(move |sw| {
-            let state = state.borrow_mut();
+            let Ok(state) = state.try_borrow_mut() else {
+                return;
+            };
             if !state.syncing {
                 state.send(Command::SetTun(sw.is_active()));
             }
@@ -2086,7 +2134,9 @@ fn settings_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, Settin
     {
         let state = Rc::clone(state);
         language_combo.connect_changed(move |combo| {
-            let state = state.borrow_mut();
+            let Ok(state) = state.try_borrow_mut() else {
+                return;
+            };
             if !state.syncing {
                 state.send(Command::SetLanguage(language_from_index(combo.active())));
             }
@@ -2095,7 +2145,9 @@ fn settings_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, Settin
     {
         let state = Rc::clone(state);
         theme_combo.connect_changed(move |combo| {
-            let state = state.borrow_mut();
+            let Ok(state) = state.try_borrow_mut() else {
+                return;
+            };
             if state.syncing {
                 return;
             }
@@ -2215,7 +2267,9 @@ fn settings_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, Settin
             restore_path: restore_path.clone(),
         };
         save.connect_clicked(move |_| {
-            let mut state = state.borrow_mut();
+            let Ok(mut state) = state.try_borrow_mut() else {
+                return;
+            };
             read_settings_widgets(&save_widgets, &mut state.settings);
             state.send(Command::UpdateSettings(Box::new(state.settings.clone())));
         });
@@ -3672,7 +3726,9 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
         let window = window.clone();
         cancel.connect_clicked(move |_| window.close());
     }
-    shared.borrow_mut().edit_window = Some(window.clone());
+    if let Ok(mut state) = shared.try_borrow_mut() {
+        state.edit_window = Some(window.clone());
+    }
     window.present();
 }
 
@@ -3721,7 +3777,9 @@ fn open_qr_window(shared: &Shared, parent: &ApplicationWindow, profile: &Profile
     copy.connect_clicked(move |_| copy_text(&link));
     content.append(&copy);
     window.set_child(Some(&content));
-    shared.borrow_mut().qr_window = Some(window.clone());
+    if let Ok(mut state) = shared.try_borrow_mut() {
+        state.qr_window = Some(window.clone());
+    }
     window.present();
 }
 
@@ -3793,7 +3851,9 @@ fn open_sub_edit(shared: &Shared, parent: &ApplicationWindow, sub: &Subscription
         });
     }
     window.set_child(Some(&content));
-    shared.borrow_mut().sub_window = Some(window.clone());
+    if let Ok(mut state) = shared.try_borrow_mut() {
+        state.sub_window = Some(window.clone());
+    }
     window.present();
 }
 
