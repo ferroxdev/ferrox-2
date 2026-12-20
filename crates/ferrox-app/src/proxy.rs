@@ -27212,7 +27212,7 @@ fn open_vmess_udp_session<S: Dialed>(
         Carrier::Http(settings) => {
             let (request, send, recv, response_key, response_iv, auth) =
                 vmess_udp_request(vmess, dest)?;
-            let (mut reader, mut writer) = tls_v2ray_http(server, session, &vmess.host, settings)?;
+            let (mut reader, mut writer) = tls_v2ray_http(server, session, settings)?;
             if writer.write_all(&request).is_err() {
                 return None;
             }
@@ -28200,7 +28200,7 @@ where
             vless_mux_carried(vless, read, writer, close, &header)
         }
         Carrier::Http(settings) => {
-            let (reader, writer) = tls_v2ray_http(server, session, &vless.host, settings)?;
+            let (reader, writer) = tls_v2ray_http(server, session, settings)?;
             let closer = writer.clone();
             vless_mux_carried(
                 vless,
@@ -29098,7 +29098,7 @@ where
             })
         }
         Carrier::Http(settings) => {
-            let (mut reader, mut writer) = tls_v2ray_http(server, session, &trojan.host, settings)?;
+            let (mut reader, mut writer) = tls_v2ray_http(server, session, settings)?;
             writer.write_all(&header).ok()?;
             reader.arm_relay_poll();
             let closer = writer.clone();
@@ -30706,7 +30706,6 @@ fn tls_grpc<S: Dialed>(
 fn tls_v2ray_http<S: Dialed>(
     server: &SocketAddr,
     session: S,
-    host: &str,
     settings: &crate::config::HttpSettings,
 ) -> Option<(
     Box<dyn crate::v2rayhttp::HttpRead + Send>,
@@ -30753,7 +30752,6 @@ fn pooled_http_pair<S: Dialed>(
     server: &SocketAddr,
     pool: &crate::v2rayhttp::HttpPool,
     settings: &crate::config::HttpSettings,
-    host: &str,
     dial: impl FnOnce() -> Option<S>,
 ) -> Option<(
     Box<dyn crate::v2rayhttp::HttpRead + Send>,
@@ -30787,7 +30785,7 @@ fn open_vless_http_mux<S: Dialed>(
     pool: crate::v2rayhttp::HttpPool,
     dial: impl FnOnce() -> Option<S>,
 ) -> Option<MuxUplink> {
-    let (reader, writer) = pooled_http_pair(server, &pool, settings, &vless.host, dial)?;
+    let (reader, writer) = pooled_http_pair(server, &pool, settings, dial)?;
     let header = vless_mux_header_for(vless);
     let closer = writer.clone();
     vless_mux_carried(
@@ -30807,8 +30805,7 @@ fn open_trojan_http_mux<S: Dialed>(
     dial: impl FnOnce() -> Option<S>,
 ) -> Option<MuxUplink> {
     let header = trojan_header(&trojan.key, 1, &trojan_mux_target_for(trojan));
-    let (mut reader, mut writer) =
-        pooled_http_pair(server, &pool, settings, &trojan.host, dial)?;
+    let (mut reader, mut writer) = pooled_http_pair(server, &pool, settings, dial)?;
     writer.write_all(&header).ok()?;
     reader.arm_relay_poll();
     let closer = writer.clone();
@@ -30827,10 +30824,8 @@ fn open_vmess_http_udp<S: Dialed>(
     pool: crate::v2rayhttp::HttpPool,
     dial: impl FnOnce() -> Option<S>,
 ) -> Option<CarriedVmess> {
-    let (request, send, recv, response_key, response_iv, auth) =
-        vmess_udp_request(vmess, dest)?;
-    let (mut reader, mut writer) =
-        pooled_http_pair(server, &pool, settings, &vmess.host, dial)?;
+    let (request, send, recv, response_key, response_iv, auth) = vmess_udp_request(vmess, dest)?;
+    let (mut reader, mut writer) = pooled_http_pair(server, &pool, settings, dial)?;
     if writer.write_all(&request).is_err() {
         return None;
     }
@@ -30912,13 +30907,9 @@ fn dial_tls_carried_stream(
     }
     if let Carrier::Http(settings) = carrier {
         let pool = tls_http_pool(server, host, settings, tls);
-        let (reader, writer) = pooled_http_pair(
-            server,
-            &pool,
-            settings,
-            host,
-            || dial_tls_session(server, cfg, carrier.tcp_mask()),
-        )?;
+        let (reader, writer) = pooled_http_pair(server, &pool, settings, || {
+            dial_tls_session(server, cfg, carrier.tcp_mask())
+        })?;
         return Some(CarrierStream {
             reader,
             writer: Box::new(writer) as Box<dyn Write + Send>,
@@ -32456,9 +32447,7 @@ fn pooled_xhttp_reply(
     true
 }
 
-fn reality_identity(
-    reality: &ferrox_core::tls::RealityClientConfig,
-) -> crate::xmux::Identity {
+fn reality_identity(reality: &ferrox_core::tls::RealityClientConfig) -> crate::xmux::Identity {
     crate::xmux::Identity::Reality {
         server_name: reality.server_name.clone(),
         public_key: reality.public_key,
@@ -32671,8 +32660,7 @@ fn ride_carrier<S: Dialed, D: Dialed>(
             relay_vless_xhttp_session(server, client, vless, header, reader, writer);
         }
         Carrier::Http(settings) => {
-            let Some((reader, writer)) = tls_v2ray_http(server, session, &vless.host, settings)
-            else {
+            let Some((reader, writer)) = tls_v2ray_http(server, session, settings) else {
                 return;
             };
             relay_vless_http_carried(server, client, vless, header, reader, writer);
@@ -32723,13 +32711,9 @@ fn dial_vless_tls(
     };
     if let Carrier::Http(settings) = &vless.carrier {
         let pool = tls_http_pool(server, &vless.host, settings, tls);
-        if let Some((reader, writer)) = pooled_http_pair(
-            server,
-            &pool,
-            settings,
-            &vless.host,
-            || dial_tls_session(server, cfg, vless.carrier.tcp_mask()),
-        ) {
+        if let Some((reader, writer)) = pooled_http_pair(server, &pool, settings, || {
+            dial_tls_session(server, cfg, vless.carrier.tcp_mask())
+        }) {
             relay_vless_http_carried(server, client, vless, &header, reader, writer);
         }
         return;
@@ -33034,13 +33018,9 @@ fn dial_vless_reality(
     }
     if let Carrier::Http(settings) = &vless.carrier {
         let pool = reality_http_pool(server, &vless.host, settings, reality.as_ref());
-        if let Some((reader, writer)) = pooled_http_pair(
-            server,
-            &pool,
-            settings,
-            &vless.host,
-            || dial_reality_session(server, cfg, vless.carrier.tcp_mask()),
-        ) {
+        if let Some((reader, writer)) = pooled_http_pair(server, &pool, settings, || {
+            dial_reality_session(server, cfg, vless.carrier.tcp_mask())
+        }) {
             relay_vless_http_carried(server, client, vless, &header, reader, writer);
         }
         return;
@@ -33239,13 +33219,9 @@ fn dial_trojan_tls(client: &Connection, server: &SocketAddr, trojan: &TrojanOut,
     let cfg = tls.as_ref();
     if let Carrier::Http(settings) = &trojan.carrier {
         let pool = tls_http_pool(server, &trojan.host, settings, tls);
-        if let Some((reader, writer)) = pooled_http_pair(
-            server,
-            &pool,
-            settings,
-            &trojan.host,
-            || dial_tls_session(server, cfg, trojan.carrier.tcp_mask()),
-        ) {
+        if let Some((reader, writer)) = pooled_http_pair(server, &pool, settings, || {
+            dial_tls_session(server, cfg, trojan.carrier.tcp_mask())
+        }) {
             relay_trojan_http_carried(server, client, header, reader, writer);
         }
         return;
@@ -33296,13 +33272,9 @@ fn dial_trojan_reality(
     };
     if let Carrier::Http(settings) = &trojan.carrier {
         let pool = reality_http_pool(server, &trojan.host, settings, cfg);
-        if let Some((reader, writer)) = pooled_http_pair(
-            server,
-            &pool,
-            settings,
-            &trojan.host,
-            || dial_reality_session(server, cfg, trojan.carrier.tcp_mask()),
-        ) {
+        if let Some((reader, writer)) = pooled_http_pair(server, &pool, settings, || {
+            dial_reality_session(server, cfg, trojan.carrier.tcp_mask())
+        }) {
             relay_trojan_http_carried(server, client, header, reader, writer);
         }
         return;
@@ -33395,8 +33367,7 @@ fn dial_trojan_session<S, D>(
             relay_sink_xhttp_drained(reader, &writer, client);
         }
         Carrier::Http(settings) => {
-            let Some((reader, writer)) = tls_v2ray_http(server, session, &trojan.host, settings)
-            else {
+            let Some((reader, writer)) = tls_v2ray_http(server, session, settings) else {
                 return;
             };
             relay_trojan_http_carried(server, client, header, reader, writer);
@@ -33616,8 +33587,7 @@ fn vmess_tls_carried<S: Dialed, D: Dialed>(
             );
         }
         Carrier::Http(settings) => {
-            let Some((reader, writer)) = tls_v2ray_http(server, session, &vmess.host, settings)
-            else {
+            let Some((reader, writer)) = tls_v2ray_http(server, session, settings) else {
                 return;
             };
             relay_vmess_http_carried(
@@ -33666,13 +33636,9 @@ fn dial_vmess_tls(
             return note_dial_failure(server, Failure::new(Stage::SocketConnected, Kind::Local));
         };
         let pool = tls_http_pool(server, &vmess.host, settings, tls);
-        if let Some((reader, writer)) = pooled_http_pair(
-            server,
-            &pool,
-            settings,
-            &vmess.host,
-            || dial_tls_session(server, cfg, vmess.carrier.tcp_mask()),
-        ) {
+        if let Some((reader, writer)) = pooled_http_pair(server, &pool, settings, || {
+            dial_tls_session(server, cfg, vmess.carrier.tcp_mask())
+        }) {
             relay_vmess_http_carried(
                 client,
                 &request,
@@ -33762,13 +33728,9 @@ fn dial_vmess_reality(
             return note_dial_failure(server, Failure::new(Stage::SocketConnected, Kind::Local));
         };
         let pool = reality_http_pool(server, &vmess.host, settings, cfg);
-        if let Some((reader, writer)) = pooled_http_pair(
-            server,
-            &pool,
-            settings,
-            &vmess.host,
-            || dial_reality_session(server, cfg, vmess.carrier.tcp_mask()),
-        ) {
+        if let Some((reader, writer)) = pooled_http_pair(server, &pool, settings, || {
+            dial_reality_session(server, cfg, vmess.carrier.tcp_mask())
+        }) {
             relay_vmess_http_carried(
                 client,
                 &request,
@@ -33984,13 +33946,9 @@ fn dial_ss_tls_headed(
     let cfg = tls.as_ref();
     if let Carrier::Http(settings) = &ss.carrier {
         let pool = tls_http_pool(server, &ss.host, settings, tls);
-        let Some((reader, writer)) = pooled_http_pair(
-            server,
-            &pool,
-            settings,
-            &ss.host,
-            || dial_tls_session(server, cfg, ss.carrier.tcp_mask()),
-        ) else {
+        let Some((reader, writer)) = pooled_http_pair(server, &pool, settings, || {
+            dial_tls_session(server, cfg, ss.carrier.tcp_mask())
+        }) else {
             return true;
         };
         let closer = writer.clone();
@@ -34023,13 +33981,9 @@ fn dial_ss_reality_headed(
 ) -> bool {
     if let Carrier::Http(settings) = &ss.carrier {
         let pool = reality_http_pool(server, &ss.host, settings, cfg);
-        let Some((reader, writer)) = pooled_http_pair(
-            server,
-            &pool,
-            settings,
-            &ss.host,
-            || dial_reality_session(server, cfg, ss.carrier.tcp_mask()),
-        ) else {
+        let Some((reader, writer)) = pooled_http_pair(server, &pool, settings, || {
+            dial_reality_session(server, cfg, ss.carrier.tcp_mask())
+        }) else {
             return true;
         };
         let closer = writer.clone();

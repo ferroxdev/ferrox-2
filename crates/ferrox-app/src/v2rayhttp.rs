@@ -48,7 +48,10 @@ pub(crate) fn pool(
     if let Some(found) = map.get(&key) {
         return found.clone();
     }
-    let created = HttpPool(crate::xmux::Manager::new(crate::xhttp::Xmux::default(), config));
+    let created = HttpPool(crate::xmux::Manager::new(
+        crate::xhttp::Xmux::default(),
+        config,
+    ));
     map.insert(key, created.clone());
     created
 }
@@ -1205,16 +1208,18 @@ mod tests {
 
     #[test]
     fn h1_response_carries_configured_headers_on_413_only() {
-        let too_large =
-            String::from_utf8(h1_response(&settings(), Some("413 Request Entity Too Large")))
-                .expect("ascii");
+        let too_large = String::from_utf8(h1_response(
+            &settings(),
+            Some("413 Request Entity Too Large"),
+        ))
+        .expect("ascii");
         assert!(too_large.starts_with("HTTP/1.1 413 Request Entity Too Large\r\n"));
         assert!(too_large.contains("Cache-Control: no-store\r\n"));
         assert!(too_large.contains("X-Test: one\r\n"));
         assert!(too_large.ends_with("Content-Length: 0\r\nConnection: close\r\n\r\n"));
 
-        let not_found = String::from_utf8(h1_response(&settings(), Some("404 Not Found")))
-            .expect("ascii");
+        let not_found =
+            String::from_utf8(h1_response(&settings(), Some("404 Not Found"))).expect("ascii");
         assert!(not_found.starts_with("HTTP/1.1 404 Not Found\r\n"));
         assert!(!not_found.contains("X-Test:"));
         assert!(!not_found.contains("Cache-Control:"));
