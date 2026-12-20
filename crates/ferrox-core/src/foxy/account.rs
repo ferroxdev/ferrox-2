@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use crate::b64;
-use crate::foxy::inline::InlineBytes;
+use crate::foxy::inline::{InlineBytes, InlineWriter};
 use ring::{digest, hmac, pbkdf2};
 
 /// The OAuth origin serves the same account routes without the Fastly pat wall the API origin now answers with a bare 406.
@@ -563,7 +563,7 @@ pub fn token_body(grant: &str, refresh_token: Option<&str>) -> InlineBytes<184> 
 
 /// A JSON object with the fields in the order the reference writes them, so a request's Hawk payload hash is reproducible from the same field list.
 #[must_use]
-pub fn body(fields: &[(&str, &str)]) -> InlineBytes<224> {
+pub fn body(fields: &[(&str, &str)]) -> InlineBytes<96> {
     body_buffer::<224>(fields)
 }
 
@@ -591,27 +591,69 @@ fn body_capacity(fields: &[(&str, &str)]) -> usize {
 
 #[inline]
 fn body_buffer<const N: usize>(fields: &[(&str, &str)]) -> InlineBytes<N> {
-    let mut raw = 2usize;
-    let mut included = 0usize;
-    for (key, value) in fields {
-        if value.is_empty() {
-            continue;
-        }
-        if included > 0 {
-            raw = raw.saturating_add(1);
-        }
-        raw = raw.saturating_add(key.len() + 5 + value.len());
-        included += 1;
-    }
-    if raw <= N {
-        let mut out = InlineBytes::<N>::new();
-        write_body(fields, &mut out);
-        return out;
+    let mut out = InlineWriter::<N>::new();
+    if try_write_body(fields, &mut out) {
+        return out.finish();
     }
     let capacity = body_capacity(fields);
     let mut out = String::with_capacity(capacity);
     write_body(fields, &mut out);
     InlineBytes::from_owned(out)
+}
+
+fn try_write_body<const N: usize>(fields: &[(&str, &str)], out: &mut InlineWriter<N>) -> bool {
+    if !out.try_push_byte(b'{') {
+        return false;
+    }
+    let mut first = true;
+    for (key, value) in fields {
+        if value.is_empty() {
+            continue;
+        }
+        if !first && !out.try_push_byte(b',') {
+            return false;
+        }
+        first = false;
+        if !out.try_push_byte(b'"')
+            || !out.try_push_str(key)
+            || !out.try_push_str("\":\"")
+            || !try_escape_into(value, out)
+            || !out.try_push_byte(b'"')
+        {
+            return false;
+        }
+    }
+    out.try_push_byte(b'}')
+}
+
+fn try_escape_into<const N: usize>(value: &str, out: &mut InlineWriter<N>) -> bool {
+    let bytes = value.as_bytes();
+    if !bytes
+        .iter()
+        .any(|&byte| byte == b'"' || byte == b'\\' || byte < 0x20)
+    {
+        return out.try_push_str(value);
+    }
+    let mut start = 0usize;
+    for (at, &byte) in bytes.iter().enumerate() {
+        let escape: &[u8] = match byte {
+            b'"' => &b"\\\""[..],
+            b'\\' => &b"\\\\"[..],
+            b'\n' => &b"\\n"[..],
+            b'\r' => &b"\\r"[..],
+            b'\t' => &b"\\t"[..],
+            0..=0x1f => &CONTROL_ESCAPES[usize::from(byte)][..],
+            _ => continue,
+        };
+        if at > start && !out.try_extend_from_slice(&bytes[start..at]) {
+            return false;
+        }
+        if !out.try_extend_from_slice(escape) {
+            return false;
+        }
+        start = at + 1;
+    }
+    start == bytes.len() || out.try_extend_from_slice(&bytes[start..])
 }
 
 fn write_body<S: TextSink>(fields: &[(&str, &str)], out: &mut S) {

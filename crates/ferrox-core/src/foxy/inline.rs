@@ -2,6 +2,7 @@ use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::mem::MaybeUninit;
 use std::ops::Deref;
 
 use smallvec::SmallVec;
@@ -94,6 +95,16 @@ impl<const N: usize> InlineBytes<N> {
         Self {
             bytes: SmallVec::from_slice(bytes),
         }
+    }
+
+    /// # Safety
+    /// Bytes in `0..len` must be initialised.
+    #[inline]
+    pub(crate) unsafe fn from_inline_buf_unchecked(data: MaybeUninit<[u8; N]>, len: usize) -> Self {
+        debug_assert!(len <= N);
+        // SAFETY: the caller guarantees bytes 0..len are initialised.
+        let bytes = unsafe { SmallVec::from_buf_and_len_unchecked(data, len) };
+        Self { bytes }
     }
 
     #[inline]
@@ -354,5 +365,74 @@ impl<const N: usize> Ord for InlineString<N> {
 impl<const N: usize> PartialOrd for InlineString<N> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
+    }
+}
+
+pub(crate) struct InlineWriter<const N: usize> {
+    data: MaybeUninit<[u8; N]>,
+    len: usize,
+}
+
+impl<const N: usize> InlineWriter<N> {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            data: MaybeUninit::uninit(),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn write_byte(&mut self, byte: u8) {
+        // SAFETY: callers proved len < N, so the slot lies inside the array.
+        unsafe { *self.data.as_mut_ptr().cast::<u8>().add(self.len) = byte };
+        self.len += 1;
+    }
+
+    #[inline]
+    pub(crate) fn try_push_str(&mut self, text: &str) -> bool {
+        self.try_extend_from_slice(text.as_bytes())
+    }
+
+    #[inline]
+    pub(crate) fn try_extend_from_slice(&mut self, add: &[u8]) -> bool {
+        let Some(end) = self.len.checked_add(add.len()) else {
+            return false;
+        };
+        if end > N {
+            return false;
+        }
+        self.extend_from_slice(add);
+        true
+    }
+
+    #[inline]
+    pub(crate) fn try_push_byte(&mut self, byte: u8) -> bool {
+        if self.len == N {
+            return false;
+        }
+        self.write_byte(byte);
+        true
+    }
+
+    #[inline]
+    pub(crate) fn extend_from_slice(&mut self, add: &[u8]) {
+        let end = self.len + add.len();
+        assert!(end <= N);
+        // SAFETY: assert proved the destination fits and add initialises every written byte.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                add.as_ptr(),
+                self.data.as_mut_ptr().cast::<u8>().add(self.len),
+                add.len(),
+            );
+        }
+        self.len = end;
+    }
+
+    #[inline]
+    pub(crate) fn finish(self) -> InlineBytes<N> {
+        // SAFETY: len is within N and every byte before it was written.
+        unsafe { InlineBytes::from_inline_buf_unchecked(self.data, self.len) }
     }
 }
