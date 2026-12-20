@@ -14,19 +14,15 @@ A from-scratch proxy core, **targeting bit-identical output to the implementatio
 
 **The drop-in rule:** xray-core is the floor, not the ceiling. Anything a xray config can do must work here — and where xray has one way, we may have two (a cert path resolves against the working directory *and* against the executable's, as `xray-core` does). Ship more, refuse less, and never answer a config xray runs with a failure or a silently different verdict; when behaviour diverges, the fix is to accept both ways, faster and leaner, not to narrow.
 
-**The ratio rule:** a cell is read against the engines in that same cell, never against a local run. Ferrox is never slower than a comparator at the same work, and at least 1.2x faster wherever the cell measures the same thing; a ratio under 1.0 is a defect to root-cause — name the leg that lost, the operation behind it, and the row that gates its removal — not variance to note. Counts prove, durations suggest, and the durations that decide are CI's.
+**The ratio rule:** a cell is read against the engines in that same cell, never against a local run. Never slower at the same work, ≥1.2× faster where a cell measures the same thing; a ratio under 1.0 is a defect to root-cause (leg, operation, gating row), not variance.
 
 ## How it is built
 
-- **One algorithm, four widths.** The record layer is one generic function over a `Lanes` trait — portable, NEON, SSE2, AVX2 — so backends execute the *same source*. The portable path is safe Rust (Miri-interpretable); the SIMD modules stay tiny.
 - **Rewrite, not port.** The minimal subset covering the matrix, proven faster down to the parsing. No upstream line enters this tree.
 - **Counts prove, durations suggest.** Instruction, allocation, copy and syscall counts are gated exact; each method page names the checker for every number. An unmeasured count is `UNBLESSED`, not a figure.
-- **One TLS stack, one interface.** `TlsProvider` is implemented by rustls and *is* `Read + Write`, so nothing above depends on the stack underneath.
-- **quiche is the default QUIC.** Any other QUIC backend must name the rung, the library and the measurement that won.
-- **The reference is not as fast as it looks.** Comparators often ship SIMD behind a cfg nothing sets; every report prints both backends, and a ratio without both names is not a measurement.
-- **Lints and operation counts are local; nothing connection-dependent is.** `./scripts/check.sh` runs before every push; benchmarks, parity, upstream suites and Miri are CI-only.
-- **One automatic PR gate.** `ci` is the only workflow a change normally starts; `deps` and `pins` join it only when their own files move. Upstream, conformance, interop, baselines, exact counts and the full benchmark matrix are manual dispatch, and `main` is covered by schedules including the nightly standard matrix.
-- **Fixed-worker readiness seam on raw TCP; pooled blocking relay on carrier legs.** Raw flows hand their descriptors to `min(cores, 8)` workers and the accept thread returns. Carrier legs hold a thread per parked leg; see [concurrency](docs/concurrency.md).
+- **One algorithm, four widths; one TLS stack.** The record layer is one generic function over portable/NEON/SSE2/AVX2 backends (portable path safe Rust, Miri-interpretable); `TlsProvider` is rustls behind a `Read + Write` interface. quiche is the default QUIC — any other backend must name the rung, the library and the measurement that won.
+- **Local gates, CI measurements.** `./scripts/check.sh` runs before every push; benchmarks, parity, upstream suites and Miri are CI-only, and `ci` is the only workflow a change normally starts.
+- **Concurrency shape.** Raw TCP flows hand descriptors to `min(cores, 8)` readiness workers; carrier legs park per-flow threads — see [concurrency](docs/concurrency.md).
 
 ## What is checked
 
@@ -57,51 +53,11 @@ Not claimed: that this is the fastest implementation. What is built is the machi
 
 ## Method pages
 
-Every implemented method has a page under [`docs/function/`](docs/function) carrying four counts — **ops**, **syscalls**, **memory copies**, **time** — each naming its checker, a `graph TD` of the data path, and what was removed against Xray-core, sing-box and ZeroNet. Every number is a row in [`scripts/method-counts.txt`](scripts/method-counts.txt); `scripts/check-method-docs.sh` fails if a page and that file disagree in either direction.
-
-```bash
-printf '%s %s %s %s\n' '<doc>' '<key>' '<value>' '<checker>' >> scripts/method-counts.txt
-./scripts/check-method-docs.sh
-```
-
-| method | page | syscalls | copies/byte | ops | time |
-| --- | --- | --- | --- | --- | --- |
-| record layer (ChaCha20) | [record-layer](docs/function/record-layer.md) | 0 | 0 (in place) | `UNBLESSED` | not measured |
-| Shadowsocks AEAD | [shadowsocks](docs/function/shadowsocks.md) | 1 read + 1 write per 64 KiB | **0** | `UNBLESSED` | 1.394× xray-core throughput (CI) |
-| Shadowsocks 2022 | [shadowsocks-2022](docs/function/shadowsocks-2022.md) | 1 write per 16 KiB read | 1 written, 0 read | `UNBLESSED` | not measured |
-| VMess AEAD | [vmess](docs/function/vmess.md) | 1 write per 128 KiB batch | 1 written, 0 read | `UNBLESSED` | 2.34× xray-core throughput, 1.64× cpu per GiB (CI) |
-| VLESS TCP | [vless](docs/function/vless.md) | 1 write per header | 1 (relay's own) | `UNBLESSED` | not measured |
-| Trojan TCP | [trojan](docs/function/trojan.md) | 1 write per header | 1 (relay's own) | 1170 | not measured |
-| XTLS Vision | [xtls-vision](docs/function/xtls-vision.md) | 0 framing after switch | 2 framed, 0 after | `UNBLESSED` | not measured |
-| Mux.Cool + XUDP | [mux-cool](docs/function/mux-cool.md) | 1 write per uplink frame | 0 written, 1 read | `UNBLESSED` | `*-raw-mux-*` arms (CI); carried-carrier mux not measured |
-| WebSocket | [carrier-websocket](docs/function/carrier-websocket.md) | 1 read per 32 KiB window | 0 unmasked, 1 masked | `UNBLESSED` | not measured |
-| HTTPUpgrade | [carrier-httpupgrade](docs/function/carrier-httpupgrade.md) | 1 read, 1 write | 1 (relay's own) | `UNBLESSED` | not measured |
-| HTTP masquerade | [carrier-httpheader](docs/function/carrier-httpheader.md) | 1 read, 1 write | 1 (relay's own) | `UNBLESSED` | not measured |
-| gRPC | [carrier-grpc](docs/function/carrier-grpc.md) | 1 write per 64 KiB read | 0 written, 1 read | `UNBLESSED` | not measured |
-| Commander management API | [engine-api](docs/function/engine-api.md) | not measured | not measured | `UNBLESSED` | not measured |
-| xHTTP | [carrier-xhttp](docs/function/carrier-xhttp.md) | 1 write per chunk | 1 written | `UNBLESSED` | `vless-tls-xhttp-h2-streamone-mux-*` arms (CI; H2 pool, not Mux.Cool framing); clock not measured |
-| QUIC | [carrier-quic](docs/function/carrier-quic.md) | 1 handshake per server | quiche's | `UNBLESSED` | `vless-quic-*`, `vmess-quic-*`, `trojan-quic-*` arms (CI) |
-| Foxy lane (h1/h2/h3 + CONNECT-UDP) | [carrier-foxy](docs/function/carrier-foxy.md) | 1 write per DATA frame | 0 staged | `UNBLESSED` | not measured |
-| VeePN lane (`Basic` CONNECT) | [carrier-veepn](docs/function/carrier-veepn.md) | 1 write per open | 0 staged: pair, request, region list | `UNBLESSED` | not measured (two local coder runs, no cell to reproduce them) |
-| Psiphon lane (native SSH/OSSH, SOCKS + HTTP edges, upstream hop) | [carrier-psiphon](docs/function/carrier-psiphon.md) | 1 handshake per tunnel | 0 per flow clone | `UNBLESSED` | native vs console client, live (CI) |
-| Hysteria v2 | [carrier-hysteria](docs/function/carrier-hysteria.md) | 1 handshake per pooled outbound | 0 extra on datagram lane | `UNBLESSED` | not measured |
-| Evasion (noise, fake-SNI, fragment, urgent) | [obfs-evasion](docs/function/obfs-evasion.md) | 1 raw sendto per decoy; 1 `writev` for a merged SNI cut; 1 `send` for the urgent byte | 1 decoy buffer per dial | `UNBLESSED` | not measured |
-| REALITY / TLS | [reality-tls](docs/function/reality-tls.md) | per handshake | per handshake | `UNBLESSED` | `vless-tls-raw-*` arm (CI) |
-| KCP | [kcp](docs/function/kcp.md) | plain lane: 1 `UDP_SEGMENT` `sendmsg` for a two-segment run (Linux x86_64), else 1 `sendmmsg` per batch (Linux), 1 send per segment elsewhere; masked: 1 send per segment | in place, pooled | `UNBLESSED` | not measured |
-| Hex (shared encoders/decoders) | [hex](docs/function/hex.md) | 0 (in memory) | 0 (table slice) | `UNBLESSED` | not measured |
-| TLS tool (cert/hash/ping/ech) | [tls-tool](docs/function/tls-tool.md) | not measured | not measured | `UNBLESSED` | not measured |
-| dokodemo-door inbound | [front-dokodemo](docs/function/front-dokodemo.md) | 1 send + 1 recv per datagram; 1 recvmsg + 1 sendto per transparent datagram | 1 (the relay's own) + 1 reply socket per transparent `(client, original)` | `UNBLESSED` | not measured |
-| redirect + tproxy inbounds | [front-redirect](docs/function/front-redirect.md) | the door's transparent ladders; not measured | the door's lane; a reply socket per transparent `(client, original)`; not measured | `UNBLESSED` | not measured |
-| health observatory + `leastPing`/`leastLoad` | [engine-observatory](docs/function/engine-observatory.md) | 1 dial per probe | 0 per sample put | `UNBLESSED` | not measured |
-| healthcheck inbound | [front-healthcheck](docs/function/front-healthcheck.md) | 1 answer write | 0 (prebuilt) | `UNBLESSED` | not measured |
-| SOCKS5 + SOCKS4, both roles | [socks](docs/function/socks.md) | 2–3 writes + 3–4 reads per dial | 1 (the relay's own) | `UNBLESSED` | not measured |
-| Reverse tunnel (bridge + portal) | [reverse](docs/function/reverse.md) | 1 write per mux frame | 1 downlink, 0 uplink | `UNBLESSED` | not measured |
-
-Many `ops` and `time` cells are still `UNBLESSED`/not measured; the rows that carry a number name the test and CI workflow behind it. The Foxy, VeePN, Psiphon and WARP lanes end at services and edges outside this tree; their availability and behaviour can change without a commit here, so a lane row is the implementation's state, not a promise that the upstream service accepts it. `scripts/expected-ops.txt` records the exact blessed rows; `scripts/method-ops.txt` is the open list that `ops.yml` measures into the `method-ops` artefact. Every duration comes from a named CI runner (`bench.yml`, `parity.yml`, `compare.yml`, `speedtest.yml`, `benchmark-matrix.yml`); no page quotes a one-off result from a laptop behind a VPN. The per-server grid, its tables and its charts are in [`docs/benchmarks/matrix.md`](docs/benchmarks/matrix.md). A matrix run also publishes `table.md`, `table.csv` and `distribution.csv` in the small `benchmark-matrix-table-*` artifact, so the tables and repeat spread are downloadable without the image bundle; every workflow publishes a `result-*` artifact with the same status facts as the job summary.
+Every implemented method has a page under [`docs/function/`](docs/function) with ops/syscalls/copies/time counts and its checker; the table lives in [docs/matrix.md](docs/matrix.md) (appendix), and [`scripts/method-counts.txt`](scripts/method-counts.txt) is the machine-readable manifest gated by `scripts/check-method-docs.sh`.
 
 ## Connection methods
 
-The live matrix — 268 numbered rows across the proxy-protocol world (A), engine surfaces (B, J), VPN/tunnel carriers (C), DNS ways (D), circumvention engines (E–F), chaining and Tor (G–H), SNI spoofing (I), sing-box/mihomo-only protocols (K), the ZeroNet/LxBox superset (L–N), client and TUN surfaces (O–R), Foxy/Aether client surfaces (S–T) and quality-of-life gaps (U) — lives in [docs/matrix.md](docs/matrix.md), with the per-method ledger in [docs/method-superset.md](docs/method-superset.md) gated by `scripts/check-method-superset.sh`. `planned` marks an upstream surface this tree does not carry yet, refused by name at startup rather than silently misdialled; a row claims `implemented` only where a checker (method page counts, differential tests, CI matrix cells) exists.
+The live matrix — 268 numbered rows grouped as protocols (A), transports (B), security (C), TUN/VPN (D), DNS (E), engine (F), lanes (G), circumvention engines (H), serverless (I) and quality of life (J) — lives in [docs/matrix.md](docs/matrix.md); the per-method ledger is [docs/method-superset.md](docs/method-superset.md). `planned` marks an upstream surface not yet carried, refused by name rather than silently misdialled.
 
 ```bash
 cargo run -p ferrox-prompt -- rows          # the 268 rows, open ones first-class
