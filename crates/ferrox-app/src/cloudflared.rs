@@ -109,6 +109,21 @@ pub(crate) struct InboundConfig {
 }
 
 #[derive(Debug, Clone, Default)]
+pub(crate) struct AccessConfig {
+    pub(crate) required: bool,
+    pub(crate) team_name: String,
+    pub(crate) aud_tag: Vec<String>,
+    pub(crate) environment: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct IpRule {
+    pub(crate) prefix: String,
+    pub(crate) ports: Vec<u32>,
+    pub(crate) allow: bool,
+}
+
+#[derive(Debug, Clone, Default)]
 #[allow(clippy::struct_excessive_bools)]
 pub(crate) struct OriginRequest {
     pub(crate) connect_timeout: Duration,
@@ -660,7 +675,11 @@ fn merge_origin(mut base: OriginRequest, raw: Option<&Json>) -> OriginRequest {
 
 fn parse_ip_rule(raw: &Json) -> Option<IpRule> {
     Some(IpRule {
-        prefix: raw.get("prefix").and_then(Json::as_str)?.to_owned(),
+        prefix: raw
+            .get("prefix")
+            .and_then(Json::as_str)
+            .unwrap_or("")
+            .to_owned(),
         ports: raw
             .get("ports")
             .and_then(Json::as_arr)
