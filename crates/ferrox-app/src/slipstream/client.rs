@@ -114,7 +114,7 @@ impl SlipstreamClient {
             if Instant::now() >= deadline {
                 return Err("slipstream: handshake timeout".to_owned());
             }
-            client.pump(deadline)?;
+            client.pump(deadline, true)?;
         }
         Ok(client)
     }
@@ -151,7 +151,7 @@ impl SlipstreamClient {
                 if Instant::now() >= deadline {
                     return Err("slipstream: write timeout".to_owned());
                 }
-                self.pump(deadline)?;
+                self.pump(deadline, false)?;
             }
         }
         Ok(())
@@ -183,7 +183,7 @@ impl SlipstreamClient {
             if now >= deadline {
                 return Ok(0);
             }
-            self.pump(deadline)?;
+            self.pump(deadline, false)?;
         }
     }
 
@@ -199,7 +199,7 @@ impl SlipstreamClient {
             if Instant::now() >= deadline {
                 return Err("slipstream: write timeout".to_owned());
             }
-            self.pump(deadline)?;
+            self.pump(deadline, false)?;
         }
         Ok(())
     }
@@ -261,10 +261,12 @@ impl SlipstreamClient {
             .retain(|pending| now.saturating_duration_since(pending.at) <= PENDING_TIMEOUT);
     }
 
-    fn pump(&mut self, deadline: Instant) -> Res<()> {
+    fn pump(&mut self, deadline: Instant, initial: bool) -> Res<()> {
         let polls = std::mem::take(&mut self.pending_polls);
         if polls == 0 {
-            self.emit(false)?;
+            if initial {
+                self.emit(false)?;
+            }
         } else {
             for _ in 0..polls {
                 self.engine.queue_poll();
@@ -312,10 +314,10 @@ impl SlipstreamClient {
                     self.empty_polls = 0;
                     self.engine
                         .receive_mut(&mut self.packet[..len], Instant::now())?;
+                    let sent = self.emit(false)?;
                     if len >= PIPELINE_MIN_RESPONSE {
-                        self.emit(false)?;
                         self.pending_polls += self.pipeline;
-                    } else if len <= 64 && self.emit(false)? == 0 {
+                    } else if len <= 64 && sent == 0 {
                         self.engine.queue_poll();
                         self.emit(true)?;
                     }

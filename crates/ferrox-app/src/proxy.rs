@@ -36819,7 +36819,6 @@ fn dial_slipstream(
     spawn_slipstream_reader(reader, waker, tx);
     let mut half_closed = false;
     let mut aborted = false;
-    let mut buf = [0u8; 16384];
     'bridge: {
         loop {
             loop {
