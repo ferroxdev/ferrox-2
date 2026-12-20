@@ -36770,6 +36770,7 @@ fn dial_dnstt(client: &Connection, out: &crate::dnstt::DnsttOut, target: &Destin
     lock().reset(id);
 }
 
+#[allow(clippy::too_many_lines)]
 fn dial_slipstream(
     client: &Connection,
     out: &crate::slipstream::SlipstreamOut,
