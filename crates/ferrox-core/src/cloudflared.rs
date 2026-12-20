@@ -633,6 +633,165 @@ pub fn decode_rpc_message(message: &CapnpMessage) -> Result<RpcMessage, Error> {
     }
 }
 
+pub const CONFIGURATION_MANAGER_INTERFACE_ID: u64 = 0xb48e_dfbd_aa25_db04;
+pub const SESSION_MANAGER_INTERFACE_ID: u64 = 0x8394_45a5_9fb0_1686;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateConfigurationCall {
+    pub question_id: u32,
+    pub version: i32,
+    pub config: Vec<u8>,
+}
+
+pub fn decode_update_configuration_call(
+    message: &CapnpMessage,
+) -> Result<Option<UpdateConfigurationCall>, Error> {
+    let view = MessageView::new(message.segment0()?);
+    let root = view.root_struct()?;
+    if view.u16_at(root.data, 0)? != 2 {
+        return Ok(None);
+    }
+    let call = view.read_struct(root.ptr(0))?.ok_or(Error::BadPointer)?;
+    let question_id = view.u32_at(call.data, 0)?;
+    let method_id = view.u16_at(call.data, 4)?;
+    let interface_id = view.u64_at(call.data + 1, 0)?;
+    if interface_id != CONFIGURATION_MANAGER_INTERFACE_ID || method_id != 0 {
+        return Ok(None);
+    }
+    let payload = view.read_struct(call.ptr(1))?.ok_or(Error::BadPointer)?;
+    let params = view.read_struct(payload.ptr(0))?.ok_or(Error::BadPointer)?;
+    let version = view.u32_at(params.data, 0)?.cast_signed();
+    let config = view.read_data(params.ptr(0))?.unwrap_or_default();
+    Ok(Some(UpdateConfigurationCall {
+        question_id,
+        version,
+        config,
+    }))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionManagerCall {
+    Register {
+        question_id: u32,
+        session_id: [u8; 16],
+        dst_ip: Vec<u8>,
+        dst_port: u16,
+        close_after_idle_hint: i64,
+    },
+    Unregister {
+        question_id: u32,
+        session_id: [u8; 16],
+    },
+}
+
+pub fn decode_session_manager_call(
+    message: &CapnpMessage,
+) -> Result<Option<SessionManagerCall>, Error> {
+    let view = MessageView::new(message.segment0()?);
+    let root = view.root_struct()?;
+    if view.u16_at(root.data, 0)? != 2 {
+        return Ok(None);
+    }
+    let call = view.read_struct(root.ptr(0))?.ok_or(Error::BadPointer)?;
+    let question_id = view.u32_at(call.data, 0)?;
+    let method_id = view.u16_at(call.data, 4)?;
+    let interface_id = view.u64_at(call.data + 1, 0)?;
+    if interface_id != SESSION_MANAGER_INTERFACE_ID {
+        return Ok(None);
+    }
+    let payload = view.read_struct(call.ptr(1))?.ok_or(Error::BadPointer)?;
+    let params = view.read_struct(payload.ptr(0))?.ok_or(Error::BadPointer)?;
+    let session_id = view.read_data(params.ptr(0))?.ok_or(Error::BadPointer)?;
+    if session_id.len() != 16 {
+        return Err(Error::BadMessage);
+    }
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&session_id);
+    match method_id {
+        0 => Ok(Some(SessionManagerCall::Register {
+            question_id,
+            session_id: id,
+            dst_ip: view.read_data(params.ptr(1))?.unwrap_or_default(),
+            dst_port: view.u16_at(params.data, 0)?,
+            close_after_idle_hint: view.u64_at(params.data + 1, 0)?.cast_signed(),
+        })),
+        1 => Ok(Some(SessionManagerCall::Unregister {
+            question_id,
+            session_id: id,
+        })),
+        _ => Ok(None),
+    }
+}
+
+pub fn encode_register_udp_session_return(answer_id: u32, error: &str) -> Vec<u8> {
+    let mut builder = Builder::new();
+    let root = builder.alloc_struct(1, 1);
+    builder.set_root_pointer(root);
+    builder.set_u16(root.data, 0, 3);
+    let ret = builder.alloc_struct(1, 1);
+    builder.set_pointer(root.ptr(0), ret);
+    builder.set_u32(ret.data, 0, answer_id);
+    builder.set_u16(ret.data, 6, 0);
+    let payload = builder.alloc_struct(0, 2);
+    builder.set_pointer(ret.ptr(0), payload);
+    let results = builder.alloc_struct(0, 1);
+    builder.set_pointer(payload.ptr(0), results);
+    let response = builder.alloc_struct(0, 2);
+    builder.set_pointer(results.ptr(0), response);
+    if !error.is_empty() {
+        let text = builder.alloc_text(error);
+        builder.set_pointer(response.ptr(0), text);
+    }
+    let cap_table = builder.alloc_composite_list(1, 1, 0);
+    builder.set_pointer(payload.ptr(1), cap_table);
+    builder.finish_message()
+}
+
+pub fn encode_void_return(answer_id: u32) -> Vec<u8> {
+    let mut builder = Builder::new();
+    let root = builder.alloc_struct(1, 1);
+    builder.set_root_pointer(root);
+    builder.set_u16(root.data, 0, 3);
+    let ret = builder.alloc_struct(1, 1);
+    builder.set_pointer(root.ptr(0), ret);
+    builder.set_u32(ret.data, 0, answer_id);
+    builder.set_u16(ret.data, 6, 0);
+    let payload = builder.alloc_struct(0, 2);
+    builder.set_pointer(ret.ptr(0), payload);
+    let results = builder.alloc_struct(0, 0);
+    builder.set_pointer(payload.ptr(0), results);
+    let cap_table = builder.alloc_composite_list(1, 1, 0);
+    builder.set_pointer(payload.ptr(1), cap_table);
+    builder.finish_message()
+}
+
+pub fn encode_update_configuration_return(
+    answer_id: u32,
+    latest_applied_version: i32,
+    error: &str,
+) -> Vec<u8> {
+    let mut builder = Builder::new();
+    let root = builder.alloc_struct(1, 1);
+    builder.set_root_pointer(root);
+    builder.set_u16(root.data, 0, 3);
+    let ret = builder.alloc_struct(1, 1);
+    builder.set_pointer(root.ptr(0), ret);
+    builder.set_u32(ret.data, 0, answer_id);
+    builder.set_u16(ret.data, 6, 0);
+    let payload = builder.alloc_struct(0, 2);
+    builder.set_pointer(ret.ptr(0), payload);
+    let response = builder.alloc_struct(1, 1);
+    builder.set_pointer(payload.ptr(0), response);
+    builder.set_u32(response.data, 0, latest_applied_version.cast_unsigned());
+    if !error.is_empty() {
+        let text = builder.alloc_text(error);
+        builder.set_pointer(response.ptr(0), text);
+    }
+    let cap_table = builder.alloc_composite_list(1, 1, 0);
+    builder.set_pointer(payload.ptr(1), cap_table);
+    builder.finish_message()
+}
+
 pub fn decode_registration_return(message: &CapnpMessage) -> Result<RegistrationReturn, Error> {
     let view = MessageView::new(message.segment0()?);
     let root = view.root_struct()?;
@@ -1246,5 +1405,93 @@ impl ViewList {
             data: start,
             data_words: self.data,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_register_call() -> Vec<u8> {
+        let mut builder = Builder::new();
+        let root = builder.alloc_struct(1, 1);
+        builder.set_root_pointer(root);
+        builder.set_u16(root.data, 0, 2);
+        let call = builder.alloc_struct(2, 2);
+        builder.set_pointer(root.ptr(0), call);
+        builder.set_u32(call.data, 0, 9);
+        builder.set_u16(call.data, 4, 0);
+        builder.set_u64(call.data + 1, 0, SESSION_MANAGER_INTERFACE_ID);
+        let payload = builder.alloc_struct(0, 2);
+        builder.set_pointer(call.ptr(1), payload);
+        let params = builder.alloc_struct(2, 3);
+        builder.set_pointer(payload.ptr(0), params);
+        builder.set_u16(params.data, 0, 443);
+        builder.set_u64(params.data + 1, 0, 123_456);
+        let id = builder.alloc_data(&[7u8; 16]);
+        builder.set_pointer(params.ptr(0), id);
+        let ip = builder.alloc_data(&[192, 0, 2, 4]);
+        builder.set_pointer(params.ptr(1), ip);
+        let trace = builder.alloc_text("");
+        builder.set_pointer(params.ptr(2), trace);
+        let cap_table = builder.alloc_composite_list(1, 1, 0);
+        builder.set_pointer(payload.ptr(1), cap_table);
+        builder.finish_message()
+    }
+
+    #[test]
+    fn decodes_register_udp_session_call() {
+        let message = CapnpMessage::parse(&encode_register_call()).unwrap();
+        let call = decode_session_manager_call(&message).unwrap().unwrap();
+        assert_eq!(
+            call,
+            SessionManagerCall::Register {
+                question_id: 9,
+                session_id: [7u8; 16],
+                dst_ip: vec![192, 0, 2, 4],
+                dst_port: 443,
+                close_after_idle_hint: 123_456,
+            }
+        );
+    }
+
+    #[test]
+    fn update_configuration_return_has_direct_result() {
+        let message =
+            CapnpMessage::parse(&encode_update_configuration_return(7, 42, "oops")).unwrap();
+        let view = MessageView::new(message.segment0().unwrap());
+        let root = view.root_struct().unwrap();
+        assert_eq!(view.u16_at(root.data, 0).unwrap(), 3);
+        let ret = view.read_struct(root.ptr(0)).unwrap().unwrap();
+        assert_eq!(view.u32_at(ret.data, 0).unwrap(), 7);
+        let payload = view.read_struct(ret.ptr(0)).unwrap().unwrap();
+        let response = view.read_struct(payload.ptr(0)).unwrap().unwrap();
+        assert_eq!(view.u32_at(response.data, 0).unwrap(), 42);
+        assert_eq!(view.read_text(response.ptr(0)).unwrap().unwrap(), "oops");
+    }
+
+    #[test]
+    fn register_udp_session_return_nests_result_and_error() {
+        let message = CapnpMessage::parse(&encode_register_udp_session_return(4, "nope")).unwrap();
+        let view = MessageView::new(message.segment0().unwrap());
+        let root = view.root_struct().unwrap();
+        let ret = view.read_struct(root.ptr(0)).unwrap().unwrap();
+        assert_eq!(view.u32_at(ret.data, 0).unwrap(), 4);
+        let payload = view.read_struct(ret.ptr(0)).unwrap().unwrap();
+        let results = view.read_struct(payload.ptr(0)).unwrap().unwrap();
+        let response = view.read_struct(results.ptr(0)).unwrap().unwrap();
+        assert_eq!(view.read_text(response.ptr(0)).unwrap().unwrap(), "nope");
+    }
+
+    #[test]
+    fn void_return_has_empty_results() {
+        let message = CapnpMessage::parse(&encode_void_return(11)).unwrap();
+        let view = MessageView::new(message.segment0().unwrap());
+        let root = view.root_struct().unwrap();
+        let ret = view.read_struct(root.ptr(0)).unwrap().unwrap();
+        assert_eq!(view.u32_at(ret.data, 0).unwrap(), 11);
+        let payload = view.read_struct(ret.ptr(0)).unwrap().unwrap();
+        let results = view.read_struct(payload.ptr(0)).unwrap().unwrap();
+        assert!(view.read_struct(results.ptr(0)).unwrap().is_none());
     }
 }

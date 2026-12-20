@@ -1382,6 +1382,31 @@ impl QuicEdge {
             crate::quic::flush_egress(&mut conn, &self.sock);
         }
     }
+    fn send_datagram(&self, data: &[u8]) -> bool {
+        if self.closed.load(Ordering::Relaxed) {
+            return false;
+        }
+        let Ok(mut conn) = self.conn.lock() else {
+            return false;
+        };
+        if conn.dgram_send(data).is_err() {
+            return false;
+        }
+        crate::quic::flush_egress(&mut conn, &self.sock);
+        true
+    }
+
+    fn take_datagrams(&self) -> Vec<Vec<u8>> {
+        let Ok(mut conn) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut buf = [0u8; 65535];
+        while let Ok(read) = conn.dgram_recv(&mut buf) {
+            out.push(buf[..read].to_vec());
+        }
+        out
+    }
 }
 
 #[derive(Clone)]
@@ -1448,6 +1473,288 @@ impl crate::proxy::FrameWrite for QuicTunnelIo {
 
     fn shutdown_both(&mut self) {
         self.close_stream();
+    }
+}
+
+const CLOUDFLARED_UDP_IDLE: Duration = Duration::from_secs(210);
+
+struct UdpFlow {
+    socket: std::net::UdpSocket,
+    target: SocketAddr,
+    stop: Arc<AtomicBool>,
+    idle: Duration,
+    last: Mutex<Instant>,
+}
+
+impl UdpFlow {
+    fn touch(&self) {
+        if let Ok(mut last) = self.last.lock() {
+            *last = Instant::now();
+        }
+    }
+}
+
+struct QuicDatagrams {
+    edge: Arc<QuicEdge>,
+    out: Outbound,
+    state: Arc<RuntimeState>,
+    halted: Arc<AtomicBool>,
+    version: DatagramVersion,
+    sessions: Mutex<std::collections::HashMap<[u8; 16], Arc<UdpFlow>>>,
+}
+
+impl QuicDatagrams {
+    fn new(
+        edge: Arc<QuicEdge>,
+        out: Outbound,
+        state: Arc<RuntimeState>,
+        halted: Arc<AtomicBool>,
+        version: DatagramVersion,
+    ) -> Self {
+        Self {
+            edge,
+            out,
+            state,
+            halted,
+            version,
+            sessions: Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    fn register(
+        self: &Arc<Self>,
+        id: [u8; 16],
+        target: SocketAddr,
+        idle: Duration,
+    ) -> Result<(), String> {
+        {
+            let sessions = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(flow) = sessions.get(&id) {
+                flow.touch();
+                return Ok(());
+            }
+            let max = self.state.snapshot().warp_max_active_flows;
+            if max > 0 && sessions.len() as u64 >= max {
+                return Err("too many active flows".to_owned());
+            }
+        }
+        let Some((socket, stop)) = crate::proxy::cloudflared_udp_lane(&self.out, idle) else {
+            return Err("dial udp origin".to_owned());
+        };
+        let _ = socket.set_read_timeout(Some(Duration::from_millis(200)));
+        let flow = Arc::new(UdpFlow {
+            socket,
+            target,
+            stop,
+            idle,
+            last: Mutex::new(Instant::now()),
+        });
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if sessions.contains_key(&id) {
+            flow.stop.store(true, Ordering::Relaxed);
+            return Ok(());
+        }
+        sessions.insert(id, Arc::clone(&flow));
+        drop(sessions);
+        let datagrams = Arc::clone(self);
+        let reader_flow = Arc::clone(&flow);
+        let spawned = std::thread::Builder::new()
+            .name("ferrox-cloudflared-dgram".to_owned())
+            .spawn(move || datagrams.run_reader(id, reader_flow));
+        if spawned.is_err() {
+            flow.stop.store(true, Ordering::Relaxed);
+            if let Ok(mut sessions) = self.sessions.lock() {
+                sessions.remove(&id);
+            }
+            return Err("start UDP reader".to_owned());
+        }
+        Ok(())
+    }
+
+    fn remove(&self, id: &[u8; 16], flow: &Arc<UdpFlow>) {
+        flow.stop.store(true, Ordering::Relaxed);
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if sessions
+            .get(id)
+            .is_some_and(|current| Arc::ptr_eq(current, flow))
+        {
+            sessions.remove(id);
+        }
+    }
+
+    fn unregister(&self, id: &[u8; 16]) {
+        let flow = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(id);
+        if let Some(flow) = flow {
+            flow.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn run_reader(self: Arc<Self>, id: [u8; 16], flow: Arc<UdpFlow>) {
+        let mut buf = vec![0u8; 65535];
+        loop {
+            if flow.stop.load(Ordering::Relaxed) || self.halted.load(Ordering::Relaxed) {
+                break;
+            }
+            match crate::proxy::cloudflared_udp_recv(&flow.socket, &mut buf) {
+                Ok(read) => {
+                    flow.touch();
+                    if read > 0 {
+                        self.send_payload(id, &buf[..read]);
+                    }
+                }
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        || error.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    let expired = flow
+                        .last
+                        .lock()
+                        .map_or(false, |last| last.elapsed() >= flow.idle);
+                    if expired {
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        self.remove(&id, &flow);
+    }
+
+    fn send_payload(&self, id: [u8; 16], payload: &[u8]) {
+        let frame = match self.version {
+            DatagramVersion::V2 => {
+                let mut frame = Vec::with_capacity(payload.len() + 17);
+                frame.extend_from_slice(payload);
+                frame.extend_from_slice(&id);
+                frame.push(0);
+                frame
+            }
+            DatagramVersion::V3 => {
+                ferrox_core::cloudflared::encode_datagram_v3_payload(&id, payload)
+            }
+        };
+        let _ = self.edge.send_datagram(&frame);
+    }
+
+    fn forward(&self, id: [u8; 16], payload: &[u8]) {
+        let flow = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&id)
+            .cloned();
+        let Some(flow) = flow else {
+            return;
+        };
+        flow.touch();
+        let _ = crate::proxy::cloudflared_udp_send(&flow.socket, flow.target, payload);
+    }
+
+    fn handle(&self, data: &[u8]) {
+        match self.version {
+            DatagramVersion::V2 => self.handle_v2(data),
+            DatagramVersion::V3 => self.handle_v3(data),
+        }
+    }
+
+    fn handle_v2(&self, data: &[u8]) {
+        if data.len() < 17 || data[data.len() - 1] != 0 {
+            return;
+        }
+        let mut id = [0u8; 16];
+        id.copy_from_slice(&data[data.len() - 17..data.len() - 1]);
+        self.forward(id, &data[..data.len() - 17]);
+    }
+
+    fn handle_v3(&self, data: &[u8]) {
+        use ferrox_core::cloudflared as wire;
+        let Some((&kind, body)) = data.split_first() else {
+            return;
+        };
+        match kind {
+            wire::DATAGRAM_V3_TYPE_REGISTRATION => {
+                if body.len() < 21 {
+                    return;
+                }
+                let flags = body[0];
+                let port = u16::from_be_bytes([body[1], body[2]]);
+                let idle_seconds = u16::from_be_bytes([body[3], body[4]]);
+                let mut id = [0u8; 16];
+                id.copy_from_slice(&body[5..21]);
+                let ipv6 = flags & wire::DATAGRAM_V3_FLAG_IPV6 != 0;
+                let addr_len = if ipv6 { 16 } else { 4 };
+                if body.len() < 21 + addr_len {
+                    let _ = self.edge.send_datagram(&wire::encode_datagram_v3_response(
+                        wire::DATAGRAM_V3_RESPONSE_ERROR_WITH_MESSAGE,
+                        &id,
+                        if ipv6 {
+                            "registration too short for IPv6"
+                        } else {
+                            "registration too short for IPv4"
+                        },
+                    ));
+                    return;
+                }
+                let ip = if ipv6 {
+                    let mut addr = [0u8; 16];
+                    addr.copy_from_slice(&body[21..37]);
+                    IpAddr::V6(std::net::Ipv6Addr::from(addr))
+                } else {
+                    let mut addr = [0u8; 4];
+                    addr.copy_from_slice(&body[21..25]);
+                    IpAddr::V4(std::net::Ipv4Addr::from(addr))
+                };
+                if ip.is_unspecified() || port == 0 {
+                    let _ = self.edge.send_datagram(&wire::encode_datagram_v3_response(
+                        wire::DATAGRAM_V3_RESPONSE_DESTINATION_UNREACHABLE,
+                        &id,
+                        "",
+                    ));
+                    return;
+                }
+                let idle = if idle_seconds == 0 {
+                    CLOUDFLARED_UDP_IDLE
+                } else {
+                    Duration::from_secs(u64::from(idle_seconds))
+                };
+                let response = match self.register(id, SocketAddr::new(ip, port), idle) {
+                    Ok(()) => wire::DATAGRAM_V3_RESPONSE_OK,
+                    Err(error) if error == "too many active flows" => {
+                        wire::DATAGRAM_V3_RESPONSE_TOO_MANY_ACTIVE_FLOWS
+                    }
+                    Err(_) => wire::DATAGRAM_V3_RESPONSE_UNABLE_TO_BIND_SOCKET,
+                };
+                let _ = self
+                    .edge
+                    .send_datagram(&wire::encode_datagram_v3_response(response, &id, ""));
+                if flags & wire::DATAGRAM_V3_FLAG_BUNDLE != 0 && body.len() > 21 + addr_len {
+                    self.forward(id, &body[21 + addr_len..]);
+                }
+            }
+            wire::DATAGRAM_V3_TYPE_PAYLOAD => {
+                if body.len() < 16 || body.len() > 16 + 1280 {
+                    return;
+                }
+                let mut id = [0u8; 16];
+                id.copy_from_slice(&body[..16]);
+                self.forward(id, &body[16..]);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1568,8 +1875,18 @@ fn run_quic_driver(
     label: &str,
 ) {
     let mut accepted = std::collections::HashSet::new();
+    let datagrams = Arc::new(QuicDatagrams::new(
+        Arc::clone(&edge),
+        out.clone(),
+        Arc::clone(&state),
+        Arc::clone(&halted),
+        config.datagram_version,
+    ));
     while !halted.load(Ordering::Relaxed) && !edge.is_closed() {
         let _ = edge.pump(Duration::from_millis(10));
+        for data in edge.take_datagrams() {
+            datagrams.handle(&data);
+        }
         let readable: Vec<u64> = edge
             .conn
             .lock()
@@ -1584,10 +1901,13 @@ fn run_quic_driver(
             let out = out.clone();
             let halted = Arc::clone(&halted);
             let label = label.to_owned();
+            let datagrams = Arc::clone(&datagrams);
             let spawned = std::thread::Builder::new()
                 .name(format!("ferrox-cloudflared-q{id}"))
                 .spawn(move || {
-                    handle_quic_incoming_stream(io, state, config, out, conn_index, halted, &label);
+                    handle_quic_incoming_stream(
+                        io, state, config, out, conn_index, halted, datagrams, &label,
+                    );
                 });
             if spawned.is_err() {
                 edge.shutdown_stream(id);
@@ -1604,6 +1924,7 @@ fn handle_quic_incoming_stream(
     out: Outbound,
     conn_index: u8,
     halted: Arc<AtomicBool>,
+    datagrams: Arc<QuicDatagrams>,
     label: &str,
 ) {
     use ferrox_core::cloudflared as wire;
@@ -1625,7 +1946,7 @@ fn handle_quic_incoming_stream(
         },
         Ok(wire::StreamType::Rpc) => {
             let _ = (conn_index, label);
-            handle_quic_rpc(io, &config, &state, &halted);
+            handle_quic_rpc(io, &config, &state, &halted, &datagrams);
         }
         Err(_) => {
             io.close_stream();
@@ -1633,25 +1954,97 @@ fn handle_quic_incoming_stream(
     }
 }
 
+fn parse_destination_ip(bytes: &[u8]) -> Option<IpAddr> {
+    match bytes.len() {
+        4 => {
+            let mut ip = [0u8; 4];
+            ip.copy_from_slice(bytes);
+            Some(IpAddr::V4(std::net::Ipv4Addr::from(ip)))
+        }
+        16 => {
+            let mut ip = [0u8; 16];
+            ip.copy_from_slice(bytes);
+            Some(IpAddr::V6(std::net::Ipv6Addr::from(ip)))
+        }
+        _ => None,
+    }
+}
+
 fn handle_quic_rpc(
     mut io: QuicTunnelIo,
-    config: &InboundConfig,
+    _config: &InboundConfig,
     state: &Arc<RuntimeState>,
     halted: &Arc<AtomicBool>,
+    datagrams: &Arc<QuicDatagrams>,
 ) {
     use ferrox_core::cloudflared as wire;
-    let _ = config.datagram_version;
     while !halted.load(Ordering::Relaxed) {
         let message = match wire::CapnpMessage::read(&mut io) {
             Ok(message) => message,
             Err(_) => break,
         };
+        match wire::decode_update_configuration_call(&message) {
+            Ok(Some(call)) => {
+                let last = state.apply_config(call.version, &call.config);
+                let reply = wire::encode_update_configuration_return(call.question_id, last, "");
+                if io.write_all(&reply).is_err() {
+                    break;
+                }
+                continue;
+            }
+            Ok(None) => {}
+            Err(_) => {}
+        }
+        match wire::decode_session_manager_call(&message) {
+            Ok(Some(wire::SessionManagerCall::Register {
+                question_id,
+                session_id,
+                dst_ip,
+                dst_port,
+                close_after_idle_hint,
+            })) => {
+                let error = if dst_ip.is_empty() {
+                    Some("missing destination IP".to_owned())
+                } else if let Some(ip) = parse_destination_ip(&dst_ip) {
+                    let idle = if close_after_idle_hint > 0 {
+                        Duration::from_nanos(u64::try_from(close_after_idle_hint).unwrap_or(0))
+                    } else {
+                        CLOUDFLARED_UDP_IDLE
+                    };
+                    datagrams
+                        .register(session_id, SocketAddr::new(ip, dst_port), idle)
+                        .err()
+                } else {
+                    Some("invalid destination IP".to_owned())
+                };
+                let reply = wire::encode_register_udp_session_return(
+                    question_id,
+                    error.as_deref().unwrap_or(""),
+                );
+                if io.write_all(&reply).is_err() {
+                    break;
+                }
+                continue;
+            }
+            Ok(Some(wire::SessionManagerCall::Unregister {
+                question_id,
+                session_id,
+            })) => {
+                datagrams.unregister(&session_id);
+                let reply = wire::encode_void_return(question_id);
+                if io.write_all(&reply).is_err() {
+                    break;
+                }
+                continue;
+            }
+            Ok(None) => {}
+            Err(_) => {}
+        }
         if let Ok(wire::RpcMessage::Abort(abort)) = wire::decode_rpc_message(&message) {
             let _ = abort.reason;
             break;
         }
     }
-    let _ = state;
     io.finish();
 }
 

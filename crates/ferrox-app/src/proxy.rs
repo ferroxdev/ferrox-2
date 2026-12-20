@@ -12870,6 +12870,61 @@ fn dns_udp_with(
     Some(payload.to_vec())
 }
 
+/// A loopback SOCKS UDP lane backed by the route's outbound for cloudflared datagram flows.
+pub(crate) fn cloudflared_udp_lane(
+    out: &Outbound,
+    idle: Duration,
+) -> Option<(UdpSocket, Arc<AtomicBool>)> {
+    if !udp_lane_supported(out) || matches!(out, Outbound::Block(_)) {
+        return None;
+    }
+    let lane = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).ok()?;
+    let lane_addr = lane.local_addr().ok()?;
+    let _ = lane.set_read_timeout(Some(UDP_POLL));
+    let client = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).ok()?;
+    client.connect(lane_addr).ok()?;
+    let _ = client.set_read_timeout(Some(idle));
+    let _ = client.set_write_timeout(Some(idle));
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
+    let thread_out = out.clone();
+    thread::Builder::new()
+        .name("ferrox-cloudflared-udp".to_owned())
+        .spawn(move || {
+            serve_udp_lane(&lane, &thread_out, None, None, Some(&thread_stop));
+        })
+        .ok()?;
+    Some((client, stop))
+}
+
+pub(crate) fn cloudflared_udp_send(
+    socket: &UdpSocket,
+    target: SocketAddr,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    let mut framed = Vec::with_capacity(32 + payload.len());
+    let (head, body) = socks_udp_parts(&mut framed, &target, payload);
+    send_two(socket, head, body).map(|_| ())
+}
+
+pub(crate) fn cloudflared_udp_recv(socket: &UdpSocket, buf: &mut [u8]) -> std::io::Result<usize> {
+    let read = socket.recv(buf)?;
+    let (start, len) = match parse_socks_udp(&buf[..read]) {
+        Some((_, payload)) => (
+            payload.as_ptr() as usize - buf.as_ptr() as usize,
+            payload.len(),
+        ),
+        None => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "cloudflared UDP frame",
+            ));
+        }
+    };
+    buf.copy_within(start..start + len, 0);
+    Ok(len)
+}
+
 pub(crate) fn resolve_endpoint(host: &str, port: u16) -> Option<SocketAddr> {
     resolve_name(host, port, false)
 }
