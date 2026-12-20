@@ -58,6 +58,7 @@ struct Bridge {
     read_start: usize,
     read_closed: bool,
     local_closed: bool,
+    prime: bool,
     failed: bool,
     done: bool,
 }
@@ -73,6 +74,7 @@ impl Bridge {
             read_start: 0,
             read_closed: false,
             local_closed: false,
+            prime: true,
             failed: false,
             done: false,
         }
@@ -437,6 +439,40 @@ fn pump_conn(conn: &mut Conn) {
             engine.reset_stream(id);
             continue;
         }
+        if bridge.pending_write_len() < WRITE_BACKLOG {
+            for _ in 0..4 {
+                if bridge.pending_write_len() >= WRITE_BACKLOG {
+                    break;
+                }
+                match engine.read_stream(id, &mut bridge.buf) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        bridge.pending_write.extend_from_slice(&bridge.buf[..count]);
+                        if count < bridge.buf.len() {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        bridge.failed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        let wrote = if bridge.pending_write_len() > 0 {
+            flush_writes(bridge)
+        } else {
+            false
+        };
+        if bridge.failed {
+            bridge.clear_pending();
+            engine.reset_stream(id);
+            continue;
+        }
+        if bridge.prime && wrote {
+            bridge.prime = false;
+            wait_origin(&bridge.stream);
+        }
         if !bridge.read_closed && bridge.pending_read_len() == 0 {
             while engine.stream_send_buffered(id) + bridge.buf.len() <= STREAM_QUEUE_ROOM {
                 match bridge.stream.read(&mut bridge.buf) {
@@ -488,34 +524,6 @@ fn pump_conn(conn: &mut Conn) {
             engine.reset_stream(id);
             continue;
         }
-        if bridge.pending_write_len() < WRITE_BACKLOG {
-            for _ in 0..4 {
-                if bridge.pending_write_len() >= WRITE_BACKLOG {
-                    break;
-                }
-                match engine.read_stream(id, &mut bridge.buf) {
-                    Ok(0) => break,
-                    Ok(count) => {
-                        bridge.pending_write.extend_from_slice(&bridge.buf[..count]);
-                        if count < bridge.buf.len() {
-                            break;
-                        }
-                    }
-                    Err(_) => {
-                        bridge.failed = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if bridge.pending_write_len() > 0 {
-            flush_writes(bridge);
-        }
-        if bridge.failed {
-            bridge.clear_pending();
-            engine.reset_stream(id);
-            continue;
-        }
         if engine.stream_eof(id) && bridge.pending_write_len() == 0 && !bridge.local_closed {
             let _ = bridge.stream.shutdown(Shutdown::Write);
             bridge.local_closed = true;
@@ -532,25 +540,51 @@ fn pump_conn(conn: &mut Conn) {
     bridges.retain(|_, bridge| !bridge.failed && !bridge.done);
 }
 
-fn flush_writes(bridge: &mut Bridge) {
+fn flush_writes(bridge: &mut Bridge) -> bool {
+    let mut wrote = false;
     while bridge.pending_write_len() > 0 {
         let data = &bridge.pending_write[bridge.write_start..];
         match bridge.stream.write(data) {
             Ok(0) => {
                 bridge.failed = true;
-                return;
+                return wrote;
             }
             Ok(count) => {
+                wrote = true;
                 bridge.write_start += count;
                 bridge.compact_write();
             }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return wrote,
             Err(_) => {
                 bridge.failed = true;
-                return;
+                return wrote;
             }
         }
     }
+    wrote
+}
+
+#[cfg(unix)]
+fn wait_origin(stream: &Connection) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut row = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: `row` is one valid pollfd for the duration of the call.
+        let ready = unsafe { libc::poll(&mut row, 1, 1) };
+        if ready < 0 && std::io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return ready > 0;
+    }
+}
+
+#[cfg(not(unix))]
+fn wait_origin(_stream: &Connection) -> bool {
+    false
 }
 
 fn server_config(entry: ferrox_core::tls::CertEntry) -> Res<Arc<rustls::ServerConfig>> {
