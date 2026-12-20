@@ -678,7 +678,7 @@ impl Engine {
                 frames.push(0x1e);
                 self.send_handshake_done = false;
             }
-            let mut data_sent = false;
+            let mut data_sent = self.ready && self.append_crypto(ONE_RTT, &mut frames, max_plain);
             if self.ready {
                 if self.append_stream(&mut frames, max_plain) {
                     data_sent = true;
@@ -755,6 +755,26 @@ impl Engine {
                 self.path_response = Some(token);
             }
         }
+    }
+
+    fn append_crypto(&mut self, space: usize, frames: &mut Vec<u8>, max_plain: usize) -> bool {
+        if self.crypto_send[space].is_empty() {
+            return false;
+        }
+        let remaining = max_plain.saturating_sub(frames.len());
+        let room = remaining.saturating_sub(24);
+        let take = room.min(self.crypto_send[space].len());
+        if take == 0 {
+            return false;
+        }
+        let offset = self.crypto_offset[space];
+        frames.push(0x06);
+        put_varint(frames, offset);
+        put_varint(frames, take as u64);
+        frames.extend_from_slice(&self.crypto_send[space][..take]);
+        self.crypto_send[space].drain(..take);
+        self.crypto_offset[space] += take as u64;
+        true
     }
 
     fn append_stream(&mut self, frames: &mut Vec<u8>, max_plain: usize) -> bool {
