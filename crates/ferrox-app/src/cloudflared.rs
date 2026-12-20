@@ -1664,7 +1664,7 @@ impl QuicDatagrams {
         let _ = crate::proxy::cloudflared_udp_send(&flow.socket, flow.target, payload);
     }
 
-    fn handle(&self, data: &[u8]) {
+    fn handle(self: &Arc<Self>, data: &[u8]) {
         match self.version {
             DatagramVersion::V2 => self.handle_v2(data),
             DatagramVersion::V3 => self.handle_v3(data),
@@ -1680,7 +1680,7 @@ impl QuicDatagrams {
         self.forward(id, &data[..data.len() - 17]);
     }
 
-    fn handle_v3(&self, data: &[u8]) {
+    fn handle_v3(self: &Arc<Self>, data: &[u8]) {
         use ferrox_core::cloudflared as wire;
         let Some((&kind, body)) = data.split_first() else {
             return;
@@ -1731,13 +1731,14 @@ impl QuicDatagrams {
                 } else {
                     Duration::from_secs(u64::from(idle_seconds))
                 };
-                let response = match self.register(id, SocketAddr::new(ip, port), idle) {
-                    Ok(()) => wire::DATAGRAM_V3_RESPONSE_OK,
-                    Err(error) if error == "too many active flows" => {
-                        wire::DATAGRAM_V3_RESPONSE_TOO_MANY_ACTIVE_FLOWS
-                    }
-                    Err(_) => wire::DATAGRAM_V3_RESPONSE_UNABLE_TO_BIND_SOCKET,
-                };
+                let response =
+                    match QuicDatagrams::register(self, id, SocketAddr::new(ip, port), idle) {
+                        Ok(()) => wire::DATAGRAM_V3_RESPONSE_OK,
+                        Err(error) if error == "too many active flows" => {
+                            wire::DATAGRAM_V3_RESPONSE_TOO_MANY_ACTIVE_FLOWS
+                        }
+                        Err(_) => wire::DATAGRAM_V3_RESPONSE_UNABLE_TO_BIND_SOCKET,
+                    };
                 let _ = self
                     .edge
                     .send_datagram(&wire::encode_datagram_v3_response(response, &id, ""));
@@ -1885,7 +1886,7 @@ fn run_quic_driver(
     while !halted.load(Ordering::Relaxed) && !edge.is_closed() {
         let _ = edge.pump(Duration::from_millis(10));
         for data in edge.take_datagrams() {
-            datagrams.handle(&data);
+            QuicDatagrams::handle(&datagrams, &data);
         }
         let readable: Vec<u64> = edge
             .conn
@@ -2011,9 +2012,13 @@ fn handle_quic_rpc(
                     } else {
                         CLOUDFLARED_UDP_IDLE
                     };
-                    datagrams
-                        .register(session_id, SocketAddr::new(ip, dst_port), idle)
-                        .err()
+                    QuicDatagrams::register(
+                        datagrams,
+                        session_id,
+                        SocketAddr::new(ip, dst_port),
+                        idle,
+                    )
+                    .err()
                 } else {
                     Some("invalid destination IP".to_owned())
                 };
@@ -3086,8 +3091,20 @@ fn dial_origin_io(
         {
             let stream = std::os::unix::net::UnixStream::connect(&service.unix_path)
                 .map_err(|error| format!("dial unix origin: {error}"))?;
-            if tls {
-                return Err("unix TLS origin is not supported yet".to_owned());
+            if tls || matches!(service.kind, ServiceKind::UnixTls) {
+                let conn = crate::conn::Connection::from(stream);
+                let config = origin_tls_config(origin, &service.host, &meta.host)?;
+                let mut session = ferrox_core::tls::connect(&config, conn)
+                    .map_err(|error| format!("origin TLS: {error:?}"))?;
+                session
+                    .handshake()
+                    .map_err(|error| format!("origin TLS handshake: {error:?}"))?;
+                let (reader, writer) = crate::proxy::tls_client_halves(session)
+                    .ok_or_else(|| "split origin TLS".to_owned())?;
+                return Ok(OriginIo {
+                    reader,
+                    writer: Box::new(FrameWriter(writer)),
+                });
             }
             let writer = stream
                 .try_clone()
