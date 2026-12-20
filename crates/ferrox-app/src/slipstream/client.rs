@@ -160,8 +160,14 @@ impl SlipstreamClient {
         if !self.engine.is_ready() {
             return Err("slipstream: session is not ready".to_owned());
         }
+        let peer_stream_dest = self.engine.peer_stream_dest();
+        if peer_stream_dest {
+            if dest.is_empty() || dest.contains('\0') || dest.len() > 1024 {
+                return Err("slipstream: invalid stream destination".to_owned());
+            }
+        }
         let id = self.engine.open_stream()?;
-        if self.engine.peer_stream_dest() && !dest.is_empty() {
+        if peer_stream_dest {
             let mut prefix = Vec::with_capacity(dest.len() + 3);
             put_varint(&mut prefix, dest.len() as u64);
             prefix.extend_from_slice(dest.as_bytes());

@@ -573,13 +573,21 @@ impl Engine {
 
     pub(super) fn reset_stream(&mut self, id: u64) {
         if let Some(stream) = self.streams.get_mut(&id) {
+            self.send_ready.remove(&id);
+            if stream.reset {
+                return;
+            }
             stream.send = Vec::new();
             stream.send_start = 0;
             stream.recv = Vec::new();
             stream.recv_start = 0;
             stream.recv_map.clear();
             stream.fin_queued = false;
+            stream.fin_sent = true;
             stream.write_closed = true;
+            stream.fin_at = None;
+            stream.eof = true;
+            stream.reset = true;
             self.controls.push_back(Control::ResetStream(id, 0));
             self.controls.push_back(Control::StopSending(id, 0));
         }
@@ -1372,19 +1380,36 @@ impl Engine {
             if id / 4 >= MAX_STREAMS {
                 return Err("slipstream: stream limit violated".to_owned());
             }
+            if end > WINDOW {
+                return Err("slipstream: stream flow control violated".to_owned());
+            }
+            if self.local_received + end > self.local_data_limit {
+                return Err("slipstream: connection flow control violated".to_owned());
+            }
             let send_limit = self.peer_bidi_local;
-            self.streams.insert(id, Stream::new(send_limit));
+            let mut stream = Stream::new(send_limit);
+            stream.recv_max = end;
+            if fin {
+                stream.fin_at = Some(end);
+            }
+            if !data.is_empty() {
+                stream_feed(&mut stream, offset, data);
+            }
+            stream.finish_check();
+            self.streams.insert(id, stream);
             self.new_streams.push(id);
+            self.local_received += end;
+            return Ok(());
         }
-        let mut added = 0u64;
+        let added;
         {
             let stream = self.streams.get_mut(&id).expect("stream inserted");
             if end > stream.local_limit {
                 return Err("slipstream: stream flow control violated".to_owned());
             }
-            if end > stream.recv_max {
-                added = end - stream.recv_max;
-                stream.recv_max = end;
+            added = end.saturating_sub(stream.recv_max);
+            if self.local_received + added > self.local_data_limit {
+                return Err("slipstream: connection flow control violated".to_owned());
             }
             if fin {
                 match stream.fin_at {
@@ -1394,11 +1419,13 @@ impl Engine {
                     _ => stream.fin_at = Some(end),
                 }
             }
+            stream.recv_max = stream.recv_max.max(end);
             if !data.is_empty() {
                 if offset < stream.read_offset {
                     let skip = usize::try_from(stream.read_offset - offset).unwrap_or(usize::MAX);
                     if skip >= data.len() {
                         stream.finish_check();
+                        self.local_received += added;
                         return Ok(());
                     }
                     stream_feed(stream, stream.read_offset, &data[skip..]);
@@ -1408,12 +1435,7 @@ impl Engine {
             }
             stream.finish_check();
         }
-        if added > 0 {
-            if self.local_received + added > self.local_data_limit {
-                return Err("slipstream: connection flow control violated".to_owned());
-            }
-            self.local_received += added;
-        }
+        self.local_received += added;
         Ok(())
     }
 }

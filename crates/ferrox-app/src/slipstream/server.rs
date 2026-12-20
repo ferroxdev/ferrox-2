@@ -244,6 +244,7 @@ impl SlipstreamServer {
         };
         let target = self.target.clone();
         let dial = Arc::clone(&self.dial);
+        let mut fatal = false;
         let packet = if let Some(conn) = self.conns.get_mut(index).and_then(Option::as_mut) {
             conn.last_seen = Instant::now();
             if conn
@@ -254,40 +255,46 @@ impl SlipstreamServer {
                 conn.pending.clear();
                 conn.bridges.clear();
                 conn.waiting.clear();
-            }
-            let fresh = conn.engine.take_new_streams();
-            if !fresh.is_empty() {
-                let dynamic = conn.engine.peer_stream_dest();
-                for id in fresh {
-                    if dynamic {
-                        conn.waiting.insert(id, PendingStream { buf: Vec::new() });
-                        continue;
-                    }
-                    let stream =
-                        dial(&target).filter(|stream| stream.set_nonblocking(true).is_ok());
-                    match stream {
-                        Some(stream) => {
-                            conn.bridges.insert(id, Bridge::new(stream));
+                fatal = true;
+                None
+            } else {
+                let fresh = conn.engine.take_new_streams();
+                if !fresh.is_empty() {
+                    let dynamic = conn.engine.peer_stream_dest();
+                    for id in fresh {
+                        if dynamic {
+                            conn.waiting.insert(id, PendingStream { buf: Vec::new() });
+                            continue;
                         }
-                        None => conn.engine.reset_stream(id),
+                        let stream =
+                            dial(&target).filter(|stream| stream.set_nonblocking(true).is_ok());
+                        match stream {
+                            Some(stream) => {
+                                conn.bridges.insert(id, Bridge::new(stream));
+                            }
+                            None => conn.engine.reset_stream(id),
+                        }
                     }
                 }
+                pump_conn(conn, &dial);
+                if conn.pending.is_empty() {
+                    let packets = if conn.engine.is_ready() {
+                        let capacity = dns::response_capacity(query.question.len(), 1232);
+                        conn.engine.set_send_limit(capacity);
+                        conn.engine.flush_one(Instant::now())
+                    } else {
+                        conn.engine.flush(Instant::now())
+                    };
+                    enqueue_packets(&mut conn.pending, packets.unwrap_or_default());
+                }
+                conn.pending.pop_front()
             }
-            pump_conn(conn, &dial);
-            if conn.pending.is_empty() {
-                let packets = if conn.engine.is_ready() {
-                    let capacity = dns::response_capacity(query.question.len(), 1232);
-                    conn.engine.set_send_limit(capacity);
-                    conn.engine.flush_one(Instant::now())
-                } else {
-                    conn.engine.flush(Instant::now())
-                };
-                enqueue_packets(&mut conn.pending, packets.unwrap_or_default());
-            }
-            conn.pending.pop_front()
         } else {
             None
         };
+        if fatal {
+            self.drop_conn(index);
+        }
         self.respond(address, &query, packet.as_deref());
         Ok(())
     }
@@ -454,7 +461,12 @@ fn pump_conn(conn: &mut Conn, dial: &SlipstreamDial) {
                     }
                 }
                 match engine.read_stream(id, &mut scratch) {
-                    Ok(0) => break,
+                    Ok(0) => {
+                        if engine.stream_eof(id) {
+                            failed = true;
+                        }
+                        break;
+                    }
                     Ok(count) => {
                         pending.buf.extend_from_slice(&scratch[..count]);
                         if pending.buf.len() > 4096 {
@@ -741,4 +753,30 @@ fn server_config(entry: ferrox_core::tls::CertEntry) -> Res<Arc<rustls::ServerCo
 
 fn io_string(error: io::Error) -> String {
     format!("slipstream: {error}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_stream_dest;
+
+    #[test]
+    fn stream_destination_prefix_roundtrips() {
+        let mut buf = vec![3];
+        buf.extend_from_slice(b"a:1");
+        assert_eq!(parse_stream_dest(&buf), Ok(Some((4, "a:1".to_owned()))));
+        assert_eq!(parse_stream_dest(&buf[..3]), Ok(None));
+
+        let name = "x".repeat(200);
+        let mut wide = vec![0x40, 200];
+        wide.extend_from_slice(name.as_bytes());
+        assert_eq!(parse_stream_dest(&wide), Ok(Some((202, name))));
+    }
+
+    #[test]
+    fn stream_destination_prefix_rejects_bad_frames() {
+        assert_eq!(parse_stream_dest(&[0]), Err(()));
+        assert_eq!(parse_stream_dest(&[1, b'\0']), Err(()));
+        assert_eq!(parse_stream_dest(&[1, 0xff]), Err(()));
+        assert_eq!(parse_stream_dest(&[0x44, 0x01]), Err(()));
+    }
 }
