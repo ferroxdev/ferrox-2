@@ -1439,6 +1439,18 @@ impl Write for QuicTunnelIo {
     }
 }
 
+impl crate::proxy::FrameWrite for QuicTunnelIo {
+    fn write_slices(&mut self, parts: &[&[u8]]) -> bool {
+        parts
+            .iter()
+            .all(|part| self.edge.write_stream(self.id, part, false))
+    }
+
+    fn shutdown_both(&mut self) {
+        self.close_stream();
+    }
+}
+
 fn write_connect_response(
     io: &mut QuicTunnelIo,
     error: Option<&str>,
@@ -1766,53 +1778,94 @@ fn handle_quic_request(
         return;
     };
     let is_websocket_request = connection_type == wire::ConnectionType::WebSocket;
-    if service.kind == ServiceKind::Stream
-        || service.kind == ServiceKind::Bastion
-        || service.kind == ServiceKind::SocksProxy
-    {
+    if matches!(
+        service.kind,
+        ServiceKind::Stream | ServiceKind::Bastion | ServiceKind::SocksProxy
+    ) {
         if !is_websocket_request {
-            let _ = write_connect_response(
-                &mut io,
-                Some("stream service requires websocket request type"),
-                None,
-                &[],
-            );
+            let message = match service.kind {
+                ServiceKind::Stream => "stream service requires websocket request type",
+                ServiceKind::Bastion => "bastion service requires websocket request type",
+                _ => "socks-proxy service requires websocket request type",
+            };
+            let _ = write_connect_response(&mut io, Some(message), None, &[]);
             io.finish();
             return;
         }
-        if service.kind == ServiceKind::Bastion || service.kind == ServiceKind::SocksProxy {
-            let _ = write_connect_response(&mut io, Some("special websocket service"), None, &[]);
-            io.finish();
-            return;
-        }
-        if !service.stream_has_port {
-            let _ = write_connect_response(&mut io, Some("missing port in address"), None, &[]);
-            io.finish();
-            return;
-        }
-        let target = service.destination();
-        let timeout = service.origin_request.connect_timeout;
-        let Some(connect) = crate::proxy::probe_stream(&out, &target, timeout) else {
-            let _ = write_connect_response(&mut io, Some("dial stream origin"), None, &[]);
-            io.finish();
-            return;
+        let target = match service.kind {
+            ServiceKind::Stream => {
+                if !service.stream_has_port {
+                    let _ =
+                        write_connect_response(&mut io, Some("missing port in address"), None, &[]);
+                    io.finish();
+                    return;
+                }
+                Some(service.destination())
+            }
+            ServiceKind::Bastion => {
+                let Some(destination) = bastion_destination(&meta) else {
+                    let _ = write_connect_response(
+                        &mut io,
+                        Some("missing Cf-Access-Jump-Destination header"),
+                        None,
+                        &[],
+                    );
+                    io.finish();
+                    return;
+                };
+                let Some(target) = parse_host_port(&destination) else {
+                    let _ = write_connect_response(
+                        &mut io,
+                        Some("invalid bastion destination"),
+                        None,
+                        &[],
+                    );
+                    io.finish();
+                    return;
+                };
+                Some(target)
+            }
+            _ => None,
+        };
+        let origin = if let Some(target) = target {
+            let timeout = service.origin_request.connect_timeout;
+            let Some(connect) = crate::proxy::probe_stream(&out, &target, timeout) else {
+                let _ = write_connect_response(&mut io, Some("dial stream origin"), None, &[]);
+                io.finish();
+                return;
+            };
+            let Ok(writer) = connect.try_clone() else {
+                io.finish();
+                return;
+            };
+            Some(OriginIo {
+                reader: Box::new(connect),
+                writer: Box::new(writer),
+            })
+        } else {
+            None
         };
         let headers = websocket_response_headers(&meta);
         if !write_connect_response(&mut io, None, Some(101), &headers) {
             io.close_stream();
             return;
         }
-        let Ok(writer) = connect.try_clone() else {
-            io.finish();
-            return;
+        let finish_io = io.clone();
+        let (ws_reader, ws_writer) =
+            crate::ws::split_halves(io.clone(), io, Vec::new(), Vec::new(), 0, false);
+        let finish = move || {
+            let mut finisher = finish_io;
+            finisher.finish();
         };
-        relay_quic_io(
-            io,
-            OriginIo {
-                reader: Box::new(connect),
-                writer: Box::new(writer),
-            },
-        );
+        if let Some(origin) = origin {
+            if is_socks_proxy_type(&service.origin_request.proxy_type) {
+                relay_fixed_socks(ws_reader, ws_writer, origin, finish);
+            } else {
+                relay_websocket(ws_reader, ws_writer, origin, finish);
+            }
+        } else {
+            relay_dynamic_socks(ws_reader, ws_writer, out, finish);
+        }
         return;
     }
     handle_quic_http_origin(io, meta, service, origin_url, out, is_websocket_request);
@@ -1840,6 +1893,227 @@ fn relay_quic_io(io: QuicTunnelIo, io_origin: OriginIo) {
     }
     down_writer.finish();
     let _ = upstream.join();
+}
+
+struct H2FrameWrite(H2StreamOut);
+
+impl Write for H2FrameWrite {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if h2_write_all(&self.0, buf) {
+            Ok(buf.len())
+        } else {
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl crate::proxy::FrameWrite for H2FrameWrite {
+    fn write_slices(&mut self, parts: &[&[u8]]) -> bool {
+        parts.iter().all(|part| h2_write_all(&self.0, part))
+    }
+
+    fn shutdown_both(&mut self) {
+        self.0.end();
+    }
+}
+
+fn is_socks_proxy_type(proxy_type: &str) -> bool {
+    let lower = proxy_type.trim().to_ascii_lowercase();
+    lower == "socks" || lower == "socks5"
+}
+
+fn read_socks_u8(reader: &mut dyn Read) -> Result<u8, String> {
+    let mut byte = [0u8; 1];
+    reader
+        .read_exact(&mut byte)
+        .map_err(|error| format!("read socks handshake: {error}"))?;
+    Ok(byte[0])
+}
+
+fn read_socks_u16(reader: &mut dyn Read) -> Result<u16, String> {
+    let mut bytes = [0u8; 2];
+    reader
+        .read_exact(&mut bytes)
+        .map_err(|error| format!("read socks port: {error}"))?;
+    Ok(u16::from_be_bytes(bytes))
+}
+
+fn write_socks_reply(writer: &mut dyn Write, code: u8) -> Result<(), String> {
+    writer
+        .write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0])
+        .map_err(|error| format!("write socks reply: {error}"))
+}
+
+fn socks_handshake(reader: &mut dyn Read, writer: &mut dyn Write) -> Result<String, String> {
+    if read_socks_u8(reader)? != 5 {
+        return Err("unsupported SOCKS version".to_owned());
+    }
+    let count = read_socks_u8(reader)?;
+    let mut methods = vec![0u8; usize::from(count)];
+    reader
+        .read_exact(&mut methods)
+        .map_err(|error| format!("read socks methods: {error}"))?;
+    if !methods.contains(&0) {
+        writer
+            .write_all(&[5, 255])
+            .map_err(|error| format!("write socks auth reply: {error}"))?;
+        return Err("unknown authentication type".to_owned());
+    }
+    writer
+        .write_all(&[5, 0])
+        .map_err(|error| format!("write socks auth reply: {error}"))?;
+    let mut request = [0u8; 4];
+    reader
+        .read_exact(&mut request)
+        .map_err(|error| format!("read socks request: {error}"))?;
+    if request[0] != 5 {
+        return Err("unsupported SOCKS request version".to_owned());
+    }
+    if request[1] != 1 {
+        write_socks_reply(writer, 7)?;
+        return Err("unsupported SOCKS command".to_owned());
+    }
+    let host = match request[3] {
+        1 => {
+            let mut addr = [0u8; 4];
+            reader
+                .read_exact(&mut addr)
+                .map_err(|error| format!("read socks IPv4: {error}"))?;
+            IpAddr::V4(std::net::Ipv4Addr::from(addr)).to_string()
+        }
+        3 => {
+            let length = read_socks_u8(reader)?;
+            let mut host = vec![0u8; usize::from(length)];
+            reader
+                .read_exact(&mut host)
+                .map_err(|error| format!("read socks host: {error}"))?;
+            String::from_utf8_lossy(&host).into_owned()
+        }
+        4 => {
+            let mut addr = [0u8; 16];
+            reader
+                .read_exact(&mut addr)
+                .map_err(|error| format!("read socks IPv6: {error}"))?;
+            IpAddr::V6(std::net::Ipv6Addr::from(addr)).to_string()
+        }
+        _ => return Err("unsupported SOCKS address type".to_owned()),
+    };
+    let port = read_socks_u16(reader)?;
+    if host.contains(':') {
+        Ok(format!("[{host}]:{port}"))
+    } else {
+        Ok(format!("{host}:{port}"))
+    }
+}
+
+fn relay_websocket<R, F>(
+    ws_reader: crate::ws::WsReader<R>,
+    mut ws_writer: crate::ws::WsWriter,
+    io: OriginIo,
+    finish: F,
+) where
+    R: Read + Send + 'static,
+    F: FnOnce() + Send + 'static,
+{
+    let mut down_reader = io.reader;
+    let mut up_writer = io.writer;
+    let mut up_reader = ws_reader;
+    let upstream = std::thread::spawn(move || {
+        let _ = copy_reader_writer(&mut up_reader, &mut *up_writer);
+    });
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        let read = match down_reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        if ws_writer.write_all(&buf[..read]).is_err() {
+            break;
+        }
+    }
+    ws_writer.close();
+    finish();
+    let _ = upstream.join();
+}
+
+fn relay_fixed_socks<R, F>(
+    mut ws_reader: crate::ws::WsReader<R>,
+    mut ws_writer: crate::ws::WsWriter,
+    io: OriginIo,
+    finish: F,
+) where
+    R: Read + Send + 'static,
+    F: FnOnce() + Send + 'static,
+{
+    if socks_handshake(&mut ws_reader, &mut ws_writer).is_err() {
+        ws_writer.close();
+        finish();
+        return;
+    }
+    if write_socks_reply(&mut ws_writer, 0).is_err() {
+        ws_writer.close();
+        finish();
+        return;
+    }
+    relay_websocket(ws_reader, ws_writer, io, finish);
+}
+
+fn relay_dynamic_socks<R, F>(
+    mut ws_reader: crate::ws::WsReader<R>,
+    mut ws_writer: crate::ws::WsWriter,
+    outbound: Outbound,
+    finish: F,
+) where
+    R: Read + Send + 'static,
+    F: FnOnce() + Send + 'static,
+{
+    let destination = match socks_handshake(&mut ws_reader, &mut ws_writer) {
+        Ok(destination) => destination,
+        Err(_) => {
+            ws_writer.close();
+            finish();
+            return;
+        }
+    };
+    let Some(target) = parse_host_port(&destination) else {
+        let _ = write_socks_reply(&mut ws_writer, 4);
+        ws_writer.close();
+        finish();
+        return;
+    };
+    let Some(connect) = crate::proxy::probe_stream(&outbound, &target, DEFAULT_CONNECT_TIMEOUT)
+    else {
+        let _ = write_socks_reply(&mut ws_writer, 4);
+        ws_writer.close();
+        finish();
+        return;
+    };
+    let Ok(writer) = connect.try_clone() else {
+        let _ = write_socks_reply(&mut ws_writer, 4);
+        ws_writer.close();
+        finish();
+        return;
+    };
+    if write_socks_reply(&mut ws_writer, 0).is_err() {
+        ws_writer.close();
+        finish();
+        return;
+    }
+    relay_websocket(
+        ws_reader,
+        ws_writer,
+        OriginIo {
+            reader: Box::new(connect),
+            writer: Box::new(writer),
+        },
+        finish,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2181,6 +2455,22 @@ fn run_tunnel_rpc<T: Read + Write>(
         };
         if let Ok(wire::RpcMessage::Abort(abort)) = wire::decode_rpc_message(&message) {
             return Err(abort.reason);
+        }
+    }
+    if halted.load(Ordering::Relaxed) {
+        io.write_all(&wire::encode_unregister_call(
+            1,
+            wire::CallTarget::ImportedCap(0),
+        ))
+        .map_err(|error| error.to_string())?;
+        io.write_all(&wire::encode_finish(1, true))
+            .map_err(|error| error.to_string())?;
+        while let Ok(message) = wire::CapnpMessage::read(&mut io) {
+            match wire::decode_rpc_message(&message) {
+                Ok(wire::RpcMessage::Return(ret)) if ret.answer_id == 1 => break,
+                Ok(wire::RpcMessage::Abort(_)) => break,
+                _ => {}
+            }
         }
     }
     Ok(())
@@ -2922,6 +3212,22 @@ fn handle_http_origin_h2(
     h2_out.end();
 }
 
+fn bastion_destination(meta: &RequestMeta) -> Option<String> {
+    let raw = meta.header("Cf-Access-Jump-Destination")?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let value = match ParsedUrl::parse(raw) {
+        Some(parsed) if !parsed.authority().is_empty() => parsed.authority().to_owned(),
+        _ => raw.to_owned(),
+    };
+    value
+        .split('/')
+        .next()
+        .filter(|host| !host.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 fn parse_host_port(destination: &str) -> Option<Destination> {
     if let Ok(ip) = destination.parse::<IpAddr>() {
         return Some(Destination::Address(SocketAddr::new(ip, 0)));
@@ -3046,51 +3352,81 @@ fn handle_h2_stream(
         out.end();
         return;
     };
-    if service.kind == ServiceKind::Stream || service.kind == ServiceKind::Bastion {
+    if matches!(
+        service.kind,
+        ServiceKind::Stream | ServiceKind::Bastion | ServiceKind::SocksProxy
+    ) {
         if connection_type != ferrox_core::cloudflared::ConnectionType::WebSocket {
             h2_respond_error(&conn, sid, false);
             out.end();
             return;
         }
-        if service.kind == ServiceKind::Bastion {
-            h2_respond_error(&conn, sid, false);
-            out.end();
-            return;
-        }
-        if !service.stream_has_port {
-            h2_respond_error(&conn, sid, false);
-            out.end();
-            return;
-        }
-        let target = service.destination();
-        let timeout = service.origin_request.connect_timeout;
-        let Some(connect) = crate::proxy::probe_stream(&outbound, &target, timeout) else {
-            h2_respond_error(&conn, sid, false);
-            out.end();
-            return;
+        let target = match service.kind {
+            ServiceKind::Stream => {
+                if !service.stream_has_port {
+                    h2_respond_error(&conn, sid, false);
+                    out.end();
+                    return;
+                }
+                Some(service.destination())
+            }
+            ServiceKind::Bastion => {
+                let Some(destination) = bastion_destination(&meta) else {
+                    h2_respond_error(&conn, sid, false);
+                    out.end();
+                    return;
+                };
+                let Some(target) = parse_host_port(&destination) else {
+                    h2_respond_error(&conn, sid, false);
+                    out.end();
+                    return;
+                };
+                Some(target)
+            }
+            _ => None,
+        };
+        let origin = if let Some(target) = target {
+            let timeout = service.origin_request.connect_timeout;
+            let Some(connect) = crate::proxy::probe_stream(&outbound, &target, timeout) else {
+                h2_respond_error(&conn, sid, false);
+                out.end();
+                return;
+            };
+            let Ok(writer) = connect.try_clone() else {
+                out.end();
+                return;
+            };
+            Some(OriginIo {
+                reader: Box::new(connect),
+                writer: Box::new(writer),
+            })
+        } else {
+            None
         };
         let headers = websocket_response_headers(&meta);
         if !h2_respond(&conn, sid, 101, &headers) {
             out.end();
             return;
         }
-        let Ok(writer) = connect.try_clone() else {
-            out.end();
-            return;
-        };
-        relay_h2_io(
+        let finish_out = out.clone();
+        let (ws_reader, ws_writer) = crate::ws::split_halves(
             reader,
-            out,
-            OriginIo {
-                reader: Box::new(connect),
-                writer: Box::new(writer),
-            },
+            H2FrameWrite(out.clone()),
+            Vec::new(),
+            Vec::new(),
+            0,
+            false,
         );
-        return;
-    }
-    if service.kind == ServiceKind::SocksProxy {
-        h2_respond_error(&conn, sid, false);
-        out.end();
+        let finish = move || finish_out.end();
+        if let Some(origin) = origin {
+            if is_socks_proxy_type(&service.origin_request.proxy_type) {
+                relay_fixed_socks(ws_reader, ws_writer, origin, finish);
+            } else {
+                relay_websocket(ws_reader, ws_writer, origin, finish);
+            }
+        } else {
+            relay_dynamic_socks(ws_reader, ws_writer, outbound, finish);
+        }
         return;
     }
     handle_http_origin_h2(
