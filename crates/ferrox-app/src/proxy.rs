@@ -36882,7 +36882,7 @@ fn dial_slipstream(
     let Ok(mut reader) = client.try_clone() else {
         return;
     };
-    let mut buf = [0u8; 4096];
+    let mut buf = [0u8; 16384];
     let mut pending = Vec::new();
     match reader.read(&mut buf) {
         Ok(0) | Err(_) => {

@@ -296,44 +296,11 @@ impl SlipstreamClient {
                 .map_err(io_string)?;
             self.read_wait = Some(wait);
         }
+        let mut got = false;
         match self.socket.recv_from(&mut self.packet) {
             Ok((count, from)) if from == self.resolver && count >= 2 => {
-                let txn = u16::from_be_bytes([self.packet[0], self.packet[1]]);
-                let pending = self
-                    .pending
-                    .iter()
-                    .position(|pending| pending.txn == txn)
-                    .map(|index| self.pending.swap_remove(index));
-                let expected = pending.is_some();
-                let probed = pending.is_some_and(|pending| pending.probe);
-                let payload = expected
-                    .then(|| dns::parse_response_in_place(&mut self.packet[..count], txn))
-                    .flatten();
-                if let Some(len) = payload {
-                    self.last_payload = Some(Instant::now());
-                    self.empty_polls = 0;
-                    self.engine
-                        .receive_mut(&mut self.packet[..len], Instant::now())?;
-                    let sent = self.emit(false)?;
-                    if len >= PIPELINE_MIN_RESPONSE {
-                        self.pending_polls += self.pipeline;
-                    } else if len <= 64 && sent == 0 {
-                        self.engine.queue_poll();
-                        self.emit(true)?;
-                    }
-                    self.pipeline = 0;
-                } else if probed
-                    && self.empty_polls < 128
-                    && self
-                        .last_payload
-                        .is_some_and(|at| at.elapsed() < EMPTY_RETRY_WINDOW)
-                {
-                    self.empty_polls += 1;
-                    self.engine.queue_poll();
-                    self.emit(true)?;
-                } else if expected {
-                    self.empty_polls = 0;
-                }
+                self.handle_response(count)?;
+                got = true;
             }
             Ok(_) => {}
             Err(error)
@@ -341,6 +308,82 @@ impl SlipstreamClient {
                     || error.kind() == std::io::ErrorKind::TimedOut => {}
             Err(error) => return Err(io_string(error)),
         }
+        if got {
+            self.drain_responses()?;
+        }
+        Ok(())
+    }
+
+    fn handle_response(&mut self, count: usize) -> Res<()> {
+        let txn = u16::from_be_bytes([self.packet[0], self.packet[1]]);
+        let pending = self
+            .pending
+            .iter()
+            .position(|pending| pending.txn == txn)
+            .map(|index| self.pending.swap_remove(index));
+        let expected = pending.is_some();
+        let probed = pending.is_some_and(|pending| pending.probe);
+        let payload = expected
+            .then(|| dns::parse_response_in_place(&mut self.packet[..count], txn))
+            .flatten();
+        if let Some(len) = payload {
+            self.last_payload = Some(Instant::now());
+            self.empty_polls = 0;
+            self.engine
+                .receive_mut(&mut self.packet[..len], Instant::now())?;
+            let sent = self.emit(false)?;
+            if len >= PIPELINE_MIN_RESPONSE {
+                self.pending_polls += self.pipeline;
+            } else if len <= 64 && sent == 0 {
+                self.engine.queue_poll();
+                self.emit(true)?;
+            }
+            self.pipeline = 0;
+        } else if probed
+            && self.empty_polls < 128
+            && self
+                .last_payload
+                .is_some_and(|at| at.elapsed() < EMPTY_RETRY_WINDOW)
+        {
+            self.empty_polls += 1;
+            self.engine.queue_poll();
+            self.emit(true)?;
+        } else if expected {
+            self.empty_polls = 0;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn drain_responses(&mut self) -> Res<()> {
+        for _ in 0..8 {
+            if self.pending.is_empty() && self.pending_polls == 0 {
+                break;
+            }
+            let mut raw = [std::mem::MaybeUninit::<u8>::uninit(); 4096];
+            let received = socket2::SockRef::from(&*self.socket)
+                .recv_from_with_flags(&mut raw, libc::MSG_DONTWAIT);
+            match received {
+                Ok((count, from)) if from.as_socket() == Some(self.resolver) => {
+                    if count >= 2 {
+                        let count = count.min(self.packet.len());
+                        for (dst, src) in self.packet[..count].iter_mut().zip(&raw[..count]) {
+                            // SAFETY: the kernel initialized `count` bytes of `raw`.
+                            *dst = unsafe { (*src).assume_init() };
+                        }
+                        self.handle_response(count)?;
+                    }
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => return Err(io_string(error)),
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn drain_responses(&mut self) -> Res<()> {
         Ok(())
     }
 }
