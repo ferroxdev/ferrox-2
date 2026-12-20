@@ -36882,7 +36882,7 @@ fn dial_slipstream(
     let Ok(mut reader) = client.try_clone() else {
         return;
     };
-    let mut buf = [0u8; 16384];
+    let mut buf = [0u8; 4096];
     let mut pending = Vec::new();
     match reader.read(&mut buf) {
         Ok(0) | Err(_) => {
@@ -36972,7 +36972,7 @@ fn spawn_slipstream_reader(
     tx: std::sync::mpsc::SyncSender<Option<Vec<u8>>>,
 ) {
     std::thread::spawn(move || {
-        let mut buf = [0u8; 16384];
+        let mut buf = [0u8; 4096];
         let wake = || {
             if let Some(waker) = &waker {
                 waker.wake();
