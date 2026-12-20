@@ -164,7 +164,6 @@ impl SlipstreamServer {
         let zone = Zone::parse(zone)?;
         let config = server_config(entry)?;
         let socket = UdpSocket::bind(address).map_err(io_string)?;
-        socket.set_read_timeout(Some(TICK)).map_err(io_string)?;
         Ok(SlipstreamServer {
             zone,
             config,
@@ -184,14 +183,7 @@ impl SlipstreamServer {
         loop {
             match self.socket.recv_from(&mut buf) {
                 Ok((count, address)) => self.handle(&buf[..count], address)?,
-                Err(error)
-                    if error.kind() == io::ErrorKind::WouldBlock
-                        || error.kind() == io::ErrorKind::TimedOut =>
-                {
-                    self.tick()?;
-                    last_tick = Instant::now();
-                    continue;
-                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(io_string(error)),
             }
             if last_tick.elapsed() >= TICK {

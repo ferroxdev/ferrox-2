@@ -370,6 +370,7 @@ impl SlipstreamClient {
                 .map_err(io_string)?;
             self.read_wait = Some(wait);
         }
+        let had_more = self.pending.len() > 1;
         let mut got = false;
         match self.socket.recv_from(&mut self.packet) {
             Ok((count, from)) if from == self.resolver && count >= 2 => {
@@ -382,7 +383,7 @@ impl SlipstreamClient {
                     || error.kind() == std::io::ErrorKind::TimedOut => {}
             Err(error) => return Err(io_string(error)),
         }
-        if got {
+        if got && had_more {
             self.drain_responses()?;
         }
         Ok(got)
