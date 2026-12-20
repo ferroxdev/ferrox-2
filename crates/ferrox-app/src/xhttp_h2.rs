@@ -3380,6 +3380,41 @@ fn client_frame(conn: &H2Conn, kind: u8, flags: u8, sid: u32, body: Vec<u8>) -> 
 /// already rode the head, and wake a reader parked on the answer.
 type ResponseHeadFields = (Option<u16>, bool, Vec<(String, String)>);
 
+fn client_trailers(conn: &H2Conn, sid: u32, block: &[u8], state: Option<&Arc<H2Stream>>) -> bool {
+    let mut trailers = Vec::new();
+    if !conn.decode_block(block, |name, value| {
+        if name.starts_with(b":") {
+            return;
+        }
+        trailers.push((
+            String::from_utf8_lossy(name).into_owned(),
+            String::from_utf8_lossy(value).into_owned(),
+        ));
+    }) {
+        conn.compression_error();
+        return false;
+    }
+    conn.client_response_trailers
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(sid)
+        .or_default()
+        .extend(trailers);
+    if let Some(state) = state {
+        let done = {
+            let mut st = state.state.lock().unwrap_or_else(PoisonError::into_inner);
+            st.ended = true;
+            let done = st.both_ended();
+            state.cv.notify_all();
+            done
+        };
+        if done {
+            conn.retire(sid);
+        }
+    }
+    true
+}
+
 fn client_headers(conn: &H2Conn, sid: u32, block: &[u8], end_stream: bool) -> bool {
     let existing = conn
         .streams
@@ -3398,40 +3433,7 @@ fn client_headers(conn: &H2Conn, sid: u32, block: &[u8], end_stream: bool) -> bo
         && has_response_head
         && end_stream
     {
-        let mut trailers = Vec::new();
-        if !conn.decode_block(block, |name, value| {
-            if name.starts_with(b":") {
-                return;
-            }
-            trailers.push((
-                String::from_utf8_lossy(name).into_owned(),
-                String::from_utf8_lossy(value).into_owned(),
-            ));
-        }) {
-            conn.compression_error();
-            return false;
-        }
-        conn.client_response_trailers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(sid)
-            .or_default()
-            .extend(trailers);
-        if let Some(state) = existing {
-            let done = {
-                let mut st = state.state.lock().unwrap_or_else(PoisonError::into_inner);
-                if end_stream {
-                    st.ended = true;
-                }
-                let done = st.both_ended();
-                state.cv.notify_all();
-                done
-            };
-            if done {
-                conn.retire(sid);
-            }
-        }
-        return true;
+        return client_trailers(conn, sid, block, existing.as_ref());
     }
     let Some((status, padding, headers)) = conn.response_head_fields(block) else {
         conn.fail_stream(sid);
