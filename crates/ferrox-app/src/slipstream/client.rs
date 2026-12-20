@@ -224,6 +224,36 @@ impl SlipstreamClient {
         Arc::clone(&self.socket)
     }
 
+    pub(crate) fn waiting(&self) -> bool {
+        !self.pending.is_empty() || self.pending_polls > 0
+    }
+
+    pub(crate) fn receive(
+        &mut self,
+        id: u64,
+        out: &mut [u8],
+        timeout: Duration,
+    ) -> Res<Option<usize>> {
+        let deadline = Instant::now() + timeout;
+        let count = self.engine.read_stream(id, out)?;
+        if count > 0 {
+            return Ok(Some(count));
+        }
+        if self.engine.stream_eof(id) {
+            return Ok(Some(0));
+        }
+        self.prepare_pump(false)?;
+        let _ = self.recv_packet(deadline)?;
+        let count = self.engine.read_stream(id, out)?;
+        if count > 0 {
+            return Ok(Some(count));
+        }
+        if self.engine.stream_eof(id) {
+            return Ok(Some(0));
+        }
+        Ok(None)
+    }
+
     pub(crate) fn poll_read(
         &mut self,
         id: u64,
@@ -319,9 +349,14 @@ impl SlipstreamClient {
 
     fn pump(&mut self, deadline: Instant, initial: bool) -> Res<()> {
         self.prepare_pump(initial)?;
+        let _ = self.recv_packet(deadline)?;
+        Ok(())
+    }
+
+    fn recv_packet(&mut self, deadline: Instant) -> Res<bool> {
         let now = Instant::now();
         if now >= deadline {
-            return Ok(());
+            return Ok(false);
         }
         let wait = deadline.saturating_duration_since(now);
         let wait = if wait >= RECV_POLL {
@@ -350,7 +385,7 @@ impl SlipstreamClient {
         if got {
             self.drain_responses()?;
         }
-        Ok(())
+        Ok(got)
     }
 
     fn handle_response(&mut self, count: usize) -> Res<()> {
