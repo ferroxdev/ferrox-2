@@ -157,10 +157,12 @@ impl SlipstreamClient {
         Ok(())
     }
 
+    #[cfg_attr(unix, allow(dead_code))]
     pub(crate) fn read(&mut self, id: u64, out: &mut [u8]) -> Res<usize> {
         self.read_timeout(id, out, IO_TIMEOUT)
     }
 
+    #[cfg_attr(unix, allow(dead_code))]
     pub(crate) fn read_timeout(
         &mut self,
         id: u64,
@@ -209,12 +211,44 @@ impl SlipstreamClient {
         let _ = self.emit(false);
     }
 
+    #[cfg_attr(unix, allow(dead_code))]
     pub(crate) fn waker(&self) -> Option<Waker> {
         Some(Waker {
             socket: Arc::clone(&self.socket),
             target: self.wake_target,
             flag: Arc::clone(&self.wake),
         })
+    }
+
+    pub(crate) fn socket(&self) -> Arc<UdpSocket> {
+        Arc::clone(&self.socket)
+    }
+
+    pub(crate) fn poll_read(
+        &mut self,
+        id: u64,
+        out: &mut [u8],
+        network: bool,
+    ) -> Res<Option<usize>> {
+        let count = self.engine.read_stream(id, out)?;
+        if count > 0 {
+            return Ok(Some(count));
+        }
+        if self.engine.stream_eof(id) {
+            return Ok(Some(0));
+        }
+        self.prepare_pump(false)?;
+        if network {
+            self.drain_responses()?;
+        }
+        let count = self.engine.read_stream(id, out)?;
+        if count > 0 {
+            return Ok(Some(count));
+        }
+        if self.engine.stream_eof(id) {
+            return Ok(Some(0));
+        }
+        Ok(None)
     }
 
     fn emit(&mut self, probe: bool) -> Res<usize> {
@@ -261,7 +295,7 @@ impl SlipstreamClient {
             .retain(|pending| now.saturating_duration_since(pending.at) <= PENDING_TIMEOUT);
     }
 
-    fn pump(&mut self, deadline: Instant, initial: bool) -> Res<()> {
+    fn prepare_pump(&mut self, initial: bool) -> Res<()> {
         let polls = std::mem::take(&mut self.pending_polls);
         if polls == 0 {
             if initial {
@@ -280,6 +314,11 @@ impl SlipstreamClient {
             self.last_send = now;
             self.emit(false)?;
         }
+        Ok(())
+    }
+
+    fn pump(&mut self, deadline: Instant, initial: bool) -> Res<()> {
+        self.prepare_pump(initial)?;
         let now = Instant::now();
         if now >= deadline {
             return Ok(());
@@ -354,12 +393,9 @@ impl SlipstreamClient {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn drain_responses(&mut self) -> Res<()> {
         for _ in 0..8 {
-            if self.pending.is_empty() && self.pending_polls == 0 {
-                break;
-            }
             let mut raw = [std::mem::MaybeUninit::<u8>::uninit(); 4096];
             let received = socket2::SockRef::from(&*self.socket)
                 .recv_from_with_flags(&mut raw, libc::MSG_DONTWAIT);
@@ -382,7 +418,7 @@ impl SlipstreamClient {
         Ok(())
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(unix))]
     fn drain_responses(&mut self) -> Res<()> {
         Ok(())
     }
