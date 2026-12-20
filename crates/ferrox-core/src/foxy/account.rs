@@ -564,7 +564,7 @@ pub fn token_body(grant: &str, refresh_token: Option<&str>) -> InlineBytes<184> 
 /// A JSON object with the fields in the order the reference writes them, so a request's Hawk payload hash is reproducible from the same field list.
 #[must_use]
 pub fn body(fields: &[(&str, &str)]) -> InlineBytes<96> {
-    body_buffer::<224>(fields)
+    body_buffer::<96>(fields)
 }
 
 #[inline]
