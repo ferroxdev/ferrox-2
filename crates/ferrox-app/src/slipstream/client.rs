@@ -35,7 +35,6 @@ pub(crate) struct SlipstreamClient {
     pending_polls: u8,
     wake: Arc<AtomicBool>,
     packet: Vec<u8>,
-    recv: Vec<u8>,
     query: Vec<u8>,
     read_wait: Option<Duration>,
 }
@@ -107,7 +106,6 @@ impl SlipstreamClient {
             pending_polls: 0,
             wake: Arc::new(AtomicBool::new(false)),
             packet: vec![0u8; 4096],
-            recv: Vec::new(),
             query: Vec::new(),
             read_wait: Some(RECV_POLL),
         };
@@ -249,7 +247,11 @@ impl SlipstreamClient {
         self.socket
             .send_to(&self.query, self.resolver)
             .map_err(io_string)?;
-        self.pending.push(Pending { txn, at: now, probe });
+        self.pending.push(Pending {
+            txn,
+            at: now,
+            probe,
+        });
         self.last_send = now;
         Ok(())
     }
@@ -303,15 +305,16 @@ impl SlipstreamClient {
                 let expected = pending.is_some();
                 let probed = pending.is_some_and(|pending| pending.probe);
                 let payload = expected
-                    && dns::parse_response_into(&self.packet[..count], txn, &mut self.recv);
-                if payload {
+                    .then(|| dns::parse_response_in_place(&mut self.packet[..count], txn))
+                    .flatten();
+                if let Some(len) = payload {
                     self.last_payload = Some(Instant::now());
                     self.empty_polls = 0;
-                    self.engine.receive_mut(&mut self.recv, Instant::now())?;
-                    if self.recv.len() >= PIPELINE_MIN_RESPONSE {
+                    self.engine.receive_mut(&mut self.packet[..len], Instant::now())?;
+                    if len >= PIPELINE_MIN_RESPONSE {
                         self.emit(false)?;
                         self.pending_polls += self.pipeline;
-                    } else if self.recv.len() <= 64 && self.emit(false)? == 0 {
+                    } else if len <= 64 && self.emit(false)? == 0 {
                         self.engine.queue_poll();
                         self.emit(true)?;
                     }
