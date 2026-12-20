@@ -328,7 +328,7 @@ jobs:
           out="/tmp/trace.$$"
           strace -f -c -o "$out" "$PWD/target/release/ferrox-app" "$@" &
           tracer=$!
-          trap 'pkill -INT -P "$tracer" 2>/dev/null || true' INT TERM
+          trap 'pkill -KILL -P "$tracer" 2>/dev/null || true' INT TERM
           while kill -0 "$tracer" 2>/dev/null; do wait "$tracer" || true; done
           EOS
           chmod +x /tmp/ferrox-trace
@@ -344,7 +344,7 @@ jobs:
           out="/tmp/trace.$$"
           strace -f -c -o "$out" "$real" "$@" &
           tracer=$!
-          trap 'pkill -INT -P "$tracer" 2>/dev/null || true' INT TERM
+          trap 'pkill -KILL -P "$tracer" 2>/dev/null || true' INT TERM
           while kill -0 "$tracer" 2>/dev/null; do wait "$tracer" || true; done
           EOS
           cp target/slipstream-ref-wrap/slipstream-client target/slipstream-ref-wrap/slipstream-server
