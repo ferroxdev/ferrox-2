@@ -5,7 +5,7 @@
 - symbols: serve_hc_inbound, HcHandler, hc_content_length
 - scenarios: vless-raw, vmess-raw, trojan-raw, shadowsocks-raw
 <!-- scope:end -->
-Row 131's front half: an `hc` inbound answers one HTTP path with one fixed body, so a remote urltest or `leastPing` probe can ask whether the server is up without a real destination. The config shape:
+Row 141's front half: an `hc` inbound answers one HTTP path with one fixed body, so a remote urltest or `leastPing` probe can ask whether the server is up without a real destination. The config shape:
 
 ```json
 {"protocol": "hc", "settings": {"path": "/health", "request": "optional body", "response": "ok"}}

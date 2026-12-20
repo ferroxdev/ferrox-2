@@ -1,6 +1,6 @@
 # soar-parity
 
-The checker for README row 101: ferrox's Soar DNS tunnel against the pinned
+The checker for README row 111: ferrox's Soar DNS tunnel against the pinned
 `getlantern/soar` build, in the same process-per-role shape the reference's own
 `bench/dnsbench` uses.
 

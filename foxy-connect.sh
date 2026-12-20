@@ -424,7 +424,7 @@ system_proxy_on() {
   fi
   echo "system proxy on: SOCKS 127.0.0.1:$SOCKS_PORT, HTTP(S) 127.0.0.1:$HTTP_PORT"
   echo "scope: apps that honour the system proxy (browsers included). No utun device:"
-  echo "README rows 29/58, slice P46."
+  echo "README rows 37/63, slice P46."
 }
 
 front_trace() {

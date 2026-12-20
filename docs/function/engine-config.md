@@ -5,7 +5,7 @@
 - symbols: strip_jsonc, order_by_priority, source_format, config_text, strict_json, fakedns
 <!-- scope:end -->
 
-Row 178: the same configuration file xray-core reads is read here, whatever its spelling. A file is JSON, JSONC, YAML or TOML by extension, by `-format`, or by the source's own name when it is a URL or socket; `.json5` selects the same permissive reader as JSONC. The permissive reader strips the reference's comments unless `xray.json.strict` is true; repeated `-c`/`-confdir` files merge and `_priority` orders the result; and the FakeDNS post-processing stage runs before the handler build. The merge itself is [`engine-router`](engine-router.md)'s sibling row 176; this page is the reader, the format switch and the lint registry.
+Row 187: the same configuration file xray-core reads is read here, whatever its spelling. A file is JSON, JSONC, YAML or TOML by extension, by `-format`, or by the source's own name when it is a URL or socket; `.json5` selects the same permissive reader as JSONC. The permissive reader strips the reference's comments unless `xray.json.strict` is true; repeated `-c`/`-confdir` files merge and `_priority` orders the result; and the FakeDNS post-processing stage runs before the handler build. The merge itself is [`engine-router`](engine-router.md)'s sibling row 185; this page is the reader, the format switch and the lint registry.
 
 ## The reader
 

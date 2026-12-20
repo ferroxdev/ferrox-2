@@ -174,16 +174,16 @@ def readme_rows():
 def check_prose():
     documented = readme_rows()
     code_rows = {
-        "169": [
+        "178": [
             ("crates/ferrox-app/src/conn.rs", "read_proxy_header"),
             ("crates/ferrox-app/src/config.rs",
              "accept_proxy_protocol_reads_the_carrier_and_sockopt_spellings"),
         ],
-        "170": [
+        "179": [
             ("crates/ferrox-app/src/proxy.rs",
              "a_freedom_proxy_protocol_writes_the_v2_header"),
         ],
-        "172": [
+        "181": [
             ("crates/ferrox-app/src/sockopt.rs", "custom_options_are_typed"),
         ],
     }
@@ -203,12 +203,12 @@ def check_prose():
             elif needle not in read_text(full):
                 fails.append(f"README.md row {number}: {path} does not contain "
                              f"`{needle}`")
-    row34 = documented.get("34")
-    if row34 is None:
-        fails.append("README.md has no row 34, so the finalmask list is "
+    row38 = documented.get("38")
+    if row38 is None:
+        fails.append("README.md has no row 38, so the finalmask list is "
                      "unverified")
-    elif "`filter`" not in row34["note"]:
-        fails.append("README.md row 34 does not name `filter`")
+    elif "`filter`" not in row38["note"]:
+        fails.append("README.md row 38 does not name `filter`")
     finalmask = rows.get("finalmask")
     if finalmask is None:
         fails.append("docs/method-superset.md has no finalmask row")
@@ -216,35 +216,35 @@ def check_prose():
         if "`filter`" not in finalmask["note"]:
             fails.append("docs/method-superset.md finalmask row does not name "
                          "`filter`")
-        if row34 is not None and row34["state"] != finalmask["state"]:
-            fails.append("README.md row 34 is "
-                         f"{row34['state']!r}, but docs/method-superset.md "
+        if row38 is not None and row38["state"] != finalmask["state"]:
+            fails.append("README.md row 38 is "
+                         f"{row38['state']!r}, but docs/method-superset.md "
                          f"finalmask is {finalmask['state']!r}")
-    row54 = documented.get("54")
-    if row54 is None:
-        fails.append("README.md has no row 54, so the engine ledger is "
+    row59 = documented.get("59")
+    if row59 is None:
+        fails.append("README.md has no row 59, so the engine ledger is "
                      "unverified")
     else:
         for name in ("engine-stats", "engine-policy"):
             row = rows.get(name)
             if row is None:
                 fails.append(f"docs/method-superset.md has no {name} row")
-            elif row["state"] != row54["state"]:
+            elif row["state"] != row59["state"]:
                 fails.append(f"docs/method-superset.md row {name} is "
-                             f"{row['state']!r}, but README row 54 is "
-                             f"{row54['state']!r}")
-    row128 = documented.get("128")
-    if row128 is None:
-        fails.append("README.md has no row 128, so the API ledger is "
+                             f"{row['state']!r}, but README row 59 is "
+                             f"{row59['state']!r}")
+    row138 = documented.get("138")
+    if row138 is None:
+        fails.append("README.md has no row 138, so the API ledger is "
                      "unverified")
     else:
         row = rows.get("engine-api")
         if row is None:
             fails.append("docs/method-superset.md has no engine-api row")
-        elif row["state"] != row128["state"]:
+        elif row["state"] != row138["state"]:
             fails.append("docs/method-superset.md row engine-api is "
-                         f"{row['state']!r}, but README row 128 is "
-                         f"{row128['state']!r}")
+                         f"{row['state']!r}, but README row 138 is "
+                         f"{row138['state']!r}")
     obfs = rows.get("obfs-finalmask")
     if obfs is not None:
         for mask in ("noise", "udphop", "xdns", "xicmp"):
@@ -369,7 +369,7 @@ printf 'fn a_freedom_proxy_protocol_writes_the_v2_header() {}\n' \
     > "$selftest/crates/ferrox-app/src/proxy.rs"
 printf 'fn custom_options_are_typed() {}\n' \
     > "$selftest/crates/ferrox-app/src/sockopt.rs"
-printf '| # | method | state | notes | supported today by |\n| --- | --- | --- | --- | --- |\n| 34 | finalmask | implemented | `filter` | — |\n| 54 | stats | implemented | — | — |\n| 128 | api | implemented | — | — |\n| 169 | proxy | implemented | — | — |\n| 170 | proxy | implemented | — | — |\n| 172 | sockopt | implemented | — | — |\n' \
+printf '| # | method | state | notes | supported today by |\n| --- | --- | --- | --- | --- |\n| 38 | finalmask | implemented | `filter` | — |\n| 59 | stats | implemented | — | — |\n| 138 | api | implemented | — | — |\n| 178 | proxy | implemented | — | — |\n| 179 | proxy | implemented | — | — |\n| 181 | sockopt | implemented | — | — |\n' \
     > "$selftest/README.md"
 printf '| finalmask | `filter` |\n' > "$selftest/docs/xray-parity.md"
 refs="upstream/xray-core/proxy/probe, upstream/xray-core/transport/internet/probe, upstream/sing-box/protocol/probe, upstream/sing-box/transport/probe, upstream/xray-rust/crates/probe, upstream/xray-rust/fuzz, crates/ferrox-core/src/vless.rs"
@@ -400,15 +400,15 @@ if ! grep -q 'crates/ferrox-core/src/missing.rs` does not exist' <<<"$out"; then
   echo "::error::self-test: the local-reference mutation failed for the wrong reason: $out"
   exit 1
 fi
-sed -i.bak 's/| 169 | proxy | implemented |/| 169 | proxy | planned |/' \
+sed -i.bak 's/| 178 | proxy | implemented |/| 178 | proxy | planned |/' \
     "$selftest/README.md"
-expect "README.md row 169 is 'planned'" "planned README row"
+expect "README.md row 178 is 'planned'" "planned README row"
 sed -i.bak 's/| engine-api | engine | implemented |/| engine-api | engine | planned |/' \
     "$matrix"
 expect "docs/method-superset.md row engine-api is 'planned'" \
     "planned engine row"
 sed -i.bak 's/`filter`/`fragment`/' "$selftest/README.md"
-expect 'README.md row 34 does not name `filter`' "missing filter"
+expect 'README.md row 38 does not name `filter`' "missing filter"
 sed -i.bak 's/`filter`/`fragment`/' "$selftest/docs/xray-parity.md"
 expect 'docs/xray-parity.md finalmask row does not name `filter`' \
     "missing parity filter"

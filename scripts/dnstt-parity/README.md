@@ -1,6 +1,6 @@
 # dnstt-parity
 
-The checker for README row 161: ferrox's DNSTT implementation against the
+The checker for README row 170: ferrox's DNSTT implementation against the
 pinned official `bamsoftware.com/git/dnstt`, `anonvector/dnstt` and
 `getlantern/dnstt` implementations.
 
