@@ -1,5 +1,5 @@
 //! Records the (target, payload) dial set a pinned userspace stack produces from
-//! `script.txt`. This is the oracle of matrix row 29: the bytes in `expected.txt`
+//! `script.txt`. This is the oracle of matrix row 33: the bytes in `expected.txt`
 //! come from running smoltcp 0.12 — the stack the pinned zero-tun `zero-tun`
 //! crate builds its TUN inbound on — over the rendered packet stream, not from
 //! this tree. `tun::tests::the_dial_set_matches_the_pinned_stream` diffs the

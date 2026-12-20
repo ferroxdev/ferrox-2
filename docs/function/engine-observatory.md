@@ -5,7 +5,7 @@
 - symbols: probe_stream, tunnel_stream, observatory_settings, burst_observatory_settings, healthping_settings
 - scenarios: vless-raw, vmess-raw, trojan-raw, shadowsocks-raw
 <!-- scope:end -->
-Row 132's engine half: xray's `observatory`/`burstObservatory` probe the outbounds a balancer selects, and the strategy reads that history. This page is the probe loop and its published status; [`engine-router`](engine-router.md) is the rule scan that picks a balancer.
+Row 142's engine half: xray's `observatory`/`burstObservatory` probe the outbounds a balancer selects, and the strategy reads that history. This page is the probe loop and its published status; [`engine-router`](engine-router.md) is the rule scan that picks a balancer.
 
 Either app may be named top-level, as JSON or as protobuf `xray.app.observatory.Config`/`...burst.Config`, which decodes to the same keys. `observatory` is legacy: `subjectSelector` prefixes pick outbounds, `probeURL` defaults to `https://www.google.com/generate_204`, `probeInterval` to 10 s, and `enableConcurrency` probes all tags at once instead of sorted. The legacy probe is one HTTP `GET`; any response means alive, and header time is delay in ms. A burst sample follows `httpMethod` (default `HEAD`); a `GET` reads its body before the clock stops. Failure publishes `99999999`. `burstObservatory.pingConfig` is required in JSON; a protobuf app with none takes `destination` = Chromium connectivity URL, `interval` = 1 min (floor 10 s), `sampling` = 10, `timeout` = 5 s, `httpMethod` = `HEAD`; whitespace-only method sends `GET` but stops at the head. A failed sample is stored unless `connectivity` is set and that URL also fails, meaning the network is down.
 

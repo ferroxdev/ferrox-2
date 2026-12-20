@@ -773,8 +773,8 @@ mod tests {
         let rows = methods_from_text(include_str!("../../../README.md"));
         let row = rows
             .iter()
-            .find(|row| row.section == 'D' && row.index == "101")
-            .expect("row D101");
+            .find(|row| row.section == 'D' && row.index == "111")
+            .expect("row D111");
         assert!(row.implemented, "{}", row.state);
         assert_eq!(row.gap, Gap::Shipped);
     }

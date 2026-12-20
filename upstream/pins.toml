@@ -13,13 +13,13 @@ note          = "Xray-core at this pin. The unit tests are in-process with no se
 
 [sources.sing-box]
 repo          = "https://github.com/SagerNet/sing-box"
-rev           = "a13dbe1f785f66c86acbf3985c33fdafea0cbfd6"
+rev           = "cabe4b2386ce26fac20e9309bc1e59d45e84170d"
 always        = true
 default_branch = "testing"
 path          = "protocol/shadowsocks"
 test_enabled  = false
 ferrox_binary = ""
-note          = "the chacha20poly1305 usage whose one-shot interface forces a refill per call; the cipher itself is the out-of-tree module sagernet/sing-shadowsocks2 (no chacha20poly1305 string in this tree), so path names the in-tree caller"
+note          = "the chacha20poly1305 usage whose one-shot interface forces a refill per call; the cipher itself is the out-of-tree module sagernet/sing-shadowsocks2 (no chacha20poly1305 string in this tree), so path names the in-tree caller. Bumped to the testing head of 2026-12-19 (cabe4b23) for the ikev2/sstp endpoint rows; protocol/shadowsocks is unchanged there."
 
 [sources.openvpn]
 repo          = "https://github.com/openvpn/openvpn"
@@ -369,3 +369,23 @@ default_branch = "master"
 test_enabled  = false
 ferrox_binary = ""
 note          = "the smux v2 stream multiplexer DNSTT pins at v1.5.24; read for the frame layout, per-stream flow-control windows and keepalive rules rewritten in crates/ferrox-app/src/dnstt/smux.rs."
+
+[sources.skirk]
+repo          = "https://github.com/ShahabSL/Skirk"
+rev           = "432d9ef00148a5076d234414578e6a214baa3d83"
+topics        = "encrypted multiplexed tcp, google drive mailbox, carrier"
+default_branch = "main"
+path          = "internal"
+test_enabled  = false
+ferrox_binary = ""
+note          = "Skirk: an encrypted, multiplexed TCP transport whose mailbox is a Google Drive folder (desktop and Android clients); read as the reference for the mailbox-carrier rows in README section C. No seam wires it to ferrox-app."
+
+[sources.gooserelay-vpn]
+repo          = "https://github.com/Kianmhz/GooseRelayVPN"
+rev           = "0ed803f635890cbc021f71d7c8746ca1d2f262b1"
+topics        = "socks5 vpn, google apps script, domain fronting, aes-256-gcm"
+default_branch = "main"
+path          = "internal"
+test_enabled  = false
+ferrox_binary = ""
+note          = "GooseRelayVPN: a SOCKS5 VPN tunnelling raw TCP through Google Apps Script to a VPS exit server, end-to-end AES-256-GCM under domain-fronted TLS to Google; read as the reference for the Apps-Script carrier rows in README section C. No seam wires it to ferrox-app."

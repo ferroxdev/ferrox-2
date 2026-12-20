@@ -78,14 +78,14 @@ Implement {method} — matrix row {index} of table {section}, currently "{state}
 ```
 
 **Add-on — both-roles:** If the state cell concedes one role only, the missing role is the whole slice.
-**Add-on — row-143-official-comparators:** Row 143's OpenVPN lane must compare ferrox against the official OpenVPN C server and the official OpenVPN 3 client in `openvpn-tcp-*`; an official-only cell is a comparator, never a replacement for ferrox.
+**Add-on — row-143-official-comparators:** Row 152's OpenVPN lane must compare ferrox against the official OpenVPN C server and the official OpenVPN 3 client in `openvpn-tcp-*`; an official-only cell is a comparator, never a replacement for ferrox.
 **Add-on — refused-by-name:** A config naming an unimplemented surface refuses with a reason for now; that refusal is a temporary gate, and this slice removes it. Never treat a refusal as scope or as the end state.
 **Add-on — connect-ip-terminate:** When the row is MASQUE CONNECT-IP (matrix row 21) the client and the two-way codec are already shipped — the Foxy `h3` lane dials over HTTP/2 and quiche HTTP/3, and `crates/ferrox-core/src/foxy/connectip.rs` writes and reads every capsule (`address_assign_encode`, `route_advert_encode`), proven inverse to their readers byte-for-byte. The two open roles are each their own slice: (a) a proxy that *terminates* a tunnel — read `upstream/xray-core/transport/internet/masque/connectip/` and `upstream/mqvpn` — whose open work is the address pool and IP/ICMP forwarding to a privileged `tun`, which no share-link row reaches; (b) a standalone `Carrier::Masque` VLESS outbound off the account. Land the client row, then route each of those as a separate `next`; never fold a privileged device write into a codec slice.
 **Add-on — pattng-tls-shaping:** For PattNG `unsafe-*`/`cipherSuites`, read `upstream/pattng/V2rayNG/app/src/main/java/com/v2ray/ang/core/TlsSettingsCheck.kt`: unsafe is the stock stdlib hello honoring the list, not uTLS. Rows 18/19/4 landed the parse and flags; the open rung is alpn-as-written on every TLS outbound. Gate `cipher_suites` per field, not the whole hello.
 **Add-on — pattng-tls12-advertise:** Row 18's TLS 1.2 half is on two lanes: rustls (TLS 1.3 trio + six ring AEAD ids) and BoringSSL for CBC/static-RSA/`000a` when the list names a suite ring lacks. Ceilings: mixed 1.3+1.2 lists match only the 1.2 ids, ECH keeps rustls, the legacy lane has no session cache, and RC4/3DES/`003c` reach neither.
-**Add-on — tun-native-device:** Row 32's consume path landed: `tun.rs` reads whole packets off `FERROX_TUN_FD`, stream demux dials through `serve_connect`, datagram demux rides one SOCKS UDP association, and `scripts/tun-oracle` diffs dial sets. Open slices: ICMPv6 echo, neighbour/multicast discovery, ICMP errors for relayed flows, over-MTU/empty datagrams, and the privileged open (compile-checked only, no `CAP_NET_ADMIN` runner).
-**Add-on — finalmask-refused-types:** Row 34 ships `fragment` and refuses `header-custom`, `sudoku` and `xmc`; each is its own slice with a scripted byte differential against the pinned Go writer (no pinned interop row covers them). Order: `sudoku`, `header-custom` (do not fork `carrier-httpheader`), `xmc`. UDP mask families are a second row.
-**Add-on — hysteria-obfs-masquerade:** Rows 20/149 reach the UDP lane, salamander/gecko, port-hop and masquerade. Ceilings: port-hop + gecko is refused at `connect`; `brutal`/`up_mbps`/`down_mbps`/`bbr_profile` are accepted-and-ignored (no wire byte, no brutal sender in quiche); sing-box-only `realm`/STUN discovery is its own slice.
+**Add-on — tun-native-device:** Row 36's consume path landed: `tun.rs` reads whole packets off `FERROX_TUN_FD`, stream demux dials through `serve_connect`, datagram demux rides one SOCKS UDP association, and `scripts/tun-oracle` diffs dial sets. Open slices: ICMPv6 echo, neighbour/multicast discovery, ICMP errors for relayed flows, over-MTU/empty datagrams, and the privileged open (compile-checked only, no `CAP_NET_ADMIN` runner).
+**Add-on — finalmask-refused-types:** Row 38 ships `fragment` and refuses `header-custom`, `sudoku` and `xmc`; each is its own slice with a scripted byte differential against the pinned Go writer (no pinned interop row covers them). Order: `sudoku`, `header-custom` (do not fork `carrier-httpheader`), `xmc`. UDP mask families are a second row.
+**Add-on — hysteria-obfs-masquerade:** Rows 20/158 reach the UDP lane, salamander/gecko, port-hop and masquerade. Ceilings: port-hop + gecko is refused at `connect`; `brutal`/`up_mbps`/`down_mbps`/`bbr_profile` are accepted-and-ignored (no wire byte, no brutal sender in quiche); sing-box-only `realm`/STUN discovery is its own slice.
 
 ## P2 · Make a shipped method faster and leaner
 
@@ -188,7 +188,7 @@ Give matrix row {index} of table {section} — the implemented method {method} �
 
 **Add-on — pin-honesty:** Any pins edit carries the real rev from a resolved ref; never fabricate one to satisfy a gate.
 
-**Add-on — seamless-byte-row:** When the reference tests are in-package Go with no binary seam (row 35), name the absent seam and gate byte-identity in-tree with recorded request bytes over a loopback fake. The next seam is the reference's `local` store over a shared directory: no network, no token.
+**Add-on — seamless-byte-row:** When the reference tests are in-package Go with no binary seam (row 40), name the absent seam and gate byte-identity in-tree with recorded request bytes over a loopback fake. The next seam is the reference's `local` store over a shared directory: no network, no token.
 
 ## P8 · Find the work the tree does and discards
 
@@ -318,7 +318,7 @@ Compare where {references} place the layer for {method} — matrix row {index} o
 Take one engine-adjacent surface {references} carry that this tree names but cannot drive — the account plane, the upstream-proxy chain, or a TUN/VPN mode — and give it a working seam: wire it to a config path or a test entry point, name the reference it matches, and prove one round-trip in CI. If it genuinely cannot be reached from this tree's shape, say why plainly in the place a reader would expect the capability rather than leaving it silently half-described.
 ```
 
-**Add-on — server-engine-surface:** The pinned ZeroNet tree carries server surfaces this tree cannot drive — reverse bridge/portal (`zero-runtime/src/reverse.rs`), PROXY-protocol parsing on an accept (`zero-protocol/src/proxy_protocol.rs`), the WireGuard inbound (`wg_server.rs`), transparent `SO_ORIGINAL_DST`/TPROXY dials (`zero-net/src/transparent.rs`). README table N rows 169–178 and `docs/method-superset.md` name each with its reference paths; take them one row per slice, seam first.
+**Add-on — server-engine-surface:** The pinned ZeroNet tree carries server surfaces this tree cannot drive — reverse bridge/portal (`zero-runtime/src/reverse.rs`), PROXY-protocol parsing on an accept (`zero-protocol/src/proxy_protocol.rs`), the WireGuard inbound (`wg_server.rs`), transparent `SO_ORIGINAL_DST`/TPROXY dials (`zero-net/src/transparent.rs`). README table N rows 178–187 and `docs/method-superset.md` name each with its reference paths; take them one row per slice, seam first.
 
 ## P16 · Deep-optimization hunt: beat every reference, or prove the floor
 

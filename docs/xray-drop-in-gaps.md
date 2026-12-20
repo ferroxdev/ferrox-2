@@ -162,7 +162,7 @@ These are rows the matrix marks partial or that code shows are incomplete:
   `transport/internet/udp` full-cone carrier is not carried
   (`docs/xray-parity.md:54`).
 - **router depth.** Rule sets and scripts are partial, and the `webhook` action
-  is partial (`docs/xray-parity.md:62`, row 123). The router itself, balancers
+  is partial (`docs/xray-parity.md:62`, row 133). The router itself, balancers
   and geodata refresh ship.
 
 ## 4. Tooling gap (CLI, not config execution)
@@ -202,7 +202,7 @@ back:
   `crates/ferrox-app/src/conn.rs` (inbound PROXY v1/v2), `proxy.rs` (freedom
   send) and `sockopt.rs` (`customSockopt`), each with its named test.
 - `docs/method-superset.md` now marks `engine-api`, `engine-stats` and
-  `engine-policy` implemented, matching README row 54 and
+  `engine-policy` implemented, matching README row 59 and
   `docs/xray-parity.md`.
 - The finalmask rows in `README.md`, `docs/xray-parity.md` and
   `docs/method-superset.md` now name `filter` beside the other shipped masks.

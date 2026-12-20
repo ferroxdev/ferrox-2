@@ -162,7 +162,7 @@ fun buildLane(
             put("domainStrategy", "AsIs")
             put("rules", JsonArray(rules))
         })
-        dns?.let { put("dns", it) }
+        put("dns", dns)
         fakeDnsBlock(settings.dns)?.let { put("fakeDns", it) }
     }.toMutableMap()
     addMetrics(document, metricsPort)
@@ -1437,7 +1437,7 @@ private fun xrayDocument(
         put("domainStrategy", "AsIs")
         put("rules", JsonArray(rules))
     }
-    dns?.let { map["dns"] = it }
+    map["dns"] = dns
     fakeDnsBlock(settings.dns)?.let { map["fakeDns"] = it }
     addMetrics(map, metricsPort)
     return JsonObject(map)

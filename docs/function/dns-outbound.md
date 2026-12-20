@@ -5,7 +5,7 @@
 - symbols: find_dns_outbound, build_dns_outbound, decode_dns_rules, decode_dns_rule, decode_dns_legacy, decode_dns_network, serve_dns_tcp, serve_dns_udp, dns_lookup, dial_dns, read_dns_source, answer_handle, reachable_owners, write_dns_frame, send_dns_query, dns_lane_tests, the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else
 - go: ./proxy/dns/..., ./features/dns/...
 <!-- scope:end -->
-Row 26: a `dns` outbound answers DNS questions the way the reference's `proxy/dns` does. One flow opens a SOCKS CONNECT or a SOCKS association with the `dns` tag, and the lane behind it reads framed questions, decides each one against the rules, and answers from the resolver or relays the question out.
+Row 30: a `dns` outbound answers DNS questions the way the reference's `proxy/dns` does. One flow opens a SOCKS CONNECT or a SOCKS association with the `dns` tag, and the lane behind it reads framed questions, decides each one against the rules, and answers from the resolver or relays the question out.
 
 The decision is `ferrox-core`'s `dns` module, and its bytes are the reference's own. The oracle (`scripts/dns-oracle`) drives the pinned `xray-core`'s handler over every case the script carries — hijack, reject, drop, direct, oversize, a malformed name — over both networks, TCP framed and UDP raw; `ferrox-core`'s decisions are replayed octet for octet against that record (`ferrox-core-dns::tests::the_answer_is_the_bytes_the_pinned_go_writes`). The header the replies carry is the reference's own first block, AA bit included, and the A/AAAA answers point at the name with `C00C` the way its server punts.
 
