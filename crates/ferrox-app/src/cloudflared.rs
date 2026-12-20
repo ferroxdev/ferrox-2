@@ -1561,8 +1561,7 @@ fn run_quic_driver(
         let readable: Vec<u64> = edge
             .conn
             .lock()
-            .map(|conn| conn.readable().collect())
-            .unwrap_or_default();
+            .map_or_default(|conn| conn.readable().collect());
         for id in readable {
             if id % 4 != 1 || !accepted.insert(id) {
                 continue;
@@ -1635,12 +1634,9 @@ fn handle_quic_rpc(
             Ok(message) => message,
             Err(_) => break,
         };
-        match wire::decode_rpc_message(&message) {
-            Ok(wire::RpcMessage::Abort(abort)) => {
-                let _ = abort.reason;
-                break;
-            }
-            _ => {}
+        if let Ok(wire::RpcMessage::Abort(abort)) = wire::decode_rpc_message(&message) {
+            let _ = abort.reason;
+            break;
         }
     }
     let _ = state;
@@ -1882,9 +1878,9 @@ fn handle_quic_http_origin(
         .header("transfer-encoding")
         .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
     let has_body = !is_websocket_request
-        && !content_length
+        && content_length
             .as_deref()
-            .is_some_and(|value| value.trim() == "0");
+            .is_none_or(|value| value.trim() != "0");
     if !origin.http_host_header.is_empty() {
         headers.push(("X-Forwarded-Host".to_owned(), host.clone()));
         host = origin.http_host_header.clone();
