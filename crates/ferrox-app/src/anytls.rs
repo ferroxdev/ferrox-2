@@ -4877,10 +4877,14 @@ mod math_order19_pending_cost {
         let new_shared = shared(Some(Arc::clone(&new_out)));
         let mut old_stream = stream_for(&old_shared);
         let mut new_stream = stream_for(&new_shared);
-        let old_total = old_probe(&mut old_stream, &data, 64);
-        let new_total = fast_probe(&mut new_stream, &data, 64);
-        assert_eq!(old_total, data.len() * 64);
-        assert_eq!(old_total, new_total);
+        assert!(matches!(
+            old_push(&mut old_stream, &data),
+            Push::Took(n) if n == data.len()
+        ));
+        assert!(matches!(
+            LaneWrite::push(&mut new_stream, &data),
+            Push::Took(n) if n == data.len()
+        ));
         assert_eq!(
             *old_out.lock().unwrap(),
             *new_out.lock().unwrap(),
@@ -4895,6 +4899,7 @@ mod math_order19_pending_cost {
             ferrox_core::alloc_count::measure(|| old_probe(&mut old_stream, &data, 64));
         let (new_total, new_counts) =
             ferrox_core::alloc_count::measure(|| fast_probe(&mut new_stream, &data, 64));
+        assert_eq!(old_total, data.len() * 64);
         assert_eq!(old_total, new_total);
         assert_eq!(old_counts, new_counts, "the fast path allocates no more");
         assert_eq!(new_counts.allocs, 0, "the fast path allocates nothing");
