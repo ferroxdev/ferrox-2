@@ -36939,13 +36939,12 @@ fn dial_slipstream(
             match lock().poll_read(id, &mut buf, network) {
                 Ok(Some(0)) => break 'bridge,
                 Ok(Some(n)) => {
-                    network = false;
                     if writer.write_all(&buf[..n]).is_err() {
                         aborted = true;
                         break 'bridge;
                     }
                 }
-                Ok(None) => network = false,
+                Ok(None) => {}
                 Err(_) => {
                     aborted = true;
                     break 'bridge;
