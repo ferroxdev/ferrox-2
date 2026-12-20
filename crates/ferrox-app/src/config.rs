@@ -3049,7 +3049,7 @@ fn resolve_http(settings: Option<&Json>, network: &str) -> Carrier {
         Carrier::Unknown {
             network: network.to_owned(),
         },
-        |settings| Carrier::Http(settings),
+        Carrier::Http,
     )
 }
 

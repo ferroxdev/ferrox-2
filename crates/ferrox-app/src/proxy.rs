@@ -8980,6 +8980,7 @@ fn serve_ss_v2ray_http<R, W>(
     crate::v2rayhttp::serve(read, write, settings, close, handler);
 }
 
+#[allow(clippy::too_many_lines)]
 fn serve_shadowsocks(
     stream: Connection,
     accounts: &crate::shadowsocks::SsAccounts,
@@ -9185,6 +9186,7 @@ fn ss_xhttp_service(
     )
 }
 
+#[allow(clippy::too_many_lines)]
 fn serve_shadowsocks_tls(
     stream: Connection,
     accounts: &crate::shadowsocks::SsAccounts,
@@ -9454,7 +9456,7 @@ fn serve_vless_v2ray_http<R, W>(
 {
     let users = users.to_vec();
     let handler: crate::v2rayhttp::Serve = Arc::new(move |reader, sink| {
-        serve_vless_http_session(reader, sink, users.clone(), freedom, decryption.clone());
+        serve_vless_http_session(reader, sink, &users, freedom, decryption.clone());
     });
     crate::v2rayhttp::serve(read, write, settings, close, handler);
 }
@@ -9462,32 +9464,32 @@ fn serve_vless_v2ray_http<R, W>(
 fn serve_vless_http_session(
     mut reader: Box<dyn crate::v2rayhttp::HttpRead + Send>,
     mut sink: crate::v2rayhttp::HttpSink,
-    users: Vec<VlessUser>,
+    users: &[VlessUser],
     freedom: bool,
     decryption: Option<Arc<ferrox_core::vless_encryption::Server>>,
 ) {
     if let Some(decryption) = decryption {
         let closer = sink.clone();
         let close: Arc<dyn Fn() + Send + Sync> = Arc::new(move || closer.close());
-        serve_sealed_carried(reader, sink, &users, freedom, &decryption, close);
+        serve_sealed_carried(reader, sink, users, freedom, &decryption, close);
         return;
     }
     let decoded = decode_request_bounded_gated(
         &mut reader,
-        |id, flow, cmd, _, _| vless_user_allows(&users, &id, flow, cmd, freedom, false),
+        |id, flow, cmd, _, _| vless_user_allows(users, &id, flow, cmd, freedom, false),
         direct_request_resolve,
     );
     let Some((got, flow, cmd, target, kind)) = decoded else {
         return;
     };
-    let ask = reverse_ask(&users, &got, flow, cmd);
+    let ask = reverse_ask(users, &got, flow, cmd);
     if !matches!(ask, ReverseAsk::NotReverse) {
         let closer = sink.clone();
         let close: Arc<dyn Fn() + Send + Sync> = Arc::new(move || closer.close());
         reverse_carried(ask, reader, sink, close);
         return;
     }
-    if !vless_user_allows(&users, &got, flow, cmd, freedom, false) {
+    if !vless_user_allows(users, &got, flow, cmd, freedom, false) {
         return;
     }
     if is_mux_request(cmd, kind) || is_singmux_request(cmd, kind) {
@@ -20824,11 +20826,8 @@ fn dial_vless_headed(
             return true;
         };
         let close = connection_closer(&read);
-        let Some((reader, mut writer)) =
-            crate::v2rayhttp::connect_h1(read, uplink, settings, &vless.host, close)
-        else {
-            return true;
-        };
+        let (reader, mut writer) =
+            crate::v2rayhttp::connect_h1(read, uplink, settings, &vless.host, close);
         if vless.encryption.is_some() {
             let closer = writer.clone();
             let close: Arc<dyn Fn() + Send + Sync> = Arc::new(move || closer.close());
@@ -26341,6 +26340,7 @@ fn dial_udp_uplink(
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn dial_udp_uplink_parts(vless: &VlessOut, dest: &SocketAddr) -> Option<UdpParts> {
     if !vless_udp_target_allowed(vless, dest) {
         return None;
@@ -26774,14 +26774,14 @@ fn open_vmess_udp_stream(vmess: &VmessOut, dest: &SocketAddr) -> Option<CarriedV
         if let Some(tls) = vmess.reality.as_ref() {
             let cfg = tls.as_ref();
             let pool = reality_http_pool(&server, &vmess.host, settings, cfg);
-            return open_vmess_http_udp(vmess, &server, settings, dest, pool, || {
+            return open_vmess_http_udp(vmess, &server, settings, dest, &pool, || {
                 dial_reality_session(&server, cfg, mask)
             });
         }
         if let Some(tls) = vmess.tls.as_ref() {
             let cfg = tls.as_ref();
             let pool = tls_http_pool(&server, &vmess.host, settings, tls);
-            return open_vmess_http_udp(vmess, &server, settings, dest, pool, || {
+            return open_vmess_http_udp(vmess, &server, settings, dest, &pool, || {
                 dial_tls_session(&server, cfg, mask)
             });
         }
@@ -27052,7 +27052,7 @@ fn open_vmess_udp_plain(
                 settings,
                 &vmess.host,
                 Arc::clone(&raw_close),
-            )?;
+            );
             if writer.write_all(&request).is_err() {
                 return None;
             }
@@ -27681,7 +27681,7 @@ fn udp_plain_carried(
                 let _ = raw.shutdown(Shutdown::Both);
             });
             let (reader, mut writer) =
-                crate::v2rayhttp::connect_h1(read, uplink, settings, host, Arc::clone(&raw_close))?;
+                crate::v2rayhttp::connect_h1(read, uplink, settings, host, Arc::clone(&raw_close));
             if writer.write_all(header).is_err() {
                 return None;
             }
@@ -27715,7 +27715,7 @@ fn trojan_udp_session<S: Dialed>(
 }
 
 /// One association inside one carrier session: a terminated session splits into the halves the pump reads and writes, and the header goes inside it.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn udp_carried_session<S: Dialed>(
     session: S,
     second: impl FnOnce() -> Option<S>,
@@ -27948,14 +27948,14 @@ fn open_vless_mux(vless: &VlessOut) -> Option<MuxUplink> {
         if let Some(tls) = vless.reality.as_ref() {
             let cfg = tls.as_ref();
             let pool = reality_http_pool(&server, &vless.host, settings, cfg);
-            return open_vless_http_mux(vless, &server, settings, pool, || {
+            return open_vless_http_mux(vless, &server, settings, &pool, || {
                 dial_reality_session(&server, cfg, mask)
             });
         }
         if let Some(tls) = vless.tls.as_ref() {
             let cfg = tls.as_ref();
             let pool = tls_http_pool(&server, &vless.host, settings, tls);
-            return open_vless_http_mux(vless, &server, settings, pool, || {
+            return open_vless_http_mux(vless, &server, settings, &pool, || {
                 dial_tls_session(&server, cfg, mask)
             });
         }
@@ -28087,7 +28087,7 @@ fn vless_mux_plain(server: &SocketAddr, vless: &VlessOut) -> Option<MuxUplink> {
                 settings,
                 &vless.host,
                 Arc::clone(&raw),
-            )?;
+            );
             let closer = writer.clone();
             let close: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 closer.close();
@@ -28099,6 +28099,7 @@ fn vless_mux_plain(server: &SocketAddr, vless: &VlessOut) -> Option<MuxUplink> {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn vless_mux_session<S, D>(
     server: &SocketAddr,
     vless: &VlessOut,
@@ -28847,14 +28848,14 @@ fn open_trojan_mux(trojan: &TrojanOut) -> Option<MuxUplink> {
         if let Some(tls) = trojan.reality.as_ref() {
             let cfg = tls.as_ref();
             let pool = reality_http_pool(&server, &trojan.host, settings, cfg);
-            return open_trojan_http_mux(&server, trojan, settings, pool, || {
+            return open_trojan_http_mux(&server, trojan, settings, &pool, || {
                 dial_reality_session(&server, cfg, mask)
             });
         }
         if let Some(tls) = trojan.tls.as_ref() {
             let cfg = tls.as_ref();
             let pool = tls_http_pool(&server, &trojan.host, settings, tls);
-            return open_trojan_http_mux(&server, trojan, settings, pool, || {
+            return open_trojan_http_mux(&server, trojan, settings, &pool, || {
                 dial_tls_session(&server, cfg, mask)
             });
         }
@@ -28993,7 +28994,7 @@ fn trojan_mux_plain(server: &SocketAddr, trojan: &TrojanOut) -> Option<MuxUplink
                 settings,
                 &trojan.host,
                 Arc::clone(&close),
-            )?;
+            );
             writer.write_all(&header).ok()?;
             reader.arm_relay_poll();
             Some(MuxUplink {
@@ -29720,11 +29721,8 @@ fn dial_vmess_headed(
             return true;
         };
         let close = connection_closer(&read);
-        let Some((mut reader, writer)) =
-            crate::v2rayhttp::connect_h1(read, uplink, settings, &vmess.host, close)
-        else {
-            return true;
-        };
+        let (mut reader, writer) =
+            crate::v2rayhttp::connect_h1(read, uplink, settings, &vmess.host, close);
         let mut writer = writer;
         if writer.write_all(&request).is_err() {
             return true;
@@ -30093,11 +30091,8 @@ fn dial_trojan_headed(
             return true;
         };
         let close = connection_closer(&read);
-        let Some((mut reader, mut writer)) =
-            crate::v2rayhttp::connect_h1(read, uplink, settings, &trojan.host, close)
-        else {
-            return true;
-        };
+        let (mut reader, mut writer) =
+            crate::v2rayhttp::connect_h1(read, uplink, settings, &trojan.host, close);
         if writer.write_all(header).is_err() {
             return true;
         }
@@ -30782,10 +30777,10 @@ fn open_vless_http_mux<S: Dialed>(
     vless: &VlessOut,
     server: &SocketAddr,
     settings: &crate::config::HttpSettings,
-    pool: crate::v2rayhttp::HttpPool,
+    pool: &crate::v2rayhttp::HttpPool,
     dial: impl FnOnce() -> Option<S>,
 ) -> Option<MuxUplink> {
-    let (reader, writer) = pooled_http_pair(server, &pool, settings, dial)?;
+    let (reader, writer) = pooled_http_pair(server, pool, settings, dial)?;
     let header = vless_mux_header_for(vless);
     let closer = writer.clone();
     vless_mux_carried(
@@ -30801,11 +30796,11 @@ fn open_trojan_http_mux<S: Dialed>(
     server: &SocketAddr,
     trojan: &TrojanOut,
     settings: &crate::config::HttpSettings,
-    pool: crate::v2rayhttp::HttpPool,
+    pool: &crate::v2rayhttp::HttpPool,
     dial: impl FnOnce() -> Option<S>,
 ) -> Option<MuxUplink> {
     let header = trojan_header(&trojan.key, 1, &trojan_mux_target_for(trojan));
-    let (mut reader, mut writer) = pooled_http_pair(server, &pool, settings, dial)?;
+    let (mut reader, mut writer) = pooled_http_pair(server, pool, settings, dial)?;
     writer.write_all(&header).ok()?;
     reader.arm_relay_poll();
     let closer = writer.clone();
@@ -30821,11 +30816,11 @@ fn open_vmess_http_udp<S: Dialed>(
     server: &SocketAddr,
     settings: &crate::config::HttpSettings,
     dest: &SocketAddr,
-    pool: crate::v2rayhttp::HttpPool,
+    pool: &crate::v2rayhttp::HttpPool,
     dial: impl FnOnce() -> Option<S>,
 ) -> Option<CarriedVmess> {
     let (request, send, recv, response_key, response_iv, auth) = vmess_udp_request(vmess, dest)?;
-    let (mut reader, mut writer) = pooled_http_pair(server, &pool, settings, dial)?;
+    let (mut reader, mut writer) = pooled_http_pair(server, pool, settings, dial)?;
     if writer.write_all(&request).is_err() {
         return None;
     }
@@ -32508,6 +32503,7 @@ pub(crate) fn tls_offers_h2(alpn: &[Vec<u8>]) -> bool {
     !(alpn.len() == 1 && alpn[0].eq_ignore_ascii_case(b"http/1.1"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn relay_vmess_http_carried(
     client: &Connection,
     request: &[u8],
@@ -33885,11 +33881,8 @@ fn dial_ss_headed(
             return true;
         };
         let close = connection_closer(&read);
-        let Some((mut reader, writer)) =
-            crate::v2rayhttp::connect_h1(read, uplink, settings, &ss.host, close)
-        else {
-            return true;
-        };
+        let (mut reader, writer) =
+            crate::v2rayhttp::connect_h1(read, uplink, settings, &ss.host, close);
         reader.arm_relay_poll();
         let closer = writer.clone();
         let close: Arc<dyn Fn() + Send + Sync> = Arc::new(move || closer.close());
@@ -34619,7 +34612,7 @@ fn serve_trojan_v2ray_http<R, W>(
 {
     let key = key.to_vec();
     let handler: crate::v2rayhttp::Serve = Arc::new(move |reader, sink| {
-        serve_trojan_http_session(reader, sink, key.clone(), freedom);
+        serve_trojan_http_session(reader, sink, &key, freedom);
     });
     crate::v2rayhttp::serve(read, write, settings, close, handler);
 }
@@ -34627,7 +34620,7 @@ fn serve_trojan_v2ray_http<R, W>(
 fn serve_trojan_http_session(
     mut reader: Box<dyn crate::v2rayhttp::HttpRead + Send>,
     sink: crate::v2rayhttp::HttpSink,
-    key: Vec<[u8; 56]>,
+    key: &[[u8; 56]],
     freedom: bool,
 ) {
     let decoded = {
@@ -34635,7 +34628,7 @@ fn serve_trojan_http_session(
             inner: &mut reader,
             until: Instant::now() + budgets::handshake(),
         };
-        decode_trojan_request(&mut deadline, &key)
+        decode_trojan_request(&mut deadline, key)
     };
     let Some((cmd, target)) = decoded else {
         return;

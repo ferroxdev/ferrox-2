@@ -235,10 +235,10 @@ impl HttpSink {
     }
 
     pub(crate) fn arm_relay(&self) {
-        if let Ok(mut state) = self.inner.lock() {
-            if let Wire::Plain { write, .. } = &mut state.wire {
-                write.arm_write(crate::budgets::RELAY_POLL);
-            }
+        if let Ok(mut state) = self.inner.lock()
+            && let Wire::Plain { write, .. } = &mut state.wire
+        {
+            write.arm_write(crate::budgets::RELAY_POLL);
         }
     }
 
@@ -338,9 +338,10 @@ impl FrameWrite for HttpSink {
             }
             Wire::H2(out) if parts.len() == 1 => {
                 let part = parts[0];
-                match out.try_data_ready(part)? {
-                    true => Some(Ok(part.len())),
-                    false => Some(Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))),
+                if out.try_data_ready(part)? {
+                    Some(Ok(part.len()))
+                } else {
+                    Some(Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)))
                 }
             }
             Wire::H2(_) => None,
@@ -417,18 +418,18 @@ impl FrameWrite for HttpSink {
     }
 
     fn arm_write(&mut self, timeout: Duration) {
-        if let Ok(mut state) = self.inner.lock() {
-            if let Wire::Plain { write, .. } = &mut state.wire {
-                write.arm_write(timeout);
-            }
+        if let Ok(mut state) = self.inner.lock()
+            && let Wire::Plain { write, .. } = &mut state.wire
+        {
+            write.arm_write(timeout);
         }
     }
 
     fn clear_write_timeout(&mut self) {
-        if let Ok(mut state) = self.inner.lock() {
-            if let Wire::Plain { write, .. } = &mut state.wire {
-                write.clear_write_timeout();
-            }
+        if let Ok(mut state) = self.inner.lock()
+            && let Wire::Plain { write, .. } = &mut state.wire
+        {
+            write.clear_write_timeout();
         }
     }
 
@@ -500,10 +501,10 @@ impl CarrierSink for HttpSink {
     }
 
     fn wait_for_room(&self, turn: Duration) {
-        if let Ok(state) = self.inner.lock() {
-            if let Wire::H2(out) = &state.wire {
-                out.wait_room(turn);
-            }
+        if let Ok(state) = self.inner.lock()
+            && let Wire::H2(out) = &state.wire
+        {
+            out.wait_room(turn);
         }
     }
 
@@ -603,14 +604,14 @@ pub(crate) fn connect_h1<R: Read + RelayPoll + Send + 'static, W: FrameWrite + S
     settings: &HttpSettings,
     host: &str,
     close: Arc<dyn Fn() + Send + Sync>,
-) -> Option<(Box<dyn HttpRead + Send>, HttpSink)> {
+) -> (Box<dyn HttpRead + Send>, HttpSink) {
     let pending = h1_request(settings, host);
     let sink = HttpSink::plain(write, Some(pending), close);
     let reader = H1Response {
         read,
         state: H1State::Unread,
     };
-    Some((Box::new(reader), sink))
+    (Box::new(reader), sink)
 }
 
 enum H1State {
@@ -638,7 +639,7 @@ impl<R: Read> H1Response<R> {
             .split(|byte| *byte == b'\n')
             .next()
             .and_then(|line| {
-                line.split(|byte| byte.is_ascii_whitespace())
+                line.split(u8::is_ascii_whitespace)
                     .filter(|part| !part.is_empty())
                     .nth(1)
             })
@@ -660,11 +661,11 @@ impl<R: Read> Read for H1Response<R> {
         if buf.is_empty() {
             return Ok(0);
         }
-        if matches!(self.state, H1State::Unread) {
-            if let Err(error) = self.establish() {
-                self.state = H1State::Failed;
-                return Err(error);
-            }
+        if matches!(self.state, H1State::Unread)
+            && let Err(error) = self.establish()
+        {
+            self.state = H1State::Failed;
+            return Err(error);
         }
         match &mut self.state {
             H1State::Rest(rest, at) => {
@@ -749,16 +750,9 @@ pub(crate) fn connect_h2<R: Read + Send + 'static, W: FrameWrite + Send + 'stati
     let deadline = Instant::now() + crate::budgets::handshake();
     let block = h2_request_block(settings, scheme);
     let (reader, out) = client.open_owned(&block, false, deadline).ok()?;
-    match reader.wait_head(deadline) {
-        Some((200, _)) => {}
-        Some(_) => {
-            out.reset();
-            return None;
-        }
-        None => {
-            out.reset();
-            return None;
-        }
+    if !matches!(reader.wait_head(deadline), Some((200, _))) {
+        out.reset();
+        return None;
     }
     let sink = HttpSink::h2(out);
     Some((Box::new(reader), sink))
@@ -773,12 +767,9 @@ pub(crate) fn open_pooled(
 ) -> Option<(Box<dyn HttpRead + Send>, HttpSink)> {
     let block = h2_request_block(settings, scheme);
     let (reader, out) = client.open_unowned_result(&block, false, deadline).ok()?;
-    match reader.wait_head(deadline) {
-        Some((200, _)) => {}
-        Some(_) | None => {
-            out.reset();
-            return None;
-        }
+    if !matches!(reader.wait_head(deadline), Some((200, _))) {
+        out.reset();
+        return None;
     }
     Some((Box::new(reader), HttpSink::h2_pooled(out, lease)))
 }
@@ -992,9 +983,8 @@ impl H2Service for HttpService {
         } else {
             request_status(&request, &self.settings)
         };
-        let (reader, _writer, out) = match conn.open(sid, end_stream) {
-            Some(streams) => streams,
-            None => return false,
+        let Some((reader, _writer, out)) = conn.open(sid, end_stream) else {
+            return false;
         };
         if let Some(status) = rejection {
             let code = status.split_ascii_whitespace().next().unwrap_or("404");
@@ -1040,7 +1030,7 @@ impl H2Service for HttpService {
         let serve = Arc::clone(&self.serve);
         let sink = HttpSink::h2(out);
         crate::proxy::spawn_carried(move || {
-            serve(Box::new(reader) as Box<dyn HttpRead + Send>, sink)
+            serve(Box::new(reader) as Box<dyn HttpRead + Send>, sink);
         });
         true
     }
