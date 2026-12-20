@@ -40,7 +40,6 @@ No CI count has been retired or measured for cloudflared yet, so the count and t
 No CI benchmark cell measures a cloudflared flow, so `nanoseconds-per-connect` is `UNBLESSED` and no local duration is quoted.
 
 <!-- scope:begin -->
-- paths: crates/ferrox-app/src/cloudflared.rs, crates/ferrox-core/src/cloudflared.rs, crates/ferrox-app/src/proxy.rs, crates/ferrox-app/src/xhttp_h2.rs, crates/ferrox-app/src/quic.rs
+- paths: crates/ferrox-app/src/cloudflared.rs, crates/ferrox-core/src/cloudflared.rs
 - symbols: cloudflared
-- scenarios: cloudflared
 <!-- scope:end -->
