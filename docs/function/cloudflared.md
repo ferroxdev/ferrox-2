@@ -33,7 +33,7 @@ graph TD
 
 ## What was removed
 
-No CI count has been retired or measured for cloudflared yet, so the count and time rows stay `UNBLESSED`. The implementation keeps the reference's wire behavior and spelling: same protocol selection and fallback, same Cap'n Proto and datagram layouts, same ingress and origin-request defaults, same SOCKS and access verdicts, and one shared flow limiter instead of a separate one per transport. What is not carried is named in the README row: response trailers, ICMP bridging, a TCP origin connection pool, and full OIDC JWKS signature verification.
+No CI count has been retired or measured for cloudflared yet, so the count and time rows stay `UNBLESSED`. The implementation keeps the reference's wire behavior and spelling: same protocol selection and fallback, same Cap'n Proto and datagram layouts, same ingress and origin-request defaults, same SOCKS and access verdicts, and one shared flow limiter instead of a separate one per transport. HTTP/1.1 and HTTP/2 origin response trailers are relayed on HTTP/2 edge streams. What is not carried is named in the README row: ICMP bridging, a TCP origin connection pool, and full OIDC JWKS signature verification.
 
 ## Time
 
