@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use crate::b64;
-use crate::foxy::inline::{InlineBytes, InlineWriter};
+use crate::foxy::inline::InlineBytes;
 use ring::{digest, hmac, pbkdf2};
 
 /// The OAuth origin serves the same account routes without the Fastly pat wall the API origin now answers with a bare 406.
@@ -591,70 +591,27 @@ fn body_capacity(fields: &[(&str, &str)]) -> usize {
 
 #[inline]
 fn body_buffer<const N: usize>(fields: &[(&str, &str)]) -> InlineBytes<N> {
-    if !fields.iter().any(|(_, value)| value.len() > N) {
-        let mut out = InlineWriter::<N>::new();
-        if try_write_body(fields, &mut out) {
-            return out.finish();
+    let mut raw = 2usize;
+    let mut included = 0usize;
+    for (key, value) in fields {
+        if value.is_empty() {
+            continue;
         }
+        if included > 0 {
+            raw = raw.saturating_add(1);
+        }
+        raw = raw.saturating_add(key.len() + 5 + value.len());
+        included += 1;
+    }
+    if raw <= N {
+        let mut out = InlineBytes::<N>::new();
+        write_body(fields, &mut out);
+        return out;
     }
     let capacity = body_capacity(fields);
     let mut out = String::with_capacity(capacity);
     write_body(fields, &mut out);
     InlineBytes::from_owned(out)
-}
-
-fn try_write_body<const N: usize>(fields: &[(&str, &str)], out: &mut InlineWriter<N>) -> bool {
-    if !out.try_push_byte(b'{') {
-        return false;
-    }
-    let mut first = true;
-    for (key, value) in fields {
-        if value.is_empty() {
-            continue;
-        }
-        if !first && !out.try_push_byte(b',') {
-            return false;
-        }
-        first = false;
-        if !out.try_push_byte(b'"')
-            || !out.try_push_str(key)
-            || !out.try_push_str("\":\"")
-            || !try_escape_into(value, out)
-            || !out.try_push_byte(b'"')
-        {
-            return false;
-        }
-    }
-    out.try_push_byte(b'}')
-}
-
-fn try_escape_into<const N: usize>(value: &str, out: &mut InlineWriter<N>) -> bool {
-    if !value
-        .as_bytes()
-        .iter()
-        .any(|&byte| byte == b'"' || byte == b'\\' || byte < 0x20)
-    {
-        return out.try_push_str(value);
-    }
-    for ch in value.chars() {
-        let ok = match ch {
-            '"' => out.try_push_str("\\\""),
-            '\\' => out.try_push_str("\\\\"),
-            '\n' => out.try_push_str("\\n"),
-            '\r' => out.try_push_str("\\r"),
-            '\t' => out.try_push_str("\\t"),
-            '\u{00}'..='\u{1f}' => {
-                out.try_push_str("\\u00")
-                    && out.try_push_char(char::from_digit(ch as u32 >> 4, 16).unwrap_or('0'))
-                    && out.try_push_char(char::from_digit(ch as u32 & 0x0f, 16).unwrap_or('0'))
-            }
-            _ => out.try_push_char(ch),
-        };
-        if !ok {
-            return false;
-        }
-    }
-    true
 }
 
 fn write_body<S: TextSink>(fields: &[(&str, &str)], out: &mut S) {

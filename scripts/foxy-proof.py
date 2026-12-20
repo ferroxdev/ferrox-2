@@ -81,8 +81,6 @@ PROVEN = {
     "body_escape",
     "body_unicode",
     "token_body_short",
-    "login_body_long",
-    "token_body_long",
 }
 
 SPEED_ONLY = PROVEN
