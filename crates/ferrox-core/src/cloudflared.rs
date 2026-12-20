@@ -162,7 +162,7 @@ pub fn encode_connect_request(request: &ConnectRequest) -> Vec<u8> {
             }
         }
     }
-    builder.finish_stream(&DATA_STREAM_SIGNATURE)
+    builder.finish_stream(DATA_STREAM_SIGNATURE)
 }
 
 pub fn encode_connect_response(response: &ConnectResponse) -> Vec<u8> {
@@ -188,7 +188,7 @@ pub fn encode_connect_response(response: &ConnectResponse) -> Vec<u8> {
             }
         }
     }
-    builder.finish_stream(&DATA_STREAM_SIGNATURE)
+    builder.finish_stream(DATA_STREAM_SIGNATURE)
 }
 
 pub fn decode_connect_request(stream: &[u8]) -> Result<ConnectRequest, Error> {
@@ -374,7 +374,7 @@ impl CapnpMessage {
         }
         let mut sizes = Vec::with_capacity(count);
         let mut total = 0usize;
-        for chunk in sizes_raw.chunks_exact(4) {
+        for chunk in sizes_raw.as_chunks::<4>().0 {
             let words = u32::from_le_bytes(chunk.try_into().unwrap()) as usize;
             let bytes = words.checked_mul(8).ok_or(Error::BadMessage)?;
             total = total.checked_add(bytes).ok_or(Error::BadMessage)?;
@@ -431,7 +431,7 @@ pub fn encode_register_call(
     builder.set_pointer(root.ptr(0), call);
     builder.set_u32(call.data, 0, question_id);
     builder.set_u16(call.data, 4, 0);
-    builder.set_u64(call.data + 1, 0, 0xf71695ec7fe85497);
+    builder.set_u64(call.data + 1, 0, 0xf716_95ec_7fe8_5497);
     let message_target = builder.alloc_struct(1, 1);
     builder.set_pointer(call.ptr(0), message_target);
     match target {
@@ -498,7 +498,7 @@ pub fn encode_unregister_call(question_id: u32, target: CallTarget) -> Vec<u8> {
     builder.set_pointer(root.ptr(0), call);
     builder.set_u32(call.data, 0, question_id);
     builder.set_u16(call.data, 4, 1);
-    builder.set_u64(call.data + 1, 0, 0xf71695ec7fe85497);
+    builder.set_u64(call.data + 1, 0, 0xf716_95ec_7fe8_5497);
     let message_target = builder.alloc_struct(1, 1);
     builder.set_pointer(call.ptr(0), message_target);
     match target {
@@ -679,7 +679,7 @@ pub fn decode_registration_return(message: &CapnpMessage) -> Result<Registration
                         .ok_or(Error::BadPointer)?;
                     RegistrationResult::Error(ConnectionError {
                         cause: view.read_text(error.ptr(0))?.unwrap_or_default(),
-                        retry_after: view.u64_at(error.data, 0)? as i64,
+                        retry_after: view.u64_at(error.data, 0)?.cast_signed(),
                         should_retry: view.bit_at(error.data, 64)?,
                     })
                 }
@@ -893,16 +893,16 @@ impl Builder {
     fn alloc_text(&mut self, text: &str) -> PointerRef {
         let mut bytes = text.as_bytes().to_vec();
         bytes.push(0);
-        self.alloc_byte_list(bytes)
+        self.alloc_byte_list(&bytes)
     }
 
     fn alloc_data(&mut self, data: &[u8]) -> PointerRef {
-        self.alloc_byte_list(data.to_vec())
+        self.alloc_byte_list(data)
     }
 
-    fn alloc_byte_list(&mut self, bytes: Vec<u8>) -> PointerRef {
+    fn alloc_byte_list(&mut self, bytes: &[u8]) -> PointerRef {
         let count = bytes.len();
-        let start = self.alloc_words((count + 7) / 8);
+        let start = self.alloc_words(count.div_ceil(8));
         for (index, byte) in bytes.iter().enumerate() {
             self.buf[start * 8 + index] = *byte;
         }
@@ -917,7 +917,7 @@ impl Builder {
     }
 
     fn set_root_pointer(&mut self, target: StructRef) {
-        let off = target.start as i64 - 1;
+        let off = i64::try_from(target.start).expect("a message word fits an offset") - 1;
         let ptr = (((off as u64) & 0x3fff_ffff) << 2)
             | ((target.data_words as u64) << 32)
             | ((target.ptrs as u64) << 48);
@@ -926,7 +926,9 @@ impl Builder {
 
     fn set_pointer<P: Into<PointerRef>>(&mut self, ptr_word: usize, target: P) {
         let target = target.into();
-        let off = target.start as i64 - (ptr_word as i64 + 1);
+        let ptr_word = i64::try_from(ptr_word).expect("a message word fits an offset");
+        let off =
+            i64::try_from(target.start).expect("a message word fits an offset") - (ptr_word + 1);
         let off = ((off as u64) & 0x3fff_ffff) << 2;
         let raw = match target.kind {
             PointerKindInternal::Struct => {
@@ -984,10 +986,10 @@ impl Builder {
         out
     }
 
-    fn finish_stream(self, signature: &[u8; 6]) -> Vec<u8> {
+    fn finish_stream(self, signature: [u8; 6]) -> Vec<u8> {
         let message = self.finish_message();
         let mut out = Vec::with_capacity(8 + message.len());
-        out.extend_from_slice(signature);
+        out.extend_from_slice(&signature);
         out.extend_from_slice(&PROTOCOL_VERSION);
         out.extend_from_slice(&message);
         out
@@ -1076,7 +1078,7 @@ impl<'a> MessageView<'a> {
     }
 
     fn signed_offset(raw: u64) -> i64 {
-        let offset = ((raw >> 2) & 0x3fff_ffff) as i64;
+        let offset = ((raw >> 2) & 0x3fff_ffff).cast_signed();
         if offset >= (1 << 29) {
             offset - (1 << 30)
         } else {
@@ -1085,7 +1087,9 @@ impl<'a> MessageView<'a> {
     }
 
     fn target(ptr_word: usize, raw: u64) -> Result<usize, Error> {
-        let target = ptr_word as i64 + 1 + Self::signed_offset(raw);
+        let target = i64::try_from(ptr_word).expect("a message word fits an offset")
+            + 1
+            + Self::signed_offset(raw);
         usize::try_from(target).map_err(|_| Error::BadPointer)
     }
 
@@ -1132,7 +1136,7 @@ impl<'a> MessageView<'a> {
                 let ptrs = ((tag >> 48) & 0xffff) as usize;
                 let stride = data_words + ptrs;
                 let element_count = ((tag >> 2) & 0x3fff_ffff) as usize;
-                let count = if stride > 0 && count_words % stride == 0 {
+                let count = if stride > 0 && count_words.is_multiple_of(stride) {
                     count_words / stride
                 } else {
                     element_count
@@ -1220,7 +1224,7 @@ impl<'a> MessageView<'a> {
         if stride == 0 {
             return Err(Error::BadList);
         }
-        if content_words % stride != 0 {
+        if !content_words.is_multiple_of(stride) {
             return Err(Error::BadList);
         }
         let count = content_words / stride;
