@@ -396,6 +396,9 @@ impl SlipstreamClient {
     #[cfg(unix)]
     fn drain_responses(&mut self) -> Res<()> {
         for _ in 0..8 {
+            if self.pending.is_empty() && self.pending_polls == 0 {
+                break;
+            }
             let mut raw = [std::mem::MaybeUninit::<u8>::uninit(); 4096];
             let received = socket2::SockRef::from(&*self.socket)
                 .recv_from_with_flags(&mut raw, libc::MSG_DONTWAIT);
