@@ -170,8 +170,32 @@ fn base32_decode_labels(labels: &[&[u8]]) -> Option<Vec<u8>> {
     let mut acc = 0u64;
     let mut bits = 0u32;
     for label in labels {
-        for &byte in *label {
-            let value = BASE32_DECODE[byte as usize];
+        let mut i = 0usize;
+        while i < label.len() {
+            if bits == 0 && i + 8 <= label.len() {
+                let block = &label[i..i + 8];
+                let a = u64::from(BASE32_DECODE[block[0] as usize]);
+                let b = u64::from(BASE32_DECODE[block[1] as usize]);
+                let c = u64::from(BASE32_DECODE[block[2] as usize]);
+                let d = u64::from(BASE32_DECODE[block[3] as usize]);
+                let e = u64::from(BASE32_DECODE[block[4] as usize]);
+                let f = u64::from(BASE32_DECODE[block[5] as usize]);
+                let g = u64::from(BASE32_DECODE[block[6] as usize]);
+                let h = u64::from(BASE32_DECODE[block[7] as usize]);
+                if (a | b | c | d | e | f | g | h) < 32 {
+                    out.extend_from_slice(&[
+                        ((a << 3) | (b >> 2)) as u8,
+                        ((b << 6) | (c << 1) | (d >> 4)) as u8,
+                        ((d << 4) | (e >> 1)) as u8,
+                        ((e << 7) | (f << 2) | (g >> 3)) as u8,
+                        ((g << 5) | h) as u8,
+                    ]);
+                    i += 8;
+                    continue;
+                }
+            }
+            let value = BASE32_DECODE[label[i] as usize];
+            i += 1;
             if value == 0xfe {
                 continue;
             }
@@ -196,12 +220,7 @@ pub(super) fn append_query(txn: u16, payload: &[u8], zone: &Zone) -> Res<Vec<u8>
 }
 
 #[inline]
-fn push_label_char(
-    wire: &mut Vec<u8>,
-    label_pos: &mut usize,
-    label_chars: &mut usize,
-    byte: u8,
-) {
+fn push_label_char(wire: &mut Vec<u8>, label_pos: &mut usize, label_chars: &mut usize, byte: u8) {
     wire.push(byte);
     *label_chars += 1;
     if *label_chars == INLINE_DOTS {
@@ -493,16 +512,13 @@ pub(super) fn append_response_into(
 }
 
 pub(super) fn parse_response(message: &[u8], txn: u16) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    parse_response_into(message, txn, &mut out).then_some(out)
+    let mut compact = message.to_vec();
+    let len = parse_response_in_place(&mut compact, txn)?;
+    compact.truncate(len);
+    Some(compact)
 }
 
-pub(super) fn parse_response_into(message: &[u8], txn: u16, out: &mut Vec<u8>) -> bool {
-    out.clear();
-    parse_response_inner(message, txn, out).is_some() && !out.is_empty()
-}
-
-fn parse_response_inner(message: &[u8], txn: u16, out: &mut Vec<u8>) -> Option<()> {
+pub(super) fn parse_response_in_place(message: &mut [u8], txn: u16) -> Option<usize> {
     if message.len() < HDR + OPT_LEN || u16::from_be_bytes([message[0], message[1]]) != txn {
         return None;
     }
@@ -524,6 +540,7 @@ fn parse_response_inner(message: &[u8], txn: u16, out: &mut Vec<u8>) -> Option<(
         at += len;
     }
     at += 1 + 4;
+    let mut write = 0usize;
     for _ in 0..an {
         if *message.get(at)? & 0xc0 == 0xc0 {
             at += 2;
@@ -557,13 +574,14 @@ fn parse_response_inner(message: &[u8], txn: u16, out: &mut Vec<u8>) -> Option<(
                 if pos + len > end {
                     return None;
                 }
-                out.extend_from_slice(&message[pos..pos + len]);
+                message.copy_within(pos..pos + len, write);
+                write += len;
                 pos += len;
             }
         }
         at += rdlen;
     }
-    Some(())
+    (write > 0).then_some(write)
 }
 
 #[cfg(test)]
