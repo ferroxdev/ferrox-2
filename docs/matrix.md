@@ -397,6 +397,7 @@ printf '%s %s %s %s\n' '<doc>' '<key>' '<value>' '<checker>' >> scripts/method-c
 | healthcheck inbound | [front-healthcheck](docs/function/front-healthcheck.md) | 1 answer write | 0 (prebuilt) | `UNBLESSED` | not measured |
 | SOCKS5 + SOCKS4, both roles | [socks](docs/function/socks.md) | 2–3 writes + 3–4 reads per dial | 1 (the relay's own) | `UNBLESSED` | not measured |
 | Reverse tunnel (bridge + portal) | [reverse](docs/function/reverse.md) | 1 write per mux frame | 1 downlink, 0 uplink | `UNBLESSED` | not measured |
+| cloudflared (Argo) inbound | [cloudflared](docs/function/cloudflared.md) | not measured | not measured | `UNBLESSED` | not measured |
 
 Rows carrying a number name their checker inline; unmeasured counts stay `UNBLESSED`. Per-server grids and charts live in [`docs/benchmarks/matrix.md`](benchmarks/matrix.md); matrix runs also publish `table.md`/`table.csv`/`distribution.csv` artifacts.
 
