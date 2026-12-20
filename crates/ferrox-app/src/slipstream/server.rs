@@ -21,7 +21,7 @@ const TICK: Duration = Duration::from_millis(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_CONNS: usize = 4096;
 const MAX_PENDING: usize = 256;
-const STREAM_QUEUE_ROOM: usize = 64 * 1024;
+const STREAM_QUEUE_ROOM: usize = 256 * 1024;
 const WRITE_BACKLOG: usize = 256 * 1024;
 const COMPACT_FLOOR: usize = 32 * 1024;
 
@@ -419,34 +419,36 @@ fn pump_conn(conn: &mut Conn) {
             engine.reset_stream(id);
             continue;
         }
-        if !bridge.read_closed
-            && bridge.pending_read_len() == 0
-            && engine.stream_send_buffered(id) < STREAM_QUEUE_ROOM
-        {
-            match bridge.stream.read(&mut bridge.buf) {
-                Ok(0) => {
-                    if engine.close_write(id).is_err() {
-                        bridge.failed = true;
-                    }
-                    bridge.read_closed = true;
-                }
-                Ok(count) => match engine.write_stream(id, &bridge.buf[..count]) {
-                    Ok(written) => {
-                        if written < count {
-                            bridge
-                                .pending_read
-                                .extend_from_slice(&bridge.buf[written..count]);
+        if !bridge.read_closed && bridge.pending_read_len() == 0 {
+            while engine.stream_send_buffered(id) < STREAM_QUEUE_ROOM {
+                match bridge.stream.read(&mut bridge.buf) {
+                    Ok(0) => {
+                        if engine.close_write(id).is_err() {
+                            bridge.failed = true;
                         }
+                        bridge.read_closed = true;
+                        break;
                     }
+                    Ok(count) => match engine.write_stream(id, &bridge.buf[..count]) {
+                        Ok(written) => {
+                            if written < count {
+                                bridge
+                                    .pending_read
+                                    .extend_from_slice(&bridge.buf[written..count]);
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            bridge.failed = true;
+                            engine.reset_stream(id);
+                            break;
+                        }
+                    },
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                     Err(_) => {
                         bridge.failed = true;
-                        engine.reset_stream(id);
-                        continue;
+                        break;
                     }
-                },
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                Err(_) => {
-                    bridge.failed = true;
                 }
             }
         }
