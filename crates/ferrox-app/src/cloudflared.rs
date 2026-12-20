@@ -17,16 +17,21 @@
 use crate::conn::Target;
 use crate::json::Json;
 use crate::proxy::{Destination, Outbound};
-use crate::xhttp_h2::{H2Conn, H2Service, H2StreamOut, H2StreamReader};
+use crate::xhttp_h2::{H2Client, H2Conn, H2Service, H2StreamOut, H2StreamReader};
 use base64::Engine as _;
+use cloudflared_icmp::IcmpBridge;
 use ferrox_core::tls::TlsProvider as _;
 use regex::Regex;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, ToSocketAddrs as _};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+mod cloudflared_icmp;
+mod cloudflared_oidc;
 
 const DEFAULT_HA_CONNECTIONS: usize = 4;
 const DEFAULT_EDGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -55,6 +60,8 @@ const H2_UPGRADE_CONTROL: &str = "control-stream";
 const H2_UPGRADE_WEBSOCKET: &str = "websocket";
 const H2_UPGRADE_CONFIGURATION: &str = "update-configuration";
 const CLOUDFLARE_CA_PEM: &[u8] = include_bytes!("cloudflared_ca.pem");
+const FEATURE_SELECTOR_HOSTNAME: &str = "cfd-features.argotunnel.com";
+const DEFAULT_FEATURE_REFRESH_INTERVAL: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Credentials {
@@ -109,7 +116,7 @@ pub(crate) struct InboundConfig {
     pub(crate) region: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub(crate) struct AccessConfig {
     pub(crate) required: bool,
     pub(crate) team_name: String,
@@ -117,14 +124,14 @@ pub(crate) struct AccessConfig {
     pub(crate) environment: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct IpRule {
     pub(crate) prefix: String,
     pub(crate) ports: Vec<u32>,
     pub(crate) allow: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 #[allow(clippy::struct_excessive_bools)]
 pub(crate) struct OriginRequest {
     pub(crate) connect_timeout: Duration,
@@ -174,7 +181,7 @@ impl OriginRequest {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ServiceKind {
     Http,
     Stream,
@@ -1072,12 +1079,33 @@ pub(crate) fn effective_ha_connections(requested: usize, available: usize) -> us
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct OriginPoolKey {
+    kind: ServiceKind,
+    unix_path: String,
+    request_host: String,
+    origin: OriginRequest,
+}
+
+#[derive(Default)]
+struct OriginPoolState {
+    idle: HashMap<OriginPoolKey, VecDeque<IdleOrigin>>,
+    h2: HashMap<OriginPoolKey, Vec<Arc<H2Client>>>,
+}
+
+struct IdleOrigin {
+    io: OriginIo,
+    at: Instant,
+}
+
 pub(crate) struct RuntimeState {
     pub(crate) config: Arc<Mutex<RuntimeConfig>>,
     pub(crate) version: Mutex<i32>,
     pub(crate) connected: Mutex<Vec<u8>>,
     pub(crate) connector_id: [u8; 16],
     active_flows: AtomicU64,
+    origin_pool: Mutex<OriginPoolState>,
+    access_validators: Mutex<HashMap<AccessConfig, Arc<cloudflared_oidc::AccessValidator>>>,
 }
 
 impl RuntimeState {
@@ -1090,7 +1118,135 @@ impl RuntimeState {
             connected: Mutex::new(Vec::new()),
             connector_id,
             active_flows: AtomicU64::new(0),
+            origin_pool: Mutex::new(OriginPoolState::default()),
+            access_validators: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn origin_key(service: &Service, meta: &RequestMeta) -> Option<OriginPoolKey> {
+        if !matches!(service.kind, ServiceKind::Unix | ServiceKind::UnixTls) {
+            return None;
+        }
+        let request_host = if service.origin_request.http_host_header.is_empty() {
+            meta.host.clone()
+        } else {
+            service.origin_request.http_host_header.clone()
+        };
+        Some(OriginPoolKey {
+            kind: service.kind,
+            unix_path: service.unix_path.clone(),
+            request_host,
+            origin: service.origin_request.clone(),
+        })
+    }
+
+    fn take_idle_origin(&self, key: &OriginPoolKey) -> Option<OriginIo> {
+        let timeout = key.origin.keepalive_timeout;
+        loop {
+            let mut pool = self
+                .origin_pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(queue) = pool.idle.get_mut(key) else {
+                return None;
+            };
+            let Some(idle) = queue.pop_front() else {
+                pool.idle.remove(key);
+                return None;
+            };
+            #[cfg(any(unix, windows))]
+            let stale = idle.io.raw.as_ref().is_some_and(|raw| raw.idle_pending());
+            #[cfg(not(any(unix, windows)))]
+            let stale = false;
+            if !stale && (timeout.is_zero() || idle.at.elapsed() <= timeout) {
+                return Some(idle.io);
+            }
+        }
+    }
+
+    fn put_idle_origin(&self, key: OriginPoolKey, io: OriginIo) {
+        let connections = key.origin.keepalive_connections;
+        let limit = if connections == 0 { 2 } else { connections };
+        let mut pool = self
+            .origin_pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let queue = pool.idle.entry(key).or_default();
+        if queue.len() < limit {
+            queue.push_back(IdleOrigin {
+                io,
+                at: Instant::now(),
+            });
+        }
+    }
+
+    fn take_h2_client(&self, key: &OriginPoolKey) -> Option<Arc<H2Client>> {
+        let snapshot = {
+            let pool = self
+                .origin_pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pool.h2.get(key).cloned().unwrap_or_default()
+        };
+        for client in &snapshot {
+            client.settle();
+        }
+        let mut pool = self
+            .origin_pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (selected, empty) = {
+            let Some(clients) = pool.h2.get_mut(key) else {
+                return None;
+            };
+            if clients.is_empty() {
+                (None, true)
+            } else {
+                clients.retain(|client| client.reusable());
+                let selected = clients.iter().find(|client| client.has_capacity()).cloned();
+                (selected, clients.is_empty())
+            }
+        };
+        if empty {
+            pool.h2.remove(key);
+        }
+        selected
+    }
+
+    fn put_h2_client(&self, key: OriginPoolKey, client: Arc<H2Client>) -> Arc<H2Client> {
+        let mut pool = self
+            .origin_pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let clients = pool.h2.entry(key).or_default();
+        clients.retain(|pooled| pooled.reusable());
+        if let Some(existing) = clients.iter().find(|pooled| pooled.has_capacity()) {
+            return Arc::clone(existing);
+        }
+        clients.push(Arc::clone(&client));
+        client
+    }
+
+    fn reset_origin_pool(&self) {
+        let mut pool = self
+            .origin_pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pool.idle.clear();
+        pool.h2.clear();
+    }
+
+    fn access_validator(&self, access: &AccessConfig) -> Arc<cloudflared_oidc::AccessValidator> {
+        let mut validators = self
+            .access_validators
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(validator) = validators.get(access) {
+            return Arc::clone(validator);
+        }
+        let validator = Arc::new(cloudflared_oidc::AccessValidator::new(access));
+        validators.insert(access.clone(), Arc::clone(&validator));
+        validator
     }
 
     fn acquire_flow(&self, limit: u64) -> bool {
@@ -1149,11 +1305,19 @@ impl RuntimeState {
                 return (*current, Some(error));
             }
         };
-        if let Ok(mut config) = self.config.lock() {
+        let applied = if let Ok(mut config) = self.config.lock() {
             *config = parsed;
             *current = version;
+            true
+        } else {
+            false
+        };
+        let result = (*current, None);
+        drop(current);
+        if applied {
+            self.reset_origin_pool();
         }
-        (*current, None)
+        result
     }
 
     pub(crate) fn snapshot(&self) -> RuntimeConfig {
@@ -1655,6 +1819,7 @@ struct QuicDatagrams {
     halted: Arc<AtomicBool>,
     version: DatagramVersion,
     sessions: Mutex<std::collections::HashMap<[u8; 16], Arc<UdpFlow>>>,
+    icmp: IcmpBridge,
 }
 
 impl QuicDatagrams {
@@ -1665,6 +1830,10 @@ impl QuicDatagrams {
         halted: Arc<AtomicBool>,
         version: DatagramVersion,
     ) -> Self {
+        let sender_edge = Arc::clone(&edge);
+        let sender: Arc<dyn Fn(&[u8]) + Send + Sync> = Arc::new(move |frame: &[u8]| {
+            let _ = sender_edge.send_datagram(frame);
+        });
         Self {
             edge,
             out,
@@ -1672,6 +1841,7 @@ impl QuicDatagrams {
             halted,
             version,
             sessions: Mutex::new(std::collections::HashMap::new()),
+            icmp: IcmpBridge::new(version, sender),
         }
     }
 
@@ -1920,12 +2090,25 @@ impl QuicDatagrams {
     }
 
     fn handle_v2(&self, data: &[u8]) {
-        if data.len() < 17 || data[data.len() - 1] != 0 {
+        use ferrox_core::cloudflared as wire;
+        let Some((&datagram_type, payload)) = data.split_last() else {
             return;
+        };
+        match datagram_type {
+            wire::DATAGRAM_V2_TYPE_UDP => {
+                if payload.len() < 16 {
+                    return;
+                }
+                let mut id = [0u8; 16];
+                id.copy_from_slice(&payload[payload.len() - 16..]);
+                self.forward(id, &payload[..payload.len() - 16]);
+            }
+            wire::DATAGRAM_V2_TYPE_IP | wire::DATAGRAM_V2_TYPE_IP_WITH_TRACE => {
+                let _ = self.icmp.handle_v2(datagram_type, payload);
+            }
+            wire::DATAGRAM_V2_TYPE_TRACING_SPAN => {}
+            _ => {}
         }
-        let mut id = [0u8; 16];
-        id.copy_from_slice(&data[data.len() - 17..data.len() - 1]);
-        self.forward(id, &data[..data.len() - 17]);
     }
 
     fn handle_v3(self: &Arc<Self>, data: &[u8]) {
@@ -2001,6 +2184,9 @@ impl QuicDatagrams {
                 let mut id = [0u8; 16];
                 id.copy_from_slice(&body[..16]);
                 self.forward(id, &body[16..]);
+            }
+            wire::DATAGRAM_V3_TYPE_ICMP => {
+                let _ = self.icmp.handle_v3(body);
             }
             _ => {}
         }
@@ -2420,6 +2606,7 @@ fn handle_quic_request(
                 reader: Box::new(connect),
                 writer: Box::new(writer),
                 alpn: None,
+                raw: None,
             },
         );
         return;
@@ -2443,7 +2630,7 @@ fn handle_quic_request(
         io.finish();
         return;
     };
-    if access_denied(&meta, &service.origin_request.access) {
+    if access_denied(&meta, &service.origin_request.access, &out, &state) {
         let _ = write_connect_response(&mut io, None, Some(403), &[]);
         io.finish();
         return;
@@ -2529,6 +2716,7 @@ fn handle_quic_request(
                 reader: Box::new(connect),
                 writer: Box::new(writer),
                 alpn: None,
+                raw: None,
             })
         } else {
             None
@@ -2562,7 +2750,15 @@ fn handle_quic_request(
         }
         return;
     }
-    handle_quic_http_origin(io, meta, service, origin_url, out, is_websocket_request);
+    handle_quic_http_origin(
+        io,
+        meta,
+        service,
+        origin_url,
+        out,
+        &state,
+        is_websocket_request,
+    );
 }
 
 fn relay_quic_io(io: QuicTunnelIo, io_origin: OriginIo) {
@@ -2623,75 +2819,22 @@ fn access_issuer_url(team_name: &str, environment: &str) -> String {
     }
 }
 
-fn access_denied(meta: &RequestMeta, access: &AccessConfig) -> bool {
+fn access_denied(
+    meta: &RequestMeta,
+    access: &AccessConfig,
+    outbound: &Outbound,
+    state: &RuntimeState,
+) -> bool {
     if !access.required {
         return false;
     }
     let Some(token) = meta.header("Cf-Access-Jwt-Assertion") else {
         return true;
     };
-    let mut parts = token.split('.');
-    let (Some(header), Some(payload), Some(signature), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return true;
-    };
-    if header.is_empty() || payload.is_empty() || signature.is_empty() {
-        return true;
-    }
-    let decode = |part: &str| {
-        base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(part)
-            .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(part))
-            .ok()
-    };
-    let Some(header) = decode(header) else {
-        return true;
-    };
-    let Some(header) = std::str::from_utf8(&header)
-        .ok()
-        .and_then(|text| crate::json::parse(text).ok())
-    else {
-        return true;
-    };
-    if !header.get("alg").and_then(Json::as_str).is_some_and(|alg| {
-        matches!(
-            alg,
-            "RS256" | "RS384" | "RS512" | "ES256" | "ES384" | "ES512"
-        )
-    }) {
-        return true;
-    }
-    let Some(payload) = decode(payload) else {
-        return true;
-    };
-    let Some(payload) = std::str::from_utf8(&payload)
-        .ok()
-        .and_then(|text| crate::json::parse(text).ok())
-    else {
-        return true;
-    };
-    let expected_issuer = access_issuer_url(&access.team_name, &access.environment);
-    if payload.get("iss").and_then(Json::as_str) != Some(expected_issuer.as_str()) {
-        return true;
-    }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs());
-    let Some(exp) = payload.get("exp").and_then(Json::as_i64) else {
-        return true;
-    };
-    if exp <= i64::try_from(now).unwrap_or(i64::MAX) {
-        return true;
-    }
-    let audiences: Vec<&str> = match payload.get("aud") {
-        Some(Json::Str(aud)) => vec![aud.as_str()],
-        Some(Json::Arr(items)) => items.iter().filter_map(Json::as_str).collect(),
-        _ => Vec::new(),
-    };
-    !audiences
-        .iter()
-        .any(|aud| access.aud_tag.iter().any(|tag| tag.as_str() == *aud))
+    state
+        .access_validator(access)
+        .validate(token, outbound)
+        .is_err()
 }
 
 fn is_socks_proxy_type(proxy_type: &str) -> bool {
@@ -2916,6 +3059,7 @@ fn relay_dynamic_socks<R, F>(
             reader: Box::new(connect),
             writer: Box::new(writer),
             alpn: None,
+            raw: None,
         },
         finish,
     );
@@ -2928,26 +3072,10 @@ fn handle_quic_http_origin(
     service: Service,
     origin_url: ParsedUrl,
     out: Outbound,
+    state: &RuntimeState,
     is_websocket_request: bool,
 ) {
     let origin = service.origin_request.clone();
-    let io_origin = match dial_origin_io(&out, &service, &origin_url, &meta) {
-        Ok(io) => io,
-        Err(error) => {
-            let _ = write_connect_response(&mut io, Some(&error), None, &[]);
-            io.finish();
-            return;
-        }
-    };
-    let OriginIo {
-        reader,
-        writer,
-        alpn,
-    } = io_origin;
-    let mut reader = reader;
-    let mut writer = writer;
-    let use_h2 =
-        origin.http2_origin && !is_websocket_request && alpn.as_deref() == Some(&b"h2"[..]);
     let mut host = meta.host.clone();
     let method = meta.method.as_str();
     let mut path = origin_url.path.clone();
@@ -3020,11 +3148,50 @@ fn handle_quic_http_origin(
             headers.push(("Transfer-Encoding".to_owned(), "chunked".to_owned()));
         }
     }
-    if use_h2 {
+    let key = RuntimeState::origin_key(&service, &meta);
+    let want_h2 = origin.http2_origin && !is_websocket_request;
+    if want_h2
+        && let Some(key) = &key
+        && let Some(client) = state.take_h2_client(key)
+    {
         handle_quic_h2_origin(
             io,
-            reader,
-            writer,
+            &client,
+            method,
+            &path,
+            &host,
+            &headers,
+            content_length.as_deref(),
+            has_body,
+            &origin,
+        );
+        return;
+    }
+    let mut origin_io = match dial_origin_io(&out, state, &service, &origin_url, &meta) {
+        Ok(io) => io,
+        Err(error) => {
+            let _ = write_connect_response(&mut io, Some(&error), None, &[]);
+            io.finish();
+            return;
+        }
+    };
+    let use_h2 = want_h2 && origin_io.alpn.as_deref() == Some(&b"h2"[..]);
+    if use_h2 {
+        let client = match start_h2_origin_client(origin_io) {
+            Ok(client) => client,
+            Err(error) => {
+                let _ = write_connect_response(&mut io, Some(&error), None, &[]);
+                io.finish();
+                return;
+            }
+        };
+        let client = match key.as_ref() {
+            Some(key) => state.put_h2_client(key.clone(), client),
+            None => client,
+        };
+        handle_quic_h2_origin(
+            io,
+            &client,
             method,
             &path,
             &host,
@@ -3043,14 +3210,16 @@ fn handle_quic_http_origin(
         head.push_str("\r\n");
     }
     head.push_str("\r\n");
-    if writer.write_all(head.as_bytes()).is_err() {
+    if origin_io.writer.write_all(head.as_bytes()).is_err() {
         let _ = write_connect_response(&mut io, Some("write origin request"), None, &[]);
         io.finish();
         return;
     }
     if has_body {
         let sent_ok = if let Some(length) = parsed_content_length.filter(|&length| length > 0) {
-            copy_length_body_with(&mut io, length, |data| writer.write_all(data).is_ok())
+            copy_length_body_with(&mut io, length, |data| {
+                origin_io.writer.write_all(data).is_ok()
+            })
         } else if origin.disable_chunked_encoding {
             let mut buf = vec![0u8; 16 * 1024];
             let mut ok = true;
@@ -3058,7 +3227,7 @@ fn handle_quic_http_origin(
                 match io.read(&mut buf) {
                     Ok(0) => break,
                     Ok(read) => {
-                        if writer.write_all(&buf[..read]).is_err() {
+                        if origin_io.writer.write_all(&buf[..read]).is_err() {
                             ok = false;
                             break;
                         }
@@ -3077,16 +3246,16 @@ fn handle_quic_http_origin(
             loop {
                 match io.read(&mut buf) {
                     Ok(0) => {
-                        if writer.write_all(b"0\r\n\r\n").is_err() {
+                        if origin_io.writer.write_all(b"0\r\n\r\n").is_err() {
                             ok = false;
                         }
                         break;
                     }
                     Ok(read) => {
                         let prefix = format!("{read:x}\r\n");
-                        if writer.write_all(prefix.as_bytes()).is_err()
-                            || writer.write_all(&buf[..read]).is_err()
-                            || writer.write_all(b"\r\n").is_err()
+                        if origin_io.writer.write_all(prefix.as_bytes()).is_err()
+                            || origin_io.writer.write_all(&buf[..read]).is_err()
+                            || origin_io.writer.write_all(b"\r\n").is_err()
                         {
                             ok = false;
                             break;
@@ -3107,7 +3276,7 @@ fn handle_quic_http_origin(
             return;
         }
     }
-    let (status, response_headers) = match read_http_response_head(&mut *reader) {
+    let (status, response_headers) = match read_http_response_head(&mut *origin_io.reader) {
         Ok(result) => result,
         Err(error) => {
             let _ = write_connect_response(&mut io, Some(&error), None, &[]);
@@ -3120,42 +3289,49 @@ fn handle_quic_http_origin(
             io.close_stream();
             return;
         }
-        relay_quic_io(
-            io,
-            OriginIo {
-                reader,
-                writer,
-                alpn: None,
-            },
-        );
+        relay_quic_io(io, origin_io);
         return;
     }
     if !write_connect_response(&mut io, None, Some(status), &response_headers) {
         io.close_stream();
         return;
     }
+    let mut reusable = key.is_some()
+        && !is_websocket_request
+        && status != 101
+        && !header_value(&response_headers, "connection")
+            .is_some_and(|value| value.to_ascii_lowercase().contains("close"));
     if method.eq_ignore_ascii_case("HEAD")
         || status == 204
         || status == 304
         || (100..200).contains(&status)
     {
         io.finish();
+        if reusable && let Some(key) = key.as_ref() {
+            state.put_idle_origin(key.clone(), origin_io);
+        }
         return;
     }
     let chunked = header_value(&response_headers, "transfer-encoding")
         .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
     if chunked {
-        copy_chunked_body_with(&mut *reader, |data| io.write_all(data).is_ok());
+        reusable &=
+            copy_chunked_body_with(&mut *origin_io.reader, |data| io.write_all(data).is_ok());
     } else if let Some(length) = header_value(&response_headers, "content-length")
         .and_then(|length| length.trim().parse::<u64>().ok())
     {
-        copy_length_body_with(&mut *reader, length, |data| io.write_all(data).is_ok());
+        reusable &= copy_length_body_complete(&mut *origin_io.reader, length, |data| {
+            io.write_all(data).is_ok()
+        });
     } else {
-        copy_to_eof_with(&mut *reader, |data| io.write_all(data).is_ok());
+        copy_to_eof_with(&mut *origin_io.reader, |data| io.write_all(data).is_ok());
+        reusable = false;
     }
     io.finish();
+    if reusable && let Some(key) = key.as_ref() {
+        state.put_idle_origin(key.clone(), origin_io);
+    }
 }
-
 fn account_enabled(account_tag: &str, percentage: u32) -> bool {
     if percentage == 0 {
         return false;
@@ -3188,18 +3364,70 @@ fn resolve_remote_datagram_version(
     })
 }
 
-fn select_datagram_version(config: &mut InboundConfig, halted: &AtomicBool) {
-    if !config.datagram_version_auto || halted.load(Ordering::Relaxed) {
-        return;
+struct FeatureSelector {
+    account_tag: String,
+    configured: bool,
+    current: AtomicU8,
+}
+
+impl FeatureSelector {
+    fn new(account_tag: &str, version: DatagramVersion, automatic: bool) -> Self {
+        Self {
+            account_tag: account_tag.to_owned(),
+            configured: !automatic,
+            current: AtomicU8::new(match version {
+                DatagramVersion::V2 => 2,
+                DatagramVersion::V3 => 3,
+            }),
+        }
     }
-    let Some(records) = crate::address_port::txt_records("cfd-features.argotunnel.com") else {
-        return;
-    };
-    let Some(record) = records.first() else {
-        return;
-    };
-    if let Ok(version) = resolve_remote_datagram_version(&config.credentials.account_tag, record) {
-        config.datagram_version = version;
+
+    fn snapshot(&self) -> DatagramVersion {
+        if self.current.load(Ordering::Acquire) == 3 {
+            DatagramVersion::V3
+        } else {
+            DatagramVersion::V2
+        }
+    }
+
+    fn apply_record(&self, record: &str) -> Result<(), String> {
+        let version = resolve_remote_datagram_version(&self.account_tag, record)?;
+        self.current.store(
+            match version {
+                DatagramVersion::V2 => 2,
+                DatagramVersion::V3 => 3,
+            },
+            Ordering::Release,
+        );
+        Ok(())
+    }
+
+    fn refresh(&self, halted: &AtomicBool) {
+        if self.configured || halted.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(records) = crate::address_port::txt_records(FEATURE_SELECTOR_HOSTNAME) else {
+            return;
+        };
+        let Some(record) = records.first() else {
+            return;
+        };
+        let _ = self.apply_record(record);
+    }
+
+    fn refresh_loop(self: Arc<Self>, halted: Arc<AtomicBool>) {
+        let mut waited = Duration::ZERO;
+        while !halted.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(200));
+            if halted.load(Ordering::Relaxed) {
+                break;
+            }
+            waited += Duration::from_millis(200);
+            if waited >= DEFAULT_FEATURE_REFRESH_INTERVAL {
+                waited = Duration::ZERO;
+                self.refresh(&halted);
+            }
+        }
     }
 }
 
@@ -3459,6 +3687,7 @@ struct OriginIo {
     reader: Box<dyn Read + Send>,
     writer: Box<dyn crate::proxy::FrameWrite + Send>,
     alpn: Option<Vec<u8>>,
+    raw: Option<Arc<crate::conn::Connection>>,
 }
 
 struct FrameWriter(Box<dyn crate::proxy::FrameWrite + Send>);
@@ -3682,17 +3911,24 @@ fn h2_send_origin_body(
 }
 
 fn open_h2_origin_request(
-    reader: Box<dyn Read + Send>,
-    writer: Box<dyn crate::proxy::FrameWrite + Send>,
+    client: &H2Client,
     block: &[u8],
     end_request: bool,
     deadline: Instant,
 ) -> Result<(H2StreamReader, H2StreamOut), String> {
-    let client = crate::xhttp_h2::H2Client::new(reader, FrameWriter(writer), None)
-        .ok_or_else(|| "start origin HTTP/2".to_owned())?;
     client
         .open_naive_result(block, end_request, deadline)
         .map_err(|error| format!("open origin HTTP/2 stream: {error:?}"))
+}
+
+fn start_h2_origin_client(io: OriginIo) -> Result<Arc<H2Client>, String> {
+    let OriginIo {
+        reader,
+        writer,
+        raw,
+        ..
+    } = io;
+    H2Client::new(reader, FrameWriter(writer), raw).ok_or_else(|| "start origin HTTP/2".to_owned())
 }
 
 fn canonical_response_headers(headers: Vec<(String, String)>) -> Vec<(String, String)> {
@@ -3705,8 +3941,7 @@ fn canonical_response_headers(headers: Vec<(String, String)>) -> Vec<(String, St
 #[allow(clippy::too_many_arguments)]
 fn handle_quic_h2_origin(
     mut io: QuicTunnelIo,
-    reader: Box<dyn Read + Send>,
-    writer: Box<dyn crate::proxy::FrameWrite + Send>,
+    client: &H2Client,
     method: &str,
     path: &str,
     host: &str,
@@ -3722,7 +3957,7 @@ fn handle_quic_h2_origin(
             .max(origin.connect_timeout)
             .max(Duration::from_secs(1));
     let (mut resp_reader, origin_out) =
-        match open_h2_origin_request(reader, writer, &block, !has_body, deadline) {
+        match open_h2_origin_request(client, &block, !has_body, deadline) {
             Ok(streams) => streams,
             Err(error) => {
                 let _ = write_connect_response(&mut io, Some(&error), None, &[]);
@@ -3766,8 +4001,7 @@ fn handle_h2_origin_h2(
     sid: u32,
     h2_reader: H2StreamReader,
     h2_out: H2StreamOut,
-    reader: Box<dyn Read + Send>,
-    writer: Box<dyn crate::proxy::FrameWrite + Send>,
+    client: &H2Client,
     method: &str,
     path: &str,
     host: &str,
@@ -3783,7 +4017,7 @@ fn handle_h2_origin_h2(
             .max(origin.connect_timeout)
             .max(Duration::from_secs(1));
     let (mut resp_reader, origin_out) =
-        match open_h2_origin_request(reader, writer, &block, !has_body, deadline) {
+        match open_h2_origin_request(client, &block, !has_body, deadline) {
             Ok(streams) => streams,
             Err(_) => {
                 h2_respond_error(conn, sid, false);
@@ -3828,10 +4062,17 @@ fn handle_h2_origin_h2(
 
 fn dial_origin_io(
     outbound: &Outbound,
+    state: &RuntimeState,
     service: &Service,
     destination: &ParsedUrl,
     meta: &RequestMeta,
 ) -> Result<OriginIo, String> {
+    let key = RuntimeState::origin_key(service, meta);
+    if let Some(key) = &key
+        && let Some(io) = state.take_idle_origin(key)
+    {
+        return Ok(io);
+    }
     let tls = destination.scheme.eq_ignore_ascii_case("https")
         || destination.scheme.eq_ignore_ascii_case("wss");
     let origin = &service.origin_request;
@@ -3846,6 +4087,10 @@ fn dial_origin_io(
             let want_h2 = origin.http2_origin && !meta_is_websocket(meta);
             let stream = std::os::unix::net::UnixStream::connect(&service.unix_path)
                 .map_err(|error| format!("dial unix origin: {error}"))?;
+            let raw = stream
+                .try_clone()
+                .map(|clone| Arc::new(crate::conn::Connection::from(clone)))
+                .map_err(|error| format!("clone unix origin: {error}"))?;
             if tls || matches!(service.kind, ServiceKind::UnixTls) {
                 let conn = crate::conn::Connection::from(stream);
                 let config = origin_tls_config(origin, &service.host, effective_host, want_h2)?;
@@ -3861,6 +4106,7 @@ fn dial_origin_io(
                     reader,
                     writer: Box::new(FrameWriter(writer)),
                     alpn,
+                    raw: Some(raw),
                 });
             }
             let writer = stream
@@ -3870,11 +4116,12 @@ fn dial_origin_io(
                 reader: Box::new(stream),
                 writer: Box::new(writer),
                 alpn: None,
+                raw: Some(raw),
             });
         }
         #[cfg(not(unix))]
         {
-            let _ = (outbound, destination, meta, origin);
+            let _ = (outbound, destination, meta, origin, state);
             return Err("unix origin is not supported on this platform".to_owned());
         }
     }
@@ -3895,6 +4142,7 @@ fn dial_origin_io(
             reader: Box::new(connect),
             writer: Box::new(writer),
             alpn: None,
+            raw: None,
         });
     }
     let config = origin_tls_config(
@@ -3915,9 +4163,9 @@ fn dial_origin_io(
         reader,
         writer: Box::new(FrameWriter(writer)),
         alpn,
+        raw: None,
     })
 }
-
 fn copy_reader_writer(reader: &mut dyn Read, writer: &mut dyn Write) -> std::io::Result<u64> {
     let mut buf = vec![0u8; 16 * 1024];
     let mut total = 0u64;
@@ -4088,6 +4336,31 @@ fn copy_length_body(reader: &mut dyn Read, out: &H2StreamOut, remaining: u64) ->
     copy_length_body_with(reader, remaining, |data| h2_write_all(out, data))
 }
 
+fn copy_length_body_complete(
+    reader: &mut dyn Read,
+    mut remaining: u64,
+    mut write: impl FnMut(&[u8]) -> bool,
+) -> bool {
+    let mut buf = vec![0u8; 16 * 1024];
+    while remaining > 0 {
+        let want = usize::try_from(remaining)
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        match reader.read(&mut buf[..want]) {
+            Ok(0) => return false,
+            Ok(read) => {
+                if !write(&buf[..read]) {
+                    return false;
+                }
+                remaining -= read as u64;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 fn copy_length_body_with(
     reader: &mut dyn Read,
     mut remaining: u64,
@@ -4184,6 +4457,7 @@ fn relay_raw_tcp_h2(
             reader: Box::new(connect),
             writer: Box::new(writer),
             alpn: None,
+            raw: None,
         },
     );
 }
@@ -4209,29 +4483,13 @@ fn handle_http_origin_h2(
     service: Service,
     origin_url: ParsedUrl,
     outbound: &Outbound,
+    state: &RuntimeState,
     end_stream: bool,
 ) {
     let origin = service.origin_request.clone();
-    let io = match dial_origin_io(outbound, &service, &origin_url, &meta) {
-        Ok(io) => io,
-        Err(_) => {
-            h2_respond_error(conn, sid, false);
-            h2_out.end();
-            return;
-        }
-    };
-    let OriginIo {
-        reader,
-        writer,
-        alpn,
-    } = io;
-    let mut reader = reader;
-    let mut writer = writer;
     let is_websocket_request = meta
         .header(H2_HEADER_UPGRADE)
         .is_some_and(|value| value.eq_ignore_ascii_case(H2_UPGRADE_WEBSOCKET));
-    let use_h2 =
-        origin.http2_origin && !is_websocket_request && alpn.as_deref() == Some(&b"h2"[..]);
     let mut host = meta.host.clone();
     let method = if meta.method.is_empty() {
         "GET"
@@ -4304,14 +4562,56 @@ fn handle_http_origin_h2(
     {
         headers.push(("Content-Length".to_owned(), "0".to_owned()));
     }
-    if use_h2 {
+    let key = RuntimeState::origin_key(&service, &meta);
+    let want_h2 = origin.http2_origin && !is_websocket_request;
+    if want_h2
+        && let Some(key) = &key
+        && let Some(client) = state.take_h2_client(key)
+    {
         handle_h2_origin_h2(
             conn,
             sid,
             h2_reader,
             h2_out,
-            reader,
-            writer,
+            &client,
+            method,
+            &path,
+            &host,
+            &headers,
+            content_length.as_deref(),
+            has_body,
+            &origin,
+        );
+        return;
+    }
+    let mut origin_io = match dial_origin_io(outbound, state, &service, &origin_url, &meta) {
+        Ok(io) => io,
+        Err(_) => {
+            h2_respond_error(conn, sid, false);
+            h2_out.end();
+            return;
+        }
+    };
+    let use_h2 = want_h2 && origin_io.alpn.as_deref() == Some(&b"h2"[..]);
+    if use_h2 {
+        let client = match start_h2_origin_client(origin_io) {
+            Ok(client) => client,
+            Err(_) => {
+                h2_respond_error(conn, sid, false);
+                h2_out.end();
+                return;
+            }
+        };
+        let client = match key.as_ref() {
+            Some(key) => state.put_h2_client(key.clone(), client),
+            None => client,
+        };
+        handle_h2_origin_h2(
+            conn,
+            sid,
+            h2_reader,
+            h2_out,
+            &client,
             method,
             &path,
             &host,
@@ -4330,7 +4630,7 @@ fn handle_http_origin_h2(
         head.push_str("\r\n");
     }
     head.push_str("\r\n");
-    if writer.write_all(head.as_bytes()).is_err() {
+    if origin_io.writer.write_all(head.as_bytes()).is_err() {
         h2_respond_error(conn, sid, false);
         h2_out.end();
         return;
@@ -4352,7 +4652,7 @@ fn handle_http_origin_h2(
                 match h2_read.read(&mut buf[..want]) {
                     Ok(0) => break,
                     Ok(read) => {
-                        if writer.write_all(&buf[..read]).is_err() {
+                        if origin_io.writer.write_all(&buf[..read]).is_err() {
                             ok = false;
                             break;
                         }
@@ -4372,16 +4672,16 @@ fn handle_http_origin_h2(
             loop {
                 match h2_read.read(&mut buf) {
                     Ok(0) => {
-                        if writer.write_all(b"0\r\n\r\n").is_err() {
+                        if origin_io.writer.write_all(b"0\r\n\r\n").is_err() {
                             ok = false;
                         }
                         break;
                     }
                     Ok(read) => {
                         let prefix = format!("{read:x}\r\n");
-                        if writer.write_all(prefix.as_bytes()).is_err()
-                            || writer.write_all(&buf[..read]).is_err()
-                            || writer.write_all(b"\r\n").is_err()
+                        if origin_io.writer.write_all(prefix.as_bytes()).is_err()
+                            || origin_io.writer.write_all(&buf[..read]).is_err()
+                            || origin_io.writer.write_all(b"\r\n").is_err()
                         {
                             ok = false;
                             break;
@@ -4404,7 +4704,7 @@ fn handle_http_origin_h2(
             return;
         }
     }
-    let (status, response_headers) = match read_http_response_head(&mut *reader) {
+    let (status, response_headers) = match read_http_response_head(&mut *origin_io.reader) {
         Ok(result) => result,
         Err(_) => {
             h2_respond_error(conn, sid, false);
@@ -4413,31 +4713,44 @@ fn handle_http_origin_h2(
         }
     };
     if is_websocket_request && status == 101 {
-        let io = OriginIo {
-            reader,
-            writer,
-            alpn: None,
-        };
-        relay_websocket_h2(conn, sid, status, &response_headers, h2_read, h2_out, io);
+        relay_websocket_h2(
+            conn,
+            sid,
+            status,
+            &response_headers,
+            h2_read,
+            h2_out,
+            origin_io,
+        );
         return;
     }
     if !h2_respond(conn, sid, status, &response_headers) {
         h2_out.end();
         return;
     }
+    let mut reusable = key.is_some()
+        && !is_websocket_request
+        && status != 101
+        && !header_value(&response_headers, "connection")
+            .is_some_and(|value| value.to_ascii_lowercase().contains("close"));
     if method.eq_ignore_ascii_case("HEAD")
         || status == 204
         || status == 304
         || (100..200).contains(&status)
     {
         h2_out.end();
+        if reusable && let Some(key) = key.as_ref() {
+            state.put_idle_origin(key.clone(), origin_io);
+        }
         return;
     }
     let chunked = header_value(&response_headers, "transfer-encoding")
         .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
     let mut trailers = Vec::new();
     if chunked {
-        match copy_chunked_body_with_trailers(&mut *reader, |data| h2_write_all(&h2_out, data)) {
+        match copy_chunked_body_with_trailers(&mut *origin_io.reader, |data| {
+            h2_write_all(&h2_out, data)
+        }) {
             Some(found) => trailers = found,
             None => {
                 h2_out.end();
@@ -4447,16 +4760,24 @@ fn handle_http_origin_h2(
     } else if let Some(length) = header_value(&response_headers, "content-length")
         .and_then(|length| length.trim().parse::<u64>().ok())
     {
-        copy_length_body(&mut *reader, &h2_out, length);
+        reusable &= copy_length_body_complete(&mut *origin_io.reader, length, |data| {
+            h2_write_all(&h2_out, data)
+        });
     } else {
-        copy_to_eof(&mut *reader, &h2_out);
+        copy_to_eof(&mut *origin_io.reader, &h2_out);
+        reusable = false;
     }
     if !trailers.is_empty() && h2_send_trailers(&h2_out, &trailers) {
+        if reusable && let Some(key) = key.as_ref() {
+            state.put_idle_origin(key.clone(), origin_io);
+        }
         return;
     }
     h2_out.end();
+    if reusable && let Some(key) = key.as_ref() {
+        state.put_idle_origin(key.clone(), origin_io);
+    }
 }
-
 #[derive(Clone, Copy)]
 struct IpPrefix {
     addr: IpAddr,
@@ -4754,7 +5075,7 @@ fn handle_h2_stream(
         out.end();
         return;
     }
-    if access_denied(&meta, &service.origin_request.access) {
+    if access_denied(&meta, &service.origin_request.access, &outbound, &state) {
         h2_respond_plain_code(&conn, sid, 403);
         out.end();
         return;
@@ -4823,6 +5144,7 @@ fn handle_h2_stream(
                 reader: Box::new(connect),
                 writer: Box::new(writer),
                 alpn: None,
+                raw: None,
             })
         } else {
             None
@@ -4860,7 +5182,7 @@ fn handle_h2_stream(
         return;
     }
     handle_http_origin_h2(
-        &conn, sid, reader, out, meta, service, origin_url, &outbound, end_stream,
+        &conn, sid, reader, out, meta, service, origin_url, &outbound, &state, end_stream,
     );
 }
 
@@ -4935,13 +5257,36 @@ pub(crate) fn serve_inbound(
 }
 
 fn run_service(
-    mut config: InboundConfig,
+    config: InboundConfig,
     state: Arc<RuntimeState>,
     out: Outbound,
     halted: Arc<AtomicBool>,
     label: &str,
 ) {
-    select_datagram_version(&mut config, &halted);
+    let features = Arc::new(FeatureSelector::new(
+        &config.credentials.account_tag,
+        config.datagram_version,
+        config.datagram_version_auto,
+    ));
+    if config.datagram_version_auto {
+        features.refresh(&halted);
+    }
+    let refresh = if config.datagram_version_auto && !halted.load(Ordering::Relaxed) {
+        let features = Arc::clone(&features);
+        let halted = Arc::clone(&halted);
+        match std::thread::Builder::new()
+            .name("ferrox-cloudflared-features".to_owned())
+            .spawn(move || features.refresh_loop(halted))
+        {
+            Ok(thread) => Some(thread),
+            Err(error) => {
+                eprintln!("cloudflared inbound in {label}: cannot start feature refresh: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let edges = match discover_edges(&config, &halted) {
         Ok(edges) => edges,
         Err(error) => {
@@ -4966,6 +5311,7 @@ fn run_service(
         let out = out.clone();
         let halted = Arc::clone(&halted);
         let edges = edges.clone();
+        let features = Arc::clone(&features);
         let worker_label = label.to_owned();
         let conn_index = u8::try_from(index).unwrap_or(u8::MAX);
         let worker = std::thread::Builder::new()
@@ -4978,6 +5324,7 @@ fn run_service(
                     &state,
                     &out,
                     &halted,
+                    &features,
                     &worker_label,
                 );
             });
@@ -4994,6 +5341,9 @@ fn run_service(
     for worker in workers {
         let _ = worker.join();
     }
+    if let Some(refresh) = refresh {
+        let _ = refresh.join();
+    }
 }
 
 fn supervise_connection(
@@ -5003,6 +5353,7 @@ fn supervise_connection(
     state: &Arc<RuntimeState>,
     out: &Outbound,
     halted: &Arc<AtomicBool>,
+    features: &FeatureSelector,
     label: &str,
 ) {
     let mut cursor = usize::from(conn_index) % edges.len().max(1);
@@ -5012,8 +5363,11 @@ fn supervise_connection(
     let mut consecutive_failures = 0usize;
     while !halted.load(Ordering::Relaxed) {
         let edge = &edges[cursor % edges.len()];
+        let mut current_config = config.clone();
+        current_config.datagram_version = features.snapshot();
         let result = if use_quic {
-            let result = serve_quic_connection(edge, config, state, out, conn_index, halted, label);
+            let result =
+                serve_quic_connection(edge, &current_config, state, out, conn_index, halted, label);
             if result.is_ok() {
                 result
             } else if has_fallback {
@@ -5023,7 +5377,15 @@ fn supervise_connection(
                     eprintln!(
                         "cloudflared inbound in {label}: switching connection {conn_index} to HTTP/2"
                     );
-                    serve_h2_connection(edge, config, state, out, conn_index, halted, label)
+                    serve_h2_connection(
+                        edge,
+                        &current_config,
+                        state,
+                        out,
+                        conn_index,
+                        halted,
+                        label,
+                    )
                 } else {
                     result
                 }
@@ -5031,7 +5393,7 @@ fn supervise_connection(
                 result
             }
         } else {
-            serve_h2_connection(edge, config, state, out, conn_index, halted, label)
+            serve_h2_connection(edge, &current_config, state, out, conn_index, halted, label)
         };
         if result.is_ok() {
             consecutive_failures = 0;

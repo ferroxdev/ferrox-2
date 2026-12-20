@@ -6,6 +6,10 @@ pub const RPC_STREAM_SIGNATURE: [u8; 6] = [0x52, 0xBB, 0x82, 0x5C, 0xDB, 0x65];
 pub const PROTOCOL_VERSION: [u8; 2] = *b"01";
 pub const METADATA_FLOW_CONNECT_RATE_LIMITED: &str = "FlowConnectRateLimited";
 
+pub const DATAGRAM_V2_TYPE_UDP: u8 = 0;
+pub const DATAGRAM_V2_TYPE_IP: u8 = 1;
+pub const DATAGRAM_V2_TYPE_IP_WITH_TRACE: u8 = 2;
+pub const DATAGRAM_V2_TYPE_TRACING_SPAN: u8 = 3;
 pub const DATAGRAM_V3_FLAG_IPV6: u8 = 0x01;
 pub const DATAGRAM_V3_FLAG_TRACED: u8 = 0x02;
 pub const DATAGRAM_V3_FLAG_BUNDLE: u8 = 0x04;
