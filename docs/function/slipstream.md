@@ -11,7 +11,7 @@ graph TD
     Q --> R["resolver candidate rotation"]
     R --> X["SlipstreamServer UDP socket"]
     X --> P["DNS parser<br/>query name, TXT payload"]
-    P --> E["Engine<br/>QUIC initial / handshake / 1-RTT"]
+    P --> E["Engine<br/>QUIC initial / handshake / 0-RTT / 1-RTT"]
     E --> B["stream bridge<br/>nonblocking target socket"]
     B --> T["stream target or fixed target TCP"]
     T --> B
@@ -37,7 +37,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `slipstream` (obfuscation, partial): Small-packet QUIC over DNS TXT queries, per-stream targets behind a private transport parameter, parallel resolver carrier, source-port binding, DCUBIC/BBR and CA/SNI trust options; full draft multipath PATH_ID/ADD_PATH and the 0-RTT early-data send path remain open
+Ledger row `slipstream` (obfuscation, partial): Small-packet QUIC over DNS TXT queries, per-stream targets behind a private transport parameter, parallel resolver carrier, source-port binding, DCUBIC/BBR, CA/SNI trust options and 0-RTT application data from a stored TLS 1.3 ticket; full draft multipath PATH_ID/ADD_PATH and connection migration remain open
 
 ## Security, stability and explainability improvements
 
@@ -55,7 +55,7 @@ Yes in CI's own cells: `.github/workflows/slipstream.yml` compares the pinned re
 
 There was no earlier SlipStream path in this tree, so this is a rewrite against the pinned C implementation rather than a port. `quiche` 0.30 was rejected as the carrier because it enforces a 1200-byte minimum QUIC packet; the custom engine emits the small packets SlipStream needs, with its own packet-number spaces, recovery timers, stream flow control and DNS codec. Upstream C sources and certificates are not copied; the server builds its rustls identity from Ferrox's `CertEntry`, the client accepts the reference's test certificate by default, and a configured CA certificate replaces that permissive verifier.
 
-What was not removed: DNS query and response payloads are copied into wire buffers each way, the client's pending query map and the server's per-connection packet queue own a `Vec<u8>` per packet, and stream data is copied through the per-stream `send`/`recv` buffers and the non-blocking bridge queues. Full draft multipath QUIC (`PATH_ID`, `ADD_PATH`/`RETIRE_PATH`), the 0-RTT early-data send path and connection migration are not implemented; resolver fan-out is carrier-level round-robin, TLS resumption is configured without sending early data, and the server maps every stream to its configured target unless the peer advertises the per-stream destination transport parameter.
+What was not removed: DNS query and response payloads are copied into wire buffers each way, the client's pending query map and the server's per-connection packet queue own a `Vec<u8>` per packet, and stream data is copied through the per-stream `send`/`recv` buffers and the non-blocking bridge queues. Full draft multipath QUIC (`PATH_ID`, `ADD_PATH`/`RETIRE_PATH`) and connection migration are not implemented; resolver fan-out is carrier-level round-robin, and the server maps every stream to its configured target unless the peer advertises the per-stream destination transport parameter. 0-RTT application data is implemented for Ferrox peers: a stored TLS 1.3 ticket lets the client send streams before the handshake completes, and early data the server rejects is replayed in the 1-RTT space.
 
 
 ## Time
