@@ -803,8 +803,26 @@ func fetchOnce(clientAddr string, size int) (fetched, error) {
 		return fetched{}, err
 	}
 	body := make([]byte, size)
-	if _, err := io.ReadFull(conn, body); err != nil {
-		return fetched{}, err
+	read := 0
+	prev := started
+	for read < len(body) {
+		n, err := conn.Read(body[read:])
+		now := time.Now()
+		if n > 0 {
+			if read == 0 {
+				fmt.Fprintf(os.Stderr, "fetch %d first %.2fms\n", size, float64(now.Sub(started).Microseconds())/1000)
+			} else if gap := now.Sub(prev); gap > 4*time.Millisecond {
+				fmt.Fprintf(os.Stderr, "fetch %d gap %.2fms after %d/%d\n", size, float64(gap.Microseconds())/1000, read, size)
+			}
+			read += n
+			prev = now
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) && read == len(body) {
+				break
+			}
+			return fetched{}, err
+		}
 	}
 	ms := float64(time.Since(started).Microseconds()) / 1000
 	if digestOf(body) != digestFor(size) {
