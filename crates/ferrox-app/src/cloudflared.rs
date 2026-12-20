@@ -2554,10 +2554,19 @@ fn handle_quic_http_origin(
     let request_chunked = meta
         .header("transfer-encoding")
         .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
+    let parsed_content_length = match content_length.as_deref() {
+        Some(value) if !value.is_empty() => match value.trim().parse::<u64>() {
+            Ok(length) => Some(length),
+            Err(_) => {
+                let _ = write_connect_response(&mut io, Some("parse content-length"), None, &[]);
+                io.finish();
+                return;
+            }
+        },
+        _ => None,
+    };
     let has_body = !is_websocket_request
-        && content_length
-            .as_deref()
-            .is_none_or(|value| value.trim() != "0");
+        && (parsed_content_length.is_some_and(|length| length > 0) || request_chunked);
     if !origin.http_host_header.is_empty() {
         headers.push(("X-Forwarded-Host".to_owned(), host.clone()));
         host = origin.http_host_header.clone();
@@ -2631,10 +2640,8 @@ fn handle_quic_http_origin(
         return;
     }
     if has_body {
-        let sent_ok = if let Some(length) = content_length.as_deref() {
-            copy_length_body_with(&mut io, length.trim().parse::<u64>().unwrap_or(0), |data| {
-                writer.write_all(data).is_ok()
-            })
+        let sent_ok = if let Some(length) = parsed_content_length.filter(|&length| length > 0) {
+            copy_length_body_with(&mut io, length, |data| writer.write_all(data).is_ok())
         } else if request_chunked || !origin.disable_chunked_encoding {
             let mut buf = vec![0u8; 16 * 1024];
             let mut ok = true;
@@ -3158,8 +3165,11 @@ fn h2_send_origin_body(
         return true;
     }
     let mut buf = vec![0u8; 16 * 1024];
-    if let Some(length) = content_length {
-        let mut remaining = length.trim().parse::<u64>().unwrap_or(0);
+    if let Some(length) = content_length
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|&length| length > 0)
+    {
+        let mut remaining = length;
         let mut ok = true;
         while remaining > 0 {
             let want = usize::try_from(remaining)
@@ -3676,8 +3686,8 @@ fn request_has_body(meta: &RequestMeta, end_stream: bool) -> bool {
     if let Some(length) = meta.header("content-length") {
         return length.trim().parse::<u64>().is_ok_and(|length| length > 0);
     }
-    let method = meta.method.to_ascii_uppercase();
-    !matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE")
+    meta.header("transfer-encoding")
+        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"))
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -3818,8 +3828,11 @@ fn handle_http_origin_h2(
     }
     let mut h2_read = h2_reader;
     if has_body {
-        let sent_ok = if let Some(length) = content_length.as_deref() {
-            let length = length.trim().parse::<u64>().unwrap_or(0);
+        let sent_ok = if let Some(length) = content_length
+            .as_deref()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|&length| length > 0)
+        {
             let mut remaining = length;
             let mut buf = vec![0u8; 16 * 1024];
             let mut ok = true;
