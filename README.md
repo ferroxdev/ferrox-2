@@ -326,6 +326,11 @@ Today exactly one method dials per hop. The chaining engine builds stacks as an 
 | 158 | Hysteria2 multiport (`mport`/`server_ports`) | implemented — salamander/gecko, row 20 | Implemented: salamander/gecko, row 20. | ZeroNet; sing-box |
 | 159 | carrier fronts as standalone stackable in/out objects | planned | each carrier is its own inbound and outbound protocol that chains to another by tag, not a `streamSettings` stanza inside one protocol's config; the same seat row 164's chain engine fills, and row 133's per-inbound tags read it | — |
 | 160 | sing-box v2ray QUIC + dispatch transports | not-scheduled | — | sing-box `transport/v2rayquic`, `transport/v2ray`; `carrier-v2ray-quic`, `carrier-v2ray-dispatch`. The reference's own dispatcher and second QUIC spelling; row 154 owns v2ray HTTP/gRPC-lite; row 14 is QUIC. |
+
+### L — ZeroNet + LxBox superset
+
+| # | method | state | notes | supported today by |
+| --- | --- | --- | --- | --- |
 | 161 | WARP: auto-race WireGuard vs MASQUE + one-tap registration | implemented | `protocol: warp` outbound and `warp-register`: three-call registration saved once (0600), both halves built at startup, `mode: auto` races a DNS probe through each tunnel and the first answer carries the flows. Row 86 is the carrier; row 206 is the identity lifecycle and row 207 the edge-discovery and data-plane validation. | [warp](docs/function/warp.md); ZeroNet `warp.rs`; LxBox 015 |
 | 162 | AmneziaWG 1.0–3.1 parameter set | planned | LxBox §8.5; ZeroNet `amnezia.rs`; amneziawg-go. Row 87 pointer | LxBox §8.5; ZeroNet `amnezia.rs`; amneziawg-go |
 | 163 | Evasion on TCP/TLS (fragment, keepalive shaping, noise, fake-SNI) | implemented — UDP noise; the Linux raw fake-SNI decoy with the record/empty rewrite elsewhere; `urgent` on Linux/Android with the record fallback; `fastopen` puts the hello's first bytes in the SYN on Linux/Android (as many as the route's MSS allows), dialling twice for the kernel's cookie and rewriting the first record where the kernel or the server refuses and behind a `dialerProxy`; `mixedCase` and the `tlsSettings.fragment`/`recordFragment`/`evasion.fragment` SNI cut under TLS. Raw keepalive is the TCP keepalive sockopt and the WS carrier its heartbeat; the adaptive cellular probe is row 190, the no-root fake hello row 132 | Aether's handshake noise profiles are row 211. | ZeroNet `zero-evasion/`; sing-box `tlsfragment`; LxBox 016 |
@@ -335,6 +340,11 @@ Today exactly one method dials per hop. The chaining engine builds stacks as an 
 | 167 | Config template + contract registry | planned | — | LxBox features 024/025 |
 | 168 | FFI/JNI surface | planned | xray-rust `xray-ffi`, ZeroNet `zray-mobile`; `surface-ffi`. C ABI and JNI with panic containment. | xray-rust `xray-ffi`; ZeroNet `zray-mobile` |
 | 169 | Fuzz targets | planned | xray-rust `fuzz`, ZeroNet `fuzz`; `surface-fuzz`. `check.sh` has no pinned fuzz harness. | xray-rust `fuzz`; ZeroNet `fuzz` |
+
+### M — SlipNet tunnel types (learned from anonvector/SlipNet, not pinned)
+
+| # | method | state | notes | supported today by |
+| --- | --- | --- | --- | --- |
 | 170 | DNSTT (KCP + Noise DNS tunneling) | implemented | `protocol: dnstt` outbound and server inbound; KCP, Noise NK, smux v2, base32/TXT DNS carrier and official query/response handling; [dnstt](docs/function/dnstt.md) | bamsoftware DNSTT; anonvector/dnstt; getlantern/dnstt; SlipNet `dnstt` |
 | 171 | NoizDNS (DPI-resistant DNS tunneling) | planned | — | SlipNet `noizdns` |
 | 172 | VayDNS (configurable wire format) | planned | — | SlipNet `vaydns` |
@@ -343,6 +353,11 @@ Today exactly one method dials per hop. The chaining engine builds stacks as an 
 | 175 | SSH payload injection + cipher selection | planned | — | SlipNet features |
 | 176 | DoH lane (DNS-only, RFC 8484) | planned | — | SlipNet `DOH`. Row 136 is the resolver |
 | 177 | DNS server scanner (EDNS, NXDOMAIN-hijack, country scan) | planned | — | SlipNet built-in scanner |
+
+### N — ZeroNet server engine + xray-core-rust config deltas
+
+| # | method | state | notes | supported today by |
+| --- | --- | --- | --- | --- |
 | 178 | PROXY protocol v1+v2 parsed on an inbound (`acceptProxyProtocol`) | implemented — v1 text and v2 binary, carrier and `sockopt` spellings | The listener consumes the header before the carrier handshake and reports the source it names; `conn.rs::read_proxy_header` and `proxy.rs` wrap it. Checker: `config::tests::accept_proxy_protocol_reads_the_carrier_and_sockopt_spellings`, `proxy::tests::a_ws_inbound_with_accept_proxy_protocol_reads_the_line_before_the_upgrade` and `proxy::tests::a_ws_inbound_with_accept_proxy_protocol_reads_the_binary_header`. | ZeroNet `proxy_protocol.rs`; xray `transport/internet/tcp` |
 | 179 | freedom `proxyProtocol: 1\|2` send + fallback `xver` parity | implemented — v1 and v2 header before the payload | The dial writes the configured version and falls back to the target when the socket has no peer. Checker: `proxy::tests::a_freedom_proxy_protocol_writes_the_v2_header`. | ZeroNet freedom; xray `proxy/freedom` |
 | 180 | REALITY `mldsa65Seed`/`mldsa65Verify` (post-quantum binding) | implemented — both roles generate and check the 3309-byte ML-DSA-65 signature the leaf carries in its first extension, and the Go oracle pins the exact deterministic signature | Checker: `ferrox-core-reality::tests::mldsa65_binding_matches_the_pinned_go_oracle` and `scripts/check-mldsa65-oracle.sh`. | ZeroNet `xray_json.rs`; xray `github.com/xtls/reality` |
@@ -353,6 +368,13 @@ Today exactly one method dials per hop. The chaining engine builds stacks as an 
 | 185 | Multi-file config layering (`-c` repeats, `-confdir`, tag-merge) | implemented — repeated `-c`, `-confdir`, `xray.location.confdir` and remote/socket files merge JSON/YAML/TOML by `Config.Override` (block replaces, inbounds/outbounds merge by tag with a new outbound prepended unless `tail`, `env` by key), and `-dump` prints the merge | — | xray `conf.Config.Override`; ZeroNet `merge.rs` |
 | 186 | Ten wait budgets (`dial`, `handshake`, `headArrival`, `relayJoin`, `relayQuantum`, `relayStall`, `udpIdle`, `payloadGrace`, `goawayGrace`, `carrierProbe`) | partial — every wait named and armed before the first inbound; splice/carrier-sink waits unarmed | Each wait named once (`budgets.rs`); unknown/missing-unit/zero refused by name. Missing: splice `pull`/`push` still read `armed=none`, an ordered carrier's upload sink has nothing to arm, and eight names have no census entry. Loop cadences stay constants | `budgets.rs` |
 | 187 | Config formats + lint | implemented — JSON/JSONC/YAML/TOML by extension (`.json5` uses the same permissive reader), `-format` and remote/socket sources; `//`, `/* */`, `#` and trailing commas stripped unless `xray.json.strict`; `_priority` ordering; the FakeDNS post-processing stage; `-dump` prints the ordered merge | — | xray-rust `xray-conf` `vformat`/`lint`; [engine-config](docs/function/engine-config.md). Row 185 is merging. |
+
+### O — client shaping, mobile service and the TUN edge
+
+Rows 188–193 are the client-side gaps the FoxyVPN v1.0.7–v2.0.5 releases surface, read against the pinned trees; rows 194–198 are the DPI-evasion moves the Outline SDK `x/` module makes, learned from it without pinning it. Row 38 keeps the generic ClientHello mask and row 36 the native TUN; these rows are the parts neither reaches.
+
+| # | method | state | notes | supported today by |
+| --- | --- | --- | --- | --- |
 | 188 | ClientHello fragmentation on the Foxy lane (first-byte and SNI-aware cut) | implemented — `first-byte`/`sni` write the unchanged hello as raw segments; `record`/`packet`/`combined` re-frame or split it; h3 stays quiche's own | `foxy:` `tlsFragmentMode` / `tlsSplitMode` / `tlsFragment` / sing-box's `fragment`+`record_fragment` plus a clamped `fragmentFallbackDelay` build one `Fragment` template the lane clones per dial; an unknown mode refuses the outbound, never a silent whole hello | FoxyVPN v2.0.5 `SettingsStore.kt` (`tlsFragmentMode`/`fragmentFallbackDelay`; v1.0.7 `TlsClientHelloSplitter.kt`); sing-box `tlsfragment`; ZeroNet `zero-evasion/src/fragment.rs` (`tlssni`). Generic `tlshello` re-framing ships row 38, the WARP API cut is row 214 |
 | 189 | Custom tunnel MTU (576–9000) | implemented — the engine clamps a named `mtu` into 576–9000 and keeps 1500 when it is absent or zero; both desktop frontends expose the knob and the client emits it into both of its generated TUN inbounds instead of a hardcoded 1500 | `tun::Spec::with` clamps a positive value, so a config naming 500 or 65535 runs at the nearest edge; the Slint and native settings panels normalize a typed value on save, and `--vpn-mtu` still refuses an out-of-range flag before the device opens. Open: the Foxy CONNECT-IP lane has no PMTUD of its own, and `tun_mtu = 0` is 1500 rather than the current link's MTU | FoxyVPN v2.0.5 `SettingsStore.kt` (`mtu` 576–9000, 1280 default; v1.0.7 `HevSocks5TunnelConfig.kt`); sing-box `option/tun.go`; mqvpn `src/config.h` (`tun_mtu`, 0 automatic, 1280 floor); arman-vpn-client `core/internal/config/config.go` (`Tun.MTU` 0/1280–9000) and `core/internal/desktop/tun.go`; [engine-mtu](docs/function/engine-mtu.md) |
 | 190 | Cellular keepalive and handover rebind | implemented — the Foxy h2 lane sends an idle PING and retires a session whose probe goes unanswered; the Android service follows the validated default network and reconnects the engine on a handover | The probe samples the clock only on a read timeout, an ACK or any later frame clears the outstanding PING, and an unanswered one retires the session through `ConnectionAborted` so the pool does not lend it; `FerroxVpnService` keeps the callback state on Main, sets the underlying network from the validated default, clears it on `onLost`, and restarts the engine on a settled transport change. Open: a TCP session cannot migrate, so h2 handover is detect-and-redial; the desktop frontends rely on the reconnect after a failed flow | FoxyVPN v2.0.5 sing-box `keep_alive_period` 15 s / `idle_timeout` 30 s and `FoxyVpnService.kt` `NetworkCallback` (`onLost`, `setUnderlyingNetworks`); arman-vpn-client `core/internal/proxy/udp_h2.go` (5 s PING, 15 s dead, 1 min idle, busy-upload grace) and `connloss.go`; xray-core `transport/internet/config.pb.go`; [engine-keepalive](docs/function/engine-keepalive.md) |
@@ -364,6 +386,13 @@ Today exactly one method dials per hop. The chaining engine builds stacks as an 
 | 196 | Boot strategy race over resolvers and shaping | planned | — | Outline SDK `x/smart/` (not pinned) — a list of (DNS resolver × stream split × TLS-record frag) strategies raced against test domains at boot, the first that resolves *and* handshakes is kept, with an access-key fallback beneath; rows 141, 129 and 139 each own one tier of this, none races across the DNS and TCP/TLS layers at once |
 | 197 | Interference probe that names what the network blocks | planned | — | Outline SDK `x/connectivity/` + `x/tools/test-connectivity/` (not pinned) — layered probes classify the failure (poisoned resolution, blackholed address, SNI reset, blocked TLS) so the user learns what is censored instead of "connection failed"; row 139's ladder is the engine that wants this verdict |
 | 198 | Truncated-answer DNS front (force the retry onto TCP) | planned | — | Outline SDK `network/dnstruncate/` (not pinned) — a listener answers the client's UDP query with the TC bit set so the retry rides TCP, the one path the tunnel owns; row 136's app picks TCP for itself, this is the trick for apps whose resolver the engine does not own |
+
+### P — seats of our own: speed, fairness and a verdict
+
+Nothing on the pinned trees spells these; they are read off this engine's own seams. The aim is the three things a filtered connection is short of — a faster first byte, a fairer shared server, and an honest last word when a flow dies.
+
+| # | method | state | notes | supported today by |
+| --- | --- | --- | --- | --- |
 | 199 | TLS resumption that survives a restart and the LRU | planned | `tls/rustls_backend.rs`: disk-backed resumption; early data refuses by name; 0-RTT is QUIC row 94. | `tls/rustls_backend.rs` |
 | 200 | Carrier lane pre-warm pool | planned | the client holds K idle carrier sessions — dialled, handshaked, carrier-opened — hands one to the next flow and refills asynchronously, so a burst's first packet pays no TCP+TLS+carrier open. The xdrive per-store lane pool (row 40) and xhttp's kept-alive lane are the single-carrier precedents; this is the seat under every carrier at once | — |
 | 201 | MPTCP carrier (`IPPROTO_MPTCP`, RFC 8684) | planned | a TCP-carrier flow that walks from wifi to cellular without a redial, in the kernel, with transparent fallback to plain TCP where MPTCP is absent (every Windows build takes the fallback). Row 190 rebinds at the app layer and row 93's MPQUIC needs a QUIC stack | — |
@@ -371,6 +400,13 @@ Today exactly one method dials per hop. The chaining engine builds stacks as an 
 | 203 | Weighted fair-share scheduler per user or inbound tag | planned | token buckets per authenticated user with an interactive priority band, so one user's bulk download cannot starve another's VoIP on a shared server. xray-core has no bandwidth fairness at all; row 183 shapes a down/up ratio, not people. The identity already exists — per-inbound tags ship in row 133 | per-inbound tags row 133 |
 | 204 | Hot config reload with a drained old generation | planned | SIGHUP or the commander RPC (row 138 is that seat) swaps in a new generation: new dials read the new config, live sessions finish on the snapshot they dialled with, and the swap prints a per-tag diff. Today a config edit means a restart, and every flow dies with it | commander RPC row 138 |
 | 205 | Close-verdict journal: why every flow ended, in one line | planned | `budgets.rs` names the ten waits (row 186); row 197 is the operator seat. The per-flow verdict is missing. | `budgets.rs`; interference probe row 197 |
+
+### Q — Aether WARP client modes (CluvexStudio)
+
+Rows 206–221 are the surfaces the pinned Aether tree runs that the matrix did not name: acquiring and keeping a WARP identity, finding a Cloudflare edge that carries traffic, the transports that change the exit, and the Tor, Psiphon and upstream ways it chains them. Rows 86, 91, 92, 98, 99 and 161 are the carriers these sit on; each row names the Aether module that carries it. Section R below carries the client surfaces around that core and the PattNG integration that drives it.
+
+| # | method | state | notes | supported today by |
+| --- | --- | --- | --- | --- |
 | 206 | WARP device registration and key lifecycle | implemented | `warp-register --register masque\|wg\|gool\|gool-classic\|mim\|all` registers the device at `api.devices.cloudflare.com`, falls back to `api.cloudflareclient.com` when the first host does not answer, enables WARP on it, and saves each identity only once it is enabled; `--config`, `--wg-config` and `--masque-config` choose the JSON identity files (`warp-identity.json`, `-masque`, `-secondary` for the second hop, `-gool` for the WireGuard carried inside MASQUE), `--api-address` moves the WARP API dial while each origin's SNI and HTTP host stay that origin's, a saved identity is refreshed by `GET /reg/{id}`, and a refused one is re-registered unless `AETHER_REPROVISION=0`/`off`/`false`; every slot is made in memory and saved by temp-and-rename after its enable request succeeds, so old keys stay in use until then. No tunnel or handshake check runs before the save. | [warp](docs/function/warp.md); Aether `account.rs`, `api.rs`, `config.rs`, `lastconn.rs`; PattNG `AetherKeys.kt`, `AetherIdentityManager.kt`; rows 86, 91, 161, 167 |
 | 207 | WARP edge discovery and data-plane validation | implemented | `scan`/`AETHER_SCAN` selects `turbo`, `balanced`, `thorough`, `verified` or `ironclad` (`stealth` is the pre-2.1 name of `verified`; `fast`, `deep`/`pro`, `proven`/`quiet`, `real`/`verify`/`guaranteed` are accepted); the v4 sweep starts from Cloudflare's documented seeds and samples or enumerates the documented `/24`s, WireGuard verifies one handshake and an inner DNS answer with `wg::verify_endpoint`, and MASQUE uses `MasqueOut::probe`. `ironclad` additionally requires a `204` from `www.gstatic.com/generate_204` through the built proxy on `ironcladPort`/`AETHER_IRONCLAD_PORT`; `peer`/`AETHER_PEER`, `wgPeer`/`AETHER_WG_PEER` and `endpoint` force an edge and skip the sweep; `quickReconnect`/`AETHER_QUICK_RECONNECT` validates the last `<identity>.lastconn.json` edge first, and a failed cached edge is held out of the rescan for `cooldown`/`AETHER_WG_ENDPOINT_COOLDOWN_SECS`; `stale`/`AETHER_WG_STALE_SECS` bounds candidate validation. The chosen half prints `[+] selected WireGuard endpoint IP:PORT` or `[+] selected MASQUE gateway IP:PORT`, the lines PattNG reads. IPv6 selection is row 224, exit gating row 213, and the running tunnel's stale/reconnect budgets row 228. | [warp](docs/function/warp.md); Aether `prober.rs`, `wg_prober.rs`, `tunnelping.rs`, `lastconn.rs`; PattNG `AetherScanner.kt`; row 140 |
 | 208 | WireGuard over MASQUE (`gool`) | implemented | The `warp` outbound's `mode: gool` builds a MASQUE outer and a WireGuard inner: the outer identity is the enrolled WARP one, the inner is `goolIdentity`/`goolIdentityFile` or `<identity>-masque-gool.json` (registered with two calls, no MASQUE enrollment, when absent and `register` is true), and `goolPeer` (or the inner identity's endpoint) names the edge on port 2408. `MasqueOut::udp_forwarder` moves the inner peer to a loopback socket and carries its datagrams through the outer CONNECT-IP tunnel on one fixed source port, dialling the outer on the first datagram; the inner MTU is capped at 1200 and `mode: gool` builds no standalone half. The server is a `masque` inbound plus a `wireguard` inbound with the MASQUE server's freedom redirecting the inner UDP flow to the WireGuard listener; `ferrox-app-warp::tests::wireguard_rides_inside_masque` is the end-to-end checker for that composition. No pinned reference ships a gool suite, so conformance has no seam for it. The older WireGuard-in-WireGuard form is row 98 (`--gool-classic`, `--wiw-outer`/`--wiw-inner`); MASQUE-in-MASQUE is row 99 (`--mim-outer`/`--mim-inner`). | Aether `lib.rs`, `wireguard.rs`, `masque.rs`; rows 86, 91, 98, 99 |
@@ -387,6 +423,13 @@ Today exactly one method dials per hop. The chaining engine builds stacks as an 
 | 219 | Psiphon → WARP reverse (`--psiphon-reverse`) | planned — high priority | WARP is dialled through Psiphon, so the network sees a Psiphon exit and never WARP; Psiphon carries TCP only, so the tunnel runs MASQUE over HTTP/2 (and gool's outer hop) and refuses `--wg` and `--gool-classic`; `--psiphon-bind` names the listener the core dials. The same native-Psiphon speed target as row 218 applies. | Aether `psiphon.rs`, `lib.rs`; PattNG `AetherCoreManager.kt`; rows 62–83, 91, 98, 218 |
 | 220 | Psiphon only (`--psiphon-only`) with a signed server list | planned — high priority | No WARP identity: the proxy on `--bind` is plain Psiphon, with `--psiphon-mode`, `--psiphon-region`, `--psiphon-cdn-*`, `--psiphon-config`, `--psiphon-dir`, `--psiphon-bin`, `--psiphon-http`, `--psiphon-bind` and `AETHER_PSIPHON_READY_SECS`; the bundled server list is a signed, compressed asset (PattNG's `psiphon_servers.dat`) unpacked beside the identity and merged under a fetched list, or named directly with `--psiphon-server-entries`. This tree's native Psiphon lane already carries the transports, OSL, routing and handshake (rows 62–83), so the console-process path is not needed. | Aether `psiphon.rs`; PattNG `PsiphonServerList.kt`, `AetherCoreManager.kt`; rows 62–83, 218, 219 |
 | 221 | WARP edge routing matched from SNI/Host behind a tun | planned | `--route-block`, `--route-direct` and `--routes` match name, keyword, regexp, network, port and `private`; when a tun front hands over an address, the name is read from the first TLS server name or HTTP `Host` so domestic and banking rules keep working behind the tunnel; `--route-sniff`/`AETHER_ROUTE_SNIFF` and `AETHER_ROUTE_SNIFF_MS` control that read. | Aether `routing.rs`, `sniff.rs`; rows 34, 133 |
+
+### R — Aether client surfaces and PattNG integration
+
+Rows 222–234 are the parts of the Aether client around the tunnel and the PattNG glue that drives it: the local proxy front, the resolver and socket policy, resource and flow budgets, the share-link and profile grammar, and the profile-chain exit that makes WARP→Psiphon and Psiphon→WARP expressible without the core's own flags. Rows 62–83 are the native Psiphon lane these chains should ride in-process.
+
+| # | method | state | notes | supported today by |
+| --- | --- | --- | --- | --- |
 | 222 | Local SOCKS5 + HTTP CONNECT front (no auth) | planned | `--bind` serves SOCKS5 CONNECT and UDP ASSOCIATE on loopback (`127.0.0.1:1819` by default) and `--http-proxy` adds an HTTP CONNECT proxy (`127.0.0.1:1820`); `--tor-http`/`--psiphon-http` do the same for the inner Tor/Psiphon proxies. No authentication is carried, so a non-loopback bind is the operator's decision; `AETHER_MAX_CLIENTS` admits 512–8192 clients by resource tier and makes the rest wait. | Aether `socks.rs`, `lib.rs`; rows 29, 30, 84, 229 |
 | 223 | In-tunnel DNS resolution (`--dns`) | planned | SOCKS domain targets are resolved by a DNS query carried inside the tunnel through the netstack, A then AAAA, over UDP with TCP fallback, NXDOMAIN handled as a miss; `--dns`/`AETHER_DNS` names the resolvers (defaults to Cloudflare's public resolvers) instead of the host resolver. This is the client's resolver, not the relay's `dns` app (row 136) or the `dns` outbound (row 33). | Aether `socks.rs`, `netstack.rs`; rows 33, 136 |
 | 224 | IP-version selection (`-4`/`-6`/`--dual`/`--ip`) | planned | The scan and every tunnel dial choose IPv4, IPv6 or both; `-4` is the default, `-6` restricts to IPv6, `--dual` races both, and `--ip v4\|v6\|both`/`AETHER_IP` writes the same choice; PattNG carries it as `AetherIpVersion`. | Aether `lib.rs`, `prober.rs`, `wg_prober.rs`; PattNG `AetherOption.kt`; rows 182, 207 |
@@ -400,6 +443,13 @@ Today exactly one method dials per hop. The chaining engine builds stacks as an 
 | 232 | PattNG Aether delay tester | planned | A profile is measured through the live session when it runs that core, through a test tunnel on the Aether port when no session does, and left untested beside a live Aether session that holds the port; the whole test, tunnel start included, shares the 12 s budget the app gives every other profile, and an exit-node is keyed by its profile content so a subscription update is not mistaken for the same node. | PattNG `AetherDelayTester.kt`, `AetherCoreManager.kt`; rows 207, 234 |
 | 233 | Psiphon signed bundled server list | planned | The bundled list is Psiphon's signed, compressed server list (`psiphon_servers.dat`), verified against Psiphon's public key, unpacked to a plain entries file beside the identity, and re-unpacked only when the asset's length/mtime stamp changes; a fetched list merges on top, or `--psiphon-server-entries` names the entries directly. | PattNG `PsiphonServerList.kt`; Aether `psiphon.rs`; rows 62–83, 220 |
 | 234 | PattNG Aether exit-node through a named profile | planned — high priority | An Aether profile can name another profile as its exit-node, so a WARP core dials out through a Psiphon profile (WARP→Psiphon), while a chain whose entry is a Psiphon profile and whose hop is Aether reaches WARP through Psiphon (Psiphon→WARP); the named outbound is built as a chain hop, re-tagged `TAG_EXIT_NODE`, its `targetStrategy` cleared, and a missing or duplicate name leaves the core without an exit; a SHA-256 of the profile's duplicate identity tells a subscription update from the same node, and `finalMask`/`dialMode` apply only to a freedom exit. Where the Aether profile is not the entry hop, the core dials out through its entry-side hop instead. This tree's native Psiphon lane (rows 62–83) makes the Psiphon leg in-process rather than a spawned console client, which is the speed target. | PattNG `AetherCore.kt` (`AetherExit`), `CoreOutboundBuilder.kt`, `ExitNodeField.kt`, `AetherCoreManager.kt`; rows 60, 164, 218, 219 |
+
+### S — Foxy client surfaces (FoxyVPN v2.0.5, arman-vpn-client 1.0.22)
+
+Rows 235–250 are the account, catalogue, settings and diagnostics around the Foxy lane. The lane itself is row 131; these rows exist because the pinned clients carry them and the matrix named none. `implemented` here means the in-tree `vpn-client` workspace or `crates/ferrox-app/src/foxy_*` carries it; it is not a claim about the carrier's wire.
+
+| # | method | state | notes | supported today by |
+| --- | --- | --- | --- | --- |
 | 235 | Foxy account plane: FxA PKCE, browser/OTP login, Hawk session, Guardian challenge, quota headers | implemented | `foxy_account.rs` walks the FxA password and OAuth/token flow, refreshes the session, signs Hawk requests and reads the quota headers; `foxy_browser.rs` opens the PKCE login URL and accepts the loopback code in place of the reference's WebChannel bridge; `foxy_challenge.rs` solves a Fastly `406` into a cookie jar; `foxy_live.rs` settles the allowance before and after a payload. The reference's `FxaAuthRepository.kt`, `GuardianClient.kt`, `FastlyChallengeSolver.kt`, `CredentialDeadline.kt` and `TokenStore.kt` are the same surfaces. | `crates/ferrox-app/src/foxy_account.rs`, `foxy_browser.rs`, `foxy_challenge.rs`, `foxy_live.rs`; FoxyVPN `FxaAuthRepository.kt`, `GuardianClient.kt`, `FastlyChallengeSolver.kt`; arman `core`; row 131 |
 | 236 | Foxy edge catalogue fetch, cache and offline cold start | implemented | `foxy_catalog.rs` trusts a cached list for `FRESH`, fetches through the lane's hop when the catalogue is blocked, writes the list to a per-user cache, and keeps the last known list when a fetch fails or answers none; an empty list is a refusal with a reason, never a guess. | `crates/ferrox-app/src/foxy_catalog.rs`; FoxyVPN `ServerListClient.kt`, `ServerListViewModel.kt`; arman `core`; rows 131, 140 |
 | 237 | Foxy edge latency ranking and verified-exit selection | implemented | `foxy_latency.rs` probes every edge's TCP handshake in parallel under a 1500 ms budget; `foxy_live.rs` opens a tunnel, reads `/cdn-cgi/trace`, refuses an exit that does not match the pin and reports the edge that answered. | `crates/ferrox-app/src/foxy_latency.rs`, `foxy_live.rs`, `crates/ferrox-core/src/foxy/catalog.rs`; FoxyVPN `EdgeScanner.kt`, `ExitCheck.kt`, `PingUtil.kt`; arman `core`; rows 131, 207, 213 |
@@ -416,12 +466,26 @@ Today exactly one method dials per hop. The chaining engine builds stacks as an 
 | 248 | Foxy client GUI, i18n, themes and autostart | implemented | Slint and native macOS shells share the service; the shipped languages (English, Persian, Chinese, Russian, Spanish, Arabic), system/light/dark themes, window state, autostart and start-minimised are persisted in `Settings`. | `vpn-client/crates/ferrox-client/src/model.rs`, `i18n.rs`, `system.rs` (`set_autostart`), `vpn-client/crates/ferrox-gui-slint`, `ferrox-gui-native`; FoxyVPN `SettingsScreen.kt`, `ThemeController.kt`, `strings.xml`; BPB `settings_page.dart` |
 | 249 | Foxy client config validation | implemented | JSON and YAML are parsed, sing-box vs ferrox is detected from the `outbounds` shape, and the engine's own `validate` runs before the text is accepted. | `vpn-client/crates/ferrox-client/src/service.rs` (`validate_config`), `engine.rs` (`validate`); FoxyVPN `SingBoxConfigBuilder.kt`; row 231 |
 | 250 | Foxy client update check and release notes | partial | A configurable `update_url` is fetched and the plain body is compared with `CARGO_PKG_VERSION`; there is no signature, download, install, or markdown release-notes view. | `vpn-client/crates/ferrox-client/src/service.rs` (`check_update`); FoxyVPN `AppUpdater.kt`; BPB `lib/services/updates.dart`, `RELEASE_NOTES.md`; row 249 |
+
+### T — BPB serverless and Cloudflare deployment
+
+Rows 251–256 are the Cloudflare-side surfaces BPB-VPN carries that neither the pinned xray tree nor this client does: a deployment plane, a serverless VLESS front with its own trust anchor, a serverless resolver, and the scanner/import grammar that feeds them. They are read from BPB-VPN v1.3.4; the GPLv3 tree is never copied.
+
+| # | method | state | notes | supported today by |
+| --- | --- | --- | --- | --- |
 | 251 | Cloudflare Worker/Pages deployment wizard | planned | A guided flow takes a Cloudflare API token, picks Worker or Pages, writes the panel script and redeploys it, and pins the deployed version so the client can name what it runs. This tree only registers WARP devices (row 206) and has no Cloudflare account API surface. | BPB `setup_wizard.dart`, `cloudflare_api.dart`, `cloudflare_client.dart`, `worker/worker.js`; rows 206, 252 |
 | 252 | Serverless VLESS over Worker/Pages with domain fronting | planned | The panel terminates VLESS (and optional Trojan) on a Worker or Pages Function; the client dials the fronted host, presents a generated MITM CA to the edge, and keeps the real SNI behind it. This is a server-side composition, not another carrier. | BPB `lib/services/mitm_ca.dart`, `der.dart`, `core/xray/xray.go`; rows 21, 38, 131 |
 | 253 | Serverless DNS (DoH through the Worker) | planned | A Worker answers DoH for the client and can front the upstream resolver, so a blocked network reaches DNS through the same Cloudflare edge as the proxy. | BPB `core/networking/dns.go`, `lib/services/public_dns.dart`, `worker/worker.js`; rows 136, 241 |
 | 254 | Fake SNI + ECH with a public-DNS bootstrap | partial | This tree carries ECH (row 47) and Fake SNI (row 132) as config knobs; BPB adds the client-side bootstrap that resolves the ECH config through a public DoH resolver and pairs it with a fake SNI when the real name is filtered. The composition is not wired in the client. | BPB `core/networking/ech.go`, `lib/services/ech_client.dart`, `public_dns.dart`; rows 47, 132, 253 |
 | 255 | REAL Cloudflare-IP and WARP/MASQUE CIDR scanner | partial | This tree scans WARP edges from documented seeds and validates a handshake (row 207); BPB's scanner additionally derives CIDRs from bundled geo assets, scans HTTP-only and tunnel modes on a schedule, and feeds the result into a REAL/VLESS outbound. The client-side CIDR asset and scheduler are absent. | BPB `core/scanner/cidr.go`, `scanner.go`, `core/xray/geoip_cidrs.go`, `lib/services/scanner_channel.dart`; rows 140, 207 |
 | 256 | Chain-proxy imports and optional MUX | partial | v2ray, WireGuard, Hysteria2 and BPB chain links import into a profile and compose a chain; MUX is opt-in per chain. This tree's import superset (row 165) and MUX (row 28) carry the pieces, but not the BPB chain grammar or the per-chain MUX default. | BPB `lib/services/chain_proxy.dart`, `proxy_uri.dart`, `chain_proxies_page.dart`; rows 28, 165 |
+
+### U — quality of life no comparator carries
+
+Rows 257–268 are surfaces neither FoxyVPN, arman-vpn-client, BPB-VPN nor the pinned engines ship. Each names the existing seat it extends, so a later slice can land it without inventing a second path.
+
+| # | method | state | notes | supported today by |
+| --- | --- | --- | --- | --- |
 | 257 | `ferrox explain <flow>` routing-decision trace | planned | Given a destination or a config and a flow, print every rule, selector, balancer and chain hop that was evaluated, the predicate that matched, and the outbound chosen, in evaluation order. The engine already evaluates these (rows 34, 133, 164); only the trace is missing. | `crates/ferrox-app/src/proxy.rs` routing; rows 34, 133, 164 |
 | 258 | `ferrox doctor` preflight | planned | One command checks config parse, DNS resolution, route table, clock skew, certificate store, MTU, listener permissions and proxy reachability, prints a table with a remediation per failure, and exits non-zero only on a real failure. | `crates/ferrox-app/src/main.rs`; rows 139, 197 |
 | 259 | Semantic config diff and merge preview | planned | Two configs are compared by tag and by parsed field, not by text: a rename is not a delete, an added outbound is not a rewrite, and `--apply` shows the per-tag diff before the swap. Row 204 swaps generations; this is the comparison that makes the swap reviewable. | row 204 |
@@ -434,70 +498,6 @@ Today exactly one method dials per hop. The chaining engine builds stacks as an 
 | 266 | Time-boxed safe mode and panic switch | planned | `ferrox safe-mode --for 10m` disables unsafe/experimental transports, forces direct or a named trusted outbound, and prints the exact restore command; the switch is available from the CLI, tray and a SIGHUP. | rows 202, 204 |
 | 267 | Latency-aware edge cache keyed by network | planned | The last good edge per (SSID/carrier, country) is remembered with a timestamp and decayed, so a network change reuses what worked there instead of rescanning; the WARP cache (row 207) is per identity, not per network. | `crates/ferrox-app/src/foxy_catalog.rs`; row 207 |
 | 268 | Shareable redacted self-test report | planned | `ferrox report` runs the preflight, a latency sample and a one-flow transfer, redacts addresses, credentials and hostnames, and writes a signed bundle with the versions, budgets and verdicts a maintainer needs. | rows 258, 245, 205 |
-
-### L — ZeroNet + LxBox superset
-
-| # | method | state | notes | supported today by |
-| --- | --- | --- | --- | --- |
-
-### M — SlipNet tunnel types (learned from anonvector/SlipNet, not pinned)
-
-| # | method | state | notes | supported today by |
-| --- | --- | --- | --- | --- |
-
-### N — ZeroNet server engine + xray-core-rust config deltas
-
-| # | method | state | notes | supported today by |
-| --- | --- | --- | --- | --- |
-
-### O — client shaping, mobile service and the TUN edge
-
-Rows 188–193 are the client-side gaps the FoxyVPN v1.0.7–v2.0.5 releases surface, read against the pinned trees; rows 194–198 are the DPI-evasion moves the Outline SDK `x/` module makes, learned from it without pinning it. Row 38 keeps the generic ClientHello mask and row 36 the native TUN; these rows are the parts neither reaches.
-
-| # | method | state | notes | supported today by |
-| --- | --- | --- | --- | --- |
-
-### P — seats of our own: speed, fairness and a verdict
-
-Nothing on the pinned trees spells these; they are read off this engine's own seams. The aim is the three things a filtered connection is short of — a faster first byte, a fairer shared server, and an honest last word when a flow dies.
-
-| # | method | state | notes | supported today by |
-| --- | --- | --- | --- | --- |
-
-### Q — Aether WARP client modes (CluvexStudio)
-
-Rows 206–221 are the surfaces the pinned Aether tree runs that the matrix did not name: acquiring and keeping a WARP identity, finding a Cloudflare edge that carries traffic, the transports that change the exit, and the Tor, Psiphon and upstream ways it chains them. Rows 86, 91, 92, 98, 99 and 161 are the carriers these sit on; each row names the Aether module that carries it. Section R below carries the client surfaces around that core and the PattNG integration that drives it.
-
-| # | method | state | notes | supported today by |
-| --- | --- | --- | --- | --- |
-
-### R — Aether client surfaces and PattNG integration
-
-Rows 222–234 are the parts of the Aether client around the tunnel and the PattNG glue that drives it: the local proxy front, the resolver and socket policy, resource and flow budgets, the share-link and profile grammar, and the profile-chain exit that makes WARP→Psiphon and Psiphon→WARP expressible without the core's own flags. Rows 62–83 are the native Psiphon lane these chains should ride in-process.
-
-| # | method | state | notes | supported today by |
-| --- | --- | --- | --- | --- |
-
-### S — Foxy client surfaces (FoxyVPN v2.0.5, arman-vpn-client 1.0.22)
-
-Rows 235–250 are the account, catalogue, settings and diagnostics around the Foxy lane. The lane itself is row 131; these rows exist because the pinned clients carry them and the matrix named none. `implemented` here means the in-tree `vpn-client` workspace or `crates/ferrox-app/src/foxy_*` carries it; it is not a claim about the carrier's wire.
-
-| # | method | state | notes | supported today by |
-| --- | --- | --- | --- | --- |
-
-### T — BPB serverless and Cloudflare deployment
-
-Rows 251–256 are the Cloudflare-side surfaces BPB-VPN carries that neither the pinned xray tree nor this client does: a deployment plane, a serverless VLESS front with its own trust anchor, a serverless resolver, and the scanner/import grammar that feeds them. They are read from BPB-VPN v1.3.4; the GPLv3 tree is never copied.
-
-| # | method | state | notes | supported today by |
-| --- | --- | --- | --- | --- |
-
-### U — quality of life no comparator carries
-
-Rows 257–268 are surfaces neither FoxyVPN, arman-vpn-client, BPB-VPN nor the pinned engines ship. Each names the existing seat it extends, so a later slice can land it without inventing a second path.
-
-| # | method | state | notes | supported today by |
-| --- | --- | --- | --- | --- |
 
 ### Conformance, per row
 
