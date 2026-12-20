@@ -395,6 +395,15 @@ impl<const N: usize> InlineWriter<N> {
     }
 
     #[inline]
+    pub(crate) fn try_push_char(&mut self, ch: char) -> bool {
+        if ch.is_ascii() {
+            return self.try_push_byte(ch as u8);
+        }
+        let mut buf = [0u8; 4];
+        self.try_extend_from_slice(ch.encode_utf8(&mut buf).as_bytes())
+    }
+
+    #[inline]
     pub(crate) fn try_extend_from_slice(&mut self, add: &[u8]) -> bool {
         let Some(end) = self.len.checked_add(add.len()) else {
             return false;

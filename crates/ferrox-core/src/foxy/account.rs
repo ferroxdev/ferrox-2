@@ -627,33 +627,28 @@ fn try_write_body<const N: usize>(fields: &[(&str, &str)], out: &mut InlineWrite
 }
 
 fn try_escape_into<const N: usize>(value: &str, out: &mut InlineWriter<N>) -> bool {
-    let bytes = value.as_bytes();
-    if !bytes
-        .iter()
-        .any(|&byte| byte == b'"' || byte == b'\\' || byte < 0x20)
-    {
+    if !needs_escape(value) {
         return out.try_push_str(value);
     }
-    let mut start = 0usize;
-    for (at, &byte) in bytes.iter().enumerate() {
-        let escape: &[u8] = match byte {
-            b'"' => &b"\\\""[..],
-            b'\\' => &b"\\\\"[..],
-            b'\n' => &b"\\n"[..],
-            b'\r' => &b"\\r"[..],
-            b'\t' => &b"\\t"[..],
-            0..=0x1f => &CONTROL_ESCAPES[usize::from(byte)][..],
-            _ => continue,
+    for ch in value.chars() {
+        let ok = match ch {
+            '"' => out.try_push_str("\\\""),
+            '\\' => out.try_push_str("\\\\"),
+            '\n' => out.try_push_str("\\n"),
+            '\r' => out.try_push_str("\\r"),
+            '\t' => out.try_push_str("\\t"),
+            '\u{00}'..='\u{1f}' => {
+                out.try_push_str("\\u00")
+                    && out.try_push_char(char::from_digit(ch as u32 >> 4, 16).unwrap_or('0'))
+                    && out.try_push_char(char::from_digit(ch as u32 & 0x0f, 16).unwrap_or('0'))
+            }
+            _ => out.try_push_char(ch),
         };
-        if at > start && !out.try_extend_from_slice(&bytes[start..at]) {
+        if !ok {
             return false;
         }
-        if !out.try_extend_from_slice(escape) {
-            return false;
-        }
-        start = at + 1;
     }
-    start == bytes.len() || out.try_extend_from_slice(&bytes[start..])
+    true
 }
 
 fn write_body<S: TextSink>(fields: &[(&str, &str)], out: &mut S) {

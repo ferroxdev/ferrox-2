@@ -640,9 +640,9 @@ fn escape_json_into_case(value: &str, iters: u64) -> Bench {
     )
 }
 
-fn catalog_fixture() -> Vec<Candidate> {
+fn catalog_fixture(count: u32) -> Vec<Candidate> {
     use std::sync::Arc;
-    (0..12u32)
+    (0..count)
         .map(|index| Candidate {
             host: Arc::from(format!("edge-{index:02}.example.test")),
             port: 443,
@@ -653,7 +653,16 @@ fn catalog_fixture() -> Vec<Candidate> {
 }
 
 fn catalog_country_case() -> Bench {
-    let edges = catalog_fixture();
+    let edges = catalog_fixture(12);
+    stateless(
+        100_000,
+        || catalog::pinned(&edges, "us"),
+        |selected| debug_checksum(&selected),
+    )
+}
+
+fn catalog_country_wide_case() -> Bench {
+    let edges = catalog_fixture(96);
     stateless(
         100_000,
         || catalog::pinned(&edges, "us"),
@@ -662,7 +671,16 @@ fn catalog_country_case() -> Bench {
 }
 
 fn catalog_tier_case() -> Bench {
-    let edges = catalog_fixture();
+    let edges = catalog_fixture(12);
+    stateless(
+        100_000,
+        || catalog::tier(&edges, "us", "nyc", 8),
+        |selected| debug_checksum(&selected),
+    )
+}
+
+fn catalog_tier_wide_case() -> Bench {
+    let edges = catalog_fixture(96);
     stateless(
         100_000,
         || catalog::tier(&edges, "us", "nyc", 8),
@@ -716,6 +734,15 @@ fn link_parse_authority_only_case() -> Bench {
 
 fn link_parse_name_only_case() -> Bench {
     let link = "foxy://edge.example/path#home%20name";
+    stateless(
+        100_000,
+        || link::FoxyLink::parse(link).expect("valid foxy link"),
+        |parsed| debug_checksum(&parsed),
+    )
+}
+
+fn link_parse_authority_and_name_case() -> Bench {
+    let link = "foxy://%65dge.example/path#home%20name";
     stateless(
         100_000,
         || link::FoxyLink::parse(link).expect("valid foxy link"),
@@ -780,6 +807,14 @@ fn login_body_short_case() -> Bench {
     stateless(
         100_000,
         || account::login_body("u@e.test", "pw", Some("email")),
+        |bytes| bytes_checksum(&bytes),
+    )
+}
+
+fn login_body_no_method_case() -> Bench {
+    stateless(
+        100_000,
+        || account::login_body("u@e.test", "pw", None),
         |bytes| bytes_checksum(&bytes),
     )
 }
@@ -1216,7 +1251,9 @@ fn main() {
             health_timeout_repeat_case(),
         ),
         "catalog_country" => ("catalog_country", 100_000, catalog_country_case()),
+        "catalog_country_wide" => ("catalog_country_wide", 100_000, catalog_country_wide_case()),
         "catalog_tier" => ("catalog_tier", 100_000, catalog_tier_case()),
+        "catalog_tier_wide" => ("catalog_tier_wide", 100_000, catalog_tier_wide_case()),
         "link_percent_decode" => ("link_percent_decode", 100_000, link_percent_decode_case()),
         "spki_pin" => ("spki_pin", 100_000, spki_pin_case()),
         "link_parse_plain" => ("link_parse_plain", 100_000, link_parse_plain_case()),
@@ -1248,12 +1285,18 @@ fn main() {
             link_parse_authority_only_case(),
         ),
         "link_parse_name_only" => ("link_parse_name_only", 100_000, link_parse_name_only_case()),
+        "link_parse_authority_and_name" => (
+            "link_parse_authority_and_name",
+            100_000,
+            link_parse_authority_and_name_case(),
+        ),
         "link_parse_plain_params" => (
             "link_parse_plain_params",
             50_000,
             link_parse_plain_params_case(),
         ),
         "login_body_short" => ("login_body_short", 100_000, login_body_short_case()),
+        "login_body_no_method" => ("login_body_no_method", 100_000, login_body_no_method_case()),
         "login_body_long" => ("login_body_long", 50_000, login_body_long_case()),
         "login_body_unicode" => ("login_body_unicode", 100_000, login_body_unicode_case()),
         "token_body_long" => ("token_body_long", 50_000, token_body_long_case()),
