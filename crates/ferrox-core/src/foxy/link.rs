@@ -12,9 +12,9 @@ pub const DEFAULT_GUARDIAN: &str = "https://vpn.mozilla.org";
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct FoxyLink {
     /// The authority, empty when the parameters follow the scheme directly.
-    pub authority: InlineString<32>,
+    pub authority: InlineString<16>,
     pub params: Vec<(InlineString<32>, InlineString<32>)>,
-    pub name: InlineString<32>,
+    pub name: InlineString<16>,
 }
 
 struct Params<'a>(&'a [(InlineString<32>, InlineString<32>)]);
@@ -197,7 +197,7 @@ fn percent_decode(text: &str) -> InlineString<32> {
 }
 
 #[inline]
-fn percent_decode_into(text: &str, out: &mut InlineString<32>) {
+fn percent_decode_into<const N: usize>(text: &str, out: &mut InlineString<N>) {
     let bytes = text.as_bytes();
     if !bytes.iter().any(|&byte| byte == b'%' || byte == b'+') {
         out.push_str(text);
@@ -206,7 +206,7 @@ fn percent_decode_into(text: &str, out: &mut InlineString<32>) {
     percent_decode_escaped_into(bytes, out);
 }
 
-fn percent_decode_escaped_into(bytes: &[u8], out: &mut InlineString<32>) {
+fn percent_decode_escaped_into<const N: usize>(bytes: &[u8], out: &mut InlineString<N>) {
     if bytes.len() <= 64 {
         let mut buf = [MaybeUninit::<u8>::uninit(); 64];
         let base = buf.as_mut_ptr().cast::<u8>();
