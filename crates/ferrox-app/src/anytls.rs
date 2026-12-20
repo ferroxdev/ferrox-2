@@ -490,6 +490,7 @@ struct Shared {
     padding: Mutex<Arc<Padding>>,
     padding_updated: AtomicBool,
     pending: Mutex<Option<Pending>>,
+    pending_set: AtomicBool,
     packet_count: AtomicU32,
     send_padding: AtomicBool,
     queue_budget: Arc<QueueBudget>,
@@ -519,6 +520,7 @@ impl Shared {
             padding: Mutex::new(Arc::new(padding)),
             padding_updated: AtomicBool::new(false),
             pending: Mutex::new(None),
+            pending_set: AtomicBool::new(false),
             packet_count: AtomicU32::new(0),
             send_padding: AtomicBool::new(!server),
             queue_budget: Arc::new(QueueBudget::new(SESSION_QUEUE_LIMIT)),
@@ -560,21 +562,38 @@ impl Shared {
     }
 
     fn queue_pending(&self, packet: Vec<u8>) {
-        *self.pending.lock().unwrap_or_else(PoisonError::into_inner) = Some(Pending {
+        self.put_pending(Pending {
             bytes: packet,
             at: 0,
             done: None,
         });
     }
 
+    fn put_pending(&self, pending: Pending) {
+        self.pending_set.store(true, Ordering::Release);
+        *self.pending.lock().unwrap_or_else(PoisonError::into_inner) = Some(pending);
+    }
+
+    fn take_pending(&self) -> Option<Pending> {
+        if !self.pending_set.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut held = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let pending = held.take();
+        if pending.is_some() {
+            self.pending_set.store(false, Ordering::Release);
+        }
+        pending
+    }
+
     fn has_pending(&self) -> bool {
-        self.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some()
+        self.pending_set.load(Ordering::Acquire)
     }
 
     fn pending_len(&self) -> usize {
+        if !self.pending_set.load(Ordering::Acquire) {
+            return 0;
+        }
         self.pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -680,11 +699,7 @@ impl Shared {
                 "anytls session closed",
             ));
         };
-        let pending = self
-            .pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        let pending = self.take_pending();
         let done = pending
             .as_ref()
             .and_then(|pending| pending.done.as_ref().map(Arc::clone));
@@ -1113,16 +1128,10 @@ impl AnyTlsStream {
         if writer.ready_is_partial() {
             return None;
         }
+        if self.session.shared.has_pending()
+            || self.session.shared.send_padding.load(Ordering::Relaxed)
         {
-            let pending = self
-                .session
-                .shared
-                .pending
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if pending.is_some() || self.session.shared.send_padding.load(Ordering::Relaxed) {
-                return None;
-            }
+            return None;
         }
         let head = frame_header(PSH, self.id, total);
         let mut parts: [&[u8]; 4] = [&[]; 4];
@@ -1158,16 +1167,10 @@ impl AnyTlsStream {
         }
         let mut guard = self.session.shared.writer.try_lock().ok()?;
         let writer = guard.as_mut()?;
+        if self.session.shared.has_pending()
+            || self.session.shared.send_padding.load(Ordering::Relaxed)
         {
-            let pending = self
-                .session
-                .shared
-                .pending
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if pending.is_some() || self.session.shared.send_padding.load(Ordering::Relaxed) {
-                return None;
-            }
+            return None;
         }
         // A sealed record reports no partial take, so the whole window goes as slices and the session seals the header with the payload it prefixes, where a write per frame staged a copy.
         if !writer.ready_is_partial() && data.len() <= 2 * MAX_FRAME {
@@ -1304,13 +1307,7 @@ impl AnyTlsStream {
                 false,
             );
         }
-        let pending = self
-            .session
-            .shared
-            .pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        let pending = self.session.shared.take_pending();
         if let Some(mut pending) = pending {
             let start = pending.at;
             let (complete, failed) = Self::drain_pending(writer, &pending.bytes, &mut pending.at);
@@ -1321,12 +1318,7 @@ impl AnyTlsStream {
                 return (proxy::Push::Lost, moved);
             }
             if !complete {
-                *self
-                    .session
-                    .shared
-                    .pending
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = Some(pending);
+                self.session.shared.put_pending(pending);
                 return (proxy::Push::Parked, moved);
             }
             if let Some(done) = pending.done.as_ref() {
@@ -1362,12 +1354,7 @@ impl AnyTlsStream {
                 moved,
             );
         }
-        *self
-            .session
-            .shared
-            .pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(Pending {
+        self.session.shared.put_pending(Pending {
             bytes,
             at,
             done: Some(Arc::clone(&self.pending_done)),
@@ -4695,6 +4682,216 @@ mod math_order13_address_cost {
             address_fast(&ipv4, 64) + 64,
             address_old(&ipv4, 64),
             "one fewer read per address"
+        );
+    }
+}
+
+#[cfg(test)]
+mod math_order19_pending_cost {
+    use super::*;
+    use crate::proxy::{Accepted, FrameWrite, LaneWrite, Push};
+
+    struct Sink {
+        out: Option<Arc<Mutex<Vec<u8>>>>,
+    }
+
+    impl Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if let Some(out) = &self.out {
+                out.lock().unwrap().extend_from_slice(buf);
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl FrameWrite for Sink {
+        fn write_slices(&mut self, parts: &[&[u8]]) -> bool {
+            if let Some(out) = &self.out {
+                let mut out = out.lock().unwrap();
+                for part in parts {
+                    out.extend_from_slice(part);
+                }
+            }
+            true
+        }
+
+        fn ready_is_partial(&self) -> bool {
+            false
+        }
+
+        fn offer_slices(&mut self, parts: &[&[u8]]) -> Accepted {
+            if let Some(out) = &self.out {
+                let mut out = out.lock().unwrap();
+                for part in parts {
+                    out.extend_from_slice(part);
+                }
+            }
+            Accepted::All
+        }
+    }
+
+    fn stream_for(shared: &Arc<Shared>) -> AnyTlsStream {
+        AnyTlsStream {
+            session: Arc::new(Session {
+                shared: Arc::clone(shared),
+                owner: None,
+            }),
+            id: 7,
+            state: Arc::new(shared.stream_state()),
+            fin_sent: Arc::new(AtomicBool::new(false)),
+            closed: Arc::new(AtomicBool::new(false)),
+            holders: Arc::new(AtomicUsize::new(1)),
+            pending: Vec::new(),
+            pending_input: 0,
+            pending_done: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn old_pending_len(shared: &Shared) -> usize {
+        shared
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map_or(0, |pending| pending.bytes.len() - pending.at)
+    }
+
+    fn old_try_fast_push(stream: &mut AnyTlsStream, data: &[u8]) -> Option<Push> {
+        if stream.session.shared.send_padding.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut guard = stream.session.shared.writer.try_lock().ok()?;
+        let writer = guard.as_mut()?;
+        {
+            let pending = stream
+                .session
+                .shared
+                .pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if pending.is_some() || stream.session.shared.send_padding.load(Ordering::Relaxed) {
+                return None;
+            }
+        }
+        if !writer.ready_is_partial() && data.len() <= 2 * MAX_FRAME {
+            let mut heads = [[0u8; HEADER]; 2];
+            let mut chunks: [&[u8]; 2] = [&[]; 2];
+            let mut count = 0;
+            for chunk in frame_chunks(data) {
+                heads[count] = frame_header(PSH, stream.id, chunk.len());
+                chunks[count] = chunk;
+                count += 1;
+            }
+            let mut parts: [&[u8]; 4] = [&[]; 4];
+            parts[0] = &heads[0];
+            parts[1] = chunks[0];
+            if count == 2 {
+                parts[2] = &heads[1];
+                parts[3] = chunks[1];
+            }
+            match writer.offer_slices(&parts[..2 * count]) {
+                Accepted::All => return Some(Push::Took(data.len())),
+                Accepted::Full => {}
+                Accepted::Lost => return Some(Push::Lost),
+            }
+        }
+        None
+    }
+
+    fn old_push(stream: &mut AnyTlsStream, data: &[u8]) -> Push {
+        if data.is_empty() {
+            return Push::Took(0);
+        }
+        if !stream.session.shared.alive() {
+            return Push::Lost;
+        }
+        if stream.pending_input > 0 && stream.pending_done.swap(false, Ordering::SeqCst) {
+            return Push::Took(std::mem::take(&mut stream.pending_input));
+        }
+        if stream.pending.is_empty() && stream.pending_input == 0 {
+            if old_pending_len(&stream.session.shared) > 0 {
+                let (push, _) = stream.flush_pending();
+                if matches!(push, Push::Lost) {
+                    return Push::Lost;
+                }
+                if old_pending_len(&stream.session.shared) > 0 {
+                    return Push::Parked;
+                }
+            }
+            if let Some(push) = old_try_fast_push(stream, data) {
+                return push;
+            }
+            return Push::Lost;
+        }
+        stream.flush_pending().0
+    }
+
+    #[inline(never)]
+    fn old_probe(stream: &mut AnyTlsStream, data: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            match old_push(stream, std::hint::black_box(data)) {
+                Push::Took(n) => total = total.wrapping_add(n),
+                _ => total = total.wrapping_add(1),
+            }
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn fast_probe(stream: &mut AnyTlsStream, data: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            match LaneWrite::push(stream, std::hint::black_box(data)) {
+                Push::Took(n) => total = total.wrapping_add(n),
+                _ => total = total.wrapping_add(1),
+            }
+        }
+        total
+    }
+
+    fn shared(out: Option<Arc<Mutex<Vec<u8>>>>) -> Arc<Shared> {
+        Arc::new(Shared::new(
+            Box::new(Sink { out }),
+            Padding::new(b"stop=0\n").expect("parses"),
+            true,
+        ))
+    }
+
+    #[test]
+    fn a_complete_push_skips_the_pending_lock() {
+        let data = vec![0x5au8; 2 * MAX_FRAME];
+        let old_out = Arc::new(Mutex::new(Vec::new()));
+        let new_out = Arc::new(Mutex::new(Vec::new()));
+        let old_shared = shared(Some(Arc::clone(&old_out)));
+        let new_shared = shared(Some(Arc::clone(&new_out)));
+        let mut old_stream = stream_for(&old_shared);
+        let mut new_stream = stream_for(&new_shared);
+        assert!(matches!(
+            old_push(&mut old_stream, &data),
+            Push::Took(n) if n == data.len()
+        ));
+        assert!(matches!(
+            LaneWrite::push(&mut new_stream, &data),
+            Push::Took(n) if n == data.len()
+        ));
+        assert_eq!(
+            *old_out.lock().unwrap(),
+            *new_out.lock().unwrap(),
+            "the pending flag changes no wire byte"
+        );
+
+        let old_shared = shared(None);
+        let new_shared = shared(None);
+        let mut old_stream = stream_for(&old_shared);
+        let mut new_stream = stream_for(&new_shared);
+        assert_eq!(
+            old_probe(&mut old_stream, &data, 64),
+            fast_probe(&mut new_stream, &data, 64)
         );
     }
 }

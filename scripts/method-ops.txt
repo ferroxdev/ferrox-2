@@ -914,6 +914,8 @@ tuic  tuic::math_order13_address_cost::the_address_hint_reads_the_same_family  f
 tuic  tuic::math_order13_address_cost::the_address_hint_reads_the_same_family  ferrox_core::tuic::math_order13_address_cost::address_old
 anytls  anytls::math_order13_address_cost::the_address_read_takes_the_same_bytes_in_one_fewer_call  ferrox_app::anytls::math_order13_address_cost::address_fast
 anytls  anytls::math_order13_address_cost::the_address_read_takes_the_same_bytes_in_one_fewer_call  ferrox_app::anytls::math_order13_address_cost::address_old
+anytls  anytls::math_order19_pending_cost::a_complete_push_skips_the_pending_lock  ferrox_app::anytls::math_order19_pending_cost::old_probe
+anytls  anytls::math_order19_pending_cost::a_complete_push_skips_the_pending_lock  ferrox_app::anytls::math_order19_pending_cost::fast_probe
 carrier-hysteria  hysteria::math_order13_auth_cost::the_auth_fields_are_read_in_one_scan_and_the_tag_folds_by_word  ferrox_core::hysteria::math_order13_auth_cost::auth_fast
 carrier-hysteria  hysteria::math_order13_auth_cost::the_auth_fields_are_read_in_one_scan_and_the_tag_folds_by_word  ferrox_core::hysteria::math_order13_auth_cost::auth_old
 carrier-hysteria  hysteria::math_order13_auth_cost::the_auth_fields_are_read_in_one_scan_and_the_tag_folds_by_word  ferrox_core::hysteria::math_order13_auth_cost::eq_fast
