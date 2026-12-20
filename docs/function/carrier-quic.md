@@ -79,7 +79,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `carrier-quic` (carrier, implemented): both roles, VLESS over TCP, UDP and mux: one pooled handshake per server; server serves a vless inbound on a TLS identity with a freedom outbound; each stream one session; a decryption engine seals before the VLESS header; quiche ALPN h3, 0-RTT; pool follows route generation; reference refuses it.
+Ledger row `carrier-quic` (carrier, implemented): both roles, VLESS over TCP, UDP and mux: one pooled handshake per server; server serves a vless inbound on a TLS identity with a freedom outbound; each stream one session; a decryption engine seals before the VLESS header; quiche ALPN h3, 0-RTT; pool follows route generation; reference refuses it by name; method string vless-quic.
 
 ## Security, stability and explainability improvements
 
@@ -97,6 +97,8 @@ Zero-copy/zero-allocation on the hot path: `route-key-copies-per-packet` = 0, `r
 
 ## What we removed
 
+
+
 - **A handshake per stream.** The pool is the only way in, so there is no per-stream dial path to regress into. Gates: `quic_pool_shares_one_connection_between_two_streams`, `sixteen_flows_at_once_all_arrive_whole`.
 - **The 24 MiB an edge could spend against the process.** The opening credit is 16 MiB per connection and 4 MiB per stream, and the autotuning ceiling is 32,000,000 and 8,000,000 bytes. `an_edge_cannot_park_more_than_the_window_unread` observes both parked rows and shows the cap rolls back when the lane drains.
 - **A thread per idle lane and a second reader of a flow's socket.** `pump` parks when the socket is quiet and no lease rides the table; `lend` asks before it spawns, so an app-driven foxy lease starts no thread. Gates: `a_lane_outlives_its_leases_and_the_next_flow_rides_it`, `pump-threads-started-by-an-app-driven-lease 0`, `pump-threads-owned-by-an-idle-lane 0`.
@@ -111,6 +113,7 @@ Zero-copy/zero-allocation on the hot path: `route-key-copies-per-packet` = 0, `r
 - **A pool entry pinned by a finished flow, and a wait note per holder.** `PooledStream::Drop` returns the stream id, and one arm record per file description replaces one per handle. Gates: `a_lane_outlives_its_leases_and_the_next_flow_rides_it`, `a_clone_carries_the_socket_it_was_cloned_from_one_arm_record`, `a_wait_undone_by_another_handle_is_armed_again_before_the_read`.
 - **A `dup` per downlink burst and a stream lock between directions.** Flow handles live behind `Arc` and the drain writes through `&Connection`; a stream's two halves are independent handles. The release disassembly and `the_socket_half_reads_on_the_armed_handle` are the checkers.
 - **A cold handshake per edge and a caller-driven migration.** One resumption blob per edge offers 0-RTT, and the pool follows the route's generation. Gates: `a_second_dial_to_an_edge_leaves_with_early_data`, `a_route_generation_is_followed_once_per_change`, `a_stream_migrates_its_connection_to_a_new_local`.
+
 
 ## Time
 

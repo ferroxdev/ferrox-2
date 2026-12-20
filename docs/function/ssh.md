@@ -34,7 +34,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `ssh` (protocol, implemented): outbound only; curve25519, AES-GCM and encrypt-then-MAC plus AES-CTR, password and OpenSSH/PKCS#1 key auth, pinned host keys, session reuse; ChaCha20-Poly1305, nistp384/521 host keys and encrypted/PKCS#8 keys are open; the +SSH chaining layer is row 200
+Ledger row `ssh` (protocol, implemented): outbound only; curve25519, AES-GCM and encrypt-then-MAC plus AES-CTR, password and OpenSSH/PKCS#1 key auth, pinned host keys, session reuse; ChaCha20-Poly1305, nistp384/521 host keys and encrypted/PKCS#8 keys are open; the +SSH chaining layer is row 200.
 
 ## Security, stability and explainability improvements
 
@@ -42,7 +42,7 @@ Ledger row `ssh` (protocol, implemented): outbound only; curve25519, AES-GCM and
 
 ## Post-quantum (and when RSA is solved)
 
-The handshake is X25519-based (Noise/SSH/REALITY shapes): ephemeral and static ECDH fall to Shor, so recorded handshakes become forgeable and static-key authentication spoofable once a cryptographically relevant quantum computer exists. Symmetric AEAD/HMAC session keys lose only the Grover half. Migration is a hybrid ML-KEM key exchange in the handshake; the record layer above it does not change.
+Crypto in play here: ChaCha20-Poly1305. The handshake is X25519-based (Noise/SSH/REALITY shapes): ephemeral and static ECDH fall to Shor, so recorded handshakes become forgeable and static-key authentication spoofable once a cryptographically relevant quantum computer exists. Symmetric AEAD/HMAC session keys lose only the Grover half. Migration is a hybrid ML-KEM key exchange in the handshake; the record layer above it does not change.
 
 ## Are we faster than pinned projects?
 
@@ -50,9 +50,12 @@ Zero-copy/zero-allocation on the hot path: `payload-copies-per-channel-record` =
 
 ## What was removed
 
+
+
 The packet MAC compare folded one byte at a time; it now calls the relay's word-folded `constant_time_eq`, taking the warm 40-byte compare from **5528** to **3614** retired instructions (`ops.yml`, `eq_fast`).
 
 SSH is new here, so there is no earlier SSH path to remove. Against sing-box's `protocol/ssh/` this is a rewrite, not a port: one transport type owns the packet reader, writer, sequence counters and channel map; the channel state machine and the relay's lane traits are the only seam between the session and a flow; and the cache is a single slot with a lazy idle check instead of the reference's `sync.Mutex`-guarded `*ssh.Client` and stream counter. The TLS library, the standard SSH package and its agent forwarding are not carried: this tree speaks the wire directly with `ring`, `aes`, `ctr`, `hmac`, `aes-gcm` and `curve25519-dalek`, and one AES-CTR/HMAC path plus one AES-GCM path serve the negotiated ciphers and MACs. The download lane adopts each queued `CHANNEL_DATA` record — the reader's own allocation, not a copy — and offers a batch of up to sixteen to the client in one vectored write, so the download path has neither a queue-to-relay copy nor a write per record. A drained lane waits on the channel's condition and adopts the next record rather than reading it through a copy. The session cache is one reused client per outbound, not a pool.
+
 
 ## Time
 

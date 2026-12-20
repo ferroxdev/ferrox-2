@@ -67,14 +67,13 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `engine-geodata` (engine, partial): geosite.dat/geoip.dat decoded at startup, geosite:code@attrs, ext: files, reverse toggles, invalid entries skipped, missing file/code refused; the top-level geodata block's cron grammar and HTTPS URLs checked at startup, and a configured cron downloads through the named outbound, swaps files and.
+Ledger row `engine-router` (engine, partial): field rules with AND selectors and first match, tags, blackhole, per-inbound tags, strategies, server-inbound direct proof, per-destination UDP lanes, and balancers with prefix selectors and random/roundRobin/leastPing/leastLoad/fallbackTag, from JSON or protobuf; scripts/rule sets row 142; urltest/selector row 143.
 
 ## Security, stability and explainability improvements
 
 - Zero on the measured path: `flow-decision-allocations` = 0 (checker: `ferrox-app-router::tests::a_flow_without_a_domain_matcher_allocates_nothing`).
 - Zero on the measured path: `geosite-shared-entry-copies` = 0 (checker: `ferrox-app-router::tests::a_code_named_by_two_rules_shares_its_entries`).
 - Zero on the measured path: `geosite-unwanted-code-allocations` = 0 (checker: `ferrox-app-router::tests::an_unwanted_geosite_code_is_not_decoded`).
-- Zero on the measured path: `geoip-unwanted-code-allocations` = 0 (checker: `ferrox-app-router::tests::an_unwanted_geoip_code_is_not_decoded`).
 
 ## Post-quantum (and when RSA is solved)
 
@@ -86,15 +85,21 @@ Zero-copy/zero-allocation on the hot path: `flow-decision-allocations` = 0, `geo
 
 ## What a flow carries
 
+
+
 A flow has a network, a destination (a name stays a name; only a lane that carries no destination resolves it), a port, and — where the transport can answer them — the client's source address, the local address the inbound accepted on, the email of the account a socks or http front authenticated, the head an HTTP front or the sniffer read, and the process that owns the client socket. An absent field matches no rule, which is what keeps a selector from turning into an unconditional match. A rule with no selector is a catch-all, as the reference's selector-free rule is; a rule naming a selector this tree cannot evaluate is skipped with one warning, because applying its other selectors would widen it.
 
 `AsIs` never looks a name up. `IpOnDemand` resolves on the first IP matcher the scan reaches, and the address test is last in a rule: a rule that already failed a source or local selector resolves nothing. `IpIfNonMatch` runs the match once, and only if nothing matched, the destination is a name, and a rule whose other selectors held still names an address set does it resolve and revisit just those rules. A literal destination and a table with no address rule both short-circuit the lookup: tests drive each path and count the resolver calls. A domain matcher hashes a name once from its last byte to its first, and each parent suffix falls out of that pass into an open-addressed probe that compares the string on a hit; the name itself is the last suffix probed, and an empty table is never probed. No label is allocated, and no byte of the name is hashed twice by one matcher.
 
+
 ## Lanes the transport cannot route
+
+
 
 A server inbound in this tree dials direct whatever the rules say. Rather than ignore the table per flow, startup walks the rules in order over the networks the inbound serves (its tag, the current OS, and a rule set's own network selector) and requires every rule still able to decide a flow to target a freedom outbound that dials itself, with no `dialerProxy` or `detour` — including a rule naming a fact the server flow does not carry, which is checked by its target rather than skipped. For a balancer, every candidate, its `fallbackTag` and an active forced target must pass the same test; when no fallback or forced target covers a strategy with no pick, the default is held to it too. Once a direct rule matches every flow of a network for the inbound, later rules cannot decide that network and are not checked; a network no rule covers must fall to a direct default. Anything else refuses the config with the tag named.
 
 A `tun` flow has no source or local address the rules could read. If any rule that could reach the tun tag names `source`, `sourcePort`, `localIP`, `localPort` or a rule set with a source selector, the config is refused naming that selector instead of letting the rule silently never match. A `process` rule is not refused: a tun flow carries no source address to look an owner up by, so the rule is carried and never holds. A routing script can still answer a tun flow by its destination, so a tun inbound is not refused for naming one. A catch-all UDP rule still fixes the tun's datagram lane: `device_datagram` reads the association from the live table before the handler opens its lane and resolves it again at the open, so it skips the front's loopback association when that lane is a static SOCKS outbound and a rule the management API changed before the first datagram is the one dialled; a destination-dependent rule keeps the split path.
+
 
 ## Time
 

@@ -30,7 +30,7 @@ Every count names its checker inline.
 
 ## Why we're a superset
 
-Ledger row `tls-tool` (surface, implemented): README's docs/function table: the tls cert/hash/ping/ech tools share the reference's parsers and wire shapes; counts live on the page
+Ledger row `tls-tool` (surface, implemented): README's docs/function table: the tls cert/hash/ping/ech tools share the reference's parsers and wire shapes; counts live on the page.
 
 ## Security, stability and explainability improvements
 

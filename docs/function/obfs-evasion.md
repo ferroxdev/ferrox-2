@@ -82,7 +82,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `obfs-evasion` (obfuscation, implemented): UDP noise, Linux raw fake-SNI decoy, record/empty rewrite where no raw socket is granted, urgent on Linux/Android with record fallback, mixed-case names, fastopen on Linux/Android, and the fragment/recordFragment SNI cut under TLS; keepalive is the TCP sockopt or WS heartbeat; adaptive.
+Ledger row `obfs-evasion` (obfuscation, implemented): UDP noise, Linux raw fake-SNI decoy, record/empty rewrite where no raw socket is granted, urgent on Linux/Android with record fallback, mixed-case names, fastopen on Linux/Android, and the fragment/recordFragment SNI cut under TLS; keepalive is the TCP sockopt or WS heartbeat; adaptive probe/handover row 205.
 
 ## Security, stability and explainability improvements
 
@@ -90,7 +90,7 @@ Ledger row `obfs-evasion` (obfuscation, implemented): UDP noise, Linux raw fake-
 
 ## Post-quantum (and when RSA is solved)
 
-No public-key handshake and no certificates: authentication and confidentiality are symmetric, so Shor changes nothing here; Grover only halves the effective strength of the AEAD/HMAC keys. When RSA falls, nothing in this method needs replacement — the carrier/TLS layer migrates underneath it.
+No public-key handshake and no certificates: authentication and confidentiality are symmetric, so Shor changes nothing here; Grover only halves the effective strength of the AEAD/HMAC keys. When RSA falls, nothing here needs replacement — the carrier/TLS layer migrates underneath it.
 
 ## Are we faster than pinned projects?
 
@@ -98,17 +98,23 @@ CI-priced ratios on record: 1.64, 1.77, 1.70, 1.83 (see Time).
 
 ## What each reference gave
 
+
+
 - **zeronet** `zero-evasion` and `zero-config`: the `sniSpoof` field set and defaults, the five methods, the 517-byte decoy with wildcard names, the record version rewrite, the empty record, the urgent byte and `ReadPastMark`, the label-boundary `tlssni` cut, the noise kinds, `count`, `randRange`, `quic`, the `finalmask.udp` spelling and the `RandBetween` bounds.
 - **xray-core** `transport/internet/finalmask`: the `finalmask.udp[type=noise]` container, the `settings.noises` freedom schema and the `Fragment` stage the TLS cut reuses.
 - **sing-box** `common/tlsfragment` and `option/tls.go`: `splitRecord`'s one boundary per SNI label and `fragmentFallbackDelay`, moved under the backend so the cut lands on the ClientHello records.
 - **LxBox** `docs/spec/features/016-DPI_HARDENING/`: the mixed-case name, first letter upper and the rest drawn, applied in place and shared with every shape.
 - **aether, xray-core-rust, xray-rust**: nothing taken for this row; their handshake noise profiles and conformance seams belong to the rows named above.
 
+
 ## What we removed
+
+
 
 - **A `ClientHello` builder per dial.** The reference assembles the decoy template into a fresh `Vec` for every connection. This tree builds the same 517 bytes from one function into one buffer whose capacity is the fixed packet length, draws the random and session id in place, and pads to the bound, so the decoy's size is a constant rather than a function of the name.
 
 - **A decoy on a route of its own.** This tree copies the dialled socket's `SO_MARK` and `SO_BINDTODEVICE` first, and when either copy is refused it sends no decoy rather than one a mark or interface rule would sort differently.
+
 
 ## Time
 

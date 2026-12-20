@@ -54,14 +54,13 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `carrier-httpupgrade` (carrier, implemented): method strings vless-httpupgrade, vless-httpupgrade-tls; ?ed= carried both roles
+Ledger row `carrier-httpupgrade` (carrier, implemented): method strings vless-httpupgrade, vless-httpupgrade-tls; ?ed= carried both roles.
 
 ## Security, stability and explainability improvements
 
 - Zero on the measured path: `request-reallocations-per-dial` = 0 (checker: `ferrox-app-httpupgrade::tests::the_request_buffer_holds_its_capacity_over_a_dial_cycle`).
 - Zero on the measured path: `host-check-allocations-per-served-connection` = 0 (checker: `ferrox-app-httpupgrade::tests::the_host_check_allocates_nothing`).
 - Zero on the measured path: `accept-answer-allocations-per-served-connection` = 0 (checker: `ferrox-app-httpupgrade::tests::a_keyed_answer_is_written_without_an_allocation`).
-- Zero on the measured path: `head-tail-allocations` = 0 (checker: `ferrox-app-httpupgrade::tests::the_record_head_hands_over_the_buffer_it_filled`).
 
 ## Post-quantum (and when RSA is solved)
 
@@ -73,31 +72,46 @@ Zero-copy/zero-allocation on the hot path: `request-reallocations-per-dial` = 0,
 
 ## The teardown
 
+
+
 The other thing worth writing down is what happens when a served connection ends. `?ed` exists so the client can ride payload in ahead of the `101`, which means a served connection routinely holds received bytes nobody has read — every exit after the `101` (decode refused, id refused, no uplink) reads the head and never touches them. A socket whose last handle closes with received bytes unread is answered with an RST, and an RST makes the peer discard whatever it has not read yet, including the `101` written a moment earlier.
 
 That is the whole of the Windows failure this lane used to carry: the bare-path test was red there and green here, because macOS delivers the already-buffered `101` and reports the reset on the *next* read, while Windows discards it. `quiet` drains the pending bytes before the close with one 4 KiB scratch: **one** read when nothing is pending (it ends on the `SESSION_POLL` timeout), draining up to **16 KiB** (four full 4 KiB scratch reads; a peer that sends less per read makes more calls) when one keeps talking, which reduces the chance of an RST; a peer with more than 16 KiB queued can still force one, and the answer may be lost. The bound is deliberate — an unbounded drain would let a chatty peer postpone the teardown forever.
 
+
 ## The opening request
+
+
 
 The `VMess` opening request behind this head is bounded too: `serve_httpupgrade` arms `RELAY_POLL` and decodes through `accept_request_bounded`, so a peer that takes the `101` and sends no request ends at `budgets::handshake()` instead of pinning the worker. `a_silent_peer_cannot_pin_an_httpupgrade_vmess_request` is the witness: it completes the upgrade, sends nothing, and asserts the serve thread returns inside the budget.
 
+
 ## Request headers
+
+
 
 The upgrade request writes the configured `httpupgradeSettings.headers` under the same `crate::headers::masked` merge the WebSocket dial uses, with the `ws` default set when the config names none of those names. `httpupgrade::tests::a_configured_header_reaches_the_upgrade_request` holds a configured `X-Custom` and `Sec-Fetch-Mode: websocket` in the head. The configured `Host` is not written twice: it reaches the request line's single `Host` through `outbound_carrier`'s precedence, and the shared merge leaves it to the builder. The header list is a slice borrowed from the parsed settings; the request is still one gathered write.
 
 A configured path that omits the leading slash gains it at config load, matching the reference's `GetNormalizedPath`, so `upgrade` and `/upgrade` produce the same request line. `xray_pb::tests::an_httpupgrade_stream_selects_the_carrier_key` feeds the bridge's `upgrade` through the loader and checks the `/upgrade` that reaches the carrier.
 
+
 ## The sweep against the pinned reference
+
+
 
 The handshake is where this carrier can be wrong, and everything above it is an argument. So the argument is replaced with a differential sweep. `scripts/httpupgrade-oracle` asks the pinned xray-core — the code under `upstream/xray-core/transport/internet/httpupgrade` at the rev named in `upstream/pins.toml` — what it does with a given head, request and answer, and writes two files: the script of cases and the golden of what the reference did. `httpupgrade::tests::sweep` then replays the tree's own paths against that golden, so every number below is a comparison that runs rather than a reading of the reference's source.
 
 The script names, per case, the fields on which the two sides are known to differ, so the golden holds only what the reference did and the Rust side is told where a difference is expected; a difference in a field the script does not name fails the sweep.
 
+
 ## What we removed
+
+
 
 **The `peek` that only proved what the next call would take.** The fd handshake read `peek`ed into a 512-byte stack probe, scanned it for `\r\n\r\n`, then `read_exact`ed the same octets into the head buffer — because a `peek` cannot consume, and the bytes behind the delimiter had to stay in the socket for the reader. So the head crossed user space **twice** and each round of a dribbled head cost **two** read-family calls. `read_upgrade_head` reads straight into the buffer it hands back, finds the delimiter there, and returns the buffer with the offset where the head ends: the head crosses **once**, a round costs **one** call, and the octets behind the delimiter are already in the caller's hands as the prefix — which is what makes the `?ed` payload arrive without a second trip to the socket. `proxy::read_http_head_kept` carries the same shape for `ws`, `xhttp` and `httpheader`. Counted on a `Counted` reader over an in-memory stream (`head-reads-per-window 1`, `a_head_costs_one_read_per_window`), and the straddling delimiter is held by `a_kept_head_straddling_a_round_is_proved_by_two_reads` and `a_head_that_straddles_a_read_round_keeps_its_riding_payload`, since the three-octet look-back is the one thing a one-shot read cannot show. Zeronet keeps the same shape (`PrefixedStream`); sing-box pays an allocation for it (`buf.NewSize(Buffered())` plus `ReadFullFrom`).
 
 **The record read's second copy of its own head.** A stream with no file descriptor cannot `peek`, so `read_exact_head` read into a 512-byte stack probe, copied every octet again into the head `Vec` it returned, and `split_off`'d the tail into a third trip through user space. It is the kept loop now, so a head of `H` crosses once and both record arms hand `UpReader` the buffer the read filled with the cursor past the head (`head-tail-allocations 0`), which `httpupgrade::tests::the_record_head_hands_over_the_buffer_it_filled` holds: the base arithmetic is off by the head's length the moment the tail gets a buffer of its own.
+
 
 ## Time
 

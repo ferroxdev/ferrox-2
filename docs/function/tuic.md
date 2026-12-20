@@ -53,14 +53,14 @@ graph TD
 
 ## Why we're a superset
 
-No ledger row cites this page yet; the matrix row's supported-by column is the reference list.
+Ledger row `tuic` (protocol, implemented): v5 both roles, CONNECT, native and QUIC UDP relay; a resumed lane returns before the handshake and CONNECT/PACKET traffic rides 0-RTT while authentication follows the handshake, as in sing-quic; certificate pins verify the handshake itself, including when the device trust store cannot build the chain.
 
 ## Security, stability and explainability improvements
 
 - Zero on the measured path: `single-fragment-payload-copies-per-packet` = 0 (checker: `ferrox-app-tuic::tests::a_single_fragment_packet_payload_is_not_copied`).
 - Zero on the measured path: `ordered-reassembly-handover-allocations` = 0 (checker: `ferrox-app-tuic::tests::an_ordered_reassembly_hands_over_the_fragments_own_buffer`).
 - Zero on the measured path: `uni-read-copies-per-packet` = 0 (checker: `ferrox-app-tuic::tests::a_uni_run_shares_one_buffer_across_its_packets`).
-- Zero on the measured path: `uni-read-first-frame-tail-allocations` = 0 (checker: `ferrox-app-tuic::tests::a_uni_run_keeps_only_the_partial_tail`).
+- Bounded: `outbound-spellings-parsed` = 1 (checker: `ferrox-app-tuic::tests::a_tuic_outbound_reads_the_reference_spellings`).
 
 ## Post-quantum (and when RSA is solved)
 
@@ -72,9 +72,12 @@ Zero-copy/zero-allocation on the hot path: `single-fragment-payload-copies-per-p
 
 ## What was removed
 
+
+
 The UUID compare folded one byte at a time; it now calls the relay's word-folded `constant_time_eq`, taking the warm 24-byte compare from **5398** to **2844** retired instructions (`ops.yml`, `eq_fast`).
 
 Against sing-box and ZeroNet this is a rewrite, not a port: no upstream line or test enters this tree. One wire codec and one association table serve both roles, where the references keep separate inbound and outbound framing. Against Xray-core no removal is claimed: the pinned tree carries no TUIC transport to compare with.
+
 
 ## Time
 

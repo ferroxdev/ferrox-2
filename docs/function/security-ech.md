@@ -47,7 +47,7 @@ graph TD
 
 ## Why we're a superset
 
-No ledger row cites this page yet; the matrix row's supported-by column is the reference list.
+Ledger row `security-ech` (security, implemented): client config list (raw, SVCB or DoH) offered and confirmed by both client lanes, sealed with RFC 9180 HPKE; ECH KEYS answered by a BoringSSL-backed listener, cached per identity and shared with quiche; the QUIC dial offers the same list; a rejected TLS offer redials once, a rejected QUIC dial fails; echSockopt marks the DNS socket.
 
 ## Security, stability and explainability improvements
 
@@ -55,13 +55,15 @@ No ledger row cites this page yet; the matrix row's supported-by column is the r
 
 ## Post-quantum (and when RSA is solved)
 
-The handshake is TLS 1.3: X25519 key exchange and any RSA/ECDSA certificates fall to Shor, so recorded handshakes must be treated as forgeable by a future quantum adversary. AEAD session keys lose only the Grover half. Migration is a hybrid ML-KEM key exchange in the TLS layer; this method's wire does not change.
+Crypto in play here: X25519. The handshake is TLS 1.3: X25519 key exchange and any RSA/ECDSA certificates fall to Shor, so recorded handshakes must be treated as forgeable by a future quantum adversary. AEAD session keys lose only the Grover half. Migration is a hybrid ML-KEM key exchange in the TLS layer; this method's wire does not change.
 
 ## Are we faster than pinned projects?
 
 Not yet priced against a pinned comparator in CI; the counts above are the gate, and unmeasured cells stay `UNBLESSED`.
 
 ## What we removed
+
+
 
 - **A boxed sealer and its encapsulation buffer.** The shaped offer keeps the 32-byte encapsulation and the sealer's context on the stack, and the cover's zero payload is written in place rather than staged.
 - **The real offer's staged cover.** The cover header and its zero payload are written straight into the outer hello, so the offer no longer allocates a cover buffer or copies it in.
@@ -73,6 +75,7 @@ Not yet priced against a pinned comparator in CI; the counts above are the gate,
 - **A second accept loop for QUIC.** The listener's BoringSSL context is built once per identity and shared with quiche; the dial sets the list on the connection it already made.
 
 What was **not** removed: the TLS retry costs one extra connection when a server rejects, and BoringSSL requires at least one retry config where Go/xray's `SendAsRetry=false` sends none. That list is kept on purpose: it lets a TLS xray or sing-box client recover without a second DNS query, so the rejected answer is a superset of xray's rather than a byte-for-byte copy, while an accepted offer is unchanged. QUIC pays no such extra connection because it has no rejection retry.
+
 
 ## Time
 

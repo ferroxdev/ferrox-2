@@ -76,18 +76,18 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `carrier-psiphon` (carrier, implemented): the Psiphon console client as its own program: generated config, borrowed notice scan, first tunnel, announced local SOCKS, and its SOCKS5 UDP association; split-tunnel regions, local proxy credentials and pool/worker/protocol knobs are carried
+Ledger row `carrier-psiphon` (carrier, implemented): the Psiphon console client as its own program: generated config, borrowed notice scan, first tunnel, announced local SOCKS, and its SOCKS5 UDP association; split-tunnel regions, local proxy credentials and pool/worker/protocol knobs are carried.
 
 ## Security, stability and explainability improvements
 
 - Zero on the measured path: `download-staging-copies-per-byte` = 0 (checker: `ferrox-app-psiphon-ssh::tests::a_channel_chunk_is_the_packet_allocation`).
 - Zero on the measured path: `flow-clone-allocations` = 0 (checker: `ferrox-app-psiphon::tests::a_flow_clone_shares_the_credential_words`).
 - Zero on the measured path: `affinity-lookup-allocations` = 0 (checker: `ferrox-app-psiphon::tests::an_affinity_lookup_does_not_format_each_entry`).
-- Zero on the measured path: `move-to-front-allocations` = 0 (checker: `ferrox-app-psiphon::tests::a_live_server_moves_to_the_front`).
+- Bounded: `capability-name-allocations` = 0 (checker: `ferrox-app-psiphon::tests::capability_names_borrow_when_no_mask_is_needed`).
 
 ## Post-quantum (and when RSA is solved)
 
-The handshake is X25519-based (Noise/SSH/REALITY shapes): ephemeral and static ECDH fall to Shor, so recorded handshakes become forgeable and static-key authentication spoofable once a cryptographically relevant quantum computer exists. Symmetric AEAD/HMAC session keys lose only the Grover half. Migration is a hybrid ML-KEM key exchange in the handshake; the record layer above it does not change.
+Crypto in play here: Ed25519, RSA. The handshake is X25519-based (Noise/SSH/REALITY shapes): ephemeral and static ECDH fall to Shor, so recorded handshakes become forgeable and static-key authentication spoofable once a cryptographically relevant quantum computer exists. Symmetric AEAD/HMAC session keys lose only the Grover half. Migration is a hybrid ML-KEM key exchange in the handshake; the record layer above it does not change.
 
 ## Are we faster than pinned projects?
 
@@ -95,11 +95,16 @@ Zero-copy/zero-allocation on the hot path: `download-staging-copies-per-byte` = 
 
 ## What we removed against the reference
 
+
+
 The Basic credential compare and the SSH packet MAC compare folded one byte at a time; both now call the relay's word-folded `constant_time_eq`, taking the warm compares from **4499** to **2457** and **6425** to **3999** retired instructions (`ops.yml`).
 
 The protocol reference is the pinned `psiphon-tunnel-core` console client; both live workflows now run it (or the engine the Windows client bundles) on the same runner and server as the native lane, with the SOCKS fronts on the same port, each HTTP front on its own port, and `TargetServerEntry` plus `LimitTunnelProtocols` pinning the server and SSH/OSSH shape, so a ratio compares the implementations rather than two carriers. Xray-core, `sing-box` and ZeroNet carry no Psiphon lane.
 
+
 ## References
+
+
 
 | what | where |
 | --- | --- |
@@ -127,6 +132,7 @@ The protocol reference is the pinned `psiphon-tunnel-core` console client; both 
 | the fronted-meek CDN scan sets the fork adds | `upstream/psiphon-tunnel-core/psiphon/frontedMeekCDNScanBuiltIn.go` |
 | the light proxy entry, framing and SNI selection | `upstream/psiphon-tunnel-core/psiphon/common/light/` (`client.go`, `common.go`, `conn.go`, `dial.go`, `proxy.go`), `psiphon/dialParameters.go` |
 | the client burst monitor | `upstream/psiphon-tunnel-core/psiphon/common/burst.go`, `psiphon/dialParameters.go` |
+
 
 ## Time
 

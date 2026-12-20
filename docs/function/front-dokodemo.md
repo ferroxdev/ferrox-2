@@ -57,7 +57,7 @@ Ledger row `front-dokodemo` (front, implemented): tcp/udp rewrite with missing a
 
 ## Post-quantum (and when RSA is solved)
 
-No public-key handshake and no certificates: authentication and confidentiality are symmetric, so Shor changes nothing here; Grover only halves the effective strength of the AEAD/HMAC keys. When RSA falls, nothing in this method needs replacement — the carrier/TLS layer migrates underneath it.
+No public-key handshake and no certificates: authentication and confidentiality are symmetric, so Shor changes nothing here; Grover only halves the effective strength of the AEAD/HMAC keys. When RSA falls, nothing here needs replacement — the carrier/TLS layer migrates underneath it.
 
 ## Are we faster than pinned projects?
 
@@ -65,17 +65,25 @@ Zero-copy/zero-allocation on the hot path: `datagram-frame-allocations-per-frame
 
 ## What the door does
 
+
+
 Without `followRedirect`, the tcp flow is a rewrite: the accepted stream goes to `serve_connect` with the config's target, over the same `Front::Socks` dial the `tun` front uses. A missing address is xray's `LocalHostIP` for the flow's family (`127.0.0.1` or `::1`), a missing port is the flow's own local port, and a `portMap` entry for the flow's own listener port replaces whichever halves it names — `":9090"` replaces the port, `"10.0.0.1:"` the address, and a miss keeps the config's target. The legacy `rewriteAddress`/`rewritePort` names fill in when `address`/`port` are absent, and `network` alone overrides `allowedNetwork`; an absent network list is tcp.
 
 With `followRedirect`, the target is the kernel's when the receiver's original-destination marker is set. A bare marker is xray's `REDIRECT` lookup (`SO_ORIGINAL_DST` on Linux, `DIOCNATLOOK` on macOS and FreeBSD); a named `streamSettings.sockopt.tproxy` arms the listener on its own (`IP_TRANSPARENT` on Linux, `IP_BINDANY` on FreeBSD), and the marker decides whether the kernel's target is read. A `followRedirect` without the marker keeps the configured rewrite. `TPROXY` takes the accepted socket's local address, because the kernel rewrote it to the original destination. A destination equal to the listener's own address is the loopback xray closes: a direct connection to the door is not a redirected flow. If the lookup fails, the configured rewrite target is the fallback; `portMap` is bypassed in this mode, as it is in xray. A transparent mode the host cannot arm degrades to the lookup or rewrite the reference would reach instead of refusing the whole inbound, and a macOS or FreeBSD transparent udp half with a configured rewrite falls back to the ordinary udp door rather than staying unarmed.
 
+
 ## Byte-identity
+
+
 
 The association is the protocol's own handshake, not a private one: the greeting `[5, 1, 0]`, the method reply `[5, 0]`, the `UDP ASSOCIATE` request `[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]` and the ten-byte reply that names the relay. Those bytes are the pinned Go client's own — `xray-core/proxy/socks/protocol.go`'s `ClientHandshake` — and the `socks` page's byte-identity check (`ferrox-core-socks::tests::the_client_writes_the_bytes_the_pinned_go_writes`) is the checker for them.
 
 The datagram the door writes is the RFC 1928 frame: the two reserved bytes, the fragment byte, the address, the payload — the same frame the `socks` page's codec writes and the pinned Go `EncodeUDPPacket` writes. The transparent path changes the frame's address, not its shape.
 
+
 ## What we removed
+
+
 
 - **A private handshake between the device front and the lane.** The `tun` front and this door both need the outbound's datagram lane, and both reached it over a loopback pair whose two halves did not agree on the handshake: the client wrote a SOCKS5 greeting and a request and read twelve bytes, while the server side wrote the ten-byte reply and read nothing. The association is now one shape — the tree's own SOCKS5 UDP client asking the tree's own front — so the bytes on that loopback are the protocol's own, and the device front's production datagram lane works for the first time. `the_udp_association_carries_a_datagram_to_the_target` is the witness: the server half is the tree's own `serve_socks`, and a framed datagram through the relay reaches the target and comes back.
 - **The door's own relay.** The door does not open a socket to the target and relay by itself; it rides the outbound's lane, so the datagram goes where the config's outbound says and the lane's framing is the one the rest of the tree already speaks.
@@ -85,7 +93,10 @@ The datagram the door writes is the RFC 1928 frame: the two reserved bytes, the 
 
 Against the other two references, this is a comparison rather than a removed implementation. sing-box ships `redirect` and `tproxy` inbounds instead of a `dokodemo-door`: its redirect arm takes every flow's kernel original destination with no rewrite target or `portMap`, and its tproxy arm owns a UDP NAT with its own mapping and filtering options where this door reuses the outbound's datagram lane. ZeroNet's `transparent.rs` carries the same kernel primitives (`original_destination`, `set_transparent`, `TransparentUdp::recv` and `reply_socket`) but exposes no inbound config surface. Neither has a door with xray's rewrite target, `portMap` or `followRedirect` switch, so there is no counterpart to remove; the xray `dokodemo.go` shape is the one this page follows.
 
+
 ## What was not removed
+
+
 
 Named rather than claimed, with the worst input worked out first:
 
@@ -99,6 +110,7 @@ Named rather than claimed, with the worst input worked out first:
 - **FreeBSD is not a CI target.** The `cfg(target_os = "freebsd")` module, its `NatLook` offset asserts and the `/dev/pf` lookup are compiled only on a FreeBSD host; no workflow builds that target, so the FreeBSD arm rests on review against `sockopt_freebsd.go` while Linux and macOS carry the executable gates.
 - **The tcp mask carries `fragment` only.** A `finalmask.tcp` fragment list wraps the accepted stream; the other tcp stages are not carried here, as the `finalmask` page names.
 - **The syscalls and the copies are not counted.** A loopback transaction cannot gate a syscall total, and the datagram's copies are the relay's own; no local check counts either, so the page names no number for them.
+
 
 ## Time
 

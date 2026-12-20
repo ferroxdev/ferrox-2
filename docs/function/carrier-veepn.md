@@ -51,14 +51,13 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `carrier-veepn` (carrier, implemented): the free-extension plane: an anonymous launch, a region's list, and the HTTPS upstream that answers Basic; VeePN is in no pinned tree, so upstream/xray-core/proxy/http is cited for the CONNECT hop shape this lane keeps byte-identical, and the plane's own reference is github.com/SirBNL/VPeeN
+Ledger row `carrier-veepn` (carrier, implemented): the free-extension plane: an anonymous launch, a region's list, and the HTTPS upstream that answers Basic; VeePN is in no pinned tree, so upstream/xray-core/proxy/http is cited for the CONNECT hop shape this lane keeps byte-identical, and the plane's own reference is github.com/SirBNL/VPeeN.
 
 ## Security, stability and explainability improvements
 
 - Zero on the measured path: `credential-window-allocations-per-pair` = 0 (checker: `ferrox-core-veepn::tests::the_credential_lands_in_the_callers_window_and_not_in_one_of_its_own`).
 - Zero on the measured path: `launch-body-window-allocations-per-ask` = 0 (checker: `ferrox-core-veepn::tests::a_launch_body_is_the_document_the_api_reads`).
 - Zero on the measured path: `connect-request-allocations-per-open` = 0 (checker: `ferrox-core-tls::rustls_backend::tests::the_connect_request_gathers_without_a_heap_buffer`).
-- Zero on the measured path: `region-list-copies-per-flow` = 0 (checker: `ferrox-app-veepn::tests::a_cached_list_is_shared_not_copied_per_flow`).
 
 ## Post-quantum (and when RSA is solved)
 
@@ -70,11 +69,16 @@ Zero-copy/zero-allocation on the hot path: `credential-window-allocations-per-pa
 
 ## What we removed
 
+
+
 **The pair that was built to be encoded.** Both references reach the credential through a `String` they then throw away: `base64.b64encode(f"{username}:{password}".encode())` allocates the concatenation, copies it, encodes it, and copies the answer into the header. `encode_parts_into` reads the username, the colon and the password as one stream through a cursor and writes six output octets per input octet nowhere but the caller's window, so the concatenation never exists. Priced above against that route: 4.8x to 17.9x, three pair shapes, spread named.
 
 **Twelve cursor asks per pair.** The gathered coder asked the byte path three times for every group, and every ask re-read the part table, tested the cursor against that part's own length and carried an `Option` back: fifteen asks to move a fifteen-byte pair's fifteen bytes. A group the run under the cursor already holds is one slice read at that cursor now, so the pair's four whole groups pay four reads where they paid twelve asks. What is **not** removed: the group that straddles the colon still walks its three bytes, the 1..=2 leftover bytes still take the byte path, and every output octet is still an alphabet load — the fast read returns the same three octets the three asks did, which is what `the_window_coder_matches_the_alphabet_at_every_length` and the every-split sweep in `the_gathered_coder_puts_the_concatenation_in_the_callers_buffer` hold byte for byte. Its price is the `the_pair_coder_costs_the_coder_and_nothing_else` delta named in Ops above.
 
+
 ## References
+
+
 
 | what | where |
 | --- | --- |
@@ -88,6 +92,7 @@ Zero-copy/zero-allocation on the hot path: `credential-window-allocations-per-pa
 | no plane at all: one LevelDB scrape at startup, `sys.exit(1)` on a failed read, and a per-connection failover with a 5 s timeout per entry | `github.com/Mamootov/chrome-veepn-gateway` (`main.py:70-77`, `proxy_server.py:61-66`) |
 | the same rotation's pause: a `min(BACKOFF, 3)` cap on the unreachable path, a full-table wait on the `429` path, and a sleep after the closing attempt on both | `github.com/SirBNL/VPeeN` (`api.py:149-152, 266, 277-280`) |
 | HTTP `CONNECT` hop and grant shapes this lane keeps byte-identical | `upstream/xray-core/proxy/http/` |
+
 
 ## Time
 

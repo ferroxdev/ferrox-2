@@ -90,24 +90,28 @@ A flush hands the socket writer every due segment in batches of up to sixteen: o
 
 ## Why we're a superset
 
-Ledger row `kcp` (carrier, implemented): core oracle-proven against the pinned Go; the app seam is P29 and P36; method string vless-kcp
+Ledger row `kcp` (carrier, implemented): core oracle-proven against the pinned Go; the app seam is P29 and P36; method string vless-kcp.
 
 ## Security, stability and explainability improvements
 
 - Zero on the measured path: `send-payload-reallocations-per-window` = 0 (checker: `ferrox-core-kcp::window::tests::the_arena_serves_every_segment_without_growing`).
 - Zero on the measured path: `send-payload-staging-copies-per-segment` = 0 (checker: `ferrox-core-kcp::window::tests::the_writer_gets_the_arena_range_and_not_a_copy_of_it`).
 - Zero on the measured path: `receive-payload-reallocations-per-window` = 0 (checker: `ferrox-core-kcp::connection::tests::the_receive_pool_serves_every_segment_without_growing`).
-- Zero on the measured path: `receive-window-reallocations-per-window` = 0 (checker: `ferrox-core-kcp::window::tests::the_receive_window_indexes_a_fixed_ring`).
+- Bounded: `rto-cap-seconds` = 10 (checker: `ferrox-core-kcp::tests::rto_is_capped_at_ten_seconds_and_widened`).
+- Bounded: `gso-max-segments-per-run` = 2 (checker: `ferrox-core-kcp::listener::tests::a_gso_run_is_equal_segments_and_one_short_tail`).
+- Bounded: `listener-session-cap` = 256 (checker: `ferrox-core-kcp::listener::tests::the_listener_caps_sessions_before_accept`).
 
 ## Post-quantum (and when RSA is solved)
 
-No public-key handshake and no certificates: authentication and confidentiality are symmetric, so Shor changes nothing here; Grover only halves the effective strength of the AEAD/HMAC keys. When RSA falls, nothing in this method needs replacement — the carrier/TLS layer migrates underneath it.
+No public-key handshake and no certificates: authentication and confidentiality are symmetric, so Shor changes nothing here; Grover only halves the effective strength of the AEAD/HMAC keys. When RSA falls, nothing here needs replacement — the carrier/TLS layer migrates underneath it.
 
 ## Are we faster than pinned projects?
 
 Zero-copy/zero-allocation on the hot path: `send-payload-reallocations-per-window` = 0, `send-payload-staging-copies-per-segment` = 0, `receive-payload-reallocations-per-window` = 0, `receive-window-reallocations-per-window` = 0. CI-priced ratios on record: 2.14, 2.24, 2.20, 1.34 (see Time).
 
 ## Masks
+
+
 
 The stack this replaces is `upstream/xray-core/transport/internet/finalmask/mkcp/`: three families and a manager that chains them, plus the `salamander` wrapper the same `udpmaskLoader` accepts. `original` is the legacy mKCP header — an FNV-1a hash of the payload, its length, and a lag-4 XOR cascade over the whole frame. `header` fakes one of six packet shapes: `dns`, `dtls`, `srtp`, `utp`, `wechat`, `wireguard`. `aes128gcm` keys itself with SHA-256 of the password truncated to sixteen bytes and frames `nonce ‖ ciphertext ‖ tag`. The `salamander` wrapper is Hysteria v2's: `salt(8 random bytes) ‖ payload ^ BLAKE2b-256(password ‖ salt)`, a fresh salt per datagram, the same construction `hysteria.rs` already carries. The spelling is the reference's:
 
@@ -119,25 +123,35 @@ The stack this replaces is `upstream/xray-core/transport/internet/finalmask/mkcp
 ] } }
 ```
 
+
 ## What we removed
+
+
 
 - **The two 64 KiB zeroings per connection.** The receive rooms are opened with `vec![0u8; DATAGRAM_MAX]`, so a connection pays the two zero passes once, then reuses both rooms for every receive. Handing `recv_from` a slice over spare capacity instead was undefined behaviour, so the fill is back; the counting allocator's `zeroed` counter is the witness: `the_datagram_room_is_zeroed_once` holds one room at 65536 zeroed bytes. What did not move: the room's length, the datagrams that come out of it, and the shape of the receive. Read against the pinned Go implementation, which is the reference here because it is the one this rung replaces:
 
 - **A `Vec<Segment>` allocated and freed per received datagram.** `Connection::input` took `Vec<Segment>` by value, so the socket thread's `parse_segments` had to build a fresh one — `Vec::new()` then a `push` per segment — and it was dropped the moment the datagram was consumed. At the default MTU that is one `malloc`/`free` pair per 1 332 received bytes. `input` now takes `&mut Vec<Segment>` and `drain`s it, which hands every `Segment` over by value while leaving the caller's capacity intact: the same vector serves every datagram the socket ever receives. `a_datagram_leaves_the_callers_segment_buffer_ready_for_the_next` is the gate, and it is the same capacity-identity idiom as `frames_reuse_the_callers_buffers`. Go's `kcp-go` has no equivalent object to drop here — it decodes into a slice header and a fixed `seg` array — so this is a place where the Go reference is structurally cheaper and this tree now matches it.
 - **A `Vec<Vec<u8>>` allocated and freed per `read`.** `read_multi_buffer` drained the receiving window into a fresh outer `Vec` only for `read` to move it straight into a `VecDeque`, one entry per segment, and then walk two layers of indirection to reach the payload. The outer `Vec` is gone: `drain_window` pushes straight into `left_over`, which keeps its capacity, so a read that finds the window non-empty allocates nothing.
 
+
 ## What is not removed
+
+
 
 - **A fresh 8 KiB buffer per received segment** is gone too: the payload buffer is reused across a segment's lifetime and the ACK path reuses one staging buffer, which is what the `app-rows-serving-over-kcp` row above is measuring the consequence of — four proxy rows now reach a target over KCP that had no KCP carrier at all.
 - **Noise keeps a server reset map and counter per stage, and the script state is shared by every dial of a config.** That is the reference shape: it wraps the listening socket once and caches one script engine per `Config`, so every accepted session shares the server's burst key and header counters. A client dial forks the whole chain, so it gets a fresh reset map, `<c>` counter and header encoders; a server stage is one owner. Burst packets and their payload now pass the same inner encoders, so the header counters no longer restart between a burst and its payload. Script calls to one shared state are serialized; the reference pools several states, so independent sessions may run scripts in parallel. A server script that carries mutable globals sees every session's calls in order.
 
 - **Mux does not change the carrier below it.** A mux flow over KCP still pays one KCP segment and one socket send per segment when its frames arrive separately; the mux layer batches frames above that, not datagrams below it, so batching only coalesces segments already due in one flush. What is carried is real: VLESS, VMess, Trojan and Shadowsocks all open mux over KCP (`vless_mux_kcp`, `open_vmess_mux_kcp`, `trojan_mux_kcp`, `open_ss_mux_kcp`, `open_ss_mux_2022_kcp`), TCP and XUDP alike.
 
+
 ## Open rows
+
+
 
 `ferrox-core/examples/kcp_bench.rs` is not wired to a workflow that runs it on a named runner, so no method-level throughput figure is quoted; the end-to-end `vless-kcp-down-8` cells are the only throughput this page carries. The oracle proves the wire format; nothing in CI yet proves the loss behaviour under a real packet layer. The same no-figure rule covers the mask: the 86 lines prove bytes, not speed. The `xicmp` family frames a datagram in an ICMP echo request and reads the reply, with the client's unprivileged (`dgram`) or raw sockets and the server's raw sockets; the framing is proven by `ferrox-core::kcp::icmp::tests::the_echo_request_matches_the_reference_layout` and `ferrox-core::kcp::icmp::tests::the_synthetic_address_is_the_clients_fd00_slot`, but a raw socket needs root, so CI exercises the framing, not a live ICMP exchange. The remaining `finalmask.udp` family, the UDP `sudoku` spelling, is not in this slice and routes to a `prompts.md` add-on; the TCP masks are their own row.
 
 - **`security: reality` over KCP is carried both roles by VLESS and Trojan**: `vless_kcp_reality_echoes` and the `kcp-reality` mux pairs for both protocols hold the session, while VMess and Shadowsocks still refuse it at parse rather than send it plain. `security: tls` carries the session in both roles for all four protocols — `a_vless_kcp_session_with_tls_echoes_over_loopback` and `a_shadowsocks_kcp_inbound_that_declares_tls_answers_the_session` / `a_shadowsocks_kcp_dial_under_tls_wraps_the_header_in_the_session` hold their pairs, `a_trojan_kcp_inbound_that_declares_tls_answers_the_session` / `a_trojan_kcp_dial_under_tls_wraps_the_header_in_the_session` and `vmess_tls_serves_udp_over_kcp` / `a_vmess_kcp_dial_under_tls_wraps_the_header_in_the_session` theirs, `a_fingerprint_shapes_the_hello_a_kcp_session_dials` the hello a `fingerprint` writes above the session, and `vless_tls_outbound_parses_diallable_carriers` / `trojan_tls_outbound_parses_diallable_carriers` / `vmess_tls_outbound_parses_diallable_carriers` / `a_vmess_kcp_tls_outbound_parses_and_carries_udp` the parse.
+
 
 ## Time
 

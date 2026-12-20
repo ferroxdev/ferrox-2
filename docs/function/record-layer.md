@@ -61,7 +61,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `record-layer` (record, implemented): the rung every AEAD method sits on
+Ledger row `record-layer` (record, implemented): the rung every AEAD method sits on.
 
 ## Security, stability and explainability improvements
 
@@ -69,13 +69,15 @@ Ledger row `record-layer` (record, implemented): the rung every AEAD method sits
 
 ## Post-quantum (and when RSA is solved)
 
-The handshake is TLS 1.3: X25519 key exchange and any RSA/ECDSA certificates fall to Shor, so recorded handshakes must be treated as forgeable by a future quantum adversary. AEAD session keys lose only the Grover half. Migration is a hybrid ML-KEM key exchange in the TLS layer; this method's wire does not change.
+Crypto in play here: ChaCha20-Poly1305. The handshake is TLS 1.3: X25519 key exchange and any RSA/ECDSA certificates fall to Shor, so recorded handshakes must be treated as forgeable by a future quantum adversary. AEAD session keys lose only the Grover half. Migration is a hybrid ML-KEM key exchange in the TLS layer; this method's wire does not change.
 
 ## Are we faster than pinned projects?
 
 Zero-copy/zero-allocation on the hot path: `allocations-per-fill` = 0. CI-priced ratios on record: 0.95, 1.49, 1.66, 3.19 (see Time).
 
 ## What we removed
+
+
 
 - **Thirteen stack moves a double round, and four operations a quarter round.** `vprold` makes all four of a quarter round's rotations one instruction where `avx2` spends a shift, a shift and an or on each of the two that are not byte moves, and the thirty-two-register file holds sixteen live state words with room for the temporaries that a sixteen-register file has to send to the frame: the AVX2 pass's round loop body moves thirteen `vmovdqa` against the frame for eight blocks, while the AVX-512 pass's body for sixteen blocks has no stack operand at all. The totals are read from emitted assembly, not from a checker, so no instruction-per-byte figure is claimed.
 - **Six lane permutations a double round a block on `aarch64`, and ten single-cycle shuffles a double round a state on `x86_64`.** Both lane layouts diagonalise by rotating the lane order of the row registers: `neon::N4` spends six `vext` a double round for its one block, so a block's twenty rounds pay sixty permutations, and `avx2::A8` spends six `vpshufd` and four `vpshufb` a double round for its two blocks, forty shuffles a double round for the eight blocks it holds. The pass diagonalises by *naming*: one state word per register and the blocks in the lanes means the four registers of a diagonal quarter round are the four registers of the column one, so the rotation is free and the only shuffles left are the two byte-level rotations of each quarter round — two a block a double round, against five on `x86_64` and six on `aarch64`. What the pass pays instead is one transpose of four registers per row of blocks at the store. Nothing else moves: the quarter round, the ten double rounds and the keystream bytes are the same, and the pass's equality with the ladder is asserted at every length before gate 3 times either side — `soa::tests::the_eight_block_pass_is_the_ladder_at_every_length` on `aarch64` and `avx2::tests::the_eight_block_pass_is_the_ladder_at_every_length` on `x86_64`, both at every length to two passes and six start counters, with the one-time key compared beside the ciphertext.
@@ -90,6 +92,7 @@ Zero-copy/zero-allocation on the hot path: `allocations-per-fill` = 0. CI-priced
 - **The head pass above the length where it pays.** The seal fuses block zero's head into the body only up to 448 bytes, the longest message where the fused pass still saves an invocation. Above that it uses the two-call shape: the fused pass fills whole passes, and the head branch is then a cost rather than a saving. A `bench.yml` CI run measured 1.08x-1.49x at 64 bytes and 1.12x-1.28x at 256 on the four runners, and 0.99x-1.02x across the whole-pass rows; the 0.99 rows run the same two-call shape on both sides and are the harness's own noise. `aead::tests::the_seal_is_the_unfused_seal_on_both_sides_of_the_fused_head_cutoff` compares the in-place, from and uninit seals with the unfused two-call shape at 447, 448 and 449 bytes and at the whole-pass lengths, and `framing::aead_seal_row` still asserts identical bytes and tags at all seven gate lengths. What it did not remove: the MAC still reads the ciphertext, and the large-frame path is the two-call shape, not a fused one; the cut-off's time is the whole-pass row in that same run.
 
 What is **not** removed, and is named rather than claimed:
+
 
 ## Time
 

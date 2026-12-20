@@ -42,7 +42,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `security-tls-options` (security, implemented): min/max version, curves, cipher suites, masterKeyLog, pinnedPeerCertSha256 and rejectUnknownSni on both roles; client bounds reach stock, shaped and legacy dials; server curves reach rustls, BoringSSL and the shaped listener; enableSessionResumption read but the shaped hello keeps no ticket.
+Ledger row `security-tls-options` (security, implemented): min/max version, curves, cipher suites, masterKeyLog, pinnedPeerCertSha256 and rejectUnknownSni on both roles; client bounds reach stock, shaped and legacy dials; server curves reach rustls, BoringSSL and the shaped listener; enableSessionResumption read but the shaped hello keeps no ticket; useSystemCA base-pool choice not carried.
 
 ## Security, stability and explainability improvements
 
@@ -58,11 +58,14 @@ Not yet priced against a pinned comparator in CI; the counts above are the gate,
 
 ## What we removed
 
+
+
 - **A second hello for a version ceiling.** The shaped hello filters its existing version, cipher and group lists in place and re-encodes the message it already owns; it does not build a second preset.
 - **A per-dial provider copy for server curves.** The rustls listener orders the provider it already clones for the cipher list, and BoringSSL sets the curve list on the context it already builds.
 - **A cache key that could cross windows.** The client config key now holds both bounds, so two dials with different windows cannot share one built config.
 
 What was **not** removed: P-521 remains unreachable on the rustls and shaped lanes because neither carries the group, and `useSystemCA`'s base-pool choice is still not read. A shaped ECH dial with a ceiling below 1.3 is refused, because the reference's ECH path is TLS 1.3 only.
+
 
 ## Time
 

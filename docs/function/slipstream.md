@@ -37,7 +37,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `slipstream` (obfuscation, partial): Small-packet QUIC over DNS TXT queries with a fixed-target server bridge; multipath, 0-RTT and per-stream destinations remain open
+Ledger row `slipstream` (obfuscation, partial): Small-packet QUIC over DNS TXT queries with a fixed-target server bridge; multipath, 0-RTT and per-stream destinations remain open.
 
 ## Security, stability and explainability improvements
 
@@ -53,9 +53,12 @@ Not yet priced against a pinned comparator in CI; the counts above are the gate,
 
 ## What was removed
 
+
+
 There was no earlier SlipStream path in this tree, so this is a rewrite against the pinned C implementation rather than a port. `quiche` 0.30 was rejected as the carrier because it enforces a 1200-byte minimum QUIC packet; the custom engine emits the small packets SlipStream needs, with its own packet-number spaces, recovery timers, stream flow control and DNS codec. Upstream C sources and certificates are not copied; the server builds its rustls identity from Ferrox's `CertEntry`, and the client accepts the reference's test certificate with a permissive verifier; there is no trust-path option yet.
 
 What was not removed: DNS query and response payloads are copied into wire buffers each way, the client's pending query map and the server's per-connection packet queue own a `Vec<u8>` per packet, and stream data is copied through the per-stream `send`/`recv` buffers and the non-blocking bridge queues. Multi-path QUIC, 0-RTT, connection migration and per-stream destination names are not implemented; the server maps every stream to its configured target.
+
 
 ## Time
 

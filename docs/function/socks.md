@@ -96,11 +96,12 @@ Ledger row `socks` (protocol, implemented): both roles: front serves NO_AUTH or 
 - Zero on the measured path: `datagram-payload-copies-per-forwarded-datagram` = 0 (checker: `ferrox-app-proxy::tests::a_forwarded_datagram_is_the_frame_the_client_framed`).
 - Zero on the measured path: `datagram-frame-allocations-per-frame` = 0 (checker: `ferrox-app-proxy::tests::a_forwarded_datagram_is_the_frame_the_client_framed`).
 - Zero on the measured path: `client-datagram-payload-copies` = 0 (checker: `ferrox-app-proxy::tests::a_client_datagram_hands_its_payload_over_by_pointer`).
-- Zero on the measured path: `device-datagram-payload-copies` = 0 (checker: `ferrox-app-tun::tests::a_device_datagram_hands_the_payload_over_by_pointer`).
+- Bounded: `socks5-association-bound-name-allocations` = 0 (checker: `ferrox-app-socks::tests::an_association_bound_name_is_read_without_a_heap_buffer`).
+- Unsupported shapes are refused by name at startup, never silently downgraded.
 
 ## Post-quantum (and when RSA is solved)
 
-No public-key handshake and no certificates: authentication and confidentiality are symmetric, so Shor changes nothing here; Grover only halves the effective strength of the AEAD/HMAC keys. When RSA falls, nothing in this method needs replacement — the carrier/TLS layer migrates underneath it.
+No public-key handshake and no certificates: authentication and confidentiality are symmetric, so Shor changes nothing here; Grover only halves the effective strength of the AEAD/HMAC keys. When RSA falls, nothing here needs replacement — the carrier/TLS layer migrates underneath it.
 
 ## Are we faster than pinned projects?
 
@@ -108,35 +109,53 @@ Zero-copy/zero-allocation on the hot path: `datagram-payload-copies-per-forwarde
 
 ## Byte-identity
 
+
+
 The client's bytes are the pinned references' bytes, checked by a differential. `scripts/socks5-oracle` drives pinned `xray-core`'s `ClientHandshake` and `EncodeUDPPacket` over an in-memory pipe and prints every octet; the Rust side replays the same `script.txt` and the runs are compared octet for octet: six handshakes (no-auth and credentialed, over IPv4, domain, IPv6 and a name spelling an IPv4 address) and four datagram frames. The oracle is a Go program over the pinned module, so it is a reference and not a copy.
 
 The one place the tree diverges is the method list. The pinned writers offer exactly the one method they will use — `[5, 1, 0]` without a credential, `[5, 1, 2]` with one — and so does this client. `zeronet`'s `connect_socks5` offers two (`[5, 2, 0, 2]`), which reaches one more server; this tree's front answers `[5, 2]` when configured with accounts and `[5, 0]` when not. One method is what the references write.
 
+
 ## HTTP fallback
+
+
 
 A front configured for socks answers HTTP too. `serve_socks` peeks the first byte: `5` or `4` takes the SOCKS path, anything else goes unread to `serve_http`, which parses a `CONNECT` or a plain forwarded head and, when the inbound names accounts, checks `Proxy-Authorization: Basic` against the same list. A missing or unknown credential gets xray's 407; an accepted one is dropped before the origin sees it. `a_socks_front_serves_an_http_outbound_that_offers_its_account` drives the whole shape through a real socket, and `TestSocksWithHttpRequest` is the same shape in the pinned suite. The reference's `xray.proxy.http.ClientConfig` protobuf decodes to the JSON `http` outbound: one `ServerEndpoint` and the repeated `Header` list as the hop's fields (`a_socks_http_fallback_scenario_decodes_both_sides`).
 
+
 ## SOCKS4
+
+
 
 The older protocol, in both roles. A request is one block: version, command, port, address, user id and NUL — and, for SOCKS4a, the name and its NUL; there is no greeting or method. The front answers with the pinned server's eight bytes: `[0, 90, 0, 0, 0, 0, 0, 0]` granted and `[0, 91, ...]` refused, with port and address written as `net.AnyIP` and port 0. A front that asks for a credential refuses a SOCKS4 request, because the protocol carries a user id and no password.
 
 The client speaks SOCKS4 when the config names `version: "4"`; a name rides SOCKS4a with the `0.0.0.1` marker, so the server resolves it, and an IPv6 address is refused. The request is one stack block — nine bytes with no user id, the 520-byte form only when a user id or name needs it — so a SOCKS4 or SOCKS4a dial allocates none (`a_socks4_connect_takes_no_heap_buffer`, `a_socks4a_connect_takes_no_heap_buffer`).
 
+
 ## What we removed
+
+
 
 - **Two matches per address write and a per-byte initialization loop.** `Target::encode_into` and `Bound::encode_into` matched the variant three times; one match now writes the type byte, the address and the port, and one `copy_nonoverlapping` per field replaces the `MaybeUninit::write` loop. The request fell from **929** on main to **758**, and the datagram's three frames from **762** to **701** (a CI run); main's name-length guards then add six, so the current row is 895. The copy is one block per field, not removed; every byte is still initialized before the length is raised. The bytes are the oracle's.
 
 - **The datagram writer's staging scratch and zero pass.** `datagram` built the address into a zeroed 260-byte stack buffer and copied it into the caller's vector. It writes into the vector's own room now, so the scratch and the copy are gone; the header room is initialized by that write, so the zero pass went too. The write goes through spare capacity as `MaybeUninit` bytes, so no reference is formed over uninitialized memory; a CI run reports **701** against **1006** on main. The frame is the oracle's.
 
+
 ## What was not removed
+
+
 
 - **The greeting and the request are separate writes.** The reference waits for the method reply before writing the request; Psiphon's Go SOCKS server rejects a pipelined request, so the pipelined form this lane tried was given back. A no-auth dial pays two writes and three reads; a credentialed dial three writes and four reads, in the reference's order. The Psiphon lane is the exception: its loopback listener is exempt from RFC 1929 and answers over SOCKS4a, so a loopback IPv4 or named destination pays one request and one reply; an IPv6 destination and a non-loopback listener keep the SOCKS5 shape.
 
 - **The client offers exactly one method.** `[5, 1, 0]` without a credential and `[5, 1, 2]` with one, because that is what the pinned writers write. Offering both would reach one more server at the cost of one greeting byte; the reference's one-method rule is the one this tree keeps.
 
+
 ## Conformance
 
+
+
 `conformance.yml`'s scenario-map job runs every test in pinned `xray-core`'s `testing/scenarios` against `ferrox-app`, and the pin's gate names the ones that must be green. `TestSocksBridgeTCP` — a credentialed socks inbound, a socks outbound offering one, and a `dokodemo` front rewriting every flow to an echo server — runs unmodified through `scripts/xray-scenarios.sh`; the bridge carries `xray.proxy.socks.ServerConfig` (auth type, account map, address and datagram flag read and dropped) and `ClientConfig` (one endpoint, credential when named). A user level is refused by name. `TestSocksBridageUDP` and `TestSocksBridageUDPWithRouting` pass with the `dokodemo-door` datagram and the router's tag and port selectors; `TestSocksConformanceMod` dials the front with `socks4.Dial`; `TestSocksWithHttpRequest` exercises the CONNECT fallback and the `xray.proxy.http.ClientConfig` outbound. The map at this pin is 44 of 73 green and the socks family 5 of 5; the run is informational.
+
 
 ## Time
 

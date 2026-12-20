@@ -30,7 +30,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `hex` (engine, implemented): one pair table and one value table for every hex reader in the tree, so realm, foxy::account, psiphon_dns, httpheader, masque, trojan and hysteria pay the same two loads a byte; encode_into and decode_into are gated by hex::tests::the_tables_agree_with_the_range_match_at_every_octet, which walks.
+Ledger row `hex` (engine, implemented): one pair table and one value table for every hex reader in the tree, so realm, foxy::account, psiphon_dns, httpheader, masque, trojan and hysteria pay the same two loads a byte; encode_into and decode_into are gated by hex::tests::the_tables_agree_with_the_range_match_at_every_octet, which walks every octet for encode and every two-octet pair for decode.
 
 ## Security, stability and explainability improvements
 
@@ -38,7 +38,7 @@ Ledger row `hex` (engine, implemented): one pair table and one value table for e
 
 ## Post-quantum (and when RSA is solved)
 
-No public-key handshake and no certificates: authentication and confidentiality are symmetric, so Shor changes nothing here; Grover only halves the effective strength of the AEAD/HMAC keys. When RSA falls, nothing in this method needs replacement — the carrier/TLS layer migrates underneath it.
+No public-key handshake and no certificates: authentication and confidentiality are symmetric, so Shor changes nothing here; Grover only halves the effective strength of the AEAD/HMAC keys. When RSA falls, nothing here needs replacement — the carrier/TLS layer migrates underneath it.
 
 ## Are we faster than pinned projects?
 

@@ -162,14 +162,16 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `carrier-foxy` (carrier, implemented): this tree's own lane: h1/h2/h3 plus CONNECT-UDP; socket-proven over real QUIC, TCP and TLS
+Ledger row `carrier-foxy` (carrier, implemented): this tree's own lane: h1/h2/h3 plus CONNECT-UDP; socket-proven over real QUIC, TCP and TLS.
 
 ## Security, stability and explainability improvements
 
 - Zero on the measured path: `payload-staging-copies-per-byte-written` = 0 (checker: `ferrox-app-foxy::loopback::a_relayed_byte_is_copied_once_on_its_way_through_the_lane`).
 - Zero on the measured path: `payload-staging-copies-per-byte-read` = 0 (checker: `ferrox-app-foxy::loopback::a_relayed_byte_is_copied_once_on_its_way_through_the_lane`).
 - Zero on the measured path: `connect-request-allocations-per-open` = 0 (checker: `ferrox-core-tls::rustls_backend::tests::the_connect_request_gathers_without_a_heap_buffer`).
-- Zero on the measured path: `qpack-connect-allocations-per-open` = 0 (checker: `ferrox-core-foxy::hpack::tests::a_connect_block_is_written_without_touching_the_heap`).
+- Bounded: `h3-bytes-lost-at-a-frame-boundary` = 0 (checker: `ferrox-app-foxy::loopback::a_quic_capsule_split_over_frames_arrives_as_one_datagram`).
+- Bounded: `foreign-capsules-handed-to-the-wrong-lane` = 0 (checker: `ferrox-app-foxy::loopback::a_second_udp_flow_rides_the_first_session`).
+- Bounded: `ip-capsule-buffer-bytes-over-the-ceiling` = 0 (checker: `ferrox-app-foxy::loopback::a_capsule_stream_that_never_parses_stops_at_the_lane_s_ceiling`).
 
 ## Post-quantum (and when RSA is solved)
 
@@ -181,21 +183,30 @@ Zero-copy/zero-allocation on the hot path: `payload-staging-copies-per-byte-writ
 
 ## The pinned anchor
 
+
+
 `spkiPins` names a leaf key. Until now that name was only ever a *narrower* filter: `Pinned::verify_server_cert` ran the stock chain verifier first and checked the pin against what had already verified, so a device whose trust store could not build the edge's chain refused the edge it had been told to trust. The newest upstream client in this lane's family fixed the same hazard from the other side: FoxyVPN v1.0.5 ships the GlobalSign E46/R46 roots so an out-of-date Android store can build the chain again.
 
 This lane does not need a bundled root. The pin replaces **who signed the leaf** and nothing else: when the store fails and this leaf's SPKI is one of the pins, the same leaf, the same intermediates, the same name and the same instant are verified again against a one-anchor store of the leaf itself, which is rustls's ordinary path and therefore still enforces the SAN and the validity window.
 
+
 ## What we removed
+
+
 
 - **A fixed 16 KiB relay window that never promoted.** A flow's two legs read through a zero-filled 16 KiB stack array, while every other relay in the tree reads through the pooled `RelayBuf` that starts at `RELAY_SMALL_BUFFER` (16 KiB) and promotes to `RELAY_BUFFER` (64 KiB) once a read fills it — the comparator's own copy size. The legs take that same buffer now, so a short flow keeps the 16 KiB window and pays no larger zero-fill, and a sustained transfer reads and hands on 64 KiB at a time: a 64 KiB socket read is one `copy_locked` turn instead of four, and an `h3` downlink of 64 KiB is one client write and one lane lock instead of four. The lane still frames at the carrier's own frame size (the edge's `SETTINGS_MAX_FRAME_SIZE` on `h2`, `H3_FRAME` on `h3`), so the write side does not merge frames. `RelayBuf`'s promotion is held by `the_window_promotes_to_the_cap_and_holds_it_over_push_and_drain` and `a_promoted_buffer_returns_the_bytes_that_were_read`; the relay's own bytes are unchanged, and the syscall and lock counts it moves are the CI `ops.yml`/`foxy-relay.yml` runner's to price, not a loopback's, so no figure is pasted here. What is **not** removed: the window is still per leg, so a duplex flow holds two; a cold pool still pays one first-touch zeroing; and the lane's mutex still serializes the two directions.
 
 - **A TCP and TLS handshake for every UDP target.** `open_udp` opened a fresh session per CONNECT-UDP stream, so a browser's DNS, QUIC and STUN targets each paid a full handshake to an edge that was already reachable on the previous flow. UDP and CONNECT-IP each ride their own capsule session pool, where the second target is a new stream on the session the first opened; TCP CONNECT keeps its own pool because a foreign TCP frame stages raw bytes in `carry` while a capsule frame stages into `capsule_buf`, and UDP and CONNECT-IP stay apart because their capsules are different formats in that same buffer, so a session that mixed them would hand one lane's capsule to the other's parser. `udp-session-handshakes-after-the-first-flow 0` is gated by `a_second_udp_flow_rides_the_first_session`, which opens two targets on one dial and holds the session's `Arc` identical and the stream ids apart, sends one datagram on each, answers the second flow first so the first lane's read sees a frame that is not its own, and sends an early capsule on the first stream while the second lane is opening: `foreign-capsules-handed-to-the-wrong-lane 0` is the same read. What is **not** removed: the first UDP flow still dials; a session older than `POOL_TTL` still pays a handshake; and a UDP or CONNECT-IP session and a TCP session to the same edge are two connections rather than one.
 
+
 ## The rested edge
+
+
 
 The pre-flight proves an edge *answers*; it does not prove a tunnel through it *holds*. An exit the edge's own rule refuses opens a CONNECT the edge grants and then ends on arrival, so the `verified`/`stored` edge the dial order puts first is dialed again by every flow. `count_tunnel_end` rests such an edge after `EDGE_REST_STRIKES` quick ends in a row and keeps it out of the order for `EDGE_REST`; a tunnel that stayed up `TUNNEL_STAYED_UP` clears the streak, so a good edge a network change briefly dropped is not punished for ending.
 
 This is a TCP-front behavior: the association that ends is the relayed flow, so `EdgeStrikes` is keyed on the edge's own name and port and consulted once when a flow is dialed (skip rested edges, dial them anyway when every one rests rather than black-hole the flow) and once when its relay returns. The key was a joined `host:port` string, so every lookup allocated one and hashed the joined bytes; it is the two fields the entry already held, and the lookup takes them by reference — `edge-strike-lookup-allocations 0`, gated by `an_edge_strike_lookup_allocates_nothing`, which holds the allocator window over 4096 lookups and reads `0` allocations. The ejection itself is checked by `ferrox-core::foxy::tests` — `count_tunnel_end` and the two-ends-rest / long-tunnel-frees round trip are deterministic there. The consequence that matters, *the next dial reaching a different live edge*, is only observable against the real MASQUE edge, so it belongs to `foxy-relay.yml`, not to a loopback test that cannot stand in for an exit rule. What the flow gains for that is two `Mutex` acquisitions and one walk of a short list per tunnel, off the byte path and unchanged in count when no edge has rested.
+
 
 ## Time
 

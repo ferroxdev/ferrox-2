@@ -37,7 +37,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `engine-chaining` (engine, implemented): sing-box detour and xray dialerProxy normalise to one cycle-checked hop graph; LxBox ordered type: chain lists flatten a leading nested chain, refuse missing, self, duplicate, cyclic and non-first nesting, and dial each TCP hop while UDP rides the named hop
+Ledger row `engine-chaining` (engine, implemented): sing-box detour and xray dialerProxy normalise to one cycle-checked hop graph; LxBox ordered type: chain lists flatten a leading nested chain, refuse missing, self, duplicate, cyclic and non-first nesting, and dial each TCP hop while UDP rides the named hop.
 
 ## Security, stability and explainability improvements
 
@@ -53,6 +53,8 @@ Not yet priced against a pinned comparator in CI; the counts above are the gate,
 
 ## The two spellings of one edge
 
+
+
 `next_hop_tag` reads `dialerProxy` and `detour`. They are the same edge, so a config that names both
 with different tags is refused; either name is accepted alone. `parse_outbound_sockopt` turns a
 top-level `detour` into the same socket options `dialerProxy` already used, so the TCP dial seam and
@@ -62,7 +64,10 @@ the same key.
 A missing hop, a self-reference, and a walk that returns to an earlier tag are startup refusals.
 The refusal runs before any lane is built, so the process stops rather than a flow recursing.
 
+
 ## The ordered chain
+
+
 
 An LxBox chain names `outbounds` in client-to-exit order:
 
@@ -70,7 +75,10 @@ An LxBox chain names `outbounds` in client-to-exit order:
 {"tag":"chain","type":"chain","outbounds":["first","second"]}
 ```
 
+
 ## TCP and UDP
+
+
 
 The TCP arm is the existing local-front recursion: the exit's `dial` sees its hop tag, calls
 `dial_through_proxy`, and the spawned lane enters that hop's own source, socket options, target
@@ -81,7 +89,10 @@ The datagram arm is the same recursion over `dial_udp_through_proxy`: the termin
 lifts each destination into the named hop's UDP lane, and the hop's own options name the next hop.
 A hop without a datagram lane refuses the datagram instead of falling back to the machine's route.
 
+
 ## What was removed
+
+
 
 - **Against Xray-core: an unbounded recursive `dialerProxy` walk.** Xray resolves the hop by
   recursively dialing the named outbound with no visited set, so a cycle is a runtime recursion.
@@ -99,6 +110,7 @@ A hop without a datagram lane refuses the datagram instead of falling back to th
 What is **not** removed: each hop still pays the local-front loopback pipe on TCP and the shim's
 threads and SOCKS5 framing on UDP; the chain is not a pooled carrier; and a chain whose intermediate
 hop has no UDP lane refuses datagrams rather than synthesising one.
+
 
 ## Time
 
