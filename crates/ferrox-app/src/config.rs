@@ -2106,7 +2106,7 @@ impl GrpcSettings {
 }
 
 /// The plain H2 / HTTP transport settings: the configured host list, path, method, custom headers and H2 keepalive bounds.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct HttpSettings {
     pub(crate) hosts: Vec<String>,
     pub(crate) path: String,
@@ -2116,6 +2116,19 @@ pub(crate) struct HttpSettings {
     pub(crate) idle_timeout_ms: u64,
     #[allow(dead_code)]
     pub(crate) ping_timeout_ms: u64,
+}
+
+impl Default for HttpSettings {
+    fn default() -> Self {
+        Self {
+            hosts: Vec::new(),
+            path: "/".to_owned(),
+            method: String::new(),
+            headers: Vec::new(),
+            idle_timeout_ms: 0,
+            ping_timeout_ms: 0,
+        }
+    }
 }
 
 impl HttpSettings {

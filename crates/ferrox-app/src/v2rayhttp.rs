@@ -930,7 +930,8 @@ impl H2Service for HttpService {
         let mut method = Vec::new();
         let mut path = Vec::new();
         let mut authority = Vec::new();
-        let (mut have_method, mut have_path, mut have_authority) = (false, false, false);
+        let (mut have_method, mut have_path, mut have_authority, mut have_scheme) =
+            (false, false, false, false);
         let mut safe = true;
         let mut bytes = 0usize;
         let decoded = conn.decode_block(block, |name, value| {
@@ -952,6 +953,12 @@ impl H2Service for HttpService {
                 } else if name == b":authority" && !have_authority {
                     have_authority = true;
                     authority.extend_from_slice(value);
+                } else if name == b":scheme" && !have_scheme {
+                    have_scheme = true;
+                    if !value.eq_ignore_ascii_case(b"http") && !value.eq_ignore_ascii_case(b"https")
+                    {
+                        safe = false;
+                    }
                 } else {
                     safe = false;
                 }
@@ -965,6 +972,7 @@ impl H2Service for HttpService {
         if !decoded
             || !have_method
             || !have_path
+            || !have_scheme
             || !safe
             || !crate::xhttp_h3::h1_token(&method)
             || !crate::xhttp_h3::h1_token(&path)

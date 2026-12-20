@@ -69391,13 +69391,19 @@ mod tests {
     /// A carrier the dial does not implement must be refused at parse time, not sent as raw TCP to the configured server with its transport ignored.
     #[test]
     fn vmess_refuses_carriers_it_does_not_dial() {
-        for network in ["http", "h3", "masque"] {
+        for network in ["h3", "masque"] {
             let stream = format!(r#""network": "{network}", "security": "none""#);
             assert!(
                 find_vmess_outbound(&vnext_tls_root("vmess", &stream)).is_none(),
                 "{network} is not dialled"
             );
         }
+        let http = find_vmess_outbound(&vnext_tls_root(
+            "vmess",
+            r#""network": "http", "security": "none""#,
+        ))
+        .expect("http is dialled");
+        assert!(matches!(http.carrier, Carrier::Http(_)));
     }
 
     /// A store's `security: tls` names the handshake its own lanes speak, so the outbound keeps that config on the carrier and adds no second handshake; reality stays refused, as the store refuses it.
