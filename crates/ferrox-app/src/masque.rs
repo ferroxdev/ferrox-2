@@ -3408,6 +3408,8 @@ pub(crate) fn serve_inbound(
             TUNNEL_FRAGMENT,
             None,
             stack_stop,
+            false,
+            None,
         );
     });
     let demux_config = Arc::new(Mutex::new(config));
@@ -3497,6 +3499,8 @@ fn serve_cleartext_inbound(
             TUNNEL_FRAGMENT,
             None,
             stack_stop,
+            false,
+            None,
         );
     });
     Ok(local.port())

@@ -1534,3 +1534,7 @@ slipstream ops-retired-instructions UNBLESSED scripts/count-ops.sh
 slipstream syscalls-per-connect UNBLESSED scripts/count-ops.sh
 slipstream payload-copies-per-record UNBLESSED no copy checker yet
 slipstream nanoseconds-per-record UNBLESSED not measured
+tailscale ops-retired-instructions UNBLESSED scripts/count-ops.sh
+tailscale syscalls-per-connect UNBLESSED scripts/count-ops.sh
+tailscale payload-copies-per-data-record UNBLESSED scripts/count-ops.sh
+tailscale nanoseconds-per-data-record UNBLESSED .github/workflows/bench.yml

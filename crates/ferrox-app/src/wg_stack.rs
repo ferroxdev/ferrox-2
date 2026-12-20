@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
-use std::net::{IpAddr, Shutdown, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, UdpSocket};
 #[cfg(unix)]
 use std::os::fd::AsRawFd as _;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -1775,8 +1775,43 @@ pub(crate) fn server(
     fragment: usize,
     recycle: Option<Sender<Vec<u8>>>,
     stop: Option<Arc<AtomicBool>>,
+    loopback_rewrites: bool,
+    udp_idle: Option<Duration>,
 ) {
-    let mut stack = ServerStack::with_mtu(&config, to_tunnel, out, headroom, INNER_MTU, fragment);
+    server_with_tap(
+        config,
+        to_tunnel,
+        packets,
+        out,
+        headroom,
+        fragment,
+        recycle,
+        stop,
+        loopback_rewrites,
+        udp_idle,
+        None,
+    );
+}
+
+/// Run the server stack with an optional destination tap claimed before dialing.
+#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
+pub(crate) fn server_with_tap(
+    config: DeviceConfig,
+    to_tunnel: impl Into<ToTunnel>,
+    packets: Packets,
+    out: Outbound,
+    headroom: usize,
+    fragment: usize,
+    recycle: Option<Sender<Vec<u8>>>,
+    stop: Option<Arc<AtomicBool>>,
+    loopback_rewrites: bool,
+    udp_idle: Option<Duration>,
+    tap: Option<Arc<dyn ServerTap>>,
+) {
+    let mut stack = ServerStack::with_mtu(&config, to_tunnel, out, headroom, INNER_MTU, fragment)
+        .with_loopback_rewrites(loopback_rewrites)
+        .with_udp_idle(udp_idle)
+        .with_tap(tap);
     stack.device.recycle = recycle;
     loop {
         if stop
@@ -2690,6 +2725,12 @@ impl Retx {
     }
 }
 
+/// An inbound TCP destination claimed before the normal dialer, such as an embedded peer API.
+pub(crate) trait ServerTap: Send + Sync {
+    fn wants(&self, local: SocketAddr) -> bool;
+    fn serve(&self, local: SocketAddr, remote: SocketAddr, stream: Connection);
+}
+
 struct ServerStack {
     device: QueueDevice,
     headroom: usize,
@@ -2708,15 +2749,18 @@ struct ServerStack {
     syn_mss_mtu: usize,
     reassembly: Reassembly,
     fragment: usize,
+    udp_idle: Option<Duration>,
     started: StdInstant,
     dns_hijack_v4: Option<std::net::Ipv4Addr>,
     dns_hijack_v6: Option<std::net::Ipv6Addr>,
+    loopback_rewrites: bool,
     workers: Vec<JoinHandle<()>>,
     stopping: Arc<AtomicBool>,
     dial_tx: std::sync::mpsc::Sender<(SocketHandle, u64, Option<Connection>)>,
     dial_rx: std::sync::mpsc::Receiver<(SocketHandle, u64, Option<Connection>)>,
     next_dial_generation: u64,
     retx: Retx,
+    tap: Option<Arc<dyn ServerTap>>,
 }
 
 impl ServerStack {
@@ -2786,15 +2830,18 @@ impl ServerStack {
             syn_mss_mtu,
             reassembly: Reassembly::default(),
             fragment,
+            udp_idle: None,
             started: StdInstant::now(),
             dns_hijack_v4: None,
             dns_hijack_v6: None,
+            loopback_rewrites: false,
             workers: Vec::new(),
             stopping: Arc::new(AtomicBool::new(false)),
             dial_tx,
             dial_rx,
             next_dial_generation: 1,
             retx: Retx::default(),
+            tap: None,
         }
     }
 
@@ -2808,6 +2855,31 @@ impl ServerStack {
         self.dns_hijack_v4 = v4;
         self.dns_hijack_v6 = v6;
         self
+    }
+
+    fn with_loopback_rewrites(mut self, enabled: bool) -> Self {
+        self.loopback_rewrites = enabled;
+        self
+    }
+
+    fn with_udp_idle(mut self, udp_idle: Option<Duration>) -> Self {
+        self.udp_idle = udp_idle;
+        self
+    }
+
+    fn with_tap(mut self, tap: Option<Arc<dyn ServerTap>>) -> Self {
+        self.tap = tap;
+        self
+    }
+
+    fn rewrite_loopback(&self, address: SocketAddr) -> SocketAddr {
+        if !self.loopback_rewrites || !self.addresses.contains(&address.ip()) {
+            return address;
+        }
+        match address.ip() {
+            IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), address.port()),
+            IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), address.port()),
+        }
     }
 
     fn hijack(&self, destination: SocketAddr) -> SocketAddr {
@@ -2893,7 +2965,7 @@ impl ServerStack {
         let Some(target) = socket_addr(datagram.destination, datagram.destination_port) else {
             return;
         };
-        let dial = self.hijack(target);
+        let dial = self.hijack(self.rewrite_loopback(target));
         let key = (peer, source, target);
         let now = elapsed_ms(self.started);
         let lane = if let Some(lane) = self.udp.get_mut(&key) {
@@ -2903,7 +2975,7 @@ impl ServerStack {
                 return;
             }
             let last_used = Arc::new(AtomicU64::new(elapsed_ms(self.started)));
-            let Some((uplink, stop, dead)) = server_udp(
+            let Some((uplink, stop, dead)) = server_udp_with_idle(
                 key,
                 dial,
                 self.started,
@@ -2911,6 +2983,7 @@ impl ServerStack {
                 &self.out,
                 &self.to_tunnel,
                 self.headroom,
+                self.udp_idle,
             ) else {
                 return;
             };
@@ -3071,7 +3144,8 @@ impl ServerStack {
                 }
             }
         }
-        let idle = u64::try_from(crate::budgets::udp_idle().as_millis()).unwrap_or(u64::MAX);
+        let idle = self.udp_idle.unwrap_or_else(crate::budgets::udp_idle);
+        let idle = u64::try_from(idle.as_micros().div_ceil(1000)).unwrap_or(u64::MAX);
         let now = elapsed_ms(self.started);
         let stale: Vec<_> = self
             .udp
@@ -3152,15 +3226,21 @@ impl ServerStack {
                     self.listeners.remove(&port);
                 }
             }
-            let destination = match local.addr {
+            let local_address = match local.addr {
                 IpAddress::Ipv4(address) => SocketAddr::new(IpAddr::V4(address), local.port),
                 IpAddress::Ipv6(address) => SocketAddr::new(IpAddr::V6(address), local.port),
             };
+            let destination = self.rewrite_loopback(local_address);
             let peer = match remote.addr {
                 IpAddress::Ipv4(address) => SocketAddr::new(IpAddr::V4(address), remote.port),
                 IpAddress::Ipv6(address) => SocketAddr::new(IpAddr::V6(address), remote.port),
             };
             let dial = self.hijack(destination);
+            let tap = self
+                .tap
+                .as_ref()
+                .filter(|tap| tap.wants(local_address))
+                .cloned();
             let Ok((tun, proxy)) = loopback() else {
                 self.sockets.remove(handle);
                 continue;
@@ -3173,7 +3253,12 @@ impl ServerStack {
             let generation = self.next_dial_generation;
             self.next_dial_generation = self.next_dial_generation.wrapping_add(1).max(1);
             // The worker reports before it relays, so a direct lane installs its origin into the flow and the relay clears the pending bit before draining the loopback.
+            let tapped = tap.is_some();
             self.workers.push(std::thread::spawn(move || {
+                if let Some(tap) = tap {
+                    tap.serve(local_address, peer, proxy);
+                    return;
+                }
                 let asked = Destination::Address(destination);
                 let target = Destination::Address(dial);
                 let direct = match dialer {
@@ -3199,7 +3284,7 @@ impl ServerStack {
             }
             let mut flow = Flow::new(handle, tun, 0);
             flow.generation = generation;
-            flow.pending = true;
+            flow.pending = !tapped;
             self.flows.push(flow);
         }
     }
@@ -3480,6 +3565,32 @@ fn tcp_syn_port(packet: &[u8]) -> Option<u16> {
         return None;
     }
     Some(u16::from_be_bytes([*tcp.get(2)?, *tcp.get(3)?]))
+}
+
+/// The inner TCP five-tuple and flags of a packet, when its TCP header is visible.
+pub(crate) fn tcp_flow(packet: &[u8]) -> Option<(IpAddr, u16, IpAddr, u16, u8)> {
+    let tcp = match packet.first()? >> 4 {
+        4 => {
+            let header = usize::from(packet.first()? & 0x0f) * 4;
+            if *packet.get(9)? != PROTOCOL_TCP || header < IPV4_HEADER {
+                return None;
+            }
+            packet.get(header..)?
+        }
+        6 => {
+            let (header, proto) = ipv6_transport(packet)?;
+            if proto != PROTOCOL_TCP {
+                return None;
+            }
+            packet.get(header..)?
+        }
+        _ => return None,
+    };
+    let (source, destination) = inner_addresses(packet)?;
+    let source_port = u16::from_be_bytes([*tcp.first()?, *tcp.get(1)?]);
+    let destination_port = u16::from_be_bytes([*tcp.get(2)?, *tcp.get(3)?]);
+    let flags = *tcp.get(13)?;
+    Some((source, source_port, destination, destination_port, flags))
 }
 
 /// Whether an inner packet carries TCP, which the stack takes, or UDP, which
@@ -3896,8 +4007,8 @@ fn lane_source_port(
 }
 
 /// Whether a lane has outlived its peer or its idle budget.
-fn lane_over(associate: Option<&Connection>, quiet: StdInstant) -> bool {
-    associate.is_some_and(crate::proxy::peer_left) || quiet.elapsed() >= crate::budgets::udp_idle()
+fn lane_over(associate: Option<&Connection>, quiet: StdInstant, idle: Duration) -> bool {
+    associate.is_some_and(crate::proxy::peer_left) || quiet.elapsed() >= idle
 }
 
 pub(crate) type UdpRouteClaim = (Arc<Sender<LanePacket>>, Receiver<LanePacket>);
@@ -4006,6 +4117,26 @@ pub(crate) fn client_udp<T: Clone + Into<ToTunnel>>(
     headroom: usize,
     cancel: Option<&AtomicBool>,
 ) -> bool {
+    client_udp_with_idle(
+        relay, config, to_tunnel, routes, associate, peer, resolve, headroom, cancel, None,
+    )
+}
+
+/// A client datagram lane whose idle budget can come from its device instead of the tree.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) fn client_udp_with_idle<T: Clone + Into<ToTunnel>>(
+    relay: &UdpSocket,
+    config: &DeviceConfig,
+    to_tunnel: &T,
+    routes: &UdpRoutes,
+    associate: Option<&Connection>,
+    peer: Option<IpAddr>,
+    resolve: &dyn Fn(&str, u16) -> Vec<SocketAddr>,
+    headroom: usize,
+    cancel: Option<&AtomicBool>,
+    udp_idle: Option<Duration>,
+) -> bool {
+    let idle = udp_idle.unwrap_or_else(crate::budgets::udp_idle);
     let to_tunnel: ToTunnel = to_tunnel.clone().into();
     let Ok(local) = relay.local_addr() else {
         return false;
@@ -4060,13 +4191,13 @@ pub(crate) fn client_udp<T: Clone + Into<ToTunnel>>(
         match relay.recv_from(&mut buf) {
             Ok((n, sender)) => {
                 if !crate::proxy::source_ip_ok(peer, sender) {
-                    if lane_over(associate, quiet) {
+                    if lane_over(associate, quiet, idle) {
                         break;
                     }
                     continue;
                 }
                 if app.is_some_and(|bound| bound != sender) {
-                    if lane_over(associate, quiet) {
+                    if lane_over(associate, quiet, idle) {
                         break;
                     }
                     continue;
@@ -4107,12 +4238,12 @@ pub(crate) fn client_udp<T: Clone + Into<ToTunnel>>(
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) =>
             {
-                if lane_over(associate, quiet) {
+                if lane_over(associate, quiet, idle) {
                     break;
                 }
             }
             Err(error) if crate::proxy::is_udp_gone(&error) => {
-                if lane_over(associate, quiet) {
+                if lane_over(associate, quiet, idle) {
                     break;
                 }
                 std::thread::sleep(LANE_TICK);
@@ -4249,6 +4380,7 @@ fn forward_downlink(
 /// so its loopback relay carries only that pair. The tree's own UDP dispatcher
 /// dials the outbound, and a reader wraps every answer as the packet the client
 /// expects back.
+#[cfg(test)]
 pub(crate) fn server_udp<T: Clone + Into<ToTunnel>>(
     flow: ([u8; 32], SocketAddr, SocketAddr),
     dial: SocketAddr,
@@ -4257,6 +4389,22 @@ pub(crate) fn server_udp<T: Clone + Into<ToTunnel>>(
     out: &Outbound,
     to_tunnel: &T,
     headroom: usize,
+) -> Option<(UdpUplink, Arc<AtomicBool>, Arc<AtomicBool>)> {
+    server_udp_with_idle(
+        flow, dial, started, last_used, out, to_tunnel, headroom, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn server_udp_with_idle<T: Clone + Into<ToTunnel>>(
+    flow: ([u8; 32], SocketAddr, SocketAddr),
+    dial: SocketAddr,
+    started: StdInstant,
+    last_used: &Arc<AtomicU64>,
+    out: &Outbound,
+    to_tunnel: &T,
+    headroom: usize,
+    udp_idle: Option<Duration>,
 ) -> Option<(UdpUplink, Arc<AtomicBool>, Arc<AtomicBool>)> {
     let (_, source, target) = flow;
     let outbound = match out {
@@ -4290,7 +4438,7 @@ pub(crate) fn server_udp<T: Clone + Into<ToTunnel>>(
     let uplink = UdpSocket::bind("127.0.0.1:0").ok()?;
     uplink.connect(relay_address).ok()?;
     let reader = uplink.try_clone().ok()?;
-    let _ = relay.set_read_timeout(Some(crate::budgets::udp_idle()));
+    let _ = relay.set_read_timeout(Some(udp_idle.unwrap_or_else(crate::budgets::udp_idle)));
 
     let stop = Arc::new(AtomicBool::new(false));
     let relay_stop = Arc::clone(&stop);
@@ -5658,6 +5806,56 @@ mod tests {
         );
         stack.poll();
         assert!(stack.udp.is_empty(), "an idle lane leaves the table");
+        assert!(stop.load(Ordering::Relaxed), "its reader is told to stop");
+        crate::budgets::clear();
+    }
+
+    #[test]
+    fn a_devices_udp_idle_overrides_the_tree_budget_for_server_lanes() {
+        crate::budgets::apply(&crate::config::Budgets {
+            udp_idle: Some(Duration::from_secs(30)),
+            ..Default::default()
+        });
+        let config = DeviceConfig {
+            secret: [0u8; 32],
+            addresses: vec!["10.0.0.1".parse().unwrap()],
+            peers: Vec::new(),
+            mtu: 1420,
+            reserved: [0u8; 3],
+            is_client: Some(false),
+            no_kernel_tun: true,
+            large_segments: false,
+            dns: Vec::new(),
+        };
+        let (to_tunnel, _) = std::sync::mpsc::channel();
+        let out = Outbound::Freedom(Arc::new(crate::proxy::FreedomOut::default()));
+        let mut stack = ServerStack::new(&config, to_tunnel.clone(), out.clone(), 0)
+            .with_udp_idle(Some(Duration::from_millis(100)));
+        let source: SocketAddr = "10.0.0.2:1234".parse().unwrap();
+        let target: SocketAddr = "192.0.2.1:7".parse().unwrap();
+        let key = ([0x11; 32], source, target);
+        let started = StdInstant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("instant");
+        stack.started = started;
+        let last_used = Arc::new(AtomicU64::new(0));
+        let (uplink, stop, dead) =
+            server_udp(key, target, started, &last_used, &out, &to_tunnel, 0).expect("lane");
+        stack.udp.insert(
+            key,
+            UdpLane {
+                uplink,
+                head: Vec::new(),
+                stop: Arc::clone(&stop),
+                last_used,
+                dead,
+            },
+        );
+        stack.poll();
+        assert!(
+            stack.udp.is_empty(),
+            "the device's idle budget reaps the lane"
+        );
         assert!(stop.load(Ordering::Relaxed), "its reader is told to stop");
         crate::budgets::clear();
     }
@@ -7545,6 +7743,41 @@ mod client_tests {
     }
 
     #[test]
+    fn a_devices_udp_idle_overrides_the_tree_budget_for_client_lanes() {
+        crate::budgets::apply(&crate::config::Budgets {
+            udp_idle: Some(Duration::from_secs(30)),
+            ..Default::default()
+        });
+        let relay = UdpSocket::bind("127.0.0.1:0").expect("relay");
+        let port = relay.local_addr().expect("address").port();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let thread_relay = relay.try_clone().expect("clone");
+        let thread_config = config();
+        let routes: UdpRoutes = Arc::default();
+        let thread_routes = Arc::clone(&routes);
+        crate::budgets::spawn(move || {
+            let (to_tunnel, _) = std::sync::mpsc::channel();
+            client_udp_with_idle(
+                &thread_relay,
+                &thread_config,
+                &to_tunnel,
+                &thread_routes,
+                None,
+                None,
+                &resolve_one,
+                0,
+                None,
+                Some(Duration::from_millis(100)),
+            );
+            let _ = done_tx.send(());
+        });
+        let returned = done_rx.recv_timeout(Duration::from_secs(5));
+        crate::budgets::clear();
+        returned.expect("a quiet lane ends on its device's idle budget");
+        assert!(!routes.lock().expect("routes").contains_key(&port));
+    }
+
+    #[test]
     fn a_client_datagram_lane_frames_and_unframes() {
         let relay = UdpSocket::bind("127.0.0.1:0").expect("relay");
         let relay_address = relay.local_addr().expect("address");
@@ -8366,6 +8599,34 @@ mod readiness_tests {
         assert_eq!(readiness.sync_locals(locals.iter()), &[false, false]);
         first_peer.write_all(b"x").expect("write");
         assert_eq!(readiness.sync_locals(locals.iter()), &[true, false]);
+    }
+}
+
+#[cfg(test)]
+mod inbound_tests {
+    use super::*;
+
+    #[test]
+    fn tcp_flow_reads_the_inner_tuple_and_flags() {
+        let mut packet = vec![0u8; 40];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&40u16.to_be_bytes());
+        packet[9] = PROTOCOL_TCP;
+        packet[12..16].copy_from_slice(&[100, 64, 0, 1]);
+        packet[16..20].copy_from_slice(&[100, 64, 0, 2]);
+        packet[20..22].copy_from_slice(&44321u16.to_be_bytes());
+        packet[22..24].copy_from_slice(&443u16.to_be_bytes());
+        packet[33] = 0x12;
+        assert_eq!(
+            tcp_flow(&packet),
+            Some((
+                IpAddr::from([100, 64, 0, 1]),
+                44321,
+                IpAddr::from([100, 64, 0, 2]),
+                443,
+                0x12
+            ))
+        );
     }
 }
 

@@ -71,6 +71,7 @@ enum Transport {
     Auto,
     Local,
     Fake,
+    Tailscale,
 }
 
 #[derive(Debug)]
@@ -110,6 +111,9 @@ struct Server {
     v6: bool,
     req_id: AtomicU16,
     auto_tcp: AtomicBool,
+    tailscale_endpoint: Option<String>,
+    accept_default_resolvers: bool,
+    accept_search_domain: bool,
 }
 
 impl Server {
@@ -597,7 +601,22 @@ impl Resolver {
                 v6: true,
                 req_id: AtomicU16::new(0),
                 auto_tcp: AtomicBool::new(false),
+                tailscale_endpoint: None,
+                accept_default_resolvers: false,
+                accept_search_domain: false,
             });
+        }
+        let mut tailscale_tags: Vec<&str> = Vec::new();
+        for server in &servers {
+            if let Some(tag) = server.tailscale_endpoint.as_deref() {
+                check_tailscale_endpoint(root, tag)?;
+                if tailscale_tags.contains(&tag) {
+                    return Err(
+                        "only one Tailscale DNS server is allowed for single endpoint".into(),
+                    );
+                }
+                tailscale_tags.push(tag);
+            }
         }
         let mut hosts = parse_hosts(dns.get("hosts"))?;
         if dns
@@ -698,6 +717,9 @@ impl Resolver {
                     v6: true,
                     req_id: AtomicU16::new(0),
                     auto_tcp: AtomicBool::new(false),
+                    tailscale_endpoint: None,
+                    accept_default_resolvers: false,
+                    accept_search_domain: false,
                 }],
                 hosts: Vec::new(),
                 needs_lower: false,
@@ -1614,6 +1636,32 @@ impl Resolver {
                 Family::Aaaa => system_lookup(name, false, true),
             };
         }
+        if server.transport == Transport::Tailscale {
+            let Some(tag) = server.tailscale_endpoint.as_deref() else {
+                return Lookup::Failed;
+            };
+            return match crate::tailscale::lookup_dns(
+                tag,
+                name,
+                family == Family::Aaaa,
+                server.accept_search_domain,
+            ) {
+                crate::tailscale::DnsLookup::Found(ips) if ips.is_empty() => Lookup::Empty,
+                crate::tailscale::DnsLookup::Found(ips) => Lookup::Records(ips, DEFAULT_TTL),
+                crate::tailscale::DnsLookup::NotFound => Lookup::Rcode(3),
+                crate::tailscale::DnsLookup::Outside => {
+                    if server.accept_default_resolvers {
+                        match family {
+                            Family::A => system_lookup(name, true, false),
+                            Family::Aaaa => system_lookup(name, false, true),
+                        }
+                    } else {
+                        Lookup::Rcode(3)
+                    }
+                }
+                crate::tailscale::DnsLookup::Failed => Lookup::Failed,
+            };
+        }
         let Some(endpoint) = server.endpoint.as_ref() else {
             return Lookup::Failed;
         };
@@ -1623,7 +1671,7 @@ impl Resolver {
         }
         let qtype = family.qtype();
         let id = match server.transport {
-            Transport::Doh { .. } | Transport::Doq => 0,
+            Transport::Doh { .. } | Transport::Doq | Transport::Tailscale => 0,
             _ => next_req_id(server),
         };
         let padding = match server.transport {
@@ -1763,7 +1811,7 @@ impl Resolver {
                     Err(_) => return Lookup::Failed,
                 }
             }
-            Transport::Local | Transport::Fake => return Lookup::Failed,
+            Transport::Local | Transport::Fake | Transport::Tailscale => return Lookup::Failed,
         };
         if response.get(2).is_none_or(|flags| flags & 0x80 == 0) {
             return Lookup::Failed;
@@ -1893,7 +1941,10 @@ impl Resolver {
             {
                 return None;
             }
-            if matches!(server.transport, Transport::Local | Transport::Fake) {
+            if matches!(
+                server.transport,
+                Transport::Local | Transport::Fake | Transport::Tailscale
+            ) {
                 continue;
             }
             let Some(endpoint) = server.endpoint.as_ref() else {
@@ -1904,7 +1955,7 @@ impl Resolver {
                 continue;
             }
             let id = match server.transport {
-                Transport::Doh { .. } | Transport::Doq => 0,
+                Transport::Doh { .. } | Transport::Doq | Transport::Tailscale => 0,
                 _ => next_req_id(server),
             };
             let padding = match server.transport {
@@ -2035,7 +2086,7 @@ impl Resolver {
                         Err(_) => continue,
                     }
                 }
-                Transport::Local | Transport::Fake => continue,
+                Transport::Local | Transport::Fake | Transport::Tailscale => continue,
             };
             if answer_packet.get(2).is_none_or(|flags| flags & 0x80 == 0) {
                 continue;
@@ -2337,6 +2388,46 @@ fn parse_ip_filter(
     Ok((Some(matcher), prior))
 }
 
+fn check_tailscale_endpoint(root: &Json, tag: &str) -> Result<(), String> {
+    if let Some(endpoints) = root.get("endpoints").and_then(Json::as_arr) {
+        for endpoint in endpoints {
+            if endpoint.get("tag").and_then(Json::as_str) == Some(tag) {
+                return if matches!(
+                    endpoint.get("type").and_then(Json::as_str),
+                    Some("tailscale" | "tsnet")
+                ) {
+                    Ok(())
+                } else {
+                    Err(format!("dns: endpoint is not Tailscale: {tag}"))
+                };
+            }
+        }
+    }
+    if let Some(outbounds) = root.get("outbounds").and_then(Json::as_arr) {
+        for outbound in outbounds {
+            if outbound.get("tag").and_then(Json::as_str) == Some(tag) {
+                return if matches!(
+                    outbound.get("protocol").and_then(Json::as_str),
+                    Some("tailscale" | "tsnet")
+                ) {
+                    Ok(())
+                } else {
+                    Err(format!("dns: endpoint is not Tailscale: {tag}"))
+                };
+            }
+        }
+    }
+    Err(format!("dns: endpoint not found: {tag}"))
+}
+
+fn bool_field(item: &Json, key: &str) -> Result<bool, String> {
+    match item.get(key) {
+        None | Some(Json::Null) => Ok(false),
+        Some(Json::Bool(value)) => Ok(*value),
+        Some(_) => Err(format!("dns: `{key}` is not a boolean")),
+    }
+}
+
 fn parse_ip(text: Option<&str>) -> Result<Option<IpAddr>, String> {
     match text {
         None => Ok(None),
@@ -2388,10 +2479,15 @@ fn parse_server(
             serve_expired,
         ),
         Json::Obj(_) => {
-            let address = item
-                .get("address")
-                .and_then(Json::as_str)
-                .ok_or_else(|| "dns: nameserver has no address".to_owned())?;
+            let tailscale = matches!(
+                item.get("type").and_then(Json::as_str),
+                Some("tailscale" | "tsnet")
+            );
+            let address = match item.get("address").and_then(Json::as_str) {
+                Some(address) => address,
+                None if tailscale => "",
+                None => return Err("dns: nameserver has no address".to_owned()),
+            };
             (
                 address,
                 item.get("port").and_then(Json::as_port),
@@ -2425,7 +2521,47 @@ fn parse_server(
         }
         _ => return Err("dns: nameserver is not a string or object".into()),
     };
-    let (transport, endpoint, path, implicit_local, local_dial) = parse_address(address, port)?;
+    let (
+        transport,
+        endpoint,
+        path,
+        implicit_local,
+        local_dial,
+        tailscale_endpoint,
+        accept_default_resolvers,
+        accept_search_domain,
+    ) = if matches!(
+        item.get("type").and_then(Json::as_str),
+        Some("tailscale" | "tsnet")
+    ) {
+        let endpoint = item
+            .get("endpoint")
+            .and_then(Json::as_str)
+            .filter(|endpoint| !endpoint.is_empty())
+            .ok_or_else(|| "dns: missing tailscale endpoint tag".to_owned())?;
+        (
+            Transport::Tailscale,
+            None,
+            String::new(),
+            false,
+            false,
+            Some(endpoint.to_owned()),
+            bool_field(item, "accept_default_resolvers")?,
+            bool_field(item, "accept_search_domain")?,
+        )
+    } else {
+        let (transport, endpoint, path, implicit_local, local_dial) = parse_address(address, port)?;
+        (
+            transport,
+            endpoint,
+            path,
+            implicit_local,
+            local_dial,
+            None,
+            false,
+            false,
+        )
+    };
     let tag = item
         .get("tag")
         .and_then(Json::as_str)
@@ -2474,6 +2610,9 @@ fn parse_server(
         v6: own_v6 && global_v6,
         req_id: AtomicU16::new(0),
         auto_tcp: AtomicBool::new(false),
+        tailscale_endpoint,
+        accept_default_resolvers,
+        accept_search_domain,
     })
 }
 
@@ -4636,13 +4775,15 @@ mod resolver_tests {
         )
     }
 
-    /// Windows reserves separate TCP and UDP ephemeral ranges, so let TCP pick first and retry the rare collision.
+    /// Windows reserves separate TCP and UDP ephemeral ranges, so let TCP pick first and hold the failed listener so the next attempt draws a different port.
     fn same_port() -> (std::net::UdpSocket, std::net::TcpListener, u16) {
-        for _ in 0..64 {
+        let mut held = Vec::new();
+        for _ in 0..128 {
             let tcp = std::net::TcpListener::bind("127.0.0.1:0").expect("tcp bind");
             let port = tcp.local_addr().expect("addr").port();
-            if let Ok(udp) = std::net::UdpSocket::bind(("127.0.0.1", port)) {
-                return (udp, tcp, port);
+            match std::net::UdpSocket::bind(("127.0.0.1", port)) {
+                Ok(udp) => return (udp, tcp, port),
+                Err(_) => held.push(tcp),
             }
         }
         panic!("udp on the same port as tcp");
@@ -5099,5 +5240,47 @@ mod math_order13_pool_offset_cost {
             offset_fast(32, 0x0123_4567_89ab_cdef, 32),
             offset_old(32, 0x0123_4567_89ab_cdef, 32)
         );
+    }
+}
+
+#[cfg(test)]
+mod tailscale_dns_server_tests {
+    use super::*;
+
+    fn document(text: &str) -> Json {
+        crate::json::parse(text).expect("parses")
+    }
+
+    #[test]
+    fn a_tailscale_dns_server_reads_its_endpoint_tag_and_flags() {
+        let root = document(
+            r#"{"endpoints":[{"type":"tailscale","tag":"ts-home"}],"dns":{"servers":[{"type":"tailscale","endpoint":"ts-home","accept_default_resolvers":true,"accept_search_domain":true}]}}"#,
+        );
+        let resolver = Resolver::from_root(&root)
+            .expect("builds")
+            .expect("present");
+        let server = &resolver.servers[0];
+        assert_eq!(server.transport, Transport::Tailscale);
+        assert_eq!(server.tailscale_endpoint.as_deref(), Some("ts-home"));
+        assert!(server.accept_default_resolvers);
+        assert!(server.accept_search_domain);
+    }
+
+    #[test]
+    fn a_tailscale_dns_server_refuses_missing_or_non_tailscale_endpoints() {
+        let missing_tag = document(r#"{"dns":{"servers":[{"type":"tailscale"}]}}"#);
+        assert!(Resolver::from_root(&missing_tag).is_err());
+        let missing_endpoint = document(
+            r#"{"endpoints":[{"type":"tailscale","tag":"ts-home"}],"dns":{"servers":[{"type":"tailscale","endpoint":"other"}]}}"#,
+        );
+        assert!(Resolver::from_root(&missing_endpoint).is_err());
+        let wrong_type = document(
+            r#"{"endpoints":[{"type":"wireguard","tag":"wg"}],"dns":{"servers":[{"type":"tailscale","endpoint":"wg"}]}}"#,
+        );
+        assert!(Resolver::from_root(&wrong_type).is_err());
+        let wrong_flag = document(
+            r#"{"endpoints":[{"type":"tailscale","tag":"ts-home"}],"dns":{"servers":[{"type":"tailscale","endpoint":"ts-home","accept_default_resolvers":"yes"}]}}"#,
+        );
+        assert!(Resolver::from_root(&wrong_flag).is_err());
     }
 }
