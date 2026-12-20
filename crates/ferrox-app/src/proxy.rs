@@ -36941,19 +36941,18 @@ fn dial_slipstream(
             match lock().poll_read(id, &mut buf, network) {
                 Ok(Some(0)) => break 'bridge,
                 Ok(Some(n)) => {
+                    network = false;
                     if writer.write_all(&buf[..n]).is_err() {
                         aborted = true;
                         break 'bridge;
                     }
+                    continue;
                 }
                 Ok(None) => {}
                 Err(_) => {
                     aborted = true;
                     break 'bridge;
                 }
-            }
-            if lock().eof(id) {
-                break 'bridge;
             }
             let local = (!local_eof).then_some(reader.as_raw_fd());
             let (ready_local, ready_socket) =
