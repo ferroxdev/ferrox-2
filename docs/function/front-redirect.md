@@ -1,16 +1,6 @@
 # redirect + tproxy transparent inbounds
 
-Matrix row 42 of table A: sing-box's `redirect` and `tproxy` inbounds, plus the redirect outbound. Both inbounds are the kernel's original-destination spellings, already behind `dokodemo-door`'s `followRedirect`; this slice gives them their own protocol names, their own network defaults, and the outbound spelling. The kernel lookups, the transparent udp door and the reply socket are the ones [`front-dokodemo`](front-dokodemo.md) carries; this page names what the dedicated spelling adds.
-
-## What the inbounds do
-
-`redirect` is the kernel's REDIRECT target. The listener is ordinary — a REDIRECT rule is set up outside this process, so the inbound must not demand `CAP_NET_ADMIN` — and each accepted tcp stream asks the kernel where it was going: `SO_ORIGINAL_DST` on Linux, `DIOCNATLOOK` on macOS and FreeBSD. A flow the kernel has no answer for closes, as sing-box's `protocol/redirect/redirect.go` closes it. On macOS and FreeBSD the lookup opens `/dev/pf`, which only root may open, so startup refuses a redirect inbound when that open fails and names the privilege; Linux reads the answer from the accepted socket. It is tcp only.
-
-`tproxy` is the TPROXY target. The listener is bound with `IP_TRANSPARENT` on Linux or `IP_BINDANY` on FreeBSD, the tcp destination is the accepted socket's local address, and on Linux udp is read with `recvmsg` ancillary data. Its network list defaults to `[tcp, udp]`, as sing-box's `NetworkList.Build()` defaults an empty list; `settings.network` (or the legacy `allowedNetwork`) narrows it. A host with no transparent udp listener (FreeBSD) serves tcp only and drops udp from the list rather than arming tcp and failing the udp bind behind it, warning once in the log. On a host with no TPROXY the inbound is refused by name rather than reading a conntrack table no TPROXY rule populates.
-
-Both reuse `serve_dokodemo`'s transparent path: the same `Role::Dokodemo`, the same `dokodemo_redirected` loopback close, the same udp association and reply socket. The one new switch is `arm`: a REDIRECT lookup reads conntrack on an ordinary listener, while TPROXY must own the foreign address. `dokodemo-door` keeps arming its listener for either named mode, matching xray.
-
-The outbound is the `redirect` protocol: `{"protocol":"redirect","address":"…","port":…}`. The xray-shaped `settings.address`/`settings.port` spelling reads too, an absent port keeps the requested one as xray's freedom override does, and a missing address is refused. It is a freedom lane with `FreedomRedirect::Address`, so tcp and udp both rewrite the requested destination. A udp reply names the rewritten target, which is what xray's `DestinationOverride` writes into `b.UDP`; the reference reports the session destination instead, and that difference is named below.
+Matrix row 42 of table A: sing-box's `redirect` and `tproxy` inbounds, plus the redirect outbound. Both inbounds are the kernel's original-destination spellings, already behind `dokodemo-door`'s `followRedirect`; this slice gives them their own protocol names, their own network defaults, and the outbound spelling. The kernel lookups, the transparent udp door and the reply socket are the ones `front-dokodemo` carries; this page names what the dedicated spelling adds.
 
 ## Data path
 
@@ -28,7 +18,7 @@ graph TD
     L --> D
 ```
 
-## Measured
+## Counts
 
 <!-- counts:begin -->
 | key | value | checked by |
@@ -44,22 +34,32 @@ graph TD
 | redirect-inbounds-closing-without-a-lookup | 1 | ferrox-app-proxy::tests::a_redirect_inbound_closes_without_a_kernel_answer |
 <!-- counts:end -->
 
-`transparent_inbounds_name_their_networks` pins the registered names and the network defaults: `redirect` is tcp only, `tproxy` with no list is both on a host with a transparent udp listener and tcp alone without one, and `network: "tcp"` or `["udp"]` narrows it. `a_redirect_outbound_names_its_target` pins both outbound spellings, the refusal of a target with no address, and the refusal of a present port that is not a `u16` (a nonnumeric string, a fraction, a negative, or an overflow; a numeric string like `"443"` is read as its number) instead of treating it as absent. `a_redirect_outbound_rewrites_the_requested_target` asks a SOCKS front for a closed port and reads the echo the redirect target answers, so the rewrite is the lane's and not the client's. `a_redirect_inbound_closes_without_a_kernel_answer` arms the ordinary listener and proves a direct connection with no REDIRECT answer closes instead of dialling the listener's own address; a timeout is not a close.
+4 still `UNBLESSED` pending CI pricing.
 
-The four required counts stay `UNBLESSED`. A loopback test cannot gate a syscall total, and `scripts/count-ops.sh` is CI-only on this host; no local check counts the datagram's copies; `scripts/lib-matrix.sh` has no redirect or tproxy cell, so `bench.yml` measures nothing here. The Linux and FreeBSD transparent paths are shared with `front-dokodemo`, whose page names the same gap.
+## Why we're a superset
 
-## Ops
+Ledger row `front-redirect` (front, implemented): dedicated redirect (tcp, kernel original destination) and tproxy (tcp plus udp on Linux, transparent listener, network list defaults both and drops udp where no transparent datagram listener exists) inbounds, reusing the dokodemo transparent path.
 
-```bash
-./scripts/count-ops.sh report \
-  proxy::tests::a_redirect_outbound_rewrites_the_requested_target 'proxy::freedom_socket'
-```
+## Security, stability and explainability improvements
 
-`UNBLESSED` — macOS/aarch64 ships no `valgrind`, so the count is CI-only there and has not been read. It is not a number and is not quoted as one.
+- Bounded: `dedicated-inbound-protocols-registered` = 2 (checker: `ferrox-app-proxy::tests::transparent_inbounds_name_their_networks`).
+- Bounded: `redirect-outbounds-decoded` = 2 (checker: `ferrox-app-proxy::tests::a_redirect_outbound_names_its_target`).
+- Bounded: `redirect-outbounds-rewriting` = 1 (checker: `ferrox-app-proxy::tests::a_redirect_outbound_rewrites_the_requested_target`).
+- Bounded: `redirect-inbounds-closing-without-a-lookup` = 1 (checker: `ferrox-app-proxy::tests::a_redirect_inbound_closes_without_a_kernel_answer`).
 
-## Time
+## Post-quantum (and when RSA is solved)
 
-**Not measured yet.** Durations come from CI runners (`bench.yml`, `parity.yml`); no CI artefact has been read. `scripts/lib-matrix.sh` carries no redirect or tproxy cell, so the workflows gate nothing here, and a local dial would measure a tunnel rather than this code.
+No public-key handshake and no certificates: authentication and confidentiality are symmetric, so Shor changes nothing here; Grover only halves the effective strength of the AEAD/HMAC keys. When RSA falls, nothing in this method needs replacement — the carrier/TLS layer migrates underneath it.
+
+## Are we faster than pinned projects?
+
+Not yet priced against a pinned comparator in CI; the counts above are the gate, and unmeasured cells stay `UNBLESSED`.
+
+## What the inbounds do
+
+`redirect` is the kernel's REDIRECT target. The listener is ordinary — a REDIRECT rule is set up outside this process, so the inbound must not demand `CAP_NET_ADMIN` — and each accepted tcp stream asks the kernel where it was going: `SO_ORIGINAL_DST` on Linux, `DIOCNATLOOK` on macOS and FreeBSD. A flow the kernel has no answer for closes, as sing-box's `protocol/redirect/redirect.go` closes it. On macOS and FreeBSD the lookup opens `/dev/pf`, which only root may open, so startup refuses a redirect inbound when that open fails and names the privilege; Linux reads the answer from the accepted socket. It is tcp only.
+
+`tproxy` is the TPROXY target. The listener is bound with `IP_TRANSPARENT` on Linux or `IP_BINDANY` on FreeBSD, the tcp destination is the accepted socket's local address, and on Linux udp is read with `recvmsg` ancillary data. Its network list defaults to `[tcp, udp]`, as sing-box's `NetworkList.Build()` defaults an empty list; `settings.network` (or the legacy `allowedNetwork`) narrows it. A host with no transparent udp listener (FreeBSD) serves tcp only and drops udp from the list rather than arming tcp and failing the udp bind behind it, warning once in the log. On a host with no TPROXY the inbound is refused by name rather than reading a conntrack table no TPROXY rule populates.
 
 ## What we removed
 
@@ -81,19 +81,9 @@ Named rather than claimed, with the worst input worked out first:
 - **No matrix cell or upstream suite seam.** `scripts/lib-matrix.sh` has no redirect or tproxy scenario, and the pinned suites expose no `ferrox-app` seam for them: sing-box's tests are disabled at the pin, and xray-core's scenario map names only `TestDokodemoTCP`/`TestDokodemoUDP`. `conformance.yml`, `bench.yml` and `parity.yml` therefore stay unchanged, and the Linux kernel behaviour is the shared door's CI-only arm.
 - **FreeBSD is not a CI target.** The `IP_BINDANY` and `/dev/pf` arms compile only on a FreeBSD host; no workflow builds that target.
 
-## Pins
+## Time
 
-| what | where |
-| --- | --- |
-| sing-box's redirect and tproxy inbounds | `upstream/sing-box/protocol/redirect/redirect.go`, `tproxy.go` |
-| their options and network default | `upstream/sing-box/option/redir.go`, `option/types.go` |
-| xray's freedom override and udp source rewrite | `upstream/xray-core/proxy/freedom/freedom.go`, `infra/conf/freedom.go` |
-| xray's tproxy listener arming | `upstream/xray-core/transport/internet/sockopt_linux.go` |
-| the compact transparent socket layer | `upstream/zeronet/crates/zero-net/src/transparent.rs` |
-
-## CI scope
-
-What a change here owes, read by `scripts/ci-scope.py`; see [`docs/ci-scope.md`](../ci-scope.md).
+**Not measured yet.** Durations come from CI runners (`bench.yml`, `parity.yml`); no CI artefact has been read. `scripts/lib-matrix.sh` carries no redirect or tproxy cell, so the workflows gate nothing here, and a local dial would measure a tunnel rather than this code.
 
 <!-- scope:begin -->
 - paths: -

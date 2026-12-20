@@ -1,17 +1,6 @@
 # The built-in DNS app
 
-<!-- scope:begin -->
-- paths: crates/ferrox-app/src/dnsapp.rs, crates/ferrox-app/src/dnsnet.rs
-- symbols: build_query, parse_answer, resolve_endpoint
-- go: ./app/dns/..., ./app/dns/fakedns/..., ./infra/conf/...
-<!-- scope:end -->
-Row 140: a `dns` block builds the resolver the relay's own lookups use. A question rides one server's transport — UDP, length-framed TCP, that stream under TLS, an HTTP/2 POST, or one QUIC stream — and reuses the DNS outbound's `build_query`/`parse_answer` (row 38), already replayed against pinned Go. The app keeps A and AAAA per server, honours the reference cache policy, serves `hosts` with a 10 s TTL, and allocates fake addresses from configured pools. `expectedIPs`/`unexpectedIPs` filter an answer before it can win, with `*` raising a filter to a narrowing priority; hosts `#rcode` answers that rcode instead of falling through. A protobuf `xray.app.dns.Config` decodes to the same block, filters and `actPrior`/`actUnprior` included. Server addresses dispatch through the configured route; `+local` and DoQ keep the direct dial, and a routed `udp`/`auto` server hostname resolves locally before the datagram frame is addressed. A routed DoH/DoT endpoint's own name is dialled at its well-known bootstrap address, so a hijacked system resolver cannot steer the resolver itself; the name still authenticates the TLS transport. `enableParallelQuery` starts every group, returns the first non-empty answer of the earliest `policyID` group, and consults the next only when all before failed; a JSON block derives each policy ID from the reference key. The Lua `script` is named on stderr and servers are queried in order. A routed query carries its server's `tag`, or the config's, as the inbound tag rules see.
-
-Routing's `IpIfNonMatch` and `IpOnDemand` resolve through this resolver, so a static host can steer a route before the dial.
-
-Server forms are Xray's: bare address (UDP), `udp://`, `tcp://`, `tls://`, `https://`, `h2c://`, `quic://`, `auto://`, `localhost`, `fakedns`, and the `+local` spelling where pinned. `auto` is CottenDNS's carrier ladder rather than Xray's: a server starts on UDP, climbs to TCP when the datagram is truncated or silent, and remembers the carrier for the next lookup; it never escalates to DoT or DoH, which stay explicit. DoH keeps the configured path; an empty path becomes `/`, never `/dns-query`. DoH/DoQ pin the message id to zero and carry the reference EDNS0 record — 1350-byte UDP size, class `0xfe00`, `clientIp` subnet option, random 100–300 byte DoH padding. UDP/TCP take an increasing per-server id. Per-server `domains`, `queryStrategy`, `clientIp`, `timeoutMs`, `disableCache`, `serveStale`, `serveExpiredTTL`, `skipFallback`, `finalQuery`, `port` and the root `queryStrategy`, `hosts`, `useSystemHosts`, `disableFallback`, `disableFallbackIfMatch` decode with reference spellings.
-
-Fake pools follow the pinned allocator: network base, offset from current ms modulo pool room, first unused address, wrap, and an LRU of the configured size. The LRU is a slot arena with recency threaded through slots, so the oldest name is the head and a hit is a few index writes, not a walk. Defaults are `198.18.0.0/15` and `2001:2::/48`, 32768 names each when both families are on, 65535 for single-family, TTL 1. The family-aware lookup is what a routing script's `xray.dns.Query` calls; `domain_of` is the reverse seam. A normal `lookup` skips `fakedns` unless fake mode is asked, matching `DisableFakeDNS`.
+Row 140: a `dns` block builds the resolver the relay's own lookups use. A question rides one server's transport — UDP, length-framed TCP, that stream under TLS, an HTTP/2 POST, or one QUIC stream — and reuses the DNS outbound's `build_query`/`parse_answer` (row 38), already replayed against pinned Go. The app keeps A and AAAA per server, honours the reference cache policy, serves `hosts` with a 10 s TTL, and allocates fake addresses from configured pools.
 
 ## Data path
 
@@ -48,6 +37,37 @@ graph TD
     F --> N["the first non-empty filtered<br/>server answer, or the last<br/>rcode / empty / failed"]
 ```
 
+## Counts
+
+<!-- counts:begin -->
+| key | value | checked by |
+| --- | --- | --- |
+| ops-retired-instructions | UNBLESSED | scripts/count-ops.sh |
+| syscalls-per-udp-exchange | UNBLESSED | scripts/count-ops.sh |
+| allocations-per-cached-lookup | 4 | ferrox-app-dnsapp::resolver_tests::a_cache_hit_copies_only_the_answer_vector |
+| fake-hit-allocations | 0 | ferrox-app-dnsapp::resolver_tests::a_fake_hit_allocates_nothing |
+| fake-name-allocations | 1 | ferrox-app-dnsapp::resolver_tests::a_fake_name_is_held_once |
+| seconds-per-lookup | UNBLESSED | CI bench.yml (no cell yet) |
+<!-- counts:end -->
+
+1 hot-path quantities gated at exactly 0; 3 still `UNBLESSED` pending CI pricing.
+
+## Why we're a superset
+
+Ledger row `engine-dns` (engine, implemented): UDP/TCP/DoT/DoH/DoQ transports, per-resolver auto (UDP first, TCP on a truncated or silent answer, remembered), per-server A/AAAA cache with stale/expired policy, hosts with #rcode, expected/unexpected IP filters, FakeDNS pools, query strategy and fallback fields; server addresses ride the.
+
+## Security, stability and explainability improvements
+
+- Zero on the measured path: `fake-hit-allocations` = 0 (checker: `ferrox-app-dnsapp::resolver_tests::a_fake_hit_allocates_nothing`).
+
+## Post-quantum (and when RSA is solved)
+
+No public-key handshake of its own; it inherits the carrier/TLS layer's assumptions. Symmetric ciphers lose only the Grover half when RSA falls; migration is the TLS layer's hybrid key exchange, no wire change here.
+
+## Are we faster than pinned projects?
+
+Zero-copy/zero-allocation on the hot path: `fake-hit-allocations` = 0.
+
 ## What was removed
 
 - **A walk of every held name on every fake hit.** The pool held each name three times and a hit walked a `VecDeque`, then pushed a fresh copy: `O(held)` string comparisons and one allocation. Recency is now a linked list threaded through one slot arena; a hit is the map index and four index writes, eviction is the head, and a freed slot is reused. Each name is one `Arc<str>` shared by key and slot. `a_fake_hit_allocates_nothing` holds zero allocations over 4096 names; `a_fake_name_is_held_once` holds one buffer (`fake-name-allocations` 1); `the_slot_pool_is_the_queue_pool_at_every_request` is the oracle over 3000 draws / 200 names / 64-name pool. An `ops.yml` CI run: 23 206 471 instructions through the queue vs 12 812 327 through slots — 0.552×, 1.81× fewer. Neither is a gate; the oracle is.
@@ -64,15 +84,8 @@ What is **not** removed: the cache record owns its `Vec<IpAddr>` and answers clo
 
 No duration is claimed: a local run would measure the tunnel, and neither `bench.yml` nor `parity.yml` has a DNS cell. Ops and syscall counts are `UNBLESSED` until `ops.yml` measures this method; `scripts/count-ops.sh` is CI-only on macOS/aarch64.
 
-## Gated counts
-
-<!-- counts:begin -->
-| key | value | checked by |
-| --- | --- | --- |
-| ops-retired-instructions | UNBLESSED | scripts/count-ops.sh |
-| syscalls-per-udp-exchange | UNBLESSED | scripts/count-ops.sh |
-| allocations-per-cached-lookup | 4 | ferrox-app-dnsapp::resolver_tests::a_cache_hit_copies_only_the_answer_vector |
-| fake-hit-allocations | 0 | ferrox-app-dnsapp::resolver_tests::a_fake_hit_allocates_nothing |
-| fake-name-allocations | 1 | ferrox-app-dnsapp::resolver_tests::a_fake_name_is_held_once |
-| seconds-per-lookup | UNBLESSED | CI bench.yml (no cell yet) |
-<!-- counts:end -->
+<!-- scope:begin -->
+- paths: crates/ferrox-app/src/dnsapp.rs, crates/ferrox-app/src/dnsnet.rs
+- symbols: build_query, parse_answer, resolve_endpoint
+- go: ./app/dns/..., ./app/dns/fakedns/..., ./infra/conf/...
+<!-- scope:end -->

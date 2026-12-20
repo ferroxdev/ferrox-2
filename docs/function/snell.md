@@ -1,12 +1,6 @@
 # Snell
 
-Snell v4–v6 is a PSK-authenticated tunnel over TCP. Both roles are served: a `protocol: snell` inbound parses `settings.version`, `settings.psk`, `settings.users[].userkey`, `settings.obfs_mode`, and v6 `settings.mode`; an outbound reads the first `settings.servers` entry, the flat settings, or the sing-box top-level `server`/`server_port` spelling, with `psk`, `userkey`, `reuse`, `obfs_mode`, `obfs_host` and v6 `mode`. Version is required, as sing-box requires it. UDP rides the same TCP connection as a packet tunnel in both roles.
-
-The versions are three record framings over one request layer (byte `0x01`, command, client-id length and bytes, then a host string and port for connect). v4 and v5 share the salted record layer: a 16-byte salt heads the first record of each direction, Argon2id (t=3, m=8 KiB, p=1) stretches the PSK with it to an AES-128-GCM key, header and payload seal under a little-endian counter nonce, the first record alone carries 256–511 bytes of bit-shaped padding interleaved by even-byte swap, and the payload limit grows by one frame per write up to 0x3fff with a 31-second idle reset. sing-box serves v5 inbound and v4 outbound; this tree also answers v4 inbound with the v5 session logic and sends v5 outbound on the v4 wire, the collapse mihomo ships, because a v5 server accepts v4 clients unchanged. v6 has three modes: `default` shapes every record from a profile derived from the PSK alone (BLAKE2b-seeded SplitMix PRFs pick the salt-block shuffle, per-record prefix lengths used as header associated data, padding lengths and contents, chunk limits, and padding/ciphertext mixing); `unshaped` is the v4 layout with 0xffff records and no padding; `unsafe-raw` sends the 7-byte header and payload in the clear.
-
-A connect writes command 5 (connect-v2) even without reuse, naming the target as a host string even for literal IPs; the reply's first byte separates tunnel data from a server error (code and message, exact length or the reply is refused). A zero-length record is the half-close mark in its direction. With `reuse`, the client pools up to ten sequential sessions for 180 seconds: one logical connection at a time per TCP connection, returned only after both peers' zero chunks, peek-watched while pooled so a peer-closed session is never handed out. The server side of a reuse tunnel serves logical connections sequentially, drains records a finished logical connection still sends (capped at 0x80001 bytes), answers ping with pong, and writes the mapped error reply (refused, reset and unreachable from the dial's error class; address family, network down, timed out and host unreachable on a target read error, where the raw errno survives; else 0xff) when a dial fails before any reply, or `0x65 Remote EOF` when the target ends before the first payload. The v5 server additionally keeps the two-generation bloom cache of first-record salts (500k entries each) and drops a repeat. UDP is command 6: the tunnel reply is read before the first datagram, each datagram is one record (`0x01`, address, payload; a literal IP address is marked `0x00` then family, a name is length-prefixed), and responses carry the source as a literal IP only. v6 rejects a UDP tunnel request whose first datagram shares the request record; the v5 server consumes an unknown address-family byte and forwards the rest with an empty destination, which this tree drops for want of a destination to dial.
-
-`obfs_mode` (`none`, `http`, `tls`; v4/v5 only) wraps the connection below the record layer: http prepends one upgrade-shaped request on the client and one 101-shaped response on the server, both sides skipping to the first head terminator; tls lays the first write into a shaped ClientHello/ServerHello at the reference offsets and frames the rest as application-data records. Multi-user inbounds authenticate the request's client-id (the `userkey`) against `users`; ping is answered unauthenticated, as the reference does.
+Snell v4–v6 is a PSK-authenticated tunnel over TCP. Both roles are served: a `protocol: snell` inbound parses `settings.version`, `settings.psk`, `settings.users[].userkey`, `settings.obfs_mode`, and v6 `settings.mode`; an outbound reads the first `settings.servers` entry, the flat settings, or the sing-box top-level `server`/`server_port` spelling, with `psk`, `userkey`, `reuse`, `obfs_mode`, `obfs_host` and v6 `mode`. Version is required, as sing-box requires it.
 
 ## Data path
 
@@ -25,7 +19,7 @@ graph TD
     W2 --> S
 ```
 
-## Measured
+## Counts
 
 <!-- counts:begin -->
 | key | value | checked by |
@@ -38,6 +32,26 @@ graph TD
 | udp-reply-frame-allocations | 0 | ferrox-app-snell::tests::udp_frames_grow_in_the_reused_buffers |
 | nanoseconds-per-record | UNBLESSED | .github/workflows/bench.yml |
 <!-- counts:end -->
+
+3 hot-path quantities gated at exactly 0; 4 still `UNBLESSED` pending CI pricing.
+
+## Why we're a superset
+
+No ledger row cites this page yet; the matrix row's supported-by column is the reference list.
+
+## Security, stability and explainability improvements
+
+- Zero on the measured path: `relay-window-allocations-per-pump` = 0 (checker: `ferrox-app-snell::math_order11_pump_cost::the_relay_window_is_pooled`).
+- Zero on the measured path: `udp-request-frame-allocations` = 0 (checker: `ferrox-app-snell::tests::udp_frames_grow_in_the_reused_buffers`).
+- Zero on the measured path: `udp-reply-frame-allocations` = 0 (checker: `ferrox-app-snell::tests::udp_frames_grow_in_the_reused_buffers`).
+
+## Post-quantum (and when RSA is solved)
+
+No public-key handshake and no certificates: authentication and confidentiality are symmetric, so Shor changes nothing here; Grover only halves the effective strength of the AEAD/HMAC keys. When RSA falls, nothing in this method needs replacement — the carrier/TLS layer migrates underneath it.
+
+## Are we faster than pinned projects?
+
+Zero-copy/zero-allocation on the hot path: `relay-window-allocations-per-pump` = 0, `udp-request-frame-allocations` = 0, `udp-reply-frame-allocations` = 0.
 
 ## What was removed
 

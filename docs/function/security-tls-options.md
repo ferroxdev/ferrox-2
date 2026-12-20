@@ -1,10 +1,6 @@
 # TLS options
 
-`tlsSettings.minVersion` and `maxVersion` are one protocol window on both roles. A dial applies the window to every client lane: the stock rustls builder, the shaped hello (its `supported_versions` list, its TLS 1.3 suites, its hybrid group and its key share), and the legacy BoringSSL context. A listener applies the same window to the rustls, BoringSSL and shaped TLS 1.2 lanes. xray clamps Go's versions onto what the backend carries: a floor below 1.2 starts at 1.2 and a ceiling above 1.3 stops at 1.3, and a window with no supported version is refused rather than widened. ECH is TLS 1.3 only, so a client maximum below 1.3 refuses the dial instead of silently ignoring the cap.
-
-`tlsSettings.curvePreferences` is one group list on both roles. A dial offers it on the stock rustls provider, the shaped hello and the legacy BoringSSL context; a listener orders the rustls provider, the BoringSSL context and the shaped TLS 1.2 pick. A name the reference knows but this build cannot carry warns and drops, and a list that leaves nothing keeps the backend's stock order. The shaped TLS 1.2 listener carries X25519, P-256 and P-384 only; P-521 is reachable on the BoringSSL lane.
-
-`pinnedPeerCertSha256`, `rejectUnknownSni` and `masterKeyLog` are read on the same block and are documented by their own pages. `useSystemCA`'s base-pool choice is not carried: `disableSystemRoot` still decides whether the system roots join the named ones.
+`tlsSettings.minVersion` and `maxVersion` are one protocol window on both roles. A dial applies the window to every client lane: the stock rustls builder, the shaped hello (its `supported_versions` list, its TLS 1.3 suites, its hybrid group and its key share), and the legacy BoringSSL context.
 
 ## Data path
 
@@ -27,7 +23,7 @@ graph TD
     L --> W
 ```
 
-## Measured
+## Counts
 
 <!-- counts:begin -->
 | key | value | checked by |
@@ -42,15 +38,23 @@ graph TD
 | server-curve-lists-picked-by-the-shaped-lane | 1 | ferrox-core-tls::shaped::server::tests::a_configured_server_curve_is_the_one_the_listener_picks |
 <!-- counts:end -->
 
-The shaped-hello witness builds a Chrome preset under a 1.2 ceiling and reads the wire: the version body ends at 1.2, no key share rides, the hybrid group leaves and no TLS 1.3 suite remains. The stock witness refuses a TLS 1.3 listener from a client capped at 1.2. The two curve witnesses read the rustls provider order and the shaped listener's pick. Config parsing is witnessed by `ferrox-app::config::tests::inbound_tls_identity_reads_the_version_bounds_and_suites` and `ferrox-app::config::tests::outbound_tls_reads_the_client_version_bounds`.
+4 still `UNBLESSED` pending CI pricing.
 
-## Ops
+## Why we're a superset
 
-The window and the group list are setup inputs, not per-record work: they are read once per config and baked into the built context or hello. No probe isolates them, so the retired-instruction row stays `UNBLESSED` until `scripts/count-ops.sh` has a call frame to price. This host is macOS/aarch64, where valgrind has no build, so the exact-count gate in `./scripts/check.sh` is CI-only for these rows.
+Ledger row `security-tls-options` (security, implemented): min/max version, curves, cipher suites, masterKeyLog, pinnedPeerCertSha256 and rejectUnknownSni on both roles; client bounds reach stock, shaped and legacy dials; server curves reach rustls, BoringSSL and the shaped listener; enableSessionResumption read but the shaped hello keeps no ticket.
 
-## Time
+## Security, stability and explainability improvements
 
-No matrix cell isolates these fields: the bench cells time a relay after the handshake, and a window or group list changes which handshake is offered, not the per-byte path. No duration is quoted here.
+- Counts above are the stability gate: every bound the wire carries is a checked row, and unmeasured quantities stay `UNBLESSED` instead of being quoted.
+
+## Post-quantum (and when RSA is solved)
+
+The handshake is TLS 1.3: X25519 key exchange and any RSA/ECDSA certificates fall to Shor, so recorded handshakes must be treated as forgeable by a future quantum adversary. AEAD session keys lose only the Grover half. Migration is a hybrid ML-KEM key exchange in the TLS layer; this method's wire does not change.
+
+## Are we faster than pinned projects?
+
+Not yet priced against a pinned comparator in CI; the counts above are the gate, and unmeasured cells stay `UNBLESSED`.
 
 ## What we removed
 
@@ -60,20 +64,9 @@ No matrix cell isolates these fields: the bench cells time a relay after the han
 
 What was **not** removed: P-521 remains unreachable on the rustls and shaped lanes because neither carries the group, and `useSystemCA`'s base-pool choice is still not read. A shaped ECH dial with a ceiling below 1.3 is refused, because the reference's ECH path is TLS 1.3 only.
 
-Against xray-core, sing-box and ZeroNet no removal is claimed: each exposes the same version and curve fields through its own TLS library, and the changes here are this tree's dispatch between its own lanes rather than a cheaper shape of theirs.
+## Time
 
-## Pins
-
-| what | where |
-| --- | --- |
-| version and curve parsing, both roles | `upstream/xray-core/transport/internet/tls/config.go` |
-| JSON fields and `useSystemCA` | `upstream/xray-core/infra/conf/transport_security.go` |
-| BoringSSL curve names | `~/.cargo/registry/src/*/boring-5.4.0/src/ssl/mod.rs` |
-| rustls provider ordering | `~/.cargo/registry/src/*/rustls-0.23.46/src/crypto/mod.rs` |
-
-## CI scope
-
-What a change here owes, read by `scripts/ci-scope.py`; see [`docs/ci-scope.md`](../ci-scope.md).
+No matrix cell isolates these fields: the bench cells time a relay after the handshake, and a window or group list changes which handshake is offered, not the per-byte path. No duration is quoted here.
 
 <!-- scope:begin -->
 - paths: -

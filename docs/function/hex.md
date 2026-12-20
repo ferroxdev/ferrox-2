@@ -1,6 +1,6 @@
 # Hex
 
-One pair table and one value table replace the per-nibble char push and the four-arm range match every hex reader in the tree carried separately. `realm`, `foxy::account`, `psiphon_dns`, `httpheader`, `masque`, `trojan` and `hysteria` call this module, so a rendezvous nonce, a header field and a config key pay the same two loads a byte. The wide path goes further where the host answers: decode reads thirty-two ASCII octets as one SSSE3 block into sixteen bytes, and encode writes sixty-four lowercase octets per AVX2 block. A shorter tail, or a CPU without the feature, keeps the table path and the same bytes.
+One pair table and one value table replace the per-nibble char push and the four-arm range match every hex reader in the tree carried separately. `realm`, `foxy::account`, `psiphon_dns`, `httpheader`, `masque`, `trojan` and `hysteria` call this module, so a rendezvous nonce, a header field and a config key pay the same two loads a byte.
 
 ## Data path
 
@@ -15,6 +15,8 @@ graph TD
     G --> H
 ```
 
+## Counts
+
 <!-- counts:begin -->
 | key | value | checked by |
 | --- | --- | --- |
@@ -23,6 +25,24 @@ graph TD
 | staging-copies-per-byte | UNBLESSED | not measured |
 | seconds-per-encode | UNBLESSED | .github/workflows/bench.yml |
 <!-- counts:end -->
+
+4 still `UNBLESSED` pending CI pricing.
+
+## Why we're a superset
+
+Ledger row `hex` (engine, implemented): one pair table and one value table for every hex reader in the tree, so realm, foxy::account, psiphon_dns, httpheader, masque, trojan and hysteria pay the same two loads a byte; encode_into and decode_into are gated by hex::tests::the_tables_agree_with_the_range_match_at_every_octet, which walks.
+
+## Security, stability and explainability improvements
+
+- Counts above are the stability gate: every bound the wire carries is a checked row, and unmeasured quantities stay `UNBLESSED` instead of being quoted.
+
+## Post-quantum (and when RSA is solved)
+
+No public-key handshake and no certificates: authentication and confidentiality are symmetric, so Shor changes nothing here; Grover only halves the effective strength of the AEAD/HMAC keys. When RSA falls, nothing in this method needs replacement — the carrier/TLS layer migrates underneath it.
+
+## Are we faster than pinned projects?
+
+CI-priced ratios on record: 2.68, 4.78, 5.78 (see Time).
 
 ## Time
 

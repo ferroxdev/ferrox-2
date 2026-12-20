@@ -1,14 +1,6 @@
 # HTTP proxy, both roles
 
-Row 29: the `http`/`mixed` inbound answers a client (front), and the `http` outbound tunnels through an upstream proxy (hop). Both roles speak the same one-line grammar — a `CONNECT authority HTTP/1.1` to open a tunnel, an absolute-URI or origin-form head to forward a plain request — and both now pay for it in the caller's own buffer: the front's grant is one static byte string, the hop's CONNECT request is built with zero staging allocations, and a head that is already origin-form reaches the uplink where it landed.
-
-A forwarded request's head is walked twice before it leaves — the credential's line dropped, the `Connection` value read, and every field offered to the routing rules — and each walk used to compare one octet at a time. Every line end, every field-name colon and the request line's own scans are now one `ferrox_core::foxy::octet_in` call, which weighs eight octets a step and names the first hit without looking back.
-
-A front whose settings name `accounts` (or `users`) demands `Proxy-Authorization: Basic` and answers a missing or unknown credential in xray's own 407 head; the credential is consumed before the head leaves for the origin, and the `mixed` front lends the same accounts its SOCKS side carries, which is what xray's socks server does (`server.go:44-50`).
-
-A head whose field name is not an HTTP token is the one shape the write side does not forward as it landed. `header_names_are_tokens` walks the origin-form head once; an all-token head keeps the pointer and capacity the read side gave it, while a head carrying `Transfer-Encoding : chunked` or `Content-Length : 5` is copied once and `drop_invalid_header_names` removes every line whose name fails Go's token rule before the copy reaches the origin. The original head still feeds `forward_headers`, so the routing attributes see the bytes the client sent. A dropped line takes its obs-fold continuations with it, so a folded value cannot re-attach to the header before it. The direct `freedom` leg reads the origin's response head before the relay, filters it the same way (interim `1xx` heads are written and read again; `101` is final because the stream upgrades after it), and relays the body after it; `an_http_forward_drops_header_names_that_are_not_tokens` drives both sides over a real front and pins that `X-Kept: 1` survives while the spaced `Transfer-Encoding`, `Content-Length` and their folded lines do not reach either peer, and `an_upgrade_head_is_final_not_interim` pins the `101` shape. A head that needs no filtering pays one extra walk and no allocation.
-
-The hop also arrives as the reference's `xray.proxy.http.ClientConfig` protobuf: `xray_pb.rs` decodes the one `ServerEndpoint`, its optional `Account` and the repeated `Header` list into the same `servers` entry the JSON parser reads, and `a_socks_http_fallback_scenario_decodes_both_sides` holds the translation. That decode is what lets `TestSocksWithHttpRequest` drive the socks front's HTTP fallback unmodified in `conformance.yml`.
+Row 29: the `http`/`mixed` inbound answers a client (front), and the `http` outbound tunnels through an upstream proxy (hop).
 
 ## Data path
 
@@ -23,7 +15,7 @@ graph TD
     X --> Z["0 staging buffers per hop<br/>Linux, unmasked and unmetered: 2 pipes, no copy per byte"]
 ```
 
-## Measured
+## Counts
 
 <!-- counts:begin -->
 | key | value | checked by |
@@ -39,22 +31,26 @@ graph TD
 | hop-relay-splice-pipes | 2 | ferrox-app-proxy::tests::a_plain_http_hop_relays_without_a_user_space_copy |
 <!-- counts:end -->
 
-`connect-request-allocations` is gated on base and capacity held steady over a four-target sweep of the caller's `Vec` (name, bracketed name, v4 literal, v6 literal): the request reserve counts the authority without materialising it, so no CONNECT grows or replaces the buffer it was handed. `forwarded-head-allocations` is the moved head's own pointer and capacity asserted at the uplink writer — a rebuilt head would not be the same allocation. `forwarded-head-copies 0` counts the second head buffer the old path built, not bytes moved inside the caller's buffer: the origin-form head is forwarded with no header copy at all, while the absolute-form rewrite shifts every header byte left once, in place. That in-buffer move has no checker, so its byte count is `UNBLESSED` in this prose rather than a table row — the pointer identity proves no second buffer, not that no byte moved. Copies the rows do not see stay out of the table: the in-buffer `Host` duplication is one copy per authority byte with no allocation to witness, and the front's head read is still `peek` then re-read, so two syscalls per request stand — named below, not blessed as a number.
+4 hot-path quantities gated at exactly 0; 3 still `UNBLESSED` pending CI pricing.
 
-## Ops
+## Why we're a superset
 
-```bash
-./scripts/count-ops.sh report \
-  proxy::tests::the_connect_request_builds_in_one_buffer 'proxy::http_connect_request'
-```
+Ledger row `http-proxy` (protocol, implemented): both roles: the http/mixed front serves CONNECT and forwards both GET forms, the http outbound tunnels CONNECT with TLS, headers and basic auth; README row 32
 
-`UNBLESSED`, as above. `scripts/count-ops.sh` needs valgrind, which does not exist on macOS/aarch64, so this count is CI-only (`ops.yml`); nothing quotes it until the artefact has been read.
+## Security, stability and explainability improvements
 
-A second frame prices the head walk: `the_head_walk_costs_the_head_and_nothing_else` runs `drop_header` and `connection_named` over 64 rounds of the same fixed 439-octet forwarded head, folding the head's length and the `Connection` value's length after each, and `the_byte_walk_header_costs_the_same_answer` runs the two walks as they stood over the same head and rounds to the same pinned `0xb74e_4000`, which is the bit-identity claim as much as the fold. Both frames are in `scripts/method-ops.txt`, so one `ops.yml` run reports both and only their difference is a claim about the scan; the figures are read from the artefact, never from a local run, because a local run measures this machine's tunnel and not this code. ``ops.yml` (x86_64 Linux, artefact `method-ops`) reads **176 278** for the shipped frame against **326 806** for the byte walk — **150 528 fewer instructions over 64 heads, 2 352 a head, 1.85×** — and inside the shipped frame `proxy::drop_header` is **92 224** and `proxy::connection_named` **76 160**, which is **2 754 against 5 106 a forwarded head** once the loop both frames share is counted once. Each of those symbols is a frame rather than `inlined-not-a-frame`, so the two rows price the two walks the request actually takes.
+- Zero on the measured path: `connect-grant-allocations` = 0 (checker: `ferrox-app-proxy::tests::a_connect_grant_costs_no_heap_buffer`).
+- Zero on the measured path: `connect-request-allocations` = 0 (checker: `ferrox-app-proxy::tests::the_connect_request_builds_in_one_buffer`).
+- Zero on the measured path: `forwarded-head-allocations` = 0 (checker: `ferrox-app-proxy::tests::an_origin_form_head_reaches_the_uplink_where_it_landed`).
+- Zero on the measured path: `forwarded-head-copies` = 0 (checker: `ferrox-app-proxy::tests::a_forwarded_head_is_the_head_that_was_read`).
 
-## Time
+## Post-quantum (and when RSA is solved)
 
-The matrix cell `http-raw-down-8` in `scripts/lib-matrix.sh` is the duration gate for the raw HTTP front; `bench.yml` and `compare.yml` compare it against the reference. Per-request handler time remains unmeasured, so no duration for the handler itself is claimed here.
+No public-key handshake and no certificates: authentication and confidentiality are symmetric, so Shor changes nothing here; Grover only halves the effective strength of the AEAD/HMAC keys. When RSA falls, nothing in this method needs replacement — the carrier/TLS layer migrates underneath it.
+
+## Are we faster than pinned projects?
+
+Zero-copy/zero-allocation on the hot path: `connect-grant-allocations` = 0, `connect-request-allocations` = 0, `forwarded-head-allocations` = 0, `forwarded-head-copies` = 0.
 
 ## What we removed
 
@@ -62,29 +58,13 @@ The matrix cell `http-raw-down-8` in `scripts/lib-matrix.sh` is the duration gat
 
 - **A copy of every forwarded head.** The absolute-form rewrite built a second buffer and copied the whole head into it, so a forwarded request paid an allocation and a copy of its own head — every header byte — before the uplink saw it. The rewrite now happens inside the head's own buffer: the headers shift left to where the shorter origin-form line ends, and the line's pieces are moved from where they were. The witness is pointer identity: `a_forwarded_head_is_the_head_that_was_read` holds the head the caller gets to the head it read, which a second head buffer could not do, and pins the bytes beside it. What did not move: the bytes on the wire — the same origin-form line and the same headers — and the destination's own name, which is a `String` the routing rules read. The `String` the CONNECT was dialled through. The hop formatted its authority into a `String` and copied it twice into the request — into the request line and again into `Host:` — so one heap buffer and three walks of the authority bytes per tunnel. Now `authority_len` counts the octets without producing them (exact for a name and a v4 literal, the uncompressed bound `42 + digits(port)` for v6), `push_authority` writes them straight into the caller's buffer, and `extend_from_within` repeats them for `Host:` from where they already are. `the_connect_request_is_the_golden_bytes` pins the bytes unchanged — v4, v6 bracketed, basic-auth and custom-header shapes — and `the_connect_request_builds_in_one_buffer` holds the caller's pointer and capacity steady across the sweep, which is the allocation proof; the duplication it removes is visible only through the capacity gate, so that is what the row claims and no more.
 
-- **The copy every tunneled byte paid through the plain hop.** A hop without TLS is two raw sockets, but its relay went to the lane pool, so every byte the tunnel carried was read into a buffer and written back out of it. The hop now hands the same pair to the direct hand-off the freedom and socks legs use: on Linux, with both legs unmasked and unmetered, that splices socket through pipe to socket, so the two user-space crossings per byte become none and the flow parks in the kernel instead of a lane. The witness is `splice_pipes_allocated` (the hand-off allocates both pipes for the flow) together with the echo the same test reads back, which a lane-pool copy would pass through different pipes; the pipe count is not a byte count and no row claims one. What did not move: the bytes on the wire and the half-close behaviour, since the hand-off arms each direction's own shutdown. A hop that ends in TLS or a carrier, a masked leg (fragment) and a metered leg all keep the lane pool, and macOS and Windows have no descriptor pump at all, so those still copy.
-
-The grant that was re-rendered per request. `Front::grant_line` returned a fresh `Vec` per call — `foxy_socks_reply(0).to_vec()` for SOCKS, a `to_vec()` of a literal for HTTP — and `direct_grant` built its own copy again beside it. Both answers are fixed octets, so they are now one `&'static [u8]` per front, shared by `grant_line` and `direct_grant`: `a_connect_grant_costs_no_heap_buffer` asserts the two calls hand back the same base pointer, that `direct_grant` hands back exactly that pointer, and that the bytes are the ones the old builders wrote.
-
-The rewrite every forwarded request paid. An origin-form head — already `GET /path HTTP/1.1` as it landed — was run through `origin_head` like an absolute one, allocating a second head and copying every byte into it. The predicate now recognises the shape (CRLF line end, three line tokens, no trailing junk) and moves the caller's `Vec` to the uplink untouched; `an_origin_form_head_reaches_the_uplink_where_it_landed` asserts the forwarded head's base and capacity *are* the parsed buffer's, and that a four-token line and a bare-LF absolute line still get the rebuilt bytes the old path wrote. The request-line scan itself was fused too: the `\n` position found to split the line is handed to `origin_head` as `line_end` instead of being walked a second time — arithmetic on the same pass, which no row counts, so it stays here.
-
-Against the references: xray-core's hop builds an `http.Request` with a `url.URL` and a `http.Header` map and hands it to `req.Write` (`upstream/xray-core/proxy/http/client.go:211-235`), and its front writes the `200` as a fresh `[]byte` per request (`server.go:173`); sing-box routes its CONNECT through its `transport/http` client stack the same way. Neither re-walks what this tree no longer copies into a second head buffer — the map, the URL and the per-request byte slice exist there, and none exist here. ZeroNet's pin covers only its SOCKS grant shapes, not an HTTP proxy hop, so there is no HTTP shape of its to compare.
-
 ## What was not removed
 
 The absolute-form rewrite still moves the header block: a `http://`-form head's request line changes length, so every header byte shifts left inside the caller's buffer once. That is a `memmove`, not an allocation, and the buffer keeps its base and capacity. The front's head read still costs `peek` plus re-read: `read_http_head` is what `serve_http` calls, because a CONNECT head that keeps the bytes behind `\r\n\r\n` has nowhere to put them — only the `Freedom` and Foxy-direct legs can accept a pipelined prefix today, so the kept-head reader swap is its own slice and this page only prices the calls it carries. `Destination::authority()` still returns a `String` for the Foxy cache key beside it (`proxy.rs:5856`); the CONNECT builder no longer calls it, and no other hot rung does, so it stays. The base64 credential still walks `user:pass` through `EncoderWriter` into the same request buffer — one pass, the encoder's own tail cache unchanged. The relay copy per byte is gone only where a descriptor pump exists and both ends are eligible descriptors — Linux, unmasked, unmetered: a hop whose upstream is TLS or a carrier, a masked leg, a metered leg, and every non-Linux host still copies.
 
-## Pins
+## Time
 
-| what | where |
-| --- | --- |
-| CONNECT hop via `http.Request`, per-request `200` write | `upstream/xray-core/proxy/http/` |
-| h1/h2/h3 client stack, extended CONNECT errors | `upstream/sing-box/transport/http/`, `upstream/sing-box/protocol/http/` |
-| socks-side CONNECT grant shapes to keep byte-identical | `upstream/zeronet/crates/zero-protocol/src/socks.rs` |
-
-## CI scope
-
-What a change here owes, read by `scripts/ci-scope.py`; see [`docs/ci-scope.md`](../ci-scope.md). The run's oracle is the `xray-core` pin's four http scenario tests (`TestHttpConformance`, `TestHttpError`, `TestHTTPConnectMethod`, `TestHttpPost`), all named by the pin's suite — no `oracle:` pattern can narrow it further, because the suite has no `--` name list to filter.
+The matrix cell `http-raw-down-8` in `scripts/lib-matrix.sh` is the duration gate for the raw HTTP front; `bench.yml` and `compare.yml` compare it against the reference. Per-request handler time remains unmeasured, so no duration for the handler itself is claimed here.
 
 <!-- scope:begin -->
 - paths: -

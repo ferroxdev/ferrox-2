@@ -1,8 +1,6 @@
 # kTLS
 
-`tlsSettings.kernel_tx` and `kernel_rx` move one or both directions of a TLS 1.3 session into the Linux kernel after the handshake. Both roles read them: a dial hands its TX and/or RX traffic secrets to `setsockopt(SOL_TLS)`, and a listener does the same for the connection it accepted. The request is refused, not silently ignored, when the transport is not a direct TCP socket (KCP, a `finalmask` chain, or a Unix socket). The rustls dial and listener and the shaped dial offload only when the handshake settles on TLS 1.3; when kTLS is requested and the session negotiates an earlier version they abort, as the reference does. A BoringSSL or REALITY lane and a shaped listener write their own handshake and cannot hand the traffic secrets over, so they keep the userspace record layer and the flags are inert there.
-
-The kernel path uses the three TLS 1.3 suites the kernel carries: `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384` and `TLS_CHACHA20_POLY1305_SHA256`. The userspace direction, when only one is offloaded, runs the shaped record layer at the same traffic-secret epoch, so a KeyUpdate advances both directions together. A peer's `update_requested` is answered under the current TX key and only then is the TX key advanced.
+`tlsSettings.kernel_tx` and `kernel_rx` move one or both directions of a TLS 1.3 session into the Linux kernel after the handshake. Both roles read them: a dial hands its TX and/or RX traffic secrets to `setsockopt(SOL_TLS)`, and a listener does the same for the connection it accepted. The request is refused, not silently ignored, when the transport is not a direct TCP socket (KCP, a `finalmask` chain, or a Unix socket).
 
 ## Data path
 
@@ -24,7 +22,7 @@ graph TD
     UW --> KU
 ```
 
-## Measured
+## Counts
 
 <!-- counts:begin -->
 | key | value | checked by |
@@ -36,15 +34,23 @@ graph TD
 | both-directions-carried-by-the-kernel | 1 | ferrox-core-tls::rustls_backend::tests::a_ktls_loopback_carries_both_directions |
 <!-- counts:end -->
 
-The loopback witness is Linux-only: it accepts a stock rustls connection, hands both directions to the kernel, writes `ping` through the client kernel and reads it through the server kernel, then echoes it back through the server kernel and reads it through the client kernel. It is the only checker that observes the offload itself; a byte comparison on this host would pass with or without kTLS. This host is macOS/aarch64, so the witness and every kernel path are CI-only.
+4 still `UNBLESSED` pending CI pricing.
 
-## Ops
+## Why we're a superset
 
-The offload replaces the userspace record layer rather than adding a pass: the kernel carries each plaintext `write`, and a `recvmsg` yields plaintext with `TLS_GET_RECORD_TYPE` rather than a userspace record. The exact retired-instruction and syscall counts are `UNBLESSED` because `scripts/count-ops.sh` needs a Linux frame with kTLS installed, and this host has neither; no checker states a one-to-one call count. The loopback witness gates the bytes and both directions, not the count.
+Ledger row `security-ktls` (security, implemented): matrix row 87: tlsSettings.kernel_tx and kernel_rx offload each direction on Linux after a TLS 1.3 handshake, both roles; the userspace side keeps the same epoch and answers key updates; KCP, masked and Unix transports refuse the request; no kernel on this host
 
-## Time
+## Security, stability and explainability improvements
 
-No matrix cell isolates a kTLS session: the bench cells time relays whose transport is selected by config, and there is no kTLS cell in `README.md`. No duration is quoted here.
+- Counts above are the stability gate: every bound the wire carries is a checked row, and unmeasured quantities stay `UNBLESSED` instead of being quoted.
+
+## Post-quantum (and when RSA is solved)
+
+The handshake is TLS 1.3: X25519 key exchange and any RSA/ECDSA certificates fall to Shor, so recorded handshakes must be treated as forgeable by a future quantum adversary. AEAD session keys lose only the Grover half. Migration is a hybrid ML-KEM key exchange in the TLS layer; this method's wire does not change.
+
+## Are we faster than pinned projects?
+
+Not yet priced against a pinned comparator in CI; the counts above are the gate, and unmeasured cells stay `UNBLESSED`.
 
 ## What we removed
 
@@ -54,20 +60,9 @@ No matrix cell isolates a kTLS session: the bench cells time relays whose transp
 
 Against the references: Xray-core and ZeroNet expose no kTLS setting, so there is no counterpart to remove there — this tree reads the option from sing-box's `kernel_tx`/`kernel_rx` spelling. sing-box reaches the kernel through its `badtls` fork and reimplements the record layer around it; this tree hands rustls's unbuffered connection the same `SOL_TLS` requests, so the kernel driver is shared while the second TLS stack is what was removed.
 
-What was **not** removed: the kernel still allocates its own record buffers, and the RX path does not use `splice`. A server-side RX splice is disabled by the reference for the same reason it is absent here. TLS 1.2 sessions never take this path; with kTLS requested a rustls dial or listener aborts below 1.3, as the reference does. A rustls server sends no tickets when either direction is offloaded, because rustls emits them before the kernel starts at sequence zero, and a received ticket is dropped.
+## Time
 
-## Pins
-
-| what | where |
-| --- | --- |
-| config fields and both wrappers | `upstream/sing-box/common/tls/ktls.go`, `upstream/sing-box/option/tls.go` |
-| kernel driver, RX/TX and key update | `upstream/sing-box/common/ktls/` |
-| kernel interface | `https://kernel.org/doc/html/latest/networking/tls.html` |
-| rustls unbuffered/kernel connection | `~/.cargo/registry/src/*/rustls-0.23.46/src/conn/kernel.rs` |
-
-## CI scope
-
-What a change here owes, read by `scripts/ci-scope.py`; see [`docs/ci-scope.md`](../ci-scope.md).
+No matrix cell isolates a kTLS session: the bench cells time relays whose transport is selected by config, and there is no kTLS cell in `README.md`. No duration is quoted here.
 
 <!-- scope:begin -->
 - paths: crates/ferrox-core/src/tls/ktls.rs

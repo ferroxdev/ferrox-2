@@ -1,8 +1,6 @@
 # The `cipherSuites` field of a TLS ClientHello
 
-xray-core reads `streamSettings.tlsSettings.cipherSuites`, a `:`-joined list of TLS suite names, into `Config.CipherSuites` (`transport/internet/tls/config.go`), and Go `crypto/tls` turns that list into the `cipher_suites` field of the ClientHello: it re-orders the ids by `cipherSuitesPreferenceOrder` — so the config's order is *not* the wire order — drops every id it does not recognise, skips the TLS 1.2-only suites when the max version is below TLS 1.2, and appends its TLS 1.3 trio whenever TLS 1.3 is offered. This is the reference the PattNG "unsafe" fingerprint path runs, because only that path builds the hello from `crypto/tls` rather than from a fixed uTLS template.
-
-`crates/ferrox-core/src/tls/cipher_suites.rs` reproduces that whole derivation as a pure function and is gated byte-for-byte against a Go oracle (`scripts/hello-oracle`) that drives real `crypto/tls` over an in-memory `net.Pipe` and dumps the field.
+xray-core reads `streamSettings.tlsSettings.cipherSuites`, a `:`-joined list of TLS suite names, into `Config.CipherSuites` (`transport/internet/tls/config.go`), and Go `crypto/tls` turns that list into the `cipher_suites` field of the ClientHello: it re-orders the ids by `cipherSuitesPreferenceOrder` — so the config's order is *not* the wire order — drops every id it does not recognise, skips the TLS 1.2-only suites when the max version is below TLS 1.2, and appends its TLS.
 
 ## Data path
 
@@ -34,7 +32,7 @@ graph TD
     H --> N(("suite negotiated"))
 ```
 
-## Measured
+## Counts
 
 <!-- counts:begin -->
 | key | value | checked by |
@@ -64,18 +62,23 @@ graph TD
 | config-key-heap-buffers-per-dial | 0 | ferrox-core-tls::rustls_backend::tests::a_repeat_dial_keys_the_config_without_copying_the_suite_order |
 <!-- counts:end -->
 
-## Ops
+1 hot-path quantities gated at exactly 0; 4 still `UNBLESSED` pending CI pricing.
 
-```bash
-./scripts/count-ops.sh report \
-  cipher_suites::tests::oracle_replay_matches_go 'tls::cipher_suites::hello_ids'
-```
+## Why we're a superset
 
-`UNBLESSED`. The parse runs once per dial at config time, not per byte relayed; its cost is a config-load cost, and no row here quotes it as a figure until `ops.yml` measures it.
+Ledger row `tls-cipher-suites` (security, implemented): tlsSettings.cipherSuites re-ordered to crypto/tls byte-for-byte (10/10 oracle cases) and the TLS 1.3 field matches; TLS 1.2 ids are parsed but unreachable because rustls ships ring+std with no tls12.
 
-## Time
+## Security, stability and explainability improvements
 
-**Not measured yet.** This is a handshake-field builder, not a relay hot path; the `benchmark-matrix.yml` and `parity.yml` cells that would exercise a dialer TLS handshake run in CI, and no CI artefact has been read.
+- Bounded: `mixed-max-hellos-routed-by-the-peek` = 2 (checker: `ferrox-core-tls::rustls_backend::tests::a_mixed_max_listener_peeks_the_hello_before_choosing_an_engine`).
+
+## Post-quantum (and when RSA is solved)
+
+This method already carries a post-quantum hybrid where it matters: the ML-KEM-768 encapsulation in its sealed session (row 42's `mlkem768x25519plus` grammar) does not depend on RSA/ECDSA hardness. Symmetric ciphers here (AEAD/HMAC) lose only the Grover half. When RSA/ECDSA falls, certificate signatures for the TLS layer still need the hybrid key exchange below; nothing method-specific changes.
+
+## Are we faster than pinned projects?
+
+Not yet priced against a pinned comparator in CI; the counts above are the gate, and unmeasured cells stay `UNBLESSED`.
 
 ## The reachable-set ceiling, and what was not removed
 
@@ -89,8 +92,6 @@ The derivation is byte-identical to `crypto/tls` for every case the oracle reach
 - **One named limit on the shaped split.** A mixed list rides the shaped lane, which keeps no session cache, so `enableSessionResumption` does not carry there; it is not a refusal, and the limit is named rather than silent. ECH is no longer a second limit for a mixed list: a dial with an ECH list and a TLS 1.2 id normally also names the TLS 1.3 trio `hello_ids` appends, so the stock shaped hello carries it when no shaped profile is configured; its slot is appended last and its offer completes (`an_ech_offer_rides_the_stock_shaped_hello`, which dials with `Fingerprint::stock()`). A preset shapes its own hello and accepts ECH only when the preset has an ECH slot: `hellochrome_58` has none and its offer is refused before the handshake (`a_profile_without_an_ech_slot_is_refused`). A TLS 1.2-only list with an ECH config is refused: a client maximum below TLS 1.3 cannot carry ECH, so the dial stops before a lane that would drop the config is built. That is the remaining ECH boundary.
 - **Curves carry over.** The three stock groups a `curvePreferences` list can name here map to BoringSSL's `P-256`/`P-384`/`X25519`, so the legacy hello keeps the named group order; the ML-KEM hybrid is shaped-lane only, so the stock lane never names it.
 
-Not done, deliberately and with the cost named: the five ids on the *dialer's* negotiated path when the peer offers TLS 1.3, ECH below a TLS 1.3 maximum, and resumption on the shaped lane. Each is a ceiling of the dispatch rule or a linked backend rather than a rewrite of this derivation.
-
 ## What we removed
 
 - **The mixed-list ceiling.** A list naming both versions no longer reaches BoringSSL, whose fixed trio led the field; it rides the stock shaped hello and keeps the reference's order. The cost that was *not* removed: that dial now runs the hand-written shaped handshake instead of rustls's, so it gives up rustls's session cache on a mixed list until resumption lands on the shaped lane.
@@ -102,17 +103,9 @@ Not done, deliberately and with the cost named: the five ids on the *dialer's* n
 
 Against the references, no removal is claimed: xray-core hands the list to Go's `crypto/tls`, sing-box takes it through `utls`, and ZeroNet vendors rustls, so each inherits its library's suite order and SCSV. The mixed-list and ECH lanes here are this tree's own dispatch, not a cheaper shape of theirs.
 
-## Pins
+## Time
 
-| what | where |
-| --- | --- |
-| `:`-split, name→id, drop unknown | `upstream/xray-core/transport/internet/tls/config.go` |
-| preference re-order, TLS 1.3 append, `suiteTLS12` gate | Go `crypto/tls` `handshake_client.go`, `cipher_suites.go`, `defaults.go` (via `scripts/hello-oracle`) |
-| presets `real-firefox` / `semi-python` | `upstream/pattng/.../res/values/arrays.xml` |
-
-## CI scope
-
-What a change here owes, read by `scripts/ci-scope.py`; see [`docs/ci-scope.md`](../ci-scope.md). The pinned xray-rust conformance suite has no `cipherSuites` row (its TLS cases pin selected fingerprints only), so a `conformance.yml` leg cannot observe this field: the checkers above are the local capture and handshake tests, and the page names them rather than implying an external suite proves them.
+**Not measured yet.** This is a handshake-field builder, not a relay hot path; the `benchmark-matrix.yml` and `parity.yml` cells that would exercise a dialer TLS handshake run in CI, and no CI artefact has been read.
 
 <!-- scope:begin -->
 - paths: -

@@ -1,8 +1,6 @@
 # ECH
 
-`tlsSettings.echConfigList` carries an ECH config list as raw base64 or as `name+udp://…` / `name+https://…/dns-query`, and one list feeds both client lanes: the stock rustls dial in `crates/ferrox-core/src/tls/rustls_backend.rs` and the shaped dial in `crates/ferrox-core/src/tls/shaped/client.rs`. `tlsSettings.echServerKeys` is the base64 `u16 key || u16 config` TLV a TLS listener answers through BoringSSL. A QUIC listener hands the same keys to quiche's BoringSSL context, and a QUIC dial offers the same list before its first packet, so this method carries both roles on both transports. `echSockopt` (also read as `echSocketSettings`) marks the socket that carries the ECH DNS query.
-
-The HPKE lane accepts X25519 with HKDF-SHA256 and AES-128-GCM, AES-256-GCM, or ChaCha20-Poly1305, so every suite an xray or sing-box key names is one this tree can answer. A bad config list fails the dial closed; a bad server key set refuses the inbound. A BoringSSL server that rejects an offer names its retry list, and the TLS stock dial repeats the TCP and TLS handshake once with that list. The shaped lane reports the same list to the same one-retry caller. That retry is a deliberate superset: Go's `SendAsRetry=false` leaves xray's rejected answer without a list, while every xray and sing-box client here can use one. A QUIC dial has no rejection retry: its list is set before the first packet, and a rejected handshake fails that dial. This is a setup path, not a per-record one.
+`tlsSettings.echConfigList` carries an ECH config list as raw base64 or as `name+udp://…` / `name+https://…/dns-query`, and one list feeds both client lanes: the stock rustls dial in `crates/ferrox-core/src/tls/rustls_backend.rs` and the shaped dial in `crates/ferrox-core/src/tls/shaped/client.rs`. `tlsSettings.echServerKeys` is the base64 `u16 key || u16 config` TLV a TLS listener answers through BoringSSL.
 
 ## Data path
 
@@ -20,7 +18,7 @@ graph TD
     S -->|QUIC rejected| X["that dial fails:<br/>no QUIC retry"]
 ```
 
-## Measured
+## Counts
 
 <!-- counts:begin -->
 | key | value | checked by |
@@ -45,22 +43,23 @@ graph TD
 | seal-plaintext-buffer-moves | 0 | ferrox-core-tls::hpke::tests::an_owned_seal_appends_where_the_plaintext_lay |
 <!-- counts:end -->
 
-The relay test (`vless_over_ech_tls_carries_an_echo`) is the stock lane: a VLESS flow over a TLS listener whose ECH key is the fixture's. The two retry tests drive that lane too, through the same `dial_tls_session` caller the shaped lane uses: the first offers a valid config the listener does not hold, takes the retry list it returns, then keeps the second session, records both ClientHellos and reads the outer name from each, so the first carries the stale list's own public name and the retry carries the public name the server's list names rather than the configured host. A second answer after the retry is the dial's last ask: `a_retry_is_the_dials_last_ask` counts the listener's accepts and proves the socket is never connected a third time, and the retry's own answer stands (a rejecting ECH server finishes under the outer name, so the count, not a client error, is the gate). The shaped lane's own cover is gated by `a_real_ech_offer_hides_the_inner_name_under_the_public_one`; a retry hands it a new list through the same `connect` call, whose `enable_ech` sets the outer name from that list, though no byte-level retry test drives the shaped hello yet. A QUIC rejection has no retry to test. The QUIC tests read `ech_accepted()` on both ends, and the fallback test proves a client without a list still reaches the lane. The shaped hello test gates the real offer's outer and inner names, not a GREASE cover.
+3 hot-path quantities gated at exactly 0; 3 still `UNBLESSED` pending CI pricing.
 
-## Ops
+## Why we're a superset
 
-```bash
-./scripts/count-ops.sh report \
-  tls::shaped::hello::tests::an_aes_256_only_config_seals_the_inner_hello \
-  'ferrox_core::tls::hpke::Context::seal_owned' \
-  'ferrox_core::tls::hpke::Context::open'
-```
+No ledger row cites this page yet; the matrix row's supported-by column is the reference list.
 
-The probe is the existing AES-256-only ECH hello test: one `enable_ech` seals the cover and one inner open decrypts it, under a fixed hello and fixed inner length. The rows price `Context::seal_owned` and `Context::open`, including call costs attributed to those frames, but exclude the HPKE context setup `Context::new` performs; the AEAD body is attributed to a separate frame in this binary's thin-LTO layout. `ops.yml` on this head reports `seal_owned` 14957, down from 15414 when the cover was sealed through a fresh ciphertext buffer, and `open` 15329, whose AES-GCM code is unchanged and whose frame moved 28 Ir with this offer's allocation shape: the cipher-list reserve takes two reallocations out of `enable_ech`, and the open's fallback allocation lands on a different allocator path. This host is macOS/aarch64, where valgrind has no build, so the exact-count gate in `./scripts/check.sh` is CI-only for the rows.
+## Security, stability and explainability improvements
 
-## Time
+- Bounded: `ech-retries-that-ask-at-most-twice` = 1 (checker: `ferrox-app-proxy::tests::a_retry_is_the_dials_last_ask`).
 
-No matrix cell isolates ECH: the bench cells time a relay after the handshake, and a TLS ECH dial does one extra TCP/TLS handshake only when the server rejects the offer. No duration is quoted here. The byte order is the gate: accepted offers keep xray's inner handshake, while a rejected TLS offer follows this tree's one-retry path with the list BoringSSL returns where xray's `SendAsRetry=false` sends none.
+## Post-quantum (and when RSA is solved)
+
+The handshake is TLS 1.3: X25519 key exchange and any RSA/ECDSA certificates fall to Shor, so recorded handshakes must be treated as forgeable by a future quantum adversary. AEAD session keys lose only the Grover half. Migration is a hybrid ML-KEM key exchange in the TLS layer; this method's wire does not change.
+
+## Are we faster than pinned projects?
+
+Not yet priced against a pinned comparator in CI; the counts above are the gate, and unmeasured cells stay `UNBLESSED`.
 
 ## What we removed
 
@@ -75,19 +74,9 @@ No matrix cell isolates ECH: the bench cells time a relay after the handshake, a
 
 What was **not** removed: the TLS retry costs one extra connection when a server rejects, and BoringSSL requires at least one retry config where Go/xray's `SendAsRetry=false` sends none. That list is kept on purpose: it lets a TLS xray or sing-box client recover without a second DNS query, so the rejected answer is a superset of xray's rather than a byte-for-byte copy, while an accepted offer is unchanged. QUIC pays no such extra connection because it has no rejection retry.
 
-## Pins
+## Time
 
-| what | where |
-| --- | --- |
-| ECH config list, DNS query, cache and `echServerKeys` TLV | `upstream/xray-core/transport/internet/tls/ech.go` |
-| retry-on-rejection client | `upstream/sing-box/common/tls/client.go` |
-| quiche's ECH setter | `upstream/quiche/quiche/src/lib.rs` |
-| BoringSSL retry-config rule | `~/.cargo/registry/src/*/boring-sys-5.4.0/deps/boringssl/ssl/encrypted_client_hello.cc` |
-| rustls rejection payload | `~/.cargo/registry/src/*/rustls-0.23.46/src/error.rs` |
-
-## CI scope
-
-What a change here owes, read by `scripts/ci-scope.py`; see [`docs/ci-scope.md`](../ci-scope.md).
+No matrix cell isolates ECH: the bench cells time a relay after the handshake, and a TLS ECH dial does one extra TCP/TLS handshake only when the server rejects the offer. No duration is quoted here. The byte order is the gate: accepted offers keep xray's inner handshake, while a rejected TLS offer follows this tree's one-retry path with the list BoringSSL returns where xray's `SendAsRetry=false` sends none.
 
 <!-- scope:begin -->
 - paths: crates/ferrox-app/src/ech_dns.rs, crates/ferrox-core/src/tls/ech.rs, crates/ferrox-core/src/tls/hpke.rs

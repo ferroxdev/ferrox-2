@@ -1,15 +1,6 @@
 # The health observatory
 
-<!-- scope:begin -->
-- paths: crates/ferrox-app/src/observatory.rs
-- symbols: probe_stream, tunnel_stream, observatory_settings, burst_observatory_settings, healthping_settings
-- scenarios: vless-raw, vmess-raw, trojan-raw, shadowsocks-raw
-<!-- scope:end -->
-Row 144's engine half: xray's `observatory`/`burstObservatory` probe the outbounds a balancer selects, and the strategy reads that history. This page is the probe loop and its published status; [`engine-router`](engine-router.md) is the rule scan that picks a balancer.
-
-Either app may be named top-level, as JSON or as protobuf `xray.app.observatory.Config`/`...burst.Config`, which decodes to the same keys. `observatory` is legacy: `subjectSelector` prefixes pick outbounds, `probeURL` defaults to `https://www.google.com/generate_204`, `probeInterval` to 10 s, and `enableConcurrency` probes all tags at once instead of sorted. The legacy probe is one HTTP `GET`; any response means alive, and header time is delay in ms. A burst sample follows `httpMethod` (default `HEAD`); a `GET` reads its body before the clock stops. Failure publishes `99999999`. `burstObservatory.pingConfig` is required in JSON; a protobuf app with none takes `destination` = Chromium connectivity URL, `interval` = 1 min (floor 10 s), `sampling` = 10, `timeout` = 5 s, `httpMethod` = `HEAD`; whitespace-only method sends `GET` but stops at the head. A failed sample is stored unless `connectivity` is set and that URL also fails, meaning the network is down.
-
-When both blocks exist the legacy app runs, as the reference's first-of-type lookup does; both parse first, so a malformed burst block is still a startup refusal. The burst history is a ring of `sampling` samples valid for twice the sampling window; a sample expires on read, failures count in `fail`, and `average`/`deviation` are reference integer nanoseconds. An outbound with no reading is unknown to the balancer, not dead.
+Row 144's engine half: xray's `observatory`/`burstObservatory` probe the outbounds a balancer selects, and the strategy reads that history. This page is the probe loop and its published status; `engine-router` is the rule scan that picks a balancer.
 
 ## Data path
 
@@ -28,6 +19,36 @@ graph TD
     P --> Q["Balancer::pick: leastPing / leastLoad / random / roundRobin"]
     Q --> O["one tagged outbound"]
 ```
+
+## Counts
+
+<!-- counts:begin -->
+| key | value | checked by |
+| --- | --- | --- |
+| ops-retired-instructions | UNBLESSED | scripts/count-ops.sh |
+| burst-ring-samples | 10 | ferrox-app-observatory::tests::a_burst_ring_holds_the_sampling_window_and_puts_without_allocating |
+| sample-allocations-per-put | 0 | ferrox-app-observatory::tests::a_burst_ring_holds_the_sampling_window_and_puts_without_allocating |
+| failed-legacy-delay-ms | 99999999 | ferrox-app-observatory::tests::a_failed_legacy_probe_keeps_the_reference_delay |
+| default-burst-samples | 10 | ferrox-app-observatory::tests::burst_settings_default_to_ten_samples_and_head |
+<!-- counts:end -->
+
+1 hot-path quantities gated at exactly 0; 1 still `UNBLESSED` pending CI pricing.
+
+## Why we're a superset
+
+Ledger row `engine-observatory` (engine, implemented): legacy and burst probe loops from JSON or protobuf apps, the published alive/delay/HealthPing status, and the leastPing/leastLoad selection; the 10-rung connection-planner ladder is row 147, and urltest/selector outbounds are row 143
+
+## Security, stability and explainability improvements
+
+- Zero on the measured path: `sample-allocations-per-put` = 0 (checker: `ferrox-app-observatory::tests::a_burst_ring_holds_the_sampling_window_and_puts_without_allocating`).
+
+## Post-quantum (and when RSA is solved)
+
+No public-key handshake of its own; it inherits the carrier/TLS layer's assumptions. Symmetric ciphers lose only the Grover half when RSA falls; migration is the TLS layer's hybrid key exchange, no wire change here.
+
+## Are we faster than pinned projects?
+
+Zero-copy/zero-allocation on the hot path: `sample-allocations-per-put` = 0.
 
 ## The probe
 
@@ -55,34 +76,8 @@ What was not removed: a selected outbound is built at startup even if no balance
 
 No duration is claimed: benchmarks are CI-only, and a local probe measures this machine's path to a connectivity URL. The ops gate needs valgrind, absent on macOS/aarch64, so the ops row is `UNBLESSED` and the gate is the `ops.yml` artefact. Tests here see the ring window and the zero allocations of a sample put.
 
-## Measured
-
-<!-- counts:begin -->
-| key | value | checked by |
-| --- | --- | --- |
-| ops-retired-instructions | UNBLESSED | scripts/count-ops.sh |
-| burst-ring-samples | 10 | ferrox-app-observatory::tests::a_burst_ring_holds_the_sampling_window_and_puts_without_allocating |
-| sample-allocations-per-put | 0 | ferrox-app-observatory::tests::a_burst_ring_holds_the_sampling_window_and_puts_without_allocating |
-| failed-legacy-delay-ms | 99999999 | ferrox-app-observatory::tests::a_failed_legacy_probe_keeps_the_reference_delay |
-| default-burst-samples | 10 | ferrox-app-observatory::tests::burst_settings_default_to_ten_samples_and_head |
-<!-- counts:end -->
-
-The ring's ten slots and zero allocations are `a_burst_ring_holds_the_sampling_window_and_puts_without_allocating`, which puts ten samples under `ferrox_core::alloc_count`; a per-sample buffer fails it. `a_failed_legacy_probe_keeps_the_reference_delay` publishes a failed status and reads `99999999`. `burst_settings_default_to_ten_samples_and_head` pins an empty `pingConfig`'s defaults.
-
-The two probe pairs on an `ops.yml` CI run (x86_64 Linux, `method-ops`, this branch): `the_front_scan_costs_every_window_it_has_already_walked` retires **35 909 345** instructions vs `the_seam_scan_costs_the_octets_it_has_not_walked`'s **1 775 408** for the same 8 KiB head in sixteen windows, answered 64 times — 0.049×, **20.2×** fewer. Neither is a gate; the gate is `an_answer_head_is_found_at_every_split_of_its_arrival`, which drives every arrival width and asserts end, kept octets and terminator, so the count reads against a scan already bit-identical.
-
-## Pins
-
-| what | where |
-| --- | --- |
-| legacy probe loop, status, sentinel | `upstream/xray-core/app/observatory/{observer.go,config.proto}` |
-| burst scheduler, sampling defaults, ring validity, connectivity | `upstream/xray-core/app/observatory/burst/{healthping.go,healthping_result.go,ping.go,burstobserver.go,config.proto}` |
-| JSON shapes and defaults | `upstream/xray-core/infra/conf/{observatory.go,router_strategy.go}`, `upstream/xray-core/infra/conf/xray.go` |
-| leastPing, leastLoad, weight matching | `upstream/xray-core/app/router/{strategy_leastping.go,strategy_leastload.go,weight.go}` |
-| browser headers | `upstream/xray-core/common/utils/browser.go`, `upstream/xray-core/app/observatory/{observer.go,burst/ping.go}` |
-
-## CI scope
-
-What a change here owes, read by `scripts/ci-scope.py`; see [`docs/ci-scope.md`](../ci-scope.md).
-
-There is no harness that runs this loop against a pinned reference: the xray observatory tests are in-process Go and `testing/scenarios` has no observatory family. The scenarios named above are the relay cells that must still start with routing present; the exact bytes of a probe are covered by the local loopback test, not by a reference suite.
+<!-- scope:begin -->
+- paths: crates/ferrox-app/src/observatory.rs
+- symbols: probe_stream, tunnel_stream, observatory_settings, burst_observatory_settings, healthping_settings
+- scenarios: vless-raw, vmess-raw, trojan-raw, shadowsocks-raw
+<!-- scope:end -->

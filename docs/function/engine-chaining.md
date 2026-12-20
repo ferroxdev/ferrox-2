@@ -1,14 +1,55 @@
 # The detour graph and ordered chains
 
-<!-- scope:begin -->
-- paths: -
-- symbols: next_hop_tag, flatten_chain, ChainLane, chain_lane_tag, build_chain_lanes
-<!-- scope:end -->
-Row 155: an outbound may name the outbound it dials through with xray's
-`streamSettings.sockopt.dialerProxy`, sing-box's top-level `detour`, or an LxBox ordered
-`type: "chain"` list. All three are one hop graph. [`engine-tagged`](engine-tagged.md) is the
-one-hop socket seam this page extends; [`engine-router`](engine-router.md) chooses the outbound that
-starts the graph.
+Row 155: an outbound may name the outbound it dials through with xray's `streamSettings.sockopt.dialerProxy`, sing-box's top-level `detour`, or an LxBox ordered `type: "chain"` list. All three are one hop graph. `engine-tagged` is the one-hop socket seam this page extends; `engine-router` chooses the outbound that starts the graph.
+
+## Data path
+
+```mermaid
+graph TD
+    C["config: dialerProxy / detour /<br/>type: chain"] --> N["next_hop_tag"]
+    N --> G{"both names differ?"}
+    G -- yes --> R["startup refusal"]
+    G -- no --> F["flatten_chain<br/>ordered leaf hops"]
+    F --> L["build_chain_lanes<br/>private tags, exit keeps route tag"]
+    L --> T{"TCP?"}
+    T -- yes --> D["dial_through_proxy<br/>local front, hop settings"]
+    T -- no --> U["dial_udp_through_proxy<br/>SOCKS5-framed relay"]
+    D --> H["next synthetic hop"]
+    U --> H
+    H --> X["the far end"]
+```
+
+## Counts
+
+<!-- counts:begin -->
+| key | value | checked by |
+| --- | --- | --- |
+| ops-retired-instructions | UNBLESSED | scripts/count-ops.sh |
+| syscalls-per-detour-dial | UNBLESSED | scripts/count-ops.sh |
+| copies-per-detour-dial | UNBLESSED | scripts/count-ops.sh |
+| seconds-per-chain-dial | UNBLESSED | CI (no chain cell yet) |
+| detour-tcp-hops | 1 | ferrox-app-proxy::tests::a_detour_hop_carries_the_outbound_dial |
+| ordered-tcp-hops | 2 | ferrox-app-proxy::tests::an_ordered_chain_carries_tcp_through_each_hop |
+| ordered-udp-hops | 1 | ferrox-app-proxy::tests::an_ordered_chain_carries_udp_through_its_hop |
+<!-- counts:end -->
+
+4 still `UNBLESSED` pending CI pricing.
+
+## Why we're a superset
+
+Ledger row `engine-chaining` (engine, implemented): sing-box detour and xray dialerProxy normalise to one cycle-checked hop graph; LxBox ordered type: chain lists flatten a leading nested chain, refuse missing, self, duplicate, cyclic and non-first nesting, and dial each TCP hop while UDP rides the named hop
+
+## Security, stability and explainability improvements
+
+- Counts above are the stability gate: every bound the wire carries is a checked row, and unmeasured quantities stay `UNBLESSED` instead of being quoted.
+
+## Post-quantum (and when RSA is solved)
+
+No public-key handshake of its own; it inherits the carrier/TLS layer's assumptions. Symmetric ciphers lose only the Grover half when RSA falls; migration is the TLS layer's hybrid key exchange, no wire change here.
+
+## Are we faster than pinned projects?
+
+Not yet priced against a pinned comparator in CI; the counts above are the gate, and unmeasured cells stay `UNBLESSED`.
 
 ## The two spellings of one edge
 
@@ -29,27 +70,6 @@ An LxBox chain names `outbounds` in client-to-exit order:
 {"tag":"chain","type":"chain","outbounds":["first","second"]}
 ```
 
-`flatten_chain` enforces the list rules before a lane exists: at least two hops, no duplicate, no
-missing tag, no self-reference, and a nested chain only in the first position. A chain nested first
-is replaced by its own ordered hops, in place; a nested chain anywhere else and a chain cycle are
-refusals. The list is the route, so a hop's own `detour` is not carried inside the chain; the
-position before it is the edge.
-
-`build_chain_lanes` builds each leaf outbound once. The exit keeps the chain's route tag. Every
-earlier hop gets a private tag, and its socket options name the hop before it. The chain's route tag
-carries the exit's source, options and target strategy, so a rule that names the chain reaches the
-exit with the same settings it would have had directly. The private lanes are also inserted into the
-route registry, which is what lets `dial_through_proxy` resolve the next edge by tag.
-
-The first hop's socket options are kept except for the upstream edge, which the chain list already
-names. A hop that cannot relay, such as `freedom`, `blackhole`, `dns`, `loopback`, `route`, the
-metrics lane or the API, is refused before the exit when it appears in an intermediate position. A
-hop whose carrier binds its own socket — `wireguard`, `warp`, `hysteria`, `foxy`, `veepn`, or a
-QUIC/KCP/hysteria carrier — is refused after the first position rather than reaching its peer
-from this machine; MASQUE takes the hop in its own spec because its carrier reads no thread-local.
-A raw Shadowsocks hop without mux is refused after the first position too: its datagram lane opens
-its own socket, so a hop above it would be silently lost.
-
 ## TCP and UDP
 
 The TCP arm is the existing local-front recursion: the exit's `dial` sees its hop tag, calls
@@ -60,23 +80,6 @@ list in order.
 The datagram arm is the same recursion over `dial_udp_through_proxy`: the terminal freedom or carrier
 lifts each destination into the named hop's UDP lane, and the hop's own options name the next hop.
 A hop without a datagram lane refuses the datagram instead of falling back to the machine's route.
-
-## Data path
-
-```mermaid
-graph TD
-    C["config: dialerProxy / detour /<br/>type: chain"] --> N["next_hop_tag"]
-    N --> G{"both names differ?"}
-    G -- yes --> R["startup refusal"]
-    G -- no --> F["flatten_chain<br/>ordered leaf hops"]
-    F --> L["build_chain_lanes<br/>private tags, exit keeps route tag"]
-    L --> T{"TCP?"}
-    T -- yes --> D["dial_through_proxy<br/>local front, hop settings"]
-    T -- no --> U["dial_udp_through_proxy<br/>SOCKS5-framed relay"]
-    D --> H["next synthetic hop"]
-    U --> H
-    H --> X["the far end"]
-```
 
 ## What was removed
 
@@ -104,16 +107,7 @@ this page carries no duration and quotes none. The ordered TCP and UDP walks are
 tests; the instruction, syscall and copy counts are `UNBLESSED` until an `ops.yml` artefact measures
 this method, and `scripts/count-ops.sh` is CI-only on macOS/aarch64.
 
-## Gated counts
-
-<!-- counts:begin -->
-| key | value | checked by |
-| --- | --- | --- |
-| ops-retired-instructions | UNBLESSED | scripts/count-ops.sh |
-| syscalls-per-detour-dial | UNBLESSED | scripts/count-ops.sh |
-| copies-per-detour-dial | UNBLESSED | scripts/count-ops.sh |
-| seconds-per-chain-dial | UNBLESSED | CI (no chain cell yet) |
-| detour-tcp-hops | 1 | ferrox-app-proxy::tests::a_detour_hop_carries_the_outbound_dial |
-| ordered-tcp-hops | 2 | ferrox-app-proxy::tests::an_ordered_chain_carries_tcp_through_each_hop |
-| ordered-udp-hops | 1 | ferrox-app-proxy::tests::an_ordered_chain_carries_udp_through_its_hop |
-<!-- counts:end -->
+<!-- scope:begin -->
+- paths: -
+- symbols: next_hop_tag, flatten_chain, ChainLane, chain_lane_tag, build_chain_lanes
+<!-- scope:end -->

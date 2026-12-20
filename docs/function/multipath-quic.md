@@ -1,8 +1,8 @@
 # Multipath QUIC
 
-## Data path
 
-The lane rides `carrier-quic`'s single connection: quiche validates the peer's next path, the dialer resumes a session per edge, and early data is in the plan only when an edge already sent a ticket. There is no second path here to draw.
+
+## Data path
 
 ```mermaid
 graph TD
@@ -14,6 +14,10 @@ graph TD
     M --> W
 ```
 
+The lane rides `carrier-quic`'s single connection: quiche validates the peer's next path, the dialer resumes a session per edge, and early data is in the plan only when an edge already sent a ticket. There is no second path here to draw.
+
+## Counts
+
 <!-- counts:begin -->
 | key | value | checked by |
 | --- | --- | --- |
@@ -22,6 +26,24 @@ graph TD
 | relay-staging-copies-per-byte | UNBLESSED | not measured |
 | seconds-per-relayed-megabyte | UNBLESSED | .github/workflows/bench.yml |
 <!-- counts:end -->
+
+4 still `UNBLESSED` pending CI pricing.
+
+## Why we're a superset
+
+Ledger row `multipath-quic` (carrier, partial): row 62: single-path migration, 0-RTT and peer path validation ship in carrier-quic; the multipath wire (PATH_ID, ADD_PATH/RETIRE_PATH, transport params, scheduler) is the next slice, with mqvpn and SlipStream as references; pinned quiche has no multipath API.
+
+## Security, stability and explainability improvements
+
+- Counts above are the stability gate: every bound the wire carries is a checked row, and unmeasured quantities stay `UNBLESSED` instead of being quoted.
+
+## Post-quantum (and when RSA is solved)
+
+The handshake is TLS 1.3: X25519 key exchange and any RSA/ECDSA certificates fall to Shor, so recorded handshakes must be treated as forgeable by a future quantum adversary. AEAD session keys lose only the Grover half. Migration is a hybrid ML-KEM key exchange in the TLS layer; this method's wire does not change.
+
+## Are we faster than pinned projects?
+
+Not yet priced against a pinned comparator in CI; the counts above are the gate, and unmeasured cells stay `UNBLESSED`.
 
 ## Time
 

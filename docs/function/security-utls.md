@@ -1,8 +1,6 @@
 # uTLS fingerprints
 
-`streamSettings.tlsSettings.fingerprint` and `realitySettings.fingerprint` name a browser whose ClientHello goes on the wire, and xray resolves that name through three tables in `transport/internet/tls/tls.go`: an empty name is `HelloChrome_Auto`, a name it does not know is `nil` and dials the stock hello, and every other name lands on a uTLS preset. `crates/ferrox-core/src/tls/shaped/` carries 33 of those presets as data, builds the hello from that table, and runs the TLS 1.3 or TLS 1.2 handshake under its own record layer — TLS 1.2 through either key transport (ECDHE, or a pre-master encrypted to the leaf) and either record shape (AEAD, or MAC-then-encrypt: CBC at the suite's own block width, or RC4's stream in the captured fixtures; a live dial offers and selects no RC4 suite), with the ECDHE point taken from the hello's `key_share` when it has one and drawn at the curve the `ServerKeyExchange` names, of the curves the hello advertised, when it does not; each lane answers a `CertificateRequest` with the empty chain the reference sends when its `TlsConfig` holds no client certificate; both client lanes — plain `security: tls` and REALITY — dial through it. uTLS shapes a client hello only, so this method has one role: the outbound dialer.
-
-The reference is not copied. A preset is a `Profile` of cipher ids and `Ext` bodies, the builder walks that table once, and every hex in the oracle's golden is checked against the uTLS revision xray-core pins (`v1.8.3-0.20261108164504-a13c59ffe98b`, `upstream/xray-core/go.mod:18`). The xray name table is the reference for *which* names exist; the uTLS preset is the reference for their bytes.
+`streamSettings.tlsSettings.fingerprint` and `realitySettings.fingerprint` name a browser whose ClientHello goes on the wire, and xray resolves that name through three tables in `transport/internet/tls/tls.go`: an empty name is `HelloChrome_Auto`, a name it does not know is `nil` and dials the stock hello, and every other name lands on a uTLS preset.
 
 ## Data path
 
@@ -16,7 +14,7 @@ graph TD
     F --> W(("ClientHello and flights<br/>on the wire"))
 ```
 
-## Measured
+## Counts
 
 <!-- counts:begin -->
 | key | value | checked by |
@@ -58,22 +56,24 @@ graph TD
 | pulled-record-reads-per-window | 1 | ferrox-core-tls::shaped::client::tests::a_pulled_record_lands_in_one_vectored_read |
 <!-- counts:end -->
 
-The 52 cases are the 33 presets plus the 19 names that alias onto them, so the alias table is gated by the same bytes it resolves to rather than asserted. `scripts/utls-oracle` zeroes the hello-phase entropy (the random, the session id, the 16 GREASE bytes and the session id ApplyPreset overwrites), erases the key-share, ECH-payload and key material after the fact, and prints the remaining body; both seeds are fixed, so the golden is stable. The oracle dials with `utls.Config.OmitEmptyPsk`, the only way a psk preset holding no session reaches the wire, and every shuffled case prints the body ahead of its extensions as a fourth field, so a shuffled preset gates its cipher list and not only its extension multiset.
+17 hot-path quantities gated at exactly 0; 3 still `UNBLESSED` pending CI pricing.
 
-`scripts/tls12-oracle` captures sixteen Go-to-Go TLS 1.2 sessions — one per suite Go's record layer keys past the AEAD names xray already reached: the six ECDHE-CBC ids, the five static-RSA ones, the two 3DES-EDE-CBC rows and the three RC4-SHA rows — and freezes both directions' bytes plus the master secret from the key log. `shaped::oracle::tls12_sessions_match_go` expands the key block from that secret, opens and authenticates every encrypted record, checks both `Finished` messages, then re-seals them so a CBC record's header — its explicit IV, MAC and padding count included — is Go's byte for byte despite a fresh random IV. The two 3DES sessions are what pins the block width: their two application records — the same payloads the AES rows carry — finish at 40 and 48 bytes past the header, where an AES row's finish at 48 and 64, and the block width is the only thing that moves. The three RC4 sessions are the stronger gate: a record there is the payload with its MAC behind it and nothing else, the keystream never restarts, and so the re-seal compares Go's whole ciphertext rather than only the header. The same golden's 20 `RSA` and `MODEXP` lines gate the key transport itself: the DER walk of a leaf's public key, `EncryptPKCS1v15`'s `0x00 || 0x02 || PS || 0x00 || M` for four moduli and exponents, and the modular exponentiation behind it for 1024- to 4096-bit keys.
+## Why we're a superset
 
-## Ops
+Ledger row `security-utls` (security, implemented): xray's three name tables resolve 52 names onto 33 pinned uTLS presets, replayed by scripts/utls-oracle; both client lanes dial the shaped hello over their own TLS 1.3/1.2 record layer; *_psk names omit the empty psk extension; random* is weight-identical but not byte-gated; TLS 1.2 suites keyed.
 
-```bash
-./scripts/count-ops.sh report \
-  shaped::hello::tests::oracle_replay_matches_utls 'tls::shaped::hello'
-```
+## Security, stability and explainability improvements
 
-`UNBLESSED`. The parse and the build run once per dial, not per byte relayed: this is a connection-setup cost, and no row here quotes it as a figure until `ops.yml` measures it. The exact-count gate in `./scripts/check.sh` cannot run on this macOS/aarch64 host because valgrind has no arm64 macOS build; that gate is CI's (`ops.yml`, artefact `method-ops`), and this slice names it rather than pretending it ran.
+- Zero on the measured path: `inbuf-reallocations-per-record-cycle` = 0 (checker: `ferrox-core-tls::shaped::client::tests::a_record_read_fills_the_inbuf_it_decrypts_from`).
+- Zero on the measured path: `pulled-record-plaintext-copies-out-of-a-fitting-window` = 0 (checker: `ferrox-core-tls::shaped::client::tests::a_tls13_record_is_read_where_it_lands`).
 
-## Time
+## Post-quantum (and when RSA is solved)
 
-CI's `benchmark-matrix` vision reality cell carries a fingerprint and times the shaped client. A CI run on linux-x86_64, three repeats, measured `vless-vision-reality-raw-down-8` at 1040 MiB/s behind the ferrox server and 1163 MiB/s behind xray-core's, a **5.53x** client-leg ratio and a **1.03x** server-leg ratio; both cells passed the workload gate. The TLS vision cell carries no fingerprint and measures the stock rustls client, so it is not this method's rate. The counts block gates the operations removed — a warm relayed record takes no heap, a carrier record stages no plaintext, and a TLS 1.2 GCM record moves none — but a copy count is not a duration. Durations come only from CI runners.
+The handshake is TLS 1.3: X25519 key exchange and any RSA/ECDSA certificates fall to Shor, so recorded handshakes must be treated as forgeable by a future quantum adversary. AEAD session keys lose only the Grover half. Migration is a hybrid ML-KEM key exchange in the TLS layer; this method's wire does not change.
+
+## Are we faster than pinned projects?
+
+Zero-copy/zero-allocation on the hot path: `inbuf-reallocations-per-record-cycle` = 0, `pulled-record-plaintext-copies-out-of-a-fitting-window` = 0. CI-priced ratios on record: 5.53, 1.03 (see Time).
 
 ## What we removed
 
@@ -116,26 +116,9 @@ CI's `benchmark-matrix` vision reality cell carries a fingerprint and times the 
 - **ECH, PSK and client certificates.** With no `echConfigList` the profile keeps its GREASE cover; a configured list replaces it with a real ECH offer whose outer name is the config's public name and whose inner hello carries the dialed name (row 83); the shaped lane refuses a hello that does not confirm it. There is no session resumption and no PSK mode — even the four `*_psk` presets ship their hello with the empty `pre_shared_key` omitted, so no binder is ever written. Both lanes answer a `CertificateRequest` with an empty `Certificate`, which is all a `TlsConfig` with no client certificate can send. The TLS 1.2 walk hashes it behind the flight's `ServerHelloDone`, the order the reference's transcript uses, and the `helloios_13` dial gates that. The TLS 1.3 walk reads the request where the server interleaves it — ahead of the server's own `Certificate`, so it enters the transcript there — then echoes the request's `certificate_request_context` in its answer and hashes that answer between the server's `Finished` and its own, while both application secrets stay derived from the transcript through the server's `Finished` — the answer moves the verify_data, never the keys: `a_shaped_chrome_handshake_answers_a_client_certificate_request` gates all of it against a listener that asks and accepts an anonymous client. A request that arrives *after* the handshake, the re-auth a TLS 1.3 server may ask for mid-stream, still stops the read where Go answers it: rustls's server has no way to send one, so gating it needs a scripted TLS 1.3 listener of our own, which is a slice wider than this arm.
 - **Conformance is a completion gate, not a byte gate.** `upstream/xray-rust` injects `ferrox-app` as the dialing client through the `XRAY_VLESS_FULL_BINARY` seam, and its `local_xray_interop_tests` suite names the fingerprints: `rust_socks_client_reaches_echo_server_through_local_xray_vless_reality_vision_selected_fingerprints`, `rust_socks_clients_open_parallel_echo_flows_through_local_xray_vless_reality_vision_selected_fingerprints` and `xray_core_socks_clients_open_parallel_echo_flows_through_local_xray_vless_reality_vision_selected_fingerprints` each dial REALITY Vision once per name in `chrome`, `hellochrome_133`, `hellofirefox_148`, `hellosafari_26_3`, `helloios_13`, `hello360_11_0`, `hellochrome_120_pq` and `hellofirefox_99` — eight names per row, all eight of which this tree resolves to a preset. `conformance.yml` runs that suite unmodified; on this slice's own run all three rows are `ok` and the job records `PASS: xray-rust suite green against ferrox-app at 5834b86 (injected via XRAY_VLESS_FULL_BINARY)`. What that proves is that a shaped hello completes the reference's handshake, which a stock hello also does, so it cannot witness a byte: `oracle_replay_matches_utls` stays the byte gate. uTLS's own tests are in-package Go with no binary seam, and xray-core's TLS/REALITY scenario siblings now pass through the pb `streamSettings` decode, but they finish a handshake rather than compare a hello byte, so no `conformance.yml` leg compares hello bytes against the reference.
 
-## Pins
+## Time
 
-| what | where |
-| --- | --- |
-| empty-name default, unknown-name `nil`, the three name tables | `upstream/xray-core/transport/internet/tls/tls.go` |
-| names refused at config parse | `upstream/xray-core/infra/conf/transport_security.go` |
-| sing-box's five Chrome spellings | `upstream/sing-box/common/tls/utls_client.go` (`uTLSClientHelloID`) |
-| zeronet's `none`/`unshaped` stock spellings | `upstream/zeronet/crates/zero-security/src/fingerprint.rs` |
-| the fourth name table, and the seam that dials eight names through this client | `upstream/xray-core-rust/crates/xray-tls/src/fingerprint.rs`, `upstream/xray-rust/crates/xray-core-rs/tests/local_xray_interop_tests.rs` (`selected_reality_interop_fingerprints`) |
-| preset bytes, GREASE draws, shuffle, ECH cover, the `OmitEmptyPsk` knob that lets a psk preset reach the wire | uTLS `v1.8.3-0.20261108164504-a13c59ffe98b` (the revision in `upstream/xray-core/go.mod`) |
-| the presets as data | `crates/ferrox-core/src/tls/shaped/profiles.rs` |
-| the replay oracle | `scripts/utls-oracle` |
-| the sixteen TLS 1.2 sessions and the 20 RSA key-transport vectors | `scripts/tls12-oracle` |
-| Go's TLS 1.2 suite table, its `{key, mac, iv}` lengths and its weak rows | uTLS `cipher_suites.go:150-172`, `u_common.go:741-765`, `crypto/tls/cipher_suites.go:681-705` |
-| the record layer's three cases — AEAD, `cbcMode`, `cipher.Stream` | Go `crypto/tls/conn.go:483-560`, its stream case at `509-518` |
-| the TLS 1.2 curve a server may name, and the order it names it in | uTLS `key_agreement.go` (`selectCurve`, `curvePreferences`) |
-
-## CI scope
-
-What a change here owes, read by `scripts/ci-scope.py`; see [`docs/ci-scope.md`](../ci-scope.md).
+CI's `benchmark-matrix` vision reality cell carries a fingerprint and times the shaped client. A CI run on linux-x86_64, three repeats, measured `vless-vision-reality-raw-down-8` at 1040 MiB/s behind the ferrox server and 1163 MiB/s behind xray-core's, a **5.53x** client-leg ratio and a **1.03x** server-leg ratio; both cells passed the workload gate. The TLS vision cell carries no fingerprint and measures the stock rustls client, so it is not this method's rate. The counts block gates the operations removed — a warm relayed record takes no heap, a carrier record stages no plaintext, and a TLS 1.2 GCM record moves none — but a copy count is not a duration. Durations come only from CI runners.
 
 <!-- scope:begin -->
 - paths: crates/ferrox-core/src/tls/shaped/*, scripts/utls-oracle/*, scripts/tls12-oracle/*
