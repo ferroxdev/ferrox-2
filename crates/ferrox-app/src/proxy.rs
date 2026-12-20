@@ -36815,81 +36815,134 @@ fn dial_slipstream(
         return;
     }
     pending.clear();
-    let mut local_eof = false;
-    let mut reader = Some(reader);
-    let mut responses: Option<std::sync::mpsc::Receiver<Option<Vec<u8>>>> = None;
-    let mut half_closed = false;
-    let mut check_local = true;
-    let mut idle_waits = 0u8;
-    let mut aborted = false;
-    'bridge: loop {
-        if check_local {
-            check_local = false;
-            if !local_eof && let Some(stream) = reader.as_mut() {
-                local_eof = drain_local(stream, &mut pending, &mut buf);
+    #[cfg(unix)]
+    let aborted = {
+        use std::os::fd::AsRawFd;
+        let socket = lock().socket();
+        let mut local_eof = false;
+        let mut half_closed = false;
+        let mut network = true;
+        let mut aborted = false;
+        'bridge: loop {
+            if !local_eof {
+                local_eof = drain_local(&mut reader, &mut pending, &mut buf);
             }
-        }
-        if let Some(channel) = responses.as_ref() {
-            loop {
-                match channel.try_recv() {
-                    Ok(Some(chunk)) => pending.extend_from_slice(&chunk),
-                    Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        local_eof = true;
-                        break;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                }
-            }
-        }
-        if !pending.is_empty() {
-            idle_waits = 0;
-            let failed = lock().flush(id, &pending).is_err();
-            pending.clear();
-            if failed {
-                aborted = true;
-                break 'bridge;
-            }
-        }
-        if local_eof && !half_closed {
-            let _ = lock().close_write(id);
-            half_closed = true;
-        }
-        if responses.is_none() && !local_eof && idle_waits >= 4 {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<Option<Vec<u8>>>(32);
-            if let Some(stream) = reader.take() {
-                let waker = lock().waker();
-                spawn_slipstream_reader(stream, waker, tx);
-                responses = Some(rx);
-            }
-        }
-        let wait = if responses.is_some() || local_eof {
-            Duration::from_millis(20)
-        } else {
-            Duration::from_millis(1)
-        };
-        match lock().read_timeout(id, &mut buf, wait) {
-            Ok(0) => {
-                if responses.is_none() && !local_eof {
-                    check_local = true;
-                    idle_waits = idle_waits.saturating_add(1);
-                }
-            }
-            Ok(n) => {
-                idle_waits = 0;
-                if writer.write_all(&buf[..n]).is_err() {
+            if !pending.is_empty() {
+                let failed = lock().flush(id, &pending).is_err();
+                pending.clear();
+                if failed {
                     aborted = true;
                     break 'bridge;
                 }
             }
-            Err(_) => {
-                aborted = true;
+            if local_eof && !half_closed {
+                let _ = lock().close_write(id);
+                half_closed = true;
+            }
+            match lock().poll_read(id, &mut buf, network) {
+                Ok(Some(0)) => break 'bridge,
+                Ok(Some(n)) => {
+                    network = false;
+                    if writer.write_all(&buf[..n]).is_err() {
+                        aborted = true;
+                        break 'bridge;
+                    }
+                }
+                Ok(None) => network = false,
+                Err(_) => {
+                    aborted = true;
+                    break 'bridge;
+                }
+            }
+            if lock().eof(id) {
+                break 'bridge;
+            }
+            let local = (!local_eof).then_some(reader.as_raw_fd());
+            let (_local_ready, socket_ready) =
+                wait_slipstream_pair(local, (*socket).as_raw_fd(), Duration::from_millis(10));
+            network = socket_ready;
+        }
+        aborted
+    };
+    #[cfg(not(unix))]
+    let aborted = {
+        let mut local_eof = false;
+        let mut reader = Some(reader);
+        let mut responses: Option<std::sync::mpsc::Receiver<Option<Vec<u8>>>> = None;
+        let mut half_closed = false;
+        let mut check_local = true;
+        let mut idle_waits = 0u8;
+        let mut aborted = false;
+        'bridge: loop {
+            if check_local {
+                check_local = false;
+                if !local_eof && let Some(stream) = reader.as_mut() {
+                    local_eof = drain_local(stream, &mut pending, &mut buf);
+                }
+            }
+            if let Some(channel) = responses.as_ref() {
+                loop {
+                    match channel.try_recv() {
+                        Ok(Some(chunk)) => pending.extend_from_slice(&chunk),
+                        Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            local_eof = true;
+                            break;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    }
+                }
+            }
+            if !pending.is_empty() {
+                idle_waits = 0;
+                let failed = lock().flush(id, &pending).is_err();
+                pending.clear();
+                if failed {
+                    aborted = true;
+                    break 'bridge;
+                }
+            }
+            if local_eof && !half_closed {
+                let _ = lock().close_write(id);
+                half_closed = true;
+            }
+            if responses.is_none() && !local_eof && idle_waits >= 4 {
+                let (tx, rx) = std::sync::mpsc::sync_channel::<Option<Vec<u8>>>(32);
+                if let Some(stream) = reader.take() {
+                    let waker = lock().waker();
+                    spawn_slipstream_reader(stream, waker, tx);
+                    responses = Some(rx);
+                }
+            }
+            let wait = if responses.is_some() || local_eof {
+                Duration::from_millis(20)
+            } else {
+                Duration::from_millis(1)
+            };
+            match lock().read_timeout(id, &mut buf, wait) {
+                Ok(0) => {
+                    if responses.is_none() && !local_eof {
+                        check_local = true;
+                        idle_waits = idle_waits.saturating_add(1);
+                    }
+                }
+                Ok(n) => {
+                    idle_waits = 0;
+                    if writer.write_all(&buf[..n]).is_err() {
+                        aborted = true;
+                        break 'bridge;
+                    }
+                }
+                Err(_) => {
+                    aborted = true;
+                    break 'bridge;
+                }
+            }
+            if lock().eof(id) {
                 break 'bridge;
             }
         }
-        if lock().eof(id) {
-            break 'bridge;
-        }
-    }
+        aborted
+    };
     if aborted {
         lock().reset(id);
         out.link.invalidate(&tunnel);
@@ -36897,6 +36950,44 @@ fn dial_slipstream(
         out.link.invalidate(&tunnel);
     }
     let _ = client.shutdown(std::net::Shutdown::Both);
+}
+
+#[cfg(unix)]
+fn wait_slipstream_pair(
+    local: Option<std::os::fd::RawFd>,
+    socket: std::os::fd::RawFd,
+    timeout: Duration,
+) -> (bool, bool) {
+    let mut rows = [
+        libc::pollfd {
+            fd: local.unwrap_or(-1),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: socket,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let millis = timeout.as_millis().min(i32::MAX as u128) as i32;
+    loop {
+        // SAFETY: `rows` is a valid two-element pollfd array for the duration of the call.
+        let ready = unsafe { libc::poll(rows.as_mut_ptr(), rows.len() as libc::nfds_t, millis) };
+        if ready < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return (false, false);
+        }
+        if ready == 0 {
+            return (false, false);
+        }
+        let events = libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL;
+        let local_ready = local.is_some() && rows[0].revents & events != 0;
+        let socket_ready = rows[1].revents & events != 0;
+        return (local_ready, socket_ready);
+    }
 }
 
 #[cfg(unix)]
@@ -36945,6 +37036,7 @@ fn drain_local(reader: &mut Connection, pending: &mut Vec<u8>, buf: &mut [u8]) -
     eof
 }
 
+#[cfg(not(unix))]
 fn spawn_slipstream_reader(
     mut reader: Connection,
     waker: Option<crate::slipstream::Waker>,
