@@ -1100,7 +1100,7 @@ impl RuntimeState {
     fn release_flow(&self) {
         let _ = self
             .active_flows
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
                 Some(value.saturating_sub(1))
             });
     }
