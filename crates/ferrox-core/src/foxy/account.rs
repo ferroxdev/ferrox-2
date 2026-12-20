@@ -575,7 +575,12 @@ fn body_capacity(fields: &[(&str, &str)]) -> usize {
         if value.is_empty() {
             continue;
         }
-        capacity += key.len() + 5 + escaped_len(value).unwrap_or(value.len());
+        let value_len = if needs_escape(value) {
+            escaped_len(value).unwrap_or(value.len())
+        } else {
+            value.len()
+        };
+        capacity += key.len() + 5 + value_len;
         included += 1;
     }
     if included > 1 {
@@ -586,11 +591,16 @@ fn body_capacity(fields: &[(&str, &str)]) -> usize {
 
 #[inline]
 fn body_buffer<const N: usize>(fields: &[(&str, &str)]) -> InlineBytes<N> {
+    let capacity = body_capacity(fields);
+    if capacity > N {
+        let mut out = InlineBytes::<N>::with_capacity(capacity);
+        write_body(fields, &mut out);
+        return out;
+    }
     let mut out = InlineWriter::<N>::new();
     if try_write_body(fields, &mut out) {
         return out.finish();
     }
-    let capacity = body_capacity(fields);
     let mut out = InlineBytes::<N>::with_capacity(capacity);
     write_body(fields, &mut out);
     out

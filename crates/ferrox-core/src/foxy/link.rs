@@ -15,7 +15,7 @@ pub const DEFAULT_GUARDIAN: &str = "https://vpn.mozilla.org";
 pub struct FoxyLink {
     /// The authority, empty when the parameters follow the scheme directly.
     pub authority: InlineString<32>,
-    pub params: Vec<(InlineString<32>, InlineString<32>)>,
+    pub params: SmallVec<[(InlineString<32>, InlineString<32>); 4]>,
     pub name: InlineString<32>,
 }
 
@@ -35,7 +35,7 @@ impl fmt::Debug for FoxyLink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FoxyLink")
             .field("authority", &self.authority)
-            .field("params", &Params(&self.params))
+            .field("params", &Params(&self.params[..]))
             .field("name", &self.name)
             .finish()
     }
@@ -69,11 +69,11 @@ impl FoxyLink {
             Some((head, tail)) => (head, tail),
             None => ("", rest),
         };
-        let pairs: SmallVec<[&str; 16]> =
-            query.split('&').filter(|pair| !pair.is_empty()).collect();
-        let mut params: Vec<(InlineString<32>, InlineString<32>)> = Vec::with_capacity(pairs.len());
+        let count = query.split('&').filter(|pair| !pair.is_empty()).count();
+        let mut params: SmallVec<[(InlineString<32>, InlineString<32>); 4]> =
+            SmallVec::with_capacity(count);
         let mut bad_port = false;
-        for pair in pairs {
+        for pair in query.split('&').filter(|pair| !pair.is_empty()) {
             let (key, value) = match pair.split_once('=') {
                 Some((key, value)) => (key, value),
                 None => (pair, ""),

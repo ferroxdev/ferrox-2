@@ -64,6 +64,10 @@ impl<const N: usize> InlineBytes<N> {
     pub fn extend_from_slice(&mut self, add: &[u8]) {
         let len = self.bytes.len();
         let end = len + add.len();
+        if len == 0 && add.len() > N {
+            self.bytes = SmallVec::from_slice(add);
+            return;
+        }
         if !self.bytes.spilled() && end <= N {
             // SAFETY: the inline buffer has room for the appended bytes.
             unsafe {

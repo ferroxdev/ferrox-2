@@ -580,6 +580,46 @@ fn token_body_case() -> Bench {
     )
 }
 
+fn code_body_case() -> Bench {
+    stateless(
+        100_000,
+        || account::code_body("123456"),
+        |bytes| bytes_checksum(&bytes),
+    )
+}
+
+fn body_escape_case() -> Bench {
+    stateless(
+        100_000,
+        || account::body(&[("k", "a\"b\\c\nd"), ("e", "")]),
+        |bytes| bytes_checksum(&bytes),
+    )
+}
+
+fn body_unicode_case() -> Bench {
+    stateless(
+        100_000,
+        || account::body(&[("email", "ï@example.com")]),
+        |bytes| bytes_checksum(&bytes),
+    )
+}
+
+fn token_body_short_case() -> Bench {
+    stateless(
+        100_000,
+        || account::token_body("fxa-credentials", None),
+        |bytes| bytes_checksum(&bytes),
+    )
+}
+
+fn login_body_escape_case() -> Bench {
+    stateless(
+        100_000,
+        || account::login_body("u\"s\\er\n@example.test", "p\"w\\d", Some("email")),
+        |bytes| bytes_checksum(&bytes),
+    )
+}
+
 fn escape_json_case(value: &str, iters: u64) -> Bench {
     stateless(
         iters,
@@ -658,6 +698,37 @@ fn link_parse_long_case() -> Bench {
     let authority = format!("{}.edge.example", "a".repeat(512));
     let value = "b".repeat(1024);
     let link = format!("foxy://{authority}/{}?key={value}", "c".repeat(512));
+    stateless(
+        50_000,
+        || link::FoxyLink::parse(&link).expect("valid foxy link"),
+        |parsed| debug_checksum(&parsed),
+    )
+}
+
+fn link_parse_authority_only_case() -> Bench {
+    let link = "foxy://edge.example/path";
+    stateless(
+        100_000,
+        || link::FoxyLink::parse(link).expect("valid foxy link"),
+        |parsed| debug_checksum(&parsed),
+    )
+}
+
+fn link_parse_name_only_case() -> Bench {
+    let link = "foxy://edge.example/path#home%20name";
+    stateless(
+        100_000,
+        || link::FoxyLink::parse(link).expect("valid foxy link"),
+        |parsed| debug_checksum(&parsed),
+    )
+}
+
+fn link_parse_plain_params_case() -> Bench {
+    let query = (0..32)
+        .map(|index| format!("key{index:02}=value{index:02}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    let link = format!("foxy://edge.example/path?{query}");
     stateless(
         50_000,
         || link::FoxyLink::parse(&link).expect("valid foxy link"),
@@ -1165,6 +1236,22 @@ fn main() {
             "link_parse_fragment_escapes",
             100_000,
             link_parse_fragment_escapes_case(),
+        ),
+        "code_body" => ("code_body", 100_000, code_body_case()),
+        "body_escape" => ("body_escape", 100_000, body_escape_case()),
+        "body_unicode" => ("body_unicode", 100_000, body_unicode_case()),
+        "token_body_short" => ("token_body_short", 100_000, token_body_short_case()),
+        "login_body_escape" => ("login_body_escape", 100_000, login_body_escape_case()),
+        "link_parse_authority_only" => (
+            "link_parse_authority_only",
+            100_000,
+            link_parse_authority_only_case(),
+        ),
+        "link_parse_name_only" => ("link_parse_name_only", 100_000, link_parse_name_only_case()),
+        "link_parse_plain_params" => (
+            "link_parse_plain_params",
+            50_000,
+            link_parse_plain_params_case(),
         ),
         "login_body_short" => ("login_body_short", 100_000, login_body_short_case()),
         "login_body_long" => ("login_body_long", 50_000, login_body_long_case()),
