@@ -926,8 +926,8 @@ impl Builder {
 
     fn set_pointer<P: Into<PointerRef>>(&mut self, ptr_word: usize, target: P) {
         let target = target.into();
-        let off =
-            i64::try_from(target.start).expect("a message word fits an offset") - (ptr_word + 1);
+        let ptr = i64::try_from(ptr_word).expect("a message word fits an offset") + 1;
+        let off = i64::try_from(target.start).expect("a message word fits an offset") - ptr;
         let off = ((off as u64) & 0x3fff_ffff) << 2;
         let raw = match target.kind {
             PointerKindInternal::Struct => {
