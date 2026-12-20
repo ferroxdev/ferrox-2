@@ -12765,6 +12765,28 @@ pub(crate) fn probe_stream(
     ProbeTarget::plain(out.clone()).probe_stream(dest, timeout)
 }
 
+pub(crate) fn cloudflared_dial_tcp(
+    out: &Outbound,
+    dest: &Destination,
+    timeout: Duration,
+) -> Result<Connection, String> {
+    if let Outbound::Freedom(freedom) = out {
+        let address = freedom_socket(freedom, dest)
+            .filter(|address| {
+                !freedom.blocks(crate::router::Network::Tcp, address.ip(), address.port())
+            })
+            .ok_or_else(|| "dial tcp origin: blocked".to_owned())?;
+        let _deadline = ProbeDeadlineGuard::enter(Some(Instant::now() + timeout));
+        return dial_or_report_result(&address)
+            .map(|stream| stream.with_mask(freedom.fragment.as_deref()))
+            .map_err(|failure| format!("dial tcp origin: {failure}"));
+    }
+    if matches!(out, Outbound::Block(_)) {
+        return Err("dial tcp origin: blocked".to_owned());
+    }
+    probe_stream(out, dest, timeout).ok_or_else(|| "dial tcp origin".to_owned())
+}
+
 /// One DNS datagram through the route's chosen outbound. The lane is picked by the name the
 /// config gave, so a blocked or plain lane answers without resolving it anywhere; only a
 /// carried lane resolves, through the configured resolver, for the address its frame needs.

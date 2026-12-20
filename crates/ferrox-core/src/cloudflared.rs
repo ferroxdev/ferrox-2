@@ -50,7 +50,7 @@ impl fmt::Display for Error {
             Self::TooDeep => f.write_str("capnp nesting too deep"),
             Self::UnsupportedFarPointer => f.write_str("unsupported capnp far pointer"),
             Self::UnknownStreamType(v) => write!(f, "unknown stream type {v}"),
-            Self::UnknownConnectionType(v) => write!(f, "unknown connection type {v}"),
+            Self::UnknownConnectionType(_) => f.write_str("unknown connection type: unknown"),
             Self::UnknownRpcKind(v) => write!(f, "unknown rpc message kind {v}"),
             Self::UnknownRegistrationResult(v) => write!(f, "unknown registration result {v}"),
             Self::InvalidBase64 => f.write_str("invalid base64"),

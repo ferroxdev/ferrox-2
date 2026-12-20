@@ -2292,10 +2292,13 @@ fn handle_quic_request(
             return;
         };
         let timeout = snapshot.warp_connect_timeout;
-        let Some(connect) = crate::proxy::probe_stream(&out, &target, timeout) else {
-            let _ = write_connect_response(&mut io, Some("dial tcp origin"), None, &[]);
-            io.finish();
-            return;
+        let connect = match crate::proxy::cloudflared_dial_tcp(&out, &target, timeout) {
+            Ok(connect) => connect,
+            Err(error) => {
+                let _ = write_connect_response(&mut io, Some(&error), None, &[]);
+                io.finish();
+                return;
+            }
         };
         if !write_connect_response(&mut io, None, None, &[]) {
             io.close_stream();
@@ -2404,10 +2407,13 @@ fn handle_quic_request(
         };
         let origin = if let Some(target) = target {
             let timeout = service.origin_request.connect_timeout;
-            let Some(connect) = crate::proxy::probe_stream(&out, &target, timeout) else {
-                let _ = write_connect_response(&mut io, Some("dial stream origin"), None, &[]);
-                io.finish();
-                return;
+            let connect = match crate::proxy::cloudflared_dial_tcp(&out, &target, timeout) {
+                Ok(connect) => connect,
+                Err(error) => {
+                    let _ = write_connect_response(&mut io, Some(&error), None, &[]);
+                    io.finish();
+                    return;
+                }
             };
             let Ok(writer) = connect.try_clone() else {
                 io.finish();
@@ -2609,6 +2615,17 @@ fn write_socks_reply(writer: &mut dyn Write, code: u8) -> Result<(), String> {
         .map_err(|error| format!("write socks reply: {error}"))
 }
 
+fn socks_reply_for_dial_error(error: &str) -> u8 {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("refused") {
+        5
+    } else if lower.contains("network is unreachable") || lower.contains("unreachable at") {
+        3
+    } else {
+        4
+    }
+}
+
 fn socks_handshake(reader: &mut dyn Read, writer: &mut dyn Write) -> Result<String, String> {
     let version = read_socks_u8(reader)?;
     if version != 5 {
@@ -2765,13 +2782,16 @@ fn relay_dynamic_socks<R, F>(
         finish();
         return;
     }
-    let Some(connect) = crate::proxy::probe_stream(&outbound, &target, DEFAULT_CONNECT_TIMEOUT)
-    else {
-        let _ = write_socks_reply(&mut ws_writer, 4);
-        ws_writer.close();
-        finish();
-        return;
-    };
+    let connect =
+        match crate::proxy::cloudflared_dial_tcp(&outbound, &target, DEFAULT_CONNECT_TIMEOUT) {
+            Ok(connect) => connect,
+            Err(error) => {
+                let _ = write_socks_reply(&mut ws_writer, socks_reply_for_dial_error(&error));
+                ws_writer.close();
+                finish();
+                return;
+            }
+        };
     let Ok(writer) = connect.try_clone() else {
         let _ = write_socks_reply(&mut ws_writer, 4);
         ws_writer.close();
@@ -2925,7 +2945,27 @@ fn handle_quic_http_origin(
     if has_body {
         let sent_ok = if let Some(length) = parsed_content_length.filter(|&length| length > 0) {
             copy_length_body_with(&mut io, length, |data| writer.write_all(data).is_ok())
-        } else if request_chunked || !origin.disable_chunked_encoding {
+        } else if origin.disable_chunked_encoding {
+            let mut buf = vec![0u8; 16 * 1024];
+            let mut ok = true;
+            loop {
+                match io.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        if writer.write_all(&buf[..read]).is_err() {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            ok
+        } else {
             let mut buf = vec![0u8; 16 * 1024];
             let mut ok = true;
             loop {
@@ -2954,8 +2994,6 @@ fn handle_quic_http_origin(
                 }
             }
             ok
-        } else {
-            true
         };
         if !sent_ok {
             let _ = write_connect_response(&mut io, Some("write origin request body"), None, &[]);
@@ -3689,8 +3727,7 @@ fn dial_origin_io(
     } else {
         Destination::Name(destination.host.clone(), port)
     };
-    let connect = crate::proxy::probe_stream(outbound, &target, origin.connect_timeout)
-        .ok_or_else(|| "dial origin".to_owned())?;
+    let connect = crate::proxy::cloudflared_dial_tcp(outbound, &target, origin.connect_timeout)?;
     let _ = connect.set_read_timeout(Some(origin.tls_timeout.max(origin.connect_timeout)));
     let _ = connect.set_write_timeout(Some(origin.connect_timeout));
     if !tls {
@@ -3941,12 +3978,15 @@ fn relay_raw_tcp_h2(
     target: Destination,
     timeout: Duration,
 ) {
-    let Some(connect) = crate::proxy::probe_stream(outbound, &target, timeout) else {
-        if !h2_respond_error(conn, sid, false) {
-            conn.reset(sid);
+    let connect = match crate::proxy::cloudflared_dial_tcp(outbound, &target, timeout) {
+        Ok(connect) => connect,
+        Err(_) => {
+            if !h2_respond_error(conn, sid, false) {
+                conn.reset(sid);
+            }
+            h2_out.end();
+            return;
         }
-        h2_out.end();
-        return;
     };
     if !h2_respond_plain(conn, sid, 200) {
         h2_out.end();
@@ -4540,10 +4580,13 @@ fn handle_h2_stream(
         };
         let origin = if let Some(target) = target {
             let timeout = service.origin_request.connect_timeout;
-            let Some(connect) = crate::proxy::probe_stream(&outbound, &target, timeout) else {
-                h2_respond_error(&conn, sid, false);
-                out.end();
-                return;
+            let connect = match crate::proxy::cloudflared_dial_tcp(&outbound, &target, timeout) {
+                Ok(connect) => connect,
+                Err(_) => {
+                    h2_respond_error(&conn, sid, false);
+                    out.end();
+                    return;
+                }
             };
             let Ok(writer) = connect.try_clone() else {
                 out.end();
