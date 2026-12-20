@@ -179,7 +179,7 @@ Resolver machinery and tunnels that move bytes inside DNS answers, mailboxes or 
 | 131 | Local DNS service + cache + DNS-over-SOCKS5 + hijack guards | planned | — | CottenDNS, MasterDnsVPN |
 | 132 | Server egress direct / upstream-SOCKS5 chaining + flood protection | planned | — | CottenDNS, MasterDnsVPN |
 | 133 | Encryption methods 0–5 (none/XOR/ChaCha20/AES-GCM) + auto-detect | planned | — | CottenDNS |
-| 134 | TCP-over-DNS covert channel | in progress — `protocol: slipstream` inbound/outbound wired; CI gates pending | Small-packet QUIC over DNS with TXT answers and fixed-target stream bridging; [slipstream](docs/function/slipstream.md) | slipstream |
+| 134 | TCP-over-DNS covert channel | partial — `protocol: slipstream` both roles; parity and benchmark gates green | Small-packet QUIC over DNS with TXT answers and fixed-target stream bridging; multipath, 0-RTT and per-stream destinations remain open; [slipstream](docs/function/slipstream.md) | slipstream |
 | 135 | Skirk mailbox carrier (Google Drive) | planned | Encrypted multiplexed TCP whose mailbox is a Google Drive folder; desktop and Android clients upstream | skirk (pinned); `internal/` |
 | 136 | GooseRelay carrier (Google Apps Script) | planned | SOCKS5 VPN tunnelling raw TCP through Google Apps Script to a VPS exit server, AES-256-GCM under domain-fronted TLS to Google | gooserelay-vpn (pinned); `internal/`, `apps_script/` |
 | 137 | Fountain-coded carrier rendezvous over DoH TXT | planned | — | ZeroNet `rendezvous.rs` |

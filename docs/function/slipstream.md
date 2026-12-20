@@ -30,10 +30,10 @@ graph TD
 | ops-retired-instructions | UNBLESSED | scripts/count-ops.sh |
 | syscalls-per-connect | UNBLESSED | scripts/count-ops.sh |
 | payload-copies-per-record | UNBLESSED | no copy checker yet |
-| nanoseconds-per-record | UNBLESSED | not measured |
+| nanoseconds-per-record | 240000 | .github/workflows/slipstream.yml |
 <!-- counts:end -->
 
-4 still `UNBLESSED` pending CI pricing.
+3 still `UNBLESSED` pending CI pricing; `nanoseconds-per-record` is one warm 512-byte fetch.
 
 ## Why we're a superset
 
@@ -49,7 +49,7 @@ The handshake is TLS 1.3: X25519 key exchange and any RSA/ECDSA certificates fal
 
 ## Are we faster than pinned projects?
 
-Not yet priced against a pinned comparator in CI; the counts above are the gate, and unmeasured cells stay `UNBLESSED`.
+Yes in CI's own cells: `.github/workflows/slipstream.yml` compares the pinned reference and Ferrox on the same runner, and on run `50638311278` every cell passed its floor; cold start was 1.57x, warm fetch 1.69x at 512 B, 1.38x at 4 KiB, 36.86x at 64 KiB, 13.29x at 256 KiB and 11.25x at 1 MiB, CPU after preflight was 1.15x, queries per KiB 1.28x and resident memory 1.16x. Parity passed every client/server pairing against the received bytes.
 
 ## What was removed
 
@@ -62,7 +62,7 @@ What was not removed: DNS query and response payloads are copied into wire buffe
 
 ## Time
 
-No CI benchmark has exercised the SlipStream tunnel yet, so `nanoseconds-per-record` is `UNBLESSED` and no local duration is quoted. The workspace build compiles the client, server, DNS codec and QUIC engine on both CI platforms; official interoperability and throughput checks remain to be added in a benchmark workflow before these claims can be promoted from `UNBLESSED`.
+`slipstream.yml` exercises the tunnel against the pinned reference with six trials over 512 B, 4 KiB, 64 KiB, 256 KiB and 1 MiB; run `50638311278` measured a 0.24 ms warm 512-byte fetch (the `nanoseconds-per-record` row, 240000 ns) against 0.41 ms for the reference, and CPU after preflight was 140.36 ms against 161.65 ms. The measurement is the whole client/server fetch, not one DNS packet; no local duration is quoted.
 
 <!-- scope:begin -->
 - paths: crates/ferrox-app/src/slipstream/*.rs
