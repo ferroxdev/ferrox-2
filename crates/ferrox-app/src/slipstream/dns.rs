@@ -80,21 +80,63 @@ fn append_opt(buf: &mut Vec<u8>, size: u16) {
     buf.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
 }
 
+const BASE32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+
+const fn base32_table() -> [u8; 256] {
+    let mut table = [0xffu8; 256];
+    let mut index = 0usize;
+    while index < 26 {
+        table[b'a' as usize + index] = index as u8;
+        table[b'A' as usize + index] = index as u8;
+        index += 1;
+    }
+    index = 0;
+    while index < 6 {
+        table[b'2' as usize + index] = (26 + index) as u8;
+        index += 1;
+    }
+    table[b'.' as usize] = 0xfe;
+    table
+}
+
+const BASE32_DECODE: [u8; 256] = base32_table();
+
+#[inline]
+fn encode_block(bits: u64) -> [u8; 8] {
+    [
+        BASE32[((bits >> 35) & 31) as usize],
+        BASE32[((bits >> 30) & 31) as usize],
+        BASE32[((bits >> 25) & 31) as usize],
+        BASE32[((bits >> 20) & 31) as usize],
+        BASE32[((bits >> 15) & 31) as usize],
+        BASE32[((bits >> 10) & 31) as usize],
+        BASE32[((bits >> 5) & 31) as usize],
+        BASE32[(bits & 31) as usize],
+    ]
+}
+
 fn base32_encode(payload: &[u8]) -> Vec<u8> {
-    const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
     let mut out = Vec::with_capacity((payload.len() * 8).div_ceil(5));
-    for chunk in payload.chunks(5) {
+    let mut chunks = payload.chunks_exact(5);
+    for chunk in &mut chunks {
+        let bits = u64::from(chunk[0]) << 32
+            | u64::from(chunk[1]) << 24
+            | u64::from(chunk[2]) << 16
+            | u64::from(chunk[3]) << 8
+            | u64::from(chunk[4]);
+        out.extend_from_slice(&encode_block(bits));
+    }
+    let rest = chunks.remainder();
+    if !rest.is_empty() {
         let mut block = [0u8; 5];
-        block[..chunk.len()].copy_from_slice(chunk);
+        block[..rest.len()].copy_from_slice(rest);
         let bits = u64::from(block[0]) << 32
             | u64::from(block[1]) << 24
             | u64::from(block[2]) << 16
             | u64::from(block[3]) << 8
             | u64::from(block[4]);
-        let out_len = (chunk.len() * 8).div_ceil(5);
-        for index in 0..out_len {
-            let shift = 35 - index * 5;
-            out.push(ALPHABET[((bits >> shift) & 31) as usize]);
+        for index in 0..(rest.len() * 8).div_ceil(5) {
+            out.push(BASE32[((bits >> (35 - index * 5)) & 31) as usize]);
         }
     }
     out
@@ -105,47 +147,42 @@ fn base32_decode(encoded: &[u8]) -> Option<Vec<u8>> {
     let mut acc = 0u64;
     let mut bits = 0u32;
     for &byte in encoded {
-        if byte == b'.' {
+        let value = BASE32_DECODE[byte as usize];
+        if value == 0xfe {
             continue;
         }
-        let lower = byte.to_ascii_lowercase();
-        let value = match lower {
-            b'a'..=b'z' => lower - b'a',
-            b'2'..=b'7' => lower - b'2' + 26,
-            _ => return None,
-        };
+        if value == 0xff {
+            return None;
+        }
         acc = (acc << 5) | u64::from(value);
         bits += 5;
         if bits >= 8 {
             bits -= 8;
             out.push((acc >> bits) as u8);
-            acc &= (1u64 << bits) - 1;
         }
     }
     Some(out)
 }
 
 fn base32_decode_labels(labels: &[&[u8]]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
+    let chars = labels.iter().map(|label| label.len()).sum::<usize>();
+    let mut out = Vec::with_capacity(chars * 5 / 8);
     let mut acc = 0u64;
     let mut bits = 0u32;
     for label in labels {
         for &byte in *label {
-            if byte == b'.' {
+            let value = BASE32_DECODE[byte as usize];
+            if value == 0xfe {
                 continue;
             }
-            let lower = byte.to_ascii_lowercase();
-            let value = match lower {
-                b'a'..=b'z' => lower - b'a',
-                b'2'..=b'7' => lower - b'2' + 26,
-                _ => return None,
-            };
+            if value == 0xff {
+                return None;
+            }
             acc = (acc << 5) | u64::from(value);
             bits += 5;
             if bits >= 8 {
                 bits -= 8;
                 out.push((acc >> bits) as u8);
-                acc &= (1u64 << bits) - 1;
             }
         }
     }
@@ -156,6 +193,23 @@ pub(super) fn append_query(txn: u16, payload: &[u8], zone: &Zone) -> Res<Vec<u8>
     let mut wire = Vec::new();
     append_query_into(txn, payload, zone, &mut wire)?;
     Ok(wire)
+}
+
+#[inline]
+fn push_label_char(
+    wire: &mut Vec<u8>,
+    label_pos: &mut usize,
+    label_chars: &mut usize,
+    byte: u8,
+) {
+    wire.push(byte);
+    *label_chars += 1;
+    if *label_chars == INLINE_DOTS {
+        wire[*label_pos] = *label_chars as u8;
+        *label_pos = wire.len();
+        wire.push(0);
+        *label_chars = 0;
+    }
 }
 
 pub(super) fn append_query_into(
@@ -179,29 +233,44 @@ pub(super) fn append_query_into(
     wire.extend_from_slice(&txn.to_be_bytes());
     wire.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 1]);
     if encoded_len > 0 {
-        const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
         let mut label_pos = wire.len();
         wire.push(0);
         let mut label_chars = 0usize;
-        for chunk in payload.chunks(5) {
-            let mut block = [0u8; 5];
-            block[..chunk.len()].copy_from_slice(chunk);
-            let bits = u64::from(block[0]) << 32
-                | u64::from(block[1]) << 24
-                | u64::from(block[2]) << 16
-                | u64::from(block[3]) << 8
-                | u64::from(block[4]);
-            let out_len = (chunk.len() * 8).div_ceil(5);
-            for index in 0..out_len {
-                let shift = 35 - index * 5;
-                wire.push(ALPHABET[((bits >> shift) & 31) as usize]);
-                label_chars += 1;
+        let mut chunks = payload.chunks_exact(5);
+        for chunk in &mut chunks {
+            let bits = u64::from(chunk[0]) << 32
+                | u64::from(chunk[1]) << 24
+                | u64::from(chunk[2]) << 16
+                | u64::from(chunk[3]) << 8
+                | u64::from(chunk[4]);
+            let block = encode_block(bits);
+            if label_chars + 8 <= INLINE_DOTS {
+                wire.extend_from_slice(&block);
+                label_chars += 8;
                 if label_chars == INLINE_DOTS {
                     wire[label_pos] = label_chars as u8;
                     label_pos = wire.len();
                     wire.push(0);
                     label_chars = 0;
                 }
+            } else {
+                for &byte in &block {
+                    push_label_char(wire, &mut label_pos, &mut label_chars, byte);
+                }
+            }
+        }
+        let rest = chunks.remainder();
+        if !rest.is_empty() {
+            let mut block = [0u8; 5];
+            block[..rest.len()].copy_from_slice(rest);
+            let bits = u64::from(block[0]) << 32
+                | u64::from(block[1]) << 24
+                | u64::from(block[2]) << 16
+                | u64::from(block[3]) << 8
+                | u64::from(block[4]);
+            for index in 0..(rest.len() * 8).div_ceil(5) {
+                let byte = BASE32[((bits >> (35 - index * 5)) & 31) as usize];
+                push_label_char(wire, &mut label_pos, &mut label_chars, byte);
             }
         }
         if label_chars == 0 {
