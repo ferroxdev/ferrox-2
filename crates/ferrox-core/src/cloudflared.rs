@@ -375,7 +375,7 @@ impl CapnpMessage {
         let mut sizes = Vec::with_capacity(count);
         let mut total = 0usize;
         for chunk in sizes_raw.as_chunks::<4>().0 {
-            let words = u32::from_le_bytes(chunk.try_into().unwrap()) as usize;
+            let words = u32::from_le_bytes(*chunk) as usize;
             let bytes = words.checked_mul(8).ok_or(Error::BadMessage)?;
             total = total.checked_add(bytes).ok_or(Error::BadMessage)?;
             sizes.push(bytes);
@@ -926,7 +926,6 @@ impl Builder {
 
     fn set_pointer<P: Into<PointerRef>>(&mut self, ptr_word: usize, target: P) {
         let target = target.into();
-        let ptr_word = i64::try_from(ptr_word).expect("a message word fits an offset");
         let off =
             i64::try_from(target.start).expect("a message word fits an offset") - (ptr_word + 1);
         let off = ((off as u64) & 0x3fff_ffff) << 2;
