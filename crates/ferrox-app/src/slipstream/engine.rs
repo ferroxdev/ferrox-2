@@ -1,6 +1,6 @@
 //! A small-packet QUIC v1 engine for the SlipStream DNS carrier.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -148,6 +148,7 @@ pub(super) struct Engine {
     crypto_recv: [BTreeMap<u64, Vec<u8>>; 3],
     crypto_next: [u64; 3],
     streams: BTreeMap<u64, Stream>,
+    send_ready: BTreeSet<u64>,
     new_streams: Vec<u64>,
     next_stream: u64,
     sent_data: u64,
@@ -250,6 +251,7 @@ impl Engine {
             crypto_recv: std::array::from_fn(|_| BTreeMap::new()),
             crypto_next: [0; 3],
             streams: BTreeMap::new(),
+            send_ready: BTreeSet::new(),
             new_streams: Vec::new(),
             next_stream: 0,
             sent_data: 0,
@@ -398,6 +400,9 @@ impl Engine {
         let room = SEND_QUEUE.saturating_sub(stream.send_pending());
         let count = room.min(data.len());
         stream.send.extend_from_slice(&data[..count]);
+        if count > 0 {
+            self.send_ready.insert(id);
+        }
         Ok(count)
     }
 
@@ -408,6 +413,9 @@ impl Engine {
             .ok_or_else(|| "slipstream: unknown stream".to_owned())?;
         stream.fin_queued = true;
         stream.write_closed = true;
+        if !stream.fin_sent {
+            self.send_ready.insert(id);
+        }
         Ok(())
     }
 
@@ -483,6 +491,7 @@ impl Engine {
             self.controls.push_back(Control::ResetStream(id, 0));
             self.controls.push_back(Control::StopSending(id, 0));
         }
+        self.send_ready.remove(&id);
     }
 
     pub(super) fn queue_poll(&mut self) {
@@ -697,28 +706,36 @@ impl Engine {
             if fin {
                 kind |= 0x01;
             }
-            let Some(stream) = self.streams.get_mut(&id) else {
-                return false;
-            };
-            let start = stream.send_start;
-            frames.reserve(header_base + varint_len(take as u64) + take);
-            frames.push(kind);
-            put_varint(frames, id);
-            if send_offset > 0 {
-                put_varint(frames, send_offset);
+            let still_pending;
+            {
+                let Some(stream) = self.streams.get_mut(&id) else {
+                    return false;
+                };
+                let start = stream.send_start;
+                frames.reserve(header_base + varint_len(take as u64) + take);
+                frames.push(kind);
+                put_varint(frames, id);
+                if send_offset > 0 {
+                    put_varint(frames, send_offset);
+                }
+                put_varint(frames, take as u64);
+                frames.extend_from_slice(&stream.send[start..start + take]);
+                stream.send_start += take;
+                stream.send_offset += take as u64;
+                if fin {
+                    stream.fin_sent = true;
+                    stream.write_closed = true;
+                }
+                stream.compact_send();
+                if stream.send_pending() == 0 && stream.write_closed && stream.fin_sent {
+                    stream.send = Vec::new();
+                    stream.send_start = 0;
+                }
+                still_pending =
+                    stream.send_pending() > 0 || (stream.fin_queued && !stream.fin_sent);
             }
-            put_varint(frames, take as u64);
-            frames.extend_from_slice(&stream.send[start..start + take]);
-            stream.send_start += take;
-            stream.send_offset += take as u64;
-            if fin {
-                stream.fin_sent = true;
-                stream.write_closed = true;
-            }
-            stream.compact_send();
-            if stream.send_pending() == 0 && stream.write_closed && stream.fin_sent {
-                stream.send = Vec::new();
-                stream.send_start = 0;
+            if !still_pending {
+                self.send_ready.remove(&id);
             }
             self.sent_data += take as u64;
             self.stream_rr = id;
@@ -742,6 +759,7 @@ impl Engine {
             stream.write_closed = true;
             stream.send = Vec::new();
             stream.send_start = 0;
+            self.send_ready.remove(&id);
             self.stream_rr = id;
             true
         } else {
@@ -750,19 +768,14 @@ impl Engine {
     }
 
     fn next_send_stream(&self) -> Option<u64> {
-        let pending =
-            |stream: &Stream| stream.send_pending() > 0 || (stream.fin_queued && !stream.fin_sent);
-        self.streams
+        self.send_ready
             .range((
                 std::ops::Bound::Excluded(self.stream_rr),
                 std::ops::Bound::Unbounded,
             ))
-            .find_map(|(&id, stream)| pending(stream).then_some(id))
-            .or_else(|| {
-                self.streams
-                    .iter()
-                    .find_map(|(&id, stream)| pending(stream).then_some(id))
-            })
+            .next()
+            .or_else(|| self.send_ready.iter().next())
+            .copied()
     }
 
     fn stream_send_limit(&self, id: u64) -> Option<u64> {
@@ -1035,6 +1048,7 @@ impl Engine {
                         stream.write_closed = true;
                         stream.fin_queued = false;
                     }
+                    self.send_ready.remove(&id);
                 }
                 0x06 => {
                     let Some(offset) = get_varint(payload, &mut at) else {
