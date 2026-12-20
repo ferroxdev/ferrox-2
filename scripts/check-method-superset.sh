@@ -31,7 +31,7 @@ matrix = os.path.join(root, "docs/method-superset.md")
 vless = os.path.join(root, "crates/ferrox-core/src/vless.rs")
 pages = os.path.join(root, "docs/function")
 pins = os.path.join(root, "upstream/pins.toml")
-readme = os.path.join(root, "README.md")
+matrix_md = os.path.join(root, "docs/matrix.md")
 parity = os.path.join(root, "docs/xray-parity.md")
 
 STATES = {"implemented", "partial", "planned", "refused", "not-scheduled"}
@@ -149,11 +149,11 @@ def read_text(path):
 
 
 def readme_rows():
-    if not os.path.isfile(readme):
-        fails.append("README.md is missing, so its rows cannot be reconciled")
+    if not os.path.isfile(matrix_md):
+        fails.append("docs/matrix.md is missing, so its rows cannot be reconciled")
         return {}
     found = {}
-    for line in read_text(readme).splitlines():
+    for line in read_text(matrix_md).splitlines():
         if not line.startswith("|"):
             continue
         cells = [c.strip().replace("\\|", "|")
@@ -161,7 +161,7 @@ def readme_rows():
         if len(cells) < 5 or not re.fullmatch(r"\d+", cells[0]):
             continue
         if cells[0] in found:
-            fails.append(f"README.md row {cells[0]} is declared twice")
+            fails.append(f"docs/matrix.md row {cells[0]} is declared twice")
             continue
         state = re.match(r"[a-z-]+", cells[2])
         found[cells[0]] = {
@@ -190,25 +190,25 @@ def check_prose():
     for number, evidence in code_rows.items():
         row = documented.get(number)
         if row is None:
-            fails.append(f"README.md has no row {number}, so its state is "
+            fails.append(f"docs/matrix.md has no row {number}, so its state is "
                          "unverified")
             continue
         if row["state"] != "implemented":
-            fails.append(f"README.md row {number} is {row['state']!r}, but the "
+            fails.append(f"docs/matrix.md row {number} is {row['state']!r}, but the "
                          "code and its test exist")
         for path, needle in evidence:
             full = os.path.join(root, path)
             if not os.path.isfile(full):
-                fails.append(f"README.md row {number}: {path} is missing")
+                fails.append(f"docs/matrix.md row {number}: {path} is missing")
             elif needle not in read_text(full):
-                fails.append(f"README.md row {number}: {path} does not contain "
+                fails.append(f"docs/matrix.md row {number}: {path} does not contain "
                              f"`{needle}`")
     row38 = documented.get("38")
     if row38 is None:
-        fails.append("README.md has no row 38, so the finalmask list is "
+        fails.append("docs/matrix.md has no row 38, so the finalmask list is "
                      "unverified")
     elif "`filter`" not in row38["note"]:
-        fails.append("README.md row 38 does not name `filter`")
+        fails.append("docs/matrix.md row 38 does not name `filter`")
     finalmask = rows.get("finalmask")
     if finalmask is None:
         fails.append("docs/method-superset.md has no finalmask row")
@@ -217,12 +217,12 @@ def check_prose():
             fails.append("docs/method-superset.md finalmask row does not name "
                          "`filter`")
         if row38 is not None and row38["state"] != finalmask["state"]:
-            fails.append("README.md row 38 is "
+            fails.append("docs/matrix.md row 38 is "
                          f"{row38['state']!r}, but docs/method-superset.md "
                          f"finalmask is {finalmask['state']!r}")
     row59 = documented.get("59")
     if row59 is None:
-        fails.append("README.md has no row 59, so the engine ledger is "
+        fails.append("docs/matrix.md has no row 59, so the engine ledger is "
                      "unverified")
     else:
         for name in ("engine-stats", "engine-policy"):
@@ -231,11 +231,11 @@ def check_prose():
                 fails.append(f"docs/method-superset.md has no {name} row")
             elif row["state"] != row59["state"]:
                 fails.append(f"docs/method-superset.md row {name} is "
-                             f"{row['state']!r}, but README row 59 is "
+                             f"{row['state']!r}, but matrix row 59 is "
                              f"{row59['state']!r}")
     row138 = documented.get("138")
     if row138 is None:
-        fails.append("README.md has no row 138, so the API ledger is "
+        fails.append("docs/matrix.md has no row 138, so the API ledger is "
                      "unverified")
     else:
         row = rows.get("engine-api")
@@ -243,7 +243,7 @@ def check_prose():
             fails.append("docs/method-superset.md has no engine-api row")
         elif row["state"] != row138["state"]:
             fails.append("docs/method-superset.md row engine-api is "
-                         f"{row['state']!r}, but README row 138 is "
+                         f"{row['state']!r}, but matrix row 138 is "
                          f"{row138['state']!r}")
     obfs = rows.get("obfs-finalmask")
     if obfs is not None:
@@ -370,7 +370,7 @@ printf 'fn a_freedom_proxy_protocol_writes_the_v2_header() {}\n' \
 printf 'fn custom_options_are_typed() {}\n' \
     > "$selftest/crates/ferrox-app/src/sockopt.rs"
 printf '| # | method | state | notes | supported today by |\n| --- | --- | --- | --- | --- |\n| 38 | finalmask | implemented | `filter` | — |\n| 59 | stats | implemented | — | — |\n| 138 | api | implemented | — | — |\n| 178 | proxy | implemented | — | — |\n| 179 | proxy | implemented | — | — |\n| 181 | sockopt | implemented | — | — |\n' \
-    > "$selftest/README.md"
+    > "$selftest/docs/matrix.md"
 printf '| finalmask | `filter` |\n' > "$selftest/docs/xray-parity.md"
 refs="upstream/xray-core/proxy/probe, upstream/xray-core/transport/internet/probe, upstream/sing-box/protocol/probe, upstream/sing-box/transport/probe, upstream/xray-rust/crates/probe, upstream/xray-rust/fuzz, crates/ferrox-core/src/vless.rs"
 matrix="$selftest/docs/method-superset.md"
@@ -401,14 +401,14 @@ if ! grep -q 'crates/ferrox-core/src/missing.rs` does not exist' <<<"$out"; then
   exit 1
 fi
 sed -i.bak 's/| 178 | proxy | implemented |/| 178 | proxy | planned |/' \
-    "$selftest/README.md"
-expect "README.md row 178 is 'planned'" "planned README row"
+    "$selftest/docs/matrix.md"
+expect "docs/matrix.md row 178 is 'planned'" "planned matrix row"
 sed -i.bak 's/| engine-api | engine | implemented |/| engine-api | engine | planned |/' \
     "$matrix"
 expect "docs/method-superset.md row engine-api is 'planned'" \
     "planned engine row"
-sed -i.bak 's/`filter`/`fragment`/' "$selftest/README.md"
-expect 'README.md row 38 does not name `filter`' "missing filter"
+sed -i.bak 's/`filter`/`fragment`/' "$selftest/docs/matrix.md"
+expect 'docs/matrix.md row 38 does not name `filter`' "missing filter"
 sed -i.bak 's/`filter`/`fragment`/' "$selftest/docs/xray-parity.md"
 expect 'docs/xray-parity.md finalmask row does not name `filter`' \
     "missing parity filter"

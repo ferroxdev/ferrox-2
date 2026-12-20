@@ -35,24 +35,15 @@ pub struct Worktree {
 }
 
 impl Worktree {
-    /// The worktree for the slice `P{id}` drawing `label` now draws — the row key keeps two rows whose labels slug alike apart.
+    /// The worktree for the slice `P{id}` drawing `label` now draws. The row number never enters a new worktree's name (names stay the template plus the method slug); an existing keyed worktree for this row (`--<key>` suffix from the older scheme) is still found and reused so in-flight slices keep their home.
     #[must_use]
     pub fn plan(id: u32, label: &str, row_key: Option<&str>, root: &Path) -> Self {
-        let base = name(id, label);
-        let Some(key) = row_key.map(kebab).filter(|key| !key.is_empty()) else {
-            return Self::named(base, root);
-        };
-        let planned = Self::named(format!("{base}--{key}"), root);
-        if matches!(
-            planned.place,
-            Place::Linked | Place::Current | Place::Mismatch
-        ) {
-            return planned;
-        }
-        if let Some(existing) = Self::keyed_reuse(id, &key, root) {
+        if let Some(key) = row_key.map(kebab).filter(|key| !key.is_empty())
+            && let Some(existing) = Self::keyed_reuse(id, &key, root)
+        {
             return existing;
         }
-        planned
+        Self::named(name(id, label), root)
     }
 
     /// An existing worktree for the same template and row key, whatever label it was made under.
@@ -327,15 +318,16 @@ mod tests {
     }
 
     #[test]
-    fn rows_that_slug_alike_get_their_key_in_the_worktree_name() {
+    fn rows_that_slug_alike_share_the_unkeyed_name() {
+        // The row number never enters a new worktree's name; two rows whose labels slug alike share the planned name (the slices log, not the directory, keeps them apart).
         let scratch = Scratch::new("rows");
         let root = scratch.0.join("ferrox");
         std::fs::create_dir_all(&root).expect("checkout");
         let one = Worktree::plan(2, "VLESS TCP/UDP", Some("A13"), &root);
         let two = Worktree::plan(2, "VLESS TCP UDP", Some("A14"), &root);
-        assert_eq!(one.name, "p2-vless-tcp-udp--a13");
-        assert_eq!(two.name, "p2-vless-tcp-udp--a14");
-        assert_ne!(one.path, two.path);
+        assert_eq!(one.name, "p2-vless-tcp-udp");
+        assert_eq!(two.name, "p2-vless-tcp-udp");
+        assert_eq!(one.path, two.path);
     }
 
     #[test]
@@ -345,13 +337,13 @@ mod tests {
         std::fs::create_dir_all(&root).expect("checkout");
         let keyed = Worktree::plan(2, "VLESS TCP/UDP", Some("A13"), &root);
         let legacy = Worktree::plan(2, "VLESS TCP/UDP A13", None, &root);
-        assert_eq!(keyed.name, "p2-vless-tcp-udp--a13");
+        assert_eq!(keyed.name, "p2-vless-tcp-udp");
         assert_eq!(legacy.name, "p2-vless-tcp-udp-a13");
         assert_ne!(keyed.name, legacy.name);
     }
 
     #[test]
-    fn a_worktree_made_before_the_row_key_existed_is_not_adopted() {
+    fn a_worktree_made_before_the_row_key_existed_is_adopted() {
         let scratch = Scratch::new("old-name");
         let root = scratch.0.join("ferrox");
         let other = scratch
@@ -373,9 +365,9 @@ mod tests {
         )
         .expect(".git file");
         let plan = Worktree::plan(2, "Shadowsocks TCP/UDP", Some("A13"), &root);
-        assert_eq!(plan.name, "p2-shadowsocks-tcp-udp--a13");
-        assert_eq!(plan.place, Place::Absent);
-        assert_ne!(plan.path, other);
+        assert_eq!(plan.name, "p2-shadowsocks-tcp-udp");
+        assert_eq!(plan.place, Place::Linked);
+        assert_eq!(plan.path, other);
     }
 
     #[test]
@@ -488,12 +480,12 @@ mod tests {
         std::fs::write(odd.join(".git"), format!("gitdir: {}\n", gitdir.display()))
             .expect(".git file");
         let plan = Worktree::plan(2, "VLESS TCP", Some("A13"), &root);
-        assert_eq!(plan.name, "p2-vless-tcp--a13");
+        assert_eq!(plan.name, "p2-vless-tcp");
         assert_eq!(plan.place, Place::Absent);
     }
 
     #[test]
-    fn an_ambiguous_unkeyed_worktree_is_not_reused() {
+    fn an_ambiguous_unkeyed_worktree_is_flagged_not_adopted() {
         let scratch = Scratch::new("old-name-collision");
         let root = scratch.0.join("ferrox");
         let other = scratch.0.join(format!("{DIR_PREFIX}p2-vless-tcp-udp"));
@@ -508,9 +500,10 @@ mod tests {
             format!("gitdir: {}\n", gitdir.display()),
         )
         .expect(".git file");
+        // Without the row key in new names, an existing unkeyed worktree on another branch must surface as a mismatch to resolve by hand, never be silently adopted for a different row.
         let plan = Worktree::plan(2, "VLESS TCP/UDP", Some("A13"), &root);
-        assert_eq!(plan.name, "p2-vless-tcp-udp--a13");
-        assert_eq!(plan.place, Place::Absent);
+        assert_eq!(plan.name, "p2-vless-tcp-udp");
+        assert_eq!(plan.place, Place::Mismatch);
     }
 
     #[test]

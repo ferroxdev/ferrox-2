@@ -64,7 +64,7 @@ Terse verdicts, never a history of the diff, always in this shape: what changed,
 
 ## Roadmap
 
-The roadmap is `crates/ferrox-prompt/prompts.md`: reusable templates, not one hand-written entry per idea. Each carries a status, a leverage, an effort, the gates that prove it finished, and a `**Targets:**` class. `next` fills a template's blanks from the live matrix in `README.md` and the pins in `upstream/pins.toml`, records the (template, row) pair in `.ferrox/slices.log`, and points the same template at the next outstanding row on the next call, so the loop walks the matrix toward completeness.
+The roadmap is `crates/ferrox-prompt/prompts.md`: reusable templates, not one hand-written entry per idea. Each carries a status, a leverage, an effort, the gates that prove it finished, and a `**Targets:**` class. `next` fills a template's blanks from the live matrix in `docs/matrix.md` and the pins in `upstream/pins.toml`, records the (template, row) pair in `.ferrox/slices.log`, and points the same template at the next outstanding row on the next call, so the loop walks the matrix toward completeness.
 
 ```bash
 cargo run -p ferrox-prompt -- next        # the slice, the reason, prompt → clipboard
