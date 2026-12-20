@@ -360,12 +360,12 @@ impl SlipstreamServer {
         Ok(())
     }
 
-    fn respond(&mut self, address: SocketAddr, query: &Query, payload: Option<&[u8]>) {
+    fn respond(&mut self, address: SocketAddr, query: &Query<'_>, payload: Option<&[u8]>) {
         let payload = payload.unwrap_or(&[]);
         let flags = u8::from(query.rd) | (u8::from(query.cd) << 1);
         dns::append_response_into(
             query.txn,
-            &query.question,
+            query.question,
             flags,
             0,
             payload,
@@ -375,11 +375,11 @@ impl SlipstreamServer {
         let _ = self.socket.send_to(&self.response, address);
     }
 
-    fn respond_error(&mut self, address: SocketAddr, rejected: &dns::Rejected) {
+    fn respond_error(&mut self, address: SocketAddr, rejected: &dns::Rejected<'_>) {
         let flags = u8::from(rejected.rd) | (u8::from(rejected.cd) << 1);
         dns::append_response_into(
             rejected.txn,
-            &rejected.question,
+            rejected.question,
             flags,
             rejected.rcode,
             &[],
@@ -446,7 +446,7 @@ fn pump_conn(conn: &mut Conn) {
             continue;
         }
         if !bridge.read_closed && bridge.pending_read_len() == 0 {
-            while engine.stream_send_buffered(id) < STREAM_QUEUE_ROOM {
+            while engine.stream_send_buffered(id) + bridge.buf.len() <= STREAM_QUEUE_ROOM {
                 match bridge.stream.read(&mut bridge.buf) {
                     Ok(0) => {
                         if engine.close_write(id).is_err() {

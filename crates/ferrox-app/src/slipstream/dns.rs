@@ -303,29 +303,29 @@ pub(super) fn append_query_into(
     Ok(())
 }
 
-pub(super) struct Query {
+pub(super) struct Query<'a> {
     pub(super) txn: u16,
-    pub(super) question: Vec<u8>,
+    pub(super) question: &'a [u8],
     pub(super) payload: Vec<u8>,
     pub(super) rd: bool,
     pub(super) cd: bool,
     pub(super) udp_size: usize,
 }
 
-pub(super) struct Rejected {
+pub(super) struct Rejected<'a> {
     pub(super) txn: u16,
-    pub(super) question: Vec<u8>,
+    pub(super) question: &'a [u8],
     pub(super) rd: bool,
     pub(super) cd: bool,
     pub(super) rcode: u8,
 }
 
-pub(super) enum Incoming {
-    Query(Query),
-    Rejected(Rejected),
+pub(super) enum Incoming<'a> {
+    Query(Query<'a>),
+    Rejected(Rejected<'a>),
 }
 
-pub(super) fn parse_query(message: &[u8], zone: &Zone) -> Option<Incoming> {
+pub(super) fn parse_query<'a>(message: &'a [u8], zone: &Zone) -> Option<Incoming<'a>> {
     if message.len() < HDR || message[2] & 0x80 != 0 {
         return None;
     }
@@ -336,7 +336,7 @@ pub(super) fn parse_query(message: &[u8], zone: &Zone) -> Option<Incoming> {
     if qdcount == 0 {
         return Some(Incoming::Rejected(Rejected {
             txn,
-            question: Vec::new(),
+            question: &[],
             rd,
             cd,
             rcode: RCODE_FORMAT,
@@ -366,7 +366,7 @@ pub(super) fn parse_query(message: &[u8], zone: &Zone) -> Option<Incoming> {
     let qtype = u16::from_be_bytes([message[at], message[at + 1]]);
     let qclass = u16::from_be_bytes([message[at + 2], message[at + 3]]);
     at += 4;
-    let question = message[question_start..at].to_vec();
+    let question = &message[question_start..at];
     if qdcount != 1 {
         return Some(Incoming::Rejected(Rejected {
             txn,
@@ -594,7 +594,7 @@ mod tests {
         assert_eq!(base32_decode(b"mzxw6ytboi"), Some(b"foobar".to_vec()));
     }
 
-    fn parsed_query(message: &[u8], zone: &Zone) -> Query {
+    fn parsed_query<'a>(message: &'a [u8], zone: &Zone) -> Query<'a> {
         match parse_query(message, zone).expect("parsed query") {
             Incoming::Query(query) => query,
             Incoming::Rejected(_) => panic!("expected a query"),
@@ -612,7 +612,7 @@ mod tests {
         let answer = vec![0x5au8; 300];
         let response = append_response(
             0x4321,
-            &parsed.question,
+            parsed.question,
             parsed.rd,
             parsed.cd,
             0,
@@ -635,7 +635,7 @@ mod tests {
         assert!(parsed.cd);
         let response = append_response(
             0x1234,
-            &parsed.question,
+            parsed.question,
             parsed.rd,
             parsed.cd,
             0,

@@ -42,7 +42,7 @@ pub(crate) struct SlipstreamClient {
 const RECV_POLL: Duration = Duration::from_millis(10);
 const IDLE_POLL: Duration = Duration::from_millis(50);
 const PENDING_TIMEOUT: Duration = Duration::from_secs(4);
-const EMPTY_RETRY_WINDOW: Duration = Duration::from_millis(10);
+const EMPTY_RETRY_WINDOW: Duration = Duration::from_millis(25);
 const MAX_PENDING: usize = 256;
 const PIPELINE: u8 = 3;
 const PIPELINE_MIN_RESPONSE: usize = 900;
@@ -323,7 +323,7 @@ impl SlipstreamClient {
                     }
                     self.pipeline = 0;
                 } else if probed
-                    && self.empty_polls < 2
+                    && self.empty_polls < 128
                     && self
                         .last_payload
                         .is_some_and(|at| at.elapsed() < EMPTY_RETRY_WINDOW)
