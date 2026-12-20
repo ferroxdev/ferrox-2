@@ -161,10 +161,8 @@ impl SlipstreamClient {
             return Err("slipstream: session is not ready".to_owned());
         }
         let peer_stream_dest = self.engine.peer_stream_dest();
-        if peer_stream_dest {
-            if dest.is_empty() || dest.contains('\0') || dest.len() > 1024 {
-                return Err("slipstream: invalid stream destination".to_owned());
-            }
+        if peer_stream_dest && (dest.is_empty() || dest.contains('\0') || dest.len() > 1024) {
+            return Err("slipstream: invalid stream destination".to_owned());
         }
         let id = self.engine.open_stream()?;
         if peer_stream_dest {
