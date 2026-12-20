@@ -84,6 +84,13 @@ impl<const N: usize> InlineBytes<N> {
     }
 
     #[inline]
+    pub(crate) fn from_owned(bytes: String) -> Self {
+        Self {
+            bytes: SmallVec::from_vec(bytes.into_bytes()),
+        }
+    }
+
+    #[inline]
     pub(crate) fn from_slice(bytes: &[u8]) -> Self {
         Self {
             bytes: SmallVec::from_slice(bytes),

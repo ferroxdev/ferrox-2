@@ -60,30 +60,29 @@ SCENARIOS = (
 )
 
 PROVEN = {
-    "login_body",
-    "token_body",
     "catalog_country",
     "catalog_tier",
     "link_percent_decode",
     "spki_pin",
     "link_parse_plain",
     "link_parse_long",
-    "link_parse_unicode",
     "link_parse_many_params",
     "link_parse_authority_escapes",
     "link_parse_fragment_escapes",
+    "login_body_escape",
+    "link_parse_name_only",
+    "link_parse_plain_params",
+    "login_body",
+    "token_body",
     "login_body_short",
-    "login_body_long",
     "login_body_unicode",
-    "token_body_long",
+    "link_parse_unicode",
     "code_body",
     "body_escape",
     "body_unicode",
     "token_body_short",
-    "login_body_escape",
-    "link_parse_authority_only",
-    "link_parse_name_only",
-    "link_parse_plain_params",
+    "login_body_long",
+    "token_body_long",
 }
 
 SPEED_ONLY = PROVEN

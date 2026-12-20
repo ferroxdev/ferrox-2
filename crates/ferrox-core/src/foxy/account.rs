@@ -591,19 +591,16 @@ fn body_capacity(fields: &[(&str, &str)]) -> usize {
 
 #[inline]
 fn body_buffer<const N: usize>(fields: &[(&str, &str)]) -> InlineBytes<N> {
+    if !fields.iter().any(|(_, value)| value.len() > N) {
+        let mut out = InlineWriter::<N>::new();
+        if try_write_body(fields, &mut out) {
+            return out.finish();
+        }
+    }
     let capacity = body_capacity(fields);
-    if capacity > N {
-        let mut out = InlineBytes::<N>::with_capacity(capacity);
-        write_body(fields, &mut out);
-        return out;
-    }
-    let mut out = InlineWriter::<N>::new();
-    if try_write_body(fields, &mut out) {
-        return out.finish();
-    }
-    let mut out = InlineBytes::<N>::with_capacity(capacity);
+    let mut out = String::with_capacity(capacity);
     write_body(fields, &mut out);
-    out
+    InlineBytes::from_owned(out)
 }
 
 fn try_write_body<const N: usize>(fields: &[(&str, &str)], out: &mut InlineWriter<N>) -> bool {
