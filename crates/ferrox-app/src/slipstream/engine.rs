@@ -15,6 +15,7 @@ use super::{Congestion, Res};
 pub(super) const INITIAL: usize = 0;
 pub(super) const HANDSHAKE: usize = 1;
 pub(super) const ONE_RTT: usize = 2;
+const EARLY: usize = 3;
 pub(super) const CID_LEN: usize = 8;
 const WINDOW: u64 = 8 * 1024 * 1024;
 const MAX_STREAMS: u64 = 256;
@@ -27,6 +28,10 @@ const TP_STREAM_DEST: u64 = 0x3f00;
 const INITIAL_CWND: u64 = 128 * 1024;
 const MIN_CWND: u64 = 8 * 1024;
 const MAX_CWND: u64 = 8 * 1024 * 1024;
+
+fn slot(space: usize) -> usize {
+    if space == EARLY { ONE_RTT } else { space }
+}
 
 struct CongestionState {
     mode: Congestion,
@@ -199,6 +204,10 @@ pub(super) struct Engine {
     tls: Connection,
     side: Side,
     keys: [Option<Keys>; 3],
+    early_local: Option<DirectionalKeys>,
+    early_remote: Option<DirectionalKeys>,
+    early_captured: bool,
+    early_replay: VecDeque<Vec<u8>>,
     level: usize,
     dcid: Vec<u8>,
     scid: Vec<u8>,
@@ -251,6 +260,7 @@ impl Engine {
         send_limit: usize,
         congestion: Congestion,
         stream_dest: bool,
+        remembered_stream_dest: bool,
     ) -> Res<Self> {
         let mut dcid = vec![0u8; CID_LEN];
         let mut scid = vec![0u8; CID_LEN];
@@ -267,6 +277,7 @@ impl Engine {
             &dcid,
             send_limit,
             CongestionState::new(congestion, true),
+            remembered_stream_dest,
         )
     }
 
@@ -290,6 +301,7 @@ impl Engine {
             odcid,
             send_limit,
             CongestionState::new(Congestion::Dcubic, false),
+            false,
         )
     }
 
@@ -301,6 +313,7 @@ impl Engine {
         initial_dcid: &[u8],
         send_limit: usize,
         congestion: CongestionState,
+        remembered_stream_dest: bool,
     ) -> Res<Self> {
         let suite = rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256
             .tls13()
@@ -311,6 +324,10 @@ impl Engine {
             tls,
             side,
             keys: [Some(initial), None, None],
+            early_local: None,
+            early_remote: None,
+            early_captured: false,
+            early_replay: VecDeque::new(),
             level: INITIAL,
             dcid,
             scid,
@@ -343,7 +360,7 @@ impl Engine {
             rttvar: Duration::ZERO,
             path_response: None,
             poll_pending: false,
-            peer_stream_dest: false,
+            peer_stream_dest: remembered_stream_dest,
             congestion,
             inflight: 0,
             send_handshake_done: false,
@@ -371,6 +388,10 @@ impl Engine {
         self.peer_stream_dest
     }
 
+    pub(super) fn early_send_available(&self) -> bool {
+        self.early_local.is_some() && !self.ready
+    }
+
     fn inflight_bytes(&self) -> u64 {
         self.inflight
     }
@@ -392,7 +413,21 @@ impl Engine {
         self.inflight = self.sent.iter().map(|packet| packet.size as u64).sum();
     }
 
+    fn capture_early(&mut self) {
+        if self.early_captured {
+            return;
+        }
+        if let Some(keys) = self.tls.zero_rtt_keys() {
+            self.early_captured = true;
+            match self.side {
+                Side::Client => self.early_local = Some(keys),
+                Side::Server => self.early_remote = Some(keys),
+            }
+        }
+    }
+
     fn pump_tls(&mut self) -> Res<()> {
+        self.capture_early();
         if self.tls_idle {
             return Ok(());
         }
@@ -420,6 +455,7 @@ impl Engine {
                 None => break,
             }
         }
+        self.capture_early();
         if !self.peer_params
             && let Some(params) = self.tls.quic_transport_parameters()
         {
@@ -433,6 +469,13 @@ impl Engine {
             if self.side == Side::Server {
                 self.send_handshake_done = true;
             }
+            if self.side == Side::Client && self.early_local.is_some() {
+                let accepted = match &self.tls {
+                    Connection::Client(conn) => conn.is_early_data_accepted(),
+                    Connection::Server(_) => false,
+                };
+                self.settle_early(accepted);
+            }
         }
         if self.ready && !produced && !changed {
             self.tls_idle = true;
@@ -440,8 +483,31 @@ impl Engine {
         Ok(())
     }
 
+    fn settle_early(&mut self, accepted: bool) {
+        let mut inflight = self.inflight;
+        let mut kept = Vec::with_capacity(self.sent.len());
+        let sent = std::mem::take(&mut self.sent);
+        for mut packet in sent {
+            if packet.space == EARLY {
+                if accepted {
+                    packet.space = ONE_RTT;
+                    kept.push(packet);
+                } else {
+                    inflight = inflight.saturating_sub(packet.size as u64);
+                    self.early_replay.push_back(packet.frames);
+                }
+            } else {
+                kept.push(packet);
+            }
+        }
+        self.sent = kept;
+        self.inflight = inflight;
+        self.early_local = None;
+    }
+
     fn apply_peer_params(&mut self, params: &[u8]) -> Res<()> {
         let mut at = 0usize;
+        let mut stream_dest = false;
         while at < params.len() {
             let id = get_varint(params, &mut at)
                 .ok_or_else(|| "slipstream: bad transport parameter".to_owned())?;
@@ -459,11 +525,12 @@ impl Engine {
                 0x05 => self.peer_bidi_local = get_varint(params, &mut at).unwrap_or(0),
                 0x06 => self.peer_bidi_remote = get_varint(params, &mut at).unwrap_or(0),
                 0x08 => self.peer_max_bidi = get_varint(params, &mut at).unwrap_or(0),
-                TP_STREAM_DEST => self.peer_stream_dest = true,
+                TP_STREAM_DEST => stream_dest = true,
                 _ => {}
             }
             at = end;
         }
+        self.peer_stream_dest = stream_dest;
         self.peer_params = true;
         Ok(())
     }
@@ -661,6 +728,34 @@ impl Engine {
             }
             self.poll_pending = false;
         }
+        if self.early_send_available() {
+            if self.retransmit_space(EARLY, now, &mut out)? && out.len() >= limit {
+                return Ok(out);
+            }
+            while out.len() < limit {
+                let max_plain = self.max_plaintext(EARLY);
+                if max_plain <= 2 {
+                    break;
+                }
+                let mut frames = Vec::new();
+                self.append_controls(&mut frames, max_plain);
+                let mut data_sent = false;
+                if self.append_stream(&mut frames, max_plain) {
+                    data_sent = true;
+                    self.poll_pending = false;
+                }
+                let has_frames = !frames.is_empty();
+                let ack = self.ack_pending[ONE_RTT];
+                if !has_frames && !ack {
+                    break;
+                }
+                let before = out.len();
+                self.emit(EARLY, frames, now, &mut out)?;
+                if out.len() == before || (!data_sent && !ack) {
+                    break;
+                }
+            }
+        }
         if self.keys[ONE_RTT].is_none() {
             return Ok(out);
         }
@@ -668,6 +763,14 @@ impl Engine {
             return Ok(out);
         }
         while out.len() < limit {
+            if let Some(frames) = self.early_replay.pop_front() {
+                let before = out.len();
+                self.emit(ONE_RTT, frames, now, &mut out)?;
+                if out.len() == before {
+                    break;
+                }
+                continue;
+            }
             let max_plain = self.max_plaintext(ONE_RTT);
             if max_plain <= 2 {
                 break;
@@ -909,7 +1012,7 @@ impl Engine {
     }
 
     fn max_plaintext(&self, space: usize) -> usize {
-        let overhead = if space == ONE_RTT {
+        let overhead = if space == ONE_RTT || space == EARLY {
             1 + self.dcid.len() + 4 + 16
         } else {
             1 + 4
@@ -937,9 +1040,10 @@ impl Engine {
             return Err("slipstream: frame exceeds packet limit".to_owned());
         }
         let mut acked = false;
+        let space_slot = slot(space);
         self.ack_scratch.clear();
-        if self.ack_pending[space] {
-            put_ack(&mut self.ack_scratch, &self.ack_seen[space]);
+        if self.ack_pending[space_slot] {
+            put_ack(&mut self.ack_scratch, &self.ack_seen[space_slot]);
             if !self.ack_scratch.is_empty() && self.ack_scratch.len() + frames.len() <= max_plain {
                 acked = true;
             } else {
@@ -949,12 +1053,12 @@ impl Engine {
         if frames.is_empty() && self.ack_scratch.is_empty() {
             return Ok(());
         }
-        let pn = self.next_pn[space];
-        self.next_pn[space] += 1;
+        let pn = self.next_pn[space_slot];
+        self.next_pn[space_slot] += 1;
         let packet = self.seal(space, pn, &frames, &self.ack_scratch)?;
         if acked {
-            self.ack_pending[space] = false;
-            self.ack_seen[space].clear();
+            self.ack_pending[space_slot] = false;
+            self.ack_seen[space_slot].clear();
         }
         if !frames.is_empty() {
             let size = packet.len() as u64;
@@ -992,7 +1096,7 @@ impl Engine {
         }
         let max_plain = self.max_plaintext(space);
         let Some(index) = self.sent.iter().position(|packet| {
-            packet.space == space
+            slot(packet.space) == slot(space)
                 && now.saturating_duration_since(packet.sent_at) >= pto
                 && packet.frames.len() <= max_plain
         }) else {
@@ -1001,7 +1105,7 @@ impl Engine {
         let packet = self.sent.remove(index);
         self.inflight = self.inflight.saturating_sub(packet.size as u64);
         self.congestion.on_loss();
-        self.emit(space, packet.frames, now, out)?;
+        self.emit(packet.space, packet.frames, now, out)?;
         Ok(true)
     }
 
@@ -1014,10 +1118,17 @@ impl Engine {
     }
 
     fn seal(&self, space: usize, pn: u64, frames: &[u8], ack: &[u8]) -> Res<Vec<u8>> {
-        let keys = self
-            .keys(space)
-            .ok_or_else(|| "slipstream: packet keys unavailable".to_owned())?;
-        seal_packet(&keys.local, space, pn, frames, ack, &self.dcid, &self.scid)
+        let keys = if space == EARLY {
+            self.early_local
+                .as_ref()
+                .ok_or_else(|| "slipstream: early keys unavailable".to_owned())?
+        } else {
+            &self
+                .keys(space)
+                .ok_or_else(|| "slipstream: packet keys unavailable".to_owned())?
+                .local
+        };
+        seal_packet(keys, space, pn, frames, ack, &self.dcid, &self.scid)
     }
 
     pub(super) fn receive(&mut self, datagram: &[u8], now: Instant) -> Res<()> {
@@ -1059,7 +1170,15 @@ impl Engine {
                 }
             } else {
                 let pn_offset = 1 + self.scid.len();
-                let _ = self.open_in_place(ONE_RTT, &mut datagram[offset..], pn_offset, now)?;
+                let mut opened = false;
+                if self.keys[ONE_RTT].is_some() {
+                    let mut probe = datagram[offset..].to_vec();
+                    opened = self.open_in_place(ONE_RTT, &mut probe, pn_offset, now)?;
+                }
+                if !opened && self.early_remote.is_some() {
+                    let mut probe = datagram[offset..].to_vec();
+                    let _ = self.open_in_place(EARLY, &mut probe, pn_offset, now)?;
+                }
                 break;
             }
         }
@@ -1073,25 +1192,31 @@ impl Engine {
         pn_offset: usize,
         now: Instant,
     ) -> Res<bool> {
-        let Some(keys) = self.keys(space) else {
+        let space_slot = slot(space);
+        let keys = if space == EARLY {
+            self.early_remote.as_ref()
+        } else {
+            self.keys(space).map(|keys| &keys.remote)
+        };
+        let Some(keys) = keys else {
             return Ok(false);
         };
         let Some((pn, header_end, plain_len)) =
-            open_packet(keys, packet, pn_offset, self.largest[space])
+            open_packet(keys, packet, pn_offset, self.largest[space_slot])
         else {
             return Ok(false);
         };
         {
-            let seen = &mut self.ack_seen[space];
+            let seen = &mut self.ack_seen[space_slot];
             match seen.binary_search(&pn) {
                 Ok(_) => return Ok(true),
                 Err(position) => seen.insert(position, pn),
             }
         }
-        self.largest[space] = self.largest[space].max(pn);
-        if self.ack_seen[space].len() > ACK_WINDOW as usize {
-            let cutoff = self.largest[space].saturating_sub(ACK_WINDOW);
-            let seen = &mut self.ack_seen[space];
+        self.largest[space_slot] = self.largest[space_slot].max(pn);
+        if self.ack_seen[space_slot].len() > ACK_WINDOW as usize {
+            let cutoff = self.largest[space_slot].saturating_sub(ACK_WINDOW);
+            let seen = &mut self.ack_seen[space_slot];
             let stale = seen.partition_point(|oldest| *oldest < cutoff);
             seen.drain(..stale);
         }
@@ -1109,7 +1234,7 @@ impl Engine {
                 break;
             };
             if !matches!(kind, 0x00 | 0x02 | 0x03 | 0x1c | 0x1d | 0x20) {
-                self.ack_pending[space] = true;
+                self.ack_pending[slot(space)] = true;
             }
             match kind {
                 0x00 => {}
@@ -1179,6 +1304,9 @@ impl Engine {
                     self.send_ready.remove(&id);
                 }
                 0x06 => {
+                    if space == EARLY {
+                        break;
+                    }
                     let Some(offset) = get_varint(payload, &mut at) else {
                         break;
                     };
@@ -1197,7 +1325,7 @@ impl Engine {
                     at = at.saturating_add(usize::try_from(len).unwrap_or(0));
                 }
                 0x08..=0x0f => {
-                    if space != ONE_RTT {
+                    if space != ONE_RTT && space != EARLY {
                         break;
                     }
                     let off_bit = kind & 0x04 != 0;
@@ -1314,7 +1442,7 @@ impl Engine {
             let mut acked_bytes = 0u64;
             let mut inflight = self.inflight;
             self.sent.retain(|packet| {
-                let matched = packet.space == space
+                let matched = slot(packet.space) == slot(space)
                     && ranges
                         .iter()
                         .any(|(low, high)| packet.pn >= *low && packet.pn <= *high);
@@ -1661,7 +1789,7 @@ fn seal_packet(
     };
     let plain_len = plain_a.len() + plain_b.len();
     let mut packet = Vec::with_capacity(plain_len + 64);
-    if space == ONE_RTT {
+    if space == ONE_RTT || space == EARLY {
         packet.push(0x40 | (pn_len as u8 - 1));
         packet.extend_from_slice(dcid);
     } else {
@@ -1711,12 +1839,12 @@ fn seal_packet(
 }
 
 fn open_packet(
-    keys: &Keys,
+    keys: &DirectionalKeys,
     packet: &mut [u8],
     pn_offset: usize,
     largest: u64,
 ) -> Option<(u64, usize, usize)> {
-    let sample_len = keys.remote.header.sample_len();
+    let sample_len = keys.header.sample_len();
     if packet.len() < pn_offset + 4 + sample_len {
         return None;
     }
@@ -1730,8 +1858,7 @@ fn open_packet(
         packet[pn_offset + 2],
         packet[pn_offset + 3],
     ];
-    keys.remote
-        .header
+    keys.header
         .decrypt_in_place(sample, &mut first, &mut pnb)
         .ok()?;
     let pn_len = usize::from(first & 0x03) + 1;
@@ -1746,7 +1873,7 @@ fn open_packet(
         return None;
     }
     let (header, body) = packet.split_at_mut(header_end);
-    let plain = keys.remote.packet.decrypt_in_place(pn, header, body).ok()?;
+    let plain = keys.packet.decrypt_in_place(pn, header, body).ok()?;
     Some((pn, header_end, plain.len()))
 }
 

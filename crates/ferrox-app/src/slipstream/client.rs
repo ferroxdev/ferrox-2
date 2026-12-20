@@ -67,7 +67,7 @@ impl SlipstreamClient {
     pub(crate) fn session(zone: &str, resolver: SocketAddr) -> Res<Self> {
         let options = SlipstreamOptions::default();
         let config = client_config(&options)?;
-        Self::session_with(zone, &[resolver], &options, config)
+        Self::session_with(zone, &[resolver], &options, config, false)
     }
 
     pub(crate) fn session_with(
@@ -75,6 +75,7 @@ impl SlipstreamClient {
         resolvers: &[SocketAddr],
         options: &SlipstreamOptions,
         config: Arc<rustls::ClientConfig>,
+        remembered_stream_dest: bool,
     ) -> Res<Self> {
         let zone = Zone::parse(zone)?;
         let Some(primary) = resolvers.first().copied() else {
@@ -120,6 +121,7 @@ impl SlipstreamClient {
             zone.max_packet(),
             options.congestion,
             options.per_stream_destinations,
+            remembered_stream_dest,
         )?;
         let mut client = SlipstreamClient {
             zone,
@@ -142,6 +144,10 @@ impl SlipstreamClient {
         };
         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
         while !client.engine.is_ready() {
+            if client.engine.early_send_available() {
+                client.emit(false)?;
+                break;
+            }
             if Instant::now() >= deadline {
                 return Err("slipstream: handshake timeout".to_owned());
             }
@@ -157,7 +163,7 @@ impl SlipstreamClient {
     }
 
     pub(crate) fn open_queued(&mut self, dest: &str) -> Res<u64> {
-        if !self.engine.is_ready() {
+        if !self.engine.is_ready() && !self.engine.early_send_available() {
             return Err("slipstream: session is not ready".to_owned());
         }
         let peer_stream_dest = self.engine.peer_stream_dest();
@@ -601,6 +607,7 @@ pub(crate) struct SlipstreamLink {
     config: Option<Arc<rustls::ClientConfig>>,
     config_error: Option<String>,
     state: std::sync::Mutex<Option<(usize, Arc<std::sync::Mutex<SlipstreamClient>>)>>,
+    remembered_stream_dest: AtomicBool,
     connects: AtomicUsize,
 }
 
@@ -626,6 +633,7 @@ impl SlipstreamLink {
             config,
             config_error,
             state: std::sync::Mutex::new(None),
+            remembered_stream_dest: AtomicBool::new(false),
             connects: AtomicUsize::new(0),
         }
     }
@@ -701,6 +709,7 @@ impl SlipstreamLink {
                 &addrs,
                 &self.options,
                 Arc::clone(&config),
+                self.remembered_stream_dest.load(Ordering::Relaxed),
             ) {
                 Ok(session) => session,
                 Err(error) => {
@@ -708,6 +717,10 @@ impl SlipstreamLink {
                     continue;
                 }
             };
+            if session.engine.is_ready() {
+                self.remembered_stream_dest
+                    .store(session.engine.peer_stream_dest(), Ordering::Relaxed);
+            }
             self.connects.fetch_add(1, Ordering::Relaxed);
             let client = Arc::new(std::sync::Mutex::new(session));
             let opened = {
