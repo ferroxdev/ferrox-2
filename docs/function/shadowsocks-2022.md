@@ -74,24 +74,25 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `shadowsocks-2022` (protocol, partial): 2022-blake3-*, EIH identity, TCP+UDP relay; the client's handshake leaves in three writes, not the one SIP022 §3.1.4 asks for
+Ledger row `shadowsocks-2022` (protocol, partial): 2022-blake3-*, EIH identity, TCP+UDP relay; the client's handshake leaves in three writes, not the one SIP022 §3.1.4 asks for.
 
 ## Security, stability and explainability improvements
 
 - Zero on the measured path: `user-space-copies-per-byte-written` = 0 (checker: `ferrox-app-shadowsocks2022::tests::one_relay_read_becomes_one_write_and_reads_back_whole`).
 - Zero on the measured path: `user-space-copies-per-byte-read` = 0 (checker: `ferrox-app-shadowsocks2022::tests::chunks_open_that_seal_sealed_and_reject_damage`).
 - Zero on the measured path: `udp-relay-forward-reallocations-after-the-first` = 0 (checker: `ferrox-app-shadowsocks2022::tests::a_forwarded_datagram_is_written_into_a_buffer_that_stops_growing`).
-- Zero on the measured path: `udp-relay-reply-reallocations-after-the-first` = 0 (checker: `ferrox-app-shadowsocks2022::tests::a_reply_body_is_opened_into_a_buffer_that_stops_growing`).
 
 ## Post-quantum (and when RSA is solved)
 
-No public-key handshake and no certificates: authentication and confidentiality are symmetric, so Shor changes nothing here; Grover only halves the effective strength of the AEAD/HMAC keys. When RSA falls, nothing in this method needs replacement — the carrier/TLS layer migrates underneath it.
+Crypto in play here: AES-256-GCM, AES-128-GCM, ChaCha20-Poly1305, BLAKE3. No public-key handshake and no certificates: authentication and confidentiality are symmetric, so Shor changes nothing here; Grover only halves the effective strength of the AEAD/HMAC keys. When RSA falls, nothing here needs replacement — the carrier/TLS layer migrates underneath it.
 
 ## Are we faster than pinned projects?
 
 Zero-copy/zero-allocation on the hot path: `user-space-copies-per-byte-written` = 0, `user-space-copies-per-byte-read` = 0, `udp-relay-forward-reallocations-after-the-first` = 0, `udp-relay-reply-reallocations-after-the-first` = 0.
 
 ## What we removed
+
+
 
 - **The client handshake's separate writes.** `client_send_handshake` wrote the salt on its own, one write per EIH hop, and the sealed fixed and variable chunks on another. SIP022 §3.1.4 and xray-core's `WriteTCPRequest` stage all of it in one buffer and write once. The handshake now builds the salt, EIH chain, fixed chunk and variable chunk in one staging buffer and seals the two chunks where they lie, so a single write carries the whole handshake. `a_client_handshake_leaves_in_one_write` counts the writer calls and parses the bytes back; `client-handshake-write-syscalls 1`. The named cost: the salt and EIH chain are copied into the staging buffer once, and the staging buffer is one allocation per handshake; the header vectors it replaces are gone.
 - **A `host:port` string per datagram.** The datagram lane's target was re-serialised into a `host:port` string for the resolver, so every datagram that named a host paid a string the resolver then had to take apart again. The resolver is asked for a host and a port now, the way this tree already asks on the flow's own dial, and the `host:port` spelling is gone from the tree. Read against the pinned implementations, all of which are in `upstream/` for reading and never copied:
@@ -103,6 +104,7 @@ Zero-copy/zero-allocation on the hot path: `user-space-copies-per-byte-written` 
 - **The 2 KiB cap on the request's variable header.** The parser refused a request whose `var_len` exceeded 2048, but SIP022 bounds it only by its `u16` field, and every pinned client folds its first payload into that header after the padding — up to 8 KiB in xray-core-rust. A bulk upload from that client lost its handshake after the fixed chunk, so the peer saw a truncated upload. The header now accepts the full `u16` length, reads it once into a buffer sized by the wire, and drains the address and padding out of that same allocation; the fixed chunk reads through a stack array. `a_large_variable_header_is_a_request_not_a_refusal` drives an 8 KiB first write at an AES-128 request, recovers the destination and the early bytes, and measures exactly one allocation for the whole header; the server half is measured by `shadowsocks2022-raw-up-1` and `shadowsocks2022-raw-duplex-8` in the CI matrix.
 - **An eager zero-length response head.** The server used to send `salt || AEAD(fixed)` with `first_len 0` before reading the target, then every downlink byte in a length-prefixed chunk. xray-core and ferrox clients accepted that shape, but xray-core-rust and zeronet did not: both parse the first payload from the head, and zeronet rejects a zero `first_len` outright. The head now leaves with the first downlink read, `salt || AEAD(fixed) || AEAD(first payload)`, matching the pinned xray-core server; `the_response_head_folds_the_first_downlink_chunk` is the witness. The named cost: a target that sends nothing until the client writes still gets its head only when the first downlink byte arrives, which is the reference's lazy shape.
 - **A response head split across carrier frames.** The head went out as three vectored segments, which a socket gathers into one `writev` but a TLS record and a WebSocket frame do not: those carriers write the first segment per call, so xray's client — which reads salt and the fixed header in one `Read` and refuses a short one (SIP022 §3.1.4) — saw 16 or 32 bytes of salt alone and dropped every TLS and WS session at the handshake. The salt and the sealed fixed header now share one stack buffer and leave as one segment, with the payload as the second; `the_response_salt_and_fixed_header_leave_in_one_write` models the per-write carrier and asserts the first write is exactly `salt || fixed || tag` at both key lengths (`response-head-segments-before-the-payload 1`), and `shadowsocks2022-tls-raw-down-8`/`shadowsocks2022-ws-down-8` in the CI matrix hold the interop. The named cost: on a plain socket the head and payload are now two `writev` segments in one syscall instead of three, so no syscall moves.
+
 
 ## Time
 

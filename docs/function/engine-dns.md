@@ -54,7 +54,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `engine-dns` (engine, implemented): UDP/TCP/DoT/DoH/DoQ transports, per-resolver auto (UDP first, TCP on a truncated or silent answer, remembered), per-server A/AAAA cache with stale/expired policy, hosts with #rcode, expected/unexpected IP filters, FakeDNS pools, query strategy and fallback fields; server addresses ride the.
+Ledger row `engine-dns` (engine, implemented): UDP/TCP/DoT/DoH/DoQ transports, per-resolver auto (UDP first, TCP on a truncated or silent answer, remembered), per-server A/AAAA cache with stale/expired policy, hosts with #rcode, expected/unexpected IP filters, FakeDNS pools, query strategy and fallback fields; server addresses ride the configured outbounds, +local and DoQ keep the direct dial, each query carries its server tag, parallel queries start every policy group; Lua script warns and leaves the server list in order.
 
 ## Security, stability and explainability improvements
 
@@ -70,6 +70,8 @@ Zero-copy/zero-allocation on the hot path: `fake-hit-allocations` = 0.
 
 ## What was removed
 
+
+
 - **A walk of every held name on every fake hit.** The pool held each name three times and a hit walked a `VecDeque`, then pushed a fresh copy: `O(held)` string comparisons and one allocation. Recency is now a linked list threaded through one slot arena; a hit is the map index and four index writes, eviction is the head, and a freed slot is reused. Each name is one `Arc<str>` shared by key and slot. `a_fake_hit_allocates_nothing` holds zero allocations over 4096 names; `a_fake_name_is_held_once` holds one buffer (`fake-name-allocations` 1); `the_slot_pool_is_the_queue_pool_at_every_request` is the oracle over 3000 draws / 200 names / 64-name pool. An `ops.yml` CI run: 23 206 471 instructions through the queue vs 12 812 327 through slots — 0.552×, 1.81× fewer. Neither is a gate; the oracle is.
 - **A thread and a socket per server per lookup.** With `enableParallelQuery`, `ask_parallel` spawned a thread per server per lookup, each holding its transport to `timeoutMs`, so unique names multiplied threads and descriptors. One pool now serves every parallel lookup: one worker per configured server, created once, so a burst queues instead of multiplying. `a_parallel_lookup_runs_on_a_pool_bounded_by_its_servers` holds `peak_queries` at 3 over eight lookups and three servers; the pool closes with the resolver. Not removed: a losing query runs to its own timeout on a worker, and a server hostname resolved through this resolver still nests.
 - **A cache key allocation per lookup.** The cache was one map keyed by `(server, name.to_owned())`, so a hit built a `String`. Each server now owns a map keyed by name, and a hit borrows the caller's. The answer vector is still copied, and routing vectors still open: `allocations-per-cached-lookup 4`.
@@ -79,6 +81,7 @@ Zero-copy/zero-allocation on the hot path: `fake-hit-allocations` = 0.
 - **A system resolve of the configured DoH/DoT endpoint.** The endpoint's name was handed to the route, whose dial asked the system resolver and got a hijacked address; it is now dialled at the bootstrap pair's address while TLS still verifies the name. `a_known_doh_name_has_a_bootstrap_address` and `a_known_resolver_name_dials_its_bootstrap_address` hold it.
 
 What is **not** removed: the cache record owns its `Vec<IpAddr>` and answers clone it; routing order and focus vectors allocate per lookup; DoQ ignores configured socket options; the Lua `script` warns and falls back to ordered queries; slower parallel requests run to timeout after the first answer; a UDP server hostname resolves through the system; the routed datagram pays a loopback relay and a thread per uncached query; a fake answer is still a one-element `Vec<IpAddr>` plus one name allocation on the miss that first holds it.
+
 
 ## Time
 

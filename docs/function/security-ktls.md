@@ -38,7 +38,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `security-ktls` (security, implemented): matrix row 87: tlsSettings.kernel_tx and kernel_rx offload each direction on Linux after a TLS 1.3 handshake, both roles; the userspace side keeps the same epoch and answers key updates; KCP, masked and Unix transports refuse the request; no kernel on this host
+Ledger row `security-ktls` (security, implemented): matrix row 87: tlsSettings.kernel_tx and kernel_rx offload each direction on Linux after a TLS 1.3 handshake, both roles; the userspace side keeps the same epoch and answers key updates; KCP, masked and Unix transports refuse the request; no kernel on this host.
 
 ## Security, stability and explainability improvements
 
@@ -54,11 +54,14 @@ Not yet priced against a pinned comparator in CI; the counts above are the gate,
 
 ## What we removed
 
+
+
 - **A second record layer for the userspace half.** The kernel and userspace directions share one `Layer` and one traffic-secret epoch; a KeyUpdate cannot advance one side without the other.
 - **A read-ahead buffered handshake.** The kTLS dial and listener drive rustls one TLS record at a time, so no post-handshake record is consumed before `setsockopt`; the stock `complete_io` path would read ciphertext the kernel must then decrypt.
 - **A fallback when the kernel refuses.** A config that asks for kTLS and cannot get it fails instead of sending userspace ciphertext, so the bytes on the wire never diverge silently.
 
 Against the references: Xray-core and ZeroNet expose no kTLS setting, so there is no counterpart to remove there — this tree reads the option from sing-box's `kernel_tx`/`kernel_rx` spelling. sing-box reaches the kernel through its `badtls` fork and reimplements the record layer around it; this tree hands rustls's unbuffered connection the same `SOL_TLS` requests, so the kernel driver is shared while the second TLS stack is what was removed.
+
 
 ## Time
 

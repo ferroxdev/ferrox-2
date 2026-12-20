@@ -59,17 +59,18 @@ Ledger row `mux-variants` (multiplex, implemented): smux, yamux and h2mux both r
 - Zero on the measured path: `frame-buffer-allocations-per-frame` = 0 (checker: `ferrox-app-singmux::tests::a_mux_frame_is_read_into_the_sessions_own_buffer`).
 - Zero on the measured path: `delivered-frame-copies-per-frame` = 0 (checker: `ferrox-app-singmux::tests::a_delivered_frame_keeps_the_buffer_the_parser_read`).
 - Zero on the measured path: `padded-frame-copies-per-frame` = 0 (checker: `ferrox-app-singmux::tests::a_padded_h2_frame_compacts_in_the_sessions_own_buffer`).
-- Zero on the measured path: `padded-frame-write-allocations` = 0 (checker: `ferrox-app-singmux::tests::a_padded_write_reuses_its_frame`).
 
 ## Post-quantum (and when RSA is solved)
 
-No public-key handshake and no certificates: authentication and confidentiality are symmetric, so Shor changes nothing here; Grover only halves the effective strength of the AEAD/HMAC keys. When RSA falls, nothing in this method needs replacement — the carrier/TLS layer migrates underneath it.
+No public-key handshake and no certificates: authentication and confidentiality are symmetric, so Shor changes nothing here; Grover only halves the effective strength of the AEAD/HMAC keys. When RSA falls, nothing here needs replacement — the carrier/TLS layer migrates underneath it.
 
 ## Are we faster than pinned projects?
 
 Zero-copy/zero-allocation on the hot path: `frame-buffer-allocations-per-frame` = 0, `delivered-frame-copies-per-frame` = 0, `padded-frame-copies-per-frame` = 0, `padded-frame-write-allocations` = 0.
 
 ## What was not removed
+
+
 
 - **Connected datagrams still use one flow per destination.** Connected UDP is carried with `[u16 len][payload]` in both directions and the success byte on the first reply; the client pool never opens the full-cone form. The server accepts a `flagAddr` request, binds one wildcard socket, and frames every packet as `address | u16 len | payload` in both directions, with the success byte on the first reply.
 - **The h2mux write path splits the first request.** The request is now written through the same stream and connection window as a data frame, so a small first window sends part of it and the next frame carries the rest; the server's request reader joins the pieces, and the bytes on the wire are unchanged.
@@ -79,7 +80,10 @@ Zero-copy/zero-allocation on the hot path: `frame-buffer-allocations-per-frame` 
 - **smux v1 has no receive-window frame.** The reference's default smux version is 1, so there is no `cmdUPD`; the 64 KiB stream queue is the local `MaxStreamBuffer` backpressure, and a 1,024-stream admission cap bounds the aggregate. yamux and h2mux return credit only when the consumer drains a message, so their queues are bounded by the advertised 256 KiB and 4 MiB windows; a stalled reader stops both protocols at the window, not at process memory.
 - **No conformance arm.** The pinned sing-mux tree has no test suite and no seam that injects `ferrox-app`, so `conformance.yml` has nothing to run for this row; the round trips prove this tree against itself, not against sing-mux.
 
+
 ## References
+
+
 
 | what | where |
 | --- | --- |
@@ -87,6 +91,7 @@ Zero-copy/zero-allocation on the hot path: `frame-buffer-allocations-per-frame` 
 | smux frame layout | `sagernet/smux` |
 | yamux frame layout | `hashicorp/yamux` |
 | h2mux CONNECT framing | `sagernet/sing-mux/h2mux.go` |
+
 
 ## Time
 

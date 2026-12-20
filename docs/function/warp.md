@@ -133,7 +133,7 @@ Ledger row `warp` (protocol, implemented): protocol: warp outbound and warp-regi
 
 ## Post-quantum (and when RSA is solved)
 
-The handshake is X25519-based (Noise/SSH/REALITY shapes): ephemeral and static ECDH fall to Shor, so recorded handshakes become forgeable and static-key authentication spoofable once a cryptographically relevant quantum computer exists. Symmetric AEAD/HMAC session keys lose only the Grover half. Migration is a hybrid ML-KEM key exchange in the handshake; the record layer above it does not change.
+Crypto in play here: X25519. The handshake is X25519-based (Noise/SSH/REALITY shapes): ephemeral and static ECDH fall to Shor, so recorded handshakes become forgeable and static-key authentication spoofable once a cryptographically relevant quantum computer exists. Symmetric AEAD/HMAC session keys lose only the Grover half. Migration is a hybrid ML-KEM key exchange in the handshake; the record layer above it does not change.
 
 ## Are we faster than pinned projects?
 
@@ -141,21 +141,30 @@ Not yet priced against a pinned comparator in CI; the counts above are the gate,
 
 ## WARP TLS shaping
 
+
+
 `--fragment` cuts the WARP API `ClientHello` and the MASQUE HTTP/2 hello into the reference's 8–16-byte pieces, 2–10 ms apart, for a network that resets a whole hello whose SNI ends in `cloudflareclient.com`; `--fragment-size` and `--fragment-delay` take one value or an inclusive `min-max`. The cut rides the same `finalmask::Fragment` the outbound's `tlsSettings.fragment` builds, applied under the stream before `ferrox_core::tls::connect`, so the API origin and the h2 carrier cut once each and the MASQUE QUIC carrier is untouched. `tlsSettings.fingerprint: chrome_plain` is the base hello: Chrome's TLS 1.2 list and P-256/X25519/P-384 order. `--tls-ciphers` keeps the GREASE slot and Chrome's TLS 1.3 trio and appends the BoringSSL list's TLS 1.2 suites; `--tls-groups` replaces the group order, and a numeric `tlsGroups` entry is accepted only when the shaped key generator has an arm for it, so P-521 is refused by value; `--disable-grease` drops every `0x0a0a` from the suites, extension kinds, groups, key shares and versions. The h2 handshake passes its clock to the fragment stage, so a configured delay cannot outlive the connection deadline. `--ech auto` resolves `cloudflare-ech.com` through Cloudflare's UDP resolver, with `--ech-domain`/`--ech-dns` overriding the name and the resolver, into the hello's ECH config list; an explicit base64 list is decoded directly. `--masque-sni` moves the MASQUE SNI from `consumer-masque.cloudflareclient.com`; the existing default name is kept so row 58's SNI does not move, while the hello's base table becomes `chrome_plain`, Aether's Chrome (nine signature algorithms, a P-256 key share) in place of the tree's `chrome` default (eight, plus the older TLS 1.2 extension shape). A generated `warp` outbound carries the flags as `fragment`, `fragmentSize`, `fragmentDelay`, `tlsCiphers`, `tlsGroups`, `disableGrease`, `ech`, and its MASQUE half carries the parsed ids and stage as `masqueSettings.warpTls`.
 
 Against the references: Aether's `fragment.rs` draws the same inclusive bounds, `tls.rs` builds Chrome's TLS 1.2 list with `SSL_CTX_set_strict_cipher_list` and groups `P-256:X25519:P-384`, and `dns.rs` resolves the `--ech auto` name; this reuses the tree's shaped hello and `finalmask` instead of a second BoringSSL client. Removed: a per-dial BoringSSL `SslContext`, the QUIC carrier's fragment (the row names h2), and the second cipher/group parser. Not removed: `--tls-ciphers` and `--tls-groups` still validate through a BoringSSL builder, and an unknown group name is refused rather than silently dropped; a custom profile is leaked once per outbound, not per handshake.
 
+
 ## Edge discovery
+
+
 
 `scan` (or `AETHER_SCAN`) is off by default; `turbo`, `balanced`, `thorough`, `verified` and `ironclad` set the sweep's pace, and the reference's older spellings are accepted (`fast`, `deep`/`pro`, `proven`/`stealth`/`quiet`, `real`/`verify`/`guaranteed`). An unknown value becomes `balanced`; `scan: false`, `off` or `none` turns the sweep off. The scan is IPv4-only: row 223 owns `-4`/`-6`/`--dual`.
 
 `noize` shapes the handshake: `off`, `light`, `firewall`, `balanced`, `gfw` and `aggressive`, with `firewall` the MASQUE default and `balanced` the WireGuard/gool default. A WireGuard sweep tries the primary profile, then `balanced`, `aggressive`, `light` and `off` when `noProfileRetry` is absent, and the profile whose handshake and DNS answer pass is the one the tunnel keeps. A forced `wgPeer` or `wiwOuter`/`wiwInner` skips the sweep. `masqueSettings.noize` carries the profile into the HTTP/3 half; HTTP/2 and HTTP/1.1 take none. `quicV2` sends one 1200-byte QUIC v2 long-header before each HTTP/3 handshake, waits up to 600 ms (twice on a real dial, 500 ms once on a scan probe) for Version Negotiation, then runs the ordinary v1 handshake on the same socket. It is on by default; `--no-quic-v2` turns it off, and HTTP/2, HTTP/1.1 and the MIM inner hop never send it. `firewall` is Aether's default because it survives a middlebox that drops a bare WireGuard initiation; `balanced` is the reference's default for its own WireGuard profile. `largeSegments` on the outbound opts its MASQUE half into the 65 KiB inner segments `wireguard.md` prices: the client advertises 65,495/65,475, and an inbound that names `largeSegments` keeps that MSS and writes them over its 65,535-byte inner MTU; either side absent leaves the tunnel MSS.
 
+
 ## What we removed
+
+
 
 The gateway status code is assembled from its three checked digits instead of validating the slice as UTF-8 and parsing it again. `a_connect_status_line_is_read_not_guessed` holds the status bytes; the instruction count the rewrite should move stays `UNBLESSED`. What is **not** removed: the reason phrase and header walk that guard the same status line are unchanged.
 
 The CONNECT reply head is found by one octet scan for the blank line instead of two overlapping `windows` passes, and the HTTP status line is parsed as bytes rather than a lossy `String`; `a_connect_head_end_matches_the_window_scan` sweeps the scan against the old window search, and `an_http_status_line_is_read_not_guessed` holds the status bytes. The instruction count the rewrite should move stays `UNBLESSED`. What is **not** removed: the head is still copied into the read buffer, and the status parse still walks the line once.
+
 
 ## Time
 

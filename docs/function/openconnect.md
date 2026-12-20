@@ -31,7 +31,7 @@ graph TD
 
 ## Why we're a superset
 
-No ledger row cites this page yet; the matrix row's supported-by column is the reference list.
+Ledger row `openconnect` (protocol, partial): AnyConnect client carried (docs/function/openconnect.md): XML auth, OATH/OIDC tokens, CSTP, userspace-stack flows; gp/fortinet/f5/pulse/nc flavours parsed; server role open; README row 27.
 
 ## Security, stability and explainability improvements
 
@@ -39,13 +39,15 @@ No ledger row cites this page yet; the matrix row's supported-by column is the r
 
 ## Post-quantum (and when RSA is solved)
 
-The handshake is TLS 1.3: X25519 key exchange and any RSA/ECDSA certificates fall to Shor, so recorded handshakes must be treated as forgeable by a future quantum adversary. AEAD session keys lose only the Grover half. Migration is a hybrid ML-KEM key exchange in the TLS layer; this method's wire does not change.
+Crypto in play here: RSA. The handshake is TLS 1.3: X25519 key exchange and any RSA/ECDSA certificates fall to Shor, so recorded handshakes must be treated as forgeable by a future quantum adversary. AEAD session keys lose only the Grover half. Migration is a hybrid ML-KEM key exchange in the TLS layer; this method's wire does not change.
 
 ## Are we faster than pinned projects?
 
 Not yet priced against a pinned comparator in CI; the counts above are the gate, and unmeasured cells stay `UNBLESSED`.
 
 ## What was removed
+
+
 
 OpenConnect is new here, so there is no earlier OpenConnect path to remove. The
 client is a rewrite against `sing-openconnect`, not a port: one HTTP reader
@@ -60,6 +62,7 @@ post-handshake reauthentication. Those configurations are accepted at load
 rather than refused. No operation, syscall, copy or duration has been blessed;
 the four rows above stay `UNBLESSED` until `scripts/count-ops.sh` or
 `bench.yml` has a matrix cell to measure.
+
 
 ## Time
 

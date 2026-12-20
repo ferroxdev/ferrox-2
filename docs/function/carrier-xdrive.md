@@ -57,6 +57,8 @@ Ledger row `carrier-xdrive` (carrier, implemented): local, template, google-driv
 - Zero on the measured path: `lane-buffer-reallocations-per-answer` = 0 (checker: `ferrox-app-xdrive::tests::a_lane_keeps_what_arrives_past_the_answer_it_read`).
 - Zero on the measured path: `head-header-allocations-per-reply` = 0 (checker: `ferrox-app-xdrive::tests::a_reply_head_costs_no_buffer_for_its_headers`).
 - Bounded: `quoted-escaped-instructions` = 195863 (checker: `ferrox-app-xdrive::tests::escaped_fast`).
+- Bounded: `s3-escape-instructions` = 104679 (checker: `ferrox-app-xdrive::tests::escape_fast`).
+- Unsupported shapes are refused by name at startup, never silently downgraded.
 
 ## Post-quantum (and when RSA is solved)
 
@@ -68,11 +70,16 @@ Zero-copy/zero-allocation on the hot path: `segment-buffer-reallocations-per-upl
 
 ## What we removed
 
+
+
 - **The two buffers a header line cost.** `Lane::reply` made a lowercased `String` for each header name and a trimmed `String` for each value, so an ask paid two allocations a header line for three names it reads and every name it does not. The name and the value are read where they lie now — the name is compared in place and the value is borrowed — so a head costs no buffer for its headers at all. `a_reply_head_costs_no_buffer_for_its_headers` is the witness: it drives a reply with six header lines and holds the counting allocator at zero allocations, where the old shape paid eleven. The bytes on the wire do not move: the same three names are read, the same three values are parsed, and a value that is not ASCII is still read through the same lossy conversion. **A store, a client, an id cache and a token per dial.** `xdrive.go:86` calls `newStorage` inside `Dial`, so every connection the outbound opens builds its own `Storage` — and `client.go:29-132` gives that store its own `http.Client` with its own `http.Transport` or `http2.Transport` and its own connection pool sized by `maxConns`, and `drive.go` gives it an empty id cache and no token. A proxy that serves ten flows to one drive therefore pays ten lane sets, ten Drive `refresh_token` exchanges and ten cold TLS handshakes to the same origin. Here two configs that name one store — same service, folder, secrets, transport security or REALITY identity, fronting address and template text — resolve to one `Arc<dyn Storage>` keyed by a sha256 of exactly those parts, so a session rides a lane the last session left open (`a_store_is_shared_by_the_settings_that_name_it`, `store-instances-per-two-identical-configs 1`; `connections-per-*`). A lane also keeps whatever arrived after the answer it was reading, which is `a_lane_keeps_what_arrives_past_the_answer_it_read`: three status lines walked out of one buffer with `socket-reads-per-pipelined-answer 0` between them. `local` is left out of that table on purpose: two configs naming one folder path in two processes are not one store, and pooling a per-process path would share state that is not shared. The pool itself is bounded, not a fan-out: lanes are borrowed under a `Gate` of the store's inflight cap (64 by default, 256 at most, a `template` may name its own) and uploads run on a pool of `Params::concurrency` (8 by default, 256 at most) — the same bound the reference puts on its client pool through `maxConns`, held where the writer can wait on it instead.
 
 **A reflected `map[string]interface{}` per Drive metadata body.** `drive.go:377` (`putInline`) and `drive.go:411` (`putMedia`) each call `json.Marshal(map[string]interface{}{...})`: a map allocation, reflection over three or four fields, a key sort and an escape pass, and then `putMedia` writes the whole object again through a `bytes.Buffer` that grows geometrically. Here the metadata is written into one buffer in the order that marshaller emits — `description,name,parents` inline, `name,parents` for the media part — through `crate::json::write`, and the multipart body is reserved to `metadata + payload + 128` in one allocation instead of growing into it. Pinned byte-for-byte at 82 bytes by `the_drive_service_asks_in_the_reference_shape`, and the shape of a 12 001-byte object's body — metadata part, payload part, closing boundary — by `a_large_drive_object_rides_the_multipart_body`.
 
+
 ## What was not removed
+
+
 
 Being honest about the row, and about what a `planned` cell cannot claim:
 
@@ -85,6 +92,7 @@ Being honest about the row, and about what a `planned` cell cannot claim:
 - **Fronting, and no `carrier` inside a carrier.** `config.proto` has fourteen fields and none of them is a host: the reference dials whatever the url says. The `front` this carrier takes is the outbound's own `server`/`port`, held into the store's identity so a store lane can be spoken to a masquerade address the way every other carrier's dial is; that is an addition, and the address is part of the share key because a lane to a front speaks for the origin. An xdrive outbound nested under kcp/quic/hysteria is refused by `refused_carriers!()` like every other carrier arm.
 - **The token cache is the reference's shape, not a removal.** `template.go:189-194` holds one token per store and re-asks when its expiry passes; `drive.go` invalidates on a `401`. `token-asks-per-two-oauth2-uploads 1` is the same rule read back as bytes — the refused try still carried the old token and the retry the new one — and it is a bound on the asks, not a saving against the reference.
 - **Two bugs this slice found in itself, and only because the gates were written first.** A recycled segment buffer kept the previous segment's tail (`Sink::reclaim` now clears it before pooling), `Writer::close` reported the store's latched failure *after* it had written `.end` — so a peer read a clean end over a truncated session — and `Vars::sub` could not substitute a placeholder inside a JSON body template, because a nested `}` in `{"raw":"{data}"}` ended the scan at the wrong brace. The third is pinned directly (`a template name substitutes only what it holds` asserts `{"at":"{folder}"}` → `{"at":"inbox"}`) and by the exact 18-byte body in `a_templated_body_carries_the_data_and_the_credential`.
+
 
 ## Time
 

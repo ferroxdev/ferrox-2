@@ -55,18 +55,20 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `vmess` (protocol, implemented): AEAD only, four ciphers, both roles, every dialled carrier; UDP rides every carrier both roles, with the carrier's TLS where it has one, KCP, xdrive, QUIC and Hysteria included; settings.users and clients are both served, and native HTTP/H2/H3 is row 54 because xray refuses it
+Ledger row `vmess` (protocol, implemented): AEAD only, four ciphers, both roles, every dialled carrier; UDP rides every carrier both roles, with the carrier's TLS where it has one, KCP, xdrive, QUIC and Hysteria included; settings.users and clients are both served, and native HTTP/H2/H3 is row 54 because xray refuses it.
 
 ## Security, stability and explainability improvements
 
 - Zero on the measured path: `frame-buffer-allocations-per-relay-write` = 0 (checker: `ferrox-app-vmess::tests::frames_reuse_the_callers_buffers`).
 - Zero on the measured path: `pump-buffer-allocations-per-batch` = 0 (checker: `ferrox-app-vmess::tests::the_pump_gathers_into_its_own_buffer_and_never_moves_it`).
 - Zero on the measured path: `web-socket-staging-copies-per-batch` = 0 (checker: `ferrox-app-vmess::tests::a_sealed_batch_reaches_a_web_socket_carrier_where_it_lies`).
-- Zero on the measured path: `response-header-allocations-per-read` = 0 (checker: `ferrox-app-vmess::tests::a_response_header_reads_without_allocating`).
+- Bounded: `carrier-reads-per-two-max-batches` = 2 (checker: `ferrox-app-vmess::tests::a_batch_of_frames_leaves_the_pump_in_one_write`).
+- Bounded: `web-socket-carrier-bytes-opened-at-most` = 1024 (checker: `ferrox-app-vmess::tests::a_web_socket_carrier_opens_no_batch_buffer`).
+- Bounded: `replay-keys-held-at-most` = 131072 (checker: `ferrox-app-vmess::tests::the_window_holds_two_rotations_at_most`).
 
 ## Post-quantum (and when RSA is solved)
 
-No public-key handshake and no certificates: authentication and confidentiality are symmetric, so Shor changes nothing here; Grover only halves the effective strength of the AEAD/HMAC keys. When RSA falls, nothing in this method needs replacement — the carrier/TLS layer migrates underneath it.
+Crypto in play here: ChaCha20-Poly1305. No public-key handshake and no certificates: authentication and confidentiality are symmetric, so Shor changes nothing here; Grover only halves the effective strength of the AEAD/HMAC keys. When RSA falls, nothing here needs replacement — the carrier/TLS layer migrates underneath it.
 
 ## Are we faster than pinned projects?
 
@@ -74,11 +76,16 @@ Zero-copy/zero-allocation on the hot path: `frame-buffer-allocations-per-relay-w
 
 ## Carriers
 
+
+
 The sealed request and the UDP chunks are ordinary VMess stream bytes, so they ride raw, ws, xhttp, http header, httpUpgrade, gRPC, KCP, xdrive, QUIC and Hysteria the same way a TCP payload does. A dial that names `security: tls` wraps the carrier — raw, carried, or KCP — and the listener that names `security: tls` answers it; before this change the listener ignored the security field and served plaintext anyway. A QUIC or Hysteria carrier carries its own TLS handshake, so `security: tls` names that handshake rather than a second layer above it. An xdrive row's `security` names the store's own lanes, so the VMess session above it is plaintext either way.
 
 UDP is carried as VMess command 2 chunks over the same carrier as TCP, both roles: the dial opens the carrier, writes the command-2 request and frames each SOCKS datagram; the listener decodes command 2 and pumps the same carrier. `vmess_serves_udp_over_every_carrier` and `vmess_tls_serves_udp_over_every_carrier` drive the six stream carriers end to end, `vmess_serves_udp_over_kcp` / `vmess_tls_serves_udp_over_kcp` the KCP pair, `a_vmess_kcp_tls_outbound_parses_and_carries_udp` its config parse and datagram echo, `vmess_serves_udp_over_xdrive` the store, and `quic_carries_a_vmess_udp_association_over_the_carrier` / `hysteria_carries_a_vmess_udp_association_over_the_carrier` the two QUIC-shaped carriers; `vmess_serves_tcp_over_every_carrier` / `vmess_tls_serves_tcp_over_every_carrier` do the same for TCP, and `quic_carries_vmess_echo_over_loopback` / `hysteria_carries_vmess_echo_over_loopback` cover the QUIC-shaped pair end to end. What is **not** removed: CI's parity scenarios still cover only `vmess-raw` and `vmess-tls-ws`; the carrier and TLS-role coverage above is the workspace test gate, not a comparison cell.
 
+
 ## What we removed
+
+
 
 - **Two read syscalls per datagram.** `read_frame` asks a carrier for a frame's two length octets and then for its body, and on a raw `Connection` each ask is a syscall that copies only what was asked, so every command-2 datagram pumped two syscalls — one of them moving two bytes. The datagram legs read through `vmess::Buffered`, one windowful of the relay pool's 16 KiB `RelayBuf` at a time, which is how the reference always read them: `NewAuthenticationReader` fronts the size parser with a `buf.BufferedReader` whether or not the caller handed it one (`common/crypto/auth.go:110-114`), so its `readSize` never reaches the wire for a length. The frames are the unchanged side — the same `read_frame`, the same counters and the same SHAKE draw alignment — and `the_datagram_pump_reads_the_carrier_through_its_window` counts ten of them through the shipped pump at two carrier asks, against twenty-one for the same wire read bare in `a_frame_window_reads_the_carrier_once_for_a_batch_of_datagrams`, with `a_frame_window_serves_the_frames_that_straddle_its_refills` holding a 700-byte-a-read carrier to the same lengths and `a_refill_that_parks_serves_no_stale_bytes` expiring a refill mid-frame. The asks a window costs no longer grow with the frames: a short-read carrier pays one further ask per refill rather than per frame, which is why that gate asserts `reads > 2` and not a number. What the window adds, named: one copy of each frame's bytes out of the window into the caller's scratch, where the bare socket copied them straight in, and a window that is the pool's initialised storage — one 16 KiB fill when the pool is cold, nothing when it hands the same buffer to the next direction. What is **not** removed: one `write` per datagram on the reply leg, and the relay's `Wire`, which still holds its sealed bytes itself because a window hides how much a batch holds.
 - **A sleep between every poll of a datagram leg.** `pump_vmess_udp` set its socket nonblocking and slept one `RELAY_POLL` after an empty ask, so a datagram that arrived while the leg was parked waited up to a full quantum (1 ms) for its turn, and an association with nothing to relay paid two syscalls every quantum for its whole life — the sleep, and the `recv` that answered it by returning nothing. It arms that quantum as a kernel receive window now and parks inside one `recv`, which is the shape `serve_udp_stream` already gives every other UDP lane in this tree, so the wake is the packet rather than the next poll; the socket's blocking mode is not the pump's to set, because every caller here binds it fresh and leaves it blocking. `the_datagram_pump_reads_the_carrier_through_its_window` reads the armed window back off the socket the pump took, which is `None` on the replaced shape, and the frames are the unchanged side. What is **not** removed: an idle leg still wakes once per quantum, because that wake is how it learns the carrier ended, so the end-of-leg latency is one quantum on both shapes — and the send side keeps the socket's own default, because the two extra arms this slice first tried (clear `O_NONBLOCK`, bound `SO_SNDTIMEO` to the same quantum) left CI's Windows suite stalled on `vmess_serves_udp_over_every_carrier` (a CI run) in the same run where its `the_datagram_pump_reads_the_carrier_through_its_window` passed — so the window alone is what that suite accepts from this leg, and that is what it carries.
@@ -109,6 +116,7 @@ UDP is carried as VMess command 2 chunks over the same carrier as TCP, both role
 - **The replay set that grew for the life of the process.** `replay_seen` kept every 16-byte auth id it had ever accepted, so each new connection added to it and nothing ever left; a subscriber reconnecting on its own could grow it without bound. It is now the two-rotation window Shadowsocks 2022's salt filter already used, shared as one `Replay` type rather than written twice. The span is 240 s because `valid_auth_id` accepts an id 120 s either side of the clock, so an id is still refused for the whole time it can be replayed; `the_window_refuses_a_replay_for_its_span_and_forgets_after_two` moves the clock over both edges of that. What is **not** removed is the bound's cost: past 64 Ki ids in one span the window rotates early and the oldest ids are forgotten, which is the same trade the salt filter makes, and `the_window_holds_two_rotations_at_most` is the gate that it stays at two rotations.
 
 What was **not** removed, and is named rather than rounded off: the auth-id lookup. `replay_seen` is a probe over the window's two `HashSet`s of 16-byte ids with no per-connection cache keyed by auth id, which is the same shape as Xray's `AuthIDDecoderHolder.Match`. The read side of the header costs three `read_exact` calls (16 + 18 + 8 bytes) rather than one, because the auth id has to be read before the length can be decrypted. Both are handshake-only, once per connection, and neither is where a connection spends its time.
+
 
 ## Time
 

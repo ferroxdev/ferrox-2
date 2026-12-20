@@ -87,14 +87,16 @@ graph TD
 
 ## Why we're a superset
 
-No ledger row cites this page yet; the matrix row's supported-by column is the reference list.
+Ledger row `wireguard` (protocol, partial): both roles over one smoltcp 0.14 stack, no kernel TUN; reserved bytes, longest-prefix routing, IPv4/IPv6 TCP and UDP, reference defaults; remoteDNS queries through the tunnel; no cookie reply.
 
 ## Security, stability and explainability improvements
 
 - Zero on the measured path: `range-merge-allocations` = 0 (checker: `ferrox-app-wg-stack::tests::merging_fragment_ranges_reuses_the_list`).
 - Zero on the measured path: `prefixed-record-allocations` = 0 (checker: `ferrox-core-wireguard::tests::a_prefixed_record_reuses_the_stack_headroom`).
 - Zero on the measured path: `received-record-copies` = 0 (checker: `ferrox-core-wireguard::tests::an_owned_transport_record_keeps_the_received_allocation`).
-- Zero on the measured path: `cached-name-lookup-allocations` = 0 (checker: `ferrox-app-wg::tests::a_routed_destination_costs_one_list_and_a_cached_name_no_copy`).
+- Bounded: `reassembly-set-cap` = 1024 (checker: `ferrox-app-wg-stack::tests::a_flood_of_first_fragments_is_bounded_by_count`).
+- Bounded: `reassembly-peer-set-cap` = 64 (checker: `ferrox-app-wg-stack::tests::one_peers_fragments_do_not_evict_anothers`).
+- Bounded: `reassembly-peer-byte-cap` = 524288 (checker: `ferrox-app-wg-stack::tests::a_peer_cannot_take_the_whole_reassembly_byte_budget`).
 
 ## Post-quantum (and when RSA is solved)
 
@@ -106,15 +108,21 @@ Zero-copy/zero-allocation on the hot path: `range-merge-allocations` = 0, `prefi
 
 ## What we removed
 
+
+
 The cookie, MAC1 and shared-secret zero checks folded one byte at a time; each now folds a 64-bit word, taking the warm compares from **3477** to **3227**, **5398** to **2844** and **2761** to **2256** retired instructions (`ops.yml`).
 
 - **The peer walk a transport packet paid.** A datagram names only the receiver index it answers to, so the reader asked every peer whether it owned the index, up to four comparisons each. A 64-slot direct-mapped memory now holds the peer that answered an index, believed only while that peer still owns the index, so the packets after the first are one comparison, a session rotation falls back to the walk, and a stale entry can never name a peer that does not own the index (`a_learned_receiver_reaches_its_peer_without_a_walk` counts two probes for the first packet and one for each of the next 64, checks the memory against the walk, and plants a wrong entry to prove it falls through). The walk still fills the memory on the first packet of every index, so a peer whose sessions rotate pays one walk per session; an index colliding in its low six bits replaces the learned entry.
 
+
 ## What was not removed
+
+
 
 No syscall claim is made. The batch is Linux-only, so the per-record `send_to` remains on Windows, macOS and the fallback. On transmit, non-prefixed userspace paths copy or shift an inner packet into a transport record; the prefixed stack path reuses the caller's buffer, seals in place and writes the record without zero-filling it. On receive, the Linux batch path moves the opened record instead of copying its payload; the macOS and Windows loops and any Linux batch that has spent its spare-buffer budget keep the old copy. The stack owns a 512 KiB receive ring and a 1 MiB send ring on each dialed flow, a 1 MiB receive ring on each listener, and up to eight dialed flow pairs while a TCP flow races resolved answers; a server datagram lane owns a loopback relay and two threads, reclaimed after the UDP idle budget within the 4096 cap. Remote DNS races up to eight peer-routed answers: TCP prefers its primary candidate once established, UDP sends to up to eight until one name's reply pins that name, and the kernel lane stops at 64 connected sockets. Kernel mode is Linux-only and needs `CAP_NET_ADMIN` and the `wireguard` module; when unavailable the userspace stack serves the same config, and the server role always uses it. A non-zero `reserved` also stays on the userspace stack, because the kernel device has no field for WARP's routing id. An explicit `isClient` that contradicts the handler's position is a startup refusal. A client whose peers name endpoints in both families binds one dual-stack UDP socket and maps IPv4 endpoints through it; when the host cannot open it, it falls back to IPv4 and skips IPv6 candidates.
 
 The handshake-noise hook is WARP's (row 91): `WireGuardOut::with_noise` carries a profile into `io`, where the first initiation is preceded by that profile's IKEv2-framed `i1` and junk, followed by post-handshake junk, and a transport keepalive by its own junk. The default is `off`, the WebSocket carrier and every ordinary `wireguard` outbound keep their bytes, and a Linux kernel device cannot carry the hook, so an enabled profile serves the userspace stack and says so once. The profile's datagrams are additional handshake writes, not a changed transport record; the server role takes none.
+
 
 ## Time
 

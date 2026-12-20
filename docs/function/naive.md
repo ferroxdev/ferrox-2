@@ -47,7 +47,7 @@ graph TD
 
 ## Why we're a superset
 
-No ledger row cites this page yet; the matrix row's supported-by column is the reference list.
+Ledger row `naive` (protocol, planned): HTTP/2 + QUIC, padding headers, insecure_concurrency.
 
 ## Security, stability and explainability improvements
 
@@ -64,9 +64,12 @@ Zero-copy/zero-allocation on the hot path: `uot-frame-allocations` = 0, `uot-sen
 
 ## What was removed
 
+
+
 The Basic credential compare folded one byte at a time; it now calls the relay's word-folded `constant_time_eq`, taking the warm 32-byte compare from **3477** to **3227** retired instructions (`ops.yml`, `eq_fast`).
 
 The pinned Xray-core and ZeroNet trees carry no NaiveProxy method, so the comparison is sing-box's `protocol/naive/` and its `cronet-go` client. Against those, this is a rewrite: one `NaiveStream` serves both roles and both transports, and the HTTP/2 and HTTP/3 lanes reuse the existing `H2Client`/`H2Service` and `H3Reader`/`H3Writer` framing instead of adding a second HTTP stack. The server keeps one HTTP/2 connection per accepted socket and one QUIC connection per H3 session; the outbound spreads flows across up to `insecure_concurrency` pooled connections, so reusing an existing connection avoids a handshake, while a new connection — the first or one added as the pool grows — pays TLS or QUIC before its CONNECT. The reference's padding arithmetic is reproduced exactly: eight wire records in each direction, a u16 payload length, a u8 padding length, zero fill, a split at 65,535 bytes, and a 30–61 byte header whose first 16 bytes come from the reference alphabet. The client does not copy the request head into an intermediate HTTP writer; it builds the QPACK or HPACK block and opens the stream directly.
+
 
 ## Time
 

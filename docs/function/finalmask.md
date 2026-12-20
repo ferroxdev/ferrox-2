@@ -93,7 +93,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `finalmask` (obfuscation, implemented): README row 78: fragment, filter, sudoku, header-custom and xmc under a TLS session, both roles; fragment re-frames a ClientHello or cuts anywhere, filter refuses a blocked source, sudoku runs the bidirectional grid codec, header-custom runs its configured sequence, and xmc runs a Minecraft login.
+Ledger row `finalmask` (obfuscation, implemented): README row 78: fragment, filter, sudoku, header-custom and xmc under a TLS session, both roles; fragment re-frames a ClientHello or cuts anywhere, filter refuses a blocked source, sudoku runs the bidirectional grid codec, header-custom runs its configured sequence, and xmc runs a Minecraft login and CFB8 session.
 
 ## Security, stability and explainability improvements
 
@@ -101,16 +101,19 @@ Ledger row `finalmask` (obfuscation, implemented): README row 78: fragment, filt
 - Bounded: `sudoku-encoder-capacity-growth` = 0 (checker: `ferrox-core-finalmask-sudoku::tests::the_encoder_buffer_holds_its_capacity`).
 - Bounded: `records-past-max-split` = 0 (checker: `ferrox-core-finalmask::tests::a_max_split_ends_the_run_on_the_whole_hello`).
 - Bounded: `header-custom-captured-vars-per-handshake` = 1 (checker: `ferrox-core-finalmask::header_custom::tests::a_captured_value_survives_into_the_next_connection`).
+- Unsupported shapes are refused by name at startup, never silently downgraded.
 
 ## Post-quantum (and when RSA is solved)
 
-The handshake is TLS 1.3: X25519 key exchange and any RSA/ECDSA certificates fall to Shor, so recorded handshakes must be treated as forgeable by a future quantum adversary. AEAD session keys lose only the Grover half. Migration is a hybrid ML-KEM key exchange in the TLS layer; this method's wire does not change.
+Crypto in play here: RSA. The handshake is TLS 1.3: X25519 key exchange and any RSA/ECDSA certificates fall to Shor, so recorded handshakes must be treated as forgeable by a future quantum adversary. AEAD session keys lose only the Grover half. Migration is a hybrid ML-KEM key exchange in the TLS layer; this method's wire does not change.
 
 ## Are we faster than pinned projects?
 
 Zero-copy/zero-allocation on the hot path: `xmc-payload-copies-in-the-parse` = 0. CI-priced ratios on record: 4.74, 3.0, 2.2, 1.9 (see Time).
 
 ## What each reference gave
+
+
 
 - **xray-core** `transport/internet/finalmask/header/custom/{tcp,state,evaluator,config}.go` — the handshake shape (client writes then reads, server reads then writes, `errors[i]` on the failed client sequence), the five-second capture store keyed by the socket pair, the transform set and its overflow rules, and the `PraseByteSlice` packet spellings. The first-position rule is this tree's narrowing, named above.
 - **xray-core** `transport/internet/finalmask/xmc/{client,server,stream,deadline}.go` and `infra/conf/transport_finalmask.go` — the login/status exchange, the derived RSA key pair, the token-plus-password field, CFB8, the profile and textures check, the startup padding's first-prefix rule, the custom-payload framing and keepalive, and the 120-second handshake deadline. The validation rules and the first-position narrowing are this tree's, named above.
@@ -121,7 +124,10 @@ Zero-copy/zero-allocation on the hot path: `xmc-payload-copies-in-the-parse` = 0
 - **xray-core-rust** (Be90nia) — nothing: the tree carries no TCP fragment mask at all.
 - **xray-rust** (aimalygin) — the conformance seam, which is this row's gate (`fragment_finalmask_tls_interop`, `fragment_finalmask_tls_vision_direct_interop`), and its `reject_unknown_fields` parser shape; its single-entry limit is not taken, because stages here compose in config order.
 
+
 ## What we removed
+
+
 
 The XMC password compare folded one byte at a time; it now folds a 64-bit word, taking the warm 40-byte compare from **5528** to **3614** retired instructions (`ops.yml`, `ct_fast`).
 
@@ -132,6 +138,7 @@ The XMC password compare folded one byte at a time; it now folds a 64-bit word, 
 - **A `getrandom` syscall per draw.** The reference asks the OS for entropy on every `RandBetween`, so a masked hello pays one syscall per width, per delay and for the bound. This tree keeps one `Entropy` supply per `Fragment`: `draw` refills a four-slot cache with a single 32-byte `getrandom` and hands out `u64`s until it runs dry, and every `pick_from`/`park` on the write path reads from it. The draws are the same shape either way — a `u64` off the OS reduced `mod span` — so the record ends are as random as before, only asked for four at a time. `a_random_merged_hello_draws_only_the_random_widths_from_the_supply` gates it: two random widths spread over ten records answer in a single refill (`getrandoms-for-two-random-widths` 1), and `a_delayed_piece_hands_the_body_over_where_it_lies` shows a wholly fixed config never touches the supply at all (0 refills). What the lane still pays, named: a refill every fourth draw, so a cut hello's first draw is still a syscall. The reference's process-wide PRNG is not reproduced value-for-value — finalmask widths are per-connection random and were never a fixed byte string, so the invariant held is the record reassembly, not a drawn-value match.
 - **Two constructors that were one.** `NewConnClient` and `NewConnServer` have identical bodies upstream; the wrapped conn and its `count` here are a `Fragment` and a `Chain`, and the only thing the `server` flag survives into is `Splice()` (below).
 - **A per-connection conn object on the serve side.** The reference wraps each accepted conn; a chain stored on the carrier would count writes across every connection, so `Connection::with_mask` clones the template per stream and shares it behind one `Arc<Mutex<Chain>>` — a cloned handle keeps counting the same writes, which is what lets a relay leg holding its stream by reference mask identically to one moved by value. What the lane still pays, named: one mutex guard per masked write. An unarmed connection pays nothing — `with_mask` leaves it a `Connection::Tcp`.
+
 
 ## Time
 

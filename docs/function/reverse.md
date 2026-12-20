@@ -37,7 +37,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `reverse` (engine, implemented): bridge and portal on modern VLESS reverse: cmd 4 opens the mux session, Control ACTIVE/DRAIN rides a mux UDP flow, DRAIN past 256 flows, a bridge worker is replaced on the next monitor tick past 16 flows, 60 s idle sweep; TCP flows leave through any routed outbound, UDP through any that serves it.
+Ledger row `reverse` (engine, implemented): bridge and portal on modern VLESS reverse: cmd 4 opens the mux session, Control ACTIVE/DRAIN rides a mux UDP flow, DRAIN past 256 flows, a bridge worker is replaced on the next monitor tick past 16 flows, 60 s idle sweep; TCP flows leave through any routed outbound, UDP through any that serves it; Vision reverse users refused by name.
 
 ## Security, stability and explainability improvements
 
@@ -53,15 +53,21 @@ Zero-copy/zero-allocation on the hot path: `fixed-bridge-route-allocations-per-d
 
 ## What we removed
 
+
+
 **The downlink's second copy of a whole frame.** `read_loop` parses in place; only a straddling frame is carried. 80,066 Ir vs 109,108 (-29,042, -26.6%); the 16 KiB echo and 5-byte flow hold the bytes.
 
 **The reference's separate dispatcher and mux client.** The portal registers one `Outbound::ReversePortal` in the config's route registry; the session is a mux client used by nothing else; the bridge serves portal flows through the same `serve_mux_wire` as a VLESS mux inbound. The three command-4 checks (header, user, flow) live in one `reverse_ask`. sing-box has no VLESS reverse at this pin.
 
+
 ## What was not removed
+
+
 
 The local hop: `dial_vless` returns a relayed `Connection`, so each worker opens an extra loopback TCP pair and bytes cross it; removing it means a `dial_vless` that hands back its halves instead of pumping them, and it is the largest cost here.
 
 A TCP bridge flow through a non-`freedom` outbound adds a loopback pair and relay; direct `freedom` keeps the shorter path. A routed UDP flow adds a loopback relay pair and one lane per tag; fixed-`freedom` keeps only the mux socket. A lane lives until its idle budget or flow end, so a silent datagram flow holds it; a replaced outbound opens a fresh lane, a dynamic outbound carries a never-reused generation, and finished obsolete/default lanes are reaped on the next datagram. Draining closes the control writer and tunnel but sends `End` for the control id rather than interrupting the reader, so bytes differ on that teardown only. Per-flow queued downlink is a fixed 32 KiB, not `bufferSize`.
+
 
 ## Time
 

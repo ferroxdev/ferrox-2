@@ -38,7 +38,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `openvpn` (protocol, partial): TLS client endpoint carried (docs/function/openvpn.md): control-channel TLS, key-method 2, tls_auth/tls_crypt wraps, AEAD/AES-CBC/AES-CFB/OFB data channels, PUSH_REPLY/PUSH_UPDATE application on the userspace stack; open: server role, wrapped-key generation, non-AES legacy ciphers; README row 27
+Ledger row `openvpn` (protocol, partial): TLS client endpoint carried (docs/function/openvpn.md): control-channel TLS, key-method 2, tls_auth/tls_crypt wraps, AEAD/AES-CBC/AES-CFB/OFB data channels, PUSH_REPLY/PUSH_UPDATE application on the userspace stack; open: server role, wrapped-key generation, non-AES legacy ciphers; README row 27.
 
 ## Security, stability and explainability improvements
 
@@ -46,13 +46,15 @@ Ledger row `openvpn` (protocol, partial): TLS client endpoint carried (docs/func
 
 ## Post-quantum (and when RSA is solved)
 
-The handshake is TLS 1.3: X25519 key exchange and any RSA/ECDSA certificates fall to Shor, so recorded handshakes must be treated as forgeable by a future quantum adversary. AEAD session keys lose only the Grover half. Migration is a hybrid ML-KEM key exchange in the TLS layer; this method's wire does not change.
+Crypto in play here: ChaCha20-Poly1305, HMAC-SHA256. The handshake is TLS 1.3: X25519 key exchange and any RSA/ECDSA certificates fall to Shor, so recorded handshakes must be treated as forgeable by a future quantum adversary. AEAD session keys lose only the Grover half. Migration is a hybrid ML-KEM key exchange in the TLS layer; this method's wire does not change.
 
 ## Are we faster than pinned projects?
 
 CI-priced ratios on record: 1.01, 1.07, 1.00, 1.08 (see Time).
 
 ## What was removed
+
+
 
 OpenVPN is new here, so there is no earlier OpenVPN path to remove. The wire
 half is a rewrite against `sing-openvpn`, not a port: one packet codec, one
@@ -72,6 +74,7 @@ through the ordered prefix, serializes ready retransmits from the index mask,
 and reuses the client handshake's stack reads and key-source slice. What was
 not removed: the option strings and parsed values themselves, the reliable
 queue, and the TLS/client key material copies the handshake necessarily owns.
+
 
 ## Time
 

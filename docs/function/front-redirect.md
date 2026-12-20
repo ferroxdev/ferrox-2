@@ -45,11 +45,11 @@ Ledger row `front-redirect` (front, implemented): dedicated redirect (tcp, kerne
 - Bounded: `dedicated-inbound-protocols-registered` = 2 (checker: `ferrox-app-proxy::tests::transparent_inbounds_name_their_networks`).
 - Bounded: `redirect-outbounds-decoded` = 2 (checker: `ferrox-app-proxy::tests::a_redirect_outbound_names_its_target`).
 - Bounded: `redirect-outbounds-rewriting` = 1 (checker: `ferrox-app-proxy::tests::a_redirect_outbound_rewrites_the_requested_target`).
-- Bounded: `redirect-inbounds-closing-without-a-lookup` = 1 (checker: `ferrox-app-proxy::tests::a_redirect_inbound_closes_without_a_kernel_answer`).
+- Unsupported shapes are refused by name at startup, never silently downgraded.
 
 ## Post-quantum (and when RSA is solved)
 
-No public-key handshake and no certificates: authentication and confidentiality are symmetric, so Shor changes nothing here; Grover only halves the effective strength of the AEAD/HMAC keys. When RSA falls, nothing in this method needs replacement — the carrier/TLS layer migrates underneath it.
+Crypto in play here: RSA. No public-key handshake and no certificates: authentication and confidentiality are symmetric, so Shor changes nothing here; Grover only halves the effective strength of the AEAD/HMAC keys. When RSA falls, nothing here needs replacement — the carrier/TLS layer migrates underneath it.
 
 ## Are we faster than pinned projects?
 
@@ -57,18 +57,26 @@ Not yet priced against a pinned comparator in CI; the counts above are the gate,
 
 ## What the inbounds do
 
+
+
 `redirect` is the kernel's REDIRECT target. The listener is ordinary — a REDIRECT rule is set up outside this process, so the inbound must not demand `CAP_NET_ADMIN` — and each accepted tcp stream asks the kernel where it was going: `SO_ORIGINAL_DST` on Linux, `DIOCNATLOOK` on macOS and FreeBSD. A flow the kernel has no answer for closes, as sing-box's `protocol/redirect/redirect.go` closes it. On macOS and FreeBSD the lookup opens `/dev/pf`, which only root may open, so startup refuses a redirect inbound when that open fails and names the privilege; Linux reads the answer from the accepted socket. It is tcp only.
 
 `tproxy` is the TPROXY target. The listener is bound with `IP_TRANSPARENT` on Linux or `IP_BINDANY` on FreeBSD, the tcp destination is the accepted socket's local address, and on Linux udp is read with `recvmsg` ancillary data. Its network list defaults to `[tcp, udp]`, as sing-box's `NetworkList.Build()` defaults an empty list; `settings.network` (or the legacy `allowedNetwork`) narrows it. A host with no transparent udp listener (FreeBSD) serves tcp only and drops udp from the list rather than arming tcp and failing the udp bind behind it, warning once in the log. On a host with no TPROXY the inbound is refused by name rather than reading a conntrack table no TPROXY rule populates.
 
+
 ## What we removed
+
+
 
 - **The refusal of the two names.** `redirect` and `tproxy` were unserved protocol names; they are now in the served set and reach the same transparent path as `dokodemo-door`.
 - **The listener arming a REDIRECT lookup does not need.** `dokodemo-door` arms `IP_TRANSPARENT` for a named REDIRECT, as xray does. The dedicated `redirect` inbound binds ordinarily, so it works when the REDIRECT rule is installed by a privileged setup and the proxy itself is not privileged. TPROXY still arms, because it owns the foreign address.
 - **A second udp NAT and a second outbound lane.** `tproxy`'s datagrams ride the door's existing association and reply socket, and the outbound is the freedom lane with one field set rather than a new dial path.
 - **A second spelling of the outbound target.** The `address`/`port` and xray's `settings.redirect` both resolve to `FreedomRedirect`, so one rewrite applies to tcp and udp.
 
+
 ## What was not removed
+
+
 
 Named rather than claimed, with the worst input worked out first:
 
@@ -80,6 +88,7 @@ Named rather than claimed, with the worst input worked out first:
 - **The udp reply source differs.** The reference reports the session destination; this tree reports the rewritten target, matching xray's `DestinationOverride`. The bytes on the wire are the SOCKS UDP frame either way, but the address field is not the same.
 - **No matrix cell or upstream suite seam.** `scripts/lib-matrix.sh` has no redirect or tproxy scenario, and the pinned suites expose no `ferrox-app` seam for them: sing-box's tests are disabled at the pin, and xray-core's scenario map names only `TestDokodemoTCP`/`TestDokodemoUDP`. `conformance.yml`, `bench.yml` and `parity.yml` therefore stay unchanged, and the Linux kernel behaviour is the shared door's CI-only arm.
 - **FreeBSD is not a CI target.** The `IP_BINDANY` and `/dev/pf` arms compile only on a FreeBSD host; no workflow builds that target.
+
 
 ## Time
 

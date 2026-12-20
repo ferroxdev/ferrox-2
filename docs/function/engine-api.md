@@ -50,7 +50,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `engine-policy` (engine, implemented): README row 152: per-level timeouts, buffer sizes and the stats gates the policy enables
+Ledger row `engine-api` (engine, implemented): README row 146: every commander service, including AddRule/RemoveRule over the live table; gRPC services, HTTP management and the v2ray API surface.
 
 ## Security, stability and explainability improvements
 
@@ -66,7 +66,10 @@ CI-priced ratios on record: 4.3, 3.12, 2.42, 1.85 (see Time).
 
 ## What is not removed
 
+
+
 The API still does not reload the config: `AddInbound` and `AddOutbound` change one handler or one tag, not the route rules or the process's other lanes, and the old generation keeps running. `AddRule` and `RemoveRule` are served over the live table, so an added rule routes the next flow and a removed tag stops; a rule an add names for a server inbound must target a direct outbound, because that inbound never evaluates rules, so the call refuses it with an error and leaves the table unchanged (`a_rule_that_cannot_reach_a_server_inbound_is_refused_by_add_rule`), and the proof includes a balancer's active forced target so an override cannot leave it pointing at a lane the inbound refuses. A tested context names its ports apart from its addresses, as the reference's does, so a context that names only a port still routes; a non-zero `vlessRoute` matches the rule's route list, though no live flow this tree routes carries an id. `TestRoute` fires the matched rule's webhook as the reference's `PickRoute` does, with a tested event's `originalTarget`, `routeTarget`, `level` and `inboundName` null because no session backs it. `GetOutboundStatus` reports only the fields the tree already keeps: the burst `max`/`min` health values are absent from its sample, so they marshal as zero. A JSON handler lists without its receiver and proxy settings, and a JSON outbound lists its tag only; the VMess account table is the only user store the API can change, so VLESS and Trojan users still come from startup only. The online map is live state rebuilt from active flows, not something the API persists across a restart; the policy's outbound gates register the outbound tags' own counters when they are enabled.
+
 
 ## Time
 

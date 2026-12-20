@@ -34,7 +34,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `loopback` (protocol, implemented): re-inject into a named inbound tag; the outbound's own sniffing runs first, then the named tag's rules run a second pass in-process, capped at eight hops; the unrouted path keeps the named-inbound dial for TCP and datagrams; protobuf xray.proxy.loopback.Config is carried
+Ledger row `loopback` (protocol, implemented): re-inject into a named inbound tag; the outbound's own sniffing runs first, then the named tag's rules run a second pass in-process, capped at eight hops; the unrouted path keeps the named-inbound dial for TCP and datagrams; protobuf xray.proxy.loopback.Config is carried.
 
 ## Security, stability and explainability improvements
 
@@ -43,7 +43,7 @@ Ledger row `loopback` (protocol, implemented): re-inject into a named inbound ta
 
 ## Post-quantum (and when RSA is solved)
 
-No public-key handshake and no certificates: authentication and confidentiality are symmetric, so Shor changes nothing here; Grover only halves the effective strength of the AEAD/HMAC keys. When RSA falls, nothing in this method needs replacement — the carrier/TLS layer migrates underneath it.
+No public-key handshake and no certificates: authentication and confidentiality are symmetric, so Shor changes nothing here; Grover only halves the effective strength of the AEAD/HMAC keys. When RSA falls, nothing here needs replacement — the carrier/TLS layer migrates underneath it.
 
 ## Are we faster than pinned projects?
 
@@ -51,13 +51,19 @@ Not yet priced against a pinned comparator in CI; the counts above are the gate,
 
 ## What we removed
 
+
+
 The resolver call. The named tag's second pass reads the same rules with `SkipDNSResolve`, so an IP rule cannot turn a name by an address the reference would not look up. The recursion. Xray's `Loopback::Process` hands the live link back to the dispatcher, which routes again under the new tag; ZeroNet caps that second look at `MAX_LOOPBACK_DEPTH` and xray-core-rust injects it through a `LoopbackSink` that errors aloud when unassembled. This tree runs the same second look as a loop inside `serve_connect`, not as a call back into the connector, so the stack stays flat; the depth cap is ZeroNet's eight. The unrouted startup desugaring remains only where there is no routing table to consult.
 
 The routed path's old startup refusals are gone. A named inbound whose first user asks for Vision, a PROXY-header listener, a relay-shaped Shadowsocks inbound and a datagram carrier all redial nothing now: the second pass picks the lane, and only the unrouted convenience or the datagram fallback ever builds that dial. The sniffer no longer refuses. An enabled `sniffing` block is parsed with the reference's fields and applied before the TCP re-inject; when it is absent or disabled the outbound keeps the plain dial, so the unsniffed path allocates and reads exactly what it did before. The datagram half delegates to the named dial unchanged, because the reference's loopback `Process` has no UDP arm.
 
+
 ## What was not removed
 
+
+
 The local hop on the unrouted path. An in-process dispatch moves no handshake; that path dials `127.0.0.1` and handshakes as any client would, which costs one connect and the inbound's handshake bytes per flow. A routed named server inbound still builds that dial for its datagram lane, so a redial that cannot be built warns and loses only that lane. The reference has no loopback UDP arm, so a routed front tag carries TCP only.
+
 
 ## Time
 

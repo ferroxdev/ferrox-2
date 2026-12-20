@@ -62,7 +62,7 @@ Ledger row `tls-client` (security, implemented): client session for every stream
 
 ## Post-quantum (and when RSA is solved)
 
-The handshake is TLS 1.3: X25519 key exchange and any RSA/ECDSA certificates fall to Shor, so recorded handshakes must be treated as forgeable by a future quantum adversary. AEAD session keys lose only the Grover half. Migration is a hybrid ML-KEM key exchange in the TLS layer; this method's wire does not change.
+Crypto in play here: AES-128-GCM. The handshake is TLS 1.3: X25519 key exchange and any RSA/ECDSA certificates fall to Shor, so recorded handshakes must be treated as forgeable by a future quantum adversary. AEAD session keys lose only the Grover half. Migration is a hybrid ML-KEM key exchange in the TLS layer; this method's wire does not change.
 
 ## Are we faster than pinned projects?
 
@@ -70,12 +70,15 @@ CI-priced ratios on record: 1.169, 1.102, 1.209, 0.95 (see Time).
 
 ## What we removed
 
+
+
 - **The silent raw fallback.**  A SOCKS outbound with `security: "tls"` used to ignore the field and dial plain TCP; an HTTP outbound with a carrier used to keep the TLS config but dial its transport raw, so a `ws` config reached the server as a TLS ClientHello on the bare socket.  Both now hand the carrier to the session. `socks_tls_over_raw_reaches_echo`, `socks_tls_over_ws_reaches_echo`, `http_tls_over_raw_reaches_echo` and `http_tls_over_ws_reaches_echo` are the witnesses.
 - **The KCP refusal.** SOCKS and HTTP outbounds with `security: "tls"` and `network: "kcp"` used to be refused at parse time. They now dial KCP, run TLS inside it, and relay the front header inside that session; `socks_tls_over_kcp_reaches_echo` and `http_tls_over_kcp_reaches_echo` are the witnesses.
 - **The second relay shape.** The carried SOCKS and HTTP fronts split the session into one reader and one writer and hand it to `relay_sink`, so one direction's read cannot hold the other direction's write behind a shared lock. The raw branch uses the same split. The tests drive both branches; the point is structural, not a new copy count, so `relay-staging-copies-per-byte` stays `UNBLESSED`.
 - **The single-read SOCKS handshake.** The TLS session polls its transport on a 1 ms quantum; a handshake read that took the first `WouldBlock` for a refusal reset a flow under load. The SOCKS greeting, request and bound-address reads now wait out the poll under the handshake budget, and `a_handshake_read_waits_out_a_polled_transport` is the deterministic witness.
 
 The bullets above are removals against earlier Ferrox, not against the references. Against Xray-core no instruction, syscall or copy removal is claimed: it also dials TLS and hands it to the carrier.  The one ratio this page carries is the trial's client leg above, where the same bytes cost 2.002x less cpu and 4.405x fewer kernel calls; the two parse rows and six echo rows are correctness witnesses, and the four cost rows stay `UNBLESSED`.
+
 
 ## Time
 

@@ -45,7 +45,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `engine-selector` (engine, implemented): selector default/first selection and urltest with per-leaf history, tolerance hysteresis, nested members, idle probing and startup cycle/member refusals; no cache file, Clash API setter or connection interruption
+Ledger row `engine-selector` (engine, implemented): selector default/first selection and urltest with per-leaf history, tolerance hysteresis, nested members, idle probing and startup cycle/member refusals; no cache file, Clash API setter or connection interruption.
 
 ## Security, stability and explainability improvements
 
@@ -63,6 +63,8 @@ Zero-copy/zero-allocation on the hot path: `urltest-dial-allocations` = 0, `boun
 
 ## What was removed
 
+
+
 Each bullet names its comparison. Sing-box's `protocol/group` is the only one of the three pins with a `selector`/`urltest` outbound. Xray-core has no equivalent group outbound: its nearest construct is a router balancer with leastPing/leastLoad/roundRobin/random, kept on this row in [`engine-router`](engine-router.md), and that balancer has no per-group HTTP client, leaf pointer, or group history. ZeroNet's `zero-observatory` publishes probe status but does not implement an outbound group, so its comparison is the same as Xray-core's: none of these group structures exist to remove.
 
 - **A second HTTP client per probe.** The group calls the observatory's one `probe`, so there is no per-probe sing-box `http.Client`, pool, redirect machinery or cookie jar. Xray-core's balancer also has no such client, and ZeroNet's observatory has no group of its own to give one. The bytes are the same request the observatory already sends, and the connection is the member's own lane.
@@ -73,6 +75,7 @@ Each bullet names its comparison. Sing-box's `protocol/group` is the only one of
 - **A candidate list per sweep.** Every member was resolved into a `Vec` that existed only to be indexed by the winner; the sweep now retains the stored member, the fastest one and the first one, and drops every other resolution where it is read. A three-member sweep and an eight-member sweep keep the same three slots, and no member's tag is copied out: the first slot holds only that member's position, the fallback reuses the stored member when that is the same member, and only otherwise re-resolves it through the same cache and takes the revision that resolution observed, so a handler is never paired with a revision from an earlier lookup. The cache holds its first nested group inline and only a second one allocates a map, so a sweep with one nested member pays for no map at all. Sing-box's `URLTestOutbounds` keeps a slice of all members and re-reads it per `Select`; the balancer loop here holds only the two it compares, as Xray-core's leastPing scan holds a running best.
 - **A history lock per member, and one per nested group.** A url-test took the shared map once for the current member and once for every member in the sweep, four windows for three members; the readings are now read under one window, and a nested url-test — which shares the same map and would deadlock if it locked it again on the same thread — is handed that window rather than opening a second. Sing-box's per-group history sits behind its own mutex, one hit per `Select`; Xray-core's observatory is the nearest status store and has no group sweep to take several.
 - **A group reached only through a rule.** `routing_for` builds the empty table when any group is configured, so a group that is the default outbound reaches the same route plan as a tagged rule target rather than needing a second dispatch path. Neither Xray-core's balancer nor ZeroNet's observatory is an outbound, so neither has this second dispatch path.
+
 
 ## Time
 

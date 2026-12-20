@@ -124,7 +124,9 @@ Ledger row `carrier-masque` (carrier, implemented): quiche ALPN h3; client and t
 - Zero on the measured path: `h3-datagram-send-allocations` = 0 (checker: `ferrox-app-masque::tests::a_queued_datagram_is_the_buffer_the_caller_built`).
 - Zero on the measured path: `h3-forward-buffer-reallocations` = 0 (checker: `ferrox-app-masque::tests::a_forwarded_datagram_is_the_buffer_that_arrived`).
 - Zero on the measured path: `h3-deliver-buffer-reallocations` = 0 (checker: `ferrox-app-masque::tests::a_delivered_datagram_is_the_buffer_that_arrived`).
-- Zero on the measured path: `h2-frame-body-allocations` = 0 (checker: `ferrox-app-masque-h2::tests::a_frame_body_is_read_where_it_landed`).
+- Bounded: `h2-capsule-staging-allocations` = 0 (checker: `ferrox-app-masque-h2::tests::a_whole_capsule_is_read_where_it_landed`).
+- Bounded: `h2-queued-capsule-cap` = 64 (checker: `ferrox-app-masque-h2::tests::a_stalled_send_window_bounds_the_queued_capsules`).
+- Bounded: `h2-capsules-in-a-four-packet-burst` = 4 (checker: `ferrox-app-masque-h2::tests::a_burst_leaves_as_one_data_frame`).
 
 ## Post-quantum (and when RSA is solved)
 
@@ -136,9 +138,12 @@ Zero-copy/zero-allocation on the hot path: `h3-datagram-send-allocations` = 0, `
 
 ## What we removed
 
+
+
 - **A second clock read per paced write.** `Pacer::account` read `Instant::now()` to earn tokens and read it again to move `last`, so an h3 datagram the pacer held back cost two reads; a write that does not sleep reads once now, and a sleeping one re-reads only after the sleep it must not credit to the next write. `a_paced_write_reads_one_clock` accounts three writes against a full token bucket and pins three reads (`paced-write-clock-reads 1`); the tokens earned and the sleep are the same. The budget reads through one counted `clock()`, so the reconciliation is observable: `a_paced_sleep_reads_the_clock_again_to_charge_itself_once` pins the sleep path at two reads and the bucket back at zero (`paced-sleep-clock-reads 2`), and an empty `account` reads none.
 
 - **A clock read per drained h2 frame.** `Client::pump` stamped `last_frame` inside the per-frame handler, so a burst of k frames read the clock k times. The stamp is one read per pump, after the drain; the keepalive compare only asks whether a frame arrived since the ping, so the gated value is unchanged. No row: a clock read the tree does not count.
+
 
 ## Time
 

@@ -144,14 +144,15 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `carrier-hysteria` (carrier, implemented): quiche, ALPN h3; one handshake per pooled outbound carrying both the TCP streams and the UDP datagram lane, with salamander + gecko obfs, the masquerade site and client port-hop; method string vless-hysteria
+Ledger row `carrier-hysteria` (carrier, implemented): quiche, ALPN h3; one handshake per pooled outbound carrying both the TCP streams and the UDP datagram lane, with salamander + gecko obfs, the masquerade site and client port-hop; method string vless-hysteria.
 
 ## Security, stability and explainability improvements
 
 - Zero on the measured path: `request-parse-reallocations` = 0 (checker: `ferrox-app-hysteria::tests::a_parsed_request_leaves_its_payload_where_it_landed`).
 - Zero on the measured path: `udp-datagram-decode-copies` = 0 (checker: `ferrox-core-hysteria::tests::a_decoded_datagram_leaves_its_payload_where_it_landed`).
 - Zero on the measured path: `udp-fragment-list-allocations-per-datagram` = 0 (checker: `ferrox-core-hysteria::tests::a_fragment_run_takes_no_heap`).
-- Zero on the measured path: `udp-datagram-reassembly-allocations-per-whole-packet` = 0 (checker: `ferrox-core-hysteria::tests::an_unfragmented_datagram_is_handed_over_without_a_buffer`).
+- Bounded: `masquerade-escapes-served` = 0 (checker: `ferrox-app-proxy::tests::hysteria_refuses_a_masquerade_path_that_escalates_the_directory`).
+- Bounded: `hello-cap-bytes` = 16384 (checker: `ferrox-app-hysteria_v1::tests::a_hello_chunk_is_kept_to_the_cap_and_a_late_one_is_dropped`).
 
 ## Post-quantum (and when RSA is solved)
 
@@ -163,10 +164,13 @@ Zero-copy/zero-allocation on the hot path: `request-parse-reallocations` = 0, `u
 
 ## What we removed
 
+
+
 - **The QPACK field list on Hysteria v2 auth reads, browser requests and informational origin responses.** The auth readers and `parse_h3_request` now walk plain-literal QPACK through `visit_plain_qpack`, handing each name and value straight to the caller; the request parser validates and fills `H3Draft` from the slices in one pass, checking an ASCII value and copying its text in that same pass instead of building `qpack_fields` and walking a second list. `parse_origin_response` detects an informational `1xx` status (except `101`) and skips the header-count scan and header `String` materialization while still validating `Transfer-Encoding` and `Content-Length`; `101` and final responses keep the full path. Static-table and Huffman-coded blocks fall back to `qpack_fields` and allocate that list; final origin response headers still become `String`s; invalid UTF-8 in a retained field is replaced lossily as before. The twenty earlier proof rows and the twenty new rows above gate those plain-literal paths, and each row's byte checksum is unchanged.
 
 - **The v1 control headers and the XPlus prefix.** `encode_client_hello`, `encode_server_hello` and `encode_server_response` built each fixed header from separate writes; each now fills one stack array. `XPlus` keeps the SHA-256 prefix of the password and clones that midstate per salt instead of hashing the password every datagram. `Defrag` records whether the pieces arrived in packet order instead of walking the slot table again. A CI run reads client hello **259262 → 168589**, server hello **263363 → 172692**, server response **225902 → 164537**, the XPlus keystream **480424896 → 29589504** and the ordered walk **16424 → 12299**; `the_xplus_prefix_is_hashed_once`, `a_client_hello_header_is_one_write`, `a_server_hello_header_is_one_write`, `a_server_response_header_is_one_write` and `the_ordered_walk_is_a_flag` hold the old and new bytes or state equal. The UDP and client-request header arrays were tried and reverted: **197259 → 216810** and **299831 → 459633**.
 - **A second certificate reader and its temp file.** Both versions now share `tls_identity_from_settings`, so inline `certificate`/`key` and the whole `certificates` list work as on `security: tls`. `a_carrier_that_owns_tls_reads_the_same_certificate_list`, `hysteria_serves_the_certificate_the_sni_names` and `hysteria_v1_serves_the_certificate_the_sni_names` gate the parse and both serves. The file staging, its PEM pass and the second config reader are gone; BoringSSL still parses each DER entry.
+
 
 ## Time
 

@@ -93,7 +93,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `reality-tls` (security, implemented): TLS in both roles, REALITY server complete, client unwired
+Ledger row `reality-tls` (security, implemented): TLS in both roles, REALITY server complete, client unwired.
 
 ## Security, stability and explainability improvements
 
@@ -111,11 +111,16 @@ Zero-copy/zero-allocation on the hot path: `user-space-copies-per-framed-write` 
 
 ## The listener's identity
 
+
+
 A `tlsSettings.certificates` entry is an identity when its `usage` is absent or `encipherment`. `tls_cert_entries` loads every one of them — inline PEM strings or arrays, or a `certificateFile`/`keyFile` pair — and skips what `BuildCertificates` skips: `verify` and `issue` entries are not server identities, and an entry with no key, a PEM that does not parse, or a key that does not sign for its leaf is a warning in xray and a skip here — one unusable entry does not take the listener's other names with it, which `an_entry_xray_cannot_load_is_skipped_not_refused` holds. The protobuf bridge carries the same four fields over from `xray.transport.internet.tls.Certificate`, and prefers the path to the bytes it was read from, because the path is the thing the ticker re-reads. `certificates-served-per-listener 2` is the list's length reaching the identity, gated by a listener minted with two names.
 
 Selection is `getNewGetCertificateFunc`'s order, not a loop of our own: with `rejectUnknownSni` off, a lone identity or an empty SNI answers element 0; otherwise the first entry whose DNS SANs or common name equal the lowercased SNI or its `*.suffix` wildcard answers; an unmatched or absent SNI aborts when `rejectUnknownSni` is set, and otherwise falls back to element 0. `sni-names-answered-by-one-listener 2` is a two-entry list answering `a.test` with the first chain and `b.test` with the second, and `a_certificate_list_serves_the_name_its_sni_asks_for` also asserts the first chain is refused for `b.test` — a byte-comparing test would pass it with any selection.
 
+
 ## What we removed
+
+
 
 - **A one-certificate QUIC or hysteria serve.** `server_identity_builder` used to build the `boring` context from the first entry and leave the rest of `certificates` unserved; it now installs one servername callback and prebuilds an `SslContext` per entry, so a QUIC or hysteria listener answers with the same SNI order this page describes for rustls and refuses an unmatched name only when `rejectUnknownSni` is set. `quic::tests::the_certificate_the_sni_names_is_the_one_served`, `quic::tests::a_hello_without_a_name_answers_the_first_certificate`, `quic::tests::an_unknown_name_is_refused_when_the_list_rejects_it`, `proxy::tests::hysteria_serves_the_certificate_the_sni_names` and `proxy::tests::hysteria_v1_serves_the_certificate_the_sni_names` are the gates. What this costs, named: one `SslContext` per entry at serve start, not one per handshake, and the callback's lookup on each hello.
 - **The record a flush pushed came with a read the peer had not sent.** A session's flush went through rustls's `complete_io`, which reads as well as writes, so every flush waited for a record the peer was not going to send and then paid the socket's read grain for finding out. The relay's write held the session's lock through that wait, so a lane that wrote waited on the peer's silence before the next byte could go out. The flush now hands the transport only the ciphertext that is queued, which is what rustls's own `Stream::flush` does. `a_flush_does_not_read_the_transport` is the witness: it writes a payload over a loopback session whose peer answers nothing, and it counts the reads that reach the transport, which is exact because every read is one this tree asked for. Before the change the flush read the transport twice; now it reads it not at all. What did not move: the bytes on the wire, the records themselves, and the handshake, which still reads because it has to.
@@ -147,11 +152,15 @@ Selection is `getNewGetCertificateFunc`'s order, not a loop of our own: with `re
 - **A plain-`TLS` raw arm that still shook once.** The retry-to-deadline discipline reached the carrier arms through `accept_tls_session` and the `REALITY` arms through the burst fix, but the `Carrier::Raw` arm of `serve_vless_tls` — matrix row 2 — kept a single `handshake()` on the twenty-millisecond-grained socket: a `ClientHello` that arrived one grain late was refused, not retried, and the lane died before its own deadline. The retry loop was that discipline twice over — `shake_reality` was it with a `REALITY`-only name, and `accept_tls_session` carried an inline copy — so both folds now call one `shake_tls`, and the raw arm calls it too. `a_plain_tls_lane_retries_a_hello_that_arrives_past_the_grain` holds the hello twelve grains and refuses the lane at one: restoring the one-shot shake turns it red on the spot.
 - **A service name compared unescaped.** The server built `/interop grpc/Tun` while every reference escapes the configured name Go's way, so the client asked for `/interop%20grpc/Tun` and the `grpc_reality` row died in warmup. `grpc_path` escapes one segment now, and `a_grpc_service_name_is_escaped_the_way_xray_escapes_it` pins it.
 
+
 ## The dialer's trust
+
+
 
 `tlsSettings.certificates` is a client's trust-anchor list, not only a listener's identity: xray's `getCertPool` appends every entry's PEM to the root pool whatever its `usage`, `disableSystemRoot` replaces that pool with the entries alone, and `caCertFile` is this tree's one-field spelling of the same list. `tls_named_anchors` reads both spellings, refuses the dial on a named file it cannot read the way `TLSCertConfig.Build` does, and skips an entry naming no certificate the way an unappendable PEM is skipped; `tls_client_roots` appends the named anchors to the platform store and hands back the store's own allocation when nothing is named. `an_outbound_trusts_the_certificates_its_config_names` is the witness: a CA-signed leaf is accepted when the CA is named, refused when a different CA is, and refused when nothing is; `a_named_anchor_joins_the_platform_store` asserts the union's length and, by pointer identity, that the no-anchor path still borrows the store.
 
 `verifyPeerCertByName` replaces the name a chain is checked against: xray turns its own SNI check off and verifies once per listed name, so a front whose certificate names another host connects where the SNI alone would refuse it. `tls_verify_names` splits the comma list the reference splits, and `Named` loops the names over whichever verifier the config chose, so a pinned CA is still the root and the first name the chain answers accepts the dial. `verify_peer_cert_by_name_checks_the_name_the_config_names` holds all three verdicts: a listed name that matches accepts, a list that matches nothing refuses, and no list at all keeps the SNI's check and refuses.
+
 
 ## Time
 

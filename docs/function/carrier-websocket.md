@@ -64,14 +64,14 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `carrier-websocket` (carrier, implemented): early data both roles; method strings vless-ws, vless-ws-tls
+Ledger row `carrier-websocket` (carrier, implemented): early data both roles; method strings vless-ws, vless-ws-tls.
 
 ## Security, stability and explainability improvements
 
 - Zero on the measured path: `user-space-copies-per-byte-unmasked-write` = 0 (checker: `ferrox-app-ws::tests::frames_round_trip_masked_and_plain`).
 - Zero on the measured path: `relay-window-copies-per-byte` = 0 (checker: `ferrox-app-ws::tests::the_relay_window_is_the_readers_own_buffer`).
 - Zero on the measured path: `request-buffer-reallocations-per-dial` = 0 (checker: `ferrox-app-ws::tests::the_request_is_sized_for_its_bytes`).
-- Zero on the measured path: `response-buffer-reallocations-per-accept` = 0 (checker: `ferrox-app-ws::tests::the_101_is_the_key_and_the_echoed_subprotocol`).
+- Bounded: `relay-window-max-bytes` = 65536 (checker: `ferrox-app-ws::tests::a_frame_larger_than_the_relay_window_keeps_its_remainder`).
 
 ## Post-quantum (and when RSA is solved)
 
@@ -83,19 +83,30 @@ Zero-copy/zero-allocation on the hot path: `user-space-copies-per-byte-unmasked-
 
 ## Request headers
 
+
+
 A dial now writes the configured `wsSettings.headers` and, where the config names none of them, the reference's masked Chrome set: `User-Agent`, `Accept`, `Accept-Language`, `Cache-Control`, `DNT`, `Pragma`, `Sec-CH-UA*` and `Sec-Fetch-*` for the `ws` variant. `crate::headers::masked` owns the merge: a configured name replaces its default, a `User-Agent` naming `chrome`, `firefox`, `safari`, `edge`, `curl` or `golang` selects a mask rather than sending the literal, and the handshake's own names (`Host`, `Connection`, `Upgrade`, `Sec-WebSocket-Key`, `Sec-WebSocket-Version`) stay the builder's. `outbound_carrier` takes `Host` from the header map before `wsSettings.host`, the TLS server name and the dialled address, in that order, and `ws::tests::a_configured_header_reaches_the_handshake` holds a configured `X-Custom` and the default UA on the wire. `heartbeatPeriod` starts a timer on the shared writer that writes an `OP_PING` every period seconds and stops when the session closes or the control write fails; `ws::tests::a_configured_heartbeat_writes_a_ping_on_an_idle_session` reads that frame after one second of silence. The bytes are the reference's names and values, not a second spelling.
 
+
 ## Kept head
+
+
 
 The handshake read used to `peek` for `\r\n\r\n`, prove the head there, then re-read exactly those octets so the frame behind the delimiter stayed in the socket: a head of `H` octets crossed user space twice, and every round of a head that dribbled in cost two read-family calls. `proxy::read_http_head_kept` reads once into the buffer it hands back and returns the offset where the head ends, so the head crosses once and a round costs one call — and the frame that rode in with the head is already the reader's own `have`, `at` that offset, because `split_halves` now takes the cursor instead of being handed an empty buffer. `ws::tests::a_frame_that_rode_in_with_the_head_costs_no_syscall` drives that shape from an in-memory buffer: two frames delivered with `reads()` still `0`, the buffer's base and capacity unchanged; a wrong cursor fails the bytes, a re-read fails the counter. The halves that cannot peek took the same shape with it: `proxy::read_exact_head` *is* that loop now, so `accept_split` and `connect_split` hand `split_halves` the buffer the read filled with `at` past the head instead of a `split_off`'d tail, which was a second allocation that copied the riding bytes out of the buffer they arrived in (`head-tail-allocations 0`). `ws::tests::the_record_head_hands_over_the_buffer_it_filled` watches the handover: `have` is as long as the head plus the frame, and the frame's base is the buffer's base plus the cursor — a tail of its own moves it.
 
 What is *not* removed: `proxy::read_http_head` still answers the `http` front, whose prefix has one buffer and nowhere else to go, and the Shadowsocks rung, which waits inside a `peek` for the first byte of a request packet and must not take it.
 
+
 ## The poll it hands back
+
+
 
 A relay lane owns the socket's poll quantum, so a read that comes back empty-handed is the lane's turn to move another flow, not an invitation to wait again. The VMess opening request runs under the same arm: `under_handshake` gives the frame reader the socket's poll and its own wall clock, so a peer that completes the `101` and sends no request ends at the handshake budget instead of pinning the carrier thread, and a well-formed request still decodes byte-for-byte. `WsReader` keeps a half-parsed frame at the cursor and returns the timeout: `frame` does not move the cursor until the whole frame is in `have`, so the next step resumes on the same frame. `assembling` only records that a fragmented message is open: `message` hands each complete fragment's payload over as it lands, and `compact` drops the delivered prefix even while the message is open, so a peer that never sends FIN costs one frame rather than the sum of its fragments. A handshake still in flight waits to its own deadline, and a spent clock is a hard end rather than a timeout `read_exact` would retry forever. The socket-read count per frame is unchanged; what moves is the number of `read_window` returns — one per window instead of one per message — and, with it, the lane steps and the relay writes behind them. A peer that sends only empty data frames cannot hold the lane inside a window either: sixteen of them add no span and no room, so the window returns empty-handed and the lane gets its turn, with the frames' bytes (there are none) and the bytes behind them still in order (`ws::tests::a_run_of_empty_frames_hands_the_lane_back`). Witnessed by `proxy::tests::production_tls_first_ws_matches_the_seam`, and the frame-atomic parse is the one `ws::tests::frames_round_trip_masked_and_plain` drives. A control frame buffered behind ready data is left for the next call, so a reply cannot hold a completed message behind the shared write lock, and that next call unmasks the control payload before echoing it once — `ws::tests::ready_data_leaves_before_a_buffered_ping_reply` drives the ping and the resumed fragments.
 
+
 ## What we removed
+
+
 
 - **A heap buffer for each of the two keys.** The accept key is twenty-eight bytes of base64 and the fresh key is twenty-four, and both lived on the heap: the server paid one allocation per connection to echo the accept, and the client paid one to compare it. Both are stack arrays now, coded by `b64::encode_parts_into` into the caller's own window, and the `101` and the `check_response` comparison are cut around bytes, so the accept goes out and comes back without a walk. The counting allocator is the witness: `the_keys_are_not_allocated` holds both at zero allocations. What did not move: the bytes on the wire — the RFC's example is the same accept, and the request's own key is walked once into the head's `String`, twenty-four bytes once a dial, because the early-data line is written into that `String` and the request's head is its buffer.
 ### The handshake that carries the `?ed=N` budget
@@ -107,13 +118,17 @@ A relay lane owns the socket's poll quantum, so a read that comes back empty-han
 - **A capacity check and a UTF-8 decision per encoded character.** `early_encode_into` pushed four `char`s per three input bytes, and each `String::push` re-derives `len_utf8`, reloads the length, the capacity and the pointer, and stores one byte. Sixty-four groups now land in a 256-byte block — one 4-byte store per group, no branch per character — and one `push_str` carries the block after one validation per 256 characters. The differential against the previous byte path still sweeps every length 0-600 (`the_windowed_load_encodes_the_bytes_the_byte_path_encoded`, raised from 520 so it crosses two block boundaries and a tail), the RFC vectors and the 0-192 round trip are unchanged, and gate 8 holds the shipped encode at **zero allocations per line** with the counting allocator while the four references' shape stays at two. The same probe reads `361968` where the four-`String::push` body reads `503578`: `141610` over 16 lines of 2048 bytes (an `ops.yml` CI run against another).
 - **A string the path parse built and threw away.** `EarlyData::split` opened `out` and copied the base and every kept query pair *before* it knew whether an `ed` was there, so `/tunnel`, `/p?ed=` and `/p?ed=&ed=4` — the shapes the rewrite does not fire on, and the common one among them — paid two allocations and two full copies of the path. The first `ed=` now decides and the string is built once, only when the rewrite fires, on the same `Go Atoi` arithmetic the 24 oracle vectors pin. **No checker in this tree counts that allocation**: the differential in `early_data_split_matches_go_arithmetic` and the 192-case sweep in `crates/ferrox-core/tests/parsers.rs` see the bytes and not the allocation, so the count of two-to-one is not a row here.
 
+
 ## What is not removed, and where
+
+
 
 - **The decoded early data is still a fresh `Vec`.** Xray's server decodes into `ed` and wraps it in a `bytes.NewReader`, and Zray decodes into the `early` field of its stream; both allocate what they return. Folding it into the reader's `have` instead would need the pipelined bytes *prepended*, which is the merge this slice removed.
 - **The `?ed=` budget is still parsed per configuration**, not per connection — `resolve_ws` and `resolve_httpupgrade` call `EarlyData::split` while the config is read. What the rewrite removes there is the second allocation and the rebuild, not a per-connection cost.
 - **The masked-write staging copy itself stays**, fused into the single ladder pass above — the payload still crosses into the frame once — and the aarch64 mask step stays 16 bytes for Zray's published reason.
 - **The `Read` path still copies once.** Sealed carried sessions and any relay whose reader is not a `WsReader` go through `Copied`, which reads into a `RelayBuf`; that payload crosses into the relay's buffer once. Only the WS relay moved to the window.
 - **A frame is still read whole before its payload is delivered.** `frame` waits for the header and the complete payload (up to `FRAME_LIMIT`, 16 MiB) in `have`; the streaming bound is per fragment, not per byte. A control frame interleaved between fragments is answered on the spot and does not hold the fragments already whole.
+
 
 ## Time
 

@@ -35,7 +35,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `engine-sniffing-http-tls-quic-fakedns` (engine, implemented): http/1, tls, quic, fakedns and bittorrent sniffers on TCP and UDP, exclusions, metadataOnly/routeOnly, protocol selectors, the loopback outbound's own sniffing and the named inbound's second routing pass (row 39)
+Ledger row `engine-sniffing-http-tls-quic-fakedns` (engine, implemented): http/1, tls, quic, fakedns and bittorrent sniffers on TCP and UDP, exclusions, metadataOnly/routeOnly, protocol selectors, the loopback outbound's own sniffing and the named inbound's second routing pass (row 39).
 
 ## Security, stability and explainability improvements
 
@@ -43,13 +43,15 @@ Ledger row `engine-sniffing-http-tls-quic-fakedns` (engine, implemented): http/1
 
 ## Post-quantum (and when RSA is solved)
 
-No public-key handshake and no certificates: authentication and confidentiality are symmetric, so Shor changes nothing here; Grover only halves the effective strength of the AEAD/HMAC keys. When RSA falls, nothing in this method needs replacement — the carrier/TLS layer migrates underneath it.
+No public-key handshake and no certificates: authentication and confidentiality are symmetric, so Shor changes nothing here; Grover only halves the effective strength of the AEAD/HMAC keys. When RSA falls, nothing here needs replacement — the carrier/TLS layer migrates underneath it.
 
 ## Are we faster than pinned projects?
 
 Zero-copy/zero-allocation on the hot path: `quic-sniff-packet-copies` = 0. CI-priced ratios on record: 3.09, 3.52 (see Time).
 
 ## What we removed
+
+
 
 - **A buffer per protocol.** One 32 KiB `peek` buffer feeds HTTP, TLS and BitTorrent in order, and the parse functions borrow it; QUIC and µTP read the datagram the UDP lane already holds.
 - **A copy of every sniffed QUIC datagram.** The Initial's header protection cannot be removed
@@ -69,6 +71,7 @@ Zero-copy/zero-allocation on the hot path: `quic-sniff-packet-copies` = 0. CI-pr
 - **A per-width QUIC varint loop.** `quic_varint` shifted and ORed one byte at a time; it now reads the 1-, 2-, 4- or 8-octet width as one big-endian word and masks the prefix bits, leaving truncated and invalid widths as `None`. `the_quic_varint_costs_one_read_per_width` holds every width and both short forms against the old loop; the CI `ops.yml` artefact prices the new read at 309 Ir against 954 (3.09x).
 - **A lowercased copy of every `destOverride` name.** The config parser lowercased each protocol name before matching it; the name is now compared case-insensitively in place, and only an unknown name is lowercased for the error text. `the_dest_override_costs_no_lowercase` holds each spelling to the old parser; the CI `ops.yml` artefact prices the in-place compare at 3 651 Ir against 12 851 for the lowercase copy (3.52x). What is **not** removed: the one `Vec` that holds the parsed protocol list.
 What was **not** removed: the 200 ms wait on a TCP flow that sends nothing recognizable, and the 32 KiB probe buffer a worker thread keeps for its life once it has sniffed one flow, whether or not later flows parse. A plain HTTP forward sets `http/1.1` from its own request head and runs no second sniff over the forwarded origin-form bytes, so its `protocol` selector sees the forward without a content-domain override. The loopback outbound's own sniffing and the named inbound's second routing pass are row 39, not an engine claim.
+
 
 ## Time
 

@@ -40,7 +40,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `blackhole` (protocol, implemented): both roles: the outbound and a TCP listener share the none/http/custom reader and the 403's bytes the reference's own; an answered flow drains within sinkGrace, a silent one closes at once; the datagram lane refuses the association with 0x07
+Ledger row `blackhole` (protocol, implemented): both roles: the outbound and a TCP listener share the none/http/custom reader and the 403's bytes the reference's own; an answered flow drains within sinkGrace, a silent one closes at once; the datagram lane refuses the association with 0x07.
 
 ## Security, stability and explainability improvements
 
@@ -51,7 +51,7 @@ Ledger row `blackhole` (protocol, implemented): both roles: the outbound and a T
 
 ## Post-quantum (and when RSA is solved)
 
-No public-key handshake and no certificates: authentication and confidentiality are symmetric, so Shor changes nothing here; Grover only halves the effective strength of the AEAD/HMAC keys. When RSA falls, nothing in this method needs replacement — the carrier/TLS layer migrates underneath it.
+No public-key handshake and no certificates: authentication and confidentiality are symmetric, so Shor changes nothing here; Grover only halves the effective strength of the AEAD/HMAC keys. When RSA falls, nothing here needs replacement — the carrier/TLS layer migrates underneath it.
 
 ## Are we faster than pinned projects?
 
@@ -59,13 +59,19 @@ Zero-copy/zero-allocation on the hot path: `answer-copies-per-byte-written` = 0,
 
 ## What we removed
 
+
+
 The reference's second. `xray-core`'s handler writes its answer, sleeps a second so the client has time to take it in, and closes — a second of a held goroutine per answered flow, and the flow's end is a timer rather than the peer's own. This one writes the answer, ends its own write side so the client reads the answer and the end of the flow in one go, and reads the peer's bytes until the peer is done: the flow ends when the client closes, and the grace bounds a peer that never does. A sink with no answer has nothing to take in and ends the flow at once, the way the reference's does — the reference sleeps only when it has answered something.
 
 The copy the answer used to cost. `xray-core` stages the answer in a fresh `buf.Buffer` per flow (`mbc.Write(h.response)`), and `xray-core-rust` copies the configured bytes again per handler (`data.clone()`) and allocates a `Vec` per write (`HTTP_403_RESPONSE.as_bytes().to_vec()`). The answer here is the config's own `Arc<[u8]>` — or, for the 403, a static — and it is written from there: `the_answer_reaches_the_writer_uncopied` asserts the writer saw the answer's own base pointer and that a clone of the answer does not move it.
 
+
 ## What was not removed
 
+
+
 The peer's bytes are read, not skipped, when there is an answer to protect, and that is a read per window the reference does not pay: `xray-core` never reads the TCP lane's request at all, so its close earns the reset an unread request earns, and the answer it wrote a moment earlier can be swallowed by it. Reading them is what makes the close a finish when the peer ends inside the grace, and the window is the price. The `http` answer's own shape is Go's serialisation and not this tree's: 101 bytes with Go's header order and its empty-body length line, because the bytes on the wire are the reference's and not ours. The datagram lane still refuses the association with `0x07` instead of answering the first datagram the way the reference's UDP ray does — that is the routing row's decision, and this row does not reopen it. The inbound is TCP only, as the pinned inbound is; the outbound's datagram lane remains the only answer either role gives a datagram, and no reference serves a blackhole UDP listener. The one-second hold the reference keeps is not gone but bounded by `sinkGrace`, 500 ms by default; a configured grace above one second can hold a sink longer, and a peer that closes sooner ends it sooner.
+
 
 ## Time
 

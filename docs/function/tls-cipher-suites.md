@@ -82,6 +82,8 @@ Not yet priced against a pinned comparator in CI; the counts above are the gate,
 
 ## The reachable-set ceiling, and what was not removed
 
+
+
 The derivation is byte-identical to `crypto/tls` for every case the oracle reaches. Three lanes now carry the result, chosen in order: a shaped fingerprint profile shapes the hello; otherwise the stock shaped hello carries a mixed list (TLS 1.3 and TLS 1.2 ids) or a list naming an id neither backend carries; otherwise BoringSSL (already linked for ECH) carries a TLS 1.2-only list without ECH; otherwise `rustls` carries the list. Twenty of the reference's twenty-five ids are carried by a backend. The other five are carried only by the shaped lane.
 
 - **Nine ids by ring.** `rustls` is built with `tls12`, so the provider is the TLS 1.3 trio `0x1301`/`0x1302`/`0x1303` plus ring's six TLS 1.2 AEAD suites `0xc02b`, `0xc02c`, `0xcca9`, `0xc02f`, `0xc030`, `0xcca8`. `the_reachable_set_is_the_tls13_trio_and_ring_s_six_tls12_aead_suites` reads the provider and asserts both the nine ids and the absence of every CBC and static-RSA one. A dial that names only TLS 1.2 ids rides the legacy lane when no ECH config is present; with ECH it stays on rustls unless the derived list is mixed or names an id neither backend carries. `Fingerprint::stock()` behaves like an absent fingerprint: neither selects a shaped profile. The legacy and shaped lanes write the reference's field and carry no SCSV (`a_tls12_list_keeps_the_reference_ids_and_order_on_the_wire`); a dial to a TLS 1.2 listener still negotiates `0xc02b` (`a_tls12_dial_negotiates_the_configured_suite`), and the listener role is pinned by `a_tls_floor_and_suite_reach_the_negotiation`; the other five are wired through the same provider and are not each dialled by a test.
@@ -92,7 +94,10 @@ The derivation is byte-identical to `crypto/tls` for every case the oracle reach
 - **One named limit on the shaped split.** A mixed list rides the shaped lane, which keeps no session cache, so `enableSessionResumption` does not carry there; it is not a refusal, and the limit is named rather than silent. ECH is no longer a second limit for a mixed list: a dial with an ECH list and a TLS 1.2 id normally also names the TLS 1.3 trio `hello_ids` appends, so the stock shaped hello carries it when no shaped profile is configured; its slot is appended last and its offer completes (`an_ech_offer_rides_the_stock_shaped_hello`, which dials with `Fingerprint::stock()`). A preset shapes its own hello and accepts ECH only when the preset has an ECH slot: `hellochrome_58` has none and its offer is refused before the handshake (`a_profile_without_an_ech_slot_is_refused`). A TLS 1.2-only list with an ECH config is refused: a client maximum below TLS 1.3 cannot carry ECH, so the dial stops before a lane that would drop the config is built. That is the remaining ECH boundary.
 - **Curves carry over.** The three stock groups a `curvePreferences` list can name here map to BoringSSL's `P-256`/`P-384`/`X25519`, so the legacy hello keeps the named group order; the ML-KEM hybrid is shaped-lane only, so the stock lane never names it.
 
+
 ## What we removed
+
+
 
 - **The mixed-list ceiling.** A list naming both versions no longer reaches BoringSSL, whose fixed trio led the field; it rides the stock shaped hello and keeps the reference's order. The cost that was *not* removed: that dial now runs the hand-written shaped handshake instead of rustls's, so it gives up rustls's session cache on a mixed list until resumption lands on the shaped lane.
 - **The ECH/CBC and ECH/SCSV ceilings.** An ECH list with a TLS 1.2 id used to fall back to rustls, which drops a CBC id and appends `0x00ff`. It now rides the stock shaped hello, whose ECH slot is appended last before sealing; `an_ech_list_keeps_the_configured_ids_without_an_scsv` asserts the field and `an_ech_offer_rides_the_stock_shaped_hello` completes ECH against a BoringSSL listener. The cost that was *not* removed: an ECH config with a maximum below TLS 1.3 is refused before a lane is built, and the shaped lane still keeps no session cache.
@@ -102,6 +107,7 @@ The derivation is byte-identical to `crypto/tls` for every case the oracle reach
 - The two-pass shape a naive re-order would use. Rather than copy the config list and then sort it with a comparator that recomputes membership, `hello_ids` walks the fixed `crypto/tls` preference array once and takes the intersection — one `contains` per preference entry, no second pass, and the TLS 1.3 append is a `extend_from_slice`, not a per-element compare. Byte-identity across the whole input the reference sees is the gate.
 
 Against the references, no removal is claimed: xray-core hands the list to Go's `crypto/tls`, sing-box takes it through `utls`, and ZeroNet vendors rustls, so each inherits its library's suite order and SCSV. The mixed-list and ECH lanes here are this tree's own dispatch, not a cheaper shape of theirs.
+
 
 ## Time
 

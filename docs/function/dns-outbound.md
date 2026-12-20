@@ -43,7 +43,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `dns-outbound` (protocol, implemented): both lanes: TCP-framed and UDP-raw; rules direct/drop/return/hijack, rewriteNetwork/rewriteAddress/rewritePort with the legacy aliases, A/AAAA hijack from the resolver; the resolver itself is engine-dns
+Ledger row `dns-outbound` (protocol, implemented): both lanes: TCP-framed and UDP-raw; rules direct/drop/return/hijack, rewriteNetwork/rewriteAddress/rewritePort with the legacy aliases, A/AAAA hijack from the resolver; the resolver itself is engine-dns.
 
 ## Security, stability and explainability improvements
 
@@ -52,7 +52,7 @@ Ledger row `dns-outbound` (protocol, implemented): both lanes: TCP-framed and UD
 
 ## Post-quantum (and when RSA is solved)
 
-No public-key handshake and no certificates: authentication and confidentiality are symmetric, so Shor changes nothing here; Grover only halves the effective strength of the AEAD/HMAC keys. When RSA falls, nothing in this method needs replacement — the carrier/TLS layer migrates underneath it.
+No public-key handshake and no certificates: authentication and confidentiality are symmetric, so Shor changes nothing here; Grover only halves the effective strength of the AEAD/HMAC keys. When RSA falls, nothing here needs replacement — the carrier/TLS layer migrates underneath it.
 
 ## Are we faster than pinned projects?
 
@@ -60,15 +60,23 @@ Zero-copy/zero-allocation on the hot path: `allocations-per-forwarded-question` 
 
 ## The lanes
 
+
+
 The stream lane rides `serve_connect` after the refuse gate: one connection, framed questions each carrying their own two-byte length, answers framed by `write_all_parts` from the question's own buffers — the header and body leave in one loop and no third buffer exists. A lane end is the upstream's idle read, the reference's 300-second `ConnectionIdle` read, and a reply the lane cannot read whole (the length prefix over the maximum, the read ending early) ends the lane with the connection.
 
 The datagram lane is `serve_socks_udp`'s shape: one association, one lane per client address keyed by the rewritten destination, the first datagram the payload that opens the lane, and the answers written back from the client-named destination. An upstream that has not dialled when the first datagram arrives dials it there, and the handoff parks the answer thread on the dial instead of polling.
 
+
 ## The probe's frames
+
+
 
 The probe runs four valid queries and one malformed query 4096 times against `return` and `direct` rules. The frames it calls — `parse_query`, the rule walk with its one fold, `resolve_step`, `ip_answer` and `reject` — are measured beside it under the same filter, so the row is a sum of measured parts and a change to one frame is visible as its own number.
 
+
 ## What we removed
+
+
 
 - **A copy of the resolver's address vector on every cache hit.** `cached_lookup` cloned the cached `Vec<SocketAddr>` and the answer was built from the clone; the entry now holds an `Arc<[SocketAddr]>`, so a hit is one refcount and the answer's own buffers are the only allocations, gated by `a_cached_lookup_answers_without_a_copy_of_the_cache` (`allocations-per-cached-lookup 2` — the record list and its one address). The entry and the first answer share the same address bytes, which the decision copies out of as before.
 - **A second parse and a `Vec<SocketAddr>` for every literal name.** `dns_lookup` parsed the literal, discarded the address, and asked `to_socket_addrs` to parse it again into a vector it copied out of; the parsed address is now the answer, one allocation less (`allocations-per-literal-lookup 2`).
@@ -78,6 +86,7 @@ The probe runs four valid queries and one malformed query 4096 times against `re
 - **A message-sized string for every answer owner, and a growing answer list.** `read_wire_name` reserved a `String` at the message length and appended each label, and `parse_answer`/`reachable_owners` grew their record list from empty, so a header's answer count reached four, eight, sixteen and so on through reallocations. The name is now joined in a `NAME_MAX` stack buffer and handed to one `String`, while both record lists reserve the declared count bounded by the bytes left in the message (`remaining / 11`, the smallest possible record). `reachable_owners` also sizes its CNAME index by the CNAME count it reads. `ip_answer` computes its exact capacity from the packed name length and a record prefix built once, `build_query` does the same for its header, question and OPT record without asking `rdata_len` twice, and `reject` sizes its one buffer exactly. The bytes are unchanged: the earlier `scripts/dns-proof.py` proof drove 20 base/head release rows over single, batch, compressed, root and uppercase inputs for six alternating repeats and required the same checksum, no increase in allocations or allocation bytes, and a faster median for every row.
 
 - **A clone of every reachable owner and a `Vec` of indices per CNAME owner.** `reachable_owners` cloned each owner string into the reachable set, and its CNAME index allocated a `Vec<usize>` for every owner with a CNAME. That change made the reachable set take the owner string and replaced the per-owner vectors with one `HashMap<&str, usize>` plus one `next` `Vec` over all answer records. Its proof in CI run `50488018564` gated 4 rows, all bit-identical and faster with fewer allocations: `reachable_cname_chain32` 1.14x (139 -> 75 allocations, 8 950 -> 6 912 bytes), `unrelated8` 1.17x (22 -> 14, 1 490 -> 1 035), `unrelated16` 1.20x (38 -> 22, 2 816 -> 1 913) and `unrelated32` 1.36x (70 -> 38, 5 472 -> 3 673). What was **not** removed then: the answer record list, the owner `String`s and the reachable set's strings, and the response parse.
+
 
 ## Time
 

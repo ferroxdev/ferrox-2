@@ -36,7 +36,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `front-healthcheck` (front, implemented): an inbound answering one exact HTTP path with a fixed body and an optional POST body signature; a mismatch closes without an answer. The reference's random failure delay is not carried, and urltest/selector outbounds are row 143 and [engine-selector](function/engine-selector.md)
+Ledger row `front-healthcheck` (front, implemented): an inbound answering one exact HTTP path with a fixed body and an optional POST body signature; a mismatch closes without an answer. The reference's random failure delay is not carried, and urltest/selector outbounds are row 143 and [engine-selector](function/engine-selector.md).
 
 ## Security, stability and explainability improvements
 
@@ -52,9 +52,14 @@ Zero-copy/zero-allocation on the hot path: `answer-allocations` = 0.
 
 ## The exchange
 
+
+
 The reader keeps one growing head buffer and one 8192-byte read buffer. It stops at the first `\r\n\r\n`, keeps following bytes as the body prefix, and reads the declared `Content-Length`. `ferrox_core::foxy::head_end` — the tree's one terminator scan — is asked only about new octets, from three before the seam so a split terminator is found, so a head in sixteen windows is walked once. Length is read case-insensitively from any header; a POST with no length, zero, or over 8192 closes without reading a body, as the reference leaves it empty. The answer is one prebuilt string and one write.
 
+
 ## What was removed
+
+
 
 - **A head re-walked for every window.** The reader compared four bytes at every offset after every read, so a 16-window 8 KiB head paid 69 632 comparisons. `read_hc_head` asks the one `\r\n\r\n` scan about new octets from three before the seam, so one pass however split. `an_hc_head_is_found_at_every_split_of_its_arrival` drives every arrival width; the two scan tests are priced under **Measured**.
 - **The per-request answer allocation.** The reference formats on every successful probe; this tree formats once at build and writes that buffer, so an answer allocates nothing.
@@ -63,6 +68,7 @@ The reader keeps one growing head buffer and one 8192-byte read buffer. It stops
 - **The reference's failure delay.** The random delay before a refused close is not carried: it changes no successful response or refusal byte, only how long a refused socket lives.
 
 What was not removed: the inbound accepts one connection per probe and closes it after one answer; it keeps no pool. A malformed request is still read up to 64 KiB before close, as the reference's `read_until_eoh` is.
+
 
 ## Time
 

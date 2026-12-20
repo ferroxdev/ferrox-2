@@ -68,24 +68,25 @@ A stream datagram is `IV` then the header and payload under that datagram's key,
 
 ## Why we're a superset
 
-Ledger row `shadowsocks` (protocol, implemented): AEAD set + rc4-md5 + Xray spellings; MD5 chain only
+Ledger row `shadowsocks` (protocol, implemented): AEAD set + rc4-md5 + Xray spellings; MD5 chain only.
 
 ## Security, stability and explainability improvements
 
 - Zero on the measured path: `user-space-copies-per-byte-written` = 0 (checker: `ferrox-app-shadowsocks::tests::one_relay_read_becomes_one_write_and_reads_back_whole`).
 - Zero on the measured path: `user-space-copies-per-byte-read` = 0 (checker: `ferrox-app-shadowsocks::tests::chunks_open_that_seal_sealed_and_reject_damage`).
 - Zero on the measured path: `udp-datagram-reallocations-after-the-first` = 0 (checker: `ferrox-app-shadowsocks::tests::an_opened_payload_is_the_callers_own_bytes`).
-- Zero on the measured path: `stream-crypt-allocations-per-call` = 0 (checker: `ferrox-core-shadowsocks::tests::rc4_crypt_is_in_place_and_allocates_nothing`).
 
 ## Post-quantum (and when RSA is solved)
 
-No public-key handshake and no certificates: authentication and confidentiality are symmetric, so Shor changes nothing here; Grover only halves the effective strength of the AEAD/HMAC keys. When RSA falls, nothing in this method needs replacement — the carrier/TLS layer migrates underneath it.
+No public-key handshake and no certificates: authentication and confidentiality are symmetric, so Shor changes nothing here; Grover only halves the effective strength of the AEAD/HMAC keys. When RSA falls, nothing here needs replacement — the carrier/TLS layer migrates underneath it.
 
 ## Are we faster than pinned projects?
 
 Zero-copy/zero-allocation on the hot path: `user-space-copies-per-byte-written` = 0, `user-space-copies-per-byte-read` = 0, `udp-datagram-reallocations-after-the-first` = 0, `stream-crypt-allocations-per-call` = 0.
 
 ## What we removed
+
+
 
 - **A `host:port` string per datagram.** A datagram's target was re-serialised into a `host:port` string and handed to the resolver as one name, so every datagram that named a host paid a string, and the name it built was a name the resolver had to take apart again. The resolver is asked for a host and a port now, which is what this tree already did on the flow's own dial, and the counting allocator is the witness: `a_datagram_target_is_resolved_without_a_host_port_string` holds the datagram lane's own cost at the resolver's own cost and no more. The Shadowsocks-2022 and VMess datagram lanes ask the same way, and the `host:port` spelling is gone from the tree. Read against the three pinned implementations, all of which are in `upstream/` for reading and never copied:
 
@@ -107,6 +108,7 @@ Zero-copy/zero-allocation on the hot path: `user-space-copies-per-byte-written` 
 - **The UDP tag and the third copy on the stream path.** A stream datagram is `IV` plus header plus payload with no tag: sealing writes the IV and header into the caller's headroom and crypts header and payload where they lie, and opening crypts the packet in place and returns a subslice — the same one-copy-in shape as the AEAD path minus the tag bytes.
 - **A sealed write per mux part.** The mux server handed a shared carrier one frame at a time, so a 64 KiB batch became sixteen sealed writes: an 8-byte head and an 8 KiB payload each got a length seal, a tag and a write. `SsMuxWriter::write_vectored` now fills the four batch slots with four of those same part-sized chunks and hands the four sealed runs to one `write_all_runs`: a 64 KiB batch is four sealed writes instead of sixteen, and every chunk length, tag and cipher advance is unchanged, so the wire bytes are identical. `a_sealed_mux_batch_groups_the_old_chunks_into_four_writes` settles the bytes against a fresh cipher driven one part at a time — the old `write` path — and `mux-write-syscalls-per-64KiB-batch 4` is the count. What is **not** removed: each part is still copied into its slot and sealed on its own, because the AEAD seals in place and the wire chunk boundaries must not move; only the write count falls.
 - **A read syscall per 18 B length.** The relay loop used to read each sealed length with its own `read_exact` before reading the payload it named. It now keeps a batch-sized window over the downlink: lengths open out of buffered bytes while payloads still land straight in the window, so one bulk read serves the length, the payload and usually the next length too. `a_bulk_read_serves_every_buffered_chunk` is the gate, and it drives the downlink's whole path — `open_ready` then `write_all_runs::<CHUNKS_PER_BATCH>` over a source that answers the window in one read and a target that counts vectored writes: two chunks opened, one bulk read plus the read that finds the end, one write to the target, and each opened plaintext's base inside the window's own buffer.
+
 
 ## Time
 
