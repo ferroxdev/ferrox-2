@@ -857,6 +857,7 @@ fn stop_covers_inbound(inbound: &Json, protocol: &str) -> bool {
             _ => inbound_ss_networks(inbound).0,
         },
         "socks" | "http" | "mixed" => true,
+        "cloudflared" => true,
         _ => false,
     }
 }
@@ -1297,6 +1298,28 @@ fn serve_inbounds_counted(
                             inbounds += 1;
                         }
                     }
+                    "cloudflared" => {
+                        let Some(out) = routed(inbound, false) else {
+                            if fallible {
+                                bind_failed();
+                                bind_failure = true;
+                                break;
+                            }
+                            continue;
+                        };
+                        if crate::cloudflared::serve_inbound(
+                            address,
+                            inbound,
+                            label,
+                            &out,
+                            handler_stop.as_ref(),
+                        ) {
+                            if let Some(stop) = recorded_stop {
+                                handler_stops.push((Arc::clone(stop), address.clone()));
+                            }
+                            inbounds += 1;
+                        }
+                    }
                     "wireguard" => {
                         if refuse_source(route, inbound, label, "tunnel", prove) {
                             if fallible {
@@ -1726,7 +1749,7 @@ fn serve_inbounds(
 /// The listener lanes an inbound opens: the device's own (a tun names no socket), else one
 /// address per port the reference expands. `None` is an inbound that bound nothing, skipped.
 fn serve_addresses(inbound: &Json, protocol: &str) -> Option<Vec<String>> {
-    if crate::tun::is_device(protocol) {
+    if crate::tun::is_device(protocol) || protocol == "cloudflared" {
         return Some(vec![String::new()]);
     }
     let addresses = inbound_addresses(inbound);
@@ -1740,6 +1763,7 @@ fn inbound_sockets(inbound: &Json, protocol: &str) -> (bool, bool) {
         | "redirect" => (true, false),
         "naive" => crate::naive::inbound_sockets(inbound),
         "hysteria" | "tuic" | "wireguard" | "soar" | "dnstt" | "slipstream" => (false, true),
+        "cloudflared" => (false, false),
         "masque" => {
             let security = inbound
                 .get("streamSettings")
@@ -1866,6 +1890,9 @@ fn preflight_inbound(inbound: &Json, protocol: &str, addresses: &[String]) -> Re
     if protocol == "naive" {
         crate::naive::validate_inbound(inbound)?;
     }
+    if protocol == "cloudflared" {
+        crate::cloudflared::validate_inbound(inbound)?;
+    }
     let (tcp, udp) = inbound_sockets(inbound, protocol);
     // A transparent door binds its sockets with options plain `bind` cannot set.
     let transparent_door = match protocol {
@@ -1960,7 +1987,7 @@ fn refuse_inbound(protocol: &str, label: &str, inbound: &Json) {
 }
 
 /// Served inbounds; the `tun` device inbound opens a native interface and relays TCP flows.
-const SERVED_INBOUNDS: [&str; 24] = [
+const SERVED_INBOUNDS: [&str; 25] = [
     "vless",
     "trojan",
     "vmess",
@@ -1985,6 +2012,7 @@ const SERVED_INBOUNDS: [&str; 24] = [
     "tproxy",
     "hc",
     "blackhole",
+    "cloudflared",
 ];
 
 /// Whether this protocol is an inbound this binary serves.

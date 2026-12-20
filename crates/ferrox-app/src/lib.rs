@@ -19,6 +19,7 @@ mod census;
 mod blackhole;
 mod browser_dialer;
 mod cli_util;
+mod cloudflared;
 mod commander;
 mod config;
 mod conn;
