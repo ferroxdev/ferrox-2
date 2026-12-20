@@ -340,6 +340,7 @@ jobs:
           exec strace -f -c -o "/tmp/trace.$$" "$real" "$@"
           EOS
           cp target/slipstream-ref-wrap/slipstream-client target/slipstream-ref-wrap/slipstream-server
+          cp target/slipstream-ref/cert.pem target/slipstream-ref/key.pem target/slipstream-ref-wrap/
           chmod +x target/slipstream-ref-wrap/slipstream-client target/slipstream-ref-wrap/slipstream-server
           rm -f /tmp/trace.* /tmp/invoked.*
           "$RUNNER_TEMP/slipstream-parity" bench \

@@ -869,10 +869,8 @@ func runBench(p *pairConfig, minSpeed, minCPU, minMem, minQuery float64) {
 	ref.CPUTotal = ref.CPUTime
 	ref.CPUBase = refBase.CPUTime
 	ref.CPUTime = max(0, ref.CPUTotal-ref.CPUBase)
-	ref.UserTotal = ref.UserMS
 	ref.UserBase = refBase.UserTotal
 	ref.UserMS = max(0, ref.UserTotal-ref.UserBase)
-	ref.SysTotal = ref.SysMS
 	ref.SysBase = refBase.SysTotal
 	ref.SysMS = max(0, ref.SysTotal-ref.SysBase)
 	if ref.MemKiB <= 0 {
@@ -891,10 +889,8 @@ func runBench(p *pairConfig, minSpeed, minCPU, minMem, minQuery float64) {
 		ours.CPUTotal = ours.CPUTime
 		ours.CPUBase = base.CPUTime
 		ours.CPUTime = max(0, ours.CPUTotal-ours.CPUBase)
-		ours.UserTotal = ours.UserMS
 		ours.UserBase = base.UserTotal
 		ours.UserMS = max(0, ours.UserTotal-ours.UserBase)
-		ours.SysTotal = ours.SysMS
 		ours.SysBase = base.SysTotal
 		ours.SysMS = max(0, ours.SysTotal-ours.SysBase)
 		if ref.Digest != ours.Digest {
