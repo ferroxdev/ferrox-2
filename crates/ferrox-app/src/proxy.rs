@@ -856,8 +856,7 @@ fn stop_covers_inbound(inbound: &Json, protocol: &str) -> bool {
             Carrier::Xhttp { .. } if inbound_is_xhttp_h3(inbound) => true,
             _ => inbound_ss_networks(inbound).0,
         },
-        "socks" | "http" | "mixed" => true,
-        "cloudflared" => true,
+        "socks" | "http" | "mixed" | "cloudflared" => true,
         _ => false,
     }
 }
@@ -1763,7 +1762,6 @@ fn inbound_sockets(inbound: &Json, protocol: &str) -> (bool, bool) {
         | "redirect" => (true, false),
         "naive" => crate::naive::inbound_sockets(inbound),
         "hysteria" | "tuic" | "wireguard" | "soar" | "dnstt" | "slipstream" => (false, true),
-        "cloudflared" => (false, false),
         "masque" => {
             let security = inbound
                 .get("streamSettings")

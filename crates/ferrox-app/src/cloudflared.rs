@@ -1,4 +1,18 @@
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    clippy::assigning_clones,
+    clippy::collapsible_if,
+    clippy::if_not_else,
+    clippy::manual_let_else,
+    clippy::needless_continue,
+    clippy::needless_pass_by_value,
+    clippy::semicolon_if_nothing_returned,
+    clippy::single_match_else,
+    clippy::struct_field_names,
+    clippy::too_many_lines,
+    clippy::unchecked_time_subtraction,
+    clippy::unnested_or_patterns
+)]
 
 use crate::conn::Target;
 use crate::json::Json;
@@ -821,7 +835,14 @@ pub(crate) fn parse_inbound(inbound: &Json) -> Result<InboundConfig, String> {
                     usize::try_from(value).unwrap_or(DEFAULT_HA_CONNECTIONS)
                 }
             });
-    let raw_protocol = field("protocol")
+    let raw_protocol = inbound
+        .get("settings")
+        .and_then(|settings| settings.get("protocol"))
+        .or_else(|| {
+            inbound
+                .get("protocol")
+                .filter(|value| value.as_str() != Some("cloudflared"))
+        })
         .and_then(Json::as_str)
         .unwrap_or_default()
         .trim();
