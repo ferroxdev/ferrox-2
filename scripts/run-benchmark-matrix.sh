@@ -353,6 +353,13 @@ selftest_gaps() {
     && { echo "selftest: the Aerion AnyTLS client is skipped" >&2; failed=1; }
   matrix_engine_skip_reason clash-rs anytls-tls-raw-down-8 client >/dev/null \
     && { echo "selftest: the clash-rs AnyTLS client is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason xray-core-rust anytls-tls-raw-udp-8 client \
+    | grep -q "UoT" \
+    || { echo "selftest: the xray-core-rust AnyTLS UoT skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason sing-box anytls-tls-raw-udp-8 client >/dev/null \
+    && { echo "selftest: the sing-box AnyTLS UoT client against ferrox is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason ferrox anytls-tls-raw-mixed-8 client sing-box >/dev/null \
+    && { echo "selftest: the ferrox AnyTLS UoT client against sing-box is skipped" >&2; failed=1; }
   matrix_engine_skip_reason ours tuic-raw-down-8 client >/dev/null \
     && { echo "selftest: the ours TUIC client is skipped" >&2; failed=1; }
   matrix_engine_skip_reason aerion shadowsocks-tls-ws-down-8 client \

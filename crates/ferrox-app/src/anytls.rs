@@ -6,8 +6,8 @@ use crate::proxy::{self, Destination};
 use ferrox_core::tls::{TlsConfig, TlsProvider as _};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::io::{Read, Write};
-use std::net::{Shutdown, SocketAddr};
+use std::io::{IoSlice, Read, Write};
+use std::net::{IpAddr, Shutdown, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::thread;
@@ -920,6 +920,12 @@ impl AnyTlsStream {
         }
     }
 
+    pub(crate) fn abort(&self) {
+        self.state
+            .end(Terminal::Failed("anytls stream aborted".to_owned()));
+        self.close();
+    }
+
     fn read_until(&self, buf: &mut [u8], deadline: Instant) -> std::io::Result<usize> {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -986,9 +992,25 @@ impl Write for AnyTlsStream {
         if buf.is_empty() {
             return Ok(0);
         }
+        if let Some(outcome) = self.try_fast_write(&[IoSlice::new(buf)], buf.len()) {
+            return outcome;
+        }
         let packet = self.data_packet(buf);
         self.session.shared.write_packet(&packet)?;
         Ok(buf.len())
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> std::io::Result<usize> {
+        let total: usize = bufs.iter().map(|buf| buf.len()).sum();
+        if total == 0 {
+            return Ok(0);
+        }
+        if let Some(outcome) = self.try_fast_write(bufs, total) {
+            return outcome;
+        }
+        let packet = self.data_packet_slices(bufs, total);
+        self.session.shared.write_packet(&packet)?;
+        Ok(total)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -1073,6 +1095,60 @@ impl proxy::LaneWrite for AnyTlsStream {
 }
 
 impl AnyTlsStream {
+    fn try_fast_write(
+        &mut self,
+        bufs: &[IoSlice<'_>],
+        total: usize,
+    ) -> Option<std::io::Result<usize>> {
+        if total > MAX_FRAME
+            || bufs.len() > 3
+            || self.session.shared.send_padding.load(Ordering::Relaxed)
+            || !self.pending.is_empty()
+            || self.pending_input > 0
+        {
+            return None;
+        }
+        let mut guard = self.session.shared.writer.try_lock().ok()?;
+        let writer = guard.as_mut()?;
+        if writer.ready_is_partial() {
+            return None;
+        }
+        {
+            let pending = self
+                .session
+                .shared
+                .pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if pending.is_some() || self.session.shared.send_padding.load(Ordering::Relaxed) {
+                return None;
+            }
+        }
+        let head = frame_header(PSH, self.id, total);
+        let mut parts: [&[u8]; 4] = [&[]; 4];
+        parts[0] = &head;
+        let mut count = 1;
+        for buf in bufs {
+            if buf.is_empty() {
+                continue;
+            }
+            parts[count] = &buf[..];
+            count += 1;
+        }
+        match writer.offer_slices(&parts[..count]) {
+            proxy::Accepted::All => Some(Ok(total)),
+            proxy::Accepted::Full => None,
+            proxy::Accepted::Lost => {
+                drop(guard);
+                self.session.shared.shutdown("anytls session write failed");
+                Some(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "anytls session write failed",
+                )))
+            }
+        }
+    }
+
     /// Sends one window straight from the caller's slice when the transport takes it whole:
     /// no staging packet is built. Any partial take parks the unsent remainder as the owned
     /// pending packet the flush path already drains, so ordering is unchanged.
@@ -1186,6 +1262,34 @@ impl AnyTlsStream {
         packet
     }
 
+    fn data_packet_slices(&self, bufs: &[IoSlice<'_>], total: usize) -> Vec<u8> {
+        let mut packet = Vec::with_capacity(total + HEADER * total.div_ceil(MAX_FRAME));
+        let (mut index, mut offset) = (0, 0);
+        let mut left = total;
+        while left > 0 {
+            let take = if left > MAX_FRAME && left <= 2 * MAX_FRAME {
+                left.div_ceil(2)
+            } else {
+                left.min(MAX_FRAME)
+            };
+            packet.extend_from_slice(&frame_header(PSH, self.id, take));
+            let mut need = take;
+            while need > 0 {
+                while index < bufs.len() && offset == bufs[index].len() {
+                    index += 1;
+                    offset = 0;
+                }
+                let slice = &bufs[index][offset..];
+                let chunk = need.min(slice.len());
+                packet.extend_from_slice(&slice[..chunk]);
+                offset += chunk;
+                need -= chunk;
+            }
+            left -= take;
+        }
+        packet
+    }
+
     fn flush_pending(&mut self) -> (proxy::Push, bool) {
         let Ok(mut guard) = self.session.shared.writer.try_lock() else {
             return (proxy::Push::Parked, false);
@@ -1292,6 +1396,16 @@ impl AnyTlsStream {
     }
 }
 
+impl crate::uot::UotStream for AnyTlsStream {
+    fn abort(&self) {
+        AnyTlsStream::abort(self);
+    }
+
+    fn finish(&self) {
+        self.finish_write();
+    }
+}
+
 impl proxy::Duplicate for AnyTlsStream {
     fn duplicate(&self) -> Option<Self> {
         Some(self.clone())
@@ -1350,6 +1464,19 @@ impl AnyTlsOut {
             return;
         };
         proxy::relay_anytls_stream(client, stream, None);
+    }
+
+    pub(crate) fn serve_udp(
+        self: &Arc<Self>,
+        relay: &UdpSocket,
+        associate: Option<&Connection>,
+        peer: Option<IpAddr>,
+        stop: Option<&AtomicBool>,
+    ) {
+        let this = Arc::clone(self);
+        crate::uot::serve_client(2, relay, associate, peer, stop, move |target| {
+            this.open(target)
+        });
     }
 
     fn open(self: &Arc<Self>, target: &Destination) -> Option<AnyTlsStream> {
@@ -1628,6 +1755,7 @@ pub(crate) fn serve_inbound(
             let Ok(stream) = stream else {
                 continue;
             };
+            let _ = stream.set_nodelay(true);
             let Some(slot) = admit_slot(&sessions, MAX_SESSIONS) else {
                 continue;
             };
@@ -1955,6 +2083,11 @@ fn serve_stream(stream: AnyTlsStream, context: &ServerContext) {
         Address::Name(host, port) => crate::proxy::Destination::Name(host, port),
         Address::Address(address) => crate::proxy::Destination::Address(address),
     };
+    if let Some(version) = crate::uot::uot_magic(&asked) {
+        stream.synack(&[]);
+        crate::uot::serve_server(&stream, version, context.plan.clone());
+        return;
+    }
     if context
         .plan
         .as_ref()
@@ -2856,7 +2989,7 @@ mod tests {
 
         fn offer_slices(&mut self, parts: &[&[u8]]) -> crate::proxy::Accepted {
             let mut offered = self.offered.lock().unwrap();
-            for part in parts.iter().skip(1).step_by(2) {
+            for part in parts {
                 offered.push((part.as_ptr() as usize, part.len()));
             }
             for part in parts {
@@ -2886,16 +3019,48 @@ mod tests {
             crate::proxy::LaneWrite::push(&mut stream, &payload),
             crate::proxy::Push::Took(n) if n == payload.len()
         ));
-        assert_eq!(
-            *offered.lock().unwrap(),
-            vec![(base, MAX_FRAME), (base + MAX_FRAME, MAX_FRAME)],
-            "the payload reached the session as the caller's own slices"
-        );
+        let offered = offered.lock().unwrap();
+        assert_eq!(offered.len(), 4);
+        assert_eq!(offered[0].1, HEADER);
+        assert_eq!(offered[1], (base, MAX_FRAME));
+        assert_eq!(offered[2].1, HEADER);
+        assert_eq!(offered[3], (base + MAX_FRAME, MAX_FRAME));
         assert_eq!(
             *out.lock().unwrap(),
             stream.data_packet(&payload),
             "the sealed window's wire bytes equal the staged packet's"
         );
+    }
+
+    #[test]
+    fn a_sealed_vectored_write_offers_the_callers_slices() {
+        let out = Arc::new(Mutex::new(Vec::with_capacity(1 << 18)));
+        let offered = Arc::new(Mutex::new(Vec::with_capacity(4)));
+        let padding = Padding::new(b"stop=0\n").expect("parses");
+        let shared = Arc::new(Shared::new(
+            Box::new(Sealed {
+                out: Arc::clone(&out),
+                offered: Arc::clone(&offered),
+            }),
+            padding,
+            true,
+        ));
+        let mut stream = test_stream(&shared, 1);
+        let head = [1u8; 5];
+        let payload = [2u8; 7];
+        let wrote = stream
+            .write_vectored(&[IoSlice::new(&head), IoSlice::new(&payload)])
+            .expect("writes");
+        assert_eq!(wrote, head.len() + payload.len());
+        let offered = offered.lock().unwrap();
+        assert_eq!(offered.len(), 3);
+        assert_eq!(offered[0].1, HEADER);
+        assert_eq!(offered[1], (head.as_ptr() as usize, head.len()));
+        assert_eq!(offered[2], (payload.as_ptr() as usize, payload.len()));
+        let mut expected = frame_header(PSH, 1, head.len() + payload.len()).to_vec();
+        expected.extend_from_slice(&head);
+        expected.extend_from_slice(&payload);
+        assert_eq!(*out.lock().unwrap(), expected);
     }
 
     /// The buffer a drained frame hands back keeps its bytes and its allocation, so the next frame
@@ -3642,6 +3807,105 @@ mod tests {
         assert_eq!(parsed.address, "b.test");
         assert_eq!(parsed.port, 8443);
         assert_eq!(parsed.client, "");
+    }
+
+    #[test]
+    fn anytls_uot_server_relays_a_connected_datagram() {
+        let echo = UdpSocket::bind("127.0.0.1:0").expect("echo binds");
+        echo.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("echo timeout");
+        let echo_addr = echo.local_addr().expect("echo addr");
+        let echo_thread = thread::spawn(move || {
+            let mut buf = [0u8; 32];
+            let (n, from) = echo.recv_from(&mut buf).expect("echo receives");
+            assert_eq!(&buf[..n], b"uot-anytls-ping");
+            echo.send_to(&buf[..n], from).expect("echo replies");
+        });
+
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let shared = Arc::new(Shared::new(
+            Box::new(Sink(Arc::clone(&written))),
+            Padding::default_scheme(),
+            true,
+        ));
+        shared.peer_version.store(VERSION, Ordering::Relaxed);
+        let stream = test_stream(&shared, 1);
+        let mut wire = Vec::new();
+        let magic = Destination::Name(crate::uot::UOT_V2.to_owned(), 0);
+        encode_address(&magic, &mut wire).expect("encodes magic");
+        crate::uot::write_uot_request(&mut wire, true, &Destination::Address(echo_addr))
+            .expect("request");
+        wire.extend_from_slice(&(15u16).to_be_bytes());
+        wire.extend_from_slice(b"uot-anytls-ping");
+        stream.state.push(wire, false, &shared.alive);
+        let runner = stream.clone();
+        let worker = thread::spawn(move || {
+            let context = ServerContext {
+                freedom: true,
+                plan: None,
+            };
+            serve_stream(runner, &context);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut relayed = false;
+        while Instant::now() < deadline {
+            if written
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .windows(15)
+                .any(|window| window == b"uot-anytls-ping")
+            {
+                relayed = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        stream.state.end(Terminal::Eof);
+        worker.join().expect("worker");
+        echo_thread.join().expect("echo");
+        assert!(relayed, "the UoT server frames the echoed datagram");
+    }
+
+    #[test]
+    fn a_uot_datagram_rides_one_anytls_frame() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let padding = Padding::new(b"stop=0\n").expect("parses");
+        let shared = Arc::new(Shared::new(
+            Box::new(Sink(Arc::clone(&written))),
+            padding,
+            false,
+        ));
+        let mut stream = test_stream(&shared, 1);
+        let target = Destination::Address("192.0.2.1:53".parse().expect("addr"));
+        crate::uot::write_uot_packet(&mut stream, true, &target, b"hi").expect("writes");
+        assert_eq!(
+            *written.lock().unwrap(),
+            [PSH, 0, 0, 0, 1, 0, 4, 0, 2, b'h', b'i']
+        );
+    }
+
+    #[test]
+    fn vectored_frames_keep_the_window_split() {
+        let padding = Padding::new(b"stop=0\n").expect("parses");
+        let shared = Arc::new(Shared::new(Box::new(Count::default()), padding, false));
+        let stream = test_stream(&shared, 1);
+        for total in [
+            1,
+            MAX_FRAME - 1,
+            MAX_FRAME,
+            MAX_FRAME + 1,
+            2 * MAX_FRAME + 1,
+        ] {
+            let data: Vec<u8> = (0..total).map(|at| at as u8).collect();
+            let cut = total / 3;
+            let bufs = [IoSlice::new(&data[..cut]), IoSlice::new(&data[cut..])];
+            assert_eq!(
+                stream.data_packet_slices(&bufs, total),
+                stream.data_packet(&data),
+                "vectored framing diverged at {total} bytes"
+            );
+        }
     }
 
     #[test]
