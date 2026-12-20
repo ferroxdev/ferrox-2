@@ -1,6 +1,6 @@
 # Connection-method matrix
 
-The live matrix formerly carried by `README.md`, moved so the README stays readable: 268 numbered rows in reading order (A–U), each with two verdicts where the surface has them (`link`/`binary` in section A). `ferrox-prompt` reads this file as its source of truth (`cargo run -p ferrox-prompt -- rows`), and `scripts/check-method-superset.sh` gates it against the per-method ledger in [method-superset.md](method-superset.md). Row numbers are the matrix's public ids (`--row D111`); renumbering remaps every cross-reference in the same commit.
+268 numbered rows in reading order (A–J), each with two verdicts where the surface has them (`link`/`binary` in section A). `ferrox-prompt` reads this file as its source of truth (`cargo run -p ferrox-prompt -- rows`); `scripts/check-method-superset.sh` gates it against [method-superset.md](method-superset.md). Row numbers are the matrix's public ids (`--row E119`).
 
 ## Connection methods
 
@@ -355,3 +355,48 @@ Surfaces no comparator carries: explanations, preflight, safe mode, recovery, re
 The oracle names live in `upstream/pins.toml`; `scripts/run-upstream-suite.sh` is the checker. The enabled pins are `xray-core` (74 gated tests, launched via `go -overlay`), `xray-rust` (24 interop tests) and `xray-rust-hysteria` (1 client test); every other pin prints `SKIPPED` with the enabling rung. `zeronet` (Zray-Core) records its reshaped nine-row `xray_oracle` suite but stays disabled until a conformance run proves which rows ferrox-app answers. `conformance.yml` maps all 74 xray-core scenario tests family by family; the gate names all 74 at this pin, so an unserved family is a red job. Suites run in CI only; each remaining oracle row becomes a rung exactly when the feature it names ships.
 
 The upstream pins, all resolving and re-derivable by `scripts/fetch-upstream.sh`, licence-clean for reading: `xray-core`, `sing-box`, `amneziawg-go`, `amnezia-client`, `xray-rust`, `xray-rust-hysteria`, `xray-core-rust`, `zeronet` (Zray-Core), `xray-rs`, `rxray`, `ours`, `aerion`, `shar-core`, `pattng`, `mqvpn`, `aether`, `psiphon-tunnel-core`, `psiphon-windows`, `slipstream`, `quiche`, `clash-rs`, `corduit`, `mihomo`, `concord`, `lxbox`, `arman-vpn-client`, `foxyvpn`, `bpb-vpn`. Read but not pinned: `CottenDNS`, `MasterDnsVPN`, `mlmvpn_android`, `SlipNet`, local `configer`. Pins naming the same commit of the same repo are read from one checkout: `xray-rust` clones it and `xray-rust-hysteria` links to it, which is what `upstream/manifest.toml` records as `shares`.
+
+## Method pages
+
+Every implemented method has a page under [`docs/function/`](docs/function) carrying four counts — **ops**, **syscalls**, **memory copies**, **time** — each naming its checker, a `graph TD` of the data path, and what was removed against Xray-core, sing-box and ZeroNet. Every number is a row in [`scripts/method-counts.txt`](scripts/method-counts.txt); `scripts/check-method-docs.sh` fails if a page and that file disagree in either direction.
+
+```bash
+printf '%s %s %s %s\n' '<doc>' '<key>' '<value>' '<checker>' >> scripts/method-counts.txt
+./scripts/check-method-docs.sh
+```
+
+| method | page | syscalls | copies/byte | ops | time |
+| --- | --- | --- | --- | --- | --- |
+| record layer (ChaCha20) | [record-layer](docs/function/record-layer.md) | 0 | 0 (in place) | `UNBLESSED` | not measured |
+| Shadowsocks AEAD | [shadowsocks](docs/function/shadowsocks.md) | 1 read + 1 write per 64 KiB | **0** | `UNBLESSED` | 1.394× xray-core throughput (CI) |
+| Shadowsocks 2022 | [shadowsocks-2022](docs/function/shadowsocks-2022.md) | 1 write per 16 KiB read | 1 written, 0 read | `UNBLESSED` | not measured |
+| VMess AEAD | [vmess](docs/function/vmess.md) | 1 write per 128 KiB batch | 1 written, 0 read | `UNBLESSED` | 2.34× xray-core throughput, 1.64× cpu per GiB (CI) |
+| VLESS TCP | [vless](docs/function/vless.md) | 1 write per header | 1 (relay's own) | `UNBLESSED` | not measured |
+| Trojan TCP | [trojan](docs/function/trojan.md) | 1 write per header | 1 (relay's own) | 1170 | not measured |
+| XTLS Vision | [xtls-vision](docs/function/xtls-vision.md) | 0 framing after switch | 2 framed, 0 after | `UNBLESSED` | not measured |
+| Mux.Cool + XUDP | [mux-cool](docs/function/mux-cool.md) | 1 write per uplink frame | 0 written, 1 read | `UNBLESSED` | `*-raw-mux-*` arms (CI); carried-carrier mux not measured |
+| WebSocket | [carrier-websocket](docs/function/carrier-websocket.md) | 1 read per 32 KiB window | 0 unmasked, 1 masked | `UNBLESSED` | not measured |
+| HTTPUpgrade | [carrier-httpupgrade](docs/function/carrier-httpupgrade.md) | 1 read, 1 write | 1 (relay's own) | `UNBLESSED` | not measured |
+| HTTP masquerade | [carrier-httpheader](docs/function/carrier-httpheader.md) | 1 read, 1 write | 1 (relay's own) | `UNBLESSED` | not measured |
+| gRPC | [carrier-grpc](docs/function/carrier-grpc.md) | 1 write per 64 KiB read | 0 written, 1 read | `UNBLESSED` | not measured |
+| Commander management API | [engine-api](docs/function/engine-api.md) | not measured | not measured | `UNBLESSED` | not measured |
+| xHTTP | [carrier-xhttp](docs/function/carrier-xhttp.md) | 1 write per chunk | 1 written | `UNBLESSED` | `vless-tls-xhttp-h2-streamone-mux-*` arms (CI; H2 pool, not Mux.Cool framing); clock not measured |
+| QUIC | [carrier-quic](docs/function/carrier-quic.md) | 1 handshake per server | quiche's | `UNBLESSED` | `vless-quic-*`, `vmess-quic-*`, `trojan-quic-*` arms (CI) |
+| Foxy lane (h1/h2/h3 + CONNECT-UDP) | [carrier-foxy](docs/function/carrier-foxy.md) | 1 write per DATA frame | 0 staged | `UNBLESSED` | not measured |
+| VeePN lane (`Basic` CONNECT) | [carrier-veepn](docs/function/carrier-veepn.md) | 1 write per open | 0 staged: pair, request, region list | `UNBLESSED` | not measured (two local coder runs, no cell to reproduce them) |
+| Psiphon lane (native SSH/OSSH, SOCKS + HTTP edges, upstream hop) | [carrier-psiphon](docs/function/carrier-psiphon.md) | 1 handshake per tunnel | 0 per flow clone | `UNBLESSED` | native vs console client, live (CI) |
+| Hysteria v2 | [carrier-hysteria](docs/function/carrier-hysteria.md) | 1 handshake per pooled outbound | 0 extra on datagram lane | `UNBLESSED` | not measured |
+| Evasion (noise, fake-SNI, fragment, urgent) | [obfs-evasion](docs/function/obfs-evasion.md) | 1 raw sendto per decoy; 1 `writev` for a merged SNI cut; 1 `send` for the urgent byte | 1 decoy buffer per dial | `UNBLESSED` | not measured |
+| REALITY / TLS | [reality-tls](docs/function/reality-tls.md) | per handshake | per handshake | `UNBLESSED` | `vless-tls-raw-*` arm (CI) |
+| KCP | [kcp](docs/function/kcp.md) | plain lane: 1 `UDP_SEGMENT` `sendmsg` for a two-segment run (Linux x86_64), else 1 `sendmmsg` per batch (Linux), 1 send per segment elsewhere; masked: 1 send per segment | in place, pooled | `UNBLESSED` | not measured |
+| Hex (shared encoders/decoders) | [hex](docs/function/hex.md) | 0 (in memory) | 0 (table slice) | `UNBLESSED` | not measured |
+| TLS tool (cert/hash/ping/ech) | [tls-tool](docs/function/tls-tool.md) | not measured | not measured | `UNBLESSED` | not measured |
+| dokodemo-door inbound | [front-dokodemo](docs/function/front-dokodemo.md) | 1 send + 1 recv per datagram; 1 recvmsg + 1 sendto per transparent datagram | 1 (the relay's own) + 1 reply socket per transparent `(client, original)` | `UNBLESSED` | not measured |
+| redirect + tproxy inbounds | [front-redirect](docs/function/front-redirect.md) | the door's transparent ladders; not measured | the door's lane; a reply socket per transparent `(client, original)`; not measured | `UNBLESSED` | not measured |
+| health observatory + `leastPing`/`leastLoad` | [engine-observatory](docs/function/engine-observatory.md) | 1 dial per probe | 0 per sample put | `UNBLESSED` | not measured |
+| healthcheck inbound | [front-healthcheck](docs/function/front-healthcheck.md) | 1 answer write | 0 (prebuilt) | `UNBLESSED` | not measured |
+| SOCKS5 + SOCKS4, both roles | [socks](docs/function/socks.md) | 2–3 writes + 3–4 reads per dial | 1 (the relay's own) | `UNBLESSED` | not measured |
+| Reverse tunnel (bridge + portal) | [reverse](docs/function/reverse.md) | 1 write per mux frame | 1 downlink, 0 uplink | `UNBLESSED` | not measured |
+
+Rows carrying a number name their checker inline; unmeasured counts stay `UNBLESSED`. Per-server grids and charts live in [`docs/benchmarks/matrix.md`](benchmarks/matrix.md); matrix runs also publish `table.md`/`table.csv`/`distribution.csv` artifacts.
+
