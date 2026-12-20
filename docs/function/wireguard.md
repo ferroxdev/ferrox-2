@@ -1,6 +1,6 @@
 # The WireGuard tunnel, both roles
 
-<!-- scope:begin --> - paths: crates/ferrox-app/src/wg.rs, crates/ferrox-app/src/wg_kernel.rs, crates/ferrox-app/src/wg_stack.rs, crates/ferrox-app/src/wireguard.rs, crates/ferrox-core/src/wireguard/device.rs, crates/ferrox-core/src/wireguard/handshake.rs, crates/ferrox-core/src/wireguard/transport.rs - symbols: find_wireguard_outbound, wireguard_settings, a_wireguard_server_datagram_takes_its_udp_lane_and_redirect - scenarios: wireguard-raw, wireguard-kernel-raw - engines.
+Row 101: a `wireguard` handler carries IP packets over UDP. The outbound dials the peer's endpoint, raises a handshake on the first flow, and puts every inner packet through the tunnel; the inbound answers an initiation, routes the decrypted packet by the peer's allowed IPs, and hands a TCP flow to the tree's outbound or a datagram flow to the tree's lane. Both roles carry IPv4 and IPv6 TCP and UDP, and answer an ICMP echo to the device's own address at both families.
 
 ## Data path
 

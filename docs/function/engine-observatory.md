@@ -1,6 +1,6 @@
 # The health observatory
 
-<!-- scope:begin --> - paths: crates/ferrox-app/src/observatory.rs - symbols: probe_stream, tunnel_stream, observatory_settings, burst_observatory_settings, healthping_settings - scenarios: vless-raw, vmess-raw, trojan-raw, shadowsocks-raw <!-- scope:end --> Row 144's engine half: xray's `observatory`/`burstObservatory` probe the outbounds a balancer selects, and the strategy reads that history.
+Row 144's engine half: xray's `observatory`/`burstObservatory` probe the outbounds a balancer selects, and the strategy reads that history. This page is the probe loop and its published status; `engine-router` is the rule scan that picks a balancer.
 
 ## Data path
 

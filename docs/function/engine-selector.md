@@ -1,6 +1,6 @@
 # Selector and urltest groups
 
-<!-- scope:begin --> - paths: crates/ferrox-app/src/group.rs - symbols: outbound_supports_network <!-- scope:end --> Row 143's group half: a sing-box `selector` outbound dials one member until the selection changes, and a `urltest` outbound probes its members and dials the fastest one it has a reading for. The four xray balancer strategies on the same row stay in `engine-router` and read the observatory in `engine-observatory`; this page is the `protocol/group` half.
+Row 143's group half: a sing-box `selector` outbound dials one member until the selection changes, and a `urltest` outbound probes its members and dials the fastest one it has a reading for. The four xray balancer strategies on the same row stay in `engine-router` and read the observatory in `engine-observatory`; this page is the `protocol/group` half.
 
 ## Data path
 

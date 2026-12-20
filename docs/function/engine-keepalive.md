@@ -1,6 +1,6 @@
 # Cellular keepalive and handover rebind
 
-<!-- scope:begin --> - paths: - - symbols: Keepalive <!-- scope:end -->
+Row 205: a quiet Foxy h2 lane proves the edge is still there, and a session a handover took away is retired instead of lent to the next flow. The engine half is the probe; the mobile half is the service following the validated default network and reconnecting its spawned engine. This page is both halves.
 
 ## Data path
 

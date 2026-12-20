@@ -1,6 +1,6 @@
 # Foxy control-plane relayer and failover
 
-<!-- scope:begin --> - paths: crates/ferrox-app/src/foxy_relay.rs - symbols: Relay, request_path <!-- scope:end -->
+Row 209: on a blocked network the Guardian or Firefox Accounts origin answers `406`/`451`, and the account call has to leave through a worker or PHP hop instead. `foxy_relay.rs` reads the pinned clients' relayer configuration into a small ordered list of HTTPS origins; `foxy_account.rs` tries the plane first and walks that list only when the plane refuses, then keeps the direct reply when every hop fails so the existing `406` solver still runs.
 
 ## Data path
 

@@ -1,6 +1,6 @@
 # The detour graph and ordered chains
 
-<!-- scope:begin --> - paths: - - symbols: next_hop_tag, flatten_chain, ChainLane, chain_lane_tag, build_chain_lanes <!-- scope:end --> Row 155: an outbound may name the outbound it dials through with xray's `streamSettings.sockopt.dialerProxy`, sing-box's top-level `detour`, or an LxBox ordered `type: "chain"` list. All three are one hop graph. `engine-tagged` is the one-hop socket seam this page extends; `engine-router` chooses the outbound that starts the graph.
+Row 155: an outbound may name the outbound it dials through with xray's `streamSettings.sockopt.dialerProxy`, sing-box's top-level `detour`, or an LxBox ordered `type: "chain"` list. All three are one hop graph. `engine-tagged` is the one-hop socket seam this page extends; `engine-router` chooses the outbound that starts the graph.
 
 ## Data path
 

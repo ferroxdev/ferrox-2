@@ -1,6 +1,6 @@
 # Config formats and lint
 
-<!-- scope:begin --> - paths: crates/ferrox-app/src/sockopt.rs - symbols: strip_jsonc, order_by_priority, source_format, config_text, strict_json, fakedns <!-- scope:end -->
+Row 161: the same configuration file xray-core reads is read here, whatever its spelling. A file is JSON, JSONC, YAML or TOML by extension, by `-format`, or by the source's own name when it is a URL or socket; `.json5` selects the same permissive reader as JSONC.
 
 ## Data path
 

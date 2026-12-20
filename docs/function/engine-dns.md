@@ -1,6 +1,6 @@
 # The built-in DNS app
 
-<!-- scope:begin --> - paths: crates/ferrox-app/src/dnsapp.rs, crates/ferrox-app/src/dnsnet.rs - symbols: build_query, parse_answer, resolve_endpoint - go: ./app/dns/..., ./app/dns/fakedns/..., ./infra/conf/... <!-- scope:end --> Row 140: a `dns` block builds the resolver the relay's own lookups use.
+Row 140: a `dns` block builds the resolver the relay's own lookups use. A question rides one server's transport — UDP, length-framed TCP, that stream under TLS, an HTTP/2 POST, or one QUIC stream — and reuses the DNS outbound's `build_query`/`parse_answer` (row 38), already replayed against pinned Go. The app keeps A and AAAA per server, honours the reference cache policy, serves `hosts` with a 10 s TTL, and allocates fake addresses from configured pools.
 
 ## Data path
 

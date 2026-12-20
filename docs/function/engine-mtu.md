@@ -1,6 +1,6 @@
 # Custom tunnel MTU (576–9000)
 
-<!-- scope:begin --> - paths: - - symbols: tun_spec <!-- scope:end -->
+Row 114: a tunnel MTU knob from 576 to 9000, with zero meaning the reference's automatic value. The native TUN reads `settings.mtu`; the desktop client emits the knob into the TUN inbound it generates instead of hardcoding 1500; and a named value is clamped into the reference window so a config that names 500 or 65535 still runs at the nearest edge. This page is the knob and its bounds.
 
 ## Data path
 
