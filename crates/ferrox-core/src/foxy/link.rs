@@ -1,18 +1,44 @@
 //! A Foxy account as a pasteable link, in the two spellings people type — `foxy://username=…` and `foxy://host:port?username=…` — with the account read as `email` then `username` so a link from either client works.
 
-use std::collections::BTreeMap;
 use std::fmt;
+use std::mem::MaybeUninit;
+
+use smallvec::SmallVec;
+
+use crate::foxy::inline::InlineString;
 
 pub const SCHEME: &str = "foxy://";
 /// The Guardian origin a link gets when it names no other.
 pub const DEFAULT_GUARDIAN: &str = "https://vpn.mozilla.org";
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct FoxyLink {
     /// The authority, empty when the parameters follow the scheme directly.
-    pub authority: String,
-    pub params: BTreeMap<String, String>,
-    pub name: String,
+    pub authority: InlineString<32>,
+    pub params: Vec<(InlineString<32>, InlineString<32>)>,
+    pub name: InlineString<32>,
+}
+
+struct Params<'a>(&'a [(InlineString<32>, InlineString<32>)]);
+
+impl fmt::Debug for Params<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut map = f.debug_map();
+        for (key, value) in self.0 {
+            map.entry(key, value);
+        }
+        map.finish()
+    }
+}
+
+impl fmt::Debug for FoxyLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FoxyLink")
+            .field("authority", &self.authority)
+            .field("params", &Params(&self.params))
+            .field("name", &self.name)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,29 +69,62 @@ impl FoxyLink {
             Some((head, tail)) => (head, tail),
             None => ("", rest),
         };
-        let mut params = BTreeMap::new();
-        for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        let pairs: SmallVec<[&str; 16]> =
+            query.split('&').filter(|pair| !pair.is_empty()).collect();
+        let mut params: Vec<(InlineString<32>, InlineString<32>)> = Vec::with_capacity(pairs.len());
+        let mut bad_port = false;
+        for pair in pairs {
             let (key, value) = match pair.split_once('=') {
                 Some((key, value)) => (key, value),
                 None => (pair, ""),
             };
-            params.insert(percent_decode(key), percent_decode(value));
+            let mut decoded = (InlineString::new(), InlineString::new());
+            percent_decode_into(key, &mut decoded.0);
+            percent_decode_into(value, &mut decoded.1);
+            if decoded.0.as_bytes() == b"port" {
+                let port_text = decoded.1.as_str();
+                bad_port = port_text.parse::<u16>().map_or(true, |port| port == 0);
+            }
+            match params
+                .last()
+                .map(|(known, _)| known.as_bytes().cmp(decoded.0.as_bytes()))
+            {
+                None | Some(std::cmp::Ordering::Less) => params.push(decoded),
+                Some(std::cmp::Ordering::Equal) => {
+                    params.last_mut().expect("just compared").1 = decoded.1;
+                }
+                Some(std::cmp::Ordering::Greater) => {
+                    match params
+                        .binary_search_by(|(known, _)| known.as_bytes().cmp(decoded.0.as_bytes()))
+                    {
+                        Ok(at) => params[at].1 = decoded.1,
+                        Err(at) => params.insert(at, decoded),
+                    }
+                }
+            }
         }
-        if let Some(port) = params.get("port")
-            && port.parse::<u16>().map_or(true, |port| port == 0)
-        {
+        if bad_port {
             return Err(FoxyLinkError::Port);
         }
-        Ok(Self {
-            authority: percent_decode(authority),
+        let mut link = Self {
+            authority: InlineString::new(),
             params,
-            name: percent_decode(name_enc),
-        })
+            name: InlineString::new(),
+        };
+        percent_decode_into(authority, &mut link.authority);
+        percent_decode_into(name_enc, &mut link.name);
+        Ok(link)
     }
 
     #[must_use]
     pub fn param(&self, key: &str) -> &str {
-        self.params.get(key).map_or("", String::as_str)
+        match self
+            .params
+            .binary_search_by(|(known, _)| known.as_bytes().cmp(key.as_bytes()))
+        {
+            Ok(at) => self.params[at].1.as_str(),
+            Err(_) => "",
+        }
     }
 
     /// The first of `keys` that carries something, which gives one field two spellings without two parsers.
@@ -94,7 +153,7 @@ impl FoxyLink {
         if self.authority.is_empty() {
             DEFAULT_GUARDIAN
         } else {
-            &self.authority
+            self.authority.as_str()
         }
     }
 
@@ -133,34 +192,89 @@ impl FoxyLink {
     }
 }
 
-fn percent_decode(text: &str) -> String {
+#[cfg(test)]
+fn percent_decode(text: &str) -> InlineString<32> {
+    let mut out = InlineString::new();
+    percent_decode_into(text, &mut out);
+    out
+}
+
+#[inline]
+fn percent_decode_into(text: &str, out: &mut InlineString<32>) {
     let bytes = text.as_bytes();
     if !bytes.iter().any(|&byte| byte == b'%' || byte == b'+') {
-        return text.to_owned();
+        out.push_str(text);
+        return;
     }
-    let mut out = Vec::with_capacity(bytes.len());
+    percent_decode_escaped_into(bytes, out);
+}
+
+fn percent_decode_escaped_into(bytes: &[u8], out: &mut InlineString<32>) {
+    if bytes.len() <= 64 {
+        let mut buf = [MaybeUninit::<u8>::uninit(); 64];
+        let base = buf.as_mut_ptr().cast::<u8>();
+        let mut len = 0;
+        let mut at = 0;
+        let mut high = 0u8;
+        while at < bytes.len() {
+            let byte = if let Some(decoded) = escape_byte(bytes, at) {
+                at += 3;
+                decoded
+            } else {
+                let raw = bytes[at];
+                at += 1;
+                if raw == b'+' { b' ' } else { raw }
+            };
+            high |= byte;
+            // SAFETY: every output consumes at least one input, so len < bytes.len() <= 64.
+            unsafe { base.add(len).write(byte) };
+            len += 1;
+        }
+        // SAFETY: the loop initialised bytes 0..len.
+        let decoded = unsafe { std::slice::from_raw_parts(base, len) };
+        if high & 0x80 != 0 && std::str::from_utf8(decoded).is_err() {
+            *out = InlineString::from_owned(String::from_utf8_lossy(decoded).into_owned());
+            return;
+        }
+        // SAFETY: ASCII output is UTF-8, and non-ASCII output was validated above.
+        out.push_str(unsafe { std::str::from_utf8_unchecked(decoded) });
+        return;
+    }
+    let mut decoded = Vec::with_capacity(bytes.len());
     let mut at = 0;
     while at < bytes.len() {
-        if bytes[at] == b'%'
-            && at + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex(bytes[at + 1]), hex(bytes[at + 2]))
-        {
-            out.push(hi << 4 | lo);
-            at += 3;
-            continue;
-        }
-        if bytes[at] == b'+' {
-            out.push(b' ');
-            at += 1;
-            continue;
-        }
-        out.push(bytes[at]);
-        at += 1;
+        let (byte, step) = decode_next(bytes, at);
+        decoded.push(byte);
+        at += step;
     }
-    match String::from_utf8(out) {
-        Ok(text) => text,
-        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    match String::from_utf8(decoded) {
+        Ok(text) => *out = InlineString::from_owned(text),
+        Err(err) => {
+            *out = InlineString::from_owned(String::from_utf8_lossy(err.as_bytes()).into_owned());
+        }
     }
+}
+
+#[inline]
+fn escape_byte(bytes: &[u8], at: usize) -> Option<u8> {
+    if bytes[at] == b'%'
+        && at + 2 < bytes.len()
+        && let (Some(hi), Some(lo)) = (hex(bytes[at + 1]), hex(bytes[at + 2]))
+    {
+        return Some(hi << 4 | lo);
+    }
+    None
+}
+
+#[inline]
+fn decode_next(bytes: &[u8], at: usize) -> (u8, usize) {
+    if let Some(byte) = escape_byte(bytes, at) {
+        return (byte, 3);
+    }
+    if bytes[at] == b'+' {
+        return (b' ', 1);
+    }
+    (bytes[at], 1)
 }
 
 const fn hex(byte: u8) -> Option<u8> {

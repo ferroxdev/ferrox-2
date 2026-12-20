@@ -98,8 +98,8 @@ mod tests {
         Candidate {
             host: std::sync::Arc::from("127.0.0.1"),
             port,
-            country: "LO".to_owned(),
-            city: "C".to_owned(),
+            country: "LO".into(),
+            city: "C".into(),
         }
     }
 
