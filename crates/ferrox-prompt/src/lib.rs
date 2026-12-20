@@ -23,7 +23,7 @@ pub const LIBRARY_RELATIVE: &str = "crates/ferrox-prompt/prompts.md";
 pub const LEDGER_RELATIVE: &str = ".ferrox/slices.log";
 
 /// The matrix, a second source of truth beside `prompts.md`: templates give the work's shape, the matrix says which row is due now.
-pub const README_RELATIVE: &str = "README.md";
+pub const MATRIX_RELATIVE: &str = "docs/matrix.md";
 
 /// The pinned references: `{references}` is filled from here, never hand-written into a prompt.
 pub const PINS_RELATIVE: &str = "upstream/pins.toml";

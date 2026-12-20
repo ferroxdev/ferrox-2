@@ -1,4 +1,4 @@
-//! Reads README's matrix and `upstream/pins.toml` as project state: a row is open unless its state cell — and only it — asserts implemented.
+//! Reads the matrix in `docs/matrix.md` and `upstream/pins.toml` as project state: a row is open unless its state cell — and only it — asserts implemented.
 
 use std::path::Path;
 
@@ -52,7 +52,7 @@ impl Gap {
     }
 }
 
-/// One row of the README connection-method matrix.
+/// One row of the connection-method matrix (`docs/matrix.md`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MethodRow {
     /// The table letter, `A` through `U`.
@@ -306,9 +306,9 @@ fn heading_text<'a>(line: &'a str, marker: &str) -> Option<&'a str> {
         .filter(|rest| rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t'))
 }
 
-/// Read the matrix; empty when README cannot be read, and only numeric rows under a `### <Letter>` heading count.
+/// Read the matrix; empty when `docs/matrix.md` cannot be read, and only numeric rows under a `### <Letter>` heading count.
 pub fn read_methods(root: &Path) -> Vec<MethodRow> {
-    let Ok(text) = std::fs::read_to_string(root.join(crate::README_RELATIVE)) else {
+    let Ok(text) = std::fs::read_to_string(root.join(crate::MATRIX_RELATIVE)) else {
         return Vec::new();
     };
     methods_from_text(&text)
@@ -515,6 +515,107 @@ pub fn reference_names(pins: &[Pin]) -> String {
     names.join(", ")
 }
 
+/// Map from each `docs/function/<page>.md` the superset ledger cites to the pinned sources its row cites alongside it, parsed once from `docs/method-superset.md`. This is the precise row→upstream link: a matrix row's own page names exactly the references its implementation was read against.
+fn superset_sources() -> &'static std::collections::HashMap<String, Vec<String>> {
+    static MAP: std::sync::OnceLock<std::collections::HashMap<String, Vec<String>>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| {
+        let text = include_str!("../../../docs/method-superset.md");
+        let mut map: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        let Some(matrix) = text
+            .split("<!-- matrix:begin -->")
+            .nth(1)
+            .and_then(|rest| rest.split("<!-- matrix:end -->").next())
+        else {
+            return map;
+        };
+        for line in matrix.lines() {
+            let line = line.trim();
+            if !line.starts_with('|') {
+                continue;
+            }
+            let cells: Vec<&str> = line.split('|').collect();
+            if cells.len() < 6 {
+                continue;
+            }
+            let refs = cells[3];
+            let mut sources: Vec<String> = Vec::new();
+            let mut pages: Vec<String> = Vec::new();
+            for reference in refs.split(',') {
+                let reference = reference.trim();
+                if let Some(rest) = reference.strip_prefix("upstream/") {
+                    let source = rest.split('/').next().unwrap_or_default();
+                    if !source.is_empty() && !sources.contains(&source.to_owned()) {
+                        sources.push(source.to_owned());
+                    }
+                } else if reference.starts_with("docs/function/")
+                    && std::path::Path::new(reference)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+                {
+                    pages.push(reference.to_owned());
+                }
+            }
+            for page in pages {
+                let entry = map.entry(page).or_default();
+                for source in &sources {
+                    if !entry.contains(source) {
+                        entry.push(source.clone());
+                    }
+                }
+            }
+        }
+        map
+    })
+}
+
+/// The pins one row should be compared against, detected through the superset ledger: the row's own method page(s) name the ledger rows whose references are the pinned sources that row was read against. Rows with no ledger page fall back to topic/name matching over the row text (`references_for`).
+pub fn references_for_row(pins: &[Pin], row: &MethodRow) -> String {
+    let mut hits: Vec<String> = Vec::new();
+    let mut pages: Vec<&str> = Vec::new();
+    if !row.page.is_empty() {
+        pages.push(row.page.as_str());
+    }
+    for token in row
+        .text
+        .split(|character: char| {
+            !(character.is_ascii_alphanumeric() || matches!(character, '/' | '.' | '-' | '_'))
+        })
+        .filter(|token| {
+            token.starts_with("docs/function/")
+                && std::path::Path::new(token)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+        })
+    {
+        if !pages.contains(&token) {
+            pages.push(token);
+        }
+    }
+    for page in &pages {
+        if let Some(sources) = superset_sources().get(*page) {
+            for source in sources {
+                if !hits.contains(source) {
+                    hits.push(source.clone());
+                }
+            }
+        }
+    }
+    if hits.is_empty() {
+        return references_for(pins, &row.text);
+    }
+    let matched: Vec<&str> = pins
+        .iter()
+        .filter(|pin| pin.always || hits.contains(&pin.name))
+        .map(|pin| pin.name.as_str())
+        .collect();
+    if matched.is_empty() {
+        return references_for(pins, &row.text);
+    }
+    matched.join(", ")
+}
+
 /// The pins one row should be compared against: the `always` set plus every pin the row's own text names or topics; all pins when a row matches nothing, so the blank is never empty.
 pub fn references_for(pins: &[Pin], row: &str) -> String {
     let lower = row.to_ascii_lowercase();
@@ -611,26 +712,36 @@ mod tests {
 
     #[test]
     fn the_live_matrix_reads_and_has_open_rows() {
-        let rows = methods_from_text(include_str!("../../../README.md"));
+        let rows = methods_from_text(include_str!("../../../docs/matrix.md"));
         assert!(!rows.is_empty(), "the matrix should have rows");
         // Some rows done, some not: a reader finding only one class has mis-parsed a column.
         assert!(rows.iter().any(|row| row.implemented));
         assert!(rows.iter().any(|row| !row.implemented));
-        // G and H are prose lists with no `| # |` matrix, so they contribute no rows by design.
-        for letter in [
-            'A', 'B', 'C', 'D', 'E', 'F', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S',
-            'T', 'U',
-        ] {
+        for letter in ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J'] {
             assert!(
                 rows.iter().any(|row| row.section == letter),
                 "section {letter} not read"
             );
         }
-        assert!(
-            !rows
-                .iter()
-                .any(|row| row.section == 'G' || row.section == 'H')
-        );
+    }
+
+    #[test]
+    fn row_references_come_from_the_superset_ledger_through_the_method_page() {
+        let pins = pins_from_text(include_str!("../../../upstream/pins.toml"));
+        let rows = methods_from_text(include_str!("../../../docs/matrix.md"));
+        let quic = rows
+            .iter()
+            .find(|row| row.page == "docs/function/carrier-quic.md")
+            .expect("the carrier-quic row");
+        let refs = references_for_row(&pins, quic);
+        assert!(refs.contains("quiche"), "{refs}");
+        assert!(refs.contains("xray-core"), "{refs}");
+        // A row whose page the ledger does not carry falls back to topic matching instead of going blank.
+        let bare = rows
+            .iter()
+            .find(|row| !row.real_page)
+            .expect("a greenfield row");
+        assert_ne!(references_for_row(&pins, bare), "");
     }
 
     #[test]
@@ -702,11 +813,11 @@ mod tests {
     #[test]
     fn a_quic_matrix_row_draws_quiche_and_not_the_unrelated_pins() {
         let pins = pins_from_text(include_str!("../../../upstream/pins.toml"));
-        let rows = methods_from_text(include_str!("../../../README.md"));
+        let rows = methods_from_text(include_str!("../../../docs/matrix.md"));
         let quic = rows
             .iter()
             .find(|row| row.method == "VLESS over QUIC")
-            .expect("row A13 is in the matrix");
+            .expect("the VLESS over QUIC row is in the matrix");
         let refs = references_for(&pins, &quic.text).to_ascii_lowercase();
         assert!(refs.contains("quiche"), "{refs}");
         assert!(refs.contains("xray-core"), "core set always rides: {refs}");
@@ -770,11 +881,11 @@ mod tests {
 
     #[test]
     fn the_soar_row_reads_as_shipped_and_its_details_do_not_refuse_it() {
-        let rows = methods_from_text(include_str!("../../../README.md"));
+        let rows = methods_from_text(include_str!("../../../docs/matrix.md"));
         let row = rows
             .iter()
-            .find(|row| row.section == 'D' && row.index == "111")
-            .expect("row D111");
+            .find(|row| row.section == 'E' && row.index == "119")
+            .expect("row E119");
         assert!(row.implemented, "{}", row.state);
         assert_eq!(row.gap, Gap::Shipped);
     }
@@ -788,7 +899,7 @@ mod tests {
             gap_of("partial — both roles carry the client wire; the server half is next"),
             Gap::Partial
         );
-        let rows = methods_from_text(include_str!("../../../README.md"));
+        let rows = methods_from_text(include_str!("../../../docs/matrix.md"));
         for row in rows
             .iter()
             .filter(|row| row.state.to_ascii_lowercase().starts_with("partial"))

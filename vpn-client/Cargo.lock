@@ -1432,6 +1432,7 @@ dependencies = [
  "sha2",
  "sha3",
  "shake",
+ "smallvec",
  "socket2",
  "time",
  "x25519-dalek",

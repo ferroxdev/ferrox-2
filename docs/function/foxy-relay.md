@@ -5,7 +5,7 @@
 - symbols: Relay, request_path
 <!-- scope:end -->
 
-Row 238: on a blocked network the Guardian or Firefox Accounts origin answers `406`/`451`, and the account call has to leave through a worker or PHP hop instead. `foxy_relay.rs` reads the pinned clients' relayer configuration into a small ordered list of HTTPS origins; `foxy_account.rs` tries the plane first and walks that list only when the plane refuses, then keeps the direct reply when every hop fails so the existing `406` solver still runs. The carrier itself is `carrier-foxy`; this page is the account plane's hop. The catalogue (row 236) and the live check (row 237) do not ride it yet.
+Row 209: on a blocked network the Guardian or Firefox Accounts origin answers `406`/`451`, and the account call has to leave through a worker or PHP hop instead. `foxy_relay.rs` reads the pinned clients' relayer configuration into a small ordered list of HTTPS origins; `foxy_account.rs` tries the plane first and walks that list only when the plane refuses, then keeps the direct reply when every hop fails so the existing `406` solver still runs. The carrier itself is `carrier-foxy`; this page is the account plane's hop. The catalogue (row 207) and the live check (row 208) do not ride it yet.
 
 ## The hop
 
@@ -44,7 +44,7 @@ graph TD
 - **A blind replay of the last failure.** When every candidate fails, the direct reply is returned instead of the final hop's error, so the plane's own `406` answer still reaches the challenge solver and the plane's own `451` keeps its meaning.
 - **A per-candidate copy of the headers.** The header list and target cookie are built once per call and borrowed by the direct attempt and every hop; only the origin-form path is built per candidate. The route check reads the host and origin-form path directly, and the absolute target is built only when the call is actually relayed, so a direct call pays neither the format nor a hop.
 
-What is **not** removed: a POST is replayed to each hop after its direct attempt fails; the reference's one-shot-body skip has no counterpart because the account lane's bodies are small buffers, not streams. The reference's 5-second direct timeout is not reproduced — this lane uses its existing `ASK_TIMEOUT` — and the worker's `ALLOWED_HOSTS` list and base64 `url` form are not enforced or produced client-side. The catalogue and the live exit check do not use the relay (row 245/237 stay direct), the remote configuration document that would carry these settings is still row 239, and the Android dialogs are not built locally.
+What is **not** removed: a POST is replayed to each hop after its direct attempt fails; the reference's one-shot-body skip has no counterpart because the account lane's bodies are small buffers, not streams. The reference's 5-second direct timeout is not reproduced — this lane uses its existing `ASK_TIMEOUT` — and the worker's `ALLOWED_HOSTS` list and base64 `url` form are not enforced or produced client-side. The catalogue and the live exit check do not use the relay (row 216/208 stay direct), the remote configuration document that would carry these settings is still row 210, and the Android dialogs are not built locally.
 
 ## Time
 

@@ -8,12 +8,12 @@ root="$(git rev-parse --show-toplevel)"
 counts="$root/scripts/method-counts.txt"
 docs="$root/docs/function"
 
-python3 - "$counts" "$docs" "$root/README.md" <<'EOF'
+python3 - "$counts" "$docs" "$root/README.md" "$root/docs/matrix.md" <<'EOF'
 import os
 import re
 import sys
 
-counts_path, docs_dir, readme_path = sys.argv[1:4]
+counts_path, docs_dir, readme_path, matrix_path = sys.argv[1:5]
 fails = []
 
 
@@ -80,6 +80,8 @@ else:
 
 with open(readme_path, encoding="utf-8") as f:
     readme = f.read()
+with open(matrix_path, encoding="utf-8") as f:
+    readme += f.read()
 
 checked = 0
 for name in docs:
@@ -88,7 +90,7 @@ for name in docs:
     with open(path, encoding="utf-8") as f:
         text = f.read()
     if f"](docs/function/{name})" not in readme:
-        fails.append(f"{name}: README.md does not link it")
+        fails.append(f"{name}: neither README.md nor docs/matrix.md links it")
     if "```mermaid" not in text or not re.search(r"graph\s+TD", text):
         fails.append(f"{name}: needs a ```mermaid graph TD block")
     if "## Time" not in text:

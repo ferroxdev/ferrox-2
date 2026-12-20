@@ -5,7 +5,7 @@
 - symbols: Keepalive
 <!-- scope:end -->
 
-Row 190: a quiet Foxy h2 lane proves the edge is still there, and a session a handover took away is retired instead of lent to the next flow. The engine half is the probe; the mobile half is the service following the validated default network and reconnecting its spawned engine. This page is both halves. The carrier itself is `carrier-foxy`; the QUIC lanes rebind through `rebind_path` and are not this page.
+Row 205: a quiet Foxy h2 lane proves the edge is still there, and a session a handover took away is retired instead of lent to the next flow. The engine half is the probe; the mobile half is the service following the validated default network and reconnecting its spawned engine. This page is both halves. The carrier itself is `carrier-foxy`; the QUIC lanes rebind through `rebind_path` and are not this page.
 
 ## The probe
 
@@ -43,7 +43,7 @@ graph TD
 - **A dead session in the pool.** An unanswered probe retires the session before `pool_find` can lend it, instead of letting the next flow open on a handover-killed connection.
 - **A second buffer for the probe.** The PING uses the session's existing write scratch, the same place the PEER's PING echo and the stream resets go.
 
-What is **not** removed: the probe is driven by a lane's read timeout, so a pooled TCP session nobody is reading is not probed until the next flow is lent it — the persistent CONNECT-IP lane, which always reads, is the one a handover strands. The probe does not discover a path MTU and does not migrate a TCP session (impossible without MPTCP, row 201); the desktop frontends still rely on the reconnect after a failed flow rather than a platform network callback; and the Android half is built only by `client.yml` because no Android SDK is installed on a contributor machine. The fixed 15 s/25 s cadence is not exposed as a config knob, and the Android restart is detect-and-redial, not a socket migration.
+What is **not** removed: the probe is driven by a lane's read timeout, so a pooled TCP session nobody is reading is not probed until the next flow is lent it — the persistent CONNECT-IP lane, which always reads, is the one a handover strands. The probe does not discover a path MTU and does not migrate a TCP session (impossible without MPTCP, row 68); the desktop frontends still rely on the reconnect after a failed flow rather than a platform network callback; and the Android half is built only by `client.yml` because no Android SDK is installed on a contributor machine. The fixed 15 s/25 s cadence is not exposed as a config knob, and the Android restart is detect-and-redial, not a socket migration.
 
 ## Time
 

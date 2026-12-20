@@ -389,3 +389,84 @@ path          = "internal"
 test_enabled  = false
 ferrox_binary = ""
 note          = "GooseRelayVPN: a SOCKS5 VPN tunnelling raw TCP through Google Apps Script to a VPS exit server, end-to-end AES-256-GCM under domain-fronted TLS to Google; read as the reference for the Apps-Script carrier rows in README section C. No seam wires it to ferrox-app."
+
+[sources.shadowquic]
+repo          = "https://github.com/spongebob888/shadowquic"
+rev           = "3995810fa83514264d9684b190f4eed0bb0b771e"
+topics        = "shadowquic, quic, brutal pacing"
+default_branch = "main"
+test_enabled  = false
+ferrox_binary = ""
+note          = "the standalone ShadowQUIC client library; the mihomo carrier is transport/shadowquic at the mihomo pin — read for the wire's pacing extensions; no seam wires it to ferrox-app."
+
+[sources.mieru]
+repo          = "https://github.com/enfein/mieru"
+rev           = "14161ed29df80ef18c2e7207ff807c4dcd1b1a1a"
+topics        = "mieru, grpc, udp"
+default_branch = "main"
+test_enabled  = false
+ferrox_binary = ""
+note          = "Mieru's client library (GPL-3.0 — reading only, never a dependency per deny.toml); mihomo's adapter/outbound/mieru.go is the outbound shape read against it."
+
+[sources.sing-box-extended]
+repo          = "https://github.com/shtorm-7/sing-box-extended"
+rev           = "e9c1af7515507aaed92385553fc7add38fbe5d2f"
+topics        = "sudoku, trusttunnel, sing-box fork"
+default_branch = "extended"
+test_enabled  = false
+ferrox_binary = ""
+note          = "shtorm-7's sing-box fork carrying Sudoku and TrustTunnel clients ported from sing-box-extended (GPL-3.0-or-later, reading only); the second reference beside mihomo's transport/sudoku and transport/trusttunnel."
+
+[sources.jls-quic-go]
+repo          = "https://github.com/metacubex/jls-quic-go"
+rev           = "732f2fc9a34de12a58020a0ca75bf336095aed93"
+topics        = "jls, quic, pacing"
+default_branch = "v0.61.0-mod-meta"
+test_enabled  = false
+ferrox_binary = ""
+note          = "MetaCubeX's JLS QUIC extension library (MIT) behind ShadowQUIC's pacing extensions; read with the shadowquic pin."
+
+[sources.jls-tls]
+repo          = "https://github.com/metacubex/jls-tls"
+rev           = "67adc0e2f79630fcf80f0b65278d4d1a094b812b"
+topics        = "jls, tls, fingerprint"
+default_branch = "main"
+test_enabled  = false
+ferrox_binary = ""
+note          = "MetaCubeX's JLS TLS fingerprint library (BSD-3-Clause); read with the shadowquic pin."
+
+[sources.dae-outbound]
+repo          = "https://github.com/daeuniverse/outbound"
+rev           = "cfd9e39fd5e024fe62c7ad68ffd09bb452b10df4"
+topics        = "juicity, outbound, dae"
+default_branch = "main"
+test_enabled  = false
+ferrox_binary = ""
+note          = "dae's outbound library (AGPL-3.0, reading only) — the Juicity client port source for mihomo's juicity outbound history."
+
+[sources.gobwas-ws]
+repo          = "https://github.com/gobwas/ws"
+rev           = "366d336d69ae27fe0290c73d0af0cef91b70b67b"
+topics        = "websocket, frame"
+default_branch = "master"
+test_enabled  = false
+ferrox_binary = ""
+note          = "gobwas/ws (MIT), the WebSocket library sing-box's v2raywebsocket transport builds on; read for frame-level behaviour against carrier-websocket."
+
+[sources.juicity]
+repo          = "https://github.com/juicity/juicity"
+rev           = "38ce863451eb29e79927a600fb9fa20aba1e909c"
+topics        = "juicity, quic"
+default_branch = "main"
+test_enabled  = false
+ferrox_binary = ""
+note          = "the Juicity server and client in Go (the protocol's reference implementation); read for the wire pacing and session rules the juicity row names."
+
+[sources.juicity-rs]
+repo          = "https://github.com/juicity/juicity-rs"
+rev           = "3c650fc4669719476c8fe4404abb853366c29b48"
+topics        = "juicity, quic, rust"
+default_branch = "master"
+test_enabled  = false
+ferrox_binary = ""
+note          = "Juicity's Rust client — the second implementation of the same wire; read beside the Go reference."

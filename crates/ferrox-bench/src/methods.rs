@@ -131,7 +131,7 @@ mod tests {
         let row = table
             .lines()
             .find(|line| line.starts_with("| 9 |"))
-            .expect("row 9");
+            .expect("row 45");
         assert!(
             row.contains("WireGuard") && row.contains("implemented"),
             "the pinned matrix already runs Ferrox WireGuard: {row}"

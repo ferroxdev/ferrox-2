@@ -62,7 +62,7 @@ EXAMPLES
     ferrox-prompt issue 661
     ferrox-prompt render 5 --addon isa-matrix
     ferrox-prompt render 1 --row A13
-    ferrox-prompt render 2 --row 111
+    ferrox-prompt render 2 --row 119
     ferrox-prompt next --row quic
     ferrox-prompt rows --row quic
     ferrox-prompt set-status 5 doing
@@ -623,7 +623,7 @@ fn run_rows(args: &Args, library: &Library, root: &Path) -> ExitCode {
     if !state.has_matrix() {
         eprintln!(
             "no matrix in {} — there is no row to pick",
-            root.join(ferrox_prompt::README_RELATIVE).display()
+            root.join(ferrox_prompt::MATRIX_RELATIVE).display()
         );
         return ExitCode::from(1);
     }
@@ -3380,7 +3380,7 @@ fix issue #{issue} at {priority=P0 or P1} priority
         let root = scratch.join("ferrox");
         std::fs::create_dir_all(&root).expect("scratch root");
         let worktree = slice_worktree(prompt, target.as_ref(), &values, &root);
-        assert_eq!(worktree.name, "p1-vless-over-quic--a13");
+        assert_eq!(worktree.name, "p1-vless-over-quic");
         std::fs::remove_dir_all(&scratch).ok();
     }
 

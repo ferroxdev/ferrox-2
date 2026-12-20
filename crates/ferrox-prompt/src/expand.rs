@@ -20,14 +20,14 @@ pub const FILLABLE: &[&str] = &[
 /// The state the advisor reads to fill templates: the matrix and the pins.
 #[derive(Debug, Default, Clone)]
 pub struct ProjectState {
-    /// Every method row in `README.md`'s matrix, in document order.
+    /// Every method row in `docs/matrix.md`'s matrix, in document order.
     pub methods: Vec<MethodRow>,
     /// Every pin in `upstream/pins.toml`.
     pub pins: Vec<Pin>,
 }
 
 impl ProjectState {
-    /// Read `README.md` and `upstream/pins.toml` from the workspace root.
+    /// Read `docs/matrix.md` and `upstream/pins.toml` from the workspace root.
     pub fn load(root: &Path) -> Self {
         Self {
             methods: state::read_methods(root),
@@ -71,7 +71,7 @@ pub fn fill(prompt: &Prompt, row: &MethodRow, pins: &[Pin]) -> BTreeMap<String, 
             "page" => row.page.clone(),
             "state" => row.state.clone(),
             "target" => row.key(),
-            "references" => state::references_for(pins, &row.text),
+            "references" => state::references_for_row(pins, row),
             _ => continue,
         };
         if value.is_empty() {
