@@ -1,6 +1,6 @@
 //! A small-packet QUIC v1 engine for the SlipStream DNS carrier.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -141,7 +141,7 @@ pub(super) struct Engine {
     peer_max_bidi: u64,
     next_pn: [u64; 3],
     largest: [u64; 3],
-    ack_seen: [BTreeSet<u64>; 3],
+    ack_seen: [Vec<u64>; 3],
     ack_pending: [bool; 3],
     crypto_send: [Vec<u8>; 3],
     crypto_offset: [u64; 3],
@@ -241,7 +241,7 @@ impl Engine {
             peer_max_bidi: MAX_STREAMS,
             next_pn: [0; 3],
             largest: [0; 3],
-            ack_seen: std::array::from_fn(|_| BTreeSet::new()),
+            ack_seen: std::array::from_fn(|_| Vec::new()),
             ack_pending: [false; 3],
             crypto_send: std::array::from_fn(|_| Vec::new()),
             crypto_offset: [0; 3],
@@ -827,6 +827,9 @@ impl Engine {
         now: Instant,
         out: &mut Vec<Vec<u8>>,
     ) -> Res<bool> {
+        if self.sent.is_empty() {
+            return Ok(false);
+        }
         let pto = self.pto();
         let max_plain = self.max_plaintext(space);
         let Some(index) = self.sent.iter().position(|packet| {
@@ -917,16 +920,19 @@ impl Engine {
         else {
             return Ok(false);
         };
-        if !self.ack_seen[space].insert(pn) {
-            return Ok(true);
+        {
+            let seen = &mut self.ack_seen[space];
+            match seen.binary_search(&pn) {
+                Ok(_) => return Ok(true),
+                Err(position) => seen.insert(position, pn),
+            }
         }
         self.largest[space] = self.largest[space].max(pn);
         if self.ack_seen[space].len() > ACK_WINDOW as usize {
             let cutoff = self.largest[space].saturating_sub(ACK_WINDOW);
             let seen = &mut self.ack_seen[space];
-            while seen.first().is_some_and(|oldest| *oldest < cutoff) {
-                seen.pop_first();
-            }
+            let stale = seen.partition_point(|oldest| *oldest < cutoff);
+            seen.drain(..stale);
         }
         self.handle_frames(space, &packet[header_end..header_end + plain_len], now)?;
         if space == HANDSHAKE {
@@ -1141,30 +1147,32 @@ impl Engine {
     }
 
     fn ack(&mut self, space: usize, ranges: &[(u64, u64)], now: Instant) {
-        let mut newest: Option<Instant> = None;
-        self.sent.retain(|packet| {
-            let matched = packet.space == space
-                && ranges
-                    .iter()
-                    .any(|(low, high)| packet.pn >= *low && packet.pn <= *high);
-            if matched {
-                if newest.is_none_or(|best| packet.sent_at > best) {
-                    newest = Some(packet.sent_at);
+        if !self.sent.is_empty() {
+            let mut newest: Option<Instant> = None;
+            self.sent.retain(|packet| {
+                let matched = packet.space == space
+                    && ranges
+                        .iter()
+                        .any(|(low, high)| packet.pn >= *low && packet.pn <= *high);
+                if matched {
+                    if newest.is_none_or(|best| packet.sent_at > best) {
+                        newest = Some(packet.sent_at);
+                    }
+                    false
+                } else {
+                    true
                 }
-                false
-            } else {
-                true
-            }
-        });
-        if let Some(sent_at) = newest {
-            let sample = now.saturating_duration_since(sent_at);
-            if let Some(srtt) = self.srtt {
-                let diff = sample.abs_diff(srtt);
-                self.rttvar = (self.rttvar * 3 + diff) / 4;
-                self.srtt = Some((srtt * 7 + sample) / 8);
-            } else {
-                self.srtt = Some(sample);
-                self.rttvar = sample / 2;
+            });
+            if let Some(sent_at) = newest {
+                let sample = now.saturating_duration_since(sent_at);
+                if let Some(srtt) = self.srtt {
+                    let diff = sample.abs_diff(srtt);
+                    self.rttvar = (self.rttvar * 3 + diff) / 4;
+                    self.srtt = Some((srtt * 7 + sample) / 8);
+                } else {
+                    self.srtt = Some(sample);
+                    self.rttvar = sample / 2;
+                }
             }
         }
         if space == HANDSHAKE
@@ -1396,7 +1404,7 @@ fn decode_pn(truncated: u64, bits: u32, largest: u64) -> u64 {
     }
 }
 
-fn put_ack(buf: &mut Vec<u8>, seen: &BTreeSet<u64>) {
+fn put_ack(buf: &mut Vec<u8>, seen: &[u64]) {
     let mut iter = seen.iter().rev();
     let Some(&largest) = iter.next() else {
         return;
