@@ -36821,8 +36821,9 @@ fn dial_slipstream(
         let socket = lock().socket();
         let mut local_eof = false;
         let mut half_closed = false;
-        let mut network = true;
+        let mut network = false;
         let mut local_ready = true;
+        let mut block = true;
         let mut aborted = false;
         'bridge: loop {
             if local_ready && !local_eof {
@@ -36836,6 +36837,7 @@ fn dial_slipstream(
                     aborted = true;
                     break 'bridge;
                 }
+                block = true;
             }
             if local_eof && !half_closed {
                 let _ = lock().close_write(id);
@@ -36845,16 +36847,38 @@ fn dial_slipstream(
                 Ok(Some(0)) => break 'bridge,
                 Ok(Some(n)) => {
                     network = false;
+                    block = true;
                     if writer.write_all(&buf[..n]).is_err() {
                         aborted = true;
                         break 'bridge;
                     }
                     continue;
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    if network {
+                        block = false;
+                    }
+                }
                 Err(_) => {
                     aborted = true;
                     break 'bridge;
+                }
+            }
+            if block && lock().waiting() {
+                match lock().receive(id, &mut buf, Duration::from_millis(1)) {
+                    Ok(Some(0)) => break 'bridge,
+                    Ok(Some(n)) => {
+                        if writer.write_all(&buf[..n]).is_err() {
+                            aborted = true;
+                            break 'bridge;
+                        }
+                        continue;
+                    }
+                    Ok(None) => block = false,
+                    Err(_) => {
+                        aborted = true;
+                        break 'bridge;
+                    }
                 }
             }
             let local = (!local_eof).then_some(reader.as_raw_fd());
