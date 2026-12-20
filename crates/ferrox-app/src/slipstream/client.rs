@@ -151,7 +151,7 @@ impl SlipstreamClient {
                 if Instant::now() >= deadline {
                     return Err("slipstream: write timeout".to_owned());
                 }
-                self.pump(deadline.min(Instant::now() + IDLE_POLL))?;
+                self.pump(deadline)?;
             }
         }
         Ok(())
@@ -183,7 +183,7 @@ impl SlipstreamClient {
             if now >= deadline {
                 return Ok(0);
             }
-            self.pump(deadline.min(now + RECV_POLL))?;
+            self.pump(deadline)?;
         }
     }
 
@@ -199,7 +199,7 @@ impl SlipstreamClient {
             if Instant::now() >= deadline {
                 return Err("slipstream: write timeout".to_owned());
             }
-            self.pump(deadline.min(Instant::now() + RECV_POLL))?;
+            self.pump(deadline)?;
         }
         Ok(())
     }
@@ -310,7 +310,8 @@ impl SlipstreamClient {
                 if let Some(len) = payload {
                     self.last_payload = Some(Instant::now());
                     self.empty_polls = 0;
-                    self.engine.receive_mut(&mut self.packet[..len], Instant::now())?;
+                    self.engine
+                        .receive_mut(&mut self.packet[..len], Instant::now())?;
                     if len >= PIPELINE_MIN_RESPONSE {
                         self.emit(false)?;
                         self.pending_polls += self.pipeline;
