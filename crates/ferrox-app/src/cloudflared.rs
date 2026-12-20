@@ -3347,10 +3347,10 @@ fn dial_origin_io(
     let tls = destination.scheme.eq_ignore_ascii_case("https")
         || destination.scheme.eq_ignore_ascii_case("wss");
     let origin = &service.origin_request;
-    let want_h2 = origin.http2_origin && !meta_is_websocket(meta);
     if matches!(service.kind, ServiceKind::Unix | ServiceKind::UnixTls) {
         #[cfg(unix)]
         {
+            let want_h2 = origin.http2_origin && !meta_is_websocket(meta);
             let stream = std::os::unix::net::UnixStream::connect(&service.unix_path)
                 .map_err(|error| format!("dial unix origin: {error}"))?;
             if tls || matches!(service.kind, ServiceKind::UnixTls) {
