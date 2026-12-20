@@ -2,6 +2,7 @@
 //! configured target.
 
 use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, UdpSocket};
 use std::sync::Arc;
@@ -24,6 +25,29 @@ const MAX_PENDING: usize = 256;
 const STREAM_QUEUE_ROOM: usize = 256 * 1024;
 const WRITE_BACKLOG: usize = 256 * 1024;
 const COMPACT_FLOOR: usize = 32 * 1024;
+
+#[derive(Default)]
+struct IdHasher(u64);
+
+impl Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for &byte in bytes {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+        }
+        self.0 = hash;
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+type BridgeMap = HashMap<u64, Bridge, BuildHasherDefault<IdHasher>>;
 
 struct Bridge {
     stream: Connection,
@@ -99,7 +123,7 @@ impl Bridge {
 struct Conn {
     engine: Engine,
     pending: VecDeque<Vec<u8>>,
-    bridges: HashMap<u64, Bridge>,
+    bridges: BridgeMap,
     ids: Vec<u64>,
     last_seen: Instant,
 }
@@ -275,7 +299,7 @@ impl SlipstreamServer {
         self.conns[index] = Some(Conn {
             engine,
             pending: VecDeque::new(),
-            bridges: HashMap::new(),
+            bridges: BridgeMap::default(),
             ids: Vec::new(),
             last_seen: Instant::now(),
         });
@@ -413,7 +437,9 @@ fn pump_conn(conn: &mut Conn) {
                 }
             }
         }
-        flush_writes(bridge);
+        if bridge.pending_write_len() > 0 {
+            flush_writes(bridge);
+        }
         if bridge.failed {
             bridge.clear_pending();
             engine.reset_stream(id);
@@ -477,7 +503,12 @@ fn pump_conn(conn: &mut Conn) {
                 }
                 match engine.read_stream(id, &mut bridge.buf) {
                     Ok(0) => break,
-                    Ok(count) => bridge.pending_write.extend_from_slice(&bridge.buf[..count]),
+                    Ok(count) => {
+                        bridge.pending_write.extend_from_slice(&bridge.buf[..count]);
+                        if count < bridge.buf.len() {
+                            break;
+                        }
+                    }
                     Err(_) => {
                         bridge.failed = true;
                         break;
@@ -485,7 +516,9 @@ fn pump_conn(conn: &mut Conn) {
                 }
             }
         }
-        flush_writes(bridge);
+        if bridge.pending_write_len() > 0 {
+            flush_writes(bridge);
+        }
         if bridge.failed {
             bridge.clear_pending();
             engine.reset_stream(id);

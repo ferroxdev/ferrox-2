@@ -163,9 +163,11 @@ pub(super) struct Engine {
     send_handshake_done: bool,
     discard_handshake: bool,
     ready: bool,
+    tls_idle: bool,
     stream_rr: u64,
     ack_scratch: Vec<u8>,
     ack_ranges: Vec<(u64, u64)>,
+    tls_out: Vec<u8>,
 }
 
 impl Engine {
@@ -263,9 +265,11 @@ impl Engine {
             send_handshake_done: false,
             discard_handshake: false,
             ready: false,
+            tls_idle: false,
             stream_rr: 0,
             ack_scratch: Vec::new(),
             ack_ranges: Vec::new(),
+            tls_out: Vec::new(),
         };
         engine.pump_tls()?;
         Ok(engine)
@@ -296,21 +300,29 @@ impl Engine {
     }
 
     fn pump_tls(&mut self) -> Res<()> {
+        if self.tls_idle {
+            return Ok(());
+        }
+        let mut produced = false;
+        let mut changed = false;
         loop {
-            let mut bytes = Vec::new();
-            let change = self.tls.write_hs(&mut bytes);
-            if !bytes.is_empty() {
+            self.tls_out.clear();
+            let change = self.tls.write_hs(&mut self.tls_out);
+            if !self.tls_out.is_empty() {
+                produced = true;
                 let level = self.level;
-                self.crypto_send[level].extend_from_slice(&bytes);
+                self.crypto_send[level].extend_from_slice(&self.tls_out);
             }
             match change {
                 Some(KeyChange::Handshake { keys }) => {
                     self.keys[HANDSHAKE] = Some(keys);
                     self.level = HANDSHAKE;
+                    changed = true;
                 }
                 Some(KeyChange::OneRtt { keys, next: _ }) => {
                     self.keys[ONE_RTT] = Some(keys);
                     self.level = ONE_RTT;
+                    changed = true;
                 }
                 None => break,
             }
@@ -328,6 +340,9 @@ impl Engine {
             if self.side == Side::Server {
                 self.send_handshake_done = true;
             }
+        }
+        if self.ready && !produced && !changed {
+            self.tls_idle = true;
         }
         Ok(())
     }
@@ -831,6 +846,11 @@ impl Engine {
             return Ok(false);
         }
         let pto = self.pto();
+        if let Some(first) = self.sent.first()
+            && now.saturating_duration_since(first.sent_at) < pto
+        {
+            return Ok(false);
+        }
         let max_plain = self.max_plaintext(space);
         let Some(index) = self.sent.iter().position(|packet| {
             packet.space == space
@@ -1208,6 +1228,7 @@ impl Engine {
             if skip >= data.len() {
                 continue;
             }
+            self.tls_idle = false;
             self.tls
                 .read_hs(&data[skip..])
                 .map_err(|error| format!("slipstream: tls read: {error}"))?;

@@ -117,8 +117,8 @@ fn encode_block(bits: u64) -> [u8; 8] {
 
 fn base32_encode(payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity((payload.len() * 8).div_ceil(5));
-    let mut chunks = payload.chunks_exact(5);
-    for chunk in &mut chunks {
+    let (chunks, rest) = payload.as_chunks::<5>();
+    for chunk in chunks {
         let bits = u64::from(chunk[0]) << 32
             | u64::from(chunk[1]) << 24
             | u64::from(chunk[2]) << 16
@@ -126,7 +126,6 @@ fn base32_encode(payload: &[u8]) -> Vec<u8> {
             | u64::from(chunk[4]);
         out.extend_from_slice(&encode_block(bits));
     }
-    let rest = chunks.remainder();
     if !rest.is_empty() {
         let mut block = [0u8; 5];
         block[..rest.len()].copy_from_slice(rest);
@@ -255,8 +254,8 @@ pub(super) fn append_query_into(
         let mut label_pos = wire.len();
         wire.push(0);
         let mut label_chars = 0usize;
-        let mut chunks = payload.chunks_exact(5);
-        for chunk in &mut chunks {
+        let (chunks, rest) = payload.as_chunks::<5>();
+        for chunk in chunks {
             let bits = u64::from(chunk[0]) << 32
                 | u64::from(chunk[1]) << 24
                 | u64::from(chunk[2]) << 16
@@ -278,7 +277,6 @@ pub(super) fn append_query_into(
                 }
             }
         }
-        let rest = chunks.remainder();
         if !rest.is_empty() {
             let mut block = [0u8; 5];
             block[..rest.len()].copy_from_slice(rest);
@@ -440,18 +438,9 @@ pub(super) fn parse_query(message: &[u8], zone: &Zone) -> Option<Incoming> {
 }
 
 pub(super) fn response_capacity(question_len: usize, max: usize) -> usize {
-    let fixed = HDR + question_len + 12 + OPT_LEN;
-    let room = max.saturating_sub(fixed);
-    let (mut low, mut high) = (0usize, room);
-    while low < high {
-        let mid = (low + high).div_ceil(2);
-        if mid + mid.div_ceil(255) <= room {
-            low = mid;
-        } else {
-            high = mid - 1;
-        }
-    }
-    low
+    let room = max.saturating_sub(HDR + question_len + 12 + OPT_LEN);
+    let records = room.div_ceil(256);
+    records.saturating_mul(255).min(room.saturating_sub(records))
 }
 
 pub(super) fn append_response(
