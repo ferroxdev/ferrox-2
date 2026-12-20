@@ -1492,6 +1492,6 @@ mod tests {
         assert_eq!(view.u32_at(ret.data, 0).unwrap(), 11);
         let payload = view.read_struct(ret.ptr(0)).unwrap().unwrap();
         let results = view.read_struct(payload.ptr(0)).unwrap().unwrap();
-        assert!(view.read_struct(results.ptr(0)).unwrap().is_none());
+        assert_eq!(results.data_words, 0);
     }
 }

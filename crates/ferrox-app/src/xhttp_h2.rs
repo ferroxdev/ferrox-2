@@ -1024,6 +1024,7 @@ pub(crate) struct H2Conn {
     /// A response head split across `HEADERS` and `CONTINUATION` frames, gathered until
     /// `END_HEADERS` before `:status` is decoded.
     client_head: Mutex<Option<(u32, Vec<u8>, bool)>>,
+    client_response_headers: Mutex<HashMap<u32, Vec<(String, String)>>>,
     raw: Option<Arc<crate::conn::Connection>>,
     decryption: Option<Arc<ferrox_core::vless_encryption::Server>>,
     /// The body buffer the reader handed back, so the next frame reads into the room the last one
@@ -1107,6 +1108,17 @@ impl H2StreamReader {
             .unwrap_or_else(PoisonError::into_inner);
         self.conn.waiting.fetch_sub(1, Ordering::SeqCst);
         (st, out.timed_out())
+    }
+
+    /// The response fields decoded for a client stream, once its head has arrived.
+    pub(crate) fn response_headers(&self) -> Vec<(String, String)> {
+        self.conn
+            .client_response_headers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&self.id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// The response status decoded for a client stream, once its head has arrived.
@@ -2427,17 +2439,31 @@ impl H2Conn {
     /// The status and `Padding` presence a response HEADERS block carries: decoded on the client's
     /// reader so the table stays in wire order, and `None` when the block does not decode.
     fn response_head(&self, block: &[u8]) -> Option<(Option<u16>, bool)> {
+        self.response_head_fields(block)
+            .map(|(status, padding, _)| (status, padding))
+    }
+
+    fn response_head_fields(
+        &self,
+        block: &[u8],
+    ) -> Option<(Option<u16>, bool, Vec<(String, String)>)> {
         let mut status = None;
         let mut padding = false;
+        let mut headers = Vec::new();
         let mut decoder = self.decoder.lock().ok()?;
         decoder.decode(block, &mut |name, value| {
             if name == b":status" {
                 status = std::str::from_utf8(value).ok().and_then(|s| s.parse().ok());
             } else if name == b"padding" {
                 padding = !value.is_empty();
+            } else if !name.starts_with(b":") {
+                headers.push((
+                    String::from_utf8_lossy(name).into_owned(),
+                    String::from_utf8_lossy(value).into_owned(),
+                ));
             }
         })?;
-        Some((status, padding))
+        Some((status, padding, headers))
     }
 
     /// The client's request body ends on its own stream while the response keeps reading: an RST
@@ -3349,7 +3375,7 @@ fn client_frame(conn: &H2Conn, kind: u8, flags: u8, sid: u32, body: Vec<u8>) -> 
 /// A complete response head: decode its `:status`, retire the stream when the peer's `END_STREAM`
 /// already rode the head, and wake a reader parked on the answer.
 fn client_headers(conn: &H2Conn, sid: u32, block: &[u8], end_stream: bool) -> bool {
-    let Some((status, padding)) = conn.response_head(block) else {
+    let Some((status, padding, headers)) = conn.response_head_fields(block) else {
         conn.fail_stream(sid);
         conn.compression_error();
         return false;
@@ -3366,6 +3392,12 @@ fn client_headers(conn: &H2Conn, sid: u32, block: &[u8], end_stream: bool) -> bo
         return true;
     }
     let status = status.map(|status| status | if padding { PADDING_BIT } else { 0 });
+    if status.is_some() {
+        conn.client_response_headers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(sid, headers);
+    }
     let state = conn
         .streams
         .lock()
@@ -3520,6 +3552,7 @@ impl H2Client {
             client_read: Some(Mutex::new(Box::new(read))),
             client_partial: Mutex::new(PartialFrame::default()),
             client_head: Mutex::new(None),
+            client_response_headers: Mutex::new(HashMap::new()),
             raw,
             decryption: None,
             spare: Mutex::new(Vec::new()),
