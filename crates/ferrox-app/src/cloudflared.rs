@@ -3748,6 +3748,10 @@ fn handle_h2_origin_h2(
         return;
     }
     copy_to_eof(&mut resp_reader, &h2_out);
+    let trailers = resp_reader.response_trailers();
+    if !trailers.is_empty() && h2_send_trailers(&h2_out, &trailers) {
+        return;
+    }
     h2_out.end();
 }
 
@@ -3945,44 +3949,68 @@ fn copy_chunked_body(reader: &mut dyn Read, out: &H2StreamOut) -> bool {
     copy_chunked_body_with(reader, |data| h2_write_all(out, data))
 }
 
-fn copy_chunked_body_with(reader: &mut dyn Read, mut write: impl FnMut(&[u8]) -> bool) -> bool {
+fn copy_chunked_body_with(reader: &mut dyn Read, write: impl FnMut(&[u8]) -> bool) -> bool {
+    copy_chunked_body_with_trailers(reader, write).is_some()
+}
+
+fn copy_chunked_body_with_trailers(
+    reader: &mut dyn Read,
+    mut write: impl FnMut(&[u8]) -> bool,
+) -> Option<Vec<(String, String)>> {
     let mut line = Vec::new();
     let mut buf = vec![0u8; 16 * 1024];
     loop {
         if read_line(reader, &mut line).is_err() {
-            return false;
+            return None;
         }
         let text = std::str::from_utf8(&line).unwrap_or_default();
         let size_text = text.split(';').next().unwrap_or_default().trim();
         let Ok(mut remaining) = usize::from_str_radix(size_text, 16) else {
-            return false;
+            return None;
         };
         if remaining == 0 {
+            let mut trailers = Vec::new();
             loop {
-                if read_line(reader, &mut line).is_err() || line.is_empty() {
-                    return true;
+                if read_line(reader, &mut line).is_err() {
+                    return None;
+                }
+                if line.is_empty() {
+                    return Some(trailers);
+                }
+                if let Ok(text) = std::str::from_utf8(&line)
+                    && let Some((name, value)) = text.split_once(':')
+                {
+                    trailers.push((canonical_header_name(name.trim()), value.trim().to_owned()));
                 }
             }
         }
         while remaining > 0 {
             let want = remaining.min(buf.len());
             match reader.read(&mut buf[..want]) {
-                Ok(0) => return false,
+                Ok(0) => return None,
                 Ok(read) => {
                     if !write(&buf[..read]) {
-                        return false;
+                        return None;
                     }
                     remaining -= read;
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => return false,
+                Err(_) => return None,
             }
         }
         let mut crlf = [0u8; 2];
         if reader.read_exact(&mut crlf).is_err() {
-            return false;
+            return None;
         }
     }
+}
+
+fn h2_send_trailers(out: &H2StreamOut, trailers: &[(String, String)]) -> bool {
+    let mut block = Vec::new();
+    for (name, value) in trailers {
+        crate::h2::push_lower(&mut block, name, value);
+    }
+    out.trailers(&block)
 }
 
 fn copy_length_body(reader: &mut dyn Read, out: &H2StreamOut, remaining: u64) -> bool {
@@ -4336,14 +4364,24 @@ fn handle_http_origin_h2(
     }
     let chunked = header_value(&response_headers, "transfer-encoding")
         .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
+    let mut trailers = Vec::new();
     if chunked {
-        copy_chunked_body(&mut *reader, &h2_out);
+        match copy_chunked_body_with_trailers(&mut *reader, |data| h2_write_all(&h2_out, data)) {
+            Some(found) => trailers = found,
+            None => {
+                h2_out.end();
+                return;
+            }
+        }
     } else if let Some(length) = header_value(&response_headers, "content-length")
         .and_then(|length| length.trim().parse::<u64>().ok())
     {
         copy_length_body(&mut *reader, &h2_out, length);
     } else {
         copy_to_eof(&mut *reader, &h2_out);
+    }
+    if !trailers.is_empty() && h2_send_trailers(&h2_out, &trailers) {
+        return;
     }
     h2_out.end();
 }

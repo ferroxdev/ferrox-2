@@ -1025,6 +1025,7 @@ pub(crate) struct H2Conn {
     /// `END_HEADERS` before `:status` is decoded.
     client_head: Mutex<Option<(u32, Vec<u8>, bool)>>,
     client_response_headers: Mutex<HashMap<u32, Vec<(String, String)>>>,
+    client_response_trailers: Mutex<HashMap<u32, Vec<(String, String)>>>,
     raw: Option<Arc<crate::conn::Connection>>,
     decryption: Option<Arc<ferrox_core::vless_encryption::Server>>,
     /// The body buffer the reader handed back, so the next frame reads into the room the last one
@@ -1114,6 +1115,17 @@ impl H2StreamReader {
     pub(crate) fn response_headers(&self) -> Vec<(String, String)> {
         self.conn
             .client_response_headers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&self.id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The trailing response fields decoded for a client stream, once its body has ended.
+    pub(crate) fn response_trailers(&self) -> Vec<(String, String)> {
+        self.conn
+            .client_response_trailers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&self.id)
@@ -3369,6 +3381,51 @@ fn client_frame(conn: &H2Conn, kind: u8, flags: u8, sid: u32, body: Vec<u8>) -> 
 type ResponseHeadFields = (Option<u16>, bool, Vec<(String, String)>);
 
 fn client_headers(conn: &H2Conn, sid: u32, block: &[u8], end_stream: bool) -> bool {
+    let existing = conn
+        .streams
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&sid)
+        .cloned();
+    if existing
+        .as_ref()
+        .is_some_and(|state| state.responded.load(Ordering::SeqCst))
+    {
+        let mut trailers = Vec::new();
+        if !conn.decode_block(block, |name, value| {
+            if name.starts_with(b":") {
+                return;
+            }
+            trailers.push((
+                String::from_utf8_lossy(name).into_owned(),
+                String::from_utf8_lossy(value).into_owned(),
+            ));
+        }) {
+            conn.compression_error();
+            return false;
+        }
+        conn.client_response_trailers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(sid)
+            .or_default()
+            .extend(trailers);
+        if let Some(state) = existing {
+            let done = {
+                let mut st = state.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if end_stream {
+                    st.ended = true;
+                }
+                let done = st.both_ended();
+                state.cv.notify_all();
+                done
+            };
+            if done {
+                conn.retire(sid);
+            }
+        }
+        return true;
+    }
     let Some((status, padding, headers)) = conn.response_head_fields(block) else {
         conn.fail_stream(sid);
         conn.compression_error();
@@ -3547,6 +3604,7 @@ impl H2Client {
             client_partial: Mutex::new(PartialFrame::default()),
             client_head: Mutex::new(None),
             client_response_headers: Mutex::new(HashMap::new()),
+            client_response_trailers: Mutex::new(HashMap::new()),
             raw,
             decryption: None,
             spare: Mutex::new(Vec::new()),
@@ -4599,6 +4657,7 @@ impl<R: Read, W: crate::proxy::FrameWrite + Send + 'static> Frames<R, W> {
                     client_partial: Mutex::new(PartialFrame::default()),
                     client_head: Mutex::new(None),
                     client_response_headers: Mutex::new(HashMap::new()),
+                    client_response_trailers: Mutex::new(HashMap::new()),
                     raw: None,
                     decryption: self.decryption.take(),
                     spare: Mutex::new(Vec::new()),
@@ -7605,6 +7664,7 @@ mod tests {
             client_partial: Mutex::new(PartialFrame::default()),
             client_head: Mutex::new(None),
             client_response_headers: Mutex::new(HashMap::new()),
+            client_response_trailers: Mutex::new(HashMap::new()),
             raw: None,
             decryption: None,
             spare: Mutex::new(Vec::new()),
@@ -8373,6 +8433,7 @@ mod tests {
             client_partial: Mutex::new(PartialFrame::default()),
             client_head: Mutex::new(None),
             client_response_headers: Mutex::new(HashMap::new()),
+            client_response_trailers: Mutex::new(HashMap::new()),
             raw: None,
             decryption: None,
             spare: Mutex::new(Vec::new()),
