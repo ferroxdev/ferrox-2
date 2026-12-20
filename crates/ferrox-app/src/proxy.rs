@@ -36919,9 +36919,11 @@ fn dial_slipstream(
         let mut local_eof = false;
         let mut half_closed = false;
         let mut network = true;
+        let mut local_ready = true;
         let mut aborted = false;
         'bridge: loop {
-            if !local_eof {
+            if local_ready && !local_eof {
+                local_ready = false;
                 local_eof = drain_local(&mut reader, &mut pending, &mut buf);
             }
             if !pending.is_empty() {
@@ -36954,9 +36956,10 @@ fn dial_slipstream(
                 break 'bridge;
             }
             let local = (!local_eof).then_some(reader.as_raw_fd());
-            let (_local_ready, socket_ready) =
+            let (ready_local, ready_socket) =
                 wait_slipstream_pair(local, (*socket).as_raw_fd(), Duration::from_millis(10));
-            network = socket_ready;
+            local_ready = ready_local;
+            network = ready_socket;
         }
         aborted
     };
