@@ -473,6 +473,17 @@ matrix_engine_skip_reason() {
           return 0
           ;;
       esac
+      case "$id" in
+        anytls-*-udp-*|anytls-*-mixed-*)
+          case "$engine" in
+            ferrox | sing-box) ;;
+            *)
+              printf '%s\n' "$engine at this pin has no AnyTLS UoT lane"
+              return 0
+              ;;
+          esac
+          ;;
+      esac
     fi
   fi
   if [[ "$id" == tuic-* ]]; then
@@ -2036,6 +2047,8 @@ standard_scenarios() {
   echo "anytls-tls-raw-down-8 download 8 256 65536"
   echo "anytls-tls-raw-up-1 upload 1 2048 65536"
   echo "anytls-tls-raw-duplex-8 full-duplex 8 128 65536"
+  echo "anytls-tls-raw-udp-8 udp 8 64 1200 0"
+  echo "anytls-tls-raw-mixed-8 mixed 8 16 1200 0"
   echo "snell-raw-down-8 download 8 256 65536"
   echo "snell-raw-up-1 upload 1 2048 65536"
   echo "snell-raw-duplex-8 full-duplex 8 128 65536"

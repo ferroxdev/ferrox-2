@@ -12,11 +12,9 @@ use base64::Engine as _;
 use ferrox_core::foxy::{frames, hpack};
 use ferrox_core::hysteria::Congestion;
 use ferrox_core::tls::{TlsConfig, TlsProvider as _};
-use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -25,11 +23,6 @@ const PADDING_COUNT: usize = 8;
 const MAX_TCP_SESSIONS: usize = 256;
 const MAX_PADDING_CHUNK: usize = 65_535;
 const H3_WRITE_CHUNK: usize = 16 * 1024;
-const MAX_UOT_LANES: usize = 256;
-/// Lane opens run off the receive loop, so each destination queues a bounded burst while dialed.
-const MAX_UOT_PENDING: usize = 32;
-const MAX_UOT_PENDING_PACKETS: usize = 64;
-const MAX_UOT_PENDING_BYTES: usize = 256 * 1024;
 const PADDING_ALPHABET: &[u8; 16] = b"!#$()+<>?@[]^`{}";
 /// The reference client's defaults: a wide HTTP/2 connection window (each stream gets half), and
 /// the QUIC stream and session credit its engine opens with when the config names neither.
@@ -308,704 +301,6 @@ impl PaddingWrite {
     }
 }
 
-fn read_exact(reader: &mut dyn Read, mut buf: &mut [u8]) -> std::io::Result<()> {
-    while !buf.is_empty() {
-        match reader.read(buf) {
-            Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
-            Ok(n) => {
-                let (_, rest) = buf.split_at_mut(n);
-                buf = rest;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
-}
-
-fn write_all(writer: &mut dyn Write, mut buf: &[u8]) -> std::io::Result<()> {
-    while !buf.is_empty() {
-        match writer.write(buf) {
-            Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero)),
-            Ok(n) => buf = &buf[n..],
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
-}
-
-const UOT_V2: &str = "sp.v2.udp-over-tcp.arpa";
-const UOT_V1: &str = "sp.udp-over-tcp.arpa";
-
-/// The version a CONNECT authority names, if it is one of the reference's magic names.
-fn uot_magic(target: &Destination) -> Option<u8> {
-    let Destination::Name(host, _) = target else {
-        return None;
-    };
-    if host.eq_ignore_ascii_case(UOT_V2) {
-        Some(2)
-    } else if host.eq_ignore_ascii_case(UOT_V1) {
-        Some(1)
-    } else {
-        None
-    }
-}
-
-/// The reference's `UoT` address: its own family bytes, not the SOCKS ones this tree uses elsewhere.
-fn push_uot_addr(out: &mut Vec<u8>, target: &Destination) {
-    match target {
-        Destination::Address(address) => match address.ip() {
-            IpAddr::V4(ip) => {
-                out.push(0);
-                out.extend_from_slice(&ip.octets());
-            }
-            IpAddr::V6(ip) => {
-                out.push(1);
-                out.extend_from_slice(&ip.octets());
-            }
-        },
-        Destination::Name(host, _) => {
-            out.push(2);
-            out.push(host.len() as u8);
-            out.extend_from_slice(host.as_bytes());
-        }
-    }
-    out.extend_from_slice(&target.port().to_be_bytes());
-}
-
-#[cfg(test)]
-fn read_uot_addr(reader: &mut dyn Read) -> std::io::Result<Destination> {
-    let mut family = [0u8; 1];
-    read_exact(reader, &mut family)?;
-    let address = match family[0] {
-        0 => {
-            let mut octets = [0u8; 4];
-            read_exact(reader, &mut octets)?;
-            Destination::Address(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(octets)), 0))
-        }
-        1 => {
-            let mut octets = [0u8; 16];
-            read_exact(reader, &mut octets)?;
-            Destination::Address(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(octets)), 0))
-        }
-        2 => {
-            let mut len = [0u8; 1];
-            read_exact(reader, &mut len)?;
-            let mut host = vec![0u8; usize::from(len[0])];
-            read_exact(reader, &mut host)?;
-            let host = String::from_utf8(host)
-                .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
-            Destination::Name(host, 0)
-        }
-        _ => return Err(std::io::Error::from(std::io::ErrorKind::InvalidData)),
-    };
-    let mut port = [0u8; 2];
-    read_exact(reader, &mut port)?;
-    let port = u16::from_be_bytes(port);
-    Ok(match address {
-        Destination::Address(address) => Destination::Address(SocketAddr::new(address.ip(), port)),
-        Destination::Name(host, _) => Destination::Name(host, port),
-    })
-}
-
-fn write_uot_request(
-    writer: &mut dyn Write,
-    connect: bool,
-    target: &Destination,
-) -> std::io::Result<()> {
-    let mut head = Vec::with_capacity(1 + target.addr_len() + 2);
-    head.push(u8::from(connect));
-    target.push_addr(&mut head, 4, 3);
-    head.extend_from_slice(&target.port().to_be_bytes());
-    write_all(writer, &head)?;
-    writer.flush()
-}
-
-fn read_uot_request(reader: &mut dyn Read) -> std::io::Result<(bool, Destination)> {
-    let mut connect = [0u8; 1];
-    read_exact(reader, &mut connect)?;
-    let mut atyp = [0u8; 1];
-    read_exact(reader, &mut atyp)?;
-    let target = proxy::read_socks_named(reader, atyp[0])
-        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
-    Ok((connect[0] != 0, target))
-}
-
-fn write_uot_packet(
-    writer: &mut dyn Write,
-    connect: bool,
-    target: &Destination,
-    payload: &[u8],
-) -> std::io::Result<()> {
-    let len = u16::try_from(payload.len())
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    let mut head = Vec::with_capacity(if connect { 2 } else { target.addr_len() + 4 });
-    if !connect {
-        push_uot_addr(&mut head, target);
-    }
-    head.extend_from_slice(&len.to_be_bytes());
-    write_all(writer, &head)?;
-    write_all(writer, payload)?;
-    writer.flush()
-}
-
-#[cfg(test)]
-fn read_uot_packet(
-    reader: &mut dyn Read,
-    connect: bool,
-    fixed: Option<&Destination>,
-) -> std::io::Result<(Destination, Vec<u8>)> {
-    let target = if connect {
-        fixed
-            .cloned()
-            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))?
-    } else {
-        read_uot_addr(reader)?
-    };
-    let mut len = [0u8; 2];
-    read_exact(reader, &mut len)?;
-    let mut payload = vec![0u8; usize::from(u16::from_be_bytes(len))];
-    read_exact(reader, &mut payload)?;
-    Ok((target, payload))
-}
-
-/// Parse one `UoT` datagram from a growing buffer: `None` means the buffer ends inside a field,
-/// `Some` carries the frame and the bytes it used so the reader can drain exactly those.
-fn parse_uot_addr_buf(buf: &[u8]) -> std::io::Result<Option<(Destination, usize)>> {
-    let Some(&family) = buf.first() else {
-        return Ok(None);
-    };
-    let (address, mut used) = match family {
-        0 => {
-            if buf.len() < 5 {
-                return Ok(None);
-            }
-            (
-                Destination::Address(SocketAddr::new(
-                    IpAddr::V4(Ipv4Addr::from([buf[1], buf[2], buf[3], buf[4]])),
-                    0,
-                )),
-                5,
-            )
-        }
-        1 => {
-            if buf.len() < 17 {
-                return Ok(None);
-            }
-            let mut octets = [0u8; 16];
-            octets.copy_from_slice(&buf[1..17]);
-            (
-                Destination::Address(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(octets)), 0)),
-                17,
-            )
-        }
-        2 => {
-            let Some(&len) = buf.get(1) else {
-                return Ok(None);
-            };
-            let len = usize::from(len);
-            if buf.len() < 2 + len {
-                return Ok(None);
-            }
-            let host = std::str::from_utf8(&buf[2..2 + len])
-                .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
-            if !proxy::wire_name_ok(host) {
-                return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
-            }
-            (Destination::Name(host.to_owned(), 0), 2 + len)
-        }
-        _ => return Err(std::io::Error::from(std::io::ErrorKind::InvalidData)),
-    };
-    if buf.len() < used + 2 {
-        return Ok(None);
-    }
-    let port = u16::from_be_bytes([buf[used], buf[used + 1]]);
-    used += 2;
-    Ok(Some((
-        match address {
-            Destination::Address(address) => {
-                Destination::Address(SocketAddr::new(address.ip(), port))
-            }
-            Destination::Name(host, _) => Destination::Name(host, port),
-        },
-        used,
-    )))
-}
-
-struct ParsedUot {
-    target: Destination,
-    start: usize,
-    end: usize,
-    used: usize,
-}
-
-fn parse_uot_packet(
-    buf: &[u8],
-    connect: bool,
-    fixed: Option<&Destination>,
-) -> std::io::Result<Option<ParsedUot>> {
-    let (target, used) = if connect {
-        let target = fixed
-            .cloned()
-            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
-        (target, 0)
-    } else {
-        match parse_uot_addr_buf(buf)? {
-            Some((target, used)) => (target, used),
-            None => return Ok(None),
-        }
-    };
-    if buf.len() < used + 2 {
-        return Ok(None);
-    }
-    let len = usize::from(u16::from_be_bytes([buf[used], buf[used + 1]]));
-    let end = used + 2 + len;
-    if buf.len() < end {
-        return Ok(None);
-    }
-    Ok(Some(ParsedUot {
-        target,
-        start: used + 2,
-        end,
-        used: end,
-    }))
-}
-
-/// A `UoT` reader that keeps the bytes it has already taken: a non-blocking stream may return
-/// `WouldBlock` between two fields, and the next call must resume at the same byte.
-#[derive(Default)]
-struct UotPacketReader {
-    buf: Vec<u8>,
-    init: usize,
-}
-
-impl UotPacketReader {
-    fn poll<R: Read + ?Sized>(
-        &mut self,
-        stream: &mut R,
-        connect: bool,
-        fixed: Option<&Destination>,
-    ) -> std::io::Result<Option<ParsedUot>> {
-        loop {
-            if let Some(packet) = parse_uot_packet(&self.buf, connect, fixed)? {
-                return Ok(Some(packet));
-            }
-            if self.buf.len() > 70_000 {
-                return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
-            }
-            let base = self.buf.len();
-            // SAFETY: the watermark describes this buffer; truncating below `base + 4096` on every outcome leaves every byte below it initialised.
-            unsafe {
-                ferrox_core::read::init_room(&mut self.buf, &mut self.init, base + 4096);
-            }
-            match stream.read(&mut self.buf[base..]) {
-                Ok(0) if base == 0 => {
-                    self.buf.truncate(base);
-                    return Ok(None);
-                }
-                Ok(0) => {
-                    self.buf.truncate(base);
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "truncated UoT datagram",
-                    ));
-                }
-                Ok(n) => self.buf.truncate(base + n),
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
-                    self.buf.truncate(base);
-                }
-                Err(error) => {
-                    self.buf.truncate(base);
-                    return Err(error);
-                }
-            }
-        }
-    }
-
-    fn consume(&mut self, used: usize) {
-        self.buf.drain(..used);
-        self.init = self.init.saturating_sub(used);
-    }
-
-    #[cfg(test)]
-    fn next<R: Read + ?Sized>(
-        &mut self,
-        stream: &mut R,
-        connect: bool,
-        fixed: Option<&Destination>,
-    ) -> std::io::Result<Option<(Destination, Vec<u8>)>> {
-        let Some(packet) = self.poll(stream, connect, fixed)? else {
-            return Ok(None);
-        };
-        let payload = self.buf[packet.start..packet.end].to_vec();
-        self.consume(packet.used);
-        Ok(Some((packet.target, payload)))
-    }
-
-    fn next_with<R: Read + ?Sized>(
-        &mut self,
-        stream: &mut R,
-        connect: bool,
-        fixed: Option<&Destination>,
-        mut take: impl FnMut(&Destination, &[u8]),
-    ) -> std::io::Result<Option<Destination>> {
-        let Some(packet) = self.poll(stream, connect, fixed)? else {
-            return Ok(None);
-        };
-        take(&packet.target, &self.buf[packet.start..packet.end]);
-        self.consume(packet.used);
-        Ok(Some(packet.target))
-    }
-
-    fn next_frame_into<R: Read + ?Sized>(
-        &mut self,
-        stream: &mut R,
-        connect: bool,
-        fixed: Option<&Destination>,
-        frame: &mut Vec<u8>,
-    ) -> std::io::Result<Option<Destination>> {
-        let Some(packet) = self.poll(stream, connect, fixed)? else {
-            return Ok(None);
-        };
-        frame.clear();
-        frame.extend_from_slice(&[0, 0, 0]);
-        packet.target.push_addr(frame, 4, 3);
-        frame.extend_from_slice(&packet.target.port().to_be_bytes());
-        frame.extend_from_slice(&self.buf[packet.start..packet.end]);
-        self.consume(packet.used);
-        Ok(Some(packet.target))
-    }
-}
-
-/// A `UoT` datagram as the SOCKS5 UDP frame a client on this side expects, address kept as the name it was.
-#[cfg(test)]
-fn uot_socks_frame(target: &Destination, payload: &[u8]) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(5 + target.addr_len() + payload.len());
-    frame.extend_from_slice(&[0, 0, 0]);
-    target.push_addr(&mut frame, 4, 3);
-    frame.extend_from_slice(&target.port().to_be_bytes());
-    frame.extend_from_slice(payload);
-    frame
-}
-
-fn uot_bind(want_v6: bool) -> Option<UdpSocket> {
-    let socket = crate::proxy::flow_udp_socket(want_v6)?;
-    socket.set_nonblocking(true).ok()?;
-    Some(socket)
-}
-
-#[cfg(unix)]
-fn wait_uot_readable(sockets: &[Option<&UdpSocket>], timeout: Duration) -> bool {
-    use std::os::fd::AsRawFd as _;
-    let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
-    let mut rows = [libc::pollfd {
-        fd: -1,
-        events: 0,
-        revents: 0,
-    }; 2];
-    let mut count = 0;
-    for (row, socket) in rows.iter_mut().zip(sockets.iter().flatten()) {
-        *row = libc::pollfd {
-            fd: socket.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        count += 1;
-    }
-    loop {
-        // SAFETY: `count` rows of `rows` are initialised, and the call writes only `revents`.
-        let ready = unsafe { libc::poll(rows.as_mut_ptr(), count, millis) };
-        if ready >= 0 {
-            return ready > 0;
-        }
-        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-            return false;
-        }
-    }
-}
-
-#[cfg(windows)]
-fn wait_uot_readable(sockets: &[Option<&UdpSocket>], timeout: Duration) -> bool {
-    use std::os::windows::io::AsRawSocket as _;
-    use windows_sys::Win32::Networking::WinSock::{POLLIN, POLLRDNORM, SOCKET, WSAPOLLFD, WSAPoll};
-    let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
-    let mut rows = [WSAPOLLFD {
-        fd: 0,
-        events: 0,
-        revents: 0,
-    }; 2];
-    let mut count = 0;
-    for (row, socket) in rows.iter_mut().zip(sockets.iter().flatten()) {
-        *row = WSAPOLLFD {
-            fd: socket.as_raw_socket() as SOCKET,
-            events: POLLIN | POLLRDNORM,
-            revents: 0,
-        };
-        count += 1;
-    }
-    // SAFETY: `count` handles of `rows` are initialised, and the call writes only `revents`.
-    unsafe { WSAPoll(rows.as_mut_ptr(), count, millis) > 0 }
-}
-
-#[cfg(not(any(unix, windows)))]
-fn wait_uot_readable(_sockets: &[Option<&UdpSocket>], timeout: Duration) -> bool {
-    std::thread::sleep(timeout);
-    false
-}
-
-fn send_uot_udp(socket: &UdpSocket, payload: &[u8], target: SocketAddr, connected: bool) {
-    for _ in 0..8 {
-        let sent = if connected {
-            socket.send(payload)
-        } else {
-            socket.send_to(payload, target)
-        };
-        let retry = match sent {
-            Ok(_) => return,
-            Err(error) => matches!(
-                error.kind(),
-                std::io::ErrorKind::WouldBlock
-                    | std::io::ErrorKind::Interrupted
-                    | std::io::ErrorKind::PermissionDenied
-            ),
-        };
-        if !retry {
-            return;
-        }
-        std::thread::sleep(crate::budgets::RELAY_POLL);
-    }
-}
-
-/// One `UoT` stream from a client: read its datagrams, carry each to a fresh UDP socket, and frame
-/// every reply back on the same stream. A name is resolved here, as the reference's `UoT` router does.
-#[allow(clippy::too_many_lines)]
-fn serve_uot_stream(stream: &NaiveStream, version: u8, plan: Option<Arc<proxy::RoutePlan>>) {
-    let (connect, fixed) = if version == 2 {
-        let mut request = stream.clone();
-        let Ok(request) = read_uot_request(&mut request) else {
-            stream.abort();
-            return;
-        };
-        request
-    } else {
-        (false, Destination::Name(String::new(), 0))
-    };
-    let fixed = (version == 2).then_some(fixed);
-    if connect
-        && fixed.as_ref().is_some_and(|target| {
-            plan.as_ref()
-                .is_some_and(|plan| plan.tier2_blocked(target, crate::router::Network::Udp))
-        })
-    {
-        stream.abort();
-        return;
-    }
-    let connected = if connect {
-        fixed.as_ref().and_then(|target| {
-            proxy::direct_destination(target)
-                .filter(|address| !proxy::direct_blocked(crate::router::Network::Udp, *address))
-        })
-    } else {
-        None
-    };
-    if connect && connected.is_none() {
-        stream.abort();
-        return;
-    }
-    let udp4 = uot_bind(false);
-    let udp6 = uot_bind(true);
-    if udp4.is_none() && udp6.is_none() {
-        stream.abort();
-        return;
-    }
-    if let Some(peer) = connected {
-        let socket = if peer.is_ipv4() {
-            udp4.as_ref()
-        } else {
-            udp6.as_ref()
-        };
-        if socket.is_none_or(|socket| socket.connect(peer).is_err()) {
-            stream.abort();
-            return;
-        }
-    }
-    let done = Arc::new(AtomicBool::new(false));
-    let failed = Arc::new(AtomicBool::new(false));
-    let reader_done = Arc::clone(&done);
-    let reader_failed = Arc::clone(&failed);
-    let mut reader = stream.clone();
-    let mut replies = stream.clone();
-    let (send4, send6) = match connected {
-        Some(peer) if peer.is_ipv4() => {
-            let Some(send) = udp4.as_ref().and_then(|socket| socket.try_clone().ok()) else {
-                stream.abort();
-                return;
-            };
-            (Some(send), None)
-        }
-        Some(_) => {
-            let Some(send) = udp6.as_ref().and_then(|socket| socket.try_clone().ok()) else {
-                stream.abort();
-                return;
-            };
-            (None, Some(send))
-        }
-        None => {
-            let send4 = if let Some(socket) = udp4.as_ref() {
-                let Some(send) = socket.try_clone().ok() else {
-                    stream.abort();
-                    return;
-                };
-                Some(send)
-            } else {
-                None
-            };
-            let send6 = if let Some(socket) = udp6.as_ref() {
-                let Some(send) = socket.try_clone().ok() else {
-                    stream.abort();
-                    return;
-                };
-                Some(send)
-            } else {
-                None
-            };
-            (send4, send6)
-        }
-    };
-    let send_connected = connected.is_some();
-    let fixed_peer = connected;
-    let spawned = std::thread::Builder::new()
-        .name("ferrox-naive-uot".to_owned())
-        .spawn(move || {
-            let mut packets = UotPacketReader::default();
-            loop {
-                if reader_done.load(Ordering::SeqCst) {
-                    break;
-                }
-                let read =
-                    packets.next_with(&mut reader, connect, fixed.as_ref(), |target, payload| {
-                        if plan.as_ref().is_some_and(|plan| {
-                            plan.tier2_blocked(target, crate::router::Network::Udp)
-                        }) {
-                            return;
-                        }
-                        let Some(target) = fixed_peer
-                            .or_else(|| match target {
-                                Destination::Address(address) => Some(*address),
-                                Destination::Name(host, port) => {
-                                    proxy::resolve_outbound(host, *port)
-                                }
-                            })
-                            .filter(|address| {
-                                !proxy::direct_blocked(crate::router::Network::Udp, *address)
-                            })
-                        else {
-                            return;
-                        };
-                        let socket = if target.is_ipv4() {
-                            send4.as_ref()
-                        } else {
-                            send6.as_ref()
-                        };
-                        if let Some(socket) = socket {
-                            send_uot_udp(socket, payload, target, send_connected);
-                        }
-                    });
-                match read {
-                    Ok(Some(_)) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(crate::budgets::RELAY_POLL);
-                    }
-                    Ok(None) => break,
-                    Err(_) => {
-                        reader_failed.store(true, Ordering::SeqCst);
-                        break;
-                    }
-                }
-            }
-            reader_done.store(true, Ordering::SeqCst);
-        });
-    if spawned.is_err() {
-        stream.abort();
-        return;
-    }
-    let connected_socket = connected.and_then(|peer| {
-        if peer.is_ipv4() {
-            udp4.as_ref()
-        } else {
-            udp6.as_ref()
-        }
-    });
-    let mut buf = proxy::udp_buffer();
-    let mut reset = false;
-    while !done.load(Ordering::SeqCst) {
-        let sockets: [Option<&UdpSocket>; 2] = if connected_socket.is_some() {
-            [connected_socket, None]
-        } else {
-            [udp4.as_ref(), udp6.as_ref()]
-        };
-        if !wait_uot_readable(&sockets, crate::budgets::RELAY_IDLE) {
-            continue;
-        }
-        for socket in sockets.into_iter().flatten() {
-            match socket.recv_from(&mut buf) {
-                Ok((n, source)) => {
-                    if write_uot_packet(
-                        &mut replies,
-                        connect,
-                        &Destination::Address(source),
-                        &buf[..n],
-                    )
-                    .is_err()
-                    {
-                        reset = true;
-                        done.store(true, Ordering::SeqCst);
-                        break;
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(_) => {}
-            }
-        }
-    }
-    done.store(true, Ordering::SeqCst);
-    if reset || failed.load(Ordering::SeqCst) {
-        stream.abort();
-    } else {
-        stream.finish();
-    }
-}
-
-#[allow(clippy::needless_pass_by_value)]
-fn uot_out_reader(
-    mut stream: NaiveStream,
-    relay: UdpSocket,
-    client: SocketAddr,
-    target: Destination,
-    connect: bool,
-    done: Arc<AtomicBool>,
-) {
-    let mut packets = UotPacketReader::default();
-    let mut frame = Vec::new();
-    while !done.load(Ordering::Relaxed) {
-        match packets.next_frame_into(&mut stream, connect, Some(&target), &mut frame) {
-            Ok(Some(_)) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(crate::budgets::RELAY_POLL);
-                continue;
-            }
-            Ok(None) | Err(_) => break,
-        }
-        if let Err(error) = relay.send_to(&frame, client)
-            && !crate::tun_stack::refused(&error)
-        {
-            break;
-        }
-    }
-    done.store(true, Ordering::Relaxed);
-}
-
 #[derive(Clone)]
 enum End {
     H2(H2StreamOut),
@@ -1117,6 +412,16 @@ impl NaiveStream {
 
     pub(crate) fn abort(&self) {
         self.inner.abort();
+    }
+}
+
+impl crate::uot::UotStream for NaiveStream {
+    fn abort(&self) {
+        NaiveStream::abort(self);
+    }
+
+    fn finish(&self) {
+        NaiveStream::finish(self);
     }
 }
 
@@ -1739,7 +1044,9 @@ fn head_method(head: &[u8]) -> Option<&[u8]> {
 
 fn connect_target(authority: &[u8]) -> Option<Destination> {
     let text = std::str::from_utf8(authority).ok()?;
-    if text.eq_ignore_ascii_case(UOT_V1) || text.eq_ignore_ascii_case(UOT_V2) {
+    if text.eq_ignore_ascii_case(crate::uot::UOT_V1)
+        || text.eq_ignore_ascii_case(crate::uot::UOT_V2)
+    {
         return Some(Destination::Name(text.to_owned(), 0));
     }
     if let Ok(address) = text.parse::<SocketAddr>() {
@@ -1849,7 +1156,7 @@ impl H2Service for NaiveH2Service {
             conn.reset(sid);
             return false;
         };
-        if let Some(version) = uot_magic(&target) {
+        if let Some(version) = crate::uot::uot_magic(&target) {
             let padding = padding_header();
             if !conn.respond(sid, &[(":status", "200"), ("padding", &padding)]) {
                 out.reset();
@@ -1865,7 +1172,7 @@ impl H2Service for NaiveH2Service {
             let uot_plan = self.plan.clone();
             let spawned = std::thread::Builder::new()
                 .name("ferrox-naive-uot".to_owned())
-                .spawn(move || serve_uot_stream(&stream, version, uot_plan));
+                .spawn(move || crate::uot::serve_server(&stream, version, uot_plan));
             if spawned.is_err() {
                 reset.abort();
                 return false;
@@ -1963,7 +1270,7 @@ fn serve_h3(
         h3_refuse(stream, "502 Bad Gateway");
         return;
     }
-    let uot = uot_magic(&target);
+    let uot = crate::uot::uot_magic(&target);
     let upstream = if uot.is_none() {
         let Some(upstream) = dial_naive_target(&target, plan) else {
             h3_refuse(stream, "502 Bad Gateway");
@@ -1983,7 +1290,7 @@ fn serve_h3(
     let out = H3StreamOut::new(Wire::Server(stream.clone()), stream.owner());
     let stream = NaiveStream::new(Box::new(reader), Box::new(writer), End::H3(out), true);
     if let Some(version) = uot {
-        serve_uot_stream(&stream, version, plan.cloned());
+        crate::uot::serve_server(&stream, version, plan.cloned());
     } else if let Some(upstream) = upstream {
         proxy::relay_naive_stream(&upstream, stream);
     }
@@ -2036,137 +1343,6 @@ fn serve_h2_connection(
     });
 }
 
-struct UotCancel {
-    stream: NaiveStream,
-    done: Arc<AtomicBool>,
-    armed: bool,
-}
-
-impl UotCancel {
-    fn new(stream: &NaiveStream, done: &Arc<AtomicBool>) -> Self {
-        Self {
-            stream: stream.clone(),
-            done: Arc::clone(done),
-            armed: true,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for UotCancel {
-    fn drop(&mut self) {
-        if self.armed {
-            self.done.store(true, Ordering::Relaxed);
-            self.stream.abort();
-        }
-    }
-}
-
-type UotOpen = Result<
-    (
-        (String, SocketAddr),
-        NaiveStream,
-        Arc<AtomicBool>,
-        UotCancel,
-    ),
-    (String, SocketAddr),
->;
-
-struct PendingUot {
-    target: Destination,
-    packets: VecDeque<UotPacket>,
-    queue: Arc<UotQueue>,
-}
-
-#[derive(Default)]
-struct UotQueue {
-    bytes: AtomicUsize,
-}
-
-impl UotQueue {
-    fn reserve(&self, bytes: usize) -> bool {
-        let mut current = self.bytes.load(Ordering::Relaxed);
-        loop {
-            let Some(next) = current.checked_add(bytes) else {
-                return false;
-            };
-            if next > MAX_UOT_PENDING_BYTES {
-                return false;
-            }
-            match self.bytes.compare_exchange_weak(
-                current,
-                next,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return true,
-                Err(seen) => current = seen,
-            }
-        }
-    }
-
-    fn release(&self, bytes: usize) {
-        self.bytes.fetch_sub(bytes, Ordering::Relaxed);
-    }
-}
-
-struct UotPacket {
-    payload: Vec<u8>,
-    queue: Arc<UotQueue>,
-}
-
-impl Drop for UotPacket {
-    fn drop(&mut self) {
-        self.queue.release(self.payload.len());
-    }
-}
-
-struct UotLane {
-    tx: SyncSender<UotPacket>,
-    queue: Arc<UotQueue>,
-    done: Arc<AtomicBool>,
-    abort: NaiveStream,
-    used: u64,
-}
-
-/// Writes one lane's packets off the receive loop: a blocked HTTP/2 send parks this lane's writer,
-/// never the socket that serves every other lane.
-fn uot_writer(
-    mut stream: NaiveStream,
-    connect: bool,
-    target: &Destination,
-    initial: VecDeque<UotPacket>,
-    rx: &std::sync::mpsc::Receiver<UotPacket>,
-    done: &AtomicBool,
-) {
-    for packet in initial {
-        if done.load(Ordering::Relaxed) {
-            return;
-        }
-        if write_uot_packet(&mut stream, connect, target, &packet.payload).is_err() {
-            done.store(true, Ordering::Relaxed);
-            stream.abort();
-            return;
-        }
-    }
-    loop {
-        if done.load(Ordering::Relaxed) {
-            break;
-        }
-        let Ok(packet) = rx.recv() else {
-            break;
-        };
-        if write_uot_packet(&mut stream, connect, target, &packet.payload).is_err() {
-            done.store(true, Ordering::Relaxed);
-            stream.abort();
-            break;
-        }
-    }
-}
-
 pub(crate) struct NaiveOut {
     address: String,
     port: u16,
@@ -2217,7 +1393,6 @@ impl NaiveOut {
 
     /// The outbound's datagram lane: one `UoT` stream per destination, framed as SOCKS5 UDP on the
     /// relay side so a `dialerProxy` hop sees the same shape as every other outbound.
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn serve_udp(
         self: &Arc<Self>,
         relay: &UdpSocket,
@@ -2228,295 +1403,10 @@ impl NaiveOut {
         let Some(version) = self.uot else {
             return;
         };
-        let connect = version == 2;
-        // A 10 ms quiet poll keeps stop and opener pickup bounded without an idle association waking every millisecond.
-        let _ = relay.set_read_timeout(Some(crate::budgets::RELAY_IDLE));
-        let associate = match associate {
-            Some(associate) => {
-                if associate
-                    .set_read_timeout(Some(crate::budgets::RELAY_IDLE))
-                    .is_err()
-                {
-                    return;
-                }
-                Some(associate)
-            }
-            None => None,
-        };
-        let dial = proxy::FlowDial::capture();
-        let mut lanes: HashMap<(String, SocketAddr), UotLane> = HashMap::new();
-        let mut pending: HashMap<(String, SocketAddr), PendingUot> = HashMap::new();
-        let (open_tx, open_rx) = std::sync::mpsc::channel::<UotOpen>();
-        let closing = Arc::new(AtomicBool::new(false));
-        let mut source_pin: Option<SocketAddr> = None;
-        let mut buf = proxy::udp_buffer();
-        let mut use_tick = 0u64;
-        while stop.is_none_or(|stop| !stop.load(Ordering::Relaxed)) {
-            use_tick = use_tick.wrapping_add(1);
-            lanes.retain(|_, lane| {
-                if lane.done.load(Ordering::Relaxed) {
-                    lane.abort.abort();
-                    false
-                } else {
-                    true
-                }
-            });
-            while let Ok(opened) = open_rx.try_recv() {
-                match opened {
-                    Ok((key, stream, done, mut cancel)) => {
-                        let Some(lane) = pending.remove(&key) else {
-                            drop(cancel);
-                            continue;
-                        };
-                        if closing.load(Ordering::Relaxed) {
-                            drop(cancel);
-                            continue;
-                        }
-                        let (tx, rx) = std::sync::mpsc::sync_channel(MAX_UOT_PENDING_PACKETS);
-                        let writer_stream = stream.clone();
-                        let writer_done = Arc::clone(&done);
-                        if done.load(Ordering::Relaxed) {
-                            drop(cancel);
-                            continue;
-                        }
-                        let PendingUot {
-                            target,
-                            packets,
-                            queue,
-                            ..
-                        } = lane;
-                        let writer = std::thread::Builder::new()
-                            .name("ferrox-naive-uot-write".to_owned())
-                            .spawn(move || {
-                                uot_writer(
-                                    writer_stream,
-                                    connect,
-                                    &target,
-                                    packets,
-                                    &rx,
-                                    &writer_done,
-                                );
-                            });
-                        if writer.is_err() {
-                            done.store(true, Ordering::Relaxed);
-                            stream.abort();
-                        } else {
-                            if done.load(Ordering::Relaxed) {
-                                drop(cancel);
-                                continue;
-                            }
-                            if lanes.len() >= MAX_UOT_LANES {
-                                let oldest = lanes
-                                    .iter()
-                                    .min_by_key(|(_, lane)| lane.used)
-                                    .map(|(key, _)| key.clone());
-                                if let Some(oldest) = oldest
-                                    && let Some(lane) = lanes.remove(&oldest)
-                                {
-                                    lane.done.store(true, Ordering::Relaxed);
-                                    lane.abort.abort();
-                                }
-                            }
-                            lanes.insert(
-                                key,
-                                UotLane {
-                                    tx,
-                                    queue,
-                                    done,
-                                    abort: stream,
-                                    used: use_tick,
-                                },
-                            );
-                            cancel.disarm();
-                        }
-                    }
-                    Err(key) => {
-                        pending.remove(&key);
-                    }
-                }
-            }
-            if associate.is_some_and(|control| control.idle_pending() && proxy::peer_left(control))
-            {
-                break;
-            }
-            let (n, source) = match relay.recv_from(&mut buf) {
-                Ok(packet) => packet,
-                Err(error) if proxy::is_timeout(&error) => continue,
-                Err(_) => break,
-            };
-            if let Some(pinned) = source_pin {
-                if source != pinned {
-                    continue;
-                }
-            } else if !proxy::source_ip_ok(peer, source) {
-                continue;
-            }
-            let Some((target, payload)) = proxy::parse_socks_udp_dest(&buf[..n]) else {
-                continue;
-            };
-            if source_pin.is_none() {
-                source_pin = Some(source);
-            }
-            let key = (target.authority(), source);
-            if lanes
-                .get(&key)
-                .is_some_and(|lane| lane.done.load(Ordering::Relaxed))
-                && let Some(lane) = lanes.remove(&key)
-            {
-                lane.done.store(true, Ordering::Relaxed);
-                lane.abort.abort();
-            }
-            if !lanes.contains_key(&key) {
-                if let Some(lane) = pending.get_mut(&key) {
-                    if lane.packets.len() < MAX_UOT_PENDING_PACKETS
-                        && lane.queue.reserve(payload.len())
-                    {
-                        lane.packets.push_back(UotPacket {
-                            payload: payload.to_vec(),
-                            queue: Arc::clone(&lane.queue),
-                        });
-                    }
-                    continue;
-                }
-                if pending.len() >= MAX_UOT_PENDING {
-                    continue;
-                }
-                let Ok(reply_relay) = relay.try_clone() else {
-                    continue;
-                };
-                let queue = Arc::new(UotQueue::default());
-                if !queue.reserve(payload.len()) {
-                    continue;
-                }
-                let mut packets = VecDeque::new();
-                packets.push_back(UotPacket {
-                    payload: payload.to_vec(),
-                    queue: Arc::clone(&queue),
-                });
-                pending.insert(
-                    key.clone(),
-                    PendingUot {
-                        target: target.clone(),
-                        packets,
-                        queue,
-                    },
-                );
-                let tx = open_tx.clone();
-                let closing = Arc::clone(&closing);
-                let this = Arc::clone(self);
-                let dial = dial.clone();
-                let open_key = key.clone();
-                let open_target = target;
-                let spawned = std::thread::Builder::new()
-                    .name("ferrox-naive-uot-open".to_owned())
-                    .spawn(move || {
-                        dial.run(|| {
-                            if closing.load(Ordering::Relaxed) {
-                                let _ = tx.send(Err(open_key));
-                                return;
-                            }
-                            let magic = Destination::Name(
-                                if connect { UOT_V2 } else { UOT_V1 }.to_owned(),
-                                0,
-                            );
-                            let Some(stream) = this.open(&magic) else {
-                                let _ = tx.send(Err(open_key));
-                                return;
-                            };
-                            if closing.load(Ordering::Relaxed) {
-                                stream.abort();
-                                let _ = tx.send(Err(open_key));
-                                return;
-                            }
-                            let mut writer = stream.clone();
-                            if connect
-                                && write_uot_request(&mut writer, true, &open_target).is_err()
-                            {
-                                stream.abort();
-                                let _ = tx.send(Err(open_key));
-                                return;
-                            }
-                            let done = Arc::new(AtomicBool::new(false));
-                            let reader_done = Arc::clone(&done);
-                            let reader_target = open_target.clone();
-                            let reader_stream = writer;
-                            let reader = std::thread::Builder::new()
-                                .name("ferrox-naive-uot-out".to_owned())
-                                .spawn(move || {
-                                    uot_out_reader(
-                                        reader_stream,
-                                        reply_relay,
-                                        source,
-                                        reader_target,
-                                        connect,
-                                        reader_done,
-                                    );
-                                });
-                            if reader.is_err() {
-                                done.store(true, Ordering::Relaxed);
-                                stream.abort();
-                                let _ = tx.send(Err(open_key));
-                                return;
-                            }
-                            let cancel = UotCancel::new(&stream, &done);
-                            if let Err(error) = tx.send(Ok((open_key, stream, done, cancel)))
-                                && let Ok((_, stream, done, _cancel)) = error.0
-                            {
-                                done.store(true, Ordering::Relaxed);
-                                stream.abort();
-                            }
-                        });
-                    });
-                if spawned.is_err() {
-                    pending.remove(&key);
-                }
-                continue;
-            }
-            let failed = lanes.get_mut(&key).is_none_or(|lane| {
-                lane.used = use_tick;
-                if lane.done.load(Ordering::Relaxed) {
-                    return true;
-                }
-                if !lane.queue.reserve(payload.len()) {
-                    return false;
-                }
-                let packet = UotPacket {
-                    payload: payload.to_vec(),
-                    queue: Arc::clone(&lane.queue),
-                };
-                match lane.tx.try_send(packet) {
-                    Ok(()) | Err(TrySendError::Full(_)) => false,
-                    Err(TrySendError::Disconnected(_)) => true,
-                }
-            });
-            if failed && let Some(lane) = lanes.remove(&key) {
-                lane.done.store(true, Ordering::Relaxed);
-                lane.abort.abort();
-            }
-        }
-        closing.store(true, Ordering::Relaxed);
-        for (_, lane) in lanes.drain() {
-            lane.done.store(true, Ordering::Relaxed);
-            lane.abort.abort();
-        }
-        drop(open_tx);
-        while let Ok(opened) = open_rx.try_recv() {
-            if let Ok((_, stream, done, _cancel)) = opened {
-                done.store(true, Ordering::Relaxed);
-                stream.abort();
-            }
-        }
-        // A result that lands after the last poll must still be aborted, not dropped into `finish`.
-        let _ = std::thread::Builder::new()
-            .name("ferrox-naive-uot-drain".to_owned())
-            .spawn(move || {
-                while let Ok(opened) = open_rx.recv() {
-                    if let Ok((_, stream, done, _cancel)) = opened {
-                        done.store(true, Ordering::Relaxed);
-                        stream.abort();
-                    }
-                }
-            });
+        let this = Arc::clone(self);
+        crate::uot::serve_client(version, relay, associate, peer, stop, move |target| {
+            this.open(target)
+        });
     }
 
     fn open(self: &Arc<Self>, target: &Destination) -> Option<NaiveStream> {
@@ -3784,6 +2674,11 @@ fn listener_closures(listeners: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::uot::{
+        MAX_UOT_PENDING_BYTES, UOT_V1, UOT_V2, UotPacket, UotPacketReader, UotQueue, push_uot_addr,
+        read_uot_addr, read_uot_packet, read_uot_request, uot_magic, uot_socks_frame,
+        write_uot_packet, write_uot_request,
+    };
 
     struct Sink(Arc<Mutex<Vec<u8>>>);
 
@@ -4650,6 +3545,25 @@ mod tests {
             read_uot_request(&mut reader).expect("reads"),
             (true, target)
         );
+    }
+
+    #[test]
+    fn uot_requests_refuse_a_name_over_the_length_byte_without_writing() {
+        let target = Destination::Name("a".repeat(256), 443);
+        let mut bytes = Vec::new();
+        let error = write_uot_request(&mut bytes, true, &target).expect_err("oversized name");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(bytes.is_empty(), "a truncated request must reach no wire");
+    }
+
+    #[test]
+    fn uot_v1_packets_refuse_a_name_over_the_length_byte_without_writing() {
+        let target = Destination::Name("a".repeat(256), 443);
+        let mut bytes = Vec::new();
+        let error =
+            write_uot_packet(&mut bytes, false, &target, b"hi").expect_err("oversized name");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(bytes.is_empty(), "a truncated datagram must reach no wire");
     }
 
     #[test]

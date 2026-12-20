@@ -114,6 +114,7 @@ mod tun_stack;
 #[cfg(unix)]
 mod tun_system;
 mod tun_tap;
+mod uot;
 mod veepn;
 mod vision;
 mod vlessenc;

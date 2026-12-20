@@ -3221,7 +3221,8 @@ fn udp_lane_supported(out: &Outbound) -> bool {
         | Outbound::Psiphon(_)
         | Outbound::Snell(_)
         | Outbound::Dns(_)
-        | Outbound::ReversePortal(_) => true,
+        | Outbound::ReversePortal(_)
+        | Outbound::AnyTls(_) => true,
         Outbound::Shadowsocks(ss) => {
             matches!(ss.carrier, Carrier::Raw(_)) || ss.mux.udp_manager().is_some()
         }
@@ -3231,7 +3232,6 @@ fn udp_lane_supported(out: &Outbound) -> bool {
             .is_some_and(|(_, out)| udp_lane_supported(&out)),
         Outbound::Naive(naive) => naive.udp_over_tcp(),
         Outbound::Http(_)
-        | Outbound::AnyTls(_)
         | Outbound::ShadowTls(_)
         | Outbound::Ssh(_)
         | Outbound::Veepn(_)
@@ -7028,8 +7028,8 @@ fn pick_script_outbound(
 }
 
 /// The target networks a direct-dial server inbound serves; `None` when this tree routes it
-/// through an outbound instead. `AnyTLS` carries streams only; `Naive` also carries `UoT` datagrams,
-/// so a UDP rule that could bypass it must name a freedom outbound.
+/// through an outbound instead. `ShadowTLS` carries streams only; `AnyTLS` and `Naive` also carry
+/// `UoT` datagrams, so a UDP rule that could bypass them must name a freedom outbound.
 fn server_networks(inbound: &Json) -> Option<Vec<crate::router::Network>> {
     let protocol = inbound.get("protocol").and_then(Json::as_str).unwrap_or("");
     match canonical_protocol(protocol) {
@@ -7054,11 +7054,13 @@ fn server_networks(inbound: &Json) -> Option<Vec<crate::router::Network>> {
             }
             (!networks.is_empty()).then_some(networks)
         }
-        "vless" | "trojan" | "vmess" | "hysteria" | "tuic" | "naive" | "snell" => Some(vec![
-            crate::router::Network::Tcp,
-            crate::router::Network::Udp,
-        ]),
-        "anytls" | "shadowtls" => Some(vec![crate::router::Network::Tcp]),
+        "vless" | "trojan" | "vmess" | "hysteria" | "tuic" | "naive" | "anytls" | "snell" => {
+            Some(vec![
+                crate::router::Network::Tcp,
+                crate::router::Network::Udp,
+            ])
+        }
+        "shadowtls" => Some(vec![crate::router::Network::Tcp]),
         _ => None,
     }
 }
@@ -39078,6 +39080,9 @@ fn serve_udp_lane_with(
         Outbound::Naive(naive) if naive.udp_over_tcp() => {
             naive.serve_udp(relay, associate, peer, stop);
         }
+        Outbound::AnyTls(anytls) => {
+            anytls.serve_udp(relay, associate, peer, stop);
+        }
         Outbound::Socks(socks) => {
             if socks.version == crate::socks::Version::V4 {
                 // SOCKS4 has no datagram half: the association is a SOCKS5 request.
@@ -58921,6 +58926,34 @@ mod tests {
             ]),
             "the raw tcp listener still accepts a udp-bearing v1.mux.cool session"
         );
+    }
+
+    #[test]
+    fn an_anytls_inbound_proves_udp_for_uot() {
+        let inbound = crate::json::parse(
+            r#"{"protocol":"anytls","settings":{"users":[{"password":"secret"}]}}"#,
+        )
+        .expect("parses");
+        assert_eq!(
+            server_networks(&inbound),
+            Some(vec![
+                crate::router::Network::Tcp,
+                crate::router::Network::Udp,
+            ]),
+            "an anytls inbound carries uot datagrams on magic streams"
+        );
+    }
+
+    #[test]
+    fn an_anytls_outbound_declares_its_uot_lane() {
+        let root = crate::json::parse(
+            r#"{"outbounds":[{"protocol":"anytls","settings":{"servers":[{"address":"192.0.2.1","port":443,"password":"secret"}]},"streamSettings":{"security":"tls","tlsSettings":{"allowInsecure":true}}}]}"#,
+        )
+        .expect("parses");
+        let out = crate::anytls::outbound(&root)
+            .expect("builds")
+            .expect("anytls");
+        assert!(udp_lane_supported(&Outbound::AnyTls(Arc::new(out))));
     }
 
     #[test]
