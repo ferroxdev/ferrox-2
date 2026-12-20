@@ -235,26 +235,23 @@ impl SlipstreamClient {
         timeout: Duration,
     ) -> Res<Option<usize>> {
         let deadline = Instant::now() + timeout;
-        loop {
-            let count = self.engine.read_stream(id, out)?;
-            if count > 0 {
-                return Ok(Some(count));
-            }
-            if self.engine.stream_eof(id) {
-                return Ok(Some(0));
-            }
-            self.prepare_pump(false)?;
-            if !self.recv_packet(deadline)? {
-                return Ok(None);
-            }
-            let count = self.engine.read_stream(id, out)?;
-            if count > 0 {
-                return Ok(Some(count));
-            }
-            if self.engine.stream_eof(id) {
-                return Ok(Some(0));
-            }
+        let count = self.engine.read_stream(id, out)?;
+        if count > 0 {
+            return Ok(Some(count));
         }
+        if self.engine.stream_eof(id) {
+            return Ok(Some(0));
+        }
+        self.prepare_pump(false)?;
+        let _ = self.recv_packet(deadline)?;
+        let count = self.engine.read_stream(id, out)?;
+        if count > 0 {
+            return Ok(Some(count));
+        }
+        if self.engine.stream_eof(id) {
+            return Ok(Some(0));
+        }
+        Ok(None)
     }
 
     pub(crate) fn poll_read(
