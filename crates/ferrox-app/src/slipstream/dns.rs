@@ -440,7 +440,9 @@ pub(super) fn parse_query(message: &[u8], zone: &Zone) -> Option<Incoming> {
 pub(super) fn response_capacity(question_len: usize, max: usize) -> usize {
     let room = max.saturating_sub(HDR + question_len + 12 + OPT_LEN);
     let records = room.div_ceil(256);
-    records.saturating_mul(255).min(room.saturating_sub(records))
+    records
+        .saturating_mul(255)
+        .min(room.saturating_sub(records))
 }
 
 pub(super) fn append_response(
