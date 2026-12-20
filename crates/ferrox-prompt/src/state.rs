@@ -884,8 +884,8 @@ mod tests {
         let rows = methods_from_text(include_str!("../../../docs/matrix.md"));
         let row = rows
             .iter()
-            .find(|row| row.section == 'D' && row.index == "119")
-            .expect("row D119");
+            .find(|row| row.section == 'E' && row.index == "119")
+            .expect("row E119");
         assert!(row.implemented, "{}", row.state);
         assert_eq!(row.gap, Gap::Shipped);
     }
