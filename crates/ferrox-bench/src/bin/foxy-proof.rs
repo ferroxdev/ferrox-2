@@ -697,6 +697,15 @@ fn catalog_tier_wide_case() -> Bench {
     )
 }
 
+fn catalog_tier_huge_case() -> Bench {
+    let edges = catalog_fixture(256);
+    stateless(
+        20_000,
+        || catalog::tier(&edges, "us", "nyc", 8),
+        |selected| debug_checksum(&selected),
+    )
+}
+
 fn link_percent_decode_case() -> Bench {
     let link = format!(
         "foxy://%61uthority.example?{}#%6eame%20here",
@@ -1264,6 +1273,7 @@ fn main() {
         "catalog_country_huge" => ("catalog_country_huge", 20_000, catalog_country_huge_case()),
         "catalog_tier" => ("catalog_tier", 100_000, catalog_tier_case()),
         "catalog_tier_wide" => ("catalog_tier_wide", 100_000, catalog_tier_wide_case()),
+        "catalog_tier_huge" => ("catalog_tier_huge", 20_000, catalog_tier_huge_case()),
         "link_percent_decode" => ("link_percent_decode", 100_000, link_percent_decode_case()),
         "spki_pin" => ("spki_pin", 100_000, spki_pin_case()),
         "link_parse_plain" => ("link_parse_plain", 100_000, link_parse_plain_case()),
