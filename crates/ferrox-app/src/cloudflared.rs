@@ -8,7 +8,7 @@ use base64::Engine as _;
 use ferrox_core::tls::TlsProvider as _;
 use regex::Regex;
 use std::fmt::Write as _;
-use std::io::{Read as _, Write as _};
+use std::io::{Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
