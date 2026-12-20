@@ -259,6 +259,16 @@ def _transport(stream, server=False):
         if "serviceName" in settings:
             transport["service_name"] = settings["serviceName"]
         return transport
+    if network in ("http", "h2"):
+        settings = stream.get("httpSettings") or stream.get("h2Settings") or {}
+        transport = {"type": "http"}
+        for field in ("host", "path", "method", "headers"):
+            if field in settings:
+                value = settings[field]
+                if server and field == "path":
+                    value = urlsplit(value).path or "/"
+                transport[field] = value
+        return transport
     if network == "httpupgrade":
         settings = stream.get("httpupgradeSettings") or {}
         transport = {"type": "httpupgrade"}

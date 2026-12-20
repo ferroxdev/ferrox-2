@@ -259,6 +259,21 @@ selftest_gaps() {
     || { echo "selftest: SSH lost its sing-box reference" >&2; failed=1; }
   [[ "$(matrix_reference_engine warp-masque-down-8)" == aether ]] \
     || { echo "selftest: WARP lost its Aether reference" >&2; failed=1; }
+  [[ "$(matrix_reference_engine vless-http-down-8)" == sing-box ]] \
+    || { echo "selftest: v2ray HTTP lost its sing-box reference" >&2; failed=1; }
+  [[ "$(matrix_reference_engine vless-tls-http-down-8)" == sing-box ]] \
+    || { echo "selftest: TLS v2ray HTTP lost its sing-box reference" >&2; failed=1; }
+  [[ "$(matrix_reference_engine vmess-http-down-8)" == sing-box ]] \
+    || { echo "selftest: VMess v2ray HTTP lost its sing-box reference" >&2; failed=1; }
+  only=(vless-http-down-8); exact=1
+  selected_xray_reference && { echo "selftest: v2ray HTTP was taken for an xray-core reference" >&2; failed=1; }
+  only=(); exact=0
+  matrix_http_carrier snell-obfs-http-raw-down-8 \
+    && { echo "selftest: Snell HTTP obfs was taken for the v2ray HTTP carrier" >&2; failed=1; }
+  matrix_http_carrier vless-httpupgrade-down-8 \
+    && { echo "selftest: HTTPUpgrade was taken for the v2ray HTTP carrier" >&2; failed=1; }
+  matrix_http_carrier vless-tls-http-down-8 \
+    || { echo "selftest: TLS v2ray HTTP is not the HTTP carrier" >&2; failed=1; }
   matrix_wireguard_index rxray >/dev/null \
     || { echo "selftest: rxray has no WireGuard client identity" >&2; failed=1; }
   matrix_engine_skip_reason xray-rs wireguard-raw-down-8 client \
@@ -309,6 +324,20 @@ selftest_gaps() {
     || { echo "selftest: sing-box stopped serving AnyTLS" >&2; failed=1; }
   matrix_server_serves sing-box snell-raw-down-8 \
     || { echo "selftest: sing-box stopped serving Snell" >&2; failed=1; }
+  matrix_server_serves sing-box vless-http-down-8 \
+    || { echo "selftest: sing-box stopped serving v2ray HTTP" >&2; failed=1; }
+  matrix_server_serves sing-box vless-tls-http-down-8 \
+    || { echo "selftest: sing-box stopped serving TLS v2ray HTTP" >&2; failed=1; }
+  matrix_server_serves sing-box vmess-http-down-8 \
+    && { echo "selftest: sing-box was taken for a VMess v2ray HTTP server" >&2; failed=1; }
+  matrix_engine_skip_reason sing-box vless-http-down-8 client >/dev/null \
+    && { echo "selftest: the sing-box v2ray HTTP client is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason ferrox vless-http-down-8 client >/dev/null \
+    && { echo "selftest: the ferrox v2ray HTTP client is skipped" >&2; failed=1; }
+  [[ "$(matrix_engine_skip_reason xray-core vless-http-down-8 client)" == *"no v2ray HTTP client"* ]] \
+    || { echo "selftest: the xray-core v2ray HTTP client skip lost its reason" >&2; failed=1; }
+  [[ "$(matrix_engine_skip_reason xray-core vmess-http-down-8 server)" == *"no v2ray HTTP server"* ]] \
+    || { echo "selftest: the xray-core v2ray HTTP server skip lost its reason" >&2; failed=1; }
   matrix_server_serves sshd ssh-raw-down-8 \
     || { echo "selftest: sshd stopped serving SSH" >&2; failed=1; }
   matrix_server_serves ferrox ssh-raw-down-8 \

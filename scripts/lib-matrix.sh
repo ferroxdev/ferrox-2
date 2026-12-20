@@ -80,9 +80,23 @@ matrix_warp_needs_external_reference() {
   [[ "$1" == warp-* ]]
 }
 
+# The v2ray HTTP transport cells spell the carrier `http` or `tls-http`; `snell-obfs-http-raw`
+# carries the word in its protocol name but is not this carrier.
+matrix_http_carrier() {
+  case "$1" in
+    snell-obfs-http-raw-*) return 1 ;;
+    *-http-*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 # The external engine a cell's ratio is read against; xray-core is the default reference, while the
-# standalone protocols name the engine that carries them at this pin.
+# standalone protocols and v2ray HTTP name the engine that carries them at this pin.
 matrix_reference_engine() {
+  if matrix_http_carrier "$1"; then
+    printf '%s\n' sing-box
+    return
+  fi
   case "$1" in
     hysteria-v1-* | anytls-* | tuic-* | shadowtls-* | snell-* | ssh-*) printf '%s\n' sing-box ;;
     openvpn-*) printf '%s\n' openvpn3 ;;
@@ -155,6 +169,9 @@ matrix_server_serves() {
     sing-box:tuic-*) return 0 ;;
     sing-box:shadowtls-*) return 0 ;;
     sing-box:snell-*) return 0 ;;
+    sing-box:vless-http-*) return 0 ;;
+    sing-box:vless-tls-http-*) return 0 ;;
+    sing-box:vless-reality-http-*) return 0 ;;
     openvpn:openvpn-*) return 0 ;;
     openvpn:*) return 1 ;;
     ferrox:openvpn-*) return 1 ;;
@@ -210,6 +227,19 @@ matrix_engine_skip_reason() {
       fi
       return 0
     fi
+  fi
+  if matrix_http_carrier "$id"; then
+    case "$engine" in
+      ferrox | sing-box) ;;
+      *)
+        if [[ "$role" == server ]]; then
+          printf '%s\n' "$engine has no v2ray HTTP server at this pin"
+        else
+          printf '%s\n' "$engine has no v2ray HTTP client at this pin"
+        fi
+        return 0
+        ;;
+    esac
   fi
   if [[ "$engine" == xray-core-rust ]]; then
     case "$id" in
@@ -1239,6 +1269,23 @@ tls_grpc_client_settings() {
   echo "\"streamSettings\": {\"network\": \"grpc\", \"grpcSettings\": {\"serviceName\": \"TunnelService\"}, \"security\": \"tls\", \"tlsSettings\": {\"serverName\": \"carrier.test\", \"alpn\": [\"h2\"], \"caCertFile\": \"$dir/cert.pem\", \"pinnedPeerCertSha256\": \"$pin\", \"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"usage\": \"verify\"}]}}"
 }
 
+v2ray_http_settings() {
+  echo '"streamSettings": {"network": "http", "httpSettings": {"path": "/tunnel", "host": ["carrier.test"], "method": "POST"}}'
+}
+
+tls_v2ray_http_server_settings() {
+  local dir
+  dir="$(matrix_tls_dir)" || return 1
+  echo "\"streamSettings\": {\"network\": \"http\", \"httpSettings\": {\"path\": \"/tunnel\", \"host\": [\"carrier.test\"], \"method\": \"POST\"}, \"security\": \"tls\", \"tlsSettings\": {\"alpn\": [\"h2\"], \"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"keyFile\": \"$dir/key.pem\"}]}}"
+}
+
+tls_v2ray_http_client_settings() {
+  local dir pin
+  dir="$(matrix_tls_dir)" || return 1
+  pin="$(matrix_tls_pin "$dir/cert.pem")" || return 1
+  echo "\"streamSettings\": {\"network\": \"http\", \"httpSettings\": {\"path\": \"/tunnel\", \"host\": [\"carrier.test\"], \"method\": \"POST\"}, \"security\": \"tls\", \"tlsSettings\": {\"serverName\": \"carrier.test\", \"alpn\": [\"h2\"], \"caCertFile\": \"$dir/cert.pem\", \"pinnedPeerCertSha256\": \"$pin\", \"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"usage\": \"verify\"}]}}"
+}
+
 reality_server_settings() {
   local network="$1" carrier="$2" dest="${MATRIX_REALITY_DEST:-}"
   if [[ -z "$dest" && -n "${cover:-}" ]]; then dest="127.0.0.1:$cover"; fi
@@ -1666,6 +1713,9 @@ carrier_of() {
     *-tls-httpupgrade-*) echo tls-httpupgrade ;;
     *-httpupgrade-ed-*) echo httpupgrade-ed ;;
     *-httpupgrade-*) echo httpupgrade ;;
+    snell-obfs-http-raw-*) return 1 ;;
+    *-tls-http-*) echo tls-http ;;
+    *-http-*) echo http ;;
     *-tls-ws-ed-*) echo tls-ws-ed ;;
     *-ws-ed-*) echo ws-ed ;;
     *-tls-ws-*) echo tls-ws ;;
@@ -1709,6 +1759,8 @@ carrier_stream() {
     tls-httpupgrade) if [[ "$role" == server ]]; then tls_httpupgrade_server_settings; else tls_httpupgrade_client_settings; fi ;;
     httpupgrade-ed) httpupgrade_ed_settings ;;
     tls-httpupgrade-ed) if [[ "$role" == server ]]; then tls_httpupgrade_ed_server_settings; else tls_httpupgrade_ed_client_settings; fi ;;
+    http) v2ray_http_settings ;;
+    tls-http) if [[ "$role" == server ]]; then tls_v2ray_http_server_settings; else tls_v2ray_http_client_settings; fi ;;
     grpc) stream_json grpc ;;
     tls-grpc) if [[ "$role" == server ]]; then tls_grpc_server_settings; else tls_grpc_client_settings; fi ;;
     grpc-multi) grpc_multi_settings ;;
@@ -1903,6 +1955,8 @@ scenario_config() {
     vless-xhttp-streamone-*) server_config "$(vless_server ", $(xhttp_h1_settings stream-one)")" "$(vless_client ", $(xhttp_h1_settings stream-one)" "$port")" "$port" ;;
     vless-xhttp-packets-*) server_config "$(vless_server ", $(xhttp_h1_settings packet-up)")" "$(vless_client ", $(xhttp_h1_settings packet-up)" "$port")" "$port" ;;
     vless-tls-raw-*) server_config "$(vless_server ", $(tls_server_settings)")" "$(vless_client ", $(tls_client_settings)" "$port")" "$port" ;;
+    vless-http-*) protocol_scenario vless http "$port" "$cover" ;;
+    vless-tls-http-*) protocol_scenario vless tls-http "$port" "$cover" ;;
     vless-ws-*) server_config "$(vless_server ", $(stream_json ws)")" "$(vless_client ", $(stream_json ws)" "$port")" "$port" ;;
     vless-grpc-*) server_config "$(vless_server ", $(stream_json grpc)")" "$(vless_client ", $(stream_json grpc)" "$port")" "$port" ;;
     vless-xhttp-h2c-*) server_config "$(vless_server ", $(stream_json xhttp-h2c)")" "$(vless_client ", $(stream_json xhttp-h2c)" "$port")" "$port" ;;
@@ -1917,6 +1971,7 @@ scenario_config() {
     vless-httpupgrade-*) server_config "$(vless_server ", $(httpupgrade_settings)")" "$(vless_client ", $(httpupgrade_settings)" "$port")" "$port" ;;
     vless-tls-grpc-*) server_config "$(vless_server ", $(tls_grpc_server_settings)")" "$(vless_client ", $(tls_grpc_client_settings)" "$port")" "$port" ;;
     vless-reality-raw-*) server_config "$(vless_server ", $(reality_server_settings tcp "")")" "$(vless_client ", $(reality_client_settings tcp "")" "$port")" "$port" "$cover_json" ;;
+    vless-reality-http-*) server_config "$(vless_server ", $(reality_server_settings http ', "httpSettings": {"path": "/tunnel", "host": ["carrier.test"], "method": "POST"}')")" "$(vless_client ", $(reality_client_settings http ', "httpSettings": {"path": "/tunnel", "host": ["carrier.test"], "method": "POST"}')" "$port")" "$port" "$cover_json" ;;
     vless-reality-grpc-*) server_config "$(vless_server ", $(reality_server_settings grpc ', "grpcSettings": {"serviceName": "TunnelService"}')")" "$(vless_client ", $(reality_client_settings grpc ', "grpcSettings": {"serviceName": "TunnelService"}')" "$port")" "$port" "$cover_json" ;;
     vless-reality-xhttp-*) server_config "$(vless_server ", $(reality_server_settings xhttp ', "xhttpSettings": {"path": "/share"}')")" "$(vless_client ", $(reality_client_settings xhttp ', "xhttpSettings": {"path": "/share"}')" "$port")" "$port" "$cover_json" ;;
     vless-vision-reality-edge-*) server_config "$(vless_server_vision ", $(reality_server_settings tcp "")")" "$(vless_client_vision ", $(reality_client_settings tcp "" edge)" "$port")" "$port" "$cover_json" ;;
@@ -1986,6 +2041,7 @@ matrix_carriers() {
   printf '%s\n' \
     raw tls-raw ws tls-ws ws-ed tls-ws-ed \
     httpupgrade tls-httpupgrade httpupgrade-ed tls-httpupgrade-ed \
+    http tls-http \
     grpc tls-grpc grpc-multi tls-grpc-multi \
     xhttp xhttp-h2c tls-xhttp-h1 tls-xhttp-h2 tls-xhttp-h3 xhttp-streamone xhttp-streamup xhttp-packets \
     kcp hysteria reality-raw
@@ -2021,6 +2077,9 @@ standard_scenarios() {
   echo "vless-ws-down-8 download 8 256 65536"
   echo "vless-grpc-down-8 download 8 256 65536"
   echo "vless-xhttp-down-8 download 8 256 65536"
+  echo "vless-http-down-8 download 8 256 65536"
+  echo "vless-tls-http-down-8 download 8 256 65536"
+  echo "vless-reality-http-down-8 download 8 256 65536"
   echo "vmess-raw-down-8 download 8 256 65536"
   echo "trojan-raw-down-8 download 8 256 65536"
   echo "shadowsocks-raw-down-8 download 8 256 65536"
@@ -2224,6 +2283,10 @@ scenarios() {
       echo "shadowsocks2022-raw-duplex-8 full-duplex 8 128 65536"
       echo "vless-httpupgrade-up-1 upload 1 2048 65536"
       echo "vless-httpupgrade-duplex-8 full-duplex 8 128 65536"
+      echo "vless-http-up-1 upload 1 2048 65536"
+      echo "vless-http-duplex-8 full-duplex 8 128 65536"
+      echo "vless-tls-http-up-1 upload 1 2048 65536"
+      echo "vless-tls-http-duplex-8 full-duplex 8 128 65536"
       echo "vless-grpc-up-1 upload 1 2048 65536"
       echo "vless-grpc-duplex-8 full-duplex 8 128 65536"
       echo "vless-xhttp-up-1 upload 1 2048 65536"
