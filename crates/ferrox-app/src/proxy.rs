@@ -28081,13 +28081,8 @@ fn vless_mux_plain(server: &SocketAddr, vless: &VlessOut) -> Option<MuxUplink> {
         Carrier::Http(settings) => {
             let raw = connection_closer(&uplink);
             let read = uplink.try_clone().ok()?;
-            let (reader, writer) = crate::v2rayhttp::connect_h1(
-                read,
-                uplink,
-                settings,
-                &vless.host,
-                Arc::clone(&raw),
-            );
+            let (reader, writer) =
+                crate::v2rayhttp::connect_h1(read, uplink, settings, &vless.host, Arc::clone(&raw));
             let closer = writer.clone();
             let close: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 closer.close();
