@@ -570,8 +570,9 @@ impl Shared {
     }
 
     fn put_pending(&self, pending: Pending) {
+        let mut held = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        *held = Some(pending);
         self.pending_set.store(true, Ordering::Release);
-        *self.pending.lock().unwrap_or_else(PoisonError::into_inner) = Some(pending);
     }
 
     fn take_pending(&self) -> Option<Pending> {
@@ -580,14 +581,19 @@ impl Shared {
         }
         let mut held = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         let pending = held.take();
-        if pending.is_some() {
-            self.pending_set.store(false, Ordering::Release);
-        }
+        self.pending_set.store(false, Ordering::Release);
         pending
     }
 
     fn has_pending(&self) -> bool {
         self.pending_set.load(Ordering::Acquire)
+    }
+
+    fn pending_queued(&self) -> bool {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
     }
 
     fn pending_len(&self) -> usize {
@@ -841,7 +847,7 @@ impl Session {
             return None;
         }
         let psh = frame_bytes(PSH, id, &address);
-        let sent = if self.shared.has_pending() {
+        let sent = if self.shared.pending_queued() {
             let mut packet = syn;
             packet.extend_from_slice(&psh);
             self.shared.write_packet(&packet)
@@ -4871,14 +4877,10 @@ mod math_order19_pending_cost {
         let new_shared = shared(Some(Arc::clone(&new_out)));
         let mut old_stream = stream_for(&old_shared);
         let mut new_stream = stream_for(&new_shared);
-        assert!(matches!(
-            old_push(&mut old_stream, &data),
-            Push::Took(n) if n == data.len()
-        ));
-        assert!(matches!(
-            LaneWrite::push(&mut new_stream, &data),
-            Push::Took(n) if n == data.len()
-        ));
+        let old_total = old_probe(&mut old_stream, &data, 64);
+        let new_total = fast_probe(&mut new_stream, &data, 64);
+        assert_eq!(old_total, data.len() * 64);
+        assert_eq!(old_total, new_total);
         assert_eq!(
             *old_out.lock().unwrap(),
             *new_out.lock().unwrap(),
@@ -4889,9 +4891,46 @@ mod math_order19_pending_cost {
         let new_shared = shared(None);
         let mut old_stream = stream_for(&old_shared);
         let mut new_stream = stream_for(&new_shared);
-        assert_eq!(
-            old_probe(&mut old_stream, &data, 64),
-            fast_probe(&mut new_stream, &data, 64)
-        );
+        let (old_total, old_counts) =
+            ferrox_core::alloc_count::measure(|| old_probe(&mut old_stream, &data, 64));
+        let (new_total, new_counts) =
+            ferrox_core::alloc_count::measure(|| fast_probe(&mut new_stream, &data, 64));
+        assert_eq!(old_total, new_total);
+        assert_eq!(old_counts, new_counts, "the fast path allocates no more");
+        assert_eq!(new_counts.allocs, 0, "the fast path allocates nothing");
+    }
+
+    #[test]
+    fn the_pending_flag_tracks_the_queue() {
+        let shared = shared(None);
+        assert!(!shared.has_pending());
+        assert!(!shared.pending_queued());
+        shared.queue_pending(vec![1, 2, 3]);
+        assert!(shared.has_pending());
+        assert!(shared.pending_queued());
+        assert_eq!(shared.pending_len(), 3);
+        let pending = shared.take_pending().expect("the packet is queued");
+        assert_eq!(pending.bytes, vec![1, 2, 3]);
+        assert!(!shared.has_pending());
+        assert!(!shared.pending_queued());
+        assert_eq!(shared.pending_len(), 0);
+    }
+
+    #[test]
+    fn the_empty_pending_check_does_not_take_the_queue_lock() {
+        let shared = shared(None);
+        let held = shared
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let probe = Arc::clone(&shared);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let _ = tx.send((probe.has_pending(), probe.pending_len()));
+        });
+        let answer = rx.recv_timeout(std::time::Duration::from_secs(2));
+        drop(held);
+        thread.join().expect("the probe thread finishes");
+        assert_eq!(answer, Ok((false, 0)));
     }
 }
