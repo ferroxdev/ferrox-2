@@ -1390,6 +1390,9 @@ fn run_tunnel_rpc(
             Ok(wire::RegistrationReturn::Exception { message, .. }) => {
                 return Err(format!("register connection: {message}"));
             }
+            Ok(wire::RegistrationReturn::Result { answer_id, .. }) => {
+                return Err(format!("unexpected registration answer {answer_id}"));
+            }
             Err(_) => match wire::decode_rpc_message(&message) {
                 Ok(wire::RpcMessage::Finish(_)) | Ok(wire::RpcMessage::Release(_, _)) => continue,
                 Ok(wire::RpcMessage::Abort(abort)) => return Err(abort.reason),
@@ -2204,7 +2207,7 @@ fn handle_h2_stream(
         return;
     }
     let connection_type = if upgrade == H2_UPGRADE_WEBSOCKET {
-        ferrox_core::cloudflared::ConnectionType::Websocket
+        ferrox_core::cloudflared::ConnectionType::WebSocket
     } else if meta.header(H2_HEADER_TCP_SRC).is_some() {
         ferrox_core::cloudflared::ConnectionType::Tcp
     } else {
@@ -2254,7 +2257,7 @@ fn handle_h2_stream(
         return;
     };
     if service.kind == ServiceKind::Stream || service.kind == ServiceKind::Bastion {
-        if connection_type != ferrox_core::cloudflared::ConnectionType::Websocket {
+        if connection_type != ferrox_core::cloudflared::ConnectionType::WebSocket {
             h2_respond_error(&conn, sid, false);
             out.end();
             return;
@@ -2357,10 +2360,11 @@ pub(crate) fn serve_inbound(
     );
     let stop = stop.cloned();
     let label = label.to_owned();
+    let thread_label = label.clone();
     let spawned = std::thread::Builder::new()
         .name("ferrox-cloudflared".to_owned())
         .spawn(move || {
-            run_service(config, state, out, halted, &label);
+            run_service(config, state, out, halted, &thread_label);
             if let Some(stop) = stop {
                 stop.mark_closed();
             }
@@ -2405,12 +2409,20 @@ fn run_service(
         let out = out.clone();
         let halted = Arc::clone(&halted);
         let edges = edges.clone();
-        let label = label.to_owned();
+        let worker_label = label.to_owned();
         let conn_index = u8::try_from(index).unwrap_or(u8::MAX);
         let worker = std::thread::Builder::new()
             .name(format!("ferrox-cloudflared-{conn_index}"))
             .spawn(move || {
-                supervise_connection(conn_index, &edges, &config, &state, &out, &halted, &label);
+                supervise_connection(
+                    conn_index,
+                    &edges,
+                    &config,
+                    &state,
+                    &out,
+                    &halted,
+                    &worker_label,
+                );
             });
         match worker {
             Ok(worker) => workers.push(worker),

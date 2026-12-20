@@ -50,7 +50,7 @@ fn srv(servers: &[SocketAddr], host: &str) -> Option<(String, u16)> {
     let service = parts.next()?.get(1..)?;
     let proto = parts.next()?.get(1..)?;
     let name = parts.next()?;
-    let rows = srv_rows(servers, service, proto, name);
+    let mut rows = srv_rows(servers, service, proto, name);
     if rows.is_empty() {
         return None;
     }
