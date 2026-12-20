@@ -141,6 +141,23 @@ fn txt(servers: &[SocketAddr], host: &str) -> Option<(String, u16)> {
     None
 }
 
+/// Every TXT record for one name, joined the way Go joins character-strings.
+pub(crate) fn txt_records(name: &str) -> Option<Vec<String>> {
+    let query = if name.ends_with('.') {
+        name.to_owned()
+    } else {
+        format!("{name}.")
+    };
+    let servers = nameservers();
+    let records = query_records(&servers, &query, TXT)?;
+    Some(
+        records
+            .iter()
+            .filter_map(|record| txt_text(record))
+            .collect(),
+    )
+}
+
 /// RFC 2782's weighted pick inside one priority: with every weight zero the
 /// first record is the answer, as Go's shuffle leaves it.
 fn weighted(group: &[&(u16, u16, u16, String)]) -> Option<usize> {

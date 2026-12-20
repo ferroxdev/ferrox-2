@@ -104,6 +104,7 @@ pub(crate) struct InboundConfig {
     pub(crate) post_quantum: bool,
     pub(crate) edge_ip_version: u8,
     pub(crate) datagram_version: DatagramVersion,
+    pub(crate) datagram_version_auto: bool,
     pub(crate) grace_period: Duration,
     pub(crate) region: String,
 }
@@ -245,6 +246,7 @@ impl Service {
 #[derive(Debug, Clone)]
 pub(crate) struct IngressRule {
     pub(crate) hostname: String,
+    pub(crate) punycode_hostname: String,
     pub(crate) path: Option<Regex>,
     pub(crate) service: Service,
 }
@@ -252,9 +254,12 @@ pub(crate) struct IngressRule {
 impl IngressRule {
     pub(crate) fn matches(&self, hostname: &str, path: &str) -> bool {
         let host = strip_port(hostname);
-        let host_match = self.hostname.is_empty()
+        let mut host_match = self.hostname.is_empty()
             || self.hostname == "*"
             || match_ingress_host(&self.hostname, host);
+        if !host_match && !self.punycode_hostname.is_empty() {
+            host_match = match_ingress_host(&self.punycode_hostname, host);
+        }
         host_match
             && self
                 .path
@@ -277,6 +282,7 @@ impl RuntimeConfig {
         Self {
             ingress: vec![IngressRule {
                 hostname: String::new(),
+                punycode_hostname: String::new(),
                 path: None,
                 service: status_service(503, origin),
             }],
@@ -378,8 +384,16 @@ fn compile_ingress(
             )
         };
         let service = parse_service(&rule.service, rule.origin)?;
+        let punycode_hostname = if rule.hostname.is_empty() || rule.hostname == "*" {
+            String::new()
+        } else {
+            ferrox_core::kcp::to_ascii(&rule.hostname)
+                .filter(|ascii| *ascii != rule.hostname)
+                .unwrap_or_default()
+        };
         compiled.push(IngressRule {
             hostname: rule.hostname,
+            punycode_hostname,
             path,
             service,
         });
@@ -952,11 +966,13 @@ pub(crate) fn parse_inbound(inbound: &Json) -> Result<InboundConfig, String> {
             "unsupported edge_ip_version: {edge_ip_version}, expected 0, 4 or 6"
         ));
     }
-    let datagram_version = match field("datagram_version")
+    let datagram_version_raw = field("datagram_version")
         .and_then(Json::as_str)
         .unwrap_or_default()
         .trim()
-    {
+        .to_owned();
+    let datagram_version_auto = datagram_version_raw.is_empty();
+    let datagram_version = match datagram_version_raw.as_str() {
         "" | "v2" => DatagramVersion::V2,
         "v3" => DatagramVersion::V3,
         other => {
@@ -996,6 +1012,7 @@ pub(crate) fn parse_inbound(inbound: &Json) -> Result<InboundConfig, String> {
         post_quantum,
         edge_ip_version,
         datagram_version,
+        datagram_version_auto,
         grace_period,
         region,
     })
@@ -1115,28 +1132,28 @@ impl RuntimeState {
         })
     }
 
-    pub(crate) fn apply_config(&self, version: i32, bytes: &[u8]) -> i32 {
+    pub(crate) fn apply_config(&self, version: i32, bytes: &[u8]) -> (i32, Option<String>) {
         let Ok(mut current) = self.version.lock() else {
-            return -1;
+            return (-1, Some("remote config is locked".to_owned()));
         };
         if version <= *current {
-            return *current;
+            return (*current, None);
         }
         let Ok(text) = std::str::from_utf8(bytes) else {
-            return *current;
+            return (*current, Some("decode remote config".to_owned()));
         };
         let parsed = match RuntimeConfig::from_remote(text) {
             Ok(config) => config,
             Err(error) => {
                 eprintln!("cloudflared remote config: {error}");
-                return *current;
+                return (*current, Some(error));
             }
         };
         if let Ok(mut config) = self.config.lock() {
             *config = parsed;
             *current = version;
         }
-        *current
+        (*current, None)
     }
 
     pub(crate) fn snapshot(&self) -> RuntimeConfig {
@@ -1771,6 +1788,9 @@ impl QuicDatagrams {
             }
             match crate::proxy::cloudflared_udp_recv(&flow.socket, &mut buf) {
                 Ok(read) => {
+                    if self.version == DatagramVersion::V3 && read > 1280 {
+                        continue;
+                    }
                     flow.touch();
                     if read > 0 {
                         self.send_payload(id, &buf[..read]);
@@ -2230,8 +2250,12 @@ fn handle_quic_rpc(
             Err(_) => break,
         };
         if let Ok(Some(call)) = wire::decode_update_configuration_call(&message) {
-            let last = state.apply_config(call.version, &call.config);
-            let reply = wire::encode_update_configuration_return(call.question_id, last, "");
+            let (last, error) = state.apply_config(call.version, &call.config);
+            let reply = wire::encode_update_configuration_return(
+                call.question_id,
+                last,
+                error.as_deref().unwrap_or(""),
+            );
             if io.write_all(&reply).is_err() {
                 break;
             }
@@ -3130,6 +3154,53 @@ fn handle_quic_http_origin(
         copy_to_eof_with(&mut *reader, |data| io.write_all(data).is_ok());
     }
     io.finish();
+}
+
+fn account_enabled(account_tag: &str, percentage: u32) -> bool {
+    if percentage == 0 {
+        return false;
+    }
+    let mut hash = 2_166_136_261u32;
+    for byte in account_tag.bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(16_777_619);
+    }
+    percentage > hash % 100
+}
+
+fn resolve_remote_datagram_version(
+    account_tag: &str,
+    record: &str,
+) -> Result<DatagramVersion, String> {
+    let root = crate::json::parse(record)?;
+    let percentage = match &root {
+        Json::Null => 0,
+        Json::Obj(_) => match root.get("dv3_2") {
+            Some(Json::Null) | None => 0,
+            Some(value) => value.as_u32().ok_or_else(|| "invalid dv3_2".to_owned())?,
+        },
+        _ => return Err("decode feature record".to_owned()),
+    };
+    Ok(if account_enabled(account_tag, percentage) {
+        DatagramVersion::V3
+    } else {
+        DatagramVersion::V2
+    })
+}
+
+fn select_datagram_version(config: &mut InboundConfig, halted: &AtomicBool) {
+    if !config.datagram_version_auto || halted.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(records) = crate::address_port::txt_records("cfd-features.argotunnel.com") else {
+        return;
+    };
+    let Some(record) = records.first() else {
+        return;
+    };
+    if let Ok(version) = resolve_remote_datagram_version(&config.credentials.account_tag, record) {
+        config.datagram_version = version;
+    }
 }
 
 fn default_features(version: DatagramVersion) -> Vec<String> {
@@ -4573,7 +4644,11 @@ fn handle_h2_stream(
     _halted: Arc<AtomicBool>,
     _label: &str,
 ) {
-    if upgrade == H2_UPGRADE_CONFIGURATION {
+    let websocket_upgrade = upgrade == H2_UPGRADE_WEBSOCKET;
+    let tcp_source = meta
+        .header(H2_HEADER_TCP_SRC)
+        .is_some_and(|value| !value.is_empty());
+    if !websocket_upgrade && !tcp_source && upgrade == H2_UPGRADE_CONFIGURATION {
         let mut body = Vec::new();
         let mut reader = reader;
         if reader.read_to_end(&mut body).is_err() {
@@ -4592,21 +4667,45 @@ fn handle_h2_stream(
                 return;
             }
         };
-        let version = parsed.get("version").and_then(Json::as_i64).unwrap_or(-1);
+        if !matches!(parsed, Json::Null | Json::Obj(_)) {
+            h2_respond_error(&conn, sid, false);
+            out.end();
+            return;
+        }
+        let version = match parsed.get("version") {
+            None | Some(Json::Null) => 0,
+            Some(value) => match value.as_i64().and_then(|number| i32::try_from(number).ok()) {
+                Some(version) => version,
+                None => {
+                    h2_respond_error(&conn, sid, false);
+                    out.end();
+                    return;
+                }
+            },
+        };
         let mut config_text = String::new();
         if let Some(value) = parsed.get("config") {
             json_text(value, &mut config_text);
         }
-        let last = state.apply_config(i32::try_from(version).unwrap_or(-1), config_text.as_bytes());
-        let response = format!("{{\"lastAppliedVersion\":{last},\"err\":null}}");
-        h2_respond_plain(&conn, sid, 200);
+        let (last, error) = state.apply_config(version, config_text.as_bytes());
+        let mut response = format!("{{\"lastAppliedVersion\":{last},\"err\":");
+        if let Some(error) = error.as_deref() {
+            crate::json::write_string(error, &mut response);
+        } else {
+            response.push_str("null");
+        }
+        response.push('}');
+        if !conn.respond(sid, &[(":status", "200")]) {
+            out.end();
+            return;
+        }
         h2_write_all(&out, response.as_bytes());
         out.end();
         return;
     }
-    let connection_type = if upgrade == H2_UPGRADE_WEBSOCKET {
+    let connection_type = if websocket_upgrade {
         ferrox_core::cloudflared::ConnectionType::WebSocket
-    } else if meta.header(H2_HEADER_TCP_SRC).is_some() {
+    } else if tcp_source {
         ferrox_core::cloudflared::ConnectionType::Tcp
     } else {
         ferrox_core::cloudflared::ConnectionType::Http
@@ -4647,6 +4746,14 @@ fn handle_h2_stream(
         out.end();
         return;
     };
+    if let Some(length) = meta.header("content-length")
+        && !length.is_empty()
+        && length.trim().parse::<i64>().is_err()
+    {
+        h2_respond_error(&conn, sid, false);
+        out.end();
+        return;
+    }
     if access_denied(&meta, &service.origin_request.access) {
         h2_respond_plain_code(&conn, sid, 403);
         out.end();
@@ -4828,12 +4935,13 @@ pub(crate) fn serve_inbound(
 }
 
 fn run_service(
-    config: InboundConfig,
+    mut config: InboundConfig,
     state: Arc<RuntimeState>,
     out: Outbound,
     halted: Arc<AtomicBool>,
     label: &str,
 ) {
+    select_datagram_version(&mut config, &halted);
     let edges = match discover_edges(&config, &halted) {
         Ok(edges) => edges,
         Err(error) => {
