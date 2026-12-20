@@ -192,7 +192,8 @@ pub fn encode_connect_response(response: &ConnectResponse) -> Vec<u8> {
 }
 
 pub fn decode_connect_request(stream: &[u8]) -> Result<ConnectRequest, Error> {
-    if stream.len() < 16 || stream[..6] != DATA_STREAM_SIGNATURE || stream[6..8] != PROTOCOL_VERSION {
+    if stream.len() < 16 || stream[..6] != DATA_STREAM_SIGNATURE || stream[6..8] != PROTOCOL_VERSION
+    {
         return Err(Error::BadMessage);
     }
     let message = CapnpMessage::parse(&stream[8..])?;
@@ -217,7 +218,8 @@ pub fn decode_connect_request(stream: &[u8]) -> Result<ConnectRequest, Error> {
 }
 
 pub fn decode_connect_response(stream: &[u8]) -> Result<ConnectResponse, Error> {
-    if stream.len() < 16 || stream[..6] != DATA_STREAM_SIGNATURE || stream[6..8] != PROTOCOL_VERSION {
+    if stream.len() < 16 || stream[..6] != DATA_STREAM_SIGNATURE || stream[6..8] != PROTOCOL_VERSION
+    {
         return Err(Error::BadMessage);
     }
     let message = CapnpMessage::parse(&stream[8..])?;
@@ -394,7 +396,10 @@ impl CapnpMessage {
     }
 
     pub fn segment0(&self) -> Result<&[u8], Error> {
-        self.segments.first().map(Vec::as_slice).ok_or(Error::BadMessage)
+        self.segments
+            .first()
+            .map(Vec::as_slice)
+            .ok_or(Error::BadMessage)
     }
 }
 
@@ -413,7 +418,11 @@ pub fn encode_bootstrap(question_id: u32) -> Vec<u8> {
     builder.finish_message()
 }
 
-pub fn encode_register_call(question_id: u32, request: &RegistrationRequest, target: CallTarget) -> Vec<u8> {
+pub fn encode_register_call(
+    question_id: u32,
+    request: &RegistrationRequest,
+    target: CallTarget,
+) -> Vec<u8> {
     let mut builder = Builder::new();
     let root = builder.alloc_struct(1, 1);
     builder.set_root_pointer(root);
@@ -649,7 +658,9 @@ pub fn decode_registration_return(message: &CapnpMessage) -> Result<Registration
             let which = view.u16_at(response.data, 0)?;
             let result = match which {
                 1 => {
-                    let details = view.read_struct(response.ptr(0))?.ok_or(Error::BadPointer)?;
+                    let details = view
+                        .read_struct(response.ptr(0))?
+                        .ok_or(Error::BadPointer)?;
                     let uuid = view.read_data(details.ptr(0))?.ok_or(Error::BadPointer)?;
                     if uuid.len() != 16 {
                         return Err(Error::BadMessage);
@@ -663,7 +674,9 @@ pub fn decode_registration_return(message: &CapnpMessage) -> Result<Registration
                     })
                 }
                 0 => {
-                    let error = view.read_struct(response.ptr(0))?.ok_or(Error::BadPointer)?;
+                    let error = view
+                        .read_struct(response.ptr(0))?
+                        .ok_or(Error::BadPointer)?;
                     RegistrationResult::Error(ConnectionError {
                         cause: view.read_text(error.ptr(0))?.unwrap_or_default(),
                         retry_after: view.u64_at(error.data, 0)? as i64,
@@ -1023,7 +1036,10 @@ impl<'a> MessageView<'a> {
     }
 
     fn u16_at(&self, word: usize, byte: usize) -> Result<u16, Error> {
-        let at = word.checked_mul(8).and_then(|v| v.checked_add(byte)).ok_or(Error::BadPointer)?;
+        let at = word
+            .checked_mul(8)
+            .and_then(|v| v.checked_add(byte))
+            .ok_or(Error::BadPointer)?;
         if at + 2 > self.seg.len() {
             return Err(Error::BadPointer);
         }
@@ -1031,7 +1047,10 @@ impl<'a> MessageView<'a> {
     }
 
     fn u32_at(&self, word: usize, byte: usize) -> Result<u32, Error> {
-        let at = word.checked_mul(8).and_then(|v| v.checked_add(byte)).ok_or(Error::BadPointer)?;
+        let at = word
+            .checked_mul(8)
+            .and_then(|v| v.checked_add(byte))
+            .ok_or(Error::BadPointer)?;
         if at + 4 > self.seg.len() {
             return Err(Error::BadPointer);
         }
@@ -1046,7 +1065,10 @@ impl<'a> MessageView<'a> {
     }
 
     fn bit_at(&self, word: usize, bit: usize) -> Result<bool, Error> {
-        let at = word.checked_mul(8).and_then(|v| v.checked_add(bit / 8)).ok_or(Error::BadPointer)?;
+        let at = word
+            .checked_mul(8)
+            .and_then(|v| v.checked_add(bit / 8))
+            .ok_or(Error::BadPointer)?;
         if at >= self.seg.len() {
             return Err(Error::BadPointer);
         }
