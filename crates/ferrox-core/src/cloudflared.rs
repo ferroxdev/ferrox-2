@@ -196,7 +196,10 @@ pub fn decode_connect_request(stream: &[u8]) -> Result<ConnectRequest, Error> {
     {
         return Err(Error::BadMessage);
     }
-    let message = CapnpMessage::parse(&stream[8..])?;
+    decode_connect_request_message(&CapnpMessage::parse(&stream[8..])?)
+}
+
+fn decode_connect_request_message(message: &CapnpMessage) -> Result<ConnectRequest, Error> {
     let view = MessageView::new(message.segment0()?);
     let root = view.root_struct()?;
     let connection_type = view.u16_at(root.data, 0)?;
@@ -245,25 +248,18 @@ pub fn read_connect_request<R: Read>(reader: &mut R) -> io::Result<ConnectReques
     if kind != StreamType::Data || header[6..8] != PROTOCOL_VERSION {
         return Err(Error::BadMessage.into());
     }
-    let message = CapnpMessage::read(reader)?;
-    let view = MessageView::new(message.segment0()?);
-    let root = view.root_struct()?;
-    let connection_type = view.u16_at(root.data, 0)?;
-    let dest = view.read_text(root.ptr(0))?.unwrap_or_default();
-    let mut metadata = Vec::new();
-    if let Some(list) = view.read_composite(root.ptr(1))? {
-        for index in 0..list.count {
-            let elem = list.elem(index);
-            let key = view.read_text(elem.ptr(0))?.unwrap_or_default();
-            let val = view.read_text(elem.ptr(1))?.unwrap_or_default();
-            metadata.push(Metadata { key, val });
-        }
+    read_connect_request_body(reader)
+}
+
+/// Reads the version and Cap’n Proto body after a data-stream signature has been consumed.
+pub fn read_connect_request_body<R: Read>(reader: &mut R) -> io::Result<ConnectRequest> {
+    let mut version = [0u8; 2];
+    reader.read_exact(&mut version)?;
+    if version != PROTOCOL_VERSION {
+        return Err(Error::BadMessage.into());
     }
-    Ok(ConnectRequest {
-        dest,
-        connection_type,
-        metadata,
-    })
+    let message = CapnpMessage::read(reader)?;
+    decode_connect_request_message(&message).map_err(Into::into)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -54,6 +54,7 @@ const H2_HEADER_RESPONSE_USER: &str = "cf-cloudflared-response-headers";
 const H2_UPGRADE_CONTROL: &str = "control-stream";
 const H2_UPGRADE_WEBSOCKET: &str = "websocket";
 const H2_UPGRADE_CONFIGURATION: &str = "update-configuration";
+const CLOUDFLARE_CA_PEM: &[u8] = include_bytes!("cloudflared_ca.pem");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Credentials {
@@ -1279,6 +1280,753 @@ impl Drop for H2TunnelIo {
     }
 }
 
+struct QuicEdge {
+    conn: Mutex<crate::quic::QuicheConnection>,
+    sock: Arc<crate::quic::Datagram>,
+    local: SocketAddr,
+    halted: Arc<AtomicBool>,
+    closed: AtomicBool,
+}
+
+impl QuicEdge {
+    fn pump(&self, wait: Duration) -> bool {
+        let Ok(mut conn) = self.conn.lock() else {
+            return false;
+        };
+        crate::quic::pump_once(&mut conn, &self.sock, self.local, wait)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
+            || self.conn.lock().map_or(true, |conn| conn.is_closed())
+    }
+
+    fn read_stream(
+        &self,
+        id: u64,
+        buf: &mut [u8],
+        peer_fin: &AtomicBool,
+        halted: &AtomicBool,
+    ) -> std::io::Result<usize> {
+        if buf.is_empty() || peer_fin.load(Ordering::Relaxed) {
+            return Ok(0);
+        }
+        loop {
+            let result = {
+                let Ok(mut conn) = self.conn.lock() else {
+                    return Err(std::io::Error::other("quic connection lock poisoned"));
+                };
+                conn.stream_recv(id, buf)
+            };
+            match result {
+                Ok((n, fin)) => {
+                    if fin {
+                        peer_fin.store(true, Ordering::Relaxed);
+                    }
+                    if n > 0 || fin {
+                        return Ok(n);
+                    }
+                }
+                Err(quiche::Error::Done) => {}
+                Err(quiche::Error::StreamReset(code)) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        format!("quic stream reset: {code}"),
+                    ));
+                }
+                Err(error) => {
+                    return Err(std::io::Error::other(format!(
+                        "quic stream read: {error:?}"
+                    )));
+                }
+            }
+            if halted.load(Ordering::Relaxed) || self.is_closed() {
+                return Ok(0);
+            }
+            let _ = self.pump(Duration::from_millis(5));
+        }
+    }
+
+    fn write_stream(&self, id: u64, data: &[u8], fin: bool) -> bool {
+        if self.closed.load(Ordering::Relaxed) {
+            return false;
+        }
+        let Ok(mut conn) = self.conn.lock() else {
+            return false;
+        };
+        crate::quic::stream_send_all(
+            &mut conn,
+            &self.sock,
+            id,
+            data,
+            fin,
+            Instant::now() + Duration::from_secs(30),
+        )
+    }
+
+    fn shutdown_stream(&self, id: u64) {
+        let Ok(mut conn) = self.conn.lock() else {
+            return;
+        };
+        let _ = conn.stream_shutdown(id, quiche::Shutdown::Write, 0);
+        let _ = conn.stream_shutdown(id, quiche::Shutdown::Read, 0);
+        crate::quic::flush_egress(&mut conn, &self.sock);
+    }
+
+    fn shutdown(&self) {
+        if self.closed.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        if let Ok(mut conn) = self.conn.lock() {
+            let _ = conn.close(false, 0, b"closed");
+            crate::quic::flush_egress(&mut conn, &self.sock);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct QuicTunnelIo {
+    edge: Arc<QuicEdge>,
+    id: u64,
+    peer_fin: Arc<AtomicBool>,
+    halted: Arc<AtomicBool>,
+}
+
+impl QuicTunnelIo {
+    fn new(edge: Arc<QuicEdge>, id: u64, halted: Arc<AtomicBool>) -> Self {
+        Self {
+            edge,
+            id,
+            peer_fin: Arc::new(AtomicBool::new(false)),
+            halted,
+        }
+    }
+
+    fn finish(&mut self) -> bool {
+        self.edge.write_stream(self.id, &[], true)
+    }
+
+    fn close_stream(&mut self) {
+        self.edge.shutdown_stream(self.id);
+    }
+}
+
+impl Read for QuicTunnelIo {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.edge
+            .read_stream(self.id, buf, &self.peer_fin, &self.halted)
+    }
+}
+
+impl Write for QuicTunnelIo {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.edge.write_stream(self.id, buf, false) {
+            Ok(buf.len())
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "quic stream write",
+            ))
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let Ok(mut conn) = self.edge.conn.lock() else {
+            return Err(std::io::Error::other("quic connection lock poisoned"));
+        };
+        crate::quic::flush_egress(&mut conn, &self.edge.sock);
+        Ok(())
+    }
+}
+
+fn write_connect_response(
+    io: &mut QuicTunnelIo,
+    error: Option<&str>,
+    status: Option<u16>,
+    headers: &[(String, String)],
+) -> bool {
+    use ferrox_core::cloudflared as wire;
+    let mut metadata = Vec::new();
+    if let Some(status) = status {
+        metadata.push(wire::Metadata {
+            key: "HttpStatus".to_owned(),
+            val: status.to_string(),
+        });
+        for (name, value) in headers {
+            metadata.push(wire::Metadata {
+                key: format!("HttpHeader:{name}"),
+                val: value.clone(),
+            });
+        }
+    }
+    let payload = wire::encode_connect_response(&wire::ConnectResponse {
+        error: error.unwrap_or_default().to_owned(),
+        metadata,
+    });
+    io.write_all(&payload).is_ok()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_quic_connection(
+    edge: &EdgeAddr,
+    config: &InboundConfig,
+    state: &Arc<RuntimeState>,
+    out: &Outbound,
+    conn_index: u8,
+    halted: &Arc<AtomicBool>,
+    label: &str,
+) -> Result<(), String> {
+    let (socket, peer, local) =
+        crate::quic::udp_to_server_with(&edge.address.ip().to_string(), edge.address.port(), None)
+            .ok_or_else(|| "bind QUIC edge socket".to_owned())?;
+    let sock = Arc::new(crate::quic::Datagram::plain(socket));
+    let roots = (*edge_roots()).to_vec();
+    let mut qconfig =
+        crate::quic::quiche_config_alpn_without_early_data(&roots, None, &[b"argotunnel"])
+            .ok_or_else(|| "build QUIC edge config".to_owned())?;
+    qconfig.set_max_idle_timeout(5_000);
+    qconfig.set_initial_max_streams_bidi(1 << 60);
+    qconfig.set_initial_max_streams_uni(1 << 60);
+    qconfig.enable_dgram(true, 1024, 1024);
+    qconfig.set_max_send_udp_payload_size(if edge.ip_version == 4 { 1232 } else { 1252 });
+    qconfig.set_max_recv_udp_payload_size(crate::quic::MAX_DATAGRAM);
+    let curves = if config.post_quantum {
+        "X25519MLKEM768"
+    } else {
+        "P-256"
+    };
+    qconfig
+        .set_curves_list(curves)
+        .map_err(|error| format!("QUIC edge curves: {error:?}"))?;
+    let mut scid = [0u8; 16];
+    crate::entropy::fill(&mut scid).ok_or_else(|| "QUIC connection id entropy".to_owned())?;
+    let cid = quiche::ConnectionId::from_ref(&scid);
+    let mut conn = quiche::connect_with_buffer_factory::<crate::quic::BytesBufFactory>(
+        Some(QUIC_EDGE_SNI),
+        &cid,
+        local,
+        peer,
+        &mut qconfig,
+    )
+    .map_err(|error| format!("create QUIC edge connection: {error:?}"))?;
+    crate::quic::drive_handshake_by(&mut conn, &sock, local, DEFAULT_EDGE_CONNECT_TIMEOUT)
+        .ok_or_else(|| "QUIC edge handshake".to_owned())?;
+    let edge_conn = Arc::new(QuicEdge {
+        conn: Mutex::new(conn),
+        sock,
+        local,
+        halted: Arc::clone(halted),
+        closed: AtomicBool::new(false),
+    });
+    let driver_edge = Arc::clone(&edge_conn);
+    let driver_state = Arc::clone(state);
+    let driver_config = config.clone();
+    let driver_out = out.clone();
+    let driver_halted = Arc::clone(halted);
+    let driver_label = label.to_owned();
+    let driver = std::thread::Builder::new()
+        .name("ferrox-cloudflared-quic".to_owned())
+        .spawn(move || {
+            run_quic_driver(
+                driver_edge,
+                driver_state,
+                driver_config,
+                driver_out,
+                conn_index,
+                driver_halted,
+                &driver_label,
+            );
+        })
+        .map_err(|error| format!("start QUIC driver: {error}"))?;
+    let control = QuicTunnelIo::new(Arc::clone(&edge_conn), 0, Arc::clone(halted));
+    let result = run_tunnel_rpc(control, config, Arc::clone(state), conn_index, halted);
+    edge_conn.shutdown();
+    let _ = driver.join();
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_quic_driver(
+    edge: Arc<QuicEdge>,
+    state: Arc<RuntimeState>,
+    config: InboundConfig,
+    out: Outbound,
+    conn_index: u8,
+    halted: Arc<AtomicBool>,
+    label: &str,
+) {
+    let mut accepted = std::collections::HashSet::new();
+    while !halted.load(Ordering::Relaxed) && !edge.is_closed() {
+        let _ = edge.pump(Duration::from_millis(10));
+        let readable: Vec<u64> = edge
+            .conn
+            .lock()
+            .map(|conn| conn.readable().collect())
+            .unwrap_or_default();
+        for id in readable {
+            if id % 4 != 1 || !accepted.insert(id) {
+                continue;
+            }
+            let io = QuicTunnelIo::new(Arc::clone(&edge), id, Arc::clone(&halted));
+            let state = Arc::clone(&state);
+            let config = config.clone();
+            let out = out.clone();
+            let halted = Arc::clone(&halted);
+            let label = label.to_owned();
+            let spawned = std::thread::Builder::new()
+                .name(format!("ferrox-cloudflared-q{id}"))
+                .spawn(move || {
+                    handle_quic_incoming_stream(io, state, config, out, conn_index, halted, &label);
+                });
+            if spawned.is_err() {
+                edge.shutdown_stream(id);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_quic_incoming_stream(
+    mut io: QuicTunnelIo,
+    state: Arc<RuntimeState>,
+    config: InboundConfig,
+    out: Outbound,
+    conn_index: u8,
+    halted: Arc<AtomicBool>,
+    label: &str,
+) {
+    use ferrox_core::cloudflared as wire;
+    let mut signature = [0u8; 6];
+    if io.read_exact(&mut signature).is_err() {
+        io.close_stream();
+        return;
+    }
+    match wire::StreamType::from_signature(signature) {
+        Ok(wire::StreamType::Data) => match wire::read_connect_request_body(&mut io) {
+            Ok(request) => {
+                handle_quic_request(io, request, state, config, out, conn_index, halted, label)
+            }
+            Err(error) => {
+                eprintln!("cloudflared inbound in {label}: QUIC connect request: {error}");
+                let _ = write_connect_response(&mut io, Some(&error.to_string()), None, &[]);
+                io.finish();
+            }
+        },
+        Ok(wire::StreamType::Rpc) => {
+            let _ = (conn_index, label);
+            handle_quic_rpc(io, &config, state, &halted);
+        }
+        Err(_) => {
+            io.close_stream();
+        }
+    }
+}
+
+fn handle_quic_rpc(
+    mut io: QuicTunnelIo,
+    config: &InboundConfig,
+    state: &Arc<RuntimeState>,
+    halted: &Arc<AtomicBool>,
+) {
+    use ferrox_core::cloudflared as wire;
+    let _ = config.datagram_version;
+    while !halted.load(Ordering::Relaxed) {
+        let message = match wire::CapnpMessage::read(&mut io) {
+            Ok(message) => message,
+            Err(_) => break,
+        };
+        match wire::decode_rpc_message(&message) {
+            Ok(wire::RpcMessage::Abort(abort)) => {
+                let _ = abort.reason;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let _ = state;
+    io.finish();
+}
+
+fn quic_request_meta(
+    request: &ferrox_core::cloudflared::ConnectRequest,
+) -> Option<(RequestMeta, ParsedUrl)> {
+    let parsed = ParsedUrl::parse(&request.dest)?;
+    let mut method = String::new();
+    let mut host = String::new();
+    let mut headers = Vec::new();
+    for entry in &request.metadata {
+        match entry.key.as_str() {
+            "HttpMethod" => method = entry.val.clone(),
+            "HttpHost" => host = entry.val.clone(),
+            key if key.starts_with("HttpHeader:") => {
+                let name = canonical_header_name(&key["HttpHeader:".len()..]);
+                headers.push((name, entry.val.clone()));
+            }
+            _ => {}
+        }
+    }
+    if method.is_empty() {
+        method = "GET".to_owned();
+    }
+    if host.is_empty() {
+        host = parsed.authority.clone();
+    }
+    let mut path = parsed.path.clone();
+    if let Some(query) = parsed.query() {
+        path.push('?');
+        path.push_str(query);
+    }
+    Some((
+        RequestMeta {
+            method,
+            host,
+            scheme: parsed.scheme.clone(),
+            path,
+            headers,
+        },
+        parsed,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_quic_request(
+    mut io: QuicTunnelIo,
+    request: ferrox_core::cloudflared::ConnectRequest,
+    state: Arc<RuntimeState>,
+    _config: InboundConfig,
+    out: Outbound,
+    _conn_index: u8,
+    _halted: Arc<AtomicBool>,
+    _label: &str,
+) {
+    use ferrox_core::cloudflared as wire;
+    let connection_type = match request.connection_type() {
+        Ok(kind) => kind,
+        Err(error) => {
+            let _ = write_connect_response(&mut io, Some(&error.to_string()), None, &[]);
+            io.finish();
+            return;
+        }
+    };
+    if connection_type == wire::ConnectionType::Tcp {
+        let Some(target) = parse_host_port(&request.dest) else {
+            let _ = write_connect_response(&mut io, Some("invalid TCP destination"), None, &[]);
+            io.finish();
+            return;
+        };
+        let timeout = state.snapshot().warp_connect_timeout;
+        let Some(connect) = crate::proxy::probe_stream(&out, &target, timeout) else {
+            let _ = write_connect_response(&mut io, Some("dial tcp origin"), None, &[]);
+            io.finish();
+            return;
+        };
+        if !write_connect_response(&mut io, None, None, &[]) {
+            io.close_stream();
+            return;
+        }
+        let Ok(writer) = connect.try_clone() else {
+            io.finish();
+            return;
+        };
+        relay_quic_io(
+            io,
+            OriginIo {
+                reader: Box::new(connect),
+                writer: Box::new(writer),
+            },
+        );
+        return;
+    }
+    let Some((meta, parsed)) = quic_request_meta(&request) else {
+        let _ = write_connect_response(&mut io, Some("invalid request URL"), None, &[]);
+        io.finish();
+        return;
+    };
+    let Some(service) = state
+        .snapshot()
+        .resolve(&parsed.host, parsed.path())
+        .cloned()
+    else {
+        let _ = write_connect_response(
+            &mut io,
+            Some("no ingress rule matched request host/path"),
+            None,
+            &[],
+        );
+        io.finish();
+        return;
+    };
+    if service.kind == ServiceKind::Status {
+        let _ = write_connect_response(&mut io, None, Some(service.status_code), &[]);
+        io.finish();
+        return;
+    }
+    let Some(origin_url) = service
+        .build_request_url(&request.dest)
+        .and_then(|url| ParsedUrl::parse(&url))
+    else {
+        let _ = write_connect_response(&mut io, Some("build origin request URL"), None, &[]);
+        io.finish();
+        return;
+    };
+    let is_websocket_request = connection_type == wire::ConnectionType::WebSocket;
+    if service.kind == ServiceKind::Stream
+        || service.kind == ServiceKind::Bastion
+        || service.kind == ServiceKind::SocksProxy
+    {
+        if !is_websocket_request {
+            let _ = write_connect_response(
+                &mut io,
+                Some("stream service requires websocket request type"),
+                None,
+                &[],
+            );
+            io.finish();
+            return;
+        }
+        if service.kind == ServiceKind::Bastion || service.kind == ServiceKind::SocksProxy {
+            let _ = write_connect_response(&mut io, Some("special websocket service"), None, &[]);
+            io.finish();
+            return;
+        }
+        if !service.stream_has_port {
+            let _ = write_connect_response(&mut io, Some("missing port in address"), None, &[]);
+            io.finish();
+            return;
+        }
+        let target = service.destination();
+        let timeout = service.origin_request.connect_timeout;
+        let Some(connect) = crate::proxy::probe_stream(&out, &target, timeout) else {
+            let _ = write_connect_response(&mut io, Some("dial stream origin"), None, &[]);
+            io.finish();
+            return;
+        };
+        let headers = websocket_response_headers(&meta);
+        if !write_connect_response(&mut io, None, Some(101), &headers) {
+            io.close_stream();
+            return;
+        }
+        let Ok(writer) = connect.try_clone() else {
+            io.finish();
+            return;
+        };
+        relay_quic_io(
+            io,
+            OriginIo {
+                reader: Box::new(connect),
+                writer: Box::new(writer),
+            },
+        );
+        return;
+    }
+    handle_quic_http_origin(io, meta, service, origin_url, out, is_websocket_request);
+}
+
+fn relay_quic_io(io: QuicTunnelIo, io_origin: OriginIo) {
+    let mut down_reader = io_origin.reader;
+    let mut up_writer = io_origin.writer;
+    let mut up_reader = io.clone();
+    let upstream = std::thread::spawn(move || {
+        let _ = copy_reader_writer(&mut up_reader, &mut *up_writer);
+    });
+    let mut down_writer = io;
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        let read = match down_reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        if down_writer.write_all(&buf[..read]).is_err() {
+            break;
+        }
+    }
+    down_writer.finish();
+    let _ = upstream.join();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_quic_http_origin(
+    mut io: QuicTunnelIo,
+    meta: RequestMeta,
+    service: Service,
+    origin_url: ParsedUrl,
+    out: Outbound,
+    is_websocket_request: bool,
+) {
+    let origin = service.origin_request.clone();
+    let io_origin = match dial_origin_io(&out, &service, &origin_url, &meta) {
+        Ok(io) => io,
+        Err(error) => {
+            let _ = write_connect_response(&mut io, Some(&error), None, &[]);
+            io.finish();
+            return;
+        }
+    };
+    let mut reader = io_origin.reader;
+    let mut writer = io_origin.writer;
+    let mut host = meta.host.clone();
+    let method = meta.method.as_str();
+    let mut path = origin_url.path.clone();
+    if path.is_empty() {
+        path.push('/');
+    }
+    if let Some(query) = origin_url.query.as_deref() {
+        path.push('?');
+        path.push_str(query);
+    }
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let content_length = meta.header("content-length").map(str::to_owned);
+    let request_chunked = meta
+        .header("transfer-encoding")
+        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
+    let has_body = !is_websocket_request
+        && !content_length
+            .as_deref()
+            .is_some_and(|value| value.trim() == "0");
+    if !origin.http_host_header.is_empty() {
+        headers.push(("X-Forwarded-Host".to_owned(), host.clone()));
+        host = origin.http_host_header.clone();
+    }
+    for (name, value) in &meta.headers {
+        let lower = name.to_ascii_lowercase();
+        if lower == "host"
+            || lower == "connection"
+            || lower == "keep-alive"
+            || lower == "proxy-connection"
+            || lower == "transfer-encoding"
+            || lower == "content-length"
+            || lower == "upgrade"
+            || lower == H2_HEADER_UPGRADE
+            || lower == H2_HEADER_TCP_SRC
+        {
+            continue;
+        }
+        headers.push((name.clone(), value.clone()));
+    }
+    if is_websocket_request {
+        headers.push(("Connection".to_owned(), "Upgrade".to_owned()));
+        headers.push(("Upgrade".to_owned(), "websocket".to_owned()));
+        headers.push(("Sec-Websocket-Version".to_owned(), "13".to_owned()));
+    } else {
+        headers.push(("Connection".to_owned(), "keep-alive".to_owned()));
+    }
+    if !headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+    {
+        headers.push(("User-Agent".to_owned(), String::new()));
+    }
+    if has_body {
+        if let Some(length) = content_length.as_deref() {
+            if length.trim() != "0" {
+                headers.push(("Content-Length".to_owned(), length.to_owned()));
+            }
+        } else if origin.disable_chunked_encoding {
+            headers.push(("Transfer-Encoding".to_owned(), "gzip, deflate".to_owned()));
+        } else {
+            headers.push(("Transfer-Encoding".to_owned(), "chunked".to_owned()));
+        }
+    }
+    let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n");
+    for (name, value) in &headers {
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
+    if writer.write_all(head.as_bytes()).is_err() {
+        let _ = write_connect_response(&mut io, Some("write origin request"), None, &[]);
+        io.finish();
+        return;
+    }
+    if has_body {
+        let sent_ok = if let Some(length) = content_length.as_deref() {
+            copy_length_body_with(&mut io, length.trim().parse::<u64>().unwrap_or(0), |data| {
+                writer.write_all(data).is_ok()
+            })
+        } else if request_chunked || !origin.disable_chunked_encoding {
+            let mut buf = vec![0u8; 16 * 1024];
+            let mut ok = true;
+            loop {
+                match io.read(&mut buf) {
+                    Ok(0) => {
+                        if writer.write_all(b"0\r\n\r\n").is_err() {
+                            ok = false;
+                        }
+                        break;
+                    }
+                    Ok(read) => {
+                        let prefix = format!("{read:x}\r\n");
+                        if writer.write_all(prefix.as_bytes()).is_err()
+                            || writer.write_all(&buf[..read]).is_err()
+                            || writer.write_all(b"\r\n").is_err()
+                        {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            ok
+        } else {
+            true
+        };
+        if !sent_ok {
+            let _ = write_connect_response(&mut io, Some("write origin request body"), None, &[]);
+            io.finish();
+            return;
+        }
+    }
+    let (status, response_headers) = match read_http_response_head(&mut *reader) {
+        Ok(result) => result,
+        Err(error) => {
+            let _ = write_connect_response(&mut io, Some(&error), None, &[]);
+            io.finish();
+            return;
+        }
+    };
+    if is_websocket_request && status == 101 {
+        if !write_connect_response(&mut io, None, Some(status), &response_headers) {
+            io.close_stream();
+            return;
+        }
+        relay_quic_io(io, OriginIo { reader, writer });
+        return;
+    }
+    if !write_connect_response(&mut io, None, Some(status), &response_headers) {
+        io.close_stream();
+        return;
+    }
+    if method.eq_ignore_ascii_case("HEAD")
+        || status == 204
+        || status == 304
+        || (100..200).contains(&status)
+    {
+        io.finish();
+        return;
+    }
+    let chunked = header_value(&response_headers, "transfer-encoding")
+        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
+    if chunked {
+        copy_chunked_body_with(&mut *reader, |data| io.write_all(data).is_ok());
+    } else if let Some(length) = header_value(&response_headers, "content-length")
+        .and_then(|length| length.trim().parse::<u64>().ok())
+    {
+        copy_length_body_with(&mut *reader, length, |data| io.write_all(data).is_ok());
+    } else {
+        copy_to_eof_with(&mut *reader, |data| io.write_all(data).is_ok());
+    }
+    io.finish();
+}
+
 fn default_features(version: DatagramVersion) -> Vec<String> {
     let mut features = vec![
         "serialized_headers".to_owned(),
@@ -1323,8 +2071,8 @@ fn hex_id(id: &[u8; 16]) -> String {
 }
 
 #[allow(clippy::too_many_lines)]
-fn run_tunnel_rpc(
-    mut io: H2TunnelIo,
+fn run_tunnel_rpc<T: Read + Write>(
+    mut io: T,
     config: &InboundConfig,
     state: Arc<RuntimeState>,
     conn_index: u8,
@@ -1606,12 +2354,21 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
+fn edge_roots() -> ferrox_core::tls::Anchors {
+    static ROOTS: std::sync::OnceLock<ferrox_core::tls::Anchors> = std::sync::OnceLock::new();
+    Arc::clone(ROOTS.get_or_init(|| {
+        let mut roots: Vec<Vec<u8>> = (*crate::quic::system_roots()).to_vec();
+        roots.extend(parse_pem_certificates(CLOUDFLARE_CA_PEM));
+        Arc::from(roots)
+    }))
+}
+
 fn origin_tls_config(
     origin: &OriginRequest,
     origin_host: &str,
     request_host: &str,
 ) -> Result<ferrox_core::tls::TlsConfig, String> {
-    let mut roots: Vec<Vec<u8>> = (*crate::quic::system_roots()).to_vec();
+    let mut roots: Vec<Vec<u8>> = (*edge_roots()).to_vec();
     if !origin.ca_pool.is_empty() {
         let bytes = std::fs::read(&origin.ca_pool)
             .map_err(|error| format!("read origin ca pool: {error}"))?;
@@ -1799,6 +2556,10 @@ fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a s
 }
 
 fn copy_chunked_body(reader: &mut dyn Read, out: &H2StreamOut) -> bool {
+    copy_chunked_body_with(reader, |data| h2_write_all(out, data))
+}
+
+fn copy_chunked_body_with(reader: &mut dyn Read, mut write: impl FnMut(&[u8]) -> bool) -> bool {
     let mut line = Vec::new();
     let mut buf = vec![0u8; 16 * 1024];
     loop {
@@ -1822,7 +2583,7 @@ fn copy_chunked_body(reader: &mut dyn Read, out: &H2StreamOut) -> bool {
             match reader.read(&mut buf[..want]) {
                 Ok(0) => return false,
                 Ok(read) => {
-                    if !h2_write_all(out, &buf[..read]) {
+                    if !write(&buf[..read]) {
                         return false;
                     }
                     remaining -= read;
@@ -1838,7 +2599,15 @@ fn copy_chunked_body(reader: &mut dyn Read, out: &H2StreamOut) -> bool {
     }
 }
 
-fn copy_length_body(reader: &mut dyn Read, out: &H2StreamOut, mut remaining: u64) -> bool {
+fn copy_length_body(reader: &mut dyn Read, out: &H2StreamOut, remaining: u64) -> bool {
+    copy_length_body_with(reader, remaining, |data| h2_write_all(out, data))
+}
+
+fn copy_length_body_with(
+    reader: &mut dyn Read,
+    mut remaining: u64,
+    mut write: impl FnMut(&[u8]) -> bool,
+) -> bool {
     let mut buf = vec![0u8; 16 * 1024];
     while remaining > 0 {
         let want = usize::try_from(remaining)
@@ -1847,7 +2616,7 @@ fn copy_length_body(reader: &mut dyn Read, out: &H2StreamOut, mut remaining: u64
         match reader.read(&mut buf[..want]) {
             Ok(0) => return true,
             Ok(read) => {
-                if !h2_write_all(out, &buf[..read]) {
+                if !write(&buf[..read]) {
                     return false;
                 }
                 remaining -= read as u64;
@@ -1860,12 +2629,16 @@ fn copy_length_body(reader: &mut dyn Read, out: &H2StreamOut, mut remaining: u64
 }
 
 fn copy_to_eof(reader: &mut dyn Read, out: &H2StreamOut) -> bool {
+    copy_to_eof_with(reader, |data| h2_write_all(out, data))
+}
+
+fn copy_to_eof_with(reader: &mut dyn Read, mut write: impl FnMut(&[u8]) -> bool) -> bool {
     let mut buf = vec![0u8; 16 * 1024];
     loop {
         match reader.read(&mut buf) {
             Ok(0) => return true,
             Ok(read) => {
-                if !h2_write_all(out, &buf[..read]) {
+                if !write(&buf[..read]) {
                     return false;
                 }
             }
@@ -2471,14 +3244,35 @@ fn supervise_connection(
 ) {
     let mut cursor = usize::from(conn_index) % edges.len().max(1);
     let mut attempt = 0u32;
+    let has_fallback = config.protocol == ProtocolChoice::Auto && !config.post_quantum;
+    let mut use_quic = config.protocol != ProtocolChoice::Http2;
+    let mut consecutive_failures = 0usize;
     while !halted.load(Ordering::Relaxed) {
         let edge = &edges[cursor % edges.len()];
-        let result = match config.protocol {
-            ProtocolChoice::Quic => Err("QUIC transport is not ready".to_owned()),
-            ProtocolChoice::Auto | ProtocolChoice::Http2 => {
-                serve_h2_connection(edge, config, state, out, conn_index, halted, label)
+        let result = if use_quic {
+            let result = serve_quic_connection(edge, config, state, out, conn_index, halted, label);
+            if result.is_ok() {
+                result
+            } else if has_fallback {
+                consecutive_failures += 1;
+                if consecutive_failures >= 5 {
+                    use_quic = false;
+                    eprintln!(
+                        "cloudflared inbound in {label}: switching connection {conn_index} to HTTP/2"
+                    );
+                    serve_h2_connection(edge, config, state, out, conn_index, halted, label)
+                } else {
+                    result
+                }
+            } else {
+                result
             }
+        } else {
+            serve_h2_connection(edge, config, state, out, conn_index, halted, label)
         };
+        if result.is_ok() {
+            consecutive_failures = 0;
+        }
         if halted.load(Ordering::Relaxed) {
             break;
         }
@@ -2514,12 +3308,12 @@ fn serve_h2_connection(
     let curves: std::sync::Arc<[u16]> = if config.post_quantum {
         std::sync::Arc::from(vec![0x11ecu16])
     } else {
-        std::sync::Arc::from(Vec::<u16>::new())
+        std::sync::Arc::from(vec![0x0017u16])
     };
     let tls = ferrox_core::tls::TlsConfig {
         server_name: H2_EDGE_SNI.to_owned(),
         alpn: std::sync::Arc::from(vec![b"h2".to_vec()]),
-        roots: crate::quic::system_roots(),
+        roots: edge_roots(),
         curves,
         ..Default::default()
     };
@@ -2764,6 +3558,18 @@ mod tests {
             parse_inbound(&inbound(&h2)).expect("h2mux").protocol,
             ProtocolChoice::Http2
         );
+        let quic = base.replace("\"token\"", "\"protocol\":\"quic\",\"token\"");
+        assert_eq!(
+            parse_inbound(&inbound(&quic)).expect("quic").protocol,
+            ProtocolChoice::Quic
+        );
+        let pq_quic = base.replace(
+            "\"token\"",
+            "\"protocol\":\"quic\",\"post_quantum\":true,\"token\"",
+        );
+        let parsed = parse_inbound(&inbound(&pq_quic)).expect("quic post quantum");
+        assert_eq!(parsed.protocol, ProtocolChoice::Quic);
+        assert!(parsed.post_quantum);
         let pq = base.replace(
             "\"token\"",
             "\"protocol\":\"http2\",\"post_quantum\":true,\"token\"",
@@ -2849,5 +3655,10 @@ mod tests {
             parse_duration("250ms").expect("duration"),
             Duration::from_millis(250)
         );
+    }
+
+    #[test]
+    fn cloudflare_ca_bundle_has_three_roots() {
+        assert_eq!(parse_pem_certificates(CLOUDFLARE_CA_PEM).len(), 3);
     }
 }
