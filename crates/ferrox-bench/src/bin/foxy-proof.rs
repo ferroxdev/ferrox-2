@@ -670,6 +670,15 @@ fn catalog_country_wide_case() -> Bench {
     )
 }
 
+fn catalog_country_huge_case() -> Bench {
+    let edges = catalog_fixture(256);
+    stateless(
+        20_000,
+        || catalog::pinned(&edges, "us"),
+        |selected| debug_checksum(&selected),
+    )
+}
+
 fn catalog_tier_case() -> Bench {
     let edges = catalog_fixture(12);
     stateless(
@@ -1252,6 +1261,7 @@ fn main() {
         ),
         "catalog_country" => ("catalog_country", 100_000, catalog_country_case()),
         "catalog_country_wide" => ("catalog_country_wide", 100_000, catalog_country_wide_case()),
+        "catalog_country_huge" => ("catalog_country_huge", 20_000, catalog_country_huge_case()),
         "catalog_tier" => ("catalog_tier", 100_000, catalog_tier_case()),
         "catalog_tier_wide" => ("catalog_tier_wide", 100_000, catalog_tier_wide_case()),
         "link_percent_decode" => ("link_percent_decode", 100_000, link_percent_decode_case()),
