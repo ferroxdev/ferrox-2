@@ -5,7 +5,7 @@
 - symbols: tun_spec
 <!-- scope:end -->
 
-Row 189: a tunnel MTU knob from 576 to 9000, with zero meaning the reference's automatic value. The native TUN reads `settings.mtu`; the desktop client emits the knob into the TUN inbound it generates instead of hardcoding 1500; and a named value is clamped into the reference window so a config that names 500 or 65535 still runs at the nearest edge. This page is the knob and its bounds. The TUN data path itself is row 36 (`front-tun`) and the Foxy carrier is `carrier-foxy`.
+Row 114: a tunnel MTU knob from 576 to 9000, with zero meaning the reference's automatic value. The native TUN reads `settings.mtu`; the desktop client emits the knob into the TUN inbound it generates instead of hardcoding 1500; and a named value is clamped into the reference window so a config that names 500 or 65535 still runs at the nearest edge. This page is the knob and its bounds. The TUN data path itself is row 98 (`front-tun`) and the Foxy carrier is `carrier-foxy`.
 
 ## The knob
 
@@ -37,7 +37,7 @@ graph TD
 - **A hardcoded 1500 in both client builders.** The xray and sing-box TUN objects read one `tun_mtu` helper; the value is decoded once per document instead of being restated in each builder.
 - **A refusal where the reference clamps.** `--vpn-mtu` still refuses an out-of-range flag at parse time, but a hand-written config naming 500 or 65535 is clamped by the engine, so a hand-written and a generated config land on the same value.
 
-What is **not** removed: the Foxy CONNECT-IP lane still has no path-MTU discovery of its own — it sends the packets the local TUN hands it and relies on the TUN's ICMP Packet Too Big path (row 36) to narrow the segment; the reference's host-interface MTU detection is not ported, so `tun_mtu = 0` means 1500 rather than the current link's MTU; and the Android `VpnService` builder is a separate surface under row 193. The named-MTU clamp is checked by the unit test below; the automatic-link value has no checker and stays prose.
+What is **not** removed: the Foxy CONNECT-IP lane still has no path-MTU discovery of its own — it sends the packets the local TUN hands it and relies on the TUN's ICMP Packet Too Big path (row 98) to narrow the segment; the reference's host-interface MTU detection is not ported, so `tun_mtu = 0` means 1500 rather than the current link's MTU; and the Android `VpnService` builder is a separate surface under row 115. The named-MTU clamp is checked by the unit test below; the automatic-link value has no checker and stays prose.
 
 ## Time
 

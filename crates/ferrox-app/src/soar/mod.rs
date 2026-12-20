@@ -1,4 +1,4 @@
-//! Soar v1: TCP over a DNS tunnel (Lantern). Row 111.
+//! Soar v1: TCP over a DNS tunnel (Lantern). Row 119.
 #![allow(
     dead_code,
     clippy::pedantic,

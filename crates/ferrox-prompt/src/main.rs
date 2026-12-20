@@ -62,7 +62,7 @@ EXAMPLES
     ferrox-prompt issue 661
     ferrox-prompt render 5 --addon isa-matrix
     ferrox-prompt render 1 --row A13
-    ferrox-prompt render 2 --row 111
+    ferrox-prompt render 2 --row 119
     ferrox-prompt next --row quic
     ferrox-prompt rows --row quic
     ferrox-prompt set-status 5 doing

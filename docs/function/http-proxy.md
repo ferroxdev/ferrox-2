@@ -1,6 +1,6 @@
 # HTTP proxy, both roles
 
-Row 26: the `http`/`mixed` inbound answers a client (front), and the `http` outbound tunnels through an upstream proxy (hop). Both roles speak the same one-line grammar — a `CONNECT authority HTTP/1.1` to open a tunnel, an absolute-URI or origin-form head to forward a plain request — and both now pay for it in the caller's own buffer: the front's grant is one static byte string, the hop's CONNECT request is built with zero staging allocations, and a head that is already origin-form reaches the uplink where it landed.
+Row 29: the `http`/`mixed` inbound answers a client (front), and the `http` outbound tunnels through an upstream proxy (hop). Both roles speak the same one-line grammar — a `CONNECT authority HTTP/1.1` to open a tunnel, an absolute-URI or origin-form head to forward a plain request — and both now pay for it in the caller's own buffer: the front's grant is one static byte string, the hop's CONNECT request is built with zero staging allocations, and a head that is already origin-form reaches the uplink where it landed.
 
 A forwarded request's head is walked twice before it leaves — the credential's line dropped, the `Connection` value read, and every field offered to the routing rules — and each walk used to compare one octet at a time. Every line end, every field-name colon and the request line's own scans are now one `ferrox_core::foxy::octet_in` call, which weighs eight octets a step and names the first hit without looking back.
 

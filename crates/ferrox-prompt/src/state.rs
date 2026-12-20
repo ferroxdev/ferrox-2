@@ -717,21 +717,12 @@ mod tests {
         // Some rows done, some not: a reader finding only one class has mis-parsed a column.
         assert!(rows.iter().any(|row| row.implemented));
         assert!(rows.iter().any(|row| !row.implemented));
-        // G and H are prose lists with no `| # |` matrix, so they contribute no rows by design.
-        for letter in [
-            'A', 'B', 'C', 'D', 'E', 'F', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S',
-            'T', 'U',
-        ] {
+        for letter in ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J'] {
             assert!(
                 rows.iter().any(|row| row.section == letter),
                 "section {letter} not read"
             );
         }
-        assert!(
-            !rows
-                .iter()
-                .any(|row| row.section == 'G' || row.section == 'H')
-        );
     }
 
     #[test]
@@ -826,7 +817,7 @@ mod tests {
         let quic = rows
             .iter()
             .find(|row| row.method == "VLESS over QUIC")
-            .expect("row A13 is in the matrix");
+            .expect("the VLESS over QUIC row is in the matrix");
         let refs = references_for(&pins, &quic.text).to_ascii_lowercase();
         assert!(refs.contains("quiche"), "{refs}");
         assert!(refs.contains("xray-core"), "core set always rides: {refs}");
@@ -893,8 +884,8 @@ mod tests {
         let rows = methods_from_text(include_str!("../../../docs/matrix.md"));
         let row = rows
             .iter()
-            .find(|row| row.section == 'D' && row.index == "111")
-            .expect("row D111");
+            .find(|row| row.section == 'D' && row.index == "119")
+            .expect("row D119");
         assert!(row.implemented, "{}", row.state);
         assert_eq!(row.gap, Gap::Shipped);
     }

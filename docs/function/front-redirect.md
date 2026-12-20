@@ -1,6 +1,6 @@
 # redirect + tproxy transparent inbounds
 
-Matrix row 145 of table A: sing-box's `redirect` and `tproxy` inbounds, plus the redirect outbound. Both inbounds are the kernel's original-destination spellings, already behind `dokodemo-door`'s `followRedirect`; this slice gives them their own protocol names, their own network defaults, and the outbound spelling. The kernel lookups, the transparent udp door and the reply socket are the ones [`front-dokodemo`](front-dokodemo.md) carries; this page names what the dedicated spelling adds.
+Matrix row 42 of table A: sing-box's `redirect` and `tproxy` inbounds, plus the redirect outbound. Both inbounds are the kernel's original-destination spellings, already behind `dokodemo-door`'s `followRedirect`; this slice gives them their own protocol names, their own network defaults, and the outbound spelling. The kernel lookups, the transparent udp door and the reply socket are the ones [`front-dokodemo`](front-dokodemo.md) carries; this page names what the dedicated spelling adds.
 
 ## What the inbounds do
 
