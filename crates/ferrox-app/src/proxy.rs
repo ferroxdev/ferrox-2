@@ -53316,8 +53316,8 @@ fn foxy_candidates(
     let named_edge = (!named.is_empty()).then(|| ferrox_core::foxy::Candidate {
         host: std::sync::Arc::from(named),
         port: link.port(),
-        country: country.to_owned(),
-        city: city.to_owned(),
+        country: country.into(),
+        city: city.into(),
     });
     let configured_edges = foxy_edges(outbound, country, city);
     if let Some(edge) = named_edge {
@@ -53581,8 +53581,8 @@ fn foxy_edges(outbound: &Json, country: &str, city: &str) -> Vec<ferrox_core::fo
             Some(ferrox_core::foxy::Candidate {
                 host,
                 port,
-                country: code.to_owned(),
-                city: name.to_owned(),
+                country: code.into(),
+                city: name.into(),
             })
         })
         .collect()
@@ -76842,8 +76842,8 @@ mod tests {
         foxy.ladder = vec![ferrox_core::foxy::Candidate {
             host: std::sync::Arc::from("edge.example"),
             port: 443,
-            country: "US".to_owned(),
-            city: String::new(),
+            country: "US".into(),
+            city: "".into(),
         }];
         foxy
     }
@@ -94371,8 +94371,8 @@ mod tests {
             ladder: vec![ferrox_core::foxy::Candidate {
                 host: std::sync::Arc::from("carrier.test"),
                 port: edge.port(),
-                country: "US".to_owned(),
-                city: String::new(),
+                country: "US".into(),
+                city: "".into(),
             }],
             stored: None,
             unauthenticated: std::sync::Arc::new(AtomicBool::new(false)),
@@ -94474,8 +94474,8 @@ mod tests {
             ladder: vec![ferrox_core::foxy::Candidate {
                 host: std::sync::Arc::from("carrier.test"),
                 port: edge.port(),
-                country: "US".to_owned(),
-                city: String::new(),
+                country: "US".into(),
+                city: "".into(),
             }],
             stored: None,
             unauthenticated: std::sync::Arc::new(AtomicBool::new(false)),
@@ -102701,8 +102701,8 @@ mod foxy_ping_tests {
         Candidate {
             host: std::sync::Arc::from("us.m1.example"),
             port: 2499,
-            country: "US".to_owned(),
-            city: "SFO".to_owned(),
+            country: "US".into(),
+            city: "SFO".into(),
         }
     }
 
@@ -102723,8 +102723,8 @@ mod foxy_ping_tests {
     fn a_row_escapes_the_text_fields() {
         let mut edge = edge();
         edge.host = std::sync::Arc::from("a\"b\\c\n");
-        edge.city = "A\"B\\C\n".to_owned();
-        edge.country = "U\"S\n".to_owned();
+        edge.city = "A\"B\\C\n".into();
+        edge.country = "U\"S\n".into();
         let pinged = json::parse(&foxy_edge_row(&edge, Some(7))).expect("valid pinged JSON");
         assert_eq!(pinged.get("host").and_then(Json::as_str), Some("a\"b\\c\n"));
         assert_eq!(pinged.get("port").and_then(Json::as_u32), Some(2499));

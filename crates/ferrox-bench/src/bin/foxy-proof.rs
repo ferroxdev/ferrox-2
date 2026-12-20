@@ -580,6 +580,46 @@ fn token_body_case() -> Bench {
     )
 }
 
+fn code_body_case() -> Bench {
+    stateless(
+        100_000,
+        || account::code_body("123456"),
+        |bytes| bytes_checksum(&bytes),
+    )
+}
+
+fn body_escape_case() -> Bench {
+    stateless(
+        100_000,
+        || account::body(&[("k", "a\"b\\c\nd"), ("e", "")]),
+        |bytes| bytes_checksum(&bytes),
+    )
+}
+
+fn body_unicode_case() -> Bench {
+    stateless(
+        100_000,
+        || account::body(&[("email", "ï@example.com")]),
+        |bytes| bytes_checksum(&bytes),
+    )
+}
+
+fn token_body_short_case() -> Bench {
+    stateless(
+        100_000,
+        || account::token_body("fxa-credentials", None),
+        |bytes| bytes_checksum(&bytes),
+    )
+}
+
+fn login_body_escape_case() -> Bench {
+    stateless(
+        100_000,
+        || account::login_body("u\"s\\er\n@example.test", "p\"w\\d", Some("email")),
+        |bytes| bytes_checksum(&bytes),
+    )
+}
+
 fn escape_json_case(value: &str, iters: u64) -> Bench {
     stateless(
         iters,
@@ -600,20 +640,20 @@ fn escape_json_into_case(value: &str, iters: u64) -> Bench {
     )
 }
 
-fn catalog_fixture() -> Vec<Candidate> {
+fn catalog_fixture(count: u32) -> Vec<Candidate> {
     use std::sync::Arc;
-    (0..12u32)
+    (0..count)
         .map(|index| Candidate {
             host: Arc::from(format!("edge-{index:02}.example.test")),
             port: 443,
-            country: "US".to_owned(),
-            city: if index % 2 == 0 { "nyc" } else { "sf" }.to_owned(),
+            country: "US".into(),
+            city: (if index % 2 == 0 { "nyc" } else { "sf" }).into(),
         })
         .collect()
 }
 
 fn catalog_country_case() -> Bench {
-    let edges = catalog_fixture();
+    let edges = catalog_fixture(12);
     stateless(
         100_000,
         || catalog::pinned(&edges, "us"),
@@ -621,10 +661,46 @@ fn catalog_country_case() -> Bench {
     )
 }
 
-fn catalog_tier_case() -> Bench {
-    let edges = catalog_fixture();
+fn catalog_country_wide_case() -> Bench {
+    let edges = catalog_fixture(96);
     stateless(
         100_000,
+        || catalog::pinned(&edges, "us"),
+        |selected| debug_checksum(&selected),
+    )
+}
+
+fn catalog_country_huge_case() -> Bench {
+    let edges = catalog_fixture(256);
+    stateless(
+        20_000,
+        || catalog::pinned(&edges, "us"),
+        |selected| debug_checksum(&selected),
+    )
+}
+
+fn catalog_tier_case() -> Bench {
+    let edges = catalog_fixture(12);
+    stateless(
+        100_000,
+        || catalog::tier(&edges, "us", "nyc", 8),
+        |selected| debug_checksum(&selected),
+    )
+}
+
+fn catalog_tier_wide_case() -> Bench {
+    let edges = catalog_fixture(96);
+    stateless(
+        100_000,
+        || catalog::tier(&edges, "us", "nyc", 8),
+        |selected| debug_checksum(&selected),
+    )
+}
+
+fn catalog_tier_huge_case() -> Bench {
+    let edges = catalog_fixture(256);
+    stateless(
+        20_000,
         || catalog::tier(&edges, "us", "nyc", 8),
         |selected| debug_checksum(&selected),
     )
@@ -642,6 +718,226 @@ fn link_percent_decode_case() -> Bench {
         100_000,
         || link::FoxyLink::parse(&link).expect("valid foxy link"),
         |parsed| debug_checksum(&parsed),
+    )
+}
+
+fn link_parse_plain_case() -> Bench {
+    let link = "foxy://edge.example/path?key=value&other=plain";
+    stateless(
+        100_000,
+        || link::FoxyLink::parse(link).expect("valid foxy link"),
+        |parsed| debug_checksum(&parsed),
+    )
+}
+
+fn link_parse_long_case() -> Bench {
+    let authority = format!("{}.edge.example", "a".repeat(512));
+    let value = "b".repeat(1024);
+    let link = format!("foxy://{authority}/{}?key={value}", "c".repeat(512));
+    stateless(
+        50_000,
+        || link::FoxyLink::parse(&link).expect("valid foxy link"),
+        |parsed| debug_checksum(&parsed),
+    )
+}
+
+fn link_parse_authority_only_case() -> Bench {
+    let link = "foxy://edge.example/path";
+    stateless(
+        100_000,
+        || link::FoxyLink::parse(link).expect("valid foxy link"),
+        |parsed| debug_checksum(&parsed),
+    )
+}
+
+fn link_parse_name_only_case() -> Bench {
+    let link = "foxy://edge.example/path#home%20name";
+    stateless(
+        100_000,
+        || link::FoxyLink::parse(link).expect("valid foxy link"),
+        |parsed| debug_checksum(&parsed),
+    )
+}
+
+fn link_parse_authority_and_name_case() -> Bench {
+    let link = "foxy://%65dge.example/path#home%20name";
+    stateless(
+        100_000,
+        || link::FoxyLink::parse(link).expect("valid foxy link"),
+        |parsed| debug_checksum(&parsed),
+    )
+}
+
+fn link_parse_plain_params_case() -> Bench {
+    let query = (0..32)
+        .map(|index| format!("key{index:02}=value{index:02}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    let link = format!("foxy://edge.example/path?{query}");
+    stateless(
+        50_000,
+        || link::FoxyLink::parse(&link).expect("valid foxy link"),
+        |parsed| debug_checksum(&parsed),
+    )
+}
+
+fn link_parse_unicode_case() -> Bench {
+    let link = "foxy://%65dge.example/%E2%82%AC%20path?q=%E2%82%AC%20value#%C3%A9";
+    stateless(
+        100_000,
+        || link::FoxyLink::parse(link).expect("valid foxy link"),
+        |parsed| debug_checksum(&parsed),
+    )
+}
+
+fn link_parse_many_params_case() -> Bench {
+    let query = (0..64)
+        .map(|index| format!("key{index:02}=value%20{index:02}%2F%0Aline%25"))
+        .collect::<Vec<_>>()
+        .join("&");
+    let link = format!("foxy://edge.example/path?{query}");
+    stateless(
+        50_000,
+        || link::FoxyLink::parse(&link).expect("valid foxy link"),
+        |parsed| debug_checksum(&parsed),
+    )
+}
+
+fn link_parse_authority_escapes_case() -> Bench {
+    let link = "foxy://%61%75%74%68%6f%72%69%74%79%2e%65%78%61%6d%70%6c%65/path?k=v";
+    stateless(
+        100_000,
+        || link::FoxyLink::parse(link).expect("valid foxy link"),
+        |parsed| debug_checksum(&parsed),
+    )
+}
+
+fn link_parse_fragment_escapes_case() -> Bench {
+    let link = "foxy://edge.example/path?k=v#%6e%61%6d%65%20%68%65%72%65%2f%25";
+    stateless(
+        100_000,
+        || link::FoxyLink::parse(link).expect("valid foxy link"),
+        |parsed| debug_checksum(&parsed),
+    )
+}
+
+fn login_body_short_case() -> Bench {
+    stateless(
+        100_000,
+        || account::login_body("u@e.test", "pw", Some("email")),
+        |bytes| bytes_checksum(&bytes),
+    )
+}
+
+fn login_body_no_method_case() -> Bench {
+    stateless(
+        100_000,
+        || account::login_body("u@e.test", "pw", None),
+        |bytes| bytes_checksum(&bytes),
+    )
+}
+
+fn login_body_long_case() -> Bench {
+    let email = format!("{}@example.test", "a".repeat(512));
+    let password = "b".repeat(512);
+    stateless(
+        50_000,
+        || account::login_body(&email, &password, Some("email")),
+        |bytes| bytes_checksum(&bytes),
+    )
+}
+
+fn login_body_unicode_case() -> Bench {
+    stateless(
+        100_000,
+        || account::login_body("usér@example.test", "pässwörd", Some("email")),
+        |bytes| bytes_checksum(&bytes),
+    )
+}
+
+fn token_body_long_case() -> Bench {
+    let grant = "fxa-credentials";
+    let refresh = "r".repeat(1024);
+    stateless(
+        50_000,
+        || account::token_body(grant, Some(&refresh)),
+        |bytes| bytes_checksum(&bytes),
+    )
+}
+
+fn hawk_normalised_ascii_case() -> Bench {
+    let body = vec![b'b'; 128];
+    stateless(
+        100_000,
+        || {
+            account::hawk_normalised(
+                "get",
+                "/api/v1/token/refresh",
+                "vpn.mozilla.org",
+                443,
+                &body,
+                u64::MAX,
+                "nonce-0123456789",
+            )
+        },
+        |text| bytes_checksum(text.as_bytes()),
+    )
+}
+
+fn hawk_normalised_unicode_case() -> Bench {
+    let body = vec![b'b'; 256];
+    stateless(
+        100_000,
+        || {
+            account::hawk_normalised(
+                "post",
+                "/api/v1/tökén/refrésh",
+                "vpn.mozilla.org",
+                443,
+                &body,
+                u64::MAX,
+                "nonce-0123456789",
+            )
+        },
+        |text| bytes_checksum(text.as_bytes()),
+    )
+}
+
+fn signed_header_short_case() -> Bench {
+    let body = vec![b'b'; 128];
+    let signed = account::Signed {
+        method: "get",
+        path: "/api/v1/token/refresh",
+        host: "vpn.mozilla.org",
+        port: 443,
+        body: &body,
+        timestamp: u64::MAX,
+        nonce: "nonce-0123456789",
+    };
+    let key = [0x5au8; 32];
+    stateless(
+        100_000,
+        || signed.header("token-id-0123456789abcdef0123456789", &key),
+        |text| bytes_checksum(text.as_bytes()),
+    )
+}
+
+fn signed_header_long_case() -> Bench {
+    let body = vec![b'b'; 8192];
+    let signed = account::Signed {
+        method: "post",
+        path: "/api/v1/token/refresh/with/a/longer/path/that/keeps/going/for/a/while",
+        host: "vpn.mozilla.org",
+        port: 443,
+        body: &body,
+        timestamp: u64::MAX,
+        nonce: "nonce-0123456789abcdef0123456789abcdef",
+    };
+    let key = [0x5au8; 32];
+    stateless(
+        50_000,
+        || signed.header("token-id-0123456789abcdef0123456789", &key),
+        |text| bytes_checksum(text.as_bytes()),
     )
 }
 
@@ -973,9 +1269,69 @@ fn main() {
             health_timeout_repeat_case(),
         ),
         "catalog_country" => ("catalog_country", 100_000, catalog_country_case()),
+        "catalog_country_wide" => ("catalog_country_wide", 100_000, catalog_country_wide_case()),
+        "catalog_country_huge" => ("catalog_country_huge", 20_000, catalog_country_huge_case()),
         "catalog_tier" => ("catalog_tier", 100_000, catalog_tier_case()),
+        "catalog_tier_wide" => ("catalog_tier_wide", 100_000, catalog_tier_wide_case()),
+        "catalog_tier_huge" => ("catalog_tier_huge", 20_000, catalog_tier_huge_case()),
         "link_percent_decode" => ("link_percent_decode", 100_000, link_percent_decode_case()),
         "spki_pin" => ("spki_pin", 100_000, spki_pin_case()),
+        "link_parse_plain" => ("link_parse_plain", 100_000, link_parse_plain_case()),
+        "link_parse_long" => ("link_parse_long", 50_000, link_parse_long_case()),
+        "link_parse_unicode" => ("link_parse_unicode", 100_000, link_parse_unicode_case()),
+        "link_parse_many_params" => (
+            "link_parse_many_params",
+            50_000,
+            link_parse_many_params_case(),
+        ),
+        "link_parse_authority_escapes" => (
+            "link_parse_authority_escapes",
+            100_000,
+            link_parse_authority_escapes_case(),
+        ),
+        "link_parse_fragment_escapes" => (
+            "link_parse_fragment_escapes",
+            100_000,
+            link_parse_fragment_escapes_case(),
+        ),
+        "code_body" => ("code_body", 100_000, code_body_case()),
+        "body_escape" => ("body_escape", 100_000, body_escape_case()),
+        "body_unicode" => ("body_unicode", 100_000, body_unicode_case()),
+        "token_body_short" => ("token_body_short", 100_000, token_body_short_case()),
+        "login_body_escape" => ("login_body_escape", 100_000, login_body_escape_case()),
+        "link_parse_authority_only" => (
+            "link_parse_authority_only",
+            100_000,
+            link_parse_authority_only_case(),
+        ),
+        "link_parse_name_only" => ("link_parse_name_only", 100_000, link_parse_name_only_case()),
+        "link_parse_authority_and_name" => (
+            "link_parse_authority_and_name",
+            100_000,
+            link_parse_authority_and_name_case(),
+        ),
+        "link_parse_plain_params" => (
+            "link_parse_plain_params",
+            50_000,
+            link_parse_plain_params_case(),
+        ),
+        "login_body_short" => ("login_body_short", 100_000, login_body_short_case()),
+        "login_body_no_method" => ("login_body_no_method", 100_000, login_body_no_method_case()),
+        "login_body_long" => ("login_body_long", 50_000, login_body_long_case()),
+        "login_body_unicode" => ("login_body_unicode", 100_000, login_body_unicode_case()),
+        "token_body_long" => ("token_body_long", 50_000, token_body_long_case()),
+        "hawk_normalised_ascii" => (
+            "hawk_normalised_ascii",
+            100_000,
+            hawk_normalised_ascii_case(),
+        ),
+        "hawk_normalised_unicode" => (
+            "hawk_normalised_unicode",
+            100_000,
+            hawk_normalised_unicode_case(),
+        ),
+        "signed_header_short" => ("signed_header_short", 100_000, signed_header_short_case()),
+        "signed_header_long" => ("signed_header_long", 50_000, signed_header_long_case()),
         "connect_ip_h2" => ("connect_ip_h2", 50_000, connect_ip_h2()),
         "connect_ip_qpack" => ("connect_ip_qpack", 50_000, connect_ip_qpack()),
         "connect_ip_qpack_named" => ("connect_ip_qpack_named", 20_000, connect_ip_qpack_named()),

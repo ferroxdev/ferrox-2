@@ -26,11 +26,25 @@ fn encode_group(word: u32) -> u32 {
 /// [`encode_parts_into`] is the other route to these bytes and the one that writes where the caller already has a window; `the_window_coder_matches_the_alphabet_at_every_length` holds the two byte-identical, which is why this shape survives instead of delegating and paying a fill plus a UTF-8 walk per call.
 #[must_use]
 pub fn encode(bytes: &[u8]) -> String {
+    let len = encoded_len(bytes.len());
+    let mut out = Vec::<u8>::with_capacity(len);
+    let ptr = out.as_mut_ptr();
+    // SAFETY: the vector has exactly `len` writable bytes and `encode_raw` fills all of them.
+    unsafe {
+        encode_raw(bytes, ptr);
+        out.set_len(len);
+        String::from_utf8_unchecked(out)
+    }
+}
+
+/// Writes the exact coded output into `ptr`.
+///
+/// # Safety
+/// `ptr` must be valid for writes of `encoded_len(bytes.len())` bytes.
+unsafe fn encode_raw(bytes: &[u8], ptr: *mut u8) {
     #[cfg(target_arch = "x86_64")]
     if bytes.len() == 12 {
-        let mut out = Vec::<u8>::with_capacity(16);
-        let ptr = out.as_mut_ptr();
-        // SAFETY: the two loads stay inside twelve bytes, the two stores fill the sixteen reserved bytes with alphabet octets, and the early return skips the generic walk.
+        // SAFETY: the two loads stay inside twelve bytes and the two stores fill the sixteen bytes the caller provided.
         unsafe {
             let low = bytes.as_ptr().cast::<u64>().read_unaligned();
             let high = bytes.as_ptr().add(8).cast::<u32>().read_unaligned();
@@ -43,14 +57,9 @@ pub fn encode(bytes: &[u8]) -> String {
             ptr.add(8)
                 .cast::<u64>()
                 .write_unaligned(u64::from(encode_group(g2)) | (u64::from(encode_group(g3)) << 32));
-            out.set_len(16);
-            return String::from_utf8_unchecked(out);
+            return;
         }
     }
-    let len = encoded_len(bytes.len());
-    let mut out = Vec::<u8>::with_capacity(len);
-    // The buffer is opened to the exact coded length and every byte of it is written below, so the four alphabet octets of a group are four stores and one cursor add rather than four capacity checks and a length reload each.
-    let ptr = out.as_mut_ptr();
     let (whole, rest) = bytes.as_chunks::<3>();
     #[cfg(not(target_arch = "aarch64"))]
     let mut at = 0usize;
@@ -82,7 +91,7 @@ pub fn encode(bytes: &[u8]) -> String {
         let word = (u32::from(*a) << 16) | (u32::from(*b) << 8) | u32::from(*c);
         let first = ENC12[((word >> 12) & 0xfff) as usize];
         let second = ENC12[(word & 0xfff) as usize];
-        // SAFETY: `at + 4 <= len` for every whole group, and the four bytes written are alphabet octets, so the `String` below is valid UTF-8.
+        // SAFETY: `at + 4 <= len` for every whole group.
         unsafe {
             ptr.add(at).cast::<u16>().write_unaligned(first);
             ptr.add(at + 2).cast::<u16>().write_unaligned(second);
@@ -109,18 +118,31 @@ pub fn encode(bytes: &[u8]) -> String {
         }
         at += 4;
     }
-    debug_assert_eq!(at, len, "the alphabet fills the capacity it reserved");
-    // SAFETY: the whole buffer was initialized above with alphabet octets or padding.
-    unsafe {
-        out.set_len(len);
-        String::from_utf8_unchecked(out)
-    }
+    debug_assert_eq!(
+        at,
+        encoded_len(bytes.len()),
+        "the alphabet fills the exact coded length"
+    );
 }
 
 /// The coded length of `bytes`, saturated: a length no `usize` buffer could hold is `usize::MAX`, so the caller's window check refuses it instead of wrapping short.
 #[must_use]
 pub const fn encoded_len(bytes: usize) -> usize {
     bytes.div_ceil(3).saturating_mul(4)
+}
+
+/// Coded length of one run, written straight into the caller's window without a temporary buffer.
+///
+/// # Errors
+/// [`std::io::ErrorKind::InvalidInput`] when `out` is shorter than the exact coded length.
+pub(crate) fn encode_into(bytes: &[u8], out: &mut [u8]) -> std::io::Result<usize> {
+    let len = encoded_len(bytes.len());
+    let out = out
+        .get_mut(..len)
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    // SAFETY: `out` is exactly `len` writable bytes.
+    unsafe { encode_raw(bytes, out.as_mut_ptr()) };
+    Ok(len)
 }
 
 /// The coded text of several runs put end to end, written straight into the caller's buffer: the concatenation is never a buffer of its own, so a credential costs one pass over its bytes instead of a staging copy and a coder pass.

@@ -2065,7 +2065,7 @@ fn login_on(
             "POST",
             "/account/login",
             &[("Content-Type", JSON_ACCEPT)],
-            &body,
+            body.as_slice(),
         )?;
         if errno(&reply) == Some(107) && method.is_none() {
             continue;
@@ -2124,7 +2124,7 @@ pub(crate) fn token(
                             path: &endpoint.url(path),
                             host: &endpoint.origin(),
                             port: endpoint.port,
-                            body: &body,
+                            body: body.as_slice(),
                             timestamp,
                             nonce: &nonce,
                         }
@@ -2137,15 +2137,21 @@ pub(crate) fn token(
             if let Some(authorization) = authorization.as_deref() {
                 headers.push(("Authorization", authorization));
             }
-            let reply =
-                match foxy_challenge::send_fxa(&endpoint, jar, "POST", path, &headers, &body) {
-                    Ok(reply) => reply,
-                    Err(denied) if host_may_fallback(&denied) => {
-                        last = denied;
-                        continue;
-                    }
-                    Err(denied) => return Err(denied),
-                };
+            let reply = match foxy_challenge::send_fxa(
+                &endpoint,
+                jar,
+                "POST",
+                path,
+                &headers,
+                body.as_slice(),
+            ) {
+                Ok(reply) => reply,
+                Err(denied) if host_may_fallback(&denied) => {
+                    last = denied;
+                    continue;
+                }
+                Err(denied) => return Err(denied),
+            };
             match token_reply(&reply, refresh_token, timestamp, session_token.is_some()) {
                 Ok(auth) => return Ok(auth),
                 // A credential refusal on the origin's own route is the account's answer; the other spelling was only a probe, so ask the other host.
@@ -2590,7 +2596,7 @@ mod tests {
         let raw = piped(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n");
         let reply = read_reply(&mut raw.as_slice(), DEFAULT_READ_CHUNK).expect("reads");
         assert_eq!(reply.status, 407);
-        assert_eq!(reply.body, Vec::new());
+        assert!(reply.body.is_empty(), "a head carries no body");
         assert_eq!(reply.header_number("X-Quota-Reset"), None);
     }
 
@@ -3257,7 +3263,7 @@ impl Account {
                 path: &endpoint.url(path),
                 host: &endpoint.origin(),
                 port: endpoint.port,
-                body: &body,
+                body: body.as_slice(),
                 timestamp: now,
                 nonce: &nonce,
             }
@@ -3269,9 +3275,9 @@ impl Account {
                 path,
                 &[
                     ("Content-Type", JSON_ACCEPT),
-                    ("Authorization", &authorization),
+                    ("Authorization", authorization.as_str()),
                 ],
-                &body,
+                body.as_slice(),
             ) {
                 Ok(reply) => reply,
                 Err(denied) if host_may_fallback(&denied) => {
