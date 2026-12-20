@@ -3387,9 +3387,15 @@ fn client_headers(conn: &H2Conn, sid: u32, block: &[u8], end_stream: bool) -> bo
         .unwrap_or_else(PoisonError::into_inner)
         .get(&sid)
         .cloned();
+    let has_response_head = conn
+        .client_response_headers
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains_key(&sid);
     if existing
         .as_ref()
         .is_some_and(|state| state.responded.load(Ordering::SeqCst))
+        && has_response_head
     {
         let mut trailers = Vec::new();
         if !conn.decode_block(block, |name, value| {
