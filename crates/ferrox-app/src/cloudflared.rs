@@ -23,7 +23,7 @@ use ferrox_core::tls::TlsProvider as _;
 use regex::Regex;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
-use std::net::{IpAddr, Shutdown, SocketAddr};
+use std::net::{IpAddr, Shutdown, SocketAddr, ToSocketAddrs as _};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -127,7 +127,9 @@ pub(crate) struct OriginRequest {
     pub(crate) proxy_address: String,
     pub(crate) proxy_port: u16,
     pub(crate) proxy_type: String,
+    pub(crate) ip_rules: Vec<IpRule>,
     pub(crate) http2_origin: bool,
+    pub(crate) access: AccessConfig,
 }
 
 impl OriginRequest {
@@ -149,7 +151,9 @@ impl OriginRequest {
             proxy_address: "127.0.0.1".to_owned(),
             proxy_port: 0,
             proxy_type: String::new(),
+            ip_rules: Vec::new(),
             http2_origin: false,
+            access: AccessConfig::default(),
         }
     }
 }
@@ -349,6 +353,7 @@ fn compile_ingress(
     let mut compiled = Vec::with_capacity(total);
     for (index, rule) in raw.into_iter().enumerate() {
         validate_hostname(&rule.hostname, index + 1 == total)?;
+        validate_access_configuration(&rule.origin.access)?;
         let path = if rule.path.is_empty() {
             None
         } else {
@@ -410,6 +415,7 @@ fn parse_service(raw: &str, origin: OriginRequest) -> Result<Service, String> {
         });
     }
     if raw == "socks-proxy" {
+        validate_ip_rules(&origin.ip_rules)?;
         return Ok(Service {
             kind: ServiceKind::SocksProxy,
             service: raw.to_owned(),
@@ -612,10 +618,63 @@ fn merge_origin(mut base: OriginRequest, raw: Option<&Json>) -> OriginRequest {
     if let Some(value) = text_field(raw, "proxyType") {
         base.proxy_type = value;
     }
+    if let Some(rules) = raw.get("ipRules").and_then(Json::as_arr)
+        && !rules.is_empty()
+    {
+        base.ip_rules = rules.iter().filter_map(parse_ip_rule).collect();
+    }
     if let Some(value) = raw.get("http2Origin").and_then(Json::as_bool) {
         base.http2_origin = value;
     }
+    if let Some(access) = raw.get("access") {
+        base.access = AccessConfig {
+            required: access
+                .get("required")
+                .and_then(Json::as_bool)
+                .unwrap_or(false),
+            team_name: access
+                .get("teamName")
+                .and_then(Json::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            aud_tag: access
+                .get("audTag")
+                .and_then(Json::as_arr)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Json::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            environment: access
+                .get("environment")
+                .and_then(Json::as_str)
+                .unwrap_or("")
+                .to_owned(),
+        };
+    }
     base
+}
+
+fn parse_ip_rule(raw: &Json) -> Option<IpRule> {
+    Some(IpRule {
+        prefix: raw.get("prefix").and_then(Json::as_str)?.to_owned(),
+        ports: raw
+            .get("ports")
+            .and_then(Json::as_arr)
+            .map(|items| items.iter().filter_map(Json::as_u32).collect::<Vec<_>>())
+            .unwrap_or_default(),
+        allow: raw.get("allow").and_then(Json::as_bool).unwrap_or(false),
+    })
+}
+
+fn validate_access_configuration(access: &AccessConfig) -> Result<(), String> {
+    if access.required && access.team_name.is_empty() && !access.aud_tag.is_empty() {
+        return Err("access.team_name cannot be blank when access.aud_tag is present".to_owned());
+    }
+    Ok(())
 }
 
 fn text_field(raw: &Json, key: &str) -> Option<String> {
@@ -2158,6 +2217,11 @@ fn handle_quic_request(
         io.finish();
         return;
     };
+    if access_denied(&meta, &service.origin_request.access) {
+        let _ = write_connect_response(&mut io, None, Some(403), &[]);
+        io.finish();
+        return;
+    }
     if service.kind == ServiceKind::Status {
         let _ = write_connect_response(&mut io, None, Some(service.status_code), &[]);
         io.finish();
@@ -2259,7 +2323,13 @@ fn handle_quic_request(
                 relay_websocket(ws_reader, ws_writer, origin, finish);
             }
         } else {
-            relay_dynamic_socks(ws_reader, ws_writer, out, finish);
+            relay_dynamic_socks(
+                ws_reader,
+                ws_writer,
+                out,
+                &service.origin_request.ip_rules,
+                finish,
+            );
         }
         return;
     }
@@ -2316,6 +2386,85 @@ impl crate::proxy::FrameWrite for H2FrameWrite {
     }
 }
 
+fn access_issuer_url(team_name: &str, environment: &str) -> String {
+    if environment.eq_ignore_ascii_case("fed") || environment.eq_ignore_ascii_case("fips") {
+        format!("https://{team_name}.fed.cloudflareaccess.com")
+    } else {
+        format!("https://{team_name}.cloudflareaccess.com")
+    }
+}
+
+fn access_denied(meta: &RequestMeta, access: &AccessConfig) -> bool {
+    if !access.required {
+        return false;
+    }
+    let Some(token) = meta.header("Cf-Access-Jwt-Assertion") else {
+        return true;
+    };
+    let mut parts = token.split('.');
+    let (Some(header), Some(payload), Some(signature), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return true;
+    };
+    if header.is_empty() || payload.is_empty() || signature.is_empty() {
+        return true;
+    }
+    let decode = |part: &str| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(part)
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(part))
+            .ok()
+    };
+    let Some(header) = decode(header) else {
+        return true;
+    };
+    let Some(header) = std::str::from_utf8(&header)
+        .ok()
+        .and_then(|text| crate::json::parse(text).ok())
+    else {
+        return true;
+    };
+    if !header.get("alg").and_then(Json::as_str).is_some_and(|alg| {
+        matches!(
+            alg,
+            "RS256" | "RS384" | "RS512" | "ES256" | "ES384" | "ES512"
+        )
+    }) {
+        return true;
+    }
+    let Some(payload) = decode(payload) else {
+        return true;
+    };
+    let Some(payload) = std::str::from_utf8(&payload)
+        .ok()
+        .and_then(|text| crate::json::parse(text).ok())
+    else {
+        return true;
+    };
+    let expected_issuer = access_issuer_url(&access.team_name, &access.environment);
+    if payload.get("iss").and_then(Json::as_str) != Some(expected_issuer.as_str()) {
+        return true;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs());
+    let Some(exp) = payload.get("exp").and_then(Json::as_i64) else {
+        return true;
+    };
+    if exp <= i64::try_from(now).unwrap_or(i64::MAX) {
+        return true;
+    }
+    let audiences: Vec<&str> = match payload.get("aud") {
+        Some(Json::Str(aud)) => vec![aud.as_str()],
+        Some(Json::Arr(items)) => items.iter().filter_map(Json::as_str).collect(),
+        _ => Vec::new(),
+    };
+    !audiences
+        .iter()
+        .any(|aud| access.aud_tag.iter().any(|tag| tag.as_str() == *aud))
+}
+
 fn is_socks_proxy_type(proxy_type: &str) -> bool {
     let lower = proxy_type.trim().to_ascii_lowercase();
     lower == "socks" || lower == "socks5"
@@ -2344,8 +2493,9 @@ fn write_socks_reply(writer: &mut dyn Write, code: u8) -> Result<(), String> {
 }
 
 fn socks_handshake(reader: &mut dyn Read, writer: &mut dyn Write) -> Result<String, String> {
-    if read_socks_u8(reader)? != 5 {
-        return Err("unsupported SOCKS version".to_owned());
+    let version = read_socks_u8(reader)?;
+    if version != 5 {
+        return Err(format!("unsupported SOCKS version: {version}"));
     }
     let count = read_socks_u8(reader)?;
     let mut methods = vec![0u8; usize::from(count)];
@@ -2366,11 +2516,11 @@ fn socks_handshake(reader: &mut dyn Read, writer: &mut dyn Write) -> Result<Stri
         .read_exact(&mut request)
         .map_err(|error| format!("read socks request: {error}"))?;
     if request[0] != 5 {
-        return Err("unsupported SOCKS request version".to_owned());
+        return Err(format!("unsupported SOCKS request version: {}", request[0]));
     }
     if request[1] != 1 {
         write_socks_reply(writer, 7)?;
-        return Err("unsupported SOCKS command".to_owned());
+        return Err(format!("unsupported SOCKS command: {}", request[1]));
     }
     let host = match request[3] {
         1 => {
@@ -2395,7 +2545,7 @@ fn socks_handshake(reader: &mut dyn Read, writer: &mut dyn Write) -> Result<Stri
                 .map_err(|error| format!("read socks IPv6: {error}"))?;
             IpAddr::V6(std::net::Ipv6Addr::from(addr)).to_string()
         }
-        _ => return Err("unsupported SOCKS address type".to_owned()),
+        kind => return Err(format!("unsupported SOCKS address type: {kind}")),
     };
     let port = read_socks_u16(reader)?;
     if host.contains(':') {
@@ -2463,6 +2613,7 @@ fn relay_dynamic_socks<R, F>(
     mut ws_reader: crate::ws::WsReader<R>,
     mut ws_writer: crate::ws::WsWriter,
     outbound: Outbound,
+    ip_rules: &[IpRule],
     finish: F,
 ) where
     R: Read + Send + 'static,
@@ -2482,6 +2633,21 @@ fn relay_dynamic_socks<R, F>(
         finish();
         return;
     };
+    let allowed = match ip_rules_allow(ip_rules, &target) {
+        Ok(allowed) => allowed,
+        Err(_) => {
+            let _ = write_socks_reply(&mut ws_writer, 2);
+            ws_writer.close();
+            finish();
+            return;
+        }
+    };
+    if !allowed {
+        let _ = write_socks_reply(&mut ws_writer, 2);
+        ws_writer.close();
+        finish();
+        return;
+    }
     let Some(connect) = crate::proxy::probe_stream(&outbound, &target, DEFAULT_CONNECT_TIMEOUT)
     else {
         let _ = write_socks_reply(&mut ws_writer, 4);
@@ -3357,6 +3523,11 @@ fn dial_origin_io(
     let tls = destination.scheme.eq_ignore_ascii_case("https")
         || destination.scheme.eq_ignore_ascii_case("wss");
     let origin = &service.origin_request;
+    let effective_host = if origin.http_host_header.is_empty() {
+        meta.host.as_str()
+    } else {
+        origin.http_host_header.as_str()
+    };
     if matches!(service.kind, ServiceKind::Unix | ServiceKind::UnixTls) {
         #[cfg(unix)]
         {
@@ -3365,7 +3536,7 @@ fn dial_origin_io(
                 .map_err(|error| format!("dial unix origin: {error}"))?;
             if tls || matches!(service.kind, ServiceKind::UnixTls) {
                 let conn = crate::conn::Connection::from(stream);
-                let config = origin_tls_config(origin, &service.host, &meta.host, want_h2)?;
+                let config = origin_tls_config(origin, &service.host, effective_host, want_h2)?;
                 let mut session = ferrox_core::tls::connect(&config, conn)
                     .map_err(|error| format!("origin TLS: {error:?}"))?;
                 session
@@ -3418,7 +3589,7 @@ fn dial_origin_io(
     let config = origin_tls_config(
         origin,
         &destination.host,
-        &meta.host,
+        effective_host,
         origin.http2_origin && !meta_is_websocket(meta),
     )?;
     let mut session = ferrox_core::tls::connect(&config, connect)
@@ -3938,6 +4109,134 @@ fn handle_http_origin_h2(
     h2_out.end();
 }
 
+#[derive(Clone, Copy)]
+struct IpPrefix {
+    addr: IpAddr,
+    bits: u8,
+}
+
+fn parse_ip_prefix(raw: &str) -> Result<IpPrefix, String> {
+    let (host, bits) = raw
+        .split_once('/')
+        .ok_or_else(|| format!("parse ip_rule prefix {raw}"))?;
+    let addr: IpAddr = host
+        .parse()
+        .map_err(|_| format!("parse ip_rule prefix {raw}"))?;
+    let bits: u8 = bits
+        .parse()
+        .map_err(|_| format!("parse ip_rule prefix {raw}"))?;
+    let max = if addr.is_ipv4() { 32 } else { 128 };
+    if bits > max {
+        return Err(format!("parse ip_rule prefix {raw}"));
+    }
+    Ok(IpPrefix { addr, bits })
+}
+
+fn validate_ip_rules(rules: &[IpRule]) -> Result<(), String> {
+    for rule in rules {
+        if rule.prefix.is_empty() {
+            return Err("ip_rule prefix cannot be blank".to_owned());
+        }
+        parse_ip_prefix(&rule.prefix)?;
+        for port in &rule.ports {
+            if !(1..=65535).contains(port) {
+                return Err(format!("invalid ip_rule port: {port}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn unmap_ip(ip: IpAddr) -> IpAddr {
+    let IpAddr::V6(v6) = ip else {
+        return ip;
+    };
+    let segments = v6.segments();
+    if segments[..5] == [0, 0, 0, 0, 0] && segments[5] == 0xffff {
+        return IpAddr::V4(std::net::Ipv4Addr::new(
+            (segments[6] >> 8) as u8,
+            segments[6] as u8,
+            (segments[7] >> 8) as u8,
+            segments[7] as u8,
+        ));
+    }
+    ip
+}
+
+fn ip_prefix_contains(prefix: IpPrefix, ip: IpAddr) -> bool {
+    match (prefix.addr, ip) {
+        (IpAddr::V4(net), IpAddr::V4(ip)) => {
+            if prefix.bits == 0 {
+                return true;
+            }
+            let mask = u32::MAX << (32 - u32::from(prefix.bits));
+            (u32::from(net) & mask) == (u32::from(ip) & mask)
+        }
+        (IpAddr::V6(net), IpAddr::V6(ip)) => {
+            if prefix.bits == 0 {
+                return true;
+            }
+            let mask = u128::MAX << (128 - u32::from(prefix.bits));
+            (u128::from(net) & mask) == (u128::from(ip) & mask)
+        }
+        _ => false,
+    }
+}
+
+fn valid_policy_domain(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    let host = host.strip_suffix('.').unwrap_or(host);
+    !host.is_empty()
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        })
+}
+
+fn policy_destination_ip(destination: &Destination) -> Result<IpAddr, String> {
+    match destination {
+        Destination::Address(address) => Ok(unmap_ip(address.ip())),
+        Destination::Name(host, _) => {
+            if !valid_policy_domain(host) {
+                return Err("destination is neither IP nor FQDN".to_owned());
+            }
+            let mut addresses = (host.as_str(), 0)
+                .to_socket_addrs()
+                .map_err(|error| format!("resolve destination: {error}"))?;
+            let address = addresses
+                .next()
+                .ok_or_else(|| "resolved destination is empty".to_owned())?;
+            Ok(unmap_ip(address.ip()))
+        }
+    }
+}
+
+fn ip_rules_allow(rules: &[IpRule], destination: &Destination) -> Result<bool, String> {
+    let ip = policy_destination_ip(destination)?;
+    let port = match destination {
+        Destination::Address(address) => u32::from(address.port()),
+        Destination::Name(_, port) => u32::from(*port),
+    };
+    for rule in rules {
+        let prefix = parse_ip_prefix(&rule.prefix)?;
+        if !ip_prefix_contains(prefix, ip) {
+            continue;
+        }
+        if rule.ports.is_empty() {
+            return Ok(rule.allow);
+        }
+        if rule.ports.contains(&port) {
+            return Ok(rule.allow);
+        }
+    }
+    Ok(false)
+}
+
 fn bastion_destination(meta: &RequestMeta) -> Option<String> {
     let raw = meta.header("Cf-Access-Jump-Destination")?.trim();
     if raw.is_empty() {
@@ -4065,6 +4364,11 @@ fn handle_h2_stream(
         out.end();
         return;
     };
+    if access_denied(&meta, &service.origin_request.access) {
+        h2_respond_plain_code(&conn, sid, 403);
+        out.end();
+        return;
+    }
     if service.kind == ServiceKind::Status {
         h2_respond_plain_code(&conn, sid, service.status_code);
         out.end();
@@ -4152,7 +4456,13 @@ fn handle_h2_stream(
                 relay_websocket(ws_reader, ws_writer, origin, finish);
             }
         } else {
-            relay_dynamic_socks(ws_reader, ws_writer, outbound, finish);
+            relay_dynamic_socks(
+                ws_reader,
+                ws_writer,
+                outbound,
+                &service.origin_request.ip_rules,
+                finish,
+            );
         }
         return;
     }
