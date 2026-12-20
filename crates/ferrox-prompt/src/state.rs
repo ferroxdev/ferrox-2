@@ -549,7 +549,11 @@ fn superset_sources() -> &'static std::collections::HashMap<String, Vec<String>>
                     if !source.is_empty() && !sources.contains(&source.to_owned()) {
                         sources.push(source.to_owned());
                     }
-                } else if reference.starts_with("docs/function/") && reference.ends_with(".md") {
+                } else if reference.starts_with("docs/function/")
+                    && std::path::Path::new(reference)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+                {
                     pages.push(reference.to_owned());
                 }
             }
@@ -578,7 +582,12 @@ pub fn references_for_row(pins: &[Pin], row: &MethodRow) -> String {
         .split(|character: char| {
             !(character.is_ascii_alphanumeric() || matches!(character, '/' | '.' | '-' | '_'))
         })
-        .filter(|token| token.starts_with("docs/function/") && token.ends_with(".md"))
+        .filter(|token| {
+            token.starts_with("docs/function/")
+                && std::path::Path::new(token)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+        })
     {
         if !pages.contains(&token) {
             pages.push(token);
@@ -741,7 +750,7 @@ mod tests {
             .iter()
             .find(|row| !row.real_page)
             .expect("a greenfield row");
-        assert!(!references_for_row(&pins, bare).is_empty());
+        assert_ne!(references_for_row(&pins, bare), "");
     }
 
     #[test]
