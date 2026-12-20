@@ -24,3 +24,14 @@ func childUsage(cmd *exec.Cmd) (time.Duration, int64) {
 	}
 	return cpu, rss
 }
+
+func childSplit(cmd *exec.Cmd) (time.Duration, time.Duration) {
+	if cmd.ProcessState == nil {
+		return 0, 0
+	}
+	usage, ok := cmd.ProcessState.SysUsage().(*syscall.Rusage)
+	if !ok || usage == nil {
+		return 0, 0
+	}
+	return time.Duration(usage.Utime.Nano()), time.Duration(usage.Stime.Nano())
+}

@@ -292,7 +292,7 @@ jobs:
       - name: install tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y meson ninja-build cmake pkg-config libssl-dev valgrind
+          sudo apt-get install -y meson ninja-build cmake pkg-config libssl-dev valgrind strace
       - name: build reference
         run: |
           git -C upstream/slipstream submodule update --init --recursive
@@ -313,6 +313,12 @@ jobs:
           (cd scripts/slipstream-parity && go build -o "$RUNNER_TEMP/slipstream-parity" .)
       - name: profile limited run
         run: |
+          "$RUNNER_TEMP/slipstream-parity" bench \
+            -ferrox target/release/ferrox-app \
+            -ref-dir target/slipstream-ref \
+            -trials 6 -sizes 512,4096,65536,262144,1048576 \
+            -min-speed 0.0001 -min-cpu-ratio 0.0001 -min-mem-ratio 0.0001 -min-query-ratio 0.0001 \
+            -log target/slipstream-profile-full || true
           cat > /tmp/ferrox-trace <<'EOS'
           #!/bin/bash
           if [[ " $* " == *" -test "* ]]; then
@@ -357,5 +363,6 @@ jobs:
           name: slipstream-profile
           path: |
             target/slipstream-profile/**
+            target/slipstream-profile-full/**
             target/trace/**
           retention-days: 7
