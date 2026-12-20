@@ -2438,15 +2438,7 @@ impl H2Conn {
 
     /// The status and `Padding` presence a response HEADERS block carries: decoded on the client's
     /// reader so the table stays in wire order, and `None` when the block does not decode.
-    fn response_head(&self, block: &[u8]) -> Option<(Option<u16>, bool)> {
-        self.response_head_fields(block)
-            .map(|(status, padding, _)| (status, padding))
-    }
-
-    fn response_head_fields(
-        &self,
-        block: &[u8],
-    ) -> Option<(Option<u16>, bool, Vec<(String, String)>)> {
+    fn response_head_fields(&self, block: &[u8]) -> Option<ResponseHeadFields> {
         let mut status = None;
         let mut padding = false;
         let mut headers = Vec::new();
@@ -3374,6 +3366,8 @@ fn client_frame(conn: &H2Conn, kind: u8, flags: u8, sid: u32, body: Vec<u8>) -> 
 
 /// A complete response head: decode its `:status`, retire the stream when the peer's `END_STREAM`
 /// already rode the head, and wake a reader parked on the answer.
+type ResponseHeadFields = (Option<u16>, bool, Vec<(String, String)>);
+
 fn client_headers(conn: &H2Conn, sid: u32, block: &[u8], end_stream: bool) -> bool {
     let Some((status, padding, headers)) = conn.response_head_fields(block) else {
         conn.fail_stream(sid);

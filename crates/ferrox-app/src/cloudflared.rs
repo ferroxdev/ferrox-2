@@ -3157,8 +3157,6 @@ fn h2_send_origin_body(
     out: &H2StreamOut,
     has_body: bool,
     content_length: Option<&str>,
-    request_chunked: bool,
-    disable_chunked_encoding: bool,
 ) -> bool {
     if !has_body {
         return true;
@@ -3188,9 +3186,6 @@ fn h2_send_origin_body(
             }
         }
         return ok;
-    }
-    if !request_chunked && disable_chunked_encoding {
-        return true;
     }
     loop {
         match reader.read(&mut buf) {
@@ -3256,14 +3251,7 @@ fn handle_quic_h2_origin(
                 return;
             }
         };
-    if !h2_send_origin_body(
-        &mut io,
-        &origin_out,
-        has_body,
-        content_length,
-        request_chunked,
-        origin.disable_chunked_encoding,
-    ) {
+    if !h2_send_origin_body(&mut io, &origin_out, has_body, content_length) {
         let _ = write_connect_response(&mut io, Some("write origin request body"), None, &[]);
         io.finish();
         return;
@@ -3326,14 +3314,7 @@ fn handle_h2_origin_h2(
             }
         };
     let mut h2_read = h2_reader;
-    if !h2_send_origin_body(
-        &mut h2_read,
-        &origin_out,
-        has_body,
-        content_length,
-        request_chunked,
-        origin.disable_chunked_encoding,
-    ) {
+    if !h2_send_origin_body(&mut h2_read, &origin_out, has_body, content_length) {
         h2_respond_error(conn, sid, false);
         h2_out.end();
         return;
