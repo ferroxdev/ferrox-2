@@ -1984,16 +1984,13 @@ fn handle_quic_rpc(
             Ok(message) => message,
             Err(_) => break,
         };
-        match wire::decode_update_configuration_call(&message) {
-            Ok(Some(call)) => {
-                let last = state.apply_config(call.version, &call.config);
-                let reply = wire::encode_update_configuration_return(call.question_id, last, "");
-                if io.write_all(&reply).is_err() {
-                    break;
-                }
-                continue;
+        if let Ok(Some(call)) = wire::decode_update_configuration_call(&message) {
+            let last = state.apply_config(call.version, &call.config);
+            let reply = wire::encode_update_configuration_return(call.question_id, last, "");
+            if io.write_all(&reply).is_err() {
+                break;
             }
-            Ok(None) | Err(_) => {}
+            continue;
         }
         match wire::decode_session_manager_call(&message) {
             Ok(Some(wire::SessionManagerCall::Register {
@@ -2192,8 +2189,8 @@ fn handle_quic_request(
         let target = match service.kind {
             ServiceKind::Stream => {
                 if !service.stream_has_port {
-                    let _ =
-                        write_connect_response(&mut io, Some("missing port in address"), None, &[]);
+                    let message = format!("address {}: missing port in address", service.host);
+                    let _ = write_connect_response(&mut io, Some(&message), None, &[]);
                     io.finish();
                     return;
                 }
@@ -2615,7 +2612,6 @@ fn handle_quic_http_origin(
             &host,
             &headers,
             content_length.as_deref(),
-            request_chunked,
             has_body,
             &origin,
         );
@@ -3232,7 +3228,6 @@ fn handle_quic_h2_origin(
     host: &str,
     headers: &[(String, String)],
     content_length: Option<&str>,
-    request_chunked: bool,
     has_body: bool,
     origin: &OriginRequest,
 ) {
@@ -3294,7 +3289,6 @@ fn handle_h2_origin_h2(
     host: &str,
     headers: &[(String, String)],
     content_length: Option<&str>,
-    request_chunked: bool,
     has_body: bool,
     origin: &OriginRequest,
 ) {
@@ -3804,7 +3798,6 @@ fn handle_http_origin_h2(
             &host,
             &headers,
             content_length.as_deref(),
-            request_chunked,
             has_body,
             &origin,
         );
