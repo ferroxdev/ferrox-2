@@ -297,6 +297,21 @@ fn slipstream_setting<'a>(settings: &'a Json, keys: &[&str]) -> Option<&'a str> 
         .filter(|text| !text.is_empty())
 }
 
+fn slipstream_bool_setting(settings: Option<&Json>, keys: &[&str]) -> Result<Option<bool>, String> {
+    let Some(settings) = settings else {
+        return Ok(None);
+    };
+    for key in keys {
+        if let Some(value) = settings.get(key) {
+            return value
+                .as_bool()
+                .map(Some)
+                .ok_or_else(|| format!("slipstream setting `{key}` must be a boolean"));
+        }
+    }
+    Ok(None)
+}
+
 fn slipstream_cert_entry(inbound: &Json) -> Option<ferrox_core::tls::CertEntry> {
     if let Some(settings) = inbound.get("settings") {
         let cert = slipstream_setting(settings, &["cert", "certificateFile", "certificate"]);
@@ -1455,6 +1470,26 @@ fn serve_inbounds_counted(
                             }
                             continue;
                         }
+                        let per_stream = match slipstream_bool_setting(
+                            inbound.get("settings"),
+                            &[
+                                "perStreamDestinations",
+                                "per-stream-destinations",
+                                "perStreamTargets",
+                                "dynamicTargets",
+                            ],
+                        ) {
+                            Ok(value) => value.unwrap_or(true),
+                            Err(reason) => {
+                                eprintln!("slipstream inbound {address}: {reason}");
+                                if fallible {
+                                    bind_failed();
+                                    bind_failure = true;
+                                    break;
+                                }
+                                continue;
+                            }
+                        };
                         let entry = slipstream_cert_entry(inbound);
                         let Some(zone) = Some(zone).filter(|zone| !zone.is_empty()) else {
                             eprintln!("slipstream inbound {address}: settings need a domain");
@@ -1504,12 +1539,13 @@ fn serve_inbounds_counted(
                                     tag.map(std::borrow::Cow::into_owned),
                                 )
                             });
-                        match crate::slipstream::SlipstreamServer::bind_entry(
+                        match crate::slipstream::SlipstreamServer::bind_entry_with(
                             &zone,
                             entry,
                             address.as_str(),
                             &target,
                             dial,
+                            per_stream,
                         ) {
                             Ok(mut server) => {
                                 thread::spawn(move || {
@@ -52375,6 +52411,86 @@ fn find_soar_outbound(root: &Json) -> Result<Option<crate::soar::SoarOut>, Strin
     }))
 }
 
+fn slipstream_outbound_options(
+    settings: &Json,
+) -> Result<crate::slipstream::SlipstreamOptions, String> {
+    let congestion = match slipstream_setting(
+        settings,
+        &["congestionControl", "congestion-control", "congestion"],
+    ) {
+        Some(value) => crate::slipstream::Congestion::parse(value).ok_or_else(|| {
+            format!("slipstream outbound congestion `{value}` is not dcubic or bbr")
+        })?,
+        None => crate::slipstream::Congestion::Dcubic,
+    };
+    let multipath = slipstream_bool_setting(
+        Some(settings),
+        &[
+            "multipath",
+            "parallelResolvers",
+            "parallel-resolvers",
+            "parallel",
+        ],
+    )?
+    .unwrap_or(true);
+    let zero_rtt = slipstream_bool_setting(
+        Some(settings),
+        &["zeroRtt", "zero-rtt", "0rtt", "enable0Rtt", "resumption"],
+    )?
+    .unwrap_or(true);
+    let per_stream_destinations = slipstream_bool_setting(
+        Some(settings),
+        &[
+            "perStreamDestinations",
+            "per-stream-destinations",
+            "perStreamTargets",
+            "dynamicTargets",
+        ],
+    )?
+    .unwrap_or(true);
+    let source_port = match slipstream_setting(
+        settings,
+        &[
+            "sourcePort",
+            "source-port",
+            "bindPort",
+            "bind-port",
+            "localPort",
+        ],
+    ) {
+        Some(value) => value.parse::<u16>().map_err(|_| {
+            format!("slipstream outbound source port `{value}` is outside 0..=65535")
+        })?,
+        None => 0,
+    };
+    let server_name =
+        slipstream_setting(settings, &["serverName", "server-name", "sni"]).map(str::to_owned);
+    let ca_cert = if let Some(value) = slipstream_setting(
+        settings,
+        &["caCert", "ca-cert", "caCertificate", "ca", "certificate"],
+    ) {
+        let bytes = if value.contains("-----BEGIN") {
+            value.as_bytes().to_vec()
+        } else {
+            crate::config::read_cert_file(value).ok_or_else(|| {
+                format!("slipstream outbound ca certificate `{value}` is not readable")
+            })?
+        };
+        Some(bytes)
+    } else {
+        None
+    };
+    Ok(crate::slipstream::SlipstreamOptions {
+        congestion,
+        multipath,
+        zero_rtt,
+        per_stream_destinations,
+        source_port,
+        server_name,
+        ca_cert,
+    })
+}
+
 /// The `SlipStream` outbound's zone and resolver candidates, read once so a bad address refuses the config.
 fn find_slipstream_outbound(
     root: &Json,
@@ -52464,9 +52580,12 @@ fn find_slipstream_outbound(
     if candidates.is_empty() {
         return Err("slipstream outbound names no resolver".to_owned());
     }
+    let options = slipstream_outbound_options(settings)?;
     let (address, port) = primary.unwrap_or_else(|| ("0.0.0.0".to_owned(), default_port));
     let zone = zone.to_owned();
-    let link = std::sync::Arc::new(crate::slipstream::SlipstreamLink::new(&zone, candidates));
+    let link = std::sync::Arc::new(crate::slipstream::SlipstreamLink::with_options(
+        &zone, candidates, options,
+    ));
     Ok(Some(crate::slipstream::SlipstreamOut {
         zone,
         address,

@@ -49,6 +49,10 @@ impl Hasher for IdHasher {
 
 type BridgeMap = HashMap<u64, Bridge, BuildHasherDefault<IdHasher>>;
 
+struct PendingStream {
+    buf: Vec<u8>,
+}
+
 struct Bridge {
     stream: Connection,
     buf: Vec<u8>,
@@ -126,6 +130,7 @@ struct Conn {
     engine: Engine,
     pending: VecDeque<Vec<u8>>,
     bridges: BridgeMap,
+    waiting: HashMap<u64, PendingStream>,
     ids: Vec<u64>,
     last_seen: Instant,
 }
@@ -135,6 +140,7 @@ pub(crate) struct SlipstreamServer {
     config: Arc<rustls::ServerConfig>,
     target: String,
     dial: SlipstreamDial,
+    per_stream: bool,
     socket: UdpSocket,
     conns: Vec<Option<Conn>>,
     routes: HashMap<Vec<u8>, usize>,
@@ -163,6 +169,17 @@ impl SlipstreamServer {
         target: &str,
         dial: SlipstreamDial,
     ) -> Res<Self> {
+        Self::bind_entry_with(zone, entry, address, target, dial, true)
+    }
+
+    pub(crate) fn bind_entry_with(
+        zone: &str,
+        entry: ferrox_core::tls::CertEntry,
+        address: &str,
+        target: &str,
+        dial: SlipstreamDial,
+        per_stream: bool,
+    ) -> Res<Self> {
         let zone = Zone::parse(zone)?;
         let config = server_config(entry)?;
         let socket = UdpSocket::bind(address).map_err(io_string)?;
@@ -171,6 +188,7 @@ impl SlipstreamServer {
             config,
             target: target.to_owned(),
             dial,
+            per_stream,
             socket,
             conns: Vec::new(),
             routes: HashMap::new(),
@@ -224,6 +242,8 @@ impl SlipstreamServer {
                 }
             },
         };
+        let target = self.target.clone();
+        let dial = Arc::clone(&self.dial);
         let packet = if let Some(conn) = self.conns.get_mut(index).and_then(Option::as_mut) {
             conn.last_seen = Instant::now();
             if conn
@@ -233,12 +253,16 @@ impl SlipstreamServer {
             {
                 conn.pending.clear();
                 conn.bridges.clear();
+                conn.waiting.clear();
             }
             let fresh = conn.engine.take_new_streams();
             if !fresh.is_empty() {
-                let target = self.target.clone();
-                let dial = Arc::clone(&self.dial);
+                let dynamic = conn.engine.peer_stream_dest();
                 for id in fresh {
+                    if dynamic {
+                        conn.waiting.insert(id, PendingStream { buf: Vec::new() });
+                        continue;
+                    }
                     let stream =
                         dial(&target).filter(|stream| stream.set_nonblocking(true).is_ok());
                     match stream {
@@ -249,7 +273,7 @@ impl SlipstreamServer {
                     }
                 }
             }
-            pump_conn(conn);
+            pump_conn(conn, &dial);
             if conn.pending.is_empty() {
                 let packets = if conn.engine.is_ready() {
                     let capacity = dns::response_capacity(query.question.len(), 1232);
@@ -279,6 +303,7 @@ impl SlipstreamServer {
             client_scid,
             Arc::clone(&self.config),
             SERVER_SEND_LIMIT,
+            self.per_stream,
         )
         .ok()?;
         let server_scid = engine.scid().to_vec();
@@ -294,6 +319,7 @@ impl SlipstreamServer {
             engine,
             pending: VecDeque::new(),
             bridges: BridgeMap::default(),
+            waiting: HashMap::new(),
             ids: Vec::new(),
             last_seen: Instant::now(),
         });
@@ -330,9 +356,10 @@ impl SlipstreamServer {
     fn tick(&mut self) -> Res<()> {
         self.ticks = self.ticks.wrapping_add(1);
         let now = Instant::now();
+        let dial = Arc::clone(&self.dial);
         for slot in &mut self.conns {
             if let Some(conn) = slot.as_mut() {
-                pump_conn(conn);
+                pump_conn(conn, &dial);
             }
         }
         if self.ticks.is_multiple_of(100) {
@@ -393,13 +420,81 @@ fn enqueue_packets(pending: &mut VecDeque<Vec<u8>>, packets: Vec<Vec<u8>>) {
     }
 }
 
-fn pump_conn(conn: &mut Conn) {
+fn pump_conn(conn: &mut Conn, dial: &SlipstreamDial) {
     let Conn {
         engine,
         bridges,
+        waiting,
         ids,
         ..
     } = conn;
+    let waiting_ids: Vec<u64> = waiting.keys().copied().collect();
+    for id in waiting_ids {
+        if engine.stream_reset(id) {
+            waiting.remove(&id);
+            continue;
+        }
+        let mut failed = false;
+        let mut parsed: Option<(usize, String)> = None;
+        {
+            let Some(pending) = waiting.get_mut(&id) else {
+                continue;
+            };
+            let mut scratch = [0u8; 256];
+            loop {
+                match parse_stream_dest(&pending.buf) {
+                    Ok(Some(parsed_dest)) => {
+                        parsed = Some(parsed_dest);
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(()) => {
+                        failed = true;
+                        break;
+                    }
+                }
+                match engine.read_stream(id, &mut scratch) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        pending.buf.extend_from_slice(&scratch[..count]);
+                        if pending.buf.len() > 4096 {
+                            failed = true;
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if failed {
+            waiting.remove(&id);
+            engine.reset_stream(id);
+            continue;
+        }
+        let Some((used, dest)) = parsed else {
+            continue;
+        };
+        let leftover = waiting
+            .remove(&id)
+            .map(|pending| {
+                let mut rest = pending.buf;
+                rest.drain(..used);
+                rest
+            })
+            .unwrap_or_default();
+        let stream = dial(&dest).filter(|stream| stream.set_nonblocking(true).is_ok());
+        match stream {
+            Some(stream) => {
+                let mut bridge = Bridge::new(stream);
+                bridge.pending_write.extend_from_slice(&leftover);
+                bridges.insert(id, bridge);
+            }
+            None => engine.reset_stream(id),
+        }
+    }
     ids.clear();
     ids.extend(bridges.keys().copied());
     let mut index = 0;
@@ -540,6 +635,33 @@ fn pump_conn(conn: &mut Conn) {
     bridges.retain(|_, bridge| !bridge.failed && !bridge.done);
 }
 
+fn parse_stream_dest(buf: &[u8]) -> Result<Option<(usize, String)>, ()> {
+    let Some(&first) = buf.first() else {
+        return Ok(None);
+    };
+    let width = 1usize << (first >> 6);
+    if buf.len() < width {
+        return Ok(None);
+    }
+    let mut value = u64::from(first & 0x3f);
+    for &byte in &buf[1..width] {
+        value = (value << 8) | u64::from(byte);
+    }
+    let len = usize::try_from(value).map_err(|_| ())?;
+    if len == 0 || len > 1024 {
+        return Err(());
+    }
+    let total = width.checked_add(len).ok_or(())?;
+    if buf.len() < total {
+        return Ok(None);
+    }
+    let dest = std::str::from_utf8(&buf[width..total]).map_err(|_| ())?;
+    if dest.is_empty() || dest.contains('\0') {
+        return Err(());
+    }
+    Ok(Some((total, dest.to_owned())))
+}
+
 fn flush_writes(bridge: &mut Bridge) -> bool {
     let mut wrote = false;
     while bridge.pending_write_len() > 0 {
@@ -612,6 +734,8 @@ fn server_config(entry: ferrox_core::tls::CertEntry) -> Res<Arc<rustls::ServerCo
         .with_single_cert(chain, key)
         .map_err(|error| format!("slipstream: tls certificate: {error}"))?;
     config.alpn_protocols = vec![ALPN.to_vec()];
+    config.max_early_data_size = 0xffff_ffff;
+    config.send_tls13_tickets = 4;
     Ok(Arc::new(config))
 }
 

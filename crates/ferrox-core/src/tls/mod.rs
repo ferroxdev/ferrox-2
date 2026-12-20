@@ -937,6 +937,11 @@ pub fn parse_pem_entry(cert_pem: &[u8], key_pem: &[u8]) -> Result<CertEntry, Tls
     ))
 }
 
+/// DER certificates carried by PEM CERTIFICATE blocks, in file order.
+pub fn parse_pem_certificates(pem: &[u8]) -> Vec<Vec<u8>> {
+    pem_blocks(pem, "CERTIFICATE")
+}
+
 /// Whether a private key's public half is the leaf's own subject key, the pair `X509KeyPair` holds together.
 fn signs_for(cert_der: &[u8], key_der: &[u8]) -> bool {
     let Ok(cert) = boring::x509::X509::from_der(cert_der) else {

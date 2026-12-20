@@ -10,7 +10,7 @@ use rustls::pki_types::ServerName;
 use rustls::quic::{Connection, DirectionalKeys, KeyChange, Keys, Version};
 use rustls::server::ServerConfig;
 
-use super::Res;
+use super::{Congestion, Res};
 
 pub(super) const INITIAL: usize = 0;
 pub(super) const HANDSHAKE: usize = 1;
@@ -23,6 +23,76 @@ const SEND_QUEUE: usize = 256 * 1024;
 const COMPACT_FLOOR: usize = 32 * 1024;
 const ACK_WINDOW: u64 = 1024;
 const MIN_INITIAL_DATAGRAM: usize = 129;
+const TP_STREAM_DEST: u64 = 0x3f00;
+const INITIAL_CWND: u64 = 128 * 1024;
+const MIN_CWND: u64 = 8 * 1024;
+const MAX_CWND: u64 = 8 * 1024 * 1024;
+
+struct CongestionState {
+    mode: Congestion,
+    enabled: bool,
+    cwnd: u64,
+    ssthresh: u64,
+    min_rtt: Option<Duration>,
+    max_bw: u64,
+}
+
+impl CongestionState {
+    fn new(mode: Congestion, enabled: bool) -> Self {
+        Self {
+            mode,
+            enabled,
+            cwnd: if enabled { INITIAL_CWND } else { u64::MAX },
+            ssthresh: if enabled { 2 * 1024 * 1024 } else { u64::MAX },
+            min_rtt: None,
+            max_bw: 0,
+        }
+    }
+
+    fn window(&self) -> u64 {
+        self.cwnd
+    }
+
+    fn on_loss(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        self.cwnd = match self.mode {
+            Congestion::Dcubic => {
+                self.ssthresh = (self.cwnd / 2).max(MIN_CWND);
+                self.ssthresh
+            }
+            Congestion::Bbr => (self.cwnd * 3 / 4).max(MIN_CWND),
+        };
+    }
+
+    fn on_ack(&mut self, bytes: u64, rtt: Duration) {
+        if !self.enabled || bytes == 0 {
+            return;
+        }
+        match self.mode {
+            Congestion::Dcubic => {
+                if self.cwnd < self.ssthresh {
+                    self.cwnd = self.cwnd.saturating_add(bytes.min(64 * 1024));
+                } else {
+                    let increase = (bytes.saturating_mul(1024) / self.cwnd.max(1)).max(1);
+                    self.cwnd = self.cwnd.saturating_add(increase);
+                }
+                self.cwnd = self.cwnd.min(MAX_CWND);
+            }
+            Congestion::Bbr => {
+                let rtt_ns = u64::try_from(rtt.as_nanos()).unwrap_or(u64::MAX).max(1);
+                let bandwidth = bytes.saturating_mul(1_000_000_000) / rtt_ns;
+                self.max_bw = self.max_bw.max(bandwidth);
+                let min_rtt = self.min_rtt.map_or(rtt, |current| current.min(rtt));
+                self.min_rtt = Some(min_rtt);
+                let min_ns = u64::try_from(min_rtt.as_nanos()).unwrap_or(u64::MAX).max(1);
+                let target = self.max_bw.saturating_mul(min_ns).saturating_mul(2) / 1_000_000_000;
+                self.cwnd = target.clamp(MIN_CWND, MAX_CWND);
+            }
+        }
+    }
+}
 
 struct Stream {
     send: Vec<u8>,
@@ -161,6 +231,9 @@ pub(super) struct Engine {
     rttvar: Duration,
     path_response: Option<[u8; 8]>,
     poll_pending: bool,
+    peer_stream_dest: bool,
+    congestion: CongestionState,
+    inflight: u64,
     send_handshake_done: bool,
     discard_handshake: bool,
     ready: bool,
@@ -176,12 +249,14 @@ impl Engine {
         config: Arc<ClientConfig>,
         name: ServerName<'static>,
         send_limit: usize,
+        congestion: Congestion,
+        stream_dest: bool,
     ) -> Res<Self> {
         let mut dcid = vec![0u8; CID_LEN];
         let mut scid = vec![0u8; CID_LEN];
         crate::entropy::fill(&mut dcid).ok_or_else(|| "slipstream: no entropy".to_owned())?;
         crate::entropy::fill(&mut scid).ok_or_else(|| "slipstream: no entropy".to_owned())?;
-        let params = transport_params(None, &scid);
+        let params = transport_params(None, &scid, stream_dest);
         let tls = rustls::quic::ClientConnection::new(config, Version::V1, name, params)
             .map_err(|error| format!("slipstream: tls client: {error}"))?;
         Self::new(
@@ -191,6 +266,7 @@ impl Engine {
             scid,
             &dcid,
             send_limit,
+            CongestionState::new(congestion, true),
         )
     }
 
@@ -199,10 +275,11 @@ impl Engine {
         client_scid: Vec<u8>,
         config: Arc<ServerConfig>,
         send_limit: usize,
+        stream_dest: bool,
     ) -> Res<Self> {
         let mut scid = vec![0u8; CID_LEN];
         crate::entropy::fill(&mut scid).ok_or_else(|| "slipstream: no entropy".to_owned())?;
-        let params = transport_params(Some(odcid), &scid);
+        let params = transport_params(Some(odcid), &scid, stream_dest);
         let tls = rustls::quic::ServerConnection::new(config, Version::V1, params)
             .map_err(|error| format!("slipstream: tls server: {error}"))?;
         Self::new(
@@ -212,6 +289,7 @@ impl Engine {
             scid,
             odcid,
             send_limit,
+            CongestionState::new(Congestion::Dcubic, false),
         )
     }
 
@@ -222,6 +300,7 @@ impl Engine {
         scid: Vec<u8>,
         initial_dcid: &[u8],
         send_limit: usize,
+        congestion: CongestionState,
     ) -> Res<Self> {
         let suite = rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256
             .tls13()
@@ -264,6 +343,9 @@ impl Engine {
             rttvar: Duration::ZERO,
             path_response: None,
             poll_pending: false,
+            peer_stream_dest: false,
+            congestion,
+            inflight: 0,
             send_handshake_done: false,
             discard_handshake: false,
             ready: false,
@@ -285,6 +367,14 @@ impl Engine {
         self.ready
     }
 
+    pub(super) fn peer_stream_dest(&self) -> bool {
+        self.peer_stream_dest
+    }
+
+    fn inflight_bytes(&self) -> u64 {
+        self.inflight
+    }
+
     fn keys(&self, space: usize) -> Option<&Keys> {
         self.keys.get(space).and_then(Option::as_ref)
     }
@@ -299,6 +389,7 @@ impl Engine {
         self.ack_seen[space].clear();
         self.ack_pending[space] = false;
         self.sent.retain(|packet| packet.space != space);
+        self.inflight = self.sent.iter().map(|packet| packet.size as u64).sum();
     }
 
     fn pump_tls(&mut self) -> Res<()> {
@@ -368,6 +459,7 @@ impl Engine {
                 0x05 => self.peer_bidi_local = get_varint(params, &mut at).unwrap_or(0),
                 0x06 => self.peer_bidi_remote = get_varint(params, &mut at).unwrap_or(0),
                 0x08 => self.peer_max_bidi = get_varint(params, &mut at).unwrap_or(0),
+                TP_STREAM_DEST => self.peer_stream_dest = true,
                 _ => {}
             }
             at = end;
@@ -658,6 +750,9 @@ impl Engine {
     }
 
     fn append_stream(&mut self, frames: &mut Vec<u8>, max_plain: usize) -> bool {
+        if self.congestion.enabled && self.congestion.window() <= self.inflight_bytes() {
+            return false;
+        }
         let Some(id) = self.next_send_stream() else {
             return false;
         };
@@ -834,6 +929,7 @@ impl Engine {
             self.ack_seen[space].clear();
         }
         if !frames.is_empty() {
+            let size = packet.len() as u64;
             self.sent.push(InFlight {
                 pn,
                 space,
@@ -841,8 +937,10 @@ impl Engine {
                 size: packet.len(),
                 frames,
             });
+            self.inflight = self.inflight.saturating_add(size);
             if self.sent.len() > MAX_INFLIGHT * 4 {
-                self.sent.remove(0);
+                let removed = self.sent.remove(0);
+                self.inflight = self.inflight.saturating_sub(removed.size as u64);
             }
         }
         out.push(packet);
@@ -873,6 +971,8 @@ impl Engine {
             return Ok(false);
         };
         let packet = self.sent.remove(index);
+        self.inflight = self.inflight.saturating_sub(packet.size as u64);
+        self.congestion.on_loss();
         self.emit(space, packet.frames, now, out)?;
         Ok(true)
     }
@@ -1183,6 +1283,8 @@ impl Engine {
     fn ack(&mut self, space: usize, ranges: &[(u64, u64)], now: Instant) {
         if !self.sent.is_empty() {
             let mut newest: Option<Instant> = None;
+            let mut acked_bytes = 0u64;
+            let mut inflight = self.inflight;
             self.sent.retain(|packet| {
                 let matched = packet.space == space
                     && ranges
@@ -1192,11 +1294,14 @@ impl Engine {
                     if newest.is_none_or(|best| packet.sent_at > best) {
                         newest = Some(packet.sent_at);
                     }
+                    acked_bytes = acked_bytes.saturating_add(packet.size as u64);
+                    inflight = inflight.saturating_sub(packet.size as u64);
                     false
                 } else {
                     true
                 }
             });
+            self.inflight = inflight;
             if let Some(sent_at) = newest {
                 let sample = now.saturating_duration_since(sent_at);
                 if let Some(srtt) = self.srtt {
@@ -1207,6 +1312,7 @@ impl Engine {
                     self.srtt = Some(sample);
                     self.rttvar = sample / 2;
                 }
+                self.congestion.on_ack(acked_bytes, sample);
             }
         }
         if space == HANDSHAKE
@@ -1353,7 +1459,7 @@ fn stream_feed(stream: &mut Stream, offset: u64, data: &[u8]) {
     }
 }
 
-fn transport_params(odcid: Option<&[u8]>, scid: &[u8]) -> Vec<u8> {
+fn transport_params(odcid: Option<&[u8]>, scid: &[u8], stream_dest: bool) -> Vec<u8> {
     let mut out = Vec::new();
     if let Some(odcid) = odcid {
         put_parameter(&mut out, 0x00, odcid);
@@ -1376,6 +1482,9 @@ fn transport_params(odcid: Option<&[u8]>, scid: &[u8]) -> Vec<u8> {
     param(0x0b, 25);
     param(0x0e, 8);
     put_parameter(&mut out, 0x0f, scid);
+    if stream_dest {
+        put_parameter(&mut out, TP_STREAM_DEST, &[1]);
+    }
     out
 }
 
@@ -1385,7 +1494,7 @@ fn put_parameter(out: &mut Vec<u8>, id: u64, value: &[u8]) {
     out.extend_from_slice(value);
 }
 
-fn put_varint(buf: &mut Vec<u8>, value: u64) {
+pub(super) fn put_varint(buf: &mut Vec<u8>, value: u64) {
     if value < 1 << 6 {
         buf.push(value as u8);
     } else if value < 1 << 14 {

@@ -11,8 +11,8 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 
 use super::dns::{self, Zone};
-use super::engine::Engine;
-use super::{ALPN, Res, SNI};
+use super::engine::{Engine, put_varint};
+use super::{ALPN, Res, SNI, SlipstreamOptions};
 
 struct Pending {
     txn: u16,
@@ -22,7 +22,7 @@ struct Pending {
 
 pub(crate) struct SlipstreamClient {
     zone: Zone,
-    resolver: SocketAddr,
+    resolvers: Vec<SocketAddr>,
     socket: Arc<UdpSocket>,
     wake_target: SocketAddr,
     engine: Engine,
@@ -34,6 +34,7 @@ pub(crate) struct SlipstreamClient {
     pipeline: u8,
     pending_polls: u8,
     wake: Arc<AtomicBool>,
+    path_rr: usize,
     packet: Vec<u8>,
     query: Vec<u8>,
     read_wait: Option<Duration>,
@@ -64,13 +65,37 @@ impl Waker {
 
 impl SlipstreamClient {
     pub(crate) fn session(zone: &str, resolver: SocketAddr) -> Res<Self> {
+        let options = SlipstreamOptions::default();
+        let config = client_config(&options)?;
+        Self::session_with(zone, &[resolver], &options, config)
+    }
+
+    pub(crate) fn session_with(
+        zone: &str,
+        resolvers: &[SocketAddr],
+        options: &SlipstreamOptions,
+        config: Arc<rustls::ClientConfig>,
+    ) -> Res<Self> {
         let zone = Zone::parse(zone)?;
-        let bind: SocketAddr = if resolver.is_ipv4() {
-            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
-        } else {
-            SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0))
+        let Some(primary) = resolvers.first().copied() else {
+            return Err("slipstream: no resolver".to_owned());
         };
-        let socket = UdpSocket::bind(bind).map_err(io_string)?;
+        let resolvers: Vec<SocketAddr> = resolvers
+            .iter()
+            .copied()
+            .filter(|address| address.is_ipv4() == primary.is_ipv4())
+            .collect();
+        let bind: SocketAddr = if primary.is_ipv4() {
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, options.source_port))
+        } else {
+            SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, options.source_port))
+        };
+        let socket = UdpSocket::bind(bind).map_err(|error| {
+            format!(
+                "slipstream: bind local port {}: {error}",
+                options.source_port
+            )
+        })?;
         socket
             .set_read_timeout(Some(RECV_POLL))
             .map_err(io_string)?;
@@ -86,14 +111,19 @@ impl SlipstreamClient {
             local
         };
         let socket = Arc::new(socket);
-        let config = client_config()?;
-        let name = ServerName::try_from(SNI)
+        let name = ServerName::try_from(options.server_name.as_deref().unwrap_or(SNI))
             .map_err(|error| format!("slipstream: server name: {error}"))?
             .to_owned();
-        let engine = Engine::client(config, name, zone.max_packet())?;
+        let engine = Engine::client(
+            config,
+            name,
+            zone.max_packet(),
+            options.congestion,
+            options.per_stream_destinations,
+        )?;
         let mut client = SlipstreamClient {
             zone,
-            resolver,
+            resolvers,
             socket,
             wake_target,
             engine,
@@ -105,6 +135,7 @@ impl SlipstreamClient {
             pipeline: 0,
             pending_polls: 0,
             wake: Arc::new(AtomicBool::new(false)),
+            path_rr: 0,
             packet: vec![0u8; 4096],
             query: Vec::new(),
             read_wait: Some(RECV_POLL),
@@ -125,11 +156,24 @@ impl SlipstreamClient {
         Ok((client, id))
     }
 
-    pub(crate) fn open_queued(&mut self, _dest: &str) -> Res<u64> {
+    pub(crate) fn open_queued(&mut self, dest: &str) -> Res<u64> {
         if !self.engine.is_ready() {
             return Err("slipstream: session is not ready".to_owned());
         }
         let id = self.engine.open_stream()?;
+        if self.engine.peer_stream_dest() && !dest.is_empty() {
+            let mut prefix = Vec::with_capacity(dest.len() + 3);
+            put_varint(&mut prefix, dest.len() as u64);
+            prefix.extend_from_slice(dest.as_bytes());
+            let mut offset = 0usize;
+            while offset < prefix.len() {
+                let written = self.engine.write_stream(id, &prefix[offset..])?;
+                if written == 0 {
+                    return Err("slipstream: stream header queue full".to_owned());
+                }
+                offset += written;
+            }
+        }
         self.pipeline = PIPELINE;
         self.last_send = Instant::now();
         Ok(id)
@@ -308,8 +352,10 @@ impl SlipstreamClient {
             };
             self.pending.swap_remove(oldest);
         }
+        let index = self.path_rr % self.resolvers.len();
+        self.path_rr = self.path_rr.wrapping_add(1);
         self.socket
-            .send_to(&self.query, self.resolver)
+            .send_to(&self.query, self.resolvers[index])
             .map_err(io_string)?;
         self.pending.push(Pending {
             txn,
@@ -373,7 +419,7 @@ impl SlipstreamClient {
         let had_more = self.pending.len() > 1;
         let mut got = false;
         match self.socket.recv_from(&mut self.packet) {
-            Ok((count, from)) if from == self.resolver && count >= 2 => {
+            Ok((count, from)) if self.resolvers.contains(&from) && count >= 2 => {
                 self.handle_response(count)?;
                 got = true;
             }
@@ -439,7 +485,11 @@ impl SlipstreamClient {
             let received = socket2::SockRef::from(&*self.socket)
                 .recv_from_with_flags(&mut raw, libc::MSG_DONTWAIT);
             match received {
-                Ok((count, from)) if from.as_socket() == Some(self.resolver) => {
+                Ok((count, from))
+                    if from
+                        .as_socket()
+                        .is_some_and(|from| self.resolvers.contains(&from)) =>
+                {
                     if count >= 2 {
                         let count = count.min(self.packet.len());
                         for (dst, src) in self.packet[..count].iter_mut().zip(&raw[..count]) {
@@ -467,20 +517,36 @@ fn io_string(error: std::io::Error) -> String {
     format!("slipstream: {error}")
 }
 
-fn client_config() -> Res<Arc<rustls::ClientConfig>> {
+fn client_config(options: &SlipstreamOptions) -> Res<Arc<rustls::ClientConfig>> {
     let provider = rustls::crypto::ring::default_provider();
-    let verifier: Arc<dyn ServerCertVerifier> = Arc::new(AcceptServer {
-        schemes: provider
-            .signature_verification_algorithms
-            .supported_schemes(),
-    });
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(provider.clone()))
         .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|error| format!("slipstream: tls config: {error}"))?
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
+        .map_err(|error| format!("slipstream: tls config: {error}"))?;
+    let mut config = if let Some(pem) = options.ca_cert.as_deref() {
+        let mut roots = rustls::RootCertStore::empty();
+        let certificates = ferrox_core::tls::parse_pem_certificates(pem);
+        if certificates.is_empty() {
+            return Err("slipstream: ca certificate holds no CERTIFICATE block".to_owned());
+        }
+        for certificate in certificates {
+            roots
+                .add(CertificateDer::from(certificate))
+                .map_err(|error| format!("slipstream: ca certificate: {error}"))?;
+        }
+        builder.with_root_certificates(roots).with_no_client_auth()
+    } else {
+        let verifier: Arc<dyn ServerCertVerifier> = Arc::new(AcceptServer {
+            schemes: provider
+                .signature_verification_algorithms
+                .supported_schemes(),
+        });
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth()
+    };
     config.alpn_protocols = vec![ALPN.to_vec()];
+    config.enable_early_data = options.zero_rtt;
     Ok(Arc::new(config))
 }
 
@@ -527,16 +593,34 @@ impl ServerCertVerifier for AcceptServer {
 pub(crate) struct SlipstreamLink {
     zone: String,
     candidates: Vec<String>,
+    options: SlipstreamOptions,
+    config: Option<Arc<rustls::ClientConfig>>,
+    config_error: Option<String>,
     state: std::sync::Mutex<Option<(usize, Arc<std::sync::Mutex<SlipstreamClient>>)>>,
     connects: AtomicUsize,
 }
 
 impl SlipstreamLink {
     pub(crate) fn new(zone: &str, candidates: Vec<String>) -> Self {
+        Self::with_options(zone, candidates, SlipstreamOptions::default())
+    }
+
+    pub(crate) fn with_options(
+        zone: &str,
+        candidates: Vec<String>,
+        options: SlipstreamOptions,
+    ) -> Self {
         debug_assert!(!candidates.is_empty(), "a link needs one candidate");
+        let (config, config_error) = match client_config(&options) {
+            Ok(config) => (Some(config), None),
+            Err(error) => (None, Some(error)),
+        };
         SlipstreamLink {
             zone: zone.to_owned(),
             candidates,
+            options,
+            config,
+            config_error,
             state: std::sync::Mutex::new(None),
             connects: AtomicUsize::new(0),
         }
@@ -558,6 +642,12 @@ impl SlipstreamLink {
         dest: &str,
         queued: bool,
     ) -> Res<(Arc<std::sync::Mutex<SlipstreamClient>>, u64)> {
+        let Some(config) = self.config.as_ref().cloned() else {
+            return Err(self
+                .config_error
+                .clone()
+                .unwrap_or_else(|| "slipstream: tls config unavailable".to_owned()));
+        };
         let mut state = self
             .state
             .lock()
@@ -587,11 +677,27 @@ impl SlipstreamLink {
             }
         }
         let len = self.candidates.len();
-        for index in (0..len).map(|offset| (start + offset) % len) {
-            let Some(address) = resolve(&self.candidates[index]) else {
-                continue;
-            };
-            let session = match SlipstreamClient::session(&self.zone, address) {
+        let all: Vec<(usize, SocketAddr)> = (0..len)
+            .filter_map(|index| resolve(&self.candidates[index]).map(|address| (index, address)))
+            .collect();
+        let mut attempts: Vec<Vec<(usize, SocketAddr)>> = Vec::new();
+        if self.options.multipath && all.len() > 1 {
+            attempts.push(all.clone());
+        }
+        for offset in 0..len {
+            let index = (start + offset) % len;
+            if let Some(address) = resolve(&self.candidates[index]) {
+                attempts.push(vec![(index, address)]);
+            }
+        }
+        for group in attempts {
+            let addrs: Vec<SocketAddr> = group.iter().map(|(_, address)| *address).collect();
+            let session = match SlipstreamClient::session_with(
+                &self.zone,
+                &addrs,
+                &self.options,
+                Arc::clone(&config),
+            ) {
                 Ok(session) => session,
                 Err(error) => {
                     last = Some(error);
@@ -612,7 +718,7 @@ impl SlipstreamLink {
             };
             match opened {
                 Ok(id) => {
-                    *state = Some((index, Arc::clone(&client)));
+                    *state = Some((group[0].0, Arc::clone(&client)));
                     return Ok((client, id));
                 }
                 Err(error) => last = Some(error),
