@@ -47,7 +47,7 @@ Ledger row `foxy-relay` (engine, implemented): row 209: the account plane tries 
 
 ## Post-quantum (and when RSA is solved)
 
-No public-key handshake of its own; it inherits the carrier/TLS layer's assumptions. Symmetric ciphers lose only the Grover half. Migration is a TLS-layer hybrid key exchange, no wire change here.
+The handshake is TLS 1.3: X25519 key exchange and any RSA/ECDSA certificates fall to Shor, so recorded handshakes must be treated as forgeable by a future quantum adversary. AEAD session keys lose only the Grover half. Migration is a hybrid ML-KEM key exchange in the TLS layer; this method's wire does not change.
 
 ## Are we faster than pinned projects?
 

@@ -47,7 +47,7 @@ No ledger row cites this page yet; the matrix row's supported-by column is the r
 
 ## Post-quantum (and when RSA is solved)
 
-No public-key handshake of its own beyond the carrier/TLS layer: TLS 1.3 key exchange (X25519) and any RSA/ECDSA certificates fall to Shor; AEAD session keys lose only the Grover half. Migration lands in the TLS layer (hybrid ML-KEM key exchange) without changing this method's wire.
+No public-key handshake and no certificates: authentication and confidentiality are symmetric, so Shor changes nothing here; Grover only halves the effective strength of the AEAD/HMAC keys. When RSA falls, nothing in this method needs replacement — the carrier/TLS layer migrates underneath it.
 
 ## Are we faster than pinned projects?
 

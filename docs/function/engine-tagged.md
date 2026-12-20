@@ -48,7 +48,7 @@ Ledger row `engine-tagged` (engine, implemented): streamSettings.sockopt.dialerP
 
 ## Post-quantum (and when RSA is solved)
 
-No public-key handshake of its own; it inherits the carrier/TLS layer's assumptions. Symmetric ciphers lose only the Grover half. Migration is a TLS-layer hybrid key exchange, no wire change here.
+No public-key handshake of its own; it inherits the carrier/TLS layer's assumptions. Symmetric ciphers lose only the Grover half when RSA falls; migration is the TLS layer's hybrid key exchange, no wire change here.
 
 ## Are we faster than pinned projects?
 

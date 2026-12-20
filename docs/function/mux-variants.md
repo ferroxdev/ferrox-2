@@ -63,7 +63,7 @@ Ledger row `mux-variants` (multiplex, implemented): smux, yamux and h2mux both r
 
 ## Post-quantum (and when RSA is solved)
 
-No public-key handshake of its own; it inherits the carrier/TLS layer's assumptions. Symmetric ciphers lose only the Grover half. Migration is a TLS-layer hybrid key exchange, no wire change here.
+No public-key handshake and no certificates: authentication and confidentiality are symmetric, so Shor changes nothing here; Grover only halves the effective strength of the AEAD/HMAC keys. When RSA falls, nothing in this method needs replacement — the carrier/TLS layer migrates underneath it.
 
 ## Are we faster than pinned projects?
 

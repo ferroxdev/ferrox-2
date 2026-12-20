@@ -110,7 +110,7 @@ Ledger row `front-tun` (front, implemented): IPv4/IPv6 TCP/UDP flows read off th
 
 ## Post-quantum (and when RSA is solved)
 
-The handshake is public-key: static/ephemeral X25519 (Noise/REALITY/SSH/WireGuard shapes) falls to Shor, so a recorded handshake can be forged retroactively once a cryptographically relevant quantum computer exists. Symmetric AEAD/HMAC session keys lose only the Grover half. Migration is a hybrid key exchange (ML-KEM-768 + X25519) in the handshake layer — the record layer above it does not change.
+No public-key handshake of its own; it inherits the carrier/TLS layer's assumptions. Symmetric ciphers lose only the Grover half when RSA falls; migration is the TLS layer's hybrid key exchange, no wire change here.
 
 ## Are we faster than pinned projects?
 

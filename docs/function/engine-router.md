@@ -78,7 +78,7 @@ Ledger row `engine-geodata` (engine, partial): geosite.dat/geoip.dat decoded at 
 
 ## Post-quantum (and when RSA is solved)
 
-No public-key handshake of its own beyond the carrier/TLS layer: TLS 1.3 key exchange (X25519) and any RSA/ECDSA certificates fall to Shor; AEAD session keys lose only the Grover half. Migration lands in the TLS layer (hybrid ML-KEM key exchange) without changing this method's wire.
+No public-key handshake of its own; it inherits the carrier/TLS layer's assumptions. Symmetric ciphers lose only the Grover half when RSA falls; migration is the TLS layer's hybrid key exchange, no wire change here.
 
 ## Are we faster than pinned projects?
 
