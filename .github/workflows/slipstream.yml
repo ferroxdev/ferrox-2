@@ -325,7 +325,11 @@ jobs:
             exec "$PWD/target/release/ferrox-app" "$@"
           fi
           printf '%s\n' "$*" > "/tmp/invoked.$$"
-          exec strace -f -c -o "/tmp/trace.$$" "$PWD/target/release/ferrox-app" "$@"
+          out="/tmp/trace.$$"
+          strace -f -c -o "$out" "$PWD/target/release/ferrox-app" "$@" &
+          tracer=$!
+          trap 'pkill -INT -P "$tracer" 2>/dev/null || true' INT TERM
+          while kill -0 "$tracer" 2>/dev/null; do wait "$tracer" || true; done
           EOS
           chmod +x /tmp/ferrox-trace
           mkdir -p target/slipstream-ref-wrap
@@ -337,7 +341,11 @@ jobs:
             exec "$real" "$@"
           fi
           printf '%s\n' "$*" > "/tmp/invoked.$$"
-          exec strace -f -c -o "/tmp/trace.$$" "$real" "$@"
+          out="/tmp/trace.$$"
+          strace -f -c -o "$out" "$real" "$@" &
+          tracer=$!
+          trap 'pkill -INT -P "$tracer" 2>/dev/null || true' INT TERM
+          while kill -0 "$tracer" 2>/dev/null; do wait "$tracer" || true; done
           EOS
           cp target/slipstream-ref-wrap/slipstream-client target/slipstream-ref-wrap/slipstream-server
           cp target/slipstream-ref/cert.pem target/slipstream-ref/key.pem target/slipstream-ref-wrap/

@@ -338,11 +338,20 @@ func runPairMode(p *pairConfig, baseline bool) (report, error) {
 	if baseline {
 		stopAll()
 		cpu := time.Duration(0)
+		var user, sys time.Duration
 		for _, peer := range []*process{serverPeer, clientPeer} {
 			peerCPU, _ := peer.usage()
 			cpu += peerCPU
+			u, s := peer.splitUsage()
+			user += u
+			sys += s
 		}
-		return report{Pair: name, CPUTime: float64(cpu.Microseconds()) / 1000}, nil
+		return report{
+			Pair:      name,
+			CPUTime:   float64(cpu.Microseconds()) / 1000,
+			UserTotal: float64(user.Microseconds()) / 1000,
+			SysTotal:  float64(sys.Microseconds()) / 1000,
+		}, nil
 	}
 
 	const coldFetches = 3
