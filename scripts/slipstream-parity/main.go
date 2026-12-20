@@ -148,6 +148,12 @@ type report struct {
 	CPUTime   float64      `json:"cpu_ms"`
 	CPUTotal  float64      `json:"cpu_total_ms,omitempty"`
 	CPUBase   float64      `json:"cpu_baseline_ms,omitempty"`
+	UserMS    float64      `json:"cpu_user_ms,omitempty"`
+	UserTotal float64      `json:"cpu_user_total_ms,omitempty"`
+	UserBase  float64      `json:"cpu_user_baseline_ms,omitempty"`
+	SysMS     float64      `json:"cpu_sys_ms,omitempty"`
+	SysTotal  float64      `json:"cpu_sys_total_ms,omitempty"`
+	SysBase   float64      `json:"cpu_sys_baseline_ms,omitempty"`
 	MemKiB    int64        `json:"mem_kib"`
 	RSSKiB    int64        `json:"rss_kib"`
 }
@@ -214,6 +220,8 @@ func (p *process) stop() {
 }
 
 func (p *process) usage() (time.Duration, int64) { return childUsage(p.cmd) }
+
+func (p *process) splitUsage() (time.Duration, time.Duration) { return childSplit(p.cmd) }
 
 func waitLog(logDir, name, needle string, within time.Duration) error {
 	path := filepath.Join(logDir, name)
@@ -403,11 +411,15 @@ func runPairMode(p *pairConfig, baseline bool) (report, error) {
 	stopAll()
 
 	cpu := time.Duration(0)
+	var user, sys time.Duration
 	var rss int64
 	for _, peer := range []*process{serverPeer, clientPeer} {
 		peerCPU, peerRSS := peer.usage()
 		cpu += peerCPU
 		rss += peerRSS
+		u, s := peer.splitUsage()
+		user += u
+		sys += s
 	}
 	kb := float64(totalBytes) / 1024
 	queriesPerKB := 0.0
@@ -427,6 +439,8 @@ func runPairMode(p *pairConfig, baseline bool) (report, error) {
 		UpBytes:   counters.Up,
 		DownBytes: counters.Down,
 		CPUTime:   float64(cpu.Microseconds()) / 1000,
+		UserTotal: float64(user.Microseconds()) / 1000,
+		SysTotal:  float64(sys.Microseconds()) / 1000,
 		MemKiB:    mem,
 		RSSKiB:    rss,
 	}, nil
@@ -855,6 +869,12 @@ func runBench(p *pairConfig, minSpeed, minCPU, minMem, minQuery float64) {
 	ref.CPUTotal = ref.CPUTime
 	ref.CPUBase = refBase.CPUTime
 	ref.CPUTime = max(0, ref.CPUTotal-ref.CPUBase)
+	ref.UserTotal = ref.UserMS
+	ref.UserBase = refBase.UserTotal
+	ref.UserMS = max(0, ref.UserTotal-ref.UserBase)
+	ref.SysTotal = ref.SysMS
+	ref.SysBase = refBase.SysTotal
+	ref.SysMS = max(0, ref.SysTotal-ref.SysBase)
 	if ref.MemKiB <= 0 {
 		log.Fatal("no resident anonymous memory measurement for the reference")
 	}
@@ -871,6 +891,12 @@ func runBench(p *pairConfig, minSpeed, minCPU, minMem, minQuery float64) {
 		ours.CPUTotal = ours.CPUTime
 		ours.CPUBase = base.CPUTime
 		ours.CPUTime = max(0, ours.CPUTotal-ours.CPUBase)
+		ours.UserTotal = ours.UserMS
+		ours.UserBase = base.UserTotal
+		ours.UserMS = max(0, ours.UserTotal-ours.UserBase)
+		ours.SysTotal = ours.SysMS
+		ours.SysBase = base.SysTotal
+		ours.SysMS = max(0, ours.SysTotal-ours.SysBase)
 		if ref.Digest != ours.Digest {
 			log.Fatalf("payload digest diverged: ref %s %s %s", ref.Digest, name, ours.Digest)
 		}
@@ -908,6 +934,10 @@ func runBench(p *pairConfig, minSpeed, minCPU, minMem, minQuery float64) {
 			}
 		}
 		fmt.Print(table("CPU after preflight, client+server (ms)", ref.CPUTime, ours.CPUTime, cpu, minCPU))
+		user := ratio(ref.UserMS, ours.UserMS)
+		sys := ratio(ref.SysMS, ours.SysMS)
+		fmt.Print(table("CPU user after preflight (ms)", ref.UserMS, ours.UserMS, user, 0))
+		fmt.Print(table("CPU system after preflight (ms)", ref.SysMS, ours.SysMS, sys, 0))
 		fmt.Print(table("memory, resident anonymous (KiB, client+server)", float64(ref.MemKiB), float64(ours.MemKiB), mem, minMem))
 		fmt.Printf("| peak RSS, client+server (KiB) | %.2f | %.2f | %.2fx | - | info |\n", float64(ref.RSSKiB), float64(ours.RSSKiB), rss)
 		queries := ratio(ref.KB, ours.KB)
