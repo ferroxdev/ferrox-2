@@ -1416,6 +1416,7 @@ struct QuicEdge {
     local: SocketAddr,
     halted: Arc<AtomicBool>,
     closed: AtomicBool,
+    next_stream: AtomicU64,
 }
 
 impl QuicEdge {
@@ -1526,6 +1527,10 @@ impl QuicEdge {
         true
     }
 
+    fn next_client_stream(&self) -> u64 {
+        self.next_stream.fetch_add(4, Ordering::Relaxed)
+    }
+
     fn take_datagrams(&self) -> Vec<Vec<u8>> {
         let Ok(mut conn) = self.conn.lock() else {
             return Vec::new();
@@ -1615,6 +1620,7 @@ struct UdpFlow {
     idle: Duration,
     last: Mutex<Instant>,
     counted: bool,
+    remote_closed: AtomicBool,
 }
 
 impl UdpFlow {
@@ -1687,6 +1693,7 @@ impl QuicDatagrams {
             idle,
             last: Mutex::new(Instant::now()),
             counted,
+            remote_closed: AtomicBool::new(false),
         });
         let mut sessions = self
             .sessions
@@ -1743,6 +1750,7 @@ impl QuicDatagrams {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(id);
         if let Some(flow) = flow {
+            flow.remote_closed.store(true, Ordering::Relaxed);
             flow.stop.store(true, Ordering::Relaxed);
             if flow.counted {
                 self.state.release_flow();
@@ -1752,8 +1760,13 @@ impl QuicDatagrams {
 
     fn run_reader(self: Arc<Self>, id: [u8; 16], flow: Arc<UdpFlow>) {
         let mut buf = vec![0u8; 65535];
+        let mut reason = "session closed".to_owned();
         loop {
-            if flow.stop.load(Ordering::Relaxed) || self.halted.load(Ordering::Relaxed) {
+            if self.halted.load(Ordering::Relaxed) {
+                reason = "connection closed".to_owned();
+                break;
+            }
+            if flow.stop.load(Ordering::Relaxed) {
                 break;
             }
             match crate::proxy::cloudflared_udp_recv(&flow.socket, &mut buf) {
@@ -1772,14 +1785,81 @@ impl QuicDatagrams {
                         .lock()
                         .is_ok_and(|last| last.elapsed() >= flow.idle);
                     if expired {
+                        reason = "idle timeout".to_owned();
                         break;
                     }
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => break,
+                Err(error) => {
+                    reason = error.to_string();
+                    break;
+                }
             }
         }
+        let remote_closed = flow.remote_closed.load(Ordering::Relaxed);
         self.remove(&id, &flow);
+        if !remote_closed && self.version == DatagramVersion::V2 {
+            self.notify_unregister(&id, &reason);
+        }
+    }
+
+    fn notify_unregister(&self, id: &[u8; 16], reason: &str) {
+        if self.halted.load(Ordering::Relaxed) || self.edge.is_closed() {
+            return;
+        }
+        let edge = Arc::clone(&self.edge);
+        let halted = Arc::clone(&self.halted);
+        let session_id = *id;
+        let reason = reason.to_owned();
+        let _ = std::thread::Builder::new()
+            .name("ferrox-cloudflared-unreg".to_owned())
+            .spawn(move || {
+                use ferrox_core::cloudflared as wire;
+                let stream_id = edge.next_client_stream();
+                let mut io = QuicTunnelIo::new(edge, stream_id, halted);
+                if io.write_all(&wire::RPC_STREAM_SIGNATURE).is_err()
+                    || io.write_all(&wire::encode_bootstrap(0)).is_err()
+                {
+                    io.close_stream();
+                    return;
+                }
+                match wire::CapnpMessage::read(&mut io) {
+                    Ok(message) => match wire::decode_rpc_message(&message) {
+                        Ok(wire::RpcMessage::Return(answer)) if answer.answer_id == 0 => {}
+                        _ => {
+                            io.close_stream();
+                            return;
+                        }
+                    },
+                    Err(_) => {
+                        io.close_stream();
+                        return;
+                    }
+                }
+                if io
+                    .write_all(&wire::encode_unregister_udp_session_call(
+                        1,
+                        &session_id,
+                        &reason,
+                        wire::CallTarget::PromisedAnswer(0),
+                    ))
+                    .is_ok()
+                {
+                    let _ = io.write_all(&wire::encode_finish(0, true));
+                    while let Ok(message) = wire::CapnpMessage::read(&mut io) {
+                        match wire::decode_rpc_message(&message) {
+                            Ok(wire::RpcMessage::Return(answer)) if answer.answer_id == 1 => {
+                                break;
+                            }
+                            Ok(wire::RpcMessage::Abort(_)) | Err(_) => break,
+                            _ => {}
+                        }
+                    }
+                    let _ = io.finish();
+                } else {
+                    io.close_stream();
+                }
+            });
     }
 
     fn send_payload(&self, id: [u8; 16], payload: &[u8]) {
@@ -2001,6 +2081,7 @@ fn serve_quic_connection(
         local,
         halted: Arc::clone(halted),
         closed: AtomicBool::new(false),
+        next_stream: AtomicU64::new(4),
     });
     let driver_edge = Arc::clone(&edge_conn);
     let driver_state = Arc::clone(state);
@@ -2194,6 +2275,7 @@ fn handle_quic_rpc(
             Ok(Some(wire::SessionManagerCall::Unregister {
                 question_id,
                 session_id,
+                ..
             })) => {
                 datagrams.unregister(&session_id);
                 let reply = wire::encode_void_return(question_id);

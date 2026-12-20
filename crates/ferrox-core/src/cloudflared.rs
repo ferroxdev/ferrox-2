@@ -518,6 +518,50 @@ pub fn encode_unregister_call(question_id: u32, target: CallTarget) -> Vec<u8> {
     builder.finish_message()
 }
 
+pub fn encode_unregister_udp_session_call(
+    question_id: u32,
+    session_id: &[u8; 16],
+    message: &str,
+    target: CallTarget,
+) -> Vec<u8> {
+    let mut builder = Builder::new();
+    let root = builder.alloc_struct(1, 1);
+    builder.set_root_pointer(root);
+    builder.set_u16(root.data, 0, 2);
+    let call = builder.alloc_struct(3, 3);
+    builder.set_pointer(root.ptr(0), call);
+    builder.set_u32(call.data, 0, question_id);
+    builder.set_u16(call.data, 4, 1);
+    builder.set_u64(call.data + 1, 0, SESSION_MANAGER_INTERFACE_ID);
+    let message_target = builder.alloc_struct(1, 1);
+    builder.set_pointer(call.ptr(0), message_target);
+    match target {
+        CallTarget::PromisedAnswer(question) => {
+            builder.set_u16(message_target.data, 4, 1);
+            let answer = builder.alloc_struct(1, 1);
+            builder.set_pointer(message_target.ptr(0), answer);
+            builder.set_u32(answer.data, 0, question);
+            let transform = builder.alloc_composite_list(1, 0, 0);
+            builder.set_pointer(answer.ptr(0), transform);
+        }
+        CallTarget::ImportedCap(cap) => {
+            builder.set_u16(message_target.data, 4, 0);
+            builder.set_u32(message_target.data, 0, cap);
+        }
+    }
+    let payload = builder.alloc_struct(0, 2);
+    builder.set_pointer(call.ptr(1), payload);
+    let params = builder.alloc_struct(0, 2);
+    builder.set_pointer(payload.ptr(0), params);
+    let session = builder.alloc_data(session_id);
+    builder.set_pointer(params.ptr(0), session);
+    let text = builder.alloc_text(message);
+    builder.set_pointer(params.ptr(1), text);
+    let cap_table = builder.alloc_composite_list(1, 1, 0);
+    builder.set_pointer(payload.ptr(1), cap_table);
+    builder.finish_message()
+}
+
 pub fn encode_finish(question_id: u32, release_result_caps: bool) -> Vec<u8> {
     let mut builder = Builder::new();
     let root = builder.alloc_struct(1, 1);
@@ -681,6 +725,7 @@ pub enum SessionManagerCall {
     Unregister {
         question_id: u32,
         session_id: [u8; 16],
+        message: String,
     },
 }
 
@@ -718,6 +763,7 @@ pub fn decode_session_manager_call(
         1 => Ok(Some(SessionManagerCall::Unregister {
             question_id,
             session_id: id,
+            message: view.read_text(params.ptr(1))?.unwrap_or_default(),
         })),
         _ => Ok(None),
     }
