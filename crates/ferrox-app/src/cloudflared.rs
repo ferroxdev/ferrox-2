@@ -1614,7 +1614,7 @@ fn handle_quic_incoming_stream(
         },
         Ok(wire::StreamType::Rpc) => {
             let _ = (conn_index, label);
-            handle_quic_rpc(io, &config, state, &halted);
+            handle_quic_rpc(io, &config, &state, &halted);
         }
         Err(_) => {
             io.close_stream();
