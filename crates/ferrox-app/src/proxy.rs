@@ -36921,7 +36921,6 @@ fn dial_slipstream(
         let mut network = false;
         let mut local_ready = true;
         let mut block = true;
-        let mut written = 0usize;
         let mut aborted = false;
         'bridge: loop {
             if local_ready && !local_eof {
@@ -36950,7 +36949,6 @@ fn dial_slipstream(
                         aborted = true;
                         break 'bridge;
                     }
-                    written += n;
                     continue;
                 }
                 Ok(None) => {
@@ -36963,7 +36961,7 @@ fn dial_slipstream(
                     break 'bridge;
                 }
             }
-            if block && written > 1024 && lock().waiting() {
+            if block && lock().waiting() {
                 match lock().receive(id, &mut buf, Duration::from_millis(1)) {
                     Ok(Some(0)) => break 'bridge,
                     Ok(Some(n)) => {
@@ -36971,7 +36969,6 @@ fn dial_slipstream(
                             aborted = true;
                             break 'bridge;
                         }
-                        written += n;
                         continue;
                     }
                     Ok(None) => block = false,
