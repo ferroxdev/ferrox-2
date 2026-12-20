@@ -24,7 +24,7 @@ use regex::Regex;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, ToSocketAddrs as _};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -636,7 +636,7 @@ fn merge_origin(mut base: OriginRequest, raw: Option<&Json>) -> OriginRequest {
     if let Some(rules) = raw.get("ipRules").and_then(Json::as_arr)
         && !rules.is_empty()
     {
-        base.ip_rules = rules.iter().filter_map(parse_ip_rule).collect();
+        base.ip_rules = rules.iter().map(parse_ip_rule).collect();
     }
     if let Some(value) = raw.get("http2Origin").and_then(Json::as_bool) {
         base.http2_origin = value;
@@ -655,14 +655,13 @@ fn merge_origin(mut base: OriginRequest, raw: Option<&Json>) -> OriginRequest {
             aud_tag: access
                 .get("audTag")
                 .and_then(Json::as_arr)
-                .map(|items| {
+                .map_or_default(|items| {
                     items
                         .iter()
                         .filter_map(Json::as_str)
                         .map(str::to_owned)
                         .collect()
-                })
-                .unwrap_or_default(),
+                }),
             environment: access
                 .get("environment")
                 .and_then(Json::as_str)
@@ -673,8 +672,8 @@ fn merge_origin(mut base: OriginRequest, raw: Option<&Json>) -> OriginRequest {
     base
 }
 
-fn parse_ip_rule(raw: &Json) -> Option<IpRule> {
-    Some(IpRule {
+fn parse_ip_rule(raw: &Json) -> IpRule {
+    IpRule {
         prefix: raw
             .get("prefix")
             .and_then(Json::as_str)
@@ -683,10 +682,9 @@ fn parse_ip_rule(raw: &Json) -> Option<IpRule> {
         ports: raw
             .get("ports")
             .and_then(Json::as_arr)
-            .map(|items| items.iter().filter_map(Json::as_u32).collect::<Vec<_>>())
-            .unwrap_or_default(),
+            .map_or_default(|items| items.iter().filter_map(Json::as_u32).collect::<Vec<_>>()),
         allow: raw.get("allow").and_then(Json::as_bool).unwrap_or(false),
-    })
+    }
 }
 
 fn validate_access_configuration(access: &AccessConfig) -> Result<(), String> {
@@ -1062,6 +1060,7 @@ pub(crate) struct RuntimeState {
     pub(crate) version: Mutex<i32>,
     pub(crate) connected: Mutex<Vec<u8>>,
     pub(crate) connector_id: [u8; 16],
+    active_flows: AtomicU64,
 }
 
 impl RuntimeState {
@@ -1073,7 +1072,47 @@ impl RuntimeState {
             version: Mutex::new(-1),
             connected: Mutex::new(Vec::new()),
             connector_id,
+            active_flows: AtomicU64::new(0),
         }
+    }
+
+    fn acquire_flow(&self, limit: u64) -> bool {
+        if limit == 0 {
+            return true;
+        }
+        let mut current = self.active_flows.load(Ordering::Acquire);
+        loop {
+            if current >= limit {
+                return false;
+            }
+            match self.active_flows.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn release_flow(&self) {
+        let _ = self
+            .active_flows
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                Some(value.saturating_sub(1))
+            });
+    }
+
+    fn try_acquire_flow(self: &Arc<Self>, limit: u64) -> Option<FlowLease> {
+        if !self.acquire_flow(limit) {
+            return None;
+        }
+        Some(FlowLease {
+            state: Arc::clone(self),
+            counted: limit != 0,
+        })
     }
 
     pub(crate) fn apply_config(&self, version: i32, bytes: &[u8]) -> i32 {
@@ -1105,6 +1144,19 @@ impl RuntimeState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+}
+
+struct FlowLease {
+    state: Arc<RuntimeState>,
+    counted: bool,
+}
+
+impl Drop for FlowLease {
+    fn drop(&mut self) {
+        if self.counted {
+            self.state.release_flow();
+        }
     }
 }
 
@@ -1562,6 +1614,7 @@ struct UdpFlow {
     stop: Arc<AtomicBool>,
     idle: Duration,
     last: Mutex<Instant>,
+    counted: bool,
 }
 
 impl UdpFlow {
@@ -1605,6 +1658,7 @@ impl QuicDatagrams {
         target: SocketAddr,
         idle: Duration,
     ) -> Result<(), String> {
+        let max = self.state.snapshot().warp_max_active_flows;
         {
             let sessions = self
                 .sessions
@@ -1614,12 +1668,15 @@ impl QuicDatagrams {
                 flow.touch();
                 return Ok(());
             }
-            let max = self.state.snapshot().warp_max_active_flows;
-            if max > 0 && sessions.len() as u64 >= max {
-                return Err("too many active flows".to_owned());
-            }
         }
+        if !self.state.acquire_flow(max) {
+            return Err("too many active flows".to_owned());
+        }
+        let counted = max != 0;
         let Some((socket, stop)) = crate::proxy::cloudflared_udp_lane(&self.out, idle) else {
+            if counted {
+                self.state.release_flow();
+            }
             return Err("dial udp origin".to_owned());
         };
         let _ = socket.set_read_timeout(Some(Duration::from_millis(200)));
@@ -1629,6 +1686,7 @@ impl QuicDatagrams {
             stop,
             idle,
             last: Mutex::new(Instant::now()),
+            counted,
         });
         let mut sessions = self
             .sessions
@@ -1636,6 +1694,9 @@ impl QuicDatagrams {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if sessions.contains_key(&id) {
             flow.stop.store(true, Ordering::Relaxed);
+            if counted {
+                self.state.release_flow();
+            }
             return Ok(());
         }
         sessions.insert(id, Arc::clone(&flow));
@@ -1649,6 +1710,9 @@ impl QuicDatagrams {
             flow.stop.store(true, Ordering::Relaxed);
             if let Ok(mut sessions) = self.sessions.lock() {
                 sessions.remove(&id);
+            }
+            if counted {
+                self.state.release_flow();
             }
             return Err("start UDP reader".to_owned());
         }
@@ -1666,6 +1730,9 @@ impl QuicDatagrams {
             .is_some_and(|current| Arc::ptr_eq(current, flow))
         {
             sessions.remove(id);
+            if flow.counted {
+                self.state.release_flow();
+            }
         }
     }
 
@@ -1677,6 +1744,9 @@ impl QuicDatagrams {
             .remove(id);
         if let Some(flow) = flow {
             flow.stop.store(true, Ordering::Relaxed);
+            if flow.counted {
+                self.state.release_flow();
+            }
         }
     }
 
@@ -1843,6 +1913,16 @@ fn write_connect_response(
     status: Option<u16>,
     headers: &[(String, String)],
 ) -> bool {
+    write_connect_response_with_metadata(io, error, status, headers, &[])
+}
+
+fn write_connect_response_with_metadata(
+    io: &mut QuicTunnelIo,
+    error: Option<&str>,
+    status: Option<u16>,
+    headers: &[(String, String)],
+    extra_metadata: &[(&str, &str)],
+) -> bool {
     use ferrox_core::cloudflared as wire;
     let mut metadata = Vec::new();
     if let Some(status) = status {
@@ -1856,6 +1936,12 @@ fn write_connect_response(
                 val: value.clone(),
             });
         }
+    }
+    for (key, val) in extra_metadata {
+        metadata.push(wire::Metadata {
+            key: (*key).to_owned(),
+            val: (*val).to_owned(),
+        });
     }
     let payload = wire::encode_connect_response(&wire::ConnectResponse {
         error: error.unwrap_or_default().to_owned(),
@@ -2193,7 +2279,19 @@ fn handle_quic_request(
             io.finish();
             return;
         };
-        let timeout = state.snapshot().warp_connect_timeout;
+        let snapshot = state.snapshot();
+        let Some(_flow_lease) = state.try_acquire_flow(snapshot.warp_max_active_flows) else {
+            let _ = write_connect_response_with_metadata(
+                &mut io,
+                Some("too many active flows"),
+                None,
+                &[],
+                &[("FlowConnectRateLimited", "true")],
+            );
+            io.finish();
+            return;
+        };
+        let timeout = snapshot.warp_connect_timeout;
         let Some(connect) = crate::proxy::probe_stream(&out, &target, timeout) else {
             let _ = write_connect_response(&mut io, Some("dial tcp origin"), None, &[]);
             io.finish();
@@ -4364,7 +4462,13 @@ fn handle_h2_stream(
             out.end();
             return;
         };
-        let timeout = state.snapshot().warp_connect_timeout;
+        let snapshot = state.snapshot();
+        let Some(_flow_lease) = state.try_acquire_flow(snapshot.warp_max_active_flows) else {
+            h2_respond_error(&conn, sid, true);
+            out.end();
+            return;
+        };
+        let timeout = snapshot.warp_connect_timeout;
         relay_raw_tcp_h2(&conn, sid, reader, out, &outbound, target, timeout);
         return;
     }
