@@ -269,7 +269,7 @@ impl Engine {
         let params = transport_params(None, &scid, stream_dest);
         let tls = rustls::quic::ClientConnection::new(config, Version::V1, name, params)
             .map_err(|error| format!("slipstream: tls client: {error}"))?;
-        Self::new(
+        let mut engine = Self::new(
             tls.into(),
             Side::Client,
             dcid.clone(),
@@ -277,8 +277,9 @@ impl Engine {
             &dcid,
             send_limit,
             CongestionState::new(congestion, true),
-            remembered_stream_dest,
-        )
+        )?;
+        engine.peer_stream_dest = remembered_stream_dest;
+        Ok(engine)
     }
 
     pub(super) fn server(
@@ -301,7 +302,6 @@ impl Engine {
             odcid,
             send_limit,
             CongestionState::new(Congestion::Dcubic, false),
-            false,
         )
     }
 
@@ -313,7 +313,6 @@ impl Engine {
         initial_dcid: &[u8],
         send_limit: usize,
         congestion: CongestionState,
-        remembered_stream_dest: bool,
     ) -> Res<Self> {
         let suite = rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256
             .tls13()
@@ -360,7 +359,7 @@ impl Engine {
             rttvar: Duration::ZERO,
             path_response: None,
             poll_pending: false,
-            peer_stream_dest: remembered_stream_dest,
+            peer_stream_dest: false,
             congestion,
             inflight: 0,
             send_handshake_done: false,
