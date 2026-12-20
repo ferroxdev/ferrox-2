@@ -19,10 +19,30 @@ graph TD
     I --> K["ECH config and key buffers"]
 ```
 
+## Counts
+
 <!-- counts:begin -->
 | key | value | checked by |
 | --- | --- | --- |
 <!-- counts:end -->
+
+Every count names its checker inline.
+
+## Why we're a superset
+
+Ledger row `tls-tool` (surface, implemented): README's docs/function table: the tls cert/hash/ping/ech tools share the reference's parsers and wire shapes; counts live on the page
+
+## Security, stability and explainability improvements
+
+- Counts above are the stability gate: every bound the wire carries is a checked row, and unmeasured quantities stay `UNBLESSED` instead of being quoted.
+
+## Post-quantum (and when RSA is solved)
+
+No public-key handshake of its own beyond the carrier/TLS layer: TLS 1.3 key exchange (X25519) and any RSA/ECDSA certificates fall to Shor; AEAD session keys lose only the Grover half. Migration lands in the TLS layer (hybrid ML-KEM key exchange) without changing this method's wire.
+
+## Are we faster than pinned projects?
+
+Not yet priced against a pinned comparator in CI; the counts above are the gate, and unmeasured cells stay `UNBLESSED`.
 
 ## Time
 

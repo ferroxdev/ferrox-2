@@ -2,10 +2,6 @@
 
 AnyTLS v2 is a password-authenticated stream multiplexer carried over TLS, or plain TCP on an inbound. Both roles are served: a `protocol: anytls` inbound reads `settings.users`/`clients` or `settings.password`, and an outbound reads the first `settings.servers` entry or the flat settings. The prologue is `sha256(password)` followed by a two-byte padding length and that many zero bytes.
 
-Frames carry a one-byte command, a four-byte big-endian stream id and a two-byte length. A stream opens with `SYN`, carries its SOCKS destination in the first `PSH`, and ends with `FIN`; `SETTINGS` must arrive before the first `SYN`. A v2 peer gets an empty `SYNACK` for a successful dial or a `SYNACK` error for a failed one, followed by `FIN`. `UPDATE_PADDING_SCHEME` replaces the client's padding factory, and a client advertising `v >= 2` gets `SERVER_SETTINGS` back. The default padding scheme is the reference's `stop=8` table: the handshake uses record 0's 30 bytes, and later records both split long writes and add `WASTE` frames to the generated payload size. Padding is random, so only its structure is claimed, never its bytes. A window just past the `0xffff` length field is split into two balanced frames, so a 64 KiB read does not leave a one-byte tail that would cost a whole extra TLS record (`frame_chunks_balances_the_window_past_the_length_field`).
-
-One authenticated session carries every stream. The outbound keeps up to eight idle sessions and reuses a live one; the server keeps one `Shared` per connection and spawns a worker per `SYN`. A `sp.v2.udp-over-tcp.arpa` or `sp.udp-over-tcp.arpa` stream is served as the shared UoT relay: the server sends the empty success `SYNACK`, reads the v2 request, and frames replies back on the same stream; the outbound opens one magic stream per destination and source, so `udp_lane_supported` returns true and `server_networks` advertises both TCP and UDP. An outbound requires `streamSettings.security: "tls"` as sing-box does. An inbound serves TLS when `security` is `tls`; plaintext is served only when `security` is explicitly `none`, so an omitted security is refused rather than accepting the password digest in cleartext. A listener admits 256 connection workers before the password is read, and a session admits 128 stream workers (1024 across the listener) before it spawns one, so neither an unauthenticated connection flood nor an authenticated `SYN` flood grows threads without bound. A plaintext listener is not restricted to loopback: a non-loopback bind warns at startup that the password digest is visible on the path, while still serving, because Xray accepts `security: none` and the drop-in rule forbids refusing it.
-
 ## Data path
 
 ```mermaid
@@ -28,7 +24,7 @@ graph TD
     V --> R
 ```
 
-## Measured
+## Counts
 
 <!-- counts:begin -->
 | key | value | checked by |
@@ -51,6 +47,27 @@ graph TD
 | outbound-spellings-parsed | 2 | ferrox-app-anytls::tests::outbound_spellings_parse |
 <!-- counts:end -->
 
+5 hot-path quantities gated at exactly 0; 4 still `UNBLESSED` pending CI pricing.
+
+## Why we're a superset
+
+Ledger row `anytls` (protocol, implemented): both roles, TLS or plain TCP inbound, padding scheme, session pooling, client metadata, UoT v1/v2 datagrams over AnyTLS streams
+
+## Security, stability and explainability improvements
+
+- Zero on the measured path: `padded-write-allocations` = 0 (checker: `ferrox-app-anytls::tests::a_padded_write_does_not_stage_the_payload`).
+- Zero on the measured path: `frame-buffer-allocations-per-frame` = 0 (checker: `ferrox-app-anytls::tests::a_recycled_frame_room_allocates_nothing`).
+- Zero on the measured path: `upload-frame-allocations-per-frame` = 0 (checker: `ferrox-app-anytls::math_order11_server_frame_cost::the_server_frame_read_returns_the_pooled_room`).
+- Zero on the measured path: `frame-scheme-copies` = 0 (checker: `ferrox-app-anytls::tests::a_frame_does_not_copy_the_padding_scheme`).
+
+## Post-quantum (and when RSA is solved)
+
+No public-key handshake of its own beyond the carrier/TLS layer: TLS 1.3 key exchange (X25519) and any RSA/ECDSA certificates fall to Shor; AEAD session keys lose only the Grover half. Migration lands in the TLS layer (hybrid ML-KEM key exchange) without changing this method's wire.
+
+## Are we faster than pinned projects?
+
+Zero-copy/zero-allocation on the hot path: `padded-write-allocations` = 0, `frame-buffer-allocations-per-frame` = 0, `upload-frame-allocations-per-frame` = 0, `frame-scheme-copies` = 0. CI-priced ratios on record: 0.74, 1.08, 1.86, 4.17 (see Time).
+
 ## What was removed
 
 - **The frame header and the SETTINGS string.** `push_header` wrote the command, stream and length through three extends; it now fills one seven-byte array. `settings_bytes` sorted a `BTreeMap` into a new `String` and copied it; it now pushes the three keys in their fixed order and appends the fields once. A CI run reads the frame header against the body it replaces **114707 → 61825** (1.86x) and against the pre-slice three-extend body **221855 → 61825**; the settings string against the body it replaces **5228548 → 1254557** (4.17x) and against the pre-slice sort-and-copy body **13132609 → 1254557**. `a_frame_header_is_one_write` / `the_settings_string_is_built_in_order` hold the old and new bytes equal. The name and IP address headers were tried the same way and reverted: **210648 → 329551** and **112196 → 193582`.
@@ -59,10 +76,6 @@ graph TD
 - **The downlink queue-to-relay copy.** The download lane read each queued frame into the relay buffer and wrote that buffer, so a payload crossed one user-space copy and, at 32 KiB frames, two client writes per 64 KiB. The anytls download now adopts each whole queued frame — the allocation the session queued, untouched — and gathers a batch of them into one `writev`/`WSASend` on the client socket, so the payload is neither copied into the relay nor cut into an extra socket call per frame. `a_whole_frame_is_adopted_without_a_copy` holds the adopted frame's pointer and capacity to the queued allocation, `a_waited_frame_is_adopted_without_a_copy` does the same for the frame a drained lane waits for, and `a_partly_read_front_is_not_adopted` proves a front the read path already consumed a prefix of stays on that path. What was not removed: a front the fallback read has partly consumed is still read out of the queue, the upload direction is unchanged, and a batch wider than `DOWNLOAD_FRAMES` takes a later turn.
 
 Against sing-box's `protocol/anytls/`, sing-anytls and xray-core-rust's `xray-proxy-anytls`, this is a rewrite: one frame codec and one `Shared` table serve both roles, and the server and client share the same `AnyTlsStream`. Xray-core as pinned has no AnyTLS wire implementation, and ZeroNet's `zero-protocol::anytls` is a single-stream subset with no session pool; against those two there is no pooled route to remove. The reference client keeps a pending-settings buffer that is prepended to the first frame write; this implementation does the same through `Shared::queue_pending`, so the first stream's `SYN` and `PSH` leave in one padded packet. The server keeps one `Shared` per connection instead of allocating a session per accepted `SYN`. The frame reader owns each frame's payload `Vec`, so a read hands that `Vec` to the stream's queue and no copy enters the queue while the stream holds fewer than `QUEUE_CHUNKS` buffers — past that limit a payload is appended to the tail buffer. A frame a client received returns its buffer to a process-wide pool once the stream drains it, so after the first frame of a size the client's reader neither allocates nor zero-fills the room it is about to overwrite: `frame-buffer-allocations-per-frame` stays at zero over a take and return, and the recycled room keeps its pointer, capacity and bytes while only a longer frame zeroes the tail past the old length. The first frame of a size and a frame above `FRAME_BUF_CAP` still allocate. The server's upload reader takes the same process-wide room pool and returns a PSH payload when the stream drains or the frame is discarded, so an equal-sized upload frame after the first allocates nothing (`the_server_frame_read_returns_the_pooled_room`); the first frame of a size and a frame above `FRAME_BUF_CAP` still allocate. A stream read memcpys out of whole queued frames instead of one byte at a time. A padded write used to clone the whole scheme — its `BTreeMap` of records, each record's step `Vec`, the raw scheme and its MD5 — on every packet while the session's writer lock was held; the session now pins one `Arc<Padding>` snapshot (an `UPDATE_PADDING_SCHEME` swaps the pointer) and a frame takes a reference count, so the frame's allocation count no longer grows with the scheme: the wide default table and a one-step table cost the same calls, and eight records around the written one cost the same calls and bytes as one, which is the `frame-scheme-copies` row's witness. The frame's own bytes, its padding sizes and their ranges are unchanged. The record's step list is likewise walked instead of collected into a `Vec` per frame, and each range's length is drawn when the packet reaches it, so a short packet no longer draws — and no longer buffers — the ranges it never consumes: `step-list-walk-allocations` is the walk's zero-allocation witness, and the padding octets remain random within the same ranges, which is why only their structure is claimed.
-
-The datagram half adds no second UoT codec: AnyTLS streams use the shared borrowed-payload framing in `uot.rs`, whose zero-copy and allocation rows are checked by the Naive page's `a_uot_frame_lands_in_the_reused_buffer` and `a_uot_payload_is_sent_where_it_lies` tests. The AnyTLS side only opens the magic stream, sends the v2 request once per destination, and hands the framed datagrams to the same relay; it adds no per-datagram copy beyond that codec's u16 length and request headers.
-
-What is not removed: the auth prologue still hashes the password with SHA-256, every frame still has a seven-byte header, the client still copies each write into a frame before padding, padding still emits `WASTE` frames (now from one static zero run), the server keeps one `Shared` per connection while every stream shares it, and UoT still opens one stream per destination and source with its own request head and u16 length prefix. The syscall and bench rows above stay `UNBLESSED`; a CI run measured the frame-header and settings-bytes instruction rows, and `bench.yml` has no AnyTLS cell yet. The address-family row is a differential round trip over IPv4, IPv6 and a domain; the padding row pins the reference scheme's MD5; the outbound row proves both the nested and flat spellings parse.
 
 ## Time
 

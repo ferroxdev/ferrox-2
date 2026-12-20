@@ -59,10 +59,7 @@ Every implemented method has a page under [`docs/function/`](docs/function) with
 
 The live matrix — 268 numbered rows grouped as protocols (A), transports (B), security (C), TUN/VPN (D), DNS (E), engine (F), lanes (G), circumvention engines (H), serverless (I) and quality of life (J) — lives in [docs/matrix.md](docs/matrix.md); the per-method ledger is [docs/method-superset.md](docs/method-superset.md). `planned` marks an upstream surface not yet carried, refused by name rather than silently misdialled.
 
-```bash
-cargo run -p ferrox-prompt -- rows          # the 268 rows, open ones first-class
-cargo run -p ferrox-prompt -- next          # the next slice the advisor draws, prompt to clipboard
-```
+Browse it with `cargo run -p ferrox-prompt -- rows` (see "Driving this with an agent" below).
 
 ## Layout
 
@@ -78,7 +75,7 @@ scripts/                 pin checking, upstream fetching, gate and policy checks
 
 ## Driving this with an agent
 
-The roadmap is `crates/ferrox-prompt/prompts.md`: reusable templates, each filled from the live matrix here and the pins in `upstream/pins.toml`.
+The roadmap is `crates/ferrox-prompt/prompts.md`: reusable templates, each filled from the live matrix in `docs/matrix.md` and the pins in `upstream/pins.toml`.
 
 ```bash
 cargo run -p ferrox-prompt -- next        # the slice, the reason, prompt → clipboard
@@ -99,7 +96,6 @@ cargo run -p ferrox-prompt -- rows        # the matrix rows a slice can be about
 ./scripts/gc-target.sh --lean --apply # drop release/doc/incremental from worktrees
 ./scripts/gc-target.sh --apply        # reclaim dead incremental sessions and stranded target dirs
 ./scripts/fetch-upstream.sh           # only what the links missed
-cargo run -p ferrox-prompt -- next    # the slice
 ./scripts/check.sh --fast             # fmt, clippy and tests while iterating
 ./scripts/check.sh                    # everything ci.yml runs, before the push
 

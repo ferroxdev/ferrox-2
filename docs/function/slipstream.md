@@ -1,6 +1,6 @@
 # SlipStream
 
-A `protocol: slipstream` outbound carries TCP streams through the pinned SlipStream DNS tunnel: DNS queries carry one complete QUIC packet each, and TXT answers carry the replies. The client and server share a small-packet QUIC v1 engine written against `rustls::quic` (TLS 1.3, ALPN `picoquic_sample`, SNI `test.example.com`), with query names encoded in lower-case base32 labels under the configured zone and inline labels split every 57 encoded characters. The client reads `domain`/`zone`, `address`, `port` and `resolvers`; the server reads `domain`/`zone`, a certificate and private key from its settings or `streamSettings` TLS block, and a fixed `targetAddress`/`target` (default `127.0.0.1:5201`). Like the upstream protocol, streams carry no per-flow destination metadata and the server dials its configured target for every stream.
+A `protocol: slipstream` outbound carries TCP streams through the pinned SlipStream DNS tunnel: DNS queries carry one complete QUIC packet each, and TXT answers carry the replies. The client and server share a small-packet QUIC v1 engine written against `rustls::quic` (TLS 1.3, ALPN `picoquic_sample`, SNI `test.example.com`), with query names encoded in lower-case base32 labels under the configured zone and inline labels split every 57 encoded characters.
 
 ## Data path
 
@@ -22,13 +22,7 @@ graph TD
     C --> S
 ```
 
-## What was removed
-
-There was no earlier SlipStream path in this tree, so this is a rewrite against the pinned C implementation rather than a port. `quiche` 0.30 was rejected as the carrier because it enforces a 1200-byte minimum QUIC packet; the custom engine emits the small packets SlipStream needs, with its own packet-number spaces, recovery timers, stream flow control and DNS codec. Upstream C sources and certificates are not copied; the server builds its rustls identity from Ferrox's `CertEntry`, and the client accepts the reference's test certificate with a permissive verifier; there is no trust-path option yet.
-
-What was not removed: DNS query and response payloads are copied into wire buffers each way, the client's pending query map and the server's per-connection packet queue own a `Vec<u8>` per packet, and stream data is copied through the per-stream `send`/`recv` buffers and the non-blocking bridge queues. Multi-path QUIC, 0-RTT, connection migration and per-stream destination names are not implemented; the server maps every stream to its configured target.
-
-## Measured
+## Counts
 
 <!-- counts:begin -->
 | key | value | checked by |
@@ -38,6 +32,30 @@ What was not removed: DNS query and response payloads are copied into wire buffe
 | payload-copies-per-record | UNBLESSED | no copy checker yet |
 | nanoseconds-per-record | UNBLESSED | not measured |
 <!-- counts:end -->
+
+4 still `UNBLESSED` pending CI pricing.
+
+## Why we're a superset
+
+Ledger row `slipstream` (obfuscation, partial): Small-packet QUIC over DNS TXT queries with a fixed-target server bridge; multipath, 0-RTT and per-stream destinations remain open
+
+## Security, stability and explainability improvements
+
+- Counts above are the stability gate: every bound the wire carries is a checked row, and unmeasured quantities stay `UNBLESSED` instead of being quoted.
+
+## Post-quantum (and when RSA is solved)
+
+No public-key handshake of its own beyond the carrier/TLS layer: TLS 1.3 key exchange (X25519) and any RSA/ECDSA certificates fall to Shor; AEAD session keys lose only the Grover half. Migration lands in the TLS layer (hybrid ML-KEM key exchange) without changing this method's wire.
+
+## Are we faster than pinned projects?
+
+Not yet priced against a pinned comparator in CI; the counts above are the gate, and unmeasured cells stay `UNBLESSED`.
+
+## What was removed
+
+There was no earlier SlipStream path in this tree, so this is a rewrite against the pinned C implementation rather than a port. `quiche` 0.30 was rejected as the carrier because it enforces a 1200-byte minimum QUIC packet; the custom engine emits the small packets SlipStream needs, with its own packet-number spaces, recovery timers, stream flow control and DNS codec. Upstream C sources and certificates are not copied; the server builds its rustls identity from Ferrox's `CertEntry`, and the client accepts the reference's test certificate with a permissive verifier; there is no trust-path option yet.
+
+What was not removed: DNS query and response payloads are copied into wire buffers each way, the client's pending query map and the server's per-connection packet queue own a `Vec<u8>` per packet, and stream data is copied through the per-stream `send`/`recv` buffers and the non-blocking bridge queues. Multi-path QUIC, 0-RTT, connection migration and per-stream destination names are not implemented; the server maps every stream to its configured target.
 
 ## Time
 

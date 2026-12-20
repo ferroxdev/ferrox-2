@@ -1,23 +1,6 @@
 # Cellular keepalive and handover rebind
 
-<!-- scope:begin -->
-- paths: -
-- symbols: Keepalive
-<!-- scope:end -->
-
-Row 205: a quiet Foxy h2 lane proves the edge is still there, and a session a handover took away is retired instead of lent to the next flow. The engine half is the probe; the mobile half is the service following the validated default network and reconnecting its spawned engine. This page is both halves. The carrier itself is `carrier-foxy`; the QUIC lanes rebind through `rebind_path` and are not this page.
-
-## The probe
-
-`Keepalive` keeps `last_rx`, an optional `ping_at`, a `saw_frame` bool and two durations: `KEEPALIVE_IDLE` (15 s, FoxyVPN's `keep_alive_period`) and `KEEPALIVE_TIMEOUT` (25 s, chosen above the probe period and below the 30 s `FoxyVPN` lets a lane idle). The clock is not read per frame: a successful `read_frame` only sets `saw_frame`, and `keepalive_tick` samples `Instant::now()` on a read timeout, folds the frames that arrived since the last sample into `last_rx`, and then decides. A PING already answered clears itself: the edge's ACK lands in `with_frame_locked` and clears `ping_at`, and any frame that arrived after the PING also proves the peer alive without waiting for the ACK. An unanswered PING past the timeout calls `fail(Terminal::Keepalive)`, which maps to `ConnectionAborted` so the relay treats it as a dead flow rather than an idle retry and `pool_find` no longer lends the session. A write or flush failure while sending the probe retires the session the same way.
-
-The probe is one 17-byte PING frame (nine header bytes and eight zero payload bytes) written through the session's own `write_scratch`, so it allocates no buffer and the lane's scratch stays where it was. `h2_frame` and the `PING` constant are the same pair the peer-PING echo already uses.
-
-The test seam mutates `keepalive.idle` and `keepalive.timeout` through `Tls2::test_inner()` on a loopback lane: one edge answers the CONNECT and then stays quiet, counting PINGs and replying as `ProbeReply` says — an `Ack`, silence, or a connection-level `SETTINGS`. A quiet lane with an answering edge pings and stays in the pool; an edge that never answers is retired with a single outstanding probe; an edge that answers with a frame other than an ACK still clears the probe and keeps the session.
-
-## The rebind
-
-A TCP session cannot move to another address, so the h2 lane's handover is detect-and-redial, not migration: the keepalive retires the dead lane, the flow fails, and the client reconnects. QUIC carriers already rebind in place. On Android, `FerroxVpnService` registers `ConnectivityManager.registerDefaultNetworkCallback` when the tunnel is up and hops every callback onto Main, where the service's own state lives. It ignores the VPN transport, stale callbacks (`activeNetwork` is not the reporting network) and networks that are not `NET_CAPABILITY_VALIDATED`; a validated default becomes the underlying network through `setUnderlyingNetworks(arrayOf(network))`. A move off the network the tunnel was established on (`anchor`) schedules a 500 ms settle and then runs `startVpn(replace = true)` — a fresh TUN and engine restart on the new network — so a burst of callbacks collapses to one rebind. `onLost` clears `reported`, drops the underlying network and the anchor, and lets the next validated network rebind, so a handover with no replacement waits rather than restarting into nothing. The callback is unregistered on stop and destroy. The service's existing failed-connection restart remains the fallback when a handover is not signalled.
+<!-- scope:begin --> - paths: - - symbols: Keepalive <!-- scope:end -->
 
 ## Data path
 
@@ -37,6 +20,46 @@ graph TD
     N --> A
 ```
 
+## Counts
+
+<!-- counts:begin -->
+| key | value | checked by |
+| --- | --- | --- |
+| ops-retired-instructions | UNBLESSED | scripts/count-ops.sh |
+| unanswered-pings-before-retire | 1 | ferrox-app::foxy::loopback::an_unanswered_ping_retires_the_session |
+| syscalls-per-megabyte | UNBLESSED | scripts/count-ops.sh |
+| user-space-copies-per-megabyte | UNBLESSED | no copy checker yet |
+| seconds-per-megabyte | UNBLESSED | CI bench.yml (gate 3) |
+<!-- counts:end -->
+
+4 still `UNBLESSED` pending CI pricing.
+
+## Why we're a superset
+
+Ledger row `engine-keepalive` (engine, implemented): row 205: the Foxy h2 lane sends a 17-byte idle PING after 15 s and retires the session when the answer misses 25 s, with the clock read only on a read timeout and a peer ACK (or any later frame) clearing the outstanding probe; unsolicited PINGs are still echoed.
+
+## Security, stability and explainability improvements
+
+- Counts above are the stability gate: every bound the wire carries is a checked row, and unmeasured quantities stay `UNBLESSED` instead of being quoted.
+
+## Post-quantum (and when RSA is solved)
+
+No public-key handshake of its own beyond the carrier/TLS layer: TLS 1.3 key exchange (X25519) and any RSA/ECDSA certificates fall to Shor; AEAD session keys lose only the Grover half. Migration lands in the TLS layer (hybrid ML-KEM key exchange) without changing this method's wire.
+
+## Are we faster than pinned projects?
+
+Not yet priced against a pinned comparator in CI; the counts above are the gate, and unmeasured cells stay `UNBLESSED`.
+
+## The probe
+
+`Keepalive` keeps `last_rx`, an optional `ping_at`, a `saw_frame` bool and two durations: `KEEPALIVE_IDLE` (15 s, FoxyVPN's `keep_alive_period`) and `KEEPALIVE_TIMEOUT` (25 s, chosen above the probe period and below the 30 s `FoxyVPN` lets a lane idle). The clock is not read per frame: a successful `read_frame` only sets `saw_frame`, and `keepalive_tick` samples `Instant::now()` on a read timeout, folds the frames that arrived since the last sample into `last_rx`, and then decides. A PING already answered clears itself: the edge's ACK lands in `with_frame_locked` and clears `ping_at`, and any frame that arrived after the PING also proves the peer alive without waiting for the ACK. An unanswered PING past the timeout calls `fail(Terminal::Keepalive)`, which maps to `ConnectionAborted` so the relay treats it as a dead flow rather than an idle retry and `pool_find` no longer lends the session. A write or flush failure while sending the probe retires the session the same way.
+
+The probe is one 17-byte PING frame (nine header bytes and eight zero payload bytes) written through the session's own `write_scratch`, so it allocates no buffer and the lane's scratch stays where it was. `h2_frame` and the `PING` constant are the same pair the peer-PING echo already uses.
+
+## The rebind
+
+A TCP session cannot move to another address, so the h2 lane's handover is detect-and-redial, not migration: the keepalive retires the dead lane, the flow fails, and the client reconnects. QUIC carriers already rebind in place. On Android, `FerroxVpnService` registers `ConnectivityManager.registerDefaultNetworkCallback` when the tunnel is up and hops every callback onto Main, where the service's own state lives. It ignores the VPN transport, stale callbacks (`activeNetwork` is not the reporting network) and networks that are not `NET_CAPABILITY_VALIDATED`; a validated default becomes the underlying network through `setUnderlyingNetworks(arrayOf(network))`. A move off the network the tunnel was established on (`anchor`) schedules a 500 ms settle and then runs `startVpn(replace = true)` — a fresh TUN and engine restart on the new network — so a burst of callbacks collapses to one rebind. `onLost` clears `reported`, drops the underlying network and the anchor, and lets the next validated network rebind, so a handover with no replacement waits rather than restarting into nothing. The callback is unregistered on stop and destroy. The service's existing failed-connection restart remains the fallback when a handover is not signalled.
+
 ## What was removed
 
 - **A clock read on the hot path.** The lane sets one bool per frame and samples the clock only when a read times out, so a busy session pays nothing for the probe.
@@ -49,16 +72,7 @@ What is **not** removed: the probe is driven by a lane's read timeout, so a pool
 
 Nothing here is timed by a local run: a contributor's tunnel would measure the proxy, not this code, so `bench.yml` and `parity.yml` have no keepalive cell and this page quotes no duration. The probe's cost is one clock read per idle timeout and a 17-byte write per idle period; `ops.yml` can measure the method path. `scripts/count-ops.sh` does not exist on macOS/aarch64, so the instruction and syscall counts stay CI-only here and `UNBLESSED` until an artefact measures them.
 
-## Gated counts
-
-<!-- counts:begin -->
-| key | value | checked by |
-| --- | --- | --- |
-| ops-retired-instructions | UNBLESSED | scripts/count-ops.sh |
-| unanswered-pings-before-retire | 1 | ferrox-app::foxy::loopback::an_unanswered_ping_retires_the_session |
-| syscalls-per-megabyte | UNBLESSED | scripts/count-ops.sh |
-| user-space-copies-per-megabyte | UNBLESSED | no copy checker yet |
-| seconds-per-megabyte | UNBLESSED | CI bench.yml (gate 3) |
-<!-- counts:end -->
-
-The Android half is prose here: `client.yml` builds the app, and there is no local SDK or Gradle wrapper to compile or run it on this machine. The engine half's checker is the loopback test named above; it counts the probe on the wire, not an instruction count.
+<!-- scope:begin -->
+- paths: -
+- symbols: Keepalive
+<!-- scope:end -->

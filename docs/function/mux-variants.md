@@ -1,8 +1,6 @@
 # Mux variants
 
-The three sing-mux sessions are one stream layer with three frame formats. `smux` and `yamux` frame a byte stream by session id; `h2mux` wraps the same stream requests in HTTP/2 CONNECT frames. The session request is the reference's own: `[version][protocol]`, with version 1 adding a padding flag and a length-prefixed pad. Nothing in the carried stream is rewritten.
-
-`mux.protocol` absent is xray's Mux.Cool, byte for byte. An explicit `smux`, `yamux` or `h2mux` names the rendezvous `sp.mux.sing-box.arpa:444`; the outer VLESS, Trojan, Shadowsocks or VMess request reaches that target, then the carrier carries the sing-mux session. A TCP stream's success byte comes before either side frames it; a datagram flow's success byte arrives with its first reply.
+The three sing-mux sessions are one stream layer with three frame formats. `smux` and `yamux` frame a byte stream by session id; `h2mux` wraps the same stream requests in HTTP/2 CONNECT frames. The session request is the reference's own: `[version][protocol]`, with version 1 adding a padding flag and a length-prefixed pad.
 
 ## Data path
 
@@ -24,7 +22,7 @@ graph TD
     D --> C
 ```
 
-## Measured
+## Counts
 
 <!-- counts:begin -->
 | key | value | checked by |
@@ -50,13 +48,26 @@ graph TD
 | udp-datagram-read-allocations-per-established-lane | 0 | ferrox-app-proxy::datagram_room_tests::a_datagram_read_reuses_one_room_over_a_stream |
 <!-- counts:end -->
 
-## Ops
+6 hot-path quantities gated at exactly 0; 4 still `UNBLESSED` pending CI pricing.
 
-`ops-retired-instructions` stays `UNBLESSED`: the `singmux::read_cost` probe pair (`scripts/method-ops.txt`) is reported by CI, not gated. On `ops.yml` (`method-ops` artefact, run `49616747241`) one 64-byte frame read through `read_payload` cost **16 953 Ir** with the zeroed 16 KiB stack scratch and its copy, and **604 Ir** reading directly into the owned buffer, 16 349 instructions fewer (27x); the difference is the scratch fill and the copy, and the probe does not include the queue or stream. The behaviour rows above are the local gates: all three formats round-trip one TCP stream, one connected datagram flow and one full-cone datagram flow each, padding round-trips over every format including h2mux, the three formats ride the VLESS raw carrier in both roles, and the absent-protocol case proves Mux.Cool is still selected.
+## Why we're a superset
 
-## Time
+Ledger row `mux-variants` (multiplex, implemented): smux, yamux and h2mux both roles over the VLESS/Trojan/Shadowsocks/VMess rendezvous; absent mux.protocol stays Mux.Cool; connected UDP is one flow per destination and the server accepts full-cone flagAddr packets; in-tree round trips are the gate.
 
-**Not measured yet.** The clock is CI's `parity.yml`; no artefact has been read. This page makes no duration claim.
+## Security, stability and explainability improvements
+
+- Zero on the measured path: `frame-buffer-allocations-per-frame` = 0 (checker: `ferrox-app-singmux::tests::a_mux_frame_is_read_into_the_sessions_own_buffer`).
+- Zero on the measured path: `delivered-frame-copies-per-frame` = 0 (checker: `ferrox-app-singmux::tests::a_delivered_frame_keeps_the_buffer_the_parser_read`).
+- Zero on the measured path: `padded-frame-copies-per-frame` = 0 (checker: `ferrox-app-singmux::tests::a_padded_h2_frame_compacts_in_the_sessions_own_buffer`).
+- Zero on the measured path: `padded-frame-write-allocations` = 0 (checker: `ferrox-app-singmux::tests::a_padded_write_reuses_its_frame`).
+
+## Post-quantum (and when RSA is solved)
+
+No public-key handshake of its own; it inherits the carrier/TLS layer's assumptions. Symmetric ciphers lose only the Grover half. Migration is a TLS-layer hybrid key exchange, no wire change here.
+
+## Are we faster than pinned projects?
+
+Zero-copy/zero-allocation on the hot path: `frame-buffer-allocations-per-frame` = 0, `delivered-frame-copies-per-frame` = 0, `padded-frame-copies-per-frame` = 0, `padded-frame-write-allocations` = 0.
 
 ## What was not removed
 
@@ -76,6 +87,10 @@ graph TD
 | smux frame layout | `sagernet/smux` |
 | yamux frame layout | `hashicorp/yamux` |
 | h2mux CONNECT framing | `sagernet/sing-mux/h2mux.go` |
+
+## Time
+
+**Not measured yet.** The clock is CI's `parity.yml`; no artefact has been read. This page makes no duration claim.
 
 <!-- scope:begin -->
 - paths: crates/ferrox-app/src/singmux.rs

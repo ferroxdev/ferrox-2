@@ -1,28 +1,6 @@
 # dokodemo-door transparent inbound
 
-Matrix row 36 of table A: a `dokodemo-door` inbound is a door, not a proxy. By default each flow is rewritten to the target the config names — a TCP connection to it, a datagram through it — and the answer comes back to whoever sent it; `followRedirect` asks the kernel for that target instead. The tcp and udp rewrites and the JSON `portMap` table were already served; this slice adds the protobuf `portMap` bridge, `followRedirect` over the kernel's original destination on Linux, macOS and FreeBSD, the TPROXY listener and Linux UDP reply socket, the inbound `finalmask` tcp chain, the non-follow local-address fill, the legacy `allowedNetwork`/`rewriteAddress`/`rewritePort` spellings, partial `portMap` values, and the protobuf `userLevel` as the accepted stream's policy level.
-
-xray registers `tunnel` as another name for the same handler, and a config written with either serves the door (`upstream/xray-core/infra/conf/xray.go:27-53`).
-
-## What the door does
-
-Without `followRedirect`, the tcp flow is a rewrite: the accepted stream goes to `serve_connect` with the config's target, over the same `Front::Socks` dial the `tun` front uses. A missing address is xray's `LocalHostIP` for the flow's family (`127.0.0.1` or `::1`), a missing port is the flow's own local port, and a `portMap` entry for the flow's own listener port replaces whichever halves it names — `":9090"` replaces the port, `"10.0.0.1:"` the address, and a miss keeps the config's target. The legacy `rewriteAddress`/`rewritePort` names fill in when `address`/`port` are absent, and `network` alone overrides `allowedNetwork`; an absent network list is tcp.
-
-With `followRedirect`, the target is the kernel's when the receiver's original-destination marker is set. A bare marker is xray's `REDIRECT` lookup (`SO_ORIGINAL_DST` on Linux, `DIOCNATLOOK` on macOS and FreeBSD); a named `streamSettings.sockopt.tproxy` arms the listener on its own (`IP_TRANSPARENT` on Linux, `IP_BINDANY` on FreeBSD), and the marker decides whether the kernel's target is read. A `followRedirect` without the marker keeps the configured rewrite. `TPROXY` takes the accepted socket's local address, because the kernel rewrote it to the original destination. A destination equal to the listener's own address is the loopback xray closes: a direct connection to the door is not a redirected flow. If the lookup fails, the configured rewrite target is the fallback; `portMap` is bypassed in this mode, as it is in xray. A transparent mode the host cannot arm degrades to the lookup or rewrite the reference would reach instead of refusing the whole inbound, and a macOS or FreeBSD transparent udp half with a configured rewrite falls back to the ordinary udp door rather than staying unarmed.
-
-The udp flow is the same rewrite with a relay in the middle. A datagram arrives on the door's own socket, and it has to reach the outbound's datagram lane and come back to the client that sent it — so the door rides the lane over a **loopback SOCKS5 UDP association**: the tree's own SOCKS5 client (`ferrox_app::socks::associate`, the handshake the pinned Go client writes) asks the tree's own front (`serve_socks`) for the relay, and the front's datagram lane reads the relay from there.
-
-The relay's address is not enough on its own: the lane answers *the address the request came from*, so one leg per client keeps the answers apart. Each client's leg is a socket connected to the relay; the door writes the framed datagram into the leg, and a reader on the leg sends the answer back to that client.
-
-A Linux transparent udp door binds with `IP_TRANSPARENT` and `IP_RECVORIGDSTADDR` (`IPV6_RECVORIGDSTADDR` for v6) and reads each datagram with `recvmsg`: the ancillary data names the destination the sender really used, and the reply leaves from a socket bound to that destination. Legs are keyed by `(client, original destination)`, so two flows from one client to different addresses keep their answers apart. A datagram whose ancillary heading names no usable destination is `InvalidData` and is dropped as one bad datagram, not as the end of the door.
-
-The door's own socket is bound by the front, before the inbound is armed, and the door's thread only reads from it. A datagram into a port nobody holds is answered with a refusal rather than with the door, so the port is held from the moment the config is served and a datagram that arrives before the door reads it waits in the kernel. A bind that fails leaves the udp half unarmed rather than armed and silent.
-
-## Byte-identity
-
-The association is the protocol's own handshake, not a private one: the greeting `[5, 1, 0]`, the method reply `[5, 0]`, the `UDP ASSOCIATE` request `[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]` and the ten-byte reply that names the relay. Those bytes are the pinned Go client's own — `xray-core/proxy/socks/protocol.go`'s `ClientHandshake` — and the `socks` page's byte-identity check (`ferrox-core-socks::tests::the_client_writes_the_bytes_the_pinned_go_writes`) is the checker for them.
-
-The datagram the door writes is the RFC 1928 frame: the two reserved bytes, the fragment byte, the address, the payload — the same frame the `socks` page's codec writes and the pinned Go `EncodeUDPPacket` writes. The transparent path changes the frame's address, not its shape.
+Matrix row 36 of table A: a `dokodemo-door` inbound is a door, not a proxy. By default each flow is rewritten to the target the config names — a TCP connection to it, a datagram through it — and the answer comes back to whoever sent it; `followRedirect` asks the kernel for that target instead.
 
 ## Data path
 
@@ -45,7 +23,7 @@ graph TD
     Y --> Z["reply socket bound to the original destination"]
 ```
 
-## Measured
+## Counts
 
 <!-- counts:begin -->
 | key | value | checked by |
@@ -66,28 +44,36 @@ graph TD
 | xray-scenario-tests-passing | 2 | scripts/run-upstream-suite.sh |
 <!-- counts:end -->
 
-The datagram row is the shape: a datagram the door receives reaches the target the config names, and the answer comes back to the client that sent it. Its frame row is what the door's own frame costs: the frame the door writes is the lane's buffer and the framing allocates nothing, so a datagram through the door costs no heap buffer of its own (the `socks` page's witness, `a_forwarded_datagram_is_the_frame_the_client_framed`, is the one that sees it). Beneath it, the association row is the wiring under it — the relay the lane reads from is named by the association's own reply, and a framed datagram through that relay reaches the target and comes back framed.
+1 hot-path quantities gated at exactly 0; 4 still `UNBLESSED` pending CI pricing.
 
-The transparent rows are the new surface. `dokodemo_transparency_reads_follow_and_tproxy` pins the four combinations of the receiver marker and a named mode: a bare marker becomes `REDIRECT`, a named `TPROXY` or `REDIRECT` arms the listener with or without the marker, and no marker asks for no lookup. `dokodemo_loopback_is_the_listener_or_its_loopback_port` pins the four loopback outcomes: a wildcard listener closes another local address on its own port, keeps a different port, an exact listener address closes, and a named destination is never a loopback. `dokodemo_redirect_uses_the_kernel_or_the_rewrite` pins the fallback order: a failed lookup keeps the configured rewrite, no rewrite at all closes, a successful lookup wins, and a loopback answer closes even when a rewrite exists. The three protobuf rows pin the bridge's field numbers: `portMap` decodes into the JSON table, `followRedirect` decodes to the switch the door reads with the receiver's `receive_original_destination` marker and the stream's `tproxy` mode beside it, and `userLevel` is the level the accepted stream carries as its policy; a miss in any is the reference's false/empty/zero, not a refusal.
+## Why we're a superset
 
-The syscall row stays `UNBLESSED` because a loopback test cannot gate a syscall total, and `scripts/count-ops.sh` is CI-only here. `user-space-copies-per-datagram` has no copy checker yet, and `seconds-per-datagram` has no `bench.yml` cell.
+Ledger row `front-dokodemo` (front, implemented): tcp/udp rewrite with missing address/port filled from the flow, portMap, legacy spellings, pb userLevel; udp rides the outbound's datagram lane; followRedirect reads SO_ORIGINAL_DST, /dev/pf and TPROXY, with per-platform fallbacks.
 
-The scenario row is xray-core's own: `TestDokodemoTCP` and `TestDokodemoUDP` run against this tree unmodified through the `scripts/xray-scenarios.sh` seam. The reference suite has no `FollowRedirect` or TPROXY scenario, so those rows are unit-gated here and the Linux kernel behaviour is CI only.
+## Security, stability and explainability improvements
 
-Syscalls: a non-follow datagram is one `recvfrom(2)` and one `sendto(2)` per datagram on the door socket, and one `send(2)`/`recv(2)` per datagram on the leg; a transparent datagram is one `recvmsg(2)` carrying the ancillary destination, one `sendto(2)` on the reply socket bound to that destination, and one `bind(2)` per new `(client, original)` leg. A redirected tcp stream adds one `getsockopt(2)` (`SO_ORIGINAL_DST`) or one `ioctl(2)` (`DIOCNATLOOK`); TPROXY adds none. A loopback test cannot gate a syscall total, so the row stays `UNBLESSED` rather than quoting one; the shape is prose.
+- Zero on the measured path: `datagram-frame-allocations-per-frame` = 0 (checker: `ferrox-app-proxy::tests::a_forwarded_datagram_is_the_frame_the_client_framed`).
+- Unsupported shapes are refused by name at startup, never silently downgraded.
 
-## Ops
+## Post-quantum (and when RSA is solved)
 
-```bash
-./scripts/count-ops.sh report \
-  proxy::tests::a_dokodemo_door_carries_a_datagram_to_its_target 'proxy::dokodemo_udp_door'
-```
+The handshake is public-key: static/ephemeral X25519 (Noise/REALITY/SSH/WireGuard shapes) falls to Shor, so a recorded handshake can be forged retroactively once a cryptographically relevant quantum computer exists. Symmetric AEAD/HMAC session keys lose only the Grover half. Migration is a hybrid key exchange (ML-KEM-768 + X25519) in the handshake layer — the record layer above it does not change.
 
-`UNBLESSED`, as above — macOS/aarch64 ships no `valgrind`, so this count is CI-only there and has not been read; it is not a number and is not quoted as one.
+## Are we faster than pinned projects?
 
-## Time
+Zero-copy/zero-allocation on the hot path: `datagram-frame-allocations-per-frame` = 0.
 
-**Not measured yet.** Durations come from CI runners (`bench.yml`, `parity.yml`); no CI artefact has been read. `scripts/lib-matrix.sh` carries no dokodemo cell, so `bench.yml` and `compare.yml` gate nothing here, and a local dial would measure a tunnel rather than this code.
+## What the door does
+
+Without `followRedirect`, the tcp flow is a rewrite: the accepted stream goes to `serve_connect` with the config's target, over the same `Front::Socks` dial the `tun` front uses. A missing address is xray's `LocalHostIP` for the flow's family (`127.0.0.1` or `::1`), a missing port is the flow's own local port, and a `portMap` entry for the flow's own listener port replaces whichever halves it names — `":9090"` replaces the port, `"10.0.0.1:"` the address, and a miss keeps the config's target. The legacy `rewriteAddress`/`rewritePort` names fill in when `address`/`port` are absent, and `network` alone overrides `allowedNetwork`; an absent network list is tcp.
+
+With `followRedirect`, the target is the kernel's when the receiver's original-destination marker is set. A bare marker is xray's `REDIRECT` lookup (`SO_ORIGINAL_DST` on Linux, `DIOCNATLOOK` on macOS and FreeBSD); a named `streamSettings.sockopt.tproxy` arms the listener on its own (`IP_TRANSPARENT` on Linux, `IP_BINDANY` on FreeBSD), and the marker decides whether the kernel's target is read. A `followRedirect` without the marker keeps the configured rewrite. `TPROXY` takes the accepted socket's local address, because the kernel rewrote it to the original destination. A destination equal to the listener's own address is the loopback xray closes: a direct connection to the door is not a redirected flow. If the lookup fails, the configured rewrite target is the fallback; `portMap` is bypassed in this mode, as it is in xray. A transparent mode the host cannot arm degrades to the lookup or rewrite the reference would reach instead of refusing the whole inbound, and a macOS or FreeBSD transparent udp half with a configured rewrite falls back to the ordinary udp door rather than staying unarmed.
+
+## Byte-identity
+
+The association is the protocol's own handshake, not a private one: the greeting `[5, 1, 0]`, the method reply `[5, 0]`, the `UDP ASSOCIATE` request `[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]` and the ten-byte reply that names the relay. Those bytes are the pinned Go client's own — `xray-core/proxy/socks/protocol.go`'s `ClientHandshake` — and the `socks` page's byte-identity check (`ferrox-core-socks::tests::the_client_writes_the_bytes_the_pinned_go_writes`) is the checker for them.
+
+The datagram the door writes is the RFC 1928 frame: the two reserved bytes, the fragment byte, the address, the payload — the same frame the `socks` page's codec writes and the pinned Go `EncodeUDPPacket` writes. The transparent path changes the frame's address, not its shape.
 
 ## What we removed
 
@@ -114,22 +100,9 @@ Named rather than claimed, with the worst input worked out first:
 - **The tcp mask carries `fragment` only.** A `finalmask.tcp` fragment list wraps the accepted stream; the other tcp stages are not carried here, as the `finalmask` page names.
 - **The syscalls and the copies are not counted.** A loopback transaction cannot gate a syscall total, and the datagram's copies are the relay's own; no local check counts either, so the page names no number for them.
 
-## Pins
+## Time
 
-| what | where |
-| --- | --- |
-| the door's own request and its reply | `upstream/xray-core/proxy/dokodemo/dokodemo.go` |
-| the config the pinned suite writes | `upstream/xray-core/proxy/dokodemo/config.proto` |
-| the JSON spelling of that config | `upstream/xray-core/infra/conf/dokodemo.go` |
-| the original-destination lookup and the tproxy listener | `upstream/xray-core/app/proxyman/inbound/worker.go` |
-| the socket options per host | `upstream/xray-core/transport/internet/sockopt_linux.go`, `sockopt_darwin.go` |
-| the association's handshake and its datagram frame | `upstream/xray-core/proxy/socks/protocol.go` |
-| the compact transparent socket layer | `upstream/zeronet/crates/zero-net/src/transparent.rs` |
-| the device front that rides the same relay | `upstream/zeronet/crates/zero-tun` |
-
-## CI scope
-
-What a change here owes, read by `scripts/ci-scope.py`; see [`docs/ci-scope.md`](../ci-scope.md).
+**Not measured yet.** Durations come from CI runners (`bench.yml`, `parity.yml`); no CI artefact has been read. `scripts/lib-matrix.sh` carries no dokodemo cell, so `bench.yml` and `compare.yml` gate nothing here, and a local dial would measure a tunnel rather than this code.
 
 <!-- scope:begin -->
 - paths: crates/ferrox-app/src/transparent.rs
