@@ -22,6 +22,8 @@ const DATAGRAM_V2_TYPE_IP: u8 = 1;
 const DATAGRAM_V2_TYPE_IP_WITH_TRACE: u8 = 2;
 const DATAGRAM_V3_TYPE_ICMP: u8 = 2;
 
+pub(super) type DatagramSender = Arc<dyn Fn(&[u8]) + Send + Sync>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct FlowKey {
     ip_version: u8,
@@ -36,7 +38,7 @@ struct FlowState {
 
 struct BridgeInner {
     version: DatagramVersion,
-    sender: Arc<dyn Fn(&[u8]) + Send + Sync>,
+    sender: DatagramSender,
     flows: Mutex<HashMap<FlowKey, FlowState>>,
 }
 
@@ -65,7 +67,7 @@ struct PacketInfo {
 }
 
 impl IcmpBridge {
-    pub(super) fn new(version: DatagramVersion, sender: Arc<dyn Fn(&[u8]) + Send + Sync>) -> Self {
+    pub(super) fn new(version: DatagramVersion, sender: DatagramSender) -> Self {
         let inner = Arc::new(BridgeInner {
             version,
             sender,
@@ -435,11 +437,11 @@ fn parse_ipv6(packet: &[u8]) -> Result<PacketInfo, String> {
 
 fn checksum(bytes: &[u8]) -> u16 {
     let mut sum = 0u32;
-    let mut chunks = bytes.chunks_exact(2);
-    for pair in &mut chunks {
-        sum += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
+    let (chunks, remainder) = bytes.as_chunks::<2>();
+    for pair in chunks {
+        sum += u32::from(u16::from_be_bytes(*pair));
     }
-    if let [last] = chunks.remainder() {
+    if let [last] = remainder {
         sum += u32::from(*last) << 8;
     }
     while sum >> 16 != 0 {

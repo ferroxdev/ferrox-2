@@ -19,7 +19,7 @@ use crate::json::Json;
 use crate::proxy::{Destination, Outbound};
 use crate::xhttp_h2::{H2Client, H2Conn, H2Service, H2StreamOut, H2StreamReader};
 use base64::Engine as _;
-use cloudflared_icmp::IcmpBridge;
+use cloudflared_icmp::{DatagramSender, IcmpBridge};
 use ferrox_core::tls::TlsProvider as _;
 use regex::Regex;
 use std::collections::{HashMap, VecDeque};
@@ -1147,9 +1147,7 @@ impl RuntimeState {
                 .origin_pool
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(queue) = pool.idle.get_mut(key) else {
-                return None;
-            };
+            let queue = pool.idle.get_mut(key)?;
             let Some(idle) = queue.pop_front() else {
                 pool.idle.remove(key);
                 return None;
@@ -1196,9 +1194,7 @@ impl RuntimeState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (selected, empty) = {
-            let Some(clients) = pool.h2.get_mut(key) else {
-                return None;
-            };
+            let clients = pool.h2.get_mut(key)?;
             if clients.is_empty() {
                 (None, true)
             } else {
@@ -1831,7 +1827,7 @@ impl QuicDatagrams {
         version: DatagramVersion,
     ) -> Self {
         let sender_edge = Arc::clone(&edge);
-        let sender: Arc<dyn Fn(&[u8]) + Send + Sync> = Arc::new(move |frame: &[u8]| {
+        let sender: DatagramSender = Arc::new(move |frame: &[u8]| {
             let _ = sender_edge.send_datagram(frame);
         });
         Self {
@@ -2106,7 +2102,6 @@ impl QuicDatagrams {
             wire::DATAGRAM_V2_TYPE_IP | wire::DATAGRAM_V2_TYPE_IP_WITH_TRACE => {
                 let _ = self.icmp.handle_v2(datagram_type, payload);
             }
-            wire::DATAGRAM_V2_TYPE_TRACING_SPAN => {}
             _ => {}
         }
     }
@@ -5317,16 +5312,16 @@ fn run_service(
         let worker = std::thread::Builder::new()
             .name(format!("ferrox-cloudflared-{conn_index}"))
             .spawn(move || {
-                supervise_connection(
+                supervise_connection(ConnectionSupervisor {
                     conn_index,
-                    &edges,
-                    &config,
-                    &state,
-                    &out,
-                    &halted,
-                    &features,
-                    &worker_label,
-                );
+                    edges,
+                    config,
+                    state,
+                    out,
+                    halted,
+                    features,
+                    label: worker_label,
+                });
             });
         match worker {
             Ok(worker) => workers.push(worker),
@@ -5346,16 +5341,28 @@ fn run_service(
     }
 }
 
-fn supervise_connection(
+struct ConnectionSupervisor {
     conn_index: u8,
-    edges: &[EdgeAddr],
-    config: &InboundConfig,
-    state: &Arc<RuntimeState>,
-    out: &Outbound,
-    halted: &Arc<AtomicBool>,
-    features: &FeatureSelector,
-    label: &str,
-) {
+    edges: Vec<EdgeAddr>,
+    config: InboundConfig,
+    state: Arc<RuntimeState>,
+    out: Outbound,
+    halted: Arc<AtomicBool>,
+    features: Arc<FeatureSelector>,
+    label: String,
+}
+
+fn supervise_connection(supervisor: ConnectionSupervisor) {
+    let ConnectionSupervisor {
+        conn_index,
+        edges,
+        config,
+        state,
+        out,
+        halted,
+        features,
+        label,
+    } = supervisor;
     let mut cursor = usize::from(conn_index) % edges.len().max(1);
     let mut attempt = 0u32;
     let has_fallback = config.protocol == ProtocolChoice::Auto && !config.post_quantum;
@@ -5366,8 +5373,15 @@ fn supervise_connection(
         let mut current_config = config.clone();
         current_config.datagram_version = features.snapshot();
         let result = if use_quic {
-            let result =
-                serve_quic_connection(edge, &current_config, state, out, conn_index, halted, label);
+            let result = serve_quic_connection(
+                edge,
+                &current_config,
+                &state,
+                &out,
+                conn_index,
+                &halted,
+                &label,
+            );
             if result.is_ok() {
                 result
             } else if has_fallback {
@@ -5380,11 +5394,11 @@ fn supervise_connection(
                     serve_h2_connection(
                         edge,
                         &current_config,
-                        state,
-                        out,
+                        &state,
+                        &out,
                         conn_index,
-                        halted,
-                        label,
+                        &halted,
+                        &label,
                     )
                 } else {
                     result
@@ -5393,7 +5407,15 @@ fn supervise_connection(
                 result
             }
         } else {
-            serve_h2_connection(edge, &current_config, state, out, conn_index, halted, label)
+            serve_h2_connection(
+                edge,
+                &current_config,
+                &state,
+                &out,
+                conn_index,
+                &halted,
+                &label,
+            )
         };
         if result.is_ok() {
             consecutive_failures = 0;
