@@ -199,11 +199,75 @@ fn percent_decode(text: &str) -> InlineString<32> {
 #[inline]
 fn percent_decode_into<const N: usize>(text: &str, out: &mut InlineString<N>) {
     let bytes = text.as_bytes();
-    if !bytes.iter().any(|&byte| byte == b'%' || byte == b'+') {
+    if bytes.len() < 64 {
+        if !has_percent_or_plus_swar(bytes) {
+            out.push_str(text);
+            return;
+        }
+    } else if !needs_percent_decode_long(bytes) {
         out.push_str(text);
         return;
     }
     percent_decode_escaped_into(bytes, out);
+}
+
+#[inline]
+fn has_percent_or_plus_swar(bytes: &[u8]) -> bool {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGHS: u64 = 0x8080_8080_8080_8080;
+    if matches!(bytes.first(), Some(b'%' | b'+')) {
+        return true;
+    }
+    if bytes.len() < 8 {
+        return bytes.iter().any(|&byte| byte == b'%' || byte == b'+');
+    }
+    let percent = u64::from(b'%').wrapping_mul(ONES);
+    let plus = u64::from(b'+').wrapping_mul(ONES);
+    let mut at = 0usize;
+    while at + 8 <= bytes.len() {
+        let mut chunk = [0u8; 8];
+        chunk.copy_from_slice(&bytes[at..at + 8]);
+        let word = u64::from_ne_bytes(chunk);
+        let p = word ^ percent;
+        let q = word ^ plus;
+        if (((p.wrapping_sub(ONES) & !p) | (q.wrapping_sub(ONES) & !q)) & HIGHS) != 0 {
+            return true;
+        }
+        at += 8;
+    }
+    bytes[at..].iter().any(|&byte| byte == b'%' || byte == b'+')
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn needs_percent_decode_long(bytes: &[u8]) -> bool {
+    use core::arch::x86_64::{
+        _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
+    };
+    let mut at = 0usize;
+    let (percent, plus) = unsafe {
+        (
+            _mm_set1_epi8(b'%'.cast_signed()),
+            _mm_set1_epi8(b'+'.cast_signed()),
+        )
+    };
+    while at + 16 <= bytes.len() {
+        // SAFETY: every load stays within `bytes`, and SSE2 is part of the x86-64 baseline.
+        let block = unsafe { _mm_loadu_si128(bytes.as_ptr().add(at).cast()) };
+        let matched =
+            unsafe { _mm_or_si128(_mm_cmpeq_epi8(block, percent), _mm_cmpeq_epi8(block, plus)) };
+        if unsafe { _mm_movemask_epi8(matched) } != 0 {
+            return true;
+        }
+        at += 16;
+    }
+    bytes[at..].iter().any(|&byte| byte == b'%' || byte == b'+')
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+fn needs_percent_decode_long(bytes: &[u8]) -> bool {
+    bytes.iter().any(|&byte| byte == b'%' || byte == b'+')
 }
 
 fn percent_decode_escaped_into<const N: usize>(bytes: &[u8], out: &mut InlineString<N>) {

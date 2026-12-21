@@ -1372,11 +1372,16 @@ fn skip_wire_name(msg: &[u8], at: &mut usize) -> Option<()> {
 
 /// The name at `*at`, following compression pointers the way `skip_wire_name` validates them, joined with dots and without a trailing dot.
 fn read_wire_name(msg: &[u8], at: &mut usize) -> Option<String> {
+    if *msg.get(*at)? == 0 {
+        *at += 1;
+        return Some(String::new());
+    }
     let mut labels = [0u8; NAME_MAX];
     let len = read_wire_name_into(msg, at, &mut labels)?;
     Some(String::from_utf8_lossy(&labels[..len]).into_owned())
 }
 
+#[inline]
 fn read_wire_name_into(msg: &[u8], at: &mut usize, labels: &mut [u8; NAME_MAX]) -> Option<usize> {
     let mut len = 0usize;
     let mut cursor = *at;
