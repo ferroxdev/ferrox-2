@@ -842,11 +842,7 @@ impl Engine {
         let packet = self.seal(space, pn, &frames, &self.ack_scratch)?;
         if acked {
             let ranges = std::mem::take(&mut self.ack_ranges);
-            for &(low, high) in &ranges {
-                for pn in low..=high {
-                    self.ack_seen[space].remove(&pn);
-                }
-            }
+            forget_acked(&mut self.ack_seen[space], &ranges);
             self.ack_pending[space] = !self.ack_seen[space].is_empty();
             self.ack_ranges = ranges;
             self.ack_ranges.clear();
@@ -1450,6 +1446,14 @@ fn decode_pn(truncated: u64, bits: u32, largest: u64) -> u64 {
     }
 }
 
+fn forget_acked(seen: &mut BTreeSet<u64>, ranges: &[(u64, u64)]) {
+    for &(low, high) in ranges {
+        for pn in low..=high {
+            seen.remove(&pn);
+        }
+    }
+}
+
 fn put_ack(buf: &mut Vec<u8>, seen: &BTreeSet<u64>, ranges_out: &mut Vec<(u64, u64)>) {
     let mut iter = seen.iter().rev();
     let Some(&largest) = iter.next() else {
@@ -1690,6 +1694,17 @@ pub(super) fn destination_cid(datagram: &[u8]) -> Option<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ack_that_spans_many_ranges_keeps_the_older_packets_pending() {
+        let mut seen: BTreeSet<u64> = (0..=64).step_by(2).collect();
+        let mut scratch = Vec::new();
+        let mut ranges = Vec::new();
+        put_ack(&mut scratch, &seen, &mut ranges);
+        assert_eq!(ranges.len(), 32);
+        forget_acked(&mut seen, &ranges);
+        assert_eq!(seen, BTreeSet::from([0, 2]));
+    }
 
     #[test]
     fn destination_cid_rejects_malformed_long_headers() {
