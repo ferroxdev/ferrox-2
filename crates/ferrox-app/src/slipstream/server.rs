@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use rustls::pki_types::{
@@ -380,9 +380,7 @@ impl SlipstreamServer {
     }
 
     fn handle(&mut self, message: &[u8], address: SocketAddr) -> Res<()> {
-        if self.fallback.is_some()
-            && dns::parse_query_zones(message, &self.zones).is_none()
-        {
+        if self.fallback.is_some() && dns::parse_query_zones(message, &self.zones).is_none() {
             return self.forward_fallback(message, address);
         }
         self.process_message(message, address, false)?;

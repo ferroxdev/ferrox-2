@@ -120,11 +120,7 @@ impl SlipstreamClient {
         remembered_stream_dest: bool,
     ) -> Res<Self> {
         let zone = Zone::parse(zone)?;
-        let Some(primary) = endpoints
-            .iter()
-            .map(|endpoint| endpoint.address)
-            .next()
-        else {
+        let Some(primary) = endpoints.iter().map(|endpoint| endpoint.address).next() else {
             return Err("slipstream: no resolver".to_owned());
         };
         let endpoints: Vec<Endpoint> = endpoints
@@ -841,8 +837,8 @@ fn parse_http_body(raw: &[u8]) -> Res<Vec<u8>> {
     {
         return decode_chunked(body);
     }
-    if let Some(length) = header_value(&lower, "content-length")
-        .and_then(|value| value.trim().parse::<usize>().ok())
+    if let Some(length) =
+        header_value(&lower, "content-length").and_then(|value| value.trim().parse::<usize>().ok())
     {
         if body.len() < length {
             return Err("slipstream: DoH response is incomplete".to_owned());
@@ -855,9 +851,7 @@ fn parse_http_body(raw: &[u8]) -> Res<Vec<u8>> {
 fn header_value<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
     headers.lines().find_map(|line| {
         let (key, value) = line.split_once(':')?;
-        key.trim()
-            .eq_ignore_ascii_case(name)
-            .then(|| value.trim())
+        key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
     })
 }
 
@@ -929,12 +923,7 @@ fn tls_config(
 }
 
 fn client_config(options: &SlipstreamOptions) -> Res<Arc<rustls::ClientConfig>> {
-    tls_config(
-        options,
-        vec![ALPN.to_vec()],
-        options.zero_rtt,
-        true,
-    )
+    tls_config(options, vec![ALPN.to_vec()], options.zero_rtt, true)
 }
 
 fn resolver_tls_config(options: &SlipstreamOptions, https: bool) -> Res<Arc<rustls::ClientConfig>> {
@@ -1076,7 +1065,9 @@ impl SlipstreamLink {
         }
         let len = self.candidates.len();
         let all: Vec<(usize, Endpoint)> = (0..len)
-            .filter_map(|index| parse_endpoint(&self.candidates[index]).map(|endpoint| (index, endpoint)))
+            .filter_map(|index| {
+                parse_endpoint(&self.candidates[index]).map(|endpoint| (index, endpoint))
+            })
             .collect();
         let mut attempts: Vec<Vec<(usize, Endpoint)>> = Vec::new();
         if self.options.multipath && all.len() > 1 {
@@ -1089,7 +1080,8 @@ impl SlipstreamLink {
             }
         }
         for group in attempts {
-            let endpoints: Vec<Endpoint> = group.iter().map(|(_, endpoint)| endpoint.clone()).collect();
+            let endpoints: Vec<Endpoint> =
+                group.iter().map(|(_, endpoint)| endpoint.clone()).collect();
             let session = match SlipstreamClient::session_endpoints(
                 &self.zone,
                 &endpoints,
