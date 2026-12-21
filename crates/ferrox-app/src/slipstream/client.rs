@@ -52,7 +52,6 @@ pub(crate) struct SlipstreamClient {
     last_send: Instant,
     last_payload: Option<Instant>,
     empty_polls: u8,
-    pipeline: u8,
     pending_polls: u8,
     wake: Arc<AtomicBool>,
     packet: Vec<u8>,
@@ -67,7 +66,7 @@ const IDLE_POLL: Duration = Duration::from_millis(50);
 const PENDING_TIMEOUT: Duration = Duration::from_secs(4);
 const EMPTY_RETRY_WINDOW: Duration = Duration::from_millis(25);
 const MAX_PENDING: usize = 256;
-const PIPELINE: u8 = 3;
+const PIPELINE: u8 = 8;
 const PIPELINE_MIN_RESPONSE: usize = 900;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const IO_TIMEOUT: Duration = Duration::from_secs(60);
@@ -199,7 +198,6 @@ impl SlipstreamClient {
             last_send: Instant::now(),
             last_payload: None,
             empty_polls: 0,
-            pipeline: 0,
             pending_polls: 0,
             wake: Arc::new(AtomicBool::new(false)),
             packet: vec![0u8; 4096],
@@ -250,7 +248,6 @@ impl SlipstreamClient {
                 offset += written;
             }
         }
-        self.pipeline = PIPELINE;
         self.last_send = Instant::now();
         Ok(id)
     }
@@ -617,8 +614,16 @@ impl SlipstreamClient {
             }
             let sent = self.emit(false)?;
             if len >= PIPELINE_MIN_RESPONSE {
-                self.pending_polls += self.pipeline;
-                self.pipeline = 0;
+                let target = usize::from(PIPELINE);
+                let inflight = self
+                    .pending
+                    .len()
+                    .saturating_add(usize::from(self.pending_polls));
+                if inflight < target {
+                    self.pending_polls = self
+                        .pending_polls
+                        .saturating_add(u8::try_from(target - inflight).unwrap_or(0));
+                }
             } else if len <= 64 && sent == 0 {
                 self.engine.queue_poll();
                 self.emit(true)?;
