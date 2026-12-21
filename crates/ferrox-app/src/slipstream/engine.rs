@@ -25,7 +25,7 @@ const COMPACT_FLOOR: usize = 32 * 1024;
 const ACK_WINDOW: u64 = 1024;
 const MIN_INITIAL_DATAGRAM: usize = 129;
 const TP_STREAM_DEST: u64 = 0x3f00;
-const TP_MULTIPATH: u64 = 0x0f739b_bc1b_666d_11;
+const TP_MULTIPATH: u64 = 0x0f73_9bbc_1b66_6d11;
 const LOCAL_MAX_PATH_ID: u64 = 4;
 const FRAME_PATH_ACK: u64 = 0x1522_8c00;
 const FRAME_PATH_ACK_ECN: u64 = 0x1522_8c01;
@@ -1414,13 +1414,11 @@ impl Engine {
         seal_packet(
             keys,
             space,
-            path,
-            self.multipath && space == ONE_RTT,
+            (self.multipath && space == ONE_RTT).then_some(path),
             pn,
             frames,
             ack,
-            dcid,
-            &self.scid,
+            (dcid, &self.scid),
         )
     }
 
@@ -2197,14 +2195,13 @@ fn put_ack(buf: &mut Vec<u8>, seen: &[u64], multipath: bool, path: u64) {
 fn seal_packet(
     local: &DirectionalKeys,
     space: usize,
-    path: u64,
-    multipath: bool,
+    path: Option<u64>,
     pn: u64,
     frames: &[u8],
     ack: &[u8],
-    dcid: &[u8],
-    scid: &[u8],
+    cids: (&[u8], &[u8]),
 ) -> Res<Vec<u8>> {
+    let (dcid, scid) = cids;
     let pn_len = 4usize;
     let mut padded = Vec::new();
     let (plain_a, plain_b) = if space == INITIAL {
@@ -2256,7 +2253,7 @@ fn seal_packet(
     packet.extend_from_slice(plain_a);
     packet.extend_from_slice(plain_b);
     let (header, body) = packet.split_at_mut(header_len);
-    let tag = (if multipath {
+    let tag = (if let Some(path) = path {
         local
             .packet
             .encrypt_in_place_for_path(path as u32, pn, header, body)
