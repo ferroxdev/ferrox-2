@@ -3709,9 +3709,20 @@ impl H2Client {
         Some((reader, writer))
     }
 
-    /// A pooled `NaiveProxy` CONNECT: the caller owns the connection, so the stream carries no
+    /// A one-off HTTP carrier stream: the connection belongs to this stream and closes with its last writer.
+    pub(crate) fn open_owned(
+        &self,
+        block: &[u8],
+        end_request: bool,
+        deadline: Instant,
+    ) -> Result<(H2StreamReader, H2StreamOut), H2OpenError> {
+        let owner = self.owner();
+        self.open_headers_result(block, Some(owner), end_request, Some(deadline))
+    }
+
+    /// A stream on a pooled connection: the pool owns the transport, so the stream carries no
     /// `ClientOwner` and a closing stream leaves the connection for the next tunnel.
-    pub(crate) fn open_naive_result(
+    pub(crate) fn open_unowned_result(
         &self,
         block: &[u8],
         end_request: bool,
@@ -4025,6 +4036,15 @@ impl H2Conn {
     }
 
     pub(crate) fn respond(&self, sid: u32, fields: &[(&str, &str)]) -> bool {
+        self.respond_with_end(sid, fields, false)
+    }
+
+    /// A bodyless answer ends the stream on the status HEADERS block, with no empty DATA behind it.
+    pub(crate) fn respond_end(&self, sid: u32, fields: &[(&str, &str)]) -> bool {
+        self.respond_with_end(sid, fields, true)
+    }
+
+    fn respond_with_end(&self, sid: u32, fields: &[(&str, &str)], end: bool) -> bool {
         let Some(state) = self
             .streams
             .lock()
@@ -4042,10 +4062,22 @@ impl H2Conn {
             }
         }
         let block = block_encode(fields);
-        if !self.header_block(sid, &block, false, Some(&state.cancelled)) {
+        if !self.header_block(sid, &block, end, Some(&state.cancelled)) {
             return false;
         }
         state.responded.store(true, Ordering::SeqCst);
+        if end {
+            let ended = {
+                let mut st = state.state.lock().unwrap_or_else(PoisonError::into_inner);
+                st.finished = true;
+                let ended = st.ended;
+                state.cv.notify_all();
+                ended
+            };
+            if ended {
+                self.retire(sid);
+            }
+        }
         true
     }
 
@@ -5234,7 +5266,7 @@ mod tests {
         client.conn.peer_max.store(0, Ordering::SeqCst);
         let block = block_encode(&[(":method", "CONNECT"), (":authority", "example.test")]);
         assert!(matches!(
-            client.open_naive_result(&block, false, Instant::now() + Duration::from_secs(5)),
+            client.open_unowned_result(&block, false, Instant::now() + Duration::from_secs(5)),
             Err(H2OpenError::Full)
         ));
         assert_eq!(
@@ -5270,7 +5302,7 @@ mod tests {
         let block = block_encode(&[(":method", "CONNECT"), (":authority", "example.test")]);
         assert!(
             client
-                .open_naive_result(&block, false, Instant::now() + Duration::from_secs(5))
+                .open_unowned_result(&block, false, Instant::now() + Duration::from_secs(5))
                 .is_ok(),
             "an idle pump left the client unable to open"
         );

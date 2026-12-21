@@ -38,7 +38,7 @@ impl Zone {
         }
         let wire_len = labels.iter().map(|label| label.len() + 1).sum::<usize>() + 1;
         let zone = Zone { labels, wire_len };
-        if zone.max_packet() < 64 {
+        if zone.max_packet() < super::engine::MIN_INITIAL_DATAGRAM {
             return Err("slipstream: zone too long to carry a QUIC packet".to_owned());
         }
         Ok(zone)
@@ -125,29 +125,96 @@ fn base32_decode(encoded: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn base32_decode_labels(labels: &[&[u8]]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut acc = 0u64;
+    let mut bits = 0u32;
+    for label in labels {
+        for &byte in *label {
+            if byte == b'.' {
+                continue;
+            }
+            let lower = byte.to_ascii_lowercase();
+            let value = match lower {
+                b'a'..=b'z' => lower - b'a',
+                b'2'..=b'7' => lower - b'2' + 26,
+                _ => return None,
+            };
+            acc = (acc << 5) | u64::from(value);
+            bits += 5;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((acc >> bits) as u8);
+                acc &= (1u64 << bits) - 1;
+            }
+        }
+    }
+    Some(out)
+}
+
 pub(super) fn append_query(txn: u16, payload: &[u8], zone: &Zone) -> Res<Vec<u8>> {
-    let encoded = base32_encode(payload);
-    let mut name_labels: Vec<&[u8]> = encoded.chunks(INLINE_DOTS).collect();
-    let zone_owned: Vec<&[u8]> = zone.labels.iter().map(Vec::as_slice).collect();
-    name_labels.extend(zone_owned);
-    let encoded_len = encoded.len();
-    let label_count = name_labels.len();
-    let wire_name = encoded_len + label_count + zone.wire_len - zone.labels.len();
+    let mut wire = Vec::new();
+    append_query_into(txn, payload, zone, &mut wire)?;
+    Ok(wire)
+}
+
+pub(super) fn append_query_into(
+    txn: u16,
+    payload: &[u8],
+    zone: &Zone,
+    wire: &mut Vec<u8>,
+) -> Res<()> {
+    let encoded_len = (payload.len() * 8).div_ceil(5);
+    let encoded_labels = if encoded_len == 0 {
+        0
+    } else {
+        (encoded_len - 1) / INLINE_DOTS + 1
+    };
+    let wire_name = encoded_len + encoded_labels + zone.wire_len;
     if wire_name > MAX_NAME {
         return Err("slipstream: query name is too long".to_owned());
     }
-    let mut wire = Vec::with_capacity(HDR + wire_name + 4 + OPT_LEN);
+    wire.clear();
+    wire.reserve(HDR + wire_name + 4 + OPT_LEN);
     wire.extend_from_slice(&txn.to_be_bytes());
     wire.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 1]);
-    for label in name_labels {
-        wire.push(label.len() as u8);
-        wire.extend_from_slice(label);
+    if encoded_len > 0 {
+        const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+        let mut label_pos = wire.len();
+        wire.push(0);
+        let mut label_chars = 0usize;
+        for chunk in payload.chunks(5) {
+            let mut block = [0u8; 5];
+            block[..chunk.len()].copy_from_slice(chunk);
+            let bits = u64::from(block[0]) << 32
+                | u64::from(block[1]) << 24
+                | u64::from(block[2]) << 16
+                | u64::from(block[3]) << 8
+                | u64::from(block[4]);
+            let out_len = (chunk.len() * 8).div_ceil(5);
+            for index in 0..out_len {
+                let shift = 35 - index * 5;
+                wire.push(ALPHABET[((bits >> shift) & 31) as usize]);
+                label_chars += 1;
+                if label_chars == INLINE_DOTS {
+                    wire[label_pos] = label_chars as u8;
+                    label_pos = wire.len();
+                    wire.push(0);
+                    label_chars = 0;
+                }
+            }
+        }
+        if label_chars == 0 {
+            wire.pop();
+        } else {
+            wire[label_pos] = label_chars as u8;
+        }
     }
-    wire.push(0);
+    zone.append(wire);
     wire.extend_from_slice(&TYPE_TXT.to_be_bytes());
     wire.extend_from_slice(&CLASS_IN.to_be_bytes());
-    append_opt(&mut wire, EDNS_PAYLOAD);
-    Ok(wire)
+    append_opt(wire, EDNS_PAYLOAD);
+    Ok(())
 }
 
 pub(super) struct Query {
@@ -191,19 +258,22 @@ pub(super) fn parse_query(message: &[u8], zone: &Zone) -> Option<Incoming> {
     }
     let question_start = HDR;
     let mut at = HDR;
-    let mut labels: Vec<&[u8]> = Vec::new();
+    let mut labels: [&[u8]; 128] = [&[]; 128];
+    let mut label_count = 0usize;
     loop {
         let len = usize::from(*message.get(at)?);
         at += 1;
         if len == 0 {
             break;
         }
-        if len > MAX_LABEL || at + len > message.len() {
+        if len > MAX_LABEL || at + len > message.len() || label_count >= labels.len() {
             return None;
         }
-        labels.push(&message[at..at + len]);
+        labels[label_count] = &message[at..at + len];
+        label_count += 1;
         at += len;
     }
+    let labels = &labels[..label_count];
     if at + 4 > message.len() {
         return None;
     }
@@ -252,11 +322,7 @@ pub(super) fn parse_query(message: &[u8], zone: &Zone) -> Option<Incoming> {
             rcode: RCODE_NAME,
         }));
     }
-    let mut encoded = Vec::new();
-    for label in &labels[..labels.len() - zone_count] {
-        encoded.extend_from_slice(label);
-    }
-    let Some(payload) = base32_decode(&encoded) else {
+    let Some(payload) = base32_decode_labels(&labels[..labels.len() - zone_count]) else {
         return Some(Incoming::Rejected(Rejected {
             txn,
             question,
@@ -309,6 +375,22 @@ pub(super) fn append_response(
     payload: &[u8],
     max: usize,
 ) -> Vec<u8> {
+    let mut response = Vec::new();
+    let flags = u8::from(rd) | (u8::from(cd) << 1);
+    append_response_into(txn, question, flags, rcode, payload, max, &mut response);
+    response
+}
+
+pub(super) fn append_response_into(
+    txn: u16,
+    question: &[u8],
+    flags: u8,
+    rcode: u8,
+    payload: &[u8],
+    max: usize,
+    response: &mut Vec<u8>,
+) {
+    response.clear();
     let payload: &[u8] = if rcode == 0 { payload } else { &[] };
     let fixed = HDR + question.len() + 12 + OPT_LEN;
     let mut take = payload
@@ -317,10 +399,10 @@ pub(super) fn append_response(
     while take > 0 && fixed + take + take.div_ceil(255) > max {
         take -= 1;
     }
-    let mut response = Vec::with_capacity(fixed + take + take.div_ceil(255));
+    response.reserve(fixed + take + take.div_ceil(255));
     response.extend_from_slice(&txn.to_be_bytes());
-    response.push(0x84 | u8::from(rd));
-    response.push((u8::from(cd) << 4) | (rcode & 0x0f));
+    response.push(0x84 | (flags & 1));
+    response.push(((flags & 2) << 3) | (rcode & 0x0f));
     response.extend_from_slice(&((!question.is_empty()) as u16).to_be_bytes());
     response.extend_from_slice(&((take > 0) as u16).to_be_bytes());
     response.extend_from_slice(&0u16.to_be_bytes());
@@ -338,11 +420,20 @@ pub(super) fn append_response(
             response.extend_from_slice(chunk);
         }
     }
-    append_opt(&mut response, EDNS_PAYLOAD);
-    response
+    append_opt(response, EDNS_PAYLOAD);
 }
 
 pub(super) fn parse_response(message: &[u8], txn: u16) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    parse_response_into(message, txn, &mut out).then_some(out)
+}
+
+pub(super) fn parse_response_into(message: &[u8], txn: u16, out: &mut Vec<u8>) -> bool {
+    out.clear();
+    parse_response_inner(message, txn, out).is_some() && !out.is_empty()
+}
+
+fn parse_response_inner(message: &[u8], txn: u16, out: &mut Vec<u8>) -> Option<()> {
     if message.len() < HDR + OPT_LEN || u16::from_be_bytes([message[0], message[1]]) != txn {
         return None;
     }
@@ -364,7 +455,6 @@ pub(super) fn parse_response(message: &[u8], txn: u16) -> Option<Vec<u8>> {
         at += len;
     }
     at += 1 + 4;
-    let mut out = Vec::new();
     for _ in 0..an {
         if *message.get(at)? & 0xc0 == 0xc0 {
             at += 2;
@@ -404,7 +494,7 @@ pub(super) fn parse_response(message: &[u8], txn: u16) -> Option<Vec<u8>> {
         }
         at += rdlen;
     }
-    if out.is_empty() { None } else { Some(out) }
+    Some(())
 }
 
 #[cfg(test)]
@@ -503,10 +593,20 @@ mod tests {
     #[test]
     fn zone_reserves_room_for_the_largest_query() {
         let zone = Zone::parse("t.example").expect("zone");
-        assert!(zone.max_packet() >= 64);
         let payload = vec![0u8; zone.max_packet()];
         let query = append_query(1, &payload, &zone).expect("largest packet fits");
         let parsed = parsed_query(&query, &zone);
         assert_eq!(parsed.payload, payload);
+    }
+
+    #[test]
+    fn zone_must_fit_a_padded_initial_packet() {
+        let accepted = Zone::parse(&"a".repeat(42)).expect("129 byte initial fits");
+        assert_eq!(accepted.max_packet(), 129);
+        assert!(append_query(1, &[0u8; 129], &accepted).is_ok());
+        assert!(
+            Zone::parse(&"a".repeat(43)).is_err(),
+            "a zone that cannot carry the padded initial packet must be refused"
+        );
     }
 }

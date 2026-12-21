@@ -1516,7 +1516,7 @@ impl NaiveOut {
         while attempts < 2 {
             let client = self.h2_client(deadline)?;
             let block = self.h2_block(target);
-            match client.open_naive_result(&block, false, deadline) {
+            match client.open_unowned_result(&block, false, deadline) {
                 Ok((reader, out)) => {
                     let Some((status, padded)) = reader.wait_head(deadline) else {
                         let unprocessed = reader.unprocessed();
@@ -3207,7 +3207,7 @@ mod tests {
             ("padding", "x"),
         ]);
         let (mut reader, out) = h2
-            .open_naive_result(&block, false, Instant::now() + Duration::from_secs(5))
+            .open_unowned_result(&block, false, Instant::now() + Duration::from_secs(5))
             .expect("stream");
         let mut one = [0u8; 1];
         let _ = reader.read(&mut one);

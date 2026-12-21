@@ -3965,7 +3965,7 @@ fn open_h2_origin_request(
     deadline: Instant,
 ) -> Result<(H2StreamReader, H2StreamOut), String> {
     client
-        .open_naive_result(block, end_request, deadline)
+        .open_unowned_result(block, end_request, deadline)
         .map_err(|error| format!("open origin HTTP/2 stream: {error:?}"))
 }
 

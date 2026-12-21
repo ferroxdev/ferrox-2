@@ -3351,7 +3351,7 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
             .as_ref()
             .map_or_else(String::new, |fields| fields.param("type").to_owned()),
     );
-    transport_entry.set_placeholder_text(Some("ws, grpc, h2, kcp, quic"));
+    transport_entry.set_placeholder_text(Some("ws, grpc, http, h2, kcp, quic"));
     let path_entry = Entry::new();
     path_entry.set_text(
         &fields

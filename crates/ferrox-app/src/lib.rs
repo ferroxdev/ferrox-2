@@ -117,6 +117,7 @@ mod tun_stack;
 mod tun_system;
 mod tun_tap;
 mod uot;
+mod v2rayhttp;
 mod veepn;
 mod vision;
 mod vlessenc;

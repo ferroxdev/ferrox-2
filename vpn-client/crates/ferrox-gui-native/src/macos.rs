@@ -1489,7 +1489,7 @@ impl Controller {
         let transport =
             NSTextField::textFieldWithString(&NSString::from_str(&transport_value), mtm);
         transport.setFrame(rect(400.0, 156.0, 200.0, 26.0));
-        transport.setPlaceholderString(Some(&NSString::from_str("ws, grpc, h2, kcp, quic")));
+        transport.setPlaceholderString(Some(&NSString::from_str("ws, grpc, http, h2, kcp, quic")));
         let path_label = NSTextField::labelWithString(&NSString::from_str("Path"), mtm);
         path_label.setFrame(rect(0.0, 126.0, 80.0, 18.0));
         let path = NSTextField::textFieldWithString(&NSString::from_str(&path_value), mtm);

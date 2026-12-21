@@ -23,7 +23,8 @@ struct Pending {
 pub(crate) struct SlipstreamClient {
     zone: Zone,
     resolver: SocketAddr,
-    socket: UdpSocket,
+    socket: Arc<UdpSocket>,
+    wake_target: SocketAddr,
     engine: Engine,
     txn: u16,
     pending: HashMap<u16, Pending>,
@@ -31,7 +32,12 @@ pub(crate) struct SlipstreamClient {
     last_payload: Option<Instant>,
     empty_polls: u8,
     pipeline: u8,
+    pending_polls: u8,
     wake: Arc<AtomicBool>,
+    packet: Vec<u8>,
+    recv: Vec<u8>,
+    query: Vec<u8>,
+    read_wait: Option<Duration>,
 }
 
 const RECV_POLL: Duration = Duration::from_millis(10);
@@ -40,11 +46,12 @@ const PENDING_TIMEOUT: Duration = Duration::from_secs(4);
 const EMPTY_RETRY_WINDOW: Duration = Duration::from_millis(10);
 const MAX_PENDING: usize = 256;
 const PIPELINE: u8 = 3;
+const PIPELINE_MIN_RESPONSE: usize = 900;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const IO_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(crate) struct Waker {
-    socket: UdpSocket,
+    socket: Arc<UdpSocket>,
     target: SocketAddr,
     flag: Arc<AtomicBool>,
 }
@@ -68,6 +75,18 @@ impl SlipstreamClient {
         socket
             .set_read_timeout(Some(RECV_POLL))
             .map_err(io_string)?;
+        let local = socket.local_addr().map_err(io_string)?;
+        let wake_target = if local.ip().is_unspecified() {
+            let host = if local.is_ipv4() {
+                IpAddr::V4(Ipv4Addr::LOCALHOST)
+            } else {
+                IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+            };
+            SocketAddr::new(host, local.port())
+        } else {
+            local
+        };
+        let socket = Arc::new(socket);
         let config = client_config()?;
         let name = ServerName::try_from(SNI)
             .map_err(|error| format!("slipstream: server name: {error}"))?
@@ -77,6 +96,7 @@ impl SlipstreamClient {
             zone,
             resolver,
             socket,
+            wake_target,
             engine,
             txn: u16::from_be_bytes(crate::psiphon_ssh::random::<2>()),
             pending: HashMap::new(),
@@ -84,7 +104,12 @@ impl SlipstreamClient {
             last_payload: None,
             empty_polls: 0,
             pipeline: 0,
+            pending_polls: 0,
             wake: Arc::new(AtomicBool::new(false)),
+            packet: vec![0u8; 4096],
+            recv: Vec::new(),
+            query: Vec::new(),
+            read_wait: Some(RECV_POLL),
         };
         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
         while !client.engine.is_ready() {
@@ -108,6 +133,7 @@ impl SlipstreamClient {
         }
         let id = self.engine.open_stream()?;
         self.pipeline = PIPELINE;
+        self.last_send = Instant::now();
         Ok(id)
     }
 
@@ -185,22 +211,16 @@ impl SlipstreamClient {
         let _ = self.emit(false);
     }
 
+    pub(crate) fn finish(&mut self, id: u64) {
+        if self.engine.retire_stream(id) {
+            let _ = self.emit(false);
+        }
+    }
+
     pub(crate) fn waker(&self) -> Option<Waker> {
-        let socket = self.socket.try_clone().ok()?;
-        let local = self.socket.local_addr().ok()?;
-        let target = if local.ip().is_unspecified() {
-            let host = if local.is_ipv4() {
-                IpAddr::V4(Ipv4Addr::LOCALHOST)
-            } else {
-                IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
-            };
-            SocketAddr::new(host, local.port())
-        } else {
-            local
-        };
         Some(Waker {
-            socket,
-            target,
+            socket: Arc::clone(&self.socket),
+            target: self.wake_target,
             flag: Arc::clone(&self.wake),
         })
     }
@@ -212,13 +232,13 @@ impl SlipstreamClient {
         for packet in packets {
             let txn = self.txn;
             self.txn = self.txn.wrapping_add(1);
-            let query = dns::append_query(txn, &packet, &self.zone)?;
-            self.emit_query(txn, &query, probe)?;
+            dns::append_query_into(txn, &packet, &self.zone, &mut self.query)?;
+            self.emit_query(txn, probe)?;
         }
         Ok(sent)
     }
 
-    fn emit_query(&mut self, txn: u16, query: &[u8], probe: bool) -> Res<()> {
+    fn emit_query(&mut self, txn: u16, probe: bool) -> Res<()> {
         self.prune_pending();
         while self.pending.len() >= MAX_PENDING {
             let Some(oldest) = self
@@ -232,7 +252,7 @@ impl SlipstreamClient {
             self.pending.remove(&oldest);
         }
         self.socket
-            .send_to(query, self.resolver)
+            .send_to(&self.query, self.resolver)
             .map_err(io_string)?;
         self.pending.insert(
             txn,
@@ -252,7 +272,15 @@ impl SlipstreamClient {
     }
 
     fn pump(&mut self, deadline: Instant) -> Res<()> {
-        self.emit(false)?;
+        let polls = std::mem::take(&mut self.pending_polls);
+        if polls == 0 {
+            self.emit(false)?;
+        } else {
+            for _ in 0..polls {
+                self.engine.queue_poll();
+                self.emit(false)?;
+            }
+        }
         let now = Instant::now();
         if self.pending.is_empty() && now.saturating_duration_since(self.last_send) >= IDLE_POLL {
             self.engine.queue_poll();
@@ -264,38 +292,37 @@ impl SlipstreamClient {
         if now >= deadline {
             return Ok(());
         }
-        let wait = deadline
-            .saturating_duration_since(now)
-            .min(RECV_POLL)
-            .max(Duration::from_millis(1));
-        self.socket
-            .set_read_timeout(Some(wait))
-            .map_err(io_string)?;
-        let mut buf = [0u8; 4096];
-        match self.socket.recv_from(&mut buf) {
+        let wait = deadline.saturating_duration_since(now);
+        let wait = if wait >= RECV_POLL {
+            RECV_POLL
+        } else {
+            wait.max(Duration::from_millis(1))
+        };
+        if self.read_wait != Some(wait) {
+            self.socket
+                .set_read_timeout(Some(wait))
+                .map_err(io_string)?;
+            self.read_wait = Some(wait);
+        }
+        match self.socket.recv_from(&mut self.packet) {
             Ok((count, from)) if from == self.resolver && count >= 2 => {
-                let txn = u16::from_be_bytes([buf[0], buf[1]]);
+                let txn = u16::from_be_bytes([self.packet[0], self.packet[1]]);
                 let pending = self.pending.remove(&txn);
                 let expected = pending.is_some();
                 let probed = pending.is_some_and(|pending| pending.probe);
-                let payload = if expected {
-                    dns::parse_response(&buf[..count], txn)
-                } else {
-                    None
-                };
-                if let Some(payload) = payload {
+                let payload = expected
+                    && dns::parse_response_into(&self.packet[..count], txn, &mut self.recv);
+                if payload {
                     self.last_payload = Some(Instant::now());
                     self.empty_polls = 0;
-                    self.engine.receive(&payload, Instant::now())?;
-                    if self.emit(false)? == 0 {
+                    self.engine.receive_mut(&mut self.recv, Instant::now())?;
+                    if self.recv.len() >= PIPELINE_MIN_RESPONSE {
+                        self.pending_polls += self.pipeline;
+                    } else if self.emit(false)? == 0 {
                         self.engine.queue_poll();
                         self.emit(true)?;
                     }
-                    while self.pipeline > 0 {
-                        self.pipeline -= 1;
-                        self.engine.queue_poll();
-                        self.emit(false)?;
-                    }
+                    self.pipeline = 0;
                 } else if probed
                     && self.empty_polls < 2
                     && self
