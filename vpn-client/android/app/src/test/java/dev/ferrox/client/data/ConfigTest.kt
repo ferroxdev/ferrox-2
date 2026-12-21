@@ -61,6 +61,57 @@ class ConfigTest {
     }
 
     @Test
+    fun vmessHttpLinkKeepsItsMethodAndHeaders() {
+        val payload = """{"v":"2","ps":"http","add":"example.com","port":"80","id":"11111111-1111-1111-1111-111111111111","aid":"0","scy":"auto","net":"http","host":"carrier.test","path":"/tunnel","method":"POST","headers":{"X-Test":"yes","X-List":["one","two"]}}"""
+        val link = "vmess://" + java.util.Base64.getEncoder().encodeToString(payload.toByteArray())
+        val profile = Profile(name = "http", protocol = Protocol.VMESS, link = link)
+        val root = parser.parseToJsonElement(build(profile, Settings(), 1080, null).json).jsonObject
+        val stream = root["outbounds"]!!.jsonArray[0].jsonObject["streamSettings"]!!.jsonObject
+        assertEquals("http", stream["network"]!!.jsonPrimitive.content)
+        val http = stream["httpSettings"]!!.jsonObject
+        assertEquals("/tunnel", http["path"]!!.jsonPrimitive.content)
+        assertEquals("POST", http["method"]!!.jsonPrimitive.content)
+        val headers = http["headers"]!!.jsonObject
+        assertEquals("yes", headers["X-Test"]!!.jsonPrimitive.content)
+        assertEquals(
+            listOf("one", "two"),
+            headers["X-List"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
+    }
+
+    @Test
+    fun queryVmessHttpLinkKeepsItsMethodAndHeaders() {
+        val link = "vmess://11111111-1111-1111-1111-111111111111@example.com:80" +
+            "?type=http&security=none&path=%2Ftunnel&host=carrier.test&method=POST" +
+            "&headers=%7B%22X-Test%22%3A%22yes%22%2C%22X-List%22%3A%5B%22one%22%2C%22two%22%5D%7D#http"
+        val profile = Profile(name = "http", protocol = Protocol.VMESS, link = link)
+        val root = parser.parseToJsonElement(build(profile, Settings(), 1080, null).json).jsonObject
+        val outbound = root["outbounds"]!!.jsonArray[0].jsonObject
+        assertEquals("vmess", outbound["protocol"]!!.jsonPrimitive.content)
+        val http = outbound["streamSettings"]!!.jsonObject["httpSettings"]!!.jsonObject
+        assertEquals("/tunnel", http["path"]!!.jsonPrimitive.content)
+        assertEquals("POST", http["method"]!!.jsonPrimitive.content)
+        val headers = http["headers"]!!.jsonObject
+        assertEquals("yes", headers["X-Test"]!!.jsonPrimitive.content)
+        assertEquals(
+            listOf("one", "two"),
+            headers["X-List"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
+    }
+
+    @Test
+    fun rejectsHttpH3AndMalformedHeaders() {
+        val h3 = "vless://11111111-1111-1111-1111-111111111111@example.com:443?type=h3&security=none#h3"
+        assertThrows(ConfigException::class.java) {
+            build(Profile(name = "h3", protocol = Protocol.VLESS, link = h3), Settings(), 1080, null)
+        }
+        val bad = "vless://11111111-1111-1111-1111-111111111111@example.com:80?type=http&security=none&headers=not-json#bad"
+        assertThrows(ConfigException::class.java) {
+            build(Profile(name = "bad", protocol = Protocol.VLESS, link = bad), Settings(), 1080, null)
+        }
+    }
+
+    @Test
     fun addsTunInboundWhenAFdIsHandedOver() {
         val profile = Profile(
             name = "test",

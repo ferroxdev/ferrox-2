@@ -328,6 +328,12 @@ impl SlipstreamClient {
         let _ = self.emit(false);
     }
 
+    pub(crate) fn finish(&mut self, id: u64) {
+        if self.engine.retire_stream(id) {
+            let _ = self.emit(false);
+        }
+    }
+
     #[cfg_attr(unix, allow(dead_code))]
     pub(crate) fn waker(&self) -> Option<Waker> {
         Some(Waker {
@@ -624,7 +630,7 @@ impl SlipstreamClient {
                         .pending_polls
                         .saturating_add(u8::try_from(target - inflight).unwrap_or(0));
                 }
-            } else if len <= 64 && sent == 0 {
+            } else if sent == 0 {
                 self.engine.queue_poll();
                 self.emit(true)?;
             }

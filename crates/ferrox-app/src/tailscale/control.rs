@@ -637,7 +637,7 @@ impl Control {
         ]);
         let (reader, out) = self
             .client
-            .open_naive_result(&block, false, deadline)
+            .open_unowned_result(&block, false, deadline)
             .map_err(|error| match error {
                 H2OpenError::Full => "tailscale: control stream table is full".to_owned(),
                 H2OpenError::Closed | H2OpenError::Failed => {

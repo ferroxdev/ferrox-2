@@ -2,6 +2,7 @@ package dev.ferrox.client.data
 
 import dev.ferrox.client.model.Protocol
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -125,9 +126,17 @@ private fun composeVmess(fields: ShareFields, port: Int, name: String): String {
             "alpn" to "alpn",
             "fp" to "fp",
             "headertype" to "type",
+            "method" to "method",
         )) {
             val text = fields.params[key]
             if (!text.isNullOrEmpty()) put(target, text)
+        }
+        fields.params["headers"]?.takeIf { it.isNotEmpty() }?.let { text ->
+            put(
+                "headers",
+                runCatching { shareJson.parseToJsonElement(text) }.getOrNull()
+                    ?: JsonPrimitive(text),
+            )
         }
     }
     val body = Base64.getEncoder().encodeToString(value.toString().toByteArray(Charsets.UTF_8))
@@ -141,7 +150,9 @@ fun decomposeShare(link: String): ShareFields? {
     if (schemeEnd <= 0) return null
     val scheme = trimmed.substring(0, schemeEnd).lowercase()
     val protocol = protocolOf(scheme) ?: return null
-    if (protocol == Protocol.VMESS) return decomposeVmess(trimmed, protocol)
+    if (protocol == Protocol.VMESS && !queryVmess(trimmed)) {
+        return decomposeVmess(trimmed, protocol)
+    }
     val rest = trimmed.substring(schemeEnd + 3)
     val hash = rest.indexOf('#')
     val name = if (hash >= 0) percentDecode(rest.substring(hash + 1)) else ""
@@ -164,6 +175,11 @@ fun decomposeShare(link: String): ShareFields? {
     return ShareFields(protocol, name, parsed.host, parsed.port, userinfo, params)
 }
 
+private fun queryVmess(link: String): Boolean {
+    val body = link.substringAfter("://", link).substringBefore('#').substringBefore('?')
+    return body.contains('@')
+}
+
 private fun decomposeVmess(link: String, protocol: Protocol): ShareFields? {
     val body = link.substringAfter("://", link).substringBefore('#').trim()
     val decoded = decodeBase64(body) ?: return null
@@ -184,9 +200,14 @@ private fun decomposeVmess(link: String, protocol: Protocol): ShareFields? {
         "fp" to "fp",
         "scy" to "scy",
         "aid" to "aid",
+        "method" to "method",
     )) {
         val value = text(source)
         if (value.isNotEmpty()) params[target] = value
+    }
+    element["headers"]?.takeIf { it !== JsonNull }?.let { headers ->
+        val raw = (headers as? JsonPrimitive)?.content ?: headers.toString()
+        if (raw.isNotEmpty()) params["headers"] = raw
     }
     val name = text("ps")
     return ShareFields(

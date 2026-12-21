@@ -23,7 +23,7 @@ const MAX_INFLIGHT: usize = 32;
 const SEND_QUEUE: usize = 256 * 1024;
 const COMPACT_FLOOR: usize = 32 * 1024;
 const ACK_WINDOW: u64 = 1024;
-const MIN_INITIAL_DATAGRAM: usize = 129;
+pub(super) const MIN_INITIAL_DATAGRAM: usize = 129;
 const TP_STREAM_DEST: u64 = 0x3f00;
 const TP_MULTIPATH: u64 = 0x0f73_9bbc_1b66_6d11;
 const LOCAL_MAX_PATH_ID: u64 = 4;
@@ -183,7 +183,7 @@ impl Stream {
 
     fn finish_check(&mut self) {
         if let Some(fin) = self.fin_at
-            && self.read_offset + self.recv_pending() as u64 >= fin
+            && self.read_offset >= fin
             && self.recv_map.is_empty()
         {
             self.eof = true;
@@ -228,6 +228,7 @@ impl PathState {
 
 enum Control {
     MaxData(u64),
+    MaxStreams(u64),
     MaxStreamData(u64, u64),
     ResetStream(u64, u64),
     StopSending(u64, u64),
@@ -252,6 +253,7 @@ pub(super) struct Engine {
     peer_bidi_local: u64,
     peer_bidi_remote: u64,
     peer_max_bidi: u64,
+    local_max_bidi: u64,
     next_pn: [u64; 3],
     largest: [u64; 3],
     ack_seen: [Vec<u64>; 3],
@@ -268,6 +270,7 @@ pub(super) struct Engine {
     crypto_recv: [BTreeMap<u64, Vec<u8>>; 3],
     crypto_next: [u64; 3],
     streams: BTreeMap<u64, Stream>,
+    remote_next: u64,
     send_ready: BTreeSet<u64>,
     new_streams: Vec<u64>,
     next_stream: u64,
@@ -379,6 +382,7 @@ impl Engine {
             peer_bidi_local: WINDOW,
             peer_bidi_remote: WINDOW,
             peer_max_bidi: MAX_STREAMS,
+            local_max_bidi: MAX_STREAMS,
             next_pn: [0; 3],
             largest: [0; 3],
             ack_seen: std::array::from_fn(|_| Vec::new()),
@@ -399,6 +403,7 @@ impl Engine {
             crypto_recv: std::array::from_fn(|_| BTreeMap::new()),
             crypto_next: [0; 3],
             streams: BTreeMap::new(),
+            remote_next: if side == Side::Client { 1 } else { 0 },
             send_ready: BTreeSet::new(),
             new_streams: Vec::new(),
             next_stream: 0,
@@ -762,31 +767,49 @@ impl Engine {
             .map_or(0, |stream| stream.send_pending())
     }
 
+    fn is_remote_bidi(&self, id: u64) -> bool {
+        if id & 0x2 != 0 {
+            return false;
+        }
+        match self.side {
+            Side::Client => id & 0x1 == 1,
+            Side::Server => id & 0x1 == 0,
+        }
+    }
+
+    fn credit_stream(&mut self, id: u64) {
+        if self.is_remote_bidi(id) {
+            self.local_max_bidi += 1;
+            self.controls
+                .push_back(Control::MaxStreams(self.local_max_bidi));
+        }
+    }
+
+    pub(super) fn retire_stream(&mut self, id: u64) -> bool {
+        let Some(stream) = self.streams.get(&id) else {
+            return false;
+        };
+        if !(stream.eof && stream.fin_queued && stream.fin_sent) {
+            return false;
+        }
+        self.streams.remove(&id);
+        self.send_ready.remove(&id);
+        self.credit_stream(id);
+        true
+    }
+
     pub(super) fn take_new_streams(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.new_streams)
     }
 
     pub(super) fn reset_stream(&mut self, id: u64) {
-        if let Some(stream) = self.streams.get_mut(&id) {
-            self.send_ready.remove(&id);
-            if stream.reset {
-                return;
-            }
-            stream.send = Vec::new();
-            stream.send_start = 0;
-            stream.recv = Vec::new();
-            stream.recv_start = 0;
-            stream.recv_map.clear();
-            stream.fin_queued = false;
-            stream.fin_sent = true;
-            stream.write_closed = true;
-            stream.fin_at = None;
-            stream.eof = true;
-            stream.reset = true;
-            self.controls.push_back(Control::ResetStream(id, 0));
-            self.controls.push_back(Control::StopSending(id, 0));
+        if self.streams.remove(&id).is_none() {
+            return;
         }
         self.send_ready.remove(&id);
+        self.controls.push_back(Control::ResetStream(id, 0));
+        self.controls.push_back(Control::StopSending(id, 0));
+        self.credit_stream(id);
     }
 
     pub(super) fn queue_poll(&mut self) {
@@ -1063,10 +1086,10 @@ impl Engine {
         let multipath = space == ONE_RTT && self.multipath;
         if one_rtt {
             if let Some(state) = self.paths.get(&path) {
-                put_ack(&mut self.ack_scratch, &state.ack_seen, multipath, path);
+                put_ack(&mut self.ack_scratch, &state.ack_seen, multipath, path, None);
             }
         } else {
-            put_ack(&mut self.ack_scratch, &self.ack_seen[space], false, 0);
+            put_ack(&mut self.ack_scratch, &self.ack_seen[space], false, 0, None);
         }
         self.ack_scratch.len()
     }
@@ -1087,6 +1110,10 @@ impl Engine {
             match &control {
                 Control::MaxData(value) => {
                     encoded.push(0x10);
+                    put_varint(&mut encoded, *value);
+                }
+                Control::MaxStreams(value) => {
+                    encoded.push(0x12);
                     put_varint(&mut encoded, *value);
                 }
                 Control::MaxStreamData(id, value) => {
@@ -1339,17 +1366,21 @@ impl Engine {
             self.ack_pending[space]
         };
         self.ack_scratch.clear();
+        self.ack_ranges.clear();
+        let multipath = space == ONE_RTT && self.multipath;
         if pending {
             put_ack(
                 &mut self.ack_scratch,
                 &seen,
-                space == ONE_RTT && self.multipath,
+                multipath,
                 path,
+                Some(&mut self.ack_ranges),
             );
             if !self.ack_scratch.is_empty() && self.ack_scratch.len() + frames.len() <= max_plain {
                 acked = true;
             } else {
                 self.ack_scratch.clear();
+                self.ack_ranges.clear();
             }
         }
         if frames.is_empty() && self.ack_scratch.is_empty() {
@@ -1377,15 +1408,20 @@ impl Engine {
         };
         let packet = self.seal(space, path, pn, &frames, &self.ack_scratch)?;
         if acked {
+            let ranges = std::mem::take(&mut self.ack_ranges);
+            let mut remaining = seen;
+            forget_acked(&mut remaining, &ranges);
             if one_rtt {
                 if let Some(state) = self.paths.get_mut(&path) {
-                    state.ack_pending = false;
-                    state.ack_seen.clear();
+                    state.ack_pending = !remaining.is_empty();
+                    state.ack_seen = remaining;
                 }
             } else {
-                self.ack_pending[space] = false;
-                self.ack_seen[space].clear();
+                self.ack_pending[space] = !remaining.is_empty();
+                self.ack_seen[space] = remaining;
             }
+            self.ack_ranges = ranges;
+            self.ack_ranges.clear();
         } else if one_rtt {
             if let Some(state) = self.paths.get_mut(&path)
                 && state.ack_seen.is_empty()
@@ -1715,7 +1751,8 @@ impl Engine {
                         stream.send = Vec::new();
                         stream.send_start = 0;
                         stream.write_closed = true;
-                        stream.fin_queued = false;
+                        stream.fin_queued = true;
+                        stream.fin_sent = true;
                     }
                     self.send_ready.remove(&id);
                 }
@@ -2033,9 +2070,16 @@ impl Engine {
             return Ok(());
         }
         if !self.streams.contains_key(&id) {
-            if id / 4 >= MAX_STREAMS {
+            if !self.is_remote_bidi(id) {
+                return Ok(());
+            }
+            if id < self.remote_next {
+                return Ok(());
+            }
+            if id / 4 >= self.local_max_bidi {
                 return Err("slipstream: stream limit violated".to_owned());
             }
+            self.remote_next = id.saturating_add(4);
             if end > WINDOW {
                 return Err("slipstream: stream flow control violated".to_owned());
             }
@@ -2227,7 +2271,20 @@ fn decode_pn(truncated: u64, bits: u32, largest: u64) -> u64 {
     }
 }
 
-fn put_ack(buf: &mut Vec<u8>, seen: &[u64], multipath: bool, path: u64) {
+fn forget_acked(seen: &mut Vec<u64>, ranges: &[(u64, u64)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    seen.retain(|pn| !ranges.iter().any(|(low, high)| *pn >= *low && *pn <= *high));
+}
+
+fn put_ack(
+    buf: &mut Vec<u8>,
+    seen: &[u64],
+    multipath: bool,
+    path: u64,
+    ranges_out: Option<&mut Vec<(u64, u64)>>,
+) {
     let mut iter = seen.iter().rev();
     let Some(&largest) = iter.next() else {
         return;
@@ -2250,6 +2307,9 @@ fn put_ack(buf: &mut Vec<u8>, seen: &[u64], multipath: bool, path: u64) {
     }
     ranges[range_count] = (low, high);
     range_count += 1;
+    if let Some(out) = ranges_out {
+        out.extend_from_slice(&ranges[..range_count]);
+    }
     if multipath {
         put_varint(buf, FRAME_PATH_ACK);
         put_varint(buf, path);
@@ -2473,14 +2533,34 @@ pub(super) fn long_cids(datagram: &[u8]) -> Option<(Vec<u8>, Vec<u8>, u8)> {
 
 pub(super) fn destination_cid(datagram: &[u8]) -> Option<&[u8]> {
     if datagram.first().is_some_and(|byte| byte & 0x80 != 0) {
-        if datagram.len() < 7
-            || datagram[1..5] != 1u32.to_be_bytes()
-            || usize::from(datagram[5]) > 20
-        {
-            return None;
-        }
+        parse_long_header(datagram)?;
         let len = usize::from(datagram[5]);
         return datagram.get(6..6 + len);
     }
     datagram.get(1..1 + CID_LEN)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_ack_that_spans_many_ranges_keeps_the_older_packets_pending() {
+        let mut seen: Vec<u64> = (0..=64).step_by(2).collect();
+        let mut scratch = Vec::new();
+        let mut ranges = Vec::new();
+        put_ack(&mut scratch, &seen, false, 0, Some(&mut ranges));
+        assert_eq!(ranges.len(), 32);
+        forget_acked(&mut seen, &ranges);
+        assert_eq!(seen, vec![0]);
+    }
+
+    #[test]
+    fn destination_cid_rejects_malformed_long_headers() {
+        let mut packet = vec![0xc0];
+        packet.extend_from_slice(&1u32.to_be_bytes());
+        packet.push(8);
+        packet.extend_from_slice(&[7; 8]);
+        assert!(destination_cid(&packet).is_none());
+    }
 }

@@ -66,28 +66,10 @@ SCENARIOS = (
 )
 
 PROVEN = {
-    "catalog_country",
-    "catalog_country_wide",
-    "catalog_country_huge",
-    "catalog_tier",
-    "catalog_tier_wide",
-    "catalog_tier_huge",
-    "link_percent_decode",
-    "spki_pin",
-    "link_parse_many_params",
-    "link_parse_fragment_escapes",
-    "login_body_escape",
-    "link_parse_name_only",
-    "link_parse_plain_params",
-    "login_body",
-    "token_body",
-    "login_body_short",
-    "login_body_no_method",
-    "login_body_unicode",
-    "code_body",
-    "body_escape",
-    "body_unicode",
-    "token_body_short",
+    "link_parse_authority_only",
+    "link_parse_long",
+    "login_body_long",
+    "token_body_long",
 }
 
 SPEED_ONLY = PROVEN
@@ -174,7 +156,7 @@ def compare(base_path, head_path):
         elif proven:
             verdict = "proven"
         else:
-            verdict = "unchanged"
+            verdict = "checked"
         lines.append(
             f"| {scenario} | {same_bytes} | {base_allocs} -> {head_allocs} | "
             f"{base_bytes} -> {head_bytes} | {base_time / 1e6:.3} -> {head_time / 1e6:.3} ({speedup:.3}x) | "
@@ -185,10 +167,9 @@ def compare(base_path, head_path):
     if failures:
         print("\n".join(failures), file=sys.stderr)
         return 1
-    unchanged = len(SCENARIOS) - len(PROVEN)
     print(
-        f"\n{len(PROVEN)}/{len(PROVEN)} changed Foxy proof rows are bit-identical and faster; "
-        f"{unchanged} unchanged rows are byte- and allocation-identical."
+        f"\n{len(PROVEN)}/{len(SCENARIOS)} Foxy proof rows are gated for a speedup; "
+        f"all {len(SCENARIOS)} rows match bytes and never allocate more."
     )
     return 0
 

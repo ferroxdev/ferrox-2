@@ -254,9 +254,9 @@ impl Gate {
         match name.len() {
             5 if name.eq_ignore_ascii_case(b":path") => {
                 if self.served.is_none() {
-                    let multi = multi_path != path && value == multi_path.as_bytes();
+                    let multi = multi_path != path && grpc_path_matches(value, multi_path);
                     self.multi = (multi_path != path).then_some(multi);
-                    self.served = Some(multi || value == path.as_bytes());
+                    self.served = Some(multi || grpc_path_matches(value, path));
                 }
             }
             7 if name.eq_ignore_ascii_case(b":status") => {
@@ -283,6 +283,14 @@ impl Gate {
             _ => {}
         }
     }
+}
+
+/// The default service is `//Tun` on the wire; accept the trimmed spelling too so a peer that collapses the empty segment still reaches it.
+fn grpc_path_matches(value: &[u8], expected: &str) -> bool {
+    value == expected.as_bytes()
+        || expected.strip_prefix("//").is_some_and(|short| {
+            value.len() == short.len() + 1 && value[0] == b'/' && value[1..] == *short.as_bytes()
+        })
 }
 
 fn served_method(gate: &Gate) -> Method {
@@ -3501,9 +3509,19 @@ pub(crate) fn connect_split<R: Read, W: crate::proxy::FrameWrite + 'static>(
 
 pub(crate) fn connect_split_with<R: Read, W: crate::proxy::FrameWrite + 'static>(
     read: R,
+    write: W,
+    host: &str,
+    settings: &GrpcSettings,
+) -> Option<(GrpcReader<R>, GrpcWriter)> {
+    connect_split_with_scheme(read, write, host, settings, "http")
+}
+
+pub(crate) fn connect_split_with_scheme<R: Read, W: crate::proxy::FrameWrite + 'static>(
+    read: R,
     mut write: W,
     host: &str,
     settings: &GrpcSettings,
+    scheme: &str,
 ) -> Option<(GrpcReader<R>, GrpcWriter)> {
     write.arm_write(crate::budgets::RELAY_POLL);
     if !write.write_slices(&[MAGIC, &preface(settings.initial_window_size)]) {
@@ -3521,7 +3539,7 @@ pub(crate) fn connect_split_with<R: Read, W: crate::proxy::FrameWrite + 'static>
     };
     let mut headers = vec![
         (":method", "POST"),
-        (":scheme", "http"),
+        (":scheme", scheme),
         (":path", path),
         (":authority", authority),
         ("content-type", "application/grpc"),
@@ -4056,9 +4074,37 @@ mod tests {
                 .find(|(key, _)| key == name.as_bytes())
                 .map(|(_, value)| value.as_slice())
         };
+        assert_eq!(get(":scheme"), Some(b"http".as_slice()));
         assert_eq!(get(":path"), Some(b"/svc/tunmulti".as_slice()));
         assert_eq!(get(":authority"), Some(b"edge.example".as_slice()));
         assert_eq!(get("user-agent"), Some(b"agent/1".as_slice()));
+    }
+
+    #[test]
+    fn tls_grpc_sends_the_https_scheme() {
+        let calls = Calls::default();
+        let seen = Arc::clone(&calls.0);
+        let (reader, writer) = connect_split_with_scheme(
+            std::io::Cursor::new(Vec::new()),
+            calls,
+            "edge.example",
+            &GrpcSettings::path("/svc/Tun"),
+            "https",
+        )
+        .expect("dials");
+        drop(reader);
+        drop(writer);
+        let chunks = seen.lock().expect("writes");
+        let mut decoder = Decoder::default();
+        let mut scheme = Vec::new();
+        decoder
+            .decode(&chunks[1][9..], &mut |name, value| {
+                if name == b":scheme" {
+                    scheme.extend_from_slice(value);
+                }
+            })
+            .expect("decodes");
+        assert_eq!(scheme, b"https");
     }
 
     #[test]
@@ -7328,5 +7374,37 @@ mod tests {
             "sixteen sealed demuxes grew the process by {grown} threads past the demux pool's {} lanes and its reaper",
             crate::proxy::lane_pool::demux_lanes()
         );
+    }
+    #[test]
+    fn the_default_grpc_service_accepts_xray_and_singbox_paths() {
+        let mut gate = Gate::default();
+        gate.take(b":path", b"//Tun", "//Tun", "//TunMulti");
+        assert_eq!(gate.served, Some(true));
+        assert_eq!(gate.multi, Some(false));
+
+        let mut gate = Gate::default();
+        gate.take(b":path", b"/Tun", "//Tun", "//TunMulti");
+        assert_eq!(gate.served, Some(true), "sing-box's default gRPC-lite path");
+        assert_eq!(gate.multi, Some(false));
+
+        let mut gate = Gate::default();
+        gate.take(b":path", b"/TunMulti", "//Tun", "//TunMulti");
+        assert_eq!(gate.served, Some(true));
+        assert_eq!(gate.multi, Some(true));
+
+        let mut gate = Gate::default();
+        gate.take(b":path", b"/other", "//Tun", "//TunMulti");
+        assert_eq!(gate.served, Some(false));
+        assert_eq!(gate.multi, Some(false));
+
+        let mut gate = Gate::default();
+        gate.take(
+            b":path",
+            b"/TunnelService/Tun",
+            "/TunnelService/Tun",
+            "/TunnelService/TunMulti",
+        );
+        assert_eq!(gate.served, Some(true));
+        assert_eq!(gate.multi, Some(false));
     }
 }

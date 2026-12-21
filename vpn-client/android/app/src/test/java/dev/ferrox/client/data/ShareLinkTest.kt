@@ -1,6 +1,10 @@
 package dev.ferrox.client.data
 
 import dev.ferrox.client.model.Protocol
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -65,6 +69,49 @@ class ShareLinkTest {
         assertEquals("ws", back.params["type"])
         assertEquals("/ws", back.params["path"])
         assertEquals("front.test", back.params["sni"])
+        val profile = parseLink(link)
+        assertNotNull(profile)
+        assertEquals(Protocol.VMESS, profile!!.protocol)
+    }
+
+    @Test
+    fun httpMethodAndHeadersRoundTripThroughVmessJson() {
+        val fields = fields(Protocol.VMESS, "11111111-2222-3333-4444-555555555555").copy(
+            params = mapOf(
+                "type" to "http",
+                "method" to "POST",
+                "headers" to """{"X-Test":"yes","X-List":["one","two"]}""",
+            ),
+        )
+        val link = composeShare(fields)
+        assertNotNull(link)
+        val back = decomposeShare(link!!)
+        assertNotNull(back)
+        assertEquals("POST", back!!.params["method"])
+        val headers = Json.parseToJsonElement(back.params["headers"]!!).jsonObject
+        assertEquals("yes", headers["X-Test"]!!.jsonPrimitive.content)
+        assertEquals(
+            listOf("one", "two"),
+            headers["X-List"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
+        val profile = parseLink(link)
+        assertNotNull(profile)
+        assertEquals(Protocol.VMESS, profile!!.protocol)
+    }
+
+    @Test
+    fun queryVmessHttpLinkDecomposesAndImports() {
+        val link = "vmess://11111111-2222-3333-4444-555555555555@example.com:80" +
+            "?type=http&security=none&path=%2Ftunnel&host=carrier.test&method=POST" +
+            "&headers=%7B%22X-Test%22%3A%22yes%22%7D#V"
+        val back = decomposeShare(link)
+        assertNotNull(back)
+        assertEquals(Protocol.VMESS, back!!.protocol)
+        assertEquals("example.com", back.host)
+        assertEquals(80, back.port)
+        assertEquals("11111111-2222-3333-4444-555555555555", back.userinfo)
+        assertEquals("POST", back.params["method"])
+        assertEquals("""{"X-Test":"yes"}""", back.params["headers"])
         val profile = parseLink(link)
         assertNotNull(profile)
         assertEquals(Protocol.VMESS, profile!!.protocol)

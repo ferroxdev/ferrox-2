@@ -773,6 +773,13 @@ pub(crate) fn tls_identity_from_settings(
     };
     let tls = settings.get("tlsSettings");
     identity.alpn = tls_alpn(tls);
+    if matches!(stream_network(Some(settings)).as_str(), "http" | "h2") {
+        if identity.alpn.is_empty() {
+            identity.alpn = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        } else if !identity.alpn.iter().any(|item| item == b"h2") {
+            identity.alpn.insert(0, b"h2".to_vec());
+        }
+    }
     identity.min_version = tls_version(tls, "minVersion");
     identity.max_version = tls_version(tls, "maxVersion");
     identity.cipher_suites = tls_cipher_suites(tls);
@@ -1577,7 +1584,10 @@ pub(crate) fn outbound_tls(
     if sni.as_ref().is_some_and(|sni| sni.mixed_case) {
         server_name = ferrox_core::evasion::mixed_case_name(&server_name);
     }
-    let alpn = tls_alpn(tls);
+    let mut alpn = tls_alpn(tls);
+    if alpn.is_empty() && matches!(stream_network(Some(settings)).as_str(), "http" | "h2") {
+        alpn.push(b"h2".to_vec());
+    }
     // The reference pins comma-separated hex, colons stripped, one SHA-256 over a whole certificate; a pin is the whole contract, so no root and no name check follows a leaf pin, and a non-string pin field refuses instead of widening trust to the system roots.
     let cert_pins = match tls.and_then(|s| s.get("pinnedPeerCertSha256")) {
         Some(Json::Str(text)) => {
@@ -2095,6 +2105,182 @@ impl GrpcSettings {
     }
 }
 
+/// The plain H2 / HTTP transport settings: the configured host list, path, method, custom headers and H2 keepalive bounds.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct HttpSettings {
+    pub(crate) hosts: Vec<String>,
+    pub(crate) path: String,
+    pub(crate) method: String,
+    pub(crate) headers: Vec<(String, String)>,
+    #[allow(dead_code)]
+    pub(crate) idle_timeout_ms: u64,
+    #[allow(dead_code)]
+    pub(crate) ping_timeout_ms: u64,
+}
+
+impl Default for HttpSettings {
+    fn default() -> Self {
+        Self {
+            hosts: Vec::new(),
+            path: "/".to_owned(),
+            method: String::new(),
+            headers: Vec::new(),
+            idle_timeout_ms: 0,
+            ping_timeout_ms: 0,
+        }
+    }
+}
+
+fn http_token(text: &str) -> bool {
+    !text.is_empty()
+        && text.bytes().all(|byte| {
+            matches!(
+                byte,
+                b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.'
+                    | b'^' | b'_' | b'`' | b'|' | b'~' | b'0'..=b'9' | b'A'..=b'Z'
+                    | b'a'..=b'z'
+            )
+        })
+}
+
+fn http_field_value(text: &str) -> bool {
+    text.bytes()
+        .all(|byte| byte == b'\t' || (byte >= 0x20 && byte != 0x7f))
+}
+
+fn http_headers(field: Option<&Json>) -> Option<Vec<(String, String)>> {
+    let Some(field) = field else {
+        return Some(Vec::new());
+    };
+    match field {
+        Json::Null => Some(Vec::new()),
+        Json::Obj(pairs) => {
+            let mut out = Vec::new();
+            for (name, value) in pairs {
+                if !http_token(name) {
+                    return None;
+                }
+                match value {
+                    Json::Str(text) => {
+                        if !http_field_value(text) {
+                            return None;
+                        }
+                        out.push((name.clone(), text.clone()));
+                    }
+                    Json::Arr(items) => {
+                        if items.is_empty() {
+                            return None;
+                        }
+                        for item in items {
+                            let text = item.as_str()?;
+                            if !http_field_value(text) {
+                                return None;
+                            }
+                            out.push((name.clone(), text.to_owned()));
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            Some(out)
+        }
+        Json::Arr(items) => {
+            let mut out = Vec::new();
+            for item in items {
+                let line = item.as_str()?;
+                let (name, value) = line.split_once(':')?;
+                let name = name.trim();
+                let value = value.trim();
+                if !http_token(name) || !http_field_value(value) {
+                    return None;
+                }
+                out.push((name.to_owned(), value.to_owned()));
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+impl HttpSettings {
+    pub(crate) fn from_json(settings: Option<&Json>) -> Option<Self> {
+        let settings = settings?;
+        let Some(node) = settings
+            .get("httpSettings")
+            .filter(|block| !matches!(block, Json::Null))
+            .or_else(|| {
+                settings
+                    .get("h2Settings")
+                    .filter(|block| !matches!(block, Json::Null))
+            })
+        else {
+            return match stream_network(Some(settings)).as_str() {
+                "http" | "h2" => Some(Self {
+                    path: "/".to_owned(),
+                    ..Self::default()
+                }),
+                _ => None,
+            };
+        };
+        let hosts = match node.get("host") {
+            None | Some(Json::Null) => Vec::new(),
+            Some(Json::Str(host)) => vec![host.clone()],
+            Some(Json::Arr(items)) => items
+                .iter()
+                .map(|item| item.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()?,
+            Some(_) => return None,
+        };
+        let mut path = node
+            .get("path")
+            .and_then(Json::as_str)
+            .unwrap_or("/")
+            .to_owned();
+        if !path.starts_with('/') {
+            path.insert(0, '/');
+        }
+        let method = node
+            .get("method")
+            .and_then(Json::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if !method.is_empty() && !http_token(&method) {
+            return None;
+        }
+        if path.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
+            return None;
+        }
+        if hosts
+            .iter()
+            .any(|host| !http_field_value(host) || host.bytes().any(|byte| byte == b' '))
+        {
+            return None;
+        }
+        let duration = |camel: &str, snake: &str| -> Option<u64> {
+            match node.get(camel).or_else(|| node.get(snake)) {
+                None | Some(Json::Null) => Some(0),
+                Some(value) => duration_ms(value),
+            }
+        };
+        Some(Self {
+            hosts,
+            path,
+            method,
+            headers: http_headers(node.get("headers"))?,
+            idle_timeout_ms: duration("idleTimeout", "idle_timeout")?,
+            ping_timeout_ms: duration("pingTimeout", "ping_timeout")?,
+        })
+    }
+
+    pub(crate) fn client_method(&self) -> &str {
+        if self.method.is_empty() {
+            "PUT"
+        } else {
+            &self.method
+        }
+    }
+}
+
 /// Go's `url.PathEscape` for one segment, the way Xray escapes a service name.
 fn grpc_escape(service: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
@@ -2245,6 +2431,18 @@ pub(crate) fn carrier_headers(settings: Option<&Json>) -> (Vec<(String, String)>
                 .and_then(|s| s.get("headers")),
             0,
         ),
+        "http" | "h2" => (
+            settings
+                .get("httpSettings")
+                .filter(|block| !matches!(block, Json::Null))
+                .or_else(|| {
+                    settings
+                        .get("h2Settings")
+                        .filter(|block| !matches!(block, Json::Null))
+                })
+                .and_then(|s| s.get("headers")),
+            0,
+        ),
         "xhttp" | "splithttp" => (
             settings
                 .get("xhttpSettings")
@@ -2343,7 +2541,7 @@ pub(crate) enum Carrier {
     Xdrive {
         settings: Box<crate::xdrive::Settings>,
     },
-    Http,
+    Http(HttpSettings),
     Unknown {
         network: String,
     },
@@ -2405,6 +2603,14 @@ impl Carrier {
         }
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn http_settings(&self) -> Option<&HttpSettings> {
+        match self {
+            Carrier::Http(settings) => Some(settings),
+            _ => None,
+        }
+    }
+
     /// Whether this carrier's serve path ends in the pooled relay instead of pinning a thread for the flow.
     pub(crate) fn tcp_stream(&self) -> bool {
         matches!(
@@ -2415,6 +2621,7 @@ impl Carrier {
                 | Carrier::Grpc(_)
                 | Carrier::Xhttp { .. }
                 | Carrier::HttpHeader { .. }
+                | Carrier::Http(_)
         )
     }
 }
@@ -2430,7 +2637,7 @@ const CARRIERS: &[(&[&str], Resolver)] = &[
     (&["hysteria"], resolve_hysteria),
     (&["masque"], resolve_masque),
     (&["xdrive"], resolve_xdrive),
-    (&["http", "h2", "h3"], resolve_http),
+    (&["http", "h2"], resolve_http),
     (&["", "raw", "tcp"], resolve_tcp_or_header),
 ];
 
@@ -2933,8 +3140,13 @@ fn resolve_xdrive(settings: Option<&Json>, network: &str) -> Carrier {
     )
 }
 
-fn resolve_http(_: Option<&Json>, _: &str) -> Carrier {
-    Carrier::Http
+fn resolve_http(settings: Option<&Json>, network: &str) -> Carrier {
+    crate::config::HttpSettings::from_json(settings).map_or(
+        Carrier::Unknown {
+            network: network.to_owned(),
+        },
+        Carrier::Http,
+    )
 }
 
 fn resolve_tcp_or_header(settings: Option<&Json>, network: &str) -> Carrier {
@@ -4389,12 +4601,13 @@ pub(crate) fn outbound_carrier(outbound: &Json, address: &str) -> (Carrier, Stri
         Carrier::Grpc(_) => "grpcSettings",
         Carrier::Xhttp { .. } => "xhttpSettings",
         Carrier::HttpHeader { .. } => "tcpSettings",
+        Carrier::Http(_) => "httpSettings",
         Carrier::Quic => "quicSettings",
         Carrier::Kcp(_) => "kcpSettings",
         Carrier::Hysteria(_) => "hysteriaSettings",
         Carrier::Masque => "masqueSettings",
         Carrier::Xdrive { .. } => "xdriveSettings",
-        Carrier::Unknown { .. } | Carrier::Raw(_) | Carrier::Http => "",
+        Carrier::Unknown { .. } | Carrier::Raw(_) => "",
     };
     let configured = carrier_headers(settings).0;
     let header_host = crate::headers::host(&configured);
@@ -4409,6 +4622,8 @@ pub(crate) fn outbound_carrier(outbound: &Json, address: &str) -> (Carrier, Stri
     // The header wins over the carrier's own host, which wins over the TLS name, which wins over the dialled address. Hysteria's QUIC handshake carries the TLS name as its authority, so it keeps the TLS name ahead of `hysteriaSettings.host`.
     let host = if matches!(carrier, Carrier::Hysteria(_)) {
         tls_host.or(carrier_host)
+    } else if matches!(carrier, Carrier::Http(_)) {
+        Some(address)
     } else {
         header_host.or(carrier_host).or(tls_host)
     }
@@ -7675,6 +7890,39 @@ mod tests {
     }
 
     #[test]
+    fn http_settings_keep_every_header_value_and_refuse_invalid_ones() {
+        let doc = crate::json::parse(
+            r#"{"network":"http","httpSettings":{"headers":{"X-One":"yes","X-List":["one","two"]}}}"#,
+        )
+        .expect("parses");
+        let settings = HttpSettings::from_json(Some(&doc)).expect("settings");
+        let listed: Vec<&str> = settings
+            .headers
+            .iter()
+            .filter(|(name, _)| name == "X-List")
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(listed, ["one", "two"]);
+        assert!(
+            settings
+                .headers
+                .contains(&("X-One".to_owned(), "yes".to_owned()))
+        );
+        for raw in [
+            r#"{"network":"http","httpSettings":{"headers":{"Bad Name":"x"}}}"#,
+            r#"{"network":"http","httpSettings":{"headers":{"X-Test":"a\r\nb"}}}"#,
+            r#"{"network":"http","httpSettings":{"headers":{"X-Test":["ok",2]}}}"#,
+            r#"{"network":"http","httpSettings":{"headers":["NoColon"]}}"#,
+        ] {
+            let doc = crate::json::parse(raw).expect("parses");
+            assert!(
+                HttpSettings::from_json(Some(&doc)).is_none(),
+                "must refuse {raw}"
+            );
+        }
+    }
+
+    #[test]
     fn carrier_headers_read_every_carrier_and_the_websocket_heartbeat() {
         let ws = crate::json::parse(
             r#"{"network":"ws","wsSettings":{"headers":{"X-Custom":"1"},"heartbeatPeriod":5}}"#,
@@ -7904,6 +8152,36 @@ mod tests {
         };
         assert_eq!(settings.path, "/svc/tun");
         assert_eq!(settings.multi_path, "/svc/tun");
+    }
+
+    #[test]
+    fn http_settings_read_both_blocks_and_default_to_put() {
+        let h2 = crate::json::parse(
+            r#"{"network":"h2","h2Settings":{"host":["edge.example","alt.example"],"path":"tunnel","method":"POST","headers":{"X-Test":"one"},"idle_timeout":"30s","ping_timeout":500}}"#,
+        )
+        .expect("h2");
+        let Carrier::Http(settings) = stream_carrier(Some(&h2)) else {
+            panic!("the config names http");
+        };
+        assert_eq!(
+            settings.hosts,
+            vec!["edge.example".to_owned(), "alt.example".to_owned()]
+        );
+        assert_eq!(settings.path, "/tunnel");
+        assert_eq!(settings.method, "POST");
+        assert_eq!(
+            settings.headers,
+            vec![("X-Test".to_owned(), "one".to_owned())]
+        );
+        assert_eq!(settings.idle_timeout_ms, 30_000);
+        assert_eq!(settings.ping_timeout_ms, 500);
+
+        let bare = crate::json::parse(r#"{"network":"http"}"#).expect("bare");
+        let Carrier::Http(settings) = stream_carrier(Some(&bare)) else {
+            panic!("the config names http");
+        };
+        assert_eq!(settings.path, "/");
+        assert_eq!(settings.client_method(), "PUT");
     }
 }
 

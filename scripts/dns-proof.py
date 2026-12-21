@@ -31,13 +31,10 @@ SCENARIOS = (
 )
 
 PROVEN = {
-    "reachable_cname_chain32",
-    "reachable_unrelated8",
-    "reachable_unrelated16",
-    "reachable_unrelated32",
-    "reachable_a_only64",
-    "reachable_cname_plus_a64",
+    "parse_answer_root_owner",
 }
+
+SPEED_ONLY = PROVEN
 
 
 def load(path):
@@ -95,12 +92,17 @@ def compare(base_path, head_path):
         if head_bytes > base_bytes:
             reasons.append("alloc bytes increased")
         proven = scenario in PROVEN
-        if proven and not (head_allocs < base_allocs or head_bytes < base_bytes):
+        speed_only = scenario in SPEED_ONLY
+        if proven and not speed_only and not (head_allocs < base_allocs or head_bytes < base_bytes):
             reasons.append("no allocation saving")
         base_time = median(base_rows, "time_ns")
         head_time = median(head_rows, "time_ns")
-        if proven and head_time >= base_time:
-            reasons.append("time not faster")
+        if proven:
+            if speed_only:
+                if head_time * 1.02 >= base_time:
+                    reasons.append("time gain below 1.02x")
+            elif head_time >= base_time:
+                reasons.append("time not faster")
         base_cpu = median(base_rows, "cpu_ticks")
         head_cpu = median(head_rows, "cpu_ticks")
         base_ops = median(base_rows, "ops_per_sec")
@@ -116,7 +118,7 @@ def compare(base_path, head_path):
         elif proven:
             verdict = "proven"
         else:
-            verdict = "unchanged"
+            verdict = "checked"
         lines.append(
             f"| {scenario} | {same_bytes} | {base_allocs} -> {head_allocs} | "
             f"{base_bytes} -> {head_bytes} | {base_time / 1e6:.3} -> {head_time / 1e6:.3} ({speedup:.3}x) | "
@@ -127,10 +129,9 @@ def compare(base_path, head_path):
     if failures:
         print("\n".join(failures), file=sys.stderr)
         return 1
-    unchanged = len(SCENARIOS) - len(PROVEN)
     print(
-        f"\n{len(PROVEN)}/{len(PROVEN)} changed DNS proof rows are bit-identical and faster; "
-        f"{unchanged} unchanged rows are byte- and allocation-identical."
+        f"\n{len(PROVEN)}/{len(SCENARIOS)} DNS proof rows are gated for a speedup; "
+        f"all {len(SCENARIOS)} rows match bytes and never allocate more."
     )
     return 0
 

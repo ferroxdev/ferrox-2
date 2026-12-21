@@ -69,7 +69,6 @@ struct PendingStream {
 
 struct Bridge {
     stream: Connection,
-    buf: Vec<u8>,
     pending_write: Vec<u8>,
     write_start: usize,
     pending_read: Vec<u8>,
@@ -85,7 +84,6 @@ impl Bridge {
     fn new(stream: Connection) -> Self {
         Bridge {
             stream,
-            buf: vec![0u8; 8192],
             pending_write: Vec::new(),
             write_start: 0,
             pending_read: Vec::new(),
@@ -952,10 +950,12 @@ fn pump_conn(conn: &mut Conn, dial: &SlipstreamDial) {
         ids,
         ..
     } = conn;
+    let mut buf = [0u8; 8192];
     let waiting_ids: Vec<u64> = waiting.keys().copied().collect();
     for id in waiting_ids {
         if engine.stream_reset(id) {
             waiting.remove(&id);
+            engine.reset_stream(id);
             continue;
         }
         let mut failed = false;
@@ -1039,6 +1039,7 @@ fn pump_conn(conn: &mut Conn, dial: &SlipstreamDial) {
         if engine.stream_reset(id) {
             bridge.failed = true;
             bridge.clear_pending();
+            engine.reset_stream(id);
             let _ = bridge.stream.shutdown(Shutdown::Both);
             continue;
         }
@@ -1068,11 +1069,11 @@ fn pump_conn(conn: &mut Conn, dial: &SlipstreamDial) {
                 if bridge.pending_write_len() >= WRITE_BACKLOG {
                     break;
                 }
-                match engine.read_stream(id, &mut bridge.buf) {
+                match engine.read_stream(id, &mut buf) {
                     Ok(0) => break,
                     Ok(count) => {
-                        bridge.pending_write.extend_from_slice(&bridge.buf[..count]);
-                        if count < bridge.buf.len() {
+                        bridge.pending_write.extend_from_slice(&buf[..count]);
+                        if count < buf.len() {
                             break;
                         }
                     }
@@ -1098,8 +1099,8 @@ fn pump_conn(conn: &mut Conn, dial: &SlipstreamDial) {
             wait_origin(&bridge.stream);
         }
         if !bridge.read_closed && bridge.pending_read_len() == 0 {
-            while engine.stream_send_buffered(id) + bridge.buf.len() <= STREAM_QUEUE_ROOM {
-                match bridge.stream.read(&mut bridge.buf) {
+            while engine.stream_send_buffered(id) + buf.len() <= STREAM_QUEUE_ROOM {
+                match bridge.stream.read(&mut buf) {
                     Ok(0) => {
                         if engine.close_write(id).is_err() {
                             bridge.failed = true;
@@ -1107,12 +1108,12 @@ fn pump_conn(conn: &mut Conn, dial: &SlipstreamDial) {
                         bridge.read_closed = true;
                         break;
                     }
-                    Ok(count) => match engine.write_stream(id, &bridge.buf[..count]) {
+                    Ok(count) => match engine.write_stream(id, &buf[..count]) {
                         Ok(written) => {
                             if written < count {
                                 bridge
                                     .pending_read
-                                    .extend_from_slice(&bridge.buf[written..count]);
+                                    .extend_from_slice(&buf[written..count]);
                                 break;
                             }
                         }
@@ -1156,8 +1157,10 @@ fn pump_conn(conn: &mut Conn, dial: &SlipstreamDial) {
             && bridge.local_closed
             && bridge.pending_write_len() == 0
             && bridge.pending_read_len() == 0
+            && engine.stream_write_done(id)
         {
             bridge.done = true;
+            engine.retire_stream(id);
             let _ = bridge.stream.shutdown(Shutdown::Both);
         }
     }

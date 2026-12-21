@@ -311,6 +311,21 @@ private fun parseVmess(link: String, rest: String): Profile? {
     val hash = rest.indexOf('#')
     val body = if (hash >= 0) rest.substring(0, hash) else rest
     val fragment = if (hash >= 0) percentDecode(rest.substring(hash + 1)) else ""
+    if (body.substringBefore('?').contains('@')) {
+        val authority = body.substringBefore('?')
+        val at = authority.lastIndexOf('@')
+        if (at < 0) return null
+        val parsed = parseImportAuthority(authority.substring(at + 1), 443) ?: return null
+        if (parsed.host.isEmpty()) return null
+        val name = fragment.ifEmpty { "${parsed.host}:${parsed.port}" }
+        return Profile(
+            name = name,
+            protocol = Protocol.VMESS,
+            address = parsed.host,
+            port = parsed.port,
+            link = link,
+        )
+    }
     val decoded = decodeBase64(body) ?: return null
     val element = runCatching { json.parseToJsonElement(decoded) }.getOrNull() as? JsonObject ?: return null
     val address = element.string("add")?.removeSurrounding("[", "]") ?: return null

@@ -29,4 +29,4 @@ pub use roundtrip::RoundTripInfo;
 pub use segment::read_segment;
 pub use window::{AckList, ReceivingWindow, SendingWindow};
 pub use worker::{ReceivingWorker, SendingWorker};
-pub use xdns::{ClientId, Resolver, ResolverKind, XdnsConfig, XdnsDomain, XdnsResolver};
+pub use xdns::{ClientId, Resolver, ResolverKind, XdnsConfig, XdnsDomain, XdnsResolver, to_ascii};

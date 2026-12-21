@@ -13,6 +13,12 @@
 #
 # doc key value checker
 
+# --- cloudflared -------------------------------------------------------------
+cloudflared ops-retired-instructions UNBLESSED scripts/count-ops.sh
+cloudflared syscalls-per-connect UNBLESSED scripts/count-ops.sh
+cloudflared payload-copies-per-frame UNBLESSED scripts/count-ops.sh
+cloudflared nanoseconds-per-connect UNBLESSED .github/workflows/bench.yml
+
 # --- the rung every AEAD method sits on -------------------------------------
 record-layer ops-retired-instructions UNBLESSED scripts/count-ops.sh
 record-layer syscalls-per-megabyte UNBLESSED scripts/count-ops.sh
@@ -1538,3 +1544,11 @@ tailscale ops-retired-instructions UNBLESSED scripts/count-ops.sh
 tailscale syscalls-per-connect UNBLESSED scripts/count-ops.sh
 tailscale payload-copies-per-data-record UNBLESSED scripts/count-ops.sh
 tailscale nanoseconds-per-data-record UNBLESSED .github/workflows/bench.yml
+carrier-v2ray-http ops-retired-instructions UNBLESSED scripts/count-ops.sh
+carrier-v2ray-http syscalls-per-relayed-byte UNBLESSED scripts/count-ops.sh
+carrier-v2ray-http memory-copies-per-relayed-byte UNBLESSED no copy checker yet
+carrier-v2ray-http nanoseconds-per-relayed-byte UNBLESSED .github/workflows/benchmark-matrix.yml
+carrier-grpc-lite ops-retired-instructions UNBLESSED scripts/count-ops.sh
+carrier-grpc-lite syscalls-per-relayed-byte UNBLESSED scripts/count-ops.sh
+carrier-grpc-lite memory-copies-per-relayed-byte UNBLESSED no copy checker yet
+carrier-grpc-lite nanoseconds-per-relayed-byte UNBLESSED .github/workflows/benchmark-matrix.yml
