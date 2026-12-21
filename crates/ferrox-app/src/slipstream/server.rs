@@ -415,7 +415,7 @@ impl SlipstreamServer {
         socket.send(message).map_err(io_string)?;
         let receiver = socket.try_clone().map_err(io_string)?;
         let front = self.socket.try_clone().map_err(io_string)?;
-        let sessions = Arc::clone(&self.fallback_sessions);
+        let fallback_sessions = Arc::clone(&self.fallback_sessions);
         std::thread::Builder::new()
             .name("ferrox-slipstream-fallback".to_owned())
             .spawn(move || {
@@ -431,7 +431,7 @@ impl SlipstreamServer {
                         Err(_) => break,
                     }
                 }
-                sessions
+                fallback_sessions
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&peer);
