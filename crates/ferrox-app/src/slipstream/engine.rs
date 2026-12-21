@@ -359,6 +359,8 @@ impl Engine {
             .and_then(rustls::Tls13CipherSuite::quic_suite)
             .ok_or_else(|| "slipstream: no quic cipher suite".to_owned())?;
         let initial = suite.keys(initial_dcid, side, Version::V1);
+        let path0_remote = dcid.clone();
+        let path0_local = scid.clone();
         let mut engine = Engine {
             tls,
             side,
@@ -381,8 +383,8 @@ impl Engine {
             largest: [0; 3],
             ack_seen: std::array::from_fn(|_| Vec::new()),
             ack_pending: [false; 3],
-            paths: BTreeMap::from([(0, PathState::new(Some(dcid.clone()), true))]),
-            local_cids: BTreeMap::from([(scid.clone(), 0)]),
+            paths: BTreeMap::from([(0, PathState::new(Some(path0_remote), true))]),
+            local_cids: BTreeMap::from([(path0_local, 0)]),
             multipath: false,
             peer_max_path_id: 0,
             enabled_paths: if side == Side::Server {
@@ -984,10 +986,7 @@ impl Engine {
     fn active_paths(&self) -> Vec<u64> {
         let mut active = vec![0u64];
         for (&id, path) in &self.paths {
-            if id == 0
-                || id > self.enabled_paths
-                || id > LOCAL_MAX_PATH_ID
-                || path.remote.is_none()
+            if id == 0 || id > self.enabled_paths || id > LOCAL_MAX_PATH_ID || path.remote.is_none()
             {
                 continue;
             }
@@ -1388,14 +1387,7 @@ impl Engine {
             .max(Duration::from_millis(150))
     }
 
-    fn seal(
-        &self,
-        space: usize,
-        path: u64,
-        pn: u64,
-        frames: &[u8],
-        ack: &[u8],
-    ) -> Res<Vec<u8>> {
+    fn seal(&self, space: usize, path: u64, pn: u64, frames: &[u8], ack: &[u8]) -> Res<Vec<u8>> {
         let keys = if space == EARLY {
             self.early_local
                 .as_ref()
@@ -1407,7 +1399,11 @@ impl Engine {
                 .local
         };
         let dcid = if space == ONE_RTT {
-            match self.paths.get(&path).and_then(|state| state.remote.as_deref()) {
+            match self
+                .paths
+                .get(&path)
+                .and_then(|state| state.remote.as_deref())
+            {
                 Some(cid) => cid,
                 None if path == 0 => &self.dcid,
                 None => return Err("slipstream: path has no remote connection id".to_owned()),
@@ -1463,8 +1459,13 @@ impl Engine {
                         path.remote = Some(remote);
                     }
                 }
-                let opened =
-                    self.open_in_place(space, 0, &mut datagram[offset..end], header.pn_offset, now)?;
+                let opened = self.open_in_place(
+                    space,
+                    0,
+                    &mut datagram[offset..end],
+                    header.pn_offset,
+                    now,
+                )?;
                 offset = end;
                 if !opened {
                     break;
@@ -1549,20 +1550,19 @@ impl Engine {
                 seen.drain(..stale);
             }
         }
-        self.handle_frames(space, path, &packet[header_end..header_end + plain_len], now)?;
+        self.handle_frames(
+            space,
+            path,
+            &packet[header_end..header_end + plain_len],
+            now,
+        )?;
         if space == HANDSHAKE {
             self.discard_space(INITIAL);
         }
         Ok(true)
     }
 
-    fn handle_frames(
-        &mut self,
-        space: usize,
-        path: u64,
-        payload: &[u8],
-        now: Instant,
-    ) -> Res<()> {
+    fn handle_frames(&mut self, space: usize, path: u64, payload: &[u8], now: Instant) -> Res<()> {
         let mut at = 0usize;
         while at < payload.len() {
             let Some(kind) = get_varint(payload, &mut at) else {

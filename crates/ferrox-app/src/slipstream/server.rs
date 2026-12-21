@@ -293,7 +293,11 @@ impl SlipstreamServer {
                 }
                 pump_conn(conn, &dial);
                 new_cids = conn.engine.local_cids();
-                if !conn.pending.iter().any(|(pending_path, _)| *pending_path == path) {
+                if !conn
+                    .pending
+                    .iter()
+                    .any(|(pending_path, _)| *pending_path == path)
+                {
                     let packets = if conn.engine.is_ready() {
                         let capacity = dns::response_capacity(query.question.len(), 1232);
                         conn.engine.set_send_limit(capacity);
