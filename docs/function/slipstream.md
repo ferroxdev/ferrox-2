@@ -30,14 +30,14 @@ graph TD
 | ops-retired-instructions | UNBLESSED | scripts/count-ops.sh |
 | syscalls-per-connect | UNBLESSED | scripts/count-ops.sh |
 | payload-copies-per-record | UNBLESSED | no copy checker yet |
-| nanoseconds-per-record | 260000 | .github/workflows/slipstream.yml |
+| nanoseconds-per-record | 709000 | .github/workflows/slipstream.yml |
 <!-- counts:end -->
 
 3 still `UNBLESSED` pending CI pricing; `nanoseconds-per-record` is one warm 4 KiB fetch.
 
 ## Why we're a superset
 
-Ledger row `slipstream` (obfuscation, partial): Small-packet QUIC over DNS TXT queries, per-stream targets behind a private transport parameter, parallel resolver carrier, source-port binding, DCUBIC/BBR, CA/SNI trust options, 0-RTT application data from a stored TLS 1.3 ticket, and draft-11 multipath: the multipath transport parameter advertising the local maximum path id, `PATH_ID` packet framing and `PATH_ACK` acknowledgments, `PATH_NEW_CID`/`PATH_RETIRE_CID`/`PATH_ABANDON`/`PATH_AVAILABLE`/`PATH_BACKUP`/`PATH_MAX_PATH_ID`/`PATH_BLOCKED` frames, per-path CID routing and path validation. Connection migration follows the peer path by CID. CI parity negotiates multipath with the pinned C, `slipstream-turbo` and `slipstream-rust` engines and passes every ordered pairing; the harness configures one resolver per role, so only path 0 is active in that cell. Turbo-specific COBS-255, Base64-CI, UDP/TCP batching and DoT/DoH resolvers are not implemented.
+Ledger row `slipstream` (obfuscation, partial): Small-packet QUIC over DNS TXT queries, per-stream targets behind a private transport parameter, parallel resolver carrier, source-port binding, DCUBIC/BBR, CA/SNI trust options, 0-RTT application data from a stored TLS 1.3 ticket, and draft-11 multipath: the multipath transport parameter advertising the local maximum path id, `PATH_ID` packet framing and `PATH_ACK` acknowledgments, `PATH_NEW_CID`/`PATH_RETIRE_CID`/`PATH_ABANDON`/`PATH_AVAILABLE`/`PATH_BACKUP`/`PATH_MAX_PATH_ID`/`PATH_BLOCKED` frames, per-path CID routing and path validation. Connection migration follows the peer path by CID. CI parity negotiates multipath with the pinned C, `slipstream-turbo` and `slipstream-rust` engines and passes every ordered pairing; the harness configures one resolver per role, so only path 0 is active in that cell. Turbo-compatible COBS-255 and Base64-CI query encodings, UDP/TCP response batching, DNS-over-TCP truncation fallback, DoT/DoH resolver transports, multi-domain zones and UDP fallback forwarding are implemented and exercised by the `features` job; adaptive multi-IP transport autoselection remains open.
 
 ## Security, stability and explainability improvements
 
@@ -49,7 +49,7 @@ The handshake is TLS 1.3: X25519 key exchange and any RSA/ECDSA certificates fal
 
 ## Are we faster than pinned projects?
 
-Yes in CI's own cells: `.github/workflows/slipstream.yml` compares the pinned reference, `slipstream-turbo` and `slipstream-rust` against Ferrox on the same runner, and on run `50715965762` every gate passed against all three. Against the C reference, ratios were 1.31x cold start, 1.55x warm 4 KiB, 26.79x warm 100 KiB, 1.82x CPU after preflight, 1.13x resident memory and 1.21x queries per KiB. Against `slipstream-turbo` they were 1.20x cold start, 1.45x warm 4 KiB, 4.67x warm 100 KiB, 1.43x CPU, 1.45x memory and 1.23x queries. Against `slipstream-rust` they were 1.32x cold start, 1.51x warm 4 KiB, 3.92x warm 100 KiB, 2.15x CPU, 1.23x memory and 1.21x queries. Parity passed every ordered pairing against the received bytes.
+Yes in CI's own cells: `.github/workflows/slipstream.yml` compares the pinned reference, `slipstream-turbo` and `slipstream-rust` against Ferrox on the same runner, and on run `50908438747` every gate passed against all three. Against the C reference, ratios were 1.31x cold start, 1.20x warm 4 KiB, 21.70x warm 1 MiB, 1.66x CPU after preflight, 1.08x resident memory and 1.23x queries per KiB. Against `slipstream-turbo` they were 1.34x cold start, 1.23x warm 4 KiB, 1.42x warm 1 MiB, 1.40x CPU, 2.33x memory and 1.08x queries. Against `slipstream-rust` they were 1.10x cold start, 1.23x warm 4 KiB, 19.95x warm 1 MiB, 1.73x CPU, 1.56x memory and 1.23x queries. Parity passed every ordered pairing against the received bytes, including 1 MiB fetches from the Ferrox server to the C, turbo and rust clients.
 
 ## What was removed
 
@@ -60,7 +60,7 @@ What was not removed: DNS query and response payloads are copied into wire buffe
 
 ## Time
 
-`slipstream.yml` exercises the tunnel against the pinned reference, `slipstream-turbo` and `slipstream-rust` with six trials over the default 4 KiB and 100 KiB fetches; run `50715965762` measured a 0.26 ms warm 4 KiB fetch (the `nanoseconds-per-record` row, 260000 ns) against 0.40 ms for the reference, 0.38 ms for turbo and 0.39 ms for rust, and CPU after preflight was 12.57 ms for Ferrox against 22.85 ms, 17.96 ms and 27.04 ms. The measurement is the whole client/server fetch, not one DNS packet; no local duration is quoted.
+`slipstream.yml` exercises the tunnel against the pinned reference, `slipstream-turbo` and `slipstream-rust`; run `50908438747` (five trials over 4 KiB and 1 MiB fetches) measured a 0.71 ms warm 4 KiB fetch (the `nanoseconds-per-record` row, 709000 ns) against 0.85 ms for the reference, 0.87 ms for turbo and 0.87 ms for rust, and CPU after preflight was 139.91 ms for Ferrox against 232.19 ms, 195.59 ms and 241.59 ms. The measurement is the whole client/server fetch, not one DNS packet; no local duration is quoted.
 
 <!-- scope:begin -->
 - paths: crates/ferrox-app/src/slipstream/*.rs

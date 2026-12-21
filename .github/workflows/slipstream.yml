@@ -141,7 +141,6 @@ jobs:
         env:
           TRIALS: ${{ inputs.trials }}
           SIZES: ${{ inputs.sizes }}
-          FERROX_SLIPSTREAM_TRACE: "1"
         run: |
           TRIALS=${TRIALS:-2}
           SIZES=${SIZES:-4096,102400}
