@@ -1556,14 +1556,9 @@ impl H2Service for H2EdgeService {
             let conn = Arc::clone(conn);
             std::thread::spawn(move || {
                 let io = H2TunnelIo { reader, out };
-                if let Err(error) = run_tunnel_rpc(
-                    io,
-                    &config,
-                    state,
-                    conn_index,
-                    &halted,
-                    registered.as_ref(),
-                ) {
+                if let Err(error) =
+                    run_tunnel_rpc(io, &config, state, conn_index, &halted, registered.as_ref())
+                {
                     eprintln!("cloudflared inbound in {label}: control stream: {error}");
                 }
                 conn.reset(sid);
