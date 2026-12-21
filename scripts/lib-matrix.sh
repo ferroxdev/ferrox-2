@@ -172,6 +172,10 @@ matrix_server_serves() {
     sing-box:vless-http-*) return 0 ;;
     sing-box:vless-tls-http-*) return 0 ;;
     sing-box:vless-reality-http-*) return 0 ;;
+    sing-box:vmess-http-*) return 0 ;;
+    sing-box:vmess-tls-http-*) return 0 ;;
+    sing-box:trojan-http-*) return 0 ;;
+    sing-box:trojan-tls-http-*) return 0 ;;
     openvpn:openvpn-*) return 0 ;;
     openvpn:*) return 1 ;;
     ferrox:openvpn-*) return 1 ;;
@@ -2036,7 +2040,9 @@ GIB=$((1024 * 1024))
 # carrier, so a carrier added here is measured for VMess, Trojan and both Shadowsocks dialects
 # without another list. QUIC is absent: xray-core has no transport at its pin and sing-box
 # cannot serve these protocols, so a QUIC row would have no reference; the VLESS QUIC cell keeps
-# its sing-box control. `full` dedupes against the older hand-written rows.
+# its sing-box control. Shadowsocks is absent from the v2ray HTTP carriers: sing-box does not
+# serve Shadowsocks over `v2rayhttp`, so those cells have no reference. `full` dedupes against
+# the older hand-written rows.
 matrix_carriers() {
   printf '%s\n' \
     raw tls-raw ws tls-ws ws-ed tls-ws-ed \
@@ -2055,6 +2061,9 @@ carrier_matrix() {
   local proto carrier
   for proto in $(matrix_protocols); do
     for carrier in $(matrix_carriers); do
+      case "$proto:$carrier" in
+        shadowsocks:http | shadowsocks:tls-http | shadowsocks2022:http | shadowsocks2022:tls-http) continue ;;
+      esac
       echo "$proto-$carrier-down-8 download 8 256 65536"
     done
   done

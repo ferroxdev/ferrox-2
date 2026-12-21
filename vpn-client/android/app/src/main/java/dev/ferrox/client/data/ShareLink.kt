@@ -2,6 +2,7 @@ package dev.ferrox.client.data
 
 import dev.ferrox.client.model.Protocol
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -125,9 +126,17 @@ private fun composeVmess(fields: ShareFields, port: Int, name: String): String {
             "alpn" to "alpn",
             "fp" to "fp",
             "headertype" to "type",
+            "method" to "method",
         )) {
             val text = fields.params[key]
             if (!text.isNullOrEmpty()) put(target, text)
+        }
+        fields.params["headers"]?.takeIf { it.isNotEmpty() }?.let { text ->
+            put(
+                "headers",
+                runCatching { shareJson.parseToJsonElement(text) }.getOrNull()
+                    ?: JsonPrimitive(text),
+            )
         }
     }
     val body = Base64.getEncoder().encodeToString(value.toString().toByteArray(Charsets.UTF_8))
@@ -184,9 +193,14 @@ private fun decomposeVmess(link: String, protocol: Protocol): ShareFields? {
         "fp" to "fp",
         "scy" to "scy",
         "aid" to "aid",
+        "method" to "method",
     )) {
         val value = text(source)
         if (value.isNotEmpty()) params[target] = value
+    }
+    element["headers"]?.takeIf { it !== JsonNull }?.let { headers ->
+        val raw = (headers as? JsonPrimitive)?.content ?: headers.toString()
+        if (raw.isNotEmpty()) params["headers"] = raw
     }
     val name = text("ps")
     return ShareFields(

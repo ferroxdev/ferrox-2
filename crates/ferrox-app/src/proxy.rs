@@ -9518,7 +9518,7 @@ fn serve_vless_http_session(
         return;
     }
     sink.arm_relay();
-    relay_sink_parked(reader, &sink, &uplink, |_| {});
+    relay_sink_drained_queued(reader, &sink, &uplink, |_| {}, |_| false);
 }
 
 /// The reverse branch every stream arm shares: attach the portal and report whether the request
@@ -32537,7 +32537,7 @@ fn relay_trojan_http_carried(
         return note_dial_failure(server, Failure::new(Stage::RequestSent, Kind::Dropped));
     }
     reader.arm_relay_poll();
-    relay_sink(reader, &writer, client, |_| {});
+    relay_sink_drained(reader, &writer, client);
 }
 
 fn relay_vless_http_carried(
@@ -34656,7 +34656,7 @@ fn serve_trojan_http_session(
         return;
     };
     sink.arm_relay();
-    relay_sink_parked(reader, &sink, &uplink, |_| {});
+    relay_sink_drained_queued(reader, &sink, &uplink, |_| {}, |_| false);
 }
 
 fn serve_trojan(stream: Connection, key: &[[u8; 56]], carrier: &Carrier, freedom: bool) {
@@ -37885,18 +37885,10 @@ fn dial_slipstream(
     let Ok(mut writer) = client.try_clone() else {
         return;
     };
-    let Ok(mut reader) = client.try_clone() else {
+    let Ok(reader) = client.try_clone() else {
         return;
     };
-    let mut buf = [0u8; 16384];
     let mut pending = Vec::new();
-    match reader.read(&mut buf) {
-        Ok(0) | Err(_) => {
-            let _ = client.shutdown(std::net::Shutdown::Both);
-            return;
-        }
-        Ok(n) => pending.extend_from_slice(&buf[..n]),
-    }
     let (tunnel, id) = match out.link.open_queued(&dest) {
         Ok(opened) => opened,
         Err(reason) => {
@@ -37910,13 +37902,6 @@ fn dial_slipstream(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     };
-    if lock().flush(id, &pending).is_err() {
-        lock().reset(id);
-        out.link.invalidate(&tunnel);
-        let _ = client.shutdown(std::net::Shutdown::Both);
-        return;
-    }
-    pending.clear();
     let waker = lock().waker();
     let (tx, rx) = std::sync::mpsc::sync_channel::<Option<Vec<u8>>>(32);
     spawn_slipstream_reader(reader, waker, tx);
@@ -37964,13 +37949,12 @@ fn dial_slipstream(
             }
         }
     }
-    if aborted {
+    if aborted || lock().close_write(id).is_err() {
         lock().reset(id);
-        out.link.invalidate(&tunnel);
-    } else if lock().close_write(id).is_err() {
         out.link.invalidate(&tunnel);
     }
     let _ = client.shutdown(std::net::Shutdown::Both);
+    lock().finish(id);
 }
 
 fn spawn_slipstream_reader(
@@ -48933,6 +48917,10 @@ impl FrameWrite for std::os::unix::net::UnixStream {
     fn write_slices(&mut self, parts: &[&[u8]]) -> bool {
         parts.iter().all(|part| self.write_all(part).is_ok())
     }
+
+    fn shutdown_write(&mut self) {
+        let _ = std::os::unix::net::UnixStream::shutdown(self, std::net::Shutdown::Write);
+    }
 }
 
 impl LaneWrite for Connection {
@@ -49086,6 +49074,9 @@ pub(crate) trait FrameWrite: Write + Send {
     /// Clears the clock so an established relay waits on the peer rather than a task budget.
     fn clear_write_timeout(&mut self) {}
 
+    /// Ends this direction's writes while the opposite direction keeps reading.
+    fn shutdown_write(&mut self) {}
+
     /// Closes both directions of the transport, so a reader blocked beside this writer ends.
     fn shutdown_both(&mut self) {}
 }
@@ -49127,6 +49118,10 @@ impl FrameWrite for Connection {
 
     fn clear_write_timeout(&mut self) {
         let _ = self.set_write_timeout(None);
+    }
+
+    fn shutdown_write(&mut self) {
+        let _ = Connection::shutdown(self, std::net::Shutdown::Write);
     }
 
     fn shutdown_both(&mut self) {
@@ -49194,6 +49189,28 @@ impl<S: ferrox_core::tls::TlsProvider + ferrox_core::tls::RecordAlignment + Send
 
     fn ready_is_partial(&self) -> bool {
         false
+    }
+
+    fn shutdown_write(&mut self) {
+        let Ok(mut out) = self.out.lock() else {
+            return;
+        };
+        if out.send().is_err() || out.drain_all().is_err() {
+            return;
+        }
+        let Ok(mut session) = self.session.lock() else {
+            return;
+        };
+        if session.close_notify().is_err() {
+            return;
+        }
+        drop(session);
+        if out.transport.flush().is_err() {
+            return;
+        }
+        if let Some(wire) = out.wire.as_ref() {
+            let _ = wire.shutdown(Shutdown::Write);
+        }
     }
 
     fn offer_slices(&mut self, parts: &[&[u8]]) -> Accepted {

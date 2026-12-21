@@ -716,6 +716,59 @@ def _server_inbound(inbound):
         if transport is not None:
             converted["transport"] = transport
         return converted
+    if protocol == "vmess":
+        settings = inbound.get("settings") or {}
+        stream = inbound.get("streamSettings") or {}
+        users = settings.get("clients") or settings.get("users")
+        if not isinstance(users, list) or not users:
+            raise ValueError("the VMess server needs at least one client")
+        converted = {
+            "type": "vmess",
+            "tag": inbound.get("tag", "vmess-in"),
+            "listen": inbound.get("listen", "127.0.0.1"),
+            "listen_port": inbound["port"],
+            "users": [
+                {
+                    "name": user.get("name", f"user-{index}"),
+                    "uuid": user["id"],
+                    "alterId": int(user.get("alterId", user.get("alter_id", 0)) or 0),
+                }
+                for index, user in enumerate(users)
+            ],
+        }
+        tls = _server_tls(stream)
+        if tls is not None:
+            converted["tls"] = tls
+        transport = _transport(stream, server=True)
+        if transport is not None:
+            converted["transport"] = transport
+        return converted
+    if protocol == "trojan":
+        settings = inbound.get("settings") or {}
+        stream = inbound.get("streamSettings") or {}
+        users = settings.get("clients") or settings.get("users")
+        if not isinstance(users, list) or not users:
+            raise ValueError("the Trojan server needs at least one client")
+        converted = {
+            "type": "trojan",
+            "tag": inbound.get("tag", "trojan-in"),
+            "listen": inbound.get("listen", "127.0.0.1"),
+            "listen_port": inbound["port"],
+            "users": [
+                {
+                    "name": user.get("name", f"user-{index}"),
+                    "password": user["password"],
+                }
+                for index, user in enumerate(users)
+            ],
+        }
+        tls = _server_tls(stream)
+        if tls is not None:
+            converted["tls"] = tls
+        transport = _transport(stream, server=True)
+        if transport is not None:
+            converted["transport"] = transport
+        return converted
     if protocol != "hysteria":
         raise ValueError(f"sing-box at this pin has no `{protocol}` server here")
     settings = inbound.get("settings") or {}

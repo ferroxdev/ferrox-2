@@ -169,8 +169,20 @@ enum Wire {
 struct SinkState {
     wire: Wire,
     closed: bool,
+    upload_done: bool,
     close: Arc<dyn Fn() + Send + Sync>,
     _lease: Option<Arc<crate::xmux::Lease>>,
+}
+
+impl SinkState {
+    fn finish(&mut self) {
+        let upload_done = self.upload_done;
+        match &mut self.wire {
+            Wire::Plain { write, .. } => write.shutdown_both(),
+            Wire::H2(out) if !upload_done => out.end(),
+            Wire::H2(_) => {}
+        }
+    }
 }
 
 impl Drop for SinkState {
@@ -179,10 +191,7 @@ impl Drop for SinkState {
             return;
         }
         self.closed = true;
-        match &mut self.wire {
-            Wire::Plain { write, .. } => write.shutdown_both(),
-            Wire::H2(out) => out.end(),
-        }
+        self.finish();
         let close = Arc::clone(&self.close);
         close();
     }
@@ -206,6 +215,7 @@ impl HttpSink {
                     pending,
                 },
                 closed: false,
+                upload_done: false,
                 close,
                 _lease: None,
             })),
@@ -217,6 +227,7 @@ impl HttpSink {
             inner: Arc::new(Mutex::new(SinkState {
                 wire: Wire::H2(out),
                 closed: false,
+                upload_done: false,
                 close: Arc::new(|| {}),
                 _lease: None,
             })),
@@ -228,6 +239,7 @@ impl HttpSink {
             inner: Arc::new(Mutex::new(SinkState {
                 wire: Wire::H2(out),
                 closed: false,
+                upload_done: false,
                 close: Arc::new(|| {}),
                 _lease: Some(Arc::new(lease)),
             })),
@@ -250,13 +262,32 @@ impl HttpSink {
             return;
         }
         state.closed = true;
-        match &mut state.wire {
-            Wire::Plain { write, .. } => write.shutdown_both(),
-            Wire::H2(out) => out.end(),
-        }
+        state.finish();
         let close = Arc::clone(&state.close);
         drop(state);
         close();
+    }
+
+    pub(crate) fn upload_done(&self) {
+        let Ok(mut state) = self.inner.lock() else {
+            return;
+        };
+        if state.closed || state.upload_done {
+            return;
+        }
+        state.upload_done = true;
+        match &mut state.wire {
+            Wire::Plain { write, pending } => {
+                if let Some(head) = pending.take() {
+                    if !write.write_slices(&[head.as_slice()]) {
+                        *pending = Some(head);
+                        return;
+                    }
+                }
+                write.shutdown_write();
+            }
+            Wire::H2(out) => out.end(),
+        }
     }
 }
 
@@ -286,6 +317,9 @@ impl Write for HttpSink {
             return Ok(0);
         }
         let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.closed || state.upload_done {
+            return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        }
         match &mut state.wire {
             Wire::Plain { write, pending } => {
                 if !write_with_pending(write.as_mut(), pending, &[buf]) {
@@ -313,6 +347,9 @@ impl FrameWrite for HttpSink {
         let Ok(mut state) = self.inner.lock() else {
             return false;
         };
+        if state.closed || state.upload_done {
+            return false;
+        }
         match &mut state.wire {
             Wire::Plain { write, pending } => write_with_pending(write.as_mut(), pending, parts),
             Wire::H2(out) => {
@@ -329,6 +366,9 @@ impl FrameWrite for HttpSink {
         let Ok(mut state) = self.inner.lock() else {
             return Some(Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)));
         };
+        if state.closed || state.upload_done {
+            return Some(Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)));
+        }
         match &mut state.wire {
             Wire::Plain { write, pending } => {
                 if pending.is_some() {
@@ -362,6 +402,9 @@ impl FrameWrite for HttpSink {
         let Ok(mut state) = self.inner.lock() else {
             return Accepted::Lost;
         };
+        if state.closed || state.upload_done {
+            return Accepted::Lost;
+        }
         match &mut state.wire {
             Wire::Plain { write, pending } => {
                 if pending.is_some() {
@@ -433,6 +476,10 @@ impl FrameWrite for HttpSink {
         }
     }
 
+    fn shutdown_write(&mut self) {
+        HttpSink::upload_done(self);
+    }
+
     fn shutdown_both(&mut self) {
         self.end();
     }
@@ -443,6 +490,9 @@ impl CarrierSink for HttpSink {
         let Ok(mut state) = self.inner.lock() else {
             return false;
         };
+        if state.closed || state.upload_done {
+            return false;
+        }
         match &mut state.wire {
             Wire::Plain { write, pending } => write_with_pending(write.as_mut(), pending, &[bytes]),
             Wire::H2(out) => out.data(bytes),
@@ -453,6 +503,9 @@ impl CarrierSink for HttpSink {
         let Ok(mut state) = self.inner.lock() else {
             return Push::Lost;
         };
+        if state.closed || state.upload_done {
+            return Push::Lost;
+        }
         match &mut state.wire {
             Wire::Plain { write, pending } => {
                 if pending.is_some() {
@@ -510,6 +563,10 @@ impl CarrierSink for HttpSink {
 
     fn close(&self) {
         self.end();
+    }
+
+    fn upload_done(&self) {
+        HttpSink::upload_done(self);
     }
 }
 
@@ -727,7 +784,8 @@ fn h2_request_block(settings: &HttpSettings, scheme: &str) -> Vec<u8> {
             || name.eq_ignore_ascii_case("keep-alive")
             || name.eq_ignore_ascii_case("transfer-encoding")
             || name.eq_ignore_ascii_case("upgrade")
-            || name.eq_ignore_ascii_case("te")
+            || name.eq_ignore_ascii_case("proxy-connection")
+            || name.eq_ignore_ascii_case("content-length")
             || name.starts_with(':')
             || !crate::xhttp_h3::h1_token(name.as_bytes())
         {
@@ -781,6 +839,19 @@ struct ParsedRequest<'a> {
     content_length: Option<u64>,
 }
 
+fn parse_content_length(value: &[u8]) -> Option<u64> {
+    if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut parsed = 0u64;
+    for byte in value {
+        parsed = parsed
+            .checked_mul(10)?
+            .checked_add(u64::from(*byte - b'0'))?;
+    }
+    Some(parsed)
+}
+
 fn parse_request(head: &[u8]) -> Option<ParsedRequest<'_>> {
     let mut lines = head.split(|byte| *byte == b'\n');
     let first = lines.next()?;
@@ -806,16 +877,7 @@ fn parse_request(head: &[u8]) -> Option<ParsedRequest<'_>> {
             if name.eq_ignore_ascii_case(b"host") {
                 host = Some(value.trim_ascii());
             } else if name.eq_ignore_ascii_case(b"content-length") {
-                let value = value.trim_ascii();
-                if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
-                    return None;
-                }
-                let mut parsed = 0u64;
-                for byte in value {
-                    parsed = parsed
-                        .checked_mul(10)?
-                        .checked_add(u64::from(*byte - b'0'))?;
-                }
+                let parsed = parse_content_length(value.trim_ascii())?;
                 if content_length.is_some_and(|previous| previous != parsed) {
                     return None;
                 }
@@ -924,6 +986,44 @@ struct HttpService {
     serve: Serve,
 }
 
+fn response_fields(settings: &HttpSettings, status: &str) -> Vec<(String, String)> {
+    let mut fields: Vec<(String, String)> = vec![
+        (":status".to_owned(), status.to_owned()),
+        ("cache-control".to_owned(), "no-store".to_owned()),
+    ];
+    for (name, value) in &settings.headers {
+        let lower = name.to_ascii_lowercase();
+        if name.eq_ignore_ascii_case("host")
+            || lower.starts_with(':')
+            || matches!(
+                lower.as_str(),
+                "connection"
+                    | "keep-alive"
+                    | "proxy-connection"
+                    | "transfer-encoding"
+                    | "upgrade"
+            )
+            || !crate::xhttp_h3::h1_token(lower.as_bytes())
+        {
+            continue;
+        }
+        let value = sanitize(value);
+        if let Some(slot) = fields.iter_mut().find(|(key, _)| *key == lower) {
+            slot.1 = value;
+        } else {
+            fields.push((lower, value));
+        }
+    }
+    fields
+}
+
+fn borrowed_fields(fields: &[(String, String)]) -> Vec<(&str, &str)> {
+    fields
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect()
+}
+
 impl H2Service for HttpService {
     #[allow(clippy::too_many_lines)]
     fn open(&self, conn: &Arc<H2Conn>, sid: u32, block: &[u8], end_stream: bool) -> bool {
@@ -932,6 +1032,7 @@ impl H2Service for HttpService {
         let mut authority = Vec::new();
         let (mut have_method, mut have_path, mut have_authority, mut have_scheme) =
             (false, false, false, false);
+        let mut content_length = None;
         let mut safe = true;
         let mut bytes = 0usize;
         let decoded = conn.decode_block(block, |name, value| {
@@ -962,6 +1063,16 @@ impl H2Service for HttpService {
                 } else {
                     safe = false;
                 }
+            } else if name.eq_ignore_ascii_case(b"content-length") {
+                let Some(parsed) = parse_content_length(value) else {
+                    safe = false;
+                    return;
+                };
+                if content_length.is_some_and(|previous| previous != parsed) {
+                    safe = false;
+                    return;
+                }
+                content_length = Some(parsed);
             } else if !crate::xhttp_h3::h1_token(name)
                 || name.contains(&b':')
                 || !crate::xhttp_h3::h1_safe(value)
@@ -984,7 +1095,7 @@ impl H2Service for HttpService {
             method: &method,
             target: &path,
             host: &authority,
-            content_length: None,
+            content_length,
         };
         let rejection = if !have_authority && !self.settings.hosts.is_empty() {
             Some("400 Bad Request")
@@ -996,41 +1107,21 @@ impl H2Service for HttpService {
         };
         if let Some(status) = rejection {
             let code = status.split_ascii_whitespace().next().unwrap_or("404");
-            let sent = conn.respond_end(sid, &[(":status", code)]);
+            let sent = if status.starts_with("413 ") {
+                let fields = response_fields(&self.settings, code);
+                let borrowed = borrowed_fields(&fields);
+                conn.respond_end(sid, &borrowed)
+            } else {
+                conn.respond_end(sid, &[(":status", code)])
+            };
+            if sent && !end_stream {
+                out.reset();
+            }
             drop((reader, out));
             return sent;
         }
-        let mut fields: Vec<(String, String)> = vec![
-            (":status".to_owned(), "200".to_owned()),
-            ("cache-control".to_owned(), "no-store".to_owned()),
-        ];
-        for (name, value) in &self.settings.headers {
-            let lower = name.to_ascii_lowercase();
-            if name.eq_ignore_ascii_case("host")
-                || lower.starts_with(':')
-                || matches!(
-                    lower.as_str(),
-                    "connection"
-                        | "keep-alive"
-                        | "proxy-connection"
-                        | "transfer-encoding"
-                        | "upgrade"
-                )
-                || !crate::xhttp_h3::h1_token(lower.as_bytes())
-            {
-                continue;
-            }
-            let value = sanitize(value);
-            if let Some(slot) = fields.iter_mut().find(|(key, _)| *key == lower) {
-                slot.1 = value;
-            } else {
-                fields.push((lower, value));
-            }
-        }
-        let borrowed: Vec<(&str, &str)> = fields
-            .iter()
-            .map(|(name, value)| (name.as_str(), value.as_str()))
-            .collect();
+        let fields = response_fields(&self.settings, "200");
+        let borrowed = borrowed_fields(&fields);
         if !conn.respond(sid, &borrowed) {
             out.reset();
             return false;
@@ -1224,6 +1315,44 @@ mod tests {
     }
 
     #[test]
+    fn h2_request_headers_drop_hop_by_hop_and_keep_te() {
+        let mut configured = settings();
+        configured.headers = vec![
+            ("Proxy-Connection".to_owned(), "keep-alive".to_owned()),
+            ("Content-Length".to_owned(), "5".to_owned()),
+            ("Connection".to_owned(), "close".to_owned()),
+            ("TE".to_owned(), "trailers".to_owned()),
+            ("X-Test".to_owned(), "two".to_owned()),
+        ];
+        let block = h2_request_block(&configured, "https");
+        let mut decoder = crate::h2::Decoder::default();
+        let mut fields = Vec::new();
+        decoder
+            .decode(&block, &mut |name, value| {
+                fields.push((
+                    String::from_utf8_lossy(name).into_owned(),
+                    String::from_utf8_lossy(value).into_owned(),
+                ));
+            })
+            .expect("header block");
+        assert!(fields.contains(&("te".to_owned(), "trailers".to_owned())));
+        assert!(fields.contains(&("x-test".to_owned(), "two".to_owned())));
+        assert!(!fields.iter().any(|(name, _)| matches!(
+            name.as_str(),
+            "proxy-connection" | "content-length" | "connection" | "host"
+        )));
+    }
+
+    #[test]
+    fn h2_response_fields_carry_configured_headers_on_413_only() {
+        let too_large = response_fields(&settings(), "413");
+        assert!(too_large.contains(&(":status".to_owned(), "413".to_owned())));
+        assert!(too_large.contains(&("cache-control".to_owned(), "no-store".to_owned())));
+        assert!(too_large.contains(&("x-test".to_owned(), "one".to_owned())));
+        assert!(!too_large.iter().any(|(name, _)| name == "host"));
+    }
+
+    #[test]
     fn h1_response_strips_its_head_and_keeps_payload() {
         let mut response = H1Response {
             read: std::io::Cursor::new(
@@ -1247,6 +1376,7 @@ mod tests {
         out: Arc<Mutex<Vec<u8>>>,
         fail_first: bool,
         shutdown: Arc<AtomicBool>,
+        write_shutdown: Arc<AtomicBool>,
     }
 
     impl Write for ProbeSink {
@@ -1279,6 +1409,10 @@ mod tests {
         fn shutdown_both(&mut self) {
             self.shutdown.store(true, Ordering::SeqCst);
         }
+
+        fn shutdown_write(&mut self) {
+            self.write_shutdown.store(true, Ordering::SeqCst);
+        }
     }
 
     #[test]
@@ -1290,6 +1424,7 @@ mod tests {
                 out: Arc::clone(&out),
                 fail_first: true,
                 shutdown: Arc::clone(&shutdown),
+                write_shutdown: Arc::new(AtomicBool::new(false)),
             },
             Some(b"HEAD\r\n\r\n".to_vec()),
             Arc::new(|| {}),
@@ -1297,6 +1432,40 @@ mod tests {
         assert!(sink.write(b"first").is_err());
         sink.write_all(b"second").expect("second write");
         assert_eq!(&out.lock().expect("out")[..], b"HEAD\r\n\r\nsecond");
+    }
+
+    #[test]
+    fn upload_done_flushes_the_pending_request_head_before_closing_write() {
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let write_shutdown = Arc::new(AtomicBool::new(false));
+        let sink = HttpSink::plain(
+            ProbeSink {
+                out: Arc::clone(&out),
+                fail_first: false,
+                shutdown: Arc::new(AtomicBool::new(false)),
+                write_shutdown: Arc::clone(&write_shutdown),
+            },
+            Some(b"HEAD\r\n\r\n".to_vec()),
+            Arc::new(|| {}),
+        );
+        sink.upload_done();
+        assert_eq!(&out.lock().expect("out")[..], b"HEAD\r\n\r\n");
+        assert!(write_shutdown.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn closed_http_sink_rejects_later_writes() {
+        let sink = HttpSink::plain(
+            Capture(Arc::new(Mutex::new(Vec::new()))),
+            None,
+            Arc::new(|| {}),
+        );
+        sink.close();
+        let mut sink = sink;
+        assert!(sink.write(b"late").is_err());
+        assert!(!sink.write_slices(&[b"late"]));
+        assert!(!sink.send(b"late"));
+        assert!(matches!(sink.push_ready(b"late"), Push::Lost));
     }
 
     #[test]
@@ -1310,6 +1479,7 @@ mod tests {
                 out,
                 fail_first: false,
                 shutdown: Arc::clone(&shutdown),
+                write_shutdown: Arc::new(AtomicBool::new(false)),
             },
             None,
             Arc::new(move || {
@@ -1322,6 +1492,214 @@ mod tests {
         drop(clone);
         assert!(shutdown.load(Ordering::SeqCst));
         assert!(closed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn upload_done_half_closes_a_plain_carrier_once() {
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let write_shutdown = Arc::new(AtomicBool::new(false));
+        let sink = HttpSink::plain(
+            ProbeSink {
+                out,
+                fail_first: false,
+                shutdown: Arc::clone(&shutdown),
+                write_shutdown: Arc::clone(&write_shutdown),
+            },
+            None,
+            Arc::new(|| {}),
+        );
+        sink.upload_done();
+        sink.upload_done();
+        assert!(write_shutdown.load(Ordering::SeqCst));
+        assert!(!shutdown.load(Ordering::SeqCst));
+        drop(sink);
+        assert!(shutdown.load(Ordering::SeqCst));
+    }
+
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("out").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl FrameWrite for Capture {
+        fn write_slices(&mut self, parts: &[&[u8]]) -> bool {
+            let mut out = self.0.lock().expect("out");
+            for part in parts {
+                out.extend_from_slice(part);
+            }
+            true
+        }
+    }
+
+    fn h2_frames(bytes: &[u8]) -> Vec<(u8, u8, u32)> {
+        let mut frames = Vec::new();
+        let mut at = 0;
+        while at + 9 <= bytes.len() {
+            let len = usize::from(bytes[at]) << 16
+                | usize::from(bytes[at + 1]) << 8
+                | usize::from(bytes[at + 2]);
+            let kind = bytes[at + 3];
+            let flags = bytes[at + 4];
+            let sid = u32::from_be_bytes([
+                bytes[at + 5],
+                bytes[at + 6],
+                bytes[at + 7],
+                bytes[at + 8],
+            ]);
+            frames.push((kind, flags, sid));
+            at += 9 + len;
+        }
+        frames
+    }
+
+    fn client_h2_frames(bytes: &[u8]) -> Vec<(u8, u8, u32)> {
+        let preface = bytes
+            .strip_prefix(MAGIC)
+            .expect("the client connection starts with its preface");
+        h2_frames(preface)
+    }
+
+    #[test]
+    fn upload_done_ends_an_h2_request_once() {
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let client = H2Client::new(
+            std::io::Cursor::new(Vec::new()),
+            Capture(Arc::clone(&out)),
+            None,
+        )
+        .expect("client");
+        let block = crate::h2::block_encode(&[
+            (":method", "POST"),
+            (":path", "/carrier"),
+            (":scheme", "https"),
+            (":authority", "edge.test"),
+        ]);
+        let (_reader, stream) = client
+            .open_unowned_result(&block, false, Instant::now() + Duration::from_secs(1))
+            .expect("stream");
+        let sink = HttpSink::h2(stream);
+        sink.upload_done();
+        sink.upload_done();
+        sink.close();
+        drop(sink);
+        let frames = client_h2_frames(&out.lock().expect("out"));
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|(kind, flags, sid)| *kind == 0 && flags & 1 != 0 && *sid == 1)
+                .count(),
+            1,
+            "upload_done must send one END_STREAM: {frames:?}"
+        );
+    }
+
+    struct Offer {
+        data: Vec<u8>,
+        at: usize,
+        gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl Read for Offer {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.at < self.data.len() {
+                let n = (self.data.len() - self.at).min(buf.len());
+                buf[..n].copy_from_slice(&self.data[self.at..self.at + n]);
+                self.at += n;
+                return Ok(n);
+            }
+            let (lock, ready) = &*self.gate;
+            let mut released = lock.lock().expect("gate");
+            while !*released {
+                released = ready.wait(released).expect("gate");
+            }
+            Ok(0)
+        }
+    }
+
+    fn rejected_h2_request(block: &[u8]) -> Vec<u8> {
+        let mut data = Vec::new();
+        data.extend_from_slice(MAGIC);
+        data.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+        data.extend_from_slice(&crate::h2::frame_head(block.len(), 1, 4, 1));
+        data.extend_from_slice(block);
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let service = HttpService {
+            settings: settings(),
+            serve: Arc::new(|_, _| {}),
+        };
+        let reader = Offer {
+            data,
+            at: 0,
+            gate: Arc::clone(&gate),
+        };
+        let writer = Capture(Arc::clone(&out));
+        let server = std::thread::spawn(move || {
+            crate::xhttp_h2::serve_h2_service(reader, writer, &service, None);
+        });
+        let mut reset = false;
+        for _ in 0..200 {
+            if h2_frames(&out.lock().expect("out"))
+                .iter()
+                .any(|(kind, _, sid)| *kind == 3 && *sid == 1)
+            {
+                reset = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        {
+            let (lock, ready) = &*gate;
+            *lock.lock().expect("gate") = true;
+            ready.notify_all();
+        }
+        server.join().expect("server");
+        assert!(reset, "a rejected open request stream was not reset");
+        let bytes = out.lock().expect("out").clone();
+        bytes
+    }
+
+    /// A rejected h2 request whose body is still open must end its response and reset the request
+    /// stream, or every later DATA frame stays queued for a reader nobody kept.
+    #[test]
+    fn a_rejected_h2_request_without_end_stream_is_reset() {
+        let block = crate::h2::block_encode(&[
+            (":method", "POST"),
+            (":path", "/wrong"),
+            (":scheme", "http"),
+            (":authority", "edge.test"),
+        ]);
+        let bytes = rejected_h2_request(&block);
+        assert!(h2_frames(&bytes)
+            .iter()
+            .any(|(kind, _, sid)| *kind == 3 && *sid == 1));
+    }
+
+    #[test]
+    fn an_oversized_h2_content_length_is_rejected_and_reset() {
+        let block = crate::h2::block_encode(&[
+            (":method", "POST"),
+            (":path", "/carrier"),
+            (":scheme", "http"),
+            (":authority", "edge.test"),
+            ("content-length", "73729"),
+        ]);
+        let bytes = rejected_h2_request(&block);
+        assert!(h2_frames(&bytes)
+            .iter()
+            .any(|(kind, _, sid)| *kind == 1 && *sid == 1));
+        assert!(h2_frames(&bytes)
+            .iter()
+            .any(|(kind, _, sid)| *kind == 3 && *sid == 1));
     }
 
     #[test]

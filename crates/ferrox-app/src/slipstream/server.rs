@@ -397,6 +397,7 @@ fn pump_conn(conn: &mut Conn) {
         if engine.stream_reset(id) {
             bridge.failed = true;
             bridge.clear_pending();
+            engine.reset_stream(id);
             let _ = bridge.stream.shutdown(Shutdown::Both);
             continue;
         }
@@ -497,8 +498,10 @@ fn pump_conn(conn: &mut Conn) {
             && bridge.local_closed
             && bridge.pending_write_len() == 0
             && bridge.pending_read_len() == 0
+            && engine.stream_write_done(id)
         {
             bridge.done = true;
+            engine.retire_stream(id);
             let _ = bridge.stream.shutdown(Shutdown::Both);
         }
     }

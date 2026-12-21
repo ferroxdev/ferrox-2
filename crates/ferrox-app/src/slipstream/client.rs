@@ -211,6 +211,12 @@ impl SlipstreamClient {
         let _ = self.emit(false);
     }
 
+    pub(crate) fn finish(&mut self, id: u64) {
+        if self.engine.retire_stream(id) {
+            let _ = self.emit(false);
+        }
+    }
+
     pub(crate) fn waker(&self) -> Option<Waker> {
         Some(Waker {
             socket: Arc::clone(&self.socket),

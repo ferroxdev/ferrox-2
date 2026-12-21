@@ -18,6 +18,7 @@ import java.util.UUID
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
@@ -883,6 +884,12 @@ private fun vmessOutbound(link: String): JsonObject {
             params["path"] = text("path")
             params["host"] = text("host")
         }
+        "http", "h2", "h3" -> {
+            params["path"] = text("path").ifEmpty { "/" }
+            if (text("host").isNotEmpty()) params["host"] = text("host")
+            if (text("method").isNotEmpty()) params["method"] = text("method")
+            normalizeHttpHeaders(value["headers"])?.let { params["headers"] = it.toString() }
+        }
         "kcp" -> params["headertype"] = text("type")
         "quic" -> {
             params["quicsecurity"] = text("host")
@@ -1283,8 +1290,59 @@ private fun wireguardOutbound(share: Share): JsonObject {
     }
 }
 
+private const val INVALID_HTTP_HEADERS =
+    "http headers must be a JSON object or an array of `Name: value` lines"
+
+private fun httpHeaderValue(value: JsonElement): String? = when (value) {
+    is JsonPrimitive -> value.takeIf { it.isString }?.content
+    is JsonArray -> if (value.isEmpty() || value.any { (it as? JsonPrimitive)?.isString != true }) {
+        null
+    } else {
+        (value.first() as JsonPrimitive).content
+    }
+    else -> null
+}
+
+private fun normalizeHttpHeaders(element: JsonElement?): JsonObject? {
+    if (element == null || element === JsonNull) return null
+    val parsed = if (element is JsonPrimitive && element.isString) {
+        if (element.content.isBlank()) return null
+        runCatching { json.parseToJsonElement(element.content) }.getOrNull()
+            ?: throw ConfigException("http headers are not valid JSON")
+    } else {
+        element
+    }
+    return when (parsed) {
+        is JsonObject -> buildJsonObject {
+            parsed.forEach { (name, value) ->
+                if (name.isBlank()) throw ConfigException(INVALID_HTTP_HEADERS)
+                val header = httpHeaderValue(value) ?: throw ConfigException(INVALID_HTTP_HEADERS)
+                put(name, header)
+            }
+        }
+        is JsonArray -> buildJsonObject {
+            parsed.forEach { entry ->
+                val line = (entry as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    ?: throw ConfigException(INVALID_HTTP_HEADERS)
+                val colon = line.indexOf(':')
+                if (colon <= 0) throw ConfigException(INVALID_HTTP_HEADERS)
+                val name = line.substring(0, colon).trim()
+                if (name.isEmpty()) throw ConfigException(INVALID_HTTP_HEADERS)
+                put(name, line.substring(colon + 1).trim())
+            }
+        }
+        else -> throw ConfigException(INVALID_HTTP_HEADERS)
+    }
+}
+
+private fun parseHttpHeaders(raw: String): JsonObject? {
+    val parsed = runCatching { json.parseToJsonElement(raw) }.getOrNull()
+        ?: throw ConfigException("http headers are not valid JSON")
+    return normalizeHttpHeaders(parsed)
+}
+
 private fun streamFromShare(share: Share, trojan: Boolean = false): JsonObject {
-    val network = (get(share, "type") ?: get(share, "network") ?: "tcp").let {
+    val network = (get(share, "type") ?: get(share, "network") ?: "tcp").lowercase().let {
         when (it) {
             "websocket" -> "ws"
             "mkcp" -> "kcp"
@@ -1292,6 +1350,7 @@ private fun streamFromShare(share: Share, trojan: Boolean = false): JsonObject {
             else -> it
         }
     }
+    if (network == "h3") throw ConfigException("http transport h3 is not supported")
     val security = get(share, "security") ?: when {
         get(share, "pbk") != null -> "reality"
         truthy(get(share, "tls")) -> "tls"
@@ -1364,6 +1423,10 @@ private fun streamFromShare(share: Share, trojan: Boolean = false): JsonObject {
         "http", "h2" -> map["httpSettings"] = buildJsonObject {
             put("path", get(share, "path") ?: "/")
             get(share, "host")?.let { put("host", buildJsonArray { add(it) }) }
+            get(share, "method")?.let { put("method", it) }
+            get(share, "headers")?.let { raw ->
+                parseHttpHeaders(raw)?.let { put("headers", it) }
+            }
         }
         "httpupgrade" -> map["httpupgradeSettings"] = buildJsonObject {
             put("path", get(share, "path") ?: "/")

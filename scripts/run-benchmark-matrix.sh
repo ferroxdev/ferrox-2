@@ -329,7 +329,23 @@ selftest_gaps() {
   matrix_server_serves sing-box vless-tls-http-down-8 \
     || { echo "selftest: sing-box stopped serving TLS v2ray HTTP" >&2; failed=1; }
   matrix_server_serves sing-box vmess-http-down-8 \
-    && { echo "selftest: sing-box was taken for a VMess v2ray HTTP server" >&2; failed=1; }
+    || { echo "selftest: sing-box stopped serving a VMess v2ray HTTP server" >&2; failed=1; }
+  matrix_server_serves sing-box vmess-tls-http-down-8 \
+    || { echo "selftest: sing-box stopped serving a TLS VMess v2ray HTTP server" >&2; failed=1; }
+  matrix_server_serves sing-box trojan-http-down-8 \
+    || { echo "selftest: sing-box stopped serving a Trojan v2ray HTTP server" >&2; failed=1; }
+  matrix_server_serves sing-box trojan-tls-http-down-8 \
+    || { echo "selftest: sing-box stopped serving a TLS Trojan v2ray HTTP server" >&2; failed=1; }
+  matrix_server_serves sing-box shadowsocks-http-down-8 \
+    && { echo "selftest: sing-box was taken for a Shadowsocks v2ray HTTP server" >&2; failed=1; }
+  matrix_server_serves sing-box shadowsocks2022-tls-http-down-8 \
+    && { echo "selftest: sing-box was taken for a Shadowsocks 2022 v2ray HTTP server" >&2; failed=1; }
+  for id in vmess-http-down-8 vmess-tls-http-down-8 trojan-http-down-8 trojan-tls-http-down-8; do
+    grep -qx "$id" <<<"$ids" || { echo "selftest: the full matrix dropped $id" >&2; failed=1; }
+  done
+  for id in shadowsocks-http-down-8 shadowsocks-tls-http-down-8 shadowsocks2022-http-down-8 shadowsocks2022-tls-http-down-8; do
+    grep -qx "$id" <<<"$ids" && { echo "selftest: the full matrix kept $id without a reference" >&2; failed=1; }
+  done
   matrix_engine_skip_reason sing-box vless-http-down-8 client >/dev/null \
     && { echo "selftest: the sing-box v2ray HTTP client is skipped" >&2; failed=1; }
   matrix_engine_skip_reason ferrox vless-http-down-8 client >/dev/null \

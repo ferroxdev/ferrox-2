@@ -38,7 +38,7 @@ impl Zone {
         }
         let wire_len = labels.iter().map(|label| label.len() + 1).sum::<usize>() + 1;
         let zone = Zone { labels, wire_len };
-        if zone.max_packet() < 64 {
+        if zone.max_packet() < super::engine::MIN_INITIAL_DATAGRAM {
             return Err("slipstream: zone too long to carry a QUIC packet".to_owned());
         }
         Ok(zone)
@@ -593,10 +593,20 @@ mod tests {
     #[test]
     fn zone_reserves_room_for_the_largest_query() {
         let zone = Zone::parse("t.example").expect("zone");
-        assert!(zone.max_packet() >= 64);
         let payload = vec![0u8; zone.max_packet()];
         let query = append_query(1, &payload, &zone).expect("largest packet fits");
         let parsed = parsed_query(&query, &zone);
         assert_eq!(parsed.payload, payload);
+    }
+
+    #[test]
+    fn zone_must_fit_a_padded_initial_packet() {
+        let accepted = Zone::parse(&"a".repeat(42)).expect("129 byte initial fits");
+        assert_eq!(accepted.max_packet(), 129);
+        assert!(append_query(1, &[0u8; 129], &accepted).is_ok());
+        assert!(
+            Zone::parse(&"a".repeat(43)).is_err(),
+            "a zone that cannot carry the padded initial packet must be refused"
+        );
     }
 }

@@ -22,7 +22,7 @@ const MAX_INFLIGHT: usize = 32;
 const SEND_QUEUE: usize = 256 * 1024;
 const COMPACT_FLOOR: usize = 32 * 1024;
 const ACK_WINDOW: u64 = 1024;
-const MIN_INITIAL_DATAGRAM: usize = 129;
+pub(super) const MIN_INITIAL_DATAGRAM: usize = 129;
 
 struct Stream {
     send: Vec<u8>,
@@ -101,7 +101,7 @@ impl Stream {
 
     fn finish_check(&mut self) {
         if let Some(fin) = self.fin_at
-            && self.read_offset + self.recv_pending() as u64 >= fin
+            && self.read_offset >= fin
             && self.recv_map.is_empty()
         {
             self.eof = true;
@@ -119,6 +119,7 @@ struct InFlight {
 
 enum Control {
     MaxData(u64),
+    MaxStreams(u64),
     MaxStreamData(u64, u64),
     PathResponse([u8; 8]),
     ResetStream(u64, u64),
@@ -139,6 +140,7 @@ pub(super) struct Engine {
     peer_bidi_local: u64,
     peer_bidi_remote: u64,
     peer_max_bidi: u64,
+    local_max_bidi: u64,
     next_pn: [u64; 3],
     largest: [u64; 3],
     ack_seen: [BTreeSet<u64>; 3],
@@ -148,6 +150,7 @@ pub(super) struct Engine {
     crypto_recv: [BTreeMap<u64, Vec<u8>>; 3],
     crypto_next: [u64; 3],
     streams: BTreeMap<u64, Stream>,
+    retired: BTreeSet<u64>,
     new_streams: Vec<u64>,
     next_stream: u64,
     sent_data: u64,
@@ -239,6 +242,7 @@ impl Engine {
             peer_bidi_local: WINDOW,
             peer_bidi_remote: WINDOW,
             peer_max_bidi: MAX_STREAMS,
+            local_max_bidi: MAX_STREAMS,
             next_pn: [0; 3],
             largest: [0; 3],
             ack_seen: std::array::from_fn(|_| BTreeSet::new()),
@@ -248,6 +252,7 @@ impl Engine {
             crypto_recv: std::array::from_fn(|_| BTreeMap::new()),
             crypto_next: [0; 3],
             streams: BTreeMap::new(),
+            retired: BTreeSet::new(),
             new_streams: Vec::new(),
             next_stream: 0,
             sent_data: 0,
@@ -452,22 +457,48 @@ impl Engine {
             .map_or(0, |stream| stream.send_pending())
     }
 
+    fn is_remote_bidi(&self, id: u64) -> bool {
+        if id & 0x2 != 0 {
+            return false;
+        }
+        match self.side {
+            Side::Client => id & 0x1 == 1,
+            Side::Server => id & 0x1 == 0,
+        }
+    }
+
+    fn credit_stream(&mut self, id: u64) {
+        if self.is_remote_bidi(id) {
+            self.local_max_bidi += 1;
+            self.controls.push_back(Control::MaxStreams(self.local_max_bidi));
+        }
+    }
+
+    pub(super) fn retire_stream(&mut self, id: u64) -> bool {
+        let Some(stream) = self.streams.get(&id) else {
+            return false;
+        };
+        if !(stream.eof && stream.fin_queued && stream.fin_sent) {
+            return false;
+        }
+        self.streams.remove(&id);
+        self.retired.insert(id);
+        self.credit_stream(id);
+        true
+    }
+
     pub(super) fn take_new_streams(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.new_streams)
     }
 
     pub(super) fn reset_stream(&mut self, id: u64) {
-        if let Some(stream) = self.streams.get_mut(&id) {
-            stream.send = Vec::new();
-            stream.send_start = 0;
-            stream.recv = Vec::new();
-            stream.recv_start = 0;
-            stream.recv_map.clear();
-            stream.fin_queued = false;
-            stream.write_closed = true;
-            self.controls.push_back(Control::ResetStream(id, 0));
-            self.controls.push_back(Control::StopSending(id, 0));
+        if self.streams.remove(&id).is_none() {
+            return;
         }
+        self.retired.insert(id);
+        self.controls.push_back(Control::ResetStream(id, 0));
+        self.controls.push_back(Control::StopSending(id, 0));
+        self.credit_stream(id);
     }
 
     pub(super) fn queue_poll(&mut self) {
@@ -594,6 +625,10 @@ impl Engine {
             match &control {
                 Control::MaxData(value) => {
                     encoded.push(0x10);
+                    put_varint(&mut encoded, *value);
+                }
+                Control::MaxStreams(value) => {
+                    encoded.push(0x12);
                     put_varint(&mut encoded, *value);
                 }
                 Control::MaxStreamData(id, value) => {
@@ -1210,7 +1245,7 @@ impl Engine {
     }
 
     fn feed_stream(&mut self, id: u64, offset: u64, data: &[u8], fin: bool) -> Res<()> {
-        if id & 0x2 != 0 {
+        if id & 0x2 != 0 || self.retired.contains(&id) {
             return Ok(());
         }
         let end = offset.saturating_add(data.len() as u64);
@@ -1220,7 +1255,7 @@ impl Engine {
             return Ok(());
         }
         if !self.streams.contains_key(&id) {
-            if id / 4 >= MAX_STREAMS {
+            if id / 4 >= self.local_max_bidi {
                 return Err("slipstream: stream limit violated".to_owned());
             }
             let send_limit = self.peer_bidi_local;

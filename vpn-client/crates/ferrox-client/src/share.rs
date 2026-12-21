@@ -246,10 +246,15 @@ fn compose_vmess(fields: &LinkFields, port: u16, name: &str) -> String {
         ("alpn", "alpn"),
         ("fp", "fp"),
         ("headertype", "type"),
+        ("method", "method"),
     ] {
         if let Some(text) = fields.params.get(key).filter(|text| !text.is_empty()) {
             value[target] = Value::String(text.clone());
         }
+    }
+    if let Some(text) = fields.params.get("headers").filter(|text| !text.is_empty()) {
+        value["headers"] = serde_json::from_str(text)
+            .unwrap_or_else(|_| Value::String(text.clone()));
     }
     let body = STANDARD.encode(value.to_string().as_bytes());
     let mut link = format!("vmess://{body}");
@@ -405,10 +410,20 @@ fn decompose_vmess(link: &str, name: String) -> Result<LinkFields, String> {
         ("alpn", "alpn"),
         ("fp", "fp"),
         ("scy", "scy"),
+        ("method", "method"),
     ] {
         let value = text(source);
         if !value.is_empty() {
             params.insert(target.to_owned(), value);
+        }
+    }
+    if let Some(headers) = value.get("headers").filter(|value| !value.is_null()) {
+        let raw = match headers {
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        };
+        if !raw.is_empty() {
+            params.insert("headers".to_owned(), raw);
         }
     }
     if let Some(aid) = value.get("aid").and_then(|aid| {
@@ -588,6 +603,44 @@ mod tests {
         fields.set_param("sni", "front.test");
         fields.set_param("path", "/ws");
         round_trip(&fields);
+    }
+
+    #[test]
+    fn http_method_and_headers_survive_a_vmess_round_trip() {
+        let mut fields = fields(Protocol::Vmess, "11111111-2222-3333-4444-555555555555");
+        fields.set_param("type", "http");
+        fields.set_param("method", "POST");
+        fields.set_param("headers", r#"{"X-Test":"yes","X-List":["one","two"]}"#);
+        let link = compose(&fields).expect("composes");
+        let back = decompose(&link).expect("decomposes");
+        assert_eq!(back.param("method"), "POST");
+        assert_eq!(
+            serde_json::from_str::<Value>(back.param("headers")).expect("headers stay JSON"),
+            serde_json::json!({"X-Test":"yes","X-List":["one","two"]})
+        );
+        let outbound = outbound_from_link(&link, Protocol::Vmess).expect("usable");
+        let http = &outbound["streamSettings"]["httpSettings"];
+        assert_eq!(http["method"], "POST");
+        assert_eq!(http["headers"]["X-Test"], "yes");
+        assert_eq!(http["headers"]["X-List"], "one");
+    }
+
+    #[test]
+    fn http_method_and_headers_survive_a_query_link_round_trip() {
+        let mut fields = fields(Protocol::Vless, "11111111-2222-3333-4444-555555555555");
+        fields.set_param("type", "http");
+        fields.set_param("security", "none");
+        fields.set_param("method", "PATCH");
+        fields.set_param("headers", r#"{"X-Test":"yes"}"#);
+        round_trip(&fields);
+        let link = compose(&fields).expect("composes");
+        let back = decompose(&link).expect("decomposes");
+        assert_eq!(back.param("method"), "PATCH");
+        assert_eq!(back.param("headers"), r#"{"X-Test":"yes"}"#);
+        let outbound = outbound_from_link(&link, Protocol::Vless).expect("usable");
+        let http = &outbound["streamSettings"]["httpSettings"];
+        assert_eq!(http["method"], "PATCH");
+        assert_eq!(http["headers"]["X-Test"], "yes");
     }
 
     #[test]

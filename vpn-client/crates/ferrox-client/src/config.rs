@@ -2122,31 +2122,140 @@ pub fn outbound_from_link(link: &str, protocol: Protocol) -> Result<Value, Strin
         return Err("a share link above 64 KiB is refused".to_owned());
     }
     let share = split_share(link).map_err(|error: ImportError| error.0)?;
-    match protocol {
-        Protocol::Vless => Ok(vless_outbound(&share)),
-        Protocol::Vmess => vmess_outbound(link),
-        Protocol::Trojan => Ok(trojan_outbound(&share)),
-        Protocol::Shadowsocks | Protocol::Shadowsocks2022 => shadowsocks_outbound(&share),
-        Protocol::Socks => Ok(server_outbound("socks", &share)),
-        Protocol::Ssh => Ok(ssh_outbound(&share)),
-        Protocol::Http => Ok(server_outbound("http", &share)),
-        Protocol::Hysteria | Protocol::Hysteria2 => Ok(hysteria_outbound(&share, protocol)),
-        Protocol::Tuic => Ok(tuic_outbound(&share)),
-        Protocol::AnyTls => Ok(anytls_outbound(&share)),
-        Protocol::ShadowTls => Ok(shadowtls_outbound(&share)),
-        Protocol::Snell => Ok(snell_outbound(&share)),
-        Protocol::Naive => Ok(naive_outbound(&share)),
-        Protocol::Wireguard => wireguard_outbound(&share),
+    let outbound = match protocol {
+        Protocol::Vless => vless_outbound(&share)?,
+        Protocol::Vmess => vmess_outbound(link)?,
+        Protocol::Trojan => trojan_outbound(&share)?,
+        Protocol::Shadowsocks | Protocol::Shadowsocks2022 => shadowsocks_outbound(&share)?,
+        Protocol::Socks => server_outbound("socks", &share)?,
+        Protocol::Ssh => ssh_outbound(&share),
+        Protocol::Http => server_outbound("http", &share)?,
+        Protocol::Hysteria | Protocol::Hysteria2 => hysteria_outbound(&share, protocol),
+        Protocol::Tuic => tuic_outbound(&share),
+        Protocol::AnyTls => anytls_outbound(&share),
+        Protocol::ShadowTls => shadowtls_outbound(&share),
+        Protocol::Snell => snell_outbound(&share),
+        Protocol::Naive => naive_outbound(&share),
+        Protocol::Wireguard => wireguard_outbound(&share)?,
         // Both tunnel protocols are carried as raw outbounds (CA/key material and full server URLs have no share-link spelling the editor round-trips); a bare link for either is refused here rather than misbuilt.
         Protocol::OpenVpn | Protocol::OpenConnect => {
-            Err("this protocol is carried as a raw outbound; import it as a profile".to_owned())
+            return Err(
+                "this protocol is carried as a raw outbound; import it as a profile".to_owned(),
+            );
         }
-        Protocol::Unknown => Err("an unknown protocol needs a raw outbound".to_owned()),
+        Protocol::Unknown => return Err("an unknown protocol needs a raw outbound".to_owned()),
+    };
+    if outbound
+        .pointer("/streamSettings/network")
+        .and_then(Value::as_str)
+        .is_some_and(|network| network.eq_ignore_ascii_case("h3"))
+    {
+        return Err("http transport h3 is not supported".to_owned());
+    }
+    Ok(outbound)
+}
+
+const INVALID_HTTP_HEADERS: &str =
+    "http headers must be a JSON object or an array of `Name: value` lines";
+
+fn http_header_value(value: &Value) -> Result<String, String> {
+    match value {
+        Value::String(value) => Ok(value.clone()),
+        Value::Array(items) => {
+            if !items.iter().all(Value::is_string) {
+                return Err(INVALID_HTTP_HEADERS.to_owned());
+            }
+            items
+                .first()
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| INVALID_HTTP_HEADERS.to_owned())
+        }
+        _ => Err(INVALID_HTTP_HEADERS.to_owned()),
     }
 }
 
+fn normalize_http_headers(value: &Value) -> Result<Option<Value>, String> {
+    let parsed = match value {
+        Value::Null => return Ok(None),
+        Value::String(raw) if raw.trim().is_empty() => return Ok(None),
+        Value::String(raw) => Some(
+            serde_json::from_str::<Value>(raw)
+                .map_err(|_| "http headers are not valid JSON".to_owned())?,
+        ),
+        _ => None,
+    };
+    let value = parsed.as_ref().unwrap_or(value);
+    match value {
+        Value::Object(pairs) => {
+            let mut headers = Map::new();
+            for (name, value) in pairs {
+                if name.trim().is_empty() {
+                    return Err(INVALID_HTTP_HEADERS.to_owned());
+                }
+                headers.insert(name.clone(), Value::String(http_header_value(value)?));
+            }
+            Ok(Some(Value::Object(headers)))
+        }
+        Value::Array(items) => {
+            let mut headers = Map::new();
+            for line in items {
+                let line = line
+                    .as_str()
+                    .ok_or_else(|| INVALID_HTTP_HEADERS.to_owned())?;
+                let (name, value) = line
+                    .split_once(':')
+                    .ok_or_else(|| INVALID_HTTP_HEADERS.to_owned())?;
+                let name = name.trim();
+                if name.is_empty() {
+                    return Err(INVALID_HTTP_HEADERS.to_owned());
+                }
+                headers.insert(name.to_owned(), Value::String(value.trim().to_owned()));
+            }
+            Ok(Some(Value::Object(headers)))
+        }
+        _ => Err(INVALID_HTTP_HEADERS.to_owned()),
+    }
+}
+
+fn http_settings(
+    path: &str,
+    host: Option<&str>,
+    method: Option<&str>,
+    headers: Option<Value>,
+) -> Value {
+    let mut http = json!({"path": path});
+    if let Some(host) = host.filter(|host| !host.is_empty()) {
+        http["host"] = json!([host]);
+    }
+    if let Some(method) = method.filter(|method| !method.is_empty()) {
+        http["method"] = Value::String(method.to_owned());
+    }
+    if let Some(headers) = headers {
+        http["headers"] = headers;
+    }
+    http
+}
+
+fn share_http_settings(share: &Share) -> Result<Value, String> {
+    let headers = match get(share, "headers") {
+        Some(raw) => {
+            let value: Value = serde_json::from_str(raw)
+                .map_err(|_| "http headers are not valid JSON".to_owned())?;
+            normalize_http_headers(&value)?
+        }
+        None => None,
+    };
+    Ok(http_settings(
+        get(share, "path").unwrap_or("/"),
+        get(share, "host"),
+        get(share, "method"),
+        headers,
+    ))
+}
+
 #[allow(clippy::too_many_lines)]
-fn stream_from_share(share: &Share) -> Value {
+fn stream_from_share(share: &Share) -> Result<Value, String> {
     let network = get(share, "type")
         .or_else(|| get(share, "network"))
         .unwrap_or("tcp")
@@ -2242,11 +2351,7 @@ fn stream_from_share(share: &Share) -> Value {
             stream["grpcSettings"] = grpc;
         }
         "http" | "h2" | "h3" => {
-            let mut http = json!({"path": get(share, "path").unwrap_or("/")});
-            if let Some(host) = get(share, "host") {
-                http["host"] = json!([host]);
-            }
-            stream["httpSettings"] = http;
+            stream["httpSettings"] = share_http_settings(share)?;
         }
         "httpupgrade" => {
             stream["httpupgradeSettings"] = json!({
@@ -2307,24 +2412,24 @@ fn stream_from_share(share: &Share) -> Value {
         }
         _ => {}
     }
-    stream
+    Ok(stream)
 }
 
-fn vless_outbound(share: &Share) -> Value {
+fn vless_outbound(share: &Share) -> Result<Value, String> {
     let (uuid, _) = userinfo(share);
     let mut user = json!({"id": uuid, "encryption": get(share, "encryption").unwrap_or("none")});
     if let Some(flow) = get(share, "flow") {
         user["flow"] = Value::String(flow.to_owned());
     }
-    json!({
+    Ok(json!({
         "protocol": "vless",
         "settings": {"vnext": [{
             "address": &share.host,
             "port": share.port,
             "users": [user]
         }]},
-        "streamSettings": stream_from_share(share)
-    })
+        "streamSettings": stream_from_share(share)?
+    }))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2350,7 +2455,7 @@ fn vmess_outbound(link: &str) -> Result<Value, String> {
                     "security": security
                 }]
             }]},
-            "streamSettings": stream_from_share(&share)
+            "streamSettings": stream_from_share(&share)?
         }));
     }
     let bytes =
@@ -2400,12 +2505,20 @@ fn vmess_outbound(link: &str) -> Result<Value, String> {
             stream["xhttpSettings"] = json!({"path": text("path"), "host": text("host"), "mode": if text("type").is_empty() { "auto" } else { text("type") }});
         }
         "http" | "h2" | "h3" => {
-            let mut http =
-                json!({"path": if text("path").is_empty() { "/" } else { text("path") }});
-            if !text("host").is_empty() {
-                http["host"] = json!([text("host")]);
-            }
-            stream["httpSettings"] = http;
+            let path = text("path");
+            let host = text("host");
+            let method = text("method");
+            let headers = value
+                .get("headers")
+                .map(normalize_http_headers)
+                .transpose()?
+                .flatten();
+            stream["httpSettings"] = http_settings(
+                if path.is_empty() { "/" } else { path },
+                (!host.is_empty()).then_some(host),
+                (!method.is_empty()).then_some(method),
+                headers,
+            );
         }
         "kcp" => {
             stream["kcpSettings"] = json!({"header": {"type": text("type")}});
@@ -2438,7 +2551,7 @@ fn vmess_outbound(link: &str) -> Result<Value, String> {
     }))
 }
 
-fn trojan_outbound(share: &Share) -> Value {
+fn trojan_outbound(share: &Share) -> Result<Value, String> {
     // The whole decoded userinfo is the password; a trojan link without `security` is TLS (the reference default), never plaintext.
     let mut owned = share.clone();
     if get(&owned, "security").is_some_and(|security| security.eq_ignore_ascii_case("none")) {
@@ -2452,15 +2565,15 @@ fn trojan_outbound(share: &Share) -> Value {
     {
         owned.params.insert("security".to_owned(), "tls".to_owned());
     }
-    json!({
+    Ok(json!({
         "protocol": "trojan",
         "settings": {"servers": [{
             "address": &share.host,
             "port": share.port,
             "password": share.userinfo.as_str()
         }]},
-        "streamSettings": stream_from_share(&owned)
-    })
+        "streamSettings": stream_from_share(&owned)?
+    }))
 }
 
 fn shadowsocks_outbound(share: &Share) -> Result<Value, String> {
@@ -2493,17 +2606,17 @@ fn shadowsocks_outbound(share: &Share) -> Result<Value, String> {
             "method": method,
             "password": password
         }]},
-        "streamSettings": stream_from_share(share)
+        "streamSettings": stream_from_share(share)?
     }))
 }
 
-fn server_outbound(protocol: &str, share: &Share) -> Value {
+fn server_outbound(protocol: &str, share: &Share) -> Result<Value, String> {
     let (user, pass) = userinfo(share);
     let mut server = json!({"address": &share.host, "port": share.port});
     if !user.is_empty() {
         server["users"] = json!([{"user": user, "pass": pass.unwrap_or("")}]);
     }
-    json!({"protocol": protocol, "settings": {"servers": [server]}, "streamSettings": stream_from_share(share)})
+    Ok(json!({"protocol": protocol, "settings": {"servers": [server]}, "streamSettings": stream_from_share(share)?}))
 }
 
 fn pin_tls(tls: &mut Value, share: &Share) {
@@ -3581,6 +3694,91 @@ mod tests {
         let server = &value["outbounds"][0]["settings"]["vnext"][0];
         assert_eq!(server["address"], "example.com");
         assert_eq!(server["port"], 443);
+    }
+
+    #[test]
+    fn http_share_links_keep_their_method_and_headers() {
+        let uuid = "11111111-1111-1111-1111-111111111111";
+        let vless = format!(
+            "vless://{uuid}@example.com:80?type=http&security=none&path=%2Ftunnel&host=carrier.test&method=POST&headers=%7B%22X-Test%22%3A%22yes%22%2C%22X-List%22%3A%5B%22one%22%2C%22two%22%5D%7D#V"
+        );
+        let outbound = outbound_from_link(&vless, Protocol::Vless).expect("usable");
+        let http = &outbound["streamSettings"]["httpSettings"];
+        assert_eq!(http["path"], "/tunnel");
+        assert_eq!(http["host"][0], "carrier.test");
+        assert_eq!(http["method"], "POST");
+        assert_eq!(http["headers"]["X-Test"], "yes");
+        assert_eq!(http["headers"]["X-List"], "one");
+
+        let vmess = format!(
+            "vmess://{uuid}@example.com:80?type=http&security=none&path=%2Ftunnel&host=carrier.test&method=PATCH&headers=%7B%22X-Test%22%3A%22yes%22%7D#V"
+        );
+        let outbound = outbound_from_link(&vmess, Protocol::Vmess).expect("usable");
+        let http = &outbound["streamSettings"]["httpSettings"];
+        assert_eq!(http["method"], "PATCH");
+        assert_eq!(http["headers"]["X-Test"], "yes");
+
+        for headers in [
+            json!({"X-Test": "yes", "X-List": ["one", "two"]}),
+            Value::String(r#"{"X-Test":"yes","X-List":["one","two"]}"#.to_owned()),
+            json!(["X-Test: yes", "X-List: one"]),
+        ] {
+            let body = STANDARD.encode(json!({
+                "add": "example.com",
+                "port": 80,
+                "id": uuid,
+                "net": "http",
+                "path": "/tunnel",
+                "host": "carrier.test",
+                "method": "POST",
+                "headers": headers,
+            }).to_string());
+            let outbound =
+                outbound_from_link(&format!("vmess://{body}#V"), Protocol::Vmess).expect("usable");
+            let http = &outbound["streamSettings"]["httpSettings"];
+            assert_eq!(http["method"], "POST");
+            assert_eq!(http["headers"]["X-Test"], "yes");
+            assert_eq!(http["headers"]["X-List"], "one");
+        }
+    }
+
+    #[test]
+    fn an_h3_http_share_link_is_refused() {
+        let vless = "vless://11111111-1111-1111-1111-111111111111@example.com:80?type=H3&security=none#V";
+        let error = outbound_from_link(vless, Protocol::Vless).expect_err("h3 is refused");
+        assert!(error.contains("h3"), "{error}");
+        let body = STANDARD.encode(
+            json!({
+                "add": "example.com",
+                "port": 80,
+                "id": "11111111-1111-1111-1111-111111111111",
+                "net": "h3",
+            })
+            .to_string(),
+        );
+        let error = outbound_from_link(&format!("vmess://{body}#V"), Protocol::Vmess)
+            .expect_err("h3 is refused");
+        assert!(error.contains("h3"), "{error}");
+    }
+
+    #[test]
+    fn a_http_share_with_malformed_headers_is_refused() {
+        let vless = "vless://11111111-1111-1111-1111-111111111111@example.com:80?type=http&security=none&headers=not-json#V";
+        let error = outbound_from_link(vless, Protocol::Vless).expect_err("bad headers are refused");
+        assert!(error.contains("headers"), "{error}");
+        let body = STANDARD.encode(
+            json!({
+                "add": "example.com",
+                "port": 80,
+                "id": "11111111-1111-1111-1111-111111111111",
+                "net": "http",
+                "headers": ["missing-colon"],
+            })
+            .to_string(),
+        );
+        let error = outbound_from_link(&format!("vmess://{body}#V"), Protocol::Vmess)
+            .expect_err("a malformed header line is refused");
+        assert!(error.contains("headers"), "{error}");
     }
 
     #[test]
