@@ -388,7 +388,7 @@ impl SlipstreamClient {
             return Ok(Some(0));
         }
         self.prepare_pump(false)?;
-        if network {
+        if network || !self.incoming.is_empty() {
             self.drain_responses()?;
         }
         let count = self.engine.read_stream(id, out)?;
