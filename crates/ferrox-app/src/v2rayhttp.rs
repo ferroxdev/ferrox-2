@@ -1687,8 +1687,7 @@ mod tests {
                         if name == b":status" {
                             status = Some(String::from_utf8_lossy(value).into_owned());
                         }
-                    })
-                    .ok()?;
+                    })?;
                 return status;
             }
             at += 9 + len;
