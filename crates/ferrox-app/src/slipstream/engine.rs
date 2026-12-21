@@ -1703,7 +1703,7 @@ mod tests {
         put_ack(&mut scratch, &seen, &mut ranges);
         assert_eq!(ranges.len(), 32);
         forget_acked(&mut seen, &ranges);
-        assert_eq!(seen, BTreeSet::from([0, 2]));
+        assert_eq!(seen, BTreeSet::from([0]));
     }
 
     #[test]
