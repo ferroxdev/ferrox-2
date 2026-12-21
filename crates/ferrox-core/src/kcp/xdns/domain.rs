@@ -173,7 +173,7 @@ fn punycode(label: &str) -> Option<String> {
     Some(out)
 }
 
-fn to_ascii(domain: &str) -> Option<String> {
+pub fn to_ascii(domain: &str) -> Option<String> {
     let mapped = domain.replace(['\u{3002}', '\u{FF0E}', '\u{FF61}'], ".");
     let mut out = String::with_capacity(mapped.len());
     for label in mapped.split('.') {

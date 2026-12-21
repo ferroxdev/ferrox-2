@@ -33,6 +33,7 @@ SCAN = {"crates/ferrox-app/src/warp_scan.rs"}
 PSIPHON = {"crates/ferrox-app/src/psiphon.rs"}
 DEFAULT_DNS = {
     "crates/ferrox-app/src/dnsapp.rs",
+    "crates/ferrox-app/src/cloudflared.rs",
     "crates/ferrox-cli/src/args.rs",
     "crates/ferrox-cli/src/main.rs",
     "dist/ferrox-cli.sh",

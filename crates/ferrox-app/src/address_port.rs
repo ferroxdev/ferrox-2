@@ -50,8 +50,30 @@ fn srv(servers: &[SocketAddr], host: &str) -> Option<(String, u16)> {
     let service = parts.next()?.get(1..)?;
     let proto = parts.next()?.get(1..)?;
     let name = parts.next()?;
+    let mut rows = srv_rows(servers, service, proto, name);
+    if rows.is_empty() {
+        return None;
+    }
+    rows.sort_by_key(|row| row.0);
+    let priority = rows[0].0;
+    let group: Vec<&(u16, u16, u16, String)> =
+        rows.iter().filter(|row| row.0 == priority).collect();
+    let at = weighted(&group)?;
+    let row = group[at];
+    Some((row.3.clone(), row.2))
+}
+
+/// Every SRV answer for one `_service._proto.name`, as the overlay discovery reads them.
+pub(crate) fn srv_rows(
+    servers: &[SocketAddr],
+    service: &str,
+    proto: &str,
+    name: &str,
+) -> Vec<(u16, u16, u16, String)> {
     let query = srv_query(service, proto, name);
-    let records = query_records(servers, &query, SRV)?;
+    let Some(records) = query_records(servers, &query, SRV) else {
+        return Vec::new();
+    };
     let mut rows = Vec::new();
     for record in &records {
         if record.len() < 7 {
@@ -73,16 +95,12 @@ fn srv(servers: &[SocketAddr], host: &str) -> Option<(String, u16)> {
             target.trim_end_matches('.').to_owned(),
         ));
     }
-    if rows.is_empty() {
-        return None;
-    }
-    rows.sort_by_key(|row| row.0);
-    let priority = rows[0].0;
-    let group: Vec<&(u16, u16, u16, String)> =
-        rows.iter().filter(|row| row.0 == priority).collect();
-    let at = weighted(&group)?;
-    let row = group[at];
-    Some((row.3.clone(), row.2))
+    rows
+}
+
+/// The system nameservers the plaintext SRV path asks.
+pub(crate) fn system_servers() -> Vec<SocketAddr> {
+    nameservers()
 }
 
 fn srv_query(service: &str, proto: &str, name: &str) -> String {
@@ -121,6 +139,23 @@ fn txt(servers: &[SocketAddr], host: &str) -> Option<(String, u16)> {
         return Some((named.to_owned(), port));
     }
     None
+}
+
+/// Every TXT record for one name, joined the way Go joins character-strings.
+pub(crate) fn txt_records(name: &str) -> Option<Vec<String>> {
+    let query = if name.ends_with('.') {
+        name.to_owned()
+    } else {
+        format!("{name}.")
+    };
+    let servers = nameservers();
+    let records = query_records(&servers, &query, TXT)?;
+    Some(
+        records
+            .iter()
+            .filter_map(|record| txt_text(record))
+            .collect(),
+    )
 }
 
 /// RFC 2782's weighted pick inside one priority: with every weight zero the

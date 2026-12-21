@@ -13,6 +13,12 @@
 #
 # doc key value checker
 
+# --- cloudflared -------------------------------------------------------------
+cloudflared ops-retired-instructions UNBLESSED scripts/count-ops.sh
+cloudflared syscalls-per-connect UNBLESSED scripts/count-ops.sh
+cloudflared payload-copies-per-frame UNBLESSED scripts/count-ops.sh
+cloudflared nanoseconds-per-connect UNBLESSED .github/workflows/bench.yml
+
 # --- the rung every AEAD method sits on -------------------------------------
 record-layer ops-retired-instructions UNBLESSED scripts/count-ops.sh
 record-layer syscalls-per-megabyte UNBLESSED scripts/count-ops.sh

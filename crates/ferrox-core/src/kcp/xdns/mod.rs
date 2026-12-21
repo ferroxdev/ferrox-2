@@ -21,7 +21,7 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 pub use self::client::XdnsClient;
-pub use self::domain::{Domain, type_code, type_from_code};
+pub use self::domain::{Domain, to_ascii, type_code, type_from_code};
 pub use self::server::XdnsServer;
 
 /// The 8-byte client id the synthetic source address carries in its low half.
