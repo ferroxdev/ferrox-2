@@ -105,7 +105,16 @@ impl AccessValidator {
         }
         let audiences: Vec<&str> = match payload.get("aud") {
             Some(Json::Str(aud)) => vec![aud.as_str()],
-            Some(Json::Arr(items)) => items.iter().filter_map(Json::as_str).collect(),
+            Some(Json::Arr(items)) => {
+                let mut audiences = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(aud) = item.as_str() else {
+                        return Err("access token audience is malformed".to_owned());
+                    };
+                    audiences.push(aud);
+                }
+                audiences
+            }
             _ => Vec::new(),
         };
         if !audiences

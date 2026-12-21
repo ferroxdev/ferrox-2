@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,11 +19,12 @@ const DEFAULT_PACKET_TTL: u8 = 255;
 const IPV4_TTL_EXCEEDED_QUOTE_LENGTH: usize = 548;
 const IPV6_TTL_EXCEEDED_QUOTE_LENGTH: usize = 1232;
 const MAX_PAYLOAD_LENGTH: usize = 1280;
+const MAX_DIRECT_IN_FLIGHT: usize = 64;
 const DATAGRAM_V2_TYPE_IP: u8 = 1;
 const DATAGRAM_V2_TYPE_IP_WITH_TRACE: u8 = 2;
 const DATAGRAM_V3_TYPE_ICMP: u8 = 2;
 
-pub(super) type DatagramSender = Arc<dyn Fn(&[u8]) + Send + Sync>;
+pub(super) type DatagramSender = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct FlowKey {
@@ -40,6 +42,7 @@ struct BridgeInner {
     version: DatagramVersion,
     sender: DatagramSender,
     flows: Mutex<HashMap<FlowKey, FlowState>>,
+    direct_in_flight: AtomicUsize,
 }
 
 pub(super) struct IcmpBridge {
@@ -72,6 +75,7 @@ impl IcmpBridge {
             version,
             sender,
             flows: Mutex::new(HashMap::new()),
+            direct_in_flight: AtomicUsize::new(0),
         });
         let direct = IcmpDirect {
             inner: Arc::clone(&inner),
@@ -156,7 +160,9 @@ impl BridgeInner {
                 frame
             }
         };
-        (self.sender)(&frame);
+        if !(self.sender)(&frame) {
+            return Err("send icmp datagram".to_owned());
+        }
         Ok(())
     }
 
@@ -187,12 +193,49 @@ impl BridgeInner {
     }
 }
 
+impl BridgeInner {
+    fn acquire_direct(&self) -> bool {
+        let mut current = self.direct_in_flight.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_DIRECT_IN_FLIGHT {
+                return false;
+            }
+            match self.direct_in_flight.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(next) => current = next,
+            }
+        }
+    }
+
+    fn release_direct(&self) {
+        self.direct_in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 impl IcmpDirect {
     fn send_with(&self, info: &PacketInfo) -> io::Result<()> {
+        if !self.inner.acquire_direct() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "too many active ICMP probes",
+            ));
+        }
         let message = info.icmp_message();
         let socket = match info.ip_version {
-            4 => send_dgram_or_raw(Domain::IPV4, Protocol::ICMPV4, info.destination, message)?,
-            _ => send_dgram_or_raw(Domain::IPV6, Protocol::ICMPV6, info.destination, message)?,
+            4 => send_dgram_or_raw(Domain::IPV4, Protocol::ICMPV4, info.destination, message),
+            _ => send_dgram_or_raw(Domain::IPV6, Protocol::ICMPV6, info.destination, message),
+        };
+        let socket = match socket {
+            Ok(socket) => socket,
+            Err(error) => {
+                self.inner.release_direct();
+                return Err(error);
+            }
         };
         let inner = Arc::clone(&self.inner);
         let source = info.source;
@@ -200,7 +243,7 @@ impl IcmpDirect {
         let identifier = info.identifier;
         let sequence = info.sequence;
         let ip_version = info.ip_version;
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("ferrox-cloudflared-icmp".to_owned())
             .spawn(move || {
                 read_direct_reply(
@@ -212,8 +255,12 @@ impl IcmpDirect {
                     identifier,
                     sequence,
                 );
-            })
-            .map_err(io::Error::other)?;
+                inner.release_direct();
+            });
+        if spawned.is_err() {
+            self.inner.release_direct();
+            return Err(io::Error::other("start ICMP reader"));
+        }
         Ok(())
     }
 }
