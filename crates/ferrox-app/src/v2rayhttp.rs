@@ -1298,7 +1298,10 @@ mod tests {
         let http10 =
             parse_request(b"GET /carrier HTTP/1.0\r\n\r\n").expect("http/1.0 without host");
         assert_eq!(http10.host, b"");
-        assert_eq!(request_status(&http10, &HttpSettings::default(), true), None);
+        assert_eq!(
+            request_status(&http10, &HttpSettings::default(), true),
+            None
+        );
 
         let wrong_host =
             parse_request(b"GET /carrier HTTP/1.1\r\nHost: other.test\r\n\r\n").expect("request");

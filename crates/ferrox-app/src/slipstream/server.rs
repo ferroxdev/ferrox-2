@@ -433,9 +433,7 @@ fn pump_conn(conn: &mut Conn) {
                 Ok(count) => match engine.write_stream(id, &buf[..count]) {
                     Ok(written) => {
                         if written < count {
-                            bridge
-                                .pending_read
-                                .extend_from_slice(&buf[written..count]);
+                            bridge.pending_read.extend_from_slice(&buf[written..count]);
                         }
                     }
                     Err(_) => {
