@@ -856,7 +856,7 @@ fn stop_covers_inbound(inbound: &Json, protocol: &str) -> bool {
             Carrier::Xhttp { .. } if inbound_is_xhttp_h3(inbound) => true,
             _ => inbound_ss_networks(inbound).0,
         },
-        "socks" | "http" | "mixed" => true,
+        "socks" | "http" | "mixed" | "cloudflared" => true,
         _ => false,
     }
 }
@@ -1297,6 +1297,28 @@ fn serve_inbounds_counted(
                             inbounds += 1;
                         }
                     }
+                    "cloudflared" => {
+                        let Some(out) = routed(inbound, false) else {
+                            if fallible {
+                                bind_failed();
+                                bind_failure = true;
+                                break;
+                            }
+                            continue;
+                        };
+                        if crate::cloudflared::serve_inbound(
+                            address,
+                            inbound,
+                            label,
+                            &out,
+                            handler_stop.as_ref(),
+                        ) {
+                            if let Some(stop) = recorded_stop {
+                                handler_stops.push((Arc::clone(stop), address.clone()));
+                            }
+                            inbounds += 1;
+                        }
+                    }
                     "wireguard" => {
                         if refuse_source(route, inbound, label, "tunnel", prove) {
                             if fallible {
@@ -1726,7 +1748,7 @@ fn serve_inbounds(
 /// The listener lanes an inbound opens: the device's own (a tun names no socket), else one
 /// address per port the reference expands. `None` is an inbound that bound nothing, skipped.
 fn serve_addresses(inbound: &Json, protocol: &str) -> Option<Vec<String>> {
-    if crate::tun::is_device(protocol) {
+    if crate::tun::is_device(protocol) || protocol == "cloudflared" {
         return Some(vec![String::new()]);
     }
     let addresses = inbound_addresses(inbound);
@@ -1866,6 +1888,9 @@ fn preflight_inbound(inbound: &Json, protocol: &str, addresses: &[String]) -> Re
     if protocol == "naive" {
         crate::naive::validate_inbound(inbound)?;
     }
+    if protocol == "cloudflared" {
+        crate::cloudflared::validate_inbound(inbound)?;
+    }
     let (tcp, udp) = inbound_sockets(inbound, protocol);
     // A transparent door binds its sockets with options plain `bind` cannot set.
     let transparent_door = match protocol {
@@ -1960,7 +1985,7 @@ fn refuse_inbound(protocol: &str, label: &str, inbound: &Json) {
 }
 
 /// Served inbounds; the `tun` device inbound opens a native interface and relays TCP flows.
-const SERVED_INBOUNDS: [&str; 24] = [
+const SERVED_INBOUNDS: [&str; 25] = [
     "vless",
     "trojan",
     "vmess",
@@ -1985,6 +2010,7 @@ const SERVED_INBOUNDS: [&str; 24] = [
     "tproxy",
     "hc",
     "blackhole",
+    "cloudflared",
 ];
 
 /// Whether this protocol is an inbound this binary serves.
@@ -12739,6 +12765,28 @@ pub(crate) fn probe_stream(
     ProbeTarget::plain(out.clone()).probe_stream(dest, timeout)
 }
 
+pub(crate) fn cloudflared_dial_tcp(
+    out: &Outbound,
+    dest: &Destination,
+    timeout: Duration,
+) -> Result<Connection, String> {
+    if let Outbound::Freedom(freedom) = out {
+        let address = freedom_socket(freedom, dest)
+            .filter(|address| {
+                !freedom.blocks(crate::router::Network::Tcp, address.ip(), address.port())
+            })
+            .ok_or_else(|| "dial tcp origin: blocked".to_owned())?;
+        let _deadline = ProbeDeadlineGuard::enter(Some(Instant::now() + timeout));
+        return dial_or_report_result(&address)
+            .map(|stream| stream.with_mask(freedom.fragment.as_deref()))
+            .map_err(|failure| format!("dial tcp origin: {failure}"));
+    }
+    if matches!(out, Outbound::Block(_)) {
+        return Err("dial tcp origin: blocked".to_owned());
+    }
+    probe_stream(out, dest, timeout).ok_or_else(|| "dial tcp origin".to_owned())
+}
+
 /// One DNS datagram through the route's chosen outbound. The lane is picked by the name the
 /// config gave, so a blocked or plain lane answers without resolving it anywhere; only a
 /// carried lane resolves, through the configured resolver, for the address its frame needs.
@@ -12842,6 +12890,61 @@ fn dns_udp_with(
     let read = client.recv(&mut response).ok()?;
     let (_, payload) = parse_socks_udp(&response[..read])?;
     Some(payload.to_vec())
+}
+
+/// A loopback SOCKS UDP lane backed by the route's outbound for cloudflared datagram flows.
+pub(crate) fn cloudflared_udp_lane(
+    out: &Outbound,
+    idle: Duration,
+) -> Option<(UdpSocket, Arc<AtomicBool>)> {
+    if !udp_lane_supported(out) || matches!(out, Outbound::Block(_)) {
+        return None;
+    }
+    let lane = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).ok()?;
+    let lane_addr = lane.local_addr().ok()?;
+    let _ = lane.set_read_timeout(Some(UDP_POLL));
+    let client = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).ok()?;
+    client.connect(lane_addr).ok()?;
+    let _ = client.set_read_timeout(Some(idle));
+    let _ = client.set_write_timeout(Some(idle));
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
+    let thread_out = out.clone();
+    thread::Builder::new()
+        .name("ferrox-cloudflared-udp".to_owned())
+        .spawn(move || {
+            serve_udp_lane(&lane, &thread_out, None, None, Some(&thread_stop));
+        })
+        .ok()?;
+    Some((client, stop))
+}
+
+pub(crate) fn cloudflared_udp_send(
+    socket: &UdpSocket,
+    target: SocketAddr,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    let mut framed = Vec::with_capacity(32 + payload.len());
+    let (head, body) = socks_udp_parts(&mut framed, &target, payload);
+    send_two(socket, head, body).map(|_| ())
+}
+
+pub(crate) fn cloudflared_udp_recv(socket: &UdpSocket, buf: &mut [u8]) -> std::io::Result<usize> {
+    let read = socket.recv(buf)?;
+    let (start, len) = match parse_socks_udp(&buf[..read]) {
+        Some((_, payload)) => (
+            payload.as_ptr() as usize - buf.as_ptr() as usize,
+            payload.len(),
+        ),
+        None => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "cloudflared UDP frame",
+            ));
+        }
+    };
+    buf.copy_within(start..start + len, 0);
+    Ok(len)
 }
 
 pub(crate) fn resolve_endpoint(host: &str, port: u16) -> Option<SocketAddr> {

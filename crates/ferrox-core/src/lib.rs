@@ -9,6 +9,7 @@ pub mod b64;
 pub mod blackhole;
 pub mod blake2s;
 pub(crate) mod chacha;
+pub mod cloudflared;
 pub mod core;
 pub mod dns;
 pub mod evasion;
