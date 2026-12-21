@@ -127,7 +127,7 @@ pub(crate) struct AccessConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct IpRule {
     pub(crate) prefix: String,
-    pub(crate) ports: Vec<u32>,
+    pub(crate) ports: Vec<i64>,
     pub(crate) allow: bool,
 }
 
@@ -308,7 +308,7 @@ impl RuntimeConfig {
 
     pub(crate) fn from_remote(text: &str) -> Result<Self, String> {
         let root = crate::json::parse(text)?;
-        let base_origin = merge_origin(OriginRequest::defaults(), root.get("originRequest"));
+        let base_origin = merge_origin(OriginRequest::defaults(), root.get("originRequest"))?;
         let mut rules = Vec::new();
         if let Some(raw) = root.get("ingress").and_then(Json::as_arr) {
             for entry in raw {
@@ -326,7 +326,7 @@ impl RuntimeConfig {
                     .get("service")
                     .and_then(Json::as_str)
                     .unwrap_or_default();
-                let origin = merge_origin(base_origin.clone(), entry.get("originRequest"));
+                let origin = merge_origin(base_origin.clone(), entry.get("originRequest"))?;
                 rules.push(LocalIngress {
                     hostname,
                     path,
@@ -591,20 +591,23 @@ fn match_ingress_host(pattern: &str, hostname: &str) -> bool {
 }
 
 fn strip_port(hostname: &str) -> &str {
-    if hostname.starts_with('[') {
-        if let Some(end) = hostname.find(']') {
-            return &hostname[..=end];
+    if let Some(rest) = hostname.strip_prefix('[') {
+        if let Some(close) = rest.find(']') {
+            if rest[close + 1..].starts_with(':') {
+                return &rest[..close];
+            }
         }
+        return hostname;
     }
     match hostname.rsplit_once(':') {
-        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
+        Some((host, port)) if !host.contains(':') && !port.contains(':') => host,
         _ => hostname,
     }
 }
 
-fn merge_origin(mut base: OriginRequest, raw: Option<&Json>) -> OriginRequest {
+fn merge_origin(mut base: OriginRequest, raw: Option<&Json>) -> Result<OriginRequest, String> {
     let Some(raw) = raw else {
-        return base;
+        return Ok(base);
     };
     if let Some(value) = duration_field(Some(raw), "connectTimeout") {
         base.connect_timeout = value;
@@ -654,10 +657,20 @@ fn merge_origin(mut base: OriginRequest, raw: Option<&Json>) -> OriginRequest {
     if let Some(value) = text_field(raw, "proxyType") {
         base.proxy_type = value;
     }
-    if let Some(rules) = raw.get("ipRules").and_then(Json::as_arr)
-        && !rules.is_empty()
-    {
-        base.ip_rules = rules.iter().map(parse_ip_rule).collect();
+    match raw.get("ipRules") {
+        None | Some(Json::Null) => {}
+        Some(value) => {
+            let rules = value
+                .as_arr()
+                .ok_or_else(|| "ipRules must be an array".to_owned())?;
+            if !rules.is_empty() {
+                let mut parsed = Vec::with_capacity(rules.len());
+                for rule in rules {
+                    parsed.push(parse_ip_rule(rule)?);
+                }
+                base.ip_rules = parsed;
+            }
+        }
     }
     if let Some(value) = raw.get("http2Origin").and_then(Json::as_bool) {
         base.http2_origin = value;
@@ -690,22 +703,47 @@ fn merge_origin(mut base: OriginRequest, raw: Option<&Json>) -> OriginRequest {
                 .to_owned(),
         };
     }
-    base
+    Ok(base)
 }
 
-fn parse_ip_rule(raw: &Json) -> IpRule {
-    IpRule {
-        prefix: raw
-            .get("prefix")
-            .and_then(Json::as_str)
-            .unwrap_or("")
-            .to_owned(),
-        ports: raw
-            .get("ports")
-            .and_then(Json::as_arr)
-            .map_or_default(|items| items.iter().filter_map(Json::as_u32).collect::<Vec<_>>()),
-        allow: raw.get("allow").and_then(Json::as_bool).unwrap_or(false),
+fn parse_ip_rule(raw: &Json) -> Result<IpRule, String> {
+    if !matches!(raw, Json::Obj(_)) {
+        return Err("ipRule must be an object".to_owned());
     }
+    let prefix = match raw.get("prefix") {
+        None | Some(Json::Null) => String::new(),
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| "ip_rule prefix must be a string".to_owned())?
+            .to_owned(),
+    };
+    let allow = match raw.get("allow") {
+        None | Some(Json::Null) => false,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| "ip_rule allow must be a boolean".to_owned())?,
+    };
+    let ports = match raw.get("ports") {
+        None | Some(Json::Null) => Vec::new(),
+        Some(value) => {
+            let items = value
+                .as_arr()
+                .ok_or_else(|| "ip_rule ports must be an array".to_owned())?;
+            let mut ports = Vec::with_capacity(items.len());
+            for item in items {
+                ports.push(
+                    item.as_i64()
+                        .ok_or_else(|| "ip_rule port must be an integer".to_owned())?,
+                );
+            }
+            ports
+        }
+    };
+    Ok(IpRule {
+        prefix,
+        ports,
+        allow,
+    })
 }
 
 fn validate_access_configuration(access: &AccessConfig) -> Result<(), String> {
@@ -1464,9 +1502,9 @@ fn parse_content_length(meta: &RequestMeta) -> Result<Option<i64>, String> {
         .map_err(|_| "parse content-length".to_owned())
 }
 
-fn canonical_header_name(name: &str) -> String {
-    if name.is_empty()
-        || !name.bytes().all(|byte| {
+fn is_http_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|byte| {
             byte.is_ascii_alphanumeric()
                 || matches!(
                     byte,
@@ -1486,7 +1524,36 @@ fn canonical_header_name(name: &str) -> String {
                         | b'~'
                 )
         })
-    {
+}
+
+fn is_http_header_value(value: &str) -> bool {
+    !value.bytes().any(|byte| {
+        byte == 0
+            || byte == b'\r'
+            || byte == b'\n'
+            || byte == 0x7f
+            || (byte < 0x20 && byte != b'\t')
+    })
+}
+
+fn valid_origin_headers(
+    method: &str,
+    path: &str,
+    host: &str,
+    headers: &[(String, String)],
+) -> bool {
+    is_http_token(method)
+        && !path.is_empty()
+        && path.bytes().all(|byte| byte > 0x20 && byte != 0x7f)
+        && !host.is_empty()
+        && host.bytes().all(|byte| byte > 0x20 && byte != 0x7f)
+        && headers
+            .iter()
+            .all(|(name, value)| is_http_token(name) && is_http_header_value(value))
+}
+
+fn canonical_header_name(name: &str) -> String {
+    if !is_http_token(name) {
         return name.to_owned();
     }
     let mut out = String::with_capacity(name.len());
@@ -1680,7 +1747,10 @@ impl QuicEdge {
                     )));
                 }
             }
-            if halted.load(Ordering::Relaxed) || self.is_closed() {
+            if peer_fin.load(Ordering::Relaxed)
+                || halted.load(Ordering::Relaxed)
+                || self.is_closed()
+            {
                 return Ok(0);
             }
             let _ = self.pump(Duration::from_millis(5));
@@ -1778,6 +1848,10 @@ impl QuicTunnelIo {
     fn close_stream(&mut self) {
         self.edge.shutdown_stream(self.id);
     }
+
+    fn stop_reading(&mut self) {
+        self.peer_fin.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Read for QuicTunnelIo {
@@ -1840,13 +1914,231 @@ impl UdpFlow {
     }
 }
 
+struct V3Session {
+    id: [u8; 16],
+    socket: std::net::UdpSocket,
+    target: SocketAddr,
+    stop: Arc<AtomicBool>,
+    idle: Duration,
+    last: Mutex<Instant>,
+    counted: bool,
+    sender: Mutex<DatagramSender>,
+}
+
+impl V3Session {
+    fn touch(&self) {
+        if let Ok(mut last) = self.last.lock() {
+            *last = Instant::now();
+        }
+    }
+
+    fn set_sender(&self, sender: DatagramSender) {
+        if let Ok(mut current) = self.sender.lock() {
+            *current = sender;
+        }
+    }
+
+    fn send_payload(&self, payload: &[u8]) -> bool {
+        let frame = ferrox_core::cloudflared::encode_datagram_v3_payload(&self.id, payload);
+        let sender = self
+            .sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        sender(&frame)
+    }
+}
+
+struct V3SessionManager {
+    out: Outbound,
+    state: Arc<RuntimeState>,
+    halted: Arc<AtomicBool>,
+    sessions: Mutex<std::collections::HashMap<[u8; 16], Arc<V3Session>>>,
+}
+
+impl V3SessionManager {
+    fn new(out: Outbound, state: Arc<RuntimeState>, halted: Arc<AtomicBool>) -> Self {
+        Self {
+            out,
+            state,
+            halted,
+            sessions: Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    fn register(
+        self: &Arc<Self>,
+        id: [u8; 16],
+        target: SocketAddr,
+        idle: Duration,
+        sender: DatagramSender,
+    ) -> Result<(), String> {
+        {
+            let sessions = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(session) = sessions.get(&id) {
+                session.set_sender(sender);
+                session.touch();
+                return Ok(());
+            }
+        }
+        let max = self.state.snapshot().warp_max_active_flows;
+        if !self.state.acquire_flow(max) {
+            return Err("too many active flows".to_owned());
+        }
+        let counted = max != 0;
+        let Some((socket, stop)) = crate::proxy::cloudflared_udp_lane(&self.out, idle) else {
+            if counted {
+                self.state.release_flow();
+            }
+            return Err("dial udp origin".to_owned());
+        };
+        let _ = socket.set_read_timeout(Some(Duration::from_millis(200)));
+        let session = Arc::new(V3Session {
+            id,
+            socket,
+            target,
+            stop,
+            idle,
+            last: Mutex::new(Instant::now()),
+            counted,
+            sender: Mutex::new(sender),
+        });
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = sessions.get(&id) {
+            existing.set_sender(
+                session
+                    .sender
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone(),
+            );
+            existing.touch();
+            session.stop.store(true, Ordering::Relaxed);
+            if counted {
+                self.state.release_flow();
+            }
+            return Ok(());
+        }
+        sessions.insert(id, Arc::clone(&session));
+        drop(sessions);
+        let manager = Arc::clone(self);
+        let reader_session = Arc::clone(&session);
+        let spawned = std::thread::Builder::new()
+            .name("ferrox-cloudflared-dgram-v3".to_owned())
+            .spawn(move || manager.run_reader(reader_session));
+        if spawned.is_err() {
+            session.stop.store(true, Ordering::Relaxed);
+            if let Ok(mut sessions) = self.sessions.lock() {
+                sessions.remove(&id);
+            }
+            if counted {
+                self.state.release_flow();
+            }
+            return Err("start UDP reader".to_owned());
+        }
+        Ok(())
+    }
+
+    fn remove(&self, id: &[u8; 16], session: &Arc<V3Session>) {
+        session.stop.store(true, Ordering::Relaxed);
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if sessions
+            .get(id)
+            .is_some_and(|current| Arc::ptr_eq(current, session))
+        {
+            sessions.remove(id);
+            if session.counted {
+                self.state.release_flow();
+            }
+        }
+    }
+
+    fn shutdown(&self) {
+        let sessions = std::mem::take(
+            &mut *self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for (_, session) in sessions {
+            session.stop.store(true, Ordering::Relaxed);
+            if session.counted {
+                self.state.release_flow();
+            }
+        }
+    }
+
+    fn run_reader(self: Arc<Self>, session: Arc<V3Session>) {
+        let mut buf = vec![0u8; 65535];
+        loop {
+            if self.halted.load(Ordering::Relaxed) || session.stop.load(Ordering::Relaxed) {
+                break;
+            }
+            match crate::proxy::cloudflared_udp_recv(&session.socket, &mut buf) {
+                Ok(read) => {
+                    if read > 1280 {
+                        continue;
+                    }
+                    session.touch();
+                    if read > 0 && !session.send_payload(&buf[..read]) {
+                        break;
+                    }
+                }
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        || error.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    let expired = session
+                        .last
+                        .lock()
+                        .is_ok_and(|last| last.elapsed() >= session.idle);
+                    if expired {
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        self.remove(&session.id, &session);
+    }
+
+    fn forward(&self, id: [u8; 16], payload: &[u8]) {
+        let session = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&id)
+            .cloned();
+        let Some(session) = session else {
+            return;
+        };
+        match crate::proxy::cloudflared_udp_send(&session.socket, session.target, payload) {
+            Ok(()) => session.touch(),
+            Err(error) if crate::proxy::is_timeout(&error) => {}
+            Err(_) => self.remove(&id, &session),
+        }
+    }
+}
+
 struct QuicDatagrams {
     edge: Arc<QuicEdge>,
     out: Outbound,
     state: Arc<RuntimeState>,
     halted: Arc<AtomicBool>,
     version: DatagramVersion,
+    sender: DatagramSender,
     sessions: Mutex<std::collections::HashMap<[u8; 16], Arc<UdpFlow>>>,
+    v3: Arc<V3SessionManager>,
     icmp: IcmpBridge,
 }
 
@@ -1857,18 +2149,19 @@ impl QuicDatagrams {
         state: Arc<RuntimeState>,
         halted: Arc<AtomicBool>,
         version: DatagramVersion,
+        v3: Arc<V3SessionManager>,
     ) -> Self {
         let sender_edge = Arc::clone(&edge);
-        let sender: DatagramSender = Arc::new(move |frame: &[u8]| {
-            let _ = sender_edge.send_datagram(frame);
-        });
+        let sender: DatagramSender = Arc::new(move |frame: &[u8]| sender_edge.send_datagram(frame));
         Self {
             edge,
             out,
             state,
             halted,
             version,
+            sender: Arc::clone(&sender),
             sessions: Mutex::new(std::collections::HashMap::new()),
+            v3,
             icmp: IcmpBridge::new(version, sender),
         }
     }
@@ -1958,6 +2251,25 @@ impl QuicDatagrams {
         }
     }
 
+    fn shutdown(&self) {
+        if self.version != DatagramVersion::V2 {
+            return;
+        }
+        let sessions = std::mem::take(
+            &mut *self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for (_, flow) in sessions {
+            flow.remote_closed.store(true, Ordering::Relaxed);
+            flow.stop.store(true, Ordering::Relaxed);
+            if flow.counted {
+                self.state.release_flow();
+            }
+        }
+    }
+
     fn unregister(&self, id: &[u8; 16]) {
         let flow = self
             .sessions
@@ -1977,7 +2289,7 @@ impl QuicDatagrams {
         let mut buf = vec![0u8; 65535];
         let mut reason = "session closed".to_owned();
         loop {
-            if self.halted.load(Ordering::Relaxed) {
+            if self.halted.load(Ordering::Relaxed) || self.edge.is_closed() {
                 reason = "connection closed".to_owned();
                 break;
             }
@@ -1990,8 +2302,9 @@ impl QuicDatagrams {
                         continue;
                     }
                     flow.touch();
-                    if read > 0 {
-                        self.send_payload(id, &buf[..read]);
+                    if read > 0 && !self.send_payload(id, &buf[..read]) {
+                        reason = "connection closed".to_owned();
+                        break;
                     }
                 }
                 Err(error)
@@ -2080,7 +2393,7 @@ impl QuicDatagrams {
             });
     }
 
-    fn send_payload(&self, id: [u8; 16], payload: &[u8]) {
+    fn send_payload(&self, id: [u8; 16], payload: &[u8]) -> bool {
         let frame = match self.version {
             DatagramVersion::V2 => {
                 let mut frame = Vec::with_capacity(payload.len() + 17);
@@ -2093,10 +2406,14 @@ impl QuicDatagrams {
                 ferrox_core::cloudflared::encode_datagram_v3_payload(&id, payload)
             }
         };
-        let _ = self.edge.send_datagram(&frame);
+        self.edge.send_datagram(&frame)
     }
 
     fn forward(&self, id: [u8; 16], payload: &[u8]) {
+        if self.version == DatagramVersion::V3 {
+            self.v3.forward(id, payload);
+            return;
+        }
         let flow = self
             .sessions
             .lock()
@@ -2189,14 +2506,18 @@ impl QuicDatagrams {
                 } else {
                     Duration::from_secs(u64::from(idle_seconds))
                 };
-                let response =
-                    match QuicDatagrams::register(self, id, SocketAddr::new(ip, port), idle) {
-                        Ok(()) => wire::DATAGRAM_V3_RESPONSE_OK,
-                        Err(error) if error == "too many active flows" => {
-                            wire::DATAGRAM_V3_RESPONSE_TOO_MANY_ACTIVE_FLOWS
-                        }
-                        Err(_) => wire::DATAGRAM_V3_RESPONSE_UNABLE_TO_BIND_SOCKET,
-                    };
+                let response = match self.v3.register(
+                    id,
+                    SocketAddr::new(ip, port),
+                    idle,
+                    Arc::clone(&self.sender),
+                ) {
+                    Ok(()) => wire::DATAGRAM_V3_RESPONSE_OK,
+                    Err(error) if error == "too many active flows" => {
+                        wire::DATAGRAM_V3_RESPONSE_TOO_MANY_ACTIVE_FLOWS
+                    }
+                    Err(_) => wire::DATAGRAM_V3_RESPONSE_UNABLE_TO_BIND_SOCKET,
+                };
                 let _ = self
                     .edge
                     .send_datagram(&wire::encode_datagram_v3_response(response, &id, ""));
@@ -2273,6 +2594,7 @@ fn serve_quic_connection(
     halted: &Arc<AtomicBool>,
     label: &str,
     registered: &Arc<AtomicBool>,
+    v3: &Arc<V3SessionManager>,
 ) -> Result<(), String> {
     let (socket, peer, local) =
         crate::quic::udp_to_server_with(&edge.address.ip().to_string(), edge.address.port(), None)
@@ -2322,6 +2644,7 @@ fn serve_quic_connection(
     let driver_config = config.clone();
     let driver_out = out.clone();
     let driver_halted = Arc::clone(halted);
+    let driver_v3 = Arc::clone(v3);
     let driver_label = label.to_owned();
     let driver = std::thread::Builder::new()
         .name("ferrox-cloudflared-quic".to_owned())
@@ -2334,6 +2657,7 @@ fn serve_quic_connection(
                 conn_index,
                 driver_halted,
                 &driver_label,
+                driver_v3,
             );
         })
         .map_err(|error| format!("start QUIC driver: {error}"))?;
@@ -2360,6 +2684,7 @@ fn run_quic_driver(
     conn_index: u8,
     halted: Arc<AtomicBool>,
     label: &str,
+    v3: Arc<V3SessionManager>,
 ) {
     let mut accepted = std::collections::HashSet::new();
     let datagrams = Arc::new(QuicDatagrams::new(
@@ -2368,6 +2693,7 @@ fn run_quic_driver(
         Arc::clone(&state),
         Arc::clone(&halted),
         config.datagram_version,
+        v3,
     ));
     while !halted.load(Ordering::Relaxed) && !edge.is_closed() {
         let _ = edge.pump(Duration::from_millis(10));
@@ -2401,6 +2727,7 @@ fn run_quic_driver(
             }
         }
     }
+    datagrams.shutdown();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2470,6 +2797,15 @@ fn handle_quic_rpc(
             Ok(message) => message,
             Err(_) => break,
         };
+        if let Ok(Some(question_id)) = wire::decode_bootstrap_question_id(&message) {
+            if io
+                .write_all(&wire::encode_bootstrap_return(question_id))
+                .is_err()
+            {
+                break;
+            }
+            continue;
+        }
         if let Ok(Some(call)) = wire::decode_update_configuration_call(&message) {
             let (last, error) = state.apply_config(call.version, &call.config);
             let reply = wire::encode_update_configuration_return(
@@ -2775,6 +3111,7 @@ fn handle_quic_request(
         let finish = move || {
             let mut finisher = finish_io;
             finisher.finish();
+            finisher.stop_reading();
         };
         if let Some(origin) = origin {
             if is_socks_proxy_type(&service.origin_request.proxy_type) {
@@ -2826,6 +3163,7 @@ fn relay_quic_io(io: QuicTunnelIo, io_origin: OriginIo) {
         }
     }
     down_writer.finish();
+    down_writer.stop_reading();
     let _ = upstream.join();
 }
 
@@ -3189,6 +3527,11 @@ fn handle_quic_http_origin(
         }
     } else if header_content_length == Some(0) {
         headers.push(("Content-Length".to_owned(), "0".to_owned()));
+    }
+    if !valid_origin_headers(method, &path, &host, &headers) {
+        let _ = write_connect_response(&mut io, Some("invalid origin request headers"), None, &[]);
+        io.finish();
+        return;
     }
     let key = RuntimeState::origin_key(&service, &meta);
     let want_h2 = origin.http2_origin && !is_websocket_request;
@@ -3927,7 +4270,10 @@ fn h2_send_origin_body(
                 .unwrap_or(usize::MAX)
                 .min(buf.len());
             match reader.read(&mut buf[..want]) {
-                Ok(0) => break,
+                Ok(0) => {
+                    ok = false;
+                    break;
+                }
                 Ok(read) => {
                     if !h2_write_all(out, &buf[..read]) {
                         ok = false;
@@ -4014,6 +4360,8 @@ fn handle_quic_h2_origin(
             }
         };
     if !h2_send_origin_body(&mut io, &origin_out, has_body, content_length) {
+        resp_reader.abort();
+        origin_out.end();
         let _ = write_connect_response(&mut io, Some("write origin request body"), None, &[]);
         io.finish();
         return;
@@ -4022,12 +4370,14 @@ fn handle_quic_h2_origin(
         origin_out.end();
     }
     let Some((status, _)) = resp_reader.wait_head(deadline) else {
+        resp_reader.abort();
         let _ = write_connect_response(&mut io, Some("origin response"), None, &[]);
         io.finish();
         return;
     };
     let response_headers = canonical_response_headers(resp_reader.response_headers());
     if !write_connect_response(&mut io, None, Some(status), &response_headers) {
+        resp_reader.abort();
         io.close_stream();
         return;
     }
@@ -4039,7 +4389,11 @@ fn handle_quic_h2_origin(
         io.finish();
         return;
     }
-    copy_to_eof_with(&mut resp_reader, |data| io.write_all(data).is_ok());
+    if !copy_to_eof_with(&mut resp_reader, |data| io.write_all(data).is_ok()) {
+        resp_reader.abort();
+        io.close_stream();
+        return;
+    }
     io.finish();
 }
 
@@ -4075,6 +4429,8 @@ fn handle_h2_origin_h2(
         };
     let mut h2_read = h2_reader;
     if !h2_send_origin_body(&mut h2_read, &origin_out, has_body, content_length) {
+        resp_reader.abort();
+        origin_out.end();
         h2_respond_error(conn, sid, false);
         h2_out.end();
         return;
@@ -4083,12 +4439,14 @@ fn handle_h2_origin_h2(
         origin_out.end();
     }
     let Some((status, _)) = resp_reader.wait_head(deadline) else {
+        resp_reader.abort();
         h2_respond_error(conn, sid, false);
         h2_out.end();
         return;
     };
     let response_headers = canonical_response_headers(resp_reader.response_headers());
     if !h2_respond(conn, sid, status, &response_headers) {
+        resp_reader.abort();
         h2_out.end();
         return;
     }
@@ -4100,7 +4458,11 @@ fn handle_h2_origin_h2(
         h2_out.end();
         return;
     }
-    copy_to_eof(&mut resp_reader, &h2_out);
+    if !copy_to_eof(&mut resp_reader, &h2_out) {
+        resp_reader.abort();
+        h2_out.end();
+        return;
+    }
     let trailers = resp_reader.response_trailers();
     if !trailers.is_empty() && h2_send_trailers(&h2_out, &trailers) {
         return;
@@ -4142,11 +4504,15 @@ fn dial_origin_io(
             if tls || matches!(service.kind, ServiceKind::UnixTls) {
                 let conn = crate::conn::Connection::from(stream);
                 let config = origin_tls_config(origin, &service.host, effective_host, want_h2)?;
+                let _ = raw.set_read_timeout(Some(origin.tls_timeout.max(origin.connect_timeout)));
+                let _ = raw.set_write_timeout(Some(origin.connect_timeout));
                 let mut session = ferrox_core::tls::connect(&config, conn)
                     .map_err(|error| format!("origin TLS: {error:?}"))?;
                 session
                     .handshake()
                     .map_err(|error| format!("origin TLS handshake: {error:?}"))?;
+                let _ = raw.set_read_timeout(None);
+                let _ = raw.set_write_timeout(None);
                 let alpn = ferrox_core::tls::TlsProvider::alpn(&session).map(<[u8]>::to_vec);
                 let (reader, writer) = crate::proxy::tls_client_halves(session)
                     .ok_or_else(|| "split origin TLS".to_owned())?;
@@ -4180,9 +4546,10 @@ fn dial_origin_io(
         Destination::Name(destination.host.clone(), port)
     };
     let connect = crate::proxy::cloudflared_dial_tcp(outbound, &target, origin.connect_timeout)?;
-    let _ = connect.set_read_timeout(Some(origin.tls_timeout.max(origin.connect_timeout)));
-    let _ = connect.set_write_timeout(Some(origin.connect_timeout));
     if !tls {
+        let raw = connect
+            .try_clone()
+            .map_err(|error| format!("clone origin: {error}"))?;
         let writer = connect
             .try_clone()
             .map_err(|error| format!("clone origin: {error}"))?;
@@ -4190,9 +4557,14 @@ fn dial_origin_io(
             reader: Box::new(connect),
             writer: Box::new(writer),
             alpn: None,
-            raw: None,
+            raw: Some(Arc::new(raw)),
         });
     }
+    let handshake_raw = connect
+        .try_clone()
+        .map_err(|error| format!("clone origin: {error}"))?;
+    let _ = handshake_raw.set_read_timeout(Some(origin.tls_timeout.max(origin.connect_timeout)));
+    let _ = handshake_raw.set_write_timeout(Some(origin.connect_timeout));
     let config = origin_tls_config(
         origin,
         &destination.host,
@@ -4204,6 +4576,8 @@ fn dial_origin_io(
     session
         .handshake()
         .map_err(|error| format!("origin TLS handshake: {error:?}"))?;
+    let _ = handshake_raw.set_read_timeout(None);
+    let _ = handshake_raw.set_write_timeout(None);
     let alpn = ferrox_core::tls::TlsProvider::alpn(&session).map(<[u8]>::to_vec);
     let (reader, writer) =
         crate::proxy::tls_client_halves(session).ok_or_else(|| "split origin TLS".to_owned())?;
@@ -4211,7 +4585,7 @@ fn dial_origin_io(
         reader,
         writer: Box::new(FrameWriter(writer)),
         alpn,
-        raw: None,
+        raw: Some(Arc::new(handshake_raw)),
     })
 }
 fn copy_reader_writer(reader: &mut dyn Read, writer: &mut dyn Write) -> std::io::Result<u64> {
@@ -4233,6 +4607,7 @@ fn relay_h2_io(reader: H2StreamReader, out: H2StreamOut, io: OriginIo) {
     let mut down_reader = io.reader;
     let mut up_writer = io.writer;
     let mut up_reader = reader;
+    let abort = up_reader.reset_handle();
     let upstream = std::thread::spawn(move || {
         let _ = copy_reader_writer(&mut up_reader, &mut *up_writer);
     });
@@ -4249,6 +4624,7 @@ fn relay_h2_io(reader: H2StreamReader, out: H2StreamOut, io: OriginIo) {
         }
     }
     out.end();
+    abort();
     let _ = upstream.join();
 }
 
@@ -4438,7 +4814,7 @@ fn copy_length_body_with(
             .unwrap_or(usize::MAX)
             .min(buf.len());
         match reader.read(&mut buf[..want]) {
-            Ok(0) => return true,
+            Ok(0) => return false,
             Ok(read) => {
                 if !write(&buf[..read]) {
                     return false;
@@ -4625,6 +5001,11 @@ fn handle_http_origin_h2(
         }
     } else if header_content_length == Some(0) {
         headers.push(("Content-Length".to_owned(), "0".to_owned()));
+    }
+    if !valid_origin_headers(method, &path, &host, &headers) {
+        h2_respond_error(conn, sid, false);
+        h2_out.end();
+        return;
     }
     let key = RuntimeState::origin_key(&service, &meta);
     let want_h2 = origin.http2_origin && !is_websocket_request;
@@ -4959,7 +5340,7 @@ fn ip_rules_allow(rules: &[IpRule], destination: &Destination) -> Result<bool, S
         if rule.ports.is_empty() {
             return Ok(rule.allow);
         }
-        if rule.ports.contains(&port) {
+        if rule.ports.contains(&i64::from(port)) {
             return Ok(rule.allow);
         }
     }
@@ -4972,14 +5353,22 @@ fn bastion_destination(meta: &RequestMeta) -> Option<String> {
         return None;
     }
     let value = match ParsedUrl::parse(raw) {
-        Some(parsed) if !parsed.authority().is_empty() => parsed.authority().to_owned(),
-        _ => raw.to_owned(),
+        Some(parsed) if !parsed.authority().is_empty() => {
+            if parsed.host.contains(':') {
+                match parsed.port {
+                    Some(port) => format!("[{}]:{port}", parsed.host),
+                    None => format!("[{}]", parsed.host),
+                }
+            } else {
+                match parsed.port {
+                    Some(port) => format!("{}:{port}", parsed.host),
+                    None => parsed.host.clone(),
+                }
+            }
+        }
+        _ => raw.split('/').next().unwrap_or(raw).to_owned(),
     };
-    value
-        .split('/')
-        .next()
-        .filter(|host| !host.is_empty())
-        .map(ToOwned::to_owned)
+    if value.is_empty() { None } else { Some(value) }
 }
 
 fn parse_host_port(destination: &str) -> Option<Destination> {
@@ -5296,13 +5685,20 @@ pub(crate) fn serve_inbound(
         || Arc::new(std::sync::atomic::AtomicBool::new(false)),
         |stop| stop.shared(),
     );
+    let edges = match discover_edges(&config, &halted) {
+        Ok(edges) => edges,
+        Err(error) => {
+            eprintln!("cloudflared inbound in {label}: {error}");
+            return false;
+        }
+    };
     let stop = stop.cloned();
     let label = label.to_owned();
     let thread_label = label.clone();
     let spawned = std::thread::Builder::new()
         .name("ferrox-cloudflared".to_owned())
         .spawn(move || {
-            run_service(config, state, out, halted, &thread_label);
+            run_service(config, state, out, halted, edges, &thread_label);
             if let Some(stop) = stop {
                 stop.mark_closed();
             }
@@ -5321,8 +5717,14 @@ fn run_service(
     state: Arc<RuntimeState>,
     out: Outbound,
     halted: Arc<AtomicBool>,
+    edges: Vec<EdgeAddr>,
     label: &str,
 ) {
+    let count = effective_ha_connections(config.ha_connections, edges.len());
+    if count == 0 {
+        eprintln!("cloudflared inbound in {label}: edge discovery: no edge addresses found");
+        return;
+    }
     let features = Arc::new(FeatureSelector::new(
         &config.credentials.account_tag,
         config.datagram_version,
@@ -5330,6 +5732,53 @@ fn run_service(
     ));
     if config.datagram_version_auto {
         features.refresh(&halted);
+    }
+    eprintln!(
+        "cloudflared inbound in {label}: discovered {} edges, {} HA connections",
+        edges.len(),
+        count
+    );
+    let datagram_v3 = Arc::new(V3SessionManager::new(
+        out.clone(),
+        Arc::clone(&state),
+        Arc::clone(&halted),
+    ));
+    let mut workers = Vec::with_capacity(count);
+    for index in 0..count {
+        let config = config.clone();
+        let state = Arc::clone(&state);
+        let out = out.clone();
+        let halted = Arc::clone(&halted);
+        let edges = edges.clone();
+        let features = Arc::clone(&features);
+        let datagram_v3 = Arc::clone(&datagram_v3);
+        let worker_label = label.to_owned();
+        let conn_index = u8::try_from(index).unwrap_or(u8::MAX);
+        let worker = std::thread::Builder::new()
+            .name(format!("ferrox-cloudflared-{conn_index}"))
+            .spawn(move || {
+                supervise_connection(ConnectionSupervisor {
+                    conn_index,
+                    edges,
+                    config,
+                    state,
+                    out,
+                    halted,
+                    features,
+                    datagram_v3,
+                    label: worker_label,
+                });
+            });
+        match worker {
+            Ok(worker) => workers.push(worker),
+            Err(error) => {
+                eprintln!("cloudflared inbound in {label}: cannot start connection: {error}")
+            }
+        }
+    }
+    if workers.is_empty() {
+        eprintln!("cloudflared inbound in {label}: no connection workers started");
+        return;
     }
     let refresh = if config.datagram_version_auto && !halted.load(Ordering::Relaxed) {
         let features = Arc::clone(&features);
@@ -5347,54 +5796,6 @@ fn run_service(
     } else {
         None
     };
-    let edges = match discover_edges(&config, &halted) {
-        Ok(edges) => edges,
-        Err(error) => {
-            eprintln!("cloudflared inbound in {label}: {error}");
-            return;
-        }
-    };
-    let count = effective_ha_connections(config.ha_connections, edges.len());
-    if count == 0 {
-        eprintln!("cloudflared inbound in {label}: edge discovery: no edge addresses found");
-        return;
-    }
-    eprintln!(
-        "cloudflared inbound in {label}: discovered {} edges, {} HA connections",
-        edges.len(),
-        count
-    );
-    let mut workers = Vec::with_capacity(count);
-    for index in 0..count {
-        let config = config.clone();
-        let state = Arc::clone(&state);
-        let out = out.clone();
-        let halted = Arc::clone(&halted);
-        let edges = edges.clone();
-        let features = Arc::clone(&features);
-        let worker_label = label.to_owned();
-        let conn_index = u8::try_from(index).unwrap_or(u8::MAX);
-        let worker = std::thread::Builder::new()
-            .name(format!("ferrox-cloudflared-{conn_index}"))
-            .spawn(move || {
-                supervise_connection(ConnectionSupervisor {
-                    conn_index,
-                    edges,
-                    config,
-                    state,
-                    out,
-                    halted,
-                    features,
-                    label: worker_label,
-                });
-            });
-        match worker {
-            Ok(worker) => workers.push(worker),
-            Err(error) => {
-                eprintln!("cloudflared inbound in {label}: cannot start connection: {error}")
-            }
-        }
-    }
     while !halted.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -5404,6 +5805,7 @@ fn run_service(
     if let Some(refresh) = refresh {
         let _ = refresh.join();
     }
+    datagram_v3.shutdown();
 }
 
 struct ConnectionSupervisor {
@@ -5414,6 +5816,7 @@ struct ConnectionSupervisor {
     out: Outbound,
     halted: Arc<AtomicBool>,
     features: Arc<FeatureSelector>,
+    datagram_v3: Arc<V3SessionManager>,
     label: String,
 }
 
@@ -5426,6 +5829,7 @@ fn supervise_connection(supervisor: ConnectionSupervisor) {
         out,
         halted,
         features,
+        datagram_v3,
         label,
     } = supervisor;
     let mut cursor = usize::from(conn_index) % edges.len().max(1);
@@ -5448,6 +5852,7 @@ fn supervise_connection(supervisor: ConnectionSupervisor) {
                 &halted,
                 &label,
                 &registered,
+                &datagram_v3,
             );
             if registered.load(Ordering::Relaxed) {
                 consecutive_failures = 0;

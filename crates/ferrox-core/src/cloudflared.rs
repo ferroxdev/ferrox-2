@@ -23,6 +23,8 @@ pub const DATAGRAM_V3_RESPONSE_UNABLE_TO_BIND_SOCKET: u8 = 2;
 pub const DATAGRAM_V3_RESPONSE_TOO_MANY_ACTIVE_FLOWS: u8 = 3;
 pub const DATAGRAM_V3_RESPONSE_ERROR_WITH_MESSAGE: u8 = 0xff;
 
+const MAX_CAPNP_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     Short,
@@ -348,6 +350,9 @@ impl CapnpMessage {
         if data.len() < total {
             return Err(Error::Short);
         }
+        if total > MAX_CAPNP_MESSAGE_BYTES {
+            return Err(Error::BadMessage);
+        }
         let mut segments = Vec::with_capacity(count);
         let mut at = padded_header;
         for bytes in sizes {
@@ -380,6 +385,13 @@ impl CapnpMessage {
             total = total.checked_add(bytes).ok_or(Error::BadMessage)?;
             sizes.push(bytes);
         }
+        let message_bytes = total
+            .checked_add(header_len)
+            .and_then(|bytes| bytes.checked_add(pad))
+            .ok_or(Error::BadMessage)?;
+        if message_bytes > MAX_CAPNP_MESSAGE_BYTES {
+            return Err(Error::BadMessage.into());
+        }
         let mut segments = Vec::with_capacity(count);
         for bytes in sizes {
             let mut segment = vec![0u8; bytes];
@@ -405,6 +417,36 @@ impl CapnpMessage {
 
 pub fn read_capnp_message<R: Read>(reader: &mut R) -> io::Result<CapnpMessage> {
     CapnpMessage::read(reader)
+}
+
+pub fn encode_bootstrap_return(question_id: u32) -> Vec<u8> {
+    let mut builder = Builder::new();
+    let root = builder.alloc_struct(1, 1);
+    builder.set_root_pointer(root);
+    builder.set_u16(root.data, 0, 3);
+    let ret = builder.alloc_struct(1, 1);
+    builder.set_pointer(root.ptr(0), ret);
+    builder.set_u32(ret.data, 0, question_id);
+    builder.set_u16(ret.data, 6, 0);
+    let payload = builder.alloc_struct(0, 2);
+    builder.set_pointer(ret.ptr(0), payload);
+    builder.set_capability_pointer(payload.ptr(0), 0);
+    let cap_table = builder.alloc_composite_list(1, 1, 1);
+    let descriptor = cap_table.elem(0);
+    builder.set_u16(descriptor.data, 0, 1);
+    builder.set_u32(descriptor.data, 4, 0);
+    builder.set_pointer(payload.ptr(1), cap_table);
+    builder.finish_message()
+}
+
+pub fn decode_bootstrap_question_id(message: &CapnpMessage) -> Result<Option<u32>, Error> {
+    let view = MessageView::new(message.segment0()?);
+    let root = view.root_struct()?;
+    if view.u16_at(root.data, 0)? != 8 {
+        return Ok(None);
+    }
+    let bootstrap = view.read_struct(root.ptr(0))?.ok_or(Error::BadPointer)?;
+    Ok(Some(view.u32_at(bootstrap.data, 0)?))
 }
 
 pub fn encode_bootstrap(question_id: u32) -> Vec<u8> {
@@ -1121,6 +1163,10 @@ impl Builder {
         }
     }
 
+    fn set_capability_pointer(&mut self, ptr_word: usize, index: u32) {
+        self.set_word_raw(ptr_word, 0, 3u64 | (u64::from(index) << 2));
+    }
+
     fn set_root_pointer(&mut self, target: StructRef) {
         let off = i64::try_from(target.start).expect("a message word fits an offset") - 1;
         let ptr = (((off as u64) & 0x3fff_ffff) << 2)
@@ -1231,10 +1277,11 @@ impl<'a> MessageView<'a> {
 
     fn word(&self, index: usize) -> Result<u64, Error> {
         let at = index.checked_mul(8).ok_or(Error::BadPointer)?;
-        if at + 8 > self.seg.len() {
+        let end = at.checked_add(8).ok_or(Error::BadPointer)?;
+        if end > self.seg.len() {
             return Err(Error::BadPointer);
         }
-        Ok(u64::from_le_bytes(self.seg[at..at + 8].try_into().unwrap()))
+        Ok(u64::from_le_bytes(self.seg[at..end].try_into().unwrap()))
     }
 
     fn words(&self) -> usize {
@@ -1246,10 +1293,11 @@ impl<'a> MessageView<'a> {
             .checked_mul(8)
             .and_then(|v| v.checked_add(byte))
             .ok_or(Error::BadPointer)?;
-        if at + 2 > self.seg.len() {
+        let end = at.checked_add(2).ok_or(Error::BadPointer)?;
+        if end > self.seg.len() {
             return Err(Error::BadPointer);
         }
-        Ok(u16::from_le_bytes(self.seg[at..at + 2].try_into().unwrap()))
+        Ok(u16::from_le_bytes(self.seg[at..end].try_into().unwrap()))
     }
 
     fn u32_at(&self, word: usize, byte: usize) -> Result<u32, Error> {
@@ -1257,10 +1305,11 @@ impl<'a> MessageView<'a> {
             .checked_mul(8)
             .and_then(|v| v.checked_add(byte))
             .ok_or(Error::BadPointer)?;
-        if at + 4 > self.seg.len() {
+        let end = at.checked_add(4).ok_or(Error::BadPointer)?;
+        if end > self.seg.len() {
             return Err(Error::BadPointer);
         }
-        Ok(u32::from_le_bytes(self.seg[at..at + 4].try_into().unwrap()))
+        Ok(u32::from_le_bytes(self.seg[at..end].try_into().unwrap()))
     }
 
     fn u64_at(&self, word: usize, byte: usize) -> Result<u64, Error> {
