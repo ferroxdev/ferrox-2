@@ -3701,10 +3701,10 @@ mod tests {
     #[test]
     fn http_share_links_keep_their_method_and_headers() {
         let uuid = "11111111-1111-1111-1111-111111111111";
-        let vless = format!(
+        let plain = format!(
             "vless://{uuid}@example.com:80?type=http&security=none&path=%2Ftunnel&host=carrier.test&method=POST&headers=%7B%22X-Test%22%3A%22yes%22%2C%22X-List%22%3A%5B%22one%22%2C%22two%22%5D%7D#V"
         );
-        let outbound = outbound_from_link(&vless, Protocol::Vless).expect("usable");
+        let outbound = outbound_from_link(&plain, Protocol::Vless).expect("usable");
         let http = &outbound["streamSettings"]["httpSettings"];
         assert_eq!(http["path"], "/tunnel");
         assert_eq!(http["host"][0], "carrier.test");
@@ -3712,10 +3712,10 @@ mod tests {
         assert_eq!(http["headers"]["X-Test"], "yes");
         assert_eq!(http["headers"]["X-List"], "one");
 
-        let vmess = format!(
+        let encoded = format!(
             "vmess://{uuid}@example.com:80?type=http&security=none&path=%2Ftunnel&host=carrier.test&method=PATCH&headers=%7B%22X-Test%22%3A%22yes%22%7D#V"
         );
-        let outbound = outbound_from_link(&vmess, Protocol::Vmess).expect("usable");
+        let outbound = outbound_from_link(&encoded, Protocol::Vmess).expect("usable");
         let http = &outbound["streamSettings"]["httpSettings"];
         assert_eq!(http["method"], "PATCH");
         assert_eq!(http["headers"]["X-Test"], "yes");
