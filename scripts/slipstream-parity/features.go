@@ -534,7 +534,17 @@ func (s *featureSuite) testClientMode(name, serverEngine string, extra map[strin
 }
 
 func (s *featureSuite) testTLS(name string, doh bool) error {
-	server, err := s.startServer("tls-server-"+name, "ferrox", nil, nil)
+	dir := filepath.Join(s.workDir, name)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	cert, caPath, certPath, keyPath, err := generateFeatureCertificate(dir)
+	if err != nil {
+		return err
+	}
+	server, err := s.startServer("tls-server-"+name, "ferrox", nil, map[string]any{
+		"cert": certPath, "key": keyPath,
+	})
 	if err != nil {
 		return err
 	}
@@ -544,7 +554,7 @@ func (s *featureSuite) testTLS(name string, doh bool) error {
 		return err
 	}
 	defer relay.stop()
-	url, caPath, stop, err := startDNSOverTLS(relay.addr(), doh, filepath.Join(s.workDir, name))
+	url, stop, err := startDNSOverTLS(relay.addr(), doh, cert)
 	if err != nil {
 		return err
 	}
@@ -556,19 +566,12 @@ func (s *featureSuite) testTLS(name string, doh bool) error {
 	return nil
 }
 
-func startDNSOverTLS(relayAddr string, doh bool, dir string) (string, string, func(), error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", "", nil, err
-	}
-	cert, caPath, err := generateFeatureCertificate(dir)
-	if err != nil {
-		return "", "", nil, err
-	}
+func startDNSOverTLS(relayAddr string, doh bool, cert tls.Certificate) (string, func(), error) {
 	if doh {
 		config := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}}
 		listener, err := tls.Listen("tcp", "127.0.0.1:0", config)
 		if err != nil {
-			return "", "", nil, err
+			return "", nil, err
 		}
 		server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			body, err := io.ReadAll(io.LimitReader(r.Body, 65536))
@@ -586,7 +589,7 @@ func startDNSOverTLS(relayAddr string, doh bool, dir string) (string, string, fu
 			_, _ = w.Write(reply)
 		})}
 		go func() { _ = server.Serve(listener) }()
-		return "https://" + listener.Addr().String() + "/dns-query", caPath, func() {
+		return "https://" + listener.Addr().String() + "/dns-query", func() {
 			_ = server.Close()
 			_ = listener.Close()
 		}, nil
@@ -594,7 +597,7 @@ func startDNSOverTLS(relayAddr string, doh bool, dir string) (string, string, fu
 	config := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
 	listener, err := tls.Listen("tcp", "127.0.0.1:0", config)
 	if err != nil {
-		return "", "", nil, err
+		return "", nil, err
 	}
 	go func() {
 		for {
@@ -628,7 +631,7 @@ func startDNSOverTLS(relayAddr string, doh bool, dir string) (string, string, fu
 			}(conn)
 		}
 	}()
-	return "dot://" + listener.Addr().String(), caPath, func() { _ = listener.Close() }, nil
+	return "dot://" + listener.Addr().String(), func() { _ = listener.Close() }, nil
 }
 
 func forwardDNS(relayAddr string, query []byte) ([]byte, error) {
@@ -649,10 +652,10 @@ func forwardDNS(relayAddr string, query []byte) ([]byte, error) {
 	return append([]byte(nil), buf[:n]...), nil
 }
 
-func generateFeatureCertificate(dir string) (tls.Certificate, string, error) {
+func generateFeatureCertificate(dir string) (tls.Certificate, string, string, string, error) {
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		return tls.Certificate{}, "", err
+		return tls.Certificate{}, "", "", "", err
 	}
 	now := time.Now()
 	caTemplate := &x509.Certificate{
@@ -665,11 +668,11 @@ func generateFeatureCertificate(dir string) (tls.Certificate, string, error) {
 	}
 	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
 	if err != nil {
-		return tls.Certificate{}, "", err
+		return tls.Certificate{}, "", "", "", err
 	}
 	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		return tls.Certificate{}, "", err
+		return tls.Certificate{}, "", "", "", err
 	}
 	leafTemplate := &x509.Certificate{
 		SerialNumber: big.NewInt(2),
@@ -684,24 +687,30 @@ func generateFeatureCertificate(dir string) (tls.Certificate, string, error) {
 	}
 	leafDER, err := x509.CreateCertificate(rand.Reader, leafTemplate, caTemplate, &leafKey.PublicKey, caKey)
 	if err != nil {
-		return tls.Certificate{}, "", err
+		return tls.Certificate{}, "", "", "", err
 	}
 	keyDER, err := x509.MarshalECPrivateKey(leafKey)
 	if err != nil {
-		return tls.Certificate{}, "", err
+		return tls.Certificate{}, "", "", "", err
 	}
 	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
 	leafPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER})
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
 	caPath := filepath.Join(dir, "ca.pem")
-	if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
-		return tls.Certificate{}, "", err
+	certPath := filepath.Join(dir, "cert.pem")
+	keyPath := filepath.Join(dir, "key.pem")
+	for path, contents := range map[string][]byte{
+		caPath: caPEM, certPath: leafPEM, keyPath: keyPEM,
+	} {
+		if err := os.WriteFile(path, contents, 0o600); err != nil {
+			return tls.Certificate{}, "", "", "", err
+		}
 	}
 	cert, err := tls.X509KeyPair(leafPEM, keyPEM)
 	if err != nil {
-		return tls.Certificate{}, "", err
+		return tls.Certificate{}, "", "", "", err
 	}
-	return cert, caPath, nil
+	return cert, caPath, certPath, keyPath, nil
 }
 
 func startForcedTCPRelay(serverAddr string) (string, func(), error) {
