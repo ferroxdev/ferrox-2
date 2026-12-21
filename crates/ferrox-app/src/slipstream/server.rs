@@ -621,16 +621,16 @@ impl SlipstreamServer {
                         .filter(|(pending_path, _)| *pending_path == path)
                         .count();
                     if pending_on_path < max_packets {
-                        let flushed = if conn.engine.is_ready() {
-                            let capacity = dns::response_capacity(query.question.len(), budget);
-                            let per_packet = if max_packets > 1 {
-                                ((capacity.saturating_sub(3 + 2 * max_packets) / max_packets)
-                                    .saturating_sub(2))
+                        let capacity = dns::response_capacity(query.question.len(), budget);
+                        let per_packet = if max_packets > 1 {
+                            ((capacity.saturating_sub(3 + 2 * max_packets) / max_packets)
+                                .saturating_sub(2))
                                 .min(1360)
-                            } else {
-                                capacity
-                            };
-                            conn.engine.set_send_limit(per_packet);
+                        } else {
+                            capacity
+                        };
+                        conn.engine.set_send_limit(per_packet);
+                        let flushed = if conn.engine.is_ready() {
                             conn.engine.flush_on_path(path, max_packets, now)
                         } else {
                             conn.engine.flush(now)
