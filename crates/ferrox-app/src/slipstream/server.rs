@@ -625,7 +625,7 @@ impl SlipstreamServer {
                         let per_packet = if max_packets > 1 {
                             ((capacity.saturating_sub(3 + 2 * max_packets) / max_packets)
                                 .saturating_sub(2))
-                                .min(1360)
+                            .min(1360)
                         } else {
                             capacity
                         };
