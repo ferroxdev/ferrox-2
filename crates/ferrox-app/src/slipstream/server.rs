@@ -574,7 +574,13 @@ impl SlipstreamServer {
             conn.last_seen = now;
             if forced_tc.is_none() {
                 resolved_path = conn.engine.path_for_datagram(&query.payload);
-                if conn.engine.receive_mut(&mut query.payload, now).is_err() {
+                if let Err(error) = conn.engine.receive_mut(&mut query.payload, now) {
+                    if engine::trace_enabled() {
+                        eprintln!(
+                            "trace server receive_error len={} error={error}",
+                            query.payload.len()
+                        );
+                    }
                     conn.pending.clear();
                     conn.bridges.clear();
                     conn.waiting.clear();
@@ -640,6 +646,14 @@ impl SlipstreamServer {
                     packets = conn.take_packets(path, max_packets);
                     if packets.len() >= 2 {
                         conn.big_dl_until = Some(now + BIG_DL_HOLD);
+                    }
+                    if engine::trace_enabled() && packets.is_empty() {
+                        eprintln!(
+                            "trace server empty query_len={} pending={} {}",
+                            query.payload.len(),
+                            conn.pending.len(),
+                            conn.engine.trace_summary()
+                        );
                     }
                 }
             }

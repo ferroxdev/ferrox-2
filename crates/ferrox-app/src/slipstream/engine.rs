@@ -509,6 +509,42 @@ impl Engine {
         self.peer_stream_dest
     }
 
+    pub(super) fn trace_summary(&self) -> String {
+        let mut out = format!(
+            "ready={} peer_max_data={} sent_data={} peer_bidi_local={} send_ready={:?} sent={} inflight={} local_received={} local_data_limit={}",
+            self.ready,
+            self.peer_max_data,
+            self.sent_data,
+            self.peer_bidi_local,
+            self.send_ready,
+            self.sent.len(),
+            self.inflight,
+            self.local_received,
+            self.local_data_limit
+        );
+        for id in &self.send_ready {
+            if let Some(stream) = self.streams.get(id) {
+                out.push_str(&format!(
+                    " [{id} off={} pend={} lim={} fin={}/{}]",
+                    stream.send_offset,
+                    stream.send_pending(),
+                    stream.send_limit,
+                    stream.fin_queued,
+                    stream.fin_sent
+                ));
+            }
+        }
+        if let Some(first) = self.sent.first() {
+            out.push_str(&format!(
+                " oldest_space={} pn={} age_ms={}",
+                first.space,
+                first.pn,
+                first.sent_at.elapsed().as_millis()
+            ));
+        }
+        out
+    }
+
     pub(super) fn early_send_available(&self) -> bool {
         self.early_local.is_some() && !self.ready
     }
@@ -700,8 +736,18 @@ impl Engine {
             .ok_or_else(|| "slipstream: unknown stream".to_owned())?;
         stream.fin_queued = true;
         stream.write_closed = true;
+        let (send_offset, send_pending, send_limit) = (
+            stream.send_offset,
+            stream.send_pending(),
+            stream.send_limit,
+        );
         if !stream.fin_sent {
             self.send_ready.insert(id);
+        }
+        if trace_enabled() {
+            eprintln!(
+                "trace close_write id={id} off={send_offset} pend={send_pending} lim={send_limit}"
+            );
         }
         Ok(())
     }
@@ -1384,6 +1430,15 @@ impl Engine {
         let packet = self.sent.remove(index);
         self.inflight = self.inflight.saturating_sub(packet.size as u64);
         self.congestion.on_loss();
+        if trace_enabled() {
+            eprintln!(
+                "trace retransmit space={space} path={} pn={} age_ms={} frames={}",
+                packet.path,
+                packet.pn,
+                now.saturating_duration_since(packet.sent_at).as_millis(),
+                packet.frames.len()
+            );
+        }
         self.emit(packet.space, packet.path, packet.frames, now, out)?;
         Ok(true)
     }
@@ -1640,6 +1695,9 @@ impl Engine {
                         stream.recv_start = 0;
                         stream.recv_map.clear();
                     }
+                    if trace_enabled() {
+                        eprintln!("trace frame reset_stream id={id}");
+                    }
                 }
                 0x05 => {
                     let Some(id) = get_varint(payload, &mut at) else {
@@ -1653,6 +1711,9 @@ impl Engine {
                         stream.fin_queued = false;
                     }
                     self.send_ready.remove(&id);
+                    if trace_enabled() {
+                        eprintln!("trace frame stop_sending id={id}");
+                    }
                 }
                 0x06 => {
                     if space == EARLY {
@@ -1707,6 +1768,12 @@ impl Engine {
                 }
                 0x10 => {
                     if let Some(value) = get_varint(payload, &mut at) {
+                        if trace_enabled() {
+                            eprintln!(
+                                "trace frame max_data value={value} old={} sent={}",
+                                self.peer_max_data, self.sent_data
+                            );
+                        }
                         self.peer_max_data = self.peer_max_data.max(value);
                     }
                 }
@@ -1717,6 +1784,9 @@ impl Engine {
                     let Some(value) = get_varint(payload, &mut at) else {
                         break;
                     };
+                    if trace_enabled() {
+                        eprintln!("trace frame max_stream_data id={id} value={value}");
+                    }
                     if let Some(stream) = self.streams.get_mut(&id) {
                         stream.send_limit = stream.send_limit.max(value);
                     }
@@ -1987,6 +2057,13 @@ impl Engine {
             self.streams.insert(id, stream);
             self.new_streams.push(id);
             self.local_received += end;
+            if trace_enabled() {
+                eprintln!(
+                    "trace new_stream id={id} off={offset} len={} fin={fin} end={end} send_limit={}",
+                    data.len(),
+                    self.peer_bidi_local
+                );
+            }
             return Ok(());
         }
         let added;
@@ -2415,4 +2492,9 @@ pub(super) fn destination_cid(datagram: &[u8]) -> Option<&[u8]> {
         return datagram.get(6..6 + len);
     }
     datagram.get(1..1 + CID_LEN)
+}
+
+pub(super) fn trace_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FERROX_SLIPSTREAM_TRACE").is_some())
 }
