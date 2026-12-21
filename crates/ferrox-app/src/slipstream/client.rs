@@ -467,11 +467,11 @@ impl SlipstreamClient {
             let sent = self.emit(false)?;
             if len >= PIPELINE_MIN_RESPONSE {
                 self.pending_polls += self.pipeline;
+                self.pipeline = 0;
             } else if len <= 64 && sent == 0 {
                 self.engine.queue_poll();
                 self.emit(true)?;
             }
-            self.pipeline = 0;
         } else if probed
             && self.empty_polls < 128
             && self
