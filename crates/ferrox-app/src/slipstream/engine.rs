@@ -889,14 +889,21 @@ impl Engine {
             }
             while out.len() < limit {
                 let max_plain = self.max_plaintext(space);
+                let ack_room = self.pending_ack_len(space, 0);
                 if self.crypto_send[space].is_empty() {
                     if self.ack_pending[space] {
                         self.emit(space, 0, Vec::new(), now, &mut out)?;
                     }
                     break;
                 }
-                let room = max_plain.saturating_sub(8);
+                let room = max_plain.saturating_sub(ack_room).saturating_sub(8);
                 if room == 0 {
+                    if ack_room > 0 {
+                        self.emit(space, 0, Vec::new(), now, &mut out)?;
+                        if out.len() < limit {
+                            continue;
+                        }
+                    }
                     break;
                 }
                 let take = room.min(self.crypto_send[space].len());
@@ -930,13 +937,23 @@ impl Engine {
             }
             while out.len() < limit {
                 let max_plain = self.max_plaintext(EARLY);
-                if max_plain <= 2 {
+                let ack_room = self.pending_ack_len(EARLY, 0);
+                let usable = max_plain.saturating_sub(ack_room);
+                if usable <= 2 {
+                    if ack_room > 0 {
+                        let before = out.len();
+                        self.emit(EARLY, 0, Vec::new(), now, &mut out)?;
+                        if out.len() == before {
+                            break;
+                        }
+                        continue;
+                    }
                     break;
                 }
                 let mut frames = Vec::new();
-                self.append_controls(0, &mut frames, max_plain, false);
+                self.append_controls(0, &mut frames, usable, false);
                 let mut data_sent = false;
-                if self.append_stream(&mut frames, max_plain) {
+                if self.append_stream(&mut frames, usable) {
                     data_sent = true;
                     self.poll_pending = false;
                 }
@@ -986,18 +1003,36 @@ impl Engine {
             if max_plain <= 2 {
                 break;
             }
+            let ack_room = self.pending_ack_len(ONE_RTT, path);
+            let usable = max_plain.saturating_sub(ack_room);
+            if usable <= 2 {
+                if ack_room == 0 {
+                    break;
+                }
+                let before = out.len();
+                self.emit(ONE_RTT, path, Vec::new(), now, &mut out)?;
+                if out.len() == before {
+                    idle += 1;
+                    if idle >= active.len() {
+                        break;
+                    }
+                } else {
+                    idle = 0;
+                }
+                continue;
+            }
             let mut frames = Vec::new();
-            self.append_controls(path, &mut frames, max_plain, true);
-            if self.send_handshake_done && frames.len() < max_plain {
+            self.append_controls(path, &mut frames, usable, true);
+            if self.send_handshake_done && frames.len() < usable {
                 frames.push(0x1e);
                 self.send_handshake_done = false;
             }
-            let mut data_sent = self.ready && self.append_crypto(ONE_RTT, &mut frames, max_plain);
+            let mut data_sent = self.ready && self.append_crypto(ONE_RTT, &mut frames, usable);
             if self.ready {
-                if self.append_stream(&mut frames, max_plain) {
+                if self.append_stream(&mut frames, usable) {
                     data_sent = true;
                     self.poll_pending = false;
-                } else if self.poll_pending && frames.len() < max_plain {
+                } else if self.poll_pending && frames.len() < usable {
                     frames.push(0x20);
                     self.poll_pending = false;
                     data_sent = true;
@@ -1058,6 +1093,28 @@ impl Engine {
 
     fn path_ack_pending(&self, path: u64) -> bool {
         self.paths.get(&path).is_some_and(|state| state.ack_pending)
+    }
+
+    fn pending_ack_len(&mut self, space: usize, path: u64) -> usize {
+        let one_rtt = space == ONE_RTT || space == EARLY;
+        let pending = if one_rtt {
+            self.path_ack_pending(path)
+        } else {
+            self.ack_pending[space]
+        };
+        if !pending {
+            return 0;
+        }
+        self.ack_scratch.clear();
+        let multipath = space == ONE_RTT && self.multipath;
+        if one_rtt {
+            if let Some(state) = self.paths.get(&path) {
+                put_ack(&mut self.ack_scratch, &state.ack_seen, multipath, path);
+            }
+        } else {
+            put_ack(&mut self.ack_scratch, &self.ack_seen[space], false, 0);
+        }
+        self.ack_scratch.len()
     }
 
     fn append_controls(
@@ -1427,6 +1484,14 @@ impl Engine {
         }) else {
             return Ok(false);
         };
+        let (packet_space, packet_path, frames_len) = {
+            let packet = &self.sent[index];
+            (packet.space, packet.path, packet.frames.len())
+        };
+        let ack_room = self.pending_ack_len(packet_space, packet_path);
+        if frames_len + ack_room > max_plain {
+            return Ok(false);
+        }
         let packet = self.sent.remove(index);
         self.inflight = self.inflight.saturating_sub(packet.size as u64);
         self.congestion.on_loss();
@@ -1802,8 +1867,11 @@ impl Engine {
                 0x14 | 0x16 => {
                     let _ = get_varint(payload, &mut at);
                 }
-                0x15 | 0x17 => {
+                0x15 => {
                     let _ = get_varint(payload, &mut at);
+                    let _ = get_varint(payload, &mut at);
+                }
+                0x17 => {
                     let _ = get_varint(payload, &mut at);
                 }
                 0x18 => {
