@@ -642,7 +642,7 @@ mod tests {
         let http = &outbound["streamSettings"]["httpSettings"];
         assert_eq!(http["method"], "POST");
         assert_eq!(http["headers"]["X-Test"], "yes");
-        assert_eq!(http["headers"]["X-List"], "one");
+        assert_eq!(http["headers"]["X-List"], serde_json::json!(["one", "two"]));
     }
 
     #[test]
