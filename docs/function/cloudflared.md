@@ -21,7 +21,7 @@ graph TD
     H --> B
 ```
 
-## Measured
+## Counts
 
 <!-- counts:begin -->
 | key | value | checked by |
@@ -32,9 +32,32 @@ graph TD
 | nanoseconds-per-connect | UNBLESSED | .github/workflows/bench.yml |
 <!-- counts:end -->
 
+4 still `UNBLESSED` pending CI pricing.
+
+## Why we're a superset
+
+Ledger row `cloudflared` (protocol, implemented, matrix row 162): an Argo tunnel inbound with QUIC and HTTP/2 edge transports, Cap'n Proto control and config streams, remote ingress with access and IP-rule verdicts, HTTP/1.1 and HTTP/2 origins, WebSocket special services, datagram v2/v3, an ICMP bridge, pooled direct Unix origins, and OIDC JWKS verification.
+
+## Security, stability and explainability improvements
+
+- Counts above are the stability gate: every quantity measured here is named in the table, and unmeasured quantities stay `UNBLESSED` instead of being quoted.
+- The active-flow limiter is shared by TCP streams and UDP sessions, and a limit of zero means unlimited in the reference's spelling.
+- Access-required requests verify the signed Access JWT against the issuer JWKS before service dispatch; a missing or invalid assertion gets the reference's 403.
+- Direct Unix and Unix-TLS origins reuse idle HTTP/1.1 and HTTP/2 connections, and the pool is cleared when a config applies.
+
+## Post-quantum (and when RSA is solved)
+
+The edge handshake is TLS 1.3: P-256 by default, with `post_quantum` selecting the hybrid X25519MLKEM768 group. Certificates on both the edge and origin sides still fall to Shor when RSA or ECDSA signatures are used, so recorded handshakes must be treated as forgeable by a future quantum adversary; AEAD session keys lose only the Grover half. Migration is a hybrid ML-KEM key exchange in the TLS layer, which the edge already offers behind `post_quantum`; the origin side follows the system TLS defaults.
+
+## Are we faster than pinned projects?
+
+Not yet priced against a pinned comparator in CI; the counts above are the gate, and unmeasured cells stay `UNBLESSED`.
+
 ## What was removed
 
-No CI count has been retired or measured for cloudflared yet, so the count and time rows stay `UNBLESSED`. The implementation keeps the reference's wire behavior and spelling: same protocol selection and fallback, same Cap'n Proto and datagram layouts, same ingress and origin-request defaults, same SOCKS and access verdicts, and one shared flow limiter instead of a separate one per transport. HTTP/1.1 and HTTP/2 origin response trailers are relayed on HTTP/2 edge streams. Direct Unix origins pool idle connections rather than opening a fresh transport per request; the pool is cleared on a successful config apply. ICMP bridging and OIDC signature verification carry no relaxed reference path.
+No CI count has been retired or measured for cloudflared yet, so the count and time rows stay `UNBLESSED`. There was no earlier cloudflared path in this tree, so this is a rewrite against the pinned `sing-cloudflared` rather than a port; upstream code and tests are not copied. The implementation keeps the reference's wire behavior and spelling: same protocol selection and fallback, same Cap'n Proto and datagram layouts, same ingress and origin-request defaults, same SOCKS and access verdicts, and one shared flow limiter instead of a separate one per transport. HTTP/1.1 and HTTP/2 origin response trailers are relayed on HTTP/2 edge streams. Direct Unix origins pool idle connections rather than opening a fresh transport per request; the pool is cleared on a successful config apply. ICMP bridging and OIDC signature verification carry no relaxed reference path.
+
+What was not removed: edge, origin, and tunnel payloads are still copied through relay buffers, control and connect streams still allocate Cap'n Proto messages, and the QUIC and HTTP/2 edge paths each carry their own framing code. The reference's `control_dialer` and `tunnel_dialer` overrides are not carried; edge discovery and edge dials use the system path. V3 UDP sessions are kept per edge connection rather than in one service-wide manager, so a `requestID` does not migrate between edge connections.
 
 ## Time
 

@@ -148,7 +148,7 @@ pub(crate) struct OriginRequest {
     pub(crate) disable_chunked_encoding: bool,
     pub(crate) bastion_mode: bool,
     pub(crate) proxy_address: String,
-    pub(crate) proxy_port: u16,
+    pub(crate) proxy_port: u32,
     pub(crate) proxy_type: String,
     pub(crate) ip_rules: Vec<IpRule>,
     pub(crate) http2_origin: bool,
@@ -649,7 +649,7 @@ fn merge_origin(mut base: OriginRequest, raw: Option<&Json>) -> OriginRequest {
         base.proxy_address = value;
     }
     if let Some(value) = raw.get("proxyPort").and_then(Json::as_u32) {
-        base.proxy_port = value as u16;
+        base.proxy_port = value;
     }
     if let Some(value) = text_field(raw, "proxyType") {
         base.proxy_type = value;
@@ -662,7 +662,7 @@ fn merge_origin(mut base: OriginRequest, raw: Option<&Json>) -> OriginRequest {
     if let Some(value) = raw.get("http2Origin").and_then(Json::as_bool) {
         base.http2_origin = value;
     }
-    if let Some(access) = raw.get("access") {
+    if let Some(access @ Json::Obj(_)) = raw.get("access") {
         base.access = AccessConfig {
             required: access
                 .get("required")
@@ -794,16 +794,25 @@ impl ParsedUrl {
             let close = stripped.find(']')?;
             let host = stripped[..close].to_owned();
             let tail = &stripped[close + 1..];
-            let port = tail
-                .strip_prefix(':')
-                .filter(|value| !value.is_empty())
-                .and_then(|value| value.parse::<u16>().ok());
+            let port = if tail.is_empty() {
+                None
+            } else if let Some(value) = tail.strip_prefix(':') {
+                if value.is_empty() {
+                    None
+                } else {
+                    Some(value.parse::<u16>().ok()?)
+                }
+            } else {
+                return None;
+            };
             (host, port)
         } else if let Some((host, port)) = host_port.rsplit_once(':') {
             if host.contains(':') {
                 (host_port.to_owned(), None)
+            } else if port.is_empty() {
+                (host.to_owned(), None)
             } else {
-                (host.to_owned(), port.parse::<u16>().ok())
+                (host.to_owned(), Some(port.parse::<u16>().ok()?))
             }
         } else {
             (host_port.to_owned(), None)
@@ -1442,6 +1451,20 @@ impl RequestMeta {
     }
 }
 
+fn parse_content_length(meta: &RequestMeta) -> Result<Option<i64>, String> {
+    let Some(value) = meta.header("content-length") else {
+        return Ok(None);
+    };
+    if value.is_empty() {
+        return Ok(None);
+    }
+    value
+        .trim()
+        .parse::<i64>()
+        .map(Some)
+        .map_err(|_| "parse content-length".to_owned())
+}
+
 fn canonical_header_name(name: &str) -> String {
     if name.is_empty()
         || !name.bytes().all(|byte| {
@@ -1505,6 +1528,7 @@ struct H2EdgeService {
     out: Outbound,
     conn_index: u8,
     halted: Arc<AtomicBool>,
+    registered: Arc<AtomicBool>,
     label: String,
 }
 
@@ -1526,12 +1550,20 @@ impl H2Service for H2EdgeService {
             let state = Arc::clone(&self.state);
             let config = self.config.clone();
             let halted = Arc::clone(&self.halted);
+            let registered = Arc::clone(&self.registered);
             let label = self.label.clone();
             let conn_index = self.conn_index;
             let conn = Arc::clone(conn);
             std::thread::spawn(move || {
                 let io = H2TunnelIo { reader, out };
-                if let Err(error) = run_tunnel_rpc(io, &config, state, conn_index, &halted) {
+                if let Err(error) = run_tunnel_rpc(
+                    io,
+                    &config,
+                    state,
+                    conn_index,
+                    &halted,
+                    registered.as_ref(),
+                ) {
                     eprintln!("cloudflared inbound in {label}: control stream: {error}");
                 }
                 conn.reset(sid);
@@ -2246,6 +2278,7 @@ fn serve_quic_connection(
     conn_index: u8,
     halted: &Arc<AtomicBool>,
     label: &str,
+    registered: &Arc<AtomicBool>,
 ) -> Result<(), String> {
     let (socket, peer, local) =
         crate::quic::udp_to_server_with(&edge.address.ip().to_string(), edge.address.port(), None)
@@ -2311,7 +2344,14 @@ fn serve_quic_connection(
         })
         .map_err(|error| format!("start QUIC driver: {error}"))?;
     let control = QuicTunnelIo::new(Arc::clone(&edge_conn), 0, Arc::clone(halted));
-    let result = run_tunnel_rpc(control, config, Arc::clone(state), conn_index, halted);
+    let result = run_tunnel_rpc(
+        control,
+        config,
+        Arc::clone(state),
+        conn_index,
+        halted,
+        registered.as_ref(),
+    );
     edge_conn.shutdown();
     let _ = driver.join();
     result
@@ -2631,6 +2671,14 @@ fn handle_quic_request(
         io.finish();
         return;
     };
+    let parsed_content_length = match parse_content_length(&meta) {
+        Ok(length) => length,
+        Err(_) => {
+            let _ = write_connect_response(&mut io, Some("parse content-length"), None, &[]);
+            io.finish();
+            return;
+        }
+    };
     if access_denied(&meta, &service.origin_request.access, &out, &state) {
         let _ = write_connect_response(&mut io, None, Some(403), &[]);
         io.finish();
@@ -2759,6 +2807,7 @@ fn handle_quic_request(
         out,
         &state,
         is_websocket_request,
+        parsed_content_length,
     );
 }
 
@@ -3075,6 +3124,7 @@ fn handle_quic_http_origin(
     out: Outbound,
     state: &RuntimeState,
     is_websocket_request: bool,
+    parsed_content_length: Option<i64>,
 ) {
     let origin = service.origin_request.clone();
     let mut host = meta.host.clone();
@@ -3092,19 +3142,13 @@ fn handle_quic_http_origin(
     let request_chunked = meta
         .header("transfer-encoding")
         .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
-    let parsed_content_length = match content_length.as_deref() {
-        Some(value) if !value.is_empty() => match value.trim().parse::<u64>() {
-            Ok(length) => Some(length),
-            Err(_) => {
-                let _ = write_connect_response(&mut io, Some("parse content-length"), None, &[]);
-                io.finish();
-                return;
-            }
-        },
-        _ => None,
-    };
     let has_body = !is_websocket_request
-        && (parsed_content_length.is_some_and(|length| length > 0) || request_chunked);
+        && (parsed_content_length.is_some_and(|length| length != 0) || request_chunked);
+    let header_content_length = if is_websocket_request {
+        Some(0)
+    } else {
+        parsed_content_length
+    };
     if !origin.http_host_header.is_empty() {
         headers.push(("X-Forwarded-Host".to_owned(), host.clone()));
         host = origin.http_host_header.clone();
@@ -3120,6 +3164,7 @@ fn handle_quic_http_origin(
             || lower == "upgrade"
             || lower == H2_HEADER_UPGRADE
             || lower == H2_HEADER_TCP_SRC
+            || (!origin.http_host_header.is_empty() && lower == "x-forwarded-host")
         {
             continue;
         }
@@ -3139,8 +3184,8 @@ fn handle_quic_http_origin(
         headers.push(("User-Agent".to_owned(), String::new()));
     }
     if has_body {
-        if let Some(length) = content_length.as_deref() {
-            if length.trim() != "0" {
+        if parsed_content_length.is_some_and(|length| length > 0) {
+            if let Some(length) = content_length.as_deref() {
                 headers.push(("Content-Length".to_owned(), length.to_owned()));
             }
         } else if origin.disable_chunked_encoding {
@@ -3148,6 +3193,8 @@ fn handle_quic_http_origin(
         } else {
             headers.push(("Transfer-Encoding".to_owned(), "chunked".to_owned()));
         }
+    } else if header_content_length == Some(0) {
+        headers.push(("Content-Length".to_owned(), "0".to_owned()));
     }
     let key = RuntimeState::origin_key(&service, &meta);
     let want_h2 = origin.http2_origin && !is_websocket_request;
@@ -3217,7 +3264,10 @@ fn handle_quic_http_origin(
         return;
     }
     if has_body {
-        let sent_ok = if let Some(length) = parsed_content_length.filter(|&length| length > 0) {
+        let sent_ok = if let Some(length) = parsed_content_length
+            .filter(|&length| length > 0)
+            .and_then(|length| u64::try_from(length).ok())
+        {
             copy_length_body_with(&mut io, length, |data| {
                 origin_io.writer.write_all(data).is_ok()
             })
@@ -3285,6 +3335,7 @@ fn handle_quic_http_origin(
             return;
         }
     };
+    let response_headers = quic_response_headers(&response_headers);
     if is_websocket_request && status == 101 {
         if !write_connect_response(&mut io, None, Some(status), &response_headers) {
             io.close_stream();
@@ -3482,6 +3533,7 @@ fn run_tunnel_rpc<T: Read + Write>(
     state: Arc<RuntimeState>,
     conn_index: u8,
     halted: &AtomicBool,
+    registered: &AtomicBool,
 ) -> Result<(), String> {
     use ferrox_core::cloudflared as wire;
     io.write_all(&wire::encode_bootstrap(0))
@@ -3541,6 +3593,7 @@ fn run_tunnel_rpc<T: Read + Write>(
                                 "cloudflared only supports remote-managed tunnels".to_owned()
                             );
                         }
+                        registered.store(true, Ordering::Relaxed);
                         if let Ok(mut connected) = state.connected.lock()
                             && !connected.contains(&conn_index)
                         {
@@ -4265,6 +4318,24 @@ fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a s
         .map(|(_, value)| value.as_str())
 }
 
+fn quic_response_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
+    let chunked = header_value(headers, "transfer-encoding")
+        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
+    headers
+        .iter()
+        .filter_map(|(name, value)| {
+            let lower = name.to_ascii_lowercase();
+            if lower == "transfer-encoding"
+                || (chunked && lower == "content-length")
+                || (lower == "connection" && value.to_ascii_lowercase().contains("close"))
+            {
+                return None;
+            }
+            Some((name.clone(), value.clone()))
+        })
+        .collect()
+}
+
 fn copy_chunked_body(reader: &mut dyn Read, out: &H2StreamOut) -> bool {
     copy_chunked_body_with(reader, |data| h2_write_all(out, data))
 }
@@ -4468,7 +4539,7 @@ fn request_has_body(meta: &RequestMeta, end_stream: bool) -> bool {
         return false;
     }
     if let Some(length) = meta.header("content-length") {
-        return length.trim().parse::<u64>().is_ok_and(|length| length > 0);
+        return length.trim().parse::<i64>().is_ok_and(|length| length != 0);
     }
     meta.header("transfer-encoding")
         .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"))
@@ -4506,11 +4577,14 @@ fn handle_http_origin_h2(
         path.push_str(query);
     }
     let mut headers: Vec<(String, String)> = Vec::new();
-    let mut content_length = meta.header("content-length").map(str::to_owned);
-    let request_chunked = meta
-        .header("transfer-encoding")
-        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
+    let content_length = meta.header("content-length").map(str::to_owned);
+    let parsed_content_length = parse_content_length(&meta).ok().flatten();
     let has_body = request_has_body(&meta, end_stream) && !is_websocket_request;
+    let header_content_length = if is_websocket_request {
+        Some(0)
+    } else {
+        parsed_content_length
+    };
     if !origin.http_host_header.is_empty() {
         headers.push(("X-Forwarded-Host".to_owned(), host.clone()));
         host = origin.http_host_header.clone();
@@ -4526,6 +4600,7 @@ fn handle_http_origin_h2(
             || lower == "upgrade"
             || lower == H2_HEADER_UPGRADE
             || lower == H2_HEADER_TCP_SRC
+            || (!origin.http_host_header.is_empty() && lower == "x-forwarded-host")
         {
             continue;
         }
@@ -4535,7 +4610,6 @@ fn handle_http_origin_h2(
         headers.push(("Connection".to_owned(), "Upgrade".to_owned()));
         headers.push(("Upgrade".to_owned(), "websocket".to_owned()));
         headers.push(("Sec-Websocket-Version".to_owned(), "13".to_owned()));
-        content_length = Some("0".to_owned());
     } else {
         headers.push(("Connection".to_owned(), "keep-alive".to_owned()));
     }
@@ -4546,8 +4620,8 @@ fn handle_http_origin_h2(
         headers.push(("User-Agent".to_owned(), String::new()));
     }
     if has_body {
-        if let Some(length) = content_length.as_deref() {
-            if length.trim() != "0" {
+        if parsed_content_length.is_some_and(|length| length > 0) {
+            if let Some(length) = content_length.as_deref() {
                 headers.push(("Content-Length".to_owned(), length.to_owned()));
             }
         } else if origin.disable_chunked_encoding {
@@ -4555,12 +4629,7 @@ fn handle_http_origin_h2(
         } else {
             headers.push(("Transfer-Encoding".to_owned(), "chunked".to_owned()));
         }
-    }
-    if !has_body
-        && content_length
-            .as_deref()
-            .is_some_and(|length| length.trim() == "0")
-    {
+    } else if header_content_length == Some(0) {
         headers.push(("Content-Length".to_owned(), "0".to_owned()));
     }
     let key = RuntimeState::origin_key(&service, &meta);
@@ -4638,26 +4707,24 @@ fn handle_http_origin_h2(
     }
     let mut h2_read = h2_reader;
     if has_body {
-        let sent_ok = if let Some(length) = content_length
-            .as_deref()
-            .and_then(|value| value.trim().parse::<u64>().ok())
+        let sent_ok = if let Some(length) = parsed_content_length
             .filter(|&length| length > 0)
+            .and_then(|length| u64::try_from(length).ok())
         {
-            let mut remaining = length;
+            copy_length_body_with(&mut h2_read, length, |data| {
+                origin_io.writer.write_all(data).is_ok()
+            })
+        } else if origin.disable_chunked_encoding {
             let mut buf = vec![0u8; 16 * 1024];
             let mut ok = true;
-            while remaining > 0 {
-                let want = usize::try_from(remaining)
-                    .unwrap_or(usize::MAX)
-                    .min(buf.len());
-                match h2_read.read(&mut buf[..want]) {
+            loop {
+                match h2_read.read(&mut buf) {
                     Ok(0) => break,
                     Ok(read) => {
                         if origin_io.writer.write_all(&buf[..read]).is_err() {
                             ok = false;
                             break;
                         }
-                        remaining -= read as u64;
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(_) => {
@@ -4667,7 +4734,7 @@ fn handle_http_origin_h2(
                 }
             }
             ok
-        } else if request_chunked || !origin.disable_chunked_encoding {
+        } else {
             let mut buf = vec![0u8; 16 * 1024];
             let mut ok = true;
             loop {
@@ -4696,8 +4763,6 @@ fn handle_http_origin_h2(
                 }
             }
             ok
-        } else {
-            true
         };
         if !sent_ok {
             h2_respond_error(conn, sid, false);
@@ -5378,6 +5443,7 @@ fn supervise_connection(supervisor: ConnectionSupervisor) {
         let edge = &edges[cursor % edges.len()];
         let mut current_config = config.clone();
         current_config.datagram_version = features.snapshot();
+        let registered = Arc::new(AtomicBool::new(false));
         let result = if use_quic {
             let result = serve_quic_connection(
                 edge,
@@ -5387,7 +5453,11 @@ fn supervise_connection(supervisor: ConnectionSupervisor) {
                 conn_index,
                 &halted,
                 &label,
+                &registered,
             );
+            if registered.load(Ordering::Relaxed) {
+                consecutive_failures = 0;
+            }
             if result.is_ok() {
                 result
             } else if has_fallback {
@@ -5397,7 +5467,8 @@ fn supervise_connection(supervisor: ConnectionSupervisor) {
                     eprintln!(
                         "cloudflared inbound in {label}: switching connection {conn_index} to HTTP/2"
                     );
-                    serve_h2_connection(
+                    let h2_registered = Arc::new(AtomicBool::new(false));
+                    let result = serve_h2_connection(
                         edge,
                         &current_config,
                         &state,
@@ -5405,7 +5476,12 @@ fn supervise_connection(supervisor: ConnectionSupervisor) {
                         conn_index,
                         &halted,
                         &label,
-                    )
+                        &h2_registered,
+                    );
+                    if h2_registered.load(Ordering::Relaxed) {
+                        consecutive_failures = 0;
+                    }
+                    result
                 } else {
                     result
                 }
@@ -5413,7 +5489,7 @@ fn supervise_connection(supervisor: ConnectionSupervisor) {
                 result
             }
         } else {
-            serve_h2_connection(
+            let result = serve_h2_connection(
                 edge,
                 &current_config,
                 &state,
@@ -5421,7 +5497,12 @@ fn supervise_connection(supervisor: ConnectionSupervisor) {
                 conn_index,
                 &halted,
                 &label,
-            )
+                &registered,
+            );
+            if registered.load(Ordering::Relaxed) {
+                consecutive_failures = 0;
+            }
+            result
         };
         if result.is_ok() {
             consecutive_failures = 0;
@@ -5448,6 +5529,7 @@ fn supervise_connection(supervisor: ConnectionSupervisor) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_h2_connection(
     edge: &EdgeAddr,
     config: &InboundConfig,
@@ -5456,6 +5538,7 @@ fn serve_h2_connection(
     conn_index: u8,
     halted: &Arc<AtomicBool>,
     label: &str,
+    registered: &Arc<AtomicBool>,
 ) -> Result<(), String> {
     let deadline = Instant::now() + DEFAULT_EDGE_CONNECT_TIMEOUT;
     let curves: std::sync::Arc<[u16]> = if config.post_quantum {
@@ -5501,6 +5584,7 @@ fn serve_h2_connection(
         out: out.clone(),
         conn_index,
         halted: Arc::clone(halted),
+        registered: Arc::clone(registered),
         label: label.to_owned(),
     };
     let opened = Arc::new(AtomicBool::new(false));
