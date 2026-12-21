@@ -52411,6 +52411,27 @@ fn find_soar_outbound(root: &Json) -> Result<Option<crate::soar::SoarOut>, Strin
     }))
 }
 
+fn slipstream_encoding(
+    settings: &Json,
+    tcp_batch: bool,
+) -> Result<crate::slipstream::Encoding, String> {
+    match slipstream_setting(
+        settings,
+        &["encoding", "dnsEncoding", "dns-encoding", "qnameEncoding"],
+    ) {
+        Some(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "base32" => Ok(crate::slipstream::Encoding::Base32),
+            "base64ci" | "base64-ci" | "base64" => Ok(crate::slipstream::Encoding::Base64Ci),
+            "cobs255" | "cobs-255" | "cobs" | "raw" => Ok(crate::slipstream::Encoding::Cobs255),
+            _ => Err(format!(
+                "slipstream outbound encoding `{value}` is not base32, base64ci, or cobs255"
+            )),
+        },
+        None if tcp_batch => Ok(crate::slipstream::Encoding::Cobs255),
+        None => Ok(crate::slipstream::Encoding::Base32),
+    }
+}
+
 fn slipstream_outbound_options(
     settings: &Json,
 ) -> Result<crate::slipstream::SlipstreamOptions, String> {
@@ -52497,28 +52518,7 @@ fn slipstream_outbound_options(
         ],
     )?
     .unwrap_or(false);
-    let encoding = match slipstream_setting(
-        settings,
-        &["encoding", "dnsEncoding", "dns-encoding", "qnameEncoding"],
-    ) {
-        Some(value) => match value.trim().to_ascii_lowercase().as_str() {
-            "base32" => crate::slipstream::Encoding::Base32,
-            "base64ci" | "base64-ci" | "base64" => crate::slipstream::Encoding::Base64Ci,
-            "cobs255" | "cobs-255" | "cobs" | "raw" => crate::slipstream::Encoding::Cobs255,
-            _ => {
-                return Err(format!(
-                    "slipstream outbound encoding `{value}` is not base32, base64ci, or cobs255"
-                ));
-            }
-        },
-        None => {
-            if tcp_batch {
-                crate::slipstream::Encoding::Cobs255
-            } else {
-                crate::slipstream::Encoding::Base32
-            }
-        }
-    };
+    let encoding = slipstream_encoding(settings, tcp_batch)?;
     Ok(crate::slipstream::SlipstreamOptions {
         congestion,
         multipath,

@@ -438,14 +438,13 @@ impl SlipstreamServer {
         };
         let tc_key = dedup_key(&query.payload, query.batch, query.tcp_batch, false);
         let mut forced_tc = None;
-        if is_tcp && query.tcp_batch {
-            if let Some((index, path, at)) = self.recent_tc.remove(&tc_key) {
-                if now.saturating_duration_since(at) < RECENT_TC_TTL
-                    && self.conns.get(index).is_some_and(Option::is_some)
-                {
-                    forced_tc = Some((index, path));
-                }
-            }
+        if is_tcp
+            && query.tcp_batch
+            && let Some((index, path, at)) = self.recent_tc.remove(&tc_key)
+            && now.saturating_duration_since(at) < RECENT_TC_TTL
+            && self.conns.get(index).is_some_and(Option::is_some)
+        {
+            forced_tc = Some((index, path));
         }
         let index = match forced_tc {
             Some((index, _)) => index,

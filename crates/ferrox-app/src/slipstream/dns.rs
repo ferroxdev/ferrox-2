@@ -707,10 +707,10 @@ pub(super) fn parse_query_zones<'a>(message: &'a [u8], zones: &[Zone]) -> Option
         512
     };
     let first = sub_labels[0].first().copied().unwrap_or(0);
-    if first == b'9' {
-        if let Some(probe) = parse_probe(sub_labels, txn, question, rd, cd) {
-            return Some(Incoming::Probe(probe));
-        }
+    if first == b'9'
+        && let Some(probe) = parse_probe(sub_labels, txn, question, rd, cd)
+    {
+        return Some(Incoming::Probe(probe));
     }
     let (decoded, batch, tcp_batch) = match first {
         COBS255_TCP_BATCH_PREFIX => {
