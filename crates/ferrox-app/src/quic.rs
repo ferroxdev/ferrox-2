@@ -6268,6 +6268,10 @@ impl QuicStream {
                         data = &data[n..];
                     }
                     Err(quiche::Error::Done) if conn.is_closed() || conn.is_draining() => {
+                        if written > 0 {
+                            flush_egress(&mut conn, &self.sock);
+                            return Ok(written);
+                        }
                         return Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
                     }
                     Err(quiche::Error::Done) => break 'parts,

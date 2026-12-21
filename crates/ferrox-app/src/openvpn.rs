@@ -1137,6 +1137,8 @@ fn run_tunnel(
     }
 }
 
+const PENDING_PACKETS: usize = 256;
+
 fn drain_packets(
     pending: &mut VecDeque<Packet>,
     packets: &SyncSender<Packet>,
@@ -1150,8 +1152,16 @@ fn drain_packets(
                 }
             }
             Err(mpsc::TrySendError::Full(packet)) => {
-                pending.push_front(packet);
-                break;
+                if pending.len() + 1 >= PENDING_PACKETS {
+                    if packets.send(packet).is_ok()
+                        && let Some(wake) = wake
+                    {
+                        wake.post();
+                    }
+                } else {
+                    pending.push_front(packet);
+                    break;
+                }
             }
             Err(mpsc::TrySendError::Disconnected(_)) => {}
         }

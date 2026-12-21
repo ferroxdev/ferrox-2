@@ -671,15 +671,92 @@ fn write_body<S: TextSink>(fields: &[(&str, &str)], out: &mut S) {
     out.push_byte(b'}');
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EscapeKind {
+    None,
+    Sparse,
+    Dense,
+}
+
+#[inline]
+fn escape_kind(value: &str) -> EscapeKind {
+    let bytes = value.as_bytes();
+    if bytes.len() < 16 {
+        let mut escapes = 0u32;
+        for &byte in bytes {
+            if byte < 0x20 || byte == b'"' || byte == b'\\' {
+                escapes += 1;
+            }
+        }
+        return match escapes {
+            0 => EscapeKind::None,
+            1..=3 => EscapeKind::Sparse,
+            _ => EscapeKind::Dense,
+        };
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let count = first_escape_count(bytes);
+        if count >= 4 {
+            return EscapeKind::Dense;
+        }
+        if count != 0 {
+            return EscapeKind::Sparse;
+        }
+        if needs_escape_sse(bytes) {
+            EscapeKind::Sparse
+        } else {
+            EscapeKind::None
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let mut escapes = 0u32;
+        for &byte in bytes {
+            if byte < 0x20 || byte == b'"' || byte == b'\\' {
+                escapes += 1;
+            }
+        }
+        match escapes {
+            0 => EscapeKind::None,
+            1..=3 => EscapeKind::Sparse,
+            _ => EscapeKind::Dense,
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn first_escape_count(bytes: &[u8]) -> u32 {
+    let mut count = 0u32;
+    for &byte in &bytes[..16] {
+        if byte < 0x20 || byte == b'"' || byte == b'\\' {
+            count += 1;
+            if count >= 4 {
+                break;
+            }
+        }
+    }
+    count
+}
+
 /// Escapes one value into a JSON string body, without the quotes, under the same rules the app's writer uses.
 #[must_use]
 #[inline]
 pub fn escape_json(value: &str) -> String {
-    if !needs_escape(value) {
+    let kind = escape_kind(value);
+    if kind == EscapeKind::None {
         return value.to_owned();
     }
     let mut out = String::with_capacity(value.len().saturating_mul(2));
-    escape_chars(value, &mut out);
+    match kind {
+        EscapeKind::Sparse => {
+            // SAFETY: `escape_string_bytes` copies UTF-8 runs and appends only ASCII escapes.
+            escape_string_bytes(value, unsafe { out.as_mut_vec() });
+        }
+        EscapeKind::Dense => escape_chars(value, &mut out),
+        EscapeKind::None => {}
+    }
     out
 }
 
@@ -729,9 +806,87 @@ fn escaped_len(value: &str) -> Option<usize> {
     (len != bytes.len()).then_some(len)
 }
 
+#[inline]
 fn needs_escape(value: &str) -> bool {
-    value
-        .as_bytes()
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGHS: u64 = 0x8080_8080_8080_8080;
+    let bytes = value.as_bytes();
+    if bytes.len() < 8 {
+        return bytes
+            .iter()
+            .any(|&byte| byte == b'"' || byte == b'\\' || byte < 0x20);
+    }
+    let quotes = u64::from(b'"').wrapping_mul(ONES);
+    let slashes = u64::from(b'\\').wrapping_mul(ONES);
+    let controls = 0x20u64.wrapping_mul(ONES);
+    let mut at = 0usize;
+    while at + 8 <= bytes.len() {
+        let mut chunk = [0u8; 8];
+        chunk.copy_from_slice(&bytes[at..at + 8]);
+        let word = u64::from_ne_bytes(chunk);
+        let q = word ^ quotes;
+        let s = word ^ slashes;
+        let fixed = (q.wrapping_sub(ONES) & !q) | (s.wrapping_sub(ONES) & !s);
+        let control = word.wrapping_sub(controls) & !word;
+        if ((fixed | control) & HIGHS) != 0 {
+            return true;
+        }
+        at += 8;
+    }
+    bytes[at..]
+        .iter()
+        .any(|&byte| byte == b'"' || byte == b'\\' || byte < 0x20)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn needs_escape_sse(bytes: &[u8]) -> bool {
+    use core::arch::x86_64::{
+        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_min_epu8, _mm_movemask_epi8, _mm_or_si128,
+        _mm_set1_epi8,
+    };
+    let mut at = 0usize;
+    let (quote, slash, control) = unsafe {
+        (
+            _mm_set1_epi8(b'"'.cast_signed()),
+            _mm_set1_epi8(b'\\'.cast_signed()),
+            _mm_set1_epi8(0x1f),
+        )
+    };
+    let hit = |block: __m128i| unsafe {
+        let quoted = _mm_cmpeq_epi8(block, quote);
+        let slashed = _mm_cmpeq_epi8(block, slash);
+        let controlled = _mm_cmpeq_epi8(_mm_min_epu8(block, control), block);
+        _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(quoted, slashed), controlled)) != 0
+    };
+    while at + 32 <= bytes.len() {
+        // SAFETY: every load stays within `bytes`, and SSE2 is part of the x86-64 baseline.
+        let first = unsafe { _mm_loadu_si128(bytes.as_ptr().add(at).cast()) };
+        if hit(first) {
+            return true;
+        }
+        let second = unsafe { _mm_loadu_si128(bytes.as_ptr().add(at + 16).cast()) };
+        if hit(second) {
+            return true;
+        }
+        at += 32;
+    }
+    if at + 16 <= bytes.len() {
+        // SAFETY: the offset leaves a full 16-byte block inside `bytes`.
+        let block = unsafe { _mm_loadu_si128(bytes.as_ptr().add(at).cast()) };
+        if hit(block) {
+            return true;
+        }
+        if bytes.len() > at + 16 {
+            // SAFETY: the last 16-byte window stays inside `bytes` and covers the tail.
+            let tail = unsafe { _mm_loadu_si128(bytes.as_ptr().add(bytes.len() - 16).cast()) };
+            if hit(tail) {
+                return true;
+            }
+        }
+        return false;
+    }
+    bytes[at..]
         .iter()
         .any(|&byte| byte == b'"' || byte == b'\\' || byte < 0x20)
 }
@@ -739,17 +894,28 @@ fn needs_escape(value: &str) -> bool {
 /// The escaped value written into an output that is already building JSON.
 #[inline]
 pub fn escape_json_into(value: &str, out: &mut String) {
-    if !needs_escape(value) {
-        out.push_str(value);
-        return;
+    match escape_kind(value) {
+        EscapeKind::None => out.push_str(value),
+        EscapeKind::Sparse => {
+            out.reserve(
+                value
+                    .len()
+                    .checked_next_power_of_two()
+                    .unwrap_or(value.len()),
+            );
+            // SAFETY: `escape_string_bytes` copies UTF-8 runs and appends only ASCII escapes.
+            escape_string_bytes(value, unsafe { out.as_mut_vec() });
+        }
+        EscapeKind::Dense => {
+            out.reserve(
+                value
+                    .len()
+                    .checked_next_power_of_two()
+                    .unwrap_or(value.len()),
+            );
+            escape_chars(value, out);
+        }
     }
-    out.reserve(
-        value
-            .len()
-            .checked_next_power_of_two()
-            .unwrap_or(value.len()),
-    );
-    escape_chars(value, out);
 }
 
 trait TextSink {
@@ -790,6 +956,138 @@ fn escape_into<S: TextSink>(value: &str, out: &mut S) {
     escape_chars(value, out);
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn next_escape(bytes: &[u8], mut at: usize) -> Option<usize> {
+    use core::arch::x86_64::{
+        _mm_cmpeq_epi8, _mm_loadu_si128, _mm_min_epu8, _mm_movemask_epi8, _mm_or_si128,
+        _mm_set1_epi8,
+    };
+    let (quote, slash, control) = unsafe {
+        (
+            _mm_set1_epi8(b'"'.cast_signed()),
+            _mm_set1_epi8(b'\\'.cast_signed()),
+            _mm_set1_epi8(0x1f),
+        )
+    };
+    while at + 16 <= bytes.len() {
+        // SAFETY: every load stays within `bytes`, and SSE2 is part of the x86-64 baseline.
+        let block = unsafe { _mm_loadu_si128(bytes.as_ptr().add(at).cast()) };
+        let matched = unsafe {
+            let quoted = _mm_cmpeq_epi8(block, quote);
+            let slashed = _mm_cmpeq_epi8(block, slash);
+            let controlled = _mm_cmpeq_epi8(_mm_min_epu8(block, control), block);
+            _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(quoted, slashed), controlled))
+        };
+        if matched != 0 {
+            return Some(at + matched.trailing_zeros() as usize);
+        }
+        at += 16;
+    }
+    bytes[at..]
+        .iter()
+        .position(|&byte| byte < 0x20 || byte == b'"' || byte == b'\\')
+        .map(|offset| at + offset)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn next_escape(bytes: &[u8], at: usize) -> Option<usize> {
+    bytes[at..]
+        .iter()
+        .position(|&byte| byte < 0x20 || byte == b'"' || byte == b'\\')
+        .map(|offset| at + offset)
+}
+
+fn escape_string_bytes(value: &str, out: &mut Vec<u8>) {
+    let bytes = value.as_bytes();
+    let base = out.len();
+    let mut dst = out.as_mut_ptr();
+    let mut available = out.capacity() - base;
+    let mut written = 0usize;
+    let mut start = 0usize;
+    let mut at = 0usize;
+    while let Some(hit) = next_escape(bytes, at) {
+        let byte = bytes[hit];
+        let width = if byte < 0x20 && byte != b'\n' && byte != b'\r' && byte != b'\t' {
+            6usize
+        } else {
+            2usize
+        };
+        let run = hit - start;
+        let mut needed = written + run + width;
+        if run != 0 && run <= 16 && needed < written + 16 {
+            needed = written + 16;
+        }
+        if needed > available {
+            // SAFETY: bytes in `base..base + written` were written above.
+            unsafe { out.set_len(base + written) };
+            out.reserve(needed - written);
+            dst = out.as_mut_ptr();
+            available = out.capacity() - base;
+        }
+        // SAFETY: capacity covers `written + run + width`, and the source bytes are valid.
+        unsafe {
+            if run != 0 {
+                let place = dst.add(base + written);
+                let src = bytes.as_ptr().add(start);
+                if run <= 16 && start + 16 <= bytes.len() {
+                    let block = std::ptr::read_unaligned(src.cast::<[u8; 16]>());
+                    std::ptr::write_unaligned(place.cast::<[u8; 16]>(), block);
+                } else {
+                    std::ptr::copy_nonoverlapping(src, place, run);
+                }
+                written += run;
+            }
+            let escape = dst.add(base + written);
+            match byte {
+                b'"' | b'\\' => {
+                    *escape = b'\\';
+                    *escape.add(1) = byte;
+                }
+                b'\n' => {
+                    *escape = b'\\';
+                    *escape.add(1) = b'n';
+                }
+                b'\r' => {
+                    *escape = b'\\';
+                    *escape.add(1) = b'r';
+                }
+                b'\t' => {
+                    *escape = b'\\';
+                    *escape.add(1) = b't';
+                }
+                0..=0x1f => {
+                    std::ptr::write_unaligned(escape.cast::<[u8; 4]>(), *b"\\u00");
+                    let hex = b"0123456789abcdef";
+                    let pair = [hex[usize::from(byte >> 4)], hex[usize::from(byte & 0x0f)]];
+                    std::ptr::write_unaligned(escape.add(4).cast::<[u8; 2]>(), pair);
+                }
+                _ => {}
+            }
+            written += width;
+        }
+        start = hit + 1;
+        at = start;
+    }
+    let run = bytes.len() - start;
+    let needed = written + run;
+    if needed > available {
+        // SAFETY: bytes in `base..base + written` were written above.
+        unsafe { out.set_len(base + written) };
+        out.reserve(run);
+        dst = out.as_mut_ptr();
+    }
+    // SAFETY: capacity covers `written + run`, and the source bytes are valid.
+    unsafe {
+        if run != 0 {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr().add(start), dst.add(base + written), run);
+            written += run;
+        }
+        out.set_len(base + written);
+    }
+}
+
+#[inline]
 fn escape_chars<S: TextSink>(value: &str, out: &mut S) {
     let bytes = value.as_bytes();
     let mut start = 0usize;

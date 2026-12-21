@@ -220,7 +220,7 @@ impl H3Reader {
         let expect_request = matches!(&wire, Wire::Server(_));
         Self {
             wire,
-            buf: Vec::new(),
+            buf: Vec::with_capacity(READ_ROOM + 20),
             buf_at: 0,
             head: None,
             status: None,
@@ -668,7 +668,16 @@ impl crate::proxy::WindowRead for H3Reader {
                 if self.expired() {
                     return Err(std::io::Error::other("h3 request stalled"));
                 }
-                self.parse()?;
+                let saved_at = self.buf_at;
+                let saved_left = self.frame_left;
+                if let Err(error) = self.parse() {
+                    self.buf_at = saved_at;
+                    self.frame_left = saved_left;
+                    if parts == 0 {
+                        return Err(error);
+                    }
+                    break;
+                }
                 if self.frame_left == 0 {
                     break;
                 }
@@ -1401,13 +1410,13 @@ impl Write for ClientStream {
             }
             let mut written = 0usize;
             'parts: for buf in bufs {
-                let mut data: &[u8] = buf;
-                while !data.is_empty() {
-                    match conn.stream_send(self.id, data, false) {
-                        Ok(0) => break 'parts,
-                        Ok(n) => {
+                let mut rest = bytes::Bytes::copy_from_slice(buf);
+                while !rest.is_empty() {
+                    match conn.stream_send_zc(self.id, rest.clone(), false) {
+                        Ok((0, _)) => break 'parts,
+                        Ok((n, remainder)) => {
                             written += n;
-                            data = &data[n..];
+                            rest = remainder.unwrap_or_default();
                         }
                         Err(quiche::Error::Done) if conn.is_draining() || conn.is_closed() => {
                             if written > 0 {
