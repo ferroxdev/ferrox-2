@@ -1537,6 +1537,62 @@ mod tests {
         assert_eq!(&out.lock().expect("out")[..], b"HEAD\r\n\r\nsecond");
     }
 
+    struct ReadySink {
+        result: Result<usize, std::io::ErrorKind>,
+        calls: Arc<AtomicBool>,
+    }
+
+    impl Write for ReadySink {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Ok(0)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl FrameWrite for ReadySink {
+        fn write_slices(&mut self, _parts: &[&[u8]]) -> bool {
+            false
+        }
+
+        fn write_ready(&mut self, _parts: &[&[u8]]) -> Option<std::io::Result<usize>> {
+            self.calls.store(true, Ordering::SeqCst);
+            Some(self.result.map_err(std::io::Error::from))
+        }
+    }
+
+    #[test]
+    fn a_timed_out_plain_http_offer_parks_the_lane() {
+        let calls = Arc::new(AtomicBool::new(false));
+        let sink = HttpSink::plain(
+            ReadySink {
+                result: Err(std::io::ErrorKind::WouldBlock),
+                calls: Arc::clone(&calls),
+            },
+            None,
+            Arc::new(|| {}),
+        );
+        assert!(matches!(sink.push_ready(b"payload"), Push::Parked));
+        assert!(calls.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_partial_plain_http_offer_reports_the_taken_prefix() {
+        let calls = Arc::new(AtomicBool::new(false));
+        let sink = HttpSink::plain(
+            ReadySink {
+                result: Ok(3),
+                calls: Arc::clone(&calls),
+            },
+            None,
+            Arc::new(|| {}),
+        );
+        assert!(matches!(sink.push_ready(b"payload"), Push::Took(3)));
+        assert!(calls.load(Ordering::SeqCst));
+    }
+
     #[test]
     fn upload_done_flushes_the_pending_request_head_before_closing_write() {
         let out = Arc::new(Mutex::new(Vec::new()));
