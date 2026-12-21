@@ -1,6 +1,7 @@
 //! The DNS side of the client: the QUIC engine rides queries to a resolver and answers in TXT.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -10,7 +11,7 @@ use rustls::SignatureScheme;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 
-use super::dns::{self, Zone};
+use super::dns::{self, QueryFormat, Zone};
 use super::engine::{Engine, put_varint};
 use super::{ALPN, Res, SNI, SlipstreamOptions};
 
@@ -18,6 +19,7 @@ struct Pending {
     txn: u16,
     at: Instant,
     probe: bool,
+    wire: Option<Vec<u8>>,
 }
 
 pub(crate) struct SlipstreamClient {
@@ -36,6 +38,8 @@ pub(crate) struct SlipstreamClient {
     wake: Arc<AtomicBool>,
     packet: Vec<u8>,
     query: Vec<u8>,
+    format: QueryFormat,
+    rx_scratch: Vec<u8>,
     read_wait: Option<Duration>,
 }
 
@@ -114,10 +118,17 @@ impl SlipstreamClient {
         let name = ServerName::try_from(options.server_name.as_deref().unwrap_or(SNI))
             .map_err(|error| format!("slipstream: server name: {error}"))?
             .to_owned();
+        let format = QueryFormat {
+            encoding: options.encoding,
+            batch: options.batch
+                || options.tcp_batch
+                || options.encoding == dns::Encoding::Cobs255,
+            tcp_batch: options.tcp_batch,
+        };
         let mut engine = Engine::client(
             config,
             name,
-            zone.max_packet(),
+            zone.max_packet_for(format),
             options.congestion,
             options.per_stream_destinations,
             remembered_stream_dest,
@@ -143,6 +154,8 @@ impl SlipstreamClient {
             wake: Arc::new(AtomicBool::new(false)),
             packet: vec![0u8; 4096],
             query: Vec::new(),
+            format,
+            rx_scratch: vec![0u8; 2048],
             read_wait: Some(RECV_POLL),
         };
         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
@@ -345,7 +358,7 @@ impl SlipstreamClient {
         for (path, packet) in packets {
             let txn = self.txn;
             self.txn = self.txn.wrapping_add(1);
-            dns::append_query_into(txn, &packet, &self.zone, &mut self.query)?;
+            dns::append_query_with(txn, &packet, &self.zone, self.format, &mut self.query)?;
             self.emit_query(txn, probe, now, path)?;
         }
         Ok(sent)
@@ -369,10 +382,12 @@ impl SlipstreamClient {
         self.socket
             .send_to(&self.query, self.resolvers[index])
             .map_err(io_string)?;
+        let wire = self.format.tcp_batch.then(|| self.query.clone());
         self.pending.push(Pending {
             txn,
             at: now,
             probe,
+            wire,
         });
         self.last_send = now;
         Ok(())
@@ -432,7 +447,7 @@ impl SlipstreamClient {
         let mut got = false;
         match self.socket.recv_from(&mut self.packet) {
             Ok((count, from)) if self.resolvers.contains(&from) && count >= 2 => {
-                self.handle_response(count)?;
+                self.handle_response(count, from)?;
                 got = true;
             }
             Ok(_) => {}
@@ -447,7 +462,7 @@ impl SlipstreamClient {
         Ok(got)
     }
 
-    fn handle_response(&mut self, count: usize) -> Res<()> {
+    fn handle_response(&mut self, mut count: usize, from: SocketAddr) -> Res<()> {
         let txn = u16::from_be_bytes([self.packet[0], self.packet[1]]);
         let pending = self
             .pending
@@ -455,15 +470,42 @@ impl SlipstreamClient {
             .position(|pending| pending.txn == txn)
             .map(|index| self.pending.swap_remove(index));
         let expected = pending.is_some();
-        let probed = pending.is_some_and(|pending| pending.probe);
+        let probed = pending.as_ref().is_some_and(|pending| pending.probe);
+        let wire = pending.and_then(|pending| pending.wire);
+        let truncated = count >= 4 && self.packet[2] & 0x02 != 0;
+        if truncated && let Some(wire) = wire {
+            let response = tcp_exchange(from, &wire)?;
+            if response.len() > self.packet.len() {
+                self.packet.resize(response.len(), 0);
+            }
+            self.packet[..response.len()].copy_from_slice(&response);
+            count = response.len();
+        }
         let payload = expected
             .then(|| dns::parse_response_in_place(&mut self.packet[..count], txn))
             .flatten();
         if let Some(len) = payload {
             self.last_payload = Some(Instant::now());
             self.empty_polls = 0;
-            self.engine
-                .receive_mut(&mut self.packet[..len], Instant::now())?;
+            let now = Instant::now();
+            let batched = self.format.batch && self.packet[..len].starts_with(b"SB");
+            if batched {
+                let ranges = dns::parse_batch_ranges(&self.packet[..len]);
+                if let Some(ranges) = ranges {
+                    for (start, end) in ranges {
+                        let packet_len = end.saturating_sub(start);
+                        if packet_len > self.rx_scratch.len() {
+                            self.rx_scratch.resize(packet_len, 0);
+                        }
+                        self.rx_scratch[..packet_len]
+                            .copy_from_slice(&self.packet[start..end]);
+                        self.engine
+                            .receive_mut(&mut self.rx_scratch[..packet_len], now)?;
+                    }
+                }
+            } else {
+                self.engine.receive_mut(&mut self.packet[..len], now)?;
+            }
             let sent = self.emit(false)?;
             if len >= PIPELINE_MIN_RESPONSE {
                 self.pending_polls += self.pipeline;
@@ -497,18 +539,20 @@ impl SlipstreamClient {
             let received = socket2::SockRef::from(&*self.socket)
                 .recv_from_with_flags(&mut raw, libc::MSG_DONTWAIT);
             match received {
-                Ok((count, from))
-                    if from
-                        .as_socket()
-                        .is_some_and(|from| self.resolvers.contains(&from)) =>
-                {
+                Ok((count, from)) => {
+                    let Some(from) = from.as_socket() else {
+                        continue;
+                    };
+                    if !self.resolvers.contains(&from) {
+                        continue;
+                    }
                     if count >= 2 {
                         let count = count.min(self.packet.len());
                         for (dst, src) in self.packet[..count].iter_mut().zip(&raw[..count]) {
                             // SAFETY: the kernel initialized `count` bytes of `raw`.
                             *dst = unsafe { (*src).assume_init() };
                         }
-                        self.handle_response(count)?;
+                        self.handle_response(count, from)?;
                     }
                 }
                 Ok(_) => {}
@@ -527,6 +571,30 @@ impl SlipstreamClient {
 
 fn io_string(error: std::io::Error) -> String {
     format!("slipstream: {error}")
+}
+
+fn tcp_exchange(address: SocketAddr, wire: &[u8]) -> Res<Vec<u8>> {
+    let timeout = Duration::from_secs(5);
+    let mut stream = TcpStream::connect_timeout(&address, timeout).map_err(io_string)?;
+    let _ = stream.set_nodelay(true);
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(io_string)?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(io_string)?;
+    let len = u16::try_from(wire.len())
+        .map_err(|_| "slipstream: TCP DNS query exceeds 65535 bytes".to_owned())?;
+    stream
+        .write_all(&len.to_be_bytes())
+        .map_err(io_string)?;
+    stream.write_all(wire).map_err(io_string)?;
+    let mut prefix = [0u8; 2];
+    stream.read_exact(&mut prefix).map_err(io_string)?;
+    let len = usize::from(u16::from_be_bytes(prefix));
+    let mut response = vec![0u8; len];
+    stream.read_exact(&mut response).map_err(io_string)?;
+    Ok(response)
 }
 
 fn client_config(options: &SlipstreamOptions) -> Res<Arc<rustls::ClientConfig>> {

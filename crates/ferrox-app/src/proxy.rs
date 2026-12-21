@@ -52480,6 +52480,45 @@ fn slipstream_outbound_options(
     } else {
         None
     };
+    let batch = slipstream_bool_setting(
+        Some(settings),
+        &["batch", "batchResponses", "batch-responses", "batching"],
+    )?
+    .unwrap_or(false);
+    let tcp_batch = slipstream_bool_setting(
+        Some(settings),
+        &[
+            "tcpBatch",
+            "tcp-batch",
+            "adaptiveTcp",
+            "adaptive-tcp",
+            "tcpFallback",
+            "tcp-fallback",
+        ],
+    )?
+    .unwrap_or(false);
+    let encoding = match slipstream_setting(
+        settings,
+        &["encoding", "dnsEncoding", "dns-encoding", "qnameEncoding"],
+    ) {
+        Some(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "base32" => crate::slipstream::Encoding::Base32,
+            "base64ci" | "base64-ci" | "base64" => crate::slipstream::Encoding::Base64Ci,
+            "cobs255" | "cobs-255" | "cobs" | "raw" => crate::slipstream::Encoding::Cobs255,
+            _ => {
+                return Err(format!(
+                    "slipstream outbound encoding `{value}` is not base32, base64ci, or cobs255"
+                ));
+            }
+        },
+        None => {
+            if tcp_batch {
+                crate::slipstream::Encoding::Cobs255
+            } else {
+                crate::slipstream::Encoding::Base32
+            }
+        }
+    };
     Ok(crate::slipstream::SlipstreamOptions {
         congestion,
         multipath,
@@ -52488,6 +52527,9 @@ fn slipstream_outbound_options(
         source_port,
         server_name,
         ca_cert,
+        encoding,
+        batch,
+        tcp_batch,
     })
 }
 

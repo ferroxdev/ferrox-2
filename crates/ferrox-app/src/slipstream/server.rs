@@ -4,8 +4,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, UdpSocket};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use rustls::pki_types::{
@@ -25,6 +27,18 @@ const MAX_PENDING: usize = 256;
 const STREAM_QUEUE_ROOM: usize = 32 * 1024;
 const WRITE_BACKLOG: usize = 256 * 1024;
 const COMPACT_FLOOR: usize = 32 * 1024;
+const DEDUP_TTL: Duration = Duration::from_secs(2);
+const DEDUP_MAX_ENTRIES: usize = 1024;
+const DEDUP_MAX_BYTES: usize = 4 * 1024 * 1024;
+const TCP_MAX_CONNS: usize = 1024;
+const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const TCP_MAX_BUFFER: usize = 1 << 20;
+const TCP_RESPONSE_BUDGET: usize = 26_000;
+const TCP_RESPONSE_PACKETS: usize = 20;
+const TCP_BATCH_FLUSH_BUDGET: usize = 4096;
+const RECENT_TC_TTL: Duration = Duration::from_secs(3);
+const BIG_DL_HOLD: Duration = Duration::from_millis(1500);
+const BIG_DL_MAX_QUERY: usize = 120;
 
 #[derive(Default)]
 struct IdHasher(u64);
@@ -133,32 +147,132 @@ struct Conn {
     waiting: HashMap<u64, PendingStream>,
     ids: Vec<u64>,
     last_seen: Instant,
+    big_dl_until: Option<Instant>,
+}
+
+struct TcpRequest {
+    frame: Vec<u8>,
+    peer: SocketAddr,
+    reply: mpsc::SyncSender<Vec<u8>>,
 }
 
 impl Conn {
-    fn take_packet(&mut self, path: u64) -> Option<Vec<u8>> {
-        if let Some(position) = self
-            .pending
-            .iter()
-            .position(|(pending_path, _)| *pending_path == path)
-        {
-            return self.pending.remove(position).map(|(_, packet)| packet);
+    fn take_packets(&mut self, path: u64, limit: usize) -> Vec<Vec<u8>> {
+        let mut packets = Vec::with_capacity(limit);
+        while packets.len() < limit {
+            if let Some(position) = self
+                .pending
+                .iter()
+                .position(|(pending_path, _)| *pending_path == path)
+            {
+                if let Some((_, packet)) = self.pending.remove(position) {
+                    packets.push(packet);
+                }
+            } else if packets.is_empty() {
+                if let Some((_, packet)) = self.pending.pop_front() {
+                    packets.push(packet);
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
         }
-        self.pending.pop_front().map(|(_, packet)| packet)
+        packets
     }
 }
 
+struct DedupEntry {
+    at: Instant,
+    response: Vec<u8>,
+}
+
+struct DedupCache {
+    entries: HashMap<(u64, u64), DedupEntry>,
+    order: VecDeque<((u64, u64), Instant)>,
+    bytes: usize,
+}
+
+impl DedupCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+        }
+    }
+
+    fn get(&mut self, key: (u64, u64), now: Instant) -> Option<Vec<u8>> {
+        let entry = self.entries.get(&key)?;
+        if now.saturating_duration_since(entry.at) >= DEDUP_TTL {
+            if let Some(removed) = self.entries.remove(&key) {
+                self.bytes = self.bytes.saturating_sub(removed.response.len());
+            }
+            return None;
+        }
+        Some(entry.response.clone())
+    }
+
+    fn insert(&mut self, key: (u64, u64), response: Vec<u8>, now: Instant) {
+        if let Some(old) = self.entries.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(old.response.len());
+        }
+        self.bytes += response.len();
+        self.entries.insert(
+            key,
+            DedupEntry {
+                at: now,
+                response,
+            },
+        );
+        self.order.push_back((key, now));
+        while self.entries.len() > DEDUP_MAX_ENTRIES || self.bytes > DEDUP_MAX_BYTES {
+            let Some((oldest, at)) = self.order.pop_front() else {
+                break;
+            };
+            let stale = self
+                .entries
+                .get(&oldest)
+                .is_some_and(|entry| entry.at == at);
+            if stale && let Some(removed) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(removed.response.len());
+            }
+        }
+    }
+}
+
+fn dedup_key(payload: &[u8], batch: bool, tcp_batch: bool, is_tcp: bool) -> (u64, u64) {
+    let mut first = 0xcbf2_9ce4_8422_2325u64;
+    let mut second = 0x9e37_79b9_7f4a_7c15u64;
+    let flags = u64::from(batch) | (u64::from(tcp_batch) << 1) | (u64::from(is_tcp) << 2);
+    first ^= flags;
+    first = first.wrapping_mul(0x100_0000_01b3);
+    second ^= flags.rotate_left(32) ^ payload.len() as u64;
+    second = second.wrapping_mul(0x517c_c1b7_2722_0a95);
+    for (index, &byte) in payload.iter().enumerate() {
+        first ^= u64::from(byte);
+        first = first.wrapping_mul(0x100_0000_01b3);
+        second ^= u64::from(byte).wrapping_add((index as u64).wrapping_mul(0x9e37));
+        second = second.wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    (first, second)
+}
+
 pub(crate) struct SlipstreamServer {
-    zone: Zone,
+    zones: Vec<Zone>,
     config: Arc<rustls::ServerConfig>,
     target: String,
     dial: SlipstreamDial,
     per_stream: bool,
     socket: UdpSocket,
+    tcp: Option<TcpListener>,
+    tcp_enabled: bool,
     conns: Vec<Option<Conn>>,
     routes: HashMap<Vec<u8>, usize>,
+    recent_tc: HashMap<(u64, u64), (usize, u64, Instant)>,
     ticks: u64,
     response: Vec<u8>,
+    dedup: DedupCache,
 }
 
 impl SlipstreamServer {
@@ -193,31 +307,59 @@ impl SlipstreamServer {
         dial: SlipstreamDial,
         per_stream: bool,
     ) -> Res<Self> {
-        let zone = Zone::parse(zone)?;
+        let zones = Zone::parse_list(zone)?;
         let config = server_config(entry)?;
         let socket = UdpSocket::bind(address).map_err(io_string)?;
+        let local = socket.local_addr().map_err(io_string)?;
+        let tcp = TcpListener::bind(local).ok();
+        let tcp_enabled = tcp.is_some();
         Ok(SlipstreamServer {
-            zone,
+            zones,
             config,
             target: target.to_owned(),
             dial,
             per_stream,
             socket,
+            tcp,
+            tcp_enabled,
             conns: Vec::new(),
             routes: HashMap::new(),
+            recent_tc: HashMap::new(),
             ticks: 0,
             response: Vec::new(),
+            dedup: DedupCache::new(),
         })
     }
 
     pub(crate) fn run(&mut self) -> Res<()> {
+        let (tcp_tx, tcp_rx) = mpsc::channel();
+        if let Some(listener) = self.tcp.take() {
+            drop(
+                std::thread::Builder::new()
+                    .name("ferrox-slipstream-tcp".to_owned())
+                    .spawn(move || tcp_accept_loop(listener, tcp_tx))
+                    .map_err(io_string)?,
+            );
+        }
+        self.socket
+            .set_read_timeout(Some(Duration::from_millis(2)))
+            .map_err(io_string)?;
         let mut buf = [0u8; 4096];
         let mut last_tick = Instant::now();
         loop {
             match self.socket.recv_from(&mut buf) {
                 Ok((count, address)) => self.handle(&buf[..count], address)?,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                    ) => {}
                 Err(error) => return Err(io_string(error)),
+            }
+            while let Ok(request) = tcp_rx.try_recv() {
+                self.handle_tcp(request)?;
             }
             if last_tick.elapsed() >= TICK {
                 self.tick()?;
@@ -227,91 +369,205 @@ impl SlipstreamServer {
     }
 
     fn handle(&mut self, message: &[u8], address: SocketAddr) -> Res<()> {
-        let Some(incoming) = dns::parse_query(message, &self.zone) else {
+        self.process_message(message, address, false)?;
+        if !self.response.is_empty() {
+            let _ = self.socket.send_to(&self.response, address);
+        }
+        Ok(())
+    }
+
+    fn handle_tcp(&mut self, request: TcpRequest) -> Res<()> {
+        self.process_message(&request.frame, request.peer, true)?;
+        if !self.response.is_empty() {
+            let _ = request.reply.try_send(self.response.clone());
+        }
+        Ok(())
+    }
+
+    fn process_message(&mut self, message: &[u8], address: SocketAddr, is_tcp: bool) -> Res<()> {
+        self.response.clear();
+        let Some(incoming) = dns::parse_query_zones(message, &self.zones) else {
             return Ok(());
         };
-        let mut query = match incoming {
-            dns::Incoming::Query(query) => query,
-            dns::Incoming::Rejected(rejected) => {
-                self.respond_error(address, &rejected);
-                return Ok(());
+        match incoming {
+            dns::Incoming::Rejected(rejected) => self.respond_error(&rejected),
+            dns::Incoming::Probe(probe) => self.respond_probe(&probe, is_tcp)?,
+            dns::Incoming::Query(mut query) => {
+                self.process_query(address, &mut query, is_tcp)?;
             }
-        };
+        }
+        Ok(())
+    }
+
+    fn process_query(
+        &mut self,
+        address: SocketAddr,
+        query: &mut Query<'_>,
+        is_tcp: bool,
+    ) -> Res<()> {
+        let now = Instant::now();
+        let flags = u8::from(query.rd) | (u8::from(query.cd) << 1);
+        let key = (!query.payload.is_empty())
+            .then(|| dedup_key(&query.payload, query.batch, query.tcp_batch, is_tcp));
+        if let Some(key) = key
+            && let Some(mut cached) = self.dedup.get(key, now)
+        {
+            if cached.len() >= 2 {
+                cached[..2].copy_from_slice(&query.txn.to_be_bytes());
+            }
+            self.response = cached;
+            return Ok(());
+        }
         if query.payload.is_empty() {
-            self.respond(address, &query, None);
+            dns::append_response_into(
+                query.txn,
+                query.question,
+                flags,
+                0,
+                &[],
+                1232,
+                &mut self.response,
+            );
             return Ok(());
         }
         let Some(dcid) = engine::destination_cid(&query.payload) else {
-            self.respond(address, &query, None);
+            dns::append_response_into(
+                query.txn,
+                query.question,
+                flags,
+                0,
+                &[],
+                1232,
+                &mut self.response,
+            );
             return Ok(());
         };
-        let index = match self.routes.get(dcid).copied() {
-            Some(index) if self.conns.get(index).is_some_and(Option::is_some) => index,
-            _ => match self.accept(&query.payload) {
-                Some(index) => index,
-                None => {
-                    self.respond(address, &query, None);
-                    return Ok(());
+        let tc_key = dedup_key(&query.payload, query.batch, query.tcp_batch, false);
+        let mut forced_tc = None;
+        if is_tcp && query.tcp_batch {
+            if let Some((index, path, at)) = self.recent_tc.remove(&tc_key) {
+                if now.saturating_duration_since(at) < RECENT_TC_TTL
+                    && self.conns.get(index).is_some_and(Option::is_some)
+                {
+                    forced_tc = Some((index, path));
                 }
+            }
+        }
+        let index = match forced_tc {
+            Some((index, _)) => index,
+            None => match self.routes.get(dcid).copied() {
+                Some(index) if self.conns.get(index).is_some_and(Option::is_some) => index,
+                _ => match self.accept(&query.payload) {
+                    Some(index) => index,
+                    None => {
+                        dns::append_response_into(
+                            query.txn,
+                            query.question,
+                            flags,
+                            0,
+                            &[],
+                            1232,
+                            &mut self.response,
+                        );
+                        return Ok(());
+                    }
+                },
             },
+        };
+        let is_v6 = !is_tcp
+            && matches!(address, SocketAddr::V6(peer) if peer.ip().to_ipv4_mapped().is_none());
+        let (budget, max_packets) = if is_tcp {
+            if query.batch || query.tcp_batch {
+                (TCP_RESPONSE_BUDGET, TCP_RESPONSE_PACKETS)
+            } else {
+                (TCP_BATCH_FLUSH_BUDGET, 1)
+            }
+        } else {
+            dns::response_budget(query.batch, query.tcp_batch, query.udp_size, is_v6)
         };
         let target = self.target.clone();
         let dial = Arc::clone(&self.dial);
         let mut fatal = false;
         let mut new_cids = Vec::new();
-        let packet = if let Some(conn) = self.conns.get_mut(index).and_then(Option::as_mut) {
-            conn.last_seen = Instant::now();
-            let path = conn.engine.path_for_datagram(&query.payload);
-            if conn
-                .engine
-                .receive_mut(&mut query.payload, Instant::now())
-                .is_err()
-            {
-                conn.pending.clear();
-                conn.bridges.clear();
-                conn.waiting.clear();
-                fatal = true;
-                None
-            } else {
-                let fresh = conn.engine.take_new_streams();
-                if !fresh.is_empty() {
-                    let dynamic = conn.engine.peer_stream_dest();
-                    for id in fresh {
-                        if dynamic {
-                            conn.waiting.insert(id, PendingStream { buf: Vec::new() });
-                            continue;
-                        }
-                        let stream =
-                            dial(&target).filter(|stream| stream.set_nonblocking(true).is_ok());
-                        match stream {
-                            Some(stream) => {
-                                conn.bridges.insert(id, Bridge::new(stream));
+        let mut packets = Vec::new();
+        let mut tc_triggered = false;
+        let mut resolved_path = forced_tc.map(|(_, path)| path).unwrap_or(0);
+        if let Some(conn) = self.conns.get_mut(index).and_then(Option::as_mut) {
+            conn.last_seen = now;
+            if forced_tc.is_none() {
+                resolved_path = conn.engine.path_for_datagram(&query.payload);
+                if conn.engine.receive_mut(&mut query.payload, now).is_err() {
+                    conn.pending.clear();
+                    conn.bridges.clear();
+                    conn.waiting.clear();
+                    fatal = true;
+                } else {
+                    let fresh = conn.engine.take_new_streams();
+                    if !fresh.is_empty() {
+                        let dynamic = conn.engine.peer_stream_dest();
+                        for id in fresh {
+                            if dynamic {
+                                conn.waiting.insert(id, PendingStream { buf: Vec::new() });
+                                continue;
                             }
-                            None => conn.engine.reset_stream(id),
+                            let stream = dial(&target)
+                                .filter(|stream| stream.set_nonblocking(true).is_ok());
+                            match stream {
+                                Some(stream) => {
+                                    conn.bridges.insert(id, Bridge::new(stream));
+                                }
+                                None => conn.engine.reset_stream(id),
+                            }
                         }
                     }
                 }
-                pump_conn(conn, &dial);
-                new_cids = conn.engine.local_cids();
-                if !conn
-                    .pending
-                    .iter()
-                    .any(|(pending_path, _)| *pending_path == path)
-                {
-                    let packets = if conn.engine.is_ready() {
-                        let capacity = dns::response_capacity(query.question.len(), 1232);
-                        conn.engine.set_send_limit(capacity);
-                        conn.engine.flush_one_on_path(path, Instant::now())
-                    } else {
-                        conn.engine.flush(Instant::now())
-                    };
-                    enqueue_packets(&mut conn.pending, packets.unwrap_or_default());
-                }
-                conn.take_packet(path)
             }
-        } else {
-            None
-        };
+            if !fatal {
+                pump_conn(conn, &dial);
+                if forced_tc.is_none() {
+                    new_cids = conn.engine.local_cids();
+                }
+                let path = resolved_path;
+                let trigger_tc = forced_tc.is_none()
+                    && !is_tcp
+                    && self.tcp_enabled
+                    && query.tcp_batch
+                    && query.payload.len() <= BIG_DL_MAX_QUERY
+                    && conn
+                        .big_dl_until
+                        .is_some_and(|until| now < until);
+                if trigger_tc {
+                    tc_triggered = true;
+                } else {
+                    let pending_on_path = conn
+                        .pending
+                        .iter()
+                        .filter(|(pending_path, _)| *pending_path == path)
+                        .count();
+                    if pending_on_path < max_packets {
+                        let flushed = if conn.engine.is_ready() {
+                            let capacity = dns::response_capacity(query.question.len(), budget);
+                            let per_packet = if max_packets > 1 {
+                                ((capacity.saturating_sub(3 + 2 * max_packets) / max_packets)
+                                    .saturating_sub(2))
+                                    .min(1360)
+                            } else {
+                                capacity
+                            };
+                            conn.engine.set_send_limit(per_packet);
+                            conn.engine.flush_on_path(path, max_packets, now)
+                        } else {
+                            conn.engine.flush(now)
+                        };
+                        enqueue_packets(&mut conn.pending, flushed.unwrap_or_default());
+                    }
+                    packets = conn.take_packets(path, max_packets);
+                    if packets.len() >= 2 {
+                        conn.big_dl_until = Some(now + BIG_DL_HOLD);
+                    }
+                }
+            }
+        }
         if !fatal {
             for cid in new_cids {
                 self.routes.insert(cid, index);
@@ -320,7 +576,94 @@ impl SlipstreamServer {
         if fatal {
             self.drop_conn(index);
         }
-        self.respond(address, &query, packet.as_deref());
+        if tc_triggered {
+            self.recent_tc
+                .insert(tc_key, (index, resolved_path, now));
+            dns::append_truncated_response_into(
+                query.txn,
+                query.question,
+                flags,
+                &mut self.response,
+            );
+            if let Some(key) = key {
+                self.dedup.insert(key, self.response.clone(), now);
+            }
+            return Ok(());
+        }
+        if packets.is_empty() {
+            dns::append_response_into(
+                query.txn,
+                query.question,
+                flags,
+                0,
+                &[],
+                budget,
+                &mut self.response,
+            );
+        } else if query.batch {
+            let refs: Vec<&[u8]> = packets.iter().map(Vec::as_slice).collect();
+            let payload = dns::batch_payload(&refs);
+            dns::append_response_into(
+                query.txn,
+                query.question,
+                flags,
+                0,
+                &payload,
+                budget,
+                &mut self.response,
+            );
+        } else {
+            dns::append_response_into(
+                query.txn,
+                query.question,
+                flags,
+                0,
+                &packets[0],
+                budget,
+                &mut self.response,
+            );
+        }
+        if let Some(key) = key {
+            self.dedup.insert(key, self.response.clone(), now);
+        }
+        Ok(())
+    }
+
+    fn respond_probe(&mut self, probe: &dns::Probe<'_>, is_tcp: bool) -> Res<()> {
+        let flags = u8::from(probe.rd) | (u8::from(probe.cd) << 1);
+        if probe.size > 0 {
+            if !is_tcp {
+                dns::append_truncated_response_into(
+                    probe.txn,
+                    probe.question,
+                    flags,
+                    &mut self.response,
+                );
+                return Ok(());
+            }
+            let mut payload = Vec::with_capacity(probe.size);
+            payload.extend_from_slice(b"SLIPTCP:");
+            payload.resize(probe.size, b'T');
+            dns::append_response_into(
+                probe.txn,
+                probe.question,
+                flags,
+                0,
+                &payload,
+                probe.size + 512,
+                &mut self.response,
+            );
+            return Ok(());
+        }
+        dns::append_response_into(
+            probe.txn,
+            probe.question,
+            flags,
+            0,
+            &probe.payload,
+            probe.udp_size.max(512),
+            &mut self.response,
+        );
         Ok(())
     }
 
@@ -354,6 +697,7 @@ impl SlipstreamServer {
             waiting: HashMap::new(),
             ids: Vec::new(),
             last_seen: Instant::now(),
+            big_dl_until: None,
         });
         self.routes.insert(initial_dcid, index);
         self.routes.insert(server_scid, index);
@@ -409,26 +753,16 @@ impl SlipstreamServer {
             for index in stale {
                 self.drop_conn(index);
             }
+            let conns = &self.conns;
+            self.recent_tc.retain(|_, (index, _, at)| {
+                now.saturating_duration_since(*at) < RECENT_TC_TTL
+                    && conns.get(*index).is_some_and(Option::is_some)
+            });
         }
         Ok(())
     }
 
-    fn respond(&mut self, address: SocketAddr, query: &Query<'_>, payload: Option<&[u8]>) {
-        let payload = payload.unwrap_or(&[]);
-        let flags = u8::from(query.rd) | (u8::from(query.cd) << 1);
-        dns::append_response_into(
-            query.txn,
-            query.question,
-            flags,
-            0,
-            payload,
-            1232,
-            &mut self.response,
-        );
-        let _ = self.socket.send_to(&self.response, address);
-    }
-
-    fn respond_error(&mut self, address: SocketAddr, rejected: &dns::Rejected<'_>) {
+    fn respond_error(&mut self, rejected: &dns::Rejected<'_>) {
         let flags = u8::from(rejected.rd) | (u8::from(rejected.cd) << 1);
         dns::append_response_into(
             rejected.txn,
@@ -439,7 +773,90 @@ impl SlipstreamServer {
             1232,
             &mut self.response,
         );
-        let _ = self.socket.send_to(&self.response, address);
+    }
+}
+
+fn tcp_accept_loop(listener: TcpListener, tx: mpsc::Sender<TcpRequest>) {
+    let active = Arc::new(AtomicUsize::new(0));
+    loop {
+        match listener.accept() {
+            Ok((stream, peer)) => {
+                if active.load(Ordering::Relaxed) >= TCP_MAX_CONNS {
+                    continue;
+                }
+                active.fetch_add(1, Ordering::Relaxed);
+                let tx = tx.clone();
+                let active = Arc::clone(&active);
+                let spawned = std::thread::Builder::new()
+                    .name("ferrox-slipstream-dns".to_owned())
+                    .spawn(move || {
+                        serve_tcp_conn(stream, peer, tx);
+                        active.fetch_sub(1, Ordering::Relaxed);
+                    });
+                if spawned.is_err() {
+                    active.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
+fn serve_tcp_conn(mut stream: TcpStream, peer: SocketAddr, tx: mpsc::Sender<TcpRequest>) {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(TCP_IDLE_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(TCP_IDLE_TIMEOUT));
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => return,
+            Ok(count) => {
+                if buf.len() + count > TCP_MAX_BUFFER {
+                    return;
+                }
+                buf.extend_from_slice(&chunk[..count]);
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        }
+        loop {
+            if buf.len() < 2 {
+                break;
+            }
+            let len = usize::from(u16::from_be_bytes([buf[0], buf[1]]));
+            if len == 0 {
+                return;
+            }
+            if buf.len() < 2 + len {
+                break;
+            }
+            let frame = buf[2..2 + len].to_vec();
+            buf.drain(..2 + len);
+            let (reply_tx, reply_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+            if tx
+                .send(TcpRequest {
+                    frame,
+                    peer,
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                return;
+            }
+            let Ok(response) = reply_rx.recv_timeout(TCP_IDLE_TIMEOUT) else {
+                return;
+            };
+            let Ok(len) = u16::try_from(response.len()) else {
+                return;
+            };
+            if stream.write_all(&len.to_be_bytes()).is_err()
+                || stream.write_all(&response).is_err()
+            {
+                return;
+            }
+        }
     }
 }
 

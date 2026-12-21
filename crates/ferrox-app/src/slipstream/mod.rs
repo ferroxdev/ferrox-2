@@ -15,6 +15,7 @@ mod engine;
 mod server;
 
 pub(crate) use client::SlipstreamLink;
+pub(crate) use dns::Encoding;
 #[cfg(not(unix))]
 pub(crate) use client::Waker;
 pub(crate) use server::SlipstreamServer;
@@ -70,6 +71,9 @@ pub(crate) struct SlipstreamOptions {
     pub(crate) source_port: u16,
     pub(crate) server_name: Option<String>,
     pub(crate) ca_cert: Option<Vec<u8>>,
+    pub(crate) encoding: Encoding,
+    pub(crate) batch: bool,
+    pub(crate) tcp_batch: bool,
 }
 
 impl Default for SlipstreamOptions {
@@ -82,6 +86,9 @@ impl Default for SlipstreamOptions {
             source_port: 0,
             server_name: None,
             ca_cert: None,
+            encoding: Encoding::Base32,
+            batch: false,
+            tcp_batch: false,
         }
     }
 }

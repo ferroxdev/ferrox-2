@@ -813,6 +813,15 @@ impl Engine {
         self.flush_batch(now, 1, Some(path))
     }
 
+    pub(super) fn flush_on_path(
+        &mut self,
+        path: u64,
+        limit: usize,
+        now: Instant,
+    ) -> Res<Vec<(u64, Vec<u8>)>> {
+        self.flush_batch(now, limit.max(1), Some(path))
+    }
+
     fn flush_batch(
         &mut self,
         now: Instant,
