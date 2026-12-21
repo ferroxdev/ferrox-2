@@ -278,11 +278,11 @@ impl HttpSink {
         state.upload_done = true;
         match &mut state.wire {
             Wire::Plain { write, pending } => {
-                if let Some(head) = pending.take() {
-                    if !write.write_slices(&[head.as_slice()]) {
-                        *pending = Some(head);
-                        return;
-                    }
+                if let Some(head) = pending.take()
+                    && !write.write_slices(&[head.as_slice()])
+                {
+                    *pending = Some(head);
+                    return;
                 }
                 write.shutdown_write();
             }
@@ -1656,8 +1656,7 @@ mod tests {
         }
         server.join().expect("server");
         assert!(reset, "a rejected open request stream was not reset");
-        let bytes = out.lock().expect("out").clone();
-        bytes
+        out.lock().expect("out").clone()
     }
 
     /// A rejected h2 request whose body is still open must end its response and reset the request

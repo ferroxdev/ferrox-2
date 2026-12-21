@@ -253,8 +253,8 @@ fn compose_vmess(fields: &LinkFields, port: u16, name: &str) -> String {
         }
     }
     if let Some(text) = fields.params.get("headers").filter(|text| !text.is_empty()) {
-        value["headers"] = serde_json::from_str(text)
-            .unwrap_or_else(|_| Value::String(text.clone()));
+        value["headers"] =
+            serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.clone()));
     }
     let body = STANDARD.encode(value.to_string().as_bytes());
     let mut link = format!("vmess://{body}");

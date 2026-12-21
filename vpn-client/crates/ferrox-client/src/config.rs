@@ -2616,7 +2616,9 @@ fn server_outbound(protocol: &str, share: &Share) -> Result<Value, String> {
     if !user.is_empty() {
         server["users"] = json!([{"user": user, "pass": pass.unwrap_or("")}]);
     }
-    Ok(json!({"protocol": protocol, "settings": {"servers": [server]}, "streamSettings": stream_from_share(share)?}))
+    Ok(
+        json!({"protocol": protocol, "settings": {"servers": [server]}, "streamSettings": stream_from_share(share)?}),
+    )
 }
 
 fn pin_tls(tls: &mut Value, share: &Share) {
@@ -3723,16 +3725,19 @@ mod tests {
             Value::String(r#"{"X-Test":"yes","X-List":["one","two"]}"#.to_owned()),
             json!(["X-Test: yes", "X-List: one"]),
         ] {
-            let body = STANDARD.encode(json!({
-                "add": "example.com",
-                "port": 80,
-                "id": uuid,
-                "net": "http",
-                "path": "/tunnel",
-                "host": "carrier.test",
-                "method": "POST",
-                "headers": headers,
-            }).to_string());
+            let body = STANDARD.encode(
+                json!({
+                    "add": "example.com",
+                    "port": 80,
+                    "id": uuid,
+                    "net": "http",
+                    "path": "/tunnel",
+                    "host": "carrier.test",
+                    "method": "POST",
+                    "headers": headers,
+                })
+                .to_string(),
+            );
             let outbound =
                 outbound_from_link(&format!("vmess://{body}#V"), Protocol::Vmess).expect("usable");
             let http = &outbound["streamSettings"]["httpSettings"];
@@ -3744,7 +3749,8 @@ mod tests {
 
     #[test]
     fn an_h3_http_share_link_is_refused() {
-        let vless = "vless://11111111-1111-1111-1111-111111111111@example.com:80?type=H3&security=none#V";
+        let vless =
+            "vless://11111111-1111-1111-1111-111111111111@example.com:80?type=H3&security=none#V";
         let error = outbound_from_link(vless, Protocol::Vless).expect_err("h3 is refused");
         assert!(error.contains("h3"), "{error}");
         let body = STANDARD.encode(
@@ -3764,7 +3770,8 @@ mod tests {
     #[test]
     fn a_http_share_with_malformed_headers_is_refused() {
         let vless = "vless://11111111-1111-1111-1111-111111111111@example.com:80?type=http&security=none&headers=not-json#V";
-        let error = outbound_from_link(vless, Protocol::Vless).expect_err("bad headers are refused");
+        let error =
+            outbound_from_link(vless, Protocol::Vless).expect_err("bad headers are refused");
         assert!(error.contains("headers"), "{error}");
         let body = STANDARD.encode(
             json!({
