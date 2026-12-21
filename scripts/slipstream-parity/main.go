@@ -58,11 +58,13 @@ func main() {
 	log.SetFlags(log.Ltime | log.Lmicroseconds)
 	log.SetPrefix("slipstream-parity: ")
 	if len(os.Args) < 2 {
-		log.Fatal("usage: slipstream-parity <pair|parity|bench> [flags]")
+		log.Fatal("usage: slipstream-parity <pair|parity|bench|features> [flags]")
 	}
 	role := os.Args[1]
 	fs := flag.NewFlagSet(role, flag.ExitOnError)
 	switch role {
+	case "features":
+		runFeatures(os.Args[2:])
 	case "pair":
 		p := pairFlags(fs)
 		fs.Parse(os.Args[2:])

@@ -381,16 +381,15 @@ fn slipstream_inbound_fallback(settings: Option<&Json>) -> Option<std::net::Sock
         settings,
         &["fallback", "fallbackAddress", "fallback-address"],
     )?;
-    match fallback
+    if let Some(address) = fallback
         .to_socket_addrs()
         .ok()
         .and_then(|mut addrs| addrs.next())
     {
-        Some(address) => Some(address),
-        None => {
-            eprintln!("slipstream inbound fallback `{fallback}` is not host:port; ignored");
-            None
-        }
+        Some(address)
+    } else {
+        eprintln!("slipstream inbound fallback `{fallback}` is not host:port; ignored");
+        None
     }
 }
 
