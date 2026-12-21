@@ -997,11 +997,7 @@ fn response_fields(settings: &HttpSettings, status: &str) -> Vec<(String, String
             || lower.starts_with(':')
             || matches!(
                 lower.as_str(),
-                "connection"
-                    | "keep-alive"
-                    | "proxy-connection"
-                    | "transfer-encoding"
-                    | "upgrade"
+                "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade"
             )
             || !crate::xhttp_h3::h1_token(lower.as_bytes())
         {
@@ -1549,12 +1545,8 @@ mod tests {
                 | usize::from(bytes[at + 2]);
             let kind = bytes[at + 3];
             let flags = bytes[at + 4];
-            let sid = u32::from_be_bytes([
-                bytes[at + 5],
-                bytes[at + 6],
-                bytes[at + 7],
-                bytes[at + 8],
-            ]);
+            let sid =
+                u32::from_be_bytes([bytes[at + 5], bytes[at + 6], bytes[at + 7], bytes[at + 8]]);
             frames.push((kind, flags, sid));
             at += 9 + len;
         }
@@ -1679,9 +1671,11 @@ mod tests {
             (":authority", "edge.test"),
         ]);
         let bytes = rejected_h2_request(&block);
-        assert!(h2_frames(&bytes)
-            .iter()
-            .any(|(kind, _, sid)| *kind == 3 && *sid == 1));
+        assert!(
+            h2_frames(&bytes)
+                .iter()
+                .any(|(kind, _, sid)| *kind == 3 && *sid == 1)
+        );
     }
 
     #[test]
@@ -1694,12 +1688,16 @@ mod tests {
             ("content-length", "73729"),
         ]);
         let bytes = rejected_h2_request(&block);
-        assert!(h2_frames(&bytes)
-            .iter()
-            .any(|(kind, _, sid)| *kind == 1 && *sid == 1));
-        assert!(h2_frames(&bytes)
-            .iter()
-            .any(|(kind, _, sid)| *kind == 3 && *sid == 1));
+        assert!(
+            h2_frames(&bytes)
+                .iter()
+                .any(|(kind, _, sid)| *kind == 1 && *sid == 1)
+        );
+        assert!(
+            h2_frames(&bytes)
+                .iter()
+                .any(|(kind, _, sid)| *kind == 3 && *sid == 1)
+        );
     }
 
     #[test]

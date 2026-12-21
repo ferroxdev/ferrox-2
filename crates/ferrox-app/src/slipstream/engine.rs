@@ -470,7 +470,8 @@ impl Engine {
     fn credit_stream(&mut self, id: u64) {
         if self.is_remote_bidi(id) {
             self.local_max_bidi += 1;
-            self.controls.push_back(Control::MaxStreams(self.local_max_bidi));
+            self.controls
+                .push_back(Control::MaxStreams(self.local_max_bidi));
         }
     }
 
