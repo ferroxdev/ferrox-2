@@ -646,8 +646,8 @@ fn catalog_fixture(count: u32) -> Vec<Candidate> {
         .map(|index| Candidate {
             host: Arc::from(format!("edge-{index:02}.example.test")),
             port: 443,
-            country: "US".into(),
-            city: (if index % 2 == 0 { "nyc" } else { "sf" }).into(),
+            country: (if index % 32 == 0 { "US" } else { "DE" }).into(),
+            city: (if index % 32 == 0 { "nyc" } else { "berlin" }).into(),
         })
         .collect()
 }
@@ -742,7 +742,7 @@ fn link_parse_long_case() -> Bench {
 }
 
 fn link_parse_authority_only_case() -> Bench {
-    let link = "foxy://edge.example/path";
+    let link = "foxy://edge.example?";
     stateless(
         100_000,
         || link::FoxyLink::parse(link).expect("valid foxy link"),

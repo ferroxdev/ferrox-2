@@ -6076,7 +6076,8 @@ impl Write for QuicStream {
     }
 
     fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
-        if bufs.iter().all(|buf| buf.is_empty()) {
+        let total = bufs.iter().map(|buf| buf.len()).sum::<usize>();
+        if total == 0 {
             return Ok(0);
         }
         if self.stop.load(Ordering::Relaxed) {
@@ -6086,22 +6087,33 @@ impl Write for QuicStream {
             return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
         }
         let deadline = Instant::now() + SEND_WAIT;
-        loop {
-            match self.send_vectored_once(bufs) {
+        let mut sent = 0;
+        while sent < total {
+            match self.send_vectored_once(bufs, sent) {
                 Ok(0) => {
                     if Instant::now() >= deadline {
+                        if sent > 0 {
+                            self.stalled.store(true, Ordering::Relaxed);
+                            return Ok(sent);
+                        }
                         return Err(std::io::Error::other("quic stream send timed out"));
                     }
                     std::thread::sleep(SEND_POLL);
                 }
                 Ok(n) => {
+                    sent += n;
                     self.meter.write(n);
                     self.activity.touch();
-                    return Ok(n);
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    if sent > 0 {
+                        return Ok(sent);
+                    }
+                    return Err(error);
+                }
             }
         }
+        Ok(total)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -6250,7 +6262,11 @@ impl QuicStream {
         Ok(n)
     }
 
-    fn send_vectored_once(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+    fn send_vectored_once(
+        &mut self,
+        bufs: &[std::io::IoSlice<'_>],
+        mut skip: usize,
+    ) -> std::io::Result<usize> {
         let Ok(mut conn) = self.conn.lock() else {
             return Err(std::io::Error::other("quic connection lock poisoned"));
         };
@@ -6260,6 +6276,12 @@ impl QuicStream {
         let mut written = 0usize;
         'parts: for buf in bufs {
             let mut data: &[u8] = buf;
+            if skip >= data.len() {
+                skip -= data.len();
+                continue;
+            }
+            data = &data[skip..];
+            skip = 0;
             while !data.is_empty() {
                 match conn.stream_send(self.id, data, false) {
                     Ok(0) => break 'parts,

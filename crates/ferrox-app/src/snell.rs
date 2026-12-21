@@ -1490,6 +1490,55 @@ impl RecordReader {
         Self::open_at(cipher, &mut self.nonce, &[], &mut dst[..payload_len], &tag)
     }
 
+    /// Reads the payload straight into a caller buffer that is too small for the
+    /// trailing tag; the tag lands on the stack, and padding stays within the payload
+    /// extent so the in-band interleave never reaches it.
+    fn read_body_split_tag(&mut self, padding_len: usize, payload: &mut [u8]) -> io::Result<()> {
+        let mut tag = [0u8; TAG_LEN];
+        if padding_len > 0 {
+            self.padding.resize(padding_len, 0);
+            let mut padding = std::mem::take(&mut self.padding);
+            if !self.read_exact_eof(&mut padding)? {
+                self.padding = padding;
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "snell: eof in padding",
+                ));
+            }
+            if !self.read_exact_eof(payload)? {
+                self.padding = padding;
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "snell: eof in payload",
+                ));
+            }
+            if !self.read_exact_eof(&mut tag)? {
+                self.padding = padding;
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "snell: unexpected eof mid-record",
+                ));
+            }
+            swap_interleave(&mut padding, payload);
+            self.padding = padding;
+        } else {
+            if !self.read_exact_eof(payload)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "snell: eof in payload",
+                ));
+            }
+            if !self.read_exact_eof(&mut tag)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "snell: unexpected eof mid-record",
+                ));
+            }
+        }
+        let cipher = self.cipher.as_ref().expect("cipher");
+        Self::open_at(cipher, &mut self.nonce, &[], payload, &tag)
+    }
+
     fn read_v45(&mut self, out: &mut Vec<u8>) -> io::Result<RecordEnd> {
         let mut header = [0u8; HEADER_CIPHER];
         if !self.read_exact_eof(&mut header)? {
@@ -1744,6 +1793,13 @@ impl RecordReader {
             if let Err(error) = self.read_body(padding_len, payload_len, &mut buf[..need]) {
                 // A forged/corrupt record leaves unauthenticated bytes in the caller's reused buffer on the error path (the staged-cache path never exposed them): wipe what was read.
                 buf[..need].fill(0);
+                return Err(error);
+            }
+            return Ok(Some(payload_len));
+        }
+        if padding_len <= payload_len && payload_len <= buf.len() {
+            if let Err(error) = self.read_body_split_tag(padding_len, &mut buf[..payload_len]) {
+                buf[..payload_len].fill(0);
                 return Err(error);
             }
             return Ok(Some(payload_len));
@@ -5897,15 +5953,29 @@ mod tests {
         writer.write(&payload).unwrap();
         let bytes = sink.lock().unwrap().clone();
         let mut reader = RecordReader::v45(Box::new(Cursor::new(bytes)), psk.to_vec(), false);
-        let mut buf = vec![0u8; payload.len()];
-        assert_eq!(reader.read(&mut buf).unwrap(), payload.len());
-        assert_eq!(buf, payload);
+        let mut buf = vec![0u8; payload.len() / 2];
+        let mut first = Vec::with_capacity(payload.len());
+        while first.len() < payload.len() {
+            let n = reader.read(&mut buf).unwrap();
+            assert!(n > 0);
+            first.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(first, payload);
         let held = reader.cache.capacity();
         let held_ptr = reader.cache.as_ptr();
         assert!(held > 0);
-        let (read, counts) = ferrox_core::alloc_count::measure(|| reader.read(&mut buf));
-        assert_eq!(read.unwrap(), payload.len());
-        assert_eq!(buf, payload);
+        let mut second = vec![0u8; payload.len()];
+        let mut offset = 0;
+        let ((), counts) = ferrox_core::alloc_count::measure(|| {
+            while offset < second.len() {
+                let n = reader
+                    .read(&mut second[offset..offset + buf.len()])
+                    .unwrap();
+                assert!(n > 0);
+                offset += n;
+            }
+        });
+        assert_eq!(second, payload);
         assert_eq!(
             counts.allocs, 0,
             "the second record reuses the cache buffer"
@@ -5959,6 +6029,41 @@ mod tests {
         assert_eq!(counts.allocs, 0, "the second record allocates nothing");
         assert_eq!(reader.cache.len(), 0);
         assert_eq!(reader.cache.capacity(), 0);
+    }
+
+    #[test]
+    fn a_full_v45_record_reads_into_the_relay_window() {
+        let psk = b"test-psk-secret";
+        let salt: [u8; SALT_LEN] = *b"0123456789abcdef";
+        let (sink_writer, sink) = vec_writer();
+        let mut writer = RecordWriter {
+            inner: sink_writer,
+            kind: WriterKind::V4 {
+                cipher: derive_aead(psk, &salt),
+                nonce: Nonce::zero(),
+                salt,
+                salt_sent: false,
+                initial_padding: 0,
+                payload_limit: 0,
+                last_write: 0,
+            },
+            out: Vec::new(),
+            bitset: Vec::new(),
+        };
+        let payload = vec![0x5a_u8; MAX_PAYLOAD_V45];
+        writer.write_packet(&payload).unwrap();
+        let bytes = sink.lock().unwrap().clone();
+        let mut reader = RecordReader::v45(Box::new(Cursor::new(bytes)), psk.to_vec(), false);
+        let mut buf = vec![0u8; PUMP_BUFFER];
+        let base = buf.as_ptr();
+        assert_eq!(reader.read(&mut buf).unwrap(), payload.len());
+        assert_eq!(&buf[..payload.len()], payload);
+        assert_eq!(buf.as_ptr(), base);
+        assert_eq!(
+            reader.cache.capacity(),
+            0,
+            "the full record stayed in the window"
+        );
     }
 
     #[test]

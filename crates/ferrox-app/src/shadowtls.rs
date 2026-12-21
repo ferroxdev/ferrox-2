@@ -948,6 +948,22 @@ impl Reader {
                 self.bulk.at = 0;
                 self.bulk.end = remaining;
             }
+            if self.bulk.raw.is_empty() && self.io.at >= self.io.prefix.len() {
+                match self.io.inner.wait_readable(std::time::Duration::ZERO) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        note_wait(
+                            &self.io.inner,
+                            &io::Error::new(io::ErrorKind::TimedOut, "shadowtls lane idle"),
+                        );
+                        return Next::Idle;
+                    }
+                    Err(_) => {
+                        send_alert(&mut self.io);
+                        return Next::Done;
+                    }
+                }
+            }
             if self.bulk.raw.len() < READ_AHEAD {
                 self.bulk.raw.resize(READ_AHEAD, 0);
             }
@@ -3646,6 +3662,42 @@ mod tests {
         let mut peer = peer;
         peer.read_exact(&mut got).unwrap();
         assert_eq!(got.as_slice(), b"onetwothree");
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn an_idle_lane_step_keeps_the_read_buffer_unallocated() {
+        let (source, server) = tcp_pair();
+        let mut read = context("secret");
+        read.update(&[7u8; 32]);
+        read.update(b"S");
+        let (mut out, _peer) = tcp_pair();
+        let mut reader = Reader {
+            io: Prefixed {
+                inner: server,
+                prefix: Vec::new(),
+                at: 0,
+            },
+            version: Version::V3,
+            read: Some(read),
+            ignore: None,
+            frame: Vec::new(),
+            init: 0,
+            bulk: BulkRead::default(),
+            at: 0,
+            pending_end: 0,
+            remaining: 0,
+            head: [0u8; 5],
+            head_at: 0,
+            body_at: 0,
+            filling: false,
+        };
+        assert!(matches!(
+            reader.pump_step(&mut out),
+            crate::proxy::lane_pool::Next::Idle
+        ));
+        assert_eq!(reader.bulk.raw.capacity(), 0);
+        drop(source);
     }
 
     #[test]

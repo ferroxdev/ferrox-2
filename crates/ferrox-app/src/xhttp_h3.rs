@@ -670,13 +670,28 @@ impl crate::proxy::WindowRead for H3Reader {
                 }
                 let saved_at = self.buf_at;
                 let saved_left = self.frame_left;
+                let saved_ended = self.ended;
+                let saved_head_done = self.head_done;
+                let saved_head = self.head.take();
+                let saved_status = self.status;
+                let saved_padding = self.padding;
+                let saved_content_length = self.content_length;
                 if let Err(error) = self.parse() {
                     self.buf_at = saved_at;
                     self.frame_left = saved_left;
+                    self.ended = saved_ended;
+                    self.head_done = saved_head_done;
+                    self.head = saved_head;
+                    self.status = saved_status;
+                    self.padding = saved_padding;
+                    self.content_length = saved_content_length;
                     if parts == 0 {
                         return Err(error);
                     }
                     break;
+                }
+                if self.head.is_none() {
+                    self.head = saved_head;
                 }
                 if self.frame_left == 0 {
                     break;
@@ -1397,6 +1412,10 @@ impl Write for ClientStream {
             return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
         }
         let deadline = Instant::now() + crate::budgets::relay_stall();
+        let copies: Vec<bytes::Bytes> = bufs
+            .iter()
+            .map(|buf| bytes::Bytes::copy_from_slice(buf))
+            .collect();
         loop {
             let Ok(mut conn) = self.conn.lock() else {
                 return Err(std::io::Error::other("h3 connection lock poisoned"));
@@ -1409,8 +1428,8 @@ impl Write for ClientStream {
                 return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
             }
             let mut written = 0usize;
-            'parts: for buf in bufs {
-                let mut rest = bytes::Bytes::copy_from_slice(buf);
+            'parts: for buf in &copies {
+                let mut rest = buf.clone();
                 while !rest.is_empty() {
                     match conn.stream_send_zc(self.id, rest.clone(), false) {
                         Ok((0, _)) => break 'parts,
