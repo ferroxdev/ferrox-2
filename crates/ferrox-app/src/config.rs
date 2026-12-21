@@ -7807,6 +7807,35 @@ mod tests {
     }
 
     #[test]
+    fn http_settings_keep_every_header_value_and_refuse_invalid_ones() {
+        let doc = crate::json::parse(
+            r#"{"network":"http","httpSettings":{"headers":{"X-One":"yes","X-List":["one","two"]}}}"#,
+        )
+        .expect("parses");
+        let settings = HttpSettings::from_json(Some(&doc)).expect("settings");
+        let listed: Vec<&str> = settings
+            .headers
+            .iter()
+            .filter(|(name, _)| name == "X-List")
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(listed, ["one", "two"]);
+        assert!(settings.headers.contains(&("X-One".to_owned(), "yes".to_owned())));
+        for raw in [
+            r#"{"network":"http","httpSettings":{"headers":{"Bad Name":"x"}}}"#,
+            r#"{"network":"http","httpSettings":{"headers":{"X-Test":"a\r\nb"}}}"#,
+            r#"{"network":"http","httpSettings":{"headers":{"X-Test":["ok",2]}}}"#,
+            r#"{"network":"http","httpSettings":{"headers":["NoColon"]}}"#,
+        ] {
+            let doc = crate::json::parse(raw).expect("parses");
+            assert!(
+                HttpSettings::from_json(Some(&doc)).is_none(),
+                "must refuse {raw}"
+            );
+        }
+    }
+
+    #[test]
     fn carrier_headers_read_every_carrier_and_the_websocket_heartbeat() {
         let ws = crate::json::parse(
             r#"{"network":"ws","wsSettings":{"headers":{"X-Custom":"1"},"heartbeatPeriod":5}}"#,

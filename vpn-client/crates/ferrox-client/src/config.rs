@@ -3710,7 +3710,7 @@ mod tests {
         assert_eq!(http["host"][0], "carrier.test");
         assert_eq!(http["method"], "POST");
         assert_eq!(http["headers"]["X-Test"], "yes");
-        assert_eq!(http["headers"]["X-List"], "one");
+        assert_eq!(http["headers"]["X-List"], json!(["one", "two"]));
 
         let encoded = format!(
             "vmess://{uuid}@example.com:80?type=http&security=none&path=%2Ftunnel&host=carrier.test&method=PATCH&headers=%7B%22X-Test%22%3A%22yes%22%7D#V"
@@ -3720,10 +3720,16 @@ mod tests {
         assert_eq!(http["method"], "PATCH");
         assert_eq!(http["headers"]["X-Test"], "yes");
 
-        for headers in [
-            json!({"X-Test": "yes", "X-List": ["one", "two"]}),
-            Value::String(r#"{"X-Test":"yes","X-List":["one","two"]}"#.to_owned()),
-            json!(["X-Test: yes", "X-List: one"]),
+        for (headers, expected_list) in [
+            (
+                json!({"X-Test": "yes", "X-List": ["one", "two"]}),
+                json!(["one", "two"]),
+            ),
+            (
+                Value::String(r#"{"X-Test":"yes","X-List":["one","two"]}"#.to_owned()),
+                json!(["one", "two"]),
+            ),
+            (json!(["X-Test: yes", "X-List: one"]), json!("one")),
         ] {
             let body = STANDARD.encode(
                 json!({
@@ -3743,7 +3749,7 @@ mod tests {
             let http = &outbound["streamSettings"]["httpSettings"];
             assert_eq!(http["method"], "POST");
             assert_eq!(http["headers"]["X-Test"], "yes");
-            assert_eq!(http["headers"]["X-List"], "one");
+            assert_eq!(http["headers"]["X-List"], expected_list);
         }
     }
 

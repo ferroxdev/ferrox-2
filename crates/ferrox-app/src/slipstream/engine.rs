@@ -1672,3 +1672,17 @@ pub(super) fn destination_cid(datagram: &[u8]) -> Option<&[u8]> {
     }
     datagram.get(1..1 + CID_LEN)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn destination_cid_rejects_malformed_long_headers() {
+        let mut packet = vec![0xc0];
+        packet.extend_from_slice(&1u32.to_be_bytes());
+        packet.push(8);
+        packet.extend_from_slice(&[7; 8]);
+        assert!(destination_cid(&packet).is_none());
+    }
+}

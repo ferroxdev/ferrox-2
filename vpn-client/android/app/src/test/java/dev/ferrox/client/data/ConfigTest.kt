@@ -73,7 +73,30 @@ class ConfigTest {
         assertEquals("POST", http["method"]!!.jsonPrimitive.content)
         val headers = http["headers"]!!.jsonObject
         assertEquals("yes", headers["X-Test"]!!.jsonPrimitive.content)
-        assertEquals("one", headers["X-List"]!!.jsonPrimitive.content)
+        assertEquals(
+            listOf("one", "two"),
+            headers["X-List"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
+    }
+
+    @Test
+    fun queryVmessHttpLinkKeepsItsMethodAndHeaders() {
+        val link = "vmess://11111111-1111-1111-1111-111111111111@example.com:80" +
+            "?type=http&security=none&path=%2Ftunnel&host=carrier.test&method=POST" +
+            "&headers=%7B%22X-Test%22%3A%22yes%22%2C%22X-List%22%3A%5B%22one%22%2C%22two%22%5D%7D#http"
+        val profile = Profile(name = "http", protocol = Protocol.VMESS, link = link)
+        val root = parser.parseToJsonElement(build(profile, Settings(), 1080, null).json).jsonObject
+        val outbound = root["outbounds"]!!.jsonArray[0].jsonObject
+        assertEquals("vmess", outbound["protocol"]!!.jsonPrimitive.content)
+        val http = outbound["streamSettings"]!!.jsonObject["httpSettings"]!!.jsonObject
+        assertEquals("/tunnel", http["path"]!!.jsonPrimitive.content)
+        assertEquals("POST", http["method"]!!.jsonPrimitive.content)
+        val headers = http["headers"]!!.jsonObject
+        assertEquals("yes", headers["X-Test"]!!.jsonPrimitive.content)
+        assertEquals(
+            listOf("one", "two"),
+            headers["X-List"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
     }
 
     @Test

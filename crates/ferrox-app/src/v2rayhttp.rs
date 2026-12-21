@@ -1292,6 +1292,20 @@ mod tests {
     }
 
     #[test]
+    fn parse_request_rejects_malformed_request_lines_and_headers() {
+        for raw in [
+            b"GET  /carrier HTTP/1.1\r\nHost: edge.test\r\n\r\n".as_slice(),
+            b"GET /carrier HTTP/1.2\r\nHost: edge.test\r\n\r\n",
+            b"GET /carrier HTTP/1.1\r\nHost: edge.test\r\nNoColon\r\n\r\n",
+            b"GET /carrier HTTP/1.1\r\nBad Name: x\r\nHost: edge.test\r\n\r\n",
+            b"GET /carrier HTTP/1.1\r\nHost: edge.test\r\nHost: edge.test\r\n\r\n",
+            b"GET /carrier HTTP/1.1\r\nHost: edge.test\r\nX-Test: a\rb\r\n\r\n",
+        ] {
+            assert!(parse_request(raw).is_none(), "{raw:?}");
+        }
+    }
+
+    #[test]
     fn h1_response_carries_configured_headers_on_413_only() {
         let too_large = String::from_utf8(h1_response(
             &settings(),
@@ -1308,6 +1322,22 @@ mod tests {
         assert!(not_found.starts_with("HTTP/1.1 404 Not Found\r\n"));
         assert!(!not_found.contains("X-Test:"));
         assert!(!not_found.contains("Cache-Control:"));
+    }
+
+    #[test]
+    fn h1_response_does_not_duplicate_framing_headers() {
+        let mut configured = settings();
+        configured.headers = vec![
+            ("Content-Length".to_owned(), "5".to_owned()),
+            ("Connection".to_owned(), "keep-alive".to_owned()),
+            ("Transfer-Encoding".to_owned(), "chunked".to_owned()),
+            ("X-Test".to_owned(), "one".to_owned()),
+        ];
+        let response = String::from_utf8(h1_response(&configured, None)).expect("ascii");
+        assert_eq!(response.matches("Content-Length:").count(), 0);
+        assert!(!response.contains("Connection:"));
+        assert!(!response.contains("Transfer-Encoding:"));
+        assert!(response.contains("X-Test: one\r\n"));
     }
 
     #[test]
@@ -1346,6 +1376,26 @@ mod tests {
         assert!(too_large.contains(&("cache-control".to_owned(), "no-store".to_owned())));
         assert!(too_large.contains(&("x-test".to_owned(), "one".to_owned())));
         assert!(!too_large.iter().any(|(name, _)| name == "host"));
+    }
+
+    #[test]
+    fn h2_response_keeps_repeated_headers_and_drops_framing() {
+        let mut configured = settings();
+        configured.headers = vec![
+            ("X-List".to_owned(), "one".to_owned()),
+            ("X-List".to_owned(), "two".to_owned()),
+            ("Content-Length".to_owned(), "5".to_owned()),
+            ("Connection".to_owned(), "close".to_owned()),
+        ];
+        let fields = response_fields(&configured, "200");
+        let repeated: Vec<&str> = fields
+            .iter()
+            .filter(|(name, _)| name == "x-list")
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(repeated, ["one", "two"]);
+        assert!(!fields.iter().any(|(name, _)| name == "content-length"));
+        assert!(!fields.iter().any(|(name, _)| name == "connection"));
     }
 
     #[test]
@@ -1617,6 +1667,74 @@ mod tests {
         }
     }
 
+    fn h2_response_status(bytes: &[u8]) -> Option<String> {
+        let mut at = 0;
+        while at + 9 <= bytes.len() {
+            let len = usize::from(bytes[at]) << 16
+                | usize::from(bytes[at + 1]) << 8
+                | usize::from(bytes[at + 2]);
+            let kind = bytes[at + 3];
+            let sid = u32::from_be_bytes([
+                bytes[at + 5],
+                bytes[at + 6],
+                bytes[at + 7],
+                bytes[at + 8],
+            ]);
+            if kind == 1 && sid == 1 && at + 9 + len <= bytes.len() {
+                let mut status = None;
+                crate::h2::Decoder::default()
+                    .decode(&bytes[at + 9..at + 9 + len], &mut |name, value| {
+                        if name == b":status" {
+                            status = Some(String::from_utf8_lossy(value).into_owned());
+                        }
+                    })
+                    .ok()?;
+                return status;
+            }
+            at += 9 + len;
+        }
+        None
+    }
+
+    fn h2_request_response(block: &[u8]) -> Vec<u8> {
+        let mut data = Vec::new();
+        data.extend_from_slice(MAGIC);
+        data.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+        data.extend_from_slice(&crate::h2::frame_head(block.len(), 1, 4, 1));
+        data.extend_from_slice(block);
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let service = HttpService {
+            settings: settings(),
+            serve: Arc::new(|_, _| {}),
+        };
+        let reader = Offer {
+            data,
+            at: 0,
+            gate: Arc::clone(&gate),
+        };
+        let writer = Capture(Arc::clone(&out));
+        let server = std::thread::spawn(move || {
+            crate::xhttp_h2::serve_h2_service(reader, writer, &service, None);
+        });
+        let mut responded = false;
+        for _ in 0..200 {
+            if h2_response_status(&out.lock().expect("out")).is_some() {
+                responded = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        {
+            let (lock, ready) = &*gate;
+            *lock.lock().expect("gate") = true;
+            ready.notify_all();
+        }
+        server.join().expect("server");
+        assert!(responded, "no h2 response was sent");
+        out.lock().expect("out").clone()
+    }
+
     fn rejected_h2_request(block: &[u8]) -> Vec<u8> {
         let mut data = Vec::new();
         data.extend_from_slice(MAGIC);
@@ -1678,7 +1796,7 @@ mod tests {
     }
 
     #[test]
-    fn an_oversized_h2_content_length_is_rejected_and_reset() {
+    fn an_oversized_h2_content_length_is_accepted_without_a_reset() {
         let block = crate::h2::block_encode(&[
             (":method", "POST"),
             (":path", "/carrier"),
@@ -1686,14 +1804,10 @@ mod tests {
             (":authority", "edge.test"),
             ("content-length", "73729"),
         ]);
-        let bytes = rejected_h2_request(&block);
+        let bytes = h2_request_response(&block);
+        assert_eq!(h2_response_status(&bytes).as_deref(), Some("200"));
         assert!(
-            h2_frames(&bytes)
-                .iter()
-                .any(|(kind, _, sid)| *kind == 1 && *sid == 1)
-        );
-        assert!(
-            h2_frames(&bytes)
+            !h2_frames(&bytes)
                 .iter()
                 .any(|(kind, _, sid)| *kind == 3 && *sid == 1)
         );

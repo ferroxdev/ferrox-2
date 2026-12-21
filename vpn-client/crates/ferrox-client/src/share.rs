@@ -644,6 +644,22 @@ mod tests {
     }
 
     #[test]
+    fn query_vmess_decomposes_http_method_and_headers() {
+        let uuid = "11111111-2222-3333-4444-555555555555";
+        let link = format!(
+            "vmess://{uuid}@example.com:80?type=http&security=none&path=%2Ftunnel&host=carrier.test&method=POST&headers=%7B%22X-Test%22%3A%22yes%22%7D#V"
+        );
+        let back = decompose(&link).expect("decomposes");
+        assert_eq!(back.protocol, Protocol::Vmess);
+        assert_eq!(back.host, "example.com");
+        assert_eq!(back.port, 80);
+        assert_eq!(back.userinfo, uuid);
+        assert_eq!(back.param("type"), "http");
+        assert_eq!(back.param("method"), "POST");
+        assert_eq!(back.param("headers"), r#"{"X-Test":"yes"}"#);
+    }
+
+    #[test]
     fn a_password_with_an_at_sign_is_percent_encoded() {
         let fields = fields(Protocol::Trojan, "pass@word");
         let link = compose(&fields).expect("composes");
