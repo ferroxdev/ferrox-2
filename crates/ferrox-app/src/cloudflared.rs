@@ -796,14 +796,13 @@ impl ParsedUrl {
             let tail = &stripped[close + 1..];
             let port = if tail.is_empty() {
                 None
-            } else if let Some(value) = tail.strip_prefix(':') {
+            } else {
+                let value = tail.strip_prefix(':')?;
                 if value.is_empty() {
                     None
                 } else {
                     Some(value.parse::<u16>().ok()?)
                 }
-            } else {
-                return None;
             };
             (host, port)
         } else if let Some((host, port)) = host_port.rsplit_once(':') {
