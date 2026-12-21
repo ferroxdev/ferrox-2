@@ -859,6 +859,7 @@ private fun vlessOutbound(share: Share): JsonObject {
 private fun vmessOutbound(link: String): JsonObject {
     val clean = link.trim()
     val body = clean.substringAfter("://", clean).split('#').first()
+    if (body.substringBefore('?').contains('@')) return vmessOutboundFromShare(splitShare(clean))
     val decoded = decodeBase64(body) ?: throw ConfigException("vmess: body is not base64")
     val value = runCatching { json.parseToJsonElement(decoded) }.getOrNull() as? JsonObject
         ?: throw ConfigException("vmess: body is not JSON")
@@ -1293,12 +1294,12 @@ private fun wireguardOutbound(share: Share): JsonObject {
 private const val INVALID_HTTP_HEADERS =
     "http headers must be a JSON object or an array of `Name: value` lines"
 
-private fun httpHeaderValue(value: JsonElement): String? = when (value) {
-    is JsonPrimitive -> value.takeIf { it.isString }?.content
+private fun httpHeaderValue(value: JsonElement): JsonElement? = when (value) {
+    is JsonPrimitive -> value.takeIf { it.isString }
     is JsonArray -> if (value.isEmpty() || value.any { (it as? JsonPrimitive)?.isString != true }) {
         null
     } else {
-        (value.first() as JsonPrimitive).content
+        value
     }
     else -> null
 }

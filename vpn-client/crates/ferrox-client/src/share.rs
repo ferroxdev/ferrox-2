@@ -334,6 +334,26 @@ pub fn decompose(link: &str) -> Result<LinkFields, String> {
     let protocol = protocol_from_scheme(&split.scheme)
         .ok_or_else(|| format!("`{}://` is not a known scheme", split.scheme))?;
     if protocol == Protocol::Vmess {
+        let body = link
+            .split_once("://")
+            .map_or(link, |(_, rest)| rest)
+            .split('#')
+            .next()
+            .unwrap_or(link);
+        if body.split('?').next().unwrap_or(body).contains('@') {
+            let mut fields = LinkFields {
+                protocol,
+                name: split.name,
+                host: split.host,
+                port: split.port,
+                userinfo: split.userinfo,
+                params: split.params,
+            };
+            if fields.port == 0 {
+                fields.port = 443;
+            }
+            return Ok(fields);
+        }
         return decompose_vmess(link, split.name);
     }
     let mut fields = LinkFields {

@@ -643,7 +643,7 @@ fn h1_request(settings: &HttpSettings, host: &str) -> Vec<u8> {
     out.extend_from_slice(sanitize(&authority).as_bytes());
     out.extend_from_slice(b"\r\n");
     for (name, value) in &settings.headers {
-        if name.eq_ignore_ascii_case("host") {
+        if !request_header_allowed(name) {
             continue;
         }
         out.extend_from_slice(sanitize(name).as_bytes());
@@ -779,16 +779,7 @@ fn h2_request_block(settings: &HttpSettings, scheme: &str) -> Vec<u8> {
     crate::h2::push_header(&mut out, ":scheme", scheme);
     crate::h2::push_header(&mut out, ":authority", authority);
     for (name, value) in &settings.headers {
-        if name.eq_ignore_ascii_case("host")
-            || name.eq_ignore_ascii_case("connection")
-            || name.eq_ignore_ascii_case("keep-alive")
-            || name.eq_ignore_ascii_case("transfer-encoding")
-            || name.eq_ignore_ascii_case("upgrade")
-            || name.eq_ignore_ascii_case("proxy-connection")
-            || name.eq_ignore_ascii_case("content-length")
-            || name.starts_with(':')
-            || !crate::xhttp_h3::h1_token(name.as_bytes())
-        {
+        if !request_header_allowed(name) {
             continue;
         }
         let value = sanitize(value);
@@ -839,6 +830,43 @@ struct ParsedRequest<'a> {
     content_length: Option<u64>,
 }
 
+fn http_token(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && bytes.iter().all(|byte| {
+            matches!(
+                byte,
+                b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.'
+                    | b'^' | b'_' | b'`' | b'|' | b'~' | b'0'..=b'9' | b'A'..=b'Z'
+                    | b'a'..=b'z'
+            )
+        })
+}
+
+fn http_field_value(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .all(|byte| *byte == b'\t' || (*byte >= 0x20 && *byte != 0x7f))
+}
+
+fn http_target(bytes: &[u8]) -> bool {
+    !bytes.is_empty() && bytes.iter().all(|byte| *byte > 0x20 && *byte != 0x7f)
+}
+
+fn request_header_allowed(name: &str) -> bool {
+    http_token(name.as_bytes())
+        && !name.eq_ignore_ascii_case("host")
+        && !name.eq_ignore_ascii_case("connection")
+        && !name.eq_ignore_ascii_case("keep-alive")
+        && !name.eq_ignore_ascii_case("proxy-connection")
+        && !name.eq_ignore_ascii_case("transfer-encoding")
+        && !name.eq_ignore_ascii_case("upgrade")
+        && !name.eq_ignore_ascii_case("content-length")
+}
+
+fn response_header_allowed(name: &str) -> bool {
+    request_header_allowed(name) && !name.eq_ignore_ascii_case("te")
+}
+
 fn parse_content_length(value: &[u8]) -> Option<u64> {
     if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
         return None;
@@ -856,13 +884,18 @@ fn parse_request(head: &[u8]) -> Option<ParsedRequest<'_>> {
     let mut lines = head.split(|byte| *byte == b'\n');
     let first = lines.next()?;
     let first = first.strip_suffix(b"\r").unwrap_or(first);
-    let mut parts = first
-        .split(|byte| *byte == b' ')
-        .filter(|part| !part.is_empty());
+    if first.contains(&b'\r') {
+        return None;
+    }
+    let mut parts = first.split(|byte| *byte == b' ');
     let method = parts.next()?;
     let target = parts.next()?;
     let version = parts.next()?;
-    if parts.next().is_some() || !version.starts_with(b"HTTP/1.") {
+    if parts.next().is_some()
+        || !http_token(method)
+        || !http_target(target)
+        || (version != b"HTTP/1.1" && version != b"HTTP/1.0")
+    {
         return None;
     }
     let mut host = None;
@@ -872,17 +905,29 @@ fn parse_request(head: &[u8]) -> Option<ParsedRequest<'_>> {
         if line.is_empty() {
             break;
         }
-        if let Some(colon) = line.iter().position(|byte| *byte == b':') {
-            let (name, value) = (&line[..colon], &line[colon + 1..]);
-            if name.eq_ignore_ascii_case(b"host") {
-                host = Some(value.trim_ascii());
-            } else if name.eq_ignore_ascii_case(b"content-length") {
-                let parsed = parse_content_length(value.trim_ascii())?;
-                if content_length.is_some_and(|previous| previous != parsed) {
-                    return None;
-                }
-                content_length = Some(parsed);
+        if line.contains(&b'\r') {
+            return None;
+        }
+        let colon = line.iter().position(|byte| *byte == b':')?;
+        let (name, value) = (&line[..colon], &line[colon + 1..]);
+        if !http_token(name) {
+            return None;
+        }
+        let value = value.trim_ascii();
+        if !http_field_value(value) {
+            return None;
+        }
+        if name.eq_ignore_ascii_case(b"host") {
+            if host.is_some() {
+                return None;
             }
+            host = Some(value);
+        } else if name.eq_ignore_ascii_case(b"content-length") {
+            let parsed = parse_content_length(value)?;
+            if content_length.is_some_and(|previous| previous != parsed) {
+                return None;
+            }
+            content_length = Some(parsed);
         }
     }
     let host = host.unwrap_or(&[]);
@@ -918,7 +963,11 @@ fn decode_path(target: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn request_status(request: &ParsedRequest<'_>, settings: &HttpSettings) -> Option<&'static str> {
+fn request_status(
+    request: &ParsedRequest<'_>,
+    settings: &HttpSettings,
+    cap_body: bool,
+) -> Option<&'static str> {
     if !settings.hosts.is_empty()
         && !settings
             .hosts
@@ -936,9 +985,10 @@ fn request_status(request: &ParsedRequest<'_>, settings: &HttpSettings) -> Optio
     if !settings.method.is_empty() && request.method != settings.method.as_bytes() {
         return Some("404 Not Found");
     }
-    if request
-        .content_length
-        .is_some_and(|length| length > MAX_POOLED_BODY)
+    if cap_body
+        && request
+            .content_length
+            .is_some_and(|length| length > MAX_POOLED_BODY)
     {
         return Some("413 Request Entity Too Large");
     }
@@ -946,12 +996,20 @@ fn request_status(request: &ParsedRequest<'_>, settings: &HttpSettings) -> Optio
 }
 
 fn push_h1_headers(out: &mut Vec<u8>, settings: &HttpSettings) {
-    let cache = header_value(&settings.headers, "cache-control").unwrap_or("no-store");
-    out.extend_from_slice(b"Cache-Control: ");
-    out.extend_from_slice(sanitize(cache).as_bytes());
-    out.extend_from_slice(b"\r\n");
+    let mut cache = false;
     for (name, value) in &settings.headers {
-        if name.eq_ignore_ascii_case("cache-control") {
+        if name.eq_ignore_ascii_case("cache-control") && response_header_allowed(name) {
+            cache = true;
+            out.extend_from_slice(b"Cache-Control: ");
+            out.extend_from_slice(sanitize(value).as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
+    }
+    if !cache {
+        out.extend_from_slice(b"Cache-Control: no-store\r\n");
+    }
+    for (name, value) in &settings.headers {
+        if name.eq_ignore_ascii_case("cache-control") || !response_header_allowed(name) {
             continue;
         }
         out.extend_from_slice(sanitize(name).as_bytes());
@@ -987,28 +1045,20 @@ struct HttpService {
 }
 
 fn response_fields(settings: &HttpSettings, status: &str) -> Vec<(String, String)> {
-    let mut fields: Vec<(String, String)> = vec![
-        (":status".to_owned(), status.to_owned()),
-        ("cache-control".to_owned(), "no-store".to_owned()),
-    ];
+    let mut fields: Vec<(String, String)> = vec![(":status".to_owned(), status.to_owned())];
+    let mut cache = false;
     for (name, value) in &settings.headers {
         let lower = name.to_ascii_lowercase();
-        if name.eq_ignore_ascii_case("host")
-            || lower.starts_with(':')
-            || matches!(
-                lower.as_str(),
-                "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade"
-            )
-            || !crate::xhttp_h3::h1_token(lower.as_bytes())
-        {
+        if !response_header_allowed(&lower) {
             continue;
         }
-        let value = sanitize(value);
-        if let Some(slot) = fields.iter_mut().find(|(key, _)| *key == lower) {
-            slot.1 = value;
-        } else {
-            fields.push((lower, value));
+        if lower == "cache-control" {
+            cache = true;
         }
+        fields.push((lower, sanitize(value)));
+    }
+    if !cache {
+        fields.push(("cache-control".to_owned(), "no-store".to_owned()));
     }
     fields
 }
@@ -1059,7 +1109,9 @@ impl H2Service for HttpService {
                 } else {
                     safe = false;
                 }
-            } else if name.eq_ignore_ascii_case(b"content-length") {
+            } else if name.eq_ignore_ascii_case(b"content-length")
+                && !name.iter().any(u8::is_ascii_uppercase)
+            {
                 let Some(parsed) = parse_content_length(value) else {
                     safe = false;
                     return;
@@ -1069,9 +1121,10 @@ impl H2Service for HttpService {
                     return;
                 }
                 content_length = Some(parsed);
-            } else if !crate::xhttp_h3::h1_token(name)
+            } else if !http_token(name)
                 || name.contains(&b':')
-                || !crate::xhttp_h3::h1_safe(value)
+                || name.iter().any(u8::is_ascii_uppercase)
+                || !http_field_value(value)
             {
                 safe = false;
             }
@@ -1081,8 +1134,9 @@ impl H2Service for HttpService {
             || !have_path
             || !have_scheme
             || !safe
-            || !crate::xhttp_h3::h1_token(&method)
-            || !crate::xhttp_h3::h1_token(&path)
+            || !http_token(&method)
+            || !http_target(&path)
+            || (have_authority && !http_target(&authority))
         {
             conn.reset(sid);
             return false;
@@ -1096,7 +1150,7 @@ impl H2Service for HttpService {
         let rejection = if !have_authority && !self.settings.hosts.is_empty() {
             Some("400 Bad Request")
         } else {
-            request_status(&request, &self.settings)
+            request_status(&request, &self.settings, false)
         };
         let Some((reader, _writer, out)) = conn.open(sid, end_stream) else {
             return false;
@@ -1174,7 +1228,7 @@ pub(crate) fn serve<R: Read + RelayPoll + Send + 'static, W: FrameWrite + Send +
     let (leftover, read) = prefixed.into_parts();
     let request = parse_request(&head[..at]);
     let rejection = match request.as_ref() {
-        Some(request) => request_status(request, settings),
+        Some(request) => request_status(request, settings, true),
         None => Some("400 Bad Request"),
     };
     let mut write = write;
@@ -1237,50 +1291,50 @@ mod tests {
             .expect("request");
         assert_eq!(request.host, b"edge.test");
         assert_eq!(decode_path(request.target).expect("path"), b"/carrier/one");
-        assert_eq!(request_status(&request, &settings()), None);
+        assert_eq!(request_status(&request, &settings(), true), None);
 
         let missing_host = parse_request(b"GET /carrier HTTP/1.1\r\n\r\n");
         assert!(missing_host.is_none());
         let http10 =
             parse_request(b"GET /carrier HTTP/1.0\r\n\r\n").expect("http/1.0 without host");
         assert_eq!(http10.host, b"");
-        assert_eq!(request_status(&http10, &HttpSettings::default()), None);
+        assert_eq!(request_status(&http10, &HttpSettings::default(), true), None);
 
         let wrong_host =
             parse_request(b"GET /carrier HTTP/1.1\r\nHost: other.test\r\n\r\n").expect("request");
         assert_eq!(
-            request_status(&wrong_host, &settings()),
+            request_status(&wrong_host, &settings(), true),
             Some("400 Bad Request")
         );
         let wrong_path =
             parse_request(b"GET /other HTTP/1.1\r\nHost: edge.test\r\n\r\n").expect("request");
         assert_eq!(
-            request_status(&wrong_path, &settings()),
+            request_status(&wrong_path, &settings(), true),
             Some("404 Not Found")
         );
         let wrong_method =
             parse_request(b"GET /carrier HTTP/1.1\r\nHost: edge.test\r\n\r\n").expect("request");
         assert_eq!(
-            request_status(&wrong_method, &settings()),
+            request_status(&wrong_method, &settings(), true),
             Some("404 Not Found")
         );
         let bad_escape =
             parse_request(b"GET /carrier%2 HTTP/1.1\r\nHost: edge.test\r\n\r\n").expect("request");
         assert_eq!(
-            request_status(&bad_escape, &settings()),
+            request_status(&bad_escape, &settings(), true),
             Some("400 Bad Request")
         );
         let largest = parse_request(
             b"POST /carrier HTTP/1.1\r\nHost: edge.test\r\nContent-Length: 73728\r\n\r\n",
         )
         .expect("request");
-        assert_eq!(request_status(&largest, &settings()), None);
+        assert_eq!(request_status(&largest, &settings(), true), None);
         let oversized = parse_request(
             b"POST /carrier HTTP/1.1\r\nHost: edge.test\r\nContent-Length: 73729\r\n\r\n",
         )
         .expect("request");
         assert_eq!(
-            request_status(&oversized, &settings()),
+            request_status(&oversized, &settings(), true),
             Some("413 Request Entity Too Large")
         );
         assert!(
@@ -1674,20 +1728,18 @@ mod tests {
                 | usize::from(bytes[at + 1]) << 8
                 | usize::from(bytes[at + 2]);
             let kind = bytes[at + 3];
-            let sid = u32::from_be_bytes([
-                bytes[at + 5],
-                bytes[at + 6],
-                bytes[at + 7],
-                bytes[at + 8],
-            ]);
+            let sid =
+                u32::from_be_bytes([bytes[at + 5], bytes[at + 6], bytes[at + 7], bytes[at + 8]]);
             if kind == 1 && sid == 1 && at + 9 + len <= bytes.len() {
                 let mut status = None;
-                crate::h2::Decoder::default()
-                    .decode(&bytes[at + 9..at + 9 + len], &mut |name, value| {
+                crate::h2::Decoder::default().decode(
+                    &bytes[at + 9..at + 9 + len],
+                    &mut |name, value| {
                         if name == b":status" {
                             status = Some(String::from_utf8_lossy(value).into_owned());
                         }
-                    })?;
+                    },
+                )?;
                 return status;
             }
             at += 9 + len;

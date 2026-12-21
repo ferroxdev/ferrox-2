@@ -27,7 +27,6 @@ const COMPACT_FLOOR: usize = 32 * 1024;
 
 struct Bridge {
     stream: Connection,
-    buf: Vec<u8>,
     pending_write: Vec<u8>,
     write_start: usize,
     pending_read: Vec<u8>,
@@ -42,7 +41,6 @@ impl Bridge {
     fn new(stream: Connection) -> Self {
         Bridge {
             stream,
-            buf: vec![0u8; 8192],
             pending_write: Vec::new(),
             write_start: 0,
             pending_read: Vec::new(),
@@ -384,6 +382,7 @@ fn pump_conn(conn: &mut Conn) {
     } = conn;
     ids.clear();
     ids.extend(bridges.keys().copied());
+    let mut buf = [0u8; 8192];
     let mut index = 0;
     while index < ids.len() {
         let id = ids[index];
@@ -424,19 +423,19 @@ fn pump_conn(conn: &mut Conn) {
             && bridge.pending_read_len() == 0
             && engine.stream_send_buffered(id) < STREAM_QUEUE_ROOM
         {
-            match bridge.stream.read(&mut bridge.buf) {
+            match bridge.stream.read(&mut buf) {
                 Ok(0) => {
                     if engine.close_write(id).is_err() {
                         bridge.failed = true;
                     }
                     bridge.read_closed = true;
                 }
-                Ok(count) => match engine.write_stream(id, &bridge.buf[..count]) {
+                Ok(count) => match engine.write_stream(id, &buf[..count]) {
                     Ok(written) => {
                         if written < count {
                             bridge
                                 .pending_read
-                                .extend_from_slice(&bridge.buf[written..count]);
+                                .extend_from_slice(&buf[written..count]);
                         }
                     }
                     Err(_) => {
@@ -474,9 +473,9 @@ fn pump_conn(conn: &mut Conn) {
                 if bridge.pending_write_len() >= WRITE_BACKLOG {
                     break;
                 }
-                match engine.read_stream(id, &mut bridge.buf) {
+                match engine.read_stream(id, &mut buf) {
                     Ok(0) => break,
-                    Ok(count) => bridge.pending_write.extend_from_slice(&bridge.buf[..count]),
+                    Ok(count) => bridge.pending_write.extend_from_slice(&buf[..count]),
                     Err(_) => {
                         bridge.failed = true;
                         break;

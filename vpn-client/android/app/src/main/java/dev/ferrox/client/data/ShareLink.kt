@@ -150,7 +150,9 @@ fun decomposeShare(link: String): ShareFields? {
     if (schemeEnd <= 0) return null
     val scheme = trimmed.substring(0, schemeEnd).lowercase()
     val protocol = protocolOf(scheme) ?: return null
-    if (protocol == Protocol.VMESS) return decomposeVmess(trimmed, protocol)
+    if (protocol == Protocol.VMESS && !queryVmess(trimmed)) {
+        return decomposeVmess(trimmed, protocol)
+    }
     val rest = trimmed.substring(schemeEnd + 3)
     val hash = rest.indexOf('#')
     val name = if (hash >= 0) percentDecode(rest.substring(hash + 1)) else ""
@@ -171,6 +173,11 @@ fun decomposeShare(link: String): ShareFields? {
         params[percentDecode(key)] = percentDecode(value)
     }
     return ShareFields(protocol, name, parsed.host, parsed.port, userinfo, params)
+}
+
+private fun queryVmess(link: String): Boolean {
+    val body = link.substringAfter("://", link).substringBefore('#').substringBefore('?')
+    return body.contains('@')
 }
 
 private fun decomposeVmess(link: String, protocol: Protocol): ShareFields? {

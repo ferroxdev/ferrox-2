@@ -2131,6 +2131,77 @@ impl Default for HttpSettings {
     }
 }
 
+fn http_token(text: &str) -> bool {
+    !text.is_empty()
+        && text.bytes().all(|byte| {
+            matches!(
+                byte,
+                b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.'
+                    | b'^' | b'_' | b'`' | b'|' | b'~' | b'0'..=b'9' | b'A'..=b'Z'
+                    | b'a'..=b'z'
+            )
+        })
+}
+
+fn http_field_value(text: &str) -> bool {
+    text.bytes()
+        .all(|byte| byte == b'\t' || (byte >= 0x20 && byte != 0x7f))
+}
+
+fn http_headers(field: Option<&Json>) -> Option<Vec<(String, String)>> {
+    let Some(field) = field else {
+        return Some(Vec::new());
+    };
+    match field {
+        Json::Null => Some(Vec::new()),
+        Json::Obj(pairs) => {
+            let mut out = Vec::new();
+            for (name, value) in pairs {
+                if !http_token(name) {
+                    return None;
+                }
+                match value {
+                    Json::Str(text) => {
+                        if !http_field_value(text) {
+                            return None;
+                        }
+                        out.push((name.clone(), text.clone()));
+                    }
+                    Json::Arr(items) => {
+                        if items.is_empty() {
+                            return None;
+                        }
+                        for item in items {
+                            let text = item.as_str()?;
+                            if !http_field_value(text) {
+                                return None;
+                            }
+                            out.push((name.clone(), text.to_owned()));
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            Some(out)
+        }
+        Json::Arr(items) => {
+            let mut out = Vec::new();
+            for item in items {
+                let line = item.as_str()?;
+                let (name, value) = line.split_once(':')?;
+                let name = name.trim();
+                let value = value.trim();
+                if !http_token(name) || !http_field_value(value) {
+                    return None;
+                }
+                out.push((name.to_owned(), value.to_owned()));
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
 impl HttpSettings {
     pub(crate) fn from_json(settings: Option<&Json>) -> Option<Self> {
         let settings = settings?;
@@ -2173,6 +2244,18 @@ impl HttpSettings {
             .and_then(Json::as_str)
             .unwrap_or("")
             .to_owned();
+        if !method.is_empty() && !http_token(&method) {
+            return None;
+        }
+        if path.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
+            return None;
+        }
+        if hosts
+            .iter()
+            .any(|host| !http_field_value(host) || host.bytes().any(|byte| byte == b' '))
+        {
+            return None;
+        }
         let duration = |camel: &str, snake: &str| -> Option<u64> {
             match node.get(camel).or_else(|| node.get(snake)) {
                 None | Some(Json::Null) => Some(0),
@@ -2183,7 +2266,7 @@ impl HttpSettings {
             hosts,
             path,
             method,
-            headers: masquerade_headers(node.get("headers")),
+            headers: http_headers(node.get("headers"))?,
             idle_timeout_ms: duration("idleTimeout", "idle_timeout")?,
             ping_timeout_ms: duration("pingTimeout", "ping_timeout")?,
         })
@@ -7820,7 +7903,11 @@ mod tests {
             .map(|(_, value)| value.as_str())
             .collect();
         assert_eq!(listed, ["one", "two"]);
-        assert!(settings.headers.contains(&("X-One".to_owned(), "yes".to_owned())));
+        assert!(
+            settings
+                .headers
+                .contains(&("X-One".to_owned(), "yes".to_owned()))
+        );
         for raw in [
             r#"{"network":"http","httpSettings":{"headers":{"Bad Name":"x"}}}"#,
             r#"{"network":"http","httpSettings":{"headers":{"X-Test":"a\r\nb"}}}"#,

@@ -150,7 +150,7 @@ pub(super) struct Engine {
     crypto_recv: [BTreeMap<u64, Vec<u8>>; 3],
     crypto_next: [u64; 3],
     streams: BTreeMap<u64, Stream>,
-    retired: BTreeSet<u64>,
+    remote_next: u64,
     new_streams: Vec<u64>,
     next_stream: u64,
     sent_data: u64,
@@ -252,7 +252,7 @@ impl Engine {
             crypto_recv: std::array::from_fn(|_| BTreeMap::new()),
             crypto_next: [0; 3],
             streams: BTreeMap::new(),
-            retired: BTreeSet::new(),
+            remote_next: if side == Side::Client { 1 } else { 0 },
             new_streams: Vec::new(),
             next_stream: 0,
             sent_data: 0,
@@ -483,7 +483,6 @@ impl Engine {
             return false;
         }
         self.streams.remove(&id);
-        self.retired.insert(id);
         self.credit_stream(id);
         true
     }
@@ -496,7 +495,6 @@ impl Engine {
         if self.streams.remove(&id).is_none() {
             return;
         }
-        self.retired.insert(id);
         self.controls.push_back(Control::ResetStream(id, 0));
         self.controls.push_back(Control::StopSending(id, 0));
         self.credit_stream(id);
@@ -823,8 +821,13 @@ impl Engine {
         }
         let mut acked = false;
         self.ack_scratch.clear();
+        self.ack_ranges.clear();
         if self.ack_pending[space] {
-            put_ack(&mut self.ack_scratch, &self.ack_seen[space]);
+            put_ack(
+                &mut self.ack_scratch,
+                &self.ack_seen[space],
+                &mut self.ack_ranges,
+            );
             if !self.ack_scratch.is_empty() && self.ack_scratch.len() + frames.len() <= max_plain {
                 acked = true;
             } else {
@@ -838,8 +841,15 @@ impl Engine {
         self.next_pn[space] += 1;
         let packet = self.seal(space, pn, &frames, &self.ack_scratch)?;
         if acked {
-            self.ack_pending[space] = false;
-            self.ack_seen[space].clear();
+            let ranges = std::mem::take(&mut self.ack_ranges);
+            for &(low, high) in &ranges {
+                for pn in low..=high {
+                    self.ack_seen[space].remove(&pn);
+                }
+            }
+            self.ack_pending[space] = !self.ack_seen[space].is_empty();
+            self.ack_ranges = ranges;
+            self.ack_ranges.clear();
         }
         if !frames.is_empty() {
             self.sent.push(InFlight {
@@ -1043,7 +1053,8 @@ impl Engine {
                         stream.send = Vec::new();
                         stream.send_start = 0;
                         stream.write_closed = true;
-                        stream.fin_queued = false;
+                        stream.fin_queued = true;
+                        stream.fin_sent = true;
                     }
                 }
                 0x06 => {
@@ -1246,7 +1257,7 @@ impl Engine {
     }
 
     fn feed_stream(&mut self, id: u64, offset: u64, data: &[u8], fin: bool) -> Res<()> {
-        if id & 0x2 != 0 || self.retired.contains(&id) {
+        if id & 0x2 != 0 {
             return Ok(());
         }
         let end = offset.saturating_add(data.len() as u64);
@@ -1256,9 +1267,16 @@ impl Engine {
             return Ok(());
         }
         if !self.streams.contains_key(&id) {
+            if !self.is_remote_bidi(id) {
+                return Ok(());
+            }
+            if id < self.remote_next {
+                return Ok(());
+            }
             if id / 4 >= self.local_max_bidi {
                 return Err("slipstream: stream limit violated".to_owned());
             }
+            self.remote_next = id.saturating_add(4);
             let send_limit = self.peer_bidi_local;
             self.streams.insert(id, Stream::new(send_limit));
             self.new_streams.push(id);
@@ -1432,7 +1450,7 @@ fn decode_pn(truncated: u64, bits: u32, largest: u64) -> u64 {
     }
 }
 
-fn put_ack(buf: &mut Vec<u8>, seen: &BTreeSet<u64>) {
+fn put_ack(buf: &mut Vec<u8>, seen: &BTreeSet<u64>, ranges_out: &mut Vec<(u64, u64)>) {
     let mut iter = seen.iter().rev();
     let Some(&largest) = iter.next() else {
         return;
@@ -1455,6 +1473,7 @@ fn put_ack(buf: &mut Vec<u8>, seen: &BTreeSet<u64>) {
     }
     ranges[range_count] = (low, high);
     range_count += 1;
+    ranges_out.extend_from_slice(&ranges[..range_count]);
     let (first_low, first_high) = ranges[0];
     buf.push(0x02);
     put_varint(buf, first_high);
@@ -1661,12 +1680,7 @@ pub(super) fn long_cids(datagram: &[u8]) -> Option<(Vec<u8>, Vec<u8>, u8)> {
 
 pub(super) fn destination_cid(datagram: &[u8]) -> Option<&[u8]> {
     if datagram.first().is_some_and(|byte| byte & 0x80 != 0) {
-        if datagram.len() < 7
-            || datagram[1..5] != 1u32.to_be_bytes()
-            || usize::from(datagram[5]) > 20
-        {
-            return None;
-        }
+        parse_long_header(datagram)?;
         let len = usize::from(datagram[5]);
         return datagram.get(6..6 + len);
     }

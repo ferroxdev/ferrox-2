@@ -318,7 +318,7 @@ impl SlipstreamClient {
                     self.engine.receive_mut(&mut self.recv, Instant::now())?;
                     if self.recv.len() >= PIPELINE_MIN_RESPONSE {
                         self.pending_polls += self.pipeline;
-                    } else if self.recv.len() <= 64 && self.emit(false)? == 0 {
+                    } else if self.emit(false)? == 0 {
                         self.engine.queue_poll();
                         self.emit(true)?;
                     }

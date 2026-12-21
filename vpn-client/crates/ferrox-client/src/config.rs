@@ -2158,18 +2158,14 @@ pub fn outbound_from_link(link: &str, protocol: Protocol) -> Result<Value, Strin
 const INVALID_HTTP_HEADERS: &str =
     "http headers must be a JSON object or an array of `Name: value` lines";
 
-fn http_header_value(value: &Value) -> Result<String, String> {
+fn http_header_value(value: &Value) -> Result<Value, String> {
     match value {
-        Value::String(value) => Ok(value.clone()),
+        Value::String(value) => Ok(Value::String(value.clone())),
         Value::Array(items) => {
             if !items.iter().all(Value::is_string) {
                 return Err(INVALID_HTTP_HEADERS.to_owned());
             }
-            items
-                .first()
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .ok_or_else(|| INVALID_HTTP_HEADERS.to_owned())
+            Ok(Value::Array(items.clone()))
         }
         _ => Err(INVALID_HTTP_HEADERS.to_owned()),
     }
@@ -2193,7 +2189,7 @@ fn normalize_http_headers(value: &Value) -> Result<Option<Value>, String> {
                 if name.trim().is_empty() {
                     return Err(INVALID_HTTP_HEADERS.to_owned());
                 }
-                headers.insert(name.clone(), Value::String(http_header_value(value)?));
+                headers.insert(name.clone(), http_header_value(value)?);
             }
             Ok(Some(Value::Object(headers)))
         }
