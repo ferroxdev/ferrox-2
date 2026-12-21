@@ -22,14 +22,33 @@ struct Pending {
     wire: Option<Vec<u8>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Transport {
+    Udp,
+    Tcp,
+    Tls,
+    Https,
+}
+
+#[derive(Clone)]
+struct Endpoint {
+    address: SocketAddr,
+    host: String,
+    transport: Transport,
+    path: String,
+}
+
 pub(crate) struct SlipstreamClient {
     zone: Zone,
-    resolvers: Vec<SocketAddr>,
+    endpoints: Vec<Endpoint>,
     socket: Arc<UdpSocket>,
     wake_target: SocketAddr,
     engine: Engine,
     txn: u16,
     pending: Vec<Pending>,
+    incoming: std::collections::VecDeque<(SocketAddr, Vec<u8>)>,
+    tls_dot: Option<Arc<rustls::ClientConfig>>,
+    tls_doh: Option<Arc<rustls::ClientConfig>>,
     last_send: Instant,
     last_payload: Option<Instant>,
     empty_polls: u8,
@@ -80,14 +99,38 @@ impl SlipstreamClient {
         config: Arc<rustls::ClientConfig>,
         remembered_stream_dest: bool,
     ) -> Res<Self> {
-        let zone = Zone::parse(zone)?;
-        let Some(primary) = resolvers.first().copied() else {
-            return Err("slipstream: no resolver".to_owned());
-        };
-        let resolvers: Vec<SocketAddr> = resolvers
+        let endpoints: Vec<Endpoint> = resolvers
             .iter()
             .copied()
-            .filter(|address| address.is_ipv4() == primary.is_ipv4())
+            .map(|address| Endpoint {
+                address,
+                host: address.ip().to_string(),
+                transport: Transport::Udp,
+                path: String::new(),
+            })
+            .collect();
+        Self::session_endpoints(zone, &endpoints, options, config, remembered_stream_dest)
+    }
+
+    fn session_endpoints(
+        zone: &str,
+        endpoints: &[Endpoint],
+        options: &SlipstreamOptions,
+        config: Arc<rustls::ClientConfig>,
+        remembered_stream_dest: bool,
+    ) -> Res<Self> {
+        let zone = Zone::parse(zone)?;
+        let Some(primary) = endpoints
+            .iter()
+            .map(|endpoint| endpoint.address)
+            .next()
+        else {
+            return Err("slipstream: no resolver".to_owned());
+        };
+        let endpoints: Vec<Endpoint> = endpoints
+            .iter()
+            .filter(|endpoint| endpoint.address.is_ipv4() == primary.is_ipv4())
+            .cloned()
             .collect();
         let bind: SocketAddr = if primary.is_ipv4() {
             SocketAddr::from((Ipv4Addr::UNSPECIFIED, options.source_port))
@@ -132,18 +175,31 @@ impl SlipstreamClient {
             remembered_stream_dest,
         )?;
         engine.set_path_count(if options.multipath {
-            resolvers.len()
+            endpoints.len()
         } else {
             1
         })?;
+        let tls_dot = endpoints
+            .iter()
+            .any(|endpoint| endpoint.transport == Transport::Tls)
+            .then(|| resolver_tls_config(options, false))
+            .transpose()?;
+        let tls_doh = endpoints
+            .iter()
+            .any(|endpoint| endpoint.transport == Transport::Https)
+            .then(|| resolver_tls_config(options, true))
+            .transpose()?;
         let mut client = SlipstreamClient {
             zone,
-            resolvers,
+            endpoints,
             socket,
             wake_target,
             engine,
             txn: u16::from_be_bytes(crate::psiphon_ssh::random::<2>()),
             pending: Vec::with_capacity(4),
+            incoming: std::collections::VecDeque::new(),
+            tls_dot,
+            tls_doh,
             last_send: Instant::now(),
             last_payload: None,
             empty_polls: 0,
@@ -376,11 +432,17 @@ impl SlipstreamClient {
             };
             self.pending.swap_remove(oldest);
         }
-        let index = usize::try_from(path).unwrap_or(0) % self.resolvers.len();
-        self.socket
-            .send_to(&self.query, self.resolvers[index])
-            .map_err(io_string)?;
+        let index = usize::try_from(path).unwrap_or(0) % self.endpoints.len();
+        let endpoint = self.endpoints[index].clone();
         let wire = self.format.tcp_batch.then(|| self.query.clone());
+        if endpoint.transport == Transport::Udp {
+            self.socket
+                .send_to(&self.query, endpoint.address)
+                .map_err(io_string)?;
+        } else {
+            let response = self.exchange(&endpoint, &self.query)?;
+            self.incoming.push_back((endpoint.address, response));
+        }
         self.pending.push(Pending {
             txn,
             at: now,
@@ -389,6 +451,27 @@ impl SlipstreamClient {
         });
         self.last_send = now;
         Ok(())
+    }
+
+    fn exchange(&self, endpoint: &Endpoint, wire: &[u8]) -> Res<Vec<u8>> {
+        match endpoint.transport {
+            Transport::Udp => Err("slipstream: UDP endpoint in non-UDP exchange".to_owned()),
+            Transport::Tcp => tcp_exchange(endpoint.address, wire),
+            Transport::Tls => {
+                let config = self
+                    .tls_dot
+                    .clone()
+                    .ok_or("slipstream: DoT config unavailable")?;
+                tls_exchange(config, endpoint, wire, true)
+            }
+            Transport::Https => {
+                let config = self
+                    .tls_doh
+                    .clone()
+                    .ok_or("slipstream: DoH config unavailable")?;
+                tls_exchange(config, endpoint, wire, false)
+            }
+        }
     }
 
     fn prune_pending(&mut self, now: Instant) {
@@ -425,8 +508,24 @@ impl SlipstreamClient {
     }
 
     fn recv_packet(&mut self, deadline: Instant) -> Res<bool> {
+        if let Some((from, response)) = self.incoming.pop_front() {
+            if response.len() > self.packet.len() {
+                self.packet.resize(response.len(), 0);
+            }
+            self.packet[..response.len()].copy_from_slice(&response);
+            self.handle_response(response.len(), from)?;
+            return Ok(true);
+        }
         let now = Instant::now();
         if now >= deadline {
+            return Ok(false);
+        }
+        if !self
+            .endpoints
+            .iter()
+            .any(|endpoint| endpoint.transport == Transport::Udp)
+        {
+            std::thread::sleep(deadline.saturating_duration_since(now).min(RECV_POLL));
             return Ok(false);
         }
         let wait = deadline.saturating_duration_since(now);
@@ -444,7 +543,13 @@ impl SlipstreamClient {
         let had_more = self.pending.len() > 1;
         let mut got = false;
         match self.socket.recv_from(&mut self.packet) {
-            Ok((count, from)) if self.resolvers.contains(&from) && count >= 2 => {
+            Ok((count, from))
+                if self
+                    .endpoints
+                    .iter()
+                    .any(|endpoint| endpoint.address == from)
+                    && count >= 2 =>
+            {
                 self.handle_response(count, from)?;
                 got = true;
             }
@@ -471,8 +576,19 @@ impl SlipstreamClient {
         let probed = pending.as_ref().is_some_and(|pending| pending.probe);
         let wire = pending.and_then(|pending| pending.wire);
         let truncated = count >= 4 && self.packet[2] & 0x02 != 0;
-        if truncated && let Some(wire) = wire {
-            let response = tcp_exchange(from, &wire)?;
+        if truncated
+            && let Some(wire) = wire
+            && let Some(endpoint) = self
+                .endpoints
+                .iter()
+                .find(|endpoint| endpoint.address == from)
+                .cloned()
+        {
+            let response = if endpoint.transport == Transport::Udp {
+                tcp_exchange(from, &wire)?
+            } else {
+                self.exchange(&endpoint, &wire)?
+            };
             if response.len() > self.packet.len() {
                 self.packet.resize(response.len(), 0);
             }
@@ -528,6 +644,20 @@ impl SlipstreamClient {
 
     #[cfg(unix)]
     fn drain_responses(&mut self) -> Res<()> {
+        while let Some((from, response)) = self.incoming.pop_front() {
+            if response.len() > self.packet.len() {
+                self.packet.resize(response.len(), 0);
+            }
+            self.packet[..response.len()].copy_from_slice(&response);
+            self.handle_response(response.len(), from)?;
+        }
+        if !self
+            .endpoints
+            .iter()
+            .any(|endpoint| endpoint.transport == Transport::Udp)
+        {
+            return Ok(());
+        }
         for _ in 0..8 {
             if self.pending.is_empty() && self.pending_polls == 0 {
                 break;
@@ -540,7 +670,11 @@ impl SlipstreamClient {
                     let Some(from) = from.as_socket() else {
                         continue;
                     };
-                    if !self.resolvers.contains(&from) {
+                    if !self
+                        .endpoints
+                        .iter()
+                        .any(|endpoint| endpoint.address == from)
+                    {
                         continue;
                     }
                     if count >= 2 {
@@ -561,6 +695,13 @@ impl SlipstreamClient {
 
     #[cfg(not(unix))]
     fn drain_responses(&mut self) -> Res<()> {
+        while let Some((from, response)) = self.incoming.pop_front() {
+            if response.len() > self.packet.len() {
+                self.packet.resize(response.len(), 0);
+            }
+            self.packet[..response.len()].copy_from_slice(&response);
+            self.handle_response(response.len(), from)?;
+        }
         Ok(())
     }
 }
@@ -587,11 +728,178 @@ fn tcp_exchange(address: SocketAddr, wire: &[u8]) -> Res<Vec<u8>> {
     Ok(response)
 }
 
-fn client_config(options: &SlipstreamOptions) -> Res<Arc<rustls::ClientConfig>> {
+fn tls_exchange(
+    config: Arc<rustls::ClientConfig>,
+    endpoint: &Endpoint,
+    wire: &[u8],
+    dot: bool,
+) -> Res<Vec<u8>> {
+    let timeout = Duration::from_secs(5);
+    let stream = TcpStream::connect_timeout(&endpoint.address, timeout).map_err(io_string)?;
+    let _ = stream.set_nodelay(true);
+    stream.set_read_timeout(Some(timeout)).map_err(io_string)?;
+    stream.set_write_timeout(Some(timeout)).map_err(io_string)?;
+    let name = ServerName::try_from(endpoint.host.as_str())
+        .map_err(|error| format!("slipstream: resolver server name: {error}"))?
+        .to_owned();
+    let connection = rustls::ClientConnection::new(config, name)
+        .map_err(|error| format!("slipstream: resolver TLS: {error}"))?;
+    let mut stream = rustls::StreamOwned::new(connection, stream);
+    if dot {
+        let len = u16::try_from(wire.len())
+            .map_err(|_| "slipstream: TCP DNS query exceeds 65535 bytes".to_owned())?;
+        stream.write_all(&len.to_be_bytes()).map_err(io_string)?;
+        stream.write_all(wire).map_err(io_string)?;
+        stream.flush().map_err(io_string)?;
+        let mut prefix = [0u8; 2];
+        stream.read_exact(&mut prefix).map_err(io_string)?;
+        let len = usize::from(u16::from_be_bytes(prefix));
+        let mut response = vec![0u8; len];
+        stream.read_exact(&mut response).map_err(io_string)?;
+        return Ok(response);
+    }
+    let path = if endpoint.path.is_empty() {
+        "/dns-query"
+    } else {
+        endpoint.path.as_str()
+    };
+    let host = if endpoint.host.contains(':') {
+        format!("[{}]", endpoint.host)
+    } else {
+        endpoint.host.clone()
+    };
+    let header = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/dns-message\r\nAccept: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        wire.len()
+    );
+    stream.write_all(header.as_bytes()).map_err(io_string)?;
+    stream.write_all(wire).map_err(io_string)?;
+    stream.flush().map_err(io_string)?;
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(count) => {
+                raw.extend_from_slice(&buf[..count]);
+                if http_response_complete(&raw) {
+                    break;
+                }
+            }
+            Err(error)
+                if (error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.kind() == std::io::ErrorKind::TimedOut)
+                    && !raw.is_empty() =>
+            {
+                break;
+            }
+            Err(error) => return Err(io_string(error)),
+        }
+    }
+    parse_http_body(&raw)
+}
+
+fn http_response_complete(raw: &[u8]) -> bool {
+    let Some(header_end) = raw.windows(4).position(|window| window == b"\r\n\r\n") else {
+        return false;
+    };
+    let headers = String::from_utf8_lossy(&raw[..header_end]).to_ascii_lowercase();
+    let body = &raw[header_end + 4..];
+    if let Some(length) = header_value(&headers, "content-length")
+        .and_then(|value| value.trim().parse::<usize>().ok())
+    {
+        return body.len() >= length;
+    }
+    if header_value(&headers, "transfer-encoding")
+        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"))
+    {
+        return body.windows(5).any(|window| window == b"0\r\n\r\n");
+    }
+    false
+}
+
+fn parse_http_body(raw: &[u8]) -> Res<Vec<u8>> {
+    let Some(header_end) = raw.windows(4).position(|window| window == b"\r\n\r\n") else {
+        return Err("slipstream: DoH response has no headers".to_owned());
+    };
+    let headers = String::from_utf8_lossy(&raw[..header_end]);
+    let status = headers
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok());
+    if !status.is_some_and(|code| (200..300).contains(&code)) {
+        return Err(format!(
+            "slipstream: DoH response status {}",
+            status.unwrap_or(0)
+        ));
+    }
+    let lower = headers.to_ascii_lowercase();
+    let body = &raw[header_end + 4..];
+    if header_value(&lower, "transfer-encoding")
+        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"))
+    {
+        return decode_chunked(body);
+    }
+    if let Some(length) = header_value(&lower, "content-length")
+        .and_then(|value| value.trim().parse::<usize>().ok())
+    {
+        if body.len() < length {
+            return Err("slipstream: DoH response is incomplete".to_owned());
+        }
+        return Ok(body[..length].to_vec());
+    }
+    Ok(body.to_vec())
+}
+
+fn header_value<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
+    headers.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim()
+            .eq_ignore_ascii_case(name)
+            .then(|| value.trim())
+    })
+}
+
+fn decode_chunked(mut body: &[u8]) -> Res<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let Some(line_end) = body.windows(2).position(|window| window == b"\r\n") else {
+            return Err("slipstream: DoH chunked response is incomplete".to_owned());
+        };
+        let size = std::str::from_utf8(&body[..line_end])
+            .ok()
+            .and_then(|line| line.split(';').next())
+            .and_then(|size| usize::from_str_radix(size.trim(), 16).ok())
+            .ok_or("slipstream: DoH chunk size is invalid")?;
+        body = &body[line_end + 2..];
+        if size == 0 {
+            return Ok(out);
+        }
+        if body.len() < size + 2 {
+            return Err("slipstream: DoH chunked response is incomplete".to_owned());
+        }
+        out.extend_from_slice(&body[..size]);
+        body = &body[size + 2..];
+    }
+}
+
+fn tls_config(
+    options: &SlipstreamOptions,
+    alpn: Vec<Vec<u8>>,
+    early_data: bool,
+    tls13_only: bool,
+) -> Res<Arc<rustls::ClientConfig>> {
     let provider = rustls::crypto::ring::default_provider();
-    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(provider.clone()))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|error| format!("slipstream: tls config: {error}"))?;
+    let builder = if tls13_only {
+        rustls::ClientConfig::builder_with_provider(Arc::new(provider.clone()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|error| format!("slipstream: tls config: {error}"))?
+    } else {
+        rustls::ClientConfig::builder_with_provider(Arc::new(provider.clone()))
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .map_err(|error| format!("slipstream: tls config: {error}"))?
+    };
     let mut config = if let Some(pem) = options.ca_cert.as_deref() {
         let mut roots = rustls::RootCertStore::empty();
         let certificates = ferrox_core::tls::parse_pem_certificates(pem);
@@ -615,9 +923,27 @@ fn client_config(options: &SlipstreamOptions) -> Res<Arc<rustls::ClientConfig>> 
             .with_custom_certificate_verifier(verifier)
             .with_no_client_auth()
     };
-    config.alpn_protocols = vec![ALPN.to_vec()];
-    config.enable_early_data = options.zero_rtt;
+    config.alpn_protocols = alpn;
+    config.enable_early_data = early_data;
     Ok(Arc::new(config))
+}
+
+fn client_config(options: &SlipstreamOptions) -> Res<Arc<rustls::ClientConfig>> {
+    tls_config(
+        options,
+        vec![ALPN.to_vec()],
+        options.zero_rtt,
+        true,
+    )
+}
+
+fn resolver_tls_config(options: &SlipstreamOptions, https: bool) -> Res<Arc<rustls::ClientConfig>> {
+    let alpn = if https {
+        vec![b"http/1.1".to_vec()]
+    } else {
+        Vec::new()
+    };
+    tls_config(options, alpn, false, false)
 }
 
 #[derive(Debug)]
@@ -749,24 +1075,24 @@ impl SlipstreamLink {
             }
         }
         let len = self.candidates.len();
-        let all: Vec<(usize, SocketAddr)> = (0..len)
-            .filter_map(|index| resolve(&self.candidates[index]).map(|address| (index, address)))
+        let all: Vec<(usize, Endpoint)> = (0..len)
+            .filter_map(|index| parse_endpoint(&self.candidates[index]).map(|endpoint| (index, endpoint)))
             .collect();
-        let mut attempts: Vec<Vec<(usize, SocketAddr)>> = Vec::new();
+        let mut attempts: Vec<Vec<(usize, Endpoint)>> = Vec::new();
         if self.options.multipath && all.len() > 1 {
             attempts.push(all.clone());
         }
         for offset in 0..len {
             let index = (start + offset) % len;
-            if let Some(address) = resolve(&self.candidates[index]) {
-                attempts.push(vec![(index, address)]);
+            if let Some(endpoint) = parse_endpoint(&self.candidates[index]) {
+                attempts.push(vec![(index, endpoint)]);
             }
         }
         for group in attempts {
-            let addrs: Vec<SocketAddr> = group.iter().map(|(_, address)| *address).collect();
-            let session = match SlipstreamClient::session_with(
+            let endpoints: Vec<Endpoint> = group.iter().map(|(_, endpoint)| endpoint.clone()).collect();
+            let session = match SlipstreamClient::session_endpoints(
                 &self.zone,
-                &addrs,
+                &endpoints,
                 &self.options,
                 Arc::clone(&config),
                 self.remembered_stream_dest.load(Ordering::Relaxed),
@@ -808,7 +1134,10 @@ impl SlipstreamLink {
     }
 
     pub(crate) fn edges(&self) -> Vec<SocketAddr> {
-        self.candidates.iter().filter_map(|c| resolve(c)).collect()
+        self.candidates
+            .iter()
+            .filter_map(|candidate| parse_endpoint(candidate).map(|endpoint| endpoint.address))
+            .collect()
     }
 
     pub(crate) fn invalidate(&self, client: &Arc<std::sync::Mutex<SlipstreamClient>>) {
@@ -845,9 +1174,67 @@ impl std::fmt::Debug for SlipstreamLink {
     }
 }
 
-fn resolve(candidate: &str) -> Option<SocketAddr> {
-    if let Ok(address) = candidate.parse::<SocketAddr>() {
-        return Some(address);
+fn parse_endpoint(candidate: &str) -> Option<Endpoint> {
+    let value = candidate.trim();
+    if value.is_empty() {
+        return None;
     }
-    candidate.to_socket_addrs().ok()?.next()
+    let (transport, rest, scheme_port) = if let Some((scheme, rest)) = value.split_once("://") {
+        match scheme.to_ascii_lowercase().as_str() {
+            "udp" => (Transport::Udp, rest, Some(53)),
+            "tcp" => (Transport::Tcp, rest, Some(53)),
+            "tls" | "dot" | "dns+tls" => (Transport::Tls, rest, Some(853)),
+            "https" | "doh" => (Transport::Https, rest, Some(443)),
+            _ => return None,
+        }
+    } else {
+        (Transport::Udp, value, None)
+    };
+    let (authority, path) = if transport == Transport::Https {
+        match rest.split_once('/') {
+            Some((authority, path)) => (authority, format!("/{path}")),
+            None => (rest, String::new()),
+        }
+    } else {
+        if rest.contains('/') {
+            return None;
+        }
+        (rest, String::new())
+    };
+    let (host, port) = split_authority(authority)?;
+    let port = port.or(scheme_port)?;
+    if port == 0 || host.is_empty() {
+        return None;
+    }
+    let address = (host.as_str(), port).to_socket_addrs().ok()?.next()?;
+    Some(Endpoint {
+        address,
+        host,
+        transport,
+        path,
+    })
+}
+
+fn split_authority(authority: &str) -> Option<(String, Option<u16>)> {
+    if let Ok(address) = authority.parse::<SocketAddr>() {
+        return Some((address.ip().to_string(), Some(address.port())));
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        let port = match tail {
+            "" => None,
+            tail => Some(tail.strip_prefix(':')?.parse::<u16>().ok()?),
+        };
+        return (!host.is_empty()).then(|| (host.to_owned(), port));
+    }
+    if authority.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Some((authority.to_owned(), None));
+    }
+    if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.is_empty() || host.contains(':') {
+            return None;
+        }
+        return Some((host.to_owned(), Some(port.parse::<u16>().ok()?)));
+    }
+    (!authority.is_empty()).then(|| (authority.to_owned(), None))
 }

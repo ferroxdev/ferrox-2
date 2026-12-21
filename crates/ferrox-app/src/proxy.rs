@@ -312,6 +312,80 @@ fn slipstream_bool_setting(settings: Option<&Json>, keys: &[&str]) -> Result<Opt
     Ok(None)
 }
 
+fn slipstream_inbound_domain(settings: Option<&Json>) -> String {
+    let Some(settings) = settings else {
+        return String::new();
+    };
+    if let Some(domains) = settings.get("domains") {
+        match domains {
+            Json::Arr(items) => {
+                return items
+                    .iter()
+                    .filter_map(Json::as_str)
+                    .map(str::trim)
+                    .filter(|domain| !domain.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(",");
+            }
+            Json::Str(domains) => return domains.trim().to_owned(),
+            _ => {}
+        }
+    }
+    settings
+        .get("domain")
+        .or_else(|| settings.get("zone"))
+        .and_then(Json::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned()
+}
+
+fn slipstream_inbound_limits(settings: Option<&Json>) -> Result<(usize, std::time::Duration), String> {
+    let Some(settings) = settings else {
+        return Ok((4096, std::time::Duration::from_secs(120)));
+    };
+    let max_connections = match settings
+        .get("maxConnections")
+        .or_else(|| settings.get("max-connections"))
+    {
+        None | Some(Json::Null) => 4096,
+        Some(value) => value
+            .as_u64()
+            .and_then(|value| usize::try_from(value).ok())
+            .filter(|value| *value > 0)
+            .ok_or("slipstream inbound maxConnections must be a positive integer")?,
+    };
+    let idle_timeout = match settings
+        .get("idleTimeoutSeconds")
+        .or_else(|| settings.get("idle-timeout-seconds"))
+    {
+        None | Some(Json::Null) => 120,
+        Some(value) => value
+            .as_u64()
+            .filter(|value| *value > 0)
+            .ok_or("slipstream inbound idleTimeoutSeconds must be a positive integer")?,
+    };
+    Ok((
+        max_connections,
+        std::time::Duration::from_secs(idle_timeout),
+    ))
+}
+
+fn slipstream_inbound_fallback(settings: Option<&Json>) -> Option<std::net::SocketAddr> {
+    let settings = settings?;
+    let fallback = slipstream_setting(
+        settings,
+        &["fallback", "fallbackAddress", "fallback-address"],
+    )?;
+    match fallback.to_socket_addrs().ok().and_then(|mut addrs| addrs.next()) {
+        Some(address) => Some(address),
+        None => {
+            eprintln!("slipstream inbound fallback `{fallback}` is not host:port; ignored");
+            None
+        }
+    }
+}
+
 fn slipstream_cert_entry(inbound: &Json) -> Option<ferrox_core::tls::CertEntry> {
     if let Some(settings) = inbound.get("settings") {
         let cert = slipstream_setting(settings, &["cert", "certificateFile", "certificate"]);
@@ -340,6 +414,25 @@ fn slipstream_resolver(value: &str, default_port: u16) -> Option<(String, u16, S
     let value = value.trim();
     if value.is_empty() {
         return None;
+    }
+    if let Some((scheme, rest)) = value.split_once("://") {
+        let lower = scheme.to_ascii_lowercase();
+        let transport_port = match lower.as_str() {
+            "udp" => default_port,
+            "tcp" => 53,
+            "tls" | "dot" | "dns+tls" => 853,
+            "https" | "doh" => 443,
+            _ => return None,
+        };
+        let (authority, _path) = if matches!(lower.as_str(), "https" | "doh") {
+            rest.split_once('/').unwrap_or((rest, ""))
+        } else if rest.contains('/') {
+            return None;
+        } else {
+            (rest, "")
+        };
+        let (host, port) = slipstream_authority(authority, transport_port)?;
+        return Some((host, port, value.to_owned()));
     }
     if let Ok(address) = value.parse::<SocketAddr>() {
         return Some((
@@ -384,6 +477,34 @@ fn slipstream_resolver(value: &str, default_port: u16) -> Option<(String, u16, S
         default_port,
         format!("{value}:{default_port}"),
     ))
+}
+
+fn slipstream_authority(authority: &str, default_port: u16) -> Option<(String, u16)> {
+    if authority.is_empty() {
+        return None;
+    }
+    if let Ok(address) = authority.parse::<SocketAddr>() {
+        return (address.port() != 0).then(|| (address.ip().to_string(), address.port()));
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        let port = match tail {
+            "" => default_port,
+            tail => tail.strip_prefix(':')?.parse::<u16>().ok()?,
+        };
+        return (!host.is_empty() && port != 0).then(|| (host.to_owned(), port));
+    }
+    if authority.parse::<std::net::Ipv6Addr>().is_ok() {
+        return (default_port != 0).then(|| (authority.to_owned(), default_port));
+    }
+    if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.is_empty() || host.contains(':') {
+            return None;
+        }
+        let port = port.parse::<u16>().ok()?;
+        return (port != 0).then(|| (host.to_owned(), port));
+    }
+    (default_port != 0).then(|| (authority.to_owned(), default_port))
 }
 
 fn dokodemo_with_port(dest: &Destination, port: u16) -> Destination {
@@ -1442,12 +1563,7 @@ fn serve_inbounds_counted(
                     }
                     "slipstream" => {
                         let settings = inbound.get("settings");
-                        let zone = settings
-                            .and_then(|s| s.get("domain").or_else(|| s.get("zone")))
-                            .and_then(Json::as_str)
-                            .unwrap_or("")
-                            .trim()
-                            .to_owned();
+                        let zone = slipstream_inbound_domain(settings);
                         let target = settings
                             .and_then(|s| {
                                 s.get("targetAddress")
@@ -1490,6 +1606,8 @@ fn serve_inbounds_counted(
                                 continue;
                             }
                         };
+                        let limits = slipstream_inbound_limits(settings);
+                        let fallback = slipstream_inbound_fallback(settings);
                         let entry = slipstream_cert_entry(inbound);
                         let Some(zone) = Some(zone).filter(|zone| !zone.is_empty()) else {
                             eprintln!("slipstream inbound {address}: settings need a domain");
@@ -1539,6 +1657,18 @@ fn serve_inbounds_counted(
                                     tag.map(std::borrow::Cow::into_owned),
                                 )
                             });
+                        let (max_connections, idle_timeout) = match limits {
+                            Ok(limits) => limits,
+                            Err(reason) => {
+                                eprintln!("slipstream inbound {address}: {reason}");
+                                if fallible {
+                                    bind_failed();
+                                    bind_failure = true;
+                                    break;
+                                }
+                                continue;
+                            }
+                        };
                         match crate::slipstream::SlipstreamServer::bind_entry_with(
                             &zone,
                             entry,
@@ -1548,6 +1678,10 @@ fn serve_inbounds_counted(
                             per_stream,
                         ) {
                             Ok(mut server) => {
+                                server.set_limits(max_connections, idle_timeout);
+                                if let Some(fallback) = fallback {
+                                    server.set_fallback(fallback);
+                                }
                                 thread::spawn(move || {
                                     let _ = server.run();
                                 });

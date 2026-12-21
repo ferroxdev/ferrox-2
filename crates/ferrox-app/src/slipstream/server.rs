@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use rustls::pki_types::{
@@ -28,7 +28,7 @@ const STREAM_QUEUE_ROOM: usize = 32 * 1024;
 const WRITE_BACKLOG: usize = 256 * 1024;
 const COMPACT_FLOOR: usize = 32 * 1024;
 const DEDUP_TTL: Duration = Duration::from_secs(2);
-const DEDUP_MAX_ENTRIES: usize = 1024;
+const DEDUP_MAX_ENTRIES: usize = 2048;
 const DEDUP_MAX_BYTES: usize = 4 * 1024 * 1024;
 const TCP_MAX_CONNS: usize = 1024;
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -262,7 +262,11 @@ pub(crate) struct SlipstreamServer {
     tcp: Option<TcpListener>,
     tcp_enabled: bool,
     conns: Vec<Option<Conn>>,
+    max_connections: usize,
+    idle_timeout: Duration,
     routes: HashMap<Vec<u8>, usize>,
+    fallback: Option<SocketAddr>,
+    fallback_sessions: Arc<Mutex<HashMap<SocketAddr, UdpSocket>>>,
     recent_tc: HashMap<(u64, u64), (usize, u64, Instant)>,
     ticks: u64,
     response: Vec<u8>,
@@ -317,12 +321,25 @@ impl SlipstreamServer {
             tcp,
             tcp_enabled,
             conns: Vec::new(),
+            max_connections: MAX_CONNS,
+            idle_timeout: IDLE_TIMEOUT,
             routes: HashMap::new(),
+            fallback: None,
+            fallback_sessions: Arc::new(Mutex::new(HashMap::new())),
             recent_tc: HashMap::new(),
             ticks: 0,
             response: Vec::new(),
             dedup: DedupCache::new(),
         })
+    }
+
+    pub(crate) fn set_limits(&mut self, max_connections: usize, idle_timeout: Duration) {
+        self.max_connections = max_connections.max(1);
+        self.idle_timeout = idle_timeout.max(Duration::from_millis(100));
+    }
+
+    pub(crate) fn set_fallback(&mut self, target: SocketAddr) {
+        self.fallback = Some(target);
     }
 
     pub(crate) fn run(&mut self) -> Res<()> {
@@ -363,10 +380,66 @@ impl SlipstreamServer {
     }
 
     fn handle(&mut self, message: &[u8], address: SocketAddr) -> Res<()> {
+        if self.fallback.is_some()
+            && dns::parse_query_zones(message, &self.zones).is_none()
+        {
+            return self.forward_fallback(message, address);
+        }
         self.process_message(message, address, false)?;
         if !self.response.is_empty() {
             let _ = self.socket.send_to(&self.response, address);
         }
+        Ok(())
+    }
+
+    fn forward_fallback(&mut self, message: &[u8], peer: SocketAddr) -> Res<()> {
+        let Some(target) = self.fallback else {
+            return Ok(());
+        };
+        let mut sessions = self
+            .fallback_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(socket) = sessions.get(&peer) {
+            let _ = socket.send(message);
+            return Ok(());
+        }
+        let socket = UdpSocket::bind(if target.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        })
+        .map_err(io_string)?;
+        socket.connect(target).map_err(io_string)?;
+        socket
+            .set_read_timeout(Some(Duration::from_secs(180)))
+            .map_err(io_string)?;
+        socket.send(message).map_err(io_string)?;
+        let receiver = socket.try_clone().map_err(io_string)?;
+        let front = self.socket.try_clone().map_err(io_string)?;
+        let sessions = Arc::clone(&self.fallback_sessions);
+        std::thread::Builder::new()
+            .name("ferrox-slipstream-fallback".to_owned())
+            .spawn(move || {
+                let mut buf = [0u8; 65535];
+                loop {
+                    match receiver.recv(&mut buf) {
+                        Ok(0) => {}
+                        Ok(count) => {
+                            if front.send_to(&buf[..count], peer).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&peer);
+            })
+            .map_err(io_string)?;
+        sessions.insert(peer, socket);
         Ok(())
     }
 
@@ -695,7 +768,7 @@ impl SlipstreamServer {
     }
 
     fn evict(&mut self) {
-        if self.conns.iter().filter(|conn| conn.is_some()).count() < MAX_CONNS {
+        if self.conns.iter().filter(|conn| conn.is_some()).count() < self.max_connections {
             return;
         }
         let oldest = self
@@ -729,13 +802,14 @@ impl SlipstreamServer {
             }
         }
         if self.ticks.is_multiple_of(100) {
+            let idle_timeout = self.idle_timeout;
             let stale: Vec<usize> = self
                 .conns
                 .iter()
                 .enumerate()
                 .filter_map(|(index, conn)| {
                     conn.as_ref().and_then(|conn| {
-                        (now.saturating_duration_since(conn.last_seen) > IDLE_TIMEOUT)
+                        (now.saturating_duration_since(conn.last_seen) > idle_timeout)
                             .then_some(index)
                     })
                 })
