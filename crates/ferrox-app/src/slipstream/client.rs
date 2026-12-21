@@ -34,7 +34,6 @@ pub(crate) struct SlipstreamClient {
     pipeline: u8,
     pending_polls: u8,
     wake: Arc<AtomicBool>,
-    path_rr: usize,
     packet: Vec<u8>,
     query: Vec<u8>,
     read_wait: Option<Duration>,
@@ -115,7 +114,7 @@ impl SlipstreamClient {
         let name = ServerName::try_from(options.server_name.as_deref().unwrap_or(SNI))
             .map_err(|error| format!("slipstream: server name: {error}"))?
             .to_owned();
-        let engine = Engine::client(
+        let mut engine = Engine::client(
             config,
             name,
             zone.max_packet(),
@@ -123,6 +122,11 @@ impl SlipstreamClient {
             options.per_stream_destinations,
             remembered_stream_dest,
         )?;
+        engine.set_path_count(if options.multipath {
+            resolvers.len()
+        } else {
+            1
+        })?;
         let mut client = SlipstreamClient {
             zone,
             resolvers,
@@ -137,7 +141,6 @@ impl SlipstreamClient {
             pipeline: 0,
             pending_polls: 0,
             wake: Arc::new(AtomicBool::new(false)),
-            path_rr: 0,
             packet: vec![0u8; 4096],
             query: Vec::new(),
             read_wait: Some(RECV_POLL),
@@ -339,16 +342,16 @@ impl SlipstreamClient {
         let now = Instant::now();
         let packets = self.engine.flush(now)?;
         let sent = packets.len();
-        for packet in packets {
+        for (path, packet) in packets {
             let txn = self.txn;
             self.txn = self.txn.wrapping_add(1);
             dns::append_query_into(txn, &packet, &self.zone, &mut self.query)?;
-            self.emit_query(txn, probe, now)?;
+            self.emit_query(txn, probe, now, path)?;
         }
         Ok(sent)
     }
 
-    fn emit_query(&mut self, txn: u16, probe: bool, now: Instant) -> Res<()> {
+    fn emit_query(&mut self, txn: u16, probe: bool, now: Instant, path: u64) -> Res<()> {
         self.prune_pending(now);
         while self.pending.len() >= MAX_PENDING {
             let Some(oldest) = self
@@ -362,8 +365,7 @@ impl SlipstreamClient {
             };
             self.pending.swap_remove(oldest);
         }
-        let index = self.path_rr % self.resolvers.len();
-        self.path_rr = self.path_rr.wrapping_add(1);
+        let index = usize::try_from(path).unwrap_or(0) % self.resolvers.len();
         self.socket
             .send_to(&self.query, self.resolvers[index])
             .map_err(io_string)?;

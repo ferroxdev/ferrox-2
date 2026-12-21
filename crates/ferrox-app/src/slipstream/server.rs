@@ -128,11 +128,24 @@ impl Bridge {
 
 struct Conn {
     engine: Engine,
-    pending: VecDeque<Vec<u8>>,
+    pending: VecDeque<(u64, Vec<u8>)>,
     bridges: BridgeMap,
     waiting: HashMap<u64, PendingStream>,
     ids: Vec<u64>,
     last_seen: Instant,
+}
+
+impl Conn {
+    fn take_packet(&mut self, path: u64) -> Option<Vec<u8>> {
+        if let Some(position) = self
+            .pending
+            .iter()
+            .position(|(pending_path, _)| *pending_path == path)
+        {
+            return self.pending.remove(position).map(|(_, packet)| packet);
+        }
+        self.pending.pop_front().map(|(_, packet)| packet)
+    }
 }
 
 pub(crate) struct SlipstreamServer {
@@ -245,8 +258,10 @@ impl SlipstreamServer {
         let target = self.target.clone();
         let dial = Arc::clone(&self.dial);
         let mut fatal = false;
+        let mut new_cids = Vec::new();
         let packet = if let Some(conn) = self.conns.get_mut(index).and_then(Option::as_mut) {
             conn.last_seen = Instant::now();
+            let path = conn.engine.path_for_datagram(&query.payload);
             if conn
                 .engine
                 .receive_mut(&mut query.payload, Instant::now())
@@ -277,21 +292,27 @@ impl SlipstreamServer {
                     }
                 }
                 pump_conn(conn, &dial);
-                if conn.pending.is_empty() {
+                new_cids = conn.engine.local_cids();
+                if !conn.pending.iter().any(|(pending_path, _)| *pending_path == path) {
                     let packets = if conn.engine.is_ready() {
                         let capacity = dns::response_capacity(query.question.len(), 1232);
                         conn.engine.set_send_limit(capacity);
-                        conn.engine.flush_one(Instant::now())
+                        conn.engine.flush_one_on_path(path, Instant::now())
                     } else {
                         conn.engine.flush(Instant::now())
                     };
                     enqueue_packets(&mut conn.pending, packets.unwrap_or_default());
                 }
-                conn.pending.pop_front()
+                conn.take_packet(path)
             }
         } else {
             None
         };
+        if !fatal {
+            for cid in new_cids {
+                self.routes.insert(cid, index);
+            }
+        }
         if fatal {
             self.drop_conn(index);
         }
@@ -418,7 +439,7 @@ impl SlipstreamServer {
     }
 }
 
-fn enqueue_packets(pending: &mut VecDeque<Vec<u8>>, packets: Vec<Vec<u8>>) {
+fn enqueue_packets(pending: &mut VecDeque<(u64, Vec<u8>)>, packets: Vec<(u64, Vec<u8>)>) {
     for packet in packets {
         if pending.len() >= MAX_PENDING {
             pending.pop_front();
