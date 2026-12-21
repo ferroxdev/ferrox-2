@@ -659,8 +659,9 @@ func generateFeatureCertificate(dir string) (tls.Certificate, string, error) {
 		SerialNumber: big.NewInt(1),
 		Subject: pkix.Name{CommonName: "ferrox feature CA"},
 		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour),
-		KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature,
 		BasicConstraintsValid: true, IsCA: true,
+		SubjectKeyId: []byte{1, 2, 3, 4},
 	}
 	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
 	if err != nil {
@@ -676,7 +677,9 @@ func generateFeatureCertificate(dir string) (tls.Certificate, string, error) {
 		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour),
 		KeyUsage: x509.KeyUsageDigitalSignature,
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames: []string{"localhost"},
+		BasicConstraintsValid: true,
+		AuthorityKeyId: []byte{1, 2, 3, 4},
+		DNSNames: []string{"localhost", "test.example.com"},
 		IPAddresses: []net.IP{net.ParseIP("127.0.0.1")},
 	}
 	leafDER, err := x509.CreateCertificate(rand.Reader, leafTemplate, caTemplate, &leafKey.PublicKey, caKey)
@@ -694,7 +697,7 @@ func generateFeatureCertificate(dir string) (tls.Certificate, string, error) {
 	if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
 		return tls.Certificate{}, "", err
 	}
-	cert, err := tls.X509KeyPair(append(leafPEM, caPEM...), keyPEM)
+	cert, err := tls.X509KeyPair(leafPEM, keyPEM)
 	if err != nil {
 		return tls.Certificate{}, "", err
 	}

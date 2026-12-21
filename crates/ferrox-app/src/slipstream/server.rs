@@ -28,8 +28,8 @@ const STREAM_QUEUE_ROOM: usize = 32 * 1024;
 const WRITE_BACKLOG: usize = 256 * 1024;
 const COMPACT_FLOOR: usize = 32 * 1024;
 const DEDUP_TTL: Duration = Duration::from_secs(2);
-const DEDUP_MAX_ENTRIES: usize = 2048;
-const DEDUP_MAX_BYTES: usize = 4 * 1024 * 1024;
+const DEDUP_MAX_ENTRIES: usize = 256;
+const DEDUP_MAX_BYTES: usize = 128 * 1024;
 const TCP_MAX_CONNS: usize = 1024;
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const TCP_MAX_BUFFER: usize = 1 << 20;
@@ -216,6 +216,20 @@ impl DedupCache {
     fn insert(&mut self, key: (u64, u64), response: Vec<u8>, now: Instant) {
         if let Some(old) = self.entries.remove(&key) {
             self.bytes = self.bytes.saturating_sub(old.response.len());
+        }
+        while let Some(&(oldest, at)) = self.order.front() {
+            if now.saturating_duration_since(at) < DEDUP_TTL {
+                break;
+            }
+            self.order.pop_front();
+            if self
+                .entries
+                .get(&oldest)
+                .is_some_and(|entry| entry.at == at)
+                && let Some(removed) = self.entries.remove(&oldest)
+            {
+                self.bytes = self.bytes.saturating_sub(removed.response.len());
+            }
         }
         self.bytes += response.len();
         self.entries.insert(key, DedupEntry { at: now, response });
