@@ -365,6 +365,7 @@ fn slipstream_inbound_limits(
         None | Some(Json::Null) => 120,
         Some(value) => value
             .as_i64()
+            .and_then(|value| u64::try_from(value).ok())
             .filter(|value| *value > 0)
             .ok_or("slipstream inbound idleTimeoutSeconds must be a positive integer")?,
     };
