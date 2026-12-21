@@ -965,14 +965,16 @@ pub(crate) fn parse_inbound(inbound: &Json) -> Result<InboundConfig, String> {
         "quic" => ProtocolChoice::Quic,
         _ => ProtocolChoice::Http2,
     };
-    let edge_ip_version = field("edge_ip_version")
-        .and_then(Json::as_i64)
-        .map_or(0, |value| value as u8);
-    if !matches!(edge_ip_version, 0 | 4 | 6) {
-        return Err(format!(
-            "unsupported edge_ip_version: {edge_ip_version}, expected 0, 4 or 6"
-        ));
-    }
+    let edge_ip_version = match field("edge_ip_version").and_then(Json::as_i64) {
+        None | Some(0) => 0,
+        Some(4) => 4,
+        Some(6) => 6,
+        Some(value) => {
+            return Err(format!(
+                "unsupported edge_ip_version: {value}, expected 0, 4 or 6"
+            ));
+        }
+    };
     let datagram_version_raw = field("datagram_version")
         .and_then(Json::as_str)
         .unwrap_or_default()
@@ -989,15 +991,19 @@ pub(crate) fn parse_inbound(inbound: &Json) -> Result<InboundConfig, String> {
         }
     };
     let grace_period = match field("grace_period") {
-        Some(Json::Str(text)) if !text.is_empty() => parse_duration(text)?,
+        Some(Json::Str(text)) if !text.is_empty() => {
+            let parsed = parse_duration(text)?;
+            if parsed.is_zero() {
+                DEFAULT_GRACE_PERIOD
+            } else {
+                parsed
+            }
+        }
         Some(Json::Num(seconds)) if *seconds > 0.0 => {
             Duration::try_from_secs_f64(*seconds).unwrap_or(DEFAULT_GRACE_PERIOD)
         }
         _ => DEFAULT_GRACE_PERIOD,
     };
-    if grace_period.is_zero() {
-        return Err("grace_period must be positive".to_owned());
-    }
     let region = field("region")
         .and_then(Json::as_str)
         .unwrap_or_default()
