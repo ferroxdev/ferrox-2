@@ -515,10 +515,16 @@ impl CarrierSink for HttpSink {
                         Push::Lost
                     };
                 }
-                match write.offer_slices(&[bytes]) {
-                    Accepted::All => Push::Took(bytes.len()),
-                    Accepted::Full => Push::Parked,
-                    Accepted::Lost => Push::Lost,
+                match write.write_ready(&[bytes]) {
+                    Some(Ok(0)) => Push::Parked,
+                    Some(Ok(n)) => Push::Took(n.min(bytes.len())),
+                    Some(Err(error)) if crate::proxy::is_timeout(&error) => Push::Parked,
+                    Some(Err(_)) => Push::Lost,
+                    None => match write.offer_slices(&[bytes]) {
+                        Accepted::All => Push::Took(bytes.len()),
+                        Accepted::Full => Push::Parked,
+                        Accepted::Lost => Push::Lost,
+                    },
                 }
             }
             Wire::H2(out) => match out.try_data_ready(bytes) {
