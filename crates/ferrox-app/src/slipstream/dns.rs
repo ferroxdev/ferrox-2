@@ -99,7 +99,10 @@ impl Zone {
         let mut zones = Vec::new();
         for part in input.split(',') {
             let zone = Self::parse(part)?;
-            if !zones.iter().any(|existing: &Zone| existing.labels == zone.labels) {
+            if !zones
+                .iter()
+                .any(|existing: &Zone| existing.labels == zone.labels)
+            {
                 zones.push(zone);
             }
         }
@@ -608,10 +611,7 @@ pub(super) fn parse_query<'a>(message: &'a [u8], zone: &Zone) -> Option<Incoming
     parse_query_zones(message, std::slice::from_ref(zone))
 }
 
-pub(super) fn parse_query_zones<'a>(
-    message: &'a [u8],
-    zones: &[Zone],
-) -> Option<Incoming<'a>> {
+pub(super) fn parse_query_zones<'a>(message: &'a [u8], zones: &[Zone]) -> Option<Incoming<'a>> {
     if message.len() < HDR || message[2] & 0x80 != 0 {
         return None;
     }
@@ -708,14 +708,7 @@ pub(super) fn parse_query_zones<'a>(
     };
     let first = sub_labels[0].first().copied().unwrap_or(0);
     if first == b'9' {
-        if let Some(probe) = parse_probe(
-            sub_labels,
-            txn,
-            question,
-            rd,
-            cd,
-            udp_size,
-        ) {
+        if let Some(probe) = parse_probe(sub_labels, txn, question, rd, cd) {
             return Some(Incoming::Probe(probe));
         }
     }
@@ -781,7 +774,6 @@ fn parse_probe<'a>(
     question: &'a [u8],
     rd: bool,
     cd: bool,
-    udp_size: usize,
 ) -> Option<Probe<'a>> {
     let first_label = sub_labels.first()?;
     if first_label.eq_ignore_ascii_case(b"9r8") {
@@ -880,12 +872,8 @@ fn parse_probe<'a>(
 }
 
 pub(super) fn batch_payload(packets: &[&[u8]]) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(
-        3 + packets
-            .iter()
-            .map(|packet| packet.len() + 2)
-            .sum::<usize>(),
-    );
+    let mut payload =
+        Vec::with_capacity(3 + packets.iter().map(|packet| packet.len() + 2).sum::<usize>());
     payload.extend_from_slice(b"SB");
     payload.push(packets.len() as u8);
     for packet in packets {
@@ -1198,7 +1186,10 @@ mod tests {
     #[test]
     fn turbo_codecs_roundtrip_all_bytes() {
         let input: Vec<u8> = (0..=255u8).collect();
-        assert_eq!(base64_ci_decode(&base64_ci_encode(&input)), Some(input.clone()));
+        assert_eq!(
+            base64_ci_decode(&base64_ci_encode(&input)),
+            Some(input.clone())
+        );
         assert_eq!(cobs255_decode(&cobs255_encode(&input)), Some(input.clone()));
         let mut dots = vec![b'.'; 64];
         assert_eq!(cobs255_decode(&cobs255_encode(&dots)), Some(dots.clone()));
@@ -1354,15 +1345,7 @@ mod tests {
         let zone = Zone::parse("example.com").expect("zone");
         let query = append_query(9, b"x", &zone).expect("query");
         let parsed = parsed_query(&query, &zone);
-        let response = append_response(
-            9,
-            parsed.question,
-            parsed.rd,
-            parsed.cd,
-            0,
-            &[],
-            1232,
-        );
+        let response = append_response(9, parsed.question, parsed.rd, parsed.cd, 0, &[], 1232);
         assert_eq!(u16::from_be_bytes([response[8], response[9]]), 1);
         assert_eq!(u16::from_be_bytes([response[6], response[7]]), 0);
         assert!(parse_response(&response, 9).is_none());

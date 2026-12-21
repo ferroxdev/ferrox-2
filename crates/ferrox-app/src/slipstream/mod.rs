@@ -15,9 +15,9 @@ mod engine;
 mod server;
 
 pub(crate) use client::SlipstreamLink;
-pub(crate) use dns::Encoding;
 #[cfg(not(unix))]
 pub(crate) use client::Waker;
+pub(crate) use dns::Encoding;
 pub(crate) use server::SlipstreamServer;
 
 /// The SlipStream outbound: the zone queries ride under and the resolver candidates.

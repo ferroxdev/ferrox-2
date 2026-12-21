@@ -218,13 +218,7 @@ impl DedupCache {
             self.bytes = self.bytes.saturating_sub(old.response.len());
         }
         self.bytes += response.len();
-        self.entries.insert(
-            key,
-            DedupEntry {
-                at: now,
-                response,
-            },
-        );
+        self.entries.insert(key, DedupEntry { at: now, response });
         self.order.push_back((key, now));
         while self.entries.len() > DEDUP_MAX_ENTRIES || self.bytes > DEDUP_MAX_BYTES {
             let Some((oldest, at)) = self.order.pop_front() else {
@@ -510,8 +504,8 @@ impl SlipstreamServer {
                                 conn.waiting.insert(id, PendingStream { buf: Vec::new() });
                                 continue;
                             }
-                            let stream = dial(&target)
-                                .filter(|stream| stream.set_nonblocking(true).is_ok());
+                            let stream =
+                                dial(&target).filter(|stream| stream.set_nonblocking(true).is_ok());
                             match stream {
                                 Some(stream) => {
                                     conn.bridges.insert(id, Bridge::new(stream));
@@ -533,9 +527,7 @@ impl SlipstreamServer {
                     && self.tcp_enabled
                     && query.tcp_batch
                     && query.payload.len() <= BIG_DL_MAX_QUERY
-                    && conn
-                        .big_dl_until
-                        .is_some_and(|until| now < until);
+                    && conn.big_dl_until.is_some_and(|until| now < until);
                 if trigger_tc {
                     tc_triggered = true;
                 } else {
@@ -550,7 +542,7 @@ impl SlipstreamServer {
                             let per_packet = if max_packets > 1 {
                                 ((capacity.saturating_sub(3 + 2 * max_packets) / max_packets)
                                     .saturating_sub(2))
-                                    .min(1360)
+                                .min(1360)
                             } else {
                                 capacity
                             };
@@ -577,8 +569,7 @@ impl SlipstreamServer {
             self.drop_conn(index);
         }
         if tc_triggered {
-            self.recent_tc
-                .insert(tc_key, (index, resolved_path, now));
+            self.recent_tc.insert(tc_key, (index, resolved_path, now));
             dns::append_truncated_response_into(
                 query.txn,
                 query.question,
@@ -786,12 +777,12 @@ fn tcp_accept_loop(listener: TcpListener, tx: mpsc::Sender<TcpRequest>) {
                 }
                 active.fetch_add(1, Ordering::Relaxed);
                 let tx = tx.clone();
-                let active = Arc::clone(&active);
+                let worker_active = Arc::clone(&active);
                 let spawned = std::thread::Builder::new()
                     .name("ferrox-slipstream-dns".to_owned())
                     .spawn(move || {
                         serve_tcp_conn(stream, peer, tx);
-                        active.fetch_sub(1, Ordering::Relaxed);
+                        worker_active.fetch_sub(1, Ordering::Relaxed);
                     });
                 if spawned.is_err() {
                     active.fetch_sub(1, Ordering::Relaxed);
@@ -851,8 +842,7 @@ fn serve_tcp_conn(mut stream: TcpStream, peer: SocketAddr, tx: mpsc::Sender<TcpR
             let Ok(len) = u16::try_from(response.len()) else {
                 return;
             };
-            if stream.write_all(&len.to_be_bytes()).is_err()
-                || stream.write_all(&response).is_err()
+            if stream.write_all(&len.to_be_bytes()).is_err() || stream.write_all(&response).is_err()
             {
                 return;
             }

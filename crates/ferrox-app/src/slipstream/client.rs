@@ -120,9 +120,7 @@ impl SlipstreamClient {
             .to_owned();
         let format = QueryFormat {
             encoding: options.encoding,
-            batch: options.batch
-                || options.tcp_batch
-                || options.encoding == dns::Encoding::Cobs255,
+            batch: options.batch || options.tcp_batch || options.encoding == dns::Encoding::Cobs255,
             tcp_batch: options.tcp_batch,
         };
         let mut engine = Engine::client(
@@ -497,8 +495,7 @@ impl SlipstreamClient {
                         if packet_len > self.rx_scratch.len() {
                             self.rx_scratch.resize(packet_len, 0);
                         }
-                        self.rx_scratch[..packet_len]
-                            .copy_from_slice(&self.packet[start..end]);
+                        self.rx_scratch[..packet_len].copy_from_slice(&self.packet[start..end]);
                         self.engine
                             .receive_mut(&mut self.rx_scratch[..packet_len], now)?;
                     }
@@ -555,7 +552,6 @@ impl SlipstreamClient {
                         self.handle_response(count, from)?;
                     }
                 }
-                Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(error) => return Err(io_string(error)),
             }
@@ -577,17 +573,11 @@ fn tcp_exchange(address: SocketAddr, wire: &[u8]) -> Res<Vec<u8>> {
     let timeout = Duration::from_secs(5);
     let mut stream = TcpStream::connect_timeout(&address, timeout).map_err(io_string)?;
     let _ = stream.set_nodelay(true);
-    stream
-        .set_read_timeout(Some(timeout))
-        .map_err(io_string)?;
-    stream
-        .set_write_timeout(Some(timeout))
-        .map_err(io_string)?;
+    stream.set_read_timeout(Some(timeout)).map_err(io_string)?;
+    stream.set_write_timeout(Some(timeout)).map_err(io_string)?;
     let len = u16::try_from(wire.len())
         .map_err(|_| "slipstream: TCP DNS query exceeds 65535 bytes".to_owned())?;
-    stream
-        .write_all(&len.to_be_bytes())
-        .map_err(io_string)?;
+    stream.write_all(&len.to_be_bytes()).map_err(io_string)?;
     stream.write_all(wire).map_err(io_string)?;
     let mut prefix = [0u8; 2];
     stream.read_exact(&mut prefix).map_err(io_string)?;
