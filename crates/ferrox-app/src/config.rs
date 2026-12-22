@@ -773,10 +773,15 @@ pub(crate) fn tls_identity_from_settings(
     };
     let tls = settings.get("tlsSettings");
     identity.alpn = tls_alpn(tls);
-    if matches!(stream_network(Some(settings)).as_str(), "http" | "h2") {
+    let network = stream_network(Some(settings));
+    if matches!(network.as_str(), "http" | "h2" | "h3") {
         if identity.alpn.is_empty() {
-            identity.alpn = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        } else if !identity.alpn.iter().any(|item| item == b"h2") {
+            identity.alpn = if network == "h3" {
+                vec![b"h3".to_vec()]
+            } else {
+                vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+            };
+        } else if network != "h3" && !identity.alpn.iter().any(|item| item == b"h2") {
             identity.alpn.insert(0, b"h2".to_vec());
         }
     }
@@ -1584,9 +1589,14 @@ pub(crate) fn outbound_tls(
     if sni.as_ref().is_some_and(|sni| sni.mixed_case) {
         server_name = ferrox_core::evasion::mixed_case_name(&server_name);
     }
+    let network = stream_network(Some(settings));
     let mut alpn = tls_alpn(tls);
-    if alpn.is_empty() && matches!(stream_network(Some(settings)).as_str(), "http" | "h2") {
-        alpn.push(b"h2".to_vec());
+    if alpn.is_empty() && matches!(network.as_str(), "http" | "h2" | "h3") {
+        if network == "h3" {
+            alpn.push(b"h3".to_vec());
+        } else {
+            alpn.push(b"h2".to_vec());
+        }
     }
     // The reference pins comma-separated hex, colons stripped, one SHA-256 over a whole certificate; a pin is the whole contract, so no root and no name check follows a leaf pin, and a non-string pin field refuses instead of widening trust to the system roots.
     let cert_pins = match tls.and_then(|s| s.get("pinnedPeerCertSha256")) {
@@ -2105,22 +2115,22 @@ impl GrpcSettings {
     }
 }
 
-/// The plain H2 / HTTP transport settings: the configured host list, path, method, custom headers and H2 keepalive bounds.
+/// The plain H2 / HTTP transport settings: the configured host list, path, method, custom headers and transport bounds.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct HttpSettings {
+    pub(crate) h3: bool,
     pub(crate) hosts: Vec<String>,
     pub(crate) path: String,
     pub(crate) method: String,
     pub(crate) headers: Vec<(String, String)>,
-    #[allow(dead_code)]
     pub(crate) idle_timeout_ms: u64,
-    #[allow(dead_code)]
     pub(crate) ping_timeout_ms: u64,
 }
 
 impl Default for HttpSettings {
     fn default() -> Self {
         Self {
+            h3: false,
             hosts: Vec::new(),
             path: "/".to_owned(),
             method: String::new(),
@@ -2205,17 +2215,24 @@ fn http_headers(field: Option<&Json>) -> Option<Vec<(String, String)>> {
 impl HttpSettings {
     pub(crate) fn from_json(settings: Option<&Json>) -> Option<Self> {
         let settings = settings?;
-        let Some(node) = settings
-            .get("httpSettings")
-            .filter(|block| !matches!(block, Json::Null))
-            .or_else(|| {
-                settings
-                    .get("h2Settings")
-                    .filter(|block| !matches!(block, Json::Null))
-            })
-        else {
-            return match stream_network(Some(settings)).as_str() {
-                "http" | "h2" => Some(Self {
+        let network = stream_network(Some(settings));
+        let h3 = network == "h3";
+        let configured = |name: &str| {
+            settings
+                .get(name)
+                .filter(|block| !matches!(block, Json::Null))
+        };
+        let node = if h3 {
+            configured("h3Settings")
+                .or_else(|| configured("httpSettings"))
+                .or_else(|| configured("h2Settings"))
+        } else {
+            configured("httpSettings").or_else(|| configured("h2Settings"))
+        };
+        let Some(node) = node else {
+            return match network.as_str() {
+                "http" | "h2" | "h3" => Some(Self {
+                    h3,
                     path: "/".to_owned(),
                     ..Self::default()
                 }),
@@ -2263,6 +2280,7 @@ impl HttpSettings {
             }
         };
         Some(Self {
+            h3,
             hosts,
             path,
             method,
@@ -2431,18 +2449,21 @@ pub(crate) fn carrier_headers(settings: Option<&Json>) -> (Vec<(String, String)>
                 .and_then(|s| s.get("headers")),
             0,
         ),
-        "http" | "h2" => (
-            settings
-                .get("httpSettings")
-                .filter(|block| !matches!(block, Json::Null))
-                .or_else(|| {
-                    settings
-                        .get("h2Settings")
-                        .filter(|block| !matches!(block, Json::Null))
-                })
-                .and_then(|s| s.get("headers")),
-            0,
-        ),
+        "http" | "h2" | "h3" => {
+            let pick = |name: &str| {
+                settings
+                    .get(name)
+                    .filter(|block| !matches!(block, Json::Null))
+            };
+            let block = if network == "h3" {
+                pick("h3Settings")
+                    .or_else(|| pick("httpSettings"))
+                    .or_else(|| pick("h2Settings"))
+            } else {
+                pick("httpSettings").or_else(|| pick("h2Settings"))
+            };
+            (block.and_then(|s| s.get("headers")), 0)
+        }
         "xhttp" | "splithttp" => (
             settings
                 .get("xhttpSettings")
@@ -2637,7 +2658,7 @@ const CARRIERS: &[(&[&str], Resolver)] = &[
     (&["hysteria"], resolve_hysteria),
     (&["masque"], resolve_masque),
     (&["xdrive"], resolve_xdrive),
-    (&["http", "h2"], resolve_http),
+    (&["http", "h2", "h3"], resolve_http),
     (&["", "raw", "tcp"], resolve_tcp_or_header),
 ];
 
@@ -4601,6 +4622,22 @@ pub(crate) fn outbound_carrier(outbound: &Json, address: &str) -> (Carrier, Stri
         Carrier::Grpc(_) => "grpcSettings",
         Carrier::Xhttp { .. } => "xhttpSettings",
         Carrier::HttpHeader { .. } => "tcpSettings",
+        Carrier::Http(http) if http.h3 => {
+            let present = |name: &str| {
+                settings
+                    .and_then(|s| s.get(name))
+                    .is_some_and(|block| !matches!(block, Json::Null))
+            };
+            if present("h3Settings") {
+                "h3Settings"
+            } else if present("httpSettings") {
+                "httpSettings"
+            } else if present("h2Settings") {
+                "h2Settings"
+            } else {
+                "httpSettings"
+            }
+        }
         Carrier::Http(_) => "httpSettings",
         Carrier::Quic => "quicSettings",
         Carrier::Kcp(_) => "kcpSettings",
@@ -8110,6 +8147,37 @@ mod tests {
 
         let bare = crate::json::parse(r#"{"streamSettings":{"network":"ws"}}"#).expect("bare");
         assert_eq!(outbound_carrier(&bare, "192.0.2.4").1, "192.0.2.4");
+    }
+
+    #[test]
+    fn an_h3_carrier_prefers_h3_settings_and_falls_back_to_http_settings() {
+        let preferred = crate::json::parse(
+            r#"{"network":"h3","h3Settings":{"path":"/h3","host":["edge.test"],"method":"POST"},"httpSettings":{"path":"/h2"}}"#,
+        )
+        .expect("h3");
+        let Carrier::Http(settings) = stream_carrier(Some(&preferred)) else {
+            panic!("the config names h3");
+        };
+        assert!(settings.h3);
+        assert_eq!(settings.path, "/h3");
+        assert_eq!(settings.hosts, vec!["edge.test".to_owned()]);
+        assert_eq!(settings.method, "POST");
+
+        let fallback =
+            crate::json::parse(r#"{"network":"h3","httpSettings":{"path":"/fallback"}}"#)
+                .expect("h3 fallback");
+        let Carrier::Http(settings) = stream_carrier(Some(&fallback)) else {
+            panic!("the config names h3");
+        };
+        assert!(settings.h3);
+        assert_eq!(settings.path, "/fallback");
+
+        let bare = crate::json::parse(r#"{"network":"h3"}"#).expect("bare h3");
+        let Carrier::Http(settings) = stream_carrier(Some(&bare)) else {
+            panic!("the config names h3");
+        };
+        assert!(settings.h3);
+        assert_eq!(settings.path, "/");
     }
 
     #[test]

@@ -62,7 +62,7 @@ matrix_tcp_udp_srvport() {
 matrix_udp_carrier() {
   case "$1" in
     masque-h1-*|masque-h2-*|masque-h2c-*) return 1 ;;
-    *-kcp-*|*-hysteria-*|*-quic-*|hysteria-*|tuic-*|masque-*|warp-*|wireguard-*|slipstream-*) return 0 ;;
+    *-http-h3-*|*-kcp-*|*-hysteria-*|*-quic-*|hysteria-*|tuic-*|masque-*|warp-*|wireguard-*|slipstream-*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -80,12 +80,19 @@ matrix_warp_needs_external_reference() {
   [[ "$1" == warp-* ]]
 }
 
-# The v2ray HTTP transport cells spell the carrier `http` or `tls-http`; `snell-obfs-http-raw`
-# carries the word in its protocol name but is not this carrier.
+# The v2ray HTTP transport cells spell the carrier `http`, `tls-http` or `tls-http-h3`;
+# `snell-obfs-http-raw` carries the word in its protocol name but is not this carrier.
 matrix_http_carrier() {
   case "$1" in
     snell-obfs-http-raw-*) return 1 ;;
     *-http-*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+matrix_http_h3_carrier() {
+  case "$1" in
+    *-http-h3-*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -163,8 +170,11 @@ matrix_server_serves() {
     sshd:*) return 1 ;;
     ferrox:ssh-*) return 1 ;;
     ferrox:slipstream-*) return 0 ;;
+    ferrox:*-http-h3-*) return 0 ;;
     xray-core:ssh-*) return 1 ;;
     xray-core:slipstream-*) return 1 ;;
+    xray-core:*-http-h3-*) return 1 ;;
+    sing-box:*-http-h3-*) return 1 ;;
     xray-core:hysteria-v1-*) return 1 ;;
     sing-box:hysteria-v1-*) return 0 ;;
     sing-box:wireguard-*) return 0 ;;
@@ -217,6 +227,10 @@ matrix_engine_skip_reason() {
       printf '%s\n' "ferrox-splice is a client relay variant, not a server"
       return 0
     fi
+    if matrix_http_h3_carrier "$id"; then
+      printf '%s\n' "native HTTP/3 cells measure the default ferrox client only"
+      return 0
+    fi
     case "$id" in
       vless-*) return 1 ;;
       *)
@@ -247,17 +261,28 @@ matrix_engine_skip_reason() {
     fi
   fi
   if matrix_http_carrier "$id"; then
-    case "$engine" in
-      ferrox | sing-box) ;;
-      *)
+    if matrix_http_h3_carrier "$id"; then
+      if [[ "$engine" != ferrox ]]; then
         if [[ "$role" == server ]]; then
-          printf '%s\n' "$engine has no v2ray HTTP server at this pin"
+          printf '%s\n' "$engine has no native HTTP/3 server at this pin"
         else
-          printf '%s\n' "$engine has no v2ray HTTP client at this pin"
+          printf '%s\n' "$engine has no native HTTP/3 client at this pin"
         fi
         return 0
-        ;;
-    esac
+      fi
+    else
+      case "$engine" in
+        ferrox | sing-box) ;;
+        *)
+          if [[ "$role" == server ]]; then
+            printf '%s\n' "$engine has no v2ray HTTP server at this pin"
+          else
+            printf '%s\n' "$engine has no v2ray HTTP client at this pin"
+          fi
+          return 0
+          ;;
+      esac
+    fi
   fi
   if [[ "$engine" == xray-core-rust ]]; then
     case "$id" in
@@ -1304,6 +1329,19 @@ tls_v2ray_http_client_settings() {
   echo "\"streamSettings\": {\"network\": \"http\", \"httpSettings\": {\"path\": \"/tunnel\", \"host\": [\"carrier.test\"], \"method\": \"POST\"}, \"security\": \"tls\", \"tlsSettings\": {\"serverName\": \"carrier.test\", \"alpn\": [\"h2\"], \"caCertFile\": \"$dir/cert.pem\", \"pinnedPeerCertSha256\": \"$pin\", \"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"usage\": \"verify\"}]}}"
 }
 
+tls_v2ray_http_h3_server_settings() {
+  local dir
+  dir="$(matrix_tls_dir)" || return 1
+  echo "\"streamSettings\": {\"network\": \"h3\", \"httpSettings\": {\"path\": \"/tunnel\", \"host\": [\"carrier.test\"], \"method\": \"POST\"}, \"security\": \"tls\", \"tlsSettings\": {\"alpn\": [\"h3\"], \"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"keyFile\": \"$dir/key.pem\"}]}}"
+}
+
+tls_v2ray_http_h3_client_settings() {
+  local dir pin
+  dir="$(matrix_tls_dir)" || return 1
+  pin="$(matrix_tls_pin "$dir/cert.pem")" || return 1
+  echo "\"streamSettings\": {\"network\": \"h3\", \"httpSettings\": {\"path\": \"/tunnel\", \"host\": [\"carrier.test\"], \"method\": \"POST\"}, \"security\": \"tls\", \"tlsSettings\": {\"serverName\": \"carrier.test\", \"alpn\": [\"h3\"], \"caCertFile\": \"$dir/cert.pem\", \"pinnedPeerCertSha256\": \"$pin\", \"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"usage\": \"verify\"}]}}"
+}
+
 reality_server_settings() {
   local network="$1" carrier="$2" dest="${MATRIX_REALITY_DEST:-}"
   if [[ -z "$dest" && -n "${cover:-}" ]]; then dest="127.0.0.1:$cover"; fi
@@ -1744,6 +1782,7 @@ carrier_of() {
     *-httpupgrade-ed-*) echo httpupgrade-ed ;;
     *-httpupgrade-*) echo httpupgrade ;;
     snell-obfs-http-raw-*) return 1 ;;
+    *-tls-http-h3-*) echo tls-http-h3 ;;
     *-tls-http-*) echo tls-http ;;
     *-http-*) echo http ;;
     *-tls-ws-ed-*) echo tls-ws-ed ;;
@@ -1791,6 +1830,7 @@ carrier_stream() {
     tls-httpupgrade-ed) if [[ "$role" == server ]]; then tls_httpupgrade_ed_server_settings; else tls_httpupgrade_ed_client_settings; fi ;;
     http) v2ray_http_settings ;;
     tls-http) if [[ "$role" == server ]]; then tls_v2ray_http_server_settings; else tls_v2ray_http_client_settings; fi ;;
+    tls-http-h3) if [[ "$role" == server ]]; then tls_v2ray_http_h3_server_settings; else tls_v2ray_http_h3_client_settings; fi ;;
     grpc) stream_json grpc ;;
     tls-grpc) if [[ "$role" == server ]]; then tls_grpc_server_settings; else tls_grpc_client_settings; fi ;;
     grpc-multi) grpc_multi_settings ;;
@@ -1986,6 +2026,7 @@ scenario_config() {
     vless-xhttp-packets-*) server_config "$(vless_server ", $(xhttp_h1_settings packet-up)")" "$(vless_client ", $(xhttp_h1_settings packet-up)" "$port")" "$port" ;;
     vless-tls-raw-*) server_config "$(vless_server ", $(tls_server_settings)")" "$(vless_client ", $(tls_client_settings)" "$port")" "$port" ;;
     vless-http-*) protocol_scenario vless http "$port" "$cover" ;;
+    vless-tls-http-h3-*) protocol_scenario vless tls-http-h3 "$port" "$cover" ;;
     vless-tls-http-*) protocol_scenario vless tls-http "$port" "$cover" ;;
     vless-ws-*) server_config "$(vless_server ", $(stream_json ws)")" "$(vless_client ", $(stream_json ws)" "$port")" "$port" ;;
     vless-grpc-*) server_config "$(vless_server ", $(stream_json grpc)")" "$(vless_client ", $(stream_json grpc)" "$port")" "$port" ;;
@@ -2068,13 +2109,14 @@ GIB=$((1024 * 1024))
 # without another list. QUIC is absent: xray-core has no transport at its pin and sing-box
 # cannot serve these protocols, so a QUIC row would have no reference; the VLESS QUIC cell keeps
 # its sing-box control. Shadowsocks is absent from the v2ray HTTP carriers: sing-box does not
-# serve Shadowsocks over `v2rayhttp`, so those cells have no reference. `full` dedupes against
-# the older hand-written rows.
+# serve Shadowsocks over `v2rayhttp`, so those cells have no reference. Native v2ray HTTP/3 is
+# ferrox-only: no pinned reference serves it, so those cells run as single-engine measurements.
+# `full` dedupes against the older hand-written rows.
 matrix_carriers() {
   printf '%s\n' \
     raw tls-raw ws tls-ws ws-ed tls-ws-ed \
     httpupgrade tls-httpupgrade httpupgrade-ed tls-httpupgrade-ed \
-    http tls-http \
+    http tls-http tls-http-h3 \
     grpc tls-grpc grpc-multi tls-grpc-multi \
     xhttp xhttp-h2c tls-xhttp-h1 tls-xhttp-h2 tls-xhttp-h3 xhttp-streamone xhttp-streamup xhttp-packets \
     kcp hysteria reality-raw
@@ -2089,7 +2131,7 @@ carrier_matrix() {
   for proto in $(matrix_protocols); do
     for carrier in $(matrix_carriers); do
       case "$proto:$carrier" in
-        shadowsocks:http | shadowsocks:tls-http | shadowsocks2022:http | shadowsocks2022:tls-http) continue ;;
+        shadowsocks:http | shadowsocks:tls-http | shadowsocks:tls-http-h3 | shadowsocks2022:http | shadowsocks2022:tls-http | shadowsocks2022:tls-http-h3) continue ;;
       esac
       echo "$proto-$carrier-down-8 download 8 256 65536"
     done
@@ -2115,6 +2157,7 @@ standard_scenarios() {
   echo "vless-xhttp-down-8 download 8 256 65536"
   echo "vless-http-down-8 download 8 256 65536"
   echo "vless-tls-http-down-8 download 8 256 65536"
+  echo "vless-tls-http-h3-down-8 download 8 256 65536"
   echo "vless-reality-http-down-8 download 8 256 65536"
   echo "vmess-raw-down-8 download 8 256 65536"
   echo "trojan-raw-down-8 download 8 256 65536"
@@ -2327,6 +2370,8 @@ scenarios() {
       echo "vless-http-duplex-8 full-duplex 8 128 65536"
       echo "vless-tls-http-up-1 upload 1 2048 65536"
       echo "vless-tls-http-duplex-8 full-duplex 8 128 65536"
+      echo "vless-tls-http-h3-up-1 upload 1 2048 65536"
+      echo "vless-tls-http-h3-duplex-8 full-duplex 8 128 65536"
       echo "vless-grpc-up-1 upload 1 2048 65536"
       echo "vless-grpc-duplex-8 full-duplex 8 128 65536"
       echo "vless-xhttp-up-1 upload 1 2048 65536"

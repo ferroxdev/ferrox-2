@@ -285,6 +285,8 @@ selftest_gaps() {
     || { echo "selftest: VMess v2ray HTTP lost its sing-box reference" >&2; failed=1; }
   only=(vless-http-down-8); exact=1
   selected_xray_reference && { echo "selftest: v2ray HTTP was taken for an xray-core reference" >&2; failed=1; }
+  only=(vless-tls-http-h3-down-8); exact=1
+  selected_xray_reference && { echo "selftest: v2ray HTTP/3 was taken for an xray-core reference" >&2; failed=1; }
   only=(); exact=0
   matrix_http_carrier snell-obfs-http-raw-down-8 \
     && { echo "selftest: Snell HTTP obfs was taken for the v2ray HTTP carrier" >&2; failed=1; }
@@ -292,6 +294,16 @@ selftest_gaps() {
     && { echo "selftest: HTTPUpgrade was taken for the v2ray HTTP carrier" >&2; failed=1; }
   matrix_http_carrier vless-tls-http-down-8 \
     || { echo "selftest: TLS v2ray HTTP is not the HTTP carrier" >&2; failed=1; }
+  matrix_http_carrier vless-tls-http-h3-down-8 \
+    || { echo "selftest: v2ray HTTP/3 is not the HTTP carrier" >&2; failed=1; }
+  matrix_http_h3_carrier vless-tls-http-down-8 \
+    && { echo "selftest: TLS v2ray HTTP/2 was taken for HTTP/3" >&2; failed=1; }
+  matrix_http_h3_carrier vless-tls-xhttp-h3-down-8 \
+    && { echo "selftest: xHTTP/3 was taken for native v2ray HTTP/3" >&2; failed=1; }
+  [[ "$(carrier_of vless-tls-http-h3-down-8)" == tls-http-h3 ]] \
+    || { echo "selftest: v2ray HTTP/3 lost its carrier name" >&2; failed=1; }
+  matrix_udp_carrier vless-tls-http-h3-down-8 \
+    || { echo "selftest: v2ray HTTP/3 is not a UDP carrier" >&2; failed=1; }
   matrix_wireguard_index rxray >/dev/null \
     || { echo "selftest: rxray has no WireGuard client identity" >&2; failed=1; }
   matrix_engine_skip_reason xray-rs wireguard-raw-down-8 client \
@@ -354,23 +366,46 @@ selftest_gaps() {
     || { echo "selftest: sing-box stopped serving a Trojan v2ray HTTP server" >&2; failed=1; }
   matrix_server_serves sing-box trojan-tls-http-down-8 \
     || { echo "selftest: sing-box stopped serving a TLS Trojan v2ray HTTP server" >&2; failed=1; }
+  matrix_server_serves ferrox vless-tls-http-h3-down-8 \
+    || { echo "selftest: ferrox stopped serving native v2ray HTTP/3" >&2; failed=1; }
+  matrix_server_serves sing-box vless-tls-http-h3-down-8 \
+    && { echo "selftest: sing-box was taken for a native v2ray HTTP/3 server" >&2; failed=1; }
+  matrix_server_serves xray-core vmess-tls-http-h3-down-8 \
+    && { echo "selftest: xray-core was taken for a native v2ray HTTP/3 server" >&2; failed=1; }
   matrix_server_serves sing-box shadowsocks-http-down-8 \
     && { echo "selftest: sing-box was taken for a Shadowsocks v2ray HTTP server" >&2; failed=1; }
   matrix_server_serves sing-box shadowsocks2022-tls-http-down-8 \
     && { echo "selftest: sing-box was taken for a Shadowsocks 2022 v2ray HTTP server" >&2; failed=1; }
-  for id in vmess-http-down-8 vmess-tls-http-down-8 trojan-http-down-8 trojan-tls-http-down-8; do
+  for id in vmess-http-down-8 vmess-tls-http-down-8 trojan-http-down-8 trojan-tls-http-down-8 \
+    vless-tls-http-h3-down-8 vless-tls-http-h3-up-1 vless-tls-http-h3-duplex-8 \
+    vmess-tls-http-h3-down-8 trojan-tls-http-h3-down-8; do
     grep -qx "$id" <<<"$ids" || { echo "selftest: the full matrix dropped $id" >&2; failed=1; }
   done
   for id in slipstream-raw-down-8 slipstream-raw-tcp-latency-1 slipstream-raw-idle-100 slipstream-raw-reconnect-16; do
     grep -qx "$id" <<<"$ids" || { echo "selftest: the full matrix dropped $id" >&2; failed=1; }
   done
+  for id in shadowsocks-tls-http-h3-down-8 shadowsocks2022-tls-http-h3-down-8; do
+    grep -qx "$id" <<<"$ids" && { echo "selftest: the full matrix kept $id without a reference" >&2; failed=1; }
+  done
   for id in shadowsocks-http-down-8 shadowsocks-tls-http-down-8 shadowsocks2022-http-down-8 shadowsocks2022-tls-http-down-8; do
     grep -qx "$id" <<<"$ids" && { echo "selftest: the full matrix kept $id without a reference" >&2; failed=1; }
   done
+  grep -qx vless-tls-http-h3-down-8 <<<"$(scenarios standard | awk '{print $1}')" \
+    || { echo "selftest: the standard matrix dropped vless-tls-http-h3-down-8" >&2; failed=1; }
   matrix_engine_skip_reason sing-box vless-http-down-8 client >/dev/null \
     && { echo "selftest: the sing-box v2ray HTTP client is skipped" >&2; failed=1; }
   matrix_engine_skip_reason ferrox vless-http-down-8 client >/dev/null \
     && { echo "selftest: the ferrox v2ray HTTP client is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason ferrox vless-tls-http-h3-down-8 client >/dev/null \
+    && { echo "selftest: the ferrox native v2ray HTTP/3 client is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason ferrox vless-tls-http-h3-down-8 server >/dev/null \
+    && { echo "selftest: the ferrox native v2ray HTTP/3 server is skipped" >&2; failed=1; }
+  [[ "$(matrix_engine_skip_reason ferrox-splice vless-tls-http-h3-down-8 client)" == *"default ferrox client only"* ]] \
+    || { echo "selftest: the ferrox-splice native v2ray HTTP/3 client skip lost its reason" >&2; failed=1; }
+  [[ "$(matrix_engine_skip_reason sing-box vless-tls-http-h3-down-8 client)" == *"no native HTTP/3 client"* ]] \
+    || { echo "selftest: the sing-box native v2ray HTTP/3 client skip lost its reason" >&2; failed=1; }
+  [[ "$(matrix_engine_skip_reason xray-core vmess-tls-http-h3-down-8 server)" == *"no native HTTP/3 server"* ]] \
+    || { echo "selftest: the xray-core native v2ray HTTP/3 server skip lost its reason" >&2; failed=1; }
   [[ "$(matrix_engine_skip_reason xray-core vless-http-down-8 client)" == *"no v2ray HTTP client"* ]] \
     || { echo "selftest: the xray-core v2ray HTTP client skip lost its reason" >&2; failed=1; }
   [[ "$(matrix_engine_skip_reason xray-core vmess-http-down-8 server)" == *"no v2ray HTTP server"* ]] \
@@ -887,6 +922,7 @@ plan_needed_engines() {
     needs_reference=1
     if [[ "$id" == slipstream-* ]]; then needs_reference=0; fi
     if [[ "$id" == warp-* ]] && (( shard_count > 1 )); then needs_reference=0; fi
+    if matrix_http_h3_carrier "$id"; then needs_reference=0; fi
     reference_engine="$(matrix_reference_engine "$id")"
     if [[ "$id" == hysteria-v1-* ]]; then
       plan_label_in sing-box $plan_labels || continue
@@ -1491,6 +1527,9 @@ while read -r id traffic connections iterations payload duration_ms; do
     needs_reference=0
   fi
   if [[ "$id" == warp-* ]] && (( shard_count > 1 )); then
+    needs_reference=0
+  fi
+  if matrix_http_h3_carrier "$id"; then
     needs_reference=0
   fi
   reference_first=()
