@@ -2585,13 +2585,18 @@ impl H2Conn {
     /// Both halves have ended, so the table frees the id: keeping it would refuse every call past
     /// `MAX_STREAMS` on a connection that is otherwise healthy.
     fn retire(&self, stream: u32) {
-        let removed = self
-            .streams
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&stream);
+        let removed = {
+            let mut streams = self
+                .streams
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            // Mark before the removal so a cached sender cannot see the id gone but not retired.
+            if let Some(state) = streams.get(&stream) {
+                state.retired.store(true, Ordering::SeqCst);
+            }
+            streams.remove(&stream)
+        };
         if let Some(state) = removed {
-            state.retired.store(true, Ordering::SeqCst);
             let pending = {
                 let mut st = state.state.lock().unwrap_or_else(PoisonError::into_inner);
                 take_unread_credit(&mut st)
@@ -8017,6 +8022,10 @@ mod tests {
                 .unwrap_or_else(PoisonError::into_inner)
                 .contains_key(&1),
             "both halves are done, so the stream retires"
+        );
+        assert!(
+            state.retired.load(Ordering::SeqCst),
+            "the removed cell is marked retired"
         );
     }
 
