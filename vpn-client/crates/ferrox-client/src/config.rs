@@ -3749,7 +3749,7 @@ mod tests {
         assert_eq!(outbound["streamSettings"]["network"], "h3");
         let http = &outbound["streamSettings"]["httpSettings"];
         assert_eq!(http["path"], "/h3");
-        assert_eq!(http["host"], "carrier.test");
+        assert_eq!(http["host"][0], "carrier.test");
         let body = STANDARD.encode(
             json!({
                 "add": "example.com",
