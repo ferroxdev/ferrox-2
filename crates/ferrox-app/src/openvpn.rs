@@ -1152,16 +1152,8 @@ fn drain_packets(
                 }
             }
             Err(mpsc::TrySendError::Full(packet)) => {
-                if pending.len() + 1 >= PENDING_PACKETS {
-                    if packets.send(packet).is_ok()
-                        && let Some(wake) = wake
-                    {
-                        wake.post();
-                    }
-                } else {
-                    pending.push_front(packet);
-                    break;
-                }
+                pending.push_front(packet);
+                break;
             }
             Err(mpsc::TrySendError::Disconnected(_)) => {}
         }
@@ -1237,11 +1229,13 @@ fn finish_inbound(
         }
         return;
     }
-    pending.push_back(Packet {
-        peer: [0u8; 32],
-        bytes: Buf::Vec(buffer),
-        at: offset,
-    });
+    if pending.len() < PENDING_PACKETS {
+        pending.push_back(Packet {
+            peer: [0u8; 32],
+            bytes: Buf::Vec(buffer),
+            at: offset,
+        });
+    }
 }
 
 impl OpenVpnClientConfig {
