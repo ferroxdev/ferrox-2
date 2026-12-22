@@ -1,8 +1,8 @@
 #![allow(clippy::many_single_char_names, clippy::similar_names)]
 
 use super::{
-    AccessConfig, OriginReader, access_issuer_url, copy_chunked_body_with, edge_roots, header_value,
-    read_http_response_head,
+    AccessConfig, OriginReader, access_issuer_url, copy_chunked_body_with, edge_roots,
+    header_value, read_http_response_head,
 };
 use crate::json::Json;
 use crate::proxy::{Destination, Outbound};

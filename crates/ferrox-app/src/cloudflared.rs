@@ -4794,10 +4794,7 @@ fn copy_chunked_body(reader: &mut OriginReader<'_>, out: &H2StreamOut) -> bool {
     copy_chunked_body_with(reader, |data| h2_write_all(out, data))
 }
 
-fn copy_chunked_body_with(
-    reader: &mut OriginReader<'_>,
-    write: impl FnMut(&[u8]) -> bool,
-) -> bool {
+fn copy_chunked_body_with(reader: &mut OriginReader<'_>, write: impl FnMut(&[u8]) -> bool) -> bool {
     copy_chunked_body_with_trailers(reader, write).is_some()
 }
 
