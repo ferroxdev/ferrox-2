@@ -53,6 +53,6 @@ Cells now exist in `scripts/lib-matrix.sh`: `vless-http-down-8`, `vless-tls-http
 
 <!-- scope:begin -->
 - paths: crates/ferrox-app/src/v2rayhttp.rs, crates/ferrox-app/src/xhttp_h3.rs
-- symbols: HttpSettings, resolve_http, http_settings, connect_h3, serve_h3, serve_h3_one, parse_request_h3, serve_ss_v2ray_http, serve_ss_http3_inbound, serve_vless_v2ray_http, serve_vless_http3_inbound, serve_vless_http_session, relay_vless_http, serve_vmess_v2ray_http, serve_vmess_http3_inbound, tls_v2ray_http, tls_http_pool, reality_http_pool, pooled_http_pair, open_vless_http_mux, open_trojan_http_mux, open_vmess_http_udp, reality_identity, reality_log_sink, relay_vmess_http_carried, relay_trojan_http_carried, relay_vless_http_carried, serve_trojan_v2ray_http, serve_trojan_http3_inbound, serve_trojan_http_session
+- symbols: HttpSettings, resolve_http, http_settings, serve_ss_v2ray_http, serve_ss_http3_inbound, serve_vless_v2ray_http, serve_vless_http3_inbound, serve_vless_http_session, relay_vless_http, serve_vmess_v2ray_http, serve_vmess_http3_inbound, tls_v2ray_http, tls_http_pool, reality_http_pool, pooled_http_pair, open_vless_http_mux, open_trojan_http_mux, open_vmess_http_udp, reality_identity, reality_log_sink, relay_vmess_http_carried, relay_trojan_http_carried, relay_vless_http_carried, serve_trojan_v2ray_http, serve_trojan_http3_inbound, serve_trojan_http_session
 - scenarios: vless-http, vless-tls-http, vless-reality-http, vless-tls-http-h3, vmess-http, vmess-tls-http, vmess-tls-http-h3, trojan-http, trojan-tls-http, trojan-tls-http-h3
 <!-- scope:end -->
