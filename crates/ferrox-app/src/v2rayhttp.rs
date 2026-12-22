@@ -1835,6 +1835,7 @@ mod tests {
         let ((), counts) = ferrox_core::alloc_count::measure(|| {
             response.establish().expect("reads head");
         });
+        assert_eq!(counts.allocs, 1, "only the head buffer allocates");
         let (rest, at) = match &response.state {
             H1State::Rest(rest, at) => (rest, *at),
             _ => panic!("established response is not rest"),
@@ -1844,7 +1845,6 @@ mod tests {
         let mut buf = [0u8; 16];
         let n = response.read(&mut buf).expect("reads payload");
         assert_eq!(&buf[..n], b"payload");
-        assert_eq!(counts.allocs, 1, "only the head buffer allocates");
     }
 
     #[test]
