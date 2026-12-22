@@ -1848,27 +1848,53 @@ mod tests {
 
     #[test]
     fn prefixed_after_skips_its_consumed_head_and_keeps_the_rest() {
-        let mut read = Prefixed::after(
-            b"HEADtail".to_vec(),
-            4,
-            std::io::Cursor::new(b"more".to_vec()),
-        );
+        let head = b"HEADtail".to_vec();
+        let base = head.as_ptr();
+        let mut read = Prefixed::after(head, 4, std::io::Cursor::new(b"more".to_vec()));
+        assert_eq!(read.prefix.as_ptr(), base, "the head buffer is kept");
+        assert_eq!(read.at, 4);
         let mut out = Vec::new();
         read.read_to_end(&mut out).expect("reads tail and stream");
         assert_eq!(out, b"tailmore");
     }
 
     #[test]
+    fn prefixed_parts_keep_the_head_buffer_and_its_offset() {
+        let head = b"HEADtail".to_vec();
+        let base = head.as_ptr();
+        let mut read = Prefixed::new(head, std::io::Cursor::new(Vec::new()));
+        let mut buf = [0u8; 4];
+        read.read_exact(&mut buf).expect("reads head");
+        let (rest, at, _) = read.into_parts();
+        assert_eq!(rest.as_ptr(), base, "the head buffer is not copied");
+        assert_eq!(at, 4);
+        assert_eq!(&rest[at..], b"tail");
+
+        let mut spent = Prefixed::new(b"HEAD".to_vec(), std::io::Cursor::new(Vec::new()));
+        spent.read_exact(&mut buf).expect("reads spent head");
+        let (rest, at, _) = spent.into_parts();
+        assert!(rest.is_empty());
+        assert_eq!(at, 0);
+    }
+
+    #[test]
     fn h1_response_keeps_the_tail_in_the_head_buffer() {
+        const HEAD: &[u8] = b"HTTP/1.1 200 OK\r\nCache-Control: no-store\r\n\r\n";
         let mut response = H1Response {
-            read: std::io::Cursor::new(
-                b"HTTP/1.1 200 OK\r\nCache-Control: no-store\r\n\r\npayload".to_vec(),
-            ),
+            read: std::io::Cursor::new([HEAD, b"payload"].concat()),
             state: H1State::Unread,
         };
+        let ((), counts) = ferrox_core::alloc_count::measure(|| {
+            response.establish().expect("reads head");
+        });
+        let (rest, at) = match &response.state {
+            H1State::Rest(rest, at) => (rest, *at),
+            _ => panic!("established response is not rest"),
+        };
+        assert!(rest.starts_with(HEAD), "the head stays in the buffer");
+        assert_eq!(&rest[at..], b"payload");
         let mut buf = [0u8; 16];
-        let (n, counts) = ferrox_core::alloc_count::measure(|| response.read(&mut buf));
-        let n = n.expect("reads payload");
+        let n = response.read(&mut buf).expect("reads payload");
         assert_eq!(&buf[..n], b"payload");
         assert_eq!(counts.allocs, 1, "only the head buffer allocates");
     }
