@@ -38554,7 +38554,7 @@ fn dial_slipstream(
     let Ok(mut writer) = client.try_clone() else {
         return;
     };
-    let Ok(mut reader) = client.try_clone() else {
+    let Ok(reader) = client.try_clone() else {
         return;
     };
     let mut buf = [0u8; 16384];
@@ -38575,6 +38575,7 @@ fn dial_slipstream(
     #[cfg(unix)]
     let aborted = {
         use std::os::fd::AsRawFd;
+        let mut reader = reader;
         let socket = lock().socket();
         let mut local_eof = false;
         let mut half_closed = false;
