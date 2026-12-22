@@ -398,14 +398,12 @@ fn parse_segment0(data: &[u8]) -> Result<&[u8], Error> {
 impl CapnpMessage {
     pub fn parse(data: &[u8]) -> Result<Self, Error> {
         let (count, padded_header) = capnp_header(data)?;
-        let mut sizes = [0usize; 64];
         let mut total = padded_header;
-        for (index, size) in sizes.iter_mut().take(count).enumerate() {
+        for index in 0..count {
             let at = 4 + index * 4;
             let words = u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize;
             let bytes = words.checked_mul(8).ok_or(Error::BadMessage)?;
             total = total.checked_add(bytes).ok_or(Error::BadMessage)?;
-            *size = bytes;
         }
         if data.len() < total {
             return Err(Error::Short);
@@ -413,9 +411,17 @@ impl CapnpMessage {
         if total > MAX_CAPNP_MESSAGE_BYTES {
             return Err(Error::BadMessage);
         }
+        if count == 1 {
+            return Ok(Self {
+                segments: SmallVec::from_buf([data[padded_header..total].to_vec()]),
+            });
+        }
         let mut segments: SmallVec<[Vec<u8>; 1]> = SmallVec::with_capacity(count);
         let mut at = padded_header;
-        for &bytes in &sizes[..count] {
+        for index in 0..count {
+            let size_at = 4 + index * 4;
+            let words = u32::from_le_bytes(data[size_at..size_at + 4].try_into().unwrap()) as usize;
+            let bytes = words.checked_mul(8).ok_or(Error::BadMessage)?;
             segments.push(data[at..at + bytes].to_vec());
             at += bytes;
         }
