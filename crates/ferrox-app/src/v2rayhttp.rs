@@ -217,12 +217,20 @@ impl<R> Prefixed<R> {
         }
     }
 
-    fn into_parts(self) -> (Vec<u8>, R) {
-        let rest = self
-            .prefix
-            .get(self.at..)
-            .map_or_else(Vec::new, <[u8]>::to_vec);
-        (rest, self.read)
+    fn into_parts(mut self) -> (Vec<u8>, usize, R) {
+        if self.at >= self.prefix.len() {
+            self.prefix = Vec::new();
+            self.at = 0;
+        }
+        (self.prefix, self.at, self.read)
+    }
+
+    fn after(prefix: Vec<u8>, at: usize, read: R) -> Self {
+        if at < prefix.len() {
+            Self { prefix, at, read }
+        } else {
+            Self::new(Vec::new(), read)
+        }
     }
 }
 
@@ -241,6 +249,8 @@ impl<R: Read> Read for Prefixed<R> {
             }
             return Ok(n);
         }
+        self.prefix = Vec::new();
+        self.at = 0;
         self.read.read(buf)
     }
 }
@@ -416,6 +426,17 @@ impl HttpSink {
     }
 }
 
+fn h2_groups<T>(parts: &[&[u8]], apply: impl FnOnce(&[&[&[u8]]]) -> T) -> T {
+    if parts.is_empty() {
+        return apply(&[]);
+    }
+    if parts.len() <= 4 {
+        return apply(&[parts]);
+    }
+    let groups: Vec<&[&[u8]]> = parts.chunks(4).collect();
+    apply(&groups)
+}
+
 fn write_with_pending(
     write: &mut (dyn FrameWrite + Send),
     pending: &mut Option<Vec<u8>>,
@@ -488,8 +509,7 @@ impl FrameWrite for HttpSink {
                 if parts.is_empty() {
                     return true;
                 }
-                let groups: Vec<&[&[u8]]> = parts.chunks(4).collect();
-                out.batch_parts(&groups)
+                h2_groups(parts, |groups| out.batch_parts(groups))
             }
             Wire::H3(out) => parts.iter().all(|part| out.data(part)),
         }
@@ -553,12 +573,11 @@ impl FrameWrite for HttpSink {
                 if parts.is_empty() {
                     return Accepted::All;
                 }
-                let groups: Vec<&[&[u8]]> = parts.chunks(4).collect();
-                match out.try_batch_parts(&groups) {
+                h2_groups(parts, |groups| match out.try_batch_parts(groups) {
                     Some(true) => Accepted::All,
                     None => Accepted::Full,
                     Some(false) => Accepted::Lost,
-                }
+                })
             }
             Wire::H3(out) => {
                 if parts.iter().all(|part| out.data(part)) {
@@ -865,8 +884,11 @@ impl<R: Read> H1Response<R> {
                 "v2ray-http: unexpected status",
             ));
         }
-        let rest = head.get(at..).map_or_else(Vec::new, <[u8]>::to_vec);
-        self.state = H1State::Rest(rest, 0);
+        self.state = if at < head.len() {
+            H1State::Rest(head, at)
+        } else {
+            H1State::Rest(Vec::new(), 0)
+        };
         Ok(())
     }
 }
@@ -1466,8 +1488,12 @@ pub(crate) fn serve<R: Read + RelayPoll + Send + 'static, W: FrameWrite + Send +
     else {
         return;
     };
-    let (leftover, read) = prefixed.into_parts();
-    let request = parse_request(&head[..at]);
+    let (leftover, leftover_at, read) = prefixed.into_parts();
+    let mut rest = head;
+    if leftover_at < leftover.len() {
+        rest.extend_from_slice(&leftover[leftover_at..]);
+    }
+    let request = parse_request(&rest[..at]);
     let rejection = match request.as_ref() {
         Some(request) => request_status(request, settings, true),
         None => Some("400 Bad Request"),
@@ -1480,9 +1506,7 @@ pub(crate) fn serve<R: Read + RelayPoll + Send + 'static, W: FrameWrite + Send +
     if rejection.is_some() {
         return;
     }
-    let mut rest = head.get(at..).map_or_else(Vec::new, <[u8]>::to_vec);
-    rest.extend_from_slice(&leftover);
-    let reader = Prefixed::new(rest, read);
+    let reader = Prefixed::after(rest, at, read);
     let sink = HttpSink::plain(write, None, closer);
     handler(Box::new(reader) as Box<dyn HttpRead + Send>, sink);
 }
@@ -1825,6 +1849,59 @@ mod tests {
         assert!(response.read_to_end(&mut out).is_err());
     }
 
+    #[test]
+    fn prefixed_after_skips_its_consumed_head_and_keeps_the_rest() {
+        let head = b"HEADtail".to_vec();
+        let base = head.as_ptr();
+        let mut read = Prefixed::after(head, 4, std::io::Cursor::new(b"more".to_vec()));
+        assert_eq!(read.prefix.as_ptr(), base, "the head buffer is kept");
+        assert_eq!(read.at, 4);
+        let mut out = Vec::new();
+        read.read_to_end(&mut out).expect("reads tail and stream");
+        assert_eq!(out, b"tailmore");
+    }
+
+    #[test]
+    fn prefixed_parts_keep_the_head_buffer_and_its_offset() {
+        let head = b"HEADtail".to_vec();
+        let base = head.as_ptr();
+        let mut read = Prefixed::new(head, std::io::Cursor::new(Vec::new()));
+        let mut buf = [0u8; 4];
+        read.read_exact(&mut buf).expect("reads head");
+        let (rest, at, _) = read.into_parts();
+        assert_eq!(rest.as_ptr(), base, "the head buffer is not copied");
+        assert_eq!(at, 4);
+        assert_eq!(&rest[at..], b"tail");
+
+        let mut spent = Prefixed::new(b"HEAD".to_vec(), std::io::Cursor::new(Vec::new()));
+        spent.read_exact(&mut buf).expect("reads spent head");
+        let (rest, at, _) = spent.into_parts();
+        assert_eq!(rest.len(), 0);
+        assert_eq!(at, 0);
+    }
+
+    #[test]
+    fn h1_response_keeps_the_tail_in_the_head_buffer() {
+        const HEAD: &[u8] = b"HTTP/1.1 200 OK\r\nCache-Control: no-store\r\n\r\n";
+        let mut response = H1Response {
+            read: std::io::Cursor::new([HEAD, b"payload"].concat()),
+            state: H1State::Unread,
+        };
+        let ((), counts) = ferrox_core::alloc_count::measure(|| {
+            response.establish().expect("reads head");
+        });
+        assert_eq!(counts.allocs, 1, "only the head buffer allocates");
+        let (rest, at) = match &response.state {
+            H1State::Rest(rest, at) => (rest, *at),
+            _ => panic!("established response is not rest"),
+        };
+        assert!(rest.starts_with(HEAD), "the head stays in the buffer");
+        assert_eq!(&rest[at..], b"payload");
+        let mut buf = [0u8; 16];
+        let n = response.read(&mut buf).expect("reads payload");
+        assert_eq!(&buf[..n], b"payload");
+    }
+
     struct ProbeSink {
         out: Arc<Mutex<Vec<u8>>>,
         fail_first: bool,
@@ -2105,6 +2182,32 @@ mod tests {
             1,
             "upload_done must send one END_STREAM: {frames:?}"
         );
+    }
+
+    #[test]
+    fn h2_sink_batches_a_small_scatter_without_allocation() {
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let client = H2Client::new(
+            std::io::Cursor::new(Vec::new()),
+            Capture(Arc::clone(&out)),
+            None,
+        )
+        .expect("client");
+        let block = crate::h2::block_encode(&[
+            (":method", "POST"),
+            (":path", "/carrier"),
+            (":scheme", "https"),
+            (":authority", "edge.test"),
+        ]);
+        let (_reader, stream) = client
+            .open_unowned_result(&block, false, Instant::now() + Duration::from_secs(1))
+            .expect("stream");
+        let mut sink = HttpSink::h2(stream);
+        out.lock().expect("out").reserve(4096);
+        let parts = [b"head".as_slice(), b"body".as_slice()];
+        let (sent, counts) = ferrox_core::alloc_count::measure(|| sink.write_slices(&parts));
+        assert!(sent);
+        assert_eq!(counts.allocs, 0, "a small scatter stays on the stack");
     }
 
     struct Offer {
