@@ -767,7 +767,14 @@ impl Candidate {
 
 #[must_use]
 pub fn candidates_for_country(candidates: &[Candidate], country: &str) -> Vec<Candidate> {
-    let mut selected = Vec::with_capacity(candidates.len());
+    let matched = candidates
+        .iter()
+        .filter(|candidate| candidate.country.eq_ignore_ascii_case(country))
+        .count();
+    if matched == 0 {
+        return Vec::new();
+    }
+    let mut selected = Vec::with_capacity(matched);
     for candidate in candidates {
         if candidate.country.eq_ignore_ascii_case(country) {
             selected.push(candidate.clone());

@@ -20,9 +20,18 @@ pub fn tier(
     max_alternates: usize,
 ) -> Vec<Candidate> {
     let cap = max_alternates.saturating_add(1);
+    let matching = edges
+        .iter()
+        .filter(|edge| edge.country.eq_ignore_ascii_case(country))
+        .take(cap)
+        .count();
+    if matching == 0 {
+        return Vec::new();
+    }
     let has_city = !city.is_empty();
-    let mut out: Vec<Candidate> = Vec::with_capacity(cap.min(edges.len()));
-    for want_city in [true, false] {
+    let mut out: Vec<Candidate> = Vec::with_capacity(matching);
+    let passes: &[bool] = if has_city { &[true, false] } else { &[false] };
+    for &want_city in passes {
         if out.len() >= cap {
             break;
         }

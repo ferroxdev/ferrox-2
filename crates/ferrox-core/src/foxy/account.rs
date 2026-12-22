@@ -897,22 +897,12 @@ pub fn escape_json_into(value: &str, out: &mut String) {
     match escape_kind(value) {
         EscapeKind::None => out.push_str(value),
         EscapeKind::Sparse => {
-            out.reserve(
-                value
-                    .len()
-                    .checked_next_power_of_two()
-                    .unwrap_or(value.len()),
-            );
+            out.reserve(escaped_len(value).unwrap_or(value.len()));
             // SAFETY: `escape_string_bytes` copies UTF-8 runs and appends only ASCII escapes.
             escape_string_bytes(value, unsafe { out.as_mut_vec() });
         }
         EscapeKind::Dense => {
-            out.reserve(
-                value
-                    .len()
-                    .checked_next_power_of_two()
-                    .unwrap_or(value.len()),
-            );
+            out.reserve(escaped_len(value).unwrap_or(value.len()));
             escape_chars(value, out);
         }
     }
@@ -1014,10 +1004,7 @@ fn escape_string_bytes(value: &str, out: &mut Vec<u8>) {
             2usize
         };
         let run = hit - start;
-        let mut needed = written + run + width;
-        if run != 0 && run <= 16 && needed < written + 16 {
-            needed = written + 16;
-        }
+        let needed = written + run + width;
         if needed > available {
             // SAFETY: bytes in `base..base + written` were written above.
             unsafe { out.set_len(base + written) };
@@ -1030,7 +1017,7 @@ fn escape_string_bytes(value: &str, out: &mut Vec<u8>) {
             if run != 0 {
                 let place = dst.add(base + written);
                 let src = bytes.as_ptr().add(start);
-                if run <= 16 && start + 16 <= bytes.len() {
+                if run <= 16 && start + 16 <= bytes.len() && written + 16 <= available {
                     let block = std::ptr::read_unaligned(src.cast::<[u8; 16]>());
                     std::ptr::write_unaligned(place.cast::<[u8; 16]>(), block);
                 } else {
