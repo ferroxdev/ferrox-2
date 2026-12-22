@@ -30,7 +30,7 @@ graph TD
 | ops-retired-instructions | UNBLESSED | scripts/count-ops.sh |
 | syscalls-per-connect | UNBLESSED | scripts/count-ops.sh |
 | payload-copies-per-record | UNBLESSED | no copy checker yet |
-| nanoseconds-per-record | 709000 | .github/workflows/slipstream.yml |
+| nanoseconds-per-record | 674000 | .github/workflows/slipstream.yml |
 <!-- counts:end -->
 
 3 still `UNBLESSED` pending CI pricing; `nanoseconds-per-record` is one warm 4 KiB fetch.
@@ -49,7 +49,7 @@ The handshake is TLS 1.3: X25519 key exchange and any RSA/ECDSA certificates fal
 
 ## Are we faster than pinned projects?
 
-Yes in CI's own cells: `.github/workflows/slipstream.yml` compares the pinned reference, `slipstream-turbo` and `slipstream-rust` against Ferrox on the same runner, and on run `50908438747` every gate passed against all three. Against the C reference, ratios were 1.31x cold start, 1.20x warm 4 KiB, 21.70x warm 1 MiB, 1.66x CPU after preflight, 1.08x resident memory and 1.23x queries per KiB. Against `slipstream-turbo` they were 1.34x cold start, 1.23x warm 4 KiB, 1.42x warm 1 MiB, 1.40x CPU, 2.33x memory and 1.08x queries. Against `slipstream-rust` they were 1.10x cold start, 1.23x warm 4 KiB, 19.95x warm 1 MiB, 1.73x CPU, 1.56x memory and 1.23x queries. Parity passed every ordered pairing against the received bytes, including 1 MiB fetches from the Ferrox server to the C, turbo and rust clients.
+Yes in CI's own cells: `.github/workflows/slipstream.yml` compares the pinned reference, `slipstream-turbo` and `slipstream-rust` against Ferrox on the same runner, and on run `50931295056` every gate passed against all three. Against the C reference, ratios were 1.16x cold start, 1.18x warm 4 KiB, 20.84x warm 1 MiB, 1.65x CPU after preflight, 1.08x resident memory and 1.24x queries per KiB. Against `slipstream-turbo` they were 1.20x cold start, 1.30x warm 4 KiB, 1.36x warm 1 MiB, 1.43x CPU, 2.34x memory and 1.09x queries. Against `slipstream-rust` they were 1.05x cold start, 1.20x warm 4 KiB, 1.70x warm 1 MiB, 1.72x CPU, 1.58x memory and 1.23x queries. Parity passed every ordered pairing against the received bytes, including 1 MiB fetches from the Ferrox server to the C, turbo and rust clients.
 
 ## What was removed
 
@@ -60,7 +60,7 @@ What was not removed: DNS query and response payloads are copied into wire buffe
 
 ## Time
 
-`slipstream.yml` exercises the tunnel against the pinned reference, `slipstream-turbo` and `slipstream-rust`; run `50908438747` (five trials over 4 KiB and 1 MiB fetches) measured a 0.71 ms warm 4 KiB fetch (the `nanoseconds-per-record` row, 709000 ns) against 0.85 ms for the reference, 0.87 ms for turbo and 0.87 ms for rust, and CPU after preflight was 139.91 ms for Ferrox against 232.19 ms, 195.59 ms and 241.59 ms. The measurement is the whole client/server fetch, not one DNS packet; no local duration is quoted.
+`slipstream.yml` exercises the tunnel against the pinned reference, `slipstream-turbo` and `slipstream-rust`; run `50931295056` (five trials over 4 KiB and 1 MiB fetches) measured a 0.67 ms warm 4 KiB fetch (the `nanoseconds-per-record` row, 674000 ns) against 0.79 ms for the reference, 0.88 ms for turbo and 0.81 ms for rust, and CPU after preflight was 138.41 ms for Ferrox against 228.36 ms, 198.39 ms and 237.98 ms. The measurement is the whole client/server fetch, not one DNS packet; no local duration is quoted.
 
 <!-- scope:begin -->
 - paths: crates/ferrox-app/src/slipstream/*.rs
