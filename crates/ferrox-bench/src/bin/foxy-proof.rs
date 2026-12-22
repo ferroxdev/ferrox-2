@@ -10,7 +10,8 @@ use std::time::Instant;
 use ferrox_core::alloc_count::{Counting, Counts, measure};
 use ferrox_core::b64;
 use ferrox_core::foxy::{
-    Candidate, Health, Pass, Verdict, account, catalog, connectip, hpack, link, masque, pin,
+    Candidate, EdgeStrikes, Health, Pass, Refusals, Verdict, account, catalog, connectip, frames,
+    hpack, link, masque, pin,
 };
 
 #[global_allocator]
@@ -1193,6 +1194,262 @@ fn health_timeout_repeat_case() -> Bench {
     )
 }
 
+fn health_timeout_ten_case() -> Bench {
+    let targets = [
+        "a.example",
+        "b.example",
+        "c.example",
+        "d.example",
+        "e.example",
+        "f.example",
+        "g.example",
+        "h.example",
+        "i.example",
+        "j.example",
+    ];
+    stateless(
+        20_000,
+        || {
+            let mut health = Health::default();
+            let mut verdict = Verdict::Target;
+            for target in targets {
+                verdict = health.timed_out(target);
+            }
+            matches!(verdict, Verdict::Session) as u64
+        },
+        |verdict| verdict,
+    )
+}
+
+fn refusals_remember_many_case() -> Bench {
+    let hosts = [
+        "a.example",
+        "b.example",
+        "c.example",
+        "d.example",
+        "e.example",
+        "f.example",
+        "g.example",
+        "h.example",
+    ];
+    stateless(
+        20_000,
+        || {
+            let mut refusals = Refusals::new(32);
+            for (index, host) in hosts.iter().enumerate() {
+                refusals.remember(index as u8, host, 443, 100);
+            }
+            refusals
+        },
+        |refusals| debug_checksum(&refusals),
+    )
+}
+
+fn edge_strikes_note_many_case() -> Bench {
+    let hosts = [
+        "a.example",
+        "b.example",
+        "c.example",
+        "d.example",
+        "e.example",
+        "f.example",
+        "g.example",
+        "h.example",
+    ];
+    let lasted = std::time::Duration::from_secs(1);
+    stateless(
+        20_000,
+        || {
+            let mut strikes = EdgeStrikes::new(32);
+            for host in hosts {
+                strikes.note_end(host, 443, lasted, 100);
+            }
+            strikes
+        },
+        |strikes| debug_checksum(&strikes),
+    )
+}
+
+fn hkdf_expand_long_info_case() -> Bench {
+    let prk = account::hkdf_extract(b"foxy hkdf proof ikm", b"foxy hkdf proof salt");
+    let info = "i".repeat(200);
+    stateless(
+        20_000,
+        || account::hkdf_expand(&prk, info.as_bytes(), 96),
+        |bytes| bytes_checksum(&bytes),
+    )
+}
+
+fn hawk_credentials_300_case() -> Bench {
+    let token = "0123456789abcdef".repeat(19);
+    hawk_credentials_case(&token, 50_000)
+}
+
+fn auth_pw_long_email_case() -> Bench {
+    let email = format!("{}@example.test", "a".repeat(300));
+    stateless(
+        1_000,
+        || account::auth_pw(&email, "stretched-password-value"),
+        |text| bytes_checksum(text.as_bytes()),
+    )
+}
+
+fn hex_to_bytes_invalid_case() -> Bench {
+    let token = format!("{}0f", "zz".repeat(99));
+    stateless(
+        100_000,
+        || account::hex_to_bytes(&token),
+        |bytes| bytes_checksum(&bytes),
+    )
+}
+
+fn pins_parse_eight_case() -> Bench {
+    let pins: Vec<String> = (0..8u8)
+        .map(|index| format!("sha256/{}", b64::encode(&[index; 32])))
+        .collect();
+    stateless(
+        50_000,
+        || pin::Pins::parse(&pins),
+        |parsed| debug_checksum(&parsed),
+    )
+}
+
+fn pins_parse_checked_eight_case() -> Bench {
+    let pins: Vec<String> = (0..8u8)
+        .map(|index| format!("sha256/{}", b64::encode(&[index; 32])))
+        .collect();
+    stateless(
+        50_000,
+        || pin::Pins::parse_checked(&pins),
+        |parsed| debug_checksum(&parsed),
+    )
+}
+
+fn qpack_fields_many_case() -> Bench {
+    let names: Vec<String> = (0..64).map(|index| format!("x-field-{index:02}")).collect();
+    let fields: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), "value")).collect();
+    let mut block = Vec::new();
+    hpack::qpack_literal_many(&fields, &mut block);
+    stateless(
+        20_000,
+        || hpack::qpack_fields(&block).expect("valid qpack block"),
+        |parsed| debug_checksum(&parsed),
+    )
+}
+
+fn link_parse_long_escapes_large_case() -> Bench {
+    let link = format!("foxy://edge.example/path#{}", "%61".repeat(60));
+    stateless(
+        50_000,
+        || link::FoxyLink::parse(&link).expect("valid foxy link"),
+        |parsed| debug_checksum(&parsed),
+    )
+}
+
+fn address_assign_many_case() -> Bench {
+    let assignments: Vec<connectip::Assigned> = (0..16u64)
+        .map(|index| connectip::Assigned {
+            request_id: index + 1,
+            version: 4,
+            address: [10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, index as u8],
+            prefix: 32,
+        })
+        .collect();
+    let body = {
+        let mut capsule = Vec::new();
+        connectip::address_assign_encode(&assignments, &mut capsule);
+        let (_, kind) = connectip::capsule_split(&capsule).expect("whole capsule");
+        let connectip::Capsule::AddressAssign(body) = kind else {
+            panic!("address assign capsule");
+        };
+        body.to_vec()
+    };
+    stateless(
+        50_000,
+        || {
+            let mut into = Vec::new();
+            connectip::address_assign(&body, &mut into).expect("valid assignments");
+            into
+        },
+        |into| debug_checksum(&into),
+    )
+}
+
+fn route_advert_many_case() -> Bench {
+    let routes: Vec<connectip::Route> = (0..8u8)
+        .map(|index| {
+            let mut first = [0u8; 16];
+            let mut last = [0u8; 16];
+            first[0] = 10;
+            first[3] = index * 2;
+            last[0] = 10;
+            last[3] = index * 2;
+            connectip::Route {
+                first,
+                last,
+                version: 4,
+                protocol: 0,
+            }
+        })
+        .collect();
+    let body = {
+        let mut capsule = Vec::new();
+        connectip::route_advert_encode(&routes, &mut capsule);
+        let (_, kind) = connectip::capsule_split(&capsule).expect("whole capsule");
+        let connectip::Capsule::RouteAdvert(body) = kind else {
+            panic!("route advert capsule");
+        };
+        body.to_vec()
+    };
+    stateless(
+        50_000,
+        || {
+            let mut into = Vec::new();
+            connectip::route_advert(&body, &mut into).expect("valid routes");
+            into
+        },
+        |into| debug_checksum(&into),
+    )
+}
+
+fn datagram_prefix_wide_case() -> Bench {
+    stateless(
+        100_000,
+        || {
+            let mut out = Vec::new();
+            connectip::datagram_prefix(u64::MAX, &mut out);
+            out
+        },
+        |bytes| bytes_checksum(&bytes),
+    )
+}
+
+fn authority_port_443_case() -> Bench {
+    let candidate = Candidate {
+        host: std::sync::Arc::from("edge.example.test"),
+        port: 443,
+        country: "US".into(),
+        city: "nyc".into(),
+    };
+    stateless(
+        100_000,
+        || candidate.authority(),
+        |text| bytes_checksum(text.as_bytes()),
+    )
+}
+
+fn quic_varint_single_case() -> Bench {
+    stateless(
+        100_000,
+        || {
+            let mut out = Vec::new();
+            frames::quic_varint(&mut out, 5);
+            out
+        },
+        |bytes| bytes_checksum(&bytes),
+    )
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let scenario = args.next().unwrap_or_else(|| {
@@ -1288,6 +1545,20 @@ fn main() {
         "hkdf_expand_96" => ("hkdf_expand_96", 100_000, hkdf_expand_96_case()),
         "hkdf_expand_42" => ("hkdf_expand_42", 100_000, hkdf_expand_42_case()),
         "hkdf_expand_256" => ("hkdf_expand_256", 50_000, hkdf_expand_256_case()),
+        "hkdf_expand_long_info" => (
+            "hkdf_expand_long_info",
+            20_000,
+            hkdf_expand_long_info_case(),
+        ),
+        "hawk_credentials_300" => ("hawk_credentials_300", 50_000, hawk_credentials_300_case()),
+        "auth_pw_long_email" => ("auth_pw_long_email", 1_000, auth_pw_long_email_case()),
+        "hex_to_bytes_invalid" => ("hex_to_bytes_invalid", 100_000, hex_to_bytes_invalid_case()),
+        "pins_parse_eight" => ("pins_parse_eight", 50_000, pins_parse_eight_case()),
+        "pins_parse_checked_eight" => (
+            "pins_parse_checked_eight",
+            50_000,
+            pins_parse_checked_eight_case(),
+        ),
         "hawk_credentials_64" => ("hawk_credentials_64", 100_000, hawk_credentials_64_case()),
         "hawk_credentials_128" => ("hawk_credentials_128", 100_000, hawk_credentials_128_case()),
         "hawk_credentials_256" => ("hawk_credentials_256", 100_000, hawk_credentials_256_case()),
@@ -1302,6 +1573,17 @@ fn main() {
             "health_timeout_repeat",
             100_000,
             health_timeout_repeat_case(),
+        ),
+        "health_timeout_ten" => ("health_timeout_ten", 20_000, health_timeout_ten_case()),
+        "refusals_remember_many" => (
+            "refusals_remember_many",
+            20_000,
+            refusals_remember_many_case(),
+        ),
+        "edge_strikes_note_many" => (
+            "edge_strikes_note_many",
+            20_000,
+            edge_strikes_note_many_case(),
         ),
         "catalog_country" => ("catalog_country", 100_000, catalog_country_case()),
         "catalog_country_wide" => ("catalog_country_wide", 100_000, catalog_country_wide_case()),
@@ -1338,6 +1620,11 @@ fn main() {
             "link_parse_long_escapes_overflow",
             100_000,
             link_parse_long_escapes_overflow_case(),
+        ),
+        "link_parse_long_escapes_large" => (
+            "link_parse_long_escapes_large",
+            50_000,
+            link_parse_long_escapes_large_case(),
         ),
         "code_body" => ("code_body", 100_000, code_body_case()),
         "body_escape" => ("body_escape", 100_000, body_escape_case()),
@@ -1407,6 +1694,12 @@ fn main() {
         "qpack_field" => ("qpack_field", 50_000, qpack_field_case()),
         "hpack_connect" => ("hpack_connect", 50_000, hpack_connect_case()),
         "qpack_connect" => ("qpack_connect", 50_000, qpack_connect_case()),
+        "qpack_fields_many" => ("qpack_fields_many", 20_000, qpack_fields_many_case()),
+        "address_assign_many" => ("address_assign_many", 50_000, address_assign_many_case()),
+        "route_advert_many" => ("route_advert_many", 50_000, route_advert_many_case()),
+        "datagram_prefix_wide" => ("datagram_prefix_wide", 100_000, datagram_prefix_wide_case()),
+        "authority_port_443" => ("authority_port_443", 100_000, authority_port_443_case()),
+        "quic_varint_single" => ("quic_varint_single", 100_000, quic_varint_single_case()),
         other => {
             eprintln!("unknown scenario: {other}");
             std::process::exit(2);

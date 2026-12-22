@@ -193,7 +193,7 @@ pub fn huffman_decode(code: &[u8], out: &mut Vec<u8>) -> Option<()> {
 
 /// Encodes one Huffman-coded string: each symbol's canonical code from the same table the decoder derives, written MSB-first, the last byte padded with the EOS prefix.
 pub fn huffman_encode(bytes: &[u8], out: &mut Vec<u8>) {
-    out.reserve(bytes.len());
+    out.reserve(huffman_len(bytes));
     let table = huffman();
     let mut acc = 0u64;
     let mut bits = 0u32;
@@ -304,11 +304,21 @@ impl Literal<'_> {
     }
 }
 
-fn string_literal<'a>(block: &'a [u8], at: &mut usize) -> Option<Literal<'a>> {
-    let coded = *block.get(*at)? & 0x80 != 0;
-    let len = read_integer(block, at, 7)?;
+fn coded_string_raw<'a>(
+    block: &'a [u8],
+    at: &mut usize,
+    mask: u8,
+    prefix: u8,
+) -> Option<(&'a [u8], usize, bool)> {
+    let coded = *block.get(*at)? & mask != 0;
+    let len = read_integer(block, at, prefix)?;
     let raw = block.get(*at..at.checked_add(len)?)?;
     *at += len;
+    Some((raw, len, coded))
+}
+
+fn string_literal<'a>(block: &'a [u8], at: &mut usize) -> Option<Literal<'a>> {
+    let (raw, len, coded) = coded_string_raw(block, at, 0x80, 7)?;
     if !coded {
         return Some(Literal::Borrowed(raw));
     }
@@ -703,10 +713,7 @@ fn static_name(index: usize) -> Option<&'static [u8]> {
 
 /// QPACK's literal field line packs the `001` pattern, the never-indexed bit, the name's Huffman bit and a three-bit name length into one byte, so the name is a prefixed integer read from that byte.
 fn qpack_name<'a>(block: &'a [u8], at: &mut usize) -> Option<Literal<'a>> {
-    let coded = *block.get(*at)? & 0x08 != 0;
-    let len = read_integer(block, at, 3)?;
-    let raw = block.get(*at..at.checked_add(len)?)?;
-    *at += len;
+    let (raw, len, coded) = coded_string_raw(block, at, 0x08, 3)?;
     if !coded {
         return Some(Literal::Borrowed(raw));
     }
@@ -779,11 +786,40 @@ pub fn qpack_literal_many(fields: &[(&str, &str)], out: &mut Vec<u8>) {
     }
 }
 
+fn qpack_field_count(block: &[u8]) -> Option<(usize, usize)> {
+    let mut at = qpack_prefix(block)?;
+    let mut count = 0usize;
+    while at < block.len() {
+        let first = block[at];
+        if first & 0x80 != 0 {
+            if first & 0x40 == 0 {
+                return None;
+            }
+            let index = read_integer(block, &mut at, 6)?;
+            QPACK_STATIC.get(index)?;
+        } else if first & 0xC0 == 0x40 {
+            if first & 0x10 == 0 {
+                return None;
+            }
+            let index = read_integer(block, &mut at, 4)?;
+            QPACK_STATIC.get(index)?;
+            let _ = coded_string_raw(block, &mut at, 0x80, 7)?;
+        } else if first & 0xE0 == 0x20 {
+            let _ = coded_string_raw(block, &mut at, 0x08, 3)?;
+            let _ = coded_string_raw(block, &mut at, 0x80, 7)?;
+        } else {
+            return None;
+        }
+        count += 1;
+    }
+    Some((at, count))
+}
+
 /// Reads every field of a QPACK block whose references stay inside the static table — indexed lines, static name references, literal names Huffman-coded or not — and refuses anything naming dynamic state.
 #[must_use]
 pub fn qpack_fields(block: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
-    let mut at = qpack_prefix(block)?;
-    let mut fields = Vec::new();
+    let (mut at, count) = qpack_field_count(block)?;
+    let mut fields = Vec::with_capacity(count);
     while at < block.len() {
         let first = block[at];
         if first & 0x80 != 0 {
