@@ -55,7 +55,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `vmess` (protocol, implemented): AEAD only, four ciphers, both roles, every dialled carrier; UDP rides every carrier both roles, with the carrier's TLS where it has one, KCP, xdrive, QUIC and Hysteria included; settings.users and clients are both served, and native HTTP/H2/H3 is row 54 because xray refuses it.
+Ledger row `vmess` (protocol, implemented): AEAD only, four ciphers, both roles, every dialled carrier; UDP rides every carrier both roles, with the carrier's TLS where it has one, KCP, xdrive, QUIC and Hysteria included; settings.users and clients are both served, and native HTTP/H2/H3 is row 54; xray refuses native HTTP, so the carrier is an extension.
 
 ## Security, stability and explainability improvements
 

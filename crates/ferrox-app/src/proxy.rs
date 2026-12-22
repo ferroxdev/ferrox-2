@@ -852,6 +852,7 @@ fn stop_covers_inbound(inbound: &Json, protocol: &str) -> bool {
                 tcp || udp
             }
             Carrier::Kcp(_) | Carrier::Hysteria(_) => true,
+            Carrier::Http(settings) if settings.h3 => true,
             Carrier::Xdrive { .. } | Carrier::Quic => false,
             Carrier::Xhttp { .. } if inbound_is_xhttp_h3(inbound) => true,
             _ => inbound_ss_networks(inbound).0,
@@ -1797,6 +1798,7 @@ fn inbound_sockets(inbound: &Json, protocol: &str) -> (bool, bool) {
                 Carrier::Kcp(_) | Carrier::Hysteria(_) => (false, tcp),
                 // CR-029: a tcp carrier still serves when its optional udp front loses the bind, so only preflight a udp-only inbound.
                 Carrier::Raw(_) => (tcp, udp && !tcp),
+                Carrier::Http(settings) if settings.h3 => (false, true),
                 Carrier::Xhttp { .. } if inbound_is_xhttp_h3(inbound) => (false, true),
                 Carrier::Xdrive { .. } => (false, false),
                 _ => (tcp, false),
@@ -1804,6 +1806,7 @@ fn inbound_sockets(inbound: &Json, protocol: &str) -> (bool, bool) {
         }
         "vless" | "trojan" | "vmess" => match inbound_carrier(inbound) {
             Carrier::Kcp(_) | Carrier::Hysteria(_) | Carrier::Quic => (false, true),
+            Carrier::Http(settings) if settings.h3 => (false, true),
             Carrier::Xdrive { .. } => (false, false),
             _ if inbound_is_xhttp_h3(inbound) => (false, true),
             _ => (true, false),
@@ -2464,6 +2467,14 @@ fn serve_vless_inbound_wake(
     if matches!(carrier, Carrier::Quic) {
         return serve_vless_quic_inbound(address, inbound, &users, freedom, path, stop)
             .then(String::new);
+    }
+    if let Carrier::Http(settings) = &carrier
+        && settings.h3
+    {
+        return serve_vless_http3_inbound(
+            address, inbound, &users, settings, freedom, path, stop,
+        )
+        .then(String::new);
     }
     if let Carrier::Unknown { network } = &carrier {
         eprintln!("unsupported network `{network}` in {path}: refused, not served");
@@ -9006,6 +9017,30 @@ fn serve_ss_v2ray_http<R, W>(
     crate::v2rayhttp::serve(read, write, settings, close, handler);
 }
 
+fn serve_ss_http3_inbound(
+    address: &str,
+    server: &ferrox_core::tls::TlsServerConfig,
+    settings: &crate::config::HttpSettings,
+    accounts: &crate::shadowsocks::SsAccounts,
+    freedom: bool,
+    stop: Option<&Arc<Stop>>,
+    v6_only: bool,
+) -> bool {
+    let accounts = accounts.clone();
+    let handler: crate::v2rayhttp::Serve = Arc::new(move |reader, sink| {
+        let closer = sink.clone();
+        let close: Arc<dyn Fn() + Send + Sync> = Arc::new(move || closer.close());
+        serve_ss_tls_session(reader, sink, &accounts, freedom, &close);
+    });
+    match crate::v2rayhttp::serve_h3(address, server, settings, handler, stop.cloned(), v6_only) {
+        Ok(_) => true,
+        Err(error) => {
+            eprintln!("ss http h3 on {address}: {error}");
+            false
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn serve_shadowsocks(
     stream: Connection,
@@ -9485,6 +9520,46 @@ fn serve_vless_v2ray_http<R, W>(
         serve_vless_http_session(reader, sink, &users, freedom, decryption.clone());
     });
     crate::v2rayhttp::serve(read, write, settings, close, handler);
+}
+
+fn serve_vless_http3_inbound(
+    address: &str,
+    inbound: &Json,
+    users: &VlessUsers,
+    settings: &crate::config::HttpSettings,
+    freedom: bool,
+    path: &str,
+    stop: Option<&Arc<Stop>>,
+) -> bool {
+    let Some(identity) = quic_inbound_identity(inbound) else {
+        eprintln!("http h3 inbound in {path} needs security tls with a certificate: serves nothing");
+        return false;
+    };
+    let decryption = match crate::config::server_decryption(inbound) {
+        Ok(decryption) => decryption,
+        Err(error) => {
+            eprintln!("{error} in {path}: inbound refused");
+            return false;
+        }
+    };
+    let users = users.to_vec();
+    let handler: crate::v2rayhttp::Serve = Arc::new(move |reader, sink| {
+        serve_vless_http_session(reader, sink, &users, freedom, decryption.clone());
+    });
+    match crate::v2rayhttp::serve_h3(
+        address,
+        &identity,
+        settings,
+        handler,
+        stop.cloned(),
+        crate::sockopt::inbound_v6_only(inbound.get("streamSettings")),
+    ) {
+        Ok(_) => true,
+        Err(error) => {
+            eprintln!("http h3 on {address}: {error}");
+            false
+        }
+    }
 }
 
 fn serve_vless_http_session(
@@ -20680,6 +20755,12 @@ fn dial_vless(
     {
         return;
     }
+    if let Carrier::Http(settings) = &vless.carrier
+        && settings.h3
+        && (vless.tls.is_none() || vless.reality.is_some())
+    {
+        return note_dial_failure(server, Failure::new(Stage::SocketConnected, Kind::Local));
+    }
     if let Some(encryption) = &vless.encryption {
         if vless.tls.is_some() {
             dial_vless_tls(client, server, vless, target);
@@ -23575,6 +23656,13 @@ fn serve_trojan_transport_inbound(
             address, inbound, key, freedom, stop,
         ));
     }
+    if let Carrier::Http(settings) = carrier
+        && settings.h3
+    {
+        return Some(serve_trojan_http3_inbound(
+            address, inbound, &key, settings, freedom, stop,
+        ));
+    }
     let Carrier::Hysteria(config) = carrier else {
         return None;
     };
@@ -23833,7 +23921,13 @@ fn serve_vmess_inbound_users(
 ) -> bool {
     let account = inbound_account(inbound);
     let sec = stream_security(inbound);
-    match inbound_carrier(inbound) {
+    let carrier = inbound_carrier(inbound);
+    if let Carrier::Http(settings) = &carrier
+        && settings.h3
+    {
+        return serve_vmess_http3_inbound(address, inbound, users, settings, freedom, stop.as_ref());
+    }
+    match carrier {
         Carrier::Kcp(config) => {
             if sec == "reality" {
                 eprintln!("vmess reality on {address}: not carried on kcp");
@@ -24207,6 +24301,40 @@ fn serve_vmess_v2ray_http<R, W>(
         crate::vmess::serve_raw_split(reader, sink, &users, freedom, &close);
     });
     crate::v2rayhttp::serve(read, write, settings, close, handler);
+}
+
+fn serve_vmess_http3_inbound(
+    address: &str,
+    inbound: &Json,
+    users: &crate::vmess::UsersRef,
+    settings: &crate::config::HttpSettings,
+    freedom: bool,
+    stop: Option<&Arc<Stop>>,
+) -> bool {
+    let Some(identity) = quic_inbound_identity(inbound) else {
+        eprintln!("vmess http h3 inbound on {address} needs security tls with a certificate: serves nothing");
+        return false;
+    };
+    let users = Arc::clone(users);
+    let handler: crate::v2rayhttp::Serve = Arc::new(move |reader, sink| {
+        let closer = sink.clone();
+        let close: crate::vmess::Close = Arc::new(move || closer.close());
+        crate::vmess::serve_raw_split(reader, sink, &users, freedom, &close);
+    });
+    match crate::v2rayhttp::serve_h3(
+        address,
+        &identity,
+        settings,
+        handler,
+        stop.cloned(),
+        crate::sockopt::inbound_v6_only(inbound.get("streamSettings")),
+    ) {
+        Ok(_) => true,
+        Err(error) => {
+            eprintln!("vmess http h3 on {address}: {error}");
+            false
+        }
+    }
 }
 
 /// The session a `VMess` listener that declares `security: tls` answers, over raw and every carried carrier.
@@ -25332,6 +25460,27 @@ fn serve_shadowsocks_inbound_wake(
     if let Some(served) = serve_ss_relay_front(address, inbound, &accounts, &carrier, freedom, stop)
     {
         return served;
+    }
+    if let Carrier::Http(settings) = &carrier
+        && settings.h3
+    {
+        if stream_security(inbound) != "tls" {
+            eprintln!("shadowsocks http h3 on {address} needs security tls with a certificate: serves nothing");
+            return 0;
+        }
+        let Some(server) = inbound_tls_identity(inbound) else {
+            eprintln!("unreadable shadowsocks tls identity on {address}: refused, not served");
+            return 0;
+        };
+        return usize::from(serve_ss_http3_inbound(
+            address,
+            &server,
+            settings,
+            &accounts,
+            freedom,
+            stop,
+            crate::sockopt::inbound_v6_only(inbound.get("streamSettings")),
+        ));
     }
     // Bind the datagram front here: a worker that binds after this function answers true would turn a lost race for the port into a live inbound that never answers.
     let udp_front = match bind_udp_front(address, tcp, udp_accounts.is_some(), "shadowsocks udp") {
@@ -26519,24 +26668,43 @@ fn dial_udp_uplink_parts(vless: &VlessOut, dest: &SocketAddr) -> Option<UdpParts
             if vless.reality.is_some() || vless.encryption.is_some() {
                 return None;
             }
-            let (mut read, write, close) = match &vless.tls {
-                Some(cfg) => udp_carried_session(
-                    dial_tls_session(&server, cfg, mask)?,
-                    || dial_tls_session(&server, cfg, mask),
-                    &vless.host,
-                    &vless.carrier,
-                    &vless.headers,
-                    vless.heartbeat,
-                    &header,
-                )?,
-                None => udp_plain_carried(
-                    dial_or_report(&server)?.with_mask(mask),
-                    &vless.host,
-                    &vless.carrier,
-                    &vless.headers,
-                    vless.heartbeat,
-                    &header,
-                )?,
+            let (mut read, write, close): (
+                Box<dyn Read + Send>,
+                Box<dyn Write + Send>,
+                Arc<dyn Fn() + Send + Sync>,
+            ) = if let Carrier::Http(settings) = &vless.carrier
+                && settings.h3
+            {
+                let cfg = vless.tls.as_ref()?;
+                let (reader, mut writer) =
+                    crate::v2rayhttp::connect_h3(server, &vless.host, settings, cfg)?;
+                writer.write_all(&header).ok()?;
+                let closer = writer.clone();
+                (
+                    reader,
+                    Box::new(writer),
+                    Arc::new(move || closer.close()),
+                )
+            } else {
+                match &vless.tls {
+                    Some(cfg) => udp_carried_session(
+                        dial_tls_session(&server, cfg, mask)?,
+                        || dial_tls_session(&server, cfg, mask),
+                        &vless.host,
+                        &vless.carrier,
+                        &vless.headers,
+                        vless.heartbeat,
+                        &header,
+                    )?,
+                    None => udp_plain_carried(
+                        dial_or_report(&server)?.with_mask(mask),
+                        &vless.host,
+                        &vless.carrier,
+                        &vless.headers,
+                        vless.heartbeat,
+                        &header,
+                    )?,
+                }
             };
             // The reply is the association's acceptance; a datagram read here would eat it.
             read_vless_response(&mut *read)?;
@@ -26874,6 +27042,30 @@ fn open_vmess_udp_stream(vmess: &VmessOut, dest: &SocketAddr) -> Option<CarriedV
     let server = resolve_outbound(&vmess.address, vmess.port)?;
     let mask = vmess.carrier.tcp_mask();
     if let Carrier::Http(settings) = &vmess.carrier {
+        if settings.h3 {
+            if vmess.reality.is_some() {
+                return None;
+            }
+            let tls = vmess.tls.as_ref()?;
+            let (request, send, recv, response_key, response_iv, auth) =
+                vmess_udp_request(vmess, dest)?;
+            let (mut reader, mut writer) =
+                crate::v2rayhttp::connect_h3(server, &vmess.host, settings, tls)?;
+            if writer.write_all(&request).is_err() {
+                return None;
+            }
+            reader.arm_relay_poll();
+            let closer = writer.clone();
+            let close: VmessClose = Arc::new(move || closer.close());
+            return Some(CarriedVmess {
+                reader: Box::new(reader),
+                writer: Box::new(writer),
+                close,
+                send,
+                recv,
+                response: (response_key, response_iv, auth),
+            });
+        }
         if let Some(tls) = vmess.reality.as_ref() {
             let cfg = tls.as_ref();
             let pool = reality_http_pool(&server, &vmess.host, settings, cfg);
@@ -27568,6 +27760,27 @@ fn dial_trojan_udp_uplink(
     let header = trojan_header(&trojan.key, 3, &Destination::from(*dest));
     let udp_send = relay.try_clone().ok()?;
     let mask = trojan.carrier.tcp_mask();
+    if let Carrier::Http(settings) = &trojan.carrier
+        && settings.h3
+    {
+        if trojan.reality.is_some() {
+            return None;
+        }
+        let tls = trojan.tls.as_ref()?;
+        let (reader, mut writer) =
+            crate::v2rayhttp::connect_h3(server, &trojan.host, settings, tls)?;
+        if writer.write_all(&header).is_err() {
+            return None;
+        }
+        let closer = writer.clone();
+        let close = Arc::new(move || closer.close());
+        let done = spawn_trojan_uplink_reader(reader, udp_send, source);
+        return Some(TrojanUdpUplink {
+            write: Box::new(writer),
+            close,
+            done,
+        });
+    }
     // The association rides whatever the outbound names: a terminated session splits into the reader and writer the pump needs, and the header goes inside it.
     let (read, write, close): UdpCarriedParts = match (
         &trojan.carrier,
@@ -28048,6 +28261,25 @@ fn open_vless_mux(vless: &VlessOut) -> Option<MuxUplink> {
         );
     }
     if let Carrier::Http(settings) = &vless.carrier {
+        if settings.h3 {
+            if vless.reality.is_some() {
+                return vless_mux_unserved();
+            }
+            let Some(tls) = vless.tls.as_ref() else {
+                return vless_mux_unserved();
+            };
+            let (reader, writer) =
+                crate::v2rayhttp::connect_h3(server, &vless.host, settings, tls)?;
+            let closer = writer.clone();
+            let header = vless_mux_header_for(vless);
+            return vless_mux_carried(
+                vless,
+                reader,
+                writer,
+                Arc::new(move || closer.close()),
+                &header,
+            );
+        }
         if let Some(tls) = vless.reality.as_ref() {
             let cfg = tls.as_ref();
             let pool = reality_http_pool(&server, &vless.host, settings, cfg);
@@ -28943,6 +29175,27 @@ fn open_trojan_mux(trojan: &TrojanOut) -> Option<MuxUplink> {
         }
     }
     if let Carrier::Http(settings) = &trojan.carrier {
+        if settings.h3 {
+            if trojan.reality.is_some() {
+                return trojan_mux_unserved();
+            }
+            let Some(tls) = trojan.tls.as_ref() else {
+                return trojan_mux_unserved();
+            };
+            let (mut reader, mut writer) =
+                crate::v2rayhttp::connect_h3(server, &trojan.host, settings, tls)?;
+            let header = trojan_header(&trojan.key, 1, &trojan_mux_target_for(trojan));
+            if writer.write_all(&header).is_err() {
+                return None;
+            }
+            reader.arm_relay_poll();
+            let closer = writer.clone();
+            return Some(MuxUplink {
+                read: Box::new(reader),
+                write: Box::new(writer),
+                close: Arc::new(move || closer.close()),
+            });
+        }
         if let Some(tls) = trojan.reality.as_ref() {
             let cfg = tls.as_ref();
             let pool = reality_http_pool(&server, &trojan.host, settings, cfg);
@@ -29730,6 +29983,12 @@ fn dial_vmess(
     {
         return;
     }
+    if let Carrier::Http(settings) = &vmess.carrier
+        && settings.h3
+        && (vmess.tls.is_none() || vmess.reality.is_some())
+    {
+        return note_dial_failure(server, Failure::new(Stage::SocketConnected, Kind::Local));
+    }
     if vmess.reality.is_some() {
         dial_vmess_reality(client, server, vmess, target);
         return;
@@ -30123,6 +30382,12 @@ fn dial_trojan(
         && dial_trojan_browser(client, server, trojan, target, ladder)
     {
         return;
+    }
+    if let Carrier::Http(settings) = &trojan.carrier
+        && settings.h3
+        && (trojan.tls.is_none() || trojan.reality.is_some())
+    {
+        return note_dial_failure(server, Failure::new(Stage::SocketConnected, Kind::Local));
     }
     let header = trojan_header(&trojan.key, 1, target);
     if trojan.reality.is_some() {
@@ -30999,6 +31264,13 @@ fn dial_tls_carried_stream(
         });
     }
     if let Carrier::Http(settings) = carrier {
+        if settings.h3 {
+            let (reader, writer) = crate::v2rayhttp::connect_h3(*server, host, settings, tls)?;
+            return Some(CarrierStream {
+                reader,
+                writer: Box::new(writer) as Box<dyn Write + Send>,
+            });
+        }
         let pool = tls_http_pool(server, host, settings, tls);
         let (reader, writer) = pooled_http_pair(server, &pool, settings, || {
             dial_tls_session(server, cfg, carrier.tcp_mask())
@@ -32804,6 +33076,18 @@ fn dial_vless_tls(
         return note_dial_failure(server, Failure::new(Stage::RequestSent, Kind::Dropped));
     };
     if let Carrier::Http(settings) = &vless.carrier {
+        if settings.h3 {
+            let Some((reader, writer)) =
+                crate::v2rayhttp::connect_h3(*server, &vless.host, settings, tls)
+            else {
+                return note_dial_failure(
+                    server,
+                    Failure::new(Stage::RequestSent, Kind::Dropped),
+                );
+            };
+            relay_vless_http_carried(server, client, vless, &header, reader, writer);
+            return;
+        }
         let pool = tls_http_pool(server, &vless.host, settings, tls);
         if let Some((reader, writer)) = pooled_http_pair(server, &pool, settings, || {
             dial_tls_session(server, cfg, vless.carrier.tcp_mask())
@@ -33111,6 +33395,9 @@ fn dial_vless_reality(
         return dial_vless_hysteria_reality(client, vless, target, cfg);
     }
     if let Carrier::Http(settings) = &vless.carrier {
+        if settings.h3 {
+            return;
+        }
         let pool = reality_http_pool(server, &vless.host, settings, reality.as_ref());
         if let Some((reader, writer)) = pooled_http_pair(server, &pool, settings, || {
             dial_reality_session(server, cfg, vless.carrier.tcp_mask())
@@ -33312,6 +33599,18 @@ fn dial_trojan_tls(client: &Connection, server: &SocketAddr, trojan: &TrojanOut,
     };
     let cfg = tls.as_ref();
     if let Carrier::Http(settings) = &trojan.carrier {
+        if settings.h3 {
+            let Some((reader, writer)) =
+                crate::v2rayhttp::connect_h3(*server, &trojan.host, settings, tls)
+            else {
+                return note_dial_failure(
+                    server,
+                    Failure::new(Stage::RequestSent, Kind::Dropped),
+                );
+            };
+            relay_trojan_http_carried(server, client, header, reader, writer);
+            return;
+        }
         let pool = tls_http_pool(server, &trojan.host, settings, tls);
         if let Some((reader, writer)) = pooled_http_pair(server, &pool, settings, || {
             dial_tls_session(server, cfg, trojan.carrier.tcp_mask())
@@ -33365,6 +33664,9 @@ fn dial_trojan_reality(
         return;
     };
     if let Carrier::Http(settings) = &trojan.carrier {
+        if settings.h3 {
+            return;
+        }
         let pool = reality_http_pool(server, &trojan.host, settings, cfg);
         if let Some((reader, writer)) = pooled_http_pair(server, &pool, settings, || {
             dial_reality_session(server, cfg, trojan.carrier.tcp_mask())
@@ -33729,6 +34031,28 @@ fn dial_vmess_tls(
         else {
             return note_dial_failure(server, Failure::new(Stage::SocketConnected, Kind::Local));
         };
+        if settings.h3 {
+            let Some((reader, writer)) =
+                crate::v2rayhttp::connect_h3(*server, &vmess.host, settings, tls)
+            else {
+                return note_dial_failure(
+                    server,
+                    Failure::new(Stage::RequestSent, Kind::Dropped),
+                );
+            };
+            relay_vmess_http_carried(
+                client,
+                &request,
+                send,
+                recv,
+                response_key,
+                response_iv,
+                auth,
+                reader,
+                writer,
+            );
+            return;
+        }
         let pool = tls_http_pool(server, &vmess.host, settings, tls);
         if let Some((reader, writer)) = pooled_http_pair(server, &pool, settings, || {
             dial_tls_session(server, cfg, vmess.carrier.tcp_mask())
@@ -33809,6 +34133,9 @@ fn dial_vmess_reality(
         return;
     };
     if let Carrier::Http(settings) = &vmess.carrier {
+        if settings.h3 {
+            return note_dial_failure(server, Failure::new(Stage::SocketConnected, Kind::Local));
+        }
         let Some((request, send, recv, response_key, response_iv, auth)) =
             crate::vmess::client_request(
                 &vmess.id,
@@ -33912,6 +34239,17 @@ fn dial_shadowsocks(
         && crate::xhttp_h3::is_h3(&cfg.alpn)
     {
         dial_ss_xhttp_h3(client, server, ss, target, ladder, settings, cfg);
+        return;
+    }
+    if let Carrier::Http(settings) = &ss.carrier
+        && settings.h3
+    {
+        if ss.reality.is_some() || ss.tls.is_none() {
+            return note_dial_failure(server, Failure::new(Stage::SocketConnected, Kind::Local));
+        }
+        if let Some(tls) = ss.tls.as_ref() {
+            dial_ss_tls_headed(client, server, ss, target, tls);
+        }
         return;
     }
     let params = stream_params(&ss.carrier);
@@ -34036,6 +34374,17 @@ fn dial_ss_tls_headed(
 ) -> bool {
     let cfg = tls.as_ref();
     if let Carrier::Http(settings) = &ss.carrier {
+        if settings.h3 {
+            let Some((reader, writer)) =
+                crate::v2rayhttp::connect_h3(*server, &ss.host, settings, tls)
+            else {
+                return true;
+            };
+            let closer = writer.clone();
+            let close: Arc<dyn Fn() + Send + Sync> = Arc::new(move || closer.close());
+            ss_client_relay(client, reader, writer, &close, ss, target);
+            return true;
+        }
         let pool = tls_http_pool(server, &ss.host, settings, tls);
         let Some((reader, writer)) = pooled_http_pair(server, &pool, settings, || {
             dial_tls_session(server, cfg, ss.carrier.tcp_mask())
@@ -34071,6 +34420,9 @@ fn dial_ss_reality_headed(
     cfg: &ferrox_core::tls::RealityClientConfig,
 ) -> bool {
     if let Carrier::Http(settings) = &ss.carrier {
+        if settings.h3 {
+            return true;
+        }
         let pool = reality_http_pool(server, &ss.host, settings, cfg);
         let Some((reader, writer)) = pooled_http_pair(server, &pool, settings, || {
             dial_reality_session(server, cfg, ss.carrier.tcp_mask())
@@ -34713,6 +35065,38 @@ fn serve_trojan_v2ray_http<R, W>(
         serve_trojan_http_session(reader, sink, &key, freedom);
     });
     crate::v2rayhttp::serve(read, write, settings, close, handler);
+}
+
+fn serve_trojan_http3_inbound(
+    address: &str,
+    inbound: &Json,
+    key: &[[u8; 56]],
+    settings: &crate::config::HttpSettings,
+    freedom: bool,
+    stop: Option<&Arc<Stop>>,
+) -> bool {
+    let Some(identity) = quic_inbound_identity(inbound) else {
+        eprintln!("trojan http h3 inbound on {address} needs security tls with a certificate: serves nothing");
+        return false;
+    };
+    let key = key.to_vec();
+    let handler: crate::v2rayhttp::Serve = Arc::new(move |reader, sink| {
+        serve_trojan_http_session(reader, sink, &key, freedom);
+    });
+    match crate::v2rayhttp::serve_h3(
+        address,
+        &identity,
+        settings,
+        handler,
+        stop.cloned(),
+        crate::sockopt::inbound_v6_only(inbound.get("streamSettings")),
+    ) {
+        Ok(_) => true,
+        Err(error) => {
+            eprintln!("trojan http h3 on {address}: {error}");
+            false
+        }
+    }
 }
 
 fn serve_trojan_http_session(
@@ -69511,19 +69895,25 @@ mod tests {
     /// A carrier the dial does not implement must be refused at parse time, not sent as raw TCP to the configured server with its transport ignored.
     #[test]
     fn vmess_refuses_carriers_it_does_not_dial() {
-        for network in ["h3", "masque"] {
+        for network in ["masque"] {
             let stream = format!(r#""network": "{network}", "security": "none""#);
             assert!(
                 find_vmess_outbound(&vnext_tls_root("vmess", &stream)).is_none(),
                 "{network} is not dialled"
             );
         }
+        let h3 = find_vmess_outbound(&vnext_tls_root(
+            "vmess",
+            r#""network": "h3", "security": "none""#,
+        ))
+        .expect("h3 is dialled");
+        assert!(matches!(h3.carrier, Carrier::Http(settings) if settings.h3));
         let http = find_vmess_outbound(&vnext_tls_root(
             "vmess",
             r#""network": "http", "security": "none""#,
         ))
         .expect("http is dialled");
-        assert!(matches!(http.carrier, Carrier::Http(_)));
+        assert!(matches!(http.carrier, Carrier::Http(settings) if !settings.h3));
     }
 
     /// A store's `security: tls` names the handshake its own lanes speak, so the outbound keeps that config on the carrier and adds no second handshake; reality stays refused, as the store refuses it.
@@ -75808,6 +76198,62 @@ mod tests {
                 &client,
                 &outbound,
                 &server_addr,
+                &Destination::from(echo_addr),
+            );
+        });
+        let mut sock = Connection::connect(("127.0.0.1", dport)).expect("connects");
+        sock.set_read_timeout(Some(Duration::from_secs(30)))
+            .expect("timeout");
+        sock.write_all(b"ping").expect("writes");
+        assert_eq!(&read_echo(&mut sock), b"ping");
+    }
+
+    /// The TLS H3 carrier: QUIC carries one bidirectional request stream and the VLESS echo returns.
+    #[test]
+    fn vless_over_tls_v2ray_http_h3_carries_an_echo() {
+        let (identity, client_config) = h3_loopback_identity();
+        let echo = crate::conn::test_bind("127.0.0.1:0").expect("binds the echo");
+        let echo_addr = echo.local_addr().expect("addr");
+        thread::spawn(move || {
+            let (mut stream, _) = echo.accept().expect("accepts");
+            let mut buf = [0u8; 1024];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => stream.write_all(&buf[..n]).expect("echoes"),
+                }
+            }
+        });
+        let id = [0x49u8; 16];
+        let settings = crate::config::HttpSettings {
+            h3: true,
+            hosts: vec!["edge.test".to_owned()],
+            path: "/carrier".to_owned(),
+            method: "POST".to_owned(),
+            ..crate::config::HttpSettings::default()
+        };
+        let users = one_vless_user(&id);
+        let serve: crate::v2rayhttp::Serve = Arc::new(move |reader, sink| {
+            serve_vless_http_session(reader, sink, &users, true, None);
+        });
+        let port = crate::v2rayhttp::serve_h3(
+            "127.0.0.1:0",
+            &identity,
+            &settings,
+            serve,
+            None,
+            false,
+        )
+        .expect("binds h3");
+        let outbound = tls_vless_out(port, id, Carrier::Http(settings), client_config);
+        let downstream = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let dport = downstream.local_addr().expect("addr").port();
+        thread::spawn(move || {
+            let (client, _) = downstream.accept().expect("accepts");
+            dial_socks_outbound(
+                &client,
+                &outbound,
+                &format!("127.0.0.1:{port}").parse().expect("addr"),
                 &Destination::from(echo_addr),
             );
         });
@@ -84309,7 +84755,7 @@ mod tests {
             ("raw", "", "Raw"),
             ("tcp", "", "Raw"),
             ("h2", "", "Http"),
-            ("h3", "", "Unknown"),
+            ("h3", "", "Http"),
             ("http", "", "Http"),
             ("futureNet", "", "Unknown"),
         ];

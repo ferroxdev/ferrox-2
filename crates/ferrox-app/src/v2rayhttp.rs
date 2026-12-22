@@ -26,7 +26,120 @@ struct PoolKey {
 #[derive(Clone)]
 pub(crate) struct HttpPool(Arc<crate::xmux::Manager>);
 
+#[derive(Clone)]
+pub(crate) struct H3Pool(Arc<H3PoolInner>);
+
+struct H3PoolInner {
+    /// Keeps the TLS identity behind the pool key allocated for as long as the pool lives.
+    _tls: Arc<ferrox_core::tls::TlsConfig>,
+    idle: Duration,
+    entry: Mutex<Option<Arc<H3Entry>>>,
+}
+
+struct H3Entry {
+    client: Arc<crate::xhttp_h3::H3Client>,
+    last_used: Mutex<Instant>,
+}
+
+impl H3Entry {
+    fn touch(&self) {
+        if let Ok(mut at) = self.last_used.lock() {
+            *at = Instant::now();
+        }
+    }
+}
+
+impl H3PoolInner {
+    fn stale(&self, entry: &H3Entry) -> bool {
+        !entry.client.reusable()
+            || (self.idle > Duration::ZERO
+                && !entry.client.in_use()
+                && entry
+                    .last_used
+                    .lock()
+                    .is_ok_and(|at| at.elapsed() >= self.idle))
+    }
+
+    fn prune(&self, slot: &mut Option<Arc<H3Entry>>) {
+        if slot.as_ref().is_some_and(|entry| self.stale(entry)) {
+            *slot = None;
+        }
+    }
+
+    fn existing(&self) -> Option<Arc<H3Entry>> {
+        let mut slot = self.entry.lock().unwrap_or_else(PoisonError::into_inner);
+        self.prune(&mut slot);
+        slot.as_ref().map(Arc::clone)
+    }
+
+    fn adopt(&self, client: Arc<crate::xhttp_h3::H3Client>) -> Option<Arc<H3Entry>> {
+        let mut slot = self.entry.lock().unwrap_or_else(PoisonError::into_inner);
+        self.prune(&mut slot);
+        if slot.is_some() {
+            return None;
+        }
+        let entry = Arc::new(H3Entry {
+            client,
+            last_used: Mutex::new(Instant::now()),
+        });
+        *slot = Some(Arc::clone(&entry));
+        Some(entry)
+    }
+
+    fn retire(&self, entry: &Arc<H3Entry>) {
+        let mut slot = self.entry.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot
+            .as_ref()
+            .is_some_and(|held| Arc::ptr_eq(held, entry))
+        {
+            *slot = None;
+        }
+    }
+}
+
+impl H3Pool {
+    fn existing(&self) -> Option<Arc<H3Entry>> {
+        self.0.existing()
+    }
+
+    fn adopt(&self, client: Arc<crate::xhttp_h3::H3Client>) -> Option<Arc<H3Entry>> {
+        self.0.adopt(client)
+    }
+
+    fn retire(&self, entry: &Arc<H3Entry>) {
+        self.0.retire(entry);
+    }
+}
+
 static POOLS: Mutex<Option<HashMap<PoolKey, HttpPool>>> = Mutex::new(None);
+static H3_POOLS: Mutex<Option<HashMap<PoolKey, H3Pool>>> = Mutex::new(None);
+
+fn h3_pool(
+    server: SocketAddr,
+    host: &str,
+    settings: &HttpSettings,
+    tls: &Arc<ferrox_core::tls::TlsConfig>,
+) -> H3Pool {
+    let key = PoolKey {
+        server,
+        host: host.to_owned(),
+        settings: settings.clone(),
+        identity: crate::xmux::Identity::Tls(Arc::as_ptr(tls) as usize),
+        log_sink: None,
+    };
+    let mut pools = H3_POOLS.lock().unwrap_or_else(PoisonError::into_inner);
+    let map = pools.get_or_insert_with(HashMap::new);
+    if let Some(found) = map.get(&key) {
+        return found.clone();
+    }
+    let created = H3Pool(Arc::new(H3PoolInner {
+        _tls: Arc::clone(tls),
+        idle: Duration::from_millis(settings.idle_timeout_ms),
+        entry: Mutex::new(None),
+    }));
+    map.insert(key, created.clone());
+    created
+}
 
 pub(crate) fn pool(
     server: SocketAddr,
@@ -164,6 +277,7 @@ enum Wire {
         pending: Option<Vec<u8>>,
     },
     H2(H2StreamOut),
+    H3(crate::xhttp_h3::H3StreamOut),
 }
 
 struct SinkState {
@@ -181,6 +295,7 @@ impl SinkState {
             Wire::Plain { write, .. } => write.shutdown_both(),
             Wire::H2(out) if !upload_done => out.end(),
             Wire::H2(_) => {}
+            Wire::H3(out) => out.end(),
         }
     }
 }
@@ -226,6 +341,18 @@ impl HttpSink {
         Self {
             inner: Arc::new(Mutex::new(SinkState {
                 wire: Wire::H2(out),
+                closed: false,
+                upload_done: false,
+                close: Arc::new(|| {}),
+                _lease: None,
+            })),
+        }
+    }
+
+    pub(crate) fn h3(out: crate::xhttp_h3::H3StreamOut) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(SinkState {
+                wire: Wire::H3(out),
                 closed: false,
                 upload_done: false,
                 close: Arc::new(|| {}),
@@ -287,6 +414,7 @@ impl HttpSink {
                 write.shutdown_write();
             }
             Wire::H2(out) => out.end(),
+            Wire::H3(out) => out.end(),
         }
     }
 }
@@ -334,6 +462,13 @@ impl Write for HttpSink {
                     Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
                 }
             }
+            Wire::H3(out) => {
+                if out.data(buf) {
+                    Ok(buf.len())
+                } else {
+                    Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+                }
+            }
         }
     }
 
@@ -359,6 +494,7 @@ impl FrameWrite for HttpSink {
                 let groups: Vec<&[&[u8]]> = parts.chunks(4).collect();
                 out.batch_parts(&groups)
             }
+            Wire::H3(out) => parts.iter().all(|part| out.data(part)),
         }
     }
 
@@ -385,6 +521,7 @@ impl FrameWrite for HttpSink {
                 }
             }
             Wire::H2(_) => None,
+            Wire::H3(_) => None,
         }
     }
 
@@ -394,7 +531,7 @@ impl FrameWrite for HttpSink {
         };
         match &state.wire {
             Wire::Plain { write, .. } => write.ready_is_partial(),
-            Wire::H2(_) => false,
+            Wire::H2(_) | Wire::H3(_) => false,
         }
     }
 
@@ -427,6 +564,13 @@ impl FrameWrite for HttpSink {
                     Some(false) => Accepted::Lost,
                 }
             }
+            Wire::H3(out) => {
+                if parts.iter().all(|part| out.data(part)) {
+                    Accepted::All
+                } else {
+                    Accepted::Lost
+                }
+            }
         }
     }
 
@@ -437,6 +581,7 @@ impl FrameWrite for HttpSink {
         match &state.wire {
             Wire::Plain { write, .. } => write.room(),
             Wire::H2(out) => out.room(),
+            Wire::H3(_) => u64::MAX,
         }
     }
 
@@ -447,6 +592,7 @@ impl FrameWrite for HttpSink {
         match &state.wire {
             Wire::Plain { write, .. } => write.wait_room(turn),
             Wire::H2(out) => out.wait_room(turn),
+            Wire::H3(_) => {}
         }
     }
 
@@ -457,6 +603,7 @@ impl FrameWrite for HttpSink {
         match &mut state.wire {
             Wire::Plain { write, .. } => write.settle(),
             Wire::H2(out) => out.settle(),
+            Wire::H3(_) => Settle::Clear,
         }
     }
 
@@ -496,6 +643,7 @@ impl CarrierSink for HttpSink {
         match &mut state.wire {
             Wire::Plain { write, pending } => write_with_pending(write.as_mut(), pending, &[bytes]),
             Wire::H2(out) => out.data(bytes),
+            Wire::H3(out) => out.data(bytes),
         }
     }
 
@@ -532,6 +680,13 @@ impl CarrierSink for HttpSink {
                 None => Push::Parked,
                 Some(false) => Push::Lost,
             },
+            Wire::H3(out) => {
+                if out.data(bytes) {
+                    Push::Took(bytes.len())
+                } else {
+                    Push::Lost
+                }
+            }
         }
     }
 
@@ -542,13 +697,14 @@ impl CarrierSink for HttpSink {
         match &mut state.wire {
             Wire::Plain { write, .. } => write.settle(),
             Wire::H2(out) => out.settle(),
+            Wire::H3(_) => Settle::Clear,
         }
     }
 
     fn read_window(&self) -> Option<usize> {
         let state = self.inner.lock().ok()?;
         match &state.wire {
-            Wire::Plain { .. } => None,
+            Wire::Plain { .. } | Wire::H3(_) => None,
             Wire::H2(out) => {
                 let room = out.room();
                 usize::try_from(room)
@@ -794,6 +950,29 @@ fn h2_request_block(settings: &HttpSettings, scheme: &str) -> Vec<u8> {
     out
 }
 
+fn h3_request_block(settings: &HttpSettings) -> Vec<u8> {
+    let authority = request_authority(settings).unwrap_or("www.example.com");
+    let mut fields: Vec<(String, String)> = vec![
+        (":method".to_owned(), settings.client_method().to_owned()),
+        (":path".to_owned(), wire_path(&settings.path)),
+        (":scheme".to_owned(), "https".to_owned()),
+        (":authority".to_owned(), authority.to_owned()),
+    ];
+    for (name, value) in &settings.headers {
+        if !request_header_allowed(name) {
+            continue;
+        }
+        fields.push((name.to_ascii_lowercase(), sanitize(value)));
+    }
+    let refs: Vec<(&str, &str)> = fields
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    let mut out = Vec::new();
+    ferrox_core::foxy::hpack::qpack_literal_many(&refs, &mut out);
+    out
+}
+
 pub(crate) fn connect_h2<R: Read + Send + 'static, W: FrameWrite + Send + 'static>(
     read: R,
     write: W,
@@ -827,6 +1006,61 @@ pub(crate) fn open_pooled(
         return None;
     }
     Some((Box::new(reader), HttpSink::h2_pooled(out, lease)))
+}
+
+pub(crate) fn connect_h3(
+    peer: SocketAddr,
+    host: &str,
+    settings: &HttpSettings,
+    tls: &Arc<ferrox_core::tls::TlsConfig>,
+) -> Option<(Box<dyn HttpRead + Send>, HttpSink)> {
+    let pool = h3_pool(peer, host, settings, tls);
+    let block = h3_request_block(settings);
+    if let Some(entry) = pool.existing() {
+        entry.touch();
+        match entry.client.open_plain_result(&block, false) {
+            Ok((mut reader, out)) => match reader.read_response_head() {
+                Ok(Some((200, _))) => {
+                    return Some((Box::new(reader), HttpSink::h3(out)));
+                }
+                Ok(Some(_)) => {
+                    out.reset();
+                    return None;
+                }
+                _ => {
+                    out.reset();
+                    pool.retire(&entry);
+                    return None;
+                }
+            },
+            Err(crate::xhttp_h3::H3OpenError::Full) => {}
+            Err(crate::xhttp_h3::H3OpenError::Closed) => pool.retire(&entry),
+        }
+    }
+    let name = if tls.server_name.is_empty() {
+        host
+    } else {
+        &tls.server_name
+    };
+    let client =
+        crate::xhttp_h3::H3Client::connect_for_http(
+        peer,
+        name,
+        tls,
+        settings.idle_timeout_ms,
+        settings.ping_timeout_ms,
+    )?;
+    let (mut reader, out) = client.open_plain_result(&block, false).ok()?;
+    match reader.read_response_head() {
+        Ok(Some((200, _))) => {
+            let _ = pool.adopt(client);
+            Some((Box::new(reader), HttpSink::h3(out)))
+        }
+        _ => {
+            out.reset();
+            None
+        }
+    }
 }
 
 struct ParsedRequest<'a> {
@@ -887,6 +1121,14 @@ fn parse_content_length(value: &[u8]) -> Option<u64> {
 }
 
 fn parse_request(head: &[u8]) -> Option<ParsedRequest<'_>> {
+    parse_request_version(head, false)
+}
+
+fn parse_request_h3(head: &[u8]) -> Option<ParsedRequest<'_>> {
+    parse_request_version(head, true)
+}
+
+fn parse_request_version(head: &[u8], h3: bool) -> Option<ParsedRequest<'_>> {
     let mut lines = head.split(|byte| *byte == b'\n');
     let first = lines.next()?;
     let first = first.strip_suffix(b"\r").unwrap_or(first);
@@ -897,11 +1139,12 @@ fn parse_request(head: &[u8]) -> Option<ParsedRequest<'_>> {
     let method = parts.next()?;
     let target = parts.next()?;
     let version = parts.next()?;
-    if parts.next().is_some()
-        || !http_token(method)
-        || !http_target(target)
-        || (version != b"HTTP/1.1" && version != b"HTTP/1.0")
-    {
+    let version_ok = if h3 {
+        version == b"HTTP/3"
+    } else {
+        version == b"HTTP/1.1" || version == b"HTTP/1.0"
+    };
+    if parts.next().is_some() || !http_token(method) || !http_target(target) || !version_ok {
         return None;
     }
     let mut host = None;
@@ -937,7 +1180,7 @@ fn parse_request(head: &[u8]) -> Option<ParsedRequest<'_>> {
         }
     }
     let host = host.unwrap_or(&[]);
-    if version == b"HTTP/1.1" && host.is_empty() {
+    if !h3 && version == b"HTTP/1.1" && host.is_empty() {
         return None;
     }
     Some(ParsedRequest {
@@ -1252,6 +1495,102 @@ pub(crate) fn serve<R: Read + RelayPoll + Send + 'static, W: FrameWrite + Send +
     handler(Box::new(reader) as Box<dyn HttpRead + Send>, sink);
 }
 
+pub(crate) fn serve_h3(
+    address: &str,
+    identity: &ferrox_core::tls::TlsServerConfig,
+    settings: &HttpSettings,
+    handler: Serve,
+    stop: Option<Arc<crate::proxy::Stop>>,
+    v6_only: bool,
+) -> Result<u16, String> {
+    let mut config = crate::quic::serve_config(identity).ok_or("unreadable http h3 identity")?;
+    if settings.idle_timeout_ms > 0 {
+        config.set_max_idle_timeout(settings.idle_timeout_ms.max(1));
+    }
+    let sock = if v6_only {
+        crate::quic::bind_datagram_plain_v6_only(address)
+    } else {
+        crate::quic::bind_datagram_plain(address)
+    }
+    .map_err(|error| format!("cannot bind http h3 `{address}`: {error}"))?;
+    let port = sock
+        .local_addr()
+        .map_err(|error| format!("http h3 `{address}` has no local address: {error}"))?
+        .port();
+    let settings = settings.clone();
+    let serve: crate::quic::Serve = Arc::new(move |stream| {
+        stream.preface_h3();
+        serve_h3_one(&stream, &settings, &handler);
+    });
+    let stop_flag = stop
+        .as_ref()
+        .map_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)), |stop| stop.shared());
+    std::thread::Builder::new()
+        .name("v2ray-http3".to_owned())
+        .spawn(move || {
+            crate::quic::serve_loop(
+                crate::quic::Datagram::plain(sock),
+                &Arc::new(Mutex::new(config)),
+                &serve,
+                &stop_flag,
+            );
+            if let Some(stop) = stop {
+                stop.mark_closed();
+            }
+        })
+        .map_err(|error| format!("http h3 listener: {error}"))?;
+    Ok(port)
+}
+
+fn serve_h3_one(
+    stream: &crate::quic::QuicStream,
+    settings: &HttpSettings,
+    handler: &Serve,
+) {
+    let wire = crate::xhttp_h3::Wire::Server(stream.clone());
+    let mut reader = crate::xhttp_h3::H3Reader::new(wire.clone());
+    let Ok(Some(head)) = reader.read_head() else {
+        stream.close();
+        return;
+    };
+    let request = parse_request_h3(&head);
+    let rejection = match request.as_ref() {
+        Some(request) if request.host.is_empty() && !settings.hosts.is_empty() => {
+            Some("400 Bad Request")
+        }
+        Some(request) => request_status(request, settings, false),
+        None => Some("400 Bad Request"),
+    };
+    if let Some(status) = rejection {
+        let code = status.split_ascii_whitespace().next().unwrap_or("404");
+        let sent = if status.starts_with("413 ") {
+            let fields = response_fields(settings, code);
+            let borrowed = borrowed_fields(&fields);
+            crate::xhttp_h3::send_response_headers(&wire, &borrowed)
+        } else {
+            crate::xhttp_h3::send_response_headers(&wire, &[(":status", code)])
+        };
+        if sent {
+            wire.fin();
+        } else {
+            stream.close();
+        }
+        return;
+    }
+    let fields = response_fields(settings, "200");
+    let borrowed = borrowed_fields(&fields);
+    if !crate::xhttp_h3::send_response_headers(&wire, &borrowed) {
+        stream.close();
+        return;
+    }
+    let out = crate::xhttp_h3::H3StreamOut::new(wire, stream.owner());
+    let sink = HttpSink::h3(out);
+    let serve = Arc::clone(handler);
+    crate::proxy::spawn_carried(move || {
+        serve(Box::new(reader) as Box<dyn HttpRead + Send>, sink);
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1289,6 +1628,22 @@ mod tests {
         let request = h1_request(&escaped, "127.0.0.1");
         let text = std::str::from_utf8(&request).expect("ascii");
         assert!(text.starts_with("POST /carrier%20a%2fb%3Fq%23 HTTP/1.1\r\n"));
+    }
+
+    #[test]
+    fn h3_request_block_uses_qpack_fields() {
+        let block = h3_request_block(&settings());
+        let fields = ferrox_core::foxy::hpack::qpack_fields(&block).expect("qpack fields");
+        let pairs: Vec<(&[u8], &[u8])> = fields
+            .iter()
+            .map(|(name, value)| (name.as_slice(), value.as_slice()))
+            .collect();
+        assert!(pairs.contains(&(&b":method"[..], &b"POST"[..])));
+        assert!(pairs.contains(&(&b":path"[..], &b"/carrier"[..])));
+        assert!(pairs.contains(&(&b":scheme"[..], &b"https"[..])));
+        assert!(pairs.contains(&(&b":authority"[..], &b"edge.test"[..])));
+        assert!(pairs.contains(&(&b"x-test"[..], &b"one"[..])));
+        assert!(!pairs.iter().any(|(name, _)| *name == b"host"));
     }
 
     #[test]
@@ -1968,5 +2323,27 @@ mod tests {
             None,
         );
         assert!(!Arc::ptr_eq(&first.0, &other.0));
+    }
+
+    #[test]
+    fn h3_pools_partition_by_tls_identity_and_settings() {
+        let server: SocketAddr = "127.0.0.1:443".parse().expect("address");
+        let tls = Arc::new(ferrox_core::tls::TlsConfig::default());
+        let mut h3 = settings();
+        h3.h3 = true;
+        let first = h3_pool(server, "edge.test", &h3, &tls);
+        let again = h3_pool(server, "edge.test", &h3, &tls);
+        assert!(Arc::ptr_eq(&first.0, &again.0));
+        let other_tls = h3_pool(
+            server,
+            "edge.test",
+            &h3,
+            &Arc::new(ferrox_core::tls::TlsConfig::default()),
+        );
+        assert!(!Arc::ptr_eq(&first.0, &other_tls.0));
+        let mut changed = h3;
+        changed.path = "/other".to_owned();
+        let other_settings = h3_pool(server, "edge.test", &changed, &tls);
+        assert!(!Arc::ptr_eq(&first.0, &other_settings.0));
     }
 }

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -653,6 +653,10 @@ impl Read for H3Reader {
     }
 }
 
+impl crate::proxy::RelayPoll for H3Reader {
+    fn arm_relay_poll(&mut self) {}
+}
+
 impl crate::proxy::WindowRead for H3Reader {
     fn read_window(&mut self) -> std::io::Result<crate::proxy::Window<'_>> {
         let mut spans = [(0, 0); crate::proxy::WINDOW_PARTS];
@@ -1000,6 +1004,10 @@ fn encode_fields(kind: u64, fields: &[(&str, &str)], block: &mut Vec<u8>, frame:
     frame.extend_from_slice(block);
 }
 
+pub(crate) fn send_response_headers(wire: &Wire, fields: &[(&str, &str)]) -> bool {
+    send_fields(wire, frames::H3_HEADERS, fields)
+}
+
 fn send_fields(wire: &Wire, kind: u64, fields: &[(&str, &str)]) -> bool {
     let sent = FIELD_BLOCK.with(|block| {
         FIELD_FRAME.with(|frame| {
@@ -1289,6 +1297,23 @@ fn serve_one(stream: &quic::QuicStream, settings: &XhttpSettings, service: &Arc<
     }
 }
 
+/// Counts a client request stream from its opening write until the last reader/writer clone is
+/// dropped, so a pooled connection is not evicted as idle while a stream still uses it.
+struct H3Lease(Arc<AtomicUsize>);
+
+impl H3Lease {
+    fn new(active: Arc<AtomicUsize>) -> Arc<Self> {
+        active.fetch_add(1, Ordering::Relaxed);
+        Arc::new(Self(active))
+    }
+}
+
+impl Drop for H3Lease {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// One client request stream on the connection the session dialled.
 #[derive(Clone)]
 pub(crate) struct ClientStream {
@@ -1299,6 +1324,7 @@ pub(crate) struct ClientStream {
     peer_fin: Arc<AtomicBool>,
     reset: Arc<AtomicU64>,
     activity: Arc<Activity>,
+    _lease: Arc<H3Lease>,
 }
 
 impl Read for ClientStream {
@@ -1646,8 +1672,9 @@ pub(crate) struct H3Client {
     dead: Arc<AtomicBool>,
     draining: Arc<AtomicBool>,
     goaway: Arc<AtomicU64>,
+    active: Arc<AtomicUsize>,
     #[cfg(test)]
-    credit_waits: std::sync::atomic::AtomicUsize,
+    credit_waits: AtomicUsize,
 }
 
 impl Drop for H3Client {
@@ -1677,6 +1704,11 @@ impl H3Client {
     /// connection closes, and a pooled client that fails this is dropped rather than reused.
     pub(crate) fn reusable(&self) -> bool {
         !self.dead.load(Ordering::Relaxed) && !self.draining.load(Ordering::Relaxed)
+    }
+
+    /// Whether any request stream on this connection is still owned by a caller.
+    pub(crate) fn in_use(&self) -> bool {
+        self.active.load(Ordering::Relaxed) > 0
     }
 
     #[cfg(test)]
@@ -1741,7 +1773,7 @@ impl H3Client {
         )
     }
 
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn connect_windowed_by(
         peer: SocketAddr,
         server_name: &str,
@@ -1752,6 +1784,58 @@ impl H3Client {
         stream_window: Option<u64>,
         session_window: Option<u64>,
         budget: Duration,
+    ) -> Option<Arc<Self>> {
+        Self::connect_inner(
+            peer,
+            server_name,
+            tls,
+            quic_params,
+            default_bbr,
+            cc,
+            stream_window,
+            session_window,
+            budget,
+            None,
+            None,
+        )
+    }
+
+    /// One native HTTP/3 client connection with the configured idle and keepalive bounds.
+    pub(crate) fn connect_for_http(
+        peer: SocketAddr,
+        server_name: &str,
+        tls: &ferrox_core::tls::TlsConfig,
+        idle_timeout_ms: u64,
+        ping_timeout_ms: u64,
+    ) -> Option<Arc<Self>> {
+        Self::connect_inner(
+            peer,
+            server_name,
+            tls,
+            None,
+            true,
+            None,
+            None,
+            None,
+            crate::budgets::handshake(),
+            (idle_timeout_ms > 0).then_some(idle_timeout_ms),
+            (ping_timeout_ms > 0).then_some(ping_timeout_ms),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn connect_inner(
+        peer: SocketAddr,
+        server_name: &str,
+        tls: &ferrox_core::tls::TlsConfig,
+        quic_params: Option<&ferrox_core::hysteria::QuicParams>,
+        default_bbr: bool,
+        cc: Option<ferrox_core::hysteria::Congestion>,
+        stream_window: Option<u64>,
+        session_window: Option<u64>,
+        budget: Duration,
+        max_idle_ms: Option<u64>,
+        ping_ms: Option<u64>,
     ) -> Option<Arc<Self>> {
         let mut config = if tls.insecure || !tls.cert_pins.is_empty() {
             let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION).ok()?;
@@ -1764,6 +1848,9 @@ impl H3Client {
             quic::quiche_config(&tls.roots, None)?
         };
         config.set_initial_max_data(16 * 1024 * 1024);
+        if let Some(ms) = max_idle_ms {
+            config.set_max_idle_timeout(ms.max(1));
+        }
         if let Some(params) = quic_params {
             if params.cc == Some(ferrox_core::hysteria::Congestion::Brutal) {
                 return None;
@@ -1839,6 +1926,7 @@ impl H3Client {
         let (pump, pump_sock) = (Arc::clone(&conn), Arc::clone(&sock));
         let (pump_dead, pump_draining) = (Arc::clone(&dead), Arc::clone(&draining));
         let pump_goaway = Arc::clone(&goaway);
+        let ping = ping_ms.map(Duration::from_millis);
         std::thread::Builder::new()
             .name("xhttp-h3-pump".to_owned())
             .spawn(move || {
@@ -1850,6 +1938,7 @@ impl H3Client {
                     net,
                     &pump_draining,
                     &pump_goaway,
+                    ping,
                 );
                 pump_dead.store(true, Ordering::Relaxed);
             })
@@ -1872,14 +1961,29 @@ impl H3Client {
             dead,
             draining,
             goaway,
+            active: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
-            credit_waits: std::sync::atomic::AtomicUsize::new(0),
+            credit_waits: AtomicUsize::new(0),
         })
     }
 
     fn open(self: &Arc<Self>, block: &[u8], end_request: bool) -> Option<(H3Reader, H3StreamOut)> {
         self.open_with(block, end_request, Arc::new(Activity::new()), None)
             .ok()
+    }
+
+    pub(crate) fn open_plain_result(
+        self: &Arc<Self>,
+        block: &[u8],
+        end_request: bool,
+    ) -> Result<(H3Reader, H3StreamOut), H3OpenError> {
+        let deadline = Instant::now() + crate::budgets::handshake();
+        self.open_with(
+            block,
+            end_request,
+            Arc::new(Activity::new()),
+            Some(deadline),
+        )
     }
 
     /// A `NaiveProxy` CONNECT block: the caller frames its own tunnel, so no xHTTP writer is built, and its absolute handshake deadline carries through the opening write and the answer's first head.
@@ -1927,6 +2031,7 @@ impl H3Client {
             peer_fin: Arc::new(AtomicBool::new(false)),
             reset: Arc::new(AtomicU64::new(0)),
             activity,
+            _lease: H3Lease::new(Arc::clone(&self.active)),
         });
         let mut frame = Vec::with_capacity(block.len() + 9);
         frames::quic_varint(&mut frame, frames::H3_HEADERS);
@@ -2081,6 +2186,8 @@ fn drain_batch(
     local: SocketAddr,
     batch: &mut quic::Batch,
     moved: bool,
+    ping: Option<Duration>,
+    last_ping: &mut Instant,
 ) -> bool {
     let Ok(mut conn) = conn.lock() else {
         return false;
@@ -2095,6 +2202,12 @@ fn drain_batch(
         return false;
     }
     conn.on_timeout();
+    if let Some(every) = ping
+        && last_ping.elapsed() >= every
+    {
+        *last_ping = Instant::now();
+        let _ = conn.send_ack_eliciting();
+    }
     quic::flush_egress(&mut conn, sock);
     if moved && quic::path_failed(&mut conn, local) {
         let _ = conn.close(false, 0, b"rebind");
@@ -2133,6 +2246,8 @@ fn sweep(
     control: &mut ControlState,
     draining: &Arc<AtomicBool>,
     goaway: &AtomicU64,
+    ping: Option<Duration>,
+    last_ping: &mut Instant,
 ) -> bool {
     let Ok(mut conn) = conn.lock() else {
         return false;
@@ -2144,6 +2259,12 @@ fn sweep(
         draining.store(true, Ordering::Relaxed);
     }
     conn.on_timeout();
+    if let Some(every) = ping
+        && last_ping.elapsed() >= every
+    {
+        *last_ping = Instant::now();
+        let _ = conn.send_ack_eliciting();
+    }
     quic::flush_egress(&mut conn, sock);
     if moved && quic::path_failed(&mut conn, local) {
         let _ = conn.close(false, 0, b"rebind");
@@ -2629,11 +2750,13 @@ fn pump_connection(
     generation: u64,
     draining: &Arc<AtomicBool>,
     goaway: &AtomicU64,
+    ping: Option<Duration>,
 ) {
     let mut local = local;
     let mut generation = generation;
     let mut moved = false;
     let mut retry_at = Instant::now();
+    let mut last_ping = Instant::now();
     let mut buf = crate::proxy::udp_buffer();
     let mut control = ControlState::default();
     #[cfg(target_os = "linux")]
@@ -2661,11 +2784,13 @@ fn pump_connection(
                 }
             }
         }
+        let ping_wait = ping.map_or(TICK, |every| every.saturating_sub(last_ping.elapsed()));
         let wait = conn
             .lock()
             .ok()
             .and_then(|conn| conn.timeout())
             .map_or(TICK, |left| left.min(TICK))
+            .min(ping_wait)
             .max(Duration::from_millis(1));
         // A Linux lane takes the whole queue per wake, one lock and one timer sweep per burst.
         #[cfg(target_os = "linux")]
@@ -2675,15 +2800,35 @@ fn pump_connection(
             }
             match quic::recv_batch(sock, &mut batch) {
                 quic::Drain::Read => {
-                    if drain_batch(conn, sock, local, &mut batch, moved)
-                        && sweep(conn, sock, local, moved, &mut control, draining, goaway)
+                    if drain_batch(conn, sock, local, &mut batch, moved, ping, &mut last_ping)
+                        && sweep(
+                            conn,
+                            sock,
+                            local,
+                            moved,
+                            &mut control,
+                            draining,
+                            goaway,
+                            ping,
+                            &mut last_ping,
+                        )
                     {
                         continue;
                     }
                     break;
                 }
                 quic::Drain::Empty => {
-                    if sweep(conn, sock, local, moved, &mut control, draining, goaway) {
+                    if sweep(
+                        conn,
+                        sock,
+                        local,
+                        moved,
+                        &mut control,
+                        draining,
+                        goaway,
+                        ping,
+                        &mut last_ping,
+                    ) {
                         continue;
                     }
                     break;
@@ -2736,7 +2881,19 @@ fn pump_connection(
                 ) => {}
             Err(_) => break,
         }
-        if fatal || !sweep(conn, sock, local, moved, &mut control, draining, goaway) {
+        if fatal
+            || !sweep(
+                conn,
+                sock,
+                local,
+                moved,
+                &mut control,
+                draining,
+                goaway,
+                ping,
+                &mut last_ping,
+            )
+        {
             break;
         }
     }
@@ -3041,17 +3198,21 @@ mod tests {
         identity: &ferrox_core::tls::TlsServerConfig,
         script: impl Fn(&Wire) + Send + Sync + 'static,
     ) -> u16 {
-        serve_scripted_with_streams(identity, None, script)
+        serve_scripted_with_streams(identity, None, None, script)
     }
 
     fn serve_scripted_with_streams(
         identity: &ferrox_core::tls::TlsServerConfig,
         streams: Option<u64>,
+        idle_ms: Option<u64>,
         script: impl Fn(&Wire) + Send + Sync + 'static,
     ) -> u16 {
         let mut config = quic::serve_config(identity).expect("the h3 server config");
         if let Some(streams) = streams {
             config.set_initial_max_streams_bidi(streams);
+        }
+        if let Some(idle_ms) = idle_ms {
+            config.set_max_idle_timeout(idle_ms.max(1));
         }
         let sock = quic::bind_datagram_plain("127.0.0.1:0").expect("the h3 server binds");
         let port = sock.local_addr().expect("the h3 server address").port();
@@ -3109,7 +3270,16 @@ mod tests {
         status: &'static str,
         body: &'static [u8],
     ) -> u16 {
-        serve_scripted(identity, move |wire| {
+        serve_answer_with_idle(identity, None, status, body)
+    }
+
+    fn serve_answer_with_idle(
+        identity: &ferrox_core::tls::TlsServerConfig,
+        idle_ms: Option<u64>,
+        status: &'static str,
+        body: &'static [u8],
+    ) -> u16 {
+        serve_scripted_with_streams(identity, None, idle_ms, move |wire| {
             let length = body.len().to_string();
             let fields = [(":status", status), ("content-length", length.as_str())];
             if send_fields(wire, frames::H3_HEADERS, &fields) {
@@ -3167,7 +3337,7 @@ mod tests {
     #[test]
     fn a_full_h3_open_does_not_consume_a_stream_id() {
         let (identity, roots) = minted_identity("localhost");
-        let port = serve_scripted_with_streams(&identity, Some(1), |_| {});
+        let port = serve_scripted_with_streams(&identity, Some(1), None, |_| {});
         let client = client(port, roots);
         let head = "POST /o HTTP/1.1\r\nHost: localhost\r\n\r\n";
         let block = block_from_text(head, "localhost", "https");
@@ -3329,6 +3499,38 @@ mod tests {
             assert_eq!(got.to_string(), status);
             assert_eq!(answer, body);
         }
+    }
+
+    #[test]
+    fn an_h3_ping_keeps_an_idle_connection_alive() {
+        let (identity, roots) = minted_identity("localhost");
+        let port = serve_answer_with_idle(&identity, Some(500), "200", b"ok");
+        let tls = ferrox_core::tls::TlsConfig {
+            server_name: "localhost".to_owned(),
+            roots: roots.into(),
+            alpn: vec![b"h3".to_vec()].into(),
+            ..Default::default()
+        };
+        let client = H3Client::connect_for_http(
+            SocketAddr::from(([127, 0, 0, 1], port)),
+            "localhost",
+            &tls,
+            0,
+            50,
+        )
+        .expect("the h3 keepalive lane");
+        let head = "GET /o HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        assert_eq!(
+            client.ask(head, "localhost", None, None).expect("the first answer"),
+            (200, b"ok".to_vec())
+        );
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(
+            client
+                .ask(head, "localhost", None, None)
+                .expect("the kept-alive answer"),
+            (200, b"ok".to_vec())
+        );
     }
 
     #[test]

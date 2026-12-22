@@ -2145,13 +2145,6 @@ pub fn outbound_from_link(link: &str, protocol: Protocol) -> Result<Value, Strin
         }
         Protocol::Unknown => return Err("an unknown protocol needs a raw outbound".to_owned()),
     };
-    if outbound
-        .pointer("/streamSettings/network")
-        .and_then(Value::as_str)
-        .is_some_and(|network| network.eq_ignore_ascii_case("h3"))
-    {
-        return Err("http transport h3 is not supported".to_owned());
-    }
     Ok(outbound)
 }
 
@@ -3750,23 +3743,28 @@ mod tests {
     }
 
     #[test]
-    fn an_h3_http_share_link_is_refused() {
+    fn an_h3_http_share_link_imports_as_h3() {
         let vless =
-            "vless://11111111-1111-1111-1111-111111111111@example.com:80?type=H3&security=none#V";
-        let error = outbound_from_link(vless, Protocol::Vless).expect_err("h3 is refused");
-        assert!(error.contains("h3"), "{error}");
+            "vless://11111111-1111-1111-1111-111111111111@example.com:443?type=H3&security=tls&sni=edge.test&path=%2Fh3&host=carrier.test#V";
+        let outbound = outbound_from_link(vless, Protocol::Vless).expect("h3 is accepted");
+        assert_eq!(outbound["streamSettings"]["network"], "h3");
+        let http = &outbound["streamSettings"]["httpSettings"];
+        assert_eq!(http["path"], "/h3");
+        assert_eq!(http["host"], "carrier.test");
         let body = STANDARD.encode(
             json!({
                 "add": "example.com",
-                "port": 80,
+                "port": 443,
                 "id": "11111111-1111-1111-1111-111111111111",
                 "net": "h3",
+                "tls": "tls",
             })
             .to_string(),
         );
-        let error = outbound_from_link(&format!("vmess://{body}#V"), Protocol::Vmess)
-            .expect_err("h3 is refused");
-        assert!(error.contains("h3"), "{error}");
+        let outbound = outbound_from_link(&format!("vmess://{body}#V"), Protocol::Vmess)
+            .expect("h3 is accepted");
+        assert_eq!(outbound["streamSettings"]["network"], "h3");
+        assert!(outbound["streamSettings"]["httpSettings"].is_object());
     }
 
     #[test]
