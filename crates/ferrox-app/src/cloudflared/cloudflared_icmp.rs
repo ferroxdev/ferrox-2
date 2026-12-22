@@ -482,8 +482,7 @@ fn parse_ipv6(packet: &[u8]) -> Result<PacketInfo, String> {
     })
 }
 
-fn checksum(bytes: &[u8]) -> u16 {
-    let mut sum = 0u32;
+fn checksum_words(mut sum: u32, bytes: &[u8]) -> u32 {
     let (chunks, remainder) = bytes.as_chunks::<2>();
     for pair in chunks {
         sum += u32::from(u16::from_be_bytes(*pair));
@@ -491,21 +490,35 @@ fn checksum(bytes: &[u8]) -> u16 {
     if let [last] = remainder {
         sum += u32::from(*last) << 8;
     }
+    sum
+}
+
+fn finish_checksum(mut sum: u32) -> u16 {
     while sum >> 16 != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
     !(sum as u16)
 }
 
+fn checksum(bytes: &[u8]) -> u16 {
+    finish_checksum(checksum_words(0, bytes))
+}
+
 fn icmpv6_checksum(source: Ipv6Addr, destination: Ipv6Addr, message: &[u8]) -> u16 {
-    let mut bytes = Vec::with_capacity(40 + message.len());
-    bytes.extend_from_slice(&source.octets());
-    bytes.extend_from_slice(&destination.octets());
-    bytes.extend_from_slice(&(message.len() as u32).to_be_bytes());
-    bytes.extend_from_slice(&[0, 0, 0, 58]);
-    bytes.extend_from_slice(message);
-    bytes[40 + 2..40 + 4].fill(0);
-    checksum(&bytes)
+    let mut sum = checksum_words(0, &source.octets());
+    sum = checksum_words(sum, &destination.octets());
+    let len = message.len() as u32;
+    sum += (len >> 16) + (len & 0xffff);
+    sum += u32::from(58u8);
+    if message.len() >= 2 {
+        sum = checksum_words(sum, &message[..2]);
+    } else {
+        sum = checksum_words(sum, message);
+    }
+    if let Some(tail) = message.get(4..) {
+        sum = checksum_words(sum, tail);
+    }
+    finish_checksum(sum)
 }
 
 fn send_dgram_or_raw(
@@ -699,4 +712,80 @@ fn build_ipv6_direct_reply(
     packet[24..40].copy_from_slice(&source.octets());
     packet[40..].copy_from_slice(&icmp);
     Some(packet)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn icmpv6_checksum_copy(source: Ipv6Addr, destination: Ipv6Addr, message: &[u8]) -> u16 {
+        let mut bytes = Vec::with_capacity(40 + message.len());
+        bytes.extend_from_slice(&source.octets());
+        bytes.extend_from_slice(&destination.octets());
+        bytes.extend_from_slice(&(message.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&[0, 0, 0, 58]);
+        bytes.extend_from_slice(message);
+        bytes[40 + 2..40 + 4].fill(0);
+        checksum(&bytes)
+    }
+
+    #[inline(never)]
+    fn icmpv6_checksum_old_probe(
+        source: Ipv6Addr,
+        destination: Ipv6Addr,
+        message: &[u8],
+        rounds: usize,
+    ) -> u32 {
+        let mut total = 0u32;
+        for _ in 0..rounds {
+            total = total.wrapping_add(u32::from(icmpv6_checksum_copy(
+                source,
+                destination,
+                message,
+            )));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn icmpv6_checksum_new_probe(
+        source: Ipv6Addr,
+        destination: Ipv6Addr,
+        message: &[u8],
+        rounds: usize,
+    ) -> u32 {
+        let mut total = 0u32;
+        for _ in 0..rounds {
+            total = total.wrapping_add(u32::from(icmpv6_checksum(source, destination, message)));
+        }
+        total
+    }
+
+    #[test]
+    fn icmpv6_checksum_matches_the_pseudo_header_copy_without_allocating() {
+        let source = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+        let destination = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2);
+        for len in [8usize, 9, 16, 17, 64, 257, 1280] {
+            let mut message: Vec<u8> = (0..len).map(|at| (at * 37 + 13) as u8).collect();
+            message[2] = 0xaa;
+            message[3] = 0x55;
+            let expected = icmpv6_checksum_copy(source, destination, &message);
+            let (actual, counts) = ferrox_core::alloc_count::measure(|| {
+                icmpv6_checksum(source, destination, &message)
+            });
+            assert_eq!(actual, expected, "len {len}");
+            assert_eq!(counts.allocs, 0, "len {len} allocated: {counts:?}");
+        }
+    }
+
+    #[test]
+    fn the_icmpv6_checksum_probe_costs_no_copy() {
+        let source = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+        let destination = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2);
+        let message: Vec<u8> = (0..257).map(|at| (at * 19 + 3) as u8).collect();
+        assert_eq!(
+            icmpv6_checksum_old_probe(source, destination, &message, 64),
+            icmpv6_checksum_new_probe(source, destination, &message, 64)
+        );
+    }
 }

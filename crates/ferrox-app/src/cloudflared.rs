@@ -62,6 +62,8 @@ const H2_UPGRADE_CONFIGURATION: &str = "update-configuration";
 const CLOUDFLARE_CA_PEM: &[u8] = include_bytes!("cloudflared_ca.pem");
 const FEATURE_SELECTOR_HOSTNAME: &str = "cfd-features.argotunnel.com";
 const DEFAULT_FEATURE_REFRESH_INTERVAL: Duration = Duration::from_secs(3600);
+const DATAGRAM_V3_PAYLOAD_PREFIX: usize = 17;
+const DATAGRAM_V3_MAX_PAYLOAD: usize = 1280;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Credentials {
@@ -1686,6 +1688,13 @@ impl Drop for H2TunnelIo {
     }
 }
 
+fn drain_queued_datagrams<T>(out: &mut Vec<T>, mut next: impl FnMut() -> Option<T>) {
+    out.clear();
+    while let Some(datagram) = next() {
+        out.push(datagram);
+    }
+}
+
 struct QuicEdge {
     conn: Mutex<crate::quic::QuicheConnection>,
     sock: Arc<crate::quic::Datagram>,
@@ -1810,16 +1819,12 @@ impl QuicEdge {
         self.next_stream.fetch_add(4, Ordering::Relaxed)
     }
 
-    fn take_datagrams(&self) -> Vec<Vec<u8>> {
+    fn drain_datagrams(&self, out: &mut Vec<bytes::Bytes>) {
         let Ok(mut conn) = self.conn.lock() else {
-            return Vec::new();
+            out.clear();
+            return;
         };
-        let mut out = Vec::new();
-        let mut buf = vec![0u8; 65535];
-        while let Ok(read) = conn.dgram_recv(&mut buf) {
-            out.push(buf[..read].to_vec());
-        }
-        out
+        drain_queued_datagrams(out, || conn.dgram_recv_buf().ok());
     }
 }
 
@@ -1938,14 +1943,18 @@ impl V3Session {
         }
     }
 
-    fn send_payload(&self, payload: &[u8]) -> bool {
-        let frame = ferrox_core::cloudflared::encode_datagram_v3_payload(&self.id, payload);
+    fn send_payload(&self, payload: &[u8], frame: &mut [u8]) -> bool {
+        let Some(encoded) =
+            ferrox_core::cloudflared::encode_datagram_v3_payload_into(&self.id, payload, frame)
+        else {
+            return false;
+        };
         let sender = self
             .sender
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        sender(&frame)
+        sender(encoded)
     }
 }
 
@@ -2079,17 +2088,18 @@ impl V3SessionManager {
 
     fn run_reader(self: Arc<Self>, session: Arc<V3Session>) {
         let mut buf = vec![0u8; 65535];
+        let mut frame = [0u8; DATAGRAM_V3_PAYLOAD_PREFIX + DATAGRAM_V3_MAX_PAYLOAD];
         loop {
             if self.halted.load(Ordering::Relaxed) || session.stop.load(Ordering::Relaxed) {
                 break;
             }
             match crate::proxy::cloudflared_udp_recv(&session.socket, &mut buf) {
                 Ok(read) => {
-                    if read > 1280 {
+                    if read > DATAGRAM_V3_MAX_PAYLOAD {
                         continue;
                     }
                     session.touch();
-                    if read > 0 && !session.send_payload(&buf[..read]) {
+                    if read > 0 && !session.send_payload(&buf[..read], &mut frame) {
                         break;
                     }
                 }
@@ -2128,6 +2138,14 @@ impl V3SessionManager {
             Err(_) => self.remove(&id, &session),
         }
     }
+}
+
+fn v2_datagram_payload<'a>(id: &[u8; 16], payload: &[u8], frame: &'a mut Vec<u8>) -> &'a [u8] {
+    frame.clear();
+    frame.extend_from_slice(payload);
+    frame.extend_from_slice(id);
+    frame.push(0);
+    frame
 }
 
 struct QuicDatagrams {
@@ -2287,6 +2305,8 @@ impl QuicDatagrams {
 
     fn run_reader(self: Arc<Self>, id: [u8; 16], flow: Arc<UdpFlow>) {
         let mut buf = vec![0u8; 65535];
+        let mut v2_frame = Vec::new();
+        let mut v3_frame = [0u8; DATAGRAM_V3_PAYLOAD_PREFIX + DATAGRAM_V3_MAX_PAYLOAD];
         let mut reason = "session closed".to_owned();
         loop {
             if self.halted.load(Ordering::Relaxed) || self.edge.is_closed() {
@@ -2298,11 +2318,13 @@ impl QuicDatagrams {
             }
             match crate::proxy::cloudflared_udp_recv(&flow.socket, &mut buf) {
                 Ok(read) => {
-                    if self.version == DatagramVersion::V3 && read > 1280 {
+                    if self.version == DatagramVersion::V3 && read > DATAGRAM_V3_MAX_PAYLOAD {
                         continue;
                     }
                     flow.touch();
-                    if read > 0 && !self.send_payload(id, &buf[..read]) {
+                    if read > 0
+                        && !self.send_payload(id, &buf[..read], &mut v2_frame, &mut v3_frame)
+                    {
                         reason = "connection closed".to_owned();
                         break;
                     }
@@ -2393,20 +2415,27 @@ impl QuicDatagrams {
             });
     }
 
-    fn send_payload(&self, id: [u8; 16], payload: &[u8]) -> bool {
-        let frame = match self.version {
+    fn send_payload(
+        &self,
+        id: [u8; 16],
+        payload: &[u8],
+        v2_frame: &mut Vec<u8>,
+        v3_frame: &mut [u8],
+    ) -> bool {
+        match self.version {
             DatagramVersion::V2 => {
-                let mut frame = Vec::with_capacity(payload.len() + 17);
-                frame.extend_from_slice(payload);
-                frame.extend_from_slice(&id);
-                frame.push(0);
-                frame
+                let frame = v2_datagram_payload(&id, payload, v2_frame);
+                self.edge.send_datagram(frame)
             }
             DatagramVersion::V3 => {
-                ferrox_core::cloudflared::encode_datagram_v3_payload(&id, payload)
+                let Some(encoded) = ferrox_core::cloudflared::encode_datagram_v3_payload_into(
+                    &id, payload, v3_frame,
+                ) else {
+                    return false;
+                };
+                self.edge.send_datagram(encoded)
             }
-        };
-        self.edge.send_datagram(&frame)
+        }
     }
 
     fn forward(&self, id: [u8; 16], payload: &[u8]) {
@@ -2526,7 +2555,7 @@ impl QuicDatagrams {
                 }
             }
             wire::DATAGRAM_V3_TYPE_PAYLOAD => {
-                if body.len() < 16 || body.len() > 16 + 1280 {
+                if body.len() < 16 || body.len() > 16 + DATAGRAM_V3_MAX_PAYLOAD {
                     return;
                 }
                 let mut id = [0u8; 16];
@@ -2695,10 +2724,12 @@ fn run_quic_driver(
         config.datagram_version,
         v3,
     ));
+    let mut received = Vec::new();
     while !halted.load(Ordering::Relaxed) && !edge.is_closed() {
         let _ = edge.pump(Duration::from_millis(10));
-        for data in edge.take_datagrams() {
-            QuicDatagrams::handle(&datagrams, &data);
+        edge.drain_datagrams(&mut received);
+        for data in &received {
+            QuicDatagrams::handle(&datagrams, data);
         }
         let readable: Vec<u64> = edge
             .conn
@@ -6549,5 +6580,196 @@ mod tests {
         let mut all = Vec::new();
         reader.read_to_end(&mut all).expect("read");
         assert_eq!(all, b"hello world".as_slice());
+    }
+    fn encode_v3_payload_vec_old(request_id: &[u8; 16], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(17 + payload.len());
+        out.push(ferrox_core::cloudflared::DATAGRAM_V3_TYPE_PAYLOAD);
+        out.extend_from_slice(request_id);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn v3_payload_encoding_writes_the_callers_buffer_without_allocating() {
+        let id = [0x5au8; 16];
+        for len in [0usize, 1, 2, 15, 64, 1279, 1280] {
+            let payload: Vec<u8> = (0..len).map(|at| (at * 31 + 7) as u8).collect();
+            let expected = encode_v3_payload_vec_old(&id, &payload);
+            let mut frame = [0u8; DATAGRAM_V3_PAYLOAD_PREFIX + DATAGRAM_V3_MAX_PAYLOAD];
+            let frame_base = frame.as_ptr() as usize;
+            let ((encoded_base, encoded_len), counts) = ferrox_core::alloc_count::measure(|| {
+                let encoded = ferrox_core::cloudflared::encode_datagram_v3_payload_into(
+                    &id, &payload, &mut frame,
+                )
+                .expect("frame has room");
+                (encoded.as_ptr() as usize, encoded.len())
+            });
+            assert_eq!(counts.allocs, 0, "len {len} allocated: {counts:?}");
+            assert_eq!(
+                encoded_base, frame_base,
+                "len {len} did not return the caller buffer"
+            );
+            assert_eq!(&frame[..encoded_len], expected.as_slice(), "len {len}");
+        }
+        let mut too_small = [0u8; DATAGRAM_V3_PAYLOAD_PREFIX];
+        assert!(
+            ferrox_core::cloudflared::encode_datagram_v3_payload_into(&id, b"x", &mut too_small)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn v2_datagram_payload_reuses_the_frame_and_keeps_the_wire_bytes() {
+        let id = [0x9au8; 16];
+        let payload = b"dns query payload";
+        let mut frame = Vec::new();
+        let first = v2_datagram_payload(&id, payload, &mut frame);
+        let expected = [payload.as_slice(), &id[..], &[0u8]].concat();
+        assert_eq!(first, expected.as_slice());
+        let base = frame.as_ptr() as usize;
+        let capacity = frame.capacity();
+        let ((second_base, second_len), counts) = ferrox_core::alloc_count::measure(|| {
+            let encoded = v2_datagram_payload(&id, payload, &mut frame);
+            (encoded.as_ptr() as usize, encoded.len())
+        });
+        assert_eq!(counts.allocs, 0, "reused frame allocated: {counts:?}");
+        assert_eq!(second_base, base, "the frame moved on reuse");
+        assert_eq!(frame.as_ptr() as usize, base, "the frame moved on reuse");
+        assert_eq!(frame.capacity(), capacity, "the frame grew on reuse");
+        assert_eq!(&frame[..second_len], expected.as_slice());
+    }
+
+    #[test]
+    fn draining_queued_datagrams_reuses_the_queue_and_keeps_slice_bases() {
+        let backing = bytes::Bytes::from(vec![0u8; 96]);
+        let slices: Vec<bytes::Bytes> = [0..16, 16..48, 48..96]
+            .into_iter()
+            .map(|range| backing.slice(range))
+            .collect();
+        let expected: Vec<*const u8> = slices.iter().map(|datagram| datagram.as_ptr()).collect();
+        let mut queued: std::collections::VecDeque<bytes::Bytes> = slices.into_iter().collect();
+        let mut out = Vec::new();
+        let ((), first) = ferrox_core::alloc_count::measure(|| {
+            drain_queued_datagrams(&mut out, || queued.pop_front());
+        });
+        assert_eq!(out.len(), 3);
+        assert_eq!(
+            out.iter()
+                .map(|datagram| datagram.as_ptr())
+                .collect::<Vec<_>>(),
+            expected,
+            "draining copied the datagram bytes"
+        );
+        assert_eq!(first.allocs, 1, "only the reused Vec grows: {first:?}");
+        let capacity = out.capacity();
+        let base = out.as_ptr();
+        let again: Vec<bytes::Bytes> = (0..2).map(|at| backing.slice(at..at + 8)).collect();
+        let expected_again: Vec<*const u8> =
+            again.iter().map(|datagram| datagram.as_ptr()).collect();
+        queued.extend(again);
+        let ((), second) = ferrox_core::alloc_count::measure(|| {
+            drain_queued_datagrams(&mut out, || queued.pop_front());
+        });
+        assert_eq!(out.len(), 2);
+        assert_eq!(
+            out.iter()
+                .map(|datagram| datagram.as_ptr())
+                .collect::<Vec<_>>(),
+            expected_again
+        );
+        assert_eq!(second.allocs, 0, "a reused queue allocated: {second:?}");
+        assert_eq!(out.capacity(), capacity, "the queue grew on reuse");
+        assert_eq!(out.as_ptr(), base, "the queue moved on reuse");
+    }
+
+    #[inline(never)]
+    fn v3_payload_vec_probe(id: &[u8; 16], payload: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let encoded = encode_v3_payload_vec_old(id, payload);
+            total = total.wrapping_add(std::hint::black_box(encoded.as_slice()).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn v3_payload_stack_probe(
+        id: &[u8; 16],
+        payload: &[u8],
+        frame: &mut [u8],
+        rounds: usize,
+    ) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let encoded =
+                ferrox_core::cloudflared::encode_datagram_v3_payload_into(id, payload, frame)
+                    .expect("frame has room");
+            total = total.wrapping_add(std::hint::black_box(encoded).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_stack_v3_payload_skips_the_heap_frame() {
+        let id = [0x5au8; 16];
+        let payload = vec![0xa5u8; 1280];
+        let mut frame = [0u8; DATAGRAM_V3_PAYLOAD_PREFIX + DATAGRAM_V3_MAX_PAYLOAD];
+        let (old_total, old_counts) =
+            ferrox_core::alloc_count::measure(|| v3_payload_vec_probe(&id, &payload, 64));
+        let (new_total, new_counts) = ferrox_core::alloc_count::measure(|| {
+            v3_payload_stack_probe(&id, &payload, &mut frame, 64)
+        });
+        assert_eq!(old_total, new_total);
+        assert!(
+            old_counts.allocs >= 64,
+            "the old probe allocated: {old_counts:?}"
+        );
+        assert_eq!(
+            new_counts.allocs, 0,
+            "the stack probe allocated: {new_counts:?}"
+        );
+    }
+
+    #[inline(never)]
+    fn datagram_drain_copy_probe(backing: &bytes::Bytes, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut buf = vec![0u8; 65535];
+            let mut out = Vec::new();
+            for range in [0..16, 16..48, 48..96] {
+                let part = &backing[range];
+                buf[..part.len()].copy_from_slice(part);
+                out.push(buf[..part.len()].to_vec());
+                total = total.wrapping_add(part.len());
+            }
+            std::hint::black_box(&out);
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn datagram_drain_move_probe(backing: &bytes::Bytes, rounds: usize) -> usize {
+        let mut total = 0usize;
+        let mut queued = std::collections::VecDeque::new();
+        let mut out = Vec::new();
+        for _ in 0..rounds {
+            for range in [0..16, 16..48, 48..96] {
+                queued.push_back(backing.slice(range));
+            }
+            drain_queued_datagrams(&mut out, || queued.pop_front());
+            for datagram in &out {
+                total = total.wrapping_add(datagram.len());
+            }
+        }
+        total
+    }
+
+    #[test]
+    fn the_datagram_queue_drain_moves_bytes_instead_of_copying_them() {
+        let backing = bytes::Bytes::from(vec![0u8; 96]);
+        assert_eq!(
+            datagram_drain_copy_probe(&backing, 64),
+            datagram_drain_move_probe(&backing, 64)
+        );
     }
 }

@@ -59,6 +59,12 @@
 # `doc  test filter  symbol`
 cloudflared  cloudflared::tests::the_buffered_line_scan_costs_less_than_the_byte_loop  cloudflared::tests::read_line_bytewise
 cloudflared  cloudflared::tests::the_buffered_line_scan_costs_less_than_the_byte_loop  cloudflared::OriginReader::read_line
+cloudflared  cloudflared::tests::the_stack_v3_payload_skips_the_heap_frame  cloudflared::tests::v3_payload_vec_probe
+cloudflared  cloudflared::tests::the_stack_v3_payload_skips_the_heap_frame  cloudflared::tests::v3_payload_stack_probe
+cloudflared  cloudflared::tests::the_datagram_queue_drain_moves_bytes_instead_of_copying_them  cloudflared::tests::datagram_drain_copy_probe
+cloudflared  cloudflared::tests::the_datagram_queue_drain_moves_bytes_instead_of_copying_them  cloudflared::tests::datagram_drain_move_probe
+cloudflared  cloudflared::cloudflared_icmp::tests::the_icmpv6_checksum_probe_costs_no_copy  cloudflared::cloudflared_icmp::tests::icmpv6_checksum_old_probe
+cloudflared  cloudflared::cloudflared_icmp::tests::the_icmpv6_checksum_probe_costs_no_copy  cloudflared::cloudflared_icmp::tests::icmpv6_checksum_new_probe
 record-layer  record::tests::the_ladder_reports_the_blocks_the_caller_asked_for  ferrox_core::record::fill_exact
 record-layer  record::tests::the_head_is_the_references_own_first_block_and_the_rest_is_unshifted  ferrox_core::record::fill_exact_with_head
 record-layer  record::tests::the_ladder_reports_the_blocks_the_caller_asked_for  ferrox_core::aead::chacha20_poly1305_decrypt_in_place

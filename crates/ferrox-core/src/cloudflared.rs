@@ -967,12 +967,19 @@ pub fn encode_datagram_v3_registration(
     out
 }
 
-pub fn encode_datagram_v3_payload(request_id: &[u8; 16], payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(17 + payload.len());
-    out.push(DATAGRAM_V3_TYPE_PAYLOAD);
-    out.extend_from_slice(request_id);
-    out.extend_from_slice(payload);
-    out
+pub fn encode_datagram_v3_payload_into<'a>(
+    request_id: &[u8; 16],
+    payload: &[u8],
+    out: &'a mut [u8],
+) -> Option<&'a [u8]> {
+    let end = 17usize.checked_add(payload.len())?;
+    if out.len() < end {
+        return None;
+    }
+    out[0] = DATAGRAM_V3_TYPE_PAYLOAD;
+    out[1..17].copy_from_slice(&request_id[..]);
+    out[17..end].copy_from_slice(payload);
+    Some(&out[..end])
 }
 
 pub fn encode_datagram_v3_response(code: u8, request_id: &[u8; 16], message: &str) -> Vec<u8> {
