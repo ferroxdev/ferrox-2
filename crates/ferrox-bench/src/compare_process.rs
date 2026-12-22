@@ -1553,6 +1553,7 @@ const SCENARIO_PROTOCOLS: &[&str] = &[
     "snell",
     "ssh",
     "openvpn",
+    "slipstream",
 ];
 
 fn protocol_of(scenario: &str) -> Option<&str> {

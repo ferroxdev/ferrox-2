@@ -62,7 +62,7 @@ matrix_tcp_udp_srvport() {
 matrix_udp_carrier() {
   case "$1" in
     masque-h1-*|masque-h2-*|masque-h2c-*) return 1 ;;
-    *-kcp-*|*-hysteria-*|*-quic-*|hysteria-*|tuic-*|masque-*|warp-*|wireguard-*) return 0 ;;
+    *-kcp-*|*-hysteria-*|*-quic-*|hysteria-*|tuic-*|masque-*|warp-*|wireguard-*|slipstream-*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -99,6 +99,7 @@ matrix_reference_engine() {
   fi
   case "$1" in
     hysteria-v1-* | anytls-* | tuic-* | shadowtls-* | snell-* | ssh-*) printf '%s\n' sing-box ;;
+    slipstream-*) printf '%s\n' ferrox ;;
     openvpn-*) printf '%s\n' openvpn3 ;;
     warp-*) printf '%s\n' aether ;;
     *) printf '%s\n' xray-core ;;
@@ -161,7 +162,9 @@ matrix_server_serves() {
     sshd:ssh-*) return 0 ;;
     sshd:*) return 1 ;;
     ferrox:ssh-*) return 1 ;;
+    ferrox:slipstream-*) return 0 ;;
     xray-core:ssh-*) return 1 ;;
+    xray-core:slipstream-*) return 1 ;;
     xray-core:hysteria-v1-*) return 1 ;;
     sing-box:hysteria-v1-*) return 0 ;;
     sing-box:wireguard-*) return 0 ;;
@@ -221,6 +224,17 @@ matrix_engine_skip_reason() {
         return 0
         ;;
     esac
+  fi
+  if [[ "$id" == slipstream-* ]]; then
+    if [[ "$engine" != ferrox ]]; then
+      if [[ "$role" == server ]]; then
+        printf '%s\n' "$engine cannot serve SlipStream; the pinned comparators take a fixed target"
+      else
+        printf '%s\n' "$engine has no SlipStream client at this pin"
+      fi
+      return 0
+    fi
+    return 1
   fi
   if [[ "$id" == shadowtls-* ]]; then
     if [[ "$engine" != ferrox && "$engine" != sing-box && "$engine" != mihomo ]]; then
@@ -1491,6 +1505,18 @@ hysteria_v1_client_settings() {
   echo "\"tag\": \"proxy\", \"protocol\": \"hysteria\", \"settings\": {\"version\": 1, \"address\": \"127.0.0.1\", \"port\": $port, \"auth\": \"$HYSTERIA_AUTH\"}, \"streamSettings\": {\"network\": \"hysteria\", \"security\": \"tls\", \"hysteriaSettings\": {\"version\": 1, \"auth\": \"$HYSTERIA_AUTH\"}, \"tlsSettings\": {\"serverName\": \"carrier.test\", \"alpn\": [\"hysteria\"], \"caCertFile\": \"$dir/cert.pem\", \"obfs\": \"$HYSTERIA_V1_OBFS\"}}"
 }
 
+slipstream_server() {
+  local dir
+  dir="$(matrix_tls_dir)" || return 1
+  echo "\"protocol\": \"slipstream\", \"settings\": {\"domain\": \"slipstream.test\", \"targetAddress\": \"127.0.0.1:5201\", \"perStreamDestinations\": true, \"cert\": \"$dir/cert.pem\", \"key\": \"$dir/key.pem\"}"
+}
+
+slipstream_client() {
+  local dir port="$1"
+  dir="$(matrix_tls_dir)" || return 1
+  echo "\"tag\": \"proxy\", \"protocol\": \"slipstream\", \"settings\": {\"domain\": \"slipstream.test\", \"address\": \"127.0.0.1\", \"port\": $port, \"resolvers\": [\"127.0.0.1:$port\"], \"perStreamDestinations\": true, \"serverName\": \"carrier.test\", \"caCert\": \"$dir/cert.pem\"}"
+}
+
 wireguard_server() {
   local peers="" engine peer public v4 v6 secret
   secret="$(matrix_wireguard_server_private)" || return 1
@@ -1991,6 +2017,7 @@ scenario_config() {
     vless-kcp-*) server_config "$(vless_server ", $(kcp_settings)")" "$(vless_client ", $(kcp_settings)" "$port")" "$port" ;;
     vless-hysteria-*) server_config "$(vless_server ", $(hysteria_server_settings)")" "$(vless_client ", $(hysteria_client_settings)" "$port")" "$port" ;;
     hysteria-v1-*) server_config "$(hysteria_v1_server_settings)" "$(hysteria_v1_client_settings "$port")" "$port" ;;
+    slipstream-*) server_config "$(slipstream_server)" "$(slipstream_client "$port")" "$port" ;;
     wireguard-kernel-raw-*) server_config "$(wireguard_server)" "$(wireguard_kernel_client "$port")" "$port" ;;
     wireguard-raw-*) server_config "$(wireguard_server)" "$(wireguard_client "$port")" "$port" ;;
     openvpn-*)
@@ -2112,6 +2139,12 @@ standard_scenarios() {
   echo "vless-quic-down-8 download 8 256 65536"
   echo "vless-hysteria-down-8 download 8 256 65536"
   echo "hysteria-v1-down-8 download 8 256 65536"
+  echo "slipstream-raw-down-8 download 8 256 65536"
+  echo "slipstream-raw-up-1 upload 1 2048 65536"
+  echo "slipstream-raw-duplex-8 full-duplex 8 128 65536"
+  echo "slipstream-raw-tcp-latency-1 tcp-latency 1 1000 64 0"
+  echo "slipstream-raw-idle-100 held-open 100 1 1 10000"
+  echo "slipstream-raw-reconnect-16 reconnect 16 32 1 0"
   echo "anytls-tls-raw-down-8 download 8 256 65536"
   echo "anytls-tls-raw-up-1 upload 1 2048 65536"
   echo "anytls-tls-raw-duplex-8 full-duplex 8 128 65536"
