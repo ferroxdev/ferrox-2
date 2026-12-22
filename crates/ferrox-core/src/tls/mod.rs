@@ -731,6 +731,24 @@ impl fmt::Debug for TlsServerConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClientAuthMode {
+    #[default]
+    NoClientCert,
+    RequestClientCert,
+    RequireAnyClientCert,
+    VerifyIfGiven,
+    RequireAndVerify,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ServerClientAuth {
+    pub mode: ClientAuthMode,
+    pub client_ca: Vec<Vec<u8>>,
+    pub cert_pins: Vec<[u8; 32]>,
+    pub spki_pins: Vec<[u8; 32]>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerKeyKind {
     Pkcs8,
@@ -758,6 +776,21 @@ impl TlsServerConfig {
     /// The `rustls` server config for a plain TLS identity, built once per config.
     pub fn server_config(&self) -> Result<std::sync::Arc<rustls::ServerConfig>, TlsError> {
         crate::tls::rustls_backend::cached_server_config(self, false)
+    }
+
+    /// Build a fresh `rustls` server config, optionally requiring a client chain signed by `client_ca`.
+    pub fn raw_server_config(
+        &self,
+        client_ca: Option<&[Vec<u8>]>,
+    ) -> Result<rustls::ServerConfig, TlsError> {
+        crate::tls::rustls_backend::server_config_with_client_ca(self.clone(), client_ca)
+    }
+
+    pub fn raw_server_config_with_client_auth(
+        &self,
+        client_auth: &ServerClientAuth,
+    ) -> Result<rustls::ServerConfig, TlsError> {
+        crate::tls::rustls_backend::server_config_with_client_auth(self.clone(), client_auth)
     }
 
     /// The `rustls` server config for a REALITY identity, built once per config.
@@ -799,6 +832,33 @@ impl TlsServerConfig {
             .served
             .clone()
             .unwrap_or_else(|| self.certs.clone())
+    }
+
+    /// The leaf this listener presents for `sni`, for protocols whose handshake binds the
+    /// server certificate by digest. `None` when the SNI resolver would sign a fresh certificate
+    /// from an issuer identity, which cannot be named before the handshake.
+    pub fn entry_for_sni(&self, sni: Option<&str>) -> Option<CertEntry> {
+        let entries = self.served_entries();
+        let sni = sni.unwrap_or("");
+        let issuer = self.issuer.is_some();
+        let exact = entries.iter().find(|entry| {
+            entry.cert_chain.first().is_some_and(|leaf| {
+                let names = crate::tls::rustls_backend::certificate_names(leaf, issuer);
+                crate::tls::rustls_backend::sni_matches(&names, sni)
+            })
+        });
+        if let Some(entry) = exact {
+            return Some(entry.clone());
+        }
+        if issuer || self.reject_unknown_sni {
+            return None;
+        }
+        entries.first().cloned()
+    }
+
+    pub fn leaf_for_sni(&self, sni: Option<&str>) -> Option<Vec<u8>> {
+        self.entry_for_sni(sni)
+            .and_then(|entry| entry.cert_chain.into_iter().next())
     }
 
     /// Swap the live listener onto identities re-read from disk; `false` when a read failed
@@ -1300,6 +1360,13 @@ pub use reality::{
     RealityServer, RealityServerConfig, write_proxy_protocol,
 };
 
+/// Build the stock `rustls` client config a non-blocking protocol drives record by record.
+pub fn raw_client_config(
+    cfg: &TlsConfig,
+) -> Result<std::sync::Arc<rustls::ClientConfig>, TlsError> {
+    rustls_backend::client_config(cfg)
+}
+
 pub fn connect<S: Stream + RecordAlignment>(
     cfg: &TlsConfig,
     io: S,
@@ -1350,6 +1417,29 @@ pub fn accept<S: Stream + Send>(
         limiter.set_prefix(bytes);
     }
     RustlsServerProvider::accept_decided(cfg.clone(), limiter, shaped)
+}
+
+pub fn accept_with_client_auth<S: Stream + Send>(
+    cfg: &TlsServerConfig,
+    client_auth: &ServerClientAuth,
+    io: S,
+) -> Result<RustlsServerProvider<reality::RecordLimiter<S>>, TlsError> {
+    if client_auth.mode == ClientAuthMode::NoClientCert {
+        return accept(cfg, io);
+    }
+    if cfg.ech_server_keys.is_some()
+        || cfg.kernel_tx
+        || cfg.kernel_rx
+        || cipher_suites::shaped_listener(&cfg.cipher_suites, cfg.min_version)
+        || legacy::needed(&cfg.cipher_suites)
+    {
+        return Err(TlsError::Other(
+            "client authentication requires the stock rustls lane".to_owned(),
+        ));
+    }
+    let config = cfg.raw_server_config_with_client_auth(client_auth)?;
+    let limiter = reality::RecordLimiter::new_open(io);
+    RustlsServerProvider::accept_stock_config(config, limiter)
 }
 
 pub fn active_backends() -> &'static [&'static str] {

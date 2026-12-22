@@ -275,6 +275,8 @@ selftest_gaps() {
     || { echo "selftest: TUIC lost its sing-box reference" >&2; failed=1; }
   [[ "$(matrix_reference_engine ssh-raw-down-8)" == sing-box ]] \
     || { echo "selftest: SSH lost its sing-box reference" >&2; failed=1; }
+  [[ "$(matrix_reference_engine sstp-tls-raw-down-8)" == sing-box ]] \
+    || { echo "selftest: SSTP lost its sing-box reference" >&2; failed=1; }
   [[ "$(matrix_reference_engine warp-masque-down-8)" == aether ]] \
     || { echo "selftest: WARP lost its Aether reference" >&2; failed=1; }
   [[ "$(matrix_reference_engine vless-http-down-8)" == sing-box ]] \
@@ -334,6 +336,12 @@ selftest_gaps() {
     && { echo "selftest: ferrox stopped acting as an OpenVPN client" >&2; failed=1; }
   [[ "$(matrix_engine_skip_reason xray-core openvpn-tcp-down-8 client)" == *"OpenVPN"* ]] \
     || { echo "selftest: xray-core lost its OpenVPN client skip" >&2; failed=1; }
+  [[ "$(matrix_engine_skip_reason xray-core sstp-tls-raw-down-8 client)" == *"SSTP"* ]] \
+    || { echo "selftest: xray-core lost its SSTP client skip" >&2; failed=1; }
+  matrix_engine_skip_reason sing-box sstp-tls-raw-down-8 server >/dev/null \
+    && { echo "selftest: sing-box stopped acting as an SSTP server" >&2; failed=1; }
+  matrix_engine_skip_reason ferrox sstp-tls-raw-down-8 client >/dev/null \
+    && { echo "selftest: ferrox stopped acting as an SSTP client" >&2; failed=1; }
   [[ "$(matrix_engine_skip_reason openvpn vless-raw-down-8 client)" == *"OpenVPN"* ]] \
     || { echo "selftest: openvpn lost its non-OpenVPN skip" >&2; failed=1; }
   [[ "$(matrix_reference_first sing-box xray-core=a ferrox=b xray-core-rust=c sing-box=d)" \
@@ -410,6 +418,12 @@ selftest_gaps() {
     || { echo "selftest: the xray-core v2ray HTTP client skip lost its reason" >&2; failed=1; }
   [[ "$(matrix_engine_skip_reason xray-core vmess-http-down-8 server)" == *"no v2ray HTTP server"* ]] \
     || { echo "selftest: the xray-core v2ray HTTP server skip lost its reason" >&2; failed=1; }
+  matrix_server_serves sing-box sstp-tls-raw-down-8 \
+    || { echo "selftest: sing-box stopped serving SSTP" >&2; failed=1; }
+  matrix_server_serves ferrox sstp-tls-raw-down-8 \
+    || { echo "selftest: ferrox stopped serving SSTP" >&2; failed=1; }
+  matrix_server_serves xray-core sstp-tls-raw-down-8 \
+    && { echo "selftest: xray-core was taken for an SSTP server" >&2; failed=1; }
   matrix_server_serves sshd ssh-raw-down-8 \
     || { echo "selftest: sshd stopped serving SSH" >&2; failed=1; }
   matrix_server_serves ferrox ssh-raw-down-8 \

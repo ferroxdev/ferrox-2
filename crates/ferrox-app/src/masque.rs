@@ -1270,7 +1270,9 @@ fn assemble(
             packets_rx,
             flow_rx,
             0,
+            wg_stack::TUNNEL_FRAGMENT,
             stack_routes,
+            None,
             None,
             None,
         );
@@ -3410,6 +3412,9 @@ pub(crate) fn serve_inbound(
             stack_stop,
             false,
             None,
+            false,
+            None,
+            None,
         );
     });
     let demux_config = Arc::new(Mutex::new(config));
@@ -3500,6 +3505,9 @@ fn serve_cleartext_inbound(
             None,
             stack_stop,
             false,
+            None,
+            false,
+            None,
             None,
         );
     });

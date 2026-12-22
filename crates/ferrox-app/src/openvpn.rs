@@ -1003,9 +1003,11 @@ fn run_client(
                 packets,
                 flows,
                 headroom,
+                stack_config.mtu,
                 stack_routes,
                 None,
                 thread_stack_wake,
+                None,
             );
         })
         .map_err(|error| format!("openvpn: cannot start the stack thread: {error}"))?;

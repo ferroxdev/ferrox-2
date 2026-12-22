@@ -370,6 +370,31 @@ def convert(document):
             "outbounds": [{"type": "direct", "tag": "direct"}],
             "route": {"final": tag},
         }
+    if protocol == "sstp":
+        server = _first(settings.get("servers"), "`servers`")
+        tls = _tls(stream)
+        if tls is None:
+            raise ValueError("the SSTP client requires TLS")
+        endpoint = {
+            "type": "sstp-client",
+            "tag": tag,
+            "server": server["address"],
+            "server_port": server["port"],
+            "username": server.get("username", settings.get("username", "")),
+            "password": server.get("password", settings.get("password", "")),
+            "tls": tls,
+        }
+        for field in ("identity", "mtu"):
+            value = server.get(field, settings.get(field))
+            if value is not None:
+                endpoint[field] = value
+        if settings.get("auth_methods"):
+            endpoint["auth_methods"] = settings["auth_methods"]
+        return {
+            "endpoints": [endpoint],
+            "outbounds": [{"type": "direct", "tag": "direct"}],
+            "route": {"final": tag},
+        }
     outbound = {"type": protocol, "tag": tag}
 
     if protocol == "vless":
@@ -498,6 +523,39 @@ def _certificate(settings):
     if "certificateFile" not in certificate or "keyFile" not in certificate:
         raise ValueError("`tlsSettings.certificates[0]` needs a file and a key")
     return certificate["certificateFile"], certificate["keyFile"]
+
+
+def _sstp_server(inbound):
+    settings = inbound.get("settings") or {}
+    users = settings.get("users")
+    if not isinstance(users, list) or not users:
+        raise ValueError("the SSTP server needs at least one user")
+    address = settings.get("address") or settings.get("addresses")
+    if not isinstance(address, list) or not address:
+        raise ValueError("the SSTP server needs an address pool")
+    tls = _server_tls(inbound.get("streamSettings") or {})
+    if tls is None:
+        raise ValueError("the SSTP server requires TLS")
+    endpoint = {
+        "type": "sstp-server",
+        "tag": inbound.get("tag", "sstp-in"),
+        "listen": inbound.get("listen", "127.0.0.1"),
+        "listen_port": inbound["port"],
+        "address": address,
+        "users": [
+            {
+                "username": user.get("username", ""),
+                "password": user.get("password", ""),
+            }
+            for user in users
+        ],
+        "tls": tls,
+    }
+    for field in ("mtu", "auth_methods"):
+        value = settings.get(field, inbound.get(field))
+        if value is not None:
+            endpoint[field] = value
+    return endpoint
 
 
 def _server_tls(stream):
@@ -815,6 +873,8 @@ def convert_server(document):
     for inbound in inbounds:
         if inbound.get("protocol") == "wireguard":
             converted.setdefault("endpoints", []).append(_wireguard_server(inbound))
+        elif inbound.get("protocol") == "sstp":
+            converted.setdefault("endpoints", []).append(_sstp_server(inbound))
         else:
             converted["inbounds"].append(_server_inbound(inbound))
     return converted

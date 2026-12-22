@@ -162,6 +162,19 @@ impl Wake {
     ) -> std::io::Result<Readiness> {
         wait_fd(fd, self, timeout)
     }
+
+    pub(crate) fn wait_connection(
+        &self,
+        io: &Connection,
+        timeout: Duration,
+    ) -> std::io::Result<Readiness> {
+        wait_ready(io, self, timeout)
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn wait(&self, timeout: Duration) -> std::io::Result<Readiness> {
+        wait_wake(self, timeout)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -266,6 +279,43 @@ fn wait_fd(fd: crate::proxy::WaitFd, wake: &Wake, timeout: Duration) -> std::io:
         wake.take();
         return Ok(Readiness::Wake);
     }
+    Ok(Readiness::Timeout)
+}
+
+#[cfg(windows)]
+fn wait_wake(wake: &Wake, timeout: Duration) -> std::io::Result<Readiness> {
+    use windows_sys::Win32::Networking::WinSock::{
+        POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLRDNORM, SOCKET, WSAGetLastError, WSAPOLLFD, WSAPoll,
+    };
+    let mut row = WSAPOLLFD {
+        fd: wake.pipe.key() as SOCKET,
+        events: POLLIN | POLLRDNORM,
+        revents: 0,
+    };
+    let millis = poll_millis(timeout);
+    // SAFETY: one live socket this wake holds; WSAPoll writes only `revents`.
+    let ready = unsafe { WSAPoll(std::ptr::from_mut(&mut row), 1, millis) };
+    if ready < 0 {
+        let error = std::io::Error::from_raw_os_error(unsafe { WSAGetLastError() });
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            return wait_wake(wake, timeout);
+        }
+        return Err(error);
+    }
+    if ready == 0 {
+        return Ok(Readiness::Timeout);
+    }
+    let readable = POLLIN | POLLRDNORM | POLLHUP | POLLERR | POLLNVAL;
+    if row.revents & readable != 0 {
+        wake.take();
+        return Ok(Readiness::Wake);
+    }
+    Ok(Readiness::Timeout)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn wait_wake(_wake: &Wake, timeout: Duration) -> std::io::Result<Readiness> {
+    std::thread::sleep(timeout);
     Ok(Readiness::Timeout)
 }
 

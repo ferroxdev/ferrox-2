@@ -986,7 +986,7 @@ fn build_chain(
 }
 
 /// One build per (material, alpn, `insecure`), kept for the life of the process: rustls resumes only under a pointer-equal certificate verifier, so a config rebuilt for each dial discards the ticket the last dial stored, and every flow after the first pays for a full handshake again. At the cap the least-recently-used entry goes, and a hit moves its entry to the back: clearing the whole cache would drop the stores holding every edge's ticket at once, which is the very loss this cache exists to prevent.
-fn client_config(cfg: &TlsConfig) -> Result<Arc<rustls::ClientConfig>, TlsError> {
+pub(crate) fn client_config(cfg: &TlsConfig) -> Result<Arc<rustls::ClientConfig>, TlsError> {
     let key = ConfigKey {
         material: MaterialKey::of(cfg),
         alpn: std::sync::Arc::clone(&cfg.alpn),
@@ -1743,6 +1743,15 @@ impl<S: Stream> RustlsServerProvider<S> {
         Self::accept_decided(cfg, io, shaped)
     }
 
+    pub(crate) fn accept_stock_config(
+        config: rustls::ServerConfig,
+        io: S,
+    ) -> Result<Self, TlsError> {
+        let conn =
+            Box::new(rustls::ServerConnection::new(Arc::new(config)).map_err(|e| map_error(&e))?);
+        Ok(Self::plain(ServerInner::Rustls { conn, io }))
+    }
+
     /// `shaped` is the caller's verdict, because a `ClientHello` peek is what tells a TLS 1.2 client
     /// from one that offers TLS 1.3 on a listener that also offers TLS 1.3.
     pub(crate) fn accept_decided(
@@ -2485,7 +2494,180 @@ fn ticket_identity(certs: &[super::CertEntry]) -> Vec<u8> {
     identity
 }
 
+#[derive(Debug)]
+struct ClientVerifier {
+    inner: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
+    cert_pins: Arc<[[u8; 32]]>,
+    spki_pins: Vec<[u8; 32]>,
+    accept_any: bool,
+    mandatory: bool,
+}
+
+impl rustls::server::danger::ClientCertVerifier for ClientVerifier {
+    fn offer_client_auth(&self) -> bool {
+        true
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        self.mandatory
+    }
+
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        match &self.inner {
+            Some(inner) => inner.root_hint_subjects(),
+            None => &[],
+        }
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        if let Some(inner) = &self.inner {
+            return inner.verify_client_cert(end_entity, intermediates, now);
+        }
+        let spki_pinned = !self.spki_pins.is_empty()
+            && crate::foxy::pin::digest(end_entity)
+                .is_some_and(|digest| self.spki_pins.contains(&digest));
+        if self.accept_any || certificate_pinned(&self.cert_pins, end_entity) || spki_pinned {
+            return Ok(rustls::server::danger::ClientCertVerified::assertion());
+        }
+        Err(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::ApplicationVerificationFailure,
+        ))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &provider().signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &provider().signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn webpki_client_verifier(
+    client_ca: &[Vec<u8>],
+    optional: bool,
+) -> Result<Arc<dyn rustls::server::danger::ClientCertVerifier>, TlsError> {
+    let mut roots = RootStore::empty();
+    for ca in client_ca {
+        roots
+            .add(rustls::pki_types::CertificateDer::from(ca.clone()))
+            .map_err(|e| TlsError::BadCertificate(format!("client CA: {e}")))?;
+    }
+    let builder =
+        rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider());
+    let builder = if optional {
+        builder.allow_unauthenticated()
+    } else {
+        builder
+    };
+    builder
+        .build()
+        .map_err(|e| TlsError::BadCertificate(format!("client verifier: {e}")))
+}
+
+fn client_verifier(
+    client_auth: &super::ServerClientAuth,
+) -> Result<Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>, TlsError> {
+    use super::ClientAuthMode as Mode;
+    let mandatory = client_auth.mode == Mode::RequireAndVerify
+        || client_auth.mode == Mode::RequireAnyClientCert;
+    match client_auth.mode {
+        Mode::NoClientCert => Ok(None),
+        Mode::RequestClientCert | Mode::RequireAnyClientCert => {
+            Ok(Some(Arc::new(ClientVerifier {
+                inner: None,
+                cert_pins: Arc::from(Vec::<[u8; 32]>::new()),
+                spki_pins: Vec::new(),
+                accept_any: true,
+                mandatory,
+            })))
+        }
+        Mode::VerifyIfGiven | Mode::RequireAndVerify => {
+            let has_ca = !client_auth.client_ca.is_empty();
+            let has_pins = !client_auth.cert_pins.is_empty() || !client_auth.spki_pins.is_empty();
+            if has_ca && has_pins {
+                return Err(TlsError::BadCertificate(
+                    "client CA and client certificate pins conflict".to_owned(),
+                ));
+            }
+            if !has_ca && !has_pins {
+                return Err(TlsError::BadCertificate(
+                    "client authentication needs a client CA or certificate pin".to_owned(),
+                ));
+            }
+            let inner = if has_ca {
+                Some(webpki_client_verifier(&client_auth.client_ca, !mandatory)?)
+            } else {
+                None
+            };
+            Ok(Some(Arc::new(ClientVerifier {
+                inner,
+                cert_pins: Arc::from(client_auth.cert_pins.as_slice()),
+                spki_pins: client_auth.spki_pins.clone(),
+                accept_any: false,
+                mandatory,
+            })))
+        }
+    }
+}
+
 pub(crate) fn server_config(cfg: super::TlsServerConfig) -> Result<rustls::ServerConfig, TlsError> {
+    server_config_with_client_ca(cfg, None)
+}
+
+pub(crate) fn server_config_with_client_ca(
+    cfg: super::TlsServerConfig,
+    client_ca: Option<&[Vec<u8>]>,
+) -> Result<rustls::ServerConfig, TlsError> {
+    let verifier = match client_ca {
+        Some(cas) => Some(webpki_client_verifier(cas, false)?),
+        None => None,
+    };
+    server_config_with_verifier(cfg, verifier)
+}
+
+pub(crate) fn server_config_with_client_auth(
+    cfg: super::TlsServerConfig,
+    client_auth: &super::ServerClientAuth,
+) -> Result<rustls::ServerConfig, TlsError> {
+    server_config_with_verifier(cfg, client_verifier(client_auth)?)
+}
+
+fn server_config_with_verifier(
+    cfg: super::TlsServerConfig,
+    verifier: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
+) -> Result<rustls::ServerConfig, TlsError> {
     let crypto_provider = provider();
     let mut ordered = (*crypto_provider).clone();
     if !cfg.cipher_suites.is_empty() {
@@ -2501,17 +2683,19 @@ pub(crate) fn server_config(cfg: super::TlsServerConfig) -> Result<rustls::Serve
         None => builder.with_safe_default_protocol_versions(),
     }
     .map_err(|e| TlsError::Other(format!("rustls protocol versions: {e}")))?;
+    let builder = match verifier {
+        Some(verifier) => builder.with_client_cert_verifier(verifier),
+        None => builder.with_no_client_auth(),
+    };
     let ticket_identity = ticket_identity(&cfg.certs);
     let mut config = if cfg.certs.len() == 1 && !cfg.reject_unknown_sni && cfg.issuer.is_none() {
         let entry = cfg.certs.into_iter().next().expect("one identity");
         let key = key_of(&entry);
         match entry.ocsp.and_then(|ocsp| ocsp.response) {
             Some(response) => builder
-                .with_no_client_auth()
                 .with_single_cert_with_ocsp(chain_of(entry.cert_chain), key, response)
                 .map_err(|e| TlsError::Other(format!("rustls server identity: {e}")))?,
             None => builder
-                .with_no_client_auth()
                 .with_single_cert(chain_of(entry.cert_chain), key)
                 .map_err(|e| TlsError::Other(format!("rustls server identity: {e}")))?,
         }
@@ -2532,15 +2716,13 @@ pub(crate) fn server_config(cfg: super::TlsServerConfig) -> Result<rustls::Serve
             key.ocsp = entry.ocsp.and_then(|ocsp| ocsp.response);
             identities.push((Arc::new(key), names));
         }
-        builder
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(IdentityResolver {
-                identities,
-                reject: cfg.reject_unknown_sni,
-                issuer: cfg.issuer.clone(),
-                issued: Mutex::new(std::collections::HashMap::new()),
-                provider: Arc::clone(&crypto_provider),
-            }))
+        builder.with_cert_resolver(Arc::new(IdentityResolver {
+            identities,
+            reject: cfg.reject_unknown_sni,
+            issuer: cfg.issuer.clone(),
+            issued: Mutex::new(std::collections::HashMap::new()),
+            provider: Arc::clone(&crypto_provider),
+        }))
     };
     config.alpn_protocols.clear();
     config.alpn_protocols.extend(cfg.alpn.iter().cloned());

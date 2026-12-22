@@ -1463,6 +1463,36 @@ fn serve_inbounds_counted(
                             inbounds += 1;
                         }
                     }
+                    "sstp" => {
+                        if refuse_source(route, inbound, label, "tunnel", prove) {
+                            if fallible {
+                                bind_failed();
+                                bind_failure = true;
+                                break;
+                            }
+                            continue;
+                        }
+                        let Some(out) = routed(inbound, false) else {
+                            if fallible {
+                                bind_failed();
+                                bind_failure = true;
+                                break;
+                            }
+                            continue;
+                        };
+                        if crate::sstp::serve_inbound(
+                            address,
+                            inbound,
+                            label,
+                            out,
+                            handler_stop.as_ref(),
+                        ) {
+                            inbounds += 1;
+                            if let Some(stop) = &handler_stop {
+                                handler_stops.push((Arc::clone(stop), address.clone()));
+                            }
+                        }
+                    }
                     "wireguard" => {
                         if refuse_source(route, inbound, label, "tunnel", prove) {
                             if fallible {
@@ -1929,7 +1959,42 @@ fn serve_addresses(inbound: &Json, protocol: &str) -> Option<Vec<String>> {
     if crate::tun::is_device(protocol) || protocol == "cloudflared" {
         return Some(vec![String::new()]);
     }
-    let addresses = inbound_addresses(inbound);
+    let mut addresses = inbound_addresses(inbound);
+    if protocol == "sstp" {
+        for address in &mut addresses {
+            if !address.starts_with("unix:")
+                && let Some((host, "0")) = address.rsplit_once(':')
+            {
+                let normalized = format!("{host}:{}", crate::sstp::DEFAULT_PORT);
+                *address = normalized;
+            }
+        }
+    }
+    if addresses.is_empty()
+        && protocol == "sstp"
+        && matches!(inbound.get("port"), None | Some(Json::Null))
+    {
+        let port = match inbound
+            .get("listen_port")
+            .or_else(|| inbound.get("listenPort"))
+        {
+            Some(value) => value
+                .as_port()
+                .or_else(|| value.as_str().and_then(|text| text.parse().ok()))?,
+            None => crate::sstp::DEFAULT_PORT,
+        };
+        let port = if port == 0 {
+            crate::sstp::DEFAULT_PORT
+        } else {
+            port
+        };
+        let host = inbound
+            .get("listen")
+            .and_then(Json::as_str)
+            .filter(|listen| !listen.is_empty())
+            .unwrap_or("0.0.0.0");
+        addresses.push(format!("{host}:{port}"));
+    }
     (!addresses.is_empty()).then_some(addresses)
 }
 
@@ -1937,7 +2002,7 @@ fn serve_addresses(inbound: &Json, protocol: &str) -> Option<Vec<String>> {
 fn inbound_sockets(inbound: &Json, protocol: &str) -> (bool, bool) {
     match protocol {
         "socks" | "http" | "mixed" | "anytls" | "shadowtls" | "snell" | "hc" | "blackhole"
-        | "redirect" => (true, false),
+        | "redirect" | "sstp" => (true, false),
         "naive" => crate::naive::inbound_sockets(inbound),
         "hysteria" | "tuic" | "wireguard" | "soar" | "dnstt" | "slipstream" => (false, true),
         "masque" => {
@@ -2065,11 +2130,11 @@ fn preflight_inbound(inbound: &Json, protocol: &str, addresses: &[String]) -> Re
             }
         }
     }
-    if protocol == "naive" {
-        crate::naive::validate_inbound(inbound)?;
-    }
-    if protocol == "cloudflared" {
-        crate::cloudflared::validate_inbound(inbound)?;
+    match protocol {
+        "naive" => crate::naive::validate_inbound(inbound)?,
+        "cloudflared" => crate::cloudflared::validate_inbound(inbound)?,
+        "sstp" => crate::sstp::validate_inbound(inbound)?,
+        _ => {}
     }
     let (tcp, udp) = inbound_sockets(inbound, protocol);
     // A transparent door binds its sockets with options plain `bind` cannot set.
@@ -2165,7 +2230,7 @@ fn refuse_inbound(protocol: &str, label: &str, inbound: &Json) {
 }
 
 /// Served inbounds; the `tun` device inbound opens a native interface and relays TCP flows.
-const SERVED_INBOUNDS: [&str; 25] = [
+const SERVED_INBOUNDS: [&str; 26] = [
     "vless",
     "trojan",
     "vmess",
@@ -2185,6 +2250,7 @@ const SERVED_INBOUNDS: [&str; 25] = [
     "soar",
     "dnstt",
     "slipstream",
+    "sstp",
     "dokodemo-door",
     "redirect",
     "tproxy",
@@ -3448,6 +3514,7 @@ fn udp_lane_supported(out: &Outbound) -> bool {
         | Outbound::OpenVpn(_)
         | Outbound::OpenConnect(_)
         | Outbound::Tailscale(_)
+        | Outbound::Sstp(_)
         | Outbound::Masque(_)
         | Outbound::Warp(_)
         | Outbound::Freedom(_)
@@ -4653,6 +4720,8 @@ pub(crate) enum Outbound {
     OpenConnect(Arc<crate::openconnect::OpenConnectOut>),
     /// The flow rides a `Tailscale` tailnet: `MagicDNS` names and peer dials through `tsnet`.
     Tailscale(Arc<crate::tailscale::TailscaleOut>),
+    /// The flow rides an SSTP tunnel.
+    Sstp(Arc<crate::sstp::SstpOut>),
     /// The flow rides a MASQUE CONNECT-IP tunnel: one HTTP/3 conversation carries
     /// every destination as inner IP packets over QUIC datagrams.
     Masque(Arc<crate::masque::MasqueOut>),
@@ -4725,6 +4794,7 @@ impl Outbound {
             | Self::OpenVpn(_)
             | Self::OpenConnect(_)
             | Self::Tailscale(_)
+            | Self::Sstp(_)
             | Self::Api(_) => None,
         }
     }
@@ -6807,6 +6877,7 @@ fn chain_hop_can_dial_through(out: &Outbound) -> bool {
         | Outbound::OpenVpn(_)
         | Outbound::OpenConnect(_)
         | Outbound::Tailscale(_)
+        | Outbound::Sstp(_)
         | Outbound::Warp(_)
         | Outbound::Soar(_)
         | Outbound::Dnstt(_)
@@ -38206,6 +38277,10 @@ fn serve_connect_at(
         tailscale.serve_tcp(client, asked, prefix);
         return;
     }
+    if let Outbound::Sstp(sstp) = out {
+        sstp.serve_tcp(client, asked, prefix);
+        return;
+    }
     if let Outbound::Masque(masque) = out {
         masque.serve_tcp(client, asked, prefix, None);
         return;
@@ -38946,6 +39021,7 @@ fn dial_socks_outbound(
         | Outbound::OpenVpn(_)
         | Outbound::OpenConnect(_)
         | Outbound::Tailscale(_)
+        | Outbound::Sstp(_)
         | Outbound::Masque(_)
         | Outbound::Warp(_)
         | Outbound::Metrics { .. }
@@ -41048,6 +41124,7 @@ fn serve_udp_lane_with(
             openconnect.serve_udp(relay, associate, peer, stop);
         }
         Outbound::Tailscale(tailscale) => tailscale.serve_udp(relay, associate, peer, stop),
+        Outbound::Sstp(sstp) => sstp.serve_udp(relay, associate, peer, stop),
         Outbound::Masque(masque) => masque.serve_udp(relay, associate, peer, stop),
         Outbound::Warp(warp) => warp.serve_udp(relay, associate, peer, stop),
         Outbound::Freedom(out) => {
@@ -53117,6 +53194,7 @@ fn canonical_protocol(protocol: &str) -> &str {
         "tunnel" => "dokodemo-door",
         "utun" | "wintun" | "tun2socks" => "tun",
         "tsnet" => "tailscale",
+        "sstp-client" | "sstp-server" => "sstp",
         other => other,
     }
 }
@@ -53621,6 +53699,7 @@ fn outbound_refusal(outbound: &Json, protocol: &str) -> Option<String> {
         "openvpn" => crate::openvpn::refusal(settings),
         "openconnect" => crate::openconnect::refusal(settings),
         "tailscale" => crate::tailscale::refusal(outbound),
+        "sstp" => crate::sstp::refusal(outbound),
         "dokodemo-door" => Some("the `dokodemo-door` outbound is not carried".to_owned()),
         _ => Some(format!("unknown outbound protocol: {protocol}")),
     }
@@ -53786,6 +53865,21 @@ fn find_outbound_with(root: &Json, test: bool) -> Result<Option<Outbound>, Strin
     }
     if let Some(tailscale) = find_tailscale_outbound(root, test)? {
         return Ok(Some(Outbound::Tailscale(tailscale)));
+    }
+    if let Some(outbound) = root
+        .get("outbounds")
+        .and_then(Json::as_arr)
+        .and_then(|outbounds| outbounds.first())
+        && canonical_protocol(
+            outbound
+                .get("protocol")
+                .and_then(Json::as_str)
+                .unwrap_or(""),
+        ) == "sstp"
+    {
+        let sstp = crate::sstp::SstpOut::new(outbound)
+            .map_err(|reason| format!("sstp outbound: {reason}"))?;
+        return Ok(Some(Outbound::Sstp(Arc::new(sstp))));
     }
     if let Some(wireguard) = find_wireguard_outbound(root)? {
         return Ok(Some(Outbound::WireGuard(Arc::new(wireguard))));
