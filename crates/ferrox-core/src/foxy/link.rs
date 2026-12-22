@@ -271,8 +271,8 @@ fn needs_percent_decode_long(bytes: &[u8]) -> bool {
 }
 
 fn percent_decode_escaped_into<const N: usize>(bytes: &[u8], out: &mut InlineString<N>) {
-    if bytes.len() <= 64 {
-        let mut buf = [MaybeUninit::<u8>::uninit(); 64];
+    if bytes.len() <= 128 {
+        let mut buf = [MaybeUninit::<u8>::uninit(); 128];
         let base = buf.as_mut_ptr().cast::<u8>();
         let mut len = 0;
         let mut at = 0;
@@ -287,7 +287,7 @@ fn percent_decode_escaped_into<const N: usize>(bytes: &[u8], out: &mut InlineStr
                 if raw == b'+' { b' ' } else { raw }
             };
             high |= byte;
-            // SAFETY: every output consumes at least one input, so len < bytes.len() <= 64.
+            // SAFETY: every output consumes at least one input, so len < bytes.len() <= 128.
             unsafe { base.add(len).write(byte) };
             len += 1;
         }

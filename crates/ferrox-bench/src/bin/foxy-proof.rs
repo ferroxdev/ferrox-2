@@ -8,6 +8,7 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use ferrox_core::alloc_count::{Counting, Counts, measure};
+use ferrox_core::b64;
 use ferrox_core::foxy::{
     Candidate, Health, Pass, Verdict, account, catalog, connectip, hpack, link, masque, pin,
 };
@@ -741,6 +742,26 @@ fn link_parse_long_case() -> Bench {
     )
 }
 
+fn link_parse_long_escapes_case() -> Bench {
+    let value = "%61".repeat(22);
+    let link = format!("foxy://edge.example/path?key={value}");
+    stateless(
+        100_000,
+        || link::FoxyLink::parse(&link).expect("valid foxy link"),
+        |parsed| debug_checksum(&parsed),
+    )
+}
+
+fn link_parse_long_escapes_overflow_case() -> Bench {
+    let value = format!("{}%61%61%61%61%61%61%61%61%61%61%61", "b".repeat(54));
+    let link = format!("foxy://edge.example/path?key={value}");
+    stateless(
+        100_000,
+        || link::FoxyLink::parse(&link).expect("valid foxy link"),
+        |parsed| debug_checksum(&parsed),
+    )
+}
+
 fn link_parse_authority_only_case() -> Bench {
     let link = "foxy://edge.example?";
     stateless(
@@ -938,6 +959,20 @@ fn signed_header_long_case() -> Bench {
         50_000,
         || signed.header("token-id-0123456789abcdef0123456789", &key),
         |text| bytes_checksum(text.as_bytes()),
+    )
+}
+
+fn jwt_expiry_case() -> Bench {
+    let mut payload = String::from("{\"exp\":1893456000,\"sub\":\"proof");
+    while (payload.len() + 2) % 3 != 0 {
+        payload.push('x');
+    }
+    payload.push_str("\"}");
+    let token = format!("header.{}.signature", b64::encode(payload.as_bytes()));
+    stateless(
+        50_000,
+        || account::jwt_expiry(&token),
+        |value: Option<u64>| value.unwrap_or(u64::MAX),
     )
 }
 
@@ -1294,6 +1329,16 @@ fn main() {
             100_000,
             link_parse_fragment_escapes_case(),
         ),
+        "link_parse_long_escapes" => (
+            "link_parse_long_escapes",
+            100_000,
+            link_parse_long_escapes_case(),
+        ),
+        "link_parse_long_escapes_overflow" => (
+            "link_parse_long_escapes_overflow",
+            100_000,
+            link_parse_long_escapes_overflow_case(),
+        ),
         "code_body" => ("code_body", 100_000, code_body_case()),
         "body_escape" => ("body_escape", 100_000, body_escape_case()),
         "body_unicode" => ("body_unicode", 100_000, body_unicode_case()),
@@ -1332,6 +1377,7 @@ fn main() {
         ),
         "signed_header_short" => ("signed_header_short", 100_000, signed_header_short_case()),
         "signed_header_long" => ("signed_header_long", 50_000, signed_header_long_case()),
+        "jwt_expiry" => ("jwt_expiry", 50_000, jwt_expiry_case()),
         "connect_ip_h2" => ("connect_ip_h2", 50_000, connect_ip_h2()),
         "connect_ip_qpack" => ("connect_ip_qpack", 50_000, connect_ip_qpack()),
         "connect_ip_qpack_named" => ("connect_ip_qpack_named", 20_000, connect_ip_qpack_named()),

@@ -492,7 +492,12 @@ impl Signed<'_> {
         let mut encoded = [0u8; 44];
         let hash = hawk_payload_hash_into(self.body, &mut encoded);
         let key = hmac::Key::new(hmac::HMAC_SHA256, mac_key);
-        let mac = b64::encode(self.hawk_mac(hash, &key).as_ref());
+        let tag = self.hawk_mac(hash, &key);
+        let tag_bytes: &[u8] = tag.as_ref();
+        let mut mac_buf = [0u8; 44];
+        let mac_len =
+            b64::encode_parts_into(&[tag_bytes], &mut mac_buf).expect("HMAC fits in 44 bytes");
+        let mac = std::str::from_utf8(&mac_buf[..mac_len]).expect("base64 output is ASCII");
         let mut header = String::with_capacity(
             "Hawk id=\"\", ts=\"\", nonce=\"\", mac=\"\"".len()
                 + token_id.len()
@@ -512,7 +517,7 @@ impl Signed<'_> {
         header.push_str("\", nonce=\"");
         header.push_str(self.nonce);
         header.push_str("\", mac=\"");
-        header.push_str(&mac);
+        header.push_str(mac);
         header.push('"');
         if !hash.is_empty() {
             header.push_str(", hash=\"");
@@ -1211,8 +1216,16 @@ mod escape_cost {
 #[must_use]
 pub fn jwt_expiry(token: &str) -> Option<u64> {
     let payload = token.split('.').nth(1)?;
-    let raw = b64::decode(payload.as_bytes())?;
-    let json = std::str::from_utf8(&raw).ok()?;
+    let mut stack = [0u8; 512];
+    let owned: Vec<u8>;
+    let raw = match b64::decode_canonical_into(payload.as_bytes(), &mut stack) {
+        Some(raw) => raw,
+        None => {
+            owned = b64::decode(payload.as_bytes())?;
+            owned.as_slice()
+        }
+    };
+    let json = std::str::from_utf8(raw).ok()?;
     top_level_exp(json.as_bytes())
 }
 

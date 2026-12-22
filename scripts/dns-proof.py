@@ -17,6 +17,7 @@ SCENARIOS = (
     "reachable_unrelated32",
     "reachable_a_only64",
     "reachable_cname_plus_a64",
+    "reachable_cname_self_loop",
     "build_query_edns_v4",
     "build_query_edns_v6_padding",
     "build_query_edns_padding",
@@ -30,7 +31,13 @@ SCENARIOS = (
     "build_query_edns_long_name_v6",
 )
 
-PROVEN = set()
+PROVEN = {
+    "reachable_a_only64",
+    "reachable_unrelated8",
+    "reachable_unrelated16",
+    "reachable_unrelated32",
+    "reachable_cname_self_loop",
+}
 
 SPEED_ONLY = set()
 

@@ -1,6 +1,8 @@
 use std::fmt;
 use std::io::{self, Read};
 
+use smallvec::SmallVec;
+
 pub const DATA_STREAM_SIGNATURE: [u8; 6] = [0x0A, 0x36, 0xCD, 0x12, 0xA1, 0x3E];
 pub const RPC_STREAM_SIGNATURE: [u8; 6] = [0x52, 0xBB, 0x82, 0x5C, 0xDB, 0x65];
 pub const PROTOCOL_VERSION: [u8; 2] = *b"01";
@@ -145,7 +147,22 @@ pub fn read_stream_signature<R: Read>(reader: &mut R) -> io::Result<StreamType> 
 }
 
 pub fn encode_connect_request(request: &ConnectRequest) -> Vec<u8> {
-    let mut builder = Builder::new();
+    let mut body_words = 3usize;
+    if !request.dest.is_empty() {
+        body_words += text_words(&request.dest);
+    }
+    if !request.metadata.is_empty() {
+        body_words += 1 + request.metadata.len() * 2;
+        for metadata in &request.metadata {
+            if !metadata.key.is_empty() {
+                body_words += text_words(&metadata.key);
+            }
+            if !metadata.val.is_empty() {
+                body_words += text_words(&metadata.val);
+            }
+        }
+    }
+    let mut builder = Builder::new_stream(body_words);
     let root = builder.alloc_struct(1, 2);
     builder.set_root_pointer(root);
     builder.set_u16(root.data, 0, request.connection_type);
@@ -172,7 +189,22 @@ pub fn encode_connect_request(request: &ConnectRequest) -> Vec<u8> {
 }
 
 pub fn encode_connect_response(response: &ConnectResponse) -> Vec<u8> {
-    let mut builder = Builder::new();
+    let mut body_words = 2usize;
+    if !response.error.is_empty() {
+        body_words += text_words(&response.error);
+    }
+    if !response.metadata.is_empty() {
+        body_words += 1 + response.metadata.len() * 2;
+        for metadata in &response.metadata {
+            if !metadata.key.is_empty() {
+                body_words += text_words(&metadata.key);
+            }
+            if !metadata.val.is_empty() {
+                body_words += text_words(&metadata.val);
+            }
+        }
+    }
+    let mut builder = Builder::new_stream(body_words);
     let root = builder.alloc_struct(0, 2);
     builder.set_root_pointer(root);
     if !response.error.is_empty() {
@@ -202,23 +234,19 @@ pub fn decode_connect_request(stream: &[u8]) -> Result<ConnectRequest, Error> {
     {
         return Err(Error::BadMessage);
     }
-    decode_connect_request_message(&CapnpMessage::parse(&stream[8..])?)
+    decode_connect_request_segment(parse_segment0(&stream[8..])?)
 }
 
 fn decode_connect_request_message(message: &CapnpMessage) -> Result<ConnectRequest, Error> {
-    let view = MessageView::new(message.segment0()?);
+    decode_connect_request_segment(message.segment0()?)
+}
+
+fn decode_connect_request_segment(segment0: &[u8]) -> Result<ConnectRequest, Error> {
+    let view = MessageView::new(segment0);
     let root = view.root_struct()?;
     let connection_type = view.u16_at(root.data, 0)?;
     let dest = view.read_text(root.ptr(0))?.unwrap_or_default();
-    let mut metadata = Vec::new();
-    if let Some(list) = view.read_composite(root.ptr(1))? {
-        for index in 0..list.count {
-            let elem = list.elem(index);
-            let key = view.read_text(elem.ptr(0))?.unwrap_or_default();
-            let val = view.read_text(elem.ptr(1))?.unwrap_or_default();
-            metadata.push(Metadata { key, val });
-        }
-    }
+    let metadata = read_metadata(&view, root.ptr(1))?;
     Ok(ConnectRequest {
         dest,
         connection_type,
@@ -226,24 +254,29 @@ fn decode_connect_request_message(message: &CapnpMessage) -> Result<ConnectReque
     })
 }
 
+fn read_metadata(view: &MessageView<'_>, ptr_word: usize) -> Result<Vec<Metadata>, Error> {
+    let Some(list) = view.read_composite(ptr_word)? else {
+        return Ok(Vec::new());
+    };
+    let mut metadata = Vec::with_capacity(list.count.min(64));
+    for index in 0..list.count {
+        let elem = list.elem(index);
+        let key = view.read_text(elem.ptr(0))?.unwrap_or_default();
+        let val = view.read_text(elem.ptr(1))?.unwrap_or_default();
+        metadata.push(Metadata { key, val });
+    }
+    Ok(metadata)
+}
+
 pub fn decode_connect_response(stream: &[u8]) -> Result<ConnectResponse, Error> {
     if stream.len() < 16 || stream[..6] != DATA_STREAM_SIGNATURE || stream[6..8] != PROTOCOL_VERSION
     {
         return Err(Error::BadMessage);
     }
-    let message = CapnpMessage::parse(&stream[8..])?;
-    let view = MessageView::new(message.segment0()?);
+    let view = MessageView::new(parse_segment0(&stream[8..])?);
     let root = view.root_struct()?;
     let error = view.read_text(root.ptr(0))?.unwrap_or_default();
-    let mut metadata = Vec::new();
-    if let Some(list) = view.read_composite(root.ptr(1))? {
-        for index in 0..list.count {
-            let elem = list.elem(index);
-            let key = view.read_text(elem.ptr(0))?.unwrap_or_default();
-            let val = view.read_text(elem.ptr(1))?.unwrap_or_default();
-            metadata.push(Metadata { key, val });
-        }
-    }
+    let metadata = read_metadata(&view, root.ptr(1))?;
     Ok(ConnectResponse { error, metadata })
 }
 
@@ -321,31 +354,58 @@ pub struct ConnectionError {
 
 #[derive(Debug, Clone)]
 pub struct CapnpMessage {
-    segments: Vec<Vec<u8>>,
+    segments: SmallVec<[Vec<u8>; 1]>,
+}
+
+fn capnp_header(data: &[u8]) -> Result<(usize, usize), Error> {
+    if data.len() < 4 {
+        return Err(Error::Short);
+    }
+    let count = u32::from_le_bytes(data[..4].try_into().unwrap()) as usize + 1;
+    if count == 0 || count > 64 {
+        return Err(Error::BadMessage);
+    }
+    let header_len = 4 + count * 4;
+    let padded_header = (header_len + 7) & !7;
+    if data.len() < padded_header {
+        return Err(Error::Short);
+    }
+    Ok((count, padded_header))
+}
+
+fn parse_segment0(data: &[u8]) -> Result<&[u8], Error> {
+    let (count, padded_header) = capnp_header(data)?;
+    let mut first_bytes = 0usize;
+    let mut total = padded_header;
+    for index in 0..count {
+        let at = 4 + index * 4;
+        let words = u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+        let bytes = words.checked_mul(8).ok_or(Error::BadMessage)?;
+        if index == 0 {
+            first_bytes = bytes;
+        }
+        total = total.checked_add(bytes).ok_or(Error::BadMessage)?;
+    }
+    if data.len() < total {
+        return Err(Error::Short);
+    }
+    if total > MAX_CAPNP_MESSAGE_BYTES {
+        return Err(Error::BadMessage);
+    }
+    Ok(&data[padded_header..padded_header + first_bytes])
 }
 
 impl CapnpMessage {
     pub fn parse(data: &[u8]) -> Result<Self, Error> {
-        if data.len() < 4 {
-            return Err(Error::Short);
-        }
-        let count = u32::from_le_bytes(data[..4].try_into().unwrap()) as usize + 1;
-        if count == 0 || count > 64 {
-            return Err(Error::BadMessage);
-        }
-        let header_len = 4 + count * 4;
-        let padded_header = (header_len + 7) & !7;
-        if data.len() < padded_header {
-            return Err(Error::Short);
-        }
-        let mut sizes = Vec::with_capacity(count);
+        let (count, padded_header) = capnp_header(data)?;
+        let mut sizes = [0usize; 64];
         let mut total = padded_header;
         for index in 0..count {
             let at = 4 + index * 4;
             let words = u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize;
             let bytes = words.checked_mul(8).ok_or(Error::BadMessage)?;
             total = total.checked_add(bytes).ok_or(Error::BadMessage)?;
-            sizes.push(bytes);
+            sizes[index] = bytes;
         }
         if data.len() < total {
             return Err(Error::Short);
@@ -353,9 +413,9 @@ impl CapnpMessage {
         if total > MAX_CAPNP_MESSAGE_BYTES {
             return Err(Error::BadMessage);
         }
-        let mut segments = Vec::with_capacity(count);
+        let mut segments: SmallVec<[Vec<u8>; 1]> = SmallVec::with_capacity(count);
         let mut at = padded_header;
-        for bytes in sizes {
+        for &bytes in &sizes[..count] {
             segments.push(data[at..at + bytes].to_vec());
             at += bytes;
         }
@@ -369,21 +429,21 @@ impl CapnpMessage {
         if count == 0 || count > 64 {
             return Err(Error::BadMessage.into());
         }
-        let mut sizes_raw = vec![0u8; count * 4];
-        reader.read_exact(&mut sizes_raw)?;
+        let mut sizes_raw = [0u8; 256];
+        reader.read_exact(&mut sizes_raw[..count * 4])?;
         let header_len = 4 + count * 4;
         let pad = (8 - (header_len & 7)) & 7;
         if pad > 0 {
             let mut padding = [0u8; 4];
             reader.read_exact(&mut padding[..pad])?;
         }
-        let mut sizes = Vec::with_capacity(count);
+        let mut sizes = [0usize; 64];
         let mut total = 0usize;
-        for chunk in sizes_raw.as_chunks::<4>().0 {
+        for (index, chunk) in sizes_raw[..count * 4].as_chunks::<4>().0.iter().enumerate() {
             let words = u32::from_le_bytes(*chunk) as usize;
             let bytes = words.checked_mul(8).ok_or(Error::BadMessage)?;
             total = total.checked_add(bytes).ok_or(Error::BadMessage)?;
-            sizes.push(bytes);
+            sizes[index] = bytes;
         }
         let message_bytes = total
             .checked_add(header_len)
@@ -392,8 +452,8 @@ impl CapnpMessage {
         if message_bytes > MAX_CAPNP_MESSAGE_BYTES {
             return Err(Error::BadMessage.into());
         }
-        let mut segments = Vec::with_capacity(count);
-        for bytes in sizes {
+        let mut segments: SmallVec<[Vec<u8>; 1]> = SmallVec::with_capacity(count);
+        for &bytes in &sizes[..count] {
             let mut segment = vec![0u8; bytes];
             reader.read_exact(&mut segment)?;
             segments.push(segment);
@@ -402,9 +462,9 @@ impl CapnpMessage {
     }
 
     pub fn from_single_segment(segment: Vec<u8>) -> Self {
-        Self {
-            segments: vec![segment],
-        }
+        let mut segments: SmallVec<[Vec<u8>; 1]> = SmallVec::new();
+        segments.push(segment);
+        Self { segments }
     }
 
     pub fn segment0(&self) -> Result<&[u8], Error> {
@@ -420,7 +480,7 @@ pub fn read_capnp_message<R: Read>(reader: &mut R) -> io::Result<CapnpMessage> {
 }
 
 pub fn encode_bootstrap_return(question_id: u32) -> Vec<u8> {
-    let mut builder = Builder::new();
+    let mut builder = Builder::new_message(9);
     let root = builder.alloc_struct(1, 1);
     builder.set_root_pointer(root);
     builder.set_u16(root.data, 0, 3);
@@ -450,7 +510,7 @@ pub fn decode_bootstrap_question_id(message: &CapnpMessage) -> Result<Option<u32
 }
 
 pub fn encode_bootstrap(question_id: u32) -> Vec<u8> {
-    let mut builder = Builder::new();
+    let mut builder = Builder::new_message(4);
     let root = builder.alloc_struct(1, 1);
     builder.set_root_pointer(root);
     builder.set_u16(root.data, 0, 8);
@@ -465,7 +525,28 @@ pub fn encode_register_call(
     request: &RegistrationRequest,
     target: CallTarget,
 ) -> Vec<u8> {
-    let mut builder = Builder::new();
+    let target_words = match target {
+        CallTarget::PromisedAnswer(_) => 3,
+        CallTarget::ImportedCap(_) => 0,
+    };
+    let mut body_words = 30
+        + target_words
+        + text_words(&request.auth.account_tag)
+        + data_words(&request.auth.tunnel_secret)
+        + request.options.client.features.len()
+        + request
+            .options
+            .client
+            .features
+            .iter()
+            .map(|feature| text_words(feature))
+            .sum::<usize>()
+        + text_words(&request.options.client.version)
+        + text_words(&request.options.client.arch);
+    if !request.options.origin_local_ip.is_empty() {
+        body_words += data_words(&request.options.origin_local_ip);
+    }
+    let mut builder = Builder::new_message(body_words);
     let root = builder.alloc_struct(1, 1);
     builder.set_root_pointer(root);
     builder.set_u16(root.data, 0, 2);
@@ -532,7 +613,11 @@ pub fn encode_register_call(
 }
 
 pub fn encode_unregister_call(question_id: u32, target: CallTarget) -> Vec<u8> {
-    let mut builder = Builder::new();
+    let target_words = match target {
+        CallTarget::PromisedAnswer(_) => 3,
+        CallTarget::ImportedCap(_) => 0,
+    };
+    let mut builder = Builder::new_message(13 + target_words);
     let root = builder.alloc_struct(1, 1);
     builder.set_root_pointer(root);
     builder.set_u16(root.data, 0, 2);
@@ -570,7 +655,11 @@ pub fn encode_unregister_udp_session_call(
     message: &str,
     target: CallTarget,
 ) -> Vec<u8> {
-    let mut builder = Builder::new();
+    let target_words = match target {
+        CallTarget::PromisedAnswer(_) => 3,
+        CallTarget::ImportedCap(_) => 0,
+    };
+    let mut builder = Builder::new_message(17 + target_words + text_words(message));
     let root = builder.alloc_struct(1, 1);
     builder.set_root_pointer(root);
     builder.set_u16(root.data, 0, 2);
@@ -609,7 +698,7 @@ pub fn encode_unregister_udp_session_call(
 }
 
 pub fn encode_finish(question_id: u32, release_result_caps: bool) -> Vec<u8> {
-    let mut builder = Builder::new();
+    let mut builder = Builder::new_message(3);
     let root = builder.alloc_struct(1, 1);
     builder.set_root_pointer(root);
     builder.set_u16(root.data, 0, 4);
@@ -621,7 +710,7 @@ pub fn encode_finish(question_id: u32, release_result_caps: bool) -> Vec<u8> {
 }
 
 pub fn encode_abort(reason: &str) -> Vec<u8> {
-    let mut builder = Builder::new();
+    let mut builder = Builder::new_message(4 + text_words(reason));
     let root = builder.alloc_struct(1, 1);
     builder.set_root_pointer(root);
     builder.set_u16(root.data, 0, 1);
@@ -633,7 +722,7 @@ pub fn encode_abort(reason: &str) -> Vec<u8> {
 }
 
 pub fn encode_release(id: u32, reference_count: u32) -> Vec<u8> {
-    let mut builder = Builder::new();
+    let mut builder = Builder::new_message(3);
     let root = builder.alloc_struct(1, 1);
     builder.set_root_pointer(root);
     builder.set_u16(root.data, 0, 6);
@@ -816,7 +905,13 @@ pub fn decode_session_manager_call(
 }
 
 pub fn encode_register_udp_session_return(answer_id: u32, error: &str) -> Vec<u8> {
-    let mut builder = Builder::new();
+    let mut builder = Builder::new_message(
+        10 + if error.is_empty() {
+            0
+        } else {
+            text_words(error)
+        },
+    );
     let root = builder.alloc_struct(1, 1);
     builder.set_root_pointer(root);
     builder.set_u16(root.data, 0, 3);
@@ -840,7 +935,7 @@ pub fn encode_register_udp_session_return(answer_id: u32, error: &str) -> Vec<u8
 }
 
 pub fn encode_void_return(answer_id: u32) -> Vec<u8> {
-    let mut builder = Builder::new();
+    let mut builder = Builder::new_message(7);
     let root = builder.alloc_struct(1, 1);
     builder.set_root_pointer(root);
     builder.set_u16(root.data, 0, 3);
@@ -862,7 +957,13 @@ pub fn encode_update_configuration_return(
     latest_applied_version: i32,
     error: &str,
 ) -> Vec<u8> {
-    let mut builder = Builder::new();
+    let mut builder = Builder::new_message(
+        9 + if error.is_empty() {
+            0
+        } else {
+            text_words(error)
+        },
+    );
     let root = builder.alloc_struct(1, 1);
     builder.set_root_pointer(root);
     builder.set_u16(root.data, 0, 3);
@@ -994,8 +1095,17 @@ pub fn encode_datagram_v3_response(code: u8, request_id: &[u8; 16], message: &st
     out
 }
 
+fn text_words(text: &str) -> usize {
+    (text.len() + 1).div_ceil(8)
+}
+
+fn data_words(bytes: &[u8]) -> usize {
+    bytes.len().div_ceil(8)
+}
+
 struct Builder {
     buf: Vec<u8>,
+    prefix_words: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1093,8 +1203,19 @@ impl From<ListRef> for PointerRef {
 }
 
 impl Builder {
-    fn new() -> Self {
-        Self { buf: vec![0u8; 8] }
+    fn new_message(body_words: usize) -> Self {
+        Self::new(1, body_words)
+    }
+
+    fn new_stream(body_words: usize) -> Self {
+        Self::new(2, body_words)
+    }
+
+    fn new(prefix_words: usize, body_words: usize) -> Self {
+        let total_words = prefix_words + 1 + body_words;
+        let mut buf = Vec::with_capacity(total_words * 8);
+        buf.resize((prefix_words + 1) * 8, 0);
+        Self { buf, prefix_words }
     }
 
     fn words(&self) -> usize {
@@ -1145,9 +1266,19 @@ impl Builder {
     }
 
     fn alloc_text(&mut self, text: &str) -> PointerRef {
-        let mut bytes = text.as_bytes().to_vec();
-        bytes.push(0);
-        self.alloc_byte_list(&bytes)
+        let bytes = text.as_bytes();
+        let count = bytes.len() + 1;
+        let start = self.alloc_words(count.div_ceil(8));
+        let at = start * 8;
+        self.buf[at..at + bytes.len()].copy_from_slice(bytes);
+        PointerRef {
+            kind: PointerKindInternal::List,
+            start,
+            data: 0,
+            ptrs: 0,
+            len: count,
+            elem: 2,
+        }
     }
 
     fn alloc_data(&mut self, data: &[u8]) -> PointerRef {
@@ -1157,9 +1288,8 @@ impl Builder {
     fn alloc_byte_list(&mut self, bytes: &[u8]) -> PointerRef {
         let count = bytes.len();
         let start = self.alloc_words(count.div_ceil(8));
-        for (index, byte) in bytes.iter().enumerate() {
-            self.buf[start * 8 + index] = *byte;
-        }
+        let at = start * 8;
+        self.buf[at..at + count].copy_from_slice(bytes);
         PointerRef {
             kind: PointerKindInternal::List,
             start,
@@ -1175,11 +1305,13 @@ impl Builder {
     }
 
     fn set_root_pointer(&mut self, target: StructRef) {
-        let off = i64::try_from(target.start).expect("a message word fits an offset") - 1;
-        let ptr = (((off as u64) & 0x3fff_ffff) << 2)
+        let ptr_word = self.prefix_words;
+        let ptr = i64::try_from(ptr_word).expect("a message word fits an offset") + 1;
+        let off = i64::try_from(target.start).expect("a message word fits an offset") - ptr;
+        let raw = (((off as u64) & 0x3fff_ffff) << 2)
             | ((target.data_words as u64) << 32)
             | ((target.ptrs as u64) << 48);
-        self.set_word_raw(0, 0, ptr);
+        self.set_word_raw(ptr_word, 0, raw);
     }
 
     fn set_pointer<P: Into<PointerRef>>(&mut self, ptr_word: usize, target: P) {
@@ -1234,22 +1366,19 @@ impl Builder {
         self.buf[at] |= 1 << (bit % 8);
     }
 
-    fn finish_message(self) -> Vec<u8> {
-        let words = self.buf.len() / 8;
-        let mut out = Vec::with_capacity(self.buf.len() + 8);
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&(words as u32).to_le_bytes());
-        out.extend_from_slice(&self.buf);
-        out
+    fn finish_message(mut self) -> Vec<u8> {
+        debug_assert_eq!(self.buf.len(), self.buf.capacity());
+        let segment_words = self.words() - self.prefix_words;
+        let header = (segment_words as u64) << 32;
+        self.set_word_raw(self.prefix_words - 1, 0, header);
+        self.buf
     }
 
-    fn finish_stream(self, signature: [u8; 6]) -> Vec<u8> {
-        let message = self.finish_message();
-        let mut out = Vec::with_capacity(8 + message.len());
-        out.extend_from_slice(&signature);
-        out.extend_from_slice(&PROTOCOL_VERSION);
-        out.extend_from_slice(&message);
-        out
+    fn finish_stream(mut self, signature: [u8; 6]) -> Vec<u8> {
+        debug_assert_eq!(self.prefix_words, 2);
+        self.buf[..6].copy_from_slice(&signature);
+        self.buf[6..8].copy_from_slice(&PROTOCOL_VERSION);
+        self.finish_message()
     }
 }
 
@@ -1519,7 +1648,7 @@ mod tests {
     use super::*;
 
     fn encode_register_call() -> Vec<u8> {
-        let mut builder = Builder::new();
+        let mut builder = Builder::new_message(18);
         let root = builder.alloc_struct(1, 1);
         builder.set_root_pointer(root);
         builder.set_u16(root.data, 0, 2);

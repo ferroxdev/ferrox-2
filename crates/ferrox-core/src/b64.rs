@@ -783,6 +783,71 @@ pub fn decode(text: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Decodes canonical alphabet text with no whitespace or padding into a caller buffer.
+pub(crate) fn decode_canonical_into<'a>(text: &[u8], out: &'a mut [u8]) -> Option<&'a [u8]> {
+    if text.is_empty() {
+        return None;
+    }
+    let needed = text
+        .len()
+        .checked_div(4)
+        .and_then(|blocks| blocks.checked_mul(3))
+        .and_then(|bytes| bytes.checked_add(2))?;
+    if out.len() < needed {
+        return None;
+    }
+    let mut at = 0usize;
+    let mut out_at = 0usize;
+    let (pairs, _) = text.as_chunks::<8>();
+    for pair in pairs {
+        let t0 = u32::from(DIGITS[usize::from(pair[0])]);
+        let t1 = u32::from(DIGITS[usize::from(pair[1])]);
+        let t2 = u32::from(DIGITS[usize::from(pair[2])]);
+        let t3 = u32::from(DIGITS[usize::from(pair[3])]);
+        let t4 = u32::from(DIGITS[usize::from(pair[4])]);
+        let t5 = u32::from(DIGITS[usize::from(pair[5])]);
+        let t6 = u32::from(DIGITS[usize::from(pair[6])]);
+        let t7 = u32::from(DIGITS[usize::from(pair[7])]);
+        if (t0 | t1 | t2 | t3 | t4 | t5 | t6 | t7) & 0xc0 != 0 {
+            return None;
+        }
+        let first = (t0 << 18) | (t1 << 12) | (t2 << 6) | t3;
+        let second = (t4 << 18) | (t5 << 12) | (t6 << 6) | t7;
+        out[out_at..out_at + 6].copy_from_slice(&[
+            (first >> 16) as u8,
+            (first >> 8) as u8,
+            first as u8,
+            (second >> 16) as u8,
+            (second >> 8) as u8,
+            second as u8,
+        ]);
+        out_at += 6;
+        at += 8;
+    }
+    let mut tail = &text[at..];
+    if tail.len() >= 4 {
+        let group: [u8; 4] = tail[..4].try_into().ok()?;
+        let bytes = group_word(group)?;
+        out[out_at..out_at + 3].copy_from_slice(&bytes);
+        out_at += 3;
+        tail = &tail[4..];
+    }
+    match tail.len() {
+        0 => {}
+        2 | 3 => {
+            let bytes = group_tail(tail)?;
+            let take = tail.len() - 1;
+            out[out_at..out_at + take].copy_from_slice(&bytes[..take]);
+            out_at += take;
+        }
+        _ => return None,
+    }
+    if out_at == 0 {
+        return None;
+    }
+    Some(&out[..out_at])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

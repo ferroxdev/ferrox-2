@@ -61,8 +61,11 @@ SCENARIOS = (
     "token_body_long",
     "hawk_normalised_ascii",
     "hawk_normalised_unicode",
+    "link_parse_long_escapes",
+    "link_parse_long_escapes_overflow",
     "signed_header_short",
     "signed_header_long",
+    "jwt_expiry",
 )
 
 PROVEN = {
@@ -80,6 +83,11 @@ PROVEN = {
     "catalog_tier",
     "catalog_tier_wide",
     "catalog_tier_huge",
+    "signed_header_short",
+    "signed_header_long",
+    "jwt_expiry",
+    "link_parse_long_escapes",
+    "link_parse_long_escapes_overflow",
 }
 
 SPEED_ONLY = set()
