@@ -4667,26 +4667,32 @@ impl<'a> OriginReader<'a> {
         Ok(self.end - self.start)
     }
 
-    fn read_byte(&mut self) -> std::io::Result<Option<u8>> {
-        if self.start == self.end && self.fill()? == 0 {
-            return Ok(None);
-        }
-        let byte = self.buf[self.start];
-        self.start += 1;
-        Ok(Some(byte))
-    }
-
     fn read_line(&mut self, out: &mut Vec<u8>) -> std::io::Result<()> {
         out.clear();
         while out.len() < 64 * 1024 {
-            let Some(byte) = self.read_byte()? else {
-                break;
-            };
-            out.push(byte);
-            if out.ends_with(b"\r\n") {
-                out.truncate(out.len() - 2);
+            if self.start == self.end && self.fill()? == 0 {
                 return Ok(());
             }
+            let available = &self.buf[self.start..self.end];
+            let limit = available.len().min(64 * 1024 - out.len());
+            let bytes = &available[..limit];
+            if out.last() == Some(&b'\r') && bytes.first() == Some(&b'\n') {
+                out.pop();
+                self.start += 1;
+                return Ok(());
+            }
+            let mut scan = 0;
+            while let Some(offset) = bytes[scan..].iter().position(|&byte| byte == b'\n') {
+                let at = scan + offset;
+                if at > 0 && bytes[at - 1] == b'\r' {
+                    out.extend_from_slice(&bytes[..at - 1]);
+                    self.start += at + 1;
+                    return Ok(());
+                }
+                scan = at + 1;
+            }
+            out.extend_from_slice(bytes);
+            self.start += limit;
         }
         Ok(())
     }
@@ -6406,6 +6412,104 @@ mod tests {
         }));
         assert_eq!(body, b"hello".as_slice());
         assert_eq!(origin.tail(), []);
+    }
+
+    #[test]
+    fn a_crlf_split_across_source_chunks_stays_a_line_ending() {
+        let mut source = MemorySource {
+            data: b"one\r\ntwo\r\n".to_vec(),
+            at: 0,
+            chunk: 1,
+            reads: std::rc::Rc::new(std::cell::Cell::new(0)),
+        };
+        let mut origin = OriginReader::new(&mut source);
+        let mut line = Vec::new();
+        origin.read_line(&mut line).expect("first");
+        assert_eq!(line, b"one".as_slice());
+        origin.read_line(&mut line).expect("second");
+        assert_eq!(line, b"two".as_slice());
+        origin.read_line(&mut line).expect("eof");
+        assert_eq!(line, b"".as_slice());
+    }
+
+    #[test]
+    fn a_line_at_the_64k_cap_leaves_the_rest_for_the_next_read() {
+        let mut data = vec![b'a'; 64 * 1024];
+        data.extend_from_slice(b"\r\ntail");
+        let mut source = MemorySource {
+            data,
+            at: 0,
+            chunk: 1024,
+            reads: std::rc::Rc::new(std::cell::Cell::new(0)),
+        };
+        let mut origin = OriginReader::new(&mut source);
+        let mut line = Vec::new();
+        origin.read_line(&mut line).expect("capped");
+        assert_eq!(line, vec![b'a'; 64 * 1024]);
+        origin.read_line(&mut line).expect("empty");
+        assert_eq!(line, b"".as_slice());
+        origin.read_line(&mut line).expect("tail");
+        assert_eq!(line, b"tail".as_slice());
+    }
+
+    #[inline(never)]
+    fn read_line_bytewise(reader: &mut OriginReader<'_>, out: &mut Vec<u8>) {
+        out.clear();
+        while out.len() < 64 * 1024 {
+            if reader.start == reader.end && reader.fill().expect("fill") == 0 {
+                break;
+            }
+            let byte = reader.buf[reader.start];
+            reader.start += 1;
+            out.push(byte);
+            if out.ends_with(b"\r\n") {
+                out.truncate(out.len() - 2);
+                break;
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn line_byte_probe(source: &[u8]) -> usize {
+        let mut total = 0usize;
+        let mut line = Vec::new();
+        for _ in 0..64 {
+            let mut cursor = std::io::Cursor::new(source);
+            let mut origin = OriginReader::new(&mut cursor);
+            loop {
+                read_line_bytewise(&mut origin, &mut line);
+                if line.is_empty() {
+                    break;
+                }
+                total = total.wrapping_add(line.len());
+            }
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn line_scan_probe(source: &[u8]) -> usize {
+        let mut total = 0usize;
+        let mut line = Vec::new();
+        for _ in 0..64 {
+            let mut cursor = std::io::Cursor::new(source);
+            let mut origin = OriginReader::new(&mut cursor);
+            loop {
+                origin.read_line(&mut line).expect("line");
+                if line.is_empty() {
+                    break;
+                }
+                total = total.wrapping_add(line.len());
+            }
+        }
+        total
+    }
+
+    #[test]
+    fn the_buffered_line_scan_costs_less_than_the_byte_loop() {
+        let payload = b"Content-Length: 5\r\nX-Test: y\r\n".as_slice().repeat(200);
+        let source = std::hint::black_box(payload.as_slice());
+        assert_eq!(line_byte_probe(source), line_scan_probe(source));
     }
 
     #[test]
