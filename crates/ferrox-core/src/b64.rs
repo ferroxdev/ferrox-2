@@ -784,7 +784,10 @@ pub fn decode(text: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Decodes canonical alphabet text with no whitespace or padding into a caller buffer.
-pub(crate) fn decode_canonical_into<'a>(text: &[u8], out: &'a mut [u8]) -> Option<&'a [u8]> {
+pub(crate) fn decode_canonical_into<'a>(
+    text: &[u8],
+    out: &'a mut [std::mem::MaybeUninit<u8>],
+) -> Option<&'a [u8]> {
     if text.is_empty() {
         return None;
     }
@@ -792,13 +795,39 @@ pub(crate) fn decode_canonical_into<'a>(text: &[u8], out: &'a mut [u8]) -> Optio
         .len()
         .checked_div(4)
         .and_then(|blocks| blocks.checked_mul(3))
-        .and_then(|bytes| bytes.checked_add(2))?;
+        .and_then(|bytes| bytes.checked_add(2))
+        .and_then(|bytes| bytes.checked_add(4))?;
     if out.len() < needed {
         return None;
     }
-    let mut at = 0usize;
+    let base = out.as_mut_ptr().cast::<u8>();
+    #[cfg(not(target_arch = "aarch64"))]
     let mut out_at = 0usize;
-    let (pairs, _) = text.as_chunks::<8>();
+    #[cfg(target_arch = "aarch64")]
+    let mut out_at;
+    #[cfg(not(target_arch = "aarch64"))]
+    let mut at = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    let mut at;
+    #[cfg(target_arch = "x86_64")]
+    if text.len() >= 32 && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: avx2 is present and the buffer's four-byte slack covers the wide stores.
+        let (done, written) = unsafe { x86::decode_prefix_avx2(text, base) };
+        at = done;
+        out_at = written;
+    } else if text.len() >= 16 && std::is_x86_feature_detected!("ssse3") {
+        // SAFETY: ssse3 is present and the buffer's four-byte slack covers the wide store.
+        let (done, written) = unsafe { x86::decode_prefix(text, base) };
+        at = done;
+        out_at = written;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let (done, written) = neon::decode_prefix(text, base);
+        at = done;
+        out_at = written;
+    }
+    let (pairs, _) = text[at..].as_chunks::<8>();
     for pair in pairs {
         let t0 = u32::from(DIGITS[usize::from(pair[0])]);
         let t1 = u32::from(DIGITS[usize::from(pair[1])]);
@@ -813,14 +842,18 @@ pub(crate) fn decode_canonical_into<'a>(text: &[u8], out: &'a mut [u8]) -> Optio
         }
         let first = (t0 << 18) | (t1 << 12) | (t2 << 6) | t3;
         let second = (t4 << 18) | (t5 << 12) | (t6 << 6) | t7;
-        out[out_at..out_at + 6].copy_from_slice(&[
+        let bytes = [
             (first >> 16) as u8,
             (first >> 8) as u8,
             first as u8,
             (second >> 16) as u8,
             (second >> 8) as u8,
             second as u8,
-        ]);
+        ];
+        // SAFETY: `out` holds `needed` bytes and each pair advances `out_at` by six.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(out_at), 6);
+        }
         out_at += 6;
         at += 8;
     }
@@ -828,7 +861,10 @@ pub(crate) fn decode_canonical_into<'a>(text: &[u8], out: &'a mut [u8]) -> Optio
     if tail.len() >= 4 {
         let group: [u8; 4] = tail[..4].try_into().ok()?;
         let bytes = group_word(group)?;
-        out[out_at..out_at + 3].copy_from_slice(&bytes);
+        // SAFETY: the tail group fits within the checked window.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(out_at), 3);
+        }
         out_at += 3;
         tail = &tail[4..];
     }
@@ -837,7 +873,10 @@ pub(crate) fn decode_canonical_into<'a>(text: &[u8], out: &'a mut [u8]) -> Optio
         2 | 3 => {
             let bytes = group_tail(tail)?;
             let take = tail.len() - 1;
-            out[out_at..out_at + take].copy_from_slice(&bytes[..take]);
+            // SAFETY: the partial group writes only its decoded bytes inside the window.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(out_at), take);
+            }
             out_at += take;
         }
         _ => return None,
@@ -845,7 +884,8 @@ pub(crate) fn decode_canonical_into<'a>(text: &[u8], out: &'a mut [u8]) -> Optio
     if out_at == 0 {
         return None;
     }
-    Some(&out[..out_at])
+    // SAFETY: bytes 0..out_at were written above; SIMD slop stays outside that prefix.
+    Some(unsafe { std::slice::from_raw_parts(base, out_at) })
 }
 
 #[cfg(test)]

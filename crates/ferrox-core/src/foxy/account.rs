@@ -495,9 +495,9 @@ impl Signed<'_> {
         let tag = self.hawk_mac(hash, &key);
         let tag_bytes: &[u8] = tag.as_ref();
         let mut mac_buf = [0u8; 44];
-        let mac_len =
-            b64::encode_parts_into(&[tag_bytes], &mut mac_buf).expect("HMAC fits in 44 bytes");
-        let mac = std::str::from_utf8(&mac_buf[..mac_len]).expect("base64 output is ASCII");
+        let mac_len = b64::encode_into(tag_bytes, &mut mac_buf).expect("HMAC fits in 44 bytes");
+        // SAFETY: the base64 encoder wrote ASCII bytes 0..mac_len.
+        let mac = unsafe { std::str::from_utf8_unchecked(&mac_buf[..mac_len]) };
         let mut header = String::with_capacity(
             "Hawk id=\"\", ts=\"\", nonce=\"\", mac=\"\"".len()
                 + token_id.len()
@@ -1216,7 +1216,7 @@ mod escape_cost {
 #[must_use]
 pub fn jwt_expiry(token: &str) -> Option<u64> {
     let payload = token.split('.').nth(1)?;
-    let mut stack = [0u8; 512];
+    let mut stack = [std::mem::MaybeUninit::<u8>::uninit(); 512];
     let owned: Vec<u8>;
     let raw = if let Some(raw) = b64::decode_canonical_into(payload.as_bytes(), &mut stack) {
         raw
