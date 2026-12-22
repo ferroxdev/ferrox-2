@@ -100,11 +100,13 @@ class ConfigTest {
     }
 
     @Test
-    fun rejectsHttpH3AndMalformedHeaders() {
+    fun importsHttpH3AndRejectsMalformedHeaders() {
         val h3 = "vless://11111111-1111-1111-1111-111111111111@example.com:443?type=h3&security=none#h3"
-        assertThrows(ConfigException::class.java) {
-            build(Profile(name = "h3", protocol = Protocol.VLESS, link = h3), Settings(), 1080, null)
-        }
+        val profile = Profile(name = "h3", protocol = Protocol.VLESS, link = h3)
+        val root = parser.parseToJsonElement(build(profile, Settings(), 1080, null).json).jsonObject
+        val stream = root["outbounds"]!!.jsonArray[0].jsonObject["streamSettings"]!!.jsonObject
+        assertEquals("h3", stream["network"]!!.jsonPrimitive.content)
+        assertTrue(stream["httpSettings"]!!.jsonObject.isNotEmpty())
         val bad = "vless://11111111-1111-1111-1111-111111111111@example.com:80?type=http&security=none&headers=not-json#bad"
         assertThrows(ConfigException::class.java) {
             build(Profile(name = "bad", protocol = Protocol.VLESS, link = bad), Settings(), 1080, null)

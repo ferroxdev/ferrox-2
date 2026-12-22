@@ -1351,7 +1351,6 @@ private fun streamFromShare(share: Share, trojan: Boolean = false): JsonObject {
             else -> it
         }
     }
-    if (network == "h3") throw ConfigException("http transport h3 is not supported")
     val security = get(share, "security") ?: when {
         get(share, "pbk") != null -> "reality"
         truthy(get(share, "tls")) -> "tls"
@@ -1421,7 +1420,7 @@ private fun streamFromShare(share: Share, trojan: Boolean = false): JsonObject {
         "grpc" -> map["grpcSettings"] = buildJsonObject {
             put("serviceName", get(share, "servicename") ?: get(share, "path") ?: "")
         }
-        "http", "h2" -> map["httpSettings"] = buildJsonObject {
+        "http", "h2", "h3" -> map["httpSettings"] = buildJsonObject {
             put("path", get(share, "path") ?: "/")
             get(share, "host")?.let { put("host", buildJsonArray { add(it) }) }
             get(share, "method")?.let { put("method", it) }
