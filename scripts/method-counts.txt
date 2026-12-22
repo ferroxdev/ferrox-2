@@ -17,6 +17,7 @@
 cloudflared ops-retired-instructions UNBLESSED scripts/count-ops.sh
 cloudflared syscalls-per-connect UNBLESSED scripts/count-ops.sh
 cloudflared payload-copies-per-frame UNBLESSED scripts/count-ops.sh
+cloudflared origin-head-reads-whole-response 1 ferrox-app-cloudflared::tests::an_origin_response_head_is_one_buffered_read_and_leaves_the_body
 cloudflared nanoseconds-per-connect UNBLESSED .github/workflows/bench.yml
 
 # --- the rung every AEAD method sits on -------------------------------------

@@ -1,7 +1,7 @@
 #![allow(clippy::many_single_char_names, clippy::similar_names)]
 
 use super::{
-    AccessConfig, access_issuer_url, copy_chunked_body_with, edge_roots, header_value,
+    AccessConfig, OriginReader, access_issuer_url, copy_chunked_body_with, edge_roots, header_value,
     read_http_response_head,
 };
 use crate::json::Json;
@@ -207,16 +207,17 @@ fn fetch_jwks(issuer: &str, outbound: &Outbound) -> Result<Vec<JwkKey>, String> 
     session
         .write_all(request.as_bytes())
         .map_err(|error| format!("access JWKS request: {error}"))?;
-    let (status, headers) = read_http_response_head(&mut session)?;
+    let mut reader = OriginReader::new(&mut session);
+    let (status, headers) = read_http_response_head(&mut reader)?;
     if status != 200 {
         return Err(format!("access JWKS status {status}"));
     }
-    let body = read_limited_body(&mut session, &headers)?;
+    let body = read_limited_body(&mut reader, &headers)?;
     parse_jwks(&body)
 }
 
 fn read_limited_body(
-    reader: &mut dyn Read,
+    reader: &mut OriginReader<'_>,
     headers: &[(String, String)],
 ) -> Result<Vec<u8>, String> {
     if header_value(headers, "transfer-encoding")

@@ -29,10 +29,11 @@ graph TD
 | ops-retired-instructions | UNBLESSED | scripts/count-ops.sh |
 | syscalls-per-connect | UNBLESSED | scripts/count-ops.sh |
 | payload-copies-per-frame | UNBLESSED | scripts/count-ops.sh |
+| origin-head-reads-whole-response | 1 | ferrox-app-cloudflared::tests::an_origin_response_head_is_one_buffered_read_and_leaves_the_body |
 | nanoseconds-per-connect | UNBLESSED | .github/workflows/bench.yml |
 <!-- counts:end -->
 
-4 still `UNBLESSED` pending CI pricing.
+4 still `UNBLESSED` pending CI pricing. An HTTP/1 origin response head that arrives in one source read costs one read call, not one per byte; the buffered reader drains any bytes past the head before asking the source again, and an upgrade keeps the read tail for its relay.
 
 ## Why we're a superset
 
@@ -55,7 +56,7 @@ Not yet priced against a pinned comparator in CI; the counts above are the gate,
 
 ## What was removed
 
-No CI count has been retired or measured for cloudflared yet, so the count and time rows stay `UNBLESSED`. There was no earlier cloudflared path in this tree, so this is a rewrite against the pinned `sing-cloudflared` rather than a port; upstream code and tests are not copied. The implementation keeps the reference's wire behavior and spelling: same protocol selection and fallback, same Cap'n Proto and datagram layouts, same ingress and origin-request defaults, same SOCKS and access verdicts, and one shared flow limiter instead of a separate one per transport. HTTP/1.1 and HTTP/2 origin response trailers are relayed on HTTP/2 edge streams. Direct Unix origins pool idle connections rather than opening a fresh transport per request; the pool is cleared on a successful config apply. ICMP bridging and OIDC signature verification carry no relaxed reference path.
+No CI count has been retired or measured for cloudflared yet, so the count and time rows stay `UNBLESSED`. There was no earlier cloudflared path in this tree, so this is a rewrite against the pinned `sing-cloudflared` rather than a port; upstream code and tests are not copied. The implementation keeps the reference's wire behavior and spelling: same protocol selection and fallback, same Cap'n Proto and datagram layouts, same ingress and origin-request defaults, same SOCKS and access verdicts, and one shared flow limiter instead of a separate one per transport. HTTP/1.1 and HTTP/2 origin response trailers are relayed on HTTP/2 edge streams. Direct Unix origins pool idle connections rather than opening a fresh transport per request; the pool is cleared on a successful config apply. ICMP bridging and OIDC signature verification carry no relaxed reference path. A byte-at-a-time source read on HTTP/1 origin response heads and chunk sizes is gone: one 8 KiB stack buffer parses the head, carries the tail into the body, and is handed to a `101` upgrade relay intact, while body reads of 16 KiB bypass the buffer once the tail drains; the duplicate length-body copier was also folded into one helper. Header bytes and body bytes in the same source read are still staged through memory, and the body bytes in that tail pay one extra copy, in exchange for removing one `Read::read` call per header byte.
 
 What was not removed: edge, origin, and tunnel payloads are still copied through relay buffers, control and connect streams still allocate Cap'n Proto messages, and the QUIC and HTTP/2 edge paths each carry their own framing code. The reference's `control_dialer` and `tunnel_dialer` overrides are not carried; edge discovery and edge dials use the system path. V3 UDP sessions live in one service-wide manager and their sender migrates when the same `requestID` registers on a new edge connection.
 
