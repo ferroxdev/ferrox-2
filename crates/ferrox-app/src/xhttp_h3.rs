@@ -1390,8 +1390,8 @@ impl Write for ClientStream {
             return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
         }
         let deadline = Instant::now() + crate::budgets::relay_stall();
-        let mut rest = bytes::Bytes::copy_from_slice(buf);
-        while !rest.is_empty() {
+        let mut sent = 0usize;
+        while sent < buf.len() {
             if Instant::now() >= deadline {
                 return Err(std::io::Error::other("h3 stream send timed out"));
             }
@@ -1405,18 +1405,18 @@ impl Write for ClientStream {
             {
                 return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
             }
-            match conn.stream_send_zc(self.id, rest.clone(), false) {
-                Ok((0, _)) | Err(quiche::Error::Done) => {
+            match conn.stream_send(self.id, &buf[sent..], false) {
+                Ok(0) | Err(quiche::Error::Done) => {
                     drop(conn);
                     if Instant::now() >= deadline {
                         return Err(std::io::Error::other("h3 stream send timed out"));
                     }
                     std::thread::sleep(POLL);
                 }
-                Ok((_, remainder)) => {
+                Ok(n) => {
+                    sent += n;
                     self.activity.touch();
                     quic::flush_egress(&mut conn, &self.sock);
-                    rest = remainder.unwrap_or_default();
                 }
                 Err(error) => {
                     return Err(std::io::Error::other(format!("h3 stream send: {error:?}")));
@@ -1438,10 +1438,6 @@ impl Write for ClientStream {
             return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
         }
         let deadline = Instant::now() + crate::budgets::relay_stall();
-        let copies: Vec<bytes::Bytes> = bufs
-            .iter()
-            .map(|buf| bytes::Bytes::copy_from_slice(buf))
-            .collect();
         loop {
             let Ok(mut conn) = self.conn.lock() else {
                 return Err(std::io::Error::other("h3 connection lock poisoned"));
@@ -1454,14 +1450,14 @@ impl Write for ClientStream {
                 return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
             }
             let mut written = 0usize;
-            'parts: for buf in &copies {
-                let mut rest = buf.clone();
+            'parts: for buf in bufs {
+                let mut rest: &[u8] = buf;
                 while !rest.is_empty() {
-                    match conn.stream_send_zc(self.id, rest.clone(), false) {
-                        Ok((0, _)) => break 'parts,
-                        Ok((n, remainder)) => {
+                    match conn.stream_send(self.id, rest, false) {
+                        Ok(0) => break 'parts,
+                        Ok(n) => {
                             written += n;
-                            rest = remainder.unwrap_or_default();
+                            rest = &rest[n..];
                         }
                         Err(quiche::Error::Done) if conn.is_draining() || conn.is_closed() => {
                             if written > 0 {
@@ -1530,9 +1526,9 @@ impl ClientStream {
         {
             return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
         }
-        match conn.stream_send_zc(self.id, bytes::Bytes::copy_from_slice(buf), false) {
-            Ok((0, _)) | Err(quiche::Error::Done) => Ok(0),
-            Ok((n, _)) => {
+        match conn.stream_send(self.id, buf, false) {
+            Ok(0) | Err(quiche::Error::Done) => Ok(0),
+            Ok(n) => {
                 self.activity.touch();
                 quic::flush_egress(&mut conn, &self.sock);
                 Ok(n)
