@@ -6654,7 +6654,9 @@ mod tests {
         });
         assert_eq!(out.len(), 3);
         assert_eq!(
-            out.iter().map(|datagram| datagram.as_ptr()).collect::<Vec<_>>(),
+            out.iter()
+                .map(|datagram| datagram.as_ptr())
+                .collect::<Vec<_>>(),
             expected,
             "draining copied the datagram bytes"
         );
@@ -6670,7 +6672,9 @@ mod tests {
         });
         assert_eq!(out.len(), 2);
         assert_eq!(
-            out.iter().map(|datagram| datagram.as_ptr()).collect::<Vec<_>>(),
+            out.iter()
+                .map(|datagram| datagram.as_ptr())
+                .collect::<Vec<_>>(),
             expected_again
         );
         assert_eq!(second.allocs, 0, "a reused queue allocated: {second:?}");
