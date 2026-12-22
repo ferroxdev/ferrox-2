@@ -1513,6 +1513,8 @@ impl crate::proxy::RelayPoll for H2StreamReader {
 pub(crate) struct H2StreamWriter {
     conn: Arc<H2Conn>,
     stream: u32,
+    /// The stream cell, so a response body finds its window without taking the table lock.
+    state: Option<Arc<H2Stream>>,
     head: Vec<u8>,
     headed: bool,
 }
@@ -1585,7 +1587,9 @@ impl H2StreamWriter {
             return false;
         }
         self.headed = true;
-        if let Some(s) = self
+        if let Some(state) = &self.state {
+            state.responded.store(true, Ordering::SeqCst);
+        } else if let Some(s) = self
             .conn
             .streams
             .lock()
@@ -1610,7 +1614,9 @@ impl Write for H2StreamWriter {
                     return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
                 }
                 let body = &head[at + 4..];
-                if !body.is_empty() && !self.conn.send_data(self.stream, None, body) {
+                if !body.is_empty()
+                    && !self.conn.send_data(self.stream, self.state.as_deref(), body)
+                {
                     return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
                 }
             }
@@ -1625,7 +1631,7 @@ impl Write for H2StreamWriter {
         if buf.is_empty() {
             return Ok(0);
         }
-        if !self.conn.send_data(self.stream, None, buf) {
+        if !self.conn.send_data(self.stream, self.state.as_deref(), buf) {
             return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
         }
         Ok(buf.len())
@@ -4022,6 +4028,7 @@ impl H2Conn {
             H2StreamWriter {
                 conn: Arc::clone(self),
                 stream: sid,
+                state: Some(Arc::clone(&state)),
                 head: Vec::new(),
                 headed: false,
             },
@@ -4356,6 +4363,7 @@ fn open_stream(
     let writer = H2StreamWriter {
         conn: Arc::clone(conn),
         stream: sid,
+        state: Some(Arc::clone(&state)),
         head: Vec::new(),
         headed: false,
     };
@@ -7241,6 +7249,7 @@ mod tests {
         let writer = crate::xhttp::XhttpWriter::new(H2StreamWriter {
             conn: Arc::clone(&conn),
             stream: 1,
+            state: Some(Arc::clone(&state)),
             head: Vec::new(),
             headed: true,
         });
@@ -7414,6 +7423,7 @@ mod tests {
         let mut writer = H2StreamWriter {
             conn: Arc::clone(&conn),
             stream: 2,
+            state: Some(Arc::clone(&upload_state)),
             head: Vec::new(),
             headed: false,
         };
@@ -7472,6 +7482,7 @@ mod tests {
         let mut writer = H2StreamWriter {
             conn,
             stream: 1,
+            state: None,
             head: Vec::new(),
             headed: false,
         };
@@ -8494,6 +8505,30 @@ mod tests {
         (conn, written, slices)
     }
 
+    fn stream_cell(retired: bool) -> Arc<H2Stream> {
+        Arc::new(H2Stream {
+            state: Mutex::new(StreamState {
+                body: VecDeque::new(),
+                credit: VecDeque::new(),
+                queued_bytes: 0,
+                ended: false,
+                finished: false,
+                request_ended: false,
+                tunnel: false,
+                stopped: false,
+                abandoned: false,
+                status: None,
+                dead: false,
+                pending_credit: 0,
+            }),
+            cv: Condvar::new(),
+            send_window: Mutex::new(65_535),
+            responded: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+            retired: AtomicBool::new(retired),
+        })
+    }
+
     #[test]
     fn the_h2_lane_offer_costs_the_frame_batch_and_nothing_else() {
         let slices = Arc::new(AtomicUsize::new(0));
@@ -8527,27 +8562,7 @@ mod tests {
         const PING: &[u8] = b"ping";
         const GROUP: &[&[u8]] = &[PING];
         let (conn, written, _slices) = bare_conn();
-        let state = Arc::new(H2Stream {
-            state: Mutex::new(StreamState {
-                body: VecDeque::new(),
-                credit: VecDeque::new(),
-                queued_bytes: 0,
-                ended: false,
-                finished: false,
-                request_ended: false,
-                tunnel: false,
-                stopped: false,
-                abandoned: false,
-                status: None,
-                dead: false,
-                pending_credit: 0,
-            }),
-            cv: Condvar::new(),
-            send_window: Mutex::new(65_535),
-            responded: AtomicBool::new(false),
-            cancelled: AtomicBool::new(false),
-            retired: AtomicBool::new(false),
-        });
+        let state = stream_cell(false);
         *conn
             .send_conn
             .lock()
@@ -8578,6 +8593,37 @@ mod tests {
                 .unwrap_or_else(PoisonError::into_inner)
                 .is_empty(),
             "the cached offer wrote its frame"
+        );
+    }
+
+    /// The response writer's cached cell is its only stream input: the table holds a retired cell
+    /// with the same id, so a path that read the table would refuse the body.
+    #[test]
+    fn a_cached_response_writer_uses_its_stream_cell() {
+        let (conn, written, _slices) = bare_conn();
+        conn.streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(7, stream_cell(true));
+        *conn
+            .send_conn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = 65_535;
+        let mut writer = H2StreamWriter {
+            conn: Arc::clone(&conn),
+            stream: 7,
+            state: Some(stream_cell(false)),
+            head: Vec::new(),
+            headed: true,
+        };
+        let sent = writer.write(b"body").expect("the cached response goes out");
+        assert_eq!(sent, 4);
+        assert!(
+            !written
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty(),
+            "the cached writer wrote its data frame"
         );
     }
 
