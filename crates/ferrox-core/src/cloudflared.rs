@@ -400,12 +400,12 @@ impl CapnpMessage {
         let (count, padded_header) = capnp_header(data)?;
         let mut sizes = [0usize; 64];
         let mut total = padded_header;
-        for index in 0..count {
+        for (index, size) in sizes.iter_mut().take(count).enumerate() {
             let at = 4 + index * 4;
             let words = u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize;
             let bytes = words.checked_mul(8).ok_or(Error::BadMessage)?;
             total = total.checked_add(bytes).ok_or(Error::BadMessage)?;
-            sizes[index] = bytes;
+            *size = bytes;
         }
         if data.len() < total {
             return Err(Error::Short);
@@ -462,9 +462,9 @@ impl CapnpMessage {
     }
 
     pub fn from_single_segment(segment: Vec<u8>) -> Self {
-        let mut segments: SmallVec<[Vec<u8>; 1]> = SmallVec::new();
-        segments.push(segment);
-        Self { segments }
+        Self {
+            segments: SmallVec::from_buf([segment]),
+        }
     }
 
     pub fn segment0(&self) -> Result<&[u8], Error> {

@@ -1218,12 +1218,11 @@ pub fn jwt_expiry(token: &str) -> Option<u64> {
     let payload = token.split('.').nth(1)?;
     let mut stack = [0u8; 512];
     let owned: Vec<u8>;
-    let raw = match b64::decode_canonical_into(payload.as_bytes(), &mut stack) {
-        Some(raw) => raw,
-        None => {
-            owned = b64::decode(payload.as_bytes())?;
-            owned.as_slice()
-        }
+    let raw = if let Some(raw) = b64::decode_canonical_into(payload.as_bytes(), &mut stack) {
+        raw
+    } else {
+        owned = b64::decode(payload.as_bytes())?;
+        owned.as_slice()
     };
     let json = std::str::from_utf8(raw).ok()?;
     top_level_exp(json.as_bytes())
