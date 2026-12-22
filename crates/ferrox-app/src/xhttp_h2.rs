@@ -2586,10 +2586,7 @@ impl H2Conn {
     /// `MAX_STREAMS` on a connection that is otherwise healthy.
     fn retire(&self, stream: u32) {
         let removed = {
-            let mut streams = self
-                .streams
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut streams = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
             // Mark before the removal so a cached sender cannot see the id gone but not retired.
             if let Some(state) = streams.get(&stream) {
                 state.retired.store(true, Ordering::SeqCst);
