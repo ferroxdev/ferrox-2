@@ -1483,7 +1483,7 @@ pub fn reachable_owners(msg: &[u8], queried: &[u8]) -> Option<std::collections::
         reachable.insert(owner);
         return Some(reachable);
     }
-    let mut pending: Vec<String> = Vec::new();
+    let mut pending: Vec<String> = Vec::with_capacity(1);
     loop {
         if reachable.insert(owner) {
             let mut index = first;

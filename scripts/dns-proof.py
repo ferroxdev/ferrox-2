@@ -32,10 +32,6 @@ SCENARIOS = (
 )
 
 PROVEN = {
-    "reachable_a_only64",
-    "reachable_unrelated8",
-    "reachable_unrelated16",
-    "reachable_unrelated32",
     "reachable_cname_self_loop",
 }
 

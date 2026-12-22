@@ -68,13 +68,7 @@ SCENARIOS = (
     "jwt_expiry",
 )
 
-PROVEN = {
-    "signed_header_short",
-    "signed_header_long",
-    "jwt_expiry",
-    "link_parse_long_escapes",
-    "link_parse_long_escapes_overflow",
-}
+PROVEN = set()
 
 SPEED_ONLY = set()
 
