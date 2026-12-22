@@ -233,7 +233,8 @@ append_pem 562
 # Re-blessed by #344: root rejection and bounded name packing changed the decide path.
 # Re-blessed 53457308 by math-order12: read_wire_name's exact capacity removes 20 Ir from this probe; the CI ops run measured it.
 # Re-blessed 53457328 on the math-order13 merge: dns.rs and this decide path are untouched; the added probes move the shared test binary's thin-LTO frame 20 Ir, and method-counts.txt already carried 53457328. ops.yml run 49136426621 measured it.
-ferrox_core::dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else 53416368 dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else
+# Re-blessed 53416348 by cloudflared-origin-reader: #541 and #526 changed dns.rs after the last bless (read_wire_name's zero-label fast path and reachable_owners' owner index); dns.rs is untouched in this slice. ops.yml run 50949681272 measured it.
+ferrox_core::dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else 53416348 dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else
 # Re-blessed 16896 by the Vision walk's local state: the parser probe (512
 # empty frames) read and wrote every Walk field through self each turn and
 # loaded the five header bytes one at a time. It now keeps the cursor and the
