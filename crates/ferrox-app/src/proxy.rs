@@ -2472,10 +2472,8 @@ fn serve_vless_inbound_wake(
     if let Carrier::Http(settings) = &carrier
         && settings.h3
     {
-        return serve_vless_http3_inbound(
-            address, inbound, &users, settings, freedom, path, stop,
-        )
-        .then(String::new);
+        return serve_vless_http3_inbound(address, inbound, &users, settings, freedom, path, stop)
+            .then(String::new);
     }
     if let Carrier::Unknown { network } = &carrier {
         eprintln!("unsupported network `{network}` in {path}: refused, not served");
@@ -9533,7 +9531,9 @@ fn serve_vless_http3_inbound(
     stop: Option<&Arc<Stop>>,
 ) -> bool {
     let Some(identity) = quic_inbound_identity(inbound) else {
-        eprintln!("http h3 inbound in {path} needs security tls with a certificate: serves nothing");
+        eprintln!(
+            "http h3 inbound in {path} needs security tls with a certificate: serves nothing"
+        );
         return false;
     };
     let decryption = match crate::config::server_decryption(inbound) {
@@ -23926,7 +23926,14 @@ fn serve_vmess_inbound_users(
     if let Carrier::Http(settings) = &carrier
         && settings.h3
     {
-        return serve_vmess_http3_inbound(address, inbound, users, settings, freedom, stop.as_ref());
+        return serve_vmess_http3_inbound(
+            address,
+            inbound,
+            users,
+            settings,
+            freedom,
+            stop.as_ref(),
+        );
     }
     match carrier {
         Carrier::Kcp(config) => {
@@ -24313,7 +24320,9 @@ fn serve_vmess_http3_inbound(
     stop: Option<&Arc<Stop>>,
 ) -> bool {
     let Some(identity) = quic_inbound_identity(inbound) else {
-        eprintln!("vmess http h3 inbound on {address} needs security tls with a certificate: serves nothing");
+        eprintln!(
+            "vmess http h3 inbound on {address} needs security tls with a certificate: serves nothing"
+        );
         return false;
     };
     let users = Arc::clone(users);
@@ -25466,7 +25475,9 @@ fn serve_shadowsocks_inbound_wake(
         && settings.h3
     {
         if stream_security(inbound) != "tls" {
-            eprintln!("shadowsocks http h3 on {address} needs security tls with a certificate: serves nothing");
+            eprintln!(
+                "shadowsocks http h3 on {address} needs security tls with a certificate: serves nothing"
+            );
             return 0;
         }
         let Some(server) = inbound_tls_identity(inbound) else {
@@ -26675,17 +26686,15 @@ fn dial_udp_uplink_parts(vless: &VlessOut, dest: &SocketAddr) -> Option<UdpParts
             if vless.reality.is_some() || vless.encryption.is_some() {
                 return None;
             }
-            let (mut read, write, close): UdpEnds = if let Carrier::Http(settings) = &vless.carrier && settings.h3 {
+            let (mut read, write, close): UdpEnds = if let Carrier::Http(settings) = &vless.carrier
+                && settings.h3
+            {
                 let cfg = vless.tls.as_ref()?;
                 let (reader, mut writer) =
                     crate::v2rayhttp::connect_h3(server, &vless.host, settings, cfg)?;
                 writer.write_all(&header).ok()?;
                 let closer = writer.clone();
-                (
-                    reader,
-                    Box::new(writer),
-                    Arc::new(move || closer.close()),
-                )
+                (reader, Box::new(writer), Arc::new(move || closer.close()))
             } else {
                 match &vless.tls {
                     Some(cfg) => udp_carried_session(
@@ -33081,10 +33090,7 @@ fn dial_vless_tls(
             let Some((reader, writer)) =
                 crate::v2rayhttp::connect_h3(*server, &vless.host, settings, tls)
             else {
-                return note_dial_failure(
-                    server,
-                    Failure::new(Stage::RequestSent, Kind::Dropped),
-                );
+                return note_dial_failure(server, Failure::new(Stage::RequestSent, Kind::Dropped));
             };
             relay_vless_http_carried(server, client, vless, &header, reader, writer);
             return;
@@ -33604,10 +33610,7 @@ fn dial_trojan_tls(client: &Connection, server: &SocketAddr, trojan: &TrojanOut,
             let Some((reader, writer)) =
                 crate::v2rayhttp::connect_h3(*server, &trojan.host, settings, tls)
             else {
-                return note_dial_failure(
-                    server,
-                    Failure::new(Stage::RequestSent, Kind::Dropped),
-                );
+                return note_dial_failure(server, Failure::new(Stage::RequestSent, Kind::Dropped));
             };
             relay_trojan_http_carried(server, client, header, reader, writer);
             return;
@@ -34037,10 +34040,7 @@ fn dial_vmess_tls(
             let Some((reader, writer)) =
                 crate::v2rayhttp::connect_h3(*server, &vmess.host, settings, tls)
             else {
-                return note_dial_failure(
-                    server,
-                    Failure::new(Stage::RequestSent, Kind::Dropped),
-                );
+                return note_dial_failure(server, Failure::new(Stage::RequestSent, Kind::Dropped));
             };
             relay_vmess_http_carried(
                 client,
@@ -35078,7 +35078,9 @@ fn serve_trojan_http3_inbound(
     stop: Option<&Arc<Stop>>,
 ) -> bool {
     let Some(identity) = quic_inbound_identity(inbound) else {
-        eprintln!("trojan http h3 inbound on {address} needs security tls with a certificate: serves nothing");
+        eprintln!(
+            "trojan http h3 inbound on {address} needs security tls with a certificate: serves nothing"
+        );
         return false;
     };
     let key = key.to_vec();
@@ -76236,15 +76238,9 @@ mod tests {
         let serve: crate::v2rayhttp::Serve = Arc::new(move |reader, sink| {
             serve_vless_http_session(reader, sink, &users, true, None);
         });
-        let port = crate::v2rayhttp::serve_h3(
-            "127.0.0.1:0",
-            &identity,
-            &settings,
-            serve,
-            None,
-            false,
-        )
-        .expect("binds h3");
+        let port =
+            crate::v2rayhttp::serve_h3("127.0.0.1:0", &identity, &settings, serve, None, false)
+                .expect("binds h3");
         let outbound = tls_vless_out(port, id, Carrier::Http(settings), client_config);
         let downstream = crate::conn::test_bind("127.0.0.1:0").expect("binds");
         let dport = downstream.local_addr().expect("addr").port();

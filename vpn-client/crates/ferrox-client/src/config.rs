@@ -3744,8 +3744,7 @@ mod tests {
 
     #[test]
     fn an_h3_http_share_link_imports_as_h3() {
-        let vless =
-            "vless://11111111-1111-1111-1111-111111111111@example.com:443?type=H3&security=tls&sni=edge.test&path=%2Fh3&host=carrier.test#V";
+        let vless = "vless://11111111-1111-1111-1111-111111111111@example.com:443?type=H3&security=tls&sni=edge.test&path=%2Fh3&host=carrier.test#V";
         let outbound = outbound_from_link(vless, Protocol::Vless).expect("h3 is accepted");
         assert_eq!(outbound["streamSettings"]["network"], "h3");
         let http = &outbound["streamSettings"]["httpSettings"];

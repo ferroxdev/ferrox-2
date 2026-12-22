@@ -3523,7 +3523,9 @@ mod tests {
         .expect("the h3 keepalive lane");
         let head = "GET /o HTTP/1.1\r\nHost: localhost\r\n\r\n";
         assert_eq!(
-            client.ask(head, "localhost", None, None).expect("the first answer"),
+            client
+                .ask(head, "localhost", None, None)
+                .expect("the first answer"),
             (200, b"ok".to_vec())
         );
         std::thread::sleep(Duration::from_millis(1500));

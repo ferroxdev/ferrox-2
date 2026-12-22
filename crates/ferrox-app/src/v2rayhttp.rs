@@ -88,10 +88,7 @@ impl H3PoolInner {
 
     fn retire(&self, entry: &Arc<H3Entry>) {
         let mut slot = self.entry.lock().unwrap_or_else(PoisonError::into_inner);
-        if slot
-            .as_ref()
-            .is_some_and(|held| Arc::ptr_eq(held, entry))
-        {
+        if slot.as_ref().is_some_and(|held| Arc::ptr_eq(held, entry)) {
             *slot = None;
         }
     }
@@ -1041,8 +1038,7 @@ pub(crate) fn connect_h3(
     } else {
         &tls.server_name
     };
-    let client =
-        crate::xhttp_h3::H3Client::connect_for_http(
+    let client = crate::xhttp_h3::H3Client::connect_for_http(
         peer,
         name,
         tls,
@@ -1518,9 +1514,10 @@ pub(crate) fn serve_h3(
         stream.preface_h3();
         serve_h3_one(&stream, &settings, &handler);
     });
-    let stop_flag = stop
-        .as_ref()
-        .map_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)), |stop| stop.shared());
+    let stop_flag = stop.as_ref().map_or_else(
+        || Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        |stop| stop.shared(),
+    );
     std::thread::Builder::new()
         .name("v2ray-http3".to_owned())
         .spawn(move || {
@@ -1538,11 +1535,7 @@ pub(crate) fn serve_h3(
     Ok(port)
 }
 
-fn serve_h3_one(
-    stream: &crate::quic::QuicStream,
-    settings: &HttpSettings,
-    handler: &Serve,
-) {
+fn serve_h3_one(stream: &crate::quic::QuicStream, settings: &HttpSettings, handler: &Serve) {
     let wire = crate::xhttp_h3::Wire::Server(stream.clone());
     let mut reader = crate::xhttp_h3::H3Reader::new(wire.clone());
     let Ok(Some(head)) = reader.read_head() else {
