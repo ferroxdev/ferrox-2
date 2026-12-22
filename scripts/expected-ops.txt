@@ -490,3 +490,9 @@ ferrox_app::proxy::tests::the_udp_frame_build_costs_the_copy_and_nothing_else 52
 ferrox_app::proxy::tests::the_udp_parts_build_costs_the_head_and_nothing_else 512027 proxy::tests::the_udp_parts_build_costs_the_head_and_nothing_else
 ferrox_app::masque_h1::tests::the_staged_read_costs_the_staging_copy_and_nothing_else 9200701 masque_h1::tests::the_staged_read_costs_the_staging_copy_and_nothing_else
 ferrox_app::masque_h1::tests::the_tail_read_costs_the_read_and_nothing_else 8159464 masque_h1::tests::the_tail_read_costs_the_read_and_nothing_else
+# The origin line-scan probe: 64 passes over one 6000-byte header block. The
+# byte loop read 9364022 Ir and the buffered slice scan 4627905 Ir in ops.yml
+# run 50962288042, a 4736117 Ir drop with the same bytes; the byte loop stays
+# as the comparison witness.
+ferrox_app::cloudflared::tests::read_line_bytewise 9364022 cloudflared::tests::the_buffered_line_scan_costs_less_than_the_byte_loop
+ferrox_app::cloudflared::OriginReader::read_line 4627905 cloudflared::tests::the_buffered_line_scan_costs_less_than_the_byte_loop

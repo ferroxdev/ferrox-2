@@ -33,7 +33,7 @@ graph TD
 | nanoseconds-per-connect | UNBLESSED | .github/workflows/bench.yml |
 <!-- counts:end -->
 
-4 still `UNBLESSED` pending CI pricing. An HTTP/1 origin response head that arrives in one source read costs one read call, not one per byte; the buffered reader drains any bytes past the head before asking the source again, and an upgrade keeps the read tail for its relay.
+4 still `UNBLESSED`; CI's `ops.yml` `method-ops` artifact prices the origin line scan against a preserved byte loop. An HTTP/1 origin response head that arrives in one source read costs one read call, not one per byte; the buffered reader drains any bytes past the head before asking the source again, and an upgrade keeps the read tail for its relay.
 
 ## Why we're a superset
 
