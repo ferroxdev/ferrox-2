@@ -3680,7 +3680,6 @@ fn handle_quic_http_origin(
             return;
         }
         let tail = origin_reader.tail().to_vec();
-        drop(origin_reader);
         let inner = std::mem::replace(&mut origin_io.reader, Box::new(std::io::empty()));
         origin_io.reader = prefix_reader(inner, tail);
         relay_quic_io(io, origin_io);
@@ -3701,7 +3700,6 @@ fn handle_quic_http_origin(
         || (100..200).contains(&status)
     {
         reusable &= origin_reader.tail().is_empty();
-        drop(origin_reader);
         io.finish();
         if reusable && let Some(key) = key.as_ref() {
             state.put_idle_origin(key.clone(), origin_io);
@@ -3723,7 +3721,6 @@ fn handle_quic_http_origin(
         reusable = false;
     }
     reusable &= origin_reader.tail().is_empty();
-    drop(origin_reader);
     io.finish();
     if reusable && let Some(key) = key.as_ref() {
         state.put_idle_origin(key.clone(), origin_io);
@@ -5215,7 +5212,6 @@ fn handle_http_origin_h2(
     };
     if is_websocket_request && status == 101 {
         let tail = origin_reader.tail().to_vec();
-        drop(origin_reader);
         let inner = std::mem::replace(&mut origin_io.reader, Box::new(std::io::empty()));
         origin_io.reader = prefix_reader(inner, tail);
         relay_websocket_h2(
@@ -5244,7 +5240,6 @@ fn handle_http_origin_h2(
         || (100..200).contains(&status)
     {
         reusable &= origin_reader.tail().is_empty();
-        drop(origin_reader);
         h2_out.end();
         if reusable && let Some(key) = key.as_ref() {
             state.put_idle_origin(key.clone(), origin_io);
@@ -5275,7 +5270,6 @@ fn handle_http_origin_h2(
         reusable = false;
     }
     reusable &= origin_reader.tail().is_empty();
-    drop(origin_reader);
     if !trailers.is_empty() && h2_send_trailers(&h2_out, &trailers) {
         if reusable && let Some(key) = key.as_ref() {
             state.put_idle_origin(key.clone(), origin_io);
@@ -6411,7 +6405,7 @@ mod tests {
             true
         }));
         assert_eq!(body, b"hello".as_slice());
-        assert!(origin.tail().is_empty());
+        assert_eq!(origin.tail(), []);
     }
 
     #[test]
