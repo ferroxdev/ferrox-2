@@ -3664,7 +3664,8 @@ fn handle_quic_http_origin(
             return;
         }
     }
-    let (status, response_headers) = match read_http_response_head(&mut *origin_io.reader) {
+    let mut origin_reader = OriginReader::new(&mut *origin_io.reader);
+    let (status, response_headers) = match read_http_response_head(&mut origin_reader) {
         Ok(result) => result,
         Err(error) => {
             let _ = write_connect_response(&mut io, Some(&error), None, &[]);
@@ -3678,6 +3679,9 @@ fn handle_quic_http_origin(
             io.close_stream();
             return;
         }
+        let tail = origin_reader.tail().to_vec();
+        let inner = std::mem::replace(&mut origin_io.reader, Box::new(std::io::empty()));
+        origin_io.reader = prefix_reader(inner, tail);
         relay_quic_io(io, origin_io);
         return;
     }
@@ -3695,6 +3699,7 @@ fn handle_quic_http_origin(
         || status == 304
         || (100..200).contains(&status)
     {
+        reusable &= origin_reader.tail().is_empty();
         io.finish();
         if reusable && let Some(key) = key.as_ref() {
             state.put_idle_origin(key.clone(), origin_io);
@@ -3704,18 +3709,18 @@ fn handle_quic_http_origin(
     let chunked = header_value(&response_headers, "transfer-encoding")
         .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
     if chunked {
-        reusable &=
-            copy_chunked_body_with(&mut *origin_io.reader, |data| io.write_all(data).is_ok());
+        reusable &= copy_chunked_body_with(&mut origin_reader, |data| io.write_all(data).is_ok());
     } else if let Some(length) = header_value(&response_headers, "content-length")
         .and_then(|length| length.trim().parse::<u64>().ok())
     {
-        reusable &= copy_length_body_complete(&mut *origin_io.reader, length, |data| {
+        reusable &= copy_length_body_with(&mut origin_reader, length, |data| {
             io.write_all(data).is_ok()
         });
     } else {
-        copy_to_eof_with(&mut *origin_io.reader, |data| io.write_all(data).is_ok());
+        copy_to_eof_with(&mut origin_reader, |data| io.write_all(data).is_ok());
         reusable = false;
     }
+    reusable &= origin_reader.tail().is_empty();
     io.finish();
     if reusable && let Some(key) = key.as_ref() {
         state.put_idle_origin(key.clone(), origin_io);
@@ -4628,30 +4633,111 @@ fn relay_h2_io(reader: H2StreamReader, out: H2StreamOut, io: OriginIo) {
     let _ = upstream.join();
 }
 
-fn read_line(reader: &mut dyn Read, out: &mut Vec<u8>) -> std::io::Result<()> {
-    out.clear();
-    let mut byte = [0u8; 1];
-    while out.len() < 64 * 1024 {
-        match reader.read(&mut byte) {
-            Ok(0) => break,
-            Ok(_) => {
-                out.push(byte[0]);
-                if out.ends_with(b"\r\n") {
-                    out.truncate(out.len() - 2);
-                    return Ok(());
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
+const ORIGIN_READ_BUFFER: usize = 8 * 1024;
+
+struct OriginReader<'a> {
+    inner: &'a mut dyn Read,
+    buf: [u8; ORIGIN_READ_BUFFER],
+    start: usize,
+    end: usize,
 }
 
-fn read_http_response_head(reader: &mut dyn Read) -> Result<(u16, Vec<(String, String)>), String> {
+impl<'a> OriginReader<'a> {
+    fn new(inner: &'a mut dyn Read) -> Self {
+        Self {
+            inner,
+            buf: [0u8; ORIGIN_READ_BUFFER],
+            start: 0,
+            end: 0,
+        }
+    }
+
+    fn fill(&mut self) -> std::io::Result<usize> {
+        while self.start == self.end {
+            match self.inner.read(&mut self.buf) {
+                Ok(0) => return Ok(0),
+                Ok(read) => {
+                    self.start = 0;
+                    self.end = read;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(self.end - self.start)
+    }
+
+    fn read_line(&mut self, out: &mut Vec<u8>) -> std::io::Result<()> {
+        out.clear();
+        while out.len() < 64 * 1024 {
+            if self.start == self.end && self.fill()? == 0 {
+                return Ok(());
+            }
+            let available = &self.buf[self.start..self.end];
+            let limit = available.len().min(64 * 1024 - out.len());
+            let bytes = &available[..limit];
+            if out.last() == Some(&b'\r') && bytes.first() == Some(&b'\n') {
+                out.pop();
+                self.start += 1;
+                return Ok(());
+            }
+            let mut scan = 0;
+            while let Some(offset) = bytes[scan..].iter().position(|&byte| byte == b'\n') {
+                let at = scan + offset;
+                if at > 0 && bytes[at - 1] == b'\r' {
+                    out.extend_from_slice(&bytes[..at - 1]);
+                    self.start += at + 1;
+                    return Ok(());
+                }
+                scan = at + 1;
+            }
+            out.extend_from_slice(bytes);
+            self.start += limit;
+        }
+        Ok(())
+    }
+
+    fn tail(&self) -> &[u8] {
+        &self.buf[self.start..self.end]
+    }
+}
+
+impl Read for OriginReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.start == self.end {
+            if out.len() >= ORIGIN_READ_BUFFER {
+                return self.inner.read(out);
+            }
+            if self.fill()? == 0 {
+                return Ok(0);
+            }
+        }
+        let count = (self.end - self.start).min(out.len());
+        out[..count].copy_from_slice(&self.buf[self.start..self.start + count]);
+        self.start += count;
+        Ok(count)
+    }
+}
+
+fn prefix_reader(inner: Box<dyn Read + Send>, tail: Vec<u8>) -> Box<dyn Read + Send> {
+    if tail.is_empty() {
+        inner
+    } else {
+        Box::new(std::io::Cursor::new(tail).chain(inner))
+    }
+}
+
+fn read_http_response_head(
+    reader: &mut OriginReader<'_>,
+) -> Result<(u16, Vec<(String, String)>), String> {
     let mut line = Vec::new();
     loop {
-        read_line(reader, &mut line).map_err(|error| format!("read origin response: {error}"))?;
+        reader
+            .read_line(&mut line)
+            .map_err(|error| format!("read origin response: {error}"))?;
         if line.is_empty() {
             return Err("empty origin response".to_owned());
         }
@@ -4663,7 +4749,8 @@ fn read_http_response_head(reader: &mut dyn Read) -> Result<(u16, Vec<(String, S
             .ok_or_else(|| "origin status line".to_owned())?;
         let mut headers = Vec::new();
         loop {
-            read_line(reader, &mut line)
+            reader
+                .read_line(&mut line)
                 .map_err(|error| format!("read origin headers: {error}"))?;
             if line.is_empty() {
                 break;
@@ -4706,22 +4793,22 @@ fn quic_response_headers(headers: &[(String, String)]) -> Vec<(String, String)> 
         .collect()
 }
 
-fn copy_chunked_body(reader: &mut dyn Read, out: &H2StreamOut) -> bool {
+fn copy_chunked_body(reader: &mut OriginReader<'_>, out: &H2StreamOut) -> bool {
     copy_chunked_body_with(reader, |data| h2_write_all(out, data))
 }
 
-fn copy_chunked_body_with(reader: &mut dyn Read, write: impl FnMut(&[u8]) -> bool) -> bool {
+fn copy_chunked_body_with(reader: &mut OriginReader<'_>, write: impl FnMut(&[u8]) -> bool) -> bool {
     copy_chunked_body_with_trailers(reader, write).is_some()
 }
 
 fn copy_chunked_body_with_trailers(
-    reader: &mut dyn Read,
+    reader: &mut OriginReader<'_>,
     mut write: impl FnMut(&[u8]) -> bool,
 ) -> Option<Vec<(String, String)>> {
     let mut line = Vec::new();
     let mut buf = vec![0u8; 16 * 1024];
     loop {
-        if read_line(reader, &mut line).is_err() {
+        if reader.read_line(&mut line).is_err() {
             return None;
         }
         let text = std::str::from_utf8(&line).unwrap_or_default();
@@ -4732,7 +4819,7 @@ fn copy_chunked_body_with_trailers(
         if remaining == 0 {
             let mut trailers = Vec::new();
             loop {
-                if read_line(reader, &mut line).is_err() {
+                if reader.read_line(&mut line).is_err() {
                     return None;
                 }
                 if line.is_empty() {
@@ -4776,31 +4863,6 @@ fn h2_send_trailers(out: &H2StreamOut, trailers: &[(String, String)]) -> bool {
 
 fn copy_length_body(reader: &mut dyn Read, out: &H2StreamOut, remaining: u64) -> bool {
     copy_length_body_with(reader, remaining, |data| h2_write_all(out, data))
-}
-
-fn copy_length_body_complete(
-    reader: &mut dyn Read,
-    mut remaining: u64,
-    mut write: impl FnMut(&[u8]) -> bool,
-) -> bool {
-    let mut buf = vec![0u8; 16 * 1024];
-    while remaining > 0 {
-        let want = usize::try_from(remaining)
-            .unwrap_or(usize::MAX)
-            .min(buf.len());
-        match reader.read(&mut buf[..want]) {
-            Ok(0) => return false,
-            Ok(read) => {
-                if !write(&buf[..read]) {
-                    return false;
-                }
-                remaining -= read as u64;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return false,
-        }
-    }
-    true
 }
 
 fn copy_length_body_with(
@@ -5145,7 +5207,8 @@ fn handle_http_origin_h2(
             return;
         }
     }
-    let (status, response_headers) = match read_http_response_head(&mut *origin_io.reader) {
+    let mut origin_reader = OriginReader::new(&mut *origin_io.reader);
+    let (status, response_headers) = match read_http_response_head(&mut origin_reader) {
         Ok(result) => result,
         Err(_) => {
             h2_respond_error(conn, sid, false);
@@ -5154,6 +5217,9 @@ fn handle_http_origin_h2(
         }
     };
     if is_websocket_request && status == 101 {
+        let tail = origin_reader.tail().to_vec();
+        let inner = std::mem::replace(&mut origin_io.reader, Box::new(std::io::empty()));
+        origin_io.reader = prefix_reader(inner, tail);
         relay_websocket_h2(
             conn,
             sid,
@@ -5179,6 +5245,7 @@ fn handle_http_origin_h2(
         || status == 304
         || (100..200).contains(&status)
     {
+        reusable &= origin_reader.tail().is_empty();
         h2_out.end();
         if reusable && let Some(key) = key.as_ref() {
             state.put_idle_origin(key.clone(), origin_io);
@@ -5189,7 +5256,7 @@ fn handle_http_origin_h2(
         .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
     let mut trailers = Vec::new();
     if chunked {
-        match copy_chunked_body_with_trailers(&mut *origin_io.reader, |data| {
+        match copy_chunked_body_with_trailers(&mut origin_reader, |data| {
             h2_write_all(&h2_out, data)
         }) {
             Some(found) => trailers = found,
@@ -5201,13 +5268,14 @@ fn handle_http_origin_h2(
     } else if let Some(length) = header_value(&response_headers, "content-length")
         .and_then(|length| length.trim().parse::<u64>().ok())
     {
-        reusable &= copy_length_body_complete(&mut *origin_io.reader, length, |data| {
+        reusable &= copy_length_body_with(&mut origin_reader, length, |data| {
             h2_write_all(&h2_out, data)
         });
     } else {
-        copy_to_eof(&mut *origin_io.reader, &h2_out);
+        copy_to_eof(&mut origin_reader, &h2_out);
         reusable = false;
     }
+    reusable &= origin_reader.tail().is_empty();
     if !trailers.is_empty() && h2_send_trailers(&h2_out, &trailers) {
         if reusable && let Some(key) = key.as_ref() {
             state.put_idle_origin(key.clone(), origin_io);
@@ -6296,5 +6364,190 @@ mod tests {
     #[test]
     fn cloudflare_ca_bundle_has_three_roots() {
         assert_eq!(parse_pem_certificates(CLOUDFLARE_CA_PEM).len(), 3);
+    }
+
+    struct MemorySource {
+        data: Vec<u8>,
+        at: usize,
+        chunk: usize,
+        reads: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl Read for MemorySource {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            self.reads.set(self.reads.get() + 1);
+            let left = self.data.len() - self.at;
+            let count = left.min(out.len()).min(self.chunk);
+            out[..count].copy_from_slice(&self.data[self.at..self.at + count]);
+            self.at += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn an_origin_response_head_is_one_buffered_read_and_leaves_the_body() {
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut source = MemorySource {
+            data: b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-Test: y\r\n\r\nhello".to_vec(),
+            at: 0,
+            chunk: usize::MAX,
+            reads: std::rc::Rc::clone(&reads),
+        };
+        let mut origin = OriginReader::new(&mut source);
+        let (status, headers) = read_http_response_head(&mut origin).expect("head");
+        assert_eq!(status, 200);
+        assert_eq!(
+            headers,
+            vec![
+                ("Content-Length".to_owned(), "5".to_owned()),
+                ("X-Test".to_owned(), "y".to_owned()),
+            ]
+        );
+        assert_eq!(reads.get(), 1, "one buffered read covers the whole head");
+        assert_eq!(origin.tail(), b"hello".as_slice());
+        let mut body = Vec::new();
+        assert!(copy_length_body_with(&mut origin, 5, |data| {
+            body.extend_from_slice(data);
+            true
+        }));
+        assert_eq!(body, b"hello".as_slice());
+        assert_eq!(origin.tail(), []);
+    }
+
+    #[test]
+    fn a_crlf_split_across_source_chunks_stays_a_line_ending() {
+        let mut source = MemorySource {
+            data: b"one\r\ntwo\r\n".to_vec(),
+            at: 0,
+            chunk: 1,
+            reads: std::rc::Rc::new(std::cell::Cell::new(0)),
+        };
+        let mut origin = OriginReader::new(&mut source);
+        let mut line = Vec::new();
+        origin.read_line(&mut line).expect("first");
+        assert_eq!(line, b"one".as_slice());
+        origin.read_line(&mut line).expect("second");
+        assert_eq!(line, b"two".as_slice());
+        origin.read_line(&mut line).expect("eof");
+        assert_eq!(line, b"".as_slice());
+    }
+
+    #[test]
+    fn a_line_at_the_64k_cap_leaves_the_rest_for_the_next_read() {
+        let mut data = vec![b'a'; 64 * 1024];
+        data.extend_from_slice(b"\r\ntail");
+        let mut source = MemorySource {
+            data,
+            at: 0,
+            chunk: 1024,
+            reads: std::rc::Rc::new(std::cell::Cell::new(0)),
+        };
+        let mut origin = OriginReader::new(&mut source);
+        let mut line = Vec::new();
+        origin.read_line(&mut line).expect("capped");
+        assert_eq!(line, vec![b'a'; 64 * 1024]);
+        origin.read_line(&mut line).expect("empty");
+        assert_eq!(line, b"".as_slice());
+        origin.read_line(&mut line).expect("tail");
+        assert_eq!(line, b"tail".as_slice());
+    }
+
+    #[inline(never)]
+    fn read_line_bytewise(reader: &mut OriginReader<'_>, out: &mut Vec<u8>) {
+        out.clear();
+        while out.len() < 64 * 1024 {
+            if reader.start == reader.end && reader.fill().expect("fill") == 0 {
+                break;
+            }
+            let byte = reader.buf[reader.start];
+            reader.start += 1;
+            out.push(byte);
+            if out.ends_with(b"\r\n") {
+                out.truncate(out.len() - 2);
+                break;
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn line_byte_probe(source: &[u8]) -> usize {
+        let mut total = 0usize;
+        let mut line = Vec::new();
+        for _ in 0..64 {
+            let mut cursor = std::io::Cursor::new(source);
+            let mut origin = OriginReader::new(&mut cursor);
+            loop {
+                read_line_bytewise(&mut origin, &mut line);
+                if line.is_empty() {
+                    break;
+                }
+                total = total.wrapping_add(line.len());
+            }
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn line_scan_probe(source: &[u8]) -> usize {
+        let mut total = 0usize;
+        let mut line = Vec::new();
+        for _ in 0..64 {
+            let mut cursor = std::io::Cursor::new(source);
+            let mut origin = OriginReader::new(&mut cursor);
+            loop {
+                origin.read_line(&mut line).expect("line");
+                if line.is_empty() {
+                    break;
+                }
+                total = total.wrapping_add(line.len());
+            }
+        }
+        total
+    }
+
+    #[test]
+    fn the_buffered_line_scan_costs_less_than_the_byte_loop() {
+        let payload = b"Content-Length: 5\r\nX-Test: y\r\n".as_slice().repeat(200);
+        let source = std::hint::black_box(payload.as_slice());
+        assert_eq!(line_byte_probe(source), line_scan_probe(source));
+    }
+
+    #[test]
+    fn a_chunked_origin_response_reads_in_the_source_chunks_not_bytes() {
+        let payload = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: y\r\n\r\n";
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut source = MemorySource {
+            data: payload.to_vec(),
+            at: 0,
+            chunk: 3,
+            reads: std::rc::Rc::clone(&reads),
+        };
+        let mut origin = OriginReader::new(&mut source);
+        let (status, _) = read_http_response_head(&mut origin).expect("head");
+        assert_eq!(status, 200);
+        let mut body = Vec::new();
+        let trailers = copy_chunked_body_with_trailers(&mut origin, |data| {
+            body.extend_from_slice(data);
+            true
+        })
+        .expect("chunked");
+        assert_eq!(body, b"hello world".as_slice());
+        assert_eq!(trailers, vec![("X-Trailer".to_owned(), "y".to_owned())]);
+        assert_eq!(
+            reads.get(),
+            payload.len().div_ceil(3),
+            "the reader consumes each source chunk once"
+        );
+    }
+
+    #[test]
+    fn an_upgraded_origin_keeps_the_tail_read_past_the_head() {
+        let mut reader = prefix_reader(
+            Box::new(std::io::Cursor::new(b"world".to_vec())),
+            b"hello ".to_vec(),
+        );
+        let mut all = Vec::new();
+        reader.read_to_end(&mut all).expect("read");
+        assert_eq!(all, b"hello world".as_slice());
     }
 }
