@@ -48,29 +48,46 @@ jobs:
   reference:
     name: build the pinned SlipStream reference
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - run: ./scripts/check-upstream-pins.sh
-      - run: ./scripts/fetch-upstream.sh --only slipstream
-      - name: install the Meson toolchain
+      - run: ./scripts/fetch-upstream.sh --only slipstream,slipstream-turbo,slipstream-rust
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - name: install the Meson and CMake toolchains
         run: |
           sudo apt-get update
-          sudo apt-get install -y meson ninja-build cmake pkg-config libssl-dev
+          sudo apt-get install -y meson ninja-build cmake pkg-config libssl-dev build-essential python3
       - name: build the reference binaries
         run: |
           git -C upstream/slipstream submodule update --init --recursive
           meson setup target/slipstream-build upstream/slipstream \
             -Dbuildtype=release -Ddefault_library=static -Db_lto=true --warnlevel=0
           ninja -C target/slipstream-build
+          git -C upstream/slipstream-rust submodule update --init --recursive
+          git -C upstream/slipstream-turbo submodule update --init --recursive
+          cargo build --release --manifest-path upstream/slipstream-rust/Cargo.toml \
+            -p slipstream-client -p slipstream-server
+          cargo build --release --manifest-path upstream/slipstream-turbo/Cargo.toml \
+            -p slipstream-client -p slipstream-server
           mkdir -p target/slipstream-ref
           cp target/slipstream-build/slipstream-client \
              target/slipstream-build/slipstream-server \
              upstream/slipstream/certs/cert.pem \
              upstream/slipstream/certs/key.pem \
              target/slipstream-ref/
+          cp upstream/slipstream-rust/target/release/slipstream-client \
+             target/slipstream-ref/slipstream-rust-client
+          cp upstream/slipstream-rust/target/release/slipstream-server \
+             target/slipstream-ref/slipstream-rust-server
+          cp upstream/slipstream-turbo/target/release/slipstream-client \
+             target/slipstream-ref/slipstream-turbo-client
+          cp upstream/slipstream-turbo/target/release/slipstream-server \
+             target/slipstream-ref/slipstream-turbo-server
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: slipstream-ref
@@ -82,7 +99,7 @@ jobs:
     name: parity
     runs-on: ubuntu-latest
     needs: reference
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -101,7 +118,7 @@ jobs:
         with:
           name: slipstream-ref
           path: target/slipstream-ref
-      - run: chmod +x target/slipstream-ref/slipstream-server target/slipstream-ref/slipstream-client
+      - run: chmod +x target/slipstream-ref/slipstream-*
       - name: build the engine under test
         run: cargo build --locked --release -p ferrox-app
       - name: build the harness
@@ -146,9 +163,10 @@ jobs:
             cat target/slipstream-report.md
             echo '```'
             echo
-            echo "The reference server and client are the pinned EndPositive/slipstream"
-            echo "build behind a scripted UDP resolver; a digest mismatch means a pairing"
-            echo "does not interoperate."
+            echo "The comparators are the pinned EndPositive/slipstream C build and the"
+            echo "Mygod/slipstream-rust and pulaskin/slipstream-turbo Rust builds behind a"
+            echo "scripted UDP resolver; a digest mismatch means a pairing does not"
+            echo "interoperate."
           } >> "$GITHUB_STEP_SUMMARY"
       - name: upload the raw runs
         if: always()
@@ -161,11 +179,11 @@ jobs:
           retention-days: 30
           if-no-files-found: warn
 
-  bench:
-    name: bench
+  features:
+    name: features
     runs-on: ubuntu-latest
     needs: reference
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -184,7 +202,58 @@ jobs:
         with:
           name: slipstream-ref
           path: target/slipstream-ref
-      - run: chmod +x target/slipstream-ref/slipstream-server target/slipstream-ref/slipstream-client
+      - run: chmod +x target/slipstream-ref/slipstream-*
+      - name: build the engine under test
+        run: cargo build --locked --release -p ferrox-app
+      - name: build the harness
+        working-directory: scripts/slipstream-parity
+        run: go build -o "$RUNNER_TEMP/slipstream-parity" .
+      - name: probes, transports, limits and fallback
+        shell: bash
+        env:
+          ENGINES: ${{ inputs.engines }}
+        run: |
+          ENGINES=${ENGINES:-ferrox,turbo}
+          "$RUNNER_TEMP/slipstream-parity" features \
+            -ferrox target/release/ferrox-app \
+            -ref-dir target/slipstream-ref \
+            -engines "$ENGINES" \
+            -log target/slipstream-features | tee target/slipstream-features.md
+      - name: upload the raw runs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: slipstream-features-${{ github.run_id }}
+          path: |
+            target/slipstream-features/**/*.log
+            target/slipstream-features.md
+          retention-days: 30
+          if-no-files-found: warn
+
+  bench:
+    name: bench
+    runs-on: ubuntu-latest
+    needs: reference
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: slipstream
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: "stable"
+          cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: slipstream-ref
+          path: target/slipstream-ref
+      - run: chmod +x target/slipstream-ref/slipstream-*
       - name: build the engine under test
         run: cargo build --locked --release -p ferrox-app
       - name: build the harness
@@ -253,7 +322,7 @@ jobs:
 
   result:
     name: result
-    needs: [reference, parity, bench]
+    needs: [reference, parity, features, bench]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

@@ -157,6 +157,26 @@ test_enabled  = false
 ferrox_binary = ""
 note          = "DNS covert channel over QUIC multipath (picoquic); TCP-over-DNS via base32/TXT, multi-resolver parallel + direct port-53 mode; Apache-2.0"
 
+[sources.slipstream-turbo]
+repo          = "https://github.com/pulaskin/slipstream-turbo"
+rev           = "0d25c0eb214f05d50ffb437f9a1997bbed6c00d4"
+topics        = "dns covert, qname, txt, multi-resolver, multipath, cobs, batch, tcp53, dot, doh"
+default_branch = "main"
+path          = "crates"
+test_enabled  = false
+ferrox_binary = ""
+note          = "Rust tokio/picoquic-FFI SlipStream fork with COBS-255, Base64-CI, UDP/TCP big-batch, DoT/DoH and multi-IP pools; its CLI hardcodes the turbo client flags off, so the default CLI is the base32-compatible comparator run by scripts/slipstream-parity beside the C reference and Mygod/slipstream-rust"
+
+[sources.slipstream-rust]
+repo          = "https://github.com/Mygod/slipstream-rust"
+rev           = "7de506b222c83ae97a19a618e33fe26899af1bd5"
+topics        = "dns covert, qname, txt, multi-resolver, multipath, tokio"
+default_branch = "main"
+path          = "crates"
+test_enabled  = false
+ferrox_binary = ""
+note          = "Rust rewrite of EndPositive/slipstream with tokio and picoquic FFI; its slipstream-client/slipstream-server CLIs are the second Rust comparator and the upstream slipstream-turbo forks"
+
 [sources.quiche]
 repo          = "https://github.com/cloudflare/quiche"
 rev           = "7055f78a110c6e5697d9c7236e03a342bec7942c"

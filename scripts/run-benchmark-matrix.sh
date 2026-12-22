@@ -242,8 +242,26 @@ selftest_gaps() {
     || { echo "selftest: xray-core stopped being the default reference" >&2; failed=1; }
   [[ "$(matrix_reference_engine hysteria-v1-down-8)" == sing-box ]] \
     || { echo "selftest: Hysteria v1 lost its sing-box reference" >&2; failed=1; }
+  [[ "$(matrix_reference_engine slipstream-raw-down-8)" == ferrox ]] \
+    || { echo "selftest: SlipStream lost its ferrox reference" >&2; failed=1; }
   only=(hysteria-v1-down-8); exact=1
   selected_xray_reference && { echo "selftest: Hysteria was taken for an xray-core reference" >&2; failed=1; }
+  only=(slipstream-raw-down-8); exact=1
+  selected_xray_reference && { echo "selftest: SlipStream was taken for an xray-core reference" >&2; failed=1; }
+  matrix_server_serves ferrox slipstream-raw-down-8 \
+    || { echo "selftest: ferrox stopped serving SlipStream" >&2; failed=1; }
+  matrix_server_serves xray-core slipstream-raw-down-8 \
+    && { echo "selftest: xray-core was taken for a SlipStream server" >&2; failed=1; }
+  matrix_udp_carrier slipstream-raw-down-8 \
+    || { echo "selftest: SlipStream stopped binding a UDP server port" >&2; failed=1; }
+  matrix_engine_skip_reason xray-core slipstream-raw-down-8 client \
+    | grep -q "SlipStream" \
+    || { echo "selftest: the xray-core SlipStream client skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason xray-core slipstream-raw-down-8 server \
+    | grep -q "SlipStream" \
+    || { echo "selftest: the xray-core SlipStream server skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason ferrox slipstream-raw-down-8 client >/dev/null \
+    && { echo "selftest: ferrox stopped acting as a SlipStream client" >&2; failed=1; }
   only=(vless-raw-down-8); exact=1
   selected_xray_reference || { echo "selftest: VLESS stopped requiring an xray-core reference" >&2; failed=1; }
   only=(vless-raw-down-8 hysteria-v1-down-8); exact=1
@@ -361,6 +379,9 @@ selftest_gaps() {
   for id in vmess-http-down-8 vmess-tls-http-down-8 trojan-http-down-8 trojan-tls-http-down-8 \
     vless-tls-http-h3-down-8 vless-tls-http-h3-up-1 vless-tls-http-h3-duplex-8 \
     vmess-tls-http-h3-down-8 trojan-tls-http-h3-down-8; do
+    grep -qx "$id" <<<"$ids" || { echo "selftest: the full matrix dropped $id" >&2; failed=1; }
+  done
+  for id in slipstream-raw-down-8 slipstream-raw-tcp-latency-1 slipstream-raw-idle-100 slipstream-raw-reconnect-16; do
     grep -qx "$id" <<<"$ids" || { echo "selftest: the full matrix dropped $id" >&2; failed=1; }
   done
   for id in shadowsocks-tls-http-h3-down-8 shadowsocks2022-tls-http-h3-down-8; do
@@ -899,6 +920,7 @@ plan_needed_engines() {
     [[ -n "$serving" ]] || continue
     shard_count="$(matrix_scenario_shards "$id")"
     needs_reference=1
+    if [[ "$id" == slipstream-* ]]; then needs_reference=0; fi
     if [[ "$id" == warp-* ]] && (( shard_count > 1 )); then needs_reference=0; fi
     if matrix_http_h3_carrier "$id"; then needs_reference=0; fi
     reference_engine="$(matrix_reference_engine "$id")"
@@ -1482,6 +1504,10 @@ while read -r id traffic connections iterations payload duration_ms; do
     skip_scenario_cells "$id" "Hysteria v1 needs sing-box as its reference"
     continue
   fi
+  if [[ "$id" == slipstream-* ]] && ! engine_path ferrox >/dev/null; then
+    skip_scenario_cells "$id" "SlipStream is a ferrox-only cell and ferrox is not selected"
+    continue
+  fi
   if matrix_warp_needs_external_reference "$id" && (( shard_count == 1 )) \
     && ! engine_path aether >/dev/null; then
     skip_scenario_cells "$id" "no external WARP reference on this host"
@@ -1497,6 +1523,9 @@ while read -r id traffic connections iterations payload duration_ms; do
   fi
   reference_engine="$(matrix_reference_engine "$id")"
   needs_reference=1
+  if [[ "$id" == slipstream-* ]]; then
+    needs_reference=0
+  fi
   if [[ "$id" == warp-* ]] && (( shard_count > 1 )); then
     needs_reference=0
   fi

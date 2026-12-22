@@ -165,6 +165,7 @@ jobs:
     name: measure ${{ matrix.cell }} (${{ inputs.os }})
     runs-on: ${{ inputs.os }}
     needs: build
+    if: always() && needs.build.result == 'success'
     timeout-minutes: 240
     strategy:
       fail-fast: false

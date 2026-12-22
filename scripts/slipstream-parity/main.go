@@ -27,7 +27,7 @@ const (
 	alive = 30 * time.Second
 )
 
-var contenders = []string{"ferrox"}
+var contenders = []string{"ferrox", "turbo", "rust"}
 
 func isEngine(name string) bool {
 	if name == "ref" {
@@ -58,11 +58,13 @@ func main() {
 	log.SetFlags(log.Ltime | log.Lmicroseconds)
 	log.SetPrefix("slipstream-parity: ")
 	if len(os.Args) < 2 {
-		log.Fatal("usage: slipstream-parity <pair|parity|bench> [flags]")
+		log.Fatal("usage: slipstream-parity <pair|parity|bench|features> [flags]")
 	}
 	role := os.Args[1]
 	fs := flag.NewFlagSet(role, flag.ExitOnError)
 	switch role {
+	case "features":
+		runFeatures(os.Args[2:])
 	case "pair":
 		p := pairFlags(fs)
 		fs.Parse(os.Args[2:])
@@ -432,13 +434,20 @@ func runPairMode(p *pairConfig, baseline bool) (report, error) {
 	}, nil
 }
 
+func engineBinary(refDir, engine, role string) string {
+	if engine == "ref" {
+		return filepath.Join(refDir, "slipstream-"+role)
+	}
+	return filepath.Join(refDir, "slipstream-"+engine+"-"+role)
+}
+
 func startServer(p *pairConfig, ferrox, refDir, cert, key, origin, workDir string) (string, *process, error) {
 	if p.server == "ref" {
 		port, err := freeUDPPort()
 		if err != nil {
 			return "", nil, err
 		}
-		bin := filepath.Join(refDir, "slipstream-server")
+		bin := engineBinary(refDir, p.server, "server")
 		peer, err := spawnQuiet(p.logDir, "server", bin,
 			fmt.Sprintf("--dns-listen-port=%d", port),
 			"--dns-listen-address=127.0.0.1",
@@ -454,6 +463,30 @@ func startServer(p *pairConfig, ferrox, refDir, cert, key, origin, workDir strin
 		if err := peer.alive(); err != nil {
 			peer.stop()
 			return "", nil, fmt.Errorf("reference server exited: %w", err)
+		}
+		return fmt.Sprintf("127.0.0.1:%d", port), peer, nil
+	}
+	if p.server != "ferrox" {
+		port, err := freeUDPPort()
+		if err != nil {
+			return "", nil, err
+		}
+		bin := engineBinary(refDir, p.server, "server")
+		peer, err := spawnQuiet(p.logDir, "server", bin,
+			"--dns-listen-host=127.0.0.1",
+			fmt.Sprintf("--dns-listen-port=%d", port),
+			"--target-address="+origin,
+			"--cert="+cert,
+			"--key="+key,
+			"--domain="+zone,
+		)
+		if err != nil {
+			return "", nil, err
+		}
+		time.Sleep(300 * time.Millisecond)
+		if err := peer.alive(); err != nil {
+			peer.stop()
+			return "", nil, fmt.Errorf("%s server exited: %w", p.server, err)
 		}
 		return fmt.Sprintf("127.0.0.1:%d", port), peer, nil
 	}
@@ -496,7 +529,7 @@ func startClient(p *pairConfig, ferrox, refDir, relayAddr, origin, workDir strin
 	}
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	if p.client == "ref" {
-		bin := filepath.Join(refDir, "slipstream-client")
+		bin := engineBinary(refDir, p.client, "client")
 		args := []string{
 			fmt.Sprintf("--tcp-listen-port=%d", port),
 			"--resolver=" + relayAddr,
@@ -522,6 +555,27 @@ func startClient(p *pairConfig, ferrox, refDir, relayAddr, origin, workDir strin
 		if err := peer.alive(); err != nil {
 			peer.stop()
 			return "", nil, fmt.Errorf("reference client exited: %w", err)
+		}
+		return addr, peer, nil
+	}
+	if p.client != "ferrox" {
+		bin := engineBinary(refDir, p.client, "client")
+		peer, err := spawnQuiet(p.logDir, "client", bin,
+			"--tcp-listen-host=127.0.0.1",
+			fmt.Sprintf("--tcp-listen-port=%d", port),
+			"--resolver="+relayAddr,
+			"--domain="+zone,
+		)
+		if err != nil {
+			return "", nil, err
+		}
+		if err := waitTCP(addr, 15*time.Second); err != nil {
+			peer.stop()
+			return "", nil, err
+		}
+		if err := peer.alive(); err != nil {
+			peer.stop()
+			return "", nil, fmt.Errorf("%s client exited: %w", p.client, err)
 		}
 		return addr, peer, nil
 	}
@@ -836,6 +890,23 @@ func digestOf(body []byte) string {
 
 func digestFor(size int) string { return digestOf(pattern(size)) }
 
+func benchNames(engines []string) []string {
+	names := []string{"ref", "ferrox"}
+	for _, name := range engines {
+		found := false
+		for _, known := range names {
+			if known == name {
+				found = true
+				break
+			}
+		}
+		if !found {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
 func runBench(p *pairConfig, minSpeed, minCPU, minMem, minQuery float64) {
 	if len(p.sizes) == 0 {
 		log.Fatal("-sizes names no size")
@@ -844,23 +915,9 @@ func runBench(p *pairConfig, minSpeed, minCPU, minMem, minQuery float64) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	ref, err := runPair(withPair(p, "ref", "ref"))
-	if err != nil {
-		log.Fatal(err)
-	}
-	refBase, err := runPairBaseline(benchBasePair(p, "ref", "ref"))
-	if err != nil {
-		log.Fatal(err)
-	}
-	ref.CPUTotal = ref.CPUTime
-	ref.CPUBase = refBase.CPUTime
-	ref.CPUTime = max(0, ref.CPUTotal-ref.CPUBase)
-	if ref.MemKiB <= 0 {
-		log.Fatal("no resident anonymous memory measurement for the reference")
-	}
-	emit(ref)
-	for _, name := range engines {
-		ours, err := runPair(withPair(p, name, name))
+	measured := make(map[string]report)
+	for _, name := range benchNames(engines) {
+		got, err := runPair(withPair(p, name, name))
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -868,62 +925,72 @@ func runBench(p *pairConfig, minSpeed, minCPU, minMem, minQuery float64) {
 		if err != nil {
 			log.Fatal(err)
 		}
-		ours.CPUTotal = ours.CPUTime
-		ours.CPUBase = base.CPUTime
-		ours.CPUTime = max(0, ours.CPUTotal-ours.CPUBase)
-		if ref.Digest != ours.Digest {
-			log.Fatalf("payload digest diverged: ref %s %s %s", ref.Digest, name, ours.Digest)
-		}
-		if ours.MemKiB <= 0 {
+		got.CPUTotal = got.CPUTime
+		got.CPUBase = base.CPUTime
+		got.CPUTime = max(0, got.CPUTotal-got.CPUBase)
+		if got.MemKiB <= 0 {
 			log.Fatalf("no resident anonymous memory measurement for %s", name)
 		}
-		fmt.Printf("\n### %s\n", name)
-		cpu := ratio(ref.CPUTime, ours.CPUTime)
-		mem := ratio(float64(ref.MemKiB), float64(ours.MemKiB))
-		rss := ratio(float64(ref.RSSKiB), float64(ours.RSSKiB))
-		table := func(label string, ref, ours float64, ratio, floor float64) string {
-			return fmt.Sprintf("| %s | %.2f | %.2f | %.2fx | %.2fx | %s |\n",
-				label, ref, ours, ratio, floor, verdict(ratio, floor))
+		measured[name] = got
+		emit(got)
+	}
+	ours := measured["ferrox"]
+	for _, name := range engines {
+		compName := "ref"
+		comp := measured["ref"]
+		if name != "ferrox" {
+			compName = name
+			comp = measured[name]
 		}
-		fmt.Println("| metric | reference | " + name + " | ratio | floor | verdict |")
+		if comp.Digest != ours.Digest {
+			log.Fatalf("payload digest diverged: %s %s ferrox %s", compName, comp.Digest, ours.Digest)
+		}
+		fmt.Printf("\n### ferrox vs %s\n", compName)
+		cpu := ratio(comp.CPUTime, ours.CPUTime)
+		mem := ratio(float64(comp.MemKiB), float64(ours.MemKiB))
+		rss := ratio(float64(comp.RSSKiB), float64(ours.RSSKiB))
+		table := func(label string, comparator, ours float64, ratio, floor float64) string {
+			return fmt.Sprintf("| %s | %.2f | %.2f | %.2fx | %.2fx | %s |\n",
+				label, comparator, ours, ratio, floor, verdict(ratio, floor))
+		}
+		fmt.Println("| metric | " + compName + " | ferrox | ratio | floor | verdict |")
 		fmt.Println("| --- | --- | --- | --- | --- | --- |")
-		cold := ratio(ref.ColdMS, ours.ColdMS)
-		fmt.Print(table("cold start (ms)", ref.ColdMS, ours.ColdMS, cold, 1))
+		cold := ratio(comp.ColdMS, ours.ColdMS)
+		fmt.Print(table("cold start (ms)", comp.ColdMS, ours.ColdMS, cold, 1))
 		var slow string
 		for _, size := range ours.Sizes {
 			var reference *sizeResult
-			for i := range ref.Sizes {
-				if ref.Sizes[i].Size == size.Size {
-					reference = &ref.Sizes[i]
+			for i := range comp.Sizes {
+				if comp.Sizes[i].Size == size.Size {
+					reference = &comp.Sizes[i]
 					break
 				}
 			}
 			if reference == nil {
-				log.Fatalf("the reference did not fetch %d bytes", size.Size)
+				log.Fatalf("%s did not fetch %d bytes", compName, size.Size)
 			}
 			speed := ratio(reference.WarmMS, size.WarmMS)
 			fmt.Print(table(fmt.Sprintf("warm fetch %d B (ms)", size.Size), reference.WarmMS, size.WarmMS, speed, minSpeed))
 			if speed < minSpeed && slow == "" {
-				slow = fmt.Sprintf("%s is slower than the reference at %d bytes: %.2fx, floor %.2fx", name, size.Size, speed, minSpeed)
+				slow = fmt.Sprintf("ferrox is slower than %s at %d bytes: %.2fx, floor %.2fx", compName, size.Size, speed, minSpeed)
 			}
 		}
-		fmt.Print(table("CPU after preflight, client+server (ms)", ref.CPUTime, ours.CPUTime, cpu, minCPU))
-		fmt.Print(table("memory, resident anonymous (KiB, client+server)", float64(ref.MemKiB), float64(ours.MemKiB), mem, minMem))
-		fmt.Printf("| peak RSS, client+server (KiB) | %.2f | %.2f | %.2fx | - | info |\n", float64(ref.RSSKiB), float64(ours.RSSKiB), rss)
-		queries := ratio(ref.KB, ours.KB)
-		fmt.Print(table("queries per KiB", ref.KB, ours.KB, queries, minQuery))
-		emit(ours)
+		fmt.Print(table("CPU after preflight, client+server (ms)", comp.CPUTime, ours.CPUTime, cpu, minCPU))
+		fmt.Print(table("memory, resident anonymous (KiB, client+server)", float64(comp.MemKiB), float64(ours.MemKiB), mem, minMem))
+		fmt.Printf("| peak RSS, client+server (KiB) | %.2f | %.2f | %.2fx | - | info |\n", float64(comp.RSSKiB), float64(ours.RSSKiB), rss)
+		queries := ratio(comp.KB, ours.KB)
+		fmt.Print(table("queries per KiB", comp.KB, ours.KB, queries, minQuery))
 		if cold < 1 {
-			log.Fatalf("%s started slower than the reference: %.2fx", name, cold)
+			log.Fatalf("ferrox started slower than %s: %.2fx", compName, cold)
 		}
 		if cpu < minCPU {
-			log.Fatalf("%s used more CPU than the reference: %.2fx, floor %.2fx", name, cpu, minCPU)
+			log.Fatalf("ferrox used more CPU than %s: %.2fx, floor %.2fx", compName, cpu, minCPU)
 		}
 		if mem < minMem {
-			log.Fatalf("%s used more resident anonymous memory than the reference: %.2fx, floor %.2fx", name, mem, minMem)
+			log.Fatalf("ferrox used more resident anonymous memory than %s: %.2fx, floor %.2fx", compName, mem, minMem)
 		}
 		if queries < minQuery {
-			log.Fatalf("%s used more queries per KiB than the reference: %.2fx, floor %.2fx", name, queries, minQuery)
+			log.Fatalf("ferrox used more queries per KiB than %s: %.2fx, floor %.2fx", compName, queries, minQuery)
 		}
 		if slow != "" {
 			log.Fatal(slow)
@@ -945,9 +1012,12 @@ func runParity(p *pairConfig) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	pairs := [][2]string{{"ref", "ref"}}
-	for _, name := range engines {
-		pairs = append(pairs, [2]string{name, name}, [2]string{"ref", name}, [2]string{name, "ref"})
+	names := append([]string{"ref"}, engines...)
+	pairs := make([][2]string, 0, len(names)*len(names))
+	for _, server := range names {
+		for _, client := range names {
+			pairs = append(pairs, [2]string{server, client})
+		}
 	}
 	want := digestFor(p.sizes[0])
 	bad := 0

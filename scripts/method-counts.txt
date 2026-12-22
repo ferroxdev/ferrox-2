@@ -1539,7 +1539,7 @@ dnstt nanoseconds-per-record UNBLESSED .github/workflows/dnstt.yml (bench)
 slipstream ops-retired-instructions UNBLESSED scripts/count-ops.sh
 slipstream syscalls-per-connect UNBLESSED scripts/count-ops.sh
 slipstream payload-copies-per-record UNBLESSED no copy checker yet
-slipstream nanoseconds-per-record UNBLESSED not measured
+slipstream nanoseconds-per-record 674000 .github/workflows/slipstream.yml
 tailscale ops-retired-instructions UNBLESSED scripts/count-ops.sh
 tailscale syscalls-per-connect UNBLESSED scripts/count-ops.sh
 tailscale payload-copies-per-data-record UNBLESSED scripts/count-ops.sh

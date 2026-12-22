@@ -297,6 +297,102 @@ fn slipstream_setting<'a>(settings: &'a Json, keys: &[&str]) -> Option<&'a str> 
         .filter(|text| !text.is_empty())
 }
 
+fn slipstream_bool_setting(settings: Option<&Json>, keys: &[&str]) -> Result<Option<bool>, String> {
+    let Some(settings) = settings else {
+        return Ok(None);
+    };
+    for key in keys {
+        if let Some(value) = settings.get(key) {
+            return value
+                .as_bool()
+                .map(Some)
+                .ok_or_else(|| format!("slipstream setting `{key}` must be a boolean"));
+        }
+    }
+    Ok(None)
+}
+
+fn slipstream_inbound_domain(settings: Option<&Json>) -> String {
+    let Some(settings) = settings else {
+        return String::new();
+    };
+    if let Some(domains) = settings.get("domains") {
+        match domains {
+            Json::Arr(items) => {
+                return items
+                    .iter()
+                    .filter_map(Json::as_str)
+                    .map(str::trim)
+                    .filter(|domain| !domain.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(",");
+            }
+            Json::Str(domains) => return domains.trim().to_owned(),
+            _ => {}
+        }
+    }
+    settings
+        .get("domain")
+        .or_else(|| settings.get("zone"))
+        .and_then(Json::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned()
+}
+
+fn slipstream_inbound_limits(
+    settings: Option<&Json>,
+) -> Result<(usize, std::time::Duration), String> {
+    let Some(settings) = settings else {
+        return Ok((4096, std::time::Duration::from_secs(120)));
+    };
+    let max_connections = match settings
+        .get("maxConnections")
+        .or_else(|| settings.get("max-connections"))
+    {
+        None | Some(Json::Null) => 4096,
+        Some(value) => value
+            .as_i64()
+            .and_then(|value| u64::try_from(value).ok())
+            .and_then(|value| usize::try_from(value).ok())
+            .filter(|value| *value > 0)
+            .ok_or("slipstream inbound maxConnections must be a positive integer")?,
+    };
+    let idle_timeout = match settings
+        .get("idleTimeoutSeconds")
+        .or_else(|| settings.get("idle-timeout-seconds"))
+    {
+        None | Some(Json::Null) => 120,
+        Some(value) => value
+            .as_i64()
+            .and_then(|value| u64::try_from(value).ok())
+            .filter(|value| *value > 0)
+            .ok_or("slipstream inbound idleTimeoutSeconds must be a positive integer")?,
+    };
+    Ok((
+        max_connections,
+        std::time::Duration::from_secs(idle_timeout),
+    ))
+}
+
+fn slipstream_inbound_fallback(settings: Option<&Json>) -> Option<std::net::SocketAddr> {
+    let settings = settings?;
+    let fallback = slipstream_setting(
+        settings,
+        &["fallback", "fallbackAddress", "fallback-address"],
+    )?;
+    if let Some(address) = fallback
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut addrs| addrs.next())
+    {
+        Some(address)
+    } else {
+        eprintln!("slipstream inbound fallback `{fallback}` is not host:port; ignored");
+        None
+    }
+}
+
 fn slipstream_cert_entry(inbound: &Json) -> Option<ferrox_core::tls::CertEntry> {
     if let Some(settings) = inbound.get("settings") {
         let cert = slipstream_setting(settings, &["cert", "certificateFile", "certificate"]);
@@ -325,6 +421,25 @@ fn slipstream_resolver(value: &str, default_port: u16) -> Option<(String, u16, S
     let value = value.trim();
     if value.is_empty() {
         return None;
+    }
+    if let Some((scheme, rest)) = value.split_once("://") {
+        let lower = scheme.to_ascii_lowercase();
+        let transport_port = match lower.as_str() {
+            "udp" => default_port,
+            "tcp" => 53,
+            "tls" | "dot" | "dns+tls" => 853,
+            "https" | "doh" => 443,
+            _ => return None,
+        };
+        let (authority, _path) = if matches!(lower.as_str(), "https" | "doh") {
+            rest.split_once('/').unwrap_or((rest, ""))
+        } else if rest.contains('/') {
+            return None;
+        } else {
+            (rest, "")
+        };
+        let (host, port) = slipstream_authority(authority, transport_port)?;
+        return Some((host, port, value.to_owned()));
     }
     if let Ok(address) = value.parse::<SocketAddr>() {
         return Some((
@@ -369,6 +484,34 @@ fn slipstream_resolver(value: &str, default_port: u16) -> Option<(String, u16, S
         default_port,
         format!("{value}:{default_port}"),
     ))
+}
+
+fn slipstream_authority(authority: &str, default_port: u16) -> Option<(String, u16)> {
+    if authority.is_empty() {
+        return None;
+    }
+    if let Ok(address) = authority.parse::<SocketAddr>() {
+        return (address.port() != 0).then(|| (address.ip().to_string(), address.port()));
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        let port = match tail {
+            "" => default_port,
+            tail => tail.strip_prefix(':')?.parse::<u16>().ok()?,
+        };
+        return (!host.is_empty() && port != 0).then(|| (host.to_owned(), port));
+    }
+    if authority.parse::<std::net::Ipv6Addr>().is_ok() {
+        return (default_port != 0).then(|| (authority.to_owned(), default_port));
+    }
+    if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.is_empty() || host.contains(':') {
+            return None;
+        }
+        let port = port.parse::<u16>().ok()?;
+        return (port != 0).then(|| (host.to_owned(), port));
+    }
+    (default_port != 0).then(|| (authority.to_owned(), default_port))
 }
 
 fn dokodemo_with_port(dest: &Destination, port: u16) -> Destination {
@@ -1450,12 +1593,7 @@ fn serve_inbounds_counted(
                     }
                     "slipstream" => {
                         let settings = inbound.get("settings");
-                        let zone = settings
-                            .and_then(|s| s.get("domain").or_else(|| s.get("zone")))
-                            .and_then(Json::as_str)
-                            .unwrap_or("")
-                            .trim()
-                            .to_owned();
+                        let zone = slipstream_inbound_domain(settings);
                         let target = settings
                             .and_then(|s| {
                                 s.get("targetAddress")
@@ -1478,6 +1616,28 @@ fn serve_inbounds_counted(
                             }
                             continue;
                         }
+                        let per_stream = match slipstream_bool_setting(
+                            inbound.get("settings"),
+                            &[
+                                "perStreamDestinations",
+                                "per-stream-destinations",
+                                "perStreamTargets",
+                                "dynamicTargets",
+                            ],
+                        ) {
+                            Ok(value) => value.unwrap_or(true),
+                            Err(reason) => {
+                                eprintln!("slipstream inbound {address}: {reason}");
+                                if fallible {
+                                    bind_failed();
+                                    bind_failure = true;
+                                    break;
+                                }
+                                continue;
+                            }
+                        };
+                        let limits = slipstream_inbound_limits(settings);
+                        let fallback = slipstream_inbound_fallback(settings);
                         let entry = slipstream_cert_entry(inbound);
                         let Some(zone) = Some(zone).filter(|zone| !zone.is_empty()) else {
                             eprintln!("slipstream inbound {address}: settings need a domain");
@@ -1527,14 +1687,31 @@ fn serve_inbounds_counted(
                                     tag.map(std::borrow::Cow::into_owned),
                                 )
                             });
-                        match crate::slipstream::SlipstreamServer::bind_entry(
+                        let (max_connections, idle_timeout) = match limits {
+                            Ok(limits) => limits,
+                            Err(reason) => {
+                                eprintln!("slipstream inbound {address}: {reason}");
+                                if fallible {
+                                    bind_failed();
+                                    bind_failure = true;
+                                    break;
+                                }
+                                continue;
+                            }
+                        };
+                        match crate::slipstream::SlipstreamServer::bind_entry_with(
                             &zone,
                             entry,
                             address.as_str(),
                             &target,
                             dial,
+                            per_stream,
                         ) {
                             Ok(mut server) => {
+                                server.set_limits(max_connections, idle_timeout);
+                                if let Some(fallback) = fallback {
+                                    server.set_fallback(fallback);
+                                }
                                 thread::spawn(move || {
                                     let _ = server.run();
                                 });
@@ -38364,6 +38541,7 @@ fn dial_dnstt(client: &Connection, out: &crate::dnstt::DnsttOut, target: &Destin
     lock().reset(id);
 }
 
+#[allow(clippy::too_many_lines)]
 fn dial_slipstream(
     client: &Connection,
     out: &crate::slipstream::SlipstreamOut,
@@ -38379,8 +38557,9 @@ fn dial_slipstream(
     let Ok(reader) = client.try_clone() else {
         return;
     };
+    let mut buf = [0u8; 16384];
     let mut pending = Vec::new();
-    let (tunnel, id) = match out.link.open_queued(&dest) {
+    let (tunnel, id) = match out.link.open(&dest) {
         Ok(opened) => opened,
         Err(reason) => {
             eprintln!("slipstream: {reason}");
@@ -38393,26 +38572,22 @@ fn dial_slipstream(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     };
-    let waker = lock().waker();
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Option<Vec<u8>>>(32);
-    spawn_slipstream_reader(reader, waker, tx);
-    let mut half_closed = false;
-    let mut aborted = false;
-    let mut buf = [0u8; 16384];
-    'bridge: {
-        loop {
-            loop {
-                match rx.try_recv() {
-                    Ok(Some(chunk)) => pending.extend_from_slice(&chunk),
-                    Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        if !half_closed {
-                            let _ = lock().close_write(id);
-                            half_closed = true;
-                        }
-                        break;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                }
+    #[cfg(unix)]
+    let aborted = {
+        use std::os::fd::AsRawFd;
+        let mut reader = reader;
+        let socket = lock().socket();
+        let mut local_eof = false;
+        let mut half_closed = false;
+        let mut network = false;
+        let mut local_ready = true;
+        let mut block = true;
+        let mut written = 0usize;
+        let mut aborted = false;
+        'bridge: loop {
+            if local_ready && !local_eof {
+                local_ready = false;
+                local_eof = drain_local(&mut reader, &mut pending, &mut buf);
             }
             if !pending.is_empty() {
                 let failed = lock().flush(id, &pending).is_err();
@@ -38421,10 +38596,123 @@ fn dial_slipstream(
                     aborted = true;
                     break 'bridge;
                 }
+                block = true;
             }
-            match lock().read_timeout(id, &mut buf, Duration::from_millis(20)) {
-                Ok(0) => {}
+            if local_eof && !half_closed {
+                let _ = lock().close_write(id);
+                half_closed = true;
+            }
+            match lock().poll_read(id, &mut buf, network) {
+                Ok(Some(0)) => break 'bridge,
+                Ok(Some(n)) => {
+                    network = false;
+                    block = true;
+                    if writer.write_all(&buf[..n]).is_err() {
+                        aborted = true;
+                        break 'bridge;
+                    }
+                    written += n;
+                    continue;
+                }
+                Ok(None) => {
+                    if network {
+                        block = false;
+                    }
+                }
+                Err(_) => {
+                    aborted = true;
+                    break 'bridge;
+                }
+            }
+            if block && written > 1024 && lock().waiting() {
+                match lock().receive(id, &mut buf, Duration::from_millis(1)) {
+                    Ok(Some(0)) => break 'bridge,
+                    Ok(Some(n)) => {
+                        if writer.write_all(&buf[..n]).is_err() {
+                            aborted = true;
+                            break 'bridge;
+                        }
+                        written += n;
+                        continue;
+                    }
+                    Ok(None) => block = false,
+                    Err(_) => {
+                        aborted = true;
+                        break 'bridge;
+                    }
+                }
+            }
+            let local = (!local_eof).then_some(reader.as_raw_fd());
+            let (ready_local, ready_socket) =
+                wait_slipstream_pair(local, (*socket).as_raw_fd(), Duration::from_millis(10));
+            local_ready = ready_local;
+            network = ready_socket;
+        }
+        aborted
+    };
+    #[cfg(not(unix))]
+    let aborted = {
+        let mut local_eof = false;
+        let mut reader = Some(reader);
+        let mut responses: Option<std::sync::mpsc::Receiver<Option<Vec<u8>>>> = None;
+        let mut half_closed = false;
+        let mut check_local = true;
+        let mut idle_waits = 0u8;
+        let mut aborted = false;
+        'bridge: loop {
+            if check_local {
+                check_local = false;
+                if !local_eof && let Some(stream) = reader.as_mut() {
+                    local_eof = drain_local(stream, &mut pending, &mut buf);
+                }
+            }
+            if let Some(channel) = responses.as_ref() {
+                loop {
+                    match channel.try_recv() {
+                        Ok(Some(chunk)) => pending.extend_from_slice(&chunk),
+                        Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            local_eof = true;
+                            break;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    }
+                }
+            }
+            if !pending.is_empty() {
+                idle_waits = 0;
+                let failed = lock().flush(id, &pending).is_err();
+                pending.clear();
+                if failed {
+                    aborted = true;
+                    break 'bridge;
+                }
+            }
+            if local_eof && !half_closed {
+                let _ = lock().close_write(id);
+                half_closed = true;
+            }
+            if responses.is_none() && !local_eof && idle_waits >= 4 {
+                let (tx, rx) = std::sync::mpsc::sync_channel::<Option<Vec<u8>>>(32);
+                if let Some(stream) = reader.take() {
+                    let waker = lock().waker();
+                    spawn_slipstream_reader(stream, waker, tx);
+                    responses = Some(rx);
+                }
+            }
+            let wait = if responses.is_some() || local_eof {
+                Duration::from_millis(20)
+            } else {
+                Duration::from_millis(1)
+            };
+            match lock().read_timeout(id, &mut buf, wait) {
+                Ok(0) => {
+                    if responses.is_none() && !local_eof {
+                        check_local = true;
+                        idle_waits = idle_waits.saturating_add(1);
+                    }
+                }
                 Ok(n) => {
+                    idle_waits = 0;
                     if writer.write_all(&buf[..n]).is_err() {
                         aborted = true;
                         break 'bridge;
@@ -38439,7 +38727,8 @@ fn dial_slipstream(
                 break 'bridge;
             }
         }
-    }
+        aborted
+    };
     if aborted || lock().close_write(id).is_err() {
         lock().reset(id);
         out.link.invalidate(&tunnel);
@@ -38448,6 +38737,91 @@ fn dial_slipstream(
     lock().finish(id);
 }
 
+#[cfg(unix)]
+fn wait_slipstream_pair(
+    local: Option<std::os::fd::RawFd>,
+    socket: std::os::fd::RawFd,
+    timeout: Duration,
+) -> (bool, bool) {
+    let mut rows = [
+        libc::pollfd {
+            fd: local.unwrap_or(-1),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: socket,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let millis = timeout.as_millis().min(i32::MAX as u128) as i32;
+    loop {
+        // SAFETY: `rows` is a valid two-element pollfd array for the duration of the call.
+        let ready = unsafe { libc::poll(rows.as_mut_ptr(), rows.len() as libc::nfds_t, millis) };
+        if ready < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return (false, false);
+        }
+        if ready == 0 {
+            return (false, false);
+        }
+        let events = libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL;
+        let local_ready = local.is_some() && rows[0].revents & events != 0;
+        let socket_ready = rows[1].revents & events != 0;
+        return (local_ready, socket_ready);
+    }
+}
+
+#[cfg(unix)]
+fn drain_local(reader: &mut Connection, pending: &mut Vec<u8>, buf: &mut [u8]) -> bool {
+    let mut eof = false;
+    loop {
+        match reader.read_ready(buf) {
+            Ok(0) => {
+                eof = true;
+                break;
+            }
+            Ok(n) => pending.extend_from_slice(&buf[..n]),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => {
+                eof = true;
+                break;
+            }
+        }
+    }
+    eof
+}
+
+#[cfg(not(unix))]
+fn drain_local(reader: &mut Connection, pending: &mut Vec<u8>, buf: &mut [u8]) -> bool {
+    if reader.set_nonblocking(true).is_err() {
+        return true;
+    }
+    let mut eof = false;
+    loop {
+        match reader.read(buf) {
+            Ok(0) => {
+                eof = true;
+                break;
+            }
+            Ok(n) => pending.extend_from_slice(&buf[..n]),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => {
+                eof = true;
+                break;
+            }
+        }
+    }
+    let _ = reader.set_nonblocking(false);
+    eof
+}
+
+#[cfg(not(unix))]
 fn spawn_slipstream_reader(
     mut reader: Connection,
     waker: Option<crate::slipstream::Waker>,
@@ -53696,6 +54070,128 @@ fn find_soar_outbound(root: &Json) -> Result<Option<crate::soar::SoarOut>, Strin
     }))
 }
 
+fn slipstream_encoding(
+    settings: &Json,
+    tcp_batch: bool,
+) -> Result<crate::slipstream::Encoding, String> {
+    match slipstream_setting(
+        settings,
+        &["encoding", "dnsEncoding", "dns-encoding", "qnameEncoding"],
+    ) {
+        Some(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "base32" => Ok(crate::slipstream::Encoding::Base32),
+            "base64ci" | "base64-ci" | "base64" => Ok(crate::slipstream::Encoding::Base64Ci),
+            "cobs255" | "cobs-255" | "cobs" | "raw" => Ok(crate::slipstream::Encoding::Cobs255),
+            _ => Err(format!(
+                "slipstream outbound encoding `{value}` is not base32, base64ci, or cobs255"
+            )),
+        },
+        None if tcp_batch => Ok(crate::slipstream::Encoding::Cobs255),
+        None => Ok(crate::slipstream::Encoding::Base32),
+    }
+}
+
+fn slipstream_outbound_options(
+    settings: &Json,
+) -> Result<crate::slipstream::SlipstreamOptions, String> {
+    let congestion = match slipstream_setting(
+        settings,
+        &["congestionControl", "congestion-control", "congestion"],
+    ) {
+        Some(value) => crate::slipstream::Congestion::parse(value).ok_or_else(|| {
+            format!("slipstream outbound congestion `{value}` is not dcubic or bbr")
+        })?,
+        None => crate::slipstream::Congestion::Dcubic,
+    };
+    let multipath = slipstream_bool_setting(
+        Some(settings),
+        &[
+            "multipath",
+            "parallelResolvers",
+            "parallel-resolvers",
+            "parallel",
+        ],
+    )?
+    .unwrap_or(true);
+    let zero_rtt = slipstream_bool_setting(
+        Some(settings),
+        &["zeroRtt", "zero-rtt", "0rtt", "enable0Rtt", "resumption"],
+    )?
+    .unwrap_or(true);
+    let per_stream_destinations = slipstream_bool_setting(
+        Some(settings),
+        &[
+            "perStreamDestinations",
+            "per-stream-destinations",
+            "perStreamTargets",
+            "dynamicTargets",
+        ],
+    )?
+    .unwrap_or(true);
+    let source_port = match slipstream_setting(
+        settings,
+        &[
+            "sourcePort",
+            "source-port",
+            "bindPort",
+            "bind-port",
+            "localPort",
+        ],
+    ) {
+        Some(value) => value.parse::<u16>().map_err(|_| {
+            format!("slipstream outbound source port `{value}` is outside 0..=65535")
+        })?,
+        None => 0,
+    };
+    let server_name =
+        slipstream_setting(settings, &["serverName", "server-name", "sni"]).map(str::to_owned);
+    let ca_cert = if let Some(value) = slipstream_setting(
+        settings,
+        &["caCert", "ca-cert", "caCertificate", "ca", "certificate"],
+    ) {
+        let bytes = if value.contains("-----BEGIN") {
+            value.as_bytes().to_vec()
+        } else {
+            crate::config::read_cert_file(value).ok_or_else(|| {
+                format!("slipstream outbound ca certificate `{value}` is not readable")
+            })?
+        };
+        Some(bytes)
+    } else {
+        None
+    };
+    let batch = slipstream_bool_setting(
+        Some(settings),
+        &["batch", "batchResponses", "batch-responses", "batching"],
+    )?
+    .unwrap_or(false);
+    let tcp_batch = slipstream_bool_setting(
+        Some(settings),
+        &[
+            "tcpBatch",
+            "tcp-batch",
+            "adaptiveTcp",
+            "adaptive-tcp",
+            "tcpFallback",
+            "tcp-fallback",
+        ],
+    )?
+    .unwrap_or(false);
+    let encoding = slipstream_encoding(settings, tcp_batch)?;
+    Ok(crate::slipstream::SlipstreamOptions {
+        congestion,
+        multipath,
+        zero_rtt,
+        per_stream_destinations,
+        source_port,
+        server_name,
+        ca_cert,
+        encoding,
+        batch,
+        tcp_batch,
+    })
+}
+
 /// The `SlipStream` outbound's zone and resolver candidates, read once so a bad address refuses the config.
 fn find_slipstream_outbound(
     root: &Json,
@@ -53785,9 +54281,12 @@ fn find_slipstream_outbound(
     if candidates.is_empty() {
         return Err("slipstream outbound names no resolver".to_owned());
     }
+    let options = slipstream_outbound_options(settings)?;
     let (address, port) = primary.unwrap_or_else(|| ("0.0.0.0".to_owned(), default_port));
     let zone = zone.to_owned();
-    let link = std::sync::Arc::new(crate::slipstream::SlipstreamLink::new(&zone, candidates));
+    let link = std::sync::Arc::new(crate::slipstream::SlipstreamLink::with_options(
+        &zone, candidates, options,
+    ));
     Ok(Some(crate::slipstream::SlipstreamOut {
         zone,
         address,
