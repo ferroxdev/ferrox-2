@@ -1876,7 +1876,7 @@ mod tests {
         let mut spent = Prefixed::new(b"HEAD".to_vec(), std::io::Cursor::new(Vec::new()));
         spent.read_exact(&mut buf).expect("reads spent head");
         let (rest, at, _) = spent.into_parts();
-        assert!(rest.is_empty());
+        assert_eq!(rest.len(), 0);
         assert_eq!(at, 0);
     }
 
