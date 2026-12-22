@@ -1478,13 +1478,11 @@ pub fn reachable_owners(msg: &[u8], queried: &[u8]) -> Option<std::collections::
         .to_ascii_lowercase();
     let mut reachable = std::collections::HashSet::with_capacity(cnames.len().min(64) + 1);
     let mut owner = queried;
-    let mut first = match cnames.get(owner.as_str()) {
-        Some(&index) => index,
-        None => {
-            reachable.insert(owner);
-            return Some(reachable);
-        }
+    let Some(&first_index) = cnames.get(owner.as_str()) else {
+        reachable.insert(owner);
+        return Some(reachable);
     };
+    let mut first = first_index;
     let mut pending: Vec<String> = Vec::new();
     loop {
         if reachable.insert(owner) {
