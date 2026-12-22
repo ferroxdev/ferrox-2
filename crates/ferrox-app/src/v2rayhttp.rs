@@ -1825,6 +1825,54 @@ mod tests {
         assert!(response.read_to_end(&mut out).is_err());
     }
 
+    #[test]
+    fn h1_response_keeps_the_tail_in_the_head_buffer() {
+        const HEAD: &[u8] = b"HTTP/1.1 200 OK\r\nCache-Control: no-store\r\n\r\n";
+        let mut response = H1Response {
+            read: std::io::Cursor::new([HEAD, b"payload"].concat()),
+            state: H1State::Unread,
+        };
+        let ((), counts) = ferrox_core::alloc_count::measure(|| {
+            response.establish().expect("reads head");
+        });
+        let (rest, at) = match &response.state {
+            H1State::Rest(rest, at) => (rest, *at),
+            _ => panic!("established response is not rest"),
+        };
+        assert!(rest.starts_with(HEAD), "the head stays in the buffer");
+        assert_eq!(&rest[at..], b"payload");
+        let mut buf = [0u8; 16];
+        let n = response.read(&mut buf).expect("reads payload");
+        assert_eq!(&buf[..n], b"payload");
+        assert_eq!(counts.allocs, 1, "only the head buffer allocates");
+    }
+
+    #[test]
+    fn h2_sink_batches_a_small_scatter_without_allocation() {
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let client = H2Client::new(
+            std::io::Cursor::new(Vec::new()),
+            Capture(Arc::clone(&out)),
+            None,
+        )
+        .expect("client");
+        let block = crate::h2::block_encode(&[
+            (":method", "POST"),
+            (":path", "/carrier"),
+            (":scheme", "https"),
+            (":authority", "edge.test"),
+        ]);
+        let (_reader, stream) = client
+            .open_unowned_result(&block, false, Instant::now() + Duration::from_secs(1))
+            .expect("stream");
+        let mut sink = HttpSink::h2(stream);
+        out.lock().expect("out").reserve(4096);
+        let parts = [b"head".as_slice(), b"body".as_slice()];
+        let (sent, counts) = ferrox_core::alloc_count::measure(|| sink.write_slices(&parts));
+        assert!(sent);
+        assert_eq!(counts.allocs, 0, "a small scatter stays on the stack");
+    }
+
     struct ProbeSink {
         out: Arc<Mutex<Vec<u8>>>,
         fail_first: bool,
