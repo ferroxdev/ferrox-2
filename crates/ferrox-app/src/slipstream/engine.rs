@@ -1086,7 +1086,13 @@ impl Engine {
         let multipath = space == ONE_RTT && self.multipath;
         if one_rtt {
             if let Some(state) = self.paths.get(&path) {
-                put_ack(&mut self.ack_scratch, &state.ack_seen, multipath, path, None);
+                put_ack(
+                    &mut self.ack_scratch,
+                    &state.ack_seen,
+                    multipath,
+                    path,
+                    None,
+                );
             }
         } else {
             put_ack(&mut self.ack_scratch, &self.ack_seen[space], false, 0, None);
