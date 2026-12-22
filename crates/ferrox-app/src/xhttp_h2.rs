@@ -1615,7 +1615,9 @@ impl Write for H2StreamWriter {
                 }
                 let body = &head[at + 4..];
                 if !body.is_empty()
-                    && !self.conn.send_data(self.stream, self.state.as_deref(), body)
+                    && !self
+                        .conn
+                        .send_data(self.stream, self.state.as_deref(), body)
                 {
                     return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
                 }
