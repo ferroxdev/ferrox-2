@@ -1477,6 +1477,10 @@ pub fn reachable_owners(msg: &[u8], queried: &[u8]) -> Option<std::collections::
         .trim_end_matches('.')
         .to_ascii_lowercase();
     let mut reachable = std::collections::HashSet::with_capacity(cnames.len().min(64) + 1);
+    if !cnames.contains_key(queried.as_str()) {
+        reachable.insert(queried);
+        return Some(reachable);
+    }
     let mut pending = vec![queried];
     while let Some(owner) = pending.pop() {
         let first = cnames.get(owner.as_str()).copied().unwrap_or(u16::MAX);
@@ -1486,10 +1490,11 @@ pub fn reachable_owners(msg: &[u8], queried: &[u8]) -> Option<std::collections::
         let mut index = first;
         while index != u16::MAX {
             let mut cursor = owners[usize::from(index)].1;
-            let mut target = read_wire_name(msg, &mut cursor)?;
-            target.make_ascii_lowercase();
-            if !reachable.contains(target.as_str()) {
-                pending.push(target);
+            let len = read_wire_name_into(msg, &mut cursor, &mut owner_labels)?;
+            owner_labels[..len].make_ascii_lowercase();
+            let target = String::from_utf8_lossy(&owner_labels[..len]);
+            if !reachable.contains(&*target) {
+                pending.push(target.into_owned());
             }
             index = next[usize::from(index)];
         }

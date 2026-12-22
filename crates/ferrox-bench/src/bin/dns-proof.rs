@@ -285,6 +285,14 @@ fn reachable_a_only(count: usize) -> Vec<u8> {
     msg
 }
 
+fn reachable_cname_self_loop(count: usize) -> Vec<u8> {
+    let mut msg = response("n0.test", 1, count as u16);
+    for _ in 0..count {
+        push_record(&mut msg, &Owner::Name("n0.test"), 5, 60, &cname("n0.test"));
+    }
+    msg
+}
+
 fn reachable_cname_plus_a(count: usize) -> Vec<u8> {
     let mut msg = response("n0.test", 1, (count + 1) as u16);
     push_record(&mut msg, &Owner::Name("n0.test"), 5, 60, &cname("n1.test"));
@@ -397,6 +405,11 @@ fn main() {
             "reachable_cname_plus_a64",
             20_000,
             reachable_case(&reachable_cname_plus_a(64), b"n0.test", 20_000),
+        ),
+        "reachable_cname_self_loop" => (
+            "reachable_cname_self_loop",
+            20_000,
+            reachable_case(&reachable_cname_self_loop(16), b"n0.test", 20_000),
         ),
         "build_query_edns_v4" => (
             "build_query_edns_v4",

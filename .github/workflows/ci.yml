@@ -634,6 +634,74 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
+  cloudflared-proof:
+    name: Cloudflared proof
+    needs: plan
+    if: needs.plan.outputs.rust == 'true' && contains(needs.plan.outputs.methods, 'cloudflared')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha || 'main' }}
+          path: base
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: ci-proof
+          cache-on-failure: true
+      - name: build the base proof binary
+        shell: bash
+        run: |
+          mkdir -p base/crates/ferrox-bench/src/bin
+          cp crates/ferrox-bench/src/bin/cloudflared-proof.rs base/crates/ferrox-bench/src/bin/cloudflared-proof.rs
+          cargo build --locked --release -p ferrox-bench --bin cloudflared-proof \
+            --manifest-path base/Cargo.toml \
+            --target-dir "$GITHUB_WORKSPACE/target/cloudflared-proof-base"
+          cp target/cloudflared-proof-base/release/cloudflared-proof /tmp/cloudflared-proof-base
+      - name: build the head proof binary
+        shell: bash
+        run: |
+          cargo build --locked --release -p ferrox-bench --bin cloudflared-proof \
+            --target-dir "$GITHUB_WORKSPACE/target/cloudflared-proof-head"
+          cp target/cloudflared-proof-head/release/cloudflared-proof /tmp/cloudflared-proof-head
+      - name: run and compare the Cloudflared proof rows
+        shell: bash
+        run: |
+          mkdir -p target/cloudflared-proof-results
+          : > target/cloudflared-proof-results/base.jsonl
+          : > target/cloudflared-proof-results/head.jsonl
+          mapfile -t scenarios < <(python3 scripts/cloudflared-proof.py list)
+          for repeat in 1 2 3 4 5 6; do
+            for scenario in "${scenarios[@]}"; do
+              if (( repeat % 2 == 1 )); then
+                /tmp/cloudflared-proof-base "$scenario" >> target/cloudflared-proof-results/base.jsonl
+                /tmp/cloudflared-proof-head "$scenario" >> target/cloudflared-proof-results/head.jsonl
+              else
+                /tmp/cloudflared-proof-head "$scenario" >> target/cloudflared-proof-results/head.jsonl
+                /tmp/cloudflared-proof-base "$scenario" >> target/cloudflared-proof-results/base.jsonl
+              fi
+            done
+          done
+          python3 scripts/cloudflared-proof.py compare \
+            target/cloudflared-proof-results/base.jsonl \
+            target/cloudflared-proof-results/head.jsonl | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: publish the Cloudflared proof rows
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cloudflared-proof
+          path: target/cloudflared-proof-results/*.jsonl
+          retention-days: 14
+          if-no-files-found: ignore
+
   engine-macos:
     name: engine macos
     if: github.event_name == 'workflow_dispatch' && (inputs.macos || vars.FERROX_MACOS_RUNNERS == 'true')
@@ -660,7 +728,7 @@ jobs:
 
   result:
     name: result
-    needs: [plan, gates, lint, test, links, openvpn-proof, hysteria-proof, foxy-proof, dns-proof]
+    needs: [plan, gates, lint, test, links, openvpn-proof, hysteria-proof, foxy-proof, dns-proof, cloudflared-proof]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
