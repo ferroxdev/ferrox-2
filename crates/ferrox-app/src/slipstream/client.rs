@@ -491,7 +491,7 @@ impl SlipstreamClient {
             }
         }
         let now = Instant::now();
-        if self.pending.is_empty() && now.saturating_duration_since(self.last_send) >= IDLE_POLL {
+        if now.saturating_duration_since(self.last_send) >= IDLE_POLL {
             self.engine.queue_poll();
             self.empty_polls = 0;
             self.last_send = now;

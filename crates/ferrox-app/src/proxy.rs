@@ -38171,14 +38171,7 @@ fn dial_slipstream(
     };
     let mut buf = [0u8; 16384];
     let mut pending = Vec::new();
-    match reader.read(&mut buf) {
-        Ok(0) | Err(_) => {
-            let _ = client.shutdown(std::net::Shutdown::Both);
-            return;
-        }
-        Ok(n) => pending.extend_from_slice(&buf[..n]),
-    }
-    let (tunnel, id) = match out.link.open_queued(&dest) {
+    let (tunnel, id) = match out.link.open(&dest) {
         Ok(opened) => opened,
         Err(reason) => {
             eprintln!("slipstream: {reason}");
@@ -38191,13 +38184,6 @@ fn dial_slipstream(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     };
-    if lock().flush(id, &pending).is_err() {
-        lock().reset(id);
-        out.link.invalidate(&tunnel);
-        let _ = client.shutdown(std::net::Shutdown::Both);
-        return;
-    }
-    pending.clear();
     #[cfg(unix)]
     let aborted = {
         use std::os::fd::AsRawFd;
