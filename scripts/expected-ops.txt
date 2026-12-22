@@ -496,3 +496,9 @@ ferrox_app::masque_h1::tests::the_tail_read_costs_the_read_and_nothing_else 8159
 # as the comparison witness.
 ferrox_app::cloudflared::tests::read_line_bytewise 9364022 cloudflared::tests::the_buffered_line_scan_costs_less_than_the_byte_loop
 ferrox_app::cloudflared::OriginReader::read_line 4627905 cloudflared::tests::the_buffered_line_scan_costs_less_than_the_byte_loop
+# The queued-datagram drain probe: 64 rounds of three slices through the copied scratch buffer and the moved Bytes queue. ops.yml run 51114335203 measured 4272950 Ir for the copy and 24488 Ir for the move, a 4248462 Ir drop.
+ferrox_app::cloudflared::tests::datagram_drain_copy_probe 4272950 cloudflared::tests::the_datagram_queue_drain_moves_bytes_instead_of_copying_them
+ferrox_app::cloudflared::tests::datagram_drain_move_probe 24488 cloudflared::tests::the_datagram_queue_drain_moves_bytes_instead_of_copying_them
+# The ICMPv6 checksum probe: 64 checksums of a 257-byte message; the pseudo-header copy paid 32571 Ir and the direct word sum 384 Ir in ops.yml run 51114335203, a 32187 Ir drop.
+ferrox_app::cloudflared::cloudflared_icmp::tests::icmpv6_checksum_old_probe 32571 cloudflared::cloudflared_icmp::tests::the_icmpv6_checksum_probe_costs_no_copy
+ferrox_app::cloudflared::cloudflared_icmp::tests::icmpv6_checksum_new_probe 384 cloudflared::cloudflared_icmp::tests::the_icmpv6_checksum_probe_costs_no_copy

@@ -6686,7 +6686,8 @@ mod tests {
     fn v3_payload_vec_probe(id: &[u8; 16], payload: &[u8], rounds: usize) -> usize {
         let mut total = 0usize;
         for _ in 0..rounds {
-            total = total.wrapping_add(encode_v3_payload_vec_old(id, payload).len());
+            let encoded = encode_v3_payload_vec_old(id, payload);
+            total = total.wrapping_add(std::hint::black_box(encoded.as_slice()).len());
         }
         total
     }
@@ -6703,7 +6704,7 @@ mod tests {
             let encoded =
                 ferrox_core::cloudflared::encode_datagram_v3_payload_into(id, payload, frame)
                     .expect("frame has room");
-            total = total.wrapping_add(encoded.len());
+            total = total.wrapping_add(std::hint::black_box(encoded).len());
         }
         total
     }
