@@ -520,8 +520,7 @@ impl FrameWrite for HttpSink {
                     Some(Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)))
                 }
             }
-            Wire::H2(_) => None,
-            Wire::H3(_) => None,
+            Wire::H2(_) | Wire::H3(_) => None,
         }
     }
 
@@ -1051,15 +1050,12 @@ pub(crate) fn connect_h3(
         settings.ping_timeout_ms,
     )?;
     let (mut reader, out) = client.open_plain_result(&block, false).ok()?;
-    match reader.read_response_head() {
-        Ok(Some((200, _))) => {
-            let _ = pool.adopt(client);
-            Some((Box::new(reader), HttpSink::h3(out)))
-        }
-        _ => {
-            out.reset();
-            None
-        }
+    if let Ok(Some((200, _))) = reader.read_response_head() {
+        let _ = pool.adopt(client);
+        Some((Box::new(reader), HttpSink::h3(out)))
+    } else {
+        out.reset();
+        None
     }
 }
 

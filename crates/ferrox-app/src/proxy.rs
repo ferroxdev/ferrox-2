@@ -2452,6 +2452,7 @@ fn serve_vless_inbound(
     serve_vless_inbound_wake(address, inbound, freedom, path, portals, stop).is_some()
 }
 
+#[allow(clippy::too_many_lines)]
 fn serve_vless_inbound_wake(
     address: &str,
     inbound: &Json,
@@ -26563,6 +26564,12 @@ impl UdpRead {
     }
 }
 
+type UdpEnds = (
+    Box<dyn Read + Send>,
+    Box<dyn Write + Send>,
+    Arc<dyn Fn() + Send + Sync>,
+);
+
 struct UdpParts {
     read: UdpRead,
     write: Box<dyn Write + Send>,
@@ -26668,13 +26675,7 @@ fn dial_udp_uplink_parts(vless: &VlessOut, dest: &SocketAddr) -> Option<UdpParts
             if vless.reality.is_some() || vless.encryption.is_some() {
                 return None;
             }
-            let (mut read, write, close): (
-                Box<dyn Read + Send>,
-                Box<dyn Write + Send>,
-                Arc<dyn Fn() + Send + Sync>,
-            ) = if let Carrier::Http(settings) = &vless.carrier
-                && settings.h3
-            {
+            let (mut read, write, close): UdpEnds = if let Carrier::Http(settings) = &vless.carrier && settings.h3 {
                 let cfg = vless.tls.as_ref()?;
                 let (reader, mut writer) =
                     crate::v2rayhttp::connect_h3(server, &vless.host, settings, cfg)?;
@@ -34008,6 +34009,7 @@ fn vmess_tls_carried<S: Dialed, D: Dialed>(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn dial_vmess_tls(
     client: &Connection,
     server: &SocketAddr,

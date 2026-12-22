@@ -2238,6 +2238,7 @@ struct ControlState {
 }
 
 /// Run the connection's timers and answer what they queued, once the sock has nothing left to read.
+#[allow(clippy::too_many_arguments)]
 fn sweep(
     conn: &Arc<Mutex<QuicheConnection>>,
     sock: &Datagram,
@@ -2741,7 +2742,7 @@ fn record_rebind(result: &quic::Rebind, generation: &mut u64, now: u64) -> Rebou
     }
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn pump_connection(
     conn: &Arc<Mutex<QuicheConnection>>,
     sock: &Arc<Datagram>,
@@ -3433,6 +3434,7 @@ mod tests {
             peer_fin: Arc::new(AtomicBool::new(false)),
             reset: Arc::new(AtomicU64::new(0)),
             activity: Arc::new(Activity::new()),
+            _lease: H3Lease::new(Arc::clone(&client.active)),
         })
     }
 

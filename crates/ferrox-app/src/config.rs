@@ -1589,9 +1589,10 @@ pub(crate) fn outbound_tls(
     if sni.as_ref().is_some_and(|sni| sni.mixed_case) {
         server_name = ferrox_core::evasion::mixed_case_name(&server_name);
     }
+    let network = stream_network(Some(settings));
     let mut alpn = tls_alpn(tls);
-    if alpn.is_empty() && matches!(stream_network(Some(settings)).as_str(), "http" | "h2" | "h3") {
-        if stream_network(Some(settings)) == "h3" {
+    if alpn.is_empty() && matches!(network.as_str(), "http" | "h2" | "h3") {
+        if network == "h3" {
             alpn.push(b"h3".to_vec());
         } else {
             alpn.push(b"h2".to_vec());
@@ -8162,10 +8163,9 @@ mod tests {
         assert_eq!(settings.hosts, vec!["edge.test".to_owned()]);
         assert_eq!(settings.method, "POST");
 
-        let fallback = crate::json::parse(
-            r#"{"network":"h3","httpSettings":{"path":"/fallback"}}"#,
-        )
-        .expect("h3 fallback");
+        let fallback =
+            crate::json::parse(r#"{"network":"h3","httpSettings":{"path":"/fallback"}}"#)
+                .expect("h3 fallback");
         let Carrier::Http(settings) = stream_carrier(Some(&fallback)) else {
             panic!("the config names h3");
         };
