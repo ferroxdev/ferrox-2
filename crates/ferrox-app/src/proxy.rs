@@ -69897,13 +69897,11 @@ mod tests {
     /// A carrier the dial does not implement must be refused at parse time, not sent as raw TCP to the configured server with its transport ignored.
     #[test]
     fn vmess_refuses_carriers_it_does_not_dial() {
-        for network in ["masque"] {
-            let stream = format!(r#""network": "{network}", "security": "none""#);
-            assert!(
-                find_vmess_outbound(&vnext_tls_root("vmess", &stream)).is_none(),
-                "{network} is not dialled"
-            );
-        }
+        let stream = r#""network": "masque", "security": "none""#;
+        assert!(
+            find_vmess_outbound(&vnext_tls_root("vmess", stream)).is_none(),
+            "masque is not dialled"
+        );
         let h3 = find_vmess_outbound(&vnext_tls_root(
             "vmess",
             r#""network": "h3", "security": "none""#,
