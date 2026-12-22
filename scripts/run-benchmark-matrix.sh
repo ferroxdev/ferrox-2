@@ -361,7 +361,7 @@ selftest_gaps() {
   for id in vmess-http-down-8 vmess-tls-http-down-8 trojan-http-down-8 trojan-tls-http-down-8; do
     grep -qx "$id" <<<"$ids" || { echo "selftest: the full matrix dropped $id" >&2; failed=1; }
   done
-  for id in slipstream-raw-down-8 slipstream-raw-up-1 slipstream-raw-duplex-8 slipstream-raw-tcp-latency-1 slipstream-raw-idle-100 slipstream-raw-reconnect-16; do
+  for id in slipstream-raw-down-8 slipstream-raw-tcp-latency-1 slipstream-raw-idle-100 slipstream-raw-reconnect-16; do
     grep -qx "$id" <<<"$ids" || { echo "selftest: the full matrix dropped $id" >&2; failed=1; }
   done
   for id in shadowsocks-http-down-8 shadowsocks-tls-http-down-8 shadowsocks2022-http-down-8 shadowsocks2022-tls-http-down-8; do

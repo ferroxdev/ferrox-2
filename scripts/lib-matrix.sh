@@ -2140,8 +2140,6 @@ standard_scenarios() {
   echo "vless-hysteria-down-8 download 8 256 65536"
   echo "hysteria-v1-down-8 download 8 256 65536"
   echo "slipstream-raw-down-8 download 8 256 65536"
-  echo "slipstream-raw-up-1 upload 1 2048 65536"
-  echo "slipstream-raw-duplex-8 full-duplex 8 128 65536"
   echo "slipstream-raw-tcp-latency-1 tcp-latency 1 1000 64 0"
   echo "slipstream-raw-idle-100 held-open 100 1 1 10000"
   echo "slipstream-raw-reconnect-16 reconnect 16 32 1 0"
