@@ -6646,7 +6646,7 @@ mod tests {
             .into_iter()
             .map(|range| backing.slice(range))
             .collect();
-        let expected: Vec<*const u8> = slices.iter().map(bytes::Bytes::as_ptr).collect();
+        let expected: Vec<*const u8> = slices.iter().map(|datagram| datagram.as_ptr()).collect();
         let mut queued: std::collections::VecDeque<bytes::Bytes> = slices.into_iter().collect();
         let mut out = Vec::new();
         let ((), first) = ferrox_core::alloc_count::measure(|| {
@@ -6654,7 +6654,7 @@ mod tests {
         });
         assert_eq!(out.len(), 3);
         assert_eq!(
-            out.iter().map(bytes::Bytes::as_ptr).collect::<Vec<_>>(),
+            out.iter().map(|datagram| datagram.as_ptr()).collect::<Vec<_>>(),
             expected,
             "draining copied the datagram bytes"
         );
@@ -6662,14 +6662,15 @@ mod tests {
         let capacity = out.capacity();
         let base = out.as_ptr();
         let again: Vec<bytes::Bytes> = (0..2).map(|at| backing.slice(at..at + 8)).collect();
-        let expected_again: Vec<*const u8> = again.iter().map(bytes::Bytes::as_ptr).collect();
+        let expected_again: Vec<*const u8> =
+            again.iter().map(|datagram| datagram.as_ptr()).collect();
         queued.extend(again);
         let ((), second) = ferrox_core::alloc_count::measure(|| {
             drain_queued_datagrams(&mut out, || queued.pop_front());
         });
         assert_eq!(out.len(), 2);
         assert_eq!(
-            out.iter().map(bytes::Bytes::as_ptr).collect::<Vec<_>>(),
+            out.iter().map(|datagram| datagram.as_ptr()).collect::<Vec<_>>(),
             expected_again
         );
         assert_eq!(second.allocs, 0, "a reused queue allocated: {second:?}");
