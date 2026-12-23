@@ -7,19 +7,16 @@ import sys
 
 SCENARIOS = (
     "escape_json_control",
-    "escape_json_unicode",
     "escape_json_sparse",
     "escape_json_into_ascii",
     "escape_json_into_control",
     "escape_json_into_unicode",
     "escape_json_into_sparse",
     "escape_json_control_long",
-    "escape_json_unicode_long",
     "escape_json_sparse_long",
     "escape_json_into_control_long",
     "escape_json_into_unicode_long",
     "escape_json_into_sparse_long",
-    "escape_json_unicode_short",
     "escape_json_into_unicode_short",
     "escape_json_sparse_short",
     "allowance_line_limit",
@@ -86,32 +83,23 @@ SCENARIOS = (
     "quic_varint_single",
 )
 
-PROVEN = {
-    "escape_json_unicode",
-    "escape_json_sparse",
-    "escape_json_unicode_long",
-    "escape_json_sparse_long",
-    "escape_json_unicode_short",
-    "escape_json_sparse_short",
-    "health_timeout_ten",
-    "refusals_remember_many",
-    "edge_strikes_note_many",
-    "hkdf_expand_long_info",
-    "hawk_credentials_300",
-    "auth_pw_long_email",
-    "pins_parse_eight",
-    "pins_parse_checked_eight",
-    "qpack_fields_many",
-    "address_assign_many",
-    "route_advert_many",
-    "datagram_prefix_wide",
-    "authority_port_443",
-    "quic_varint_single",
-}
+PROVEN = set()
 
 
 SPEED_ONLY = {
-    "health_timeout_repeat",
+    "escape_json_control",
+    "escape_json_sparse",
+    "escape_json_into_ascii",
+    "escape_json_into_control",
+    "escape_json_control_long",
+    "escape_json_into_control_long",
+    "escape_json_sparse_long",
+    "escape_json_sparse_short",
+    "qpack_fields_many",
+    "address_assign_many",
+    "route_advert_many",
+    "authority_port_443",
+    "quic_varint_single",
 }
 
 

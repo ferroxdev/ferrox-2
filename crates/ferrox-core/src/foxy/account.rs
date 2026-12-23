@@ -67,6 +67,7 @@ pub fn hkdf_extract(ikm: &[u8], salt: &[u8]) -> [u8; 32] {
     out
 }
 
+#[inline]
 fn no_salt_key() -> &'static hmac::Key {
     NO_SALT_KEY.get_or_init(|| hmac::Key::new(hmac::HMAC_SHA256, &NO_SALT))
 }
@@ -102,12 +103,22 @@ pub fn hawk_credentials(session_token: &str) -> Option<(String, [u8; HAWK_KEY_LE
     }
     if bytes.len() / 2 > 256 {
         let mut ctx = hmac::Context::with_key(no_salt_key());
+        let mut chunk = [0u8; 64];
+        let mut filled = 0usize;
         let mut len = 0usize;
         for pair in bytes.as_chunks::<2>().0 {
             if let (Some(hi), Some(lo)) = (crate::hex::digit(pair[0]), crate::hex::digit(pair[1])) {
-                ctx.update(&[(hi << 4) | lo]);
+                chunk[filled] = (hi << 4) | lo;
+                filled += 1;
                 len += 1;
+                if filled == chunk.len() {
+                    ctx.update(&chunk);
+                    filled = 0;
+                }
             }
+        }
+        if filled != 0 {
+            ctx.update(&chunk[..filled]);
         }
         if len < 32 {
             return None;
@@ -696,49 +707,58 @@ enum EscapeKind {
     Dense,
 }
 
-#[inline]
-fn escape_kind(value: &str) -> EscapeKind {
+#[inline(never)]
+fn escape_scan(value: &str) -> (EscapeKind, Option<usize>) {
     let bytes = value.as_bytes();
     if bytes.len() < 16 {
         let mut escapes = 0u32;
-        for &byte in bytes {
+        let mut first = None;
+        for (at, &byte) in bytes.iter().enumerate() {
             if byte < 0x20 || byte == b'"' || byte == b'\\' {
+                if first.is_none() {
+                    first = Some(at);
+                }
                 escapes += 1;
             }
         }
         return match escapes {
-            0 => EscapeKind::None,
-            1..=3 => EscapeKind::Sparse,
-            _ => EscapeKind::Dense,
+            0 => (EscapeKind::None, None),
+            1..=3 => (EscapeKind::Sparse, first),
+            _ => (EscapeKind::Dense, None),
         };
     }
     #[cfg(target_arch = "x86_64")]
     {
         let count = first_escape_count(bytes);
         if count >= 4 {
-            return EscapeKind::Dense;
+            return (EscapeKind::Dense, None);
         }
         if count != 0 {
-            return EscapeKind::Sparse;
+            return (EscapeKind::Sparse, next_escape(bytes, 0));
         }
-        if needs_escape_sse(bytes) {
-            EscapeKind::Sparse
-        } else {
-            EscapeKind::None
+        match next_escape(bytes, 16) {
+            Some(hit) => (EscapeKind::Sparse, Some(hit)),
+            None => (EscapeKind::None, None),
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
         let mut escapes = 0u32;
-        for &byte in bytes {
+        let mut first = None;
+        for (at, &byte) in bytes.iter().enumerate() {
             if byte < 0x20 || byte == b'"' || byte == b'\\' {
+                if first.is_none() {
+                    first = Some(at);
+                }
                 escapes += 1;
+                if escapes >= 4 {
+                    return (EscapeKind::Dense, None);
+                }
             }
         }
         match escapes {
-            0 => EscapeKind::None,
-            1..=3 => EscapeKind::Sparse,
-            _ => EscapeKind::Dense,
+            0 => (EscapeKind::None, None),
+            _ => (EscapeKind::Sparse, first),
         }
     }
 }
@@ -762,7 +782,7 @@ fn first_escape_count(bytes: &[u8]) -> u32 {
 #[must_use]
 #[inline]
 pub fn escape_json(value: &str) -> String {
-    let kind = escape_kind(value);
+    let (kind, first) = escape_scan(value);
     if kind == EscapeKind::None {
         return value.to_owned();
     }
@@ -775,9 +795,9 @@ pub fn escape_json(value: &str) -> String {
     match kind {
         EscapeKind::Sparse => {
             // SAFETY: `escape_string_bytes` copies UTF-8 runs and appends only ASCII escapes.
-            escape_string_bytes(value, unsafe { out.as_mut_vec() });
+            escape_string_bytes(value, unsafe { out.as_mut_vec() }, first);
         }
-        EscapeKind::Dense => escape_chars(value, &mut out),
+        EscapeKind::Dense => escape_string_dense(value, &mut out),
         EscapeKind::None => {}
     }
     out
@@ -861,73 +881,18 @@ fn needs_escape(value: &str) -> bool {
         .any(|&byte| byte == b'"' || byte == b'\\' || byte < 0x20)
 }
 
-#[cfg(target_arch = "x86_64")]
-#[inline(never)]
-fn needs_escape_sse(bytes: &[u8]) -> bool {
-    use core::arch::x86_64::{
-        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_min_epu8, _mm_movemask_epi8, _mm_or_si128,
-        _mm_set1_epi8,
-    };
-    let mut at = 0usize;
-    let (quote, slash, control) = unsafe {
-        (
-            _mm_set1_epi8(b'"'.cast_signed()),
-            _mm_set1_epi8(b'\\'.cast_signed()),
-            _mm_set1_epi8(0x1f),
-        )
-    };
-    let hit = |block: __m128i| unsafe {
-        let quoted = _mm_cmpeq_epi8(block, quote);
-        let slashed = _mm_cmpeq_epi8(block, slash);
-        let controlled = _mm_cmpeq_epi8(_mm_min_epu8(block, control), block);
-        _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(quoted, slashed), controlled)) != 0
-    };
-    while at + 32 <= bytes.len() {
-        // SAFETY: every load stays within `bytes`, and SSE2 is part of the x86-64 baseline.
-        let first = unsafe { _mm_loadu_si128(bytes.as_ptr().add(at).cast()) };
-        if hit(first) {
-            return true;
-        }
-        let second = unsafe { _mm_loadu_si128(bytes.as_ptr().add(at + 16).cast()) };
-        if hit(second) {
-            return true;
-        }
-        at += 32;
-    }
-    if at + 16 <= bytes.len() {
-        // SAFETY: the offset leaves a full 16-byte block inside `bytes`.
-        let block = unsafe { _mm_loadu_si128(bytes.as_ptr().add(at).cast()) };
-        if hit(block) {
-            return true;
-        }
-        if bytes.len() > at + 16 {
-            // SAFETY: the last 16-byte window stays inside `bytes` and covers the tail.
-            let tail = unsafe { _mm_loadu_si128(bytes.as_ptr().add(bytes.len() - 16).cast()) };
-            if hit(tail) {
-                return true;
-            }
-        }
-        return false;
-    }
-    bytes[at..]
-        .iter()
-        .any(|&byte| byte == b'"' || byte == b'\\' || byte < 0x20)
-}
-
 /// The escaped value written into an output that is already building JSON.
 #[inline]
 pub fn escape_json_into(value: &str, out: &mut String) {
-    match escape_kind(value) {
+    let (kind, first) = escape_scan(value);
+    match kind {
         EscapeKind::None => out.push_str(value),
         EscapeKind::Sparse => {
             out.reserve(escaped_len(value).unwrap_or(value.len()));
             // SAFETY: `escape_string_bytes` copies UTF-8 runs and appends only ASCII escapes.
-            escape_string_bytes(value, unsafe { out.as_mut_vec() });
+            escape_string_bytes(value, unsafe { out.as_mut_vec() }, first);
         }
-        EscapeKind::Dense => {
-            out.reserve(escaped_len(value).unwrap_or(value.len()));
-            escape_chars(value, out);
-        }
+        EscapeKind::Dense => escape_string_dense(value, out),
     }
 }
 
@@ -1011,15 +976,15 @@ fn next_escape(bytes: &[u8], at: usize) -> Option<usize> {
         .map(|offset| at + offset)
 }
 
-fn escape_string_bytes(value: &str, out: &mut Vec<u8>) {
+fn escape_string_bytes(value: &str, out: &mut Vec<u8>, first: Option<usize>) {
     let bytes = value.as_bytes();
     let base = out.len();
     let mut dst = out.as_mut_ptr();
     let mut available = out.capacity() - base;
     let mut written = 0usize;
     let mut start = 0usize;
-    let mut at = 0usize;
-    while let Some(hit) = next_escape(bytes, at) {
+    let mut pending = first;
+    while let Some(hit) = pending {
         let byte = bytes[hit];
         let width = if byte < 0x20 && byte != b'\n' && byte != b'\r' && byte != b'\t' {
             6usize
@@ -1077,7 +1042,7 @@ fn escape_string_bytes(value: &str, out: &mut Vec<u8>) {
             written += width;
         }
         start = hit + 1;
-        at = start;
+        pending = next_escape(bytes, start);
     }
     let run = bytes.len() - start;
     let needed = written + run;
@@ -1094,6 +1059,66 @@ fn escape_string_bytes(value: &str, out: &mut Vec<u8>) {
             written += run;
         }
         out.set_len(base + written);
+    }
+}
+
+fn escape_string_dense(value: &str, out: &mut String) {
+    let bytes = value.as_bytes();
+    let base = out.len();
+    let needed = escaped_len(value).unwrap_or(bytes.len());
+    out.reserve(needed);
+    // SAFETY: `out` is uniquely borrowed and only the bytes written below are exposed.
+    let vec = unsafe { out.as_mut_vec() };
+    let dst = vec.as_mut_ptr();
+    let mut written = 0usize;
+    for &byte in bytes {
+        // SAFETY: the full escaped length was reserved and each arm writes its own width.
+        unsafe {
+            let slot = dst.add(base + written);
+            match byte {
+                b'"' => {
+                    *slot = b'\\';
+                    *slot.add(1) = b'"';
+                    written += 2;
+                }
+                b'\\' => {
+                    *slot = b'\\';
+                    *slot.add(1) = b'\\';
+                    written += 2;
+                }
+                b'\n' => {
+                    *slot = b'\\';
+                    *slot.add(1) = b'n';
+                    written += 2;
+                }
+                b'\r' => {
+                    *slot = b'\\';
+                    *slot.add(1) = b'r';
+                    written += 2;
+                }
+                b'\t' => {
+                    *slot = b'\\';
+                    *slot.add(1) = b't';
+                    written += 2;
+                }
+                0..=0x1f => {
+                    std::ptr::copy_nonoverlapping(
+                        CONTROL_ESCAPES[usize::from(byte)].as_ptr(),
+                        slot,
+                        6,
+                    );
+                    written += 6;
+                }
+                _ => {
+                    *slot = byte;
+                    written += 1;
+                }
+            }
+        }
+    }
+    // SAFETY: copied runs are UTF-8 and escapes are ASCII, all written before the length is set.
+    unsafe {
+        vec.set_len(base + written);
     }
 }
 

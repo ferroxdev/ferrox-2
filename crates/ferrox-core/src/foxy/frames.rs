@@ -368,16 +368,29 @@ pub fn setting(payload: &[u8], at: usize) -> Option<(u16, u32)> {
 /// A QUIC variable-length integer: two bits of the first byte say how many bytes follow, and the value is big-endian across them.
 pub fn quic_varint(out: &mut Vec<u8>, value: u64) {
     let width = quic_varint_len(value);
-    if out.capacity() - out.len() < width {
+    let len = out.len();
+    if out.capacity() - len < width {
         out.reserve_exact(width);
     }
-    match value {
-        0..=63 => out.push(value as u8),
-        64..=16_383 => out.extend_from_slice(&((value as u16) | 0x4000).to_be_bytes()),
-        16_384..=1_073_741_823 => {
-            out.extend_from_slice(&((value as u32) | 0x8000_0000).to_be_bytes());
+    let dst = out.as_mut_ptr();
+    // SAFETY: `width` bytes are reserved from `len` and written before the length is set.
+    unsafe {
+        match width {
+            1 => *dst.add(len) = value as u8,
+            2 => std::ptr::write_unaligned(
+                dst.add(len).cast::<u16>(),
+                ((value as u16) | 0x4000).to_be(),
+            ),
+            4 => std::ptr::write_unaligned(
+                dst.add(len).cast::<u32>(),
+                ((value as u32) | 0x8000_0000).to_be(),
+            ),
+            _ => std::ptr::write_unaligned(
+                dst.add(len).cast::<u64>(),
+                (value | 0xc000_0000_0000_0000).to_be(),
+            ),
         }
-        _ => out.extend_from_slice(&(value | 0xc000_0000_0000_0000).to_be_bytes()),
+        out.set_len(len + width);
     }
 }
 

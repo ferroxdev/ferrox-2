@@ -304,21 +304,11 @@ impl Literal<'_> {
     }
 }
 
-fn coded_string_raw<'a>(
-    block: &'a [u8],
-    at: &mut usize,
-    mask: u8,
-    prefix: u8,
-) -> Option<(&'a [u8], usize, bool)> {
-    let coded = *block.get(*at)? & mask != 0;
-    let len = read_integer(block, at, prefix)?;
+fn string_literal<'a>(block: &'a [u8], at: &mut usize) -> Option<Literal<'a>> {
+    let coded = *block.get(*at)? & 0x80 != 0;
+    let len = read_integer(block, at, 7)?;
     let raw = block.get(*at..at.checked_add(len)?)?;
     *at += len;
-    Some((raw, len, coded))
-}
-
-fn string_literal<'a>(block: &'a [u8], at: &mut usize) -> Option<Literal<'a>> {
-    let (raw, len, coded) = coded_string_raw(block, at, 0x80, 7)?;
     if !coded {
         return Some(Literal::Borrowed(raw));
     }
@@ -713,7 +703,10 @@ fn static_name(index: usize) -> Option<&'static [u8]> {
 
 /// QPACK's literal field line packs the `001` pattern, the never-indexed bit, the name's Huffman bit and a three-bit name length into one byte, so the name is a prefixed integer read from that byte.
 fn qpack_name<'a>(block: &'a [u8], at: &mut usize) -> Option<Literal<'a>> {
-    let (raw, len, coded) = coded_string_raw(block, at, 0x08, 3)?;
+    let coded = *block.get(*at)? & 0x08 != 0;
+    let len = read_integer(block, at, 3)?;
+    let raw = block.get(*at..at.checked_add(len)?)?;
+    *at += len;
     if !coded {
         return Some(Literal::Borrowed(raw));
     }
@@ -786,8 +779,44 @@ pub fn qpack_literal_many(fields: &[(&str, &str)], out: &mut Vec<u8>) {
     }
 }
 
+#[inline]
+fn prefixed_integer(block: &[u8], at: usize, first: u8, prefix: u8) -> Option<(usize, usize)> {
+    let max = (1usize << prefix) - 1;
+    let low = usize::from(first & max as u8);
+    let mut at = at + 1;
+    if low < max {
+        return Some((at, low));
+    }
+    let mut value = max;
+    let mut shift = 0u32;
+    loop {
+        let byte = *block.get(at)?;
+        at += 1;
+        if shift > 56 {
+            return None;
+        }
+        value = value.checked_add(usize::from(byte & 0x7f).checked_shl(shift)?)?;
+        shift += 7;
+        if byte & 0x80 == 0 {
+            return Some((at, value));
+        }
+    }
+}
+
+#[inline]
+fn skip_coded_string(block: &[u8], at: usize, prefix: u8) -> Option<usize> {
+    let first = *block.get(at)?;
+    let (at, len) = prefixed_integer(block, at, first, prefix)?;
+    let end = at.checked_add(len)?;
+    block.get(at..end)?;
+    Some(end)
+}
+
 fn qpack_field_count(block: &[u8]) -> Option<(usize, usize)> {
-    let start = qpack_prefix(block)?;
+    let start = match (block.first(), block.get(1)) {
+        (Some(0), Some(&second)) if second & 0x80 == 0 && second != 0x7f => 2,
+        _ => qpack_prefix(block)?,
+    };
     let mut at = start;
     let mut count = 0usize;
     while at < block.len() {
@@ -796,18 +825,37 @@ fn qpack_field_count(block: &[u8]) -> Option<(usize, usize)> {
             if first & 0x40 == 0 {
                 return None;
             }
-            let index = read_integer(block, &mut at, 6)?;
-            QPACK_STATIC.get(index)?;
+            at = prefixed_integer(block, at, first, 6)?.0;
         } else if first & 0xC0 == 0x40 {
             if first & 0x10 == 0 {
                 return None;
             }
-            let index = read_integer(block, &mut at, 4)?;
-            QPACK_STATIC.get(index)?;
-            let _ = coded_string_raw(block, &mut at, 0x80, 7)?;
+            let (next, _) = prefixed_integer(block, at, first, 4)?;
+            at = skip_coded_string(block, next, 7)?;
         } else if first & 0xE0 == 0x20 {
-            let _ = coded_string_raw(block, &mut at, 0x08, 3)?;
-            let _ = coded_string_raw(block, &mut at, 0x80, 7)?;
+            let name_low = usize::from(first & 0x07);
+            at = if name_low < 7 {
+                let end = at + 1 + name_low;
+                block.get(at + 1..end)?;
+                end
+            } else {
+                let next = *block.get(at + 1)?;
+                if next & 0x80 == 0 {
+                    let end = at + 2 + 7 + usize::from(next);
+                    block.get(at + 2..end)?;
+                    end
+                } else {
+                    skip_coded_string(block, at, 3)?
+                }
+            };
+            let value_first = *block.get(at)?;
+            at = if value_first < 0x7f {
+                let end = at + 1 + usize::from(value_first);
+                block.get(at + 1..end)?;
+                end
+            } else {
+                skip_coded_string(block, at, 7)?
+            };
         } else {
             return None;
         }
@@ -840,9 +888,50 @@ pub fn qpack_fields(block: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
             let value = string_literal(block, &mut at)?;
             fields.push((name.to_vec(), value.into_vec()));
         } else if first & 0xE0 == 0x20 {
-            let name = qpack_name(block, &mut at)?;
-            let value = string_literal(block, &mut at)?;
-            fields.push((name.into_vec(), value.into_vec()));
+            let name_coded = first & 0x08 != 0;
+            let name_low = usize::from(first & 0x07);
+            let (name_at, name_len) = if name_low < 7 {
+                (at + 1, name_low)
+            } else {
+                let next = *block.get(at + 1)?;
+                if next & 0x80 == 0 {
+                    (at + 2, 7 + usize::from(next))
+                } else {
+                    prefixed_integer(block, at, first, 3)?
+                }
+            };
+            let name_raw = block.get(name_at..name_at.checked_add(name_len)?)?;
+            at = name_at + name_len;
+            let value_first = *block.get(at)?;
+            let (value_at, value_len) = if value_first & 0x80 == 0 && value_first < 0x7f {
+                (at + 1, usize::from(value_first))
+            } else if value_first == 0x7f {
+                let next = *block.get(at + 1)?;
+                if next & 0x80 == 0 {
+                    (at + 2, 127 + usize::from(next))
+                } else {
+                    prefixed_integer(block, at, value_first, 7)?
+                }
+            } else {
+                prefixed_integer(block, at, value_first, 7)?
+            };
+            let value_raw = block.get(value_at..value_at.checked_add(value_len)?)?;
+            at = value_at + value_len;
+            let name = if name_coded {
+                let mut out = Vec::with_capacity(decoded_bound(name_len));
+                huffman_decode(name_raw, &mut out)?;
+                out
+            } else {
+                name_raw.to_vec()
+            };
+            let value = if value_first & 0x80 != 0 {
+                let mut out = Vec::with_capacity(decoded_bound(value_len));
+                huffman_decode(value_raw, &mut out)?;
+                out
+            } else {
+                value_raw.to_vec()
+            };
+            fields.push((name, value));
         } else {
             return None;
         }
