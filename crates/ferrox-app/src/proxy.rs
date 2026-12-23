@@ -2240,7 +2240,7 @@ fn refuse_inbound(protocol: &str, label: &str, inbound: &Json) {
 }
 
 /// Served inbounds; the `tun` device inbound opens a native interface and relays TCP flows.
-const SERVED_INBOUNDS: [&str; 26] = [
+const SERVED_INBOUNDS: [&str; 27] = [
     "vless",
     "trojan",
     "vmess",
