@@ -187,6 +187,7 @@ impl PeerRelayClient {
         probes: &RelayProbes,
         uplink: SyncSender<(SocketAddr, Vec<u8>)>,
         downlink: SyncSender<(SocketAddr, Vec<u8>)>,
+        recycled: Receiver<Vec<u8>>,
     ) -> Result<Arc<Self>, String> {
         let socket4 = relay::bind_v4(0).map_err(|error| {
             format!("tailscale: cannot bind peer relay client IPv4 socket: {error}")
@@ -249,7 +250,7 @@ impl PeerRelayClient {
         };
         let spawned = std::thread::Builder::new()
             .name("ferrox-peer-relay-client".to_owned())
-            .spawn(move || manager.run());
+            .spawn(move || manager.run(recycled));
         if let Err(error) = spawned {
             return Err(format!(
                 "tailscale: cannot start peer relay client: {error}"
@@ -498,12 +499,35 @@ struct Manager {
     next_handshake_generation: u32,
 }
 
+enum UdpInbound<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Vec<u8>),
+}
+
+impl UdpInbound<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Owned(bytes) => bytes,
+        }
+    }
+
+    fn into_unused(self) -> Option<Vec<u8>> {
+        match self {
+            Self::Borrowed(_) => None,
+            Self::Owned(bytes) => Some(bytes),
+        }
+    }
+}
+
 impl Manager {
-    fn run(mut self) {
+    fn run(mut self, recycled: Receiver<Vec<u8>>) {
         #[cfg(not(target_os = "linux"))]
         let mut buffer = vec![0u8; 65_535];
+        #[cfg(not(target_os = "linux"))]
+        let _ = recycled;
         #[cfg(target_os = "linux")]
-        let mut batch = RecvBatch::new();
+        let mut batch = RecvBatch::new(recycled);
         let now = Instant::now();
         for target in &mut self.targets {
             target.retry_at = now;
@@ -582,7 +606,7 @@ impl Manager {
             match socket.recv_from(buffer) {
                 Ok((len, from)) => {
                     received = true;
-                    self.handle_udp(from, &buffer[..len], now);
+                    let _ = self.handle_udp(from, UdpInbound::Borrowed(&buffer[..len]), now);
                 }
                 Err(error)
                     if matches!(
@@ -632,7 +656,10 @@ impl Manager {
                 if batch.truncated(at) {
                     continue;
                 }
-                self.handle_udp(from, batch.packet(at), now);
+                let packet = batch.take(at);
+                if let Some(back) = self.handle_udp(from, UdpInbound::Owned(packet), now) {
+                    batch.put_back(back);
+                }
             }
         }
         received
@@ -1364,65 +1391,84 @@ impl Manager {
         send_udp(&self.socket4, self.socket6.as_ref(), destination, &packet)
     }
 
-    fn handle_udp(&mut self, from: SocketAddr, packet: &[u8], now: Instant) {
-        if let Some((txid, endpoint)) = stun::response(packet) {
-            if let Some(index) = self.stun_pending.remove(&txid) {
-                self.record_stun_endpoint(index, endpoint, now);
-            }
-            return;
-        }
-        if packet.starts_with(&disco::MAGIC) {
-            self.handle_direct_disco(from, packet, now);
-            return;
-        }
-        if packet.len() > GENEVE_FIXED_LEN && packet[0] == 0 && matches!(packet[1], 0 | 0x80) {
-            let control = packet[1] & 0x80 != 0;
-            let protocol = u16::from_be_bytes([packet[2], packet[3]]);
-            let vni = u32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]) >> 8;
-            let payload = &packet[GENEVE_FIXED_LEN..];
-            if control && protocol == GENEVE_PROTOCOL_DISCO {
-                let Some((sender, plaintext)) = disco::open(self.disco.private, payload) else {
-                    return;
-                };
-                let Some((kind, body)) = disco::decode_message(&plaintext) else {
-                    return;
-                };
-                if kind != disco::CHALLENGE {
-                    return;
+    fn send_downlink(&self, endpoint: SocketAddr, packet: Vec<u8>) {
+        let _ = self.downlink.send((endpoint, packet));
+    }
+
+    fn handle_udp(
+        &mut self,
+        from: SocketAddr,
+        packet: UdpInbound<'_>,
+        now: Instant,
+    ) -> Option<Vec<u8>> {
+        {
+            let bytes = packet.bytes();
+            if let Some((txid, endpoint)) = stun::response(bytes) {
+                if let Some(index) = self.stun_pending.remove(&txid) {
+                    self.record_stun_endpoint(index, endpoint, now);
                 }
-                let Some(common) = disco::parse_bind_message(body) else {
-                    return;
-                };
-                if common.vni != vni {
-                    return;
-                }
-                self.handle_challenge(sender, from, &common, now);
-                return;
+                return packet.into_unused();
             }
-            if !control && protocol == GENEVE_PROTOCOL_DISCO {
-                self.handle_relayed_disco(from, vni, payload, now);
-                return;
+            if bytes.starts_with(&disco::MAGIC) {
+                self.handle_direct_disco(from, bytes, now);
+                return packet.into_unused();
             }
-            if !control && protocol == GENEVE_PROTOCOL_WIREGUARD {
-                let endpoint = self.inbound.get(&(from, vni)).copied();
-                if let Some(endpoint) = endpoint {
-                    let _ = self.downlink.try_send((endpoint, payload.to_vec()));
+            if bytes.len() > GENEVE_FIXED_LEN && bytes[0] == 0 && matches!(bytes[1], 0 | 0x80) {
+                let control = bytes[1] & 0x80 != 0;
+                let protocol = u16::from_be_bytes([bytes[2], bytes[3]]);
+                let vni = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) >> 8;
+                let payload = &bytes[GENEVE_FIXED_LEN..];
+                if control && protocol == GENEVE_PROTOCOL_DISCO {
+                    let Some((sender, plaintext)) = disco::open(self.disco.private, payload) else {
+                        return packet.into_unused();
+                    };
+                    let Some((kind, body)) = disco::decode_message(&plaintext) else {
+                        return packet.into_unused();
+                    };
+                    if kind != disco::CHALLENGE {
+                        return packet.into_unused();
+                    }
+                    let Some(common) = disco::parse_bind_message(body) else {
+                        return packet.into_unused();
+                    };
+                    if common.vni != vni {
+                        return packet.into_unused();
+                    }
+                    self.handle_challenge(sender, from, &common, now);
+                    return packet.into_unused();
                 }
-                return;
+                if !control && protocol == GENEVE_PROTOCOL_DISCO {
+                    self.handle_relayed_disco(from, vni, payload, now);
+                    return packet.into_unused();
+                }
+                if !control && protocol == GENEVE_PROTOCOL_WIREGUARD {
+                    let endpoint = self.inbound.get(&(from, vni)).copied();
+                    if let Some(endpoint) = endpoint {
+                        self.send_downlink(endpoint, payload.to_vec());
+                    }
+                    return packet.into_unused();
+                }
             }
         }
-        let found = self.targets.iter().position(|target| {
-            target
-                .direct
-                .as_ref()
-                .is_some_and(|route| route.endpoint == from)
-                || target.endpoints.contains(&from)
-        });
+        let found = {
+            let bytes = packet.bytes();
+            self.targets.iter().position(|target| {
+                target
+                    .direct
+                    .as_ref()
+                    .is_some_and(|route| route.endpoint == from)
+                    || target.endpoints.contains(&from)
+            })
+        };
         if let Some(index) = found {
             self.install_direct(index, from, now);
             let endpoint = self.targets[index].endpoint;
-            let _ = self.downlink.try_send((endpoint, packet.to_vec()));
+            match packet {
+                UdpInbound::Borrowed(bytes) => self.send_downlink(endpoint, bytes.to_vec()),
+                UdpInbound::Owned(bytes) => self.send_downlink(endpoint, bytes),
+            }
         }
+        None
     }
 
     fn handle_direct_disco(&mut self, from: SocketAddr, packet: &[u8], now: Instant) {
@@ -1621,8 +1667,7 @@ fn wait_sockets(
 
 #[cfg(target_os = "linux")]
 const RECV_SLOTS: usize = 64;
-#[cfg(target_os = "linux")]
-const RECV_SLOT_BYTES: usize = 4096;
+pub(crate) const RECV_SLOT_BYTES: usize = 4096;
 
 #[cfg(target_os = "linux")]
 struct RecvBatch {
@@ -1630,14 +1675,16 @@ struct RecvBatch {
     iovecs: Vec<libc::iovec>,
     headers: Vec<libc::mmsghdr>,
     names: Vec<libc::sockaddr_storage>,
+    spare: Vec<Vec<u8>>,
+    recycled: Receiver<Vec<u8>>,
 }
 
 #[cfg(target_os = "linux")]
 impl RecvBatch {
-    fn new() -> Self {
+    fn new(recycled: Receiver<Vec<u8>>) -> Self {
         Self {
             slots: (0..RECV_SLOTS)
-                .map(|_| vec![0u8; RECV_SLOT_BYTES])
+                .map(|_| Vec::with_capacity(RECV_SLOT_BYTES))
                 .collect(),
             iovecs: (0..RECV_SLOTS)
                 .map(|_| libc::iovec {
@@ -1662,14 +1709,36 @@ impl RecvBatch {
             names: (0..RECV_SLOTS)
                 .map(|_| unsafe { std::mem::zeroed() })
                 .collect(),
+            spare: Vec::new(),
+            recycled,
+        }
+    }
+
+    fn drain_recycled(&mut self) {
+        while let Ok(mut buffer) = self.recycled.try_recv() {
+            if buffer.capacity() < RECV_SLOT_BYTES {
+                continue;
+            }
+            buffer.clear();
+            if self.spare.len() < RECV_SLOTS {
+                self.spare.push(buffer);
+            }
         }
     }
 
     fn recv(&mut self, socket: &std::net::UdpSocket) -> std::io::Result<usize> {
         use std::os::fd::AsRawFd as _;
 
+        self.drain_recycled();
         let room = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
         for at in 0..RECV_SLOTS {
+            if self.slots[at].capacity() < RECV_SLOT_BYTES {
+                self.slots[at] = self
+                    .spare
+                    .pop()
+                    .unwrap_or_else(|| Vec::with_capacity(RECV_SLOT_BYTES));
+            }
+            self.slots[at].clear();
             self.iovecs[at] = libc::iovec {
                 iov_base: self.slots[at].as_mut_ptr().cast(),
                 iov_len: RECV_SLOT_BYTES,
@@ -1698,18 +1767,40 @@ impl RecvBatch {
         if got < 0 {
             return Err(std::io::Error::last_os_error());
         }
-        usize::try_from(got).map_err(|_| std::io::Error::other("recvmmsg count"))
+        let got = usize::try_from(got).map_err(|_| std::io::Error::other("recvmmsg count"))?;
+        for at in 0..got {
+            let len = usize::try_from(self.headers[at].msg_len)
+                .unwrap_or(0)
+                .min(RECV_SLOT_BYTES);
+            // SAFETY: `recvmmsg` wrote `msg_len` bytes into the slot's allocation and every slot has at least `RECV_SLOT_BYTES` capacity.
+            unsafe {
+                self.slots[at].set_len(len);
+            }
+        }
+        Ok(got)
     }
 
     fn truncated(&self, at: usize) -> bool {
         self.headers[at].msg_hdr.msg_flags & libc::MSG_TRUNC != 0
     }
 
-    fn packet(&self, at: usize) -> &[u8] {
-        let len = usize::try_from(self.headers[at].msg_len)
-            .unwrap_or(0)
-            .min(RECV_SLOT_BYTES);
-        &self.slots[at][..len]
+    fn take(&mut self, at: usize) -> Vec<u8> {
+        self.drain_recycled();
+        let replacement = self
+            .spare
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(RECV_SLOT_BYTES));
+        std::mem::replace(&mut self.slots[at], replacement)
+    }
+
+    fn put_back(&mut self, mut buffer: Vec<u8>) {
+        if buffer.capacity() < RECV_SLOT_BYTES {
+            return;
+        }
+        buffer.clear();
+        if self.spare.len() < RECV_SLOTS {
+            self.spare.push(buffer);
+        }
     }
 
     fn address(&self, at: usize) -> Option<SocketAddr> {

@@ -505,12 +505,13 @@ pub(crate) fn start_client(settings: &Json) -> Result<Arc<TailcatRuntime>, Strin
         endpoint,
         direct: Vec::new(),
     });
-    let client = direct.and_then(|target| {
+    let (client, relay_recycle) = direct.map_or((None, None), |target| {
         let probes = RelayProbes {
             local: derp::relay_probes(&map),
             stun: Vec::new(),
         };
-        PeerRelayClient::start(
+        let (relay_recycle, relay_recycled) = std::sync::mpsc::channel();
+        match PeerRelayClient::start(
             own_public,
             disco,
             vec![target],
@@ -518,8 +519,11 @@ pub(crate) fn start_client(settings: &Json) -> Result<Arc<TailcatRuntime>, Strin
             &probes,
             up_tx.clone(),
             down_tx.clone(),
-        )
-        .ok()
+            relay_recycled,
+        ) {
+            Ok(client) => (Some(client), Some(relay_recycle)),
+            Err(_) => (None, None),
+        }
     });
     derp::spawn_relay(
         up_rx,
@@ -531,7 +535,7 @@ pub(crate) fn start_client(settings: &Json) -> Result<Arc<TailcatRuntime>, Strin
         client.as_ref(),
         Some(hook),
     );
-    let lane = RelayLane::new(up_tx, down_rx, endpoints, client);
+    let lane = RelayLane::new(up_tx, down_rx, endpoints, client, relay_recycle);
     let device = DeviceConfig {
         secret: keys.private,
         addresses: vec![address_for(own_public)],
@@ -597,6 +601,7 @@ pub(crate) fn start_inbound(
         local: derp::relay_probes(&map),
         stun: Vec::new(),
     };
+    let (relay_recycle, relay_recycled) = std::sync::mpsc::channel();
     let client = PeerRelayClient::start(
         own_public,
         KeyPair::from_private(disco_private(keys.private)),
@@ -605,11 +610,13 @@ pub(crate) fn start_inbound(
         &probes,
         up_tx.clone(),
         down_tx.clone(),
+        relay_recycled,
     )
     .ok();
+    let relay_recycle = client.as_ref().map(|_| relay_recycle);
     let relay_client = client.clone();
     let direct_client = client.clone();
-    let lane = RelayLane::new(up_tx, down_rx, endpoint_set, client);
+    let lane = RelayLane::new(up_tx, down_rx, endpoint_set, client, relay_recycle);
     let endpoints = lane.endpoints_handle();
     let (peer_tx, peer_rx) = std::sync::mpsc::sync_channel(64);
     let directory = Arc::new(derp::RelayDirectory::new(targets));

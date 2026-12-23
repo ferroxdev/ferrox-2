@@ -1121,13 +1121,14 @@ impl Runtime {
         } else {
             let (up_tx, up_rx) = mpsc::sync_channel(derp::RELAY_DEPTH);
             let (down_tx, down_rx) = mpsc::sync_channel(derp::RELAY_DEPTH);
-            let client = if setup.client_targets.is_empty() {
-                None
+            let (client, relay_recycle) = if setup.client_targets.is_empty() {
+                (None, None)
             } else {
                 let probes = RelayProbes {
                     local: derp::relay_probes(&derp_map),
                     stun: derp::stun_probes(&derp_map),
                 };
+                let (relay_recycle, relay_recycled) = mpsc::channel();
                 match PeerRelayClient::start(
                     self.keys.node.public,
                     self.keys.disco.clone(),
@@ -1136,11 +1137,12 @@ impl Runtime {
                     &probes,
                     up_tx.clone(),
                     down_tx.clone(),
+                    relay_recycled,
                 ) {
-                    Ok(client) => Some(client),
+                    Ok(client) => (Some(client), Some(relay_recycle)),
                     Err(error) => {
                         self.warn(&error);
-                        None
+                        (None, None)
                     }
                 }
             };
@@ -1154,7 +1156,13 @@ impl Runtime {
                 client.as_ref(),
                 None,
             );
-            let lane = RelayLane::new(up_tx, down_rx, setup.endpoints.clone(), client);
+            let lane = RelayLane::new(
+                up_tx,
+                down_rx,
+                setup.endpoints.clone(),
+                client,
+                relay_recycle,
+            );
             WireGuardOut::new_tailscale(
                 device,
                 self.config.listen_port,

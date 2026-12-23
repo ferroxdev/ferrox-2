@@ -2112,6 +2112,8 @@ pub(crate) struct RelayLane {
     downlink: Receiver<(SocketAddr, Vec<u8>)>,
     endpoints: Arc<RwLock<HashSet<SocketAddr>>>,
     client: Option<Arc<PeerRelayClient>>,
+    #[cfg(target_os = "linux")]
+    recycle: Option<Sender<Vec<u8>>>,
 }
 
 impl RelayLane {
@@ -2120,13 +2122,23 @@ impl RelayLane {
         downlink: Receiver<(SocketAddr, Vec<u8>)>,
         endpoints: HashSet<SocketAddr>,
         client: Option<Arc<PeerRelayClient>>,
+        recycle: Option<Sender<Vec<u8>>>,
     ) -> Self {
+        #[cfg(not(target_os = "linux"))]
+        let _ = recycle;
         Self {
             uplink,
             downlink,
             endpoints: Arc::new(RwLock::new(endpoints)),
             client,
+            #[cfg(target_os = "linux")]
+            recycle,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn recycle(&self) -> Option<&Sender<Vec<u8>>> {
+        self.recycle.as_ref()
     }
 
     pub(crate) fn endpoints_handle(&self) -> Arc<RwLock<HashSet<SocketAddr>>> {
@@ -2369,8 +2381,6 @@ fn io(
     #[cfg(target_os = "linux")]
     let mut receive_batch = ReceiveBatch::new(config.mtu, recycled);
     #[cfg(not(target_os = "linux"))]
-    let _ = recycled;
-    #[cfg(not(target_os = "linux"))]
     let mut buf = vec![0u8; 65_535];
     let mut incoming = Vec::new();
     let mut events = Vec::new();
@@ -2382,6 +2392,14 @@ fn io(
         {
             return;
         }
+        #[cfg(target_os = "linux")]
+        if let Some(relay_recycle) = transport.relay().and_then(RelayLane::recycle) {
+            receive_batch.forward_recycled(relay_recycle);
+        } else {
+            receive_batch.drain_recycled();
+        }
+        #[cfg(not(target_os = "linux"))]
+        while recycled.try_recv().is_ok() {}
         apply_peer_updates(&mut peers, &config, peer_updates.as_ref(), epoch, noise);
         let now = started.elapsed().as_millis() as u64;
         let mut pending = None;
@@ -2475,21 +2493,55 @@ fn io(
                 };
                 let mut relay_received = 0usize;
                 if let Some(relay) = transport.relay() {
-                    while let Some((source, mut payload)) = relay.recv() {
-                        if payload.len() >= 4 {
-                            receive_datagram(
-                                &mut peers,
-                                &mut cookies,
-                                now,
-                                source,
-                                &mut payload,
-                                &transport,
-                                &to_stack,
-                                &mut incoming,
-                                routes.as_ref(),
-                                ipv6_socket,
-                                &mut sends,
-                            );
+                    #[cfg(target_os = "linux")]
+                    let relay_recycle = relay.recycle();
+                    while let Some((source, payload)) = relay.recv() {
+                        #[cfg(target_os = "linux")]
+                        {
+                            let returned = if payload.len() >= 4 {
+                                receive_datagram_owned(
+                                    &mut peers,
+                                    &mut cookies,
+                                    now,
+                                    source,
+                                    payload,
+                                    &transport,
+                                    &to_stack,
+                                    &mut incoming,
+                                    routes.as_ref(),
+                                    ipv6_socket,
+                                    &mut sends,
+                                    relay_recycle.or(Some(&recycle)),
+                                )
+                            } else {
+                                Some(payload)
+                            };
+                            if let Some(back) = returned {
+                                if let Some(relay_recycle) = relay_recycle {
+                                    let _ = relay_recycle.send(back);
+                                } else {
+                                    receive_batch.put_back(back);
+                                }
+                            }
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            let mut payload = payload;
+                            if payload.len() >= 4 {
+                                receive_datagram(
+                                    &mut peers,
+                                    &mut cookies,
+                                    now,
+                                    source,
+                                    &mut payload,
+                                    &transport,
+                                    &to_stack,
+                                    &mut incoming,
+                                    routes.as_ref(),
+                                    ipv6_socket,
+                                    &mut sends,
+                                );
+                            }
                         }
                         relay_received += 1;
                         if relay_received >= RX_BURST {
@@ -3042,7 +3094,6 @@ impl ReceiveBatch {
 
     /// Hand out one received slot and leave a replacement for the next read.
     fn take(&mut self, at: usize) -> Option<Vec<u8>> {
-        self.drain_recycled();
         let replacement = if let Some(buffer) = self.spare.pop() {
             buffer
         } else if self.extra < RX_BATCH {
@@ -3077,6 +3128,17 @@ impl ReceiveBatch {
     fn drain_recycled(&mut self) {
         while let Ok(buffer) = self.recycled.try_recv() {
             self.put_back(buffer);
+        }
+    }
+
+    /// Hand slots the stack returned to the relay manager that owns their pool.
+    fn forward_recycled(&mut self, target: &Sender<Vec<u8>>) {
+        while let Ok(buffer) = self.recycled.try_recv() {
+            if buffer.capacity() >= crate::tailscale::relay_client::RECV_SLOT_BYTES {
+                let _ = target.send(buffer);
+            } else {
+                self.put_back(buffer);
+            }
         }
     }
 
@@ -4304,6 +4366,7 @@ mod tests {
         let base = first.as_ptr();
         let capacity = first.capacity();
         recycle.send(first).expect("the slot comes back");
+        batch.drain_recycled();
         let _ = batch.take(0).expect("a replacement");
         assert_eq!(batch.slots[0].as_ptr(), base);
         assert_eq!(batch.slots[0].capacity(), capacity);
