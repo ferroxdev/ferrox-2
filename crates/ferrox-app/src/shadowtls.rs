@@ -1979,7 +1979,7 @@ fn handoff_v1(client: &Connection, state: &TlsState) -> bool {
     }
     let _ = state.io.set_read_timeout(None);
     let _ = state.io.set_write_timeout(None);
-    crate::proxy::relay_handoff(client, &state.io);
+    crate::proxy::relay_copy(client, &state.io);
     true
 }
 
