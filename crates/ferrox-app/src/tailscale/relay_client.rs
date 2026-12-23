@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -499,23 +500,22 @@ struct Manager {
     next_handshake_generation: u32,
 }
 
-enum UdpInbound<'a> {
-    Borrowed(&'a [u8]),
-    Owned(Vec<u8>),
-}
+struct UdpInbound<'a>(Cow<'a, [u8]>);
 
-impl UdpInbound<'_> {
-    fn bytes(&self) -> &[u8] {
-        match self {
-            Self::Borrowed(bytes) => bytes,
-            Self::Owned(bytes) => bytes,
-        }
+impl<'a> UdpInbound<'a> {
+    #[cfg(not(target_os = "linux"))]
+    fn borrowed(bytes: &'a [u8]) -> Self {
+        Self(Cow::Borrowed(bytes))
+    }
+
+    fn owned(bytes: Vec<u8>) -> Self {
+        Self(Cow::Owned(bytes))
     }
 
     fn into_unused(self) -> Option<Vec<u8>> {
-        match self {
-            Self::Borrowed(_) => None,
-            Self::Owned(bytes) => Some(bytes),
+        match self.0 {
+            Cow::Owned(bytes) => Some(bytes),
+            Cow::Borrowed(_) => None,
         }
     }
 }
@@ -606,7 +606,7 @@ impl Manager {
             match socket.recv_from(buffer) {
                 Ok((len, from)) => {
                     received = true;
-                    let _ = self.handle_udp(from, UdpInbound::Borrowed(&buffer[..len]), now);
+                    let _ = self.handle_udp(from, UdpInbound::borrowed(&buffer[..len]), now);
                 }
                 Err(error)
                     if matches!(
@@ -657,7 +657,7 @@ impl Manager {
                     continue;
                 }
                 let packet = batch.take(at);
-                if let Some(back) = self.handle_udp(from, UdpInbound::Owned(packet), now) {
+                if let Some(back) = self.handle_udp(from, UdpInbound::owned(packet), now) {
                     batch.put_back(back);
                 }
             }
@@ -1450,22 +1450,19 @@ impl Manager {
                 }
             }
         }
-        let found = {
-            let bytes = packet.bytes();
-            self.targets.iter().position(|target| {
-                target
-                    .direct
-                    .as_ref()
-                    .is_some_and(|route| route.endpoint == from)
-                    || target.endpoints.contains(&from)
-            })
-        };
+        let found = self.targets.iter().position(|target| {
+            target
+                .direct
+                .as_ref()
+                .is_some_and(|route| route.endpoint == from)
+                || target.endpoints.contains(&from)
+        });
         if let Some(index) = found {
             self.install_direct(index, from, now);
             let endpoint = self.targets[index].endpoint;
-            match packet {
-                UdpInbound::Borrowed(bytes) => self.send_downlink(endpoint, bytes.to_vec()),
-                UdpInbound::Owned(bytes) => self.send_downlink(endpoint, bytes),
+            match packet.0 {
+                Cow::Borrowed(bytes) => self.send_downlink(endpoint, bytes.to_vec()),
+                Cow::Owned(bytes) => self.send_downlink(endpoint, bytes),
             }
         }
         None
@@ -1950,6 +1947,68 @@ mod tests {
         let mut map = NetMap::default();
         map.apply(&crate::json::parse(&response).unwrap()).unwrap();
         map
+    }
+
+    #[test]
+    fn a_direct_datagram_moves_to_the_tunnel_in_its_receive_buffer() {
+        let now = Instant::now();
+        let endpoint: SocketAddr = "192.0.2.3:41641".parse().unwrap();
+        let peer: SocketAddr = "192.0.2.4:41641".parse().unwrap();
+        let shared = Arc::new(ClientShared {
+            routes: Mutex::new(RouteState {
+                relay: HashMap::new(),
+                direct: HashMap::new(),
+                activity: HashSet::new(),
+            }),
+            closed: AtomicBool::new(false),
+        });
+        let socket4 = Arc::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+        let (uplink, _up_rx) = mpsc::sync_channel(1);
+        let (downlink, down_rx) = mpsc::sync_channel(1);
+        let (_commands, commands) = mpsc::sync_channel(1);
+        let mut manager = Manager {
+            shared,
+            socket4,
+            socket6: None,
+            uplink,
+            downlink,
+            commands,
+            disco: KeyPair::from_private([5; 32]),
+            node_key: [1; 32],
+            base_endpoints: Vec::new(),
+            stun_servers: Vec::new(),
+            stun_pending: HashMap::new(),
+            stun_mapped: Vec::new(),
+            next_stun: now,
+            targets: vec![TargetState::new(
+                RelayTarget {
+                    node_key: [2; 32],
+                    disco_key: [3; 32],
+                    endpoint,
+                    direct: vec![peer],
+                },
+                now,
+            )],
+            candidates: Vec::new(),
+            pending_alloc: HashMap::new(),
+            inbound: HashMap::new(),
+            next_allocation_generation: 1,
+            next_handshake_generation: 1,
+        };
+        let mut packet = Vec::with_capacity(1024);
+        packet.extend_from_slice(&[0x42; 100]);
+        let base = packet.as_ptr();
+        let capacity = packet.capacity();
+        assert!(
+            manager
+                .handle_udp(peer, UdpInbound::owned(packet), now)
+                .is_none()
+        );
+        let (delivered_to, delivered) = down_rx.recv().unwrap();
+        assert_eq!(delivered_to, endpoint);
+        assert_eq!(delivered.as_ptr(), base, "the receive slot is the delivery");
+        assert_eq!(delivered.capacity(), capacity, "the slot does not grow");
+        assert_eq!(delivered, vec![0x42; 100]);
     }
 
     #[test]
