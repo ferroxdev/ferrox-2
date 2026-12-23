@@ -186,10 +186,13 @@ impl PeerRelayClient {
         targets: Vec<RelayTarget>,
         candidates: Vec<RelayCandidate>,
         probes: &RelayProbes,
-        uplink: SyncSender<(SocketAddr, Vec<u8>)>,
-        downlink: SyncSender<(SocketAddr, Vec<u8>)>,
-        recycled: Receiver<Vec<u8>>,
+        channels: (
+            SyncSender<(SocketAddr, Vec<u8>)>,
+            SyncSender<(SocketAddr, Vec<u8>)>,
+            Receiver<Vec<u8>>,
+        ),
     ) -> Result<Arc<Self>, String> {
+        let (uplink, downlink, recycled) = channels;
         let socket4 = relay::bind_v4(0).map_err(|error| {
             format!("tailscale: cannot bind peer relay client IPv4 socket: {error}")
         })?;
@@ -502,10 +505,10 @@ struct Manager {
 
 struct UdpInbound<'a>(Cow<'a, [u8]>);
 
-impl<'a> UdpInbound<'a> {
+impl UdpInbound<'_> {
     #[cfg(not(target_os = "linux"))]
-    fn borrowed(bytes: &'a [u8]) -> Self {
-        Self(Cow::Borrowed(bytes))
+    fn borrowed(bytes: &[u8]) -> UdpInbound<'_> {
+        UdpInbound(Cow::Borrowed(bytes))
     }
 
     fn owned(bytes: Vec<u8>) -> Self {

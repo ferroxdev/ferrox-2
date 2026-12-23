@@ -1135,9 +1135,7 @@ impl Runtime {
                     setup.client_targets.clone(),
                     setup.client_candidates.clone(),
                     &probes,
-                    up_tx.clone(),
-                    down_tx.clone(),
-                    relay_recycled,
+                    (up_tx.clone(), down_tx.clone(), relay_recycled),
                 ) {
                     Ok(client) => (Some(client), Some(relay_recycle)),
                     Err(error) => {

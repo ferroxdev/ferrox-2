@@ -517,9 +517,7 @@ pub(crate) fn start_client(settings: &Json) -> Result<Arc<TailcatRuntime>, Strin
             vec![target],
             Vec::new(),
             &probes,
-            up_tx.clone(),
-            down_tx.clone(),
-            relay_recycled,
+            (up_tx.clone(), down_tx.clone(), relay_recycled),
         ) {
             Ok(client) => (Some(client), Some(relay_recycle)),
             Err(_) => (None, None),
@@ -608,9 +606,7 @@ pub(crate) fn start_inbound(
         Vec::new(),
         Vec::new(),
         &probes,
-        up_tx.clone(),
-        down_tx.clone(),
-        relay_recycled,
+        (up_tx.clone(), down_tx.clone(), relay_recycled),
     )
     .ok();
     let relay_recycle = client.as_ref().map(|_| relay_recycle);
