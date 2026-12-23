@@ -107,7 +107,7 @@ matrix_reference_engine() {
     return
   fi
   case "$1" in
-    sstp-* | hysteria-v1-* | anytls-* | tuic-* | shadowtls-* | snell-* | ssh-*) printf '%s\n' sing-box ;;
+    sstp-* | hysteria-v1-* | anytls-* | tuic-* | shadowtls-* | snell-* | ssh-* | tailcat-*) printf '%s\n' sing-box ;;
     slipstream-*) printf '%s\n' ferrox ;;
     openvpn-*) printf '%s\n' openvpn3 ;;
     warp-*) printf '%s\n' aether ;;
@@ -205,6 +205,9 @@ matrix_server_serves() {
     sing-box:sstp-*) return 0 ;;
     sing-box:hysteria-v1-*) return 0 ;;
     sing-box:wireguard-*) return 0 ;;
+    ferrox:tailcat-*) return 0 ;;
+    sing-box:tailcat-*) return 0 ;;
+    *:tailcat-*) return 1 ;;
     sing-box:anytls-*) return 0 ;;
     sing-box:tuic-*) return 0 ;;
     sing-box:shadowtls-*) return 0 ;;
@@ -314,6 +317,16 @@ matrix_engine_skip_reason() {
         return 0
         ;;
     esac
+  fi
+  if [[ "$id" == tailcat-* ]]; then
+    if [[ "$engine" != ferrox && "$engine" != sing-box ]]; then
+      if [[ "$role" == server ]]; then
+        printf '%s\n' "$engine cannot serve Tailcat at this pin"
+      else
+        printf '%s\n' "$engine has no Tailcat client at this pin"
+      fi
+      return 0
+    fi
   fi
   if [[ "$id" == shadowtls-* ]]; then
     if [[ "$engine" != ferrox && "$engine" != sing-box && "$engine" != mihomo ]]; then
@@ -1205,6 +1218,28 @@ matrix_wireguard_engine_public() {
   matrix_wireguard_key "$(matrix_wireguard_engine_dir "$1")/client.txt" 'Password (PublicKey)'
 }
 
+TAILCAT_SERVER_PRIVATE="AAIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eH2A="
+TAILCAT_SERVER_PUBLIC="B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9/AsrhtHHw="
+TAILCAT_SERVER_DISCO="C2JSCQZ89B/ZD+38Ft/RfFsCy9AqpahZe15/rqkDUGM="
+
+matrix_tailcat_b64() {
+  python3 -c 'import base64, sys
+s = sys.argv[1].strip()
+print(base64.b64encode(base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))).decode())' "$1"
+}
+
+matrix_tailcat_engine_private() {
+  local value
+  value="$(matrix_wireguard_engine_private "$1")" || return 1
+  matrix_tailcat_b64 "$value"
+}
+
+matrix_tailcat_engine_public() {
+  local value
+  value="$(matrix_wireguard_engine_public "$1")" || return 1
+  matrix_tailcat_b64 "$value"
+}
+
 matrix_wireguard_engine_v4() {
   local index
   index="$(matrix_wireguard_index "$1")" || return 1
@@ -1644,6 +1679,63 @@ wireguard_client() {
 
 wireguard_kernel_client() {
   wireguard_client "$1" "${2:-ferrox}" false
+}
+
+tailcat_derp_servers() {
+  local port="$1" dir pin
+  dir="$(matrix_tls_dir)" || return 1
+  pin="$(matrix_tls_pin "$dir/cert.pem")" || return 1
+  printf '[{"host":"carrier.test","ipv4":"127.0.0.1","ipv6":"none","derp_port":%s,"stun_port":0,"cert_name":"sha256-raw:%s"}]' "$port" "$pin"
+}
+
+tailcat_service() {
+  local port="$1" dir
+  dir="$(matrix_tls_dir)" || return 1
+  printf '{"type":"derp","tag":"matrix-derp","listen":"127.0.0.1","listen_port":%s,"tls":{"enabled":true,"certificate_path":"%s/cert.pem","key_path":"%s/key.pem"},"config_path":"%s/derp-%s.key","stun":{"enabled":false},"verify_client_inbound":["matrix-server"]}' "$port" "$dir" "$dir" "$dir" "$port"
+}
+
+tailcat_server_settings() {
+  local derp="$1" users="" engine public user servers
+  servers="$(tailcat_derp_servers "$derp")" || return 1
+  for engine in $(matrix_wireguard_engines); do
+    public="$(matrix_tailcat_engine_public "$engine")" || return 1
+    user="{\"name\":\"$engine\",\"public_key\":\"$public\"}"
+    users+="${users:+,}$user"
+  done
+  printf '{"private_key":"%s","users":[%s],"derp_servers":%s}' "$TAILCAT_SERVER_PRIVATE" "$users" "$servers"
+}
+
+tailcat_server() {
+  local settings
+  settings="$(tailcat_server_settings "$1")" || return 1
+  printf '"protocol":"tailcat","settings":%s' "$settings"
+}
+
+tailcat_client_settings() {
+  local derp="$1" engine="${2:-ferrox}" private servers
+  private="$(matrix_tailcat_engine_private "$engine")" || return 1
+  servers="$(tailcat_derp_servers "$derp")" || return 1
+  printf '{"private_key":"%s","server_public_key":"%s","server_disco_key":"%s","derp_servers":%s}' "$private" "$TAILCAT_SERVER_PUBLIC" "$TAILCAT_SERVER_DISCO" "$servers"
+}
+
+tailcat_client() {
+  local settings
+  settings="$(tailcat_client_settings "$1" "${2:-ferrox}")" || return 1
+  printf '"tag":"proxy","protocol":"tailcat","settings":%s' "$settings"
+}
+
+tailcat_scenario_config() {
+  local port="$1" derp="$2" server client service
+  server="$(tailcat_server "$derp")" || return 1
+  client="$(tailcat_client "$derp")" || return 1
+  service="$(tailcat_service "$derp")" || return 1
+  require_fragments "$server" "$client" "$service" || return 1
+  cat <<EOF
+{"inbounds": [{"tag": "matrix-server", "listen": "127.0.0.1", "port": $port, $server}],
+ "outbounds": [{$client}, {"tag": "direct", "protocol": "freedom", "settings": {"finalRules": [{"action": "allow"}]}}],
+ "routing": {"rules": [{"type": "field", "inboundTag": ["harness-socks"], "outboundTag": "proxy"}, {"type": "field", "inboundTag": ["matrix-server"], "outboundTag": "direct"}]},
+ "services": [$service]}
+EOF
 }
 
 # The outer hop of the WireGuard-in-WireGuard lane: one identity per engine, since
@@ -2133,6 +2225,7 @@ scenario_config() {
     wireguard-kernel-raw-*) server_config "$(wireguard_server)" "$(wireguard_kernel_client "$port")" "$port" ;;
     wireguard-raw-*) server_config "$(wireguard_server)" "$(wireguard_client "$port")" "$port" ;;
     sstp-*) server_config "$(sstp_server)" "$(sstp_client "$port")" "$port" ;;
+    tailcat-raw-*) tailcat_scenario_config "$port" "$cover" ;;
     openvpn-*)
       local dir="${MATRIX_OPENVPN_PKI:-}" sink="${MATRIX_OPENVPN_SINK:-10.8.0.1}"
       [[ -n "$dir" ]] || { echo "::error::the OpenVPN cell has no pki directory" >&2; return 1; }
@@ -2298,6 +2391,9 @@ standard_scenarios() {
   echo "shadowtls-detour-tls-raw-down-8 download 8 256 65536"
   echo "wireguard-raw-down-8 download 8 256 65536"
   echo "wireguard-kernel-raw-down-8 download 8 256 65536"
+  echo "tailcat-raw-down-8 download 8 256 65536"
+  echo "tailcat-raw-up-1 upload 1 2048 65536"
+  echo "tailcat-raw-duplex-8 full-duplex 8 128 65536"
   echo "openvpn-tcp-down-8 download 8 256 65536"
   echo "openvpn-tcp-up-1 upload 1 2048 65536"
   echo "openvpn-tcp-duplex-8 full-duplex 8 128 65536"

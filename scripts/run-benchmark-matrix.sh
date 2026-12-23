@@ -1272,6 +1272,8 @@ server = {"inbounds": doc.get("inbounds", []) + [ready],
           "outbounds": direct or [{"tag": "direct", "protocol": "freedom", "settings": {}}]}
 if "openvpn_server" in doc:
     server["openvpn_server"] = doc["openvpn_server"]
+if doc.get("services"):
+    server["services"] = doc["services"]
 if rules:
     server["routing"] = {k: v for k, v in routing.items() if k not in ("rules", "balancers")}
     server["routing"]["rules"] = rules
@@ -1636,7 +1638,7 @@ while read -r id traffic connections iterations payload duration_ms; do
       unset MATRIX_OPENVPN_PORT FERROX_BENCH_SINK_IP
     fi
     coverport=""
-    if [[ "$id" == *reality* || "$id" == shadowtls-* ]]; then
+    if [[ "$id" == *reality* || "$id" == shadowtls-* || "$id" == tailcat-* ]]; then
       coverport="$(matrix_srvport)" || {
         cells_failed+=("$cell (could not allocate a cover port)")
         status=1
@@ -1721,6 +1723,21 @@ while read -r id traffic connections iterations payload duration_ms; do
         [[ "$label" == sing-box ]] || \
           client_args+=(--outbound-config-for "$label=$wg_config")
       fi
+      if [[ "$id" == tailcat-* ]]; then
+        tailcat_json="$(tailcat_client "$coverport" "$label")" || {
+          cells_failed+=("$cell (could not mint the Tailcat client for $label)")
+          status=1
+          continue 2
+        }
+        tailcat_config="{\"outbounds\":[{$tailcat_json}]}"
+        printf '%s' "$tailcat_config" >"$celldir/client-tailcat-$label.json" || {
+          cells_failed+=("$cell (could not write the Tailcat client for $label)")
+          status=1
+          continue 2
+        }
+        [[ "$label" == sing-box ]] || \
+          client_args+=(--outbound-config-for "$label=$tailcat_config")
+      fi
       # Only an engine with its own WireGuard identity takes a per-engine WARP config.
       if [[ "$id" == warp-gool-* && "$label" != sing-box ]] \
         && matrix_wireguard_index "$label" >/dev/null 2>&1; then
@@ -1765,6 +1782,13 @@ PY
             python3 scripts/xray-to-singbox.py \
               "$celldir/client-wg-sing-box.json" "$celldir/client-sing-box.json" || {
               cells_failed+=("$cell (could not translate the WireGuard client for sing-box)")
+              status=1
+              continue 2
+            }
+          elif [[ "$id" == tailcat-* ]]; then
+            python3 scripts/xray-to-singbox.py \
+              "$celldir/client-tailcat-sing-box.json" "$celldir/client-sing-box.json" || {
+              cells_failed+=("$cell (could not translate the Tailcat client for sing-box)")
               status=1
               continue 2
             }
@@ -1848,6 +1872,16 @@ PY
         status=1
         {
           echo "=== $cell: $server did not become ready; server.log (last 40 lines) ==="
+          tail -n 40 "$celldir/server.log" 2>/dev/null || true
+        } >&2
+        matrix_stop_server
+        continue
+      fi
+      if [[ "$id" == tailcat-* ]] && ! matrix_wait_tcp 127.0.0.1 "$coverport"; then
+        cells_failed+=("$cell (server $server never listened on the DERP port $coverport)")
+        status=1
+        {
+          echo "=== $cell: $server DERP did not listen; server.log (last 40 lines) ==="
           tail -n 40 "$celldir/server.log" 2>/dev/null || true
         } >&2
         matrix_stop_server

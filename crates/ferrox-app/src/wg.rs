@@ -14,7 +14,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, U
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ferrox_core::dns::{Answer, build_query, parse_answer};
@@ -34,6 +34,7 @@ use ferrox_core::wireguard::transport::{
 use crate::conn::Connection;
 use crate::json::Json;
 use crate::proxy::{Destination, Outbound};
+use crate::tailscale::relay_client::PeerRelayClient;
 #[cfg(target_os = "linux")]
 use crate::wg_kernel::KernelWireGuard;
 use crate::wg_stack::{self, ClientFlow, Packet, UdpRoutes, ip_bytes};
@@ -43,6 +44,8 @@ use crate::wireguard::{DeviceConfig, PeerConfig};
 /// packet waits before the tunnel encrypts it, because a packet queued while
 /// the read waits has no datagram to interrupt it.
 const IO_TICK: Duration = Duration::from_millis(1);
+const STACK_DEPTH: usize = 2048;
+const TUNNEL_DEPTH: usize = 1024;
 /// The kernel queue one socket keeps for a fast link, as the reference's bind
 /// asks for: a default queue holds a few milliseconds of a gigabit stream and
 /// a single scheduling gap drops the datagrams a TCP flow then retransmits.
@@ -200,6 +203,14 @@ fn addresses(answer: &Answer, qtype: u16) -> Option<(Vec<IpAddr>, u32)> {
     (!addrs.is_empty()).then_some((addrs, ttl))
 }
 
+/// Decrypted inner packets that belong to the host's TUN rather than the
+/// userspace client or server stacks.
+pub(crate) trait RawPacketTap: Send + Sync + std::fmt::Debug {
+    fn outbound(&self, _packet: &[u8]) {}
+    fn wants(&self, packet: &[u8]) -> bool;
+    fn deliver(&self, packet: Vec<u8>);
+}
+
 /// A client outbound: the flow channel, the inner-packet queue the stack and
 /// the datagram lanes write, and the lane table the reader routes replies by.
 #[derive(Debug)]
@@ -216,6 +227,8 @@ pub(crate) struct WireGuardOut {
     resolved: Mutex<HashMap<String, Resolved>>,
     inbound: bool,
     udp_idle: Option<Duration>,
+    raw_tap: Option<Arc<dyn RawPacketTap>>,
+    nat64: bool,
     #[cfg(target_os = "linux")]
     kernel: Option<Arc<KernelWireGuard>>,
 }
@@ -243,7 +256,6 @@ impl Drop for DnsRouteGuard {
 }
 
 type InboundKey = ([u8; 32], IpAddr, u16, IpAddr, u16);
-type InboundFlow = (bool, Instant);
 
 /// Split decrypted inner packets between the client stack's outbound TCP replies
 /// and the server stack that terminates inbound tailnet flows.
@@ -251,12 +263,13 @@ type InboundFlow = (bool, Instant);
 fn dispatch_inbound(
     packets: Receiver<Packet>,
     client: SyncSender<Packet>,
-    server: SyncSender<Packet>,
+    server: Option<SyncSender<Packet>>,
+    raw: Option<Arc<dyn RawPacketTap>>,
     stop: Arc<AtomicBool>,
 ) {
     const FLOW_TTL: Duration = Duration::from_secs(120);
     const FLOWS_MAX: usize = 4096;
-    let mut flows: HashMap<InboundKey, InboundFlow> = HashMap::new();
+    let mut flows: HashMap<InboundKey, (bool, Instant)> = HashMap::new();
     loop {
         if stop.load(Ordering::Relaxed) {
             return;
@@ -267,7 +280,9 @@ fn dispatch_inbound(
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         };
         let now = Instant::now();
-        let client_side = match wg_stack::tcp_flow(&packet.bytes[packet.at..]) {
+        let inner = &packet.bytes[packet.at..];
+        let raw_wanted = raw.as_ref().is_some_and(|tap| tap.wants(inner));
+        let side = match wg_stack::tcp_flow(inner) {
             Some((source, source_port, destination, destination_port, flags)) => {
                 let key = (
                     packet.peer,
@@ -279,30 +294,56 @@ fn dispatch_inbound(
                 let syn = flags & 0x02 != 0;
                 let ack = flags & 0x10 != 0;
                 let reset = flags & 0x04 != 0;
-                let side = if syn && !ack {
-                    flows.insert(key, (false, now));
-                    false
-                } else if syn && ack {
-                    flows.insert(key, (true, now));
-                    true
-                } else if let Some((side, seen)) = flows.get_mut(&key) {
+                let side = if let Some((side, seen)) = flows.get_mut(&key) {
                     *seen = now;
-                    *side
+                    Some(*side)
+                } else if syn && !ack {
+                    if raw_wanted {
+                        None
+                    } else {
+                        flows.insert(key, (false, now));
+                        Some(false)
+                    }
+                } else if syn && ack {
+                    if raw_wanted {
+                        None
+                    } else {
+                        flows.insert(key, (true, now));
+                        Some(true)
+                    }
+                } else if reset {
+                    Some(true)
                 } else {
-                    reset
+                    None
                 };
                 if reset {
                     flows.remove(&key);
                 }
                 side
             }
-            None => false,
+            None => None,
         };
-        let _ = if client_side {
-            client.try_send(packet)
+        if let Some(client_side) = side {
+            if client_side {
+                let _ = client.try_send(packet);
+            } else if let Some(server) = &server {
+                let _ = server.try_send(packet);
+            } else if raw_wanted {
+                if let Some(tap) = &raw {
+                    tap.deliver(inner.to_vec());
+                }
+            } else {
+                let _ = client.try_send(packet);
+            }
+        } else if raw_wanted {
+            if let Some(tap) = &raw {
+                tap.deliver(inner.to_vec());
+            }
+        } else if let Some(server) = &server {
+            let _ = server.try_send(packet);
         } else {
-            server.try_send(packet)
-        };
+            let _ = client.try_send(packet);
+        }
         if flows.len() > FLOWS_MAX {
             flows.retain(|_, (_, seen)| now.saturating_duration_since(*seen) < FLOW_TTL);
             while flows.len() > FLOWS_MAX {
@@ -320,6 +361,15 @@ fn dispatch_inbound(
 }
 
 impl WireGuardOut {
+    pub(crate) fn inject_packet(&self, packet: &[u8]) -> bool {
+        if let Some(tap) = &self.raw_tap {
+            tap.outbound(packet);
+        }
+        let mut framed = vec![0u8; WG_HEADER_SIZE];
+        framed.extend_from_slice(packet);
+        self.to_tunnel.try_send(framed).is_ok()
+    }
+
     pub(crate) fn matches_config(&self, next: &DeviceConfig) -> bool {
         self.config.secret == next.secret
             && self.config.addresses == next.addresses
@@ -353,6 +403,7 @@ impl WireGuardOut {
         inbound: Option<Outbound>,
         udp_idle: Option<Duration>,
         tap: Option<Arc<dyn wg_stack::ServerTap>>,
+        raw_tap: Option<Arc<dyn RawPacketTap>>,
     ) -> Result<Self, String> {
         Self::with_dns_port_and_noise_and_bind(
             config,
@@ -363,6 +414,35 @@ impl WireGuardOut {
             inbound,
             udp_idle,
             tap,
+            raw_tap,
+            false,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_tailcat(
+        config: DeviceConfig,
+        bind_port: Option<u16>,
+        relay: Option<RelayLane>,
+        inbound: Option<Outbound>,
+        udp_idle: Option<Duration>,
+        tap: Option<Arc<dyn wg_stack::ServerTap>>,
+        raw_tap: Option<Arc<dyn RawPacketTap>>,
+        peer_updates: Option<Receiver<PeerConfig>>,
+    ) -> Result<Self, String> {
+        Self::with_dns_port_and_noise_and_bind(
+            config,
+            DNS_PORT,
+            crate::noize::WireGuardNoize::off(),
+            bind_port,
+            relay,
+            inbound,
+            udp_idle,
+            tap,
+            raw_tap,
+            true,
+            peer_updates,
         )
     }
 
@@ -385,7 +465,7 @@ impl WireGuardOut {
         noise: crate::noize::WireGuardNoize,
     ) -> Result<Self, String> {
         Self::with_dns_port_and_noise_and_bind(
-            config, dns_port, noise, None, None, None, None, None,
+            config, dns_port, noise, None, None, None, None, None, None, false, None,
         )
     }
 
@@ -399,6 +479,9 @@ impl WireGuardOut {
         inbound: Option<Outbound>,
         udp_idle: Option<Duration>,
         tap: Option<Arc<dyn wg_stack::ServerTap>>,
+        raw_tap: Option<Arc<dyn RawPacketTap>>,
+        nat64: bool,
+        peer_updates: Option<Receiver<PeerConfig>>,
     ) -> Result<Self, String> {
         if config.is_client == Some(false) {
             return Err("a wireguard outbound must set `isClient: true`".to_owned());
@@ -435,7 +518,7 @@ impl WireGuardOut {
                 "wireguard: `noKernelTun` is false, but the kernel device is Linux-only; serving the userspace stack"
             );
         }
-        let socket = bind_socket_at(&config, bind_port.unwrap_or(0))?;
+        let socket = bind_socket_at(&config, bind_port.unwrap_or(0), inbound.is_some())?;
         let transport = match relay {
             Some(relay) => Transport::Tailscale(TailscaleTransport { socket, relay }),
             None => Transport::Socket(socket),
@@ -449,6 +532,9 @@ impl WireGuardOut {
             inbound,
             udp_idle,
             tap,
+            raw_tap,
+            nat64,
+            peer_updates,
         ))
     }
 
@@ -475,6 +561,9 @@ impl WireGuardOut {
             None,
             None,
             None,
+            None,
+            false,
+            None,
         ))
     }
 
@@ -489,60 +578,75 @@ impl WireGuardOut {
         inbound: Option<Outbound>,
         udp_idle: Option<Duration>,
         tap: Option<Arc<dyn wg_stack::ServerTap>>,
+        raw_tap: Option<Arc<dyn RawPacketTap>>,
+        nat64: bool,
+        peer_updates: Option<Receiver<PeerConfig>>,
     ) -> Self {
         // Bounded both ways: a flooding carrier stalls its own IO thread (kernel drops) instead of growing RSS without limit while the stack drains in bursts.
-        let (stack_tx, packets_rx) = mpsc::sync_channel(256);
-        let (to_tunnel, from_tunnel) = mpsc::sync_channel(256);
+        let (stack_tx, packets_rx) = mpsc::sync_channel(STACK_DEPTH);
+        let (to_tunnel, from_tunnel) = mpsc::sync_channel(TUNNEL_DEPTH);
         let (recycle, recycled) = mpsc::channel();
         let io_recycle = recycle.clone();
         let (flows, flow_rx) = mpsc::channel();
         let routes: UdpRoutes = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
         let inbound_enabled = inbound.is_some();
-        let io_packets = if let Some(outbound) = inbound {
-            let (dispatch_tx, dispatch_rx) = mpsc::sync_channel(256);
-            let (server_tx, server_rx) = mpsc::sync_channel(256);
+        let observe_raw = raw_tap.clone();
+        let io_packets = if inbound.is_some() || raw_tap.is_some() {
+            let (dispatch_tx, dispatch_rx) = mpsc::sync_channel(STACK_DEPTH);
+            let (server_tx, server_rx) = mpsc::sync_channel(STACK_DEPTH);
             let dispatch_client = stack_tx.clone();
+            let dispatch_server = inbound.is_some().then_some(server_tx);
+            let dispatch_raw = raw_tap;
             let dispatch_stop = Arc::clone(&stop);
             if std::thread::Builder::new()
                 .name("ferrox-wg-dispatch".to_owned())
                 .spawn(move || {
-                    dispatch_inbound(dispatch_rx, dispatch_client, server_tx, dispatch_stop);
+                    dispatch_inbound(
+                        dispatch_rx,
+                        dispatch_client,
+                        dispatch_server,
+                        dispatch_raw,
+                        dispatch_stop,
+                    );
                 })
                 .is_err()
             {
                 stop.store(true, Ordering::Relaxed);
                 eprintln!("wireguard: cannot start the inbound dispatcher; the device stays inert");
             }
-            let stack_config = config.clone();
-            let stack_tunnel = to_tunnel.clone();
-            let stack_recycle = recycle.clone();
-            let stack_stop = Arc::clone(&stop);
-            let fragment = stack_config.mtu;
-            if std::thread::Builder::new()
-                .name("ferrox-wg-inbound".to_owned())
-                .spawn(move || {
-                    wg_stack::server_with_tap(
-                        stack_config,
-                        stack_tunnel,
-                        server_rx,
-                        outbound,
-                        WG_HEADER_SIZE,
-                        fragment,
-                        Some(stack_recycle),
-                        Some(stack_stop),
-                        true,
-                        udp_idle,
-                        tap,
-                        false,
-                        None,
-                        None,
-                    );
-                })
-                .is_err()
-            {
-                stop.store(true, Ordering::Relaxed);
-                eprintln!("wireguard: cannot start the inbound stack; the device stays inert");
+            if let Some(outbound) = inbound {
+                let stack_config = config.clone();
+                let stack_tunnel = to_tunnel.clone();
+                let stack_recycle = recycle.clone();
+                let stack_stop = Arc::clone(&stop);
+                let fragment = stack_config.mtu;
+                if std::thread::Builder::new()
+                    .name("ferrox-wg-inbound".to_owned())
+                    .spawn(move || {
+                        wg_stack::server_with_tap_nat64(
+                            stack_config,
+                            stack_tunnel,
+                            server_rx,
+                            outbound,
+                            WG_HEADER_SIZE,
+                            fragment,
+                            Some(stack_recycle),
+                            Some(stack_stop),
+                            true,
+                            udp_idle,
+                            tap,
+                            false,
+                            None,
+                            None,
+                            nat64,
+                        );
+                    })
+                    .is_err()
+                {
+                    stop.store(true, Ordering::Relaxed);
+                    eprintln!("wireguard: cannot start the inbound stack; the device stays inert");
+                }
             }
             dispatch_tx
         } else {
@@ -564,6 +668,7 @@ impl WireGuardOut {
                     io_recycle,
                     recycled,
                     noise,
+                    peer_updates,
                 );
             })
             .is_err()
@@ -578,7 +683,7 @@ impl WireGuardOut {
         if std::thread::Builder::new()
             .name("ferrox-wg-stack".to_owned())
             .spawn(move || {
-                wg_stack::client(
+                wg_stack::client_with_nat64(
                     stack_config,
                     stack_tunnel,
                     packets_rx,
@@ -589,6 +694,7 @@ impl WireGuardOut {
                     Some(recycle),
                     None,
                     None,
+                    nat64,
                 );
             })
             .is_err()
@@ -609,6 +715,8 @@ impl WireGuardOut {
             resolved: Mutex::new(HashMap::new()),
             inbound: inbound_enabled,
             udp_idle,
+            raw_tap: observe_raw,
+            nat64,
             #[cfg(target_os = "linux")]
             kernel: None,
         }
@@ -637,6 +745,8 @@ impl WireGuardOut {
             resolved: Mutex::new(HashMap::new()),
             inbound: false,
             udp_idle,
+            raw_tap: None,
+            nat64: false,
             kernel: Some(Arc::new(kernel)),
         }
     }
@@ -668,12 +778,24 @@ impl WireGuardOut {
     }
 
     pub(crate) fn serve_tcp(&self, client: Connection, asked: &Destination, prefix: &[u8]) {
+        self.serve_tcp_resolving(client, asked, prefix, &|host, port| {
+            self.resolve(host, port)
+        });
+    }
+
+    pub(crate) fn serve_tcp_resolving(
+        &self,
+        client: Connection,
+        asked: &Destination,
+        prefix: &[u8],
+        resolve: &dyn Fn(&str, u16) -> Vec<SocketAddr>,
+    ) {
         #[cfg(target_os = "linux")]
         if let Some(kernel) = &self.kernel {
             self.serve_tcp_kernel(kernel, client, asked, prefix);
             return;
         }
-        let destinations = self.destinations(asked);
+        let destinations = self.destinations_with(asked, resolve);
         if destinations.is_empty() {
             Self::missing_destination(asked);
             return;
@@ -725,6 +847,13 @@ impl WireGuardOut {
         let resolved = |host: &str, port: u16| -> Vec<SocketAddr> {
             resolve(host, port)
                 .into_iter()
+                .map(|address| {
+                    if self.nat64 {
+                        wg_stack::nat64_map(address)
+                    } else {
+                        address
+                    }
+                })
                 .filter(|address| {
                     self.config
                         .peers
@@ -733,7 +862,7 @@ impl WireGuardOut {
                 })
                 .collect()
         };
-        if !wg_stack::client_udp_with_idle(
+        if !wg_stack::client_udp_with_idle_nat64(
             relay,
             &self.config,
             &self.to_tunnel,
@@ -744,6 +873,7 @@ impl WireGuardOut {
             WG_HEADER_SIZE,
             cancel,
             self.udp_idle,
+            self.nat64,
         ) {
             eprintln!("wireguard: the UDP relay port is already in use");
         }
@@ -1046,19 +1176,35 @@ impl WireGuardOut {
     /// The addresses to race: a literal stands, and a name becomes every answer
     /// a peer routes. The stack caps how many it dials at once.
     fn destinations(&self, asked: &Destination) -> Vec<SocketAddr> {
-        let mut addresses = match asked {
+        self.destinations_with(asked, &|host, port| self.resolve(host, port))
+    }
+
+    fn destinations_with(
+        &self,
+        asked: &Destination,
+        resolve: &dyn Fn(&str, u16) -> Vec<SocketAddr>,
+    ) -> Vec<SocketAddr> {
+        let target = |address: SocketAddr| {
+            if self.nat64 {
+                wg_stack::nat64_map(address)
+            } else {
+                address
+            }
+        };
+        let mut addresses: Vec<SocketAddr> = match asked {
             Destination::Address(address) => {
+                let mapped = target(*address);
                 if self
                     .config
                     .peers
                     .iter()
-                    .any(|peer| peer.routes(address.ip()))
+                    .any(|peer| peer.routes(mapped.ip()))
                 {
-                    return vec![*address];
+                    return vec![mapped];
                 }
                 return Vec::new();
             }
-            Destination::Name(host, port) => self.resolve(host, *port),
+            Destination::Name(host, port) => resolve(host, *port).into_iter().map(target).collect(),
         };
         addresses.retain(|address| {
             self.config
@@ -1691,8 +1837,8 @@ pub(crate) fn serve_inbound(
         let _ = socket.set_read_timeout(Some(IO_TICK));
         (Transport::Socket(socket), port, None)
     };
-    let (packets_tx, packets_rx) = mpsc::sync_channel(256);
-    let (to_tunnel, from_tunnel) = mpsc::sync_channel(256);
+    let (packets_tx, packets_rx) = mpsc::sync_channel(STACK_DEPTH);
+    let (to_tunnel, from_tunnel) = mpsc::sync_channel(TUNNEL_DEPTH);
     let (recycle, recycled) = mpsc::channel();
     let io_recycle = recycle.clone();
     let io_config = config.clone();
@@ -1751,6 +1897,7 @@ pub(crate) fn serve_inbound(
                 io_recycle,
                 recycled,
                 crate::noize::WireGuardNoize::off(),
+                None,
             );
             // The stack can still start relay workers from queued packets; closure covers its end.
             let _ = stack.join();
@@ -1963,7 +2110,8 @@ struct TailscaleTransport {
 pub(crate) struct RelayLane {
     uplink: SyncSender<(SocketAddr, Vec<u8>)>,
     downlink: Receiver<(SocketAddr, Vec<u8>)>,
-    endpoints: HashSet<SocketAddr>,
+    endpoints: Arc<RwLock<HashSet<SocketAddr>>>,
+    client: Option<Arc<PeerRelayClient>>,
 }
 
 impl RelayLane {
@@ -1971,20 +2119,53 @@ impl RelayLane {
         uplink: SyncSender<(SocketAddr, Vec<u8>)>,
         downlink: Receiver<(SocketAddr, Vec<u8>)>,
         endpoints: HashSet<SocketAddr>,
+        client: Option<Arc<PeerRelayClient>>,
     ) -> Self {
         Self {
             uplink,
             downlink,
-            endpoints,
+            endpoints: Arc::new(RwLock::new(endpoints)),
+            client,
         }
     }
 
+    pub(crate) fn endpoints_handle(&self) -> Arc<RwLock<HashSet<SocketAddr>>> {
+        Arc::clone(&self.endpoints)
+    }
+
     fn is_virtual(&self, endpoint: SocketAddr) -> bool {
-        self.endpoints.contains(&endpoint)
+        self.endpoints
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&endpoint)
+    }
+
+    fn send(&self, endpoint: SocketAddr, packet: &[u8]) -> bool {
+        self.client
+            .as_ref()
+            .is_some_and(|client| client.send(endpoint, packet))
+    }
+
+    fn send_batch(&self, endpoint: SocketAddr, packets: &[Vec<u8>]) -> bool {
+        self.client
+            .as_ref()
+            .is_some_and(|client| client.send_batch(endpoint, packets))
     }
 
     fn recv(&self) -> Option<(SocketAddr, Vec<u8>)> {
         self.downlink.try_recv().ok()
+    }
+
+    fn recv_timeout(&self, timeout: Duration) -> Option<(SocketAddr, Vec<u8>)> {
+        self.downlink.recv_timeout(timeout).ok()
+    }
+}
+
+impl Drop for RelayLane {
+    fn drop(&mut self) {
+        if let Some(client) = &self.client {
+            client.close();
+        }
     }
 }
 
@@ -2120,7 +2301,9 @@ impl Transport {
             }
             Self::Tailscale(tailscale) => {
                 if tailscale.relay.is_virtual(endpoint) {
-                    let _ = tailscale.relay.uplink.try_send((endpoint, packet.to_vec()));
+                    if !tailscale.relay.send(endpoint, packet) {
+                        let _ = tailscale.relay.uplink.try_send((endpoint, packet.to_vec()));
+                    }
                 } else {
                     let _ = tailscale
                         .socket
@@ -2139,8 +2322,12 @@ impl Transport {
             Self::Socket(socket) => send_batch(socket, self.ipv6(), endpoint, packets),
             Self::Tailscale(tailscale) => {
                 if tailscale.relay.is_virtual(endpoint) {
-                    for packet in packets {
-                        let _ = tailscale.relay.uplink.try_send((endpoint, packet.clone()));
+                    if !tailscale.relay.send_batch(endpoint, packets) {
+                        for packet in packets {
+                            if !tailscale.relay.send(endpoint, packet) {
+                                let _ = tailscale.relay.uplink.try_send((endpoint, packet.clone()));
+                            }
+                        }
                     }
                 } else {
                     send_batch(&tailscale.socket, self.ipv6(), endpoint, packets);
@@ -2170,6 +2357,7 @@ fn io(
     recycle: Sender<Vec<u8>>,
     recycled: Receiver<Vec<u8>>,
     noise: crate::noize::WireGuardNoize,
+    peer_updates: Option<Receiver<PeerConfig>>,
 ) {
     transport.set_read_timeout(IO_TICK);
     transport.widen();
@@ -2194,11 +2382,16 @@ fn io(
         {
             return;
         }
+        apply_peer_updates(&mut peers, &config, peer_updates.as_ref(), epoch, noise);
         let now = started.elapsed().as_millis() as u64;
         let mut pending = None;
+        let mut tunnel_worked = false;
         for _ in 0..TX_DRAIN {
             let packet = match from_tunnel.try_recv() {
-                Ok(packet) => packet,
+                Ok(packet) => {
+                    tunnel_worked = true;
+                    packet
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     if let Some(index) = pending {
@@ -2280,15 +2473,47 @@ fn io(
                 let Some(socket) = transport.socket() else {
                     return;
                 };
+                let mut relay_received = 0usize;
+                if let Some(relay) = transport.relay() {
+                    while let Some((source, mut payload)) = relay.recv() {
+                        if payload.len() >= 4 {
+                            receive_datagram(
+                                &mut peers,
+                                &mut cookies,
+                                now,
+                                source,
+                                &mut payload,
+                                &transport,
+                                &to_stack,
+                                &mut incoming,
+                                routes.as_ref(),
+                                ipv6_socket,
+                                &mut sends,
+                            );
+                        }
+                        relay_received += 1;
+                        if relay_received >= RX_BURST {
+                            break;
+                        }
+                    }
+                }
+                let socket_received: usize;
                 #[cfg(target_os = "linux")]
                 {
-                    let mut first = true;
-                    let mut received = 0;
+                    let mut first = transport.relay().is_none();
+                    let mut received = relay_received;
                     loop {
                         match receive_batch.recv(socket, first) {
                             Ok(0) => break,
                             Ok(got) => {
                                 first = false;
+                                apply_peer_updates(
+                                    &mut peers,
+                                    &config,
+                                    peer_updates.as_ref(),
+                                    epoch,
+                                    noise,
+                                );
                                 for at in 0..got {
                                     if receive_batch.truncated(at) {
                                         continue;
@@ -2350,15 +2575,28 @@ fn io(
                             Err(_) => return,
                         }
                     }
+                    socket_received = received - relay_received;
                 }
                 #[cfg(windows)]
                 {
-                    let mut received = 0;
-                    match wait_readable(socket, IO_TICK) {
+                    let mut received = relay_received;
+                    let timeout = if transport.relay().is_none() {
+                        IO_TICK
+                    } else {
+                        Duration::ZERO
+                    };
+                    match wait_readable(socket, timeout) {
                         Ok(true) => loop {
                             match socket.recv_from(&mut buf) {
                                 Ok((n, source)) => {
                                     received += 1;
+                                    apply_peer_updates(
+                                        &mut peers,
+                                        &config,
+                                        peer_updates.as_ref(),
+                                        epoch,
+                                        noise,
+                                    );
                                     if n >= 4 {
                                         let source = recv_endpoint(source, ipv6_socket);
                                         receive_datagram(
@@ -2402,14 +2640,25 @@ fn io(
                         Ok(false) => {}
                         Err(_) => return,
                     }
+                    socket_received = received - relay_received;
                 }
                 #[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
                 {
-                    let mut received = 0;
+                    let mut received = relay_received;
                     let mut nonblocking = false;
+                    if transport.relay().is_some() && socket.set_nonblocking(true).is_ok() {
+                        nonblocking = true;
+                    }
                     loop {
                         match socket.recv_from(&mut buf) {
                             Ok((n, source)) if n >= 4 => {
+                                apply_peer_updates(
+                                    &mut peers,
+                                    &config,
+                                    peer_updates.as_ref(),
+                                    epoch,
+                                    noise,
+                                );
                                 let source = recv_endpoint(source, ipv6_socket);
                                 receive_datagram(
                                     &mut peers,
@@ -2459,30 +2708,28 @@ fn io(
                         // A mode switch does not promise the read timeout survived it, and this loop waits on that bound.
                         let _ = socket.set_read_timeout(Some(IO_TICK));
                     }
+                    socket_received = received - relay_received;
                 }
-                if let Some(relay) = transport.relay() {
-                    let mut received = 0;
-                    while let Some((source, mut payload)) = relay.recv() {
-                        if payload.len() >= 4 {
-                            receive_datagram(
-                                &mut peers,
-                                &mut cookies,
-                                now,
-                                source,
-                                &mut payload,
-                                &transport,
-                                &to_stack,
-                                &mut incoming,
-                                routes.as_ref(),
-                                ipv6_socket,
-                                &mut sends,
-                            );
-                        }
-                        received += 1;
-                        if received >= RX_BURST {
-                            break;
-                        }
-                    }
+                if relay_received == 0
+                    && socket_received == 0
+                    && !tunnel_worked
+                    && let Some(relay) = transport.relay()
+                    && let Some((source, mut payload)) = relay.recv_timeout(IO_TICK)
+                    && payload.len() >= 4
+                {
+                    receive_datagram(
+                        &mut peers,
+                        &mut cookies,
+                        now,
+                        source,
+                        &mut payload,
+                        &transport,
+                        &to_stack,
+                        &mut incoming,
+                        routes.as_ref(),
+                        ipv6_socket,
+                        &mut sends,
+                    );
                 }
             }
             Transport::Lane(lane) => {
@@ -2852,22 +3099,20 @@ fn handle_initiation(
     ipv6: bool,
     sends: &mut Vec<Vec<u8>>,
 ) {
-    let Some(peer) = peers.first() else {
+    let Some(first) = peers.first() else {
         return;
     };
-    if !check_mac1(packet, &peer.tunnel.public()) {
+    let public = first.tunnel.public();
+    if !check_mac1(packet, &public) {
         return;
     }
     if cookies.observe(now) {
         let (source_bytes, source_width) = endpoint_bytes(source);
         let source_bytes = &source_bytes[..source_width];
         if !cookies.check(now, packet, source_bytes) {
-            if let Some(reply) = cookies.reply(
-                now,
-                packet,
-                source_bytes,
-                &cookie_encryption_key(&peer.tunnel.public()),
-            ) {
+            if let Some(reply) =
+                cookies.reply(now, packet, source_bytes, &cookie_encryption_key(&public))
+            {
                 transport.send_to(&reply, source);
             }
             return;
@@ -3201,7 +3446,12 @@ static GSO_SUPPORTED: AtomicBool = AtomicBool::new(!cfg!(target_arch = "aarch64"
 /// Send one endpoint's transport records, coalescing equal-sized runs where the
 /// kernel accepts `UDP_SEGMENT` and batching the rest with `sendmmsg`.
 #[cfg(target_os = "linux")]
-fn send_batch(socket: &UdpSocket, ipv6: bool, endpoint: SocketAddr, packets: &[Vec<u8>]) {
+pub(crate) fn send_batch(
+    socket: &UdpSocket,
+    ipv6: bool,
+    endpoint: SocketAddr,
+    packets: &[Vec<u8>],
+) {
     debug_assert!(packets.len() <= SEND_BATCH);
     let to = send_endpoint(endpoint, ipv6);
     let (storage, name_len) = crate::proxy::sockaddr_of(to);
@@ -3369,8 +3619,55 @@ fn send_segments(
     Ok(sent as usize)
 }
 
+/// Send one endpoint's records one datagram each, batching syscalls with
+/// `sendmmsg` without coalescing them into a GSO payload.
+#[cfg(target_os = "linux")]
+pub(crate) fn send_batch_plain(
+    socket: &UdpSocket,
+    ipv6: bool,
+    endpoint: SocketAddr,
+    packets: &[Vec<u8>],
+) {
+    debug_assert!(packets.len() <= SEND_BATCH);
+    let to = send_endpoint(endpoint, ipv6);
+    let (storage, name_len) = crate::proxy::sockaddr_of(to);
+    let mut iovecs: [libc::iovec; SEND_BATCH] = std::array::from_fn(|_| libc::iovec {
+        iov_base: std::ptr::null_mut(),
+        iov_len: 0,
+    });
+    let mut headers: [libc::mmsghdr; SEND_BATCH] =
+        std::array::from_fn(|_| unsafe { std::mem::zeroed() });
+    send_messages(
+        socket,
+        &storage,
+        name_len,
+        to,
+        packets,
+        &mut iovecs,
+        &mut headers,
+    );
+}
+
 #[cfg(not(target_os = "linux"))]
-fn send_batch(socket: &UdpSocket, ipv6: bool, endpoint: SocketAddr, packets: &[Vec<u8>]) {
+pub(crate) fn send_batch_plain(
+    socket: &UdpSocket,
+    ipv6: bool,
+    endpoint: SocketAddr,
+    packets: &[Vec<u8>],
+) {
+    let to = send_endpoint(endpoint, ipv6);
+    for packet in packets {
+        let _ = socket.send_to(packet, to);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn send_batch(
+    socket: &UdpSocket,
+    ipv6: bool,
+    endpoint: SocketAddr,
+    packets: &[Vec<u8>],
+) {
     let to = send_endpoint(endpoint, ipv6);
     for packet in packets {
         let _ = socket.send_to(packet, to);
@@ -3384,33 +3681,67 @@ fn tai64n_now() -> [u8; 12] {
     tai64n(now.as_secs(), now.subsec_nanos())
 }
 
+fn apply_peer_updates(
+    peers: &mut Peers,
+    config: &DeviceConfig,
+    updates: Option<&Receiver<PeerConfig>>,
+    epoch: [u8; 12],
+    noise: crate::noize::WireGuardNoize,
+) {
+    let Some(updates) = updates else {
+        return;
+    };
+    let mut changed = false;
+    while let Ok(peer) = updates.try_recv() {
+        if peers.iter().any(|have| have.config.public == peer.public) {
+            continue;
+        }
+        let added = new_peer(config, &peer, epoch, noise);
+        peers.peers.push(added);
+        changed = true;
+    }
+    if changed {
+        peers.routes = Routes::new(&peers.peers);
+        peers.receivers = Receivers([None; 64]);
+    }
+}
+
+fn new_peer(
+    config: &DeviceConfig,
+    peer: &PeerConfig,
+    epoch: [u8; 12],
+    noise: crate::noize::WireGuardNoize,
+) -> Peer {
+    Peer {
+        config: peer.clone(),
+        tunnel: Tunnel::new(
+            config.secret,
+            peer.public,
+            peer.preshared,
+            canonical_endpoint(peer.endpoint.unwrap_or_else(|| {
+                let address = config
+                    .addresses
+                    .iter()
+                    .find(|address| address.is_ipv4())
+                    .or_else(|| config.addresses.first())
+                    .copied()
+                    .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+                SocketAddr::new(address, 0)
+            })),
+            peer.keepalive,
+            config.reserved,
+            epoch,
+        ),
+        noise: PeerNoise::new(noise),
+    }
+}
+
 fn peers(config: &DeviceConfig, epoch: [u8; 12], noise: crate::noize::WireGuardNoize) -> Peers {
     Peers::new(
         config
             .peers
             .iter()
-            .map(|peer| Peer {
-                config: peer.clone(),
-                tunnel: Tunnel::new(
-                    config.secret,
-                    peer.public,
-                    peer.preshared,
-                    canonical_endpoint(peer.endpoint.unwrap_or_else(|| {
-                        let address = config
-                            .addresses
-                            .iter()
-                            .find(|address| address.is_ipv4())
-                            .or_else(|| config.addresses.first())
-                            .copied()
-                            .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
-                        SocketAddr::new(address, 0)
-                    })),
-                    peer.keepalive,
-                    config.reserved,
-                    epoch,
-                ),
-                noise: PeerNoise::new(noise),
-            })
+            .map(|peer| new_peer(config, peer, epoch, noise))
             .collect(),
     )
 }
@@ -3563,10 +3894,14 @@ fn peer_for_scan<A: Allowed>(peers: &[A], destination: IpAddr) -> Option<usize> 
 
 #[cfg(test)]
 fn bind_socket(config: &DeviceConfig) -> Result<UdpSocket, String> {
-    bind_socket_at(config, 0)
+    bind_socket_at(config, 0, false)
 }
 
-fn bind_socket_at(config: &DeviceConfig, port: u16) -> Result<UdpSocket, String> {
+fn bind_socket_at(
+    config: &DeviceConfig,
+    port: u16,
+    allow_empty: bool,
+) -> Result<UdpSocket, String> {
     let mut v4 = false;
     let mut v6 = false;
     let mut any = false;
@@ -3587,6 +3922,12 @@ fn bind_socket_at(config: &DeviceConfig, port: u16) -> Result<UdpSocket, String>
         }
     }
     if !any {
+        if allow_empty {
+            return bind_dual_stack_at(port).or_else(|_| {
+                UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port))
+                    .map_err(|error| format!("cannot bind wireguard's UDP socket: {error}"))
+            });
+        }
         return Err("wireguard client: no peer has an `endpoint`".to_owned());
     }
     if v4 && v6 {
@@ -3655,7 +3996,7 @@ fn wait_readable(socket: &UdpSocket, timeout: Duration) -> std::io::Result<bool>
 /// Ask the kernel for the queue the reference gives its `WireGuard` socket. It
 /// may cap the request at `net.core.*mem_max`; the default is the smaller
 /// number, and a larger ask never costs the flow anything.
-fn widen(socket: &UdpSocket) {
+pub(crate) fn widen(socket: &UdpSocket) {
     let sock = socket2::SockRef::from(socket);
     let _ = sock.set_recv_buffer_size(SOCKET_BUFFER);
     let _ = sock.set_send_buffer_size(SOCKET_BUFFER);
@@ -4747,6 +5088,8 @@ mod tests {
             resolved: Mutex::new(HashMap::new()),
             inbound: false,
             udp_idle: None,
+            raw_tap: None,
+            nat64: false,
             #[cfg(target_os = "linux")]
             kernel: None,
         };

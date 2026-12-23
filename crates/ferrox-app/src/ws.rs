@@ -1156,8 +1156,8 @@ pub(crate) fn accept_head(
         key,
         offered,
         early,
-    } = check_request(&head[..at], path)?;
-    let response = accept_response(key, offered, !early.is_empty());
+    } = check_request(&head[..at], path, None)?;
+    let response = accept_response(key, offered, None, !early.is_empty());
     read.write_all(&response).ok()?;
     split(read, early, head, at, false)
 }
@@ -1181,7 +1181,11 @@ fn has_token(text: &str, name: &str, token: &str) -> bool {
     })
 }
 
-fn check_request<'a>(head: &'a [u8], path: &str) -> Option<Upgrade<'a>> {
+fn check_request<'a>(
+    head: &'a [u8],
+    path: &str,
+    required_protocol: Option<&str>,
+) -> Option<Upgrade<'a>> {
     let text = std::str::from_utf8(head).ok()?;
     if crate::proxy::request_path_in(text)? != path {
         return None;
@@ -1203,6 +1207,11 @@ fn check_request<'a>(head: &'a [u8], path: &str) -> Option<Upgrade<'a>> {
         return None;
     }
     let offered = offered.unwrap_or_default();
+    if let Some(required) = required_protocol
+        && !has_token(text, "sec-websocket-protocol", required)
+    {
+        return None;
+    }
     let early = early_decode(offered)
         .filter(|bytes| !bytes.is_empty())
         .unwrap_or_default();
@@ -1213,23 +1222,20 @@ fn check_request<'a>(head: &'a [u8], path: &str) -> Option<Upgrade<'a>> {
     })
 }
 
-/// The `101` in its exact length: the accept key, and the offered subprotocol echoed back when the head carried early data.
-fn accept_response(key: &str, offered: &str, echo: bool) -> Vec<u8> {
+/// The `101` in its exact length: the accept key, and the selected subprotocol echoed back when one was negotiated or the head carried early data.
+fn accept_response(key: &str, offered: &str, selected: Option<&str>, echo: bool) -> Vec<u8> {
     const HEAD: &str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ";
     const PROTOCOL: &str = "Sec-WebSocket-Protocol: ";
     let accept = accept_key(key);
-    let echoed = if echo {
-        PROTOCOL.len() + offered.len() + 2
-    } else {
-        0
-    };
+    let protocol = selected.or_else(|| echo.then_some(offered));
+    let echoed = protocol.map_or(0, |text| PROTOCOL.len() + text.len() + 2);
     let mut response = Vec::with_capacity(HEAD.len() + accept.len() + echoed + 4);
     response.extend_from_slice(HEAD.as_bytes());
     response.extend_from_slice(&accept);
     response.extend_from_slice(b"\r\n");
-    if echo {
+    if let Some(text) = protocol {
         response.extend_from_slice(PROTOCOL.as_bytes());
-        response.extend_from_slice(offered.as_bytes());
+        response.extend_from_slice(text.as_bytes());
         response.extend_from_slice(b"\r\n");
     }
     response.extend_from_slice(b"\r\n");
@@ -1248,10 +1254,29 @@ pub(crate) fn accept_split<R: Read, W: crate::proxy::FrameWrite + 'static>(
         key,
         offered,
         early,
-    } = check_request(&head[..at], path)?;
-    let response = accept_response(key, offered, !early.is_empty());
+    } = check_request(&head[..at], path, None)?;
+    let response = accept_response(key, offered, None, !early.is_empty());
     write.write_all(&response).ok()?;
     Some(split_halves(read, write, early, head, at, false))
+}
+
+/// The same split over a head the caller already buffered, with the bytes after it passed separately.
+pub(crate) fn accept_split_with_protocol_rest<R: Read, W: crate::proxy::FrameWrite + 'static>(
+    read: R,
+    mut write: W,
+    head: &[u8],
+    rest: Vec<u8>,
+    path: &str,
+    protocol: &str,
+) -> Option<(WsReader<R>, WsWriter)> {
+    let Upgrade {
+        key,
+        offered,
+        early,
+    } = check_request(head, path, Some(protocol))?;
+    let response = accept_response(key, offered, Some(protocol), !early.is_empty());
+    write.write_all(&response).ok()?;
+    Some(split_halves(read, write, early, rest, 0, false))
 }
 
 pub(crate) fn connect(
@@ -2267,13 +2292,13 @@ mod tests {
     fn a_handshake_key_that_is_not_sixteen_bytes_is_refused() {
         const HEAD: &str = "GET /tunnel HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: cGluZw\r\nSec-WebSocket-Version: 13\r\n\r\n";
         assert!(
-            check_request(HEAD.as_bytes(), "/tunnel").is_some(),
+            check_request(HEAD.as_bytes(), "/tunnel", None).is_some(),
             "the sample key is the sixteen-byte nonce"
         );
         for bad in ["AAAA", "dGhlIHNhbXBsZSBub25j"] {
             let head = HEAD.replace("dGhlIHNhbXBsZSBub25jZQ==", bad);
             assert!(
-                check_request(head.as_bytes(), "/tunnel").is_none(),
+                check_request(head.as_bytes(), "/tunnel", None).is_none(),
                 "`{bad}` is not a sixteen-byte nonce"
             );
         }
@@ -3097,9 +3122,9 @@ mod tests {
                 key,
                 offered,
                 early,
-            } = check_request(&head, "/tunnel").expect("request");
+            } = check_request(&head, "/tunnel", None).expect("request");
             stream
-                .write_all(&accept_response(key, offered, !early.is_empty()))
+                .write_all(&accept_response(key, offered, None, !early.is_empty()))
                 .expect("writes");
         });
         let stream = Connection::connect(("127.0.0.1", port)).expect("connects");
@@ -3124,9 +3149,9 @@ mod tests {
                 key,
                 offered,
                 early,
-            } = check_request(&head, "/tunnel").expect("request");
+            } = check_request(&head, "/tunnel", None).expect("request");
             stream
-                .write_all(&accept_response(key, offered, !early.is_empty()))
+                .write_all(&accept_response(key, offered, None, !early.is_empty()))
                 .expect("writes");
             let mut frame = [0u8; 2];
             stream.read_exact(&mut frame).expect("reads a frame");
@@ -3198,14 +3223,14 @@ mod tests {
     fn the_101_is_the_key_and_the_echoed_subprotocol() {
         let key = *b"dGhlIHNhbXBsZSBub25jZQ==";
         let head = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n";
-        let plain = accept_response(base64_text(&key), "", false);
+        let plain = accept_response(base64_text(&key), "", None, false);
         assert_eq!(
             plain,
             format!("{head}\r\n").into_bytes(),
             "no early data, no subprotocol line"
         );
         assert_eq!(plain.capacity(), plain.len(), "one allocation, no growth");
-        let echoed = accept_response(base64_text(&key), "cGluZw", true);
+        let echoed = accept_response(base64_text(&key), "cGluZw", None, true);
         assert_eq!(
             echoed,
             format!("{head}Sec-WebSocket-Protocol: cGluZw\r\n\r\n").into_bytes(),
@@ -3223,7 +3248,8 @@ mod tests {
         );
         let mut folded = 0usize;
         for _ in 0..ROUNDS {
-            let upgrade = check_request(std::hint::black_box(&head), "/tunnel").expect("upgrades");
+            let upgrade =
+                check_request(std::hint::black_box(&head), "/tunnel", None).expect("upgrades");
             folded += upgrade.key.len() + upgrade.offered.len() + upgrade.early.len();
         }
         assert_eq!(
@@ -3232,7 +3258,7 @@ mod tests {
             "one key, one subprotocol, four bytes of early data"
         );
         assert!(
-            check_request(&[0xff, 0xfe, b'\r', b'\n'], "/tunnel").is_none(),
+            check_request(&[0xff, 0xfe, b'\r', b'\n'], "/tunnel", None).is_none(),
             "a head that is not text upgrades nothing"
         );
     }

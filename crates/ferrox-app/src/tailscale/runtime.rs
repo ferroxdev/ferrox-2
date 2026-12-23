@@ -1,14 +1,18 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use crate::conn::Connection;
 use crate::json::{self, Json};
 use crate::proxy::Destination;
+use crate::ssh::server::{
+    AuthDecision, Authorized, Authorizer, HostKey, ServerOptions as SshServerOptions,
+};
 use crate::wg::{RelayLane, WireGuardOut};
 use crate::wireguard::{DeviceConfig, PeerConfig};
 
@@ -16,6 +20,8 @@ use super::control::{self, Control};
 use super::derp::{self, DerpMap};
 use super::keys::{self, KeyState};
 use super::netmap::{NetMap, NetNode};
+use super::relay::RelayServer;
+use super::relay_client::{self, PeerRelayClient, RelayCandidate, RelayProbes, RelayTarget};
 use super::taildrop::{self, PEERAPI_PORT, PeerApiTap, TaildropError, TaildropManager};
 use super::{DnsLookup, TailscaleConfig};
 
@@ -49,11 +55,19 @@ struct Lifecycle {
 pub(crate) struct Runtime {
     config: TailscaleConfig,
     keys: KeyState,
+    ssh_host_key: Option<Arc<HostKey>>,
     state: Arc<Mutex<NetMap>>,
     taildrop: Arc<TaildropManager>,
     dataplane: Mutex<Option<Arc<WireGuardOut>>>,
     relay_map: Mutex<DerpMap>,
     relay_targets: Mutex<HashMap<SocketAddr, (u32, [u8; 32])>>,
+    relay_client_targets: Mutex<Vec<RelayTarget>>,
+    relay_client_candidates: Mutex<Vec<RelayCandidate>>,
+    relay_server: Mutex<Option<Arc<RelayServer>>>,
+    relay_attached: AtomicBool,
+    system_interface: Mutex<Option<super::system::SystemInterface>>,
+    control: Mutex<Option<Arc<Control>>>,
+    self_ref: OnceLock<Weak<Runtime>>,
     inbound: Mutex<Option<crate::proxy::Outbound>>,
     stop: AtomicBool,
     suspend: AtomicBool,
@@ -142,7 +156,11 @@ fn exit_node_id(config: &TailscaleConfig, map: Option<&NetMap>) -> Option<String
     selector.parse::<i64>().ok().map(|_| selector.to_owned())
 }
 
-fn host_info(config: &TailscaleConfig, map: Option<&NetMap>) -> String {
+fn host_info(
+    config: &TailscaleConfig,
+    map: Option<&NetMap>,
+    ssh_host_key: Option<&HostKey>,
+) -> String {
     let mut out = String::from("{");
     let mut first = true;
     push_str(&mut out, &mut first, "OS", std::env::consts::OS);
@@ -160,6 +178,17 @@ fn host_info(config: &TailscaleConfig, map: Option<&NetMap>) -> String {
     if let Some(exit) = exit_node_id(config, map) {
         push_str(&mut out, &mut first, "ExitNodeID", &exit);
     }
+    if config.relay_server_port.is_some() {
+        push_raw(&mut out, &mut first, "PeerRelay", "true");
+    }
+    if let Some(host_key) = ssh_host_key.filter(|_| config.ssh_server.enabled) {
+        push_strings(
+            &mut out,
+            &mut first,
+            "sshHostKeys",
+            &[host_key.public_line().to_owned()],
+        );
+    }
     push_raw(
         &mut out,
         &mut first,
@@ -172,7 +201,12 @@ fn host_info(config: &TailscaleConfig, map: Option<&NetMap>) -> String {
     out
 }
 
-fn register_body(config: &TailscaleConfig, keys: &KeyState, followup: Option<&str>) -> String {
+fn register_body(
+    config: &TailscaleConfig,
+    keys: &KeyState,
+    followup: Option<&str>,
+    ssh_host_key: Option<&HostKey>,
+) -> String {
     let mut out = String::from("{");
     let mut first = true;
     push_key(&mut out, &mut first, "Version");
@@ -199,7 +233,12 @@ fn register_body(config: &TailscaleConfig, keys: &KeyState, followup: Option<&st
     if let Some(followup) = followup {
         push_str(&mut out, &mut first, "Followup", followup);
     }
-    push_raw(&mut out, &mut first, "Hostinfo", &host_info(config, None));
+    push_raw(
+        &mut out,
+        &mut first,
+        "Hostinfo",
+        &host_info(config, None, ssh_host_key),
+    );
     if config.ephemeral {
         push_raw(&mut out, &mut first, "Ephemeral", "true");
     }
@@ -207,7 +246,12 @@ fn register_body(config: &TailscaleConfig, keys: &KeyState, followup: Option<&st
     out
 }
 
-fn map_body(config: &TailscaleConfig, keys: &KeyState, map: &NetMap) -> String {
+fn map_body(
+    config: &TailscaleConfig,
+    keys: &KeyState,
+    map: &NetMap,
+    ssh_host_key: Option<&HostKey>,
+) -> String {
     let mut out = String::from("{");
     let mut first = true;
     push_key(&mut out, &mut first, "Version");
@@ -231,7 +275,7 @@ fn map_body(config: &TailscaleConfig, keys: &KeyState, map: &NetMap) -> String {
         &mut out,
         &mut first,
         "HostInfo",
-        &host_info(config, Some(map)),
+        &host_info(config, Some(map), ssh_host_key),
     );
     if !map.session_handle.is_empty() {
         push_str(
@@ -302,6 +346,8 @@ fn peer_selected(peer: &NetNode, selector: &str, domain: &str) -> bool {
 struct RelaySetup {
     targets: HashMap<SocketAddr, (u32, [u8; 32])>,
     endpoints: HashSet<SocketAddr>,
+    client_targets: Vec<RelayTarget>,
+    client_candidates: Vec<RelayCandidate>,
 }
 
 #[cfg(test)]
@@ -322,9 +368,12 @@ fn device_plan(
     let mut map_peers: Vec<&NetNode> = map.peers.values().collect();
     map_peers.sort_by_key(|peer| peer.id);
     let mut peers = Vec::new();
+    let relay_plan = relay_client::plan(map, keys.node.public);
     let mut setup = RelaySetup {
         targets: HashMap::new(),
         endpoints: HashSet::new(),
+        client_targets: relay_plan.targets,
+        client_candidates: relay_plan.candidates,
     };
     for peer in map_peers {
         let Some(key) = peer.key.as_deref() else {
@@ -401,8 +450,305 @@ fn device_plan(
     Some((device, setup))
 }
 
+struct CompositeServerTap {
+    taps: Vec<Arc<dyn crate::wg_stack::ServerTap>>,
+}
+
+impl crate::wg_stack::ServerTap for CompositeServerTap {
+    fn wants(&self, local: SocketAddr) -> bool {
+        self.taps.iter().any(|tap| tap.wants(local))
+    }
+
+    fn serve(&self, local: SocketAddr, remote: SocketAddr, stream: Connection) {
+        if let Some(tap) = self.taps.iter().find(|tap| tap.wants(local)) {
+            tap.serve(local, remote, stream);
+        }
+    }
+}
+
+struct TailscaleSshTap {
+    state: Arc<Mutex<NetMap>>,
+    host_key: Arc<HostKey>,
+    options: SshServerOptions,
+    runtime: Option<Weak<Runtime>>,
+}
+
+impl crate::wg_stack::ServerTap for TailscaleSshTap {
+    fn wants(&self, local: SocketAddr) -> bool {
+        local.port() == 22
+    }
+
+    fn serve(&self, _local: SocketAddr, remote: SocketAddr, stream: Connection) {
+        let authorizer: Arc<dyn Authorizer> = Arc::new(TailscaleSshAuthorizer {
+            state: Arc::clone(&self.state),
+            runtime: self.runtime.clone(),
+        });
+        crate::ssh::server::serve(
+            stream,
+            remote,
+            Arc::clone(&self.host_key),
+            authorizer,
+            self.options,
+        );
+    }
+}
+
+struct RuntimeRecordingNotifier {
+    runtime: Weak<Runtime>,
+}
+
+impl crate::ssh::recording::RecordingNotifier for RuntimeRecordingNotifier {
+    fn notify(&self, event: crate::ssh::recording::RecordingEvent) {
+        if let Some(runtime) = self.runtime.upgrade() {
+            runtime.notify_recording(&event);
+        }
+    }
+}
+
+struct TailscaleSshAuthorizer {
+    state: Arc<Mutex<NetMap>>,
+    runtime: Option<Weak<Runtime>>,
+}
+
+impl Authorizer for TailscaleSshAuthorizer {
+    fn authorize(&self, requested: &str, remote: SocketAddr) -> AuthDecision {
+        let decision =
+            if let Some(runtime) = self.runtime.as_ref().and_then(std::sync::Weak::upgrade) {
+                runtime.authorize_ssh(requested, remote.ip())
+            } else {
+                self.state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .authorize_ssh(requested, remote.ip())
+            };
+        match decision {
+            super::netmap::SshDecision::Accept {
+                local_user,
+                action,
+                accept_env,
+                metadata,
+            } => {
+                let recording = if action.recorders.is_empty() {
+                    None
+                } else {
+                    Some(crate::ssh::recording::RecordingConfig {
+                        recorders: action.recorders.clone(),
+                        failure: action.on_recording_failure.as_ref().map(|failure| {
+                            crate::ssh::recording::RecordingFailure {
+                                reject_message: failure.reject_session_with_message.clone(),
+                                terminate_message: failure.terminate_session_with_message.clone(),
+                                notify_url: failure.notify_url.clone(),
+                            }
+                        }),
+                        metadata: crate::ssh::recording::RecordingMetadata {
+                            ssh_user: metadata.ssh_user,
+                            src_node: metadata.src_node,
+                            src_node_id: metadata.src_node_id,
+                            src_node_numeric_id: metadata.src_node_numeric_id,
+                            src_node_tags: metadata.src_node_tags,
+                            src_node_user_id: metadata.src_node_user_id,
+                            src_node_user: metadata.src_node_user,
+                        },
+                        notifier: self.runtime.as_ref().map(|runtime| {
+                            Arc::new(RuntimeRecordingNotifier {
+                                runtime: runtime.clone(),
+                            })
+                                as Arc<dyn crate::ssh::recording::RecordingNotifier>
+                        }),
+                        metadata_only: false,
+                    })
+                };
+                AuthDecision::Accept(Authorized {
+                    local_user,
+                    banner: (!action.message.is_empty()).then_some(action.message),
+                    accept_env,
+                    allow_agent_forwarding: action.allow_agent_forwarding,
+                    allow_local_port_forwarding: action.allow_local_port_forwarding,
+                    allow_remote_port_forwarding: action.allow_remote_port_forwarding,
+                    session_duration: action.session_duration,
+                    recording,
+                })
+            }
+            super::netmap::SshDecision::Reject { message } => AuthDecision::Reject(message),
+        }
+    }
+}
+
+fn percent_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            out.push('%');
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+    out
+}
+
+fn delegate_url(delegate: &super::netmap::SshDelegate) -> String {
+    let mut url = delegate.action.hold_and_delegate.clone();
+    let replacements = [
+        (
+            "$SRC_NODE_IP",
+            percent_encode(&delegate.src_node_ip.to_string()),
+        ),
+        ("$SRC_NODE_ID", delegate.src_node_id.to_string()),
+        (
+            "$DST_NODE_IP",
+            delegate
+                .dst_node_ip
+                .map_or_default(|ip| percent_encode(&ip.to_string())),
+        ),
+        ("$DST_NODE_ID", delegate.dst_node_id.to_string()),
+        ("$SSH_USER", percent_encode(&delegate.ssh_user)),
+        ("$LOCAL_USER", percent_encode(&delegate.local_user)),
+    ];
+    for (needle, value) in replacements {
+        url = url.replace(needle, &value);
+    }
+    url
+}
+
 impl Runtime {
-    pub(crate) fn new(config: TailscaleConfig, keys: KeyState) -> Self {
+    pub(crate) fn attach_self(self: &Arc<Self>) {
+        let _ = self.self_ref.set(Arc::downgrade(self));
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn authorize_ssh(&self, requested: &str, remote_ip: IpAddr) -> super::netmap::SshDecision {
+        let prepared = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .authorize_ssh_prepared(requested, remote_ip);
+        let mut delegate = match prepared {
+            super::netmap::SshPrepared::Accept {
+                local_user,
+                action,
+                accept_env,
+                metadata,
+            } => {
+                return super::netmap::SshDecision::Accept {
+                    local_user,
+                    action,
+                    accept_env,
+                    metadata,
+                };
+            }
+            super::netmap::SshPrepared::Reject { message } => {
+                return super::netmap::SshDecision::Reject { message };
+            }
+            super::netmap::SshPrepared::Hold(delegate) => delegate,
+        };
+        let initial_action = delegate.action.clone();
+        let mut banner = String::new();
+        for _ in 0..10 {
+            if self.stop.load(Ordering::Relaxed) {
+                return super::netmap::SshDecision::Reject { message: None };
+            }
+            if !delegate.action.message.is_empty() {
+                if !banner.is_empty() {
+                    banner.push('\n');
+                }
+                banner.push_str(&delegate.action.message);
+            }
+            let url = delegate_url(&delegate);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let next = loop {
+                let control = self
+                    .control
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let Some(control) = control else {
+                    break Err("tailscale: not connected to the control plane".to_owned());
+                };
+                match control.get(&url, deadline).and_then(|(status, body)| {
+                    if status != 200 {
+                        return Err(format!("tailscale: hold-and-delegate returned {status}"));
+                    }
+                    let text = std::str::from_utf8(&body).map_err(|_| {
+                        "tailscale: hold-and-delegate response is not utf-8".to_owned()
+                    })?;
+                    let value = json::parse_expanded(text, false).map_err(|error| {
+                        format!("tailscale: parse hold-and-delegate response: {error}")
+                    })?;
+                    super::netmap::parse_ssh_action(&value)
+                }) {
+                    Ok(action) => break Ok(action),
+                    Err(error) if Instant::now() < deadline => {
+                        if self.stop.load(Ordering::Relaxed) {
+                            break Err(error);
+                        }
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                    Err(error) => break Err(error),
+                }
+            };
+            let next = match next {
+                Ok(action) => action,
+                Err(error) => {
+                    return super::netmap::SshDecision::Reject {
+                        message: Some(error),
+                    };
+                }
+            };
+            delegate.action = next;
+            if delegate.action.recorders.is_empty() {
+                delegate
+                    .action
+                    .recorders
+                    .clone_from(&initial_action.recorders);
+                if delegate.action.on_recording_failure.is_none() {
+                    delegate
+                        .action
+                        .on_recording_failure
+                        .clone_from(&initial_action.on_recording_failure);
+                }
+            }
+            if delegate.action.reject {
+                return super::netmap::SshDecision::Reject {
+                    message: (!delegate.action.message.is_empty())
+                        .then(|| delegate.action.message.clone()),
+                };
+            }
+            if delegate.action.hold_and_delegate.is_empty() {
+                if !delegate.action.accept {
+                    return super::netmap::SshDecision::Reject {
+                        message: (!delegate.action.message.is_empty())
+                            .then(|| delegate.action.message.clone()),
+                    };
+                }
+                if !banner.is_empty() {
+                    if delegate.action.message.is_empty() {
+                        delegate.action.message = banner;
+                    } else {
+                        delegate.action.message =
+                            format!("{banner}\r\n{}", delegate.action.message);
+                    }
+                }
+                return super::netmap::SshDecision::Accept {
+                    local_user: delegate.local_user,
+                    action: delegate.action,
+                    accept_env: delegate.accept_env,
+                    metadata: delegate.metadata,
+                };
+            }
+        }
+        super::netmap::SshDecision::Reject {
+            message: Some("tailscale: hold-and-delegate chain is too long".to_owned()),
+        }
+    }
+
+    pub(crate) fn new(
+        config: TailscaleConfig,
+        keys: KeyState,
+        ssh_host_key: Option<Arc<HostKey>>,
+    ) -> Self {
         let taildrop = TaildropManager::new(
             config.taildrop_directory.clone(),
             config.taildrop_disabled != Some(true),
@@ -410,11 +756,19 @@ impl Runtime {
         Self {
             config,
             keys,
+            ssh_host_key,
             state: Arc::new(Mutex::new(NetMap::default())),
             taildrop,
             dataplane: Mutex::new(None),
             relay_map: Mutex::new(DerpMap::default()),
             relay_targets: Mutex::new(HashMap::new()),
+            relay_client_targets: Mutex::new(Vec::new()),
+            relay_client_candidates: Mutex::new(Vec::new()),
+            relay_server: Mutex::new(None),
+            relay_attached: AtomicBool::new(false),
+            system_interface: Mutex::new(None),
+            control: Mutex::new(None),
+            self_ref: OnceLock::new(),
             inbound: Mutex::new(None),
             stop: AtomicBool::new(false),
             suspend: AtomicBool::new(false),
@@ -511,6 +865,57 @@ impl Runtime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
+        self.relay_client_targets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.relay_client_candidates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.relay_attached.store(false, Ordering::Release);
+        *self
+            .relay_server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .system_interface
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    fn prepare_relay(&self, enabled: bool, map: &DerpMap) -> Option<Arc<RelayServer>> {
+        let mut slot = self
+            .relay_server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !enabled {
+            *slot = None;
+            return None;
+        }
+        if let Some(current) = slot.as_ref() {
+            return Some(Arc::clone(current));
+        }
+        let port = self.config.relay_server_port?;
+        let probes = derp::relay_probes(map);
+        match RelayServer::start(
+            port,
+            self.config.relay_server_static_endpoints.clone(),
+            &probes,
+            self.keys.disco.clone(),
+            Arc::clone(&self.state),
+        ) {
+            Ok(relay) => {
+                let relay = Arc::new(relay);
+                *slot = Some(Arc::clone(&relay));
+                Some(relay)
+            }
+            Err(error) => {
+                drop(slot);
+                self.warn(&error);
+                None
+            }
+        }
     }
 
     fn warn(&self, message: &str) {
@@ -528,6 +933,19 @@ impl Runtime {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn has_node_key(&self, key: &[u8; 32]) -> bool {
+        let state = self.state();
+        let matches = |node: &NetNode| {
+            node.key.as_deref().is_some_and(|value| {
+                let value = value.trim();
+                let raw = value.strip_prefix("nodekey:").unwrap_or(value);
+                ferrox_core::hex::decode_into::<32>(raw.as_bytes())
+                    .is_some_and(|decoded| &decoded == key)
+            })
+        };
+        state.this.as_ref().is_some_and(matches) || state.peers.values().any(matches)
     }
 
     pub(crate) fn dataplane(&self) -> Option<Arc<WireGuardOut>> {
@@ -563,8 +981,43 @@ impl Runtime {
         }
     }
 
+    fn relay_matches(
+        &self,
+        targets: &HashMap<SocketAddr, (u32, [u8; 32])>,
+        map: &DerpMap,
+        attached: bool,
+        client_targets: &[RelayTarget],
+        client_candidates: &[RelayCandidate],
+    ) -> bool {
+        *self
+            .relay_targets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            == *targets
+            && self
+                .relay_client_targets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_slice()
+                == client_targets
+            && self
+                .relay_client_candidates
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_slice()
+                == client_candidates
+            && (targets.is_empty()
+                || *self
+                    .relay_map
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    == *map)
+            && self.relay_attached.load(Ordering::Acquire) == attached
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn sync_dataplane(&self) {
-        let (device, setup, derp_map, addresses) = {
+        let (device, setup, derp_map, addresses, relay_enabled) = {
             let map = self.state();
             let Some((device, setup)) = device_plan(&self.config, &self.keys, &map) else {
                 drop(map);
@@ -575,40 +1028,86 @@ impl Runtime {
                 .this
                 .as_ref()
                 .map_or_default(|node| node.addresses.clone());
-            (device, setup, map.derp_map.clone(), addresses)
+            let relay_enabled = self.config.relay_server_port.is_some()
+                && !setup.targets.is_empty()
+                && map
+                    .this
+                    .as_ref()
+                    .is_some_and(|node| !node.has_capability("disable-relay-server"));
+            (
+                device,
+                setup,
+                map.derp_map.clone(),
+                addresses,
+                relay_enabled,
+            )
         };
-        let inbound = self
+        let relay = self.prepare_relay(relay_enabled, &derp_map);
+        let configured_inbound = self
             .inbound
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
             .map(|out| crate::proxy::route_with_local_rewrites(&out, addresses));
+        let ssh_enabled = self.config.ssh_server.enabled && self.ssh_host_key.is_some();
+        let inbound = configured_inbound.or_else(|| {
+            ssh_enabled
+                .then(|| crate::proxy::Outbound::Block(ferrox_core::blackhole::Response::None))
+        });
         let want_inbound = inbound.is_some();
+        let system_config = self.config.system_interface.then(|| device.clone());
+        let (raw_tap, system_rx) = if let Some(system_device) = &system_config {
+            let (tap, rx) =
+                super::system::SystemTap::new(&system_device.addresses, want_inbound, ssh_enabled);
+            (Some(tap as Arc<dyn crate::wg::RawPacketTap>), Some(rx))
+        } else {
+            (None, None)
+        };
         let mut slot = self
             .dataplane
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let same_relay = *self
-            .relay_targets
+        let same_relay = self.relay_matches(
+            &setup.targets,
+            &derp_map,
+            relay.is_some(),
+            &setup.client_targets,
+            &setup.client_candidates,
+        );
+        let has_system = self
+            .system_interface
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            == setup.targets
-            && (setup.targets.is_empty()
-                || *self
-                    .relay_map
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    == derp_map);
+            .is_some();
         if slot.as_ref().is_some_and(|current| {
             current.matches_config(&device) && current.has_inbound() == want_inbound
         }) && same_relay
+            && has_system == self.config.system_interface
         {
             return;
         }
-        let tap: Arc<dyn crate::wg_stack::ServerTap> = Arc::new(PeerApiTap::new(
+        let peer_tap: Arc<dyn crate::wg_stack::ServerTap> = Arc::new(PeerApiTap::new(
             Arc::clone(&self.state),
             Arc::clone(&self.taildrop),
         ));
+        let tap: Arc<dyn crate::wg_stack::ServerTap> = match self.ssh_host_key.as_ref() {
+            Some(host_key) if ssh_enabled => Arc::new(CompositeServerTap {
+                taps: vec![
+                    peer_tap,
+                    Arc::new(TailscaleSshTap {
+                        state: Arc::clone(&self.state),
+                        host_key: Arc::clone(host_key),
+                        options: SshServerOptions {
+                            disable_pty: self.config.ssh_server.disable_pty,
+                            disable_sftp: self.config.ssh_server.disable_sftp,
+                            disable_forwarding: self.config.ssh_server.disable_forwarding,
+                        },
+                        runtime: self.self_ref.get().cloned(),
+                    }),
+                ],
+            }),
+            _ => peer_tap,
+        };
         let built = if setup.endpoints.is_empty() {
             WireGuardOut::new_tailscale(
                 device,
@@ -617,18 +1116,45 @@ impl Runtime {
                 inbound,
                 self.config.udp_timeout,
                 Some(tap),
+                raw_tap,
             )
         } else {
-            let (up_tx, up_rx) = mpsc::sync_channel(256);
-            let (down_tx, down_rx) = mpsc::sync_channel(256);
+            let (up_tx, up_rx) = mpsc::sync_channel(derp::RELAY_DEPTH);
+            let (down_tx, down_rx) = mpsc::sync_channel(derp::RELAY_DEPTH);
+            let client = if setup.client_targets.is_empty() {
+                None
+            } else {
+                let probes = RelayProbes {
+                    local: derp::relay_probes(&derp_map),
+                    stun: derp::stun_probes(&derp_map),
+                };
+                match PeerRelayClient::start(
+                    self.keys.node.public,
+                    self.keys.disco.clone(),
+                    setup.client_targets.clone(),
+                    setup.client_candidates.clone(),
+                    &probes,
+                    up_tx.clone(),
+                    down_tx.clone(),
+                ) {
+                    Ok(client) => Some(client),
+                    Err(error) => {
+                        self.warn(&error);
+                        None
+                    }
+                }
+            };
             derp::spawn_relay(
                 up_rx,
                 &down_tx,
                 setup.targets.clone(),
                 &derp_map,
                 &self.keys.node,
+                relay.as_ref(),
+                client.as_ref(),
+                None,
             );
-            let lane = RelayLane::new(up_tx, down_rx, setup.endpoints);
+            let lane = RelayLane::new(up_tx, down_rx, setup.endpoints.clone(), client);
             WireGuardOut::new_tailscale(
                 device,
                 self.config.listen_port,
@@ -636,11 +1162,38 @@ impl Runtime {
                 inbound,
                 self.config.udp_timeout,
                 Some(tap),
+                raw_tap,
             )
         };
         match built {
             Ok(wireguard) => {
-                *slot = Some(Arc::new(wireguard));
+                let wireguard = Arc::new(wireguard);
+                let system = if let (Some(system_device), Some(rx)) = (&system_config, system_rx) {
+                    *self
+                        .system_interface
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                    match super::system::SystemInterface::start(
+                        &self.config,
+                        system_device,
+                        &wireguard,
+                        rx,
+                        &setup.endpoints,
+                    ) {
+                        Ok(system) => Some(system),
+                        Err(error) => {
+                            self.warn(&format!("cannot start system_interface: {error}"));
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                *slot = Some(Arc::clone(&wireguard));
+                *self
+                    .system_interface
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = system;
                 *self
                     .relay_map
                     .lock()
@@ -649,6 +1202,16 @@ impl Runtime {
                     .relay_targets
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = setup.targets;
+                *self
+                    .relay_client_targets
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = setup.client_targets;
+                *self
+                    .relay_client_candidates
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = setup.client_candidates;
+                self.relay_attached
+                    .store(relay.is_some(), Ordering::Release);
             }
             Err(error) => {
                 eprintln!("tailscale: cannot start the userspace WireGuard stack: {error}");
@@ -758,7 +1321,12 @@ impl Runtime {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
-            let body = register_body(&self.config, &self.keys, followup.as_deref());
+            let body = register_body(
+                &self.config,
+                &self.keys,
+                followup.as_deref(),
+                self.ssh_host_key.as_deref(),
+            );
             let deadline =
                 Instant::now() + crate::budgets::handshake().max(Duration::from_secs(30));
             let (status, raw) = control.register(&body, deadline)?;
@@ -871,17 +1439,74 @@ impl Runtime {
         }
     }
 
+    fn notify_recording(&self, event: &crate::ssh::recording::RecordingEvent) {
+        let mut body = String::from("{\"EventType\":");
+        let event_type = event.event_type;
+        let _ = write!(body, "{event_type}");
+        body.push_str(",\"ConnectionID\":");
+        json::write_string(&event.connection_id, &mut body);
+        let _ = write!(body, ",\"CapVersion\":{VERSION}");
+        body.push_str(",\"NodeKey\":");
+        json::write_string(&self.keys.node.public_text("nodekey"), &mut body);
+        let src_node = event.src_node;
+        let _ = write!(body, ",\"SrcNode\":{src_node}");
+        body.push_str(",\"SSHUser\":");
+        json::write_string(&event.ssh_user, &mut body);
+        body.push_str(",\"LocalUser\":");
+        json::write_string(&event.local_user, &mut body);
+        body.push_str(",\"RecordingAttempts\":[");
+        for (index, attempt) in event.attempts.iter().enumerate() {
+            if index > 0 {
+                body.push(',');
+            }
+            body.push_str("{\"Recorder\":");
+            json::write_string(&attempt.recorder.to_string(), &mut body);
+            body.push_str(",\"FailureMessage\":");
+            json::write_string(&attempt.failure_message, &mut body);
+            body.push('}');
+        }
+        body.push_str("]}");
+        let control = self
+            .control
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(control) = control else {
+            eprintln!("ssh recording notify: no control connection");
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        match control.notify(&event.notify_url, body.as_bytes(), deadline) {
+            Ok(201) => {}
+            Ok(status) => eprintln!("ssh recording notify: control returned {status}"),
+            Err(error) => eprintln!("ssh recording notify: {error}"),
+        }
+    }
+
     fn run_once(&self) -> Result<(), String> {
         let url = self
             .config
             .control_url
             .as_deref()
             .unwrap_or(DEFAULT_CONTROL_URL);
-        let control = Control::connect(url, &self.keys)?;
-        self.register(&control)?;
+        let control = Arc::new(Control::connect(url, &self.keys)?);
+        *self
+            .control
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&control));
+        let outcome = self.run_with_control(&control);
+        *self
+            .control
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        outcome
+    }
+
+    fn run_with_control(&self, control: &Control) -> Result<(), String> {
+        self.register(control)?;
         let body = {
             let map = self.state();
-            map_body(&self.config, &self.keys, &map)
+            map_body(&self.config, &self.keys, &map, self.ssh_host_key.as_deref())
         };
         let deadline = Instant::now() + crate::budgets::handshake().max(Duration::from_secs(30));
         let (status, mut reader) = control.map(&body, deadline)?;
@@ -949,7 +1574,7 @@ mod tests {
             }"#,
         );
         let keys = keys();
-        let body = register_body(&cfg, &keys, Some("https://login.tailscale.com/a/abc"));
+        let body = register_body(&cfg, &keys, Some("https://login.tailscale.com/a/abc"), None);
         let document = crate::json::parse(&body).unwrap();
         assert!(document.get("Hostinfo").is_some());
         assert!(document.get("HostInfo").is_none());
@@ -961,14 +1586,23 @@ mod tests {
         assert!(body.contains("\"Followup\":\"https://login.tailscale.com/a/abc\""));
 
         let mut map = NetMap::default();
-        let body = map_body(&cfg, &keys, &map);
+        let body = map_body(&cfg, &keys, &map, None);
         assert!(body.contains("\"HostInfo\":{\"OS\":"));
         assert!(!body.contains("MapSessionHandle"));
         map.session_handle = "session-1".to_owned();
         map.seq = 17;
-        let body = map_body(&cfg, &keys, &map);
+        let body = map_body(&cfg, &keys, &map, None);
         assert!(body.contains("\"MapSessionHandle\":\"session-1\""));
         assert!(body.contains("\"MapSessionSeq\":17"));
+    }
+
+    #[test]
+    fn hostinfo_advertises_a_configured_peer_relay() {
+        let cfg = config(r#"{"relay_server_port": 0}"#);
+        let body = host_info(&cfg, None, None);
+        assert!(body.contains("\"PeerRelay\":true"));
+        let disabled = config("{}");
+        assert!(!host_info(&disabled, None, None).contains("PeerRelay"));
     }
 
     #[test]
@@ -996,7 +1630,7 @@ mod tests {
         )
         .unwrap();
         map.apply(&response).unwrap();
-        let body = map_body(&cfg, &keys, &map);
+        let body = map_body(&cfg, &keys, &map, None);
         assert!(body.contains("\"ExitNodeID\":\"n12345ABCDE\""));
         assert!(!body.contains("\"ExitNodeID\":\"exit.tail.example.ts.net\""));
     }
@@ -1094,7 +1728,7 @@ mod tests {
 
     #[test]
     fn resolve_falls_back_to_ipv6_for_magic_dns_names() {
-        let runtime = Runtime::new(config("{}"), keys());
+        let runtime = Runtime::new(config("{}"), keys(), None);
         let response = crate::json::parse(
             r#"{
                 "Domain": "tail.example.ts.net",

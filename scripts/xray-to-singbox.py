@@ -400,6 +400,16 @@ def convert(document):
             "outbounds": [{"type": "direct", "tag": "direct"}],
             "route": {"final": tag},
         }
+    if protocol == "tailcat":
+        outbound = {"type": "tailcat", "tag": tag}
+        for field in (
+            "private_key", "pre_shared_key", "server_public_key",
+            "server_disco_key", "derp_map_url", "derp_region",
+            "derp_servers", "http_client",
+        ):
+            if field in settings:
+                outbound[field] = settings[field]
+        return {"outbounds": [outbound], "route": {"final": tag}}
     outbound = {"type": protocol, "tag": tag}
 
     if protocol == "vless":
@@ -619,6 +629,21 @@ def _shadowtls_handshake(handshake):
 
 def _server_inbound(inbound):
     protocol = inbound.get("protocol")
+    if protocol == "tailcat":
+        settings = inbound.get("settings") or {}
+        if not isinstance(settings, dict):
+            raise ValueError("the Tailcat inbound has no settings object")
+        converted = {
+            "type": "tailcat",
+            "tag": inbound.get("tag", "tailcat-in"),
+        }
+        for field in (
+            "private_key", "pre_shared_key", "users", "derp_map_url",
+            "derp_region", "derp_servers", "http_client",
+        ):
+            if field in settings:
+                converted[field] = settings[field]
+        return converted
     if protocol == "socks":
         settings = inbound.get("settings") or {}
         converted = {
@@ -882,6 +907,8 @@ def convert_server(document):
             converted.setdefault("endpoints", []).append(_sstp_server(inbound))
         else:
             converted["inbounds"].append(_server_inbound(inbound))
+    if document.get("services"):
+        converted["services"] = document["services"]
     return converted
 
 

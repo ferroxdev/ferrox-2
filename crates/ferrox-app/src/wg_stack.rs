@@ -43,6 +43,31 @@ use crate::wireguard::{DeviceConfig, PeerConfig};
 /// The receive side of one flow: a peer may have this much in flight before a
 /// window update, which is the reference's order of magnitude.
 const TCP_RECV_BUFFER: usize = 1024 * 1024;
+
+const NAT64_PREFIX: [u8; 12] = [0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0];
+
+pub(crate) fn nat64_map(address: SocketAddr) -> SocketAddr {
+    let IpAddr::V4(ip) = address.ip() else {
+        return address;
+    };
+    let mut bytes = [0u8; 16];
+    bytes[..12].copy_from_slice(&NAT64_PREFIX);
+    bytes[12..].copy_from_slice(&ip.octets());
+    SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::from(bytes)), address.port())
+}
+
+fn nat64_unmap(address: SocketAddr) -> SocketAddr {
+    let IpAddr::V6(ip) = address.ip() else {
+        return address;
+    };
+    let bytes = ip.octets();
+    if bytes[..12] != NAT64_PREFIX {
+        return address;
+    }
+    let mut v4 = [0u8; 4];
+    v4.copy_from_slice(&bytes[12..]);
+    SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::from(v4)), address.port())
+}
 /// A client dial's receive ring is the download window; the wire is fragmented
 /// to the tunnel MTU regardless, so half the listener's still carries a fast
 /// link and halves the resident pages of every flow it dials.
@@ -1700,7 +1725,27 @@ pub(crate) fn client(
     wake: Option<Arc<crate::masque_h2::Wake>>,
     windows: Option<ClientWindows>,
 ) {
-    let mut stack = ClientStack::new(&config, to_tunnel, headroom, fragment);
+    client_with_nat64(
+        config, to_tunnel, packets, flows, headroom, fragment, routes, recycle, wake, windows,
+        false,
+    );
+}
+
+#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
+pub(crate) fn client_with_nat64(
+    config: DeviceConfig,
+    to_tunnel: impl Into<ToTunnel>,
+    packets: Packets,
+    flows: Receiver<ClientFlow>,
+    headroom: usize,
+    fragment: usize,
+    routes: UdpRoutes,
+    recycle: Option<Sender<Vec<u8>>>,
+    wake: Option<Arc<crate::masque_h2::Wake>>,
+    windows: Option<ClientWindows>,
+    nat64: bool,
+) {
+    let mut stack = ClientStack::new_with_nat64(&config, to_tunnel, headroom, fragment, nat64);
     stack.routes = routes;
     stack.device.recycle = recycle;
     stack.windows = windows;
@@ -1828,12 +1873,50 @@ pub(crate) fn server_with_tap(
     server_send_buffer: Option<usize>,
     wake: Option<Arc<crate::masque_h2::Wake>>,
 ) {
+    server_with_tap_nat64(
+        config,
+        to_tunnel,
+        packets,
+        out,
+        headroom,
+        fragment,
+        recycle,
+        stop,
+        loopback_rewrites,
+        udp_idle,
+        tap,
+        delayed_ack,
+        server_send_buffer,
+        wake,
+        false,
+    );
+}
+
+#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
+pub(crate) fn server_with_tap_nat64(
+    config: DeviceConfig,
+    to_tunnel: impl Into<ToTunnel>,
+    packets: Packets,
+    out: Outbound,
+    headroom: usize,
+    fragment: usize,
+    recycle: Option<Sender<Vec<u8>>>,
+    stop: Option<Arc<AtomicBool>>,
+    loopback_rewrites: bool,
+    udp_idle: Option<Duration>,
+    tap: Option<Arc<dyn ServerTap>>,
+    delayed_ack: bool,
+    server_send_buffer: Option<usize>,
+    wake: Option<Arc<crate::masque_h2::Wake>>,
+    nat64: bool,
+) {
     let mut stack = ServerStack::with_mtu(&config, to_tunnel, out, headroom, INNER_MTU, fragment)
         .with_loopback_rewrites(loopback_rewrites)
         .with_udp_idle(udp_idle)
         .with_tap(tap)
         .with_delayed_ack(delayed_ack)
-        .with_server_send_buffer(server_send_buffer);
+        .with_server_send_buffer(server_send_buffer)
+        .with_nat64(nat64);
     stack.device.recycle = recycle;
     stack.wake.clone_from(&wake);
     loop {
@@ -2096,6 +2179,7 @@ struct ClientStack {
     routes: UdpRoutes,
     windows: Option<ClientWindows>,
     started: StdInstant,
+    nat64: bool,
 }
 
 impl ClientStack {
@@ -2105,6 +2189,16 @@ impl ClientStack {
         to_tunnel: impl Into<ToTunnel>,
         headroom: usize,
         fragment: usize,
+    ) -> Self {
+        Self::new_with_nat64(config, to_tunnel, headroom, fragment, false)
+    }
+
+    fn new_with_nat64(
+        config: &DeviceConfig,
+        to_tunnel: impl Into<ToTunnel>,
+        headroom: usize,
+        fragment: usize,
+        nat64: bool,
     ) -> Self {
         let mtu = if config.large_segments {
             INNER_MTU
@@ -2139,6 +2233,7 @@ impl ClientStack {
             routes: Arc::default(),
             windows: None,
             started: StdInstant::now(),
+            nat64,
         }
     }
 
@@ -2246,7 +2341,18 @@ impl ClientStack {
         flow.client.set_nonblocking(true)?;
         let mut candidates = Vec::new();
         let mut refused = None;
-        for destination in &flow.destinations {
+        let destinations: Vec<SocketAddr> = flow
+            .destinations
+            .iter()
+            .map(|address| {
+                if self.nat64 {
+                    nat64_map(*address)
+                } else {
+                    *address
+                }
+            })
+            .collect();
+        for destination in &destinations {
             if candidates.len() == RACES {
                 break;
             }
@@ -2886,6 +2992,7 @@ struct ServerStack {
     delayed_ack: bool,
     server_send_buffer: usize,
     wake: Option<Arc<crate::masque_h2::Wake>>,
+    nat64: bool,
 }
 
 impl ServerStack {
@@ -2970,6 +3077,7 @@ impl ServerStack {
             delayed_ack: false,
             server_send_buffer: SERVER_TCP_SEND_BUFFER,
             wake: None,
+            nat64: false,
         }
     }
 
@@ -3012,6 +3120,11 @@ impl ServerStack {
         self
     }
 
+    fn with_nat64(mut self, nat64: bool) -> Self {
+        self.nat64 = nat64;
+        self
+    }
+
     fn rewrite_loopback(&self, address: SocketAddr) -> SocketAddr {
         if !self.loopback_rewrites || !self.addresses.contains(&address.ip()) {
             return address;
@@ -3019,6 +3132,15 @@ impl ServerStack {
         match address.ip() {
             IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), address.port()),
             IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), address.port()),
+        }
+    }
+
+    fn rewrite_destination(&self, address: SocketAddr) -> SocketAddr {
+        let rewritten = self.rewrite_loopback(address);
+        if self.nat64 && rewritten == address {
+            nat64_unmap(rewritten)
+        } else {
+            rewritten
         }
     }
 
@@ -3105,7 +3227,7 @@ impl ServerStack {
         let Some(target) = socket_addr(datagram.destination, datagram.destination_port) else {
             return;
         };
-        let dial = self.hijack(self.rewrite_loopback(target));
+        let dial = self.hijack(self.rewrite_destination(target));
         let key = (peer, source, target);
         let now = elapsed_ms(self.started);
         let lane = if let Some(lane) = self.udp.get_mut(&key) {
@@ -3374,7 +3496,7 @@ impl ServerStack {
                 IpAddress::Ipv4(address) => SocketAddr::new(IpAddr::V4(address), local.port),
                 IpAddress::Ipv6(address) => SocketAddr::new(IpAddr::V6(address), local.port),
             };
-            let destination = self.rewrite_loopback(local_address);
+            let destination = self.rewrite_destination(local_address);
             let peer = match remote.addr {
                 IpAddress::Ipv4(address) => SocketAddr::new(IpAddr::V4(address), remote.port),
                 IpAddress::Ipv6(address) => SocketAddr::new(IpAddr::V6(address), remote.port),
@@ -4299,6 +4421,26 @@ pub(crate) fn client_udp_with_idle<T: Clone + Into<ToTunnel>>(
     cancel: Option<&AtomicBool>,
     udp_idle: Option<Duration>,
 ) -> bool {
+    client_udp_with_idle_nat64(
+        relay, config, to_tunnel, routes, associate, peer, resolve, headroom, cancel, udp_idle,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) fn client_udp_with_idle_nat64<T: Clone + Into<ToTunnel>>(
+    relay: &UdpSocket,
+    config: &DeviceConfig,
+    to_tunnel: &T,
+    routes: &UdpRoutes,
+    associate: Option<&Connection>,
+    peer: Option<IpAddr>,
+    resolve: &dyn Fn(&str, u16) -> Vec<SocketAddr>,
+    headroom: usize,
+    cancel: Option<&AtomicBool>,
+    udp_idle: Option<Duration>,
+    nat64: bool,
+) -> bool {
     let idle = udp_idle.unwrap_or_else(crate::budgets::udp_idle);
     let to_tunnel: ToTunnel = to_tunnel.clone().into();
     let Ok(local) = relay.local_addr() else {
@@ -4335,9 +4477,12 @@ pub(crate) fn client_udp_with_idle<T: Clone + Into<ToTunnel>>(
                 let Some(app) = app else {
                     break 'packet;
                 };
-                let Some(remote) = socket_addr(datagram.source, datagram.source_port) else {
+                let Some(mut remote) = socket_addr(datagram.source, datagram.source_port) else {
                     break 'packet;
                 };
+                if nat64 {
+                    remote = nat64_unmap(remote);
+                }
                 if let Some(key) = replies.get(&datagram.destination_port) {
                     if !lane_reply(&mut winners, key, remote) {
                         break 'packet;
@@ -4390,7 +4535,8 @@ pub(crate) fn client_udp_with_idle<T: Clone + Into<ToTunnel>>(
                 };
                 let (targets, len) = lane_targets(&destination, resolve, &config.addresses, winner);
                 for target in &targets[..len] {
-                    if !lane_send(config, source_port, *target, payload, &to_tunnel, headroom) {
+                    let target = if nat64 { nat64_map(*target) } else { *target };
+                    if !lane_send(config, source_port, target, payload, &to_tunnel, headroom) {
                         break 'lane;
                     }
                 }
