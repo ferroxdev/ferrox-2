@@ -3425,7 +3425,12 @@ fn dial_through_pipe(
         let _source = SendThroughGuard::enter(source);
         let _sockopts = DialSockoptsGuard::enter(sockopts);
         let _target = TargetStrategyGuard::enter(strategy);
+        let diag = Instant::now();
         let stream = shadowtls.dial_stream(&Destination::Address(target))?;
+        eprintln!(
+            "DIAG client_dial_stream_us={}",
+            diag.elapsed().as_micros()
+        );
         return Ok(if frame_peer {
             Connection::Proxied {
                 inner: Box::new(stream),
@@ -30796,11 +30801,17 @@ fn dial_trojan_rung(
                 return climb_or_hold(ladder, rung, Stage::RequestSent, Kind::Dropped);
             }
             let mut uplink = uplink;
+            let diag = Instant::now();
             if uplink.write_all(header).is_err() {
                 return climb_or_hold(ladder, rung, Stage::SocketConnected, Kind::Dropped);
             }
+            let headered = diag.elapsed().as_micros();
             note_success(ladder, rung, Stage::RequestSent, attempt.explicit);
             relay_handoff(client, &uplink);
+            eprintln!(
+                "DIAG client_header_us={headered} relay_setup_us={}",
+                diag.elapsed().as_micros() - headered
+            );
             true
         }
         Rung::HttpUpgrade => {
