@@ -44567,6 +44567,17 @@ fn relay_handoff_with(
         && !client_read.metered()
         && !target_read.metered()
         && poll_available();
+    static PROBE: std::sync::Once = std::sync::Once::new();
+    PROBE.call_once(|| {
+        eprintln!(
+            "relay handoff probe fast={fast} splice={splice} tm={} cm={} crm={} trm={} poll={}",
+            target_write.masked(),
+            client_write.masked(),
+            client_read.metered(),
+            target_read.metered(),
+            poll_available()
+        );
+    });
     #[cfg(not(target_os = "linux"))]
     let fast = splice
         && answer.is_none()
