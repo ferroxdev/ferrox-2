@@ -3477,7 +3477,7 @@ fn listener_ready(listener: &TcpListener, budget: Duration) -> bool {
         };
         let millis = i32::try_from(budget.as_millis()).unwrap_or(i32::MAX);
         // SAFETY: `poll` is live for the call and names the listener for its whole duration.
-        unsafe { libc::poll(&mut poll, 1, millis) > 0 }
+        unsafe { libc::poll(&raw mut poll, 1, millis) > 0 }
     }
     #[cfg(not(unix))]
     {
