@@ -2306,6 +2306,7 @@ pub(crate) fn serve_inbound(
             let Ok(client) = stream else {
                 continue;
             };
+            let _ = client.set_nodelay(true);
             if active.load(Ordering::SeqCst) >= 1024 {
                 continue;
             }
@@ -3045,7 +3046,6 @@ fn serve_inner(
             && detours.has(tag)
         {
             let _ = upstream.shutdown(std::net::Shutdown::Both);
-            eprintln!("shadowtls v1 direct detour {tag}");
             detours.serve(tag, client);
             return Ok(());
         }
