@@ -7,7 +7,7 @@ A from-scratch proxy core, **targeting bit-identical output to the implementatio
 ## Goals
 
 1. **Everything shipped is faster and leaner.** Bit-identical output, fewer operations, zero surviving copies, no allocation; counts prove, durations suggest.
-2. **Drop-in replacement for xray-core and sing-box.** Run xray-core's pinned test suites unmodified against a Ferrox binary in CI, plus every suite with a seam to inject it through; where sing-box spells a capability xray-core also carries, both spellings are accepted.
+2. **Drop-in replacement for xray-core.** Run xray-core's pinned test suites unmodified against a Ferrox binary in CI, plus every suite with a seam to inject it through; where sing-box spells a capability xray-core also carries, both spellings are accepted.
 3. **A TUN engine, hev-socks5-tunnel first**: TUN to TCP/UDP/ICMP through a SOCKS5 or direct handler, `userspace`/`hybrid`/`system` stacks, with our own synchronous Rust translator as the alternative.
 4. **Feature-complete where quiche, slipstream and aether are ahead** — QUIC/MASQUE, DNS-tunnel carriers, nested tunnels, multi-path schedulers, domain fronting.
 5. **Spoof SNI without root.** DPI circumvention by injecting a fake TLS ClientHello with an allowlisted SNI ahead of the real handshake, via `VpnService` TUN plus a userspace TCP stack.
