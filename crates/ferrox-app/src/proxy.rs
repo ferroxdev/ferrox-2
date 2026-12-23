@@ -3360,7 +3360,7 @@ pub(crate) fn dial_through_proxy(
 
 /// The same hop for a seam that returns a `Connection`: a Unix host rides an `AF_UNIX` socketpair
 /// so a small round trip pays no IP stack, the ends reporting the hop's target as their peer.
-fn dial_through_proxy_stream(
+pub(crate) fn dial_through_proxy_stream(
     target: SocketAddr,
     tag: &str,
     options: &crate::sockopt::SocketOptions,
@@ -3437,6 +3437,26 @@ fn dial_through_pipe(
         } else {
             stream
         });
+    }
+    if codec && let Some(Outbound::Freedom(_)) = shared.outbound_ref(tag) {
+        let _deadline = ProbeDeadlineGuard::enter(deadline);
+        let _source = SendThroughGuard::enter(source);
+        let _sockopts = DialSockoptsGuard::enter(sockopts.clone());
+        let _target = TargetStrategyGuard::enter(strategy);
+        let lane = shared.outbound_ref(tag).expect("checked above");
+        let owned = std::borrow::Cow::Borrowed(tag);
+        if let Some(stream) =
+            direct_freedom_stream(lane, Some(&owned), &Destination::Address(target))
+        {
+            return Ok(if frame_peer {
+                Connection::Proxied {
+                    inner: Box::new(stream),
+                    peer: target,
+                }
+            } else {
+                stream
+            });
+        }
     }
     let (client, server) =
         pair().ok_or_else(|| std::io::Error::other("dialerProxy: no loopback pipe"))?;
@@ -103312,7 +103332,16 @@ mod poll_relay {
     }
 
     pub(super) fn warm() {
-        let _ = workers();
+        let mut all = match workers().lock() {
+            Ok(all) => all,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        while all.len() < worker_count() {
+            let Some(worker) = Worker::spawn() else {
+                break;
+            };
+            all.push(worker);
+        }
     }
 
     /// Arm both directions on a worker and return their ends. An answer the dial has not seen

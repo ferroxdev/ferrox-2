@@ -2493,7 +2493,7 @@ fn dial_handshake(
         let mut options = crate::sockopt::SocketOptions::default();
         options.set_dialer_proxy(Some(tag));
         options.install_route(route);
-        return proxy::dial_through_proxy(edge, tag, &options, None);
+        return proxy::dial_through_proxy_stream(edge, tag, &options, None);
     }
     proxy::dial_or_report(&edge)
         .ok_or_else(|| io::Error::other(format!("shadowtls cannot dial {address}")))
@@ -3086,7 +3086,7 @@ fn serve_inner(
         (None, None, None)
     };
     let _ = upstream.shutdown(std::net::Shutdown::Both);
-    if version == Version::V3
+    if version != Version::V1
         && let Some(tag) = config.detour.as_deref()
         && detours.has(tag)
     {
