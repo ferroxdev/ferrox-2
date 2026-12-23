@@ -704,6 +704,7 @@ impl<S: Stream> Session<S> {
     }
 
     #[allow(clippy::too_many_lines)]
+    #[allow(unused_assignments)]
     fn run12(&mut self, hello: &mut Hello, sh: &mut ServerHello) -> Result<(), TlsError> {
         self.version = Some(Version::Tls12);
         let suite = Suite::from_id(sh.suite)
