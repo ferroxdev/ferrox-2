@@ -87,7 +87,12 @@ PROVEN = set()
 
 
 SPEED_ONLY = {
+    "escape_json_control",
     "escape_json_sparse",
+    "escape_json_into_ascii",
+    "escape_json_into_control",
+    "escape_json_control_long",
+    "escape_json_into_control_long",
     "escape_json_sparse_long",
     "escape_json_sparse_short",
     "qpack_fields_many",

@@ -797,7 +797,7 @@ pub fn escape_json(value: &str) -> String {
             // SAFETY: `escape_string_bytes` copies UTF-8 runs and appends only ASCII escapes.
             escape_string_bytes(value, unsafe { out.as_mut_vec() }, first);
         }
-        EscapeKind::Dense => escape_chars(value, &mut out),
+        EscapeKind::Dense => escape_string_dense(value, &mut out),
         EscapeKind::None => {}
     }
     out
@@ -892,10 +892,7 @@ pub fn escape_json_into(value: &str, out: &mut String) {
             // SAFETY: `escape_string_bytes` copies UTF-8 runs and appends only ASCII escapes.
             escape_string_bytes(value, unsafe { out.as_mut_vec() }, first);
         }
-        EscapeKind::Dense => {
-            out.reserve(escaped_len(value).unwrap_or(value.len()));
-            escape_chars(value, out);
-        }
+        EscapeKind::Dense => escape_string_dense(value, out),
     }
 }
 
@@ -1062,6 +1059,66 @@ fn escape_string_bytes(value: &str, out: &mut Vec<u8>, first: Option<usize>) {
             written += run;
         }
         out.set_len(base + written);
+    }
+}
+
+fn escape_string_dense(value: &str, out: &mut String) {
+    let bytes = value.as_bytes();
+    let base = out.len();
+    let needed = escaped_len(value).unwrap_or(bytes.len());
+    out.reserve(needed);
+    // SAFETY: `out` is uniquely borrowed and only the bytes written below are exposed.
+    let vec = unsafe { out.as_mut_vec() };
+    let dst = vec.as_mut_ptr();
+    let mut written = 0usize;
+    for &byte in bytes {
+        // SAFETY: the full escaped length was reserved and each arm writes its own width.
+        unsafe {
+            let slot = dst.add(base + written);
+            match byte {
+                b'"' => {
+                    *slot = b'\\';
+                    *slot.add(1) = b'"';
+                    written += 2;
+                }
+                b'\\' => {
+                    *slot = b'\\';
+                    *slot.add(1) = b'\\';
+                    written += 2;
+                }
+                b'\n' => {
+                    *slot = b'\\';
+                    *slot.add(1) = b'n';
+                    written += 2;
+                }
+                b'\r' => {
+                    *slot = b'\\';
+                    *slot.add(1) = b'r';
+                    written += 2;
+                }
+                b'\t' => {
+                    *slot = b'\\';
+                    *slot.add(1) = b't';
+                    written += 2;
+                }
+                0..=0x1f => {
+                    std::ptr::copy_nonoverlapping(
+                        CONTROL_ESCAPES[usize::from(byte)].as_ptr(),
+                        slot,
+                        6,
+                    );
+                    written += 6;
+                }
+                _ => {
+                    *slot = byte;
+                    written += 1;
+                }
+            }
+        }
+    }
+    // SAFETY: copied runs are UTF-8 and escapes are ASCII, all written before the length is set.
+    unsafe {
+        vec.set_len(base + written);
     }
 }
 
