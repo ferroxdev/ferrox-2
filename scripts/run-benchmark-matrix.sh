@@ -783,6 +783,8 @@ selftest_gaps() {
   matrix_engine_skip_reason mihomo http-raw-down-8 client \
     | grep -q "HTTP" \
     || { echo "selftest: the mihomo HTTP outbound skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason mihomo shadowtls-tls-raw-down-8 client ferrox >/dev/null \
+    && { echo "selftest: the mihomo ShadowTLS client is skipped" >&2; failed=1; }
   matrix_engine_skip_reason mihomo vmess-reality-raw-up-1 client >/dev/null \
     && { echo "selftest: the mihomo VMess REALITY client is skipped" >&2; failed=1; }
   matrix_engine_skip_reason mihomo trojan-reality-raw-up-1 client >/dev/null \

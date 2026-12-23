@@ -1053,7 +1053,7 @@ fn serve_inbounds_counted(
     }
     let routed =
         |inbound: &Json, source_known: bool| routed_out(outbound, route, inbound, source_known);
-    let detours = Arc::new(Detours::build(root, outbound, route));
+    let detours = Arc::new(Detours::build(root, outbound, route, freedom));
     let redirect_targets = collect_redirect_targets(route, outbound);
     let mut inbounds = 0;
     let mut refused = 0;
@@ -4326,7 +4326,12 @@ enum Role {
 pub(crate) struct Detours(HashMap<String, Role>);
 
 impl Detours {
-    fn build(root: &Json, outbound: Option<&Outbound>, route: Option<&Arc<RouteShared>>) -> Self {
+    fn build(
+        root: &Json,
+        outbound: Option<&Outbound>,
+        route: Option<&Arc<RouteShared>>,
+        freedom: bool,
+    ) -> Self {
         let mut roles = HashMap::new();
         let Some(list) = root.get("inbounds").and_then(Json::as_arr) else {
             return Self(roles);
@@ -4334,10 +4339,31 @@ impl Detours {
         for inbound in list {
             let protocol =
                 canonical_protocol(inbound.get("protocol").and_then(Json::as_str).unwrap_or(""));
-            if !matches!(protocol, "socks" | "http" | "mixed") {
+            if crate::config::has_tcp_mask(inbound.get("streamSettings")) {
                 continue;
             }
-            if crate::config::has_tcp_mask(inbound.get("streamSettings")) {
+            if protocol == "trojan" {
+                let carrier = inbound_carrier(inbound);
+                if !matches!(carrier, Carrier::Raw(_))
+                    || !matches!(stream_security(inbound), "" | "none")
+                {
+                    continue;
+                }
+                let Some(tag) = inbound_tag(inbound) else {
+                    continue;
+                };
+                roles.insert(
+                    tag,
+                    Role::Trojan {
+                        keys: inbound_trojan_keys(inbound),
+                        carrier,
+                        freedom,
+                        account: inbound_account(inbound),
+                    },
+                );
+                continue;
+            }
+            if !matches!(protocol, "socks" | "http" | "mixed") {
                 continue;
             }
             let Some(tag) = inbound_tag(inbound) else {
@@ -58608,6 +58634,25 @@ mod tests {
 
     fn freedom() -> Outbound {
         Outbound::Freedom(Arc::default())
+    }
+
+    #[test]
+    fn a_raw_trojan_detour_serves_in_process() {
+        let root = crate::json::parse(
+            r#"{"inbounds":[{"tag":"matrix-inner","listen":"127.0.0.1","port":1,"protocol":"trojan","settings":{"clients":[{"password":"x"}]}}]}"#,
+        )
+        .expect("config");
+        let outbound = freedom();
+        let detours = Detours::build(&root, Some(&outbound), None, true);
+        assert!(matches!(
+            detours.0.get("matrix-inner"),
+            Some(Role::Trojan { freedom: true, .. })
+        ));
+        let tls = crate::json::parse(
+            r#"{"inbounds":[{"tag":"matrix-inner","listen":"127.0.0.1","port":1,"protocol":"trojan","settings":{"clients":[{"password":"x"}]},"streamSettings":{"security":"tls"}}]}"#,
+        )
+        .expect("config");
+        assert!(!Detours::build(&tls, Some(&outbound), None, true).has("matrix-inner"));
     }
 
     #[test]
