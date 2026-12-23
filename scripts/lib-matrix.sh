@@ -10,6 +10,8 @@ ANYTLS_PASSWORD="matrix-anytls-password"
 SNELL_PSK="matrix-snell-psk-0123456789"
 TUIC_PASSWORD="matrix-tuic-password"
 SHADOWTLS_PASSWORD="matrix-shadowtls-password"
+SSTP_USERNAME="matrix-sstp-user"
+SSTP_PASSWORD="matrix-sstp-password"
 VLESS_ENC_CLIENT="mlkem768x25519plus.native.1rtt.2KpP3KYKjxF9Rew2c-oAq0YdFawg9Lhc6yzMrSWfZcAzN8O2MrVQEHCAKfOVdCyDAvIEI-gcswjOvDCsZcTPiFITitJt1SGrYsjF4pc_7cua3CNgZ5qUBrZEKRGvcQkdpYswh2ozDxApJParJXa8s-h9YeEWRKG8aGhwQhBq5RVIepsFaAa2SDQA7YUn2rBWKFmJc9gngJQfDftticxhWPC0h9BMgBxx5tiU46tNu1ifyjaWOcVoIwtxfFCSv-p2btNHJJeBOAdQ61dC46qdO2CzujO4clRz0TrB2tliQBi0BKVG8mgYtxZFOGoDtre3sTYO6CS5xExmcOp9zUrHBeoFo5quBZFr5nZ84pQ0NrYBigwemDFE0htQM1YHCFESm1eY_sWSfRGkCLC2KqVXh0cClKjIF2Fazgaoy6qACttDccd0YVtVzFgyNAi1tKXKjNMhgZIyx5e_QmhjJcdDCOS0tzE-ecJRggZ31XzLlPVCeeiuliwJ_UzOWXHOJ0wYiwwtiZhQYIwF7GqHBmF6hrqbSLm0Pau5wLKSUdc3OgjGxWMs34okmnoIvTWoA1Am-IKxCISsCdy-iqFghasCdruLb7luKgMT7soJ95NY0LQOn4FSonEZPKIP_rBvmKJJWyOtl6qThFNzfYBQD2pTM4aXZKrOrYB7kbI_CPqM9dE740IM-suSyoEBCSi8NCB6feoMw5PNdTRDhnyuFPjKL3o_61gMjJwsW8Vq3CKMVByMJXq8QqCmQlyRXxhFVTcNdAYOeePA_JczfWIOGzCIc5wuuAHFxzfAfpWMtlEe3BMxYySXEBTG8meB7nYULth9XorFvYyM7giO4_h7YGqZEfe5hDxnAUpN00nLEwaWNfhaq9x4p7KkCEG6xIFzBhN__7OJUTgARjCagHAxBgSWDCY8qqHI4ZYpzxTI8qkPvTRZBylJZkOhGKdI_XCb9ulTy0cpeeAIF2Fw_UF7RKQ7IrnF1Ycza7MFQzd1i6wPE8fDgBFE1Jgfi_Fg8UsZtSS_q_xnV-pqOPAkDcK9MDt7obIejfHPaKTBZfa-_kp-67l_TRaudHCWoDQ4mtaZcTRo8kNX4BZ1ibUqytYU-IucCfnG32iOlVxCSzA_2CiQqvgiApu3KfiqekBM2YoaIoDEFzmwJVlsSvMDufCf3mo43YhkQFdEHxFLkpgS4WcGPCK59PuM8lNzlDXCvkeNY2lwN8yv7sI06YCz31Q38gqNjsmrBPRYTOQ550Ag8UoTE5dZUOUfhMMaomIYOnA2zUpU_tWy-Vq-F8AL8vVyjEtJRunGY-Q1D9qIaCI1YHmiKQLACiOwR6RDu-Ok0SmtCKeI9iNfqYgbnYyXP2VVIGcpw7uIwVeW_bVMnYqZIgzL4_kMQqGwmGImusoHKvNhRVc6wrkzCdhbXpmAK0nIhtSde4Q9JYqrTVmQBGRLLEc9tAK8-4ydcvJJ3PWCablnEASktKvInUh3g0xQ2teRoqC_fXCi--E0VySRQ7CGWmA8RxNJmvA2WakGplG5QhoK8hSNiIgXmXph_MQO6M34HQtfqyHVqeItfyOmgns747xGrPs"
 VLESS_ENC_SERVER="mlkem768x25519plus.native.600.7SIPAtLwXE0BAcgnUkP8ERcxxHc0NMa-7GE0fcqjc4b8ckDaZ2WEGg7FvAbJs_0ovWXWLWz4CYwjGoqT9TaiMw"
 
@@ -105,7 +107,7 @@ matrix_reference_engine() {
     return
   fi
   case "$1" in
-    hysteria-v1-* | anytls-* | tuic-* | shadowtls-* | snell-* | ssh-*) printf '%s\n' sing-box ;;
+    sstp-* | hysteria-v1-* | anytls-* | tuic-* | shadowtls-* | snell-* | ssh-*) printf '%s\n' sing-box ;;
     slipstream-*) printf '%s\n' ferrox ;;
     openvpn-*) printf '%s\n' openvpn3 ;;
     warp-*) printf '%s\n' aether ;;
@@ -175,7 +177,9 @@ matrix_server_serves() {
     xray-core:slipstream-*) return 1 ;;
     xray-core:*-http-h3-*) return 1 ;;
     sing-box:*-http-h3-*) return 1 ;;
+    xray-core:sstp-*) return 1 ;;
     xray-core:hysteria-v1-*) return 1 ;;
+    sing-box:sstp-*) return 0 ;;
     sing-box:hysteria-v1-*) return 0 ;;
     sing-box:wireguard-*) return 0 ;;
     sing-box:anytls-*) return 0 ;;
@@ -215,6 +219,22 @@ matrix_engine_skip_reason() {
     elif [[ "$engine" != openvpn && "$engine" != openvpn3 && "$engine" != ferrox ]]; then
       printf '%s\n' "official OpenVPN, official OpenVPN 3 and ferrox are the OpenVPN clients in this cell"
       return 0
+    fi
+    return 1
+  fi
+  if [[ "$id" == sstp-* ]]; then
+    if [[ "$role" == server && "$engine" != ferrox && "$engine" != sing-box ]]; then
+      printf '%s\n' "ferrox and sing-box are the SSTP server comparators in this cell"
+      return 0
+    fi
+    if [[ "$role" == client ]]; then
+      case "$engine" in
+        ferrox | sing-box) ;;
+        *)
+          printf '%s\n' "$engine at this pin has no SSTP client"
+          return 0
+          ;;
+      esac
     fi
     return 1
   fi
@@ -1988,6 +2008,12 @@ ssh_server() { echo "\"protocol\": \"socks\", \"settings\": {\"auth\": \"noauth\
 ssh_client() {
   echo "\"tag\": \"proxy\", \"protocol\": \"ssh\", \"settings\": {\"servers\": [{\"address\": \"127.0.0.1\", \"port\": $1, \"user\": \"${MATRIX_SSH_USER:-root}\", \"private_key_path\": \"${MATRIX_SSH_KEY:?matrix ssh key is unset}\"}]}"
 }
+sstp_server() {
+  echo "\"protocol\": \"sstp\", \"settings\": {\"users\": [{\"username\": \"$SSTP_USERNAME\", \"password\": \"$SSTP_PASSWORD\"}], \"address\": [\"10.9.0.1/24\"]}, $(tls_server_settings)"
+}
+sstp_client() {
+  echo "\"tag\": \"proxy\", \"protocol\": \"sstp\", \"settings\": {\"servers\": [{\"address\": \"127.0.0.1\", \"port\": $1, \"username\": \"$SSTP_USERNAME\", \"password\": \"$SSTP_PASSWORD\"}]}, $(tls_client_settings)"
+}
 
 scenario_config() {
   local port="$2" cover="${3:-}" inner="${4:-}" shards="${5:-1}" cover_json=""
@@ -2061,6 +2087,7 @@ scenario_config() {
     slipstream-*) server_config "$(slipstream_server)" "$(slipstream_client "$port")" "$port" ;;
     wireguard-kernel-raw-*) server_config "$(wireguard_server)" "$(wireguard_kernel_client "$port")" "$port" ;;
     wireguard-raw-*) server_config "$(wireguard_server)" "$(wireguard_client "$port")" "$port" ;;
+    sstp-*) server_config "$(sstp_server)" "$(sstp_client "$port")" "$port" ;;
     openvpn-*)
       local dir="${MATRIX_OPENVPN_PKI:-}" sink="${MATRIX_OPENVPN_SINK:-10.8.0.1}"
       [[ -n "$dir" ]] || { echo "::error::the OpenVPN cell has no pki directory" >&2; return 1; }
@@ -2228,6 +2255,10 @@ standard_scenarios() {
   echo "openvpn-tcp-up-1 upload 1 2048 65536"
   echo "openvpn-tcp-duplex-8 full-duplex 8 128 65536"
   echo "openvpn-tcp-latency-1 tcp-latency 1 1000 64 0"
+  echo "sstp-tls-raw-down-8 download 8 256 65536"
+  echo "sstp-tls-raw-up-1 upload 1 2048 65536"
+  echo "sstp-tls-raw-duplex-8 full-duplex 8 128 65536"
+  echo "sstp-tls-raw-tcp-latency-1 tcp-latency 1 1000 64 0"
   echo "shadowsocks2022-raw-down-8 download 8 256 65536"
   echo "vmess-tls-ws-down-8 download 8 256 65536"
   echo "trojan-tls-ws-down-8 download 8 256 65536"

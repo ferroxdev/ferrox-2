@@ -105,6 +105,7 @@ mod soar;
 mod sockopt;
 mod socks;
 mod ssh;
+mod sstp;
 mod stats;
 mod tailscale;
 mod tls_tool;

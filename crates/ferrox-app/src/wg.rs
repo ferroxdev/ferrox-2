@@ -534,6 +534,9 @@ impl WireGuardOut {
                         true,
                         udp_idle,
                         tap,
+                        false,
+                        None,
+                        None,
                     );
                 })
                 .is_err()
@@ -569,6 +572,7 @@ impl WireGuardOut {
             eprintln!("wireguard: cannot start the io thread; the device stays inert");
         }
         let stack_config = config.clone();
+        let stack_fragment = config.mtu;
         let stack_tunnel = to_tunnel.clone();
         let stack_routes = Arc::clone(&routes);
         if std::thread::Builder::new()
@@ -580,8 +584,10 @@ impl WireGuardOut {
                     packets_rx,
                     flow_rx,
                     WG_HEADER_SIZE,
+                    stack_fragment,
                     stack_routes,
                     Some(recycle),
+                    None,
                     None,
                 );
             })
@@ -1711,6 +1717,9 @@ pub(crate) fn serve_inbound(
                 Some(recycle),
                 stack_stop,
                 false,
+                None,
+                false,
+                None,
                 None,
             );
         }) {

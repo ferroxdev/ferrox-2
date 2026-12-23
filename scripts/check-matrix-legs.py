@@ -1,19 +1,19 @@
 """Attribute a slow cell to the leg that lost: client or server.
 
-Every scenario with an xray-core server runs the admitted clients against it, so
+Every scenario with a reference server runs the admitted clients against it, so
 the same corpus already carries the controls a gap needs:
 
-    xray-core server + xray-core client      the reference
-    xray-core server + best non-ferrox       the client control
-    xray-core server + ferrox copy/splice    the client legs
-    ferrox server + xray-core client         the server leg
+    reference server + reference client      the control
+    reference server + best non-ferrox       the client control
+    reference server + ferrox copy/splice    the client legs
+    ferrox server + reference client         the server leg
 
-When either ferrox implementation is below the best non-ferrox client it has the
-hole; when the server leg is below the reference under the xray-core client, the
-server does. A ferrox-vs-xray-core cell that loses while both controls hold is
-noise, and this check leaves it to the ratio rows rather than guessing a leg. A
-scenario with no xray-core server cell, such as standalone Hysteria v1, has no
-server control and is skipped.
+The reference is xray-core where it serves the cell, otherwise sing-box. When
+either ferrox implementation is below the best non-ferrox client it has the
+hole; when the server leg is below the reference under the reference client,
+the server does. A ferrox-vs-reference cell that loses while both controls hold
+is noise, and this check leaves it to the ratio rows rather than guessing a leg.
+A scenario with no reference server at all has no server control and is skipped.
 """
 
 import argparse
@@ -26,6 +26,7 @@ import tempfile
 from pathlib import Path
 
 REFERENCE = "xray-core"
+FALLBACK_REFERENCE = "sing-box"
 FERRORX = "ferrox"
 FERRORX_VARIANTS = ("ferrox", "ferrox-splice")
 VENDORS = ("intel", "amd", "apple")
@@ -143,12 +144,12 @@ def server_cpu_span_millis(cell, engine):
     return statistics.median(spans) if spans else None
 
 
-def server_cpu_is_priced(cell):
+def server_cpu_is_priced(cell, client=REFERENCE):
     """A server per-GiB row gates only when one tick is under the tolerance."""
     resolution = cell.get("cpu_resolution_floor_millis", 10)
     if not isinstance(resolution, (int, float)) or resolution <= 0:
         resolution = 10
-    span = server_cpu_span_millis(cell, REFERENCE)
+    span = server_cpu_span_millis(cell, client)
     return span is not None and span * 0.05 >= resolution
 
 
@@ -277,6 +278,15 @@ def carries_throughput(cell):
     return workload.get("traffic") not in ("idle", "held-open", "reconnect")
 
 
+def select_reference(grouped, base):
+    """The reference server cell and its client, xray-core or the sing-box fallback."""
+    for name in (REFERENCE, FALLBACK_REFERENCE):
+        cell = grouped.get((base, name))
+        if cell is not None:
+            return name, cell
+    return None, None
+
+
 def check_grouped(grouped, threshold, cpu_threshold, threads_threshold):
     """Every leg gap in the matrix, before baseline reconciliation."""
     holes = []
@@ -285,26 +295,26 @@ def check_grouped(grouped, threshold, cpu_threshold, threads_threshold):
     for base in sorted({key[0] for key in grouped}):
         if "setup" in base:
             continue
-        reference = grouped.get((base, REFERENCE))
+        reference_name, reference = select_reference(grouped, base)
         if reference is None:
             continue
         if not carries_throughput(reference):
             continue
-        reference_mib_s = median_throughput(reference, REFERENCE)
+        reference_mib_s = median_throughput(reference, reference_name)
         if reference_mib_s is None or reference_mib_s <= 0:
             holes.append({
                 "base": base,
                 "leg": "reference",
                 "ratio": 0.0,
                 "unmeasured": True,
-                "text": f"{base}: the xray-core reference landed no throughput; "
+                "text": f"{base}: the {reference_name} reference landed no throughput; "
                         f"the control did not run, so the legs cannot be attributed",
             })
             continue
         client_leg = median_throughput(reference, FERRORX)
         server_cell = grouped.get((base, FERRORX))
         server_leg = (
-            median_throughput(server_cell, REFERENCE) if server_cell is not None else None
+            median_throughput(server_cell, reference_name) if server_cell is not None else None
         )
         # The server leg compares two cells, so a runner that was faster in one
         # of them is not a server loss: each cell's own harness ceiling is the
@@ -334,7 +344,7 @@ def check_grouped(grouped, threshold, cpu_threshold, threads_threshold):
                 "leg": "client",
                 "ratio": 0.0,
                 "unmeasured": True,
-                "text": f"{base}: ferrox client landed no number on the xray-core server: the client leg lost",
+                "text": f"{base}: ferrox client landed no number on the {reference_name} server: the client leg lost",
             })
         elif client_leg is not None and client_leg < reference_mib_s * threshold:
             holes.append({
@@ -342,8 +352,9 @@ def check_grouped(grouped, threshold, cpu_threshold, threads_threshold):
                 "leg": "client",
                 "ratio": client_leg / reference_mib_s,
                 "text": f"{base}: ferrox client {client_leg:.1f} MiB/s vs "
-                        f"{reference_mib_s:.1f} MiB/s (xray-core client) on the xray-core "
-                        f"server, {client_leg / reference_mib_s:.2f}x: the client leg lost",
+                        f"{reference_mib_s:.1f} MiB/s ({reference_name} client) on the "
+                        f"{reference_name} server, {client_leg / reference_mib_s:.2f}x: "
+                        f"the client leg lost",
             })
         for variant in FERRORX_VARIANTS:
             leg = "best" if variant == FERRORX else "best-splice"
@@ -355,7 +366,7 @@ def check_grouped(grouped, threshold, cpu_threshold, threads_threshold):
                         "leg": leg,
                         "ratio": 0.0,
                         "unmeasured": True,
-                        "text": f"{base}: {variant} landed no number on the xray-core server: "
+                        "text": f"{base}: {variant} landed no number on the {reference_name} server: "
                                 f"the client leg lost",
                     })
                 continue
@@ -369,15 +380,15 @@ def check_grouped(grouped, threshold, cpu_threshold, threads_threshold):
                     "ratio": variant_leg / best_mib_s,
                     "text": f"{base}: {variant} client {variant_leg:.1f} MiB/s vs "
                             f"{best_mib_s:.1f} MiB/s (best client {best_name}) on the "
-                            f"xray-core server, {variant_leg / best_mib_s:.2f}x",
+                            f"{reference_name} server, {variant_leg / best_mib_s:.2f}x",
                 })
-        if server_leg is None and server_cell is not None and attempted(server_cell, REFERENCE):
+        if server_leg is None and server_cell is not None and attempted(server_cell, reference_name):
             holes.append({
                 "base": base,
                 "leg": "server",
                 "ratio": 0.0,
                 "unmeasured": True,
-                "text": f"{base}: xray-core client landed no number on the ferrox server: the server leg lost",
+                "text": f"{base}: {reference_name} client landed no number on the ferrox server: the server leg lost",
             })
         elif server_ratio is not None and server_ratio < threshold:
             basis = " of the harness ceiling" if reference_ceiling and server_ceiling else ""
@@ -388,26 +399,28 @@ def check_grouped(grouped, threshold, cpu_threshold, threads_threshold):
                 "raw_ratio": raw_ratio,
                 "ceiling_ratio": ceiling_ratio,
                 "text": f"{base}: ferrox server {server_leg:.1f} MiB/s vs "
-                        f"{reference_mib_s:.1f} MiB/s (xray-core server) with the xray-core "
-                        f"client, {server_ratio:.2f}x{basis}: the server leg lost",
+                        f"{reference_mib_s:.1f} MiB/s ({reference_name} server) with the "
+                        f"{reference_name} client, {server_ratio:.2f}x{basis}: the server "
+                        f"leg lost",
             })
-        if server_cell is not None and attempted(server_cell, REFERENCE):
-            ref_cpu = median_server_metric(reference, REFERENCE, "cpu_millis_per_gib")
-            fer_cpu = median_server_metric(server_cell, REFERENCE, "cpu_millis_per_gib")
+        if server_cell is not None and attempted(server_cell, reference_name):
+            ref_cpu = median_server_metric(reference, reference_name, "cpu_millis_per_gib")
+            fer_cpu = median_server_metric(server_cell, reference_name, "cpu_millis_per_gib")
             if (
                 ref_cpu is not None
                 and fer_cpu is not None
-                and server_cpu_is_priced(reference)
-                and server_cpu_is_priced(server_cell)
+                and server_cpu_is_priced(reference, reference_name)
+                and server_cpu_is_priced(server_cell, reference_name)
             ):
                 measured.add((base, "server-cpu"))
             if (
-                median_server_metric(reference, REFERENCE, "threads_peak") is not None
-                and median_server_metric(server_cell, REFERENCE, "threads_peak") is not None
+                median_server_metric(reference, reference_name, "threads_peak") is not None
+                and median_server_metric(server_cell, reference_name, "threads_peak") is not None
             ):
                 measured.add((base, "server-threads"))
             holes.extend(server_cost_holes(
                 base,
+                reference_name,
                 reference,
                 server_cell,
                 cpu_threshold,
@@ -416,17 +429,21 @@ def check_grouped(grouped, threshold, cpu_threshold, threads_threshold):
     return holes, checked, measured
 
 
-def server_cost_holes(base, reference, server_cell, cpu_threshold, threads_threshold):
+def server_cost_holes(base, reference_name, reference, server_cell, cpu_threshold,
+                      threads_threshold):
     """The server leg's CPU and thread peak, both lower-is-better.
 
-    The xray-core client on each server is the control: the same client moves
+    The reference client on each server is the control: the same client moves
     the same bytes, so the only difference is the server process. CPU is already
     per GiB, from the same bytes the throughput panel divides by.
     """
     holes = []
-    ref_cpu = median_server_metric(reference, REFERENCE, "cpu_millis_per_gib")
-    fer_cpu = median_server_metric(server_cell, REFERENCE, "cpu_millis_per_gib")
-    priced = server_cpu_is_priced(reference) and server_cpu_is_priced(server_cell)
+    ref_cpu = median_server_metric(reference, reference_name, "cpu_millis_per_gib")
+    fer_cpu = median_server_metric(server_cell, reference_name, "cpu_millis_per_gib")
+    priced = (
+        server_cpu_is_priced(reference, reference_name)
+        and server_cpu_is_priced(server_cell, reference_name)
+    )
     if ref_cpu is None or fer_cpu is None:
         holes.append({
             "base": base,
@@ -444,7 +461,7 @@ def server_cost_holes(base, reference, server_cell, cpu_threshold, threads_thres
             "leg": "server-cpu",
             "ratio": 0.0,
             "unmeasured": True,
-            "text": f"{base}: xray-core server CPU is 0 while ferrox reports "
+            "text": f"{base}: {reference_name} server CPU is 0 while ferrox reports "
                     f"{fer_cpu:.1f} ms/GiB: no server CPU ratio, so the leg "
                     f"cannot be gated",
         })
@@ -456,11 +473,11 @@ def server_cost_holes(base, reference, server_cell, cpu_threshold, threads_thres
                 "leg": "server-cpu",
                 "ratio": ratio,
                 "text": f"{base}: ferrox server {fer_cpu:.1f} ms/GiB vs "
-                        f"{ref_cpu:.1f} ms/GiB (xray-core server), {ratio:.2f}x: "
+                        f"{ref_cpu:.1f} ms/GiB ({reference_name} server), {ratio:.2f}x: "
                         f"the server spent more CPU",
             })
-    ref_threads = median_server_metric(reference, REFERENCE, "threads_peak")
-    fer_threads = median_server_metric(server_cell, REFERENCE, "threads_peak")
+    ref_threads = median_server_metric(reference, reference_name, "threads_peak")
+    fer_threads = median_server_metric(server_cell, reference_name, "threads_peak")
     if ref_threads is None or fer_threads is None:
         holes.append({
             "base": base,
@@ -478,7 +495,7 @@ def server_cost_holes(base, reference, server_cell, cpu_threshold, threads_thres
                 "leg": "server-threads",
                 "ratio": ratio,
                 "text": f"{base}: ferrox server peaked at {fer_threads:.0f} threads vs "
-                        f"{ref_threads:.0f} (xray-core server), {ratio:.2f}x: "
+                        f"{ref_threads:.0f} ({reference_name} server), {ratio:.2f}x: "
                         f"the server held more threads",
             })
     else:
@@ -487,7 +504,7 @@ def server_cost_holes(base, reference, server_cell, cpu_threshold, threads_thres
             "leg": "server-threads",
             "ratio": 0.0,
             "unmeasured": True,
-            "text": f"{base}: xray-core server threads are 0 while ferrox reports "
+            "text": f"{base}: {reference_name} server threads are 0 while ferrox reports "
                     f"{fer_threads:.0f}: no ratio, so the leg cannot be gated",
         })
     return holes
@@ -700,6 +717,18 @@ def selftest():
                 f"attribution: {proc.stderr}"
             )
 
+        # A scenario with no xray-core server falls back to sing-box as its
+        # reference and still gates the ferrox server leg.
+        for path in cells.glob("*/cell.json"):
+            path.unlink()
+        write_fixture(cells, "sing-box", 100.0, 8.0, 1000.0, client="sing-box")
+        write_fixture(cells, "ferrox", 100.0, 8.0, 800.0, client="sing-box")
+        proc = run_self(cells)
+        if proc.returncode == 0:
+            return "a slow ferrox server passed against the sing-box fallback"
+        if "sing-box server" not in proc.stderr:
+            return f"the sing-box fallback gate lost its server row: {proc.stderr}"
+
         # A reconnect row moves no payload: it has a zero throughput control and
         # must not fail leg attribution for lacking a throughput ratio.
         for path in cells.glob("*/cell.json"):
@@ -752,7 +781,7 @@ def selftest():
 
 
 def write_fixture(cells, server, cpu, threads, throughput, ceiling=None, comparator=None,
-                  splice=None):
+                  splice=None, client="xray-core"):
     """One scenario for both servers; `cpu`/`threads` None omits the measurement."""
     base = "selftest-vless-raw-down-8"
     scenario = f"{base}--srv-{server}"
@@ -766,7 +795,7 @@ def write_fixture(cells, server, cpu, threads, throughput, ceiling=None, compara
             }
         runs.append(run)
     engines = [
-        {"name": "xray-core", "runs": runs},
+        {"name": client, "runs": runs},
         {"name": "ferrox", "runs": [{"throughput_mib_s": throughput} for _ in range(3)]},
     ]
     if comparator is not None:
@@ -890,7 +919,7 @@ def main():
             return 1
         bases = sorted({key[0] for key in grouped if "setup" not in key[0]})
         print(
-            f"::notice::no throughput-bearing xray-core reference in {args.cells}; "
+            f"::notice::no throughput-bearing reference in {args.cells}; "
             f"leg attribution skipped for "
             f"{len(bases)} scenario base(s): {', '.join(bases)}"
         )

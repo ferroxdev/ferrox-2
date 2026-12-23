@@ -1391,11 +1391,11 @@ fn tls_curves(tls: Option<&Json>, shaped: bool) -> Result<std::sync::Arc<[u16]>,
 }
 
 /// The TLS group id an xray curve name stands for, lowercased as `ParseCurveName` compares them.
-fn curve_id(name: &str) -> Option<u16> {
+pub(crate) fn curve_id(name: &str) -> Option<u16> {
     Some(match name.to_ascii_lowercase().as_str() {
-        "curvep256" => 0x0017,
-        "curvep384" => 0x0018,
-        "curvep521" => 0x0019,
+        "curvep256" | "p256" => 0x0017,
+        "curvep384" | "p384" => 0x0018,
+        "curvep521" | "p521" => 0x0019,
         "x25519" => 0x001d,
         "x25519mlkem768" => 0x11ec,
         "secp256r1mlkem768" => 0x11eb,

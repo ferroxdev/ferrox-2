@@ -808,7 +808,9 @@ fn run_client(
                 packets,
                 flows,
                 0,
+                wg_stack::TUNNEL_FRAGMENT,
                 stack_routes,
+                None,
                 None,
                 None,
             );

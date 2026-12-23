@@ -1533,6 +1533,10 @@ openconnect ops-retired-instructions UNBLESSED scripts/count-ops.sh
 openconnect syscalls-per-connect UNBLESSED scripts/count-ops.sh
 openconnect payload-copies-per-data-record UNBLESSED scripts/count-ops.sh
 openconnect nanoseconds-per-data-record UNBLESSED .github/workflows/bench.yml
+sstp ops-retired-instructions UNBLESSED scripts/count-ops.sh
+sstp syscalls-per-connect UNBLESSED scripts/count-ops.sh
+sstp payload-copies-per-data-record UNBLESSED scripts/count-ops.sh
+sstp nanoseconds-per-data-record UNBLESSED .github/workflows/bench.yml
 dnstt ops-retired-instructions UNBLESSED scripts/count-ops.sh
 dnstt syscalls-per-connect UNBLESSED scripts/count-ops.sh
 dnstt payload-copies-per-record UNBLESSED no copy checker yet

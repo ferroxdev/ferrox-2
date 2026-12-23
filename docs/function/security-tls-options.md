@@ -73,6 +73,6 @@ No matrix cell isolates these fields: the bench cells time a relay after the han
 
 <!-- scope:begin -->
 - paths: -
-- symbols: inbound_tls_identity, tls_identity_from_settings, tls_curves, tls_version, outbound_tls, curve_list, client_versions, server_versions, outbound_tls_reads_the_client_version_bounds, inbound_tls_identity_reads_the_version_bounds_and_suites
+- symbols: inbound_tls_identity, tls_identity_from_settings, tls_curves, curve_id, tls_version, outbound_tls, curve_list, client_versions, server_versions, outbound_tls_reads_the_client_version_bounds, inbound_tls_identity_reads_the_version_bounds_and_suites
 - go: ./transport/internet/tls/...
 <!-- scope:end -->
