@@ -58,14 +58,7 @@ impl From<crate::tls::TlsError> for Failure {
 #[must_use]
 pub fn authority(host: &str, port: u16) -> String {
     let bracketed = host.contains(':');
-    let port_len = match port {
-        0..=9 => 1,
-        10..=99 => 2,
-        100..=999 => 3,
-        1000..=9999 => 4,
-        _ => 5,
-    };
-    let mut out = String::with_capacity(host.len() + usize::from(bracketed) * 2 + 1 + port_len);
+    let mut out = String::with_capacity(host.len() + 2 + 1 + 5);
     if bracketed {
         out.push('[');
         out.push_str(host);
