@@ -93,6 +93,7 @@ mod replay;
 mod reverse;
 mod router;
 mod router_script;
+mod shadowquic;
 mod shadowsocks;
 mod shadowsocks2022;
 mod shadowtls;

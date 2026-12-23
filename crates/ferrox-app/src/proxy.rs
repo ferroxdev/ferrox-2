@@ -670,6 +670,7 @@ fn serve_root(label: &str, root: &Json, seed: Option<&crate::xray_pb::Seed>, tes
                             | "shadowsocks"
                             | "hysteria"
                             | "tuic"
+                            | "shadowquic"
                             | "anytls"
                             | "shadowtls"
                             | "snell"
@@ -1232,6 +1233,21 @@ fn serve_inbounds_counted(
                             label,
                             tier2_plan.clone(),
                         ) {
+                            inbounds += 1;
+                        }
+                    }
+                    "shadowquic" => {
+                        if crate::shadowquic::serve_inbound(
+                            address,
+                            inbound,
+                            label,
+                            freedom,
+                            handler_stop.clone(),
+                            tier2_plan.clone(),
+                        ) {
+                            if let Some(stop) = &handler_stop {
+                                handler_stops.push((Arc::clone(stop), address.clone()));
+                            }
                             inbounds += 1;
                         }
                     }
@@ -1891,7 +1907,7 @@ fn serve_inbounds_counted(
                     portal_inbound(protocol),
                     matches!(
                         canonical_protocol(protocol),
-                        "vless" | "naive" | "hysteria" | "tuic" | "anytls" | "snell"
+                        "vless" | "naive" | "hysteria" | "tuic" | "shadowquic" | "anytls" | "snell"
                     ),
                     block_ok_inbound(protocol),
                 );
@@ -2007,7 +2023,9 @@ fn inbound_sockets(inbound: &Json, protocol: &str) -> (bool, bool) {
         "socks" | "http" | "mixed" | "anytls" | "shadowtls" | "snell" | "hc" | "blackhole"
         | "redirect" | "sstp" => (true, false),
         "naive" => crate::naive::inbound_sockets(inbound),
-        "hysteria" | "tuic" | "wireguard" | "soar" | "dnstt" | "slipstream" => (false, true),
+        "hysteria" | "tuic" | "shadowquic" | "wireguard" | "soar" | "dnstt" | "slipstream" => {
+            (false, true)
+        }
         "masque" => {
             let security = inbound
                 .get("streamSettings")
@@ -2233,13 +2251,14 @@ fn refuse_inbound(protocol: &str, label: &str, inbound: &Json) {
 }
 
 /// Served inbounds; the `tun` device inbound opens a native interface and relays TCP flows.
-const SERVED_INBOUNDS: [&str; 26] = [
+const SERVED_INBOUNDS: [&str; 27] = [
     "vless",
     "trojan",
     "vmess",
     "shadowsocks",
     "hysteria",
     "tuic",
+    "shadowquic",
     "anytls",
     "shadowtls",
     "snell",
@@ -3519,6 +3538,7 @@ fn udp_lane_supported(out: &Outbound) -> bool {
         Outbound::Vmess(_)
         | Outbound::Hysteria(_)
         | Outbound::Tuic(_)
+        | Outbound::ShadowQuic(_)
         | Outbound::Foxy(_)
         | Outbound::WireGuard(_)
         | Outbound::OpenVpn(_)
@@ -4728,6 +4748,7 @@ pub(crate) enum Outbound {
     Tuic(Arc<crate::tuic::TuicOut>),
     AnyTls(Arc<crate::anytls::AnyTlsOut>),
     ShadowTls(Arc<crate::shadowtls::ShadowTlsOut>),
+    ShadowQuic(Arc<crate::shadowquic::ShadowOut>),
     Snell(Arc<crate::snell::SnellOut>),
     Ssh(Arc<crate::ssh::SshOut>),
     Naive(Arc<crate::naive::NaiveOut>),
@@ -4799,6 +4820,7 @@ impl Outbound {
             Self::Tuic(tuic) => tuic.edge(),
             Self::AnyTls(anytls) => anytls.edge(),
             Self::ShadowTls(shadowtls) => shadowtls.edge(),
+            Self::ShadowQuic(shadowquic) => shadowquic.edge(),
             Self::Snell(snell) => snell.edge(),
             Self::Ssh(ssh) => ssh.edge(),
             Self::Naive(naive) => naive.edge(),
@@ -6923,6 +6945,7 @@ fn chain_hop_can_dial_through(out: &Outbound) -> bool {
         | Outbound::Slipstream(_)
         | Outbound::Hysteria(_)
         | Outbound::Tuic(_)
+        | Outbound::ShadowQuic(_)
         | Outbound::Naive(_)
         | Outbound::Foxy(_)
         | Outbound::Veepn(_)
@@ -7072,7 +7095,7 @@ fn route_shared_with_api(
                 portal: portal_inbound(protocol),
                 redirects: matches!(
                     canonical_protocol(protocol),
-                    "vless" | "naive" | "hysteria" | "tuic" | "anytls" | "snell"
+                    "vless" | "naive" | "hysteria" | "tuic" | "shadowquic" | "anytls" | "snell"
                 ),
                 block_ok: block_ok_inbound(protocol),
             })
@@ -7489,12 +7512,11 @@ fn server_networks(inbound: &Json) -> Option<Vec<crate::router::Network>> {
             }
             (!networks.is_empty()).then_some(networks)
         }
-        "vless" | "trojan" | "vmess" | "hysteria" | "tuic" | "naive" | "anytls" | "snell" => {
-            Some(vec![
-                crate::router::Network::Tcp,
-                crate::router::Network::Udp,
-            ])
-        }
+        "vless" | "trojan" | "vmess" | "hysteria" | "tuic" | "shadowquic" | "naive" | "anytls"
+        | "snell" => Some(vec![
+            crate::router::Network::Tcp,
+            crate::router::Network::Udp,
+        ]),
         "shadowtls" => Some(vec![crate::router::Network::Tcp]),
         _ => None,
     }
@@ -7511,7 +7533,7 @@ fn prove_server_route(shared: &RouteShared, inbound: &Json, label: &str) {
     let portal = portal_inbound(protocol);
     let redirects = matches!(
         canonical_protocol(protocol),
-        "vless" | "naive" | "hysteria" | "tuic" | "anytls" | "snell"
+        "vless" | "naive" | "hysteria" | "tuic" | "shadowquic" | "anytls" | "snell"
     );
     let routing = shared
         .routing
@@ -7884,7 +7906,7 @@ fn portal_inbound(protocol: &str) -> bool {
 fn block_ok_inbound(protocol: &str) -> bool {
     matches!(
         canonical_protocol(protocol),
-        "naive" | "tuic" | "anytls" | "hysteria"
+        "naive" | "tuic" | "shadowquic" | "anytls" | "hysteria"
     )
 }
 
@@ -19533,6 +19555,34 @@ pub(crate) fn relay_quic_stream(
             cancel.close();
         }
         drop(cancel);
+        if let Some(finish) = finish {
+            finish();
+        }
+    });
+}
+
+/// Relay one carrier stream of any protocol against a TCP flow; the stream carries its own FIN
+/// through [`HalfShut`], and the completion hook releases the protocol's session state.
+pub(crate) fn relay_shadow_stream<S>(
+    client: &Connection,
+    stream: S,
+    finish: Option<Box<dyn FnOnce() + Send>>,
+) where
+    S: Read + LaneWrite + Duplicate + HalfShut + Send + 'static,
+{
+    let Some(upstream) = client.try_clone().ok() else {
+        drop(stream);
+        if let Some(finish) = finish {
+            finish();
+        }
+        return;
+    };
+    let stall = Some(crate::budgets::relay_stall());
+    let _ = client.set_write_timeout(stall);
+    let _ = upstream.set_write_timeout(stall);
+    let close: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+    let flow = relay_lanes_handoff(Half::socket(upstream), Half::socket(stream), &close);
+    flow.then(move || {
         if let Some(finish) = finish {
             finish();
         }
@@ -39003,6 +39053,7 @@ fn dial_socks_outbound(
             }
         }
         Outbound::Tuic(tuic) => tuic.dial(client, target),
+        Outbound::ShadowQuic(shadowquic) => shadowquic.dial(client, target),
         Outbound::AnyTls(anytls) => anytls.dial(client, target),
         Outbound::ShadowTls(shadowtls) => shadowtls.dial(client, target),
         Outbound::Snell(snell) => snell.dial(client, target),
@@ -41151,6 +41202,9 @@ fn serve_udp_lane_with(
             }
         }
         Outbound::Tuic(tuic) => tuic.serve_udp(relay, associate, peer, stop),
+        Outbound::ShadowQuic(shadowquic) => {
+            shadowquic.serve_udp(relay, associate, peer, stop);
+        }
         Outbound::Snell(snell) => snell.serve_udp(relay, associate, peer, stop),
         Outbound::Foxy(foxy) => match foxy.carrier {
             // One tunnel for all destinations: later ones ride the first one opened.
@@ -53917,6 +53971,9 @@ fn find_outbound_with(root: &Json, test: bool) -> Result<Option<Outbound>, Strin
     }
     if let Some(tuic) = crate::tuic::outbound(root)? {
         return Ok(Some(Outbound::Tuic(Arc::new(tuic))));
+    }
+    if let Some(shadowquic) = crate::shadowquic::outbound(root)? {
+        return Ok(Some(Outbound::ShadowQuic(Arc::new(shadowquic))));
     }
     if let Some(anytls) = crate::anytls::outbound(root)? {
         return Ok(Some(Outbound::AnyTls(Arc::new(anytls))));

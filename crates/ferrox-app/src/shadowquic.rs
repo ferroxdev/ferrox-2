@@ -1,0 +1,3340 @@
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use brutal_core::{BrutalConfigCore, BrutalCore};
+use bytes::{Bytes, BytesMut};
+use ferrox_core::shadowquic as wire;
+use ferrox_core::shadowquic::{Address, SocksAddr};
+use quinn_proto_jls::congestion::{
+    BbrConfig, Controller, ControllerFactory, CubicConfig, NewRenoConfig,
+};
+use quinn_proto_jls::crypto::HmacKey;
+use quinn_proto_jls::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+use quinn_proto_jls::rustls::client::danger::{
+    HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+};
+use quinn_proto_jls::rustls::crypto::ring::default_provider;
+use quinn_proto_jls::rustls::jls::{JlsClientConfig, JlsServerConfig, JlsUser};
+use quinn_proto_jls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use quinn_proto_jls::rustls::{DigitallySignedStruct, Error as TlsError, SignatureScheme};
+use quinn_proto_jls::{
+    ClientConfig, Connection as QuicConnection, ConnectionError, ConnectionHandle, DatagramEvent,
+    Dir, Endpoint, EndpointConfig, Event, IdleTimeout, MtuDiscoveryConfig, ReadError,
+    ReadableError, RttEstimator, ServerConfig, StreamEvent, StreamId, TransportConfig, VarInt,
+    WriteError,
+};
+use ring::hmac;
+
+use crate::conn::Connection;
+use crate::json::Json;
+use crate::proxy::{self, Destination, Duplicate, HalfShut, LaneWrite, Push, Settle};
+
+const POLL: Duration = Duration::from_millis(20);
+const IO_WAIT: Duration = Duration::from_millis(20);
+const UDP_IDLE: Duration = Duration::from_secs(60);
+const FORWARD_IDLE: Duration = Duration::from_secs(120);
+const MAX_UDP_FRAME: usize = 65535;
+const MAX_STREAMS: u32 = 1000;
+
+type Shared = Arc<std::sync::atomic::AtomicBool>;
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct ResetKey(hmac::Key);
+
+impl HmacKey for ResetKey {
+    fn sign(&self, data: &[u8], out: &mut [u8]) {
+        let tag = hmac::sign(&self.0, data);
+        let bytes = tag.as_ref();
+        let n = out.len().min(bytes.len());
+        out[..n].copy_from_slice(&bytes[..n]);
+    }
+
+    fn signature_len(&self) -> usize {
+        32
+    }
+
+    fn verify(
+        &self,
+        data: &[u8],
+        signature: &[u8],
+    ) -> Result<(), quinn_proto_jls::crypto::CryptoError> {
+        hmac::verify(&self.0, data, signature).map_err(|_| quinn_proto_jls::crypto::CryptoError)
+    }
+}
+
+fn reset_key() -> Arc<dyn HmacKey> {
+    let mut bytes = [0u8; 32];
+    let rng = ring::rand::SystemRandom::new();
+    let _ = ring::rand::SecureRandom::fill(&rng, &mut bytes);
+    Arc::new(ResetKey(hmac::Key::new(hmac::HMAC_SHA256, &bytes)))
+}
+
+#[derive(Debug)]
+struct JlsVerifier;
+
+impl ServerCertVerifier for JlsVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &quinn_proto_jls::rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: quinn_proto_jls::rustls::pki_types::UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct BrutalParams {
+    bandwidth: u64,
+    min_window: u64,
+    cwnd_gain: f64,
+    min_ack_rate: f64,
+    min_sample_count: u64,
+    ack_compensate: bool,
+}
+
+impl Default for BrutalParams {
+    fn default() -> Self {
+        Self {
+            bandwidth: 10_000_000,
+            min_window: 16 * 1024,
+            cwnd_gain: 1.10,
+            min_ack_rate: 0.8,
+            min_sample_count: 50,
+            ack_compensate: false,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct BrutalAdapter {
+    inner: BrutalCore,
+}
+
+struct BrutalFactory {
+    config: BrutalConfigCore,
+}
+
+impl ControllerFactory for BrutalFactory {
+    fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
+        Box::new(BrutalAdapter {
+            inner: BrutalCore::new(self.config.clone(), now, current_mtu),
+        })
+    }
+}
+
+impl Controller for BrutalAdapter {
+    fn initial_window(&self) -> u64 {
+        self.inner.initial_window()
+    }
+
+    fn window(&self) -> u64 {
+        self.inner.window_cached()
+    }
+
+    fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
+        let _ = (now, last_packet_number);
+        self.inner.on_sent(bytes);
+    }
+
+    fn on_ack(
+        &mut self,
+        _now: Instant,
+        _sent: Instant,
+        bytes: u64,
+        _app_limited: bool,
+        rtt: &RttEstimator,
+    ) {
+        self.inner.on_ack_bytes(bytes, rtt.get());
+    }
+
+    fn on_end_acks(
+        &mut self,
+        now: Instant,
+        _in_flight: u64,
+        _app_limited: bool,
+        _largest_packet_num_acked: Option<u64>,
+    ) {
+        self.inner.on_end_acks(now);
+    }
+
+    fn on_congestion_event(
+        &mut self,
+        _now: Instant,
+        _sent: Instant,
+        _is_persistent_congestion: bool,
+        _is_ecn: bool,
+        lost_bytes: u64,
+    ) {
+        self.inner.on_loss_bytes(lost_bytes);
+    }
+
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(self.clone())
+    }
+
+    fn on_mtu_update(&mut self, new_mtu: u16) {
+        self.inner.on_mtu_update(new_mtu);
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+        self
+    }
+}
+
+const MODE_CUBIC: u8 = 0;
+const MODE_NEWRENO: u8 = 1;
+const MODE_BBR: u8 = 2;
+const MODE_BRUTAL: u8 = 3;
+
+fn controller_mode(cc: &str, brutal: bool) -> u8 {
+    if brutal || cc == "brutal" {
+        return MODE_BRUTAL;
+    }
+    match cc {
+        "cubic" => MODE_CUBIC,
+        "new_reno" | "new-reno" | "reno" => MODE_NEWRENO,
+        _ => MODE_BBR,
+    }
+}
+
+struct SwitchState {
+    mode: AtomicU8,
+    bandwidth: AtomicU64,
+}
+
+impl SwitchState {
+    fn new(mode: u8, bandwidth: u64) -> Self {
+        Self {
+            mode: AtomicU8::new(mode),
+            bandwidth: AtomicU64::new(bandwidth),
+        }
+    }
+}
+
+fn build_controller(
+    mode: u8,
+    bandwidth: u64,
+    cwnd: u32,
+    now: Instant,
+    mtu: u16,
+) -> Box<dyn Controller> {
+    match mode {
+        MODE_BRUTAL => {
+            let params = BrutalParams {
+                bandwidth: if bandwidth == 0 {
+                    10_000_000
+                } else {
+                    bandwidth
+                },
+                ..Default::default()
+            };
+            let config = BrutalConfigCore::new(
+                params.bandwidth,
+                params.min_window,
+                params.cwnd_gain,
+                params.min_ack_rate,
+                params.min_sample_count,
+                params.ack_compensate,
+            );
+            Arc::new(BrutalFactory { config }).build(now, mtu)
+        }
+        MODE_CUBIC => Arc::new(CubicConfig::default()).build(now, mtu),
+        MODE_NEWRENO => Arc::new(NewRenoConfig::default()).build(now, mtu),
+        _ => {
+            let mut config = BbrConfig::default();
+            if cwnd > 0 {
+                let _ = config.initial_window(u64::from(cwnd) * u64::from(mtu));
+            }
+            Arc::new(config).build(now, mtu)
+        }
+    }
+}
+
+struct SwitchFactory {
+    state: Arc<SwitchState>,
+    cwnd: u32,
+}
+
+impl ControllerFactory for SwitchFactory {
+    fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
+        let mode = self.state.mode.load(Ordering::Acquire);
+        let bandwidth = self.state.bandwidth.load(Ordering::Acquire);
+        Box::new(Switchable {
+            inner: build_controller(mode, bandwidth, self.cwnd, now, current_mtu),
+            state: Arc::clone(&self.state),
+            mode,
+            bandwidth,
+            mtu: current_mtu,
+            cwnd: self.cwnd,
+        })
+    }
+}
+
+struct Switchable {
+    inner: Box<dyn Controller>,
+    state: Arc<SwitchState>,
+    mode: u8,
+    bandwidth: u64,
+    mtu: u16,
+    cwnd: u32,
+}
+
+impl Switchable {
+    fn sync(&mut self, now: Instant) {
+        let desired = self.state.mode.load(Ordering::Acquire);
+        let bandwidth = self.state.bandwidth.load(Ordering::Acquire);
+        if desired != self.mode || bandwidth != self.bandwidth {
+            self.inner = build_controller(desired, bandwidth, self.cwnd, now, self.mtu);
+            self.mode = desired;
+            self.bandwidth = bandwidth;
+        }
+    }
+}
+
+impl Controller for Switchable {
+    fn initial_window(&self) -> u64 {
+        self.inner.initial_window()
+    }
+
+    fn window(&self) -> u64 {
+        self.inner.window()
+    }
+
+    fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
+        self.sync(now);
+        self.inner.on_sent(now, bytes, last_packet_number);
+    }
+
+    fn on_ack(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        app_limited: bool,
+        rtt: &RttEstimator,
+    ) {
+        self.sync(now);
+        self.inner.on_ack(now, sent, bytes, app_limited, rtt);
+    }
+
+    fn on_end_acks(
+        &mut self,
+        now: Instant,
+        in_flight: u64,
+        app_limited: bool,
+        largest_packet_num_acked: Option<u64>,
+    ) {
+        self.sync(now);
+        self.inner
+            .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
+    }
+
+    fn on_congestion_event(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        is_persistent_congestion: bool,
+        is_ecn: bool,
+        lost_bytes: u64,
+    ) {
+        self.sync(now);
+        self.inner
+            .on_congestion_event(now, sent, is_persistent_congestion, is_ecn, lost_bytes);
+    }
+
+    fn on_spurious_congestion_event(&mut self) {
+        self.sync(Instant::now());
+        self.inner.on_spurious_congestion_event();
+    }
+
+    fn on_mtu_update(&mut self, new_mtu: u16) {
+        self.mtu = new_mtu;
+        self.sync(Instant::now());
+        self.inner.on_mtu_update(new_mtu);
+    }
+
+    fn metrics(&self) -> quinn_proto_jls::congestion::ControllerMetrics {
+        self.inner.metrics()
+    }
+
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(Self {
+            inner: self.inner.clone_box(),
+            state: Arc::clone(&self.state),
+            mode: self.mode,
+            bandwidth: self.bandwidth,
+            mtu: self.mtu,
+            cwnd: self.cwnd,
+        })
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+        self
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+fn transport_config(
+    zero_rtt: bool,
+    cc: &str,
+    brutal: Option<&BrutalParams>,
+    over_stream: bool,
+    max_bidi: u32,
+    max_uni: u32,
+    initial_mtu: u16,
+    min_mtu: u16,
+    mtu_discovery: bool,
+    keep_alive: Duration,
+    stream_window: Option<u64>,
+    conn_window: Option<u64>,
+    send_window: Option<u64>,
+    datagram: bool,
+    max_datagram_frame_size: Option<u64>,
+    max_idle: Option<Duration>,
+    cwnd: u32,
+    switch: Option<Arc<SwitchState>>,
+) -> Arc<TransportConfig> {
+    let mut t = TransportConfig::default();
+    t.max_concurrent_bidi_streams(VarInt::from_u32(max_bidi));
+    t.max_concurrent_uni_streams(VarInt::from_u32(max_uni));
+    t.initial_mtu(initial_mtu);
+    t.min_mtu(min_mtu);
+    t.enable_segmentation_offload(false);
+    t.mtu_discovery_config(mtu_discovery.then(MtuDiscoveryConfig::default));
+    if !keep_alive.is_zero() {
+        t.keep_alive_interval(Some(keep_alive));
+    }
+    if let Some(win) = stream_window {
+        t.stream_receive_window(VarInt::from_u64(win).unwrap_or(VarInt::MAX));
+    }
+    if let Some(win) = conn_window {
+        t.receive_window(VarInt::from_u64(win).unwrap_or(VarInt::MAX));
+    }
+    if let Some(win) = send_window {
+        t.send_window(win);
+    }
+    if let Some(idle) = max_idle
+        && let Ok(timeout) = IdleTimeout::try_from(idle)
+    {
+        t.max_idle_timeout(Some(timeout));
+    }
+    if datagram || over_stream {
+        t.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
+        t.datagram_send_buffer_size(4 * 1024 * 1024);
+    } else {
+        let _ = zero_rtt;
+    }
+    if let Some(size) = max_datagram_frame_size {
+        let capped = usize::try_from(size)
+            .unwrap_or(usize::MAX)
+            .min(u16::MAX as usize);
+        t.datagram_receive_buffer_size(Some(capped.max(4 * 1024 * 1024)));
+    }
+    if let Some(state) = switch {
+        t.congestion_controller_factory(Arc::new(SwitchFactory { state, cwnd }));
+    } else if let Some(b) = brutal {
+        let config = BrutalConfigCore::new(
+            b.bandwidth,
+            b.min_window,
+            b.cwnd_gain,
+            b.min_ack_rate,
+            b.min_sample_count,
+            b.ack_compensate,
+        );
+        t.congestion_controller_factory(Arc::new(BrutalFactory { config }));
+    } else {
+        match cc {
+            "cubic" => {
+                t.congestion_controller_factory(Arc::new(CubicConfig::default()));
+            }
+            "new_reno" | "new-reno" | "reno" => {
+                t.congestion_controller_factory(Arc::new(NewRenoConfig::default()));
+            }
+            _ => {
+                let mut config = BbrConfig::default();
+                if cwnd > 0 {
+                    let _ = config.initial_window(u64::from(cwnd) * u64::from(initial_mtu));
+                }
+                t.congestion_controller_factory(Arc::new(config));
+            }
+        }
+    }
+    Arc::new(t)
+}
+
+fn jls_client_config(
+    username: &str,
+    password: &str,
+    server_name: &str,
+    alpn: &[Vec<u8>],
+    zero_rtt: bool,
+    transport: Arc<TransportConfig>,
+) -> Result<ClientConfig, String> {
+    let provider = Arc::new(default_provider());
+    let mut tls = quinn_proto_jls::rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&quinn_proto_jls::rustls::version::TLS13])
+        .map_err(|e| format!("shadowquic client tls: {e}"))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(JlsVerifier))
+        .with_no_client_auth();
+    tls.alpn_protocols = alpn.to_vec();
+    tls.enable_early_data = zero_rtt;
+    tls.jls_config = JlsClientConfig {
+        enable: true,
+        user: JlsUser::new(password, username),
+    };
+    let crypto =
+        QuicClientConfig::try_from(tls).map_err(|e| format!("shadowquic client crypto: {e}"))?;
+    let mut config = ClientConfig::new(Arc::new(crypto));
+    config.transport_config(transport);
+    let _ = server_name;
+    Ok(config)
+}
+
+fn jls_server_config(
+    users: &[(String, String)],
+    server_name: Option<&str>,
+    jls_upstream: Option<&str>,
+    jls_rate_limit: Option<u64>,
+    alpn: &[Vec<u8>],
+    zero_rtt: bool,
+    transport: Arc<TransportConfig>,
+) -> Result<ServerConfig, String> {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
+        .map_err(|e| format!("shadowquic cert: {e}"))?;
+    let cert_der = CertificateDer::from(cert.cert);
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
+    let provider = Arc::new(default_provider());
+    let mut tls = quinn_proto_jls::rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&quinn_proto_jls::rustls::version::TLS13])
+        .map_err(|e| format!("shadowquic server tls: {e}"))?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key)
+        .map_err(|e| format!("shadowquic server cert: {e}"))?;
+    tls.alpn_protocols = alpn.to_vec();
+    tls.max_early_data_size = if zero_rtt { u32::MAX } else { 0 };
+    tls.send_half_rtt_data = zero_rtt;
+    let mut jls = JlsServerConfig {
+        enable: true,
+        rate_limit: u64::MAX,
+        ..JlsServerConfig::default()
+    };
+    for (user, password) in users {
+        jls = jls.add_user(password.clone(), user.clone());
+    }
+    if let Some(addr) = jls_upstream {
+        jls = jls.with_upstream_addr(addr.to_owned());
+    }
+    if let Some(limit) = jls_rate_limit {
+        jls = jls.with_rate_limit(limit);
+    }
+    if let Some(name) = server_name {
+        jls = jls.with_server_name(name.to_owned());
+    }
+    tls.jls_config = Arc::new(jls);
+    let crypto =
+        QuicServerConfig::try_from(tls).map_err(|e| format!("shadowquic server crypto: {e}"))?;
+    let mut config = ServerConfig::with_crypto(Arc::new(crypto));
+    config.transport_config(transport);
+    Ok(config)
+}
+
+#[derive(Clone)]
+enum UdpSink {
+    Client {
+        sink: Arc<ClientSink>,
+        destination: SocketAddr,
+    },
+    Server {
+        socket: Arc<UdpSocket>,
+        dest: SocketAddr,
+    },
+}
+
+struct ClientSink {
+    reply: UdpSocket,
+    source: OnceLock<SocketAddr>,
+}
+
+enum Inbox {
+    Opened(StreamId),
+    Datagram(Vec<u8>),
+}
+
+#[derive(Clone)]
+enum Dispatch {
+    Client,
+    Server(Arc<ServerCtx>),
+}
+
+struct ServerCtx {
+    freedom: bool,
+    plan: Option<Arc<proxy::RoutePlan>>,
+    stop: Option<Shared>,
+    up_bps: u64,
+    down_bps: u64,
+    ignore_client_bandwidth: bool,
+}
+
+struct ConnShared {
+    endpoint: Arc<Mutex<Endpoint>>,
+    handle: ConnectionHandle,
+    conn: Mutex<QuicConnection>,
+    sock: Arc<UdpSocket>,
+    stop: Option<Shared>,
+    wait_mutex: Mutex<()>,
+    cv: Condvar,
+    inbox_cv: Condvar,
+    inbox: Mutex<Vec<Inbox>>,
+    connected: AtomicBool,
+    closed: AtomicBool,
+    error: Mutex<Option<String>>,
+    udp: Mutex<HashMap<u16, UdpSink>>,
+    next_id: AtomicU16,
+}
+
+impl ConnShared {
+    fn new(
+        endpoint: Arc<Mutex<Endpoint>>,
+        handle: ConnectionHandle,
+        conn: QuicConnection,
+        sock: Arc<UdpSocket>,
+        stop: Option<Shared>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            endpoint,
+            handle,
+            conn: Mutex::new(conn),
+            sock,
+            stop,
+            wait_mutex: Mutex::new(()),
+            cv: Condvar::new(),
+            inbox_cv: Condvar::new(),
+            inbox: Mutex::new(Vec::new()),
+            connected: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            error: Mutex::new(None),
+            udp: Mutex::new(HashMap::new()),
+            next_id: AtomicU16::new(1),
+        })
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+            || self
+                .stop
+                .as_ref()
+                .is_some_and(|s| s.load(Ordering::Relaxed))
+    }
+
+    fn with_conn<R>(&self, f: impl FnOnce(&mut QuicConnection) -> R) -> R {
+        let mut ep = lock(&self.endpoint);
+        let mut conn = lock(&self.conn);
+        let result = f(&mut conn);
+        flush_locked(self, &mut ep, &mut conn);
+        result
+    }
+
+    fn wait_io(&self, limit: Duration) {
+        let guard = lock(&self.wait_mutex);
+        let _ = self.cv.wait_timeout(guard, limit);
+    }
+
+    fn wait_connected(&self, deadline: Instant) -> Result<(), String> {
+        loop {
+            if self.connected.load(Ordering::Acquire) {
+                if let Some(err) = lock(&self.error).clone() {
+                    return Err(err);
+                }
+                return Ok(());
+            }
+            if self.is_closed() {
+                return Err(lock(&self.error)
+                    .clone()
+                    .unwrap_or_else(|| "shadowquic connection closed".to_owned()));
+            }
+            if Instant::now() >= deadline {
+                return Err("shadowquic handshake timed out".to_owned());
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            self.wait_io(left.min(Duration::from_millis(10)));
+        }
+    }
+
+    fn take_inbox(&self, deadline: Instant) -> Vec<Inbox> {
+        let mut guard = lock(&self.inbox);
+        while guard.is_empty() {
+            if self.is_closed() || Instant::now() >= deadline {
+                break;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            let (next, _) = self
+                .inbox_cv
+                .wait_timeout(guard, left.min(Duration::from_millis(50)))
+                .unwrap_or_else(PoisonError::into_inner);
+            guard = next;
+        }
+        std::mem::take(&mut *guard)
+    }
+
+    fn push_inbox(&self, item: Inbox) {
+        lock(&self.inbox).push(item);
+        self.inbox_cv.notify_all();
+    }
+
+    fn send_datagram(&self, data: Vec<u8>) -> bool {
+        self.with_conn(|conn| {
+            if conn.is_closed() {
+                return false;
+            }
+            conn.datagrams().send(Bytes::from(data), false).is_ok()
+        })
+    }
+}
+
+fn open_stream_on(shared: &Arc<ConnShared>, dir: Dir, deadline: Instant) -> Option<ShadowStream> {
+    loop {
+        let opened = shared.with_conn(|conn| {
+            if conn.is_closed() {
+                return None;
+            }
+            conn.streams().open(dir)
+        });
+        if let Some(id) = opened {
+            return Some(ShadowStream::new(Arc::clone(shared), id));
+        }
+        if shared.is_closed() || Instant::now() >= deadline {
+            return None;
+        }
+        shared.wait_io(Duration::from_millis(5));
+    }
+}
+
+fn flush_locked(shared: &ConnShared, ep: &mut Endpoint, conn: &mut QuicConnection) {
+    let now = Instant::now();
+    let mut delivered = false;
+    loop {
+        if let Some(event) = conn.poll_endpoint_events() {
+            if let Some(event) = ep.handle_event(shared.handle, event) {
+                conn.handle_event(event);
+            }
+            continue;
+        }
+        if conn.poll_timeout().is_some_and(|at| at <= now) {
+            conn.handle_timeout(now);
+        }
+        let mut any = false;
+        while let Some(event) = conn.poll() {
+            any = true;
+            delivered |= handle_conn_event(shared, conn, event, now);
+        }
+        if any {
+            continue;
+        }
+        break;
+    }
+    let mut out = Vec::new();
+    loop {
+        out.clear();
+        let Some(tx) = conn.poll_transmit(now, 1, &mut out) else {
+            break;
+        };
+        let _ = shared.sock.send_to(&out[..tx.size], tx.destination);
+    }
+    shared.cv.notify_all();
+    if delivered {
+        shared.inbox_cv.notify_all();
+    }
+}
+
+fn handle_conn_event(
+    shared: &ConnShared,
+    conn: &mut QuicConnection,
+    event: Event,
+    now: Instant,
+) -> bool {
+    match event {
+        Event::Connected => {
+            if conn.crypto_session().is_jls() != Some(true) {
+                *lock(&shared.error) = Some("shadowquic jls authentication failed".to_owned());
+                shared.closed.store(true, Ordering::Release);
+                conn.close(now, VarInt::from_u32(0), Bytes::new());
+                return false;
+            }
+            shared.connected.store(true, Ordering::Release);
+            false
+        }
+        Event::ConnectionLost { reason } => {
+            *lock(&shared.error) = Some(reason.to_string());
+            shared.closed.store(true, Ordering::Release);
+            true
+        }
+        Event::Stream(StreamEvent::Opened { dir }) => {
+            let mut pushed = false;
+            while let Some(id) = conn.streams().accept(dir) {
+                shared.push_inbox(Inbox::Opened(id));
+                pushed = true;
+            }
+            pushed
+        }
+        Event::DatagramReceived => {
+            let mut pushed = false;
+            while let Some(data) = conn.datagrams().recv() {
+                shared.push_inbox(Inbox::Datagram(data.to_vec()));
+                pushed = true;
+            }
+            pushed
+        }
+        _ => false,
+    }
+}
+
+struct Lane {
+    shared: Arc<ConnShared>,
+    stop: Shared,
+    driver: Option<JoinHandle<()>>,
+    dispatcher: Option<JoinHandle<()>>,
+}
+
+impl Drop for Lane {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(driver) = self.driver.take() {
+            let _ = driver.join();
+        }
+        if let Some(dispatcher) = self.dispatcher.take() {
+            let _ = dispatcher.join();
+        }
+    }
+}
+
+impl Lane {
+    fn connect(cfg: &ShadowOut, addr: SocketAddr, sock: UdpSocket) -> Result<Arc<Self>, String> {
+        let use_switch = cfg.send_bps > 0 || cfg.receive_bps > 0;
+        let switch = Arc::new(SwitchState::new(
+            controller_mode(&cfg.cc, false),
+            cfg.brutal.as_ref().map_or(0, |params| params.bandwidth),
+        ));
+        let transport = transport_config(
+            cfg.zero_rtt,
+            &cfg.cc,
+            cfg.brutal.as_ref(),
+            cfg.over_stream,
+            cfg.max_streams,
+            cfg.max_streams,
+            cfg.initial_mtu,
+            cfg.min_mtu,
+            cfg.mtu_discovery,
+            cfg.keep_alive,
+            cfg.stream_window,
+            cfg.conn_window,
+            cfg.send_window,
+            true,
+            Some(cfg.max_datagram_frame_size),
+            None,
+            cfg.cwnd,
+            use_switch.then(|| Arc::clone(&switch)),
+        );
+        let crypto = jls_client_config(
+            &cfg.username,
+            &cfg.password,
+            &cfg.server_name,
+            &cfg.alpn,
+            cfg.zero_rtt,
+            transport,
+        )?;
+        let endpoint_config = Arc::new(EndpointConfig::new(reset_key()));
+        let mut endpoint = Endpoint::new(endpoint_config, None, false);
+        let (handle, conn) = endpoint
+            .connect(
+                Instant::now(),
+                crypto,
+                addr,
+                if cfg.server_name.is_empty() {
+                    cfg.address.as_str()
+                } else {
+                    cfg.server_name.as_str()
+                },
+            )
+            .map_err(|e| format!("shadowquic connect: {e}"))?;
+        let sock = Arc::new(sock);
+        let endpoint = Arc::new(Mutex::new(endpoint));
+        let shared = ConnShared::new(endpoint, handle, conn, Arc::clone(&sock), None);
+        let stop = Arc::new(AtomicBool::new(false));
+        let driver = {
+            let shared = Arc::clone(&shared);
+            let sock = Arc::clone(&sock);
+            let stop = Arc::clone(&stop);
+            thread::Builder::new()
+                .name("ferrox-shadowquic-drive".to_owned())
+                .spawn(move || drive_client(&shared, &sock, &stop))
+                .map_err(|e| format!("shadowquic driver: {e}"))?
+        };
+        let dispatcher = {
+            let shared = Arc::clone(&shared);
+            let dispatch_stop = Arc::clone(&stop);
+            match thread::Builder::new()
+                .name("ferrox-shadowquic-dispatch".to_owned())
+                .spawn(move || dispatch_loop(&shared, &Dispatch::Client, &dispatch_stop))
+            {
+                Ok(handle) => handle,
+                Err(error) => {
+                    stop.store(true, Ordering::Release);
+                    let _ = driver.join();
+                    return Err(format!("shadowquic dispatcher: {error}"));
+                }
+            }
+        };
+        {
+            let mut ep = lock(&shared.endpoint);
+            let mut conn = lock(&shared.conn);
+            flush_locked(&shared, &mut ep, &mut conn);
+        }
+        if let Err(err) = shared.wait_connected(Instant::now() + crate::budgets::handshake()) {
+            stop.store(true, Ordering::Release);
+            let _ = driver.join();
+            let _ = dispatcher.join();
+            return Err(err);
+        }
+        if use_switch {
+            let shared = Arc::clone(&shared);
+            let send_bps = cfg.send_bps;
+            let receive_bps = cfg.receive_bps;
+            let _ = thread::Builder::new()
+                .name("ferrox-shadowquic-brutal".to_owned())
+                .spawn(move || negotiate_brutal_client(&shared, &switch, send_bps, receive_bps));
+        }
+        Ok(Arc::new(Self {
+            shared,
+            stop,
+            driver: Some(driver),
+            dispatcher: Some(dispatcher),
+        }))
+    }
+}
+
+fn drive_client(shared: &Arc<ConnShared>, sock: &Arc<UdpSocket>, stop: &Shared) {
+    let _ = sock.set_read_timeout(Some(POLL));
+    let mut buf = vec![0u8; 65535];
+    while !stop.load(Ordering::Acquire) && !shared.is_closed() {
+        {
+            let mut ep = lock(&shared.endpoint);
+            let mut conn = lock(&shared.conn);
+            flush_locked(shared, &mut ep, &mut conn);
+        }
+        match sock.recv_from(&mut buf) {
+            Ok((n, from)) => {
+                let data = BytesMut::from(&buf[..n]);
+                let mut out = Vec::new();
+                let event = {
+                    let mut ep = lock(&shared.endpoint);
+                    ep.handle(Instant::now(), from, None, None, data, &mut out)
+                };
+                if let Some(event) = event {
+                    feed_event(shared, event, &mut out, None);
+                }
+                {
+                    let mut ep = lock(&shared.endpoint);
+                    let mut conn = lock(&shared.conn);
+                    flush_locked(shared, &mut ep, &mut conn);
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => break,
+        }
+    }
+    shared.closed.store(true, Ordering::Release);
+    shared.cv.notify_all();
+    shared.inbox_cv.notify_all();
+}
+
+fn feed_event(
+    shared: &Arc<ConnShared>,
+    event: DatagramEvent,
+    out: &mut [u8],
+    server: Option<&Arc<Mutex<Endpoint>>>,
+) {
+    match event {
+        DatagramEvent::ConnectionEvent(handle, ev) if handle == shared.handle => {
+            shared.with_conn(|conn| conn.handle_event(ev));
+        }
+        DatagramEvent::Response(tx) => {
+            if tx.size > 0 && tx.size <= out.len() {
+                let _ = shared.sock.send_to(&out[..tx.size], tx.destination);
+            }
+        }
+        _ => {
+            let _ = server;
+        }
+    }
+}
+
+fn dispatch_loop(shared: &Arc<ConnShared>, role: &Dispatch, stop: &Shared) {
+    loop {
+        if stop.load(Ordering::Acquire) || shared.is_closed() {
+            break;
+        }
+        let items = shared.take_inbox(Instant::now() + Duration::from_millis(100));
+        for item in items {
+            match item {
+                Inbox::Opened(id) => match role {
+                    Dispatch::Client => {
+                        if id.dir() == Dir::Uni {
+                            spawn_unidirectional(Arc::clone(shared), id, stop);
+                        } else {
+                            let stream = ShadowStream::new(Arc::clone(shared), id);
+                            stream.reset(VarInt::from_u32(1));
+                        }
+                    }
+                    Dispatch::Server(ctx) => {
+                        if id.dir() == Dir::Bi {
+                            spawn_server_bidi(Arc::clone(shared), id, Arc::clone(ctx));
+                        } else {
+                            spawn_unidirectional(Arc::clone(shared), id, stop);
+                        }
+                    }
+                },
+                Inbox::Datagram(data) => deliver_datagram(shared, &data),
+            }
+        }
+    }
+    shared.closed.store(true, Ordering::Release);
+    shared.cv.notify_all();
+}
+
+fn spawn_unidirectional(shared: Arc<ConnShared>, id: StreamId, stop: &Shared) {
+    let stop = Arc::clone(stop);
+    let _ = thread::Builder::new()
+        .name("ferrox-shadowquic-uni".to_owned())
+        .spawn(move || read_uni_frames(&shared, id, &stop));
+}
+
+fn read_uni_frames(shared: &Arc<ConnShared>, id: StreamId, stop: &Shared) {
+    let stream = ShadowStream::new(Arc::clone(shared), id);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut head = [0u8; 2];
+    if read_exact_shadow(&stream, &mut head, deadline).is_err() {
+        stream.stop(VarInt::from_u32(0));
+        return;
+    }
+    let peer_id = u16::from_be_bytes(head);
+    let mut len_buf = [0u8; 2];
+    while !stop.load(Ordering::Relaxed) && !shared.is_closed() {
+        if read_exact_shadow(
+            &stream,
+            &mut len_buf,
+            Instant::now() + Duration::from_secs(120),
+        )
+        .is_err()
+        {
+            break;
+        }
+        let len = usize::from(u16::from_be_bytes(len_buf));
+        if len > MAX_UDP_FRAME {
+            break;
+        }
+        let mut payload = vec![0u8; len];
+        if read_exact_shadow(
+            &stream,
+            &mut payload,
+            Instant::now() + Duration::from_secs(120),
+        )
+        .is_err()
+        {
+            break;
+        }
+        deliver_udp_id(shared, peer_id, &payload);
+    }
+    stream.stop(VarInt::from_u32(0));
+}
+
+fn spawn_server_bidi(shared: Arc<ConnShared>, id: StreamId, ctx: Arc<ServerCtx>) {
+    let _ = thread::Builder::new()
+        .name("ferrox-shadowquic-bidi".to_owned())
+        .spawn(move || handle_server_bidi(&shared, id, &ctx));
+}
+
+fn handle_server_bidi(shared: &Arc<ConnShared>, id: StreamId, ctx: &Arc<ServerCtx>) {
+    let stream = Arc::new(ShadowStream::new(Arc::clone(shared), id));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut tag = [0u8; 1];
+    if read_exact_shadow(&stream, &mut tag, deadline).is_err() {
+        stream.reset(VarInt::from_u32(1));
+        return;
+    }
+    match tag[0] {
+        wire::REQ_CONNECT => serve_connect(stream, ctx),
+        wire::REQ_ASSOCIATE_DATAGRAM | wire::REQ_ASSOCIATE_STREAM => {
+            let Some(addr) = read_socks_addr(&stream, deadline) else {
+                stream.reset(VarInt::from_u32(1));
+                return;
+            };
+            let _ = addr;
+            serve_server_udp(shared, &stream, tag[0] == wire::REQ_ASSOCIATE_STREAM, ctx);
+        }
+        wire::REQ_EXTENSION => handle_extension(shared, &stream, ctx, deadline),
+        _ => {
+            stream.reset(VarInt::from_u32(1));
+        }
+    }
+}
+
+fn serve_connect(stream: Arc<ShadowStream>, ctx: &ServerCtx) {
+    let Some(addr) = read_socks_addr(&stream, Instant::now() + Duration::from_secs(10)) else {
+        stream.reset(VarInt::from_u32(1));
+        return;
+    };
+    if !ctx.freedom {
+        stream.reset(VarInt::from_u32(1));
+        return;
+    }
+    let asked = destination_of(&addr);
+    if ctx
+        .plan
+        .as_ref()
+        .is_some_and(|plan| plan.tier2_blocked(&asked, crate::router::Network::Tcp))
+    {
+        stream.reset(VarInt::from_u32(1));
+        return;
+    }
+    let Some(target) = proxy::direct_destination(&asked)
+        .filter(|address| !proxy::direct_blocked(crate::router::Network::Tcp, *address))
+    else {
+        stream.reset(VarInt::from_u32(1));
+        return;
+    };
+    crate::tun_route::bind_dial(target.ip());
+    let Some(upstream) = proxy::dial_or_report(&target) else {
+        stream.reset(VarInt::from_u32(1));
+        return;
+    };
+    crate::proxy::relay_shadow_stream(&upstream, ShadowStreamHandle(stream), None);
+}
+
+struct ShadowStreamHandle(Arc<ShadowStream>);
+
+impl Read for ShadowStreamHandle {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl Write for ShadowStreamHandle {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl LaneWrite for ShadowStreamHandle {
+    fn push(&mut self, data: &[u8]) -> Push {
+        self.0.push(data)
+    }
+
+    fn wait_room(&mut self, turn: Duration) {
+        thread::sleep(turn.min(POLL));
+    }
+}
+
+impl Duplicate for ShadowStreamHandle {
+    fn duplicate(&self) -> Option<Self> {
+        Some(Self(Arc::clone(&self.0)))
+    }
+}
+
+impl HalfShut for ShadowStreamHandle {
+    fn spill(&self) {
+        self.0.finish();
+    }
+}
+
+fn deliver_datagram(shared: &Arc<ConnShared>, data: &[u8]) {
+    if data.len() < 2 {
+        return;
+    }
+    let id = u16::from_be_bytes([data[0], data[1]]);
+    deliver_udp_id(shared, id, &data[2..]);
+}
+
+fn deliver_udp_id(shared: &ConnShared, id: u16, payload: &[u8]) {
+    let sink = lock(&shared.udp).get(&id).cloned();
+    let Some(sink) = sink else {
+        return;
+    };
+    match sink {
+        UdpSink::Client { sink, destination } => {
+            let Some(source) = sink.source.get().copied() else {
+                return;
+            };
+            let mut out = Vec::with_capacity(payload.len() + 22);
+            let frame = proxy::socks_udp_frame(&mut out, &destination, payload);
+            let _ = sink.reply.send_to(frame, source);
+        }
+        UdpSink::Server { socket, dest } => {
+            let _ = socket.send_to(payload, dest);
+        }
+    }
+}
+
+struct AssocSender {
+    shared: Arc<ConnShared>,
+    control: Arc<ShadowStream>,
+    ids: Mutex<HashMap<Vec<u8>, u16>>,
+    uni: Mutex<HashMap<u16, Arc<ShadowStream>>>,
+    send_lock: Mutex<()>,
+    over_stream: bool,
+    last: AtomicU64,
+}
+
+impl AssocSender {
+    fn new(shared: Arc<ConnShared>, control: Arc<ShadowStream>, over_stream: bool) -> Self {
+        Self {
+            shared,
+            control,
+            ids: Mutex::new(HashMap::new()),
+            uni: Mutex::new(HashMap::new()),
+            send_lock: Mutex::new(()),
+            over_stream,
+            last: AtomicU64::new(now_secs()),
+        }
+    }
+
+    fn id_for(&self, addr: &SocksAddr) -> Option<(u16, bool)> {
+        let mut key = Vec::new();
+        addr.encode(&mut key).ok()?;
+        let mut ids = lock(&self.ids);
+        if let Some(id) = ids.get(&key) {
+            return Some((*id, false));
+        }
+        let mut id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
+        if id == 0 {
+            id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
+        }
+        ids.insert(key, id);
+        Some((id, true))
+    }
+
+    fn send(&self, addr: &SocksAddr, payload: &[u8]) -> bool {
+        let _guard = lock(&self.send_lock);
+        self.last.store(now_secs(), Ordering::Relaxed);
+        let Some((id, fresh)) = self.id_for(addr) else {
+            return false;
+        };
+        if fresh {
+            let mut control_frame = Vec::with_capacity(64);
+            if wire::encode_udp_control(addr, id, &mut control_frame).is_err() {
+                return false;
+            }
+            if self.control.write_all_shadow(&control_frame).is_err() {
+                return false;
+            }
+        }
+        if self.over_stream {
+            let stream = self.uni_stream(id);
+            let Some(stream) = stream else {
+                return false;
+            };
+            let len = u16::try_from(payload.len()).unwrap_or(u16::MAX);
+            let payload = &payload[..usize::from(len)];
+            let mut frame = Vec::with_capacity(2 + payload.len());
+            frame.extend_from_slice(&len.to_be_bytes());
+            frame.extend_from_slice(payload);
+            if stream.write_all_shadow(&frame).is_err() {
+                return false;
+            }
+        } else {
+            let mut dgram = Vec::with_capacity(payload.len() + 2);
+            dgram.extend_from_slice(&id.to_be_bytes());
+            dgram.extend_from_slice(payload);
+            if !self.shared.send_datagram(dgram) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn uni_stream(&self, id: u16) -> Option<Arc<ShadowStream>> {
+        {
+            let map = lock(&self.uni);
+            if let Some(stream) = map.get(&id) {
+                return Some(Arc::clone(stream));
+            }
+        }
+        let stream = Arc::new(open_stream_on(
+            &self.shared,
+            Dir::Uni,
+            Instant::now() + Duration::from_secs(10),
+        )?);
+        if stream.write_all_shadow(&id.to_be_bytes()).is_err() {
+            stream.reset(VarInt::from_u32(1));
+            return None;
+        }
+        lock(&self.uni).insert(id, Arc::clone(&stream));
+        Some(stream)
+    }
+
+    fn close_streams(&self) {
+        let streams: Vec<_> = {
+            let mut uni = lock(&self.uni);
+            uni.drain().map(|(_, stream)| stream).collect()
+        };
+        for stream in streams {
+            stream.reset(VarInt::from_u32(0));
+        }
+    }
+}
+
+fn destination_of(addr: &SocksAddr) -> Destination {
+    match &addr.address {
+        Address::V4(ip) => Destination::Address(SocketAddr::new(IpAddr::from(*ip), addr.port)),
+        Address::V6(ip) => Destination::Address(SocketAddr::new(IpAddr::from(*ip), addr.port)),
+        Address::Domain(host) => match std::str::from_utf8(host) {
+            Ok(name) => Destination::Name(name.to_owned(), addr.port),
+            Err(_) => Destination::Name(String::new(), addr.port),
+        },
+    }
+}
+
+fn socks_addr_of(addr: &Destination) -> SocksAddr {
+    match addr {
+        Destination::Address(SocketAddr::V4(v4)) => SocksAddr {
+            address: Address::V4(v4.ip().octets()),
+            port: v4.port(),
+        },
+        Destination::Address(SocketAddr::V6(v6)) => SocksAddr {
+            address: Address::V6(v6.ip().octets()),
+            port: v6.port(),
+        },
+        Destination::Name(host, port) => SocksAddr {
+            address: Address::Domain(host.as_bytes().to_vec()),
+            port: *port,
+        },
+    }
+}
+
+fn read_socks_addr(stream: &Arc<ShadowStream>, deadline: Instant) -> Option<SocksAddr> {
+    let mut kind = [0u8; 1];
+    read_exact_shadow(stream, &mut kind, deadline).ok()?;
+    let addr = match kind[0] {
+        1 => {
+            let mut ip = [0u8; 4];
+            read_exact_shadow(stream, &mut ip, deadline).ok()?;
+            Address::V4(ip)
+        }
+        4 => {
+            let mut ip = [0u8; 16];
+            read_exact_shadow(stream, &mut ip, deadline).ok()?;
+            Address::V6(ip)
+        }
+        3 => {
+            let mut len = [0u8; 1];
+            read_exact_shadow(stream, &mut len, deadline).ok()?;
+            let mut host = vec![0u8; usize::from(len[0])];
+            read_exact_shadow(stream, &mut host, deadline).ok()?;
+            Address::Domain(host)
+        }
+        _ => return None,
+    };
+    let mut port = [0u8; 2];
+    read_exact_shadow(stream, &mut port, deadline).ok()?;
+    Some(SocksAddr {
+        address: addr,
+        port: u16::from_be_bytes(port),
+    })
+}
+
+fn parse_control(buf: &[u8]) -> Result<Option<(SocksAddr, u16, usize)>, ()> {
+    match wire::decode_udp_control(buf) {
+        Ok(Some(decoded)) => {
+            let (addr, id) = decoded.value;
+            Ok(Some((addr, id, decoded.used)))
+        }
+        Ok(None) => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+fn negotiate_brutal_client(
+    shared: &Arc<ConnShared>,
+    state: &Arc<SwitchState>,
+    send_bps: u64,
+    receive_bps: u64,
+) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let Some(stream) = open_stream_on(shared, Dir::Bi, deadline) else {
+        return;
+    };
+    let stream = Arc::new(stream);
+    let mut request = Vec::with_capacity(21);
+    wire::encode_brutal_negotiation_request(receive_bps, &mut request);
+    if stream.write_all_shadow(&request).is_err() {
+        return;
+    }
+    let mut head = [0u8; 4];
+    if read_exact_shadow(&stream, &mut head, deadline).is_err() {
+        return;
+    }
+    let Some(len) = wire::brutal_negotiation_frame_len(head) else {
+        return;
+    };
+    let mut payload = [0u8; 64];
+    let Some(payload) = payload.get_mut(..len) else {
+        return;
+    };
+    if read_exact_shadow(&stream, payload, deadline).is_err() {
+        return;
+    }
+    let mut rx_bytes = [0u8; 8];
+    rx_bytes.copy_from_slice(&payload[..8]);
+    let rx = u64::from_be_bytes(rx_bytes);
+    let rx_auto = head[1] & wire::BRUTAL_NEGOTIATION_RX_AUTO != 0;
+    let mut actual_tx = rx;
+    if actual_tx == 0 || actual_tx > send_bps {
+        actual_tx = send_bps;
+    }
+    if !rx_auto && actual_tx > 0 {
+        state.bandwidth.store(actual_tx, Ordering::Release);
+        state.mode.store(MODE_BRUTAL, Ordering::Release);
+    } else {
+        state.mode.store(MODE_BBR, Ordering::Release);
+    }
+    stream.finish();
+}
+
+fn brutal_reply(head: [u8; 4]) -> Option<usize> {
+    wire::brutal_negotiation_frame_len(head)
+}
+
+fn brutal_negotiation_response(
+    _up_bps: u64,
+    down_bps: u64,
+    ignore_client_bandwidth: bool,
+    client_rx: u64,
+) -> Option<[u8; 12]> {
+    if down_bps > 0 && ignore_client_bandwidth && client_rx == 0 {
+        return None;
+    }
+    if !(down_bps == 0 && ignore_client_bandwidth) && client_rx > 0 {
+        return Some(wire::brutal_negotiation_response(down_bps, false));
+    }
+    Some(wire::brutal_negotiation_response(down_bps, true))
+}
+
+fn extension_conn_stats_response(
+    lost_packets: u64,
+    sent_packets: u64,
+    rtt_ms: f64,
+    current_mtu: u16,
+) -> [u8; 31] {
+    let mut out = [0u8; 31];
+    out[0] = wire::EXTENSION_RESULT_OK;
+    out[1..5].copy_from_slice(&26u32.to_be_bytes());
+    out[5..13].copy_from_slice(&lost_packets.to_be_bytes());
+    out[13..21].copy_from_slice(&sent_packets.to_be_bytes());
+    out[21..29].copy_from_slice(&rtt_ms.to_bits().to_be_bytes());
+    out[29..31].copy_from_slice(&current_mtu.to_be_bytes());
+    out
+}
+
+fn handle_extension(
+    shared: &Arc<ConnShared>,
+    stream: &Arc<ShadowStream>,
+    ctx: &ServerCtx,
+    deadline: Instant,
+) {
+    let mut opcode = [0u8; 8];
+    if read_exact_shadow(stream, &mut opcode, deadline).is_err() {
+        stream.reset(VarInt::from_u32(1));
+        return;
+    }
+    match u64::from_be_bytes(opcode) {
+        wire::EXTENSION_BRUTAL => {
+            let mut head = [0u8; 4];
+            if read_exact_shadow(stream, &mut head, deadline).is_err() {
+                stream.reset(VarInt::from_u32(1));
+                return;
+            }
+            let Some(len) = brutal_reply(head) else {
+                stream.reset(VarInt::from_u32(1));
+                return;
+            };
+            let mut payload = [0u8; 64];
+            let Some(payload) = payload.get_mut(..len) else {
+                stream.reset(VarInt::from_u32(1));
+                return;
+            };
+            if read_exact_shadow(stream, payload, deadline).is_err() {
+                stream.reset(VarInt::from_u32(1));
+                return;
+            }
+            let mut rx_bytes = [0u8; 8];
+            rx_bytes.copy_from_slice(&payload[..8]);
+            let client_rx = u64::from_be_bytes(rx_bytes);
+            let Some(reply) = brutal_negotiation_response(
+                ctx.up_bps,
+                ctx.down_bps,
+                ctx.ignore_client_bandwidth,
+                client_rx,
+            ) else {
+                stream.reset(VarInt::from_u32(1));
+                return;
+            };
+            let _ = stream.write_all_shadow(&reply);
+            stream.finish();
+        }
+        wire::EXTENSION_CONN => {
+            let mut subcommand = [0u8; 1];
+            if read_exact_shadow(stream, &mut subcommand, deadline).is_err() {
+                stream.reset(VarInt::from_u32(1));
+                return;
+            }
+            if subcommand[0] != 0 {
+                let _ = stream.write_all_shadow(&[
+                    wire::EXTENSION_RESULT_ERR,
+                    wire::EXTENSION_ERR_NOT_AVAILABLE,
+                ]);
+                stream.finish();
+                return;
+            }
+            let (lost, sent, rtt_ms, mtu) = shared.with_conn(|conn| {
+                let stats = conn.stats();
+                (
+                    stats.path.lost_packets,
+                    stats.path.sent_packets,
+                    stats.path.rtt.as_secs_f64() * 1000.0,
+                    stats.path.current_mtu,
+                )
+            });
+            let reply = extension_conn_stats_response(lost, sent, rtt_ms, mtu);
+            let _ = stream.write_all_shadow(&reply);
+            stream.finish();
+        }
+        wire::EXTENSION_USER => {
+            let mut subcommand = [0u8; 1];
+            if read_exact_shadow(stream, &mut subcommand, deadline).is_err() {
+                stream.reset(VarInt::from_u32(1));
+                return;
+            }
+            let _ = stream.write_all_shadow(&[
+                wire::EXTENSION_RESULT_ERR,
+                wire::EXTENSION_ERR_NOT_AVAILABLE,
+            ]);
+            stream.finish();
+        }
+        _ => {
+            let _ = stream.write_all_shadow(&[
+                wire::EXTENSION_RESULT_ERR,
+                wire::EXTENSION_ERR_NOT_AVAILABLE,
+            ]);
+            stream.finish();
+        }
+    }
+}
+
+fn serve_server_udp(
+    shared: &Arc<ConnShared>,
+    control: &Arc<ShadowStream>,
+    over_stream: bool,
+    ctx: &Arc<ServerCtx>,
+) {
+    if !ctx.freedom {
+        control.reset(VarInt::from_u32(1));
+        return;
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let sender = Arc::new(AssocSender::new(
+        Arc::clone(shared),
+        Arc::clone(control),
+        over_stream,
+    ));
+    let mut registered = Vec::<u16>::new();
+    let mut sockets = Vec::<Arc<UdpSocket>>::new();
+    let mut pending = Vec::new();
+    loop {
+        if stop.load(Ordering::Relaxed)
+            || shared.is_closed()
+            || ctx.stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed))
+            || now_secs().saturating_sub(sender.last.load(Ordering::Relaxed)) >= UDP_IDLE.as_secs()
+        {
+            break;
+        }
+        let mut read_buf = [0u8; 2048];
+        match control.read(&mut read_buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                sender.last.store(now_secs(), Ordering::Relaxed);
+                pending.extend_from_slice(&read_buf[..n]);
+                loop {
+                    match parse_control(&pending) {
+                        Ok(Some((addr, id, used))) => {
+                            pending.drain(..used);
+                            let dest = destination_of(&addr);
+                            if ctx.plan.as_ref().is_some_and(|plan| {
+                                plan.tier2_blocked(&dest, crate::router::Network::Udp)
+                            }) {
+                                continue;
+                            }
+                            let Some(target) = proxy::direct_destination(&dest).filter(|a| {
+                                !proxy::direct_blocked(crate::router::Network::Udp, *a)
+                            }) else {
+                                continue;
+                            };
+                            let _ = register_target(
+                                shared,
+                                &sender,
+                                &stop,
+                                id,
+                                target,
+                                &mut registered,
+                                &mut sockets,
+                            );
+                        }
+                        Ok(None) => break,
+                        Err(()) => {
+                            stop.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(_) => break,
+        }
+    }
+    stop.store(true, Ordering::Release);
+    let mut map = lock(&shared.udp);
+    for id in &registered {
+        map.remove(id);
+    }
+    for sock in sockets {
+        let _ = sock.set_read_timeout(Some(Duration::from_millis(1)));
+    }
+    sender.close_streams();
+    control.reset(VarInt::from_u32(0));
+    control.stop(VarInt::from_u32(0));
+}
+
+fn register_target(
+    shared: &Arc<ConnShared>,
+    sender: &Arc<AssocSender>,
+    stop: &Shared,
+    id: u16,
+    target: SocketAddr,
+    registered: &mut Vec<u16>,
+    sockets: &mut Vec<Arc<UdpSocket>>,
+) -> bool {
+    let Some(socket) = proxy::flow_udp_socket(target.is_ipv6()) else {
+        return false;
+    };
+    let _ = socket.set_read_timeout(Some(POLL));
+    let socket = Arc::new(socket);
+    {
+        let mut map = lock(&shared.udp);
+        if map.contains_key(&id) {
+            return false;
+        }
+        map.insert(
+            id,
+            UdpSink::Server {
+                socket: Arc::clone(&socket),
+                dest: target,
+            },
+        );
+    }
+    registered.push(id);
+    sockets.push(Arc::clone(&socket));
+    let sender = Arc::clone(sender);
+    let stop = Arc::clone(stop);
+    let shared = Arc::clone(shared);
+    let _ = thread::Builder::new()
+        .name("ferrox-shadowquic-udp".to_owned())
+        .spawn(move || {
+            let mut buf = vec![0u8; 65535];
+            while !stop.load(Ordering::Relaxed) && !shared.is_closed() {
+                match socket.recv_from(&mut buf) {
+                    Ok((n, from)) => {
+                        let addr = socks_addr_of(&Destination::Address(from));
+                        sender.send(&addr, &buf[..n]);
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+    true
+}
+
+struct ShadowStream {
+    conn: Arc<ConnShared>,
+    id: StreamId,
+}
+
+impl ShadowStream {
+    fn new(conn: Arc<ConnShared>, id: StreamId) -> Self {
+        Self { conn, id }
+    }
+
+    fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let relayed = crate::proxy::relay_step_owns_poll();
+        let deadline = Instant::now() + IO_WAIT;
+        loop {
+            match self.try_read(buf) {
+                Ok(Some(n)) => return Ok(n),
+                Ok(None) => return Ok(0),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if relayed || Instant::now() >= deadline || self.conn.is_closed() {
+                        return Err(error);
+                    }
+                    self.conn.wait_io(Duration::from_millis(2));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn try_read(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+        enum Outcome {
+            Read(usize),
+            Eof,
+            Blocked,
+            Reset,
+        }
+        let outcome = self.conn.with_conn(|conn| {
+            let mut recv = conn.recv_stream(self.id);
+            match recv.read(true) {
+                Ok(mut chunks) => {
+                    let mut filled = 0usize;
+                    let mut finished = false;
+                    let mut reset = false;
+                    while filled < buf.len() {
+                        match chunks.next(buf.len() - filled) {
+                            Ok(Some(chunk)) => {
+                                let take = chunk.bytes.len().min(buf.len() - filled);
+                                buf[filled..filled + take].copy_from_slice(&chunk.bytes[..take]);
+                                filled += take;
+                            }
+                            Ok(None) => {
+                                finished = true;
+                                break;
+                            }
+                            Err(ReadError::Blocked) => break,
+                            Err(ReadError::Reset(_)) => {
+                                reset = true;
+                                break;
+                            }
+                        }
+                    }
+                    let _ = chunks.finalize();
+                    if filled > 0 {
+                        Outcome::Read(filled)
+                    } else if reset {
+                        Outcome::Reset
+                    } else if finished {
+                        Outcome::Eof
+                    } else {
+                        Outcome::Blocked
+                    }
+                }
+                Err(ReadableError::ClosedStream) => Outcome::Eof,
+                Err(ReadableError::IllegalOrderedRead) => Outcome::Reset,
+            }
+        });
+        match outcome {
+            Outcome::Read(n) => Ok(Some(n)),
+            Outcome::Eof => Ok(None),
+            Outcome::Blocked => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+            Outcome::Reset => Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "shadowquic stream reset",
+            )),
+        }
+    }
+
+    fn try_write(&self, buf: &[u8]) -> Result<usize, WriteOutcome> {
+        enum Outcome {
+            Wrote(usize),
+            Blocked,
+            Closed,
+        }
+        let outcome = self.conn.with_conn(|conn| {
+            let mut send = conn.send_stream(self.id);
+            match send.write(buf) {
+                Ok(n) if n > 0 => Outcome::Wrote(n),
+                Ok(_) | Err(WriteError::Blocked) => Outcome::Blocked,
+                Err(_) => Outcome::Closed,
+            }
+        });
+        match outcome {
+            Outcome::Wrote(n) => Ok(n),
+            Outcome::Blocked => Err(WriteOutcome::Blocked),
+            Outcome::Closed => Err(WriteOutcome::Closed),
+        }
+    }
+
+    fn push(&self, data: &[u8]) -> Push {
+        if data.is_empty() {
+            return Push::Took(0);
+        }
+        match self.try_write(data) {
+            Ok(n) => Push::Took(n),
+            Err(WriteOutcome::Blocked) => Push::Parked,
+            Err(WriteOutcome::Closed) => Push::Lost,
+        }
+    }
+
+    fn write(&self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let deadline = Instant::now() + IO_WAIT;
+        loop {
+            match self.try_write(buf) {
+                Ok(n) => return Ok(n),
+                Err(WriteOutcome::Blocked) => {
+                    if Instant::now() >= deadline || self.conn.is_closed() {
+                        return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                    }
+                    self.conn.wait_io(Duration::from_millis(2));
+                }
+                Err(WriteOutcome::Closed) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "shadowquic stream closed",
+                    ));
+                }
+            }
+        }
+    }
+
+    fn write_all_shadow(&self, buf: &[u8]) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut at = 0usize;
+        while at < buf.len() {
+            match self.try_write(&buf[at..]) {
+                Ok(n) => at += n,
+                Err(WriteOutcome::Blocked) => {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::from(io::ErrorKind::TimedOut));
+                    }
+                    self.conn.wait_io(Duration::from_millis(2));
+                }
+                Err(WriteOutcome::Closed) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "shadowquic stream closed",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&self) {
+        self.conn.with_conn(|conn| {
+            let mut send = conn.send_stream(self.id);
+            let _ = send.finish();
+        });
+    }
+
+    fn reset(&self, code: VarInt) {
+        self.conn.with_conn(|conn| {
+            let mut send = conn.send_stream(self.id);
+            send.reset(code).ok();
+        });
+    }
+
+    fn stop(&self, code: VarInt) {
+        self.conn.with_conn(|conn| {
+            let mut recv = conn.recv_stream(self.id);
+            let _ = recv.stop(code);
+        });
+    }
+}
+
+enum WriteOutcome {
+    Blocked,
+    Closed,
+}
+
+impl Read for ShadowStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        ShadowStream::read(self, buf)
+    }
+}
+
+impl Write for ShadowStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        ShadowStream::write(self, buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl LaneWrite for ShadowStream {
+    fn push(&mut self, data: &[u8]) -> Push {
+        ShadowStream::push(self, data)
+    }
+
+    fn settle(&mut self) -> Settle {
+        Settle::Clear
+    }
+
+    fn wait_room(&mut self, turn: Duration) {
+        thread::sleep(turn.min(POLL));
+    }
+}
+
+impl Duplicate for ShadowStream {
+    fn duplicate(&self) -> Option<Self> {
+        Some(Self {
+            conn: Arc::clone(&self.conn),
+            id: self.id,
+        })
+    }
+}
+
+impl HalfShut for ShadowStream {
+    fn spill(&self) {
+        ShadowStream::finish(self);
+    }
+}
+
+fn read_exact_shadow(stream: &ShadowStream, buf: &mut [u8], deadline: Instant) -> io::Result<()> {
+    let mut at = 0usize;
+    while at < buf.len() {
+        match stream.try_read(&mut buf[at..]) {
+            Ok(Some(0)) => {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+            }
+            Ok(Some(n)) => at += n,
+            Ok(None) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline || stream.conn.is_closed() {
+                    return Err(io::Error::from(io::ErrorKind::TimedOut));
+                }
+                stream.conn.wait_io(Duration::from_millis(2));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) struct ShadowOut {
+    address: String,
+    port: u16,
+    server_name: String,
+    username: String,
+    password: String,
+    alpn: Vec<Vec<u8>>,
+    zero_rtt: bool,
+    over_stream: bool,
+    cc: String,
+    brutal: Option<BrutalParams>,
+    send_bps: u64,
+    receive_bps: u64,
+    cwnd: u32,
+    max_datagram_frame_size: u64,
+    initial_mtu: u16,
+    min_mtu: u16,
+    mtu_discovery: bool,
+    keep_alive: Duration,
+    stream_window: Option<u64>,
+    conn_window: Option<u64>,
+    send_window: Option<u64>,
+    max_streams: u32,
+    lane: Mutex<Option<Arc<Lane>>>,
+}
+
+impl std::fmt::Debug for ShadowOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShadowOut")
+            .field("address", &self.address)
+            .field("port", &self.port)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ShadowOut {
+    pub(crate) fn edge(&self) -> Option<SocketAddr> {
+        proxy::resolve_outbound(&self.address, self.port)
+    }
+
+    pub(crate) fn dial(&self, client: &Connection, target: &Destination) {
+        let addr = socks_addr_of(target);
+        let Ok(stream) = self.dial_stream(&addr) else {
+            return;
+        };
+        proxy::relay_shadow_stream(client, ShadowStreamHandle(Arc::new(stream)), None);
+    }
+
+    fn lane(&self) -> Result<Arc<Lane>, String> {
+        let mut guard = lock(&self.lane);
+        if let Some(lane) = guard.as_ref()
+            && !lane.shared.is_closed()
+            && !lane.stop.load(Ordering::Relaxed)
+        {
+            return Ok(Arc::clone(lane));
+        }
+        let addr = self.resolve()?;
+        let sock = quinn_udp_socket(&addr)?;
+        let lane = Lane::connect(self, addr, sock)?;
+        *guard = Some(Arc::clone(&lane));
+        Ok(lane)
+    }
+
+    fn resolve(&self) -> Result<SocketAddr, String> {
+        let options = proxy::dial_options();
+        if let Some(addr) =
+            proxy::resolve_outbound_with(options.as_deref(), &self.address, self.port)
+        {
+            return Ok(addr);
+        }
+        Err(format!(
+            "shadowquic: cannot resolve {}:{}",
+            self.address, self.port
+        ))
+    }
+
+    fn dial_stream(&self, addr: &SocksAddr) -> Result<ShadowStream, String> {
+        let lane = self.lane()?;
+        let stream = open_stream_on(
+            &lane.shared,
+            Dir::Bi,
+            Instant::now() + crate::budgets::handshake(),
+        )
+        .ok_or_else(|| "shadowquic: cannot open stream".to_owned())?;
+        let mut req = Vec::with_capacity(64);
+        wire::encode_request(wire::REQ_CONNECT, addr, &mut req)
+            .map_err(|e| format!("shadowquic request: {e:?}"))?;
+        if let Err(error) = stream.write_all_shadow(&req) {
+            stream.reset(VarInt::from_u32(1));
+            return Err(format!("shadowquic request: {error}"));
+        }
+        Ok(stream)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn serve_udp(
+        &self,
+        relay: &UdpSocket,
+        associate: Option<&Connection>,
+        peer: Option<IpAddr>,
+        cancel: Option<&AtomicBool>,
+    ) {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return;
+        }
+        let Ok(lane) = self.lane() else {
+            return;
+        };
+        if let Some(associate) = associate {
+            let _ = associate.set_read_timeout(Some(POLL));
+        }
+        let over_stream = self.over_stream;
+        let req_tag = if over_stream {
+            wire::REQ_ASSOCIATE_STREAM
+        } else {
+            wire::REQ_ASSOCIATE_DATAGRAM
+        };
+        let Some(control) = open_stream_on(
+            &lane.shared,
+            Dir::Bi,
+            Instant::now() + crate::budgets::handshake(),
+        ) else {
+            return;
+        };
+        let control = Arc::new(control);
+        let bind = SocksAddr {
+            address: Address::V4([0, 0, 0, 0]),
+            port: 0,
+        };
+        let mut req = Vec::new();
+        if wire::encode_request(req_tag, &bind, &mut req).is_err()
+            || control.write_all_shadow(&req).is_err()
+        {
+            return;
+        }
+        let Ok(reply) = relay.try_clone() else {
+            return;
+        };
+        let sink = Arc::new(ClientSink {
+            reply,
+            source: OnceLock::new(),
+        });
+        let sender = Arc::new(AssocSender::new(
+            Arc::clone(&lane.shared),
+            Arc::clone(&control),
+            over_stream,
+        ));
+        let assoc_stop = Arc::new(AtomicBool::new(false));
+        let map_ids = Arc::new(Mutex::new(Vec::<u16>::new()));
+        {
+            let shared = Arc::clone(&lane.shared);
+            let control = Arc::clone(&control);
+            let sink = Arc::clone(&sink);
+            let stop = Arc::clone(&assoc_stop);
+            let map_ids = Arc::clone(&map_ids);
+            let _ = thread::Builder::new()
+                .name("ferrox-shadowquic-ctrl".to_owned())
+                .spawn(move || {
+                    let mut pending = Vec::new();
+                    let mut read_buf = [0u8; 2048];
+                    while !stop.load(Ordering::Relaxed) && !shared.is_closed() {
+                        match control.read(&mut read_buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                pending.extend_from_slice(&read_buf[..n]);
+                                loop {
+                                    match parse_control(&pending) {
+                                        Ok(Some((addr, id, used))) => {
+                                            pending.drain(..used);
+                                            let dest = destination_of(&addr);
+                                            let Some(target) = proxy::direct_destination(&dest)
+                                                .filter(|a| {
+                                                    !proxy::direct_blocked(
+                                                        crate::router::Network::Udp,
+                                                        *a,
+                                                    )
+                                                })
+                                            else {
+                                                continue;
+                                            };
+                                            lock(&shared.udp).insert(
+                                                id,
+                                                UdpSink::Client {
+                                                    sink: Arc::clone(&sink),
+                                                    destination: target,
+                                                },
+                                            );
+                                            lock(&map_ids).push(id);
+                                        }
+                                        Ok(None) => break,
+                                        Err(()) => {
+                                            stop.store(true, Ordering::Release);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                            Err(_) => break,
+                        }
+                    }
+                    stop.store(true, Ordering::Release);
+                });
+        }
+        let mut buf = vec![0u8; 65535];
+        let _ = relay.set_read_timeout(Some(POLL));
+        let mut last = Instant::now();
+        while !assoc_stop.load(Ordering::Relaxed)
+            && !lane.shared.is_closed()
+            && cancel.is_none_or(|c| !c.load(Ordering::Relaxed))
+        {
+            if associate.is_some_and(proxy::peer_left) {
+                break;
+            }
+            match relay.recv_from(&mut buf) {
+                Ok((n, from)) => {
+                    if !proxy::source_ip_ok(peer, from) {
+                        continue;
+                    }
+                    if sink.source.get().is_none() {
+                        let _ = sink.source.set(from);
+                    }
+                    if sink.source.get().is_some_and(|pinned| pinned != &from) {
+                        continue;
+                    }
+                    let Some((dest, payload)) = proxy::parse_socks_udp_dest(&buf[..n]) else {
+                        continue;
+                    };
+                    let addr = socks_addr_of(&dest);
+                    sender.send(&addr, payload);
+                    last = Instant::now();
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => break,
+            }
+            if last.elapsed() > UDP_IDLE {
+                break;
+            }
+        }
+        assoc_stop.store(true, Ordering::Release);
+        let ids = std::mem::take(&mut *lock(&map_ids));
+        let mut map = lock(&lane.shared.udp);
+        for id in ids {
+            map.remove(&id);
+        }
+        sender.close_streams();
+        control.reset(VarInt::from_u32(0));
+        control.stop(VarInt::from_u32(0));
+    }
+}
+
+fn quinn_udp_socket(addr: &SocketAddr) -> Result<UdpSocket, String> {
+    let bind = if addr.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let sock = UdpSocket::bind(bind).map_err(|e| format!("shadowquic udp bind: {e}"))?;
+    sock.connect(addr)
+        .map_err(|e| format!("shadowquic udp connect: {e}"))?;
+    let _ = sock.set_read_timeout(Some(POLL));
+    Ok(sock)
+}
+
+fn number(value: Option<&Json>) -> Option<f64> {
+    match value {
+        Some(Json::Num(n)) => Some(*n),
+        _ => None,
+    }
+}
+
+fn bool_field(node: &Json, names: &[&str]) -> Option<bool> {
+    names
+        .iter()
+        .find_map(|name| node.get(name).and_then(Json::as_bool))
+}
+
+fn string_field<'a>(node: &'a Json, names: &[&str]) -> Option<&'a str> {
+    names
+        .iter()
+        .find_map(|name| node.get(name).and_then(Json::as_str))
+}
+
+fn parse_rate(node: &Json) -> Option<u64> {
+    let text = match node {
+        Json::Num(n) if *n >= 0.0 => {
+            return Some((*n as u64).saturating_mul(1_000_000) / 8);
+        }
+        Json::Str(text) => text.trim(),
+        _ => return None,
+    };
+    if text.is_empty() {
+        return Some(0);
+    }
+    if text.bytes().all(|b| b.is_ascii_digit()) {
+        let mbps: u64 = text.parse().ok()?;
+        return Some(mbps.saturating_mul(1_000_000) / 8);
+    }
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let body = compact.strip_suffix("ps")?;
+    let (number, bits) = match body.as_bytes().last().copied()? {
+        b'b' => (&body[..body.len() - 1], true),
+        b'B' => (&body[..body.len() - 1], false),
+        _ => return None,
+    };
+    let (digits, factor) = match number.as_bytes().last().copied() {
+        Some(b'K' | b'k') => (&number[..number.len() - 1], 1_000u64),
+        Some(b'M' | b'm') => (&number[..number.len() - 1], 1_000_000),
+        Some(b'G' | b'g') => (&number[..number.len() - 1], 1_000_000_000),
+        Some(b'T' | b't') => (&number[..number.len() - 1], 1_000_000_000_000),
+        _ => (number, 1),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let value: u64 = digits.parse().ok()?;
+    let mut rate = value.saturating_mul(factor);
+    if bits {
+        rate /= 8;
+    }
+    Some(rate)
+}
+
+fn rate_of(node: &Json) -> u64 {
+    parse_rate(node).unwrap_or(0)
+}
+
+fn brutal_of(cc: &str, node: Option<&Json>) -> Option<BrutalParams> {
+    if cc != "brutal" {
+        return None;
+    }
+    let Some(node) = node else {
+        return Some(BrutalParams::default());
+    };
+    let num = |names: &[&str]| names.iter().find_map(|name| number(node.get(name)));
+    Some(BrutalParams {
+        bandwidth: num(&["bandwidth"]).unwrap_or(10_000_000.0) as u64,
+        min_window: num(&["min_window", "min-window"]).unwrap_or(16.0 * 1024.0) as u64,
+        cwnd_gain: num(&["cwnd_gain", "cwnd-gain"]).unwrap_or(1.10),
+        min_ack_rate: num(&["min_ack_rate", "min-ack-rate"]).unwrap_or(0.8),
+        min_sample_count: num(&["min_sample_count", "min-sample-count"]).unwrap_or(50.0) as u64,
+        ack_compensate: ["ack_compensate", "ack-compensate"]
+            .iter()
+            .find_map(|name| node.get(name).and_then(Json::as_bool))
+            .unwrap_or(false),
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn outbound(root: &Json) -> Result<Option<ShadowOut>, String> {
+    let Some(first) = root
+        .get("outbounds")
+        .and_then(Json::as_arr)
+        .and_then(|list| list.first())
+    else {
+        return Ok(None);
+    };
+    let protocol = first.get("protocol").and_then(Json::as_str);
+    if !protocol.is_some_and(|p| p.eq_ignore_ascii_case("shadowquic")) {
+        return Ok(None);
+    }
+    let settings = first.get("settings").unwrap_or(first);
+    let server = settings
+        .get("servers")
+        .and_then(Json::as_arr)
+        .and_then(|list| list.first())
+        .unwrap_or(settings);
+    let field = |names: &[&str]| {
+        names.iter().find_map(|name| {
+            server
+                .get(name)
+                .or_else(|| settings.get(name))
+                .or_else(|| first.get(name))
+        })
+    };
+    let address = field(&["address", "server", "addr"])
+        .and_then(Json::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "shadowquic outbound has no server address".to_owned())?;
+    let port = field(&["port", "server_port", "serverPort"])
+        .and_then(Json::as_port)
+        .ok_or_else(|| "shadowquic outbound has no server port".to_owned())?;
+    let username = field(&["username", "user"])
+        .and_then(Json::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "shadowquic outbound has no username".to_owned())?;
+    let password = field(&["password", "pass"])
+        .and_then(Json::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "shadowquic outbound has no password".to_owned())?;
+    let server_name = field(&["server_name", "serverName", "sni"])
+        .and_then(Json::as_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(address);
+    let alpn = match field(&["alpn"]) {
+        Some(Json::Arr(items)) => items
+            .iter()
+            .filter_map(Json::as_str)
+            .map(|s| s.as_bytes().to_vec())
+            .collect::<Vec<_>>(),
+        Some(Json::Str(s)) => s
+            .split(',')
+            .filter(|part| !part.trim().is_empty())
+            .map(|part| part.trim().as_bytes().to_vec())
+            .collect(),
+        _ => vec![b"h3".to_vec()],
+    };
+    let alpn = if alpn.is_empty() {
+        vec![b"h3".to_vec()]
+    } else {
+        alpn
+    };
+    let zero_rtt = bool_field(settings, &["zero_rtt", "zeroRtt", "zero-rtt"])
+        .or_else(|| bool_field(server, &["zero_rtt", "zeroRtt", "zero-rtt"]))
+        .or_else(|| bool_field(first, &["zero_rtt", "zeroRtt", "zero-rtt"]))
+        .unwrap_or(true);
+    let over_stream = bool_field(
+        settings,
+        &[
+            "over_stream",
+            "overStream",
+            "over-stream",
+            "udp_over_stream",
+            "udpOverStream",
+            "udp-over-stream",
+        ],
+    )
+    .or_else(|| {
+        bool_field(
+            server,
+            &[
+                "over_stream",
+                "overStream",
+                "over-stream",
+                "udp_over_stream",
+                "udpOverStream",
+                "udp-over-stream",
+            ],
+        )
+    })
+    .or_else(|| bool_field(first, &["udp-over-stream"]))
+    .unwrap_or(false);
+    let cc = field(&[
+        "congestion_control",
+        "congestionControl",
+        "congestion-controller",
+    ])
+    .and_then(Json::as_str)
+    .unwrap_or("bbr")
+    .to_ascii_lowercase();
+    let brutal_node = field(&["brutal", "brutal_params", "brutalParams", "brutal-params"]);
+    let send_bps = field(&["up"]).map_or(0, rate_of);
+    let receive_bps = field(&["down"]).map_or(0, rate_of);
+    let negotiated = send_bps.max(receive_bps);
+    let mut brutal = brutal_of(&cc, brutal_node);
+    if brutal_node.is_none() && negotiated > 0 {
+        let mut params = brutal.unwrap_or_default();
+        params.bandwidth = negotiated;
+        brutal = Some(params);
+    }
+    let _ = field(&["quic_versions", "quicVersions", "quic-versions"]);
+    let _ = field(&["bbr_profile", "bbrProfile", "bbr-profile"]);
+    let cwnd = field(&["cwnd"])
+        .and_then(Json::as_u32)
+        .filter(|v| *v > 0)
+        .unwrap_or(32);
+    let max_datagram_frame_size = field(&[
+        "max_datagram_frame_size",
+        "maxDatagramFrameSize",
+        "max-datagram-frame-size",
+    ])
+    .and_then(Json::as_u32)
+    .filter(|v| *v > 0)
+    .map_or(1400, u64::from);
+    let initial_mtu = field(&["initial_mtu", "initialMtu", "initial-mtu"])
+        .and_then(Json::as_u32)
+        .and_then(|n| u16::try_from(n).ok())
+        .unwrap_or(1300);
+    let min_mtu = field(&["min_mtu", "minMtu", "min-mtu"])
+        .and_then(Json::as_u32)
+        .and_then(|n| u16::try_from(n).ok())
+        .unwrap_or(1290);
+    let mtu_discovery = field(&["mtu_discovery", "mtuDiscovery", "mtu-discovery"])
+        .and_then(Json::as_bool)
+        .or_else(|| {
+            field(&[
+                "disable_mtu_discovery",
+                "disableMtuDiscovery",
+                "disable-mtu-discovery",
+            ])
+            .and_then(Json::as_bool)
+            .map(|disabled| !disabled)
+        })
+        .unwrap_or(true);
+    let keep_alive = field(&[
+        "keep_alive_interval",
+        "keepAliveInterval",
+        "keep-alive-interval",
+    ])
+    .and_then(Json::as_u32)
+    .filter(|v| *v > 0)
+    .map_or(Duration::ZERO, |v| Duration::from_millis(u64::from(v)));
+    let stream_window = field(&[
+        "stream_receive_window",
+        "streamReceiveWindow",
+        "stream-receive-window",
+        "recv_window_conn",
+        "recvWindowConn",
+        "recv-window-conn",
+    ])
+    .and_then(Json::as_i64)
+    .filter(|v| *v > 0)
+    .map(|v| v as u64);
+    let conn_window = field(&[
+        "receive_window",
+        "receive-window",
+        "receiveWindow",
+        "recv_window",
+        "recvWindow",
+        "recv-window",
+    ])
+    .and_then(Json::as_i64)
+    .filter(|v| *v > 0)
+    .map(|v| v as u64);
+    let send_window = field(&["send_window", "send-window", "sendWindow"])
+        .and_then(Json::as_i64)
+        .filter(|v| *v > 0)
+        .map(|v| v as u64);
+    let max_streams = field(&[
+        "max_concurrent_bidi_streams",
+        "max_open_streams",
+        "max-open-streams",
+    ])
+    .and_then(Json::as_u32)
+    .filter(|v| *v > 0)
+    .unwrap_or(1024);
+    Ok(Some(ShadowOut {
+        address: address.to_owned(),
+        port,
+        server_name: server_name.to_owned(),
+        username: username.to_owned(),
+        password: password.to_owned(),
+        alpn,
+        zero_rtt,
+        over_stream,
+        cc,
+        brutal,
+        send_bps,
+        receive_bps,
+        cwnd,
+        max_datagram_frame_size,
+        initial_mtu,
+        min_mtu,
+        mtu_discovery,
+        keep_alive,
+        stream_window,
+        conn_window,
+        send_window,
+        max_streams,
+        lane: Mutex::new(None),
+    }))
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn serve_inbound(
+    address: &str,
+    inbound: &Json,
+    label: &str,
+    freedom: bool,
+    stop: Option<Arc<proxy::Stop>>,
+    plan: Option<Arc<proxy::RoutePlan>>,
+) -> bool {
+    let settings = inbound.get("settings").unwrap_or(inbound);
+    let sockaddr: SocketAddr = if let Ok(addr) = address.parse() {
+        addr
+    } else {
+        eprintln!("shadowquic inbound `{label}`: bad bind address `{address}`");
+        return false;
+    };
+    let users_node = settings
+        .get("users")
+        .or_else(|| inbound.get("users"))
+        .or_else(|| inbound.get("clients"));
+    let mut users = Vec::new();
+    if let Some(list) = users_node.and_then(Json::as_arr) {
+        for item in list {
+            let username = string_field(item, &["username", "user", "name", "id"]).unwrap_or("");
+            let password = string_field(item, &["password", "pass"]).unwrap_or("");
+            if !username.is_empty() && !password.is_empty() {
+                users.push((username.to_owned(), password.to_owned()));
+            }
+        }
+    }
+    if users.is_empty()
+        && let (Some(username), Some(password)) = (
+            string_field(settings, &["username", "user"]),
+            string_field(settings, &["password", "pass"]),
+        )
+    {
+        users.push((username.to_owned(), password.to_owned()));
+    }
+    if users.is_empty() {
+        eprintln!("shadowquic inbound `{label}`: no users configured");
+        return false;
+    }
+    let jls = inbound
+        .get("jls_upstream")
+        .or_else(|| inbound.get("jls-upstream"))
+        .or_else(|| inbound.get("jlsUpstream"))
+        .or_else(|| settings.get("jls_upstream"))
+        .or_else(|| settings.get("jls-upstream"))
+        .or_else(|| settings.get("jlsUpstream"));
+    let jls_addr = match jls {
+        Some(Json::Str(value)) => Some(value.clone()),
+        Some(node) => string_field(node, &["addr", "address"]).map(str::to_owned),
+        None => None,
+    };
+    let server_name = string_field(settings, &["server_name", "serverName", "sni"])
+        .or_else(|| string_field(inbound, &["server_name", "serverName", "sni"]))
+        .or_else(|| {
+            jls.and_then(|node| {
+                string_field(node, &["sni", "server_name", "serverName", "upstream_sni"])
+            })
+        })
+        .map(str::to_owned);
+    let alpn = match settings.get("alpn").or_else(|| inbound.get("alpn")) {
+        Some(Json::Arr(items)) => items
+            .iter()
+            .filter_map(Json::as_str)
+            .map(|s| s.as_bytes().to_vec())
+            .collect::<Vec<_>>(),
+        Some(Json::Str(s)) => s
+            .split(',')
+            .filter(|p| !p.trim().is_empty())
+            .map(|p| p.trim().as_bytes().to_vec())
+            .collect(),
+        _ => vec![b"h3".to_vec()],
+    };
+    let alpn = if alpn.is_empty() {
+        vec![b"h3".to_vec()]
+    } else {
+        alpn
+    };
+    let field = |names: &[&str]| {
+        names
+            .iter()
+            .find_map(|name| settings.get(name).or_else(|| inbound.get(name)))
+    };
+    let zero_rtt = field(&["zero_rtt", "zeroRtt", "zero-rtt"])
+        .and_then(Json::as_bool)
+        .unwrap_or(true);
+    let initial_mtu = field(&["initial_mtu", "initialMtu", "initial-mtu"])
+        .and_then(Json::as_u32)
+        .and_then(|n| u16::try_from(n).ok())
+        .unwrap_or(1300);
+    let min_mtu = field(&["min_mtu", "minMtu", "min-mtu"])
+        .and_then(Json::as_u32)
+        .and_then(|n| u16::try_from(n).ok())
+        .unwrap_or(1290);
+    let mtu_discovery = field(&["mtu_discovery", "mtuDiscovery", "mtu-discovery"])
+        .and_then(Json::as_bool)
+        .or_else(|| {
+            field(&[
+                "disable_mtu_discovery",
+                "disableMtuDiscovery",
+                "disable-mtu-discovery",
+            ])
+            .and_then(Json::as_bool)
+            .map(|disabled| !disabled)
+        })
+        .unwrap_or(true);
+    let mut cc = field(&[
+        "congestion_control",
+        "congestionControl",
+        "congestion-controller",
+    ])
+    .and_then(Json::as_str)
+    .unwrap_or("bbr")
+    .to_ascii_lowercase();
+    let brutal_node = field(&["brutal", "brutal_params", "brutalParams", "brutal-params"]);
+    let up_bps = field(&["up"]).map_or(0, rate_of);
+    let down_bps = field(&["down"]).map_or(0, rate_of);
+    let negotiated = up_bps.max(down_bps);
+    let mut brutal = brutal_of(&cc, brutal_node);
+    if brutal_node.is_none() && negotiated > 0 {
+        let mut params = brutal.unwrap_or_default();
+        if cc != "brutal" {
+            "brutal".clone_into(&mut cc);
+        }
+        params.bandwidth = negotiated;
+        brutal = Some(params);
+    }
+    let ignore_client_bandwidth = field(&[
+        "ignore_client_bandwidth",
+        "ignoreClientBandwidth",
+        "ignore-client-bandwidth",
+    ])
+    .and_then(Json::as_bool)
+    .unwrap_or(false);
+    let max_idle = field(&["max_idle_time", "maxIdleTime", "max-idle-time"])
+        .and_then(Json::as_u32)
+        .filter(|v| *v > 0)
+        .map_or(Duration::from_secs(30), |v| {
+            Duration::from_millis(u64::from(v))
+        });
+    let max_datagram_frame_size = field(&[
+        "max_datagram_frame_size",
+        "maxDatagramFrameSize",
+        "max-datagram-frame-size",
+    ])
+    .and_then(Json::as_u32)
+    .filter(|v| *v > 0)
+    .map_or(1400, u64::from);
+    let _ = field(&["quic_versions", "quicVersions", "quic-versions"]);
+    let _ = field(&["bbr_profile", "bbrProfile", "bbr-profile"]);
+    let cwnd = field(&["cwnd"])
+        .and_then(Json::as_u32)
+        .filter(|v| *v > 0)
+        .unwrap_or(32);
+    let jls_rate_limit = jls.and_then(|node| {
+        ["rate_limit", "rateLimit", "rate-limit"]
+            .iter()
+            .find_map(|name| node.get(name))
+            .and_then(Json::as_i64)
+            .and_then(|v| u64::try_from(v).ok())
+    });
+    let max_streams = field(&[
+        "max_concurrent_bidi_streams",
+        "maxConcurrentBidiStreams",
+        "max_open_streams",
+        "max-open-streams",
+    ])
+    .and_then(Json::as_u32)
+    .unwrap_or(MAX_STREAMS);
+    let keep_alive = field(&[
+        "keep_alive_interval",
+        "keepAliveInterval",
+        "keep-alive-interval",
+    ])
+    .and_then(Json::as_u32)
+    .filter(|v| *v > 0)
+    .map_or(Duration::ZERO, |v| Duration::from_millis(u64::from(v)));
+    let stream_window = field(&[
+        "stream_receive_window",
+        "streamReceiveWindow",
+        "stream-receive-window",
+        "recv_window_conn",
+        "recvWindowConn",
+        "recv-window-conn",
+    ])
+    .and_then(Json::as_i64)
+    .filter(|v| *v > 0)
+    .map(|v| v as u64);
+    let conn_window = field(&[
+        "receive_window",
+        "receive-window",
+        "receiveWindow",
+        "recv_window",
+        "recvWindow",
+        "recv-window",
+    ])
+    .and_then(Json::as_i64)
+    .filter(|v| *v > 0)
+    .map(|v| v as u64);
+    let send_window = field(&["send_window", "send-window", "sendWindow"])
+        .and_then(Json::as_i64)
+        .filter(|v| *v > 0)
+        .map(|v| v as u64);
+    let transport = transport_config(
+        zero_rtt,
+        &cc,
+        brutal.as_ref(),
+        false,
+        max_streams,
+        max_streams,
+        initial_mtu,
+        min_mtu,
+        mtu_discovery,
+        keep_alive,
+        stream_window,
+        conn_window,
+        send_window,
+        true,
+        Some(max_datagram_frame_size),
+        Some(max_idle),
+        cwnd,
+        None,
+    );
+    let config = match jls_server_config(
+        &users,
+        server_name.as_deref(),
+        jls_addr.as_deref(),
+        jls_rate_limit,
+        &alpn,
+        zero_rtt,
+        transport,
+    ) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("shadowquic inbound `{label}`: {error}");
+            return false;
+        }
+    };
+    let endpoint_config = Arc::new(EndpointConfig::new(reset_key()));
+    let endpoint = Endpoint::new(endpoint_config, Some(Arc::new(config)), false);
+    let sock = match UdpSocket::bind(sockaddr) {
+        Ok(sock) => sock,
+        Err(error) => {
+            eprintln!("shadowquic inbound `{label}`: bind {sockaddr}: {error}");
+            return false;
+        }
+    };
+    if let Err(error) = sock.set_read_timeout(Some(POLL)) {
+        eprintln!("shadowquic inbound `{label}`: socket: {error}");
+        return false;
+    }
+    let sock = Arc::new(sock);
+    let endpoint = Arc::new(Mutex::new(endpoint));
+    let signal = stop.as_ref().map(|s| s.shared());
+    let ctx = Arc::new(ServerCtx {
+        freedom,
+        plan,
+        stop: signal.clone(),
+        up_bps,
+        down_bps,
+        ignore_client_bandwidth,
+    });
+    let spawned = thread::Builder::new()
+        .name("ferrox-shadowquic-in".to_owned())
+        .spawn(move || {
+            run_server(&endpoint, &sock, &ctx, signal.as_ref(), jls_addr.as_deref());
+            drop(sock);
+            if let Some(stop) = stop {
+                stop.mark_closed();
+            }
+        });
+    if spawned.is_err() {
+        eprintln!("shadowquic inbound `{label}`: cannot start server thread");
+        return false;
+    }
+    true
+}
+
+struct Forward {
+    socket: Arc<UdpSocket>,
+    upstream: SocketAddr,
+    stop: Shared,
+    last: AtomicU64,
+}
+
+fn install_forward(
+    forwards: &mut HashMap<SocketAddr, Arc<Forward>>,
+    client: SocketAddr,
+    forward: Arc<Forward>,
+) {
+    if let Some(previous) = forwards.insert(client, forward) {
+        previous.stop.store(true, Ordering::Release);
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_server(
+    endpoint: &Arc<Mutex<Endpoint>>,
+    sock: &Arc<UdpSocket>,
+    ctx: &Arc<ServerCtx>,
+    stop: Option<&Shared>,
+    jls_upstream: Option<&str>,
+) {
+    let mut conns: HashMap<ConnectionHandle, Arc<ConnShared>> = HashMap::new();
+    let mut forwards: HashMap<SocketAddr, Arc<Forward>> = HashMap::new();
+    let mut buf = vec![0u8; 65535];
+    let mut out = Vec::new();
+    while stop.is_none_or(|s| !s.load(Ordering::Relaxed)) {
+        let deadline = Instant::now() + POLL;
+        match sock.recv_from(&mut buf) {
+            Ok((n, from)) => {
+                if let Some(forward) = forwards.get(&from) {
+                    forward.last.store(now_secs(), Ordering::Relaxed);
+                    let _ = forward.socket.send_to(&buf[..n], forward.upstream);
+                    continue;
+                }
+                out.clear();
+                let event = {
+                    let mut ep = lock(endpoint);
+                    ep.handle(
+                        Instant::now(),
+                        from,
+                        Some(
+                            sock.local_addr()
+                                .map_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), |a| a.ip()),
+                        ),
+                        None,
+                        BytesMut::from(&buf[..n]),
+                        &mut out,
+                    )
+                };
+                match event {
+                    Some(DatagramEvent::ConnectionEvent(handle, ev)) => {
+                        if let Some(shared) = conns.get(&handle) {
+                            shared.with_conn(|conn| conn.handle_event(ev));
+                        }
+                    }
+                    Some(DatagramEvent::NewConnection(incoming)) => {
+                        let accepted = {
+                            let mut ep = lock(endpoint);
+                            ep.accept(incoming, Instant::now(), &mut out, None)
+                        };
+                        match accepted {
+                            Ok((handle, conn)) => {
+                                let shared = ConnShared::new(
+                                    Arc::clone(endpoint),
+                                    handle,
+                                    conn,
+                                    Arc::clone(sock),
+                                    None,
+                                );
+                                start_server_dispatch(Arc::clone(&shared), ctx, stop);
+                                conns.insert(handle, Arc::clone(&shared));
+                                {
+                                    let mut ep = lock(endpoint);
+                                    let mut conn = lock(&shared.conn);
+                                    flush_locked(&shared, &mut ep, &mut conn);
+                                }
+                            }
+                            Err(error) => {
+                                if let ConnectionError::JlsAuthFailed(inner) = &error.cause {
+                                    if let Some(upstream) =
+                                        inner.upstream_addr.as_deref().or(jls_upstream)
+                                    {
+                                        let forward =
+                                            make_forward(upstream, inner.remote_addr, sock);
+                                        if let Some(forward) = forward {
+                                            let mut pos = 0usize;
+                                            for tx in &error.response {
+                                                let end =
+                                                    pos.saturating_add(tx.size).min(out.len());
+                                                if tx.size > 0 && pos <= end {
+                                                    let _ = forward
+                                                        .socket
+                                                        .send_to(&out[pos..end], forward.upstream);
+                                                }
+                                                pos = end;
+                                            }
+                                            install_forward(
+                                                &mut forwards,
+                                                inner.remote_addr,
+                                                forward,
+                                            );
+                                        }
+                                    }
+                                    continue;
+                                }
+                                let mut pos = 0usize;
+                                for tx in &error.response {
+                                    let end = pos.saturating_add(tx.size).min(out.len());
+                                    if tx.size > 0 && pos <= end {
+                                        let _ = sock.send_to(&out[pos..end], tx.destination);
+                                    }
+                                    pos = end;
+                                }
+                            }
+                        }
+                    }
+                    Some(DatagramEvent::Response(tx)) => {
+                        if tx.size > 0 && tx.size <= out.len() {
+                            let _ = sock.send_to(&out[..tx.size], tx.destination);
+                        }
+                    }
+                    Some(DatagramEvent::JlsUpstreamMigrate(tx)) => {
+                        if let Some(upstream) = jls_upstream
+                            && !forwards.is_empty()
+                            && let Some(forward) = make_forward(upstream, tx.destination, sock)
+                        {
+                            let end = tx.size.min(out.len());
+                            let _ = forward.socket.send_to(&out[..end], forward.upstream);
+                            install_forward(&mut forwards, tx.destination, forward);
+                        }
+                    }
+                    None => {}
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => break,
+        }
+        let now = now_secs();
+        forwards.retain(|_, forward| {
+            if now.saturating_sub(forward.last.load(Ordering::Relaxed)) > FORWARD_IDLE.as_secs() {
+                forward.stop.store(true, Ordering::Release);
+                false
+            } else {
+                true
+            }
+        });
+        let mut dead = Vec::new();
+        for (handle, shared) in &conns {
+            if shared.is_closed() {
+                dead.push(*handle);
+            } else {
+                let mut ep = lock(endpoint);
+                let mut conn = lock(&shared.conn);
+                flush_locked(shared, &mut ep, &mut conn);
+            }
+        }
+        for handle in dead {
+            conns.remove(&handle);
+        }
+        let _ = deadline;
+    }
+    for forward in forwards.values() {
+        forward.stop.store(true, Ordering::Release);
+    }
+    for shared in conns.values() {
+        shared.closed.store(true, Ordering::Release);
+        shared.cv.notify_all();
+        shared.inbox_cv.notify_all();
+    }
+}
+
+fn start_server_dispatch(shared: Arc<ConnShared>, ctx: &Arc<ServerCtx>, stop: Option<&Shared>) {
+    let role = Dispatch::Server(Arc::clone(ctx));
+    let stop = stop
+        .cloned()
+        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+    let _ = thread::Builder::new()
+        .name("ferrox-shadowquic-dispatch".to_owned())
+        .spawn(move || dispatch_loop(&shared, &role, &stop));
+}
+
+fn make_forward(
+    upstream: &str,
+    client: SocketAddr,
+    local: &Arc<UdpSocket>,
+) -> Option<Arc<Forward>> {
+    let resolved = upstream.to_socket_addrs().ok()?.next()?;
+    let bind = if resolved.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let socket = UdpSocket::bind(bind).ok()?;
+    socket.connect(resolved).ok()?;
+    let _ = socket.set_read_timeout(Some(POLL));
+    let socket = Arc::new(socket);
+    let stop = Arc::new(AtomicBool::new(false));
+    let forward = Arc::new(Forward {
+        socket: Arc::clone(&socket),
+        upstream: resolved,
+        stop: Arc::clone(&stop),
+        last: AtomicU64::new(now_secs()),
+    });
+    let local = Arc::clone(local);
+    let _ = thread::Builder::new()
+        .name("ferrox-shadowquic-fwd".to_owned())
+        .spawn(move || {
+            let mut buf = vec![0u8; 65535];
+            while !stop.load(Ordering::Acquire) {
+                match socket.recv_from(&mut buf) {
+                    Ok((n, _)) => {
+                        let _ = local.send_to(&buf[..n], client);
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+    Some(forward)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jls_client_configuration_carries_user() {
+        let transport = transport_config(
+            true,
+            "bbr",
+            None,
+            false,
+            10,
+            10,
+            1300,
+            1290,
+            true,
+            Duration::ZERO,
+            None,
+            None,
+            None,
+            true,
+            Some(1400),
+            None,
+            32,
+            None,
+        );
+        assert!(
+            jls_client_config(
+                "user",
+                "pass",
+                "localhost",
+                &[b"h3".to_vec()],
+                true,
+                transport
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_shadowquic_outbound_reads_the_kebab_spellings() {
+        let root = crate::json::parse(
+            r#"{"outbounds":[{"protocol":"shadowquic","server":"edge.test","port":443,"username":"u","password":"p","sni":"sni.test","udp-over-stream":true,"zero-rtt":false,"congestion-controller":"brutal","disable-mtu-discovery":true,"keep-alive-interval":5,"recv-window":4096,"recv-window-conn":3072,"max-open-streams":66,"up":"100 Mbps"}]}"#,
+        )
+        .expect("parses");
+        let out = outbound(&root)
+            .expect("the outbound is read")
+            .expect("a shadowquic outbound");
+        assert_eq!(out.server_name, "sni.test");
+        assert!(out.over_stream);
+        assert!(!out.zero_rtt);
+        assert_eq!(out.cc, "brutal");
+        assert!(!out.mtu_discovery);
+        assert_eq!(out.keep_alive, Duration::from_millis(5));
+        assert_eq!(out.conn_window, Some(4096));
+        assert_eq!(out.stream_window, Some(3072));
+        assert_eq!(out.max_streams, 66);
+        assert_eq!(out.cc, "brutal");
+        assert_eq!(out.brutal.expect("negotiated brutal").bandwidth, 12_500_000);
+    }
+
+    #[test]
+    fn a_shadowquic_outbound_reads_the_reference_spellings() {
+        let root = crate::json::parse(
+            r#"{"outbounds":[{"protocol":"shadowquic","settings":{"address":"edge.test","port":443,"username":"u","password":"p","server_name":"sni.test","alpn":["h3","h3-29"],"congestion_control":"brutal","brutal":{"bandwidth":5000000,"min_window":2048,"cwnd_gain":1.25,"min_ack_rate":0.9,"min_sample_count":20,"ack_compensate":true},"zero_rtt":false,"over_stream":true,"initial_mtu":1400,"min_mtu":1300,"mtu_discovery":false,"keep_alive_interval":5,"stream_receive_window":3072,"receive_window":4096,"send_window":8192,"max_concurrent_bidi_streams":77}}]}"#,
+        )
+        .expect("parses");
+        let out = outbound(&root)
+            .expect("the outbound is read")
+            .expect("a shadowquic outbound");
+        assert_eq!(out.address, "edge.test");
+        assert_eq!(out.port, 443);
+        assert_eq!(out.server_name, "sni.test");
+        assert_eq!(out.username, "u");
+        assert_eq!(out.password, "p");
+        assert_eq!(out.alpn, vec![b"h3".to_vec(), b"h3-29".to_vec()]);
+        assert!(!out.zero_rtt);
+        assert!(out.over_stream);
+        assert_eq!(out.cc, "brutal");
+        let brutal = out.brutal.expect("brutal parameters");
+        assert_eq!(brutal.bandwidth, 5_000_000);
+        assert_eq!(brutal.min_window, 2048);
+        assert!((brutal.cwnd_gain - 1.25).abs() < f64::EPSILON);
+        assert!((brutal.min_ack_rate - 0.9).abs() < f64::EPSILON);
+        assert_eq!(brutal.min_sample_count, 20);
+        assert!(brutal.ack_compensate);
+        assert_eq!(out.initial_mtu, 1400);
+        assert_eq!(out.min_mtu, 1300);
+        assert!(!out.mtu_discovery);
+        assert_eq!(out.keep_alive, Duration::from_millis(5));
+        assert_eq!(out.stream_window, Some(3072));
+        assert_eq!(out.conn_window, Some(4096));
+        assert_eq!(out.send_window, Some(8192));
+        assert_eq!(out.max_streams, 77);
+    }
+
+    #[test]
+    fn brutal_parameters_are_shared_and_defaulted() {
+        let root = crate::json::parse(
+            r#"{"brutal":{"bandwidth":1250000,"min_window":2048,"cwnd_gain":1.25,"min_ack_rate":0.9,"min_sample_count":20,"ack_compensate":true}}"#,
+        )
+        .expect("parses");
+        let parsed = brutal_of("brutal", root.get("brutal")).expect("brutal parameters");
+        assert_eq!(parsed.bandwidth, 1_250_000);
+        assert_eq!(parsed.min_window, 2048);
+        assert!((parsed.cwnd_gain - 1.25).abs() < f64::EPSILON);
+        assert!((parsed.min_ack_rate - 0.9).abs() < f64::EPSILON);
+        assert_eq!(parsed.min_sample_count, 20);
+        assert!(parsed.ack_compensate);
+        assert!(brutal_of("bbr", root.get("brutal")).is_none());
+        let default = brutal_of("brutal", None).expect("default brutal parameters");
+        assert_eq!(default.bandwidth, 10_000_000);
+        assert_eq!(default.min_window, 16 * 1024);
+    }
+
+    #[test]
+    fn shadowquic_outbound_reads_extension_and_transport_fields() {
+        let root = crate::json::parse(
+            r#"{"outbounds":[{"protocol":"shadowquic","server":"edge.test","port":443,"username":"u","password":"p","quic-versions":["1"],"cwnd":48,"bbr-profile":"conservative","max-datagram-frame-size":1200,"up":"10 Mbps","down":"20 Mbps"}]}"#,
+        )
+        .expect("parses");
+        let out = outbound(&root)
+            .expect("the outbound is read")
+            .expect("a shadowquic outbound");
+        assert_eq!(out.cwnd, 48);
+        assert_eq!(out.max_datagram_frame_size, 1200);
+        assert_eq!(out.send_bps, 1_250_000);
+        assert_eq!(out.receive_bps, 2_500_000);
+        let plain = crate::json::parse(
+            r#"{"outbounds":[{"protocol":"shadowquic","server":"edge.test","port":443,"username":"u","password":"p"}]}"#,
+        )
+        .expect("parses");
+        let plain = outbound(&plain)
+            .expect("the outbound is read")
+            .expect("a shadowquic outbound");
+        assert_eq!(plain.cwnd, 32);
+        assert_eq!(plain.max_datagram_frame_size, 1400);
+        assert_eq!(plain.max_streams, 1024);
+    }
+
+    #[test]
+    fn brutal_negotiation_server_response_follows_bandwidth_policy() {
+        assert_eq!(
+            brutal_negotiation_response(0, 0, false, 0),
+            Some([1, 1, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0])
+        );
+        assert_eq!(
+            brutal_negotiation_response(10_000_000, 5_000_000, false, 8_000_000),
+            Some([1, 0, 0, 8, 0, 0, 0, 0, 0, 0x4c, 0x4b, 0x40])
+        );
+        assert_eq!(
+            brutal_negotiation_response(10_000_000, 5_000_000, true, 0),
+            None
+        );
+        assert_eq!(
+            brutal_negotiation_response(10_000_000, 5_000_000, true, 8_000_000),
+            Some([1, 0, 0, 8, 0, 0, 0, 0, 0, 0x4c, 0x4b, 0x40])
+        );
+        assert_eq!(
+            brutal_negotiation_response(10_000_000, 0, true, 0),
+            Some([1, 1, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0])
+        );
+    }
+
+    #[test]
+    fn extension_conn_stats_match_mihomo_bytes() {
+        let reply = extension_conn_stats_response(1, 2, 3.5, 1400);
+        assert_eq!(reply.len(), 31);
+        assert_eq!(reply[0], 0);
+        assert_eq!(&reply[1..5], &26u32.to_be_bytes());
+        assert_eq!(&reply[5..13], &1u64.to_be_bytes());
+        assert_eq!(&reply[13..21], &2u64.to_be_bytes());
+        assert_eq!(&reply[21..29], &3.5f64.to_bits().to_be_bytes());
+        assert_eq!(&reply[29..31], &1400u16.to_be_bytes());
+    }
+
+    #[test]
+    fn brutal_negotiation_reply_matches_mihomo_frame() {
+        assert_eq!(wire::EXTENSION_BRUTAL, 0x6d69_686f_6d6f_0001_u64);
+        assert_eq!(brutal_reply([1, 0, 0, 8]), Some(8));
+        assert_eq!(brutal_reply([1, 3, 0, 64]), Some(64));
+        assert_eq!(brutal_reply([2, 0, 0, 8]), None);
+        assert_eq!(brutal_reply([1, 0, 0, 7]), None);
+        assert_eq!(brutal_reply([1, 0, 0, 65]), None);
+    }
+
+    #[test]
+    fn malformed_udp_control_is_not_a_short_read() {
+        let destination = SocksAddr {
+            address: Address::V4([1, 2, 3, 4]),
+            port: 53,
+        };
+        let mut frame = Vec::new();
+        wire::encode_udp_control(&destination, 7, &mut frame).unwrap();
+        assert!(parse_control(&frame[..frame.len() - 1]).unwrap().is_none());
+        assert!(parse_control(&frame).unwrap().is_some());
+        frame[0] = 2;
+        assert!(parse_control(&frame).is_err());
+    }
+
+    #[test]
+    fn up_and_down_negotiation_keeps_the_configured_initial_controller() {
+        let root = crate::json::parse(
+            r#"{"outbounds":[{"protocol":"shadowquic","server":"edge.test","port":443,"username":"u","password":"p","up":"10 Mbps","down":"20 Mbps"}]}"#,
+        )
+        .expect("parses");
+        let out = outbound(&root)
+            .expect("the outbound is read")
+            .expect("a shadowquic outbound");
+        assert_eq!(out.cc, "bbr");
+        assert_eq!(controller_mode(&out.cc, false), MODE_BBR);
+        assert_eq!(out.brutal.expect("negotiation rates").bandwidth, 2_500_000);
+    }
+
+    #[test]
+    fn new_reno_alias_selects_new_reno() {
+        assert_eq!(controller_mode("new_reno", false), MODE_NEWRENO);
+        assert_eq!(controller_mode("new-reno", false), MODE_NEWRENO);
+    }
+
+    #[test]
+    fn shadowquic_stream_keeps_buffered_bytes_beyond_the_reader_slice() {
+        let echo = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("binds echo");
+        let echo_addr = echo.local_addr().expect("echo address");
+        let (wrote_tx, wrote_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut peer, _) = echo.accept().expect("accepts the relay");
+            let mut request = Vec::new();
+            peer.read_to_end(&mut request).expect("reads the request");
+            peer.write_all(&request).expect("echoes the request");
+            let _ = peer.shutdown(std::net::Shutdown::Write);
+            let _ = wrote_tx.send(());
+        });
+        let port = {
+            let probe = UdpSocket::bind(("127.0.0.1", 0)).expect("binds probe");
+            probe.local_addr().expect("probe address").port()
+        };
+        let stop = Arc::new(proxy::Stop::new());
+        let inbound = crate::json::parse(&format!(
+            r#"{{"tag":"sq-test","protocol":"shadowquic","listen":"127.0.0.1","port":{port},"settings":{{"users":[{{"username":"u","password":"p"}}],"zero-rtt":false}}}}"#
+        ))
+        .expect("parses inbound");
+        assert!(serve_inbound(
+            &format!("127.0.0.1:{port}"),
+            &inbound,
+            "sq-test",
+            true,
+            Some(Arc::clone(&stop)),
+            None,
+        ));
+        let root = crate::json::parse(&format!(
+            r#"{{"outbounds":[{{"protocol":"shadowquic","server":"127.0.0.1","port":{port},"username":"u","password":"p","server-name":"localhost","alpn":["h3"],"zero-rtt":false}}]}}"#
+        ))
+        .expect("parses outbound");
+        let out = outbound(&root)
+            .expect("the outbound is read")
+            .expect("a shadowquic outbound");
+        let target = SocksAddr {
+            address: Address::V4([127, 0, 0, 1]),
+            port: echo_addr.port(),
+        };
+        let stream = out.dial_stream(&target).expect("dials");
+        let payload: Vec<u8> = (0..32_768).map(|i| (i % 251) as u8).collect();
+        stream.write_all_shadow(&payload).expect("writes");
+        stream.finish();
+        wrote_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("echo wrote");
+        std::thread::sleep(Duration::from_millis(200));
+        let mut first = [0u8; 1024];
+        read_exact_shadow(&stream, &mut first, Instant::now() + Duration::from_secs(5))
+            .expect("first read");
+        let mut rest = vec![0u8; payload.len() - first.len()];
+        read_exact_shadow(&stream, &mut rest, Instant::now() + Duration::from_secs(5))
+            .expect("rest read");
+        let mut got = first.to_vec();
+        got.extend_from_slice(&rest);
+        assert_eq!(got, payload);
+        stop.stop();
+    }
+}
