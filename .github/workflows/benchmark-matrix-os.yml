@@ -315,7 +315,13 @@ jobs:
           mkdir -p target/benchmark-matrix/cells
           first=""
           bad=0
-          for bundle in cell-bundles/matrix-cell-"$OS"-*/; do
+          bundles=()
+          if compgen -G "cell-bundles/matrix-cell-$OS-*" >/dev/null; then
+            bundles=(cell-bundles/matrix-cell-"$OS"-*/)
+          elif [[ -f cell-bundles/summary.txt || -f cell-bundles/manifest.txt ]]; then
+            bundles=(cell-bundles/)
+          fi
+          for bundle in "${bundles[@]}"; do
             [[ -z "$first" && -f "$bundle/manifest.txt" ]] && first="$bundle"
             if [[ ! -f "$bundle/summary.txt" ]]; then
               echo "::error::$bundle has no summary; the cell job did not finish"
