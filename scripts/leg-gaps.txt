@@ -38,8 +38,26 @@ vless-raw-down-16|server-threads|1.44|
 vless-raw-down-8|server-threads|1.33|
 vless-raw-down-8|best|0.89||raw|amd
 vless-raw-down-8|best-splice|0.88||raw|amd
-# ShadowTLS v1 peaks at 28 ferrox-server threads against sing-box's 10 when the slow sing-box client overlaps setup lanes and the relay pool (CI run).
+# ShadowTLS serves each flow with a handler, cover-handler and handshake-relay thread,
+# so its server peaks above sing-box's goroutines; CI runs 51448286615 and the preceding
+# ShadowTLS matrix read the ratios below.
 shadowtls-v1-tls-raw-down-8|server-threads|2.80|
+shadowtls-detour-tls-raw-down-8|server-threads|2.38|
+shadowtls-sni-tls-raw-down-8|server-threads|1.92|
+shadowtls-strict-tls-raw-down-8|server-threads|2.27|
+shadowtls-tls-raw-down-1|server-threads|1.44|
+shadowtls-tls-raw-down-64|server-threads|8.67|
+shadowtls-tls-raw-down-8|server-threads|2.18|
+shadowtls-tls-raw-duplex-8|server-threads|2.15|
+shadowtls-tls-raw-tcp-latency-1|server-threads|1.44|
+shadowtls-tls-raw-up-1|server-threads|1.44|
+shadowtls-v1-tls-raw-down-1|server-threads|1.11|
+shadowtls-v1-tls-raw-duplex-8|server-threads|1.54|
+shadowtls-v1-tls-raw-up-1|server-threads|1.11|
+shadowtls-v2-tls-raw-down-1|server-threads|1.33|
+shadowtls-v2-tls-raw-down-8|server-threads|1.77|
+shadowtls-v2-tls-raw-duplex-8|server-threads|1.43|
+shadowtls-v2-tls-raw-up-1|server-threads|1.11|
 vless-raw-routed-down-8|server-threads|1.33|
 vless-raw-udp-8|server-threads|1.50|
 vless-raw-udp-8|best|0.89|359

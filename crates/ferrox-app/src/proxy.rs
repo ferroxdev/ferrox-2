@@ -45059,12 +45059,13 @@ fn codec_copy(mut src: &Connection, mut dst: &Connection) {
         let _ = dst.shutdown(Shutdown::Write);
         return;
     }
-    let mut buffer = [0u8; 16 * 1024];
+    let mut buffer = RelayBuf::with_window(RELAY_BUFFER);
     loop {
-        match src.read(&mut buffer) {
+        let window = buffer.as_mut();
+        match src.read(window) {
             Ok(0) => break,
             Ok(read) => {
-                if dst.write_all(&buffer[..read]).is_err() {
+                if dst.write_all(&window[..read]).is_err() {
                     break;
                 }
             }
