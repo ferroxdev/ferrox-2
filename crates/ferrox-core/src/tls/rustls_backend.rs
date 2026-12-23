@@ -4412,7 +4412,7 @@ mod tests {
                 &rng,
             )
             .expect("signing key");
-            let mut ephemeral = keys::generate(&[group], false).expect("an ephemeral key");
+            let mut ephemeral = keys::generate([group], false).expect("an ephemeral key");
             Self {
                 suite,
                 group,
