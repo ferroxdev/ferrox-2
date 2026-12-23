@@ -44577,7 +44577,8 @@ fn relay_handoff_with(
         && poll_available();
     if fast {
         #[cfg(target_os = "linux")]
-        let _ends = poll_handoff(client_read, target_write, target_read, client_write, answer);
+        let _ends =
+            poll_handoff_copy_both(client_read, target_write, target_read, client_write, answer);
         #[cfg(not(target_os = "linux"))]
         let _ends = poll_handoff(client_read, target_write, target_read, client_write);
         return;
@@ -44863,6 +44864,17 @@ fn poll_handoff(
     answer: Option<AnswerHooks>,
 ) -> (RelayEnd, RelayEnd) {
     poll_relay::handoff(client_read, target_write, target_read, client_write, answer)
+}
+
+#[cfg(target_os = "linux")]
+fn poll_handoff_copy_both(
+    client_read: Connection,
+    target_write: Connection,
+    target_read: Connection,
+    client_write: Connection,
+    answer: Option<AnswerHooks>,
+) -> (RelayEnd, RelayEnd) {
+    poll_relay::handoff_copy_both(client_read, target_write, target_read, client_write, answer)
 }
 
 #[cfg(target_os = "linux")]
@@ -103374,6 +103386,49 @@ mod poll_relay {
         flow.read_client(MAX_SPLICE_ROUNDS);
         worker.push(Job::Udp(flow));
         true
+    }
+
+    /// Copy both directions on the descriptor pump, with no pipe in the middle.
+    pub(super) fn handoff_copy_both(
+        client_read: Connection,
+        target_write: Connection,
+        target_read: Connection,
+        client_write: Connection,
+        answer: Option<super::AnswerHooks>,
+    ) -> (super::RelayEnd, super::RelayEnd) {
+        if let Some(guards) = arm_flow(&client_read, &target_write, &target_read, &client_write)
+            && let Some(worker) = next()
+        {
+            let (first_tx, first_rx) = mpsc::channel::<Result<(), ()>>();
+            let (second_tx, second_rx) = mpsc::channel::<Result<(), ()>>();
+            let forward_stall = client_read
+                .policy()
+                .or_else(|| target_write.policy())
+                .and_then(|flow| flow.conn_idle())
+                .unwrap_or_else(crate::budgets::relay_stall);
+            let reply_stall = target_read
+                .policy()
+                .or_else(|| client_write.policy())
+                .and_then(|flow| flow.conn_idle())
+                .unwrap_or_else(crate::budgets::relay_stall);
+            let first = Direction::new(client_read, target_write, None, forward_stall);
+            let second = Direction::new(target_read, client_write, None, reply_stall)
+                .answering(answer);
+            worker.push(Job::Splice(Flow {
+                directions: vec![first, second],
+                guards: Some(guards),
+                done: vec![first_tx, second_tx],
+            }));
+            return (first_rx, second_rx);
+        }
+        let (first_tx, first_rx) = mpsc::channel::<Result<(), ()>>();
+        let (second_tx, second_rx) = mpsc::channel::<Result<(), ()>>();
+        std::thread::spawn(move || {
+            super::relay_owned(client_read, target_write, target_read, client_write, answer);
+            let _ = first_tx.send(Ok(()));
+            let _ = second_tx.send(Ok(()));
+        });
+        (first_rx, second_rx)
     }
 
     /// Splice the reply and copy the upload: the bulk direction crosses no user-space buffer
