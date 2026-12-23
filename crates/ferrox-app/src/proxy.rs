@@ -631,6 +631,9 @@ fn serve_root(label: &str, root: &Json, seed: Option<&crate::xray_pb::Seed>, tes
     // Sized before the first lane, so every flow from here reads the ceiling its role named.
     if dials_a_proxy(root) {
         lane_pool::mark_proxy_peer();
+        if !test {
+            poll_warm();
+        }
     }
     // Armed before the first inbound opens, so every flow from here reads the budget the operator named.
     crate::budgets::apply_config(
@@ -44853,6 +44856,19 @@ fn poll_available() -> bool {
 fn poll_available() -> bool {
     poll_copy::available()
 }
+
+#[cfg(target_os = "linux")]
+fn poll_warm() {
+    poll_relay::warm();
+}
+
+#[cfg(all(not(target_os = "linux"), not(windows)))]
+fn poll_warm() {
+    poll_copy::warm();
+}
+
+#[cfg(windows)]
+fn poll_warm() {}
 
 #[cfg(target_os = "linux")]
 fn poll_handoff(
@@ -102188,6 +102204,11 @@ mod poll_copy {
         }
     }
 
+    #[cfg(not(windows))]
+    pub(super) fn warm() {
+        let _ = workers();
+    }
+
     /// Windows keeps the lane pool: `WSAPoll` costs more per wake than a timed read, and the pool already runs both directions.
     pub(super) fn handoff(
         client_read: Connection,
@@ -102283,6 +102304,14 @@ mod poll_relay {
     #[cfg(test)]
     pub(crate) fn pool_width() -> usize {
         worker_count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn started_workers() -> usize {
+        workers()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 
     #[cfg(not(test))]
@@ -103280,6 +103309,10 @@ mod poll_relay {
 
     pub(super) fn available() -> bool {
         worker_count() > 0
+    }
+
+    pub(super) fn warm() {
+        let _ = workers();
     }
 
     /// Arm both directions on a worker and return their ends. An answer the dial has not seen
@@ -104405,6 +104438,24 @@ mod relay_tests {
             width >= 8,
             "the splice pump pools {width} lanes for an eight-flow cell, so the eighth flow's \
              wake queues behind another flow's service"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn warming_the_splice_pool_starts_every_lane_once() {
+        poll_relay::warm();
+        let width = poll_relay::pool_width();
+        assert_eq!(
+            poll_relay::started_workers(),
+            width,
+            "a warmed splice pool must have every lane already started"
+        );
+        poll_relay::warm();
+        assert_eq!(
+            poll_relay::started_workers(),
+            width,
+            "warming an already started splice pool must add no lane"
         );
     }
 
