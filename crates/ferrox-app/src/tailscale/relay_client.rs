@@ -512,6 +512,10 @@ impl<'a> UdpInbound<'a> {
         Self(Cow::Owned(bytes))
     }
 
+    fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+
     fn into_unused(self) -> Option<Vec<u8>> {
         match self.0 {
             Cow::Owned(bytes) => Some(bytes),
