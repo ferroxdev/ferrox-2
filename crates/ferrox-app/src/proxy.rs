@@ -30800,7 +30800,7 @@ fn dial_trojan_rung(
                 return climb_or_hold(ladder, rung, Stage::SocketConnected, Kind::Dropped);
             }
             note_success(ladder, rung, Stage::RequestSent, attempt.explicit);
-            relay_handoff(client, &uplink);
+            relay_copy(client, &uplink);
             true
         }
         Rung::HttpUpgrade => {
@@ -35526,7 +35526,7 @@ fn serve_trojan_raw(mut stream: Connection, key: &[[u8; 56]], freedom: bool) {
         return;
     };
     let stream = stream.with_meter(online);
-    relay_handoff(&stream, &uplink);
+    relay_copy(&stream, &uplink);
 }
 
 fn serve_trojan_udp(stream: Connection, online: crate::stats::Meter) {
@@ -44449,6 +44449,30 @@ fn relay(client: &Connection, target: &Connection) {
 /// thread count a property of the machine rather than of the flow count.
 pub(crate) fn relay_handoff(client: &Connection, target: &Connection) {
     relay_handoff_with(client, target, None, true);
+}
+
+pub(crate) fn relay_copy(client: &Connection, target: &Connection) {
+    let Ok(client_read) = client.try_clone() else {
+        return;
+    };
+    let Ok(target_read) = target.try_clone() else {
+        return;
+    };
+    let Ok(target_write) = target.try_clone() else {
+        return;
+    };
+    let Ok(client_write) = client.try_clone() else {
+        return;
+    };
+    let session = ACCEPTED_SESSION.with(|slot| slot.borrow_mut().take());
+    relay_lanes(
+        client_read,
+        target_write,
+        target_read,
+        client_write,
+        None,
+        session,
+    );
 }
 
 /// The success and refusal a lazy VLESS answer reports: the rung counts useful only when the header validates.
