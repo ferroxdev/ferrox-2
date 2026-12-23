@@ -44856,6 +44856,7 @@ fn poll_available() -> bool {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(dead_code)]
 fn poll_handoff(
     client_read: Connection,
     target_write: Connection,
@@ -103296,6 +103297,7 @@ mod poll_relay {
 
     /// Arm both directions on a worker and return their ends. An answer the dial has not seen
     /// rides the reply direction, which strips it before its first payload byte drains.
+    #[allow(dead_code)]
     pub(super) fn handoff(
         client_read: Connection,
         target_write: Connection,
