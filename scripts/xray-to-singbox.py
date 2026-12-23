@@ -348,7 +348,10 @@ def _shadowtls_chain(outbounds):
     tls = _tls(target.get("streamSettings") or {})
     if tls is not None:
         shadow["tls"] = tls
-    return {"outbounds": [proxy, shadow], "route": {"final": proxy["tag"]}}
+    route = {"final": proxy["tag"]}
+    if protocol == "trojan":
+        route["rules"] = [{"action": "sniff", "timeout": "1ms"}]
+    return {"outbounds": [proxy, shadow], "route": route}
 
 
 def convert(document):
