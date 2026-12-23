@@ -302,7 +302,7 @@ fn percent_decode_escaped_into<const N: usize>(bytes: &[u8], out: &mut InlineStr
         return;
     }
     let mut decoded = Vec::with_capacity(bytes.len());
-    let mut at = 0;
+    let mut at = 0usize;
     while at < bytes.len() {
         let (byte, step) = decode_next(bytes, at);
         decoded.push(byte);

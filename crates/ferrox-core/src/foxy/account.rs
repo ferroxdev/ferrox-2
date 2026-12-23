@@ -25,7 +25,7 @@ pub fn auth_pw(email: &str, password: &str) -> String {
     const PREFIX: &[u8] = b"quickStretch:";
     let mut quick = [0u8; STRETCH_LEN];
     let needed = PROTOCOL.len() + PREFIX.len() + email.len();
-    let mut stack = [0u8; 256];
+    let mut stack = [0u8; 512];
     let salt: Cow<'_, [u8]> = if needed <= stack.len() {
         let mut at = 0usize;
         stack[at..at + PROTOCOL.len()].copy_from_slice(PROTOCOL.as_bytes());
@@ -67,9 +67,12 @@ pub fn hkdf_extract(ikm: &[u8], salt: &[u8]) -> [u8; 32] {
     out
 }
 
+fn no_salt_key() -> &'static hmac::Key {
+    NO_SALT_KEY.get_or_init(|| hmac::Key::new(hmac::HMAC_SHA256, &NO_SALT))
+}
+
 fn hkdf_extract_no_salt(ikm: &[u8]) -> [u8; 32] {
-    let key = NO_SALT_KEY.get_or_init(|| hmac::Key::new(hmac::HMAC_SHA256, &NO_SALT));
-    let tag = hmac::sign(key, ikm);
+    let tag = hmac::sign(no_salt_key(), ikm);
     let mut out = [0u8; 32];
     out.copy_from_slice(tag.as_ref());
     out
@@ -97,11 +100,24 @@ pub fn hawk_credentials(session_token: &str) -> Option<(String, [u8; HAWK_KEY_LE
         }
         _ => {}
     }
-    if bytes.len() / 2 > 128 {
-        let owned = hex_to_bytes(session_token);
-        return hawk_credentials_from(&owned);
+    if bytes.len() / 2 > 256 {
+        let mut ctx = hmac::Context::with_key(no_salt_key());
+        let mut len = 0usize;
+        for pair in bytes.as_chunks::<2>().0 {
+            if let (Some(hi), Some(lo)) = (crate::hex::digit(pair[0]), crate::hex::digit(pair[1])) {
+                ctx.update(&[(hi << 4) | lo]);
+                len += 1;
+            }
+        }
+        if len < 32 {
+            return None;
+        }
+        let tag = ctx.sign();
+        let mut prk = [0u8; 32];
+        prk.copy_from_slice(tag.as_ref());
+        return hawk_credentials_from_prk(&prk);
     }
-    let mut raw = [std::mem::MaybeUninit::<u8>::uninit(); 128];
+    let mut raw = [std::mem::MaybeUninit::<u8>::uninit(); 256];
     let mut len = 0usize;
     for pair in bytes.as_chunks::<2>().0 {
         let (Some(hi), Some(lo)) = (crate::hex::digit(pair[0]), crate::hex::digit(pair[1])) else {
@@ -119,7 +135,11 @@ fn hawk_credentials_from(raw: &[u8]) -> Option<(String, [u8; HAWK_KEY_LEN])> {
         return None;
     }
     let prk = hkdf_extract_no_salt(raw);
-    let expanded = hkdf_expand_array::<64>(&prk, SESSION_TOKEN);
+    hawk_credentials_from_prk(&prk)
+}
+
+fn hawk_credentials_from_prk(prk: &[u8; 32]) -> Option<(String, [u8; HAWK_KEY_LEN])> {
+    let expanded = hkdf_expand_array::<64>(prk, SESSION_TOKEN);
     Some((
         hex_encode(&expanded[..32]),
         <[u8; HAWK_KEY_LEN]>::try_from(&expanded[32..]).ok()?,
@@ -151,8 +171,8 @@ macro_rules! hkdf_tag {
         let info: &[u8] = $info;
         let index: u8 = $index;
         let needed = info.len() + 1;
-        if needed + 32 <= 96 {
-            let mut block = [std::mem::MaybeUninit::<u8>::uninit(); 96];
+        if needed + 32 <= 256 {
+            let mut block = [std::mem::MaybeUninit::<u8>::uninit(); 256];
             let ptr = block.as_mut_ptr().cast::<u8>();
             let at = if chained {
                 unsafe {
@@ -169,7 +189,7 @@ macro_rules! hkdf_tag {
                 previous.copy_from_slice(hmac::sign(key, data).as_ref());
             }
         } else {
-            hkdf_tag_heap(key, chained, previous, info, index, needed);
+            hkdf_tag_heap(key, chained, previous, info, index);
         }
     }};
 }
@@ -231,21 +251,14 @@ fn hkdf_expand_array<const N: usize>(prk: &[u8], info: &[u8]) -> [u8; N] {
 }
 
 #[cold]
-fn hkdf_tag_heap(
-    key: &hmac::Key,
-    chained: bool,
-    previous: &mut [u8; 32],
-    info: &[u8],
-    index: u8,
-    needed: usize,
-) {
-    let mut block = Vec::with_capacity(32 + needed);
+fn hkdf_tag_heap(key: &hmac::Key, chained: bool, previous: &mut [u8; 32], info: &[u8], index: u8) {
+    let mut ctx = hmac::Context::with_key(key);
     if chained {
-        block.extend_from_slice(previous);
+        ctx.update(previous);
     }
-    block.extend_from_slice(info);
-    block.push(index);
-    previous.copy_from_slice(hmac::sign(key, &block).as_ref());
+    ctx.update(info);
+    ctx.update(&[index]);
+    previous.copy_from_slice(ctx.sign().as_ref());
 }
 
 /// The Hawk header: `body` hashes under a fixed prefix into it only when there is a body — a hash field versus none, the difference the two grants rely on.
@@ -753,7 +766,12 @@ pub fn escape_json(value: &str) -> String {
     if kind == EscapeKind::None {
         return value.to_owned();
     }
-    let mut out = String::with_capacity(value.len().saturating_mul(2));
+    let capacity = if kind == EscapeKind::Sparse {
+        value.len().saturating_add(value.len() / 8 + 16)
+    } else {
+        value.len().saturating_mul(2)
+    };
+    let mut out = String::with_capacity(capacity);
     match kind {
         EscapeKind::Sparse => {
             // SAFETY: `escape_string_bytes` copies UTF-8 runs and appends only ASCII escapes.

@@ -91,6 +91,27 @@ pub struct Pins {
     entries: std::sync::Arc<[[u8; 32]]>,
 }
 
+fn decode_pin(raw: &str) -> Option<[u8; 32]> {
+    let bytes = raw.as_bytes();
+    let canonical = if bytes.len() == 44 && bytes[43] == b'=' {
+        Some(&bytes[..43])
+    } else if bytes.len() == 43 {
+        Some(bytes)
+    } else {
+        None
+    };
+    if let Some(text) = canonical {
+        let mut out = [std::mem::MaybeUninit::<u8>::uninit(); 64];
+        if let Some(decoded) = b64::decode_canonical_into(text, &mut out)
+            && let Ok(entry) = <[u8; 32]>::try_from(decoded)
+        {
+            return Some(entry);
+        }
+    }
+    let bytes = b64::decode(bytes)?;
+    <[u8; 32]>::try_from(bytes.as_slice()).ok()
+}
+
 impl Pins {
     #[must_use]
     pub fn parse<I>(pins: I) -> Self
@@ -102,9 +123,7 @@ impl Pins {
         for pin in pins {
             let pin = pin.as_ref();
             let raw = pin.strip_prefix("sha256/").unwrap_or(pin);
-            if let Some(bytes) = b64::decode(raw.as_bytes())
-                && let Ok(entry) = <[u8; 32]>::try_from(bytes.as_slice())
-            {
+            if let Some(entry) = decode_pin(raw) {
                 entries.push(entry);
             }
         }
@@ -124,8 +143,7 @@ impl Pins {
         for pin in pins {
             let pin = pin.as_ref();
             let raw = pin.strip_prefix("sha256/").unwrap_or(pin);
-            let bytes = b64::decode(raw.as_bytes())?;
-            entries.push(<[u8; 32]>::try_from(bytes.as_slice()).ok()?);
+            entries.push(decode_pin(raw)?);
         }
         Some(Self {
             entries: std::sync::Arc::from(entries),

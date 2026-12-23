@@ -66,11 +66,53 @@ SCENARIOS = (
     "signed_header_short",
     "signed_header_long",
     "jwt_expiry",
+    "connect_udp_h1",
+    "huffman_encode",
+    "health_timeout_ten",
+    "refusals_remember_many",
+    "edge_strikes_note_many",
+    "hkdf_expand_long_info",
+    "hawk_credentials_300",
+    "auth_pw_long_email",
+    "hex_to_bytes_invalid",
+    "pins_parse_eight",
+    "pins_parse_checked_eight",
+    "qpack_fields_many",
+    "link_parse_long_escapes_large",
+    "address_assign_many",
+    "route_advert_many",
+    "datagram_prefix_wide",
+    "authority_port_443",
+    "quic_varint_single",
 )
 
-PROVEN = set()
+PROVEN = {
+    "escape_json_unicode",
+    "escape_json_sparse",
+    "escape_json_unicode_long",
+    "escape_json_sparse_long",
+    "escape_json_unicode_short",
+    "escape_json_sparse_short",
+    "health_timeout_ten",
+    "refusals_remember_many",
+    "edge_strikes_note_many",
+    "hkdf_expand_long_info",
+    "hawk_credentials_300",
+    "auth_pw_long_email",
+    "pins_parse_eight",
+    "pins_parse_checked_eight",
+    "qpack_fields_many",
+    "address_assign_many",
+    "route_advert_many",
+    "datagram_prefix_wide",
+    "authority_port_443",
+    "quic_varint_single",
+}
 
-SPEED_ONLY = set()
+
+SPEED_ONLY = {
+    "health_timeout_repeat",
+}
 
 
 def load(path):

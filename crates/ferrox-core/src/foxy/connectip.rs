@@ -298,6 +298,7 @@ pub const DATAGRAM_PREFIX_MAX: usize = 9;
 
 /// The prefix one IP packet carries inside a QUIC DATAGRAM on a CONNECT-IP stream (RFC 9484 §5): the stream id divided by four as a varint, then context zero. The datagram's length comes from the QUIC frame, so none is written here.
 pub fn datagram_prefix(stream: u64, out: &mut Vec<u8>) {
+    out.reserve(1 + quic_varint_len(stream / 4));
     quic_varint(out, stream / 4);
     out.push(0);
 }
@@ -509,32 +510,63 @@ pub fn capsule_split_bare(buf: &[u8]) -> Option<(usize, Capsule<'_>)> {
 /// The addresses one `ADDRESS_ASSIGN` capsule grants (RFC 9484 §4.2): an address whose prefix is shorter than its width must leave the low bits zero, which this decoder enforces because a conforming peer would treat the entry as malformed. An all-zero address at full length is a refusal.
 pub fn address_assign(body: &[u8], into: &mut Vec<Assigned>) -> Option<()> {
     into.clear();
+    let mut scratch = [Assigned {
+        request_id: 0,
+        version: 0,
+        address: [0; 16],
+        prefix: 0,
+    }; 16];
+    let mut count = 0usize;
+    let mut spilled = false;
     let mut at = 0usize;
+    let mut ok = true;
     while at < body.len() {
-        let request_id = quic_read(body, &mut at)?;
-        let version = *body.get(at)?;
-        at += 1;
-        let width = match version {
-            4 => 4usize,
-            6 => 16,
-            _ => return None,
+        let Some(assignment) = next_assignment(body, &mut at) else {
+            ok = false;
+            break;
         };
-        let mut address = [0u8; 16];
-        address[..width].copy_from_slice(body.get(at..at + width)?);
-        at += width;
-        let prefix = *body.get(at)?;
-        at += 1;
-        if usize::from(prefix) > width * 8 || !host_bits_clear(&address[..width], prefix) {
-            return None;
+        if spilled {
+            into.push(assignment);
+        } else if count < scratch.len() {
+            scratch[count] = assignment;
+            count += 1;
+        } else {
+            into.reserve(scratch.len());
+            into.extend_from_slice(&scratch[..count]);
+            into.push(assignment);
+            spilled = true;
         }
-        into.push(Assigned {
-            request_id,
-            version,
-            address,
-            prefix,
-        });
     }
-    Some(())
+    if !spilled {
+        into.reserve(count);
+        into.extend_from_slice(&scratch[..count]);
+    }
+    ok.then_some(())
+}
+
+fn next_assignment(body: &[u8], at: &mut usize) -> Option<Assigned> {
+    let request_id = quic_read(body, at)?;
+    let version = *body.get(*at)?;
+    *at += 1;
+    let width = match version {
+        4 => 4usize,
+        6 => 16,
+        _ => return None,
+    };
+    let mut address = [0u8; 16];
+    address[..width].copy_from_slice(body.get(*at..*at + width)?);
+    *at += width;
+    let prefix = *body.get(*at)?;
+    *at += 1;
+    if usize::from(prefix) > width * 8 || !host_bits_clear(&address[..width], prefix) {
+        return None;
+    }
+    Some(Assigned {
+        request_id,
+        version,
+        address,
+        prefix,
+    })
 }
 
 /// Whether every bit past the prefix is zero, as RFC 9484 §4.2 requires of an assignment narrower than its address.
@@ -600,35 +632,69 @@ fn route_order_ok(routes: &[Route]) -> bool {
 /// The routes one `ROUTE_ADVERTISEMENT` capsule names, RFC 9484 §4.3: an out-of-order snapshot, a range whose start is past its end, or two same-version same-protocol ranges that touch make the stream malformed.
 pub fn route_advert(body: &[u8], into: &mut Vec<Route>) -> Option<()> {
     into.clear();
+    let mut scratch = [Route {
+        first: [0; 16],
+        last: [0; 16],
+        version: 0,
+        protocol: 0,
+    }; 8];
+    let mut count = 0usize;
+    let mut spilled = false;
     let mut at = 0usize;
+    let mut ok = true;
     while at < body.len() {
-        let version = *body.get(at)?;
-        at += 1;
-        let width = match version {
-            4 => 4usize,
-            6 => 16,
-            _ => return None,
+        let Some(route) = next_route(body, &mut at) else {
+            ok = false;
+            break;
         };
-        let mut first = [0u8; 16];
-        let mut last = [0u8; 16];
-        first[..width].copy_from_slice(body.get(at..at + width)?);
-        at += width;
-        last[..width].copy_from_slice(body.get(at..at + width)?);
-        at += width;
-        let protocol = *body.get(at)?;
-        at += 1;
-        into.push(Route {
-            first,
-            last,
-            version,
-            protocol,
-        });
+        if spilled {
+            into.push(route);
+        } else if count < scratch.len() {
+            scratch[count] = route;
+            count += 1;
+        } else {
+            into.reserve(scratch.len());
+            into.extend_from_slice(&scratch[..count]);
+            into.push(route);
+            spilled = true;
+        }
+    }
+    if !spilled {
+        into.reserve(count);
+        into.extend_from_slice(&scratch[..count]);
+    }
+    if !ok {
+        return None;
     }
     if !route_order_ok(into) {
         into.clear();
         return None;
     }
     Some(())
+}
+
+fn next_route(body: &[u8], at: &mut usize) -> Option<Route> {
+    let version = *body.get(*at)?;
+    *at += 1;
+    let width = match version {
+        4 => 4usize,
+        6 => 16,
+        _ => return None,
+    };
+    let mut first = [0u8; 16];
+    let mut last = [0u8; 16];
+    first[..width].copy_from_slice(body.get(*at..*at + width)?);
+    *at += width;
+    last[..width].copy_from_slice(body.get(*at..*at + width)?);
+    *at += width;
+    let protocol = *body.get(*at)?;
+    *at += 1;
+    Some(Route {
+        first,
+        last,
+        version,
+        protocol,
+    })
 }
 
 /// The `ADDRESS_ASSIGN` capsule a proxy answers requests with (RFC 9484 §4.2): one whole capsule — type, the body's length, then each grant as request id, version, address and prefix — the exact inverse of [`address_assign`], framed like [`address_request`] so both directions share one wire shape. A refusal is its own entry: the all-zeros address at full length.

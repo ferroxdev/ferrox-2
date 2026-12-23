@@ -1,5 +1,7 @@
 //! Foxy: an account-authenticated CONNECT lane in front of a CDN edge — arithmetic over the lane's inputs only (pass renewal, edge ordering, pinning, refusal backoff); nothing here opens a socket, reads a clock, or prints.
 
+use smallvec::SmallVec;
+
 pub mod account;
 pub mod catalog;
 pub mod connectip;
@@ -56,7 +58,14 @@ impl From<crate::tls::TlsError> for Failure {
 #[must_use]
 pub fn authority(host: &str, port: u16) -> String {
     let bracketed = host.contains(':');
-    let mut out = String::with_capacity(host.len() + 2 + 1 + 5);
+    let port_len = match port {
+        0..=9 => 1,
+        10..=99 => 2,
+        100..=999 => 3,
+        1000..=9999 => 4,
+        _ => 5,
+    };
+    let mut out = String::with_capacity(host.len() + usize::from(bracketed) * 2 + 1 + port_len);
     if bracketed {
         out.push('[');
         out.push_str(host);
@@ -560,7 +569,7 @@ pub fn refusal_backoff(strikes: u32) -> std::time::Duration {
 /// The lookup takes the three parts rather than a key, so a caller that already holds the edge's name asks without copying it: the copy is paid once, when the silence is remembered.
 #[derive(Debug)]
 pub struct Refusals {
-    entries: Vec<(CarrierKey, u64)>,
+    entries: SmallVec<[(CarrierKey, u64); 8]>,
     cap: usize,
 }
 
@@ -568,7 +577,7 @@ impl Refusals {
     #[must_use]
     pub fn new(cap: usize) -> Self {
         Self {
-            entries: Vec::new(),
+            entries: SmallVec::new(),
             cap: cap.max(1),
         }
     }
@@ -665,7 +674,7 @@ pub fn count_tunnel_end(in_a_row: u32, lasted: std::time::Duration) -> u32 {
 /// The entries are a list keyed by the edge's own name and port rather than a map keyed by a joined string, the way [`Refusals`] is keyed: the lookup is on the dial path, once per edge per flow, and the joined key cost one allocation and a hash of the joined bytes every time.
 #[derive(Debug)]
 pub struct EdgeStrikes {
-    entries: Vec<(EdgeKey, (u32, u64))>,
+    entries: SmallVec<[(EdgeKey, (u32, u64)); 8]>,
     cap: usize,
 }
 
@@ -673,7 +682,7 @@ impl EdgeStrikes {
     #[must_use]
     pub fn new(cap: usize) -> Self {
         Self {
-            entries: Vec::new(),
+            entries: SmallVec::new(),
             cap: cap.max(1),
         }
     }
@@ -905,14 +914,14 @@ pub enum Verdict {
 
 #[derive(Debug, Default)]
 pub struct Health {
-    timeouts: std::collections::HashSet<String>,
+    timeouts: SmallVec<[String; 10]>,
 }
 
 impl Health {
     /// Ten distinct targets that went silent with no success between them is the tunnel; one target that keeps failing is the target.
     pub fn timed_out(&mut self, target: &str) -> Verdict {
-        if !self.timeouts.contains(target) {
-            self.timeouts.insert(target.to_owned());
+        if !self.timeouts.iter().any(|known| known.as_str() == target) {
+            self.timeouts.push(target.to_owned());
         }
         if self.timeouts.len() >= 10 {
             Verdict::Session
