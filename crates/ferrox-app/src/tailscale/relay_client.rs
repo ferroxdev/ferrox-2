@@ -171,6 +171,12 @@ enum Command {
     Shutdown,
 }
 
+pub(crate) type RelayChannels = (
+    SyncSender<(SocketAddr, Vec<u8>)>,
+    SyncSender<(SocketAddr, Vec<u8>)>,
+    Receiver<Vec<u8>>,
+);
+
 pub(crate) struct PeerRelayClient {
     shared: Arc<ClientShared>,
     disco: KeyPair,
@@ -186,11 +192,7 @@ impl PeerRelayClient {
         targets: Vec<RelayTarget>,
         candidates: Vec<RelayCandidate>,
         probes: &RelayProbes,
-        channels: (
-            SyncSender<(SocketAddr, Vec<u8>)>,
-            SyncSender<(SocketAddr, Vec<u8>)>,
-            Receiver<Vec<u8>>,
-        ),
+        channels: RelayChannels,
     ) -> Result<Arc<Self>, String> {
         let (uplink, downlink, recycled) = channels;
         let socket4 = relay::bind_v4(0).map_err(|error| {
