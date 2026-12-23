@@ -3481,6 +3481,7 @@ fn listener_ready(listener: &TcpListener, budget: Duration) -> bool {
     }
     #[cfg(not(unix))]
     {
+        let _ = listener;
         std::thread::sleep(budget.min(Duration::from_millis(1)));
         false
     }
