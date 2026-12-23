@@ -2118,23 +2118,15 @@ impl ShadowTlsOut {
     /// Establish the tunnel and return the plaintext stream a fused dialerProxy hands the relay,
     /// so the codec runs on the relay's leg instead of behind a loopback pipe and a second stage.
     pub(crate) fn dial_stream(self: &Arc<Self>, _target: &Destination) -> io::Result<Connection> {
-        let at_start = proxy::diag_grant_elapsed_us();
         let edge = self
             .edge()
             .ok_or_else(|| io::Error::other("shadowtls: cannot resolve the edge"))?;
-        let diag = Instant::now();
         let raw = proxy::dial_or_report(&edge)
             .ok_or_else(|| io::Error::other("shadowtls: the edge dial failed"))?;
-        let dialed = diag.elapsed().as_micros();
         let open_raw = raw
             .try_clone()
             .map_err(|error| io::Error::other(format!("shadowtls: {error}")))?;
-        let tls_started = Instant::now();
         let mut state = self.open(open_raw)?;
-        eprintln!(
-            "DIAG shadowtls_grant_to_start_us={at_start} edge_dial_us={dialed} tls_open_us={}",
-            tls_started.elapsed().as_micros()
-        );
         if self.version == Version::V3 && self.strict && !state.tls13 {
             let _ = state.io.shutdown(std::net::Shutdown::Both);
             return Err(io::Error::other(

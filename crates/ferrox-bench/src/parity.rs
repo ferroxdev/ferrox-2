@@ -2729,8 +2729,6 @@ fn bound_flow_send(stream: &TcpStream) -> std::io::Result<()> {
 }
 
 fn read_validated(stream: &mut TcpStream, pattern: &[u8], bytes: u64) -> Result<u64, String> {
-    let diag = Instant::now();
-    let mut first = true;
     let mut chunk = vec![0u8; pattern.len().clamp(1, DOWNLOAD_CHUNK)];
     let mut read_total = 0u64;
     while read_total < bytes {
@@ -2741,10 +2739,6 @@ fn read_validated(stream: &mut TcpStream, pattern: &[u8], bytes: u64) -> Result<
             return Err(format!(
                 "download read failed after {read_total} of {bytes} bytes: {e}"
             ));
-        }
-        if first {
-            eprintln!("DIAG harness_ttfb_us={}", diag.elapsed().as_micros());
-            first = false;
         }
         if let Some(at) = pattern_mismatch(pattern, read_total as usize, &chunk[..want]) {
             let (expect, saw) = mismatch_bytes(pattern, read_total as usize, &chunk[..want], at);

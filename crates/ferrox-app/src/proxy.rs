@@ -3011,18 +3011,6 @@ fn resolve_source(send: Option<SendThrough>) -> Result<Option<IpAddr>, std::io::
 }
 
 thread_local! {
-    static DIAG_GRANT_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
-}
-
-pub(crate) fn diag_grant_at() {
-    DIAG_GRANT_AT.with(|cell| cell.set(Some(Instant::now())));
-}
-
-pub(crate) fn diag_grant_elapsed_us() -> u128 {
-    DIAG_GRANT_AT.with(|cell| cell.get().map_or(0, |at| at.elapsed().as_micros()))
-}
-
-thread_local! {
     /// The source the outbound a flow entered names, read by the one dial seam.
     static SEND_THROUGH: std::cell::Cell<Option<SendThrough>> = const { std::cell::Cell::new(None) };
     /// The `streamSettings.sockopt` that outbound names, read by the same seam.
@@ -3437,13 +3425,7 @@ fn dial_through_pipe(
         let _source = SendThroughGuard::enter(source);
         let _sockopts = DialSockoptsGuard::enter(sockopts);
         let _target = TargetStrategyGuard::enter(strategy);
-        let to_stream = diag_grant_elapsed_us();
-        let diag = Instant::now();
         let stream = shadowtls.dial_stream(&Destination::Address(target))?;
-        eprintln!(
-            "DIAG client_grant_to_dial_stream_us={to_stream} pipe_dial_stream_us={}",
-            diag.elapsed().as_micros()
-        );
         return Ok(if frame_peer {
             Connection::Proxied {
                 inner: Box::new(stream),
@@ -37189,7 +37171,6 @@ fn serve_socks_connected(
         if client.write_all(grant).is_err() {
             return;
         }
-        diag_grant_at();
     }
     let (dial, out, tag) = first.map_or_else(
         || {
