@@ -202,16 +202,15 @@ impl<S: Stream> Session<S> {
         stock: bool,
     ) -> Result<Self, TlsError> {
         let hello_name = if cfg.omit_sni { "" } else { &cfg.server_name };
-        let hello_at = std::time::Instant::now();
-        let mut hello = Hello::build(
+        let mut hello = Hello::build_with_max_version(
             profile,
             hello_name,
             if stock { &[] } else { &cfg.alpn },
             !stock && cfg.websocket,
             &cfg.curves,
             cfg.client_random,
+            cfg.max_version,
         )?;
-        eprintln!("DIAG hello_build_us={}", hello_at.elapsed().as_micros());
         if stock {
             if !cfg.cipher_suites.is_empty() {
                 hello.set_ciphers(&cfg.cipher_suites);

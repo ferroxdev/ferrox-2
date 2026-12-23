@@ -2121,18 +2121,12 @@ impl ShadowTlsOut {
         let edge = self
             .edge()
             .ok_or_else(|| io::Error::other("shadowtls: cannot resolve the edge"))?;
-        let diag = Instant::now();
         let raw = proxy::dial_or_report(&edge)
             .ok_or_else(|| io::Error::other("shadowtls: the edge dial failed"))?;
-        let dialed = diag.elapsed().as_micros();
         let open_raw = raw
             .try_clone()
             .map_err(|error| io::Error::other(format!("shadowtls: {error}")))?;
         let mut state = self.open(open_raw)?;
-        eprintln!(
-            "DIAG shadowtls_edge_dial_us={dialed} tls_open_us={}",
-            diag.elapsed().as_micros() - dialed
-        );
         if self.version == Version::V3 && self.strict && !state.tls13 {
             let _ = state.io.shutdown(std::net::Shutdown::Both);
             return Err(io::Error::other(
@@ -3047,7 +3041,6 @@ fn serve_inner(
     let version = config.version;
     let first = leftover.unwrap_or_default();
     if version == Version::V1 {
-        let diag = Instant::now();
         if first.is_empty()
             && let Some(tag) = config.detour.as_deref()
             && detours.has(tag)
@@ -3064,12 +3057,7 @@ fn serve_inner(
             sink.write_all(&first)?;
         }
         let _ = upstream.shutdown(std::net::Shutdown::Both);
-        let detoured = diag.elapsed().as_micros();
         crate::proxy::relay_handoff(&client, &detour);
-        eprintln!(
-            "DIAG srv_v1_detour_us={detoured} relay_setup_us={}",
-            diag.elapsed().as_micros() - detoured
-        );
         return Ok(());
     }
     let password = authorized

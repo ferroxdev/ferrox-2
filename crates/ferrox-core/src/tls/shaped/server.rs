@@ -409,7 +409,7 @@ impl<S: Stream> Server<S> {
             None
         } else {
             let group = group.ok_or(TlsError::NoSharedCipher)?;
-            let mut shares = keys::generate(&[group], false)
+            let mut shares = keys::generate([group], false)
                 .map_err(|why| TlsError::Other(format!("server share: {why}")))?;
             Some(shares.pop().ok_or(TlsError::NoSharedCipher)?)
         };
