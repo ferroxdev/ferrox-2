@@ -146,7 +146,9 @@ impl Hello {
         } else {
             (curves, false)
         };
+        let shares_at = std::time::Instant::now();
         let shares = keys::generate(groups, reuse).map_err(TlsError::Other)?;
+        eprintln!("DIAG hello_shares_us={} groups={groups:?}", shares_at.elapsed().as_micros());
         let ciphers = profile
             .ciphers
             .iter()
