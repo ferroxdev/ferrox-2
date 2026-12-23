@@ -67,6 +67,7 @@ pub fn hkdf_extract(ikm: &[u8], salt: &[u8]) -> [u8; 32] {
     out
 }
 
+#[inline]
 fn no_salt_key() -> &'static hmac::Key {
     NO_SALT_KEY.get_or_init(|| hmac::Key::new(hmac::HMAC_SHA256, &NO_SALT))
 }
@@ -706,7 +707,7 @@ enum EscapeKind {
     Dense,
 }
 
-#[inline]
+#[inline(never)]
 fn escape_scan(value: &str) -> (EscapeKind, Option<usize>) {
     let bytes = value.as_bytes();
     if bytes.len() < 16 {
