@@ -2184,6 +2184,7 @@ struct ClientStack {
 
 impl ClientStack {
     /// Build the client's interface, sockets and routes over a device that reserves its headroom.
+    #[cfg(test)]
     fn new(
         config: &DeviceConfig,
         to_tunnel: impl Into<ToTunnel>,
