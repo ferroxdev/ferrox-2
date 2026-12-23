@@ -2944,7 +2944,7 @@ fn spawn_sink(
                                 break pair;
                             }
                             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                std::thread::sleep(Duration::from_millis(20));
+                                let _ = listener_ready(&listener, Duration::from_millis(20));
                             }
                             Err(_) => return,
                         }
@@ -3465,6 +3465,27 @@ fn sink_targets(ip: Ipv4Addr, ports: &[u16]) -> Vec<SocketAddr> {
         .collect()
 }
 
+/// Wait on a listening socket for a connection instead of a fixed poll interval.
+fn listener_ready(listener: &TcpListener, budget: Duration) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let mut poll = libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let millis = i32::try_from(budget.as_millis()).unwrap_or(i32::MAX);
+        // SAFETY: `poll` is live for the call and names the listener for its whole duration.
+        unsafe { libc::poll(&mut poll, 1, millis) > 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        std::thread::sleep(budget.min(Duration::from_millis(1)));
+        false
+    }
+}
+
 /// The deadline is what turns a stall into a report: a blocking accept here spent the job's whole ceiling before any engine was measured.
 fn accept_until(listener: &TcpListener, deadline: Instant) -> Option<TcpStream> {
     listener.set_nonblocking(true).ok()?;
@@ -3478,10 +3499,11 @@ fn accept_until(listener: &TcpListener, deadline: Instant) -> Option<TcpStream> 
                 return Some(stream);
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if Instant::now() >= deadline {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
                     return None;
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                let _ = listener_ready(listener, left);
             }
             Err(_) => return None,
         }
@@ -3608,6 +3630,17 @@ mod tests {
             "the ceiling read {rate} MiB/s, not the aggregate 480"
         );
         assert_eq!(ceiling_rate(&[(0, 1.0), (block, 0.0)]), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_waiting_connection_wakes_the_listener_without_a_sleep_tick() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("addr");
+        assert!(!listener_ready(&listener, Duration::ZERO));
+        let client = TcpStream::connect(addr).expect("connects");
+        assert!(listener_ready(&listener, Duration::from_secs(1)));
+        drop(client);
     }
 
     #[test]
