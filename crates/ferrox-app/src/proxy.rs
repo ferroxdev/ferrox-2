@@ -44718,10 +44718,16 @@ struct TcpCopy {
 
 impl TcpCopy {
     fn new(src: Connection, dst: Connection) -> Self {
+        // An encode batch frames eight 16 KiB records, so read the whole batch before one writev.
+        let window = if dst.codec().is_some() {
+            2 * RELAY_BUFFER
+        } else {
+            RELAY_BUFFER
+        };
         Self {
             src,
             dst,
-            bytes: RelayBuf::with_len(RELAY_BUFFER).into_vec(),
+            bytes: RelayBuf::with_len(window).into_vec(),
             filled: 0,
             off: 0,
             eof: false,
