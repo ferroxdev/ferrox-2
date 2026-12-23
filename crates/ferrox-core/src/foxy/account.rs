@@ -942,7 +942,7 @@ fn escape_into<S: TextSink>(value: &str, out: &mut S) {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[inline]
+#[inline(never)]
 fn next_escape(bytes: &[u8], mut at: usize) -> Option<usize> {
     use core::arch::x86_64::{
         _mm_cmpeq_epi8, _mm_loadu_si128, _mm_min_epu8, _mm_movemask_epi8, _mm_or_si128,
