@@ -139,7 +139,9 @@ pub fn connect_udp_h1(
     out.reserve(
         b"GET https://".len()
             + edge_authority.len()
-            + udp_path_len(target_host, target_port)
+            + PREFIX.len()
+            + target_host.len().saturating_mul(3)
+            + 7
             + b" HTTP/1.1\r\nHost: ".len()
             + edge_authority.len()
             + b"\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\nCapsule-Protocol: ?1\r\nProxy-Authorization: ".len()

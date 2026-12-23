@@ -100,7 +100,7 @@ pub fn hawk_credentials(session_token: &str) -> Option<(String, [u8; HAWK_KEY_LE
         }
         _ => {}
     }
-    if bytes.len() / 2 > 128 {
+    if bytes.len() / 2 > 256 {
         let mut ctx = hmac::Context::with_key(no_salt_key());
         let mut len = 0usize;
         for pair in bytes.as_chunks::<2>().0 {
@@ -117,7 +117,7 @@ pub fn hawk_credentials(session_token: &str) -> Option<(String, [u8; HAWK_KEY_LE
         prk.copy_from_slice(tag.as_ref());
         return hawk_credentials_from_prk(&prk);
     }
-    let mut raw = [std::mem::MaybeUninit::<u8>::uninit(); 128];
+    let mut raw = [std::mem::MaybeUninit::<u8>::uninit(); 256];
     let mut len = 0usize;
     for pair in bytes.as_chunks::<2>().0 {
         let (Some(hi), Some(lo)) = (crate::hex::digit(pair[0]), crate::hex::digit(pair[1])) else {
@@ -149,13 +149,8 @@ fn hawk_credentials_from_prk(prk: &[u8; 32]) -> Option<(String, [u8; HAWK_KEY_LE
 #[must_use]
 pub fn hex_to_bytes(hex: &str) -> Vec<u8> {
     let bytes = hex.as_bytes();
-    let pairs = bytes.as_chunks::<2>().0;
-    let valid = pairs
-        .iter()
-        .filter(|pair| crate::hex::digit(pair[0]).is_some() && crate::hex::digit(pair[1]).is_some())
-        .count();
-    let mut out = Vec::with_capacity(valid);
-    for pair in pairs {
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.as_chunks::<2>().0 {
         if let (Some(hi), Some(lo)) = (crate::hex::digit(pair[0]), crate::hex::digit(pair[1])) {
             out.push((hi << 4) | lo);
         }
@@ -176,8 +171,8 @@ macro_rules! hkdf_tag {
         let info: &[u8] = $info;
         let index: u8 = $index;
         let needed = info.len() + 1;
-        if needed + 32 <= 96 {
-            let mut block = [std::mem::MaybeUninit::<u8>::uninit(); 96];
+        if needed + 32 <= 256 {
+            let mut block = [std::mem::MaybeUninit::<u8>::uninit(); 256];
             let ptr = block.as_mut_ptr().cast::<u8>();
             let at = if chained {
                 unsafe {
@@ -771,7 +766,12 @@ pub fn escape_json(value: &str) -> String {
     if kind == EscapeKind::None {
         return value.to_owned();
     }
-    let mut out = String::with_capacity(escaped_len(value).unwrap_or(value.len()));
+    let capacity = if kind == EscapeKind::Sparse {
+        value.len().saturating_add(value.len() / 8 + 16)
+    } else {
+        value.len().saturating_mul(2)
+    };
+    let mut out = String::with_capacity(capacity);
     match kind {
         EscapeKind::Sparse => {
             // SAFETY: `escape_string_bytes` copies UTF-8 runs and appends only ASCII escapes.

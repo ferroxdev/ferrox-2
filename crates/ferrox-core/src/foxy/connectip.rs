@@ -523,7 +523,27 @@ fn address_assign_count(body: &[u8]) -> usize {
     let mut at = 0usize;
     let mut count = 0usize;
     while at < body.len() {
-        if next_assignment(body, &mut at).is_none() {
+        if quic_read(body, &mut at).is_none() {
+            break;
+        }
+        let Some(&version) = body.get(at) else {
+            break;
+        };
+        at += 1;
+        let width = match version {
+            4 => 4usize,
+            6 => 16,
+            _ => break,
+        };
+        let Some(address) = body.get(at..at + width) else {
+            break;
+        };
+        at += width;
+        let Some(&prefix) = body.get(at) else {
+            break;
+        };
+        at += 1;
+        if usize::from(prefix) > width * 8 || !host_bits_clear(address, prefix) {
             break;
         }
         count += 1;
@@ -636,9 +656,19 @@ fn route_advert_count(body: &[u8]) -> usize {
     let mut at = 0usize;
     let mut count = 0usize;
     while at < body.len() {
-        if next_route(body, &mut at).is_none() {
+        let Some(&version) = body.get(at) else {
+            break;
+        };
+        at += 1;
+        let width = match version {
+            4 => 4usize,
+            6 => 16,
+            _ => break,
+        };
+        if at + width * 2 + 1 > body.len() {
             break;
         }
+        at += width * 2 + 1;
         count += 1;
     }
     count

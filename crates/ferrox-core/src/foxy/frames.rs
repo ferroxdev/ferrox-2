@@ -368,7 +368,7 @@ pub fn setting(payload: &[u8], at: usize) -> Option<(u16, u32)> {
 /// A QUIC variable-length integer: two bits of the first byte say how many bytes follow, and the value is big-endian across them.
 pub fn quic_varint(out: &mut Vec<u8>, value: u64) {
     let width = quic_varint_len(value);
-    if out.len().saturating_add(width) > out.capacity() {
+    if out.capacity() - out.len() < width {
         out.reserve_exact(width);
     }
     match value {

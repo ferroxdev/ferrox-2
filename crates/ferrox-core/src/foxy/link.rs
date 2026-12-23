@@ -301,15 +301,8 @@ fn percent_decode_escaped_into<const N: usize>(bytes: &[u8], out: &mut InlineStr
         out.push_str(unsafe { std::str::from_utf8_unchecked(decoded) });
         return;
     }
-    let mut count = 0usize;
+    let mut decoded = Vec::with_capacity(bytes.len());
     let mut at = 0usize;
-    while at < bytes.len() {
-        let (_, step) = decode_next(bytes, at);
-        at += step;
-        count += 1;
-    }
-    let mut decoded = Vec::with_capacity(count);
-    at = 0;
     while at < bytes.len() {
         let (byte, step) = decode_next(bytes, at);
         decoded.push(byte);
