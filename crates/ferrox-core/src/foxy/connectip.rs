@@ -507,9 +507,35 @@ pub fn capsule_split_bare(buf: &[u8]) -> Option<(usize, Capsule<'_>)> {
     ))
 }
 
+fn address_assign_count(body: &[u8]) -> usize {
+    let mut at = 0usize;
+    let mut count = 0usize;
+    while at < body.len() {
+        let first = body[at];
+        at += 1usize << (first >> 6);
+        let Some(&version) = body.get(at) else {
+            break;
+        };
+        at += 1;
+        let width = match version {
+            4 => 4usize,
+            6 => 16,
+            _ => break,
+        };
+        let end = at + width + 1;
+        if end > body.len() {
+            break;
+        }
+        at = end;
+        count += 1;
+    }
+    count
+}
+
 /// The addresses one `ADDRESS_ASSIGN` capsule grants (RFC 9484 §4.2): an address whose prefix is shorter than its width must leave the low bits zero, which this decoder enforces because a conforming peer would treat the entry as malformed. An all-zero address at full length is a refusal.
 pub fn address_assign(body: &[u8], into: &mut Vec<Assigned>) -> Option<()> {
     into.clear();
+    into.reserve_exact(address_assign_count(body));
     let mut at = 0usize;
     while at < body.len() {
         let request_id = quic_read(body, &mut at)?;
@@ -598,9 +624,31 @@ fn route_order_ok(routes: &[Route]) -> bool {
     true
 }
 
+fn route_advert_count(body: &[u8]) -> usize {
+    let mut at = 0usize;
+    let mut count = 0usize;
+    while at < body.len() {
+        let version = body[at];
+        at += 1;
+        let width = match version {
+            4 => 4usize,
+            6 => 16,
+            _ => break,
+        };
+        let end = at + width * 2 + 1;
+        if end > body.len() {
+            break;
+        }
+        at = end;
+        count += 1;
+    }
+    count
+}
+
 /// The routes one `ROUTE_ADVERTISEMENT` capsule names, RFC 9484 §4.3: an out-of-order snapshot, a range whose start is past its end, or two same-version same-protocol ranges that touch make the stream malformed.
 pub fn route_advert(body: &[u8], into: &mut Vec<Route>) -> Option<()> {
     into.clear();
+    into.reserve_exact(route_advert_count(body));
     let mut at = 0usize;
     while at < body.len() {
         let version = *body.get(at)?;

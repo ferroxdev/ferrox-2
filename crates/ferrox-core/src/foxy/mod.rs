@@ -55,10 +55,44 @@ impl From<crate::tls::TlsError> for Failure {
     }
 }
 
+const DIGITS2: [[u8; 2]; 100] = {
+    let mut table = [[0u8; 2]; 100];
+    let mut value = 0usize;
+    while value < 100 {
+        table[value] = [b'0' + (value / 10) as u8, b'0' + (value % 10) as u8];
+        value += 1;
+    }
+    table
+};
+
 #[must_use]
 pub fn authority(host: &str, port: u16) -> String {
     let bracketed = host.contains(':');
-    let mut out = String::with_capacity(host.len() + 2 + 1 + 5);
+    let value = usize::from(port);
+    let mut digits = [0u8; 5];
+    let len = if value < 10 {
+        digits[0] = b'0' + value as u8;
+        1
+    } else if value < 100 {
+        digits[..2].copy_from_slice(&DIGITS2[value]);
+        2
+    } else if value < 1_000 {
+        digits[0] = b'0' + (value / 100) as u8;
+        digits[1..3].copy_from_slice(&DIGITS2[value % 100]);
+        3
+    } else if value < 10_000 {
+        let high = value / 100;
+        digits[..2].copy_from_slice(&DIGITS2[high]);
+        digits[2..4].copy_from_slice(&DIGITS2[value % 100]);
+        4
+    } else {
+        let high = value / 100;
+        digits[0] = b'0' + (high / 100) as u8;
+        digits[1..3].copy_from_slice(&DIGITS2[high % 100]);
+        digits[3..5].copy_from_slice(&DIGITS2[value % 100]);
+        5
+    };
+    let mut out = String::with_capacity(host.len() + usize::from(bracketed) * 2 + 1 + len);
     if bracketed {
         out.push('[');
         out.push_str(host);
@@ -67,18 +101,7 @@ pub fn authority(host: &str, port: u16) -> String {
         out.push_str(host);
     }
     out.push(':');
-    let mut digits = [0u8; 5];
-    let mut value = port;
-    let mut at = digits.len();
-    loop {
-        at -= 1;
-        digits[at] = b'0' + (value % 10) as u8;
-        value /= 10;
-        if value == 0 {
-            break;
-        }
-    }
-    out.push_str(std::str::from_utf8(&digits[at..]).expect("decimal digits"));
+    out.push_str(std::str::from_utf8(&digits[..len]).expect("decimal digits"));
     out
 }
 
