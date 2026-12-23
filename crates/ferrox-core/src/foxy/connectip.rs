@@ -509,46 +509,39 @@ pub fn capsule_split_bare(buf: &[u8]) -> Option<(usize, Capsule<'_>)> {
 
 /// The addresses one `ADDRESS_ASSIGN` capsule grants (RFC 9484 §4.2): an address whose prefix is shorter than its width must leave the low bits zero, which this decoder enforces because a conforming peer would treat the entry as malformed. An all-zero address at full length is a refusal.
 pub fn address_assign(body: &[u8], into: &mut Vec<Assigned>) -> Option<()> {
-    let count = address_assign_count(body);
     into.clear();
-    into.reserve(count);
-    let mut at = 0usize;
-    while at < body.len() {
-        into.push(next_assignment(body, &mut at)?);
-    }
-    Some(())
-}
-
-fn address_assign_count(body: &[u8]) -> usize {
-    let mut at = 0usize;
+    let mut scratch = [Assigned {
+        request_id: 0,
+        version: 0,
+        address: [0; 16],
+        prefix: 0,
+    }; 16];
     let mut count = 0usize;
+    let mut spilled = false;
+    let mut at = 0usize;
+    let mut ok = true;
     while at < body.len() {
-        if quic_read(body, &mut at).is_none() {
+        let Some(assignment) = next_assignment(body, &mut at) else {
+            ok = false;
             break;
+        };
+        if spilled {
+            into.push(assignment);
+        } else if count < scratch.len() {
+            scratch[count] = assignment;
+            count += 1;
+        } else {
+            into.reserve(scratch.len());
+            into.extend_from_slice(&scratch[..count]);
+            into.push(assignment);
+            spilled = true;
         }
-        let Some(&version) = body.get(at) else {
-            break;
-        };
-        at += 1;
-        let width = match version {
-            4 => 4usize,
-            6 => 16,
-            _ => break,
-        };
-        let Some(address) = body.get(at..at + width) else {
-            break;
-        };
-        at += width;
-        let Some(&prefix) = body.get(at) else {
-            break;
-        };
-        at += 1;
-        if usize::from(prefix) > width * 8 || !host_bits_clear(address, prefix) {
-            break;
-        }
-        count += 1;
     }
-    count
+    if !spilled {
+        into.reserve(count);
+        into.extend_from_slice(&scratch[..count]);
+    }
+    ok.then_some(())
 }
 
 fn next_assignment(body: &[u8], at: &mut usize) -> Option<Assigned> {
@@ -638,40 +631,46 @@ fn route_order_ok(routes: &[Route]) -> bool {
 
 /// The routes one `ROUTE_ADVERTISEMENT` capsule names, RFC 9484 §4.3: an out-of-order snapshot, a range whose start is past its end, or two same-version same-protocol ranges that touch make the stream malformed.
 pub fn route_advert(body: &[u8], into: &mut Vec<Route>) -> Option<()> {
-    let count = route_advert_count(body);
     into.clear();
-    into.reserve(count);
+    let mut scratch = [Route {
+        first: [0; 16],
+        last: [0; 16],
+        version: 0,
+        protocol: 0,
+    }; 8];
+    let mut count = 0usize;
+    let mut spilled = false;
     let mut at = 0usize;
+    let mut ok = true;
     while at < body.len() {
-        into.push(next_route(body, &mut at)?);
+        let Some(route) = next_route(body, &mut at) else {
+            ok = false;
+            break;
+        };
+        if spilled {
+            into.push(route);
+        } else if count < scratch.len() {
+            scratch[count] = route;
+            count += 1;
+        } else {
+            into.reserve(scratch.len());
+            into.extend_from_slice(&scratch[..count]);
+            into.push(route);
+            spilled = true;
+        }
+    }
+    if !spilled {
+        into.reserve(count);
+        into.extend_from_slice(&scratch[..count]);
+    }
+    if !ok {
+        return None;
     }
     if !route_order_ok(into) {
         into.clear();
         return None;
     }
     Some(())
-}
-
-fn route_advert_count(body: &[u8]) -> usize {
-    let mut at = 0usize;
-    let mut count = 0usize;
-    while at < body.len() {
-        let Some(&version) = body.get(at) else {
-            break;
-        };
-        at += 1;
-        let width = match version {
-            4 => 4usize,
-            6 => 16,
-            _ => break,
-        };
-        if at + width * 2 + 1 > body.len() {
-            break;
-        }
-        at += width * 2 + 1;
-        count += 1;
-    }
-    count
 }
 
 fn next_route(body: &[u8], at: &mut usize) -> Option<Route> {

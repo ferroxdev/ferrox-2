@@ -787,7 +787,8 @@ pub fn qpack_literal_many(fields: &[(&str, &str)], out: &mut Vec<u8>) {
 }
 
 fn qpack_field_count(block: &[u8]) -> Option<(usize, usize)> {
-    let mut at = qpack_prefix(block)?;
+    let start = qpack_prefix(block)?;
+    let mut at = start;
     let mut count = 0usize;
     while at < block.len() {
         let first = block[at];
@@ -812,7 +813,7 @@ fn qpack_field_count(block: &[u8]) -> Option<(usize, usize)> {
         }
         count += 1;
     }
-    Some((at, count))
+    Some((start, count))
 }
 
 /// Reads every field of a QPACK block whose references stay inside the static table — indexed lines, static name references, literal names Huffman-coded or not — and refuses anything naming dynamic state.
