@@ -102,7 +102,7 @@ const TUN_TICK: Duration = Duration::from_millis(1);
 const LANE_TICK: Duration = Duration::from_millis(10);
 /// The most inner packets the tunnel reader may queue before the stack drains
 /// them; past it the oldest is dropped, as a full device would drop.
-const RX_PACKETS: usize = 4096;
+pub(crate) const RX_PACKETS: usize = 4096;
 /// The most datagrams one stack turn consumes before it polls: a turn that
 /// drained a long ACK backlog would answer with a burst the peer's socket
 /// cannot hold, and a TCP retransmit costs more than the poll saves.

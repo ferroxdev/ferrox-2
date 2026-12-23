@@ -491,8 +491,8 @@ impl WireGuardOut {
         tap: Option<Arc<dyn wg_stack::ServerTap>>,
     ) -> Self {
         // Bounded both ways: a flooding carrier stalls its own IO thread (kernel drops) instead of growing RSS without limit while the stack drains in bursts.
-        let (stack_tx, packets_rx) = mpsc::sync_channel(256);
-        let (to_tunnel, from_tunnel) = mpsc::sync_channel(256);
+        let (stack_tx, packets_rx) = mpsc::sync_channel(wg_stack::RX_PACKETS);
+        let (to_tunnel, from_tunnel) = mpsc::sync_channel(wg_stack::RX_PACKETS);
         let (recycle, recycled) = mpsc::channel();
         let io_recycle = recycle.clone();
         let (flows, flow_rx) = mpsc::channel();
@@ -500,8 +500,8 @@ impl WireGuardOut {
         let stop = Arc::new(AtomicBool::new(false));
         let inbound_enabled = inbound.is_some();
         let io_packets = if let Some(outbound) = inbound {
-            let (dispatch_tx, dispatch_rx) = mpsc::sync_channel(256);
-            let (server_tx, server_rx) = mpsc::sync_channel(256);
+            let (dispatch_tx, dispatch_rx) = mpsc::sync_channel(wg_stack::RX_PACKETS);
+            let (server_tx, server_rx) = mpsc::sync_channel(wg_stack::RX_PACKETS);
             let dispatch_client = stack_tx.clone();
             let dispatch_stop = Arc::clone(&stop);
             if std::thread::Builder::new()
@@ -1691,8 +1691,8 @@ pub(crate) fn serve_inbound(
         let _ = socket.set_read_timeout(Some(IO_TICK));
         (Transport::Socket(socket), port, None)
     };
-    let (packets_tx, packets_rx) = mpsc::sync_channel(256);
-    let (to_tunnel, from_tunnel) = mpsc::sync_channel(256);
+    let (packets_tx, packets_rx) = mpsc::sync_channel(wg_stack::RX_PACKETS);
+    let (to_tunnel, from_tunnel) = mpsc::sync_channel(wg_stack::RX_PACKETS);
     let (recycle, recycled) = mpsc::channel();
     let io_recycle = recycle.clone();
     let io_config = config.clone();
