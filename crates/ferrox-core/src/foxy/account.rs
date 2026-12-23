@@ -797,7 +797,7 @@ pub fn escape_json(value: &str) -> String {
             // SAFETY: `escape_string_bytes` copies UTF-8 runs and appends only ASCII escapes.
             escape_string_bytes(value, unsafe { out.as_mut_vec() }, first);
         }
-        EscapeKind::Dense => escape_chars(value, &mut out),
+        EscapeKind::Dense => escape_string_dense(value, &mut out),
         EscapeKind::None => {}
     }
     out
@@ -892,10 +892,7 @@ pub fn escape_json_into(value: &str, out: &mut String) {
             // SAFETY: `escape_string_bytes` copies UTF-8 runs and appends only ASCII escapes.
             escape_string_bytes(value, unsafe { out.as_mut_vec() }, first);
         }
-        EscapeKind::Dense => {
-            out.reserve(escaped_len(value).unwrap_or(value.len()));
-            escape_chars(value, out);
-        }
+        EscapeKind::Dense => escape_string_dense(value, out),
     }
 }
 
@@ -1062,6 +1059,61 @@ fn escape_string_bytes(value: &str, out: &mut Vec<u8>, first: Option<usize>) {
             written += run;
         }
         out.set_len(base + written);
+    }
+}
+
+fn escape_string_dense(value: &str, out: &mut String) {
+    let bytes = value.as_bytes();
+    let base = out.len();
+    let needed = escaped_len(value).unwrap_or(bytes.len());
+    out.reserve(needed);
+    // SAFETY: `out` is uniquely borrowed and only the bytes written below are exposed.
+    let vec = unsafe { out.as_mut_vec() };
+    let dst = vec.as_mut_ptr();
+    let mut start = 0usize;
+    let mut written = 0usize;
+    for (at, &byte) in bytes.iter().enumerate() {
+        let escape: &[u8] = match byte {
+            b'"' => b"\\\"",
+            b'\\' => b"\\\\",
+            b'\n' => b"\\n",
+            b'\r' => b"\\r",
+            b'\t' => b"\\t",
+            0..=0x1f => &CONTROL_ESCAPES[usize::from(byte)],
+            _ => continue,
+        };
+        if at > start {
+            // SAFETY: `at <= bytes.len()` and `written` stays within the reserved capacity.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr().add(start),
+                    dst.add(base + written),
+                    at - start,
+                );
+            }
+            written += at - start;
+        }
+        // SAFETY: `escape` is a static ASCII escape and `written` stays within capacity.
+        unsafe {
+            std::ptr::copy_nonoverlapping(escape.as_ptr(), dst.add(base + written), escape.len());
+        }
+        written += escape.len();
+        start = at + 1;
+    }
+    if start < bytes.len() {
+        // SAFETY: the remaining run fits because the full escaped length was reserved.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr().add(start),
+                dst.add(base + written),
+                bytes.len() - start,
+            );
+        }
+        written += bytes.len() - start;
+    }
+    // SAFETY: copied runs are UTF-8 and escapes are ASCII, all written before the length is set.
+    unsafe {
+        vec.set_len(base + written);
     }
 }
 
