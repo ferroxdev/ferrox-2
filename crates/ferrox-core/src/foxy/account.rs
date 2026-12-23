@@ -25,20 +25,15 @@ pub fn auth_pw(email: &str, password: &str) -> String {
     const PREFIX: &[u8] = b"quickStretch:";
     let mut quick = [0u8; STRETCH_LEN];
     let needed = PROTOCOL.len() + PREFIX.len() + email.len();
-    let mut stack = [std::mem::MaybeUninit::<u8>::uninit(); 512];
+    let mut stack = [0u8; 512];
     let salt: Cow<'_, [u8]> = if needed <= stack.len() {
-        let ptr = stack.as_mut_ptr().cast::<u8>();
-        // SAFETY: `needed <= stack.len()`, so every copy stays inside the uninitialised stack buffer.
-        unsafe {
-            std::ptr::copy_nonoverlapping(PROTOCOL.as_ptr(), ptr, PROTOCOL.len());
-            std::ptr::copy_nonoverlapping(PREFIX.as_ptr(), ptr.add(PROTOCOL.len()), PREFIX.len());
-            std::ptr::copy_nonoverlapping(
-                email.as_ptr(),
-                ptr.add(PROTOCOL.len() + PREFIX.len()),
-                email.len(),
-            );
-            Cow::Borrowed(std::slice::from_raw_parts(ptr, needed))
-        }
+        let mut at = 0usize;
+        stack[at..at + PROTOCOL.len()].copy_from_slice(PROTOCOL.as_bytes());
+        at += PROTOCOL.len();
+        stack[at..at + PREFIX.len()].copy_from_slice(PREFIX);
+        at += PREFIX.len();
+        stack[at..at + email.len()].copy_from_slice(email.as_bytes());
+        Cow::Borrowed(&stack[..needed])
     } else {
         let mut salt = Vec::with_capacity(needed);
         salt.extend_from_slice(PROTOCOL.as_bytes());
