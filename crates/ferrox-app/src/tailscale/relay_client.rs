@@ -513,6 +513,7 @@ impl UdpInbound<'_> {
         UdpInbound(Cow::Borrowed(bytes))
     }
 
+    #[cfg(any(target_os = "linux", test))]
     fn owned(bytes: Vec<u8>) -> Self {
         Self(Cow::Owned(bytes))
     }
@@ -1673,6 +1674,7 @@ fn wait_sockets(
 
 #[cfg(target_os = "linux")]
 const RECV_SLOTS: usize = 64;
+#[cfg(target_os = "linux")]
 pub(crate) const RECV_SLOT_BYTES: usize = 4096;
 
 #[cfg(target_os = "linux")]
