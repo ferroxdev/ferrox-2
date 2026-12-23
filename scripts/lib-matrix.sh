@@ -2239,7 +2239,7 @@ standard_scenarios() {
   echo "shadowtls-tls-raw-idle-100 held-open 100 1 1 10000"
   echo "shadowtls-tls-raw-tcp-latency-1 tcp-latency 1 1000 64 0"
   echo "shadowtls-v1-tls-raw-down-1 download 1 2048 65536"
-  echo "shadowtls-v1-tls-raw-down-8 download 8 256 65536"
+  echo "shadowtls-v1-tls-raw-down-8 download 8 512 65536"
   echo "shadowtls-v1-tls-raw-up-1 upload 1 2048 65536"
   echo "shadowtls-v1-tls-raw-duplex-8 full-duplex 8 128 65536"
   echo "shadowtls-v2-tls-raw-down-1 download 1 2048 65536"
