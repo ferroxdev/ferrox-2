@@ -55,54 +55,70 @@ impl From<crate::tls::TlsError> for Failure {
     }
 }
 
-const DIGITS2: [[u8; 2]; 100] = {
-    let mut table = [[0u8; 2]; 100];
-    let mut value = 0usize;
-    while value < 100 {
-        table[value] = [b'0' + (value / 10) as u8, b'0' + (value % 10) as u8];
-        value += 1;
-    }
-    table
-};
-
 #[must_use]
 pub fn authority(host: &str, port: u16) -> String {
     let bracketed = host.contains(':');
-    let value = usize::from(port);
-    let mut digits = [0u8; 5];
-    let len = if value < 10 {
-        digits[0] = b'0' + value as u8;
-        1
-    } else if value < 100 {
-        digits[..2].copy_from_slice(&DIGITS2[value]);
-        2
-    } else if value < 1_000 {
-        digits[0] = b'0' + (value / 100) as u8;
-        digits[1..3].copy_from_slice(&DIGITS2[value % 100]);
-        3
-    } else if value < 10_000 {
-        let high = value / 100;
-        digits[..2].copy_from_slice(&DIGITS2[high]);
-        digits[2..4].copy_from_slice(&DIGITS2[value % 100]);
-        4
-    } else {
-        let high = value / 100;
-        digits[0] = b'0' + (high / 100) as u8;
-        digits[1..3].copy_from_slice(&DIGITS2[high % 100]);
-        digits[3..5].copy_from_slice(&DIGITS2[value % 100]);
-        5
+    let port_len = match port {
+        0..=9 => 1,
+        10..=99 => 2,
+        100..=999 => 3,
+        1000..=9999 => 4,
+        _ => 5,
     };
-    let mut out = String::with_capacity(host.len() + usize::from(bracketed) * 2 + 1 + len);
-    if bracketed {
-        out.push('[');
-        out.push_str(host);
-        out.push(']');
-    } else {
-        out.push_str(host);
+    let capacity = host.len() + usize::from(bracketed) * 2 + 1 + port_len;
+    let mut out = Vec::with_capacity(capacity);
+    let base = out.as_mut_ptr();
+    let mut at = 0usize;
+    let value = usize::from(port);
+    // SAFETY: `capacity` holds the bracketed host, the colon and all `port_len` digits, all written before `set_len`.
+    unsafe {
+        if bracketed {
+            *base = b'[';
+            at = 1;
+        }
+        std::ptr::copy_nonoverlapping(host.as_ptr(), base.add(at), host.len());
+        at += host.len();
+        if bracketed {
+            *base.add(at) = b']';
+            at += 1;
+        }
+        *base.add(at) = b':';
+        at += 1;
+        match port_len {
+            1 => *base.add(at) = b'0' + value as u8,
+            2 => {
+                *base.add(at) = b'0' + (value / 10) as u8;
+                *base.add(at + 1) = b'0' + (value % 10) as u8;
+            }
+            3 => {
+                let high = value / 100;
+                let low = value % 100;
+                *base.add(at) = b'0' + high as u8;
+                *base.add(at + 1) = b'0' + (low / 10) as u8;
+                *base.add(at + 2) = b'0' + (low % 10) as u8;
+            }
+            4 => {
+                let high = value / 100;
+                let low = value % 100;
+                *base.add(at) = b'0' + (high / 10) as u8;
+                *base.add(at + 1) = b'0' + (high % 10) as u8;
+                *base.add(at + 2) = b'0' + (low / 10) as u8;
+                *base.add(at + 3) = b'0' + (low % 10) as u8;
+            }
+            _ => {
+                let high = value / 100;
+                let low = value % 100;
+                *base.add(at) = b'0' + (high / 100) as u8;
+                *base.add(at + 1) = b'0' + ((high / 10) % 10) as u8;
+                *base.add(at + 2) = b'0' + (high % 10) as u8;
+                *base.add(at + 3) = b'0' + (low / 10) as u8;
+                *base.add(at + 4) = b'0' + (low % 10) as u8;
+            }
+        }
+        out.set_len(capacity);
     }
-    out.push(':');
-    out.push_str(std::str::from_utf8(&digits[..len]).expect("decimal digits"));
-    out
+    // SAFETY: `host` is UTF-8 and every other byte written is ASCII.
+    unsafe { String::from_utf8_unchecked(out) }
 }
 
 /// The peer an edge name already is: a literal address and its port, read straight out of the text — no name built, no buffer taken, no resolver asked. A host that is not a literal answers `None`, so the names that need resolving still reach it.
