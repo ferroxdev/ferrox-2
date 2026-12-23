@@ -426,19 +426,24 @@ impl<S: Stream> Session<S> {
         {
             return Err(TlsError::Timeout);
         }
+        let t0 = Instant::now();
         let mut hello = self
             .hello
             .take()
             .ok_or_else(|| TlsError::Other("shaped: handshake already ran".to_owned()))?;
         let ech = hello.ech_inner().is_some();
         self.client_random = hello.random;
+        let th = Instant::now();
         self.send_plain(HANDSHAKE, &hello.msg, [0x03, 0x01])?;
+        let hello_send = th.elapsed();
         self.transcript.extend_from_slice(if ech {
             hello.ech_inner().expect("checked")
         } else {
             &hello.msg
         });
+        let tsh = Instant::now();
         let mut msg = self.next_handshake()?;
+        let sh_wait = tsh.elapsed();
         if msg[0] != 2 {
             return Err(unexpected(msg[0]));
         }
@@ -508,6 +513,12 @@ impl<S: Stream> Session<S> {
             0x0303 => self.run12(&mut hello, &mut sh),
             _ => Err(TlsError::NoSharedCipher),
         }?;
+        eprintln!(
+            "DIAG hs total_us={} hello_send_us={} sh_wait_us={}",
+            t0.elapsed().as_micros(),
+            hello_send.as_micros(),
+            sh_wait.as_micros()
+        );
         self.check_alpn(&hello, &mut sh)?;
         self.done = true;
         self.handshake_deadline = None;
@@ -698,6 +709,16 @@ impl<S: Stream> Session<S> {
         let suite = Suite::from_id(sh.suite)
             .filter(|suite| !suite.is_tls13() && !suite.is_rc4())
             .ok_or(TlsError::NoSharedCipher)?;
+        let mut cert_wait = Duration::ZERO;
+        let mut ske_wait = Duration::ZERO;
+        let mut chain_us = 0u128;
+        let mut bind_us = 0u128;
+        let mut ske_verify_us = 0u128;
+        let mut done_wait = Duration::ZERO;
+        let mut cke_us = 0u128;
+        let mut keys_us = 0u128;
+        let mut fin_write_us = 0u128;
+        let mut fin_wait = Duration::ZERO;
         let mut pending = None;
         if let Some(secret) = hello
             .ticket()
@@ -741,7 +762,12 @@ impl<S: Stream> Session<S> {
         }
         let msg = match pending {
             Some(msg) => msg,
-            None => self.next_expect(11)?,
+            None => {
+                let t = Instant::now();
+                let msg = self.next_expect(11)?;
+                cert_wait = t.elapsed();
+                msg
+            }
         };
         if msg[0] != 11 {
             return Err(unexpected(msg[0]));
@@ -749,6 +775,7 @@ impl<S: Stream> Session<S> {
         let chain = certificates12(&msg[4..])?;
         self.transcript.extend_from_slice(&msg);
         // A stapled chain answers with a `CertificateStatus` first: consume and verify it.
+        let t = Instant::now();
         let mut next = self.next_handshake()?;
         let mut ocsp: Vec<u8> = Vec::new();
         if next[0] == 22 {
@@ -756,15 +783,21 @@ impl<S: Stream> Session<S> {
             ocsp = ocsp_response(&next[4..])?;
             next = self.next_handshake()?;
         }
+        ske_wait = t.elapsed();
+        let t = Instant::now();
         self.verify_chain(&chain, &ocsp)?;
+        chain_us = t.elapsed().as_micros();
+        let t = Instant::now();
         if let Some(leaf) = chain.first() {
             self.verify_binding(leaf)?;
         }
+        bind_us = t.elapsed().as_micros();
 
         // A static-RSA suite has no ServerKeyExchange: the leaf's own key carries the pre-master.
         let share = if suite.is_rsa() {
             None
         } else {
+            let t = Instant::now();
             if next[0] != 12 {
                 return Err(unexpected(next[0]));
             }
@@ -775,8 +808,10 @@ impl<S: Stream> Session<S> {
             signed.extend_from_slice(&next[4..4 + signed_at]);
             self.verify_certificate_verify(&next[4 + signed_at..], &signed, false)?;
             self.transcript.extend_from_slice(&next);
+            ske_verify_us = t.elapsed().as_micros();
             Some((group, peer))
         };
+        let t = Instant::now();
         let mut msg = if suite.is_rsa() {
             next
         } else {
@@ -793,11 +828,13 @@ impl<S: Stream> Session<S> {
             return Err(unexpected(msg[0]));
         }
         self.transcript.extend_from_slice(&msg);
+        done_wait = t.elapsed();
         let mut presenting = false;
         if let Some(offered) = &asked {
             presenting = self.send_certificate12(offered)?;
         }
 
+        let t = Instant::now();
         let (pre_master, exchange) = match share {
             Some((group, peer)) => {
                 let (public, shared) = match hello.share_public(group) {
@@ -827,7 +864,9 @@ impl<S: Stream> Session<S> {
         if presenting && let Some(offered) = &asked {
             self.send_client_verify12(offered)?;
         }
+        cke_us = t.elapsed().as_micros();
 
+        let t = Instant::now();
         let (master, directions) = super::tls12::keys(
             suite,
             &pre_master,
@@ -835,10 +874,12 @@ impl<S: Stream> Session<S> {
             &sh.random,
             session_hash.as_deref(),
         );
+        keys_us = t.elapsed().as_micros();
 
         self.log_secrets(&[("CLIENT_RANDOM", &master)]);
         self.client12 = Some(directions.client);
         self.server12 = Some(directions.server);
+        let t = Instant::now();
         self.send_ccs()?;
         self.write_key = self.client12.take();
 
@@ -846,12 +887,15 @@ impl<S: Stream> Session<S> {
         let finished = message(20, &verify);
         self.send_encrypted(HANDSHAKE, &finished)?;
         self.transcript.extend_from_slice(&finished);
+        fin_write_us = t.elapsed().as_micros();
 
+        let t = Instant::now();
         let mut msg = self.next_handshake()?;
         while msg[0] == 4 {
             self.transcript.extend_from_slice(&msg);
             msg = self.next_handshake()?;
         }
+        fin_wait = t.elapsed();
         if msg[0] != 20 {
             return Err(unexpected(msg[0]));
         }
@@ -860,6 +904,13 @@ impl<S: Stream> Session<S> {
             return Err(TlsError::Other("server Finished did not verify".to_owned()));
         }
         self.transcript.extend_from_slice(&msg);
+        eprintln!(
+            "DIAG hs12 cert_wait_us={} ske_wait_us={} chain_us={chain_us} bind_us={bind_us} ske_verify_us={ske_verify_us} done_wait_us={} cke_us={cke_us} keys_us={keys_us} fin_write_us={fin_write_us} fin_wait_us={}",
+            cert_wait.as_micros(),
+            ske_wait.as_micros(),
+            done_wait.as_micros(),
+            fin_wait.as_micros()
+        );
         Ok(())
     }
 
