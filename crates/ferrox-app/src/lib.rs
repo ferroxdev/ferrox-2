@@ -48,6 +48,7 @@ mod httpupgrade;
 mod hysteria;
 mod hysteria_realm;
 mod hysteria_v1;
+mod ikev2;
 mod json;
 mod limit;
 mod lint;

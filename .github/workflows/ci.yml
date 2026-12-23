@@ -243,6 +243,15 @@ jobs:
           if [[ -z "$RUST_TEST_THREADS" ]]; then unset RUST_TEST_THREADS; fi
           ./scripts/watch-test.sh --out "target/ci/test-${{ matrix.os }}.log" -- \
             cargo test --workspace --locked 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: run the full suite with all features
+        if: runner.os == 'Linux'
+        shell: bash
+        timeout-minutes: 40
+        env:
+          FERROX_ECHO_TRACE: 1
+        run: |
+          ./scripts/watch-test.sh --out "target/ci/test-all-features-${{ matrix.os }}.log" -- \
+            cargo test --workspace --all-features --locked 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
       - name: test the traffic client
         shell: bash
         run: cargo test --locked --manifest-path scripts/tun-bench/Cargo.toml

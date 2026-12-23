@@ -640,6 +640,9 @@ fn serve_root(label: &str, root: &Json, seed: Option<&crate::xray_pb::Seed>, tes
         &crate::config::budgets(root)
             .unwrap_or_else(|error| exit(&format!("bad config {label}: {error}"))),
     );
+    if let Err(error) = crate::ikev2::cert_provider::CertificateProviders::parse(root) {
+        exit(&format!("bad config {label}: {error}"));
+    }
     crate::dnsapp::install(root)
         .unwrap_or_else(|error| exit(&format!("bad config {label}: {error}")));
     crate::policy::install(root)
@@ -1003,7 +1006,7 @@ fn stop_covers_inbound(inbound: &Json, protocol: &str) -> bool {
             Carrier::Xhttp { .. } if inbound_is_xhttp_h3(inbound) => true,
             _ => inbound_ss_networks(inbound).0,
         },
-        "socks" | "http" | "mixed" | "cloudflared" => true,
+        "socks" | "http" | "mixed" | "cloudflared" | "ikev2-server" => true,
         _ => false,
     }
 }
@@ -1058,6 +1061,13 @@ fn serve_inbounds_counted(
         |inbound: &Json, source_known: bool| routed_out(outbound, route, inbound, source_known);
     let detours = Arc::new(Detours::build(root, outbound, route, freedom));
     let redirect_targets = collect_redirect_targets(route, outbound);
+    let providers = match crate::ikev2::cert_provider::CertificateProviders::parse(root) {
+        Ok(providers) => providers,
+        Err(error) => {
+            eprintln!("bad config {label}: {error}");
+            return (0, 0);
+        }
+    };
     let mut inbounds = 0;
     let mut refused = 0;
     let configured = configured_emails(root);
@@ -1564,6 +1574,32 @@ fn serve_inbounds_counted(
                             Err(reason) => eprintln!("masque inbound {address}: {reason}"),
                         }
                     }
+                    "ikev2-server" => {
+                        let Some(out) = routed(inbound, false) else {
+                            if fallible {
+                                bind_failed();
+                                bind_failure = true;
+                                break;
+                            }
+                            continue;
+                        };
+                        match crate::ikev2::serve_inbound(
+                            inbound,
+                            &out,
+                            address,
+                            handler_stop.as_ref(),
+                            Some(&providers),
+                        ) {
+                            Ok(port) => {
+                                inbounds += 1;
+                                wake_address = swapped_port(address, port);
+                                if let Some(stop) = &handler_stop {
+                                    handler_stops.push((Arc::clone(stop), wake_address.clone()));
+                                }
+                            }
+                            Err(reason) => eprintln!("ikev2-server inbound {address}: {reason}"),
+                        }
+                    }
                     "soar" => {
                         let settings = inbound.get("settings");
                         let zone = settings
@@ -2008,6 +2044,18 @@ fn inbound_sockets(inbound: &Json, protocol: &str) -> (bool, bool) {
         | "redirect" | "sstp" => (true, false),
         "naive" => crate::naive::inbound_sockets(inbound),
         "hysteria" | "tuic" | "wireguard" | "soar" | "dnstt" | "slipstream" => (false, true),
+        "ikev2-server" => {
+            let tcp = inbound
+                .get("settings")
+                .and_then(|settings| {
+                    settings
+                        .get("tcp_encapsulation")
+                        .or_else(|| settings.get("tcpEncapsulation"))
+                })
+                .and_then(Json::as_bool)
+                .unwrap_or(false);
+            (tcp, true)
+        }
         "masque" => {
             let security = inbound
                 .get("streamSettings")
@@ -2233,7 +2281,7 @@ fn refuse_inbound(protocol: &str, label: &str, inbound: &Json) {
 }
 
 /// Served inbounds; the `tun` device inbound opens a native interface and relays TCP flows.
-const SERVED_INBOUNDS: [&str; 26] = [
+const SERVED_INBOUNDS: [&str; 27] = [
     "vless",
     "trojan",
     "vmess",
@@ -2249,6 +2297,7 @@ const SERVED_INBOUNDS: [&str; 26] = [
     "mixed",
     "tun",
     "wireguard",
+    "ikev2-server",
     "masque",
     "soar",
     "dnstt",
@@ -3525,6 +3574,7 @@ fn udp_lane_supported(out: &Outbound) -> bool {
         | Outbound::OpenConnect(_)
         | Outbound::Tailscale(_)
         | Outbound::Sstp(_)
+        | Outbound::Ikev2(_)
         | Outbound::Masque(_)
         | Outbound::Warp(_)
         | Outbound::Freedom(_)
@@ -4761,6 +4811,8 @@ pub(crate) enum Outbound {
     Tailscale(Arc<crate::tailscale::TailscaleOut>),
     /// The flow rides an SSTP tunnel.
     Sstp(Arc<crate::sstp::SstpOut>),
+    /// The flow rides an `IKEv2` `IPsec` tunnel.
+    Ikev2(Arc<crate::ikev2::Ikev2ClientOut>),
     /// The flow rides a MASQUE CONNECT-IP tunnel: one HTTP/3 conversation carries
     /// every destination as inner IP packets over QUIC datagrams.
     Masque(Arc<crate::masque::MasqueOut>),
@@ -4834,6 +4886,7 @@ impl Outbound {
             | Self::OpenConnect(_)
             | Self::Tailscale(_)
             | Self::Sstp(_)
+            | Self::Ikev2(_)
             | Self::Api(_) => None,
         }
     }
@@ -6917,6 +6970,7 @@ fn chain_hop_can_dial_through(out: &Outbound) -> bool {
         | Outbound::OpenConnect(_)
         | Outbound::Tailscale(_)
         | Outbound::Sstp(_)
+        | Outbound::Ikev2(_)
         | Outbound::Warp(_)
         | Outbound::Soar(_)
         | Outbound::Dnstt(_)
@@ -38320,6 +38374,10 @@ fn serve_connect_at(
         sstp.serve_tcp(client, asked, prefix);
         return;
     }
+    if let Outbound::Ikev2(ikev2) = out {
+        ikev2.serve_tcp(client, asked, prefix);
+        return;
+    }
     if let Outbound::Masque(masque) = out {
         masque.serve_tcp(client, asked, prefix, None);
         return;
@@ -39061,6 +39119,7 @@ fn dial_socks_outbound(
         | Outbound::OpenConnect(_)
         | Outbound::Tailscale(_)
         | Outbound::Sstp(_)
+        | Outbound::Ikev2(_)
         | Outbound::Masque(_)
         | Outbound::Warp(_)
         | Outbound::Metrics { .. }
@@ -41164,6 +41223,9 @@ fn serve_udp_lane_with(
         }
         Outbound::Tailscale(tailscale) => tailscale.serve_udp(relay, associate, peer, stop),
         Outbound::Sstp(sstp) => sstp.serve_udp(relay, associate, peer, stop),
+        Outbound::Ikev2(ikev2) => {
+            ikev2.serve_udp(relay, associate, peer, stop);
+        }
         Outbound::Masque(masque) => masque.serve_udp(relay, associate, peer, stop),
         Outbound::Warp(warp) => warp.serve_udp(relay, associate, peer, stop),
         Outbound::Freedom(out) => {
@@ -53776,6 +53838,7 @@ fn outbound_refusal(outbound: &Json, protocol: &str) -> Option<String> {
         "openconnect" => crate::openconnect::refusal(settings),
         "tailscale" => crate::tailscale::refusal(outbound),
         "sstp" => crate::sstp::refusal(outbound),
+        "ikev2" | "ikev2-client" => crate::ikev2::refusal(settings),
         "dokodemo-door" => Some("the `dokodemo-door` outbound is not carried".to_owned()),
         _ => Some(format!("unknown outbound protocol: {protocol}")),
     }
@@ -53957,6 +54020,9 @@ fn find_outbound_with(root: &Json, test: bool) -> Result<Option<Outbound>, Strin
             .map_err(|reason| format!("sstp outbound: {reason}"))?;
         return Ok(Some(Outbound::Sstp(Arc::new(sstp))));
     }
+    if let Some(ikev2) = find_ikev2_outbound(root)? {
+        return Ok(Some(Outbound::Ikev2(Arc::new(ikev2))));
+    }
     if let Some(wireguard) = find_wireguard_outbound(root)? {
         return Ok(Some(Outbound::WireGuard(Arc::new(wireguard))));
     }
@@ -54072,6 +54138,33 @@ fn find_tailscale_outbound(
 
 /// The `WireGuard` outbound's device config, built once at startup so a bad key or
 /// endpoint refuses the config instead of a flow.
+fn find_ikev2_outbound(root: &Json) -> Result<Option<crate::ikev2::Ikev2ClientOut>, String> {
+    let Some(outbound) = root
+        .get("outbounds")
+        .and_then(Json::as_arr)
+        .and_then(|outbounds| outbounds.first())
+    else {
+        return Ok(None);
+    };
+    if !matches!(
+        canonical_protocol(
+            outbound
+                .get("protocol")
+                .and_then(Json::as_str)
+                .unwrap_or(""),
+        ),
+        "ikev2" | "ikev2-client"
+    ) {
+        return Ok(None);
+    }
+    let settings = outbound
+        .get("settings")
+        .ok_or("ikev2 outbound has no settings")?;
+    crate::ikev2::Ikev2ClientOut::new(settings)
+        .map(Some)
+        .map_err(|reason| format!("ikev2 outbound: {reason}"))
+}
+
 fn find_wireguard_outbound(root: &Json) -> Result<Option<crate::wg::WireGuardOut>, String> {
     let Some(outbound) = root
         .get("outbounds")

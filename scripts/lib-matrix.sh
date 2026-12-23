@@ -12,6 +12,10 @@ TUIC_PASSWORD="matrix-tuic-password"
 SHADOWTLS_PASSWORD="matrix-shadowtls-password"
 SSTP_USERNAME="matrix-sstp-user"
 SSTP_PASSWORD="matrix-sstp-password"
+IKEV2_PSK="matrix-ikev2-shared-key"
+IKEV2_SERVER_ID="server.test"
+IKEV2_CLIENT_ID="client.test"
+IKEV2_ADDRESS="10.9.0.1/24"
 VLESS_ENC_CLIENT="mlkem768x25519plus.native.1rtt.2KpP3KYKjxF9Rew2c-oAq0YdFawg9Lhc6yzMrSWfZcAzN8O2MrVQEHCAKfOVdCyDAvIEI-gcswjOvDCsZcTPiFITitJt1SGrYsjF4pc_7cua3CNgZ5qUBrZEKRGvcQkdpYswh2ozDxApJParJXa8s-h9YeEWRKG8aGhwQhBq5RVIepsFaAa2SDQA7YUn2rBWKFmJc9gngJQfDftticxhWPC0h9BMgBxx5tiU46tNu1ifyjaWOcVoIwtxfFCSv-p2btNHJJeBOAdQ61dC46qdO2CzujO4clRz0TrB2tliQBi0BKVG8mgYtxZFOGoDtre3sTYO6CS5xExmcOp9zUrHBeoFo5quBZFr5nZ84pQ0NrYBigwemDFE0htQM1YHCFESm1eY_sWSfRGkCLC2KqVXh0cClKjIF2Fazgaoy6qACttDccd0YVtVzFgyNAi1tKXKjNMhgZIyx5e_QmhjJcdDCOS0tzE-ecJRggZ31XzLlPVCeeiuliwJ_UzOWXHOJ0wYiwwtiZhQYIwF7GqHBmF6hrqbSLm0Pau5wLKSUdc3OgjGxWMs34okmnoIvTWoA1Am-IKxCISsCdy-iqFghasCdruLb7luKgMT7soJ95NY0LQOn4FSonEZPKIP_rBvmKJJWyOtl6qThFNzfYBQD2pTM4aXZKrOrYB7kbI_CPqM9dE740IM-suSyoEBCSi8NCB6feoMw5PNdTRDhnyuFPjKL3o_61gMjJwsW8Vq3CKMVByMJXq8QqCmQlyRXxhFVTcNdAYOeePA_JczfWIOGzCIc5wuuAHFxzfAfpWMtlEe3BMxYySXEBTG8meB7nYULth9XorFvYyM7giO4_h7YGqZEfe5hDxnAUpN00nLEwaWNfhaq9x4p7KkCEG6xIFzBhN__7OJUTgARjCagHAxBgSWDCY8qqHI4ZYpzxTI8qkPvTRZBylJZkOhGKdI_XCb9ulTy0cpeeAIF2Fw_UF7RKQ7IrnF1Ycza7MFQzd1i6wPE8fDgBFE1Jgfi_Fg8UsZtSS_q_xnV-pqOPAkDcK9MDt7obIejfHPaKTBZfa-_kp-67l_TRaudHCWoDQ4mtaZcTRo8kNX4BZ1ibUqytYU-IucCfnG32iOlVxCSzA_2CiQqvgiApu3KfiqekBM2YoaIoDEFzmwJVlsSvMDufCf3mo43YhkQFdEHxFLkpgS4WcGPCK59PuM8lNzlDXCvkeNY2lwN8yv7sI06YCz31Q38gqNjsmrBPRYTOQ550Ag8UoTE5dZUOUfhMMaomIYOnA2zUpU_tWy-Vq-F8AL8vVyjEtJRunGY-Q1D9qIaCI1YHmiKQLACiOwR6RDu-Ok0SmtCKeI9iNfqYgbnYyXP2VVIGcpw7uIwVeW_bVMnYqZIgzL4_kMQqGwmGImusoHKvNhRVc6wrkzCdhbXpmAK0nIhtSde4Q9JYqrTVmQBGRLLEc9tAK8-4ydcvJJ3PWCablnEASktKvInUh3g0xQ2teRoqC_fXCi--E0VySRQ7CGWmA8RxNJmvA2WakGplG5QhoK8hSNiIgXmXph_MQO6M34HQtfqyHVqeItfyOmgns747xGrPs"
 VLESS_ENC_SERVER="mlkem768x25519plus.native.600.7SIPAtLwXE0BAcgnUkP8ERcxxHc0NMa-7GE0fcqjc4b8ckDaZ2WEGg7FvAbJs_0ovWXWLWz4CYwjGoqT9TaiMw"
 
@@ -61,9 +65,41 @@ matrix_tcp_udp_srvport() {
   python3 -c 'import random; print(random.randint(20000, 45000))'
 }
 
+# IKEv2 always binds a main UDP port and a separate NAT-T UDP port; a TCP cell also
+# binds the main port as its TCP listener.
+matrix_ikev2_ports() {
+  python3 - "$1" <<'PY'
+import random, socket, sys
+mode = sys.argv[1]
+for _ in range(200):
+    base = random.randint(20000, 45000 - 2)
+    held = []
+    try:
+        for port in (base, base + 1):
+            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            udp.bind(("127.0.0.1", port))
+            held.append(udp)
+        if mode == "tcp":
+            tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            tcp.bind(("127.0.0.1", base))
+            held.append(tcp)
+    except OSError:
+        for sock in held:
+            sock.close()
+        continue
+    for sock in held:
+        sock.close()
+    print(base, base + 1)
+    break
+else:
+    sys.exit(1)
+PY
+}
+
 matrix_udp_carrier() {
   case "$1" in
     masque-h1-*|masque-h2-*|masque-h2c-*) return 1 ;;
+    ikev2-udp-*) return 0 ;;
     *-http-h3-*|*-kcp-*|*-hysteria-*|*-quic-*|hysteria-*|tuic-*|masque-*|warp-*|wireguard-*|slipstream-*) return 0 ;;
     *) return 1 ;;
   esac
@@ -108,6 +144,7 @@ matrix_reference_engine() {
   fi
   case "$1" in
     sstp-* | hysteria-v1-* | anytls-* | tuic-* | shadowtls-* | snell-* | ssh-*) printf '%s\n' sing-box ;;
+    ikev2-* | hysteria-v1-* | anytls-* | tuic-* | shadowtls-* | snell-* | ssh-*) printf '%s\n' sing-box ;;
     slipstream-*) printf '%s\n' ferrox ;;
     openvpn-*) printf '%s\n' openvpn3 ;;
     warp-*) printf '%s\n' aether ;;
@@ -192,8 +229,12 @@ matrix_server_serves() {
     sshd:ssh-*) return 0 ;;
     sshd:*) return 1 ;;
     ferrox:ssh-*) return 1 ;;
+    ferrox:ikev2-*) return 0 ;;
     ferrox:slipstream-*) return 0 ;;
     ferrox:*-http-h3-*) return 0 ;;
+    xray-core:ikev2-*) return 1 ;;
+    sing-box:ikev2-*) return 0 ;;
+    sshd:ikev2-*) return 1 ;;
     xray-core:ssh-*) return 1 ;;
     xray-core:slipstream-*) return 1 ;;
     slipstream-rust:slipstream-*) return 1 ;;
@@ -273,6 +314,17 @@ matrix_engine_skip_reason() {
         return 0
         ;;
     esac
+  fi
+  if [[ "$id" == ikev2-* ]]; then
+    if [[ "$engine" != ferrox && "$engine" != sing-box ]]; then
+      if [[ "$role" == server ]]; then
+        printf '%s\n' "$engine has no IKEv2 server at this pin"
+      else
+        printf '%s\n' "$engine has no IKEv2 client at this pin"
+      fi
+      return 0
+    fi
+    return 1
   fi
   if [[ "$engine" == ferrox-splice ]]; then
     if [[ "$role" == server ]]; then
@@ -2060,10 +2112,41 @@ sstp_client() {
   echo "\"tag\": \"proxy\", \"protocol\": \"sstp\", \"settings\": {\"servers\": [{\"address\": \"127.0.0.1\", \"port\": $1, \"username\": \"$SSTP_USERNAME\", \"password\": \"$SSTP_PASSWORD\"}]}, $(tls_client_settings)"
 }
 
+ikev2_transport() {
+  case "$1" in
+    ikev2-udp-encap-*) echo udp_encapsulation ;;
+    ikev2-tcp-*) echo tcp ;;
+    *) echo udp ;;
+  esac
+}
+
+ikev2_server() {
+  local port="$1" transport="$2" nat="${MATRIX_IKEV2_NAT_PORT:?matrix IKEv2 NAT port is unset}"
+  local settings="\"pre_shared_key\": \"$IKEV2_PSK\", \"local_id\": \"$IKEV2_SERVER_ID\", \"address\": [\"$IKEV2_ADDRESS\"], \"mtu\": 1380, \"nat_traversal_port\": $nat"
+  if [[ "$transport" == tcp ]]; then
+    settings+=", \"tcp_encapsulation\": true, \"tcp_port\": $port"
+  fi
+  echo "\"protocol\": \"ikev2-server\", \"settings\": {$settings}"
+}
+
+ikev2_client() {
+  local id="$1" port="$2" nat="${MATRIX_IKEV2_NAT_PORT:?matrix IKEv2 NAT port is unset}"
+  local transport settings
+  transport="$(ikev2_transport "$id")"
+  settings="\"server\": \"127.0.0.1\", \"pre_shared_key\": \"$IKEV2_PSK\", \"local_id\": \"$IKEV2_CLIENT_ID\", \"remote_id\": \"$IKEV2_SERVER_ID\", \"mtu\": 1380"
+  case "$transport" in
+    udp) settings+=", \"transport\": \"udp\", \"server_port\": $port, \"nat_traversal_port\": $nat" ;;
+    udp_encapsulation) settings+=", \"transport\": \"udp_encapsulation\", \"server_port\": $nat" ;;
+    tcp) settings+=", \"transport\": \"tcp\", \"server_port\": $port" ;;
+  esac
+  echo "\"tag\": \"proxy\", \"protocol\": \"ikev2\", \"settings\": {$settings}"
+}
+
 scenario_config() {
   local port="$2" cover="${3:-}" inner="${4:-}" shards="${5:-1}" ready="${6:-}" cover_json=""
   if [[ -n "$cover" ]]; then cover_json="$(cover_inbound "$cover")"; fi
   case "$1" in
+    ikev2-*) server_config "$(ikev2_server "$port" "$(ikev2_transport "$1")")" "$(ikev2_client "$1" "$port")" "$port" ;;
     ssh-*) server_config "$(ssh_server)" "$(ssh_client "$port")" "$port" ;;
     shadowtls-*) shadowtls_server_config "$1" "$port" "$cover" "$inner" ;;
     anytls-tls-raw-*) server_config "$(anytls_server), $(tls_server_settings)" "$(anytls_client "$port"), $(tls_client_settings)" "$port" ;;
@@ -2306,6 +2389,9 @@ standard_scenarios() {
   echo "sstp-tls-raw-up-1 upload 1 2048 65536"
   echo "sstp-tls-raw-duplex-8 full-duplex 8 128 65536"
   echo "sstp-tls-raw-tcp-latency-1 tcp-latency 1 1000 64 0"
+  echo "ikev2-udp-down-8 download 8 256 65536"
+  echo "ikev2-udp-encap-down-8 download 8 256 65536"
+  echo "ikev2-tcp-down-8 download 8 256 65536"
   echo "shadowsocks2022-raw-down-8 download 8 256 65536"
   echo "vmess-tls-ws-down-8 download 8 256 65536"
   echo "trojan-tls-ws-down-8 download 8 256 65536"
@@ -2486,6 +2572,18 @@ scenarios() {
       echo "warp-mim-duplex-64 full-duplex 64 64 65536"
       echo "wireguard-kernel-raw-up-1 upload 1 2048 65536"
       echo "wireguard-kernel-raw-duplex-8 full-duplex 8 128 65536"
+      echo "ikev2-udp-up-1 upload 1 2048 65536"
+      echo "ikev2-udp-duplex-8 full-duplex 8 128 65536"
+      echo "ikev2-udp-udp-8 udp 8 64 1200 0"
+      echo "ikev2-udp-tcp-latency-1 tcp-latency 1 1000 64 0"
+      echo "ikev2-udp-encap-up-1 upload 1 2048 65536"
+      echo "ikev2-udp-encap-duplex-8 full-duplex 8 128 65536"
+      echo "ikev2-udp-encap-udp-8 udp 8 64 1200 0"
+      echo "ikev2-udp-encap-tcp-latency-1 tcp-latency 1 1000 64 0"
+      echo "ikev2-tcp-up-1 upload 1 2048 65536"
+      echo "ikev2-tcp-duplex-8 full-duplex 8 128 65536"
+      echo "ikev2-tcp-udp-8 udp 8 64 1200 0"
+      echo "ikev2-tcp-tcp-latency-1 tcp-latency 1 1000 64 0"
       echo "vless-reality-raw-up-1 upload 1 2048 65536"
       echo "vless-reality-raw-duplex-8 full-duplex 8 128 65536"
       echo "vless-vision-tls-raw-up-1 upload 1 2048 65536"

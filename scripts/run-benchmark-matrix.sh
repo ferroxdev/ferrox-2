@@ -377,6 +377,84 @@ selftest_gaps() {
     && { echo "selftest: ferrox stopped acting as an SSTP client" >&2; failed=1; }
   [[ "$(matrix_engine_skip_reason openvpn vless-raw-down-8 client)" == *"OpenVPN"* ]] \
     || { echo "selftest: openvpn lost its non-OpenVPN skip" >&2; failed=1; }
+  [[ "$(matrix_reference_engine ikev2-udp-down-8)" == sing-box ]] \
+    || { echo "selftest: IKEv2 lost its sing-box reference" >&2; failed=1; }
+  matrix_server_serves ferrox ikev2-udp-down-8 \
+    || { echo "selftest: ferrox stopped serving IKEv2" >&2; failed=1; }
+  matrix_server_serves sing-box ikev2-udp-down-8 \
+    || { echo "selftest: sing-box stopped serving IKEv2" >&2; failed=1; }
+  matrix_server_serves xray-core ikev2-udp-down-8 \
+    && { echo "selftest: xray-core was taken for an IKEv2 server" >&2; failed=1; }
+  matrix_server_serves openvpn ikev2-udp-down-8 \
+    && { echo "selftest: openvpn was taken for an IKEv2 server" >&2; failed=1; }
+  matrix_server_serves sshd ikev2-udp-down-8 \
+    && { echo "selftest: sshd was taken for an IKEv2 server" >&2; failed=1; }
+  matrix_udp_carrier ikev2-udp-down-8 \
+    || { echo "selftest: plain IKEv2 UDP is not a UDP carrier" >&2; failed=1; }
+  matrix_udp_carrier ikev2-udp-encap-down-8 \
+    || { echo "selftest: encapsulated IKEv2 UDP is not a UDP carrier" >&2; failed=1; }
+  matrix_udp_carrier ikev2-tcp-down-8 \
+    && { echo "selftest: IKEv2 over TCP was taken for a UDP carrier" >&2; failed=1; }
+  [[ "$(matrix_engine_skip_reason xray-core ikev2-udp-down-8 client)" == *"IKEv2"* ]] \
+    || { echo "selftest: xray-core lost its IKEv2 client skip" >&2; failed=1; }
+  [[ "$(matrix_engine_skip_reason xray-core ikev2-udp-down-8 server)" == *"IKEv2"* ]] \
+    || { echo "selftest: xray-core lost its IKEv2 server skip" >&2; failed=1; }
+  matrix_engine_skip_reason ferrox ikev2-udp-down-8 client >/dev/null \
+    && { echo "selftest: ferrox stopped acting as an IKEv2 client" >&2; failed=1; }
+  matrix_engine_skip_reason ferrox ikev2-udp-down-8 server >/dev/null \
+    && { echo "selftest: ferrox stopped serving IKEv2" >&2; failed=1; }
+  matrix_engine_skip_reason sing-box ikev2-udp-down-8 client >/dev/null \
+    && { echo "selftest: sing-box stopped acting as an IKEv2 client" >&2; failed=1; }
+  matrix_engine_skip_reason sing-box ikev2-udp-down-8 server >/dev/null \
+    && { echo "selftest: sing-box stopped serving IKEv2" >&2; failed=1; }
+  export MATRIX_IKEV2_NAT_PORT=24001
+  ikev2_config="$(scenario_config ikev2-udp-down-8 24000)"
+  grep -q '"protocol": "ikev2-server"' <<<"$ikev2_config" \
+    || { echo "selftest: the IKEv2 server lost its protocol" >&2; failed=1; }
+  grep -q '"protocol": "ikev2"' <<<"$ikev2_config" \
+    || { echo "selftest: the IKEv2 client lost its protocol" >&2; failed=1; }
+  grep -q '"local_id": "server.test"' <<<"$ikev2_config" \
+    || { echo "selftest: the IKEv2 server lost its identity" >&2; failed=1; }
+  grep -q '"local_id": "client.test"' <<<"$ikev2_config" \
+    || { echo "selftest: the IKEv2 client lost its identity" >&2; failed=1; }
+  grep -q '"remote_id": "server.test"' <<<"$ikev2_config" \
+    || { echo "selftest: the IKEv2 client lost the server identity" >&2; failed=1; }
+  ikev2_plain_client="$(ikev2_client ikev2-udp-down-8 24000)"
+  grep -q '"transport": "udp"' <<<"$ikev2_plain_client" \
+    || { echo "selftest: plain IKEv2 lost its UDP transport" >&2; failed=1; }
+  grep -q '"server_port": 24000' <<<"$ikev2_plain_client" \
+    || { echo "selftest: plain IKEv2 lost its main port" >&2; failed=1; }
+  grep -q '"nat_traversal_port": 24001' <<<"$ikev2_plain_client" \
+    || { echo "selftest: plain IKEv2 lost its NAT port" >&2; failed=1; }
+  ikev2_encap_client="$(ikev2_client ikev2-udp-encap-down-8 24000)"
+  grep -q '"transport": "udp_encapsulation"' <<<"$ikev2_encap_client" \
+    || { echo "selftest: encapsulated IKEv2 lost its transport" >&2; failed=1; }
+  grep -q '"server_port": 24001' <<<"$ikev2_encap_client" \
+    || { echo "selftest: encapsulated IKEv2 lost its NAT port target" >&2; failed=1; }
+  grep -q '"nat_traversal_port"' <<<"$ikev2_encap_client" \
+    && { echo "selftest: encapsulated IKEv2 kept a NAT traversal port" >&2; failed=1; }
+  ikev2_config="$(scenario_config ikev2-tcp-down-8 24000)"
+  grep -q '"tcp_encapsulation": true' <<<"$ikev2_config" \
+    || { echo "selftest: the IKEv2 server lost its TCP encapsulation" >&2; failed=1; }
+  grep -q '"tcp_port": 24000' <<<"$ikev2_config" \
+    || { echo "selftest: the IKEv2 server lost its TCP port" >&2; failed=1; }
+  ikev2_tcp_client="$(ikev2_client ikev2-tcp-down-8 24000)"
+  grep -q '"transport": "tcp"' <<<"$ikev2_tcp_client" \
+    || { echo "selftest: IKEv2 over TCP lost its transport" >&2; failed=1; }
+  grep -q '"server_port": 24000' <<<"$ikev2_tcp_client" \
+    || { echo "selftest: IKEv2 over TCP lost its port" >&2; failed=1; }
+  grep -q '"nat_traversal_port"' <<<"$ikev2_tcp_client" \
+    && { echo "selftest: IKEv2 over TCP kept a NAT traversal port" >&2; failed=1; }
+  unset MATRIX_IKEV2_NAT_PORT
+  for id in ikev2-udp-down-8 ikev2-udp-encap-down-8 ikev2-tcp-down-8; do
+    grep -qx "$id" <<<"$(scenarios standard | awk '{print $1}')" \
+      || { echo "selftest: the standard matrix dropped $id" >&2; failed=1; }
+  done
+  for id in ikev2-udp-up-1 ikev2-udp-duplex-8 ikev2-udp-udp-8 \
+    ikev2-udp-encap-up-1 ikev2-tcp-up-1; do
+    grep -qx "$id" <<<"$ids" \
+      || { echo "selftest: the full matrix dropped $id" >&2; failed=1; }
+  done
   [[ "$(matrix_reference_first sing-box xray-core=a ferrox=b xray-core-rust=c sing-box=d)" \
     == $'sing-box=d\nxray-core=a\nferrox=b\nxray-core-rust=c' ]] \
     || { echo "selftest: the selected reference is not first" >&2; failed=1; }
@@ -1442,7 +1520,7 @@ server_pid=""
 matrix_stop_udp_port=""
 matrix_stop_server() {
   [[ -n "$server_pid" ]] || return 0
-  local image owners owner pwsh list
+  local image owners owner pwsh list stop_port
   local -a images=(ferrox-app ferrox xray-core xray-core-rust sing-box aether mihomo sshd)
   matrix_graceful_stop "$server_pid"
   case "$(uname -s)" in
@@ -1465,11 +1543,19 @@ matrix_stop_server() {
         done
       fi
       owners=""
-      if [[ -n "$matrix_stop_udp_port" ]]; then
+      for stop_port in ${matrix_stop_udp_port:-}; do
         if [[ -n "$pwsh" ]]; then
-          owners="$("$pwsh" -NoProfile -NonInteractive -Command \
-            "(Get-NetUDPEndpoint -LocalPort ${matrix_stop_udp_port} -ErrorAction SilentlyContinue).OwningProcess" \
-            2>/dev/null | tr -d '\r' | awk 'NF {print $1}' | sort -u)"
+          owners="$owners $("$pwsh" -NoProfile -NonInteractive -Command \
+            "(Get-NetUDPEndpoint -LocalPort ${stop_port} -ErrorAction SilentlyContinue).OwningProcess" \
+            2>/dev/null | tr -d '\r' | awk 'NF {print $1}')"
+        else
+          owners="$owners $(netstat.exe -ano -p UDP 2>/dev/null \
+            | tr -d '\r' | awk -v p=":${stop_port}\$" '$2 ~ p {print $NF}')"
+        fi
+      done
+      owners="$(printf '%s\n' $owners | awk 'NF' | sort -u)"
+      if [[ -n "$owners" ]]; then
+        if [[ -n "$pwsh" ]]; then
           for owner in $owners; do
             [[ "$owner" =~ ^[0-9]+$ ]] || continue
             "$pwsh" -NoProfile -NonInteractive -Command \
@@ -1477,15 +1563,15 @@ matrix_stop_server() {
               >/dev/null 2>&1 || true
           done
         else
-          owners="$(netstat.exe -ano -p UDP 2>/dev/null \
-            | tr -d '\r' | awk -v p=":${matrix_stop_udp_port}\$" '$2 ~ p {print $NF}' | sort -u)"
           for owner in $owners; do
             [[ "$owner" =~ ^[0-9]+$ ]] || continue
             taskkill.exe //PID "$owner" //F >/dev/null 2>&1 || true
           done
         fi
-        matrix_wait_udp_free 127.0.0.1 "$matrix_stop_udp_port" || true
       fi
+      for stop_port in ${matrix_stop_udp_port:-}; do
+        matrix_wait_udp_free 127.0.0.1 "$stop_port" || true
+      done
       wait "$server_pid" 2>/dev/null || true
       {
         echo "stop pid=$server_pid native=$(matrix_native_pid "$server_pid") bin=${server_bin:-} udp=${matrix_stop_udp_port:-} pwsh=${pwsh:-none} images=$list owners=${owners:-}"
@@ -1547,6 +1633,10 @@ while read -r id traffic connections iterations payload duration_ms; do
   fi
   if [[ "$id" == openvpn-* ]] && ! engine_path openvpn3 >/dev/null; then
     skip_scenario_cells "$id" "this host has no official OpenVPN 3 client (Linux-only)"
+    continue
+  fi
+  if [[ "$id" == ikev2-* ]] && ! engine_path sing-box >/dev/null; then
+    skip_scenario_cells "$id" "IKEv2 needs sing-box as its reference"
     continue
   fi
   note "cell $id ($traffic $connections flows)"
@@ -1611,7 +1701,24 @@ while read -r id traffic connections iterations payload duration_ms; do
     mkdir -p "$celldir"
     # A fresh port per server keeps a lingering windows socket from failing the
     # next variant's bind; the client is rebuilt against this variant's port.
-    if (( gool_sharded )); then
+    ikev2_nat_port=""
+    if [[ "$id" == ikev2-* ]]; then
+      if matrix_udp_carrier "$id"; then
+        ikev2_ports="$(matrix_ikev2_ports udp)" || {
+          cells_failed+=("$cell (could not allocate the IKEv2 ports)")
+          status=1
+          continue
+        }
+      else
+        ikev2_ports="$(matrix_ikev2_ports tcp)" || {
+          cells_failed+=("$cell (could not allocate the IKEv2 ports)")
+          status=1
+          continue
+        }
+      fi
+      srvport="${ikev2_ports%% *}"
+      ikev2_nat_port="${ikev2_ports##* }"
+    elif (( gool_sharded )); then
       srvport="$(matrix_udp_srvport_range "$shard_count")"
     elif [[ "$id" == shadowsocks-* || "$id" == shadowsocks2022-* ]]; then
       srvport="$(matrix_tcp_udp_srvport)"
@@ -1634,6 +1741,11 @@ while read -r id traffic connections iterations payload duration_ms; do
       export MATRIX_OPENVPN_PORT="$srvport" FERROX_BENCH_SINK_IP="${MATRIX_OPENVPN_SINK:-10.8.0.1}"
     else
       unset MATRIX_OPENVPN_PORT FERROX_BENCH_SINK_IP
+    fi
+    if [[ "$id" == ikev2-* ]]; then
+      export MATRIX_IKEV2_NAT_PORT="$ikev2_nat_port"
+    else
+      unset MATRIX_IKEV2_NAT_PORT
     fi
     coverport=""
     if [[ "$id" == *reality* || "$id" == shadowtls-* ]]; then
@@ -1842,6 +1954,9 @@ PY
       server_bin="$(engine_path "$server")"
       matrix_stop_udp_port=""
       matrix_udp_carrier "$id" && matrix_stop_udp_port="$srvport"
+      if [[ "$id" == ikev2-* ]]; then
+        matrix_stop_udp_port="$srvport $ikev2_nat_port"
+      fi
       matrix_start_server "$server" "$server_bin" "$server_config" "$celldir"
       if ! matrix_wait_tcp 127.0.0.1 "$readyport" || ! kill -0 "$server_pid" 2>/dev/null; then
         cells_failed+=("$cell (server $server never listened on $readyport)")
@@ -1854,8 +1969,12 @@ PY
         continue
       fi
     fi
-    if matrix_udp_carrier "$id" && ! matrix_wait_udp 127.0.0.1 "$srvport"; then
+    if { matrix_udp_carrier "$id" || [[ "$id" == ikev2-* ]]; } \
+      && ! matrix_wait_udp 127.0.0.1 "$srvport"; then
       echo "::warning::$cell: $server has not bound udp/$srvport yet; the harness will say if it cannot carry" >&2
+    fi
+    if [[ "$id" == ikev2-* ]] && ! matrix_wait_udp 127.0.0.1 "$ikev2_nat_port"; then
+      echo "::warning::$cell: $server has not bound udp/$ikev2_nat_port yet; the harness will say if it cannot carry" >&2
     fi
     perf_pid=""
     client_perf_pid=""
