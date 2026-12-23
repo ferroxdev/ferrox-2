@@ -38,6 +38,8 @@ vless-raw-down-16|server-threads|1.44|
 vless-raw-down-8|server-threads|1.33|
 vless-raw-down-8|best|0.89||raw|amd
 vless-raw-down-8|best-splice|0.88||raw|amd
+# ShadowTLS v1 peaks at 28 ferrox-server threads against sing-box's 10 when the slow sing-box client overlaps setup lanes and the relay pool (CI run).
+shadowtls-v1-tls-raw-down-8|server-threads|2.80|
 vless-raw-routed-down-8|server-threads|1.33|
 vless-raw-udp-8|server-threads|1.50|
 vless-raw-udp-8|best|0.89|359
