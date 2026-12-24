@@ -207,7 +207,11 @@ impl SstpOut {
                         .live
                         .read()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    (live.config.clone(), live.dns_servers.clone(), live.search_domains.clone())
+                    (
+                        live.config.clone(),
+                        live.dns_servers.clone(),
+                        live.search_domains.clone(),
+                    )
                 };
                 wg_stack::resolve_over_tunnel_search(
                     &config,
@@ -289,7 +293,11 @@ impl SstpOut {
                     let live = resolve_live
                         .read()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    (live.config.clone(), live.dns_servers.clone(), live.search_domains.clone())
+                    (
+                        live.config.clone(),
+                        live.dns_servers.clone(),
+                        live.search_domains.clone(),
+                    )
                 };
                 wg_stack::resolve_over_tunnel_search(
                     &config,
@@ -682,7 +690,9 @@ fn apply_live_config(
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         current.dns_servers.clone_from(&device.dns);
-        current.search_domains.clone_from(&discovered.search_domains);
+        current
+            .search_domains
+            .clone_from(&discovered.search_domains);
         current.config = device.clone();
     }
     if let Some(updates) = updates {
