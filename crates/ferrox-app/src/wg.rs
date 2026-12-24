@@ -2307,6 +2307,7 @@ impl Transport {
 
     /// Send one record to `endpoint`; a lane ignores it and dials its own server.
     fn send_to(&self, packet: &[u8], endpoint: SocketAddr) {
+        let started = Instant::now();
         match self {
             Self::Socket(socket) => {
                 let _ = socket.send_to(packet, send_endpoint(endpoint, self.ipv6()));
@@ -2326,10 +2327,22 @@ impl Transport {
                 let _ = lane.uplink.try_send((endpoint, packet.to_vec()));
             }
         }
+        let spent = started.elapsed();
+        if spent >= Duration::from_millis(20) {
+            crate::tailscale::relay_client::trace(
+                "send-slow",
+                &format!(
+                    "one to={endpoint} len={} ms={}",
+                    packet.len(),
+                    spent.as_millis()
+                ),
+            );
+        }
     }
 
     /// Send one endpoint's records, batching on a socket and looping a lane.
     fn send_batch(&self, endpoint: SocketAddr, packets: &[Vec<u8>]) {
+        let started = Instant::now();
         match self {
             Self::Socket(socket) => send_batch(socket, self.ipv6(), endpoint, packets),
             Self::Tailscale(tailscale) => {
@@ -2350,6 +2363,17 @@ impl Transport {
                     let _ = lane.uplink.try_send((endpoint, packet.clone()));
                 }
             }
+        }
+        let spent = started.elapsed();
+        if spent >= Duration::from_millis(20) {
+            crate::tailscale::relay_client::trace(
+                "send-slow",
+                &format!(
+                    "batch to={endpoint} n={} ms={}",
+                    packets.len(),
+                    spent.as_millis()
+                ),
+            );
         }
     }
 }
@@ -2386,7 +2410,12 @@ fn io(
     let mut events = Vec::new();
     let mut sends = Vec::new();
     crate::tailscale::relay_client::trace("io-start", "");
+    let mut last_tick = Instant::now();
     loop {
+        if last_tick.elapsed() >= Duration::from_millis(200) {
+            last_tick = Instant::now();
+            crate::tailscale::relay_client::trace("io-tick", "");
+        }
         if stop
             .as_ref()
             .is_some_and(|stop| stop.load(Ordering::Relaxed))
@@ -3524,8 +3553,8 @@ fn trace_tcp(direction: &str, packet: &[u8]) {
     }
     static IN: AtomicUsize = AtomicUsize::new(0);
     static OUT: AtomicUsize = AtomicUsize::new(0);
-    static LAST_IN: OnceLock<std::sync::Mutex<Instant>> = OnceLock::new();
-    static LAST_OUT: OnceLock<std::sync::Mutex<Instant>> = OnceLock::new();
+    static LAST_IN: OnceLock<std::sync::Mutex<(Instant, Instant)>> = OnceLock::new();
+    static LAST_OUT: OnceLock<std::sync::Mutex<(Instant, Instant)>> = OnceLock::new();
     let tcp = &packet[ihl..];
     let flags = tcp[13];
     let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
@@ -3534,22 +3563,26 @@ fn trace_tcp(direction: &str, packet: &[u8]) {
     let seq_in = if direction == "tcp-in" { &IN } else { &OUT };
     let count = seq_in.fetch_add(1, Ordering::Relaxed);
     let last = if direction == "tcp-in" {
-        LAST_IN.get_or_init(|| std::sync::Mutex::new(Instant::now()))
+        LAST_IN.get_or_init(|| std::sync::Mutex::new((Instant::now(), Instant::now())))
     } else {
-        LAST_OUT.get_or_init(|| std::sync::Mutex::new(Instant::now()))
+        LAST_OUT.get_or_init(|| std::sync::Mutex::new((Instant::now(), Instant::now())))
     };
-    let gap = {
+    let now = Instant::now();
+    let (gap, since) = {
         let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
-        let gap = last.elapsed().as_millis();
-        *last = Instant::now();
-        gap
+        let gap = now.duration_since(last.0).as_millis();
+        let since = now.duration_since(last.1).as_millis();
+        last.0 = now;
+        if count < 80 || gap >= 200 || since >= 200 {
+            last.1 = now;
+            (gap, since)
+        } else {
+            return;
+        }
     };
-    if count >= 40 && gap < 200 {
-        return;
-    }
     crate::tailscale::relay_client::trace(
         direction,
-        &format!("flags={flags:#04x} len={len} seq={seq} ack={ack} gap={gap}ms"),
+        &format!("flags={flags:#04x} len={len} seq={seq} ack={ack} gap={gap}ms since={since}ms"),
     );
 }
 

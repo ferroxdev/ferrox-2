@@ -37,7 +37,13 @@ pub(crate) fn trace(what: &str, detail: &str) {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicUsize, Ordering};
     static START: OnceLock<Instant> = OnceLock::new();
-    static COUNTS: [AtomicUsize; 8] = [
+    static COUNTS: [AtomicUsize; 14] = [
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
         AtomicUsize::new(0),
         AtomicUsize::new(0),
         AtomicUsize::new(0),
@@ -47,26 +53,45 @@ pub(crate) fn trace(what: &str, detail: &str) {
         AtomicUsize::new(0),
         AtomicUsize::new(0),
     ];
-    let (counter, limit) = match what {
-        "direct-in" => (&COUNTS[0], 12),
-        "wg-in" => (&COUNTS[1], 40),
-        "data-enter" => (&COUNTS[2], 40),
-        "tcp-in" => (&COUNTS[3], 80),
-        "tcp-out" => (&COUNTS[4], 80),
-        "data-proto" => (&COUNTS[6], 20),
-        _ => (&COUNTS[5], 120),
+    static LAST: OnceLock<std::sync::Mutex<[Option<Instant>; 14]>> = OnceLock::new();
+    let (slot, limit) = match what {
+        "direct-in" => (0, 16),
+        "wg-in" => (1, 24),
+        "data-enter" => (2, 24),
+        "tcp-in" => (3, usize::MAX),
+        "tcp-out" => (4, usize::MAX),
+        "data-proto" => (5, 20),
+        "data-drop" => (6, 40),
+        "stack-full" => (7, 40),
+        "io-tick" => (8, 1),
+        "manager-tick" => (9, 1),
+        "downlink-slow" => (10, 20),
+        "send-slow" => (11, 20),
+        "wg-unused" => (12, 20),
+        _ => (13, 120),
     };
-    let at = counter.fetch_add(1, Ordering::Relaxed);
-    if at >= limit {
+    let at = COUNTS[slot].fetch_add(1, Ordering::Relaxed);
+    let start = START.get_or_init(Instant::now);
+    let now = Instant::now();
+    let mut last = LAST
+        .get_or_init(|| std::sync::Mutex::new([None; 14]))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let since = last[slot].map_or(Duration::ZERO, |at| now.duration_since(at));
+    let print = at < limit || since >= Duration::from_millis(200);
+    if print {
+        last[slot] = Some(now);
+    }
+    drop(last);
+    if !print {
         return;
     }
-    let start = START.get_or_init(Instant::now);
     eprintln!(
-        "tailcat trace {:>6}ms {what} {detail}",
-        start.elapsed().as_millis()
+        "tailcat trace {:>6}ms {what} n={at} since={}ms {detail}",
+        start.elapsed().as_millis(),
+        since.as_millis()
     );
 }
-
 pub(crate) struct RelayProbes {
     pub(crate) local: Vec<SocketAddr>,
     pub(crate) stun: Vec<SocketAddr>,
@@ -576,9 +601,14 @@ impl Manager {
         for target in &mut self.targets {
             target.retry_at = now;
         }
+        let mut last_tick = Instant::now();
         loop {
             if self.shared.closed.load(Ordering::Acquire) {
                 return;
+            }
+            if last_tick.elapsed() >= Duration::from_millis(200) {
+                last_tick = Instant::now();
+                trace("manager-tick", "");
             }
             let mut worked = false;
             loop {
@@ -1436,7 +1466,16 @@ impl Manager {
     }
 
     fn send_downlink(&self, endpoint: SocketAddr, packet: Vec<u8>) {
+        let started = Instant::now();
+        let len = packet.len();
         let _ = self.downlink.send((endpoint, packet));
+        let waited = started.elapsed();
+        if waited >= Duration::from_millis(20) {
+            trace(
+                "downlink-slow",
+                &format!("waited={}ms len={len}", waited.as_millis()),
+            );
+        }
     }
 
     fn handle_udp(
