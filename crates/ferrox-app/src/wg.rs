@@ -3511,11 +3511,15 @@ fn trace_tcp(direction: &str, packet: &[u8]) {
     let Some(&first) = packet.first() else {
         return;
     };
-    if first >> 4 != 4 {
-        return;
-    }
-    let ihl = usize::from(first & 0x0f) * 4;
-    if ihl < 20 || packet.len() < ihl + 20 || packet[9] != 6 {
+    let (ihl, protocol) = match first >> 4 {
+        4 => {
+            let ihl = usize::from(first & 0x0f) * 4;
+            (ihl, packet.get(9).copied())
+        }
+        6 => (40, packet.get(6).copied()),
+        _ => return,
+    };
+    if ihl < 20 || packet.len() < ihl + 20 || protocol != Some(6) {
         return;
     }
     static IN: AtomicUsize = AtomicUsize::new(0);
