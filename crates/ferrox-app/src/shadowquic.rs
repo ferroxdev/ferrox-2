@@ -237,6 +237,7 @@ struct BrutalCore {
     cwnd: u64,
 }
 
+#[allow(clippy::cast_precision_loss)]
 impl BrutalCore {
     fn new(config: BrutalConfigCore, now: Instant, current_mtu: u16) -> Self {
         let mtu = u64::from(current_mtu);
