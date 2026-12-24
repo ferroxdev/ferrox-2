@@ -2766,10 +2766,6 @@ impl AssocSender {
     fn send(&self, addr: &SocksAddr, payload: &[u8]) -> bool {
         let _guard = lock(&self.send_lock);
         self.last.store(now_secs(), Ordering::Relaxed);
-        if let Some(slot) = self.shared.stat_slot() {
-            slot.udp_sent
-                .fetch_add(payload.len() as u64, Ordering::Relaxed);
-        }
         let Some((id, fresh)) = self.id_for(addr) else {
             return false;
         };
@@ -2802,6 +2798,10 @@ impl AssocSender {
             if !self.shared.send_datagram(dgram) {
                 return false;
             }
+        }
+        if let Some(slot) = self.shared.stat_slot() {
+            slot.udp_sent
+                .fetch_add(payload.len() as u64, Ordering::Relaxed);
         }
         true
     }
