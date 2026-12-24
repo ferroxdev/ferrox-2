@@ -120,6 +120,15 @@ pub fn parse_frame(frame: &[u8]) -> (u16, &[u8]) {
     (u16::from_be_bytes([frame[0], frame[1]]), &frame[2..])
 }
 
+fn split_frame(frame: Vec<u8>) -> Option<(u16, Vec<u8>, usize)> {
+    if !frame_valid(&frame) {
+        return None;
+    }
+    let (protocol, payload) = parse_frame(&frame);
+    let offset = frame.len() - payload.len();
+    Some((protocol, frame, offset))
+}
+
 #[derive(Clone)]
 struct PppOption {
     kind: u8,
@@ -1334,20 +1343,14 @@ impl Link {
         &mut self,
         frame: Vec<u8>,
     ) -> Result<Option<(u16, Vec<u8>, usize)>, String> {
-        if !frame_valid(&frame) {
+        let Some((protocol, frame, offset)) = split_frame(frame) else {
             return Ok(None);
-        }
-        let (protocol, payload) = parse_frame(&frame);
+        };
         if protocol == COMPRESSED {
+            let (_, payload) = parse_frame(&frame);
             let decrypted = self.decrypt(payload)?;
-            if !frame_valid(&decrypted) {
-                return Ok(None);
-            }
-            let (protocol, payload) = parse_frame(&decrypted);
-            let offset = decrypted.len() - payload.len();
-            return Ok(Some((protocol, decrypted, offset)));
+            return Ok(split_frame(decrypted));
         }
-        let offset = frame.len() - payload.len();
         Ok(Some((protocol, frame, offset)))
     }
 
@@ -1768,12 +1771,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decode_frame_keeps_the_receive_allocation() {
-        let mut link = Link::new(AuthConfig::default(), 1500, Instant::now());
+    fn split_frame_keeps_the_receive_allocation() {
         let frame = vec![0xff, 3, 0x00, 0x21, 0x45, 0, 0, 20];
         let base = frame.as_ptr();
         let capacity = frame.capacity();
-        let (protocol, decoded, offset) = link.decode_frame(frame).unwrap().unwrap();
+        let (protocol, decoded, offset) = split_frame(frame).unwrap();
         assert_eq!(protocol, IPV4);
         assert_eq!(offset, 4);
         assert_eq!(decoded.as_ptr(), base);
