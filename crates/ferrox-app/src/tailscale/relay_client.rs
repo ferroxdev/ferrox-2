@@ -53,6 +53,7 @@ pub(crate) fn trace(what: &str, detail: &str) {
         "data-enter" => (&COUNTS[2], 40),
         "tcp-in" => (&COUNTS[3], 80),
         "tcp-out" => (&COUNTS[4], 80),
+        "data-proto" => (&COUNTS[6], 20),
         _ => (&COUNTS[5], 120),
     };
     let at = counter.fetch_add(1, Ordering::Relaxed);

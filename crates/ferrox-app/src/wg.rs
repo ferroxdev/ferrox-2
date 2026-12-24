@@ -3447,6 +3447,17 @@ fn deliver_data(
         recycle_slot(inner, at, recycle);
         return;
     }
+    if inner.len() > at + 10 {
+        crate::tailscale::relay_client::trace(
+            "data-proto",
+            &format!(
+                "first={:#04x} proto={} len={}",
+                inner[at],
+                inner[at + 9],
+                inner.len() - at
+            ),
+        );
+    }
     trace_tcp("tcp-in", &inner[at..]);
     if let Some(routes) = routes
         && !wg_stack::ipv4_fragment(&inner[at..])
