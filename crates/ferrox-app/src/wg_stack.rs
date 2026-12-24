@@ -106,7 +106,7 @@ pub(crate) const RX_PACKETS: usize = 4096;
 /// The most datagrams one stack turn consumes before it polls: a turn that
 /// drained a long ACK backlog would answer with a burst the peer's socket
 /// cannot hold, and a TCP retransmit costs more than the poll saves.
-const RX_BURST: usize = 128;
+const RX_BURST: usize = 256;
 /// The most datagrams one stack turn emits: a peer's default UDP socket holds
 /// about 212 KiB, so a 128-datagram chunk per flow stays under it and does not
 /// lose tail segments, whose retransmit costs a whole RTO.
