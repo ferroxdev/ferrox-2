@@ -94,6 +94,7 @@ mod reverse;
 mod router;
 mod router_script;
 mod shadowquic;
+mod shadowquic_crypto;
 mod shadowsocks;
 mod shadowsocks2022;
 mod shadowtls;

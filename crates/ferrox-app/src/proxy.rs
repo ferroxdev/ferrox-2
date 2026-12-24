@@ -3590,13 +3590,31 @@ pub(crate) fn outbound_supports_network(out: &Outbound, network: crate::router::
 /// Hand a datagram destination to the outbound a `dialerProxy` names. The caller gets a socket
 /// connected to a shim that frames each datagram into the hop's own UDP lane, so the hop owns the
 /// carrier and its source, options and strategy, and the pipe owns none.
-#[allow(clippy::too_many_lines)]
 pub(crate) fn dial_udp_through_proxy(
     target: SocketAddr,
     tag: &str,
     options: &crate::sockopt::SocketOptions,
 ) -> Option<(UdpSocket, Arc<AtomicBool>)> {
     let shared = options.route()?;
+    dial_udp_through_shared(shared.as_ref(), target, tag)
+}
+
+/// Hand datagrams to a named outbound from an inbound's route plan, without a per-flow socket
+/// option carrier.
+pub(crate) fn dial_udp_via_plan(
+    plan: &RoutePlan,
+    target: SocketAddr,
+    tag: &str,
+) -> Option<(UdpSocket, Arc<AtomicBool>)> {
+    dial_udp_through_shared(plan.shared.as_ref(), target, tag)
+}
+
+#[allow(clippy::too_many_lines)]
+fn dial_udp_through_shared(
+    shared: &RouteShared,
+    target: SocketAddr,
+    tag: &str,
+) -> Option<(UdpSocket, Arc<AtomicBool>)> {
     if OUTBOUND_TAG.with(|cell| cell.borrow().as_deref() == Some(tag)) {
         return None;
     }
@@ -3607,7 +3625,7 @@ pub(crate) fn dial_udp_through_proxy(
     };
     let (leaf, out) = match out {
         Outbound::Group(group) => {
-            let (leaf, out) = group.resolve(&shared, crate::router::Network::Udp)?;
+            let (leaf, out) = group.resolve(shared, crate::router::Network::Udp)?;
             (leaf.into_owned(), out)
         }
         out => (tag.to_owned(), out),

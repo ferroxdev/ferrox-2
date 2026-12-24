@@ -14,7 +14,6 @@ use quinn_proto_jls::congestion::{
     BbrConfig, Controller, ControllerFactory, CubicConfig, NewRenoConfig,
 };
 use quinn_proto_jls::crypto::HmacKey;
-use quinn_proto_jls::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn_proto_jls::rustls::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
 };
@@ -33,6 +32,7 @@ use ring::hmac;
 use crate::conn::Connection;
 use crate::json::Json;
 use crate::proxy::{self, Destination, Duplicate, HalfShut, LaneWrite, Push, Settle};
+use crate::shadowquic_crypto::{self, QUIC_VERSION_1};
 
 const POLL: Duration = Duration::from_millis(20);
 const IO_WAIT: Duration = Duration::from_millis(20);
@@ -51,6 +51,62 @@ fn now_secs() -> u64 {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+const RATE_LIMIT_BURST_PERIOD: Duration = Duration::from_millis(10);
+const MAX_PACKET_BUFFER_SIZE: f64 = 1452.0;
+
+struct BitRateLimiter {
+    unlimited: bool,
+    rate_bytes_per_sec: f64,
+    burst: f64,
+    available: f64,
+    last: Instant,
+}
+
+impl BitRateLimiter {
+    #[allow(clippy::cast_precision_loss)]
+    fn new(rate_bps: u64) -> Self {
+        let now = Instant::now();
+        if rate_bps == 0 || rate_bps == u64::MAX {
+            return Self {
+                unlimited: true,
+                rate_bytes_per_sec: 0.0,
+                burst: 0.0,
+                available: 0.0,
+                last: now,
+            };
+        }
+        let rate_bytes_per_sec = rate_bps as f64 / 8.0;
+        let burst = (rate_bytes_per_sec * RATE_LIMIT_BURST_PERIOD.as_secs_f64())
+            .max(MAX_PACKET_BUFFER_SIZE);
+        Self {
+            unlimited: false,
+            rate_bytes_per_sec,
+            burst,
+            available: burst,
+            last: now,
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn allow(&mut self, bytes: usize) -> bool {
+        if self.unlimited {
+            return true;
+        }
+        let now = Instant::now();
+        if let Some(elapsed) = now.checked_duration_since(self.last) {
+            self.available =
+                (self.available + elapsed.as_secs_f64() * self.rate_bytes_per_sec).min(self.burst);
+            self.last = now;
+        }
+        let need = bytes as f64;
+        if need > self.available {
+            return false;
+        }
+        self.available -= need;
+        true
+    }
 }
 
 struct ResetKey(hmac::Key);
@@ -238,6 +294,78 @@ fn controller_mode(cc: &str, brutal: bool) -> u8 {
     }
 }
 
+fn parse_quic_version(value: &str) -> Option<u32> {
+    let normalized = value.trim().to_ascii_lowercase().replace('_', "-");
+    match normalized.as_str() {
+        "v1" | "1" | "rfc9000" | "rfc-9000" => Some(QUIC_VERSION_1),
+        "v2" | "2" | "rfc9369" | "rfc-9369" => Some(shadowquic_crypto::QUIC_VERSION_2),
+        _ => None,
+    }
+}
+
+fn parse_quic_versions(node: Option<&Json>) -> Result<Vec<u32>, String> {
+    let Some(node) = node else {
+        return Ok(vec![QUIC_VERSION_1]);
+    };
+    let values: Vec<String> = match node {
+        Json::Arr(items) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| "shadowquic quic-versions entries must be strings".to_owned())
+            })
+            .collect::<Result<_, _>>()?,
+        Json::Str(value) => value
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|part| !part.trim().is_empty())
+            .map(str::to_owned)
+            .collect(),
+        _ => {
+            return Err("shadowquic quic-versions must be a string or array".to_owned());
+        }
+    };
+    if values.is_empty() {
+        return Ok(vec![QUIC_VERSION_1]);
+    }
+    let mut versions = Vec::new();
+    for value in values {
+        let Some(version) = parse_quic_version(&value) else {
+            return Err(format!(
+                "unsupported QUIC version {value:?} (supported: v1, v2)"
+            ));
+        };
+        if !versions.contains(&version) {
+            versions.push(version);
+        }
+    }
+    Ok(versions)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BbrProfile {
+    Conservative,
+    Standard,
+    Aggressive,
+}
+
+impl BbrProfile {
+    fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "conservative" => Self::Conservative,
+            "aggressive" => Self::Aggressive,
+            _ => Self::Standard,
+        }
+    }
+}
+
+fn bbr_profile_of(node: Option<&Json>) -> String {
+    node.and_then(Json::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
 struct SwitchState {
     mode: AtomicU8,
     bandwidth: AtomicU64,
@@ -252,23 +380,139 @@ impl SwitchState {
     }
 }
 
+struct ProfileBbr {
+    inner: Box<dyn Controller>,
+    profile: BbrProfile,
+    mtu: u16,
+}
+
+impl ProfileBbr {
+    fn scale(&self, bytes: u64) -> u64 {
+        match self.profile {
+            BbrProfile::Conservative => (bytes.saturating_mul(3) / 4).max(u64::from(self.mtu) * 4),
+            BbrProfile::Aggressive => bytes.saturating_mul(3) / 2,
+            BbrProfile::Standard => bytes,
+        }
+    }
+}
+
+impl Controller for ProfileBbr {
+    fn initial_window(&self) -> u64 {
+        self.scale(self.inner.initial_window())
+    }
+
+    fn window(&self) -> u64 {
+        self.scale(self.inner.window())
+    }
+
+    fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
+        self.inner.on_sent(now, bytes, last_packet_number);
+    }
+
+    fn on_ack(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        app_limited: bool,
+        rtt: &RttEstimator,
+    ) {
+        self.inner.on_ack(now, sent, bytes, app_limited, rtt);
+    }
+
+    fn on_end_acks(
+        &mut self,
+        now: Instant,
+        in_flight: u64,
+        app_limited: bool,
+        largest_packet_num_acked: Option<u64>,
+    ) {
+        self.inner
+            .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
+    }
+
+    fn on_congestion_event(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        is_persistent_congestion: bool,
+        is_ecn: bool,
+        lost_bytes: u64,
+    ) {
+        self.inner
+            .on_congestion_event(now, sent, is_persistent_congestion, is_ecn, lost_bytes);
+    }
+
+    fn on_spurious_congestion_event(&mut self) {
+        self.inner.on_spurious_congestion_event();
+    }
+
+    fn on_mtu_update(&mut self, new_mtu: u16) {
+        self.mtu = new_mtu;
+        self.inner.on_mtu_update(new_mtu);
+    }
+
+    fn metrics(&self) -> quinn_proto_jls::congestion::ControllerMetrics {
+        self.inner.metrics()
+    }
+
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(Self {
+            inner: self.inner.clone_box(),
+            profile: self.profile,
+            mtu: self.mtu,
+        })
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+        self
+    }
+}
+
+struct BbrProfileFactory {
+    cwnd: u32,
+    profile: BbrProfile,
+    initial_mtu: u16,
+}
+
+impl ControllerFactory for BbrProfileFactory {
+    fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
+        let mut config = BbrConfig::default();
+        if self.cwnd > 0 {
+            let _ = config.initial_window(u64::from(self.cwnd) * u64::from(self.initial_mtu));
+        }
+        let inner = Arc::new(config).build(now, current_mtu);
+        if self.profile == BbrProfile::Standard {
+            inner
+        } else {
+            let wrapped: Box<dyn Controller> = Box::new(ProfileBbr {
+                inner,
+                profile: self.profile,
+                mtu: current_mtu,
+            });
+            wrapped
+        }
+    }
+}
+
 fn build_controller(
     mode: u8,
     bandwidth: u64,
+    brutal: Option<&BrutalParams>,
     cwnd: u32,
+    profile: BbrProfile,
     now: Instant,
     mtu: u16,
 ) -> Box<dyn Controller> {
     match mode {
         MODE_BRUTAL => {
-            let params = BrutalParams {
-                bandwidth: if bandwidth == 0 {
-                    10_000_000
-                } else {
-                    bandwidth
-                },
-                ..Default::default()
-            };
+            let mut params = brutal.cloned().unwrap_or_default();
+            if bandwidth > 0 {
+                params.bandwidth = bandwidth;
+            }
+            if params.bandwidth == 0 {
+                params.bandwidth = 10_000_000;
+            }
             let config = BrutalConfigCore::new(
                 params.bandwidth,
                 params.min_window,
@@ -286,7 +530,17 @@ fn build_controller(
             if cwnd > 0 {
                 let _ = config.initial_window(u64::from(cwnd) * u64::from(mtu));
             }
-            Arc::new(config).build(now, mtu)
+            let inner = Arc::new(config).build(now, mtu);
+            if profile == BbrProfile::Standard {
+                inner
+            } else {
+                let wrapped: Box<dyn Controller> = Box::new(ProfileBbr {
+                    inner,
+                    profile,
+                    mtu,
+                });
+                wrapped
+            }
         }
     }
 }
@@ -294,6 +548,8 @@ fn build_controller(
 struct SwitchFactory {
     state: Arc<SwitchState>,
     cwnd: u32,
+    profile: BbrProfile,
+    brutal: Option<BrutalParams>,
 }
 
 impl ControllerFactory for SwitchFactory {
@@ -301,14 +557,90 @@ impl ControllerFactory for SwitchFactory {
         let mode = self.state.mode.load(Ordering::Acquire);
         let bandwidth = self.state.bandwidth.load(Ordering::Acquire);
         Box::new(Switchable {
-            inner: build_controller(mode, bandwidth, self.cwnd, now, current_mtu),
+            inner: build_controller(
+                mode,
+                bandwidth,
+                self.brutal.as_ref(),
+                self.cwnd,
+                self.profile,
+                now,
+                current_mtu,
+            ),
             state: Arc::clone(&self.state),
             mode,
             bandwidth,
             mtu: current_mtu,
             cwnd: self.cwnd,
+            profile: self.profile,
+            brutal: self.brutal.clone(),
         })
     }
+}
+
+struct ServerSwitchFactory {
+    mode: u8,
+    bandwidth: u64,
+    cwnd: u32,
+    profile: BbrProfile,
+    brutal: Option<BrutalParams>,
+    last: Mutex<Option<Arc<SwitchState>>>,
+}
+
+impl ServerSwitchFactory {
+    fn new(
+        mode: u8,
+        bandwidth: u64,
+        cwnd: u32,
+        profile: BbrProfile,
+        brutal: Option<BrutalParams>,
+    ) -> Self {
+        Self {
+            mode,
+            bandwidth,
+            cwnd,
+            profile,
+            brutal,
+            last: Mutex::new(None),
+        }
+    }
+
+    fn take_last(&self) -> Option<Arc<SwitchState>> {
+        lock(&self.last).take()
+    }
+}
+
+impl ControllerFactory for ServerSwitchFactory {
+    fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
+        let state = Arc::new(SwitchState::new(self.mode, self.bandwidth));
+        *lock(&self.last) = Some(Arc::clone(&state));
+        Box::new(Switchable {
+            inner: build_controller(
+                self.mode,
+                self.bandwidth,
+                self.brutal.as_ref(),
+                self.cwnd,
+                self.profile,
+                now,
+                current_mtu,
+            ),
+            state,
+            mode: self.mode,
+            bandwidth: self.bandwidth,
+            mtu: current_mtu,
+            cwnd: self.cwnd,
+            profile: self.profile,
+            brutal: self.brutal.clone(),
+        })
+    }
+}
+
+enum SwitchSetup {
+    Shared {
+        state: Arc<SwitchState>,
+        profile: BbrProfile,
+        brutal: Option<BrutalParams>,
+    },
+    Server(Arc<ServerSwitchFactory>),
 }
 
 struct Switchable {
@@ -318,6 +650,8 @@ struct Switchable {
     bandwidth: u64,
     mtu: u16,
     cwnd: u32,
+    profile: BbrProfile,
+    brutal: Option<BrutalParams>,
 }
 
 impl Switchable {
@@ -325,7 +659,15 @@ impl Switchable {
         let desired = self.state.mode.load(Ordering::Acquire);
         let bandwidth = self.state.bandwidth.load(Ordering::Acquire);
         if desired != self.mode || bandwidth != self.bandwidth {
-            self.inner = build_controller(desired, bandwidth, self.cwnd, now, self.mtu);
+            self.inner = build_controller(
+                desired,
+                bandwidth,
+                self.brutal.as_ref(),
+                self.cwnd,
+                self.profile,
+                now,
+                self.mtu,
+            );
             self.mode = desired;
             self.bandwidth = bandwidth;
         }
@@ -406,6 +748,8 @@ impl Controller for Switchable {
             bandwidth: self.bandwidth,
             mtu: self.mtu,
             cwnd: self.cwnd,
+            profile: self.profile,
+            brutal: self.brutal.clone(),
         })
     }
 
@@ -433,7 +777,8 @@ fn transport_config(
     max_datagram_frame_size: Option<u64>,
     max_idle: Option<Duration>,
     cwnd: u32,
-    switch: Option<Arc<SwitchState>>,
+    bbr_profile: BbrProfile,
+    switch: Option<SwitchSetup>,
 ) -> Arc<TransportConfig> {
     let mut t = TransportConfig::default();
     t.max_concurrent_bidi_streams(VarInt::from_u32(max_bidi));
@@ -471,8 +816,24 @@ fn transport_config(
             .min(u16::MAX as usize);
         t.datagram_receive_buffer_size(Some(capped.max(4 * 1024 * 1024)));
     }
-    if let Some(state) = switch {
-        t.congestion_controller_factory(Arc::new(SwitchFactory { state, cwnd }));
+    if let Some(setup) = switch {
+        match setup {
+            SwitchSetup::Shared {
+                state,
+                profile,
+                brutal,
+            } => {
+                t.congestion_controller_factory(Arc::new(SwitchFactory {
+                    state,
+                    cwnd,
+                    profile,
+                    brutal,
+                }));
+            }
+            SwitchSetup::Server(factory) => {
+                t.congestion_controller_factory(factory);
+            }
+        }
     } else if let Some(b) = brutal {
         let config = BrutalConfigCore::new(
             b.bandwidth,
@@ -492,17 +853,18 @@ fn transport_config(
                 t.congestion_controller_factory(Arc::new(NewRenoConfig::default()));
             }
             _ => {
-                let mut config = BbrConfig::default();
-                if cwnd > 0 {
-                    let _ = config.initial_window(u64::from(cwnd) * u64::from(initial_mtu));
-                }
-                t.congestion_controller_factory(Arc::new(config));
+                t.congestion_controller_factory(Arc::new(BbrProfileFactory {
+                    cwnd,
+                    profile: bbr_profile,
+                    initial_mtu,
+                }));
             }
         }
     }
     Arc::new(t)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn jls_client_config(
     username: &str,
     password: &str,
@@ -510,6 +872,8 @@ fn jls_client_config(
     alpn: &[Vec<u8>],
     zero_rtt: bool,
     transport: Arc<TransportConfig>,
+    versions: &[u32],
+    max_datagram_frame_size: u64,
 ) -> Result<ClientConfig, String> {
     let provider = Arc::new(default_provider());
     let mut tls = quinn_proto_jls::rustls::ClientConfig::builder_with_provider(provider)
@@ -524,14 +888,18 @@ fn jls_client_config(
         enable: true,
         user: JlsUser::new(password, username),
     };
-    let crypto =
-        QuicClientConfig::try_from(tls).map_err(|e| format!("shadowquic client crypto: {e}"))?;
-    let mut config = ClientConfig::new(Arc::new(crypto));
+    let crypto = shadowquic_crypto::ShadowClientCrypto::from_config(
+        Arc::new(tls),
+        versions.to_vec(),
+        Some(max_datagram_frame_size),
+    )?;
+    let mut config = ClientConfig::new(crypto);
     config.transport_config(transport);
     let _ = server_name;
     Ok(config)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn jls_server_config(
     users: &[(String, String)],
     server_name: Option<&str>,
@@ -540,6 +908,8 @@ fn jls_server_config(
     alpn: &[Vec<u8>],
     zero_rtt: bool,
     transport: Arc<TransportConfig>,
+    versions: &[u32],
+    max_datagram_frame_size: u64,
 ) -> Result<ServerConfig, String> {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
         .map_err(|e| format!("shadowquic cert: {e}"))?;
@@ -573,9 +943,12 @@ fn jls_server_config(
         jls = jls.with_server_name(name.to_owned());
     }
     tls.jls_config = Arc::new(jls);
-    let crypto =
-        QuicServerConfig::try_from(tls).map_err(|e| format!("shadowquic server crypto: {e}"))?;
-    let mut config = ServerConfig::with_crypto(Arc::new(crypto));
+    let crypto = shadowquic_crypto::ShadowServerCrypto::from_config(
+        Arc::new(tls),
+        versions.to_vec(),
+        Some(max_datagram_frame_size),
+    )?;
+    let mut config = ServerConfig::with_crypto(crypto);
     config.transport_config(transport);
     Ok(config)
 }
@@ -615,6 +988,10 @@ struct ServerCtx {
     up_bps: u64,
     down_bps: u64,
     ignore_client_bandwidth: bool,
+    switch: Arc<ServerSwitchFactory>,
+    jls_rate_limit: u64,
+    jls_proxy: Option<String>,
+    max_datagram_frame_size: usize,
 }
 
 struct ConnShared {
@@ -629,9 +1006,12 @@ struct ConnShared {
     inbox: Mutex<Vec<Inbox>>,
     connected: AtomicBool,
     closed: AtomicBool,
+    version_mismatch: AtomicBool,
     error: Mutex<Option<String>>,
     udp: Mutex<HashMap<u16, UdpSink>>,
     next_id: AtomicU16,
+    switch: Option<Arc<SwitchState>>,
+    max_datagram_frame_size: usize,
 }
 
 impl ConnShared {
@@ -641,6 +1021,8 @@ impl ConnShared {
         conn: QuicConnection,
         sock: Arc<UdpSocket>,
         stop: Option<Shared>,
+        switch: Option<Arc<SwitchState>>,
+        max_datagram_frame_size: usize,
     ) -> Arc<Self> {
         Arc::new(Self {
             endpoint,
@@ -654,9 +1036,12 @@ impl ConnShared {
             inbox: Mutex::new(Vec::new()),
             connected: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            version_mismatch: AtomicBool::new(false),
             error: Mutex::new(None),
             udp: Mutex::new(HashMap::new()),
             next_id: AtomicU16::new(1),
+            switch,
+            max_datagram_frame_size,
         })
     }
 
@@ -666,6 +1051,10 @@ impl ConnShared {
                 .stop
                 .as_ref()
                 .is_some_and(|s| s.load(Ordering::Relaxed))
+    }
+
+    fn version_mismatch(&self) -> bool {
+        self.version_mismatch.load(Ordering::Acquire)
     }
 
     fn with_conn<R>(&self, f: impl FnOnce(&mut QuicConnection) -> R) -> R {
@@ -724,6 +1113,9 @@ impl ConnShared {
     }
 
     fn send_datagram(&self, data: Vec<u8>) -> bool {
+        if data.len() > self.max_datagram_frame_size {
+            return false;
+        }
         self.with_conn(|conn| {
             if conn.is_closed() {
                 return false;
@@ -780,7 +1172,9 @@ fn flush_locked(shared: &ConnShared, ep: &mut Endpoint, conn: &mut QuicConnectio
         let Some(tx) = conn.poll_transmit(now, 1, &mut out) else {
             break;
         };
-        let _ = shared.sock.send_to(&out[..tx.size], tx.destination);
+        let size = tx.size;
+        shadowquic_crypto::normalize_outgoing(&mut out[..size]);
+        let _ = shared.sock.send_to(&out[..size], tx.destination);
     }
     shared.cv.notify_all();
     if delivered {
@@ -806,6 +1200,9 @@ fn handle_conn_event(
             false
         }
         Event::ConnectionLost { reason } => {
+            if matches!(&reason, ConnectionError::VersionMismatch) {
+                shared.version_mismatch.store(true, Ordering::Release);
+            }
             *lock(&shared.error) = Some(reason.to_string());
             shared.closed.store(true, Ordering::Release);
             true
@@ -821,8 +1218,10 @@ fn handle_conn_event(
         Event::DatagramReceived => {
             let mut pushed = false;
             while let Some(data) = conn.datagrams().recv() {
-                shared.push_inbox(Inbox::Datagram(data.to_vec()));
-                pushed = true;
+                if data.len() <= shared.max_datagram_frame_size {
+                    shared.push_inbox(Inbox::Datagram(data.to_vec()));
+                    pushed = true;
+                }
             }
             pushed
         }
@@ -851,6 +1250,26 @@ impl Drop for Lane {
 
 impl Lane {
     fn connect(cfg: &ShadowOut, addr: SocketAddr, sock: UdpSocket) -> Result<Arc<Self>, String> {
+        let sock = Arc::new(sock);
+        let mut last_error = None;
+        for &version in &cfg.versions {
+            match Self::connect_version(cfg, addr, &sock, version) {
+                Ok(lane) => return Ok(lane),
+                Err((error, mismatch)) if mismatch => last_error = Some(error),
+                Err((error, _)) => return Err(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| "shadowquic connect: no QUIC versions".to_owned()))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn connect_version(
+        cfg: &ShadowOut,
+        addr: SocketAddr,
+        sock: &Arc<UdpSocket>,
+        version: u32,
+    ) -> Result<Arc<Self>, (String, bool)> {
+        let profile = BbrProfile::parse(&cfg.bbr_profile);
         let use_switch = cfg.send_bps > 0 || cfg.receive_bps > 0;
         let switch = Arc::new(SwitchState::new(
             controller_mode(&cfg.cc, false),
@@ -874,17 +1293,28 @@ impl Lane {
             Some(cfg.max_datagram_frame_size),
             None,
             cfg.cwnd,
-            use_switch.then(|| Arc::clone(&switch)),
+            profile,
+            use_switch.then(|| SwitchSetup::Shared {
+                state: Arc::clone(&switch),
+                profile,
+                brutal: cfg.brutal.clone(),
+            }),
         );
-        let crypto = jls_client_config(
+        let mut crypto = jls_client_config(
             &cfg.username,
             &cfg.password,
             &cfg.server_name,
             &cfg.alpn,
             cfg.zero_rtt,
             transport,
-        )?;
-        let endpoint_config = Arc::new(EndpointConfig::new(reset_key()));
+            &cfg.versions,
+            cfg.max_datagram_frame_size,
+        )
+        .map_err(|error| (error, false))?;
+        crypto.version(version);
+        let mut endpoint_config = EndpointConfig::new(reset_key());
+        endpoint_config.supported_versions(cfg.versions.clone());
+        let endpoint_config = Arc::new(endpoint_config);
         let mut endpoint = Endpoint::new(endpoint_config, None, false);
         let (handle, conn) = endpoint
             .connect(
@@ -897,19 +1327,26 @@ impl Lane {
                     cfg.server_name.as_str()
                 },
             )
-            .map_err(|e| format!("shadowquic connect: {e}"))?;
-        let sock = Arc::new(sock);
+            .map_err(|error| (format!("shadowquic connect: {error}"), false))?;
         let endpoint = Arc::new(Mutex::new(endpoint));
-        let shared = ConnShared::new(endpoint, handle, conn, Arc::clone(&sock), None);
+        let shared = ConnShared::new(
+            endpoint,
+            handle,
+            conn,
+            Arc::clone(sock),
+            None,
+            None,
+            usize::try_from(cfg.max_datagram_frame_size).unwrap_or(usize::MAX),
+        );
         let stop = Arc::new(AtomicBool::new(false));
         let driver = {
             let shared = Arc::clone(&shared);
-            let sock = Arc::clone(&sock);
+            let sock = Arc::clone(sock);
             let stop = Arc::clone(&stop);
             thread::Builder::new()
                 .name("ferrox-shadowquic-drive".to_owned())
                 .spawn(move || drive_client(&shared, &sock, &stop))
-                .map_err(|e| format!("shadowquic driver: {e}"))?
+                .map_err(|error| (format!("shadowquic driver: {error}"), false))?
         };
         let dispatcher = {
             let shared = Arc::clone(&shared);
@@ -922,7 +1359,7 @@ impl Lane {
                 Err(error) => {
                     stop.store(true, Ordering::Release);
                     let _ = driver.join();
-                    return Err(format!("shadowquic dispatcher: {error}"));
+                    return Err((format!("shadowquic dispatcher: {error}"), false));
                 }
             }
         };
@@ -931,11 +1368,12 @@ impl Lane {
             let mut conn = lock(&shared.conn);
             flush_locked(&shared, &mut ep, &mut conn);
         }
-        if let Err(err) = shared.wait_connected(Instant::now() + crate::budgets::handshake()) {
+        if let Err(error) = shared.wait_connected(Instant::now() + crate::budgets::handshake()) {
+            let mismatch = shared.version_mismatch();
             stop.store(true, Ordering::Release);
             let _ = driver.join();
             let _ = dispatcher.join();
-            return Err(err);
+            return Err((error, mismatch));
         }
         if use_switch {
             let shared = Arc::clone(&shared);
@@ -965,7 +1403,8 @@ fn drive_client(shared: &Arc<ConnShared>, sock: &Arc<UdpSocket>, stop: &Shared) 
         }
         match sock.recv_from(&mut buf) {
             Ok((n, from)) => {
-                let data = BytesMut::from(&buf[..n]);
+                let mut data = BytesMut::from(&buf[..n]);
+                shadowquic_crypto::normalize_incoming(&mut data[..]);
                 let mut out = Vec::new();
                 let event = {
                     let mut ep = lock(&shared.endpoint);
@@ -1484,6 +1923,7 @@ fn extension_conn_stats_response(
     out
 }
 
+#[allow(clippy::too_many_lines)]
 fn handle_extension(
     shared: &Arc<ConnShared>,
     stream: &Arc<ShadowStream>,
@@ -1527,6 +1967,20 @@ fn handle_extension(
                 stream.reset(VarInt::from_u32(1));
                 return;
             };
+            if let Some(switch) = &shared.switch {
+                if reply[1] & 1 == 0 {
+                    let rx = if ctx.up_bps > 0 {
+                        client_rx.min(ctx.up_bps)
+                    } else {
+                        client_rx
+                    };
+                    switch.mode.store(MODE_BRUTAL, Ordering::Release);
+                    switch.bandwidth.store(rx, Ordering::Release);
+                } else {
+                    switch.mode.store(MODE_BBR, Ordering::Release);
+                    switch.bandwidth.store(0, Ordering::Release);
+                }
+            }
             let _ = stream.write_all_shadow(&reply);
             stream.finish();
         }
@@ -1991,6 +2445,8 @@ pub(crate) struct ShadowOut {
     send_bps: u64,
     receive_bps: u64,
     cwnd: u32,
+    bbr_profile: String,
+    versions: Vec<u32>,
     max_datagram_frame_size: u64,
     initial_mtu: u16,
     min_mtu: u16,
@@ -2441,8 +2897,8 @@ pub(crate) fn outbound(root: &Json) -> Result<Option<ShadowOut>, String> {
         params.bandwidth = negotiated;
         brutal = Some(params);
     }
-    let _ = field(&["quic_versions", "quicVersions", "quic-versions"]);
-    let _ = field(&["bbr_profile", "bbrProfile", "bbr-profile"]);
+    let versions = parse_quic_versions(field(&["quic_versions", "quicVersions", "quic-versions"]))?;
+    let bbr_profile = bbr_profile_of(field(&["bbr_profile", "bbrProfile", "bbr-profile"]));
     let cwnd = field(&["cwnd"])
         .and_then(Json::as_u32)
         .filter(|v| *v > 0)
@@ -2531,6 +2987,8 @@ pub(crate) fn outbound(root: &Json) -> Result<Option<ShadowOut>, String> {
         send_bps,
         receive_bps,
         cwnd,
+        bbr_profile,
+        versions,
         max_datagram_frame_size,
         initial_mtu,
         min_mtu,
@@ -2598,6 +3056,10 @@ pub(crate) fn serve_inbound(
         Some(node) => string_field(node, &["addr", "address"]).map(str::to_owned),
         None => None,
     };
+    let jls_proxy = jls
+        .and_then(|node| string_field(node, &["proxy", "outbound"]))
+        .map(str::to_owned)
+        .filter(|value| !value.trim().is_empty());
     let server_name = string_field(settings, &["server_name", "serverName", "sni"])
         .or_else(|| string_field(inbound, &["server_name", "serverName", "sni"]))
         .or_else(|| {
@@ -2694,8 +3156,16 @@ pub(crate) fn serve_inbound(
     .and_then(Json::as_u32)
     .filter(|v| *v > 0)
     .map_or(1400, u64::from);
-    let _ = field(&["quic_versions", "quicVersions", "quic-versions"]);
-    let _ = field(&["bbr_profile", "bbrProfile", "bbr-profile"]);
+    let versions =
+        match parse_quic_versions(field(&["quic_versions", "quicVersions", "quic-versions"])) {
+            Ok(versions) => versions,
+            Err(error) => {
+                eprintln!("shadowquic inbound `{label}`: {error}");
+                return false;
+            }
+        };
+    let bbr_profile = bbr_profile_of(field(&["bbr_profile", "bbrProfile", "bbr-profile"]));
+    let profile = BbrProfile::parse(&bbr_profile);
     let cwnd = field(&["cwnd"])
         .and_then(Json::as_u32)
         .filter(|v| *v > 0)
@@ -2749,6 +3219,13 @@ pub(crate) fn serve_inbound(
         .and_then(Json::as_i64)
         .filter(|v| *v > 0)
         .map(|v| v as u64);
+    let switch = Arc::new(ServerSwitchFactory::new(
+        controller_mode(&cc, false),
+        brutal.as_ref().map_or(0, |params| params.bandwidth),
+        cwnd,
+        profile,
+        brutal.clone(),
+    ));
     let transport = transport_config(
         zero_rtt,
         &cc,
@@ -2767,7 +3244,8 @@ pub(crate) fn serve_inbound(
         Some(max_datagram_frame_size),
         Some(max_idle),
         cwnd,
-        None,
+        profile,
+        Some(SwitchSetup::Server(Arc::clone(&switch))),
     );
     let config = match jls_server_config(
         &users,
@@ -2777,6 +3255,8 @@ pub(crate) fn serve_inbound(
         &alpn,
         zero_rtt,
         transport,
+        &versions,
+        max_datagram_frame_size,
     ) {
         Ok(config) => config,
         Err(error) => {
@@ -2784,7 +3264,9 @@ pub(crate) fn serve_inbound(
             return false;
         }
     };
-    let endpoint_config = Arc::new(EndpointConfig::new(reset_key()));
+    let mut endpoint_config = EndpointConfig::new(reset_key());
+    endpoint_config.supported_versions(versions);
+    let endpoint_config = Arc::new(endpoint_config);
     let endpoint = Endpoint::new(endpoint_config, Some(Arc::new(config)), false);
     let sock = match UdpSocket::bind(sockaddr) {
         Ok(sock) => sock,
@@ -2807,6 +3289,10 @@ pub(crate) fn serve_inbound(
         up_bps,
         down_bps,
         ignore_client_bandwidth,
+        switch,
+        jls_rate_limit: jls_rate_limit.unwrap_or(u64::MAX),
+        jls_proxy,
+        max_datagram_frame_size: usize::try_from(max_datagram_frame_size).unwrap_or(usize::MAX),
     });
     let spawned = thread::Builder::new()
         .name("ferrox-shadowquic-in".to_owned())
@@ -2826,9 +3312,28 @@ pub(crate) fn serve_inbound(
 
 struct Forward {
     socket: Arc<UdpSocket>,
-    upstream: SocketAddr,
     stop: Shared,
+    proxy_stop: Option<Arc<AtomicBool>>,
     last: AtomicU64,
+    up_rate: Mutex<BitRateLimiter>,
+    down_rate: Mutex<BitRateLimiter>,
+}
+
+impl Forward {
+    fn allow_up(&self, bytes: usize) -> bool {
+        lock(&self.up_rate).allow(bytes)
+    }
+
+    fn send_upstream(&self, data: &[u8]) {
+        let _ = self.socket.send(data);
+    }
+
+    fn stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(stop) = &self.proxy_stop {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 fn install_forward(
@@ -2837,7 +3342,7 @@ fn install_forward(
     forward: Arc<Forward>,
 ) {
     if let Some(previous) = forwards.insert(client, forward) {
-        previous.stop.store(true, Ordering::Release);
+        previous.stop();
     }
 }
 
@@ -2859,10 +3364,14 @@ fn run_server(
             Ok((n, from)) => {
                 if let Some(forward) = forwards.get(&from) {
                     forward.last.store(now_secs(), Ordering::Relaxed);
-                    let _ = forward.socket.send_to(&buf[..n], forward.upstream);
+                    if forward.allow_up(n) {
+                        forward.send_upstream(&buf[..n]);
+                    }
                     continue;
                 }
                 out.clear();
+                let mut data = BytesMut::from(&buf[..n]);
+                shadowquic_crypto::normalize_incoming(&mut data[..]);
                 let event = {
                     let mut ep = lock(endpoint);
                     ep.handle(
@@ -2873,7 +3382,7 @@ fn run_server(
                                 .map_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), |a| a.ip()),
                         ),
                         None,
-                        BytesMut::from(&buf[..n]),
+                        data,
                         &mut out,
                     )
                 };
@@ -2884,6 +3393,7 @@ fn run_server(
                         }
                     }
                     Some(DatagramEvent::NewConnection(incoming)) => {
+                        let _ = ctx.switch.take_last();
                         let accepted = {
                             let mut ep = lock(endpoint);
                             ep.accept(incoming, Instant::now(), &mut out, None)
@@ -2896,6 +3406,8 @@ fn run_server(
                                     conn,
                                     Arc::clone(sock),
                                     None,
+                                    ctx.switch.take_last(),
+                                    ctx.max_datagram_frame_size,
                                 );
                                 start_server_dispatch(Arc::clone(&shared), ctx, stop);
                                 conns.insert(handle, Arc::clone(&shared));
@@ -2910,17 +3422,24 @@ fn run_server(
                                     if let Some(upstream) =
                                         inner.upstream_addr.as_deref().or(jls_upstream)
                                     {
-                                        let forward =
-                                            make_forward(upstream, inner.remote_addr, sock);
+                                        let forward = make_forward(
+                                            upstream,
+                                            inner.remote_addr,
+                                            sock,
+                                            ctx.jls_rate_limit,
+                                            ctx.jls_proxy.as_deref(),
+                                            ctx.plan.as_ref(),
+                                        );
                                         if let Some(forward) = forward {
                                             let mut pos = 0usize;
                                             for tx in &error.response {
                                                 let end =
                                                     pos.saturating_add(tx.size).min(out.len());
                                                 if tx.size > 0 && pos <= end {
-                                                    let _ = forward
-                                                        .socket
-                                                        .send_to(&out[pos..end], forward.upstream);
+                                                    shadowquic_crypto::normalize_outgoing(
+                                                        &mut out[pos..end],
+                                                    );
+                                                    forward.send_upstream(&out[pos..end]);
                                                 }
                                                 pos = end;
                                             }
@@ -2937,6 +3456,7 @@ fn run_server(
                                 for tx in &error.response {
                                     let end = pos.saturating_add(tx.size).min(out.len());
                                     if tx.size > 0 && pos <= end {
+                                        shadowquic_crypto::normalize_outgoing(&mut out[pos..end]);
                                         let _ = sock.send_to(&out[pos..end], tx.destination);
                                     }
                                     pos = end;
@@ -2946,16 +3466,25 @@ fn run_server(
                     }
                     Some(DatagramEvent::Response(tx)) => {
                         if tx.size > 0 && tx.size <= out.len() {
+                            shadowquic_crypto::normalize_outgoing(&mut out[..tx.size]);
                             let _ = sock.send_to(&out[..tx.size], tx.destination);
                         }
                     }
                     Some(DatagramEvent::JlsUpstreamMigrate(tx)) => {
                         if let Some(upstream) = jls_upstream
                             && !forwards.is_empty()
-                            && let Some(forward) = make_forward(upstream, tx.destination, sock)
+                            && let Some(forward) = make_forward(
+                                upstream,
+                                tx.destination,
+                                sock,
+                                ctx.jls_rate_limit,
+                                ctx.jls_proxy.as_deref(),
+                                ctx.plan.as_ref(),
+                            )
                         {
                             let end = tx.size.min(out.len());
-                            let _ = forward.socket.send_to(&out[..end], forward.upstream);
+                            shadowquic_crypto::normalize_outgoing(&mut out[..end]);
+                            forward.send_upstream(&out[..end]);
                             install_forward(&mut forwards, tx.destination, forward);
                         }
                     }
@@ -2972,7 +3501,7 @@ fn run_server(
         let now = now_secs();
         forwards.retain(|_, forward| {
             if now.saturating_sub(forward.last.load(Ordering::Relaxed)) > FORWARD_IDLE.as_secs() {
-                forward.stop.store(true, Ordering::Release);
+                forward.stop();
                 false
             } else {
                 true
@@ -2994,7 +3523,7 @@ fn run_server(
         let _ = deadline;
     }
     for forward in forwards.values() {
-        forward.stop.store(true, Ordering::Release);
+        forward.stop();
     }
     for shared in conns.values() {
         shared.closed.store(true, Ordering::Release);
@@ -3017,33 +3546,58 @@ fn make_forward(
     upstream: &str,
     client: SocketAddr,
     local: &Arc<UdpSocket>,
+    rate_limit: u64,
+    proxy: Option<&str>,
+    plan: Option<&Arc<proxy::RoutePlan>>,
 ) -> Option<Arc<Forward>> {
     let resolved = upstream.to_socket_addrs().ok()?.next()?;
-    let bind = if resolved.is_ipv6() {
-        "[::]:0"
+    let proxy_tag = proxy
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty() && !tag.eq_ignore_ascii_case("direct"));
+    let (socket, proxy_stop) = if let Some(tag) = proxy_tag {
+        let Some(plan) = plan else {
+            eprintln!("shadowquic inbound: jls-upstream proxy `{tag}` has no route plan");
+            return None;
+        };
+        let Some((socket, stop)) = proxy::dial_udp_via_plan(plan, resolved, tag) else {
+            eprintln!("shadowquic inbound: jls-upstream proxy `{tag}` has no UDP lane");
+            return None;
+        };
+        (socket, Some(stop))
     } else {
-        "0.0.0.0:0"
+        let bind = if resolved.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        let socket = UdpSocket::bind(bind).ok()?;
+        socket.connect(resolved).ok()?;
+        (socket, None)
     };
-    let socket = UdpSocket::bind(bind).ok()?;
-    socket.connect(resolved).ok()?;
     let _ = socket.set_read_timeout(Some(POLL));
     let socket = Arc::new(socket);
     let stop = Arc::new(AtomicBool::new(false));
     let forward = Arc::new(Forward {
         socket: Arc::clone(&socket),
-        upstream: resolved,
         stop: Arc::clone(&stop),
+        proxy_stop,
         last: AtomicU64::new(now_secs()),
+        up_rate: Mutex::new(BitRateLimiter::new(rate_limit)),
+        down_rate: Mutex::new(BitRateLimiter::new(rate_limit)),
     });
     let local = Arc::clone(local);
+    let thread_forward = Arc::clone(&forward);
+    let thread_stop = Arc::clone(&stop);
     let _ = thread::Builder::new()
         .name("ferrox-shadowquic-fwd".to_owned())
         .spawn(move || {
             let mut buf = vec![0u8; 65535];
-            while !stop.load(Ordering::Acquire) {
-                match socket.recv_from(&mut buf) {
+            while !thread_stop.load(Ordering::Acquire) {
+                match thread_forward.socket.recv_from(&mut buf) {
                     Ok((n, _)) => {
-                        let _ = local.send_to(&buf[..n], client);
+                        if lock(&thread_forward.down_rate).allow(n) {
+                            let _ = local.send_to(&buf[..n], client);
+                        }
                     }
                     Err(error)
                         if matches!(
@@ -3081,6 +3635,7 @@ mod tests {
             Some(1400),
             None,
             32,
+            BbrProfile::Standard,
             None,
         );
         assert!(
@@ -3090,7 +3645,9 @@ mod tests {
                 "localhost",
                 &[b"h3".to_vec()],
                 true,
-                transport
+                transport,
+                &[QUIC_VERSION_1],
+                65_527,
             )
             .is_ok()
         );
@@ -3099,7 +3656,7 @@ mod tests {
     #[test]
     fn a_shadowquic_outbound_reads_the_kebab_spellings() {
         let root = crate::json::parse(
-            r#"{"outbounds":[{"protocol":"shadowquic","server":"edge.test","port":443,"username":"u","password":"p","sni":"sni.test","udp-over-stream":true,"zero-rtt":false,"congestion-controller":"brutal","disable-mtu-discovery":true,"keep-alive-interval":5,"recv-window":4096,"recv-window-conn":3072,"max-open-streams":66,"up":"100 Mbps"}]}"#,
+            r#"{"outbounds":[{"protocol":"shadowquic","server":"edge.test","port":443,"username":"u","password":"p","sni":"sni.test","udp-over-stream":true,"zero-rtt":false,"congestion-controller":"brutal","disable-mtu-discovery":true,"keep-alive-interval":5,"recv-window":4096,"recv-window-conn":3072,"max-open-streams":66,"up":"100 Mbps","quic-versions":["v2","v1"],"bbr-profile":"aggressive"}]}"#,
         )
         .expect("parses");
         let out = outbound(&root)
@@ -3116,6 +3673,11 @@ mod tests {
         assert_eq!(out.max_streams, 66);
         assert_eq!(out.cc, "brutal");
         assert_eq!(out.brutal.expect("negotiated brutal").bandwidth, 12_500_000);
+        assert_eq!(
+            out.versions,
+            vec![shadowquic_crypto::QUIC_VERSION_2, QUIC_VERSION_1]
+        );
+        assert_eq!(out.bbr_profile, "aggressive");
     }
 
     #[test]
@@ -3275,6 +3837,26 @@ mod tests {
     fn new_reno_alias_selects_new_reno() {
         assert_eq!(controller_mode("new_reno", false), MODE_NEWRENO);
         assert_eq!(controller_mode("new-reno", false), MODE_NEWRENO);
+    }
+
+    #[test]
+    fn switching_to_brutal_keeps_configured_parameters() {
+        let params = BrutalParams {
+            bandwidth: 1,
+            min_window: 777_000,
+            ..Default::default()
+        };
+        let state = Arc::new(SwitchState::new(MODE_BBR, 0));
+        let factory = Arc::new(SwitchFactory {
+            state: Arc::clone(&state),
+            cwnd: 32,
+            profile: BbrProfile::Standard,
+            brutal: Some(params.clone()),
+        });
+        let mut controller = factory.build(Instant::now(), 1200);
+        state.mode.store(MODE_BRUTAL, Ordering::Release);
+        controller.on_mtu_update(1200);
+        assert_eq!(controller.initial_window(), params.min_window);
     }
 
     #[test]
