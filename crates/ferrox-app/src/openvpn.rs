@@ -1008,6 +1008,7 @@ fn run_client(
                 None,
                 thread_stack_wake,
                 None,
+                None,
             );
         })
         .map_err(|error| format!("openvpn: cannot start the stack thread: {error}"))?;

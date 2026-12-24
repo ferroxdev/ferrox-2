@@ -1699,12 +1699,18 @@ pub(crate) fn client(
     recycle: Option<Sender<Vec<u8>>>,
     wake: Option<Arc<crate::masque_h2::Wake>>,
     windows: Option<ClientWindows>,
+    updates: Option<Receiver<DeviceConfig>>,
 ) {
     let mut stack = ClientStack::new(&config, to_tunnel, headroom, fragment);
     stack.routes = routes;
     stack.device.recycle = recycle;
     stack.windows = windows;
     loop {
+        if let Some(updates) = &updates {
+            while let Ok(config) = updates.try_recv() {
+                stack.reconfigure(&config);
+            }
+        }
         while let Ok(flow) = flows.try_recv() {
             if let Err(error) = stack.connect(flow) {
                 eprintln!("wireguard client: {error}");
@@ -2093,6 +2099,7 @@ struct ClientStack {
     peers: Vec<PeerConfig>,
     reassembly: Reassembly,
     fragment: usize,
+    configured_mtu: usize,
     routes: UdpRoutes,
     windows: Option<ClientWindows>,
     started: StdInstant,
@@ -2136,6 +2143,7 @@ impl ClientStack {
             peers: config.peers.clone(),
             reassembly: Reassembly::default(),
             fragment,
+            configured_mtu: mtu,
             routes: Arc::default(),
             windows: None,
             started: StdInstant::now(),
@@ -2221,6 +2229,35 @@ impl ClientStack {
         self.iface = Interface::new(iface_config(0x5eed_1234), &mut self.device, now);
         add_addresses(&mut self.iface, &self.addresses);
         add_default_routes(&mut self.iface, &self.addresses);
+    }
+
+    fn reconfigure(&mut self, config: &DeviceConfig) {
+        let mtu = if config.large_segments {
+            INNER_MTU
+        } else {
+            config.mtu
+        };
+        let capped = self.device.mtu < self.configured_mtu;
+        let mtu_changed = mtu != self.configured_mtu;
+        if mtu_changed {
+            self.configured_mtu = mtu;
+            self.device.mtu = if capped {
+                self.device.mtu.min(mtu)
+            } else {
+                mtu
+            };
+            self.fragment = if capped {
+                self.fragment.min(mtu)
+            } else {
+                mtu
+            };
+        }
+        if self.addresses != config.addresses {
+            self.addresses.clone_from(&config.addresses);
+            self.reset_iface();
+        } else if mtu_changed {
+            self.reset_iface();
+        }
     }
 
     /// Race a client flow's destinations and keep the first connected socket.
@@ -3925,6 +3962,92 @@ pub(crate) fn resolve_over_tunnel_within(
     if host.parse::<IpAddr>().is_ok() {
         return crate::proxy::resolve_endpoint(host, port);
     }
+    resolve_name_over_tunnel(
+        config,
+        to_tunnel,
+        routes,
+        servers,
+        host,
+        port,
+        timeout,
+        None,
+    )
+}
+
+/// Resolve a single-label name through the listed search domains before the
+/// literal name, matching the tunnel discovery configuration's search list.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_over_tunnel_search(
+    config: &DeviceConfig,
+    to_tunnel: &ToTunnel,
+    routes: &UdpRoutes,
+    servers: &[IpAddr],
+    search_domains: &[String],
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Option<SocketAddr> {
+    if host.parse::<IpAddr>().is_ok() {
+        return crate::proxy::resolve_endpoint(host, port);
+    }
+    let label = host.strip_suffix('.').unwrap_or(host);
+    if search_domains.is_empty() || label.is_empty() || label.contains('.') {
+        return resolve_name_over_tunnel(
+            config,
+            to_tunnel,
+            routes,
+            servers,
+            host,
+            port,
+            timeout,
+            None,
+        );
+    }
+    let deadline = StdInstant::now() + timeout.min(DNS_TIMEOUT);
+    for domain in search_domains {
+        let domain = domain.trim_end_matches('.');
+        if domain.is_empty() {
+            continue;
+        }
+        let remaining = deadline.checked_duration_since(StdInstant::now())?;
+        let candidate = format!("{label}.{domain}");
+        if let Some(address) = resolve_name_over_tunnel(
+            config,
+            to_tunnel,
+            routes,
+            servers,
+            &candidate,
+            port,
+            remaining,
+            Some(deadline),
+        ) {
+            return Some(address);
+        }
+    }
+    let remaining = deadline.checked_duration_since(StdInstant::now())?;
+    resolve_name_over_tunnel(
+        config,
+        to_tunnel,
+        routes,
+        servers,
+        host,
+        port,
+        remaining,
+        Some(deadline),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_name_over_tunnel(
+    config: &DeviceConfig,
+    to_tunnel: &ToTunnel,
+    routes: &UdpRoutes,
+    servers: &[IpAddr],
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    deadline: Option<StdInstant>,
+) -> Option<SocketAddr> {
     let mut name = Vec::with_capacity(host.len() + 1);
     name.extend_from_slice(host.as_bytes());
     if !host.ends_with('.') {
@@ -3948,8 +4071,12 @@ pub(crate) fn resolve_over_tunnel_within(
             {
                 continue;
             }
+            let left = match deadline {
+                Some(deadline) => deadline.checked_duration_since(StdInstant::now())?,
+                None => timeout,
+            };
             if let Some(ip) =
-                query_tunnel(to_tunnel, routes, source, *server, &name, qtype, timeout)
+                query_tunnel(to_tunnel, routes, source, *server, &name, qtype, left)
                 && family == ip.is_ipv4()
             {
                 return Some(SocketAddr::new(ip, port));
@@ -5014,6 +5141,78 @@ mod tests {
             routes.lock().expect("routes").is_empty(),
             "the query left its route behind"
         );
+    }
+
+    #[test]
+    fn a_single_label_name_uses_the_search_domains() {
+        let config = DeviceConfig {
+            secret: [0u8; 32],
+            addresses: vec!["10.0.0.2".parse().expect("an inner address")],
+            peers: Vec::new(),
+            mtu: 1420,
+            reserved: [0u8; 3],
+            is_client: Some(true),
+            no_kernel_tun: true,
+            large_segments: false,
+            dns: Vec::new(),
+        };
+        let (to_tunnel, queries): (Sender<Vec<u8>>, Receiver<Vec<u8>>) = std::sync::mpsc::channel();
+        let routes: UdpRoutes = Arc::default();
+        let responder_routes = Arc::clone(&routes);
+        let responder = std::thread::spawn(move || {
+            let query = queries.recv().expect("a query");
+            let datagram = udp_from_packet(&query).expect("an inner datagram");
+            let question = ferrox_core::dns::parse_query(datagram.payload).expect("a question");
+            assert_eq!(question.name(), b"printer.corp.example.");
+            let answer = ferrox_core::dns::ip_answer(&question, 0, 60, &[vec![192, 0, 2, 8]])
+                .expect("an answer");
+            let reply = UdpDatagram {
+                source: &[1, 1, 1, 1],
+                destination: &[10, 0, 0, 2],
+                source_port: 53,
+                destination_port: datagram.source_port,
+                payload: &answer,
+            };
+            let mut packet = Vec::new();
+            assert!(udp_datagram(&reply, &mut packet), "the reply is built");
+            responder_routes
+                .lock()
+                .expect("routes")
+                .get(&datagram.source_port)
+                .cloned()
+                .expect("the query's route")
+                .send(LanePacket {
+                    bytes: Buf::from(packet),
+                    at: 0,
+                    recycle: None,
+                })
+                .expect("the answer reaches the waiter");
+        });
+        let answer = resolve_over_tunnel_search(
+            &config,
+            &ToTunnel::from(to_tunnel),
+            &routes,
+            &["192.0.2.53".parse().expect("a resolver")],
+            &["corp.example".to_owned()],
+            "printer",
+            445,
+            DNS_TIMEOUT,
+        );
+        responder.join().expect("the responder");
+        assert_eq!(answer, Some("192.0.2.8:445".parse().expect("an answer")));
+    }
+
+    #[test]
+    fn a_client_reconfiguration_updates_the_mtu_and_addresses() {
+        let mut config = device(&["10.0.0.2"], true);
+        let (to_tunnel, _packets) = std::sync::mpsc::channel();
+        let mut stack = ClientStack::new(&config, to_tunnel, 0, config.mtu);
+        config.mtu = 1280;
+        config.addresses = vec!["10.0.0.3".parse().expect("a replacement address")];
+        stack.reconfigure(&config);
+        assert_eq!(stack.device.mtu, 1280);
+        assert_eq!(stack.fragment, 1280);
+        assert_eq!(stack.addresses, config.addresses);
     }
 
     #[test]

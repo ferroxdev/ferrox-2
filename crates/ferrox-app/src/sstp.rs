@@ -3,11 +3,11 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use ferrox_core::sstp::auth::{AuthConfig, EapTlsConfig, User, certificate_identity};
-use ferrox_core::sstp::ip::Pool;
+use ferrox_core::sstp::ip::{DiscoveryConfig, Pool};
 use ferrox_core::sstp::{Call, Setup, should_disconnect};
 use ferrox_core::tls::{
     Anchors, CertEntry, ClientAuthMode, Fingerprint, ServerClientAuth, TlsConfig, TlsError,
@@ -76,20 +76,29 @@ struct ServerConfig {
 
 type Ready = Arc<(Mutex<Option<Result<Arc<Tunnel>, String>>>, Condvar)>;
 
+struct LiveConfig {
+    config: DeviceConfig,
+    dns_servers: Vec<IpAddr>,
+    search_domains: Vec<String>,
+}
+
 struct Tunnel {
-    config: Arc<DeviceConfig>,
+    live: Arc<RwLock<LiveConfig>>,
     tun: ToTunnel,
     routes: UdpRoutes,
     stop: Arc<AtomicBool>,
-    dns_servers: Vec<IpAddr>,
     packets: SyncSender<Packet>,
 }
 
 impl std::fmt::Debug for Tunnel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let live = self
+            .live
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         f.debug_struct("Tunnel")
-            .field("mtu", &self.config.mtu)
-            .field("dns_servers", &self.dns_servers)
+            .field("mtu", &live.config.mtu)
+            .field("dns_servers", &live.dns_servers)
             .finish_non_exhaustive()
     }
 }
@@ -192,17 +201,27 @@ impl SstpOut {
     fn destinations(tunnel: &Tunnel, asked: &Destination) -> Vec<SocketAddr> {
         match asked {
             Destination::Address(address) => vec![*address],
-            Destination::Name(host, port) => wg_stack::resolve_over_tunnel_within(
-                &tunnel.config,
-                &tunnel.tun,
-                &tunnel.routes,
-                &tunnel.dns_servers,
-                host,
-                *port,
-                Duration::from_secs(5),
-            )
-            .into_iter()
-            .collect(),
+            Destination::Name(host, port) => {
+                let (config, dns_servers, search_domains) = {
+                    let live = tunnel
+                        .live
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    (live.config.clone(), live.dns_servers.clone(), live.search_domains.clone())
+                };
+                wg_stack::resolve_over_tunnel_search(
+                    &config,
+                    &tunnel.tun,
+                    &tunnel.routes,
+                    &dns_servers,
+                    &search_domains,
+                    host,
+                    *port,
+                    Duration::from_secs(5),
+                )
+                .into_iter()
+                .collect()
+            }
         }
     }
 
@@ -249,10 +268,15 @@ impl SstpOut {
         };
         let stop = Arc::clone(&tunnel.stop);
         let cancel = cancel.unwrap_or_else(|| stop.as_ref());
-        let config = Arc::clone(&tunnel.config);
+        let config = tunnel
+            .live
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .config
+            .clone();
+        let resolve_live = Arc::clone(&tunnel.live);
         let tun = tunnel.tun.clone();
         let routes = Arc::clone(&tunnel.routes);
-        let servers = tunnel.dns_servers.clone();
         let _ = wg_stack::client_udp(
             relay,
             &config,
@@ -261,11 +285,18 @@ impl SstpOut {
             associate,
             peer,
             &|host, port| {
-                wg_stack::resolve_over_tunnel_within(
+                let (config, dns_servers, search_domains) = {
+                    let live = resolve_live
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    (live.config.clone(), live.dns_servers.clone(), live.search_domains.clone())
+                };
+                wg_stack::resolve_over_tunnel_search(
                     &config,
                     &tun,
                     &routes,
-                    &servers,
+                    &dns_servers,
+                    &search_domains,
                     host,
                     port,
                     Duration::from_secs(5),
@@ -448,6 +479,8 @@ fn run_client(
     let mut packets_rx = Some(packets_rx);
     let mut flows = Some(flows);
     let mut tunnel: Option<Arc<Tunnel>> = None;
+    let mut last_configuration: Option<DiscoveryConfig> = None;
+    let mut stack_updates: Option<Sender<DeviceConfig>> = None;
     loop {
         if stop.load(Ordering::Relaxed) {
             call.terminate();
@@ -501,7 +534,13 @@ fn run_client(
             let pending = configuration.ipv4_pending || call.discovery_pending();
             if !configuration.addresses.is_empty() && !pending {
                 let device = client_device(config, &configuration)?;
-                let dns_servers = device.dns.clone();
+                let live = Arc::new(RwLock::new(LiveConfig {
+                    dns_servers: device.dns.clone(),
+                    search_domains: configuration.search_domains.clone(),
+                    config: device.clone(),
+                }));
+                let (updates_tx, updates_rx) = mpsc::channel::<DeviceConfig>();
+                stack_updates = Some(updates_tx);
                 let device = Arc::new(device);
                 let stack_config = Arc::clone(&device);
                 let stack_tunnel = to_tunnel.clone();
@@ -524,15 +563,15 @@ fn run_client(
                             None,
                             stack_wake_for_thread,
                             Some(CLIENT_WINDOWS),
+                            Some(updates_rx),
                         );
                     })
                     .map_err(|error| format!("cannot start the stack thread: {error}"))?;
                 let established = Arc::new(Tunnel {
-                    config: device,
+                    live,
                     tun: to_tunnel.clone(),
                     routes: Arc::clone(routes),
                     stop: Arc::clone(stop),
-                    dns_servers,
                     packets: packets_tx.clone(),
                 });
                 {
@@ -544,6 +583,7 @@ fn run_client(
                     condvar.notify_all();
                 }
                 tunnel = Some(established);
+                last_configuration = Some(configuration);
             }
         }
         if has_wake {
@@ -612,12 +652,48 @@ fn run_client(
             }
             Err(error) => return Err(format!("tunnel: {error}")),
         }
+        if let Some(established) = &tunnel
+            && last_configuration.as_ref() != Some(call.configuration())
+        {
+            let discovered = call.configuration().clone();
+            apply_live_config(
+                config,
+                &discovered,
+                established.live.as_ref(),
+                stack_updates.as_ref(),
+            )?;
+            last_configuration = Some(discovered);
+            if let Some(wake) = &stack_wake {
+                wake.post();
+            }
+        }
     }
+}
+
+fn apply_live_config(
+    config: &ClientConfig,
+    discovered: &DiscoveryConfig,
+    live: &RwLock<LiveConfig>,
+    updates: Option<&Sender<DeviceConfig>>,
+) -> Result<(), String> {
+    let device = client_device(config, discovered)?;
+    {
+        let mut current = live
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        current.dns_servers.clone_from(&device.dns);
+        current.search_domains.clone_from(&discovered.search_domains);
+        current.config = device.clone();
+    }
+    if let Some(updates) = updates {
+        let _ = updates.send(device);
+    }
+    Ok(())
 }
 
 fn client_device(
     config: &ClientConfig,
-    discovered: &ferrox_core::sstp::ip::DiscoveryConfig,
+    discovered: &DiscoveryConfig,
 ) -> Result<DeviceConfig, String> {
     let mtu = if discovered.mtu == 0 {
         config.mtu

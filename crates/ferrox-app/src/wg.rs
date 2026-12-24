@@ -596,6 +596,7 @@ impl WireGuardOut {
                     Some(recycle),
                     None,
                     None,
+                    None,
                 );
             })
             .is_err()

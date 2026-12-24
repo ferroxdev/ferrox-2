@@ -18,7 +18,7 @@ const ROUTER_LIFETIME: u16 = 1800;
 const VALID_LIFETIME: u32 = 2_592_000;
 const PREFERRED_LIFETIME: u32 = 604_800;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiscoveryConfig {
     pub mtu: u32,
     pub addresses: Vec<(IpAddr, u8)>,
