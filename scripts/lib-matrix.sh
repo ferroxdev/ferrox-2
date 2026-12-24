@@ -64,7 +64,7 @@ matrix_tcp_udp_srvport() {
 matrix_udp_carrier() {
   case "$1" in
     masque-h1-*|masque-h2-*|masque-h2c-*) return 1 ;;
-    *-http-h3-*|*-kcp-*|*-hysteria-*|*-quic-*|hysteria-*|tuic-*|masque-*|warp-*|wireguard-*|slipstream-*) return 0 ;;
+    *-http-h3-*|openvpn-udp-*|*-kcp-*|*-hysteria-*|*-quic-*|hysteria-*|tuic-*|masque-*|warp-*|wireguard-*|slipstream-*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -106,10 +106,17 @@ matrix_reference_engine() {
     printf '%s\n' sing-box
     return
   fi
-  case "$1" in
+  local id="$1" server="${2:-}"
+  case "$id" in
     sstp-* | hysteria-v1-* | anytls-* | tuic-* | shadowtls-* | snell-* | ssh-*) printf '%s\n' sing-box ;;
     slipstream-*) printf '%s\n' ferrox ;;
-    openvpn-*) printf '%s\n' openvpn3 ;;
+    openvpn-*)
+      if [[ "$server" == corevpn ]]; then
+        printf '%s\n' corevpn
+      else
+        printf '%s\n' openvpn3
+      fi
+      ;;
     warp-*) printf '%s\n' aether ;;
     *) printf '%s\n' xray-core ;;
   esac
@@ -218,9 +225,13 @@ matrix_server_serves() {
     sing-box:trojan-tls-http-*) return 0 ;;
     openvpn:openvpn-*) return 0 ;;
     openvpn:*) return 1 ;;
-    ferrox:openvpn-*) return 1 ;;
+    openvpn3:openvpn-*) return 1 ;;
+    openvpn3:*) return 1 ;;
+    corevpn:openvpn-*) return 0 ;;
+    corevpn:*) return 1 ;;
+    ferrox:openvpn-*) return 0 ;;
     xray-core:openvpn-*) return 1 ;;
-    sing-box:openvpn-*) return 1 ;;
+    sing-box:openvpn-*) return 0 ;;
     xray-core:*-quic-*) return 1 ;;
     sing-box:vless-quic-*) return 0 ;;
     sing-box:*) return 1 ;;
@@ -235,15 +246,58 @@ matrix_engine_skip_reason() {
   local engine="$1" id="$2" role="${3:-client}" server="${4:-}"
   if [[ "$id" == openvpn-* ]]; then
     if [[ "$role" == server ]]; then
-      if [[ "$engine" != openvpn ]]; then
-        printf '%s\n' "official OpenVPN is the only OpenVPN server in this matrix"
-        return 0
-      fi
-    elif [[ "$engine" != openvpn && "$engine" != openvpn3 && "$engine" != ferrox ]]; then
-      printf '%s\n' "official OpenVPN, official OpenVPN 3 and ferrox are the OpenVPN clients in this cell"
-      return 0
+      case "$engine" in
+        openvpn | ferrox | sing-box) return 1 ;;
+        corevpn)
+          if [[ "$id" == openvpn-udp-* ]]; then
+            return 1
+          fi
+          printf '%s\n' "CoreVPN serves only the OpenVPN UDP cells"
+          return 0
+          ;;
+        *)
+          printf '%s\n' "official OpenVPN, CoreVPN, ferrox and sing-box are the OpenVPN servers in this matrix"
+          return 0
+          ;;
+      esac
+    else
+      case "$engine" in
+        openvpn3)
+          if [[ "$server" == corevpn ]]; then
+            printf '%s\n' "OpenVPN 3 cannot negotiate CoreVPN's post-quantum-only TLS groups"
+            return 0
+          fi
+          return 1
+          ;;
+        openvpn)
+          if [[ "$server" == corevpn ]]; then
+            printf '%s\n' "official OpenVPN cannot negotiate CoreVPN's post-quantum-only TLS groups"
+            return 0
+          fi
+          return 1
+          ;;
+        corevpn)
+          if [[ "$id" != openvpn-udp-* ]]; then
+            printf '%s\n' "CoreVPN carries only the OpenVPN UDP cells"
+            return 0
+          fi
+          if [[ "$server" == openvpn ]]; then
+            printf '%s\n' "CoreVPN's post-quantum TLS groups are not offered by the official OpenVPN server's OpenSSL"
+            return 0
+          fi
+          if [[ "$server" == sing-box ]]; then
+            printf '%s\n' "CoreVPN's client waits for PUSH_REPLY while sing-box's server waits for PUSH_REQUEST"
+            return 0
+          fi
+          return 1
+          ;;
+        ferrox | sing-box) return 1 ;;
+        *)
+          printf '%s\n' "official OpenVPN, OpenVPN 3, CoreVPN, sing-box and ferrox are the OpenVPN clients in this cell"
+          return 0
+          ;;
+      esac
     fi
-    return 1
   fi
   if [[ "$id" == sstp-* ]]; then
     if [[ "$role" == server && "$engine" != ferrox && "$engine" != sing-box ]]; then
@@ -261,8 +315,8 @@ matrix_engine_skip_reason() {
     fi
     return 1
   fi
-  if [[ "$engine" == openvpn || "$engine" == openvpn3 ]]; then
-    printf '%s\n' "official OpenVPN carries only the OpenVPN cells"
+  if [[ "$engine" == openvpn || "$engine" == openvpn3 || "$engine" == corevpn ]]; then
+    printf '%s\n' "official OpenVPN, OpenVPN 3 and CoreVPN carry only the OpenVPN cells"
     return 0
   fi
   if [[ "$engine" == slipstream-rust || "$engine" == slipstream-anonvector ]]; then
@@ -2134,11 +2188,13 @@ scenario_config() {
     wireguard-raw-*) server_config "$(wireguard_server)" "$(wireguard_client "$port")" "$port" ;;
     sstp-*) server_config "$(sstp_server)" "$(sstp_client "$port")" "$port" ;;
     openvpn-*)
-      local dir="${MATRIX_OPENVPN_PKI:-}" sink="${MATRIX_OPENVPN_SINK:-10.8.0.1}"
+      local dir="${MATRIX_OPENVPN_PKI:-}" sink="${MATRIX_OPENVPN_SINK:-10.8.0.3}"
+      local network="tcp"
+      [[ "$1" == openvpn-udp-* ]] && network="udp"
       [[ -n "$dir" ]] || { echo "::error::the OpenVPN cell has no pki directory" >&2; return 1; }
       cat <<EOF
-{"inbounds": [], "openvpn_server": {"port": $port, "pki": "$dir", "sink": "$sink"},
- "outbounds": [{"tag": "proxy", "protocol": "openvpn", "settings": {"server": "127.0.0.1", "server_port": $port, "network": "tcp",
+{"inbounds": [], "openvpn_server": {"tag": "matrix-server", "port": $port, "pki": "$dir", "sink": "$sink", "network": "$network"},
+ "outbounds": [{"tag": "proxy", "protocol": "openvpn", "settings": {"server": "127.0.0.1", "server_port": $port, "network": "$network",
    "tls": {"server_name": "server.test", "certificate_path": "$dir/ca.pem",
            "client_certificate_path": "$dir/client.pem", "client_key_path": "$dir/client.key"},
    "data_ciphers": ["AES-256-GCM"], "auth": "SHA256", "mtu": 1500}},
@@ -2306,6 +2362,10 @@ standard_scenarios() {
   echo "sstp-tls-raw-up-1 upload 1 2048 65536"
   echo "sstp-tls-raw-duplex-8 full-duplex 8 128 65536"
   echo "sstp-tls-raw-tcp-latency-1 tcp-latency 1 1000 64 0"
+  echo "openvpn-udp-down-8 download 8 256 65536"
+  echo "openvpn-udp-up-1 upload 1 2048 65536"
+  echo "openvpn-udp-duplex-8 full-duplex 8 128 65536"
+  echo "openvpn-udp-latency-1 tcp-latency 1 1000 64 0"
   echo "shadowsocks2022-raw-down-8 download 8 256 65536"
   echo "vmess-tls-ws-down-8 download 8 256 65536"
   echo "trojan-tls-ws-down-8 download 8 256 65536"

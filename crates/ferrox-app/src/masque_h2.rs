@@ -7,7 +7,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use ferrox_core::foxy::pin::Pins;
@@ -116,13 +116,20 @@ impl ferrox_core::finalmask::Deadline for Deadline {
 /// idle-to-busy edge keeps a burst to one descriptor write.
 pub(crate) struct Wake {
     pipe: crate::proxy::lane_pool::WakePipe,
-    pending: AtomicBool,
+    state: Mutex<WakeState>,
+}
+
+#[derive(Default)]
+struct WakeState {
+    pending: bool,
+    waiters: usize,
+    notified: bool,
 }
 
 impl std::fmt::Debug for Wake {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Wake")
-            .field("pending", &self.pending.load(Ordering::Relaxed))
+            .field("pending", &self.pending())
             .finish_non_exhaustive()
     }
 }
@@ -131,25 +138,58 @@ impl Wake {
     pub(crate) fn new() -> Option<Arc<Self>> {
         Some(Arc::new(Self {
             pipe: crate::proxy::lane_pool::WakePipe::new()?,
-            pending: AtomicBool::new(false),
+            state: Mutex::new(WakeState::default()),
         }))
     }
 
+    /// Signal work without a descriptor write when no consumer is parked.
     pub(crate) fn post(&self) {
-        if !self.pending.swap(true, Ordering::AcqRel) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.pending {
+            return;
+        }
+        state.pending = true;
+        if state.waiters > 0 && !state.notified {
             self.pipe.post();
+            state.notified = true;
         }
     }
 
     pub(crate) fn take(&self) {
-        self.pending.store(false, Ordering::Release);
-        self.pipe.drain();
-        if self.pending.load(Ordering::Acquire) {
-            self.pipe.post();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.notified {
+            self.pipe.drain_one();
+            state.notified = false;
         }
+        state.pending = false;
     }
 
-    #[cfg(unix)]
+    pub(crate) fn wait_start(&self) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.pending {
+            if state.notified {
+                self.pipe.drain_one();
+                state.notified = false;
+            }
+            state.pending = false;
+            return true;
+        }
+        state.waiters += 1;
+        false
+    }
+
+    pub(crate) fn wait_stop(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.waiters = state.waiters.saturating_sub(1);
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending
+    }
+
     pub(crate) fn key(&self) -> crate::proxy::WaitFd {
         self.pipe.key()
     }
@@ -199,6 +239,20 @@ fn wait_ready(io: &Connection, wake: &Wake, timeout: Duration) -> std::io::Resul
 
 #[cfg(unix)]
 fn wait_fd(fd: crate::proxy::WaitFd, wake: &Wake, timeout: Duration) -> std::io::Result<Readiness> {
+    if wake.wait_start() {
+        if fd != wake.pipe.key() {
+            let mut row = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one live descriptor this connection holds; poll writes only `revents`.
+            if unsafe { libc::poll(&raw mut row, 1, 0) } > 0 {
+                return Ok(Readiness::Socket);
+            }
+        }
+        return Ok(Readiness::Wake);
+    }
     let mut rows = [
         libc::pollfd {
             fd,
@@ -212,27 +266,29 @@ fn wait_fd(fd: crate::proxy::WaitFd, wake: &Wake, timeout: Duration) -> std::io:
         },
     ];
     let millis = poll_millis(timeout);
-    loop {
+    let result = loop {
         // SAFETY: two live descriptors this connection and wake hold; poll writes only `revents`.
         let ready = unsafe { libc::poll(rows.as_mut_ptr(), 2, millis) };
         if ready > 0 {
             if rows[0].revents != 0 {
-                return Ok(Readiness::Socket);
+                break Ok(Readiness::Socket);
             }
             if rows[1].revents != 0 {
                 wake.take();
-                return Ok(Readiness::Wake);
+                break Ok(Readiness::Wake);
             }
-            return Ok(Readiness::Timeout);
+            break Ok(Readiness::Timeout);
         }
         if ready == 0 {
-            return Ok(Readiness::Timeout);
+            break Ok(Readiness::Timeout);
         }
         let error = std::io::Error::last_os_error();
         if error.kind() != std::io::ErrorKind::Interrupted {
-            return Err(error);
+            break Err(error);
         }
-    }
+    };
+    wake.wait_stop();
+    result
 }
 
 #[cfg(windows)]
@@ -246,6 +302,20 @@ fn wait_fd(fd: crate::proxy::WaitFd, wake: &Wake, timeout: Duration) -> std::io:
     use windows_sys::Win32::Networking::WinSock::{
         POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLRDNORM, SOCKET, WSAGetLastError, WSAPOLLFD, WSAPoll,
     };
+    if wake.wait_start() {
+        if fd != wake.pipe.key() {
+            let mut row = [WSAPOLLFD {
+                fd: fd as SOCKET,
+                events: POLLIN | POLLRDNORM,
+                revents: 0,
+            }];
+            // SAFETY: one live socket this connection holds; WSAPoll writes only `revents`.
+            if unsafe { WSAPoll(row.as_mut_ptr(), 1, 0) } > 0 && row[0].revents != 0 {
+                return Ok(Readiness::Socket);
+            }
+        }
+        return Ok(Readiness::Wake);
+    }
     let mut rows = [
         WSAPOLLFD {
             fd: fd as SOCKET,
@@ -259,27 +329,31 @@ fn wait_fd(fd: crate::proxy::WaitFd, wake: &Wake, timeout: Duration) -> std::io:
         },
     ];
     let millis = poll_millis(timeout);
-    // SAFETY: two live sockets this connection and wake hold; WSAPoll writes only `revents`.
-    let ready = unsafe { WSAPoll(rows.as_mut_ptr(), 2, millis) };
-    if ready < 0 {
-        let error = std::io::Error::from_raw_os_error(unsafe { WSAGetLastError() });
-        if error.kind() == std::io::ErrorKind::Interrupted {
-            return wait_fd(fd, wake, timeout);
+    let result = loop {
+        // SAFETY: two live sockets this connection and wake hold; WSAPoll writes only `revents`.
+        let ready = unsafe { WSAPoll(rows.as_mut_ptr(), 2, millis) };
+        if ready < 0 {
+            let error = std::io::Error::from_raw_os_error(unsafe { WSAGetLastError() });
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break Err(error);
         }
-        return Err(error);
-    }
-    if ready == 0 {
-        return Ok(Readiness::Timeout);
-    }
-    let readable = POLLIN | POLLRDNORM | POLLHUP | POLLERR | POLLNVAL;
-    if rows[0].revents & readable != 0 {
-        return Ok(Readiness::Socket);
-    }
-    if rows[1].revents & readable != 0 {
-        wake.take();
-        return Ok(Readiness::Wake);
-    }
-    Ok(Readiness::Timeout)
+        if ready == 0 {
+            break Ok(Readiness::Timeout);
+        }
+        let readable = POLLIN | POLLRDNORM | POLLHUP | POLLERR | POLLNVAL;
+        if rows[0].revents & readable != 0 {
+            break Ok(Readiness::Socket);
+        }
+        if rows[1].revents & readable != 0 {
+            wake.take();
+            break Ok(Readiness::Wake);
+        }
+        break Ok(Readiness::Timeout);
+    };
+    wake.wait_stop();
+    result
 }
 
 #[cfg(windows)]
@@ -444,7 +518,7 @@ impl Read for DeadlineStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.prepare_read()?;
         if let Some(wake) = &self.wake {
-            if wake.pending.load(Ordering::Acquire) {
+            if wake.pending() {
                 wake.take();
                 return Err(std::io::ErrorKind::WouldBlock.into());
             }
@@ -461,7 +535,7 @@ impl Read for DeadlineStream {
                 // A timeout still reads: the TLS layer may hold plaintext the poll cannot see.
                 Readiness::Socket => {}
                 Readiness::Timeout => {
-                    if wake.pending.load(Ordering::Acquire) {
+                    if wake.pending() {
                         wake.take();
                         return Err(std::io::ErrorKind::WouldBlock.into());
                     }
@@ -4686,6 +4760,37 @@ mod tests {
         let mut frame = Vec::new();
         assert!(session.gather(&mut wire, &mut frame));
         assert!(session.end, "the closed lane left the session running");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_post_racing_take_is_not_lost() {
+        use std::os::fd::AsRawFd;
+
+        let wake = Wake::new().expect("wake");
+        let (stream, _peer) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        let stop = Arc::new(AtomicBool::new(false));
+        let poster = {
+            let wake = Arc::clone(&wake);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    wake.post();
+                }
+            })
+        };
+        for _ in 0..20_000 {
+            wake.take();
+            wake.post();
+            assert_eq!(
+                wake.wait_socket(stream.as_raw_fd(), Duration::ZERO)
+                    .expect("poll"),
+                Readiness::Wake,
+                "a post racing take was lost"
+            );
+        }
+        stop.store(true, Ordering::Relaxed);
+        poster.join().expect("poster");
     }
 }
 

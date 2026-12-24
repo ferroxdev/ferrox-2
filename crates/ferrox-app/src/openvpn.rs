@@ -1,44 +1,121 @@
 //! The `OpenVPN` client lane: TLS control channel, key-method 2 and the data channel over the userspace stack.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ferrox_core::openvpn::{
     AuthDigest, ClientHandshakeConfig, ClientHandshakeError, CompressionSettings, ControlChannel,
-    ControlProtection, DATA_CHANNEL_PING, DataChannel, DataCipher, DataCodec, DataCompression,
-    FragmentReassembler, IpPrefix, OCC_EXIT, OCC_REQUEST, Opcode, PeerId, PushedOptions, SessionId,
-    StaticKey, TlsProtocol, advertised_data_ciphers, client_peer_info, exchange, occ_opcode,
+    ControlProtection, DATA_CHANNEL_PING, DEFAULT_DATA_CIPHERS, DataChannel, DataCipher, DataCodec,
+    DataCompression, FragmentReassembler, IpPrefix, OCC_EXIT, OCC_REQUEST, Opcode, PeerId,
+    PushedOptions, ServerHandshakeConfig, ServerPushConfig, SessionId, StaticKey, TlsProtocol,
+    accept_server_handshake, advertised_data_ciphers, client_peer_info, exchange, occ_opcode,
     occ_reply, tls_options_string,
 };
 use ferrox_core::openvpn::{
     RELIABLE_INITIAL_RETRANSMISSION_TIMEOUT, RELIABLE_MAXIMUM_ACKNOWLEDGMENTS_PER_PACKET,
     RELIABLE_MAXIMUM_RETRANSMISSION_TIMEOUT,
 };
-use ferrox_core::tls::{TlsConfig, TlsError, TlsProvider};
+use ferrox_core::tls::{
+    TlsConfig, TlsError, TlsProvider, TlsServerConfig, parse_pem_certificates, parse_pem_entry,
+};
 
-use crate::conn::{Connection, dial_tcp};
+use crate::conn::{Connection, Target, dial_tcp};
 use crate::json::Json;
 use crate::masque_h2::Wake;
-use crate::proxy::{Destination, resolve_endpoint, write_all_parts};
-use crate::wg_stack::{self, Buf, ClientFlow, Packet, ToTunnel, UdpRoutes};
+use crate::proxy::{Destination, Outbound, resolve_endpoint};
+use crate::wg_stack::{self, Buf, ClientFlow, FlowAcked, Packet, ToTunnel, UdpRoutes};
 use crate::wireguard::DeviceConfig;
 
 const HANDSHAKE_WINDOW: Duration = Duration::from_secs(60);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const TCP_FRAME_OVERHEAD: usize = 2;
 const TCP_READ_CHUNK: usize = 65_536;
-const TCP_SEND_BATCH: usize = 32;
+const TCP_WRITE_FRAMES: usize = 64;
+const TUNNEL_BATCH: usize = 256;
+const UDP_BATCH: usize = 128;
+const OPENVPN_SEND_BUFFER: usize = 1536 * 1024;
+const OPENVPN_RECV_BUFFER: usize = 2048 * 1024;
+const UDP_BUFFER: usize = 65_535;
+const UDP_CREDIT: usize = 344 * 1024;
+const UDP_CREDIT_REFERENCE_INITIAL: usize = 128 * 1024;
+const UDP_CREDIT_REFERENCE_MAX: usize = UDP_CREDIT;
+const UDP_CREDIT_REFERENCE_SAMPLE: usize = 2 * 1024 * 1024;
+const UDP_CREDIT_MIN: usize = 64 * 1024;
+const UDP_CREDIT_MAX: usize = 1024 * 1024;
+const UDP_CREDIT_STALL: Duration = Duration::from_secs(1);
+const UDP_CREDIT_REFERENCE_STEP: Duration = Duration::ZERO;
+const UDP_CREDIT_REFERENCE_HOLD: Duration = Duration::from_secs(2);
+const UDP_ACK_BATCH_RATE: u128 = 12_000;
+const UDP_ACK_BATCH_SAMPLE: Duration = Duration::from_millis(50);
+const UDP_ACK_BATCH_WINDOW: Duration = Duration::from_micros(500);
+const UDP_ACK_BATCH_IDLE: Duration = Duration::from_micros(100);
+const UDP_ACK_BATCH_RAW_MAX: usize = 256;
 const CONTROL_PAYLOAD: usize = 1024;
 const DEFAULT_PORT: u16 = 1194;
 const DEFAULT_DNS: [IpAddr; 2] = [
     IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
     IpAddr::V4(Ipv4Addr::new(1, 0, 0, 1)),
 ];
+const SERVER_TUNNEL_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 8, 0, 1);
+const SERVER_CLIENT_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 8, 0, 2);
+const SERVER_NETMASK: Ipv4Addr = Ipv4Addr::new(255, 255, 255, 0);
+
+type UdpPeers = Arc<Mutex<HashMap<SocketAddr, (u64, Sender<Vec<u8>>, Option<Arc<Wake>>)>>>;
+type OutboundPacket = (Vec<u8>, usize, u16, u32);
+
+fn receive_server(
+    inbound: &mpsc::Receiver<Vec<u8>>,
+    timeout: Duration,
+    wake: Option<&Wake>,
+) -> io::Result<Option<Vec<u8>>> {
+    #[cfg(any(unix, windows))]
+    if let Some(wake) = wake {
+        match inbound.try_recv() {
+            Ok(packet) => return Ok(Some(packet)),
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+            }
+        }
+        let deadline = Instant::now() + timeout;
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(None);
+        }
+        if wake.wait_socket(wake.key(), left)? == crate::masque_h2::Readiness::Timeout {
+            return Ok(None);
+        }
+        wake.take();
+        return match inbound.try_recv() {
+            Ok(packet) => Ok(Some(packet)),
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(io::Error::from(io::ErrorKind::UnexpectedEof))
+            }
+        };
+    }
+    if timeout.is_zero() {
+        return match inbound.try_recv() {
+            Ok(packet) => Ok(Some(packet)),
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(io::Error::from(io::ErrorKind::UnexpectedEof))
+            }
+        };
+    }
+    match inbound.recv_timeout(timeout) {
+        Ok(packet) => Ok(Some(packet)),
+        Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(io::Error::from(io::ErrorKind::UnexpectedEof))
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 struct Remote {
@@ -78,18 +155,172 @@ enum ProtectionKind {
     Crypt,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ControlWrap {
+    kind: ProtectionKind,
+    key: Option<StaticKey>,
+    direction: i8,
+    digest: Option<AuthDigest>,
+}
+
+impl ControlWrap {
+    const NONE: Self = Self {
+        kind: ProtectionKind::None,
+        key: None,
+        direction: -1,
+        digest: None,
+    };
+}
+
 #[derive(Debug)]
 struct RawQueues {
-    outbound: VecDeque<Vec<u8>>,
+    outbound: VecDeque<(Vec<u8>, usize, u16, u32)>,
     inbound: VecDeque<Vec<u8>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FlowCredit {
+    available: usize,
+    window: usize,
+    ssthresh: usize,
+    last_progress: Instant,
+}
+
+fn unsent_bytes(high: u32, sequence: u32, weight: usize) -> usize {
+    let covered = high.wrapping_sub(sequence);
+    if covered > u32::MAX / 2 {
+        return weight;
+    }
+    weight.saturating_sub(covered as usize)
+}
+
+fn check_frame(packet: &[u8]) -> io::Result<()> {
+    u16::try_from(packet.len())
+        .map(|_| ())
+        .map_err(|_| io::Error::other("openvpn TCP frame is longer than 65535 bytes"))
+}
+
+fn tcp_data(packet: &[u8]) -> Option<(u16, u32, usize)> {
+    let (header, protocol, total) = match packet.first().map(|first| first >> 4) {
+        Some(4) if packet.len() >= 20 => {
+            let header = usize::from(packet[0] & 0x0f) * 4;
+            let total = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+            (header, packet[9], total)
+        }
+        Some(6) if packet.len() >= 40 => {
+            let total = 40 + usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+            (40, packet[6], total)
+        }
+        _ => return None,
+    };
+    if header < 20 || total > packet.len() || total < header || protocol != 6 {
+        return None;
+    }
+    let segment = &packet[header..total];
+    let port = segment
+        .get(..2)
+        .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]))?;
+    let sequence = segment
+        .get(4..8)
+        .map(|bytes| u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))?;
+    let offset = segment.get(12).map(|byte| usize::from(byte >> 4) * 4)?;
+    Some((port, sequence, segment.len().saturating_sub(offset.max(20))))
+}
+
+fn tunnel_flow(packet: &[u8], headroom: usize, identity: bool) -> (usize, u16, u32) {
+    if !identity {
+        return (0, 0, 0);
+    }
+    packet
+        .get(headroom..)
+        .and_then(tcp_data)
+        .map_or((0, 0, 0), |(port, sequence, weight)| {
+            (weight, port, sequence)
+        })
+}
+
+fn flush_tcp(
+    stream: &mut Connection,
+    outbox: &mut VecDeque<Vec<u8>>,
+    out_sent: &mut usize,
+) -> io::Result<()> {
+    if outbox.is_empty() {
+        return Ok(());
+    }
+    stream.set_nonblocking(true)?;
+    let result = flush_tcp_now(stream, outbox, out_sent);
+    let restored = stream.set_nonblocking(false);
+    result.and(restored)
+}
+
+fn flush_tcp_now(
+    stream: &mut Connection,
+    outbox: &mut VecDeque<Vec<u8>>,
+    out_sent: &mut usize,
+) -> io::Result<()> {
+    while !outbox.is_empty() {
+        let frames = outbox.len().min(TCP_WRITE_FRAMES);
+        let mut headers = [[0u8; TCP_FRAME_OVERHEAD]; TCP_WRITE_FRAMES];
+        for (at, packet) in outbox.iter().take(frames).enumerate() {
+            check_frame(packet)?;
+            headers[at] = u16::try_from(packet.len())
+                .map_err(|_| io::Error::other("openvpn TCP frame is longer than 65535 bytes"))?
+                .to_be_bytes();
+        }
+        let mut parts = Vec::with_capacity(frames * 2);
+        for (at, packet) in outbox.iter().take(frames).enumerate() {
+            let sent = if at == 0 { *out_sent } else { 0 };
+            if sent < TCP_FRAME_OVERHEAD {
+                parts.push(io::IoSlice::new(&headers[at][sent..]));
+                parts.push(io::IoSlice::new(packet));
+            } else {
+                parts.push(io::IoSlice::new(&[]));
+                parts.push(io::IoSlice::new(&packet[sent - TCP_FRAME_OVERHEAD..]));
+            }
+        }
+        let result = stream.write_vectored(&parts);
+        drop(parts);
+        match result {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+            Ok(count) => {
+                let mut left = count;
+                for _ in 0..frames {
+                    let Some(packet) = outbox.front() else {
+                        break;
+                    };
+                    let length = packet.len() + TCP_FRAME_OVERHEAD;
+                    let sent = *out_sent;
+                    let remaining = length - sent;
+                    if left >= remaining {
+                        left -= remaining;
+                        outbox.pop_front();
+                        *out_sent = 0;
+                    } else {
+                        *out_sent = sent + left;
+                        break;
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
 enum Wire {
     Udp {
         socket: UdpSocket,
-        buffer: Box<[u8]>,
+        ipv6: bool,
+        input: UdpInput,
         timeout: Option<Duration>,
+    },
+    UdpServer {
+        socket: UdpSocket,
+        remote: SocketAddr,
+        inbound: Receiver<Vec<u8>>,
     },
     Tcp {
         stream: Connection,
@@ -97,6 +328,8 @@ enum Wire {
         at: usize,
         init: usize,
         timeout: Option<Duration>,
+        outbox: VecDeque<Vec<u8>>,
+        out_sent: usize,
     },
 }
 
@@ -124,13 +357,15 @@ impl Wire {
                 }
                 let socket = UdpSocket::bind(bind)
                     .map_err(|error| format!("openvpn: cannot bind UDP socket: {error}"))?;
+                crate::wg::widen(&socket);
                 socket.connect(address).map_err(|error| {
                     format!("openvpn: cannot connect UDP socket to {address}: {error}")
                 })?;
                 Ok((
                     Self::Udp {
                         socket,
-                        buffer: vec![0u8; 65_535].into_boxed_slice(),
+                        ipv6: address.is_ipv6(),
+                        input: UdpInput::new(),
                         timeout: None,
                     },
                     address,
@@ -156,6 +391,8 @@ impl Wire {
                         at: 0,
                         init: 0,
                         timeout: None,
+                        outbox: VecDeque::new(),
+                        out_sent: 0,
                     },
                     address,
                 ))
@@ -170,105 +407,89 @@ impl Wire {
                 socket.send(packet)?;
                 Ok(())
             }
-            Self::Tcp { stream, .. } => {
-                let length = u16::try_from(packet.len()).map_err(|_| {
-                    io::Error::other("openvpn TCP frame is longer than 65535 bytes")
-                })?;
-                let header = length.to_be_bytes();
-                let mut written = 0usize;
-                while written < header.len() + packet.len() {
-                    let parts = if written < header.len() {
-                        [
-                            io::IoSlice::new(&header[written..]),
-                            io::IoSlice::new(packet),
-                        ]
-                    } else {
-                        [
-                            io::IoSlice::new(&[]),
-                            io::IoSlice::new(&packet[written - header.len()..]),
-                        ]
-                    };
-                    let count = stream.write_vectored(&parts)?;
-                    if count == 0 {
-                        return Err(io::Error::from(io::ErrorKind::WriteZero));
-                    }
-                    written += count;
-                }
-                stream.flush()
+            Self::UdpServer { socket, remote, .. } => {
+                socket.send_to(packet, *remote)?;
+                Ok(())
+            }
+            Self::Tcp {
+                stream,
+                outbox,
+                out_sent,
+                ..
+            } => {
+                check_frame(packet)?;
+                outbox.push_back(packet.to_vec());
+                flush_tcp(stream, outbox, out_sent)
             }
         }
     }
 
-    fn send_batch(&mut self, packets: &[Vec<u8>]) -> io::Result<()> {
+    fn send_batch(&mut self, packets: &mut Vec<Vec<u8>>) -> io::Result<()> {
         if packets.is_empty() {
             return Ok(());
         }
         match self {
-            Self::Udp { socket, .. } => {
-                for packet in packets {
-                    socket.send(packet)?;
+            Self::Udp { socket, ipv6, .. } => {
+                for chunk in packets.chunks(crate::wg::SEND_BATCH) {
+                    crate::wg::send_batch(socket, *ipv6, None, chunk, true)?;
                 }
                 Ok(())
             }
-            Self::Tcp { stream, .. } => {
-                for chunk in packets.chunks(TCP_SEND_BATCH) {
-                    let mut headers = [[0u8; TCP_FRAME_OVERHEAD]; TCP_SEND_BATCH];
-                    for (index, packet) in chunk.iter().enumerate() {
-                        let length = u16::try_from(packet.len()).map_err(|_| {
-                            io::Error::other("openvpn TCP frame is longer than 65535 bytes")
-                        })?;
-                        headers[index] = length.to_be_bytes();
-                    }
-                    let mut parts: [&[u8]; TCP_SEND_BATCH * 2] = [&[]; TCP_SEND_BATCH * 2];
-                    for (index, packet) in chunk.iter().enumerate() {
-                        parts[index * 2] = &headers[index];
-                        parts[index * 2 + 1] = packet;
-                    }
-                    write_all_parts::<{ TCP_SEND_BATCH * 2 }>(
-                        &mut *stream,
-                        &parts[..chunk.len() * 2],
-                    )?;
+            Self::UdpServer { socket, remote, .. } => {
+                for chunk in packets.chunks(crate::wg::SEND_BATCH) {
+                    crate::wg::send_batch(socket, remote.is_ipv6(), Some(*remote), chunk, true)?;
                 }
-                stream.flush()
+                Ok(())
+            }
+            Self::Tcp {
+                stream,
+                outbox,
+                out_sent,
+                ..
+            } => {
+                for packet in packets.iter() {
+                    check_frame(packet)?;
+                }
+                outbox.extend(packets.drain(..));
+                flush_tcp(stream, outbox, out_sent)
             }
         }
+    }
+
+    fn flush_pending(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tcp {
+                stream,
+                outbox,
+                out_sent,
+                ..
+            } => flush_tcp(stream, outbox, out_sent),
+            Self::Udp { .. } | Self::UdpServer { .. } => Ok(()),
+        }
+    }
+
+    fn has_pending(&self) -> bool {
+        matches!(self, Self::Tcp { outbox, .. } if !outbox.is_empty())
     }
 
     fn receive(&mut self, timeout: Duration, wake: Option<&Wake>) -> io::Result<Option<Vec<u8>>> {
         match self {
             Self::Udp {
                 socket,
-                buffer,
+                input,
                 timeout: armed,
-            } => {
-                if let Some(wake) = wake {
-                    if !readable(socket, wake, timeout)? {
-                        return Ok(None);
-                    }
-                    return match socket.recv(&mut buffer[..]) {
-                        Ok(size) => Ok(Some(buffer[..size].to_vec())),
-                        Err(error) if TlsError::is_timeout(&error) => Ok(None),
-                        Err(error) => Err(error),
-                    };
-                }
-                if *armed != Some(timeout) {
-                    socket.set_read_timeout(Some(timeout))?;
-                    *armed = Some(timeout);
-                }
-                match socket.recv(&mut buffer[..]) {
-                    Ok(size) => Ok(Some(buffer[..size].to_vec())),
-                    Err(error) if TlsError::is_timeout(&error) => Ok(None),
-                    Err(error) => Err(error),
-                }
-            }
+                ..
+            } => input.receive(socket, timeout, armed, wake),
+            Self::UdpServer { inbound, .. } => receive_server(inbound, timeout, wake),
             Self::Tcp {
                 stream,
                 incoming,
                 at,
                 init,
                 timeout: armed,
+                ..
             } => {
-                if wake.is_none() && *armed != Some(timeout) {
+                if wake.is_none() && !timeout.is_zero() && *armed != Some(timeout) {
                     stream.set_read_timeout(Some(timeout))?;
                     *armed = Some(timeout);
                 }
@@ -282,7 +503,9 @@ impl Wire {
                         *at = 0;
                         *init -= consumed;
                     }
-                    if let Some(wake) = wake
+                    if timeout.is_zero() {
+                        stream.set_nonblocking(true)?;
+                    } else if let Some(wake) = wake
                         && !readable(stream, wake, timeout)?
                     {
                         return Ok(None);
@@ -291,7 +514,11 @@ impl Wire {
                     let target = base + TCP_READ_CHUNK;
                     // SAFETY: `init` tracks every initialised byte below `target`, so the read fills only initialised room and truncation restores the data length.
                     unsafe { ferrox_core::read::init_room(incoming, init, target) };
-                    match stream.read(&mut incoming[base..target]) {
+                    let got = stream.read(&mut incoming[base..target]);
+                    if timeout.is_zero() {
+                        let _ = stream.set_nonblocking(false);
+                    }
+                    match got {
                         Ok(0) => {
                             incoming.truncate(base);
                             return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
@@ -314,8 +541,227 @@ impl Wire {
     fn try_receive(&mut self) -> Option<Vec<u8>> {
         match self {
             Self::Tcp { incoming, at, .. } => extract_tcp_frame(incoming, at),
-            Self::Udp { .. } => None,
+            Self::Udp { .. } | Self::UdpServer { .. } => None,
         }
+    }
+}
+
+struct UdpInput {
+    pending: VecDeque<Vec<u8>>,
+    #[cfg(target_os = "linux")]
+    receiver: UdpReceiver,
+    #[cfg(not(target_os = "linux"))]
+    buffer: Box<[u8]>,
+}
+
+impl std::fmt::Debug for UdpInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UdpInput")
+            .field("pending", &self.pending.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl UdpInput {
+    fn new() -> Self {
+        Self {
+            pending: VecDeque::new(),
+            #[cfg(target_os = "linux")]
+            receiver: UdpReceiver::new(),
+            #[cfg(not(target_os = "linux"))]
+            buffer: vec![0u8; UDP_BUFFER].into_boxed_slice(),
+        }
+    }
+
+    fn receive(
+        &mut self,
+        socket: &UdpSocket,
+        timeout: Duration,
+        armed: &mut Option<Duration>,
+        wake: Option<&Wake>,
+    ) -> io::Result<Option<Vec<u8>>> {
+        if let Some(packet) = self.pending.pop_front() {
+            return Ok(Some(packet));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let flags = if timeout.is_zero() {
+                libc::MSG_DONTWAIT | libc::MSG_WAITFORONE
+            } else if let Some(wake) = wake {
+                if !readable(socket, wake, timeout)? {
+                    return Ok(None);
+                }
+                libc::MSG_DONTWAIT | libc::MSG_WAITFORONE
+            } else {
+                if *armed != Some(timeout) {
+                    socket.set_read_timeout(Some(timeout))?;
+                    *armed = Some(timeout);
+                }
+                libc::MSG_WAITFORONE
+            };
+            let got = match self.receiver.recv(socket, flags, true) {
+                Ok(got) => got,
+                Err(error) if TlsError::is_timeout(&error) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            for at in 0..got {
+                if let Some((packet, _)) = self.receiver.packet(at) {
+                    self.pending.push_back(packet);
+                }
+            }
+            Ok(self.pending.pop_front())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if timeout.is_zero() {
+                socket.set_nonblocking(true)?;
+                let got = socket.recv(&mut self.buffer[..]);
+                let _ = socket.set_nonblocking(false);
+                return match got {
+                    Ok(size) => Ok(Some(self.buffer[..size].to_vec())),
+                    Err(error) if TlsError::is_timeout(&error) => Ok(None),
+                    Err(error) => Err(error),
+                };
+            }
+            if let Some(wake) = wake {
+                if !readable(socket, wake, timeout)? {
+                    return Ok(None);
+                }
+                return match socket.recv(&mut self.buffer[..]) {
+                    Ok(size) => Ok(Some(self.buffer[..size].to_vec())),
+                    Err(error) if TlsError::is_timeout(&error) => Ok(None),
+                    Err(error) => Err(error),
+                };
+            }
+            if *armed != Some(timeout) {
+                socket.set_read_timeout(Some(timeout))?;
+                *armed = Some(timeout);
+            }
+            match socket.recv(&mut self.buffer[..]) {
+                Ok(size) => Ok(Some(self.buffer[..size].to_vec())),
+                Err(error) if TlsError::is_timeout(&error) => Ok(None),
+                Err(error) => Err(error),
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct UdpReceiver {
+    slots: Vec<Vec<u8>>,
+    iovecs: Vec<libc::iovec>,
+    headers: Vec<libc::mmsghdr>,
+    names: Vec<libc::sockaddr_storage>,
+    connected: Option<bool>,
+}
+
+// SAFETY: the raw pointers only address buffers owned by this receiver.
+#[cfg(target_os = "linux")]
+unsafe impl Send for UdpReceiver {}
+
+#[cfg(target_os = "linux")]
+impl UdpReceiver {
+    fn new() -> Self {
+        Self {
+            slots: (0..UDP_BATCH).map(|_| vec![0u8; UDP_BUFFER]).collect(),
+            iovecs: Vec::with_capacity(UDP_BATCH),
+            headers: Vec::with_capacity(UDP_BATCH),
+            names: (0..UDP_BATCH)
+                .map(|_| unsafe { std::mem::zeroed() })
+                .collect(),
+            connected: None,
+        }
+    }
+
+    /// Point every cached header at its own slot and name once, so a call builds no message structures.
+    fn prepare(&mut self, connected: bool) {
+        let room = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        self.iovecs.clear();
+        self.headers.clear();
+        for slot in &mut self.slots {
+            self.iovecs.push(libc::iovec {
+                iov_base: slot.as_mut_ptr().cast(),
+                iov_len: slot.len(),
+            });
+        }
+        let iovecs = self.iovecs.as_mut_ptr();
+        let names = self.names.as_mut_ptr();
+        for at in 0..UDP_BATCH {
+            // SAFETY: `iovecs`, `names` and `slots` all have `UDP_BATCH` elements and keep their backing allocations for the receiver's life.
+            let (name, namelen) = if connected {
+                (std::ptr::null_mut(), 0)
+            } else {
+                (unsafe { names.add(at).cast() }, room)
+            };
+            // SAFETY: header `at` names `iovecs[at]`, whose address is stable while the vector keeps its capacity.
+            let iov = unsafe { iovecs.add(at) };
+            self.headers.push(libc::mmsghdr {
+                msg_hdr: libc::msghdr {
+                    msg_name: name,
+                    msg_namelen: namelen,
+                    msg_iov: iov.cast(),
+                    msg_iovlen: 1,
+                    msg_control: std::ptr::null_mut(),
+                    msg_controllen: 0,
+                    msg_flags: 0,
+                },
+                msg_len: 0,
+            });
+        }
+        self.connected = Some(connected);
+    }
+
+    fn recv(
+        &mut self,
+        socket: &UdpSocket,
+        flags: libc::c_int,
+        connected: bool,
+    ) -> io::Result<usize> {
+        use std::os::fd::AsRawFd as _;
+
+        if self.connected != Some(connected) {
+            self.prepare(connected);
+        }
+        if !connected {
+            let room = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            for header in &mut self.headers {
+                header.msg_hdr.msg_namelen = room;
+            }
+        }
+        let got = loop {
+            // SAFETY: every header names a slot, an iovec and a name in `self`, all of which outlive the call, and the kernel writes each slot only as far as the datagram it read.
+            let got = unsafe {
+                libc::recvmmsg(
+                    socket.as_raw_fd(),
+                    self.headers.as_mut_ptr(),
+                    UDP_BATCH as libc::c_uint,
+                    flags,
+                    std::ptr::null_mut(),
+                )
+            };
+            if got >= 0 {
+                break got;
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        };
+        usize::try_from(got).map_err(|_| io::Error::other("recvmmsg count"))
+    }
+
+    fn packet(&self, at: usize) -> Option<(Vec<u8>, Option<SocketAddr>)> {
+        let header = self.headers.get(at)?;
+        let slot = self.slots.get(at)?;
+        let len = usize::try_from(header.msg_len)
+            .unwrap_or_default()
+            .min(slot.len());
+        let remote = if header.msg_hdr.msg_namelen == 0 {
+            None
+        } else {
+            crate::proxy::socket_addr_of(&self.names[at], header.msg_hdr.msg_namelen)
+        };
+        Some((slot[..len].to_vec(), remote))
     }
 }
 
@@ -379,8 +825,29 @@ struct ControlStream {
     handshaking: Arc<AtomicBool>,
     protection_overhead: usize,
     outbound_batch: Vec<Vec<u8>>,
+    outbound_control: VecDeque<OutboundPacket>,
+    outbound_deferred: HashMap<u16, VecDeque<OutboundPacket>>,
+    outbound_ports: Vec<u16>,
     inbound_batch: Vec<Vec<u8>>,
+    last_payload_out: Option<Instant>,
+    last_large_inbound: Option<Instant>,
+    inbound_count: u32,
+    inbound_since: Instant,
+    inbound_rapid: bool,
     closed: bool,
+    acked: Option<FlowAcked>,
+    acked_snapshot: Vec<(u16, u64)>,
+    acked_seen: HashMap<u16, u64>,
+    retrans_seen: u64,
+    flow_credits: HashMap<u16, FlowCredit>,
+    flow_seq: HashMap<u16, u32>,
+    udp_credit_cap: usize,
+    reference_cap: usize,
+    reference_since: Option<Instant>,
+    reference_acked: usize,
+    reference_hold_until: Instant,
+    credit_hint: Arc<AtomicUsize>,
+    control_idle: Option<Arc<AtomicBool>>,
 }
 
 impl std::fmt::Debug for ControlStream {
@@ -404,6 +871,7 @@ impl ControlStream {
         shared: Arc<Mutex<RawQueues>>,
         handshaking: Arc<AtomicBool>,
         wake: Option<Arc<Wake>>,
+        credit_hint: Arc<AtomicUsize>,
     ) -> Self {
         let started = Instant::now();
         Self {
@@ -421,9 +889,216 @@ impl ControlStream {
             handshaking,
             protection_overhead,
             outbound_batch: Vec::new(),
+            outbound_control: VecDeque::new(),
+            outbound_deferred: HashMap::new(),
+            outbound_ports: Vec::new(),
             inbound_batch: Vec::new(),
+            last_payload_out: None,
+            last_large_inbound: None,
+            inbound_count: 0,
+            inbound_since: started,
+            inbound_rapid: false,
             closed: false,
+            acked: None,
+            acked_snapshot: Vec::new(),
+            acked_seen: HashMap::new(),
+            retrans_seen: 0,
+            flow_credits: HashMap::new(),
+            flow_seq: HashMap::new(),
+            udp_credit_cap: UDP_CREDIT,
+            reference_cap: UDP_CREDIT_REFERENCE_INITIAL,
+            reference_since: None,
+            reference_acked: 0,
+            reference_hold_until: started,
+            credit_hint,
+            control_idle: None,
         }
+    }
+
+    fn watch_control_idle(&mut self, flag: Arc<AtomicBool>) {
+        self.control_idle = Some(flag);
+        self.publish_control_idle();
+    }
+
+    fn publish_control_idle(&self) {
+        if let Some(flag) = &self.control_idle {
+            flag.store(
+                self.out_tls.is_empty() && !self.channel.has_unacknowledged_control(),
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    fn credit_cap(&self) -> usize {
+        let ferrox = self
+            .acked
+            .as_ref()
+            .is_some_and(|acked| acked.ferrox_credit.load(Ordering::Relaxed));
+        if ferrox {
+            self.udp_credit_cap
+        } else {
+            self.reference_cap
+        }
+    }
+
+    fn initial_window(&self) -> usize {
+        self.credit_cap()
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn refresh_credit(&mut self) {
+        let hint = self
+            .credit_hint
+            .load(Ordering::Relaxed)
+            .clamp(UDP_CREDIT, UDP_CREDIT_MAX);
+        if hint != self.udp_credit_cap {
+            self.udp_credit_cap = hint;
+            self.flow_credits.clear();
+            self.acked_seen.clear();
+        }
+        let Some(acked) = &self.acked else {
+            return;
+        };
+        let now = Instant::now();
+        let retrans = acked.retrans.load(Ordering::Relaxed);
+        let loss = retrans > self.retrans_seen;
+        self.retrans_seen = retrans;
+        let ferrox = acked.ferrox_credit.load(Ordering::Relaxed);
+        let mut snapshot = std::mem::take(&mut self.acked_snapshot);
+        snapshot.clear();
+        {
+            let totals = acked
+                .totals
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            snapshot.extend(totals.iter().map(|(port, total)| (*port, *total)));
+        }
+        let acknowledged = snapshot.iter().fold(0usize, |sum, (port, total)| {
+            if *total == wg_stack::FLOW_CLOSED {
+                return sum;
+            }
+            let seen = self.acked_seen.get(port).copied().unwrap_or(0);
+            sum.saturating_add(usize::try_from(total.saturating_sub(seen)).unwrap_or(usize::MAX))
+        });
+        if !ferrox && loss && now >= self.reference_hold_until {
+            self.reference_cap = (self.reference_cap / 2).max(UDP_CREDIT_REFERENCE_INITIAL);
+            self.reference_hold_until = now + UDP_CREDIT_REFERENCE_HOLD;
+            self.reference_since = None;
+            self.reference_acked = 0;
+        }
+        let cap = self.credit_cap();
+        if loss {
+            for credit in self.flow_credits.values_mut() {
+                let half = (credit.window / 2).max(UDP_CREDIT_MIN).min(cap);
+                credit.ssthresh = half;
+                credit.window = half;
+                credit.available = credit.available.min(half);
+            }
+        }
+        if !ferrox && acknowledged > 0 && !loss {
+            let since = *self.reference_since.get_or_insert(now);
+            self.reference_acked = self.reference_acked.saturating_add(acknowledged);
+            if now >= self.reference_hold_until
+                && now.saturating_duration_since(since) >= UDP_CREDIT_REFERENCE_STEP
+                && self.reference_acked >= UDP_CREDIT_REFERENCE_SAMPLE
+                && self.reference_cap < UDP_CREDIT_REFERENCE_MAX
+            {
+                self.reference_cap = (self.reference_cap * 2).min(UDP_CREDIT_REFERENCE_MAX);
+                self.reference_since = Some(now);
+                self.reference_acked = 0;
+                let cap = self.reference_cap;
+                for credit in self.flow_credits.values_mut() {
+                    credit.ssthresh = credit.ssthresh.max(cap);
+                }
+            }
+        }
+        let cap = self.credit_cap();
+        for (port, total) in snapshot.drain(..) {
+            if total == wg_stack::FLOW_CLOSED {
+                self.acked_seen.remove(&port);
+                self.flow_credits.remove(&port);
+                self.flow_seq.remove(&port);
+                continue;
+            }
+            let seen = self.acked_seen.entry(port).or_insert(0);
+            let delta = usize::try_from(total.saturating_sub(*seen)).unwrap_or(usize::MAX);
+            *seen = total;
+            if delta == 0 {
+                continue;
+            }
+            let initial = self.initial_window();
+            let credit = self.flow_credits.entry(port).or_insert(FlowCredit {
+                available: initial,
+                window: initial,
+                ssthresh: cap,
+                last_progress: now,
+            });
+            credit.last_progress = now;
+            let before = credit.window;
+            let window = if before < credit.ssthresh {
+                before.saturating_add(delta).min(cap)
+            } else {
+                let step = delta.saturating_mul(1460) / before.max(1);
+                before.saturating_add(step).min(cap)
+            };
+            let growth = window.saturating_sub(before);
+            credit.window = window;
+            credit.available = credit
+                .available
+                .saturating_add(delta)
+                .saturating_add(growth)
+                .min(window);
+        }
+        self.acked_snapshot = snapshot;
+        let initial = self.initial_window();
+        for credit in self.flow_credits.values_mut() {
+            if now.duration_since(credit.last_progress) >= UDP_CREDIT_STALL {
+                credit.available = initial;
+                credit.window = initial;
+                credit.ssthresh = cap;
+                credit.last_progress = now;
+            }
+        }
+    }
+
+    fn flow_charge(&self, port: u16, sequence: u32, weight: usize) -> usize {
+        let Some(high) = self.flow_seq.get(&port) else {
+            return weight;
+        };
+        unsent_bytes(*high, sequence, weight)
+    }
+
+    fn outbound_ready(&mut self) -> bool {
+        let initial = self.initial_window();
+        if self.acked.is_none() {
+            return !self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .outbound
+                .is_empty();
+        }
+        if !self.outbound_control.is_empty() {
+            return true;
+        }
+        for port in &self.outbound_ports {
+            let Some(front) = self
+                .outbound_deferred
+                .get(port)
+                .and_then(|queue| queue.front())
+            else {
+                continue;
+            };
+            if self
+                .flow_credits
+                .get(port)
+                .map_or(initial, |credit| credit.available)
+                >= self.flow_charge(front.2, front.3, front.1)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn datagram_overhead(&self) -> usize {
@@ -459,11 +1134,13 @@ impl ControlStream {
     fn flush_outgoing(&mut self) -> io::Result<()> {
         loop {
             if self.out_tls.is_empty() {
+                self.publish_control_idle();
                 return Ok(());
             }
             let overhead = self.frame_overhead(self.channel.pending_acknowledgment_count());
             let payload_size = CONTROL_PAYLOAD.saturating_sub(overhead);
             if payload_size == 0 {
+                self.publish_control_idle();
                 return Ok(());
             }
             let size = self.out_tls.len().min(payload_size);
@@ -476,7 +1153,10 @@ impl ControlStream {
                     self.out_tls.drain(..size);
                     self.wire.send(&packet)?;
                 }
-                Ok(None) => return Ok(()),
+                Ok(None) => {
+                    self.publish_control_idle();
+                    return Ok(());
+                }
                 Err(error) => {
                     return Err(io::Error::other(format!(
                         "openvpn control channel: {error:?}"
@@ -486,29 +1166,131 @@ impl ControlStream {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn flush_raw(&mut self) -> io::Result<()> {
-        {
+        self.wire.flush_pending()?;
+        let udp = matches!(&self.wire, Wire::Udp { .. } | Wire::UdpServer { .. });
+        let limit = if udp { UDP_BATCH } else { usize::MAX };
+        let initial = self.initial_window();
+        let cap = self.credit_cap();
+        if udp && self.acked.is_some() {
+            {
+                let mut shared = self
+                    .shared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while let Some(item) = shared.outbound.pop_front() {
+                    if item.1 == 0 {
+                        self.outbound_control.push_back(item);
+                    } else {
+                        let port = item.2;
+                        if let Some(queue) = self.outbound_deferred.get_mut(&port) {
+                            queue.push_back(item);
+                        } else {
+                            self.outbound_deferred.insert(port, VecDeque::from([item]));
+                            self.outbound_ports.push(port);
+                        }
+                    }
+                }
+            }
+            let mut taken = 0usize;
+            let mut payload = false;
+            while taken < limit {
+                let Some((packet, _, _, _)) = self.outbound_control.pop_front() else {
+                    break;
+                };
+                self.outbound_batch.push(packet);
+                taken += 1;
+            }
+            let mut blocked = false;
+            let mut active = Vec::with_capacity(self.outbound_ports.len());
+            let mut ports = std::mem::take(&mut self.outbound_ports);
+            for port in ports.drain(..) {
+                let mut queue = self.outbound_deferred.remove(&port).unwrap_or_default();
+                while taken < limit {
+                    let Some((packet, weight, packet_port, sequence)) = queue.pop_front() else {
+                        break;
+                    };
+                    let charge = self.flow_charge(packet_port, sequence, weight);
+                    let credit = self.flow_credits.entry(packet_port).or_insert(FlowCredit {
+                        available: initial,
+                        window: initial,
+                        ssthresh: cap,
+                        last_progress: Instant::now(),
+                    });
+                    if charge <= credit.available {
+                        credit.available -= charge;
+                        if charge > 0 {
+                            self.flow_seq
+                                .insert(packet_port, sequence.wrapping_add(weight as u32));
+                        }
+                        self.outbound_batch.push(packet);
+                        taken += 1;
+                        payload = true;
+                    } else {
+                        queue.push_front((packet, weight, packet_port, sequence));
+                        blocked = true;
+                        break;
+                    }
+                }
+                if !queue.is_empty() {
+                    self.outbound_deferred.insert(port, queue);
+                    active.push(port);
+                }
+            }
+            self.outbound_ports = active;
+            if payload {
+                self.last_payload_out = Some(Instant::now());
+            }
+            if let Some(acked) = &self.acked {
+                acked.credit_wait.store(blocked, Ordering::Relaxed);
+            }
+        } else {
             let mut shared = self
                 .shared
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.outbound_batch.extend(shared.outbound.drain(..));
+            let mut taken = 0usize;
+            while taken < limit {
+                let Some((packet, _, _, _)) = shared.outbound.pop_front() else {
+                    break;
+                };
+                self.outbound_batch.push(packet);
+                taken += 1;
+            }
         }
         if self.outbound_batch.is_empty() {
             return Ok(());
         }
-        let result = self.wire.send_batch(&self.outbound_batch);
+        let result = self.wire.send_batch(&mut self.outbound_batch);
         self.outbound_batch.clear();
+        self.wire.flush_pending()?;
         result
     }
 
-    fn process_packet(&mut self, raw: Vec<u8>) -> io::Result<Option<Vec<u8>>> {
+    fn note_inbound(&mut self) {
+        self.inbound_count = self.inbound_count.saturating_add(1);
+        let elapsed = self.inbound_since.elapsed();
+        if elapsed >= UDP_ACK_BATCH_SAMPLE {
+            let rate = u128::from(self.inbound_count) * 1_000_000 / elapsed.as_micros().max(1);
+            self.inbound_rapid = rate >= UDP_ACK_BATCH_RATE;
+            self.inbound_count = 0;
+            self.inbound_since = Instant::now();
+        }
+    }
+
+    fn process_packet_with(&mut self, raw: Vec<u8>, acknowledge: bool) -> io::Result<()> {
         let Some(first) = raw.first().copied() else {
-            return Ok(None);
+            return Ok(());
         };
         let opcode = Opcode::from_byte(first);
         if matches!(opcode, Opcode::DATA_V1 | Opcode::DATA_V2) {
-            return Ok(Some(raw));
+            if raw.len() > UDP_ACK_BATCH_RAW_MAX {
+                self.last_large_inbound = Some(Instant::now());
+            }
+            self.inbound_batch.push(raw);
+            self.note_inbound();
+            return Ok(());
         }
         let now = now_seconds();
         if let Some(packet) = self.channel.decode(&raw, now)
@@ -518,29 +1300,75 @@ impl ControlStream {
                 self.plain.extend(payload);
             }
         }
-        if self.channel.has_pending_acknowledgment()
+        if acknowledge
+            && self.channel.has_pending_acknowledgment()
             && let Ok(Some(ack)) = self.channel.send_ack(now)
         {
             self.wire.send(&ack)?;
         }
-        Ok(None)
+        self.publish_control_idle();
+        Ok(())
     }
 
     fn pump(&mut self, timeout: Duration) -> io::Result<()> {
+        self.pump_with(timeout, true)
+    }
+
+    fn pump_with(&mut self, timeout: Duration, acknowledge: bool) -> io::Result<()> {
         if self.closed {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
         }
+        self.refresh_credit();
         self.maybe_retransmit()?;
         self.flush_outgoing()?;
         self.flush_raw()?;
+        let timeout = if self.outbound_ready() {
+            Duration::ZERO
+        } else if self.wire.has_pending() {
+            timeout.min(Duration::from_micros(500))
+        } else {
+            timeout
+        };
         if let Some(raw) = self.wire.receive(timeout, self.wake.as_deref())? {
-            if let Some(raw) = self.process_packet(raw)? {
-                self.inbound_batch.push(raw);
-            }
+            self.process_packet_with(raw, acknowledge)?;
             while let Some(raw) = self.wire.try_receive() {
-                if let Some(raw) = self.process_packet(raw)? {
-                    self.inbound_batch.push(raw);
+                self.process_packet_with(raw, acknowledge)?;
+            }
+            if !self.inbound_batch.is_empty()
+                && self.inbound_batch.len() == 1
+                && self.inbound_batch[0].len() <= UDP_ACK_BATCH_RAW_MAX
+                && self.inbound_rapid
+                && self
+                    .last_large_inbound
+                    .is_none_or(|at| at.elapsed() >= UDP_ACK_BATCH_SAMPLE)
+                && acknowledge
+                && matches!(&self.wire, Wire::Udp { .. })
+            {
+                if let Some(wake) = &self.wake {
+                    wake.take();
                 }
+                let deadline = Instant::now() + UDP_ACK_BATCH_WINDOW;
+                for _ in 1..TUNNEL_BATCH {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let wait = (deadline - now).min(UDP_ACK_BATCH_IDLE);
+                    let Some(raw) = self.wire.receive(wait, self.wake.as_deref())? else {
+                        break;
+                    };
+                    let large = raw.len() > UDP_ACK_BATCH_RAW_MAX;
+                    self.process_packet_with(raw, acknowledge)?;
+                    if large {
+                        break;
+                    }
+                }
+            }
+            for _ in 1..TUNNEL_BATCH {
+                let Some(raw) = self.wire.receive(Duration::ZERO, self.wake.as_deref())? else {
+                    break;
+                };
+                self.process_packet_with(raw, acknowledge)?;
             }
             if !self.inbound_batch.is_empty() {
                 let mut shared = self
@@ -550,9 +1378,30 @@ impl ControlStream {
                 shared.inbound.extend(self.inbound_batch.drain(..));
             }
             self.flush_outgoing()?;
-            self.flush_raw()?;
         }
         Ok(())
+    }
+
+    fn await_hard_reset_server(&mut self) -> io::Result<()> {
+        loop {
+            if self.channel.session().remote_session_id().is_some() {
+                let reset =
+                    self.channel
+                        .send_hard_reset_server(now_seconds())
+                        .map_err(|error| {
+                            io::Error::other(format!("openvpn server hard reset: {error:?}"))
+                        })?;
+                self.wire.send(&reset)?;
+                return Ok(());
+            }
+            if Instant::now() >= self.deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "openvpn server hard reset timed out",
+                ));
+            }
+            self.pump_with(Duration::from_millis(20), false)?;
+        }
     }
 
     fn await_hard_reset(&mut self) -> io::Result<()> {
@@ -581,7 +1430,9 @@ impl Read for ControlStream {
         if buf.is_empty() {
             return Ok(0);
         }
-        self.pump(Duration::from_millis(5))?;
+        if self.plain.is_empty() {
+            self.pump(Duration::from_millis(1))?;
+        }
         if self.plain.is_empty() {
             if self.handshaking.load(Ordering::Relaxed) {
                 while self.plain.is_empty() {
@@ -671,8 +1522,8 @@ impl OpenVpnOut {
     pub(crate) fn new(settings: &Json) -> Result<Self, String> {
         let config = OpenVpnClientConfig::parse(settings)?;
         let (flows, flow_rx) = mpsc::channel();
-        let (to_tunnel, from_tunnel) = mpsc::sync_channel::<Vec<u8>>(256);
-        let (packets_tx, packets_rx) = mpsc::sync_channel::<Packet>(256);
+        let (to_tunnel, from_tunnel) = mpsc::sync_channel::<Vec<u8>>(4096);
+        let (packets_tx, packets_rx) = mpsc::sync_channel::<Packet>(4096);
         let routes: UdpRoutes = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
         let ready = Arc::new((Mutex::new(None), Condvar::new()));
@@ -862,40 +1713,30 @@ fn run_client(
     stack_wake: Option<Arc<Wake>>,
 ) -> Result<(), String> {
     let remote = choose_remote(config)?;
+    let tcp = matches!(remote.network.as_str(), "tcp" | "tcp4" | "tcp6");
     let (wire, remote_address) = Wire::connect(remote)?;
     let local = random_session_id()?;
-    let key = config.control_key;
-    let protection = match config.protection_kind {
-        ProtectionKind::None => ControlProtection::None,
-        ProtectionKind::Auth => ControlProtection::from_static(
-            key.as_ref().ok_or("openvpn: tls-auth key is missing")?,
-            config.control_direction,
-            config.control_digest,
-            false,
-        ),
-        ProtectionKind::Crypt => ControlProtection::from_static(
-            key.as_ref().ok_or("openvpn: tls-crypt key is missing")?,
-            config.control_direction,
-            None,
-            true,
-        ),
-    };
-    let protection_overhead = match config.protection_kind {
-        ProtectionKind::None => 0,
-        ProtectionKind::Auth => {
-            config
-                .control_digest
-                .map_or(AuthDigest::Sha1.size(), AuthDigest::size)
-                + 8
-        }
-        // The reference budgets the 32-byte tag, the 8-byte id and one AES block.
-        ProtectionKind::Crypt => 56,
-    };
+    let protection = control_protection(
+        config.protection_kind,
+        config.control_key.as_ref(),
+        config.control_direction,
+        config.control_digest,
+        "openvpn",
+    )?;
+    let protection_overhead = protection_overhead(config.protection_kind, config.control_digest);
     let shared = Arc::new(Mutex::new(RawQueues {
         outbound: VecDeque::new(),
         inbound: VecDeque::new(),
     }));
     let handshaking = Arc::new(AtomicBool::new(true));
+    let acked: FlowAcked = Arc::new(wg_stack::FlowAckedCounters {
+        totals: Mutex::new(HashMap::new()),
+        retrans: AtomicU64::new(0),
+        wake: wake.clone(),
+        ferrox_credit: AtomicBool::new(false),
+        credit_wait: AtomicBool::new(false),
+    });
+    let credit_hint = Arc::new(AtomicUsize::new(UDP_CREDIT));
     let mut stream = ControlStream::new(
         wire,
         remote_address,
@@ -905,7 +1746,9 @@ fn run_client(
         Arc::clone(&shared),
         Arc::clone(&handshaking),
         wake,
+        Arc::clone(&credit_hint),
     );
+    stream.acked = Some(Arc::clone(&acked));
     stream
         .await_hard_reset()
         .map_err(|error| format!("openvpn: hard reset: {error}"))?;
@@ -964,6 +1807,16 @@ fn run_client(
     if let Some(directive) = pushed.errors.first() {
         return Err(format!("openvpn: pushed option refused: {directive:?}"));
     }
+    if !tcp
+        && let Some((_, value)) = pushed
+            .setenv
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("FERROX_UDP_CREDIT"))
+        && let Ok(value) = value.parse::<usize>()
+    {
+        credit_hint.store(value.clamp(UDP_CREDIT, UDP_CREDIT_MAX), Ordering::Relaxed);
+        acked.ferrox_credit.store(true, Ordering::Relaxed);
+    }
     let cipher_name = select_cipher(config, &pushed)?;
     let cipher = DataCipher::from_name(&cipher_name).ok_or_else(|| {
         format!("openvpn: chosen data cipher `{cipher_name}` is not carried (AEAD only)")
@@ -997,7 +1850,7 @@ fn run_client(
     std::thread::Builder::new()
         .name("ferrox-openvpn-stack".to_owned())
         .spawn(move || {
-            wg_stack::client(
+            wg_stack::client_with_buffers(
                 (*stack_config).clone(),
                 stack_to_tunnel,
                 packets,
@@ -1008,6 +1861,11 @@ fn run_client(
                 None,
                 thread_stack_wake,
                 None,
+                OPENVPN_SEND_BUFFER,
+                OPENVPN_RECV_BUFFER,
+                !tcp,
+                Some(Duration::from_micros(100)),
+                Some(acked),
             );
         })
         .map_err(|error| format!("openvpn: cannot start the stack thread: {error}"))?;
@@ -1037,7 +1895,8 @@ fn run_client(
         ping_restart,
         &mut fragments,
         from_tunnel,
-        &tunnel,
+        &tunnel.packets,
+        tunnel.wake.as_deref(),
         stop,
     )
     .map_err(|error| format!("openvpn: tunnel: {error}"))?;
@@ -1045,8 +1904,8 @@ fn run_client(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_tunnel(
-    session: &mut ferrox_core::tls::ClientSession<ControlStream>,
+fn run_tunnel<S: Read + Write>(
+    session: &mut S,
     shared: &Arc<Mutex<RawQueues>>,
     mut data: DataChannel,
     compression: DataCompression,
@@ -1054,7 +1913,8 @@ fn run_tunnel(
     ping_restart: Option<Duration>,
     fragments: &mut Option<FragmentReassembler>,
     from_tunnel: &Receiver<Vec<u8>>,
-    tunnel: &Tunnel,
+    packets: &SyncSender<Packet>,
+    wake: Option<&Wake>,
     stop: &AtomicBool,
 ) -> io::Result<()> {
     let mut plaintext = [0u8; 512];
@@ -1073,12 +1933,17 @@ fn run_tunnel(
                 "openvpn ping-restart expired",
             ));
         }
-        drain_packets(&mut pending, &tunnel.packets, tunnel.wake.as_deref());
+        drain_packets(&mut pending, packets, wake);
         let identity_compression = compression.is_identity();
         outbound.clear();
-        for _ in 0..64 {
+        let headroom = data.header_length();
+        let mut received = false;
+        for _ in 0..TUNNEL_BATCH {
             match from_tunnel.try_recv() {
                 Ok(packet) => {
+                    received = true;
+                    let (weight, flow, sequence) =
+                        tunnel_flow(&packet, headroom, identity_compression);
                     let encoded = if identity_compression {
                         data.encode_owned(packet)
                     } else {
@@ -1086,16 +1951,19 @@ fn run_tunnel(
                         data.encode(&framed)
                     };
                     if let Some(encoded) = encoded {
-                        outbound.push(encoded);
+                        outbound.push((encoded, weight, flow, sequence));
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
             }
         }
+        if received && let Some(wake) = wake {
+            wake.post();
+        }
         if ping_interval.is_some_and(|interval| last_ping.elapsed() >= interval) {
             if let Some(encoded) = data.encode(&DATA_CHANNEL_PING) {
-                outbound.push(encoded);
+                outbound.push((encoded, 0, 0, 0));
             }
             last_ping = Instant::now();
         }
@@ -1135,30 +2003,30 @@ fn run_tunnel(
                 return Ok(());
             }
         }
-        drain_packets(&mut pending, &tunnel.packets, tunnel.wake.as_deref());
+        drain_packets(&mut pending, packets, wake);
     }
 }
 
-const PENDING_PACKETS: usize = 256;
+const PENDING_PACKETS: usize = 4096;
 
 fn drain_packets(
     pending: &mut VecDeque<Packet>,
     packets: &SyncSender<Packet>,
     wake: Option<&Wake>,
 ) {
+    let mut sent = false;
     while let Some(packet) = pending.pop_front() {
         match packets.try_send(packet) {
-            Ok(()) => {
-                if let Some(wake) = wake {
-                    wake.post();
-                }
-            }
+            Ok(()) => sent = true,
             Err(mpsc::TrySendError::Full(packet)) => {
                 pending.push_front(packet);
                 break;
             }
             Err(mpsc::TrySendError::Disconnected(_)) => {}
         }
+    }
+    if sent && let Some(wake) = wake {
+        wake.post();
     }
 }
 
@@ -1223,7 +2091,7 @@ fn finish_inbound(
                     let mut queues = shared
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    queues.outbound.push_back(encoded);
+                    queues.outbound.push_back((encoded, 0, 0, 0));
                 }
             }
             OCC_EXIT => stop.store(true, Ordering::Relaxed),
@@ -1238,6 +2106,656 @@ fn finish_inbound(
             at: offset,
         });
     }
+}
+
+#[derive(Clone, Debug)]
+struct OpenVpnServerConfig {
+    address: SocketAddr,
+    network: String,
+    tls: Arc<TlsServerConfig>,
+    protection_kind: ProtectionKind,
+    control_key: Option<StaticKey>,
+    control_direction: i8,
+    control_digest: Option<AuthDigest>,
+    data_ciphers: Vec<String>,
+    fallback_cipher: String,
+    auth: String,
+    mtu: u32,
+    peer_id: Option<u32>,
+    replay_window: u32,
+    compression: CompressionSettings,
+    push: ServerPushConfig,
+    users: Vec<(String, String)>,
+    ghost: bool,
+}
+
+impl OpenVpnServerConfig {
+    #[allow(clippy::too_many_lines)]
+    fn parse(settings: &Json) -> Result<Self, String> {
+        let pki = field_str(settings, "pki", "pki")
+            .filter(|path| !path.is_empty())
+            .ok_or("openvpn_server: pki names no directory")?;
+        let listen = field_str(settings, "listen", "listen")
+            .filter(|value| !value.is_empty())
+            .unwrap_or("0.0.0.0");
+        let ip = listen
+            .parse::<IpAddr>()
+            .map_err(|_| format!("openvpn_server: listen `{listen}` is not an IP"))?;
+        let network = field_str(settings, "network", "network").unwrap_or("tcp");
+        if !matches!(network, "tcp" | "tcp4" | "tcp6" | "udp" | "udp4" | "udp6") {
+            return Err(format!(
+                "openvpn_server: unsupported network `{network}` (expected tcp, tcp4, tcp6, udp, udp4 or udp6)"
+            ));
+        }
+        if ((network == "tcp4" || network == "udp4") && !ip.is_ipv4())
+            || ((network == "tcp6" || network == "udp6") && !ip.is_ipv6())
+        {
+            return Err(format!("openvpn_server: `{network}` cannot listen on {ip}"));
+        }
+        let port = field_u32(settings, "port", "port").unwrap_or(u32::from(DEFAULT_PORT));
+        let port =
+            u16::try_from(port).map_err(|_| "openvpn_server: port is out of range".to_owned())?;
+        let sink = field_str(settings, "sink", "sink")
+            .filter(|value| !value.is_empty())
+            .unwrap_or("10.8.0.1")
+            .parse::<Ipv4Addr>()
+            .map_err(|_| "openvpn_server: sink is not an IPv4 address".to_owned())?;
+        let directory = std::path::Path::new(pki);
+        let read_pem = |name: &str| {
+            let path = directory.join(name);
+            std::fs::read(&path)
+                .map_err(|error| format!("openvpn_server: {}: {error}", path.display()))
+        };
+        let cert_pem = read_pem("server.pem")?;
+        let key_pem = read_pem("server.key")?;
+        let ca_pem = read_pem("ca.pem")?;
+        let cert = parse_pem_entry(&cert_pem, &key_pem)
+            .map_err(|error| format!("openvpn_server: server certificate: {error}"))?;
+        let client_ca = parse_pem_certificates(&ca_pem);
+        if client_ca.is_empty() {
+            return Err(
+                "openvpn_server: client CA: tls CA file holds no CERTIFICATE block".to_owned(),
+            );
+        }
+        let tls_options = settings.get("tls");
+        if tls_options.is_some_and(|tls| !tls.is_object_like()) {
+            return Err("openvpn_server: `tls` is not an object".to_owned());
+        }
+        let mut min_version = Some(0x0303);
+        let mut max_version = None;
+        let mut cipher_suites = Vec::new();
+        let mut curves = Vec::new();
+        if let Some(tls) = tls_options {
+            if let Some(value) =
+                field_str(tls, "version_min", "versionMin").filter(|value| !value.is_empty())
+            {
+                min_version = Some(tls_version_number(value)?);
+            }
+            if let Some(value) =
+                field_str(tls, "version_max", "versionMax").filter(|value| !value.is_empty())
+            {
+                max_version = Some(tls_version_number(value)?);
+            }
+            if let (Some(min), Some(max)) = (min_version, max_version)
+                && min > max
+            {
+                return Err(
+                    "openvpn_server: `tls.version_min` is greater than `tls.version_max`"
+                        .to_owned(),
+                );
+            }
+            for name in tls_group_names(tls)? {
+                let Some(id) = crate::config::curve_id(&name) else {
+                    eprintln!("openvpn_server: unsupported TLS group `{name}`");
+                    continue;
+                };
+                if !ferrox_core::tls::curve_supported(id, false) {
+                    eprintln!("openvpn_server: TLS group `{name}` is not wired");
+                    continue;
+                }
+                if !curves.contains(&id) {
+                    curves.push(id);
+                }
+            }
+            if let Some(list) = tls_cipher_names(tls) {
+                cipher_suites = ferrox_core::tls::cipher_suites::parse(&list);
+            }
+        }
+        let tls = Arc::new(TlsServerConfig {
+            certs: vec![cert],
+            client_ca: Some(client_ca.into()),
+            alpn: Vec::new(),
+            min_version,
+            max_version,
+            cipher_suites,
+            curves,
+            send_tickets: true,
+            reject_unknown_sni: false,
+            server_config_cache: Arc::default(),
+            issuer: None,
+            ech_server_keys: None,
+            master_key_log: None,
+            kernel_tx: false,
+            kernel_rx: false,
+        });
+        let mut data_ciphers = string_list(
+            settings
+                .get("data_ciphers")
+                .or_else(|| settings.get("dataCiphers")),
+        );
+        if data_ciphers.is_empty() {
+            data_ciphers = DEFAULT_DATA_CIPHERS
+                .iter()
+                .map(|cipher| (*cipher).to_owned())
+                .collect();
+        }
+        let fallback_cipher = field_str(settings, "fallback_cipher", "fallbackCipher")
+            .filter(|value| !value.is_empty())
+            .unwrap_or("AES-256-GCM")
+            .to_owned();
+        let auth = field_str(settings, "auth", "auth")
+            .filter(|value| !value.is_empty())
+            .unwrap_or("SHA256")
+            .to_owned();
+        let wrap = match tls_options {
+            Some(tls) => parse_control_wrap(tls, &auth, true, "openvpn_server")?,
+            None => ControlWrap::NONE,
+        };
+        let mtu = field_u32(settings, "mtu", "mtu").unwrap_or(1500);
+        let peer_id = match field_u32(settings, "peer_id", "peerId") {
+            Some(id) if id <= 0xFF_FFFF => Some(id),
+            Some(_) => return Err("openvpn_server: peer_id is out of range".to_owned()),
+            None => None,
+        };
+        let replay_window = field_u32(settings, "replay_window", "replayWindow").unwrap_or(0);
+        let compression = CompressionSettings::resolve(
+            field_str(settings, "compression", "compression").unwrap_or(""),
+            field_str(settings, "compression_lzo", "compressionLzo").unwrap_or(""),
+        )
+        .map_err(|error| format!("openvpn_server: compression: {error:?}"))?;
+        let push_options = settings.get("push").filter(|push| push.is_object_like());
+        let push_field = |snake: &str, camel: &str| {
+            push_options
+                .and_then(|push| field_str(push, snake, camel))
+                .or_else(|| field_str(settings, snake, camel))
+        };
+        let push_list = |snake: &str, camel: &str| {
+            string_list(
+                push_options
+                    .and_then(|push| push.get(snake).or_else(|| push.get(camel)))
+                    .or_else(|| settings.get(snake).or_else(|| settings.get(camel))),
+            )
+        };
+        let routes6 = push_list("routes6", "routes6")
+            .into_iter()
+            .filter_map(|route| {
+                let (destination, prefix) = route.split_once('/')?;
+                Some((destination.to_owned(), prefix.to_owned()))
+            })
+            .collect();
+        let push = ServerPushConfig {
+            topology: Some(
+                push_field("topology", "topology")
+                    .filter(|value| !value.is_empty())
+                    .map_or_else(|| "subnet".to_owned(), str::to_owned),
+            ),
+            ifconfig: Some(format!("{SERVER_CLIENT_ADDRESS} {SERVER_NETMASK}")),
+            route_gateway: Some(SERVER_TUNNEL_ADDRESS.to_string()),
+            routes: vec![(sink.to_string(), "255.255.255.255".to_owned())],
+            ping: Some(10),
+            ping_restart: Some(60),
+            setenv: if network.starts_with("udp") {
+                vec![("FERROX_UDP_CREDIT".to_owned(), UDP_CREDIT.to_string())]
+            } else {
+                Vec::new()
+            },
+            dns: push_list("dns", "dns"),
+            dns6: push_list("dns6", "dns6"),
+            ifconfig6: push_field("ifconfig_ipv6", "ifconfigIpv6")
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+            route_gateway6: push_field("route_gateway_ipv6", "routeGatewayIpv6")
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+            routes6,
+            redirect_gateway: push_field("redirect_gateway", "redirectGateway")
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+            dhcp_options: push_list("dhcp_options", "dhcpOptions"),
+            block_outside_dns: push_options
+                .and_then(|push| {
+                    push.get("block_outside_dns")
+                        .or_else(|| push.get("blockOutsideDns"))
+                })
+                .and_then(Json::as_bool)
+                .or_else(|| {
+                    settings
+                        .get("block_outside_dns")
+                        .or_else(|| settings.get("blockOutsideDns"))
+                        .and_then(Json::as_bool)
+                })
+                .unwrap_or(false),
+        };
+        let users = parse_users(settings)?;
+        let ghost = settings
+            .get("ghost")
+            .and_then(Json::as_bool)
+            .unwrap_or(false);
+        Ok(Self {
+            address: SocketAddr::new(ip, port),
+            network: network.to_owned(),
+            tls,
+            protection_kind: wrap.kind,
+            control_key: wrap.key,
+            control_direction: wrap.direction,
+            control_digest: wrap.digest,
+            data_ciphers,
+            fallback_cipher,
+            auth,
+            mtu,
+            peer_id,
+            replay_window,
+            compression,
+            push,
+            users,
+            ghost,
+        })
+    }
+}
+
+pub(crate) fn serve_server(settings: &Json, out: Outbound, test: bool) -> Result<(), String> {
+    let config = Arc::new(OpenVpnServerConfig::parse(settings)?);
+    if test {
+        return Ok(());
+    }
+    if config.network.starts_with("udp") {
+        return serve_server_udp(config, out);
+    }
+    let address = config.address;
+    let listener = crate::conn::Listener::bind(&Target::Ip(address))
+        .map_err(|error| format!("openvpn_server: cannot listen on {address}: {error}"))?;
+    std::thread::Builder::new()
+        .name("ferrox-openvpn-server".to_owned())
+        .spawn(move || {
+            for accepted in listener.incoming() {
+                let Ok(stream) = accepted else {
+                    continue;
+                };
+                let config = Arc::clone(&config);
+                let out = out.clone();
+                let _ = std::thread::Builder::new()
+                    .name("ferrox-openvpn-server-conn".to_owned())
+                    .spawn(move || {
+                        if let Err(error) = run_server_connection(&config, out, stream)
+                            && !config.ghost
+                        {
+                            eprintln!("openvpn_server: {error}");
+                        }
+                    });
+            }
+        })
+        .map_err(|error| format!("openvpn_server: cannot start the accept thread: {error}"))?;
+    Ok(())
+}
+
+fn serve_server_udp(config: Arc<OpenVpnServerConfig>, out: Outbound) -> Result<(), String> {
+    let address = config.address;
+    let socket = UdpSocket::bind(address)
+        .map_err(|error| format!("openvpn_server: cannot bind UDP on {address}: {error}"))?;
+    crate::wg::widen(&socket);
+    let socket = Arc::new(socket);
+    let peers: UdpPeers = Arc::new(Mutex::new(HashMap::new()));
+    std::thread::Builder::new()
+        .name("ferrox-openvpn-server-udp".to_owned())
+        .spawn(move || {
+            let mut next_peer = 0u64;
+            #[cfg(target_os = "linux")]
+            {
+                let mut receiver = UdpReceiver::new();
+                loop {
+                    match receiver.recv(&socket, libc::MSG_WAITFORONE, false) {
+                        Ok(got) => {
+                            for at in 0..got {
+                                if let Some((packet, Some(remote))) = receiver.packet(at) {
+                                    dispatch_server_udp(
+                                        &socket,
+                                        &peers,
+                                        &mut next_peer,
+                                        &config,
+                                        &out,
+                                        packet,
+                                        remote,
+                                    );
+                                }
+                            }
+                        }
+                        Err(error) if !config.ghost => {
+                            eprintln!("openvpn_server: UDP receive: {error}");
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let mut buffer = vec![0u8; UDP_BUFFER];
+                loop {
+                    match socket.recv_from(&mut buffer) {
+                        Ok((size, remote)) => dispatch_server_udp(
+                            &socket,
+                            &peers,
+                            &mut next_peer,
+                            &config,
+                            &out,
+                            buffer[..size].to_vec(),
+                            remote,
+                        ),
+                        Err(error) if !config.ghost => {
+                            eprintln!("openvpn_server: UDP receive: {error}");
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+        })
+        .map_err(|error| format!("openvpn_server: cannot start the UDP receive thread: {error}"))?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_server_udp(
+    socket: &UdpSocket,
+    peers: &UdpPeers,
+    next_peer: &mut u64,
+    config: &Arc<OpenVpnServerConfig>,
+    out: &Outbound,
+    packet: Vec<u8>,
+    remote: SocketAddr,
+) {
+    let mut map = peers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let packet = match map.get(&remote) {
+        Some((_, sender, wake)) => match sender.send(packet) {
+            Ok(()) => {
+                if let Some(wake) = wake {
+                    wake.post();
+                }
+                return;
+            }
+            Err(mpsc::SendError(packet)) => packet,
+        },
+        None => packet,
+    };
+    let (sender, inbound) = mpsc::channel();
+    let _ = sender.send(packet);
+    let wake = Wake::new();
+    *next_peer = (*next_peer).wrapping_add(1);
+    let peer = *next_peer;
+    map.insert(remote, (peer, sender.clone(), wake.clone()));
+    drop(map);
+    let Ok(worker_socket) = socket.try_clone() else {
+        let mut map = peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.get(&remote).is_some_and(|(id, _, _)| *id == peer) {
+            map.remove(&remote);
+        }
+        return;
+    };
+    let config = Arc::clone(config);
+    let out = out.clone();
+    let worker_peers = Arc::clone(peers);
+    let spawned = std::thread::Builder::new()
+        .name("ferrox-openvpn-server-conn".to_owned())
+        .spawn(move || {
+            let wire = Wire::UdpServer {
+                socket: worker_socket,
+                remote,
+                inbound,
+            };
+            if let Err(error) = run_server_wire(&config, out, wire, remote, wake.as_ref())
+                && !config.ghost
+            {
+                eprintln!("openvpn_server: {error}");
+            }
+            let mut map = worker_peers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if map.get(&remote).is_some_and(|(id, _, _)| *id == peer) {
+                map.remove(&remote);
+            }
+        });
+    if spawned.is_err() {
+        let mut map = peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.get(&remote).is_some_and(|(id, _, _)| *id == peer) {
+            map.remove(&remote);
+        }
+    }
+}
+
+fn run_server_connection(
+    config: &OpenVpnServerConfig,
+    out: Outbound,
+    stream: Connection,
+) -> Result<(), String> {
+    let remote = stream
+        .peer_addr()
+        .unwrap_or_else(|_| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+    let _ = stream.set_nodelay(true);
+    stream
+        .set_write_timeout(Some(DIAL_TIMEOUT))
+        .map_err(|error| format!("openvpn_server: write timeout: {error}"))?;
+    let wire = Wire::Tcp {
+        stream,
+        incoming: Vec::new(),
+        at: 0,
+        init: 0,
+        timeout: None,
+        outbox: VecDeque::new(),
+        out_sent: 0,
+    };
+    run_server_wire(config, out, wire, remote, None)
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_server_wire(
+    config: &OpenVpnServerConfig,
+    out: Outbound,
+    wire: Wire,
+    remote: SocketAddr,
+    wake: Option<&Arc<Wake>>,
+) -> Result<(), String> {
+    let local = random_session_id()?;
+    let shared = Arc::new(Mutex::new(RawQueues {
+        outbound: VecDeque::new(),
+        inbound: VecDeque::new(),
+    }));
+    let handshaking = Arc::new(AtomicBool::new(true));
+    let control_idle = Arc::new(AtomicBool::new(true));
+    let protection = control_protection(
+        config.protection_kind,
+        config.control_key.as_ref(),
+        config.control_direction,
+        config.control_digest,
+        "openvpn_server",
+    )?;
+    let protection_overhead = protection_overhead(config.protection_kind, config.control_digest);
+    let mut control = ControlStream::new(
+        wire,
+        remote,
+        local,
+        protection,
+        protection_overhead,
+        Arc::clone(&shared),
+        Arc::clone(&handshaking),
+        wake.cloned(),
+        Arc::new(AtomicUsize::new(UDP_CREDIT)),
+    );
+    control.watch_control_idle(Arc::clone(&control_idle));
+    control
+        .await_hard_reset_server()
+        .map_err(|error| format!("openvpn_server: hard reset: {error}"))?;
+    let client_session = control
+        .channel
+        .session()
+        .remote_session_id()
+        .ok_or("openvpn_server: the client sent no session id")?;
+    let mut session = ferrox_core::tls::accept(&config.tls, control)
+        .map_err(|error| format!("openvpn_server: TLS accept: {error}"))?;
+    session
+        .handshake()
+        .map_err(|error| format!("openvpn_server: TLS handshake: {error}"))?;
+    let ciphers: Vec<&str> = config.data_ciphers.iter().map(String::as_str).collect();
+    let handshake = accept_server_handshake(
+        &mut session,
+        &ServerHandshakeConfig {
+            client_session_id: &client_session,
+            server_session_id: &local,
+            protocol: TlsProtocol::from_network(
+                match (config.network.starts_with("tcp"), config.address.is_ipv6()) {
+                    (true, true) => "tcp6",
+                    (true, false) => "tcp",
+                    (false, true) => "udp6",
+                    (false, false) => "udp",
+                },
+                false,
+            ),
+            tls_auth: config.protection_kind == ProtectionKind::Auth,
+            compression: config.compression,
+            data_ciphers: &ciphers,
+            fallback_cipher: &config.fallback_cipher,
+            auth: &config.auth,
+            mtu: config.mtu,
+            peer_id: config.peer_id,
+            push: &config.push,
+            users: &config.users,
+        },
+    )
+    .map_err(|error| format!("openvpn_server: key method: {error}"))?;
+    handshaking.store(false, Ordering::Relaxed);
+    if handshake.push_pending {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut sink = [0u8; 256];
+        while !control_idle.load(Ordering::Relaxed) {
+            if Instant::now() >= deadline {
+                return Err("openvpn_server: key method was not acknowledged".into());
+            }
+            match session.read(&mut sink) {
+                Ok(0) => return Err("openvpn_server: client closed during key method 2".into()),
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => {}
+                Err(error) => {
+                    return Err(format!(
+                        "openvpn_server: waiting for key method acknowledgement: {error}"
+                    ));
+                }
+            }
+        }
+        let mut message = handshake.push_reply.into_bytes();
+        message.push(0);
+        session
+            .write_all(&message)
+            .and_then(|()| session.flush())
+            .map_err(|error| format!("openvpn_server: push reply: {error}"))?;
+    }
+    let cipher = DataCipher::from_name(&handshake.selected_cipher).ok_or_else(|| {
+        format!(
+            "openvpn_server: unsupported data cipher `{}`",
+            handshake.selected_cipher
+        )
+    })?;
+    let codec = DataCodec::new(&handshake.key_material, true, cipher, config.replay_window)
+        .map_err(|error| format!("openvpn_server: data codec: {error}"))?;
+    let peer_id = handshake.peer_id.map(|id| {
+        PeerId([
+            ((id >> 16) & 0xff) as u8,
+            ((id >> 8) & 0xff) as u8,
+            (id & 0xff) as u8,
+        ])
+    });
+    let data = DataChannel::new(codec, 0, peer_id);
+    let compression = DataCompression::new(config.compression);
+    let ping_interval = config
+        .push
+        .ping
+        .map(|seconds| Duration::from_secs(u64::from(seconds)));
+    let ping_restart = config
+        .push
+        .ping_restart
+        .map(|seconds| Duration::from_secs(u64::from(seconds)));
+    let mut fragments = None;
+    let headroom = data.header_length();
+    let tcp = config.network.starts_with("tcp");
+    let mtu = usize::try_from(config.mtu).unwrap_or(1500);
+    let datagram_overhead = if remote.is_ipv4() { 28 } else { 48 };
+    let mss_mtu = if tcp {
+        mtu
+    } else {
+        mtu.min(1492_usize.saturating_sub(datagram_overhead + headroom))
+    };
+    let (to_tunnel, from_tunnel) = mpsc::sync_channel::<Vec<u8>>(4096);
+    let (packets, packet_rx) = mpsc::sync_channel::<Packet>(4096);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stack_stop = Arc::clone(&stop);
+    let stack_out = out;
+    let device = DeviceConfig {
+        secret: [0u8; 32],
+        addresses: vec![IpAddr::V4(SERVER_TUNNEL_ADDRESS)],
+        peers: Vec::new(),
+        mtu: mss_mtu,
+        reserved: [0; 3],
+        is_client: Some(false),
+        no_kernel_tun: true,
+        large_segments: false,
+        dns: Vec::new(),
+    };
+    let to_tunnel: ToTunnel = match wake {
+        Some(wake) => ToTunnel::woken(to_tunnel, Arc::clone(wake)),
+        None => to_tunnel.into(),
+    };
+    let stack_wake = wake.and_then(|_| Wake::new());
+    let stack_turn_wake = stack_wake.clone();
+    std::thread::Builder::new()
+        .name("ferrox-openvpn-server-stack".to_owned())
+        .spawn(move || {
+            wg_stack::server(
+                device,
+                to_tunnel,
+                packet_rx,
+                stack_out,
+                headroom,
+                mtu,
+                None,
+                Some(stack_stop),
+                false,
+                None,
+                !tcp,
+                !tcp,
+                false,
+                None,
+                stack_turn_wake,
+            );
+        })
+        .map_err(|error| format!("openvpn_server: cannot start the stack thread: {error}"))?;
+    let outcome = run_tunnel(
+        &mut session,
+        &shared,
+        data,
+        compression,
+        ping_interval,
+        ping_restart,
+        &mut fragments,
+        &from_tunnel,
+        &packets,
+        stack_wake.as_deref(),
+        &stop,
+    );
+    stop.store(true, Ordering::Relaxed);
+    outcome.map_err(|error| format!("openvpn_server: tunnel: {error}"))
 }
 
 impl OpenVpnClientConfig {
@@ -1330,8 +2848,11 @@ impl OpenVpnClientConfig {
         let server_name = field_str(tls_options, "server_name", "serverName")
             .filter(|name| !name.is_empty())
             .map_or_else(|| remotes[0].host.clone(), std::borrow::ToOwned::to_owned);
-        let (protection_kind, control_key, control_direction, control_digest) =
-            parse_control_wrap(tls_options)?;
+        let auth = field_str(settings, "auth", "auth")
+            .filter(|value| !value.is_empty())
+            .unwrap_or("SHA1")
+            .to_owned();
+        let wrap = parse_control_wrap(tls_options, &auth, false, "openvpn")?;
         let tls = build_tls(tls_options, &server_name)?;
         let compression_text = field_str(settings, "compression", "compression").unwrap_or("");
         let compression_lzo =
@@ -1351,10 +2872,6 @@ impl OpenVpnClientConfig {
         let data_fallback = field_str(settings, "data_ciphers_fallback", "dataCiphersFallback")
             .filter(|value| !value.is_empty())
             .unwrap_or("AES-256-GCM")
-            .to_owned();
-        let auth = field_str(settings, "auth", "auth")
-            .filter(|value| !value.is_empty())
-            .unwrap_or("SHA1")
             .to_owned();
         let mtu = field_u32(settings, "mtu", "mtu").unwrap_or(1500);
         let fragment = field_u32(settings, "fragment", "fragment").unwrap_or(0);
@@ -1396,10 +2913,10 @@ impl OpenVpnClientConfig {
             remotes,
             remote_random,
             tls,
-            protection_kind,
-            control_key,
-            control_direction,
-            control_digest,
+            protection_kind: wrap.kind,
+            control_key: wrap.key,
+            control_direction: wrap.direction,
+            control_digest: wrap.digest,
             username: field_str(settings, "username", "username")
                 .unwrap_or("")
                 .to_owned(),
@@ -1421,11 +2938,45 @@ impl OpenVpnClientConfig {
     }
 }
 
+fn control_protection(
+    kind: ProtectionKind,
+    key: Option<&StaticKey>,
+    direction: i8,
+    digest: Option<AuthDigest>,
+    label: &str,
+) -> Result<ControlProtection, String> {
+    match kind {
+        ProtectionKind::None => Ok(ControlProtection::None),
+        ProtectionKind::Auth => {
+            let key = key.ok_or_else(|| format!("{label}: tls-auth key is missing"))?;
+            Ok(ControlProtection::from_static(
+                key, direction, digest, false,
+            ))
+        }
+        ProtectionKind::Crypt => {
+            let key = key.ok_or_else(|| format!("{label}: tls-crypt key is missing"))?;
+            Ok(ControlProtection::from_static(key, direction, None, true))
+        }
+    }
+}
+
+fn protection_overhead(kind: ProtectionKind, digest: Option<AuthDigest>) -> usize {
+    match kind {
+        ProtectionKind::None => 0,
+        ProtectionKind::Auth => digest.map_or(AuthDigest::Sha1.size(), AuthDigest::size) + 8,
+        // The reference budgets the 32-byte tag, the 8-byte id and one AES block.
+        ProtectionKind::Crypt => 56,
+    }
+}
+
 fn parse_control_wrap(
     tls: &Json,
-) -> Result<(ProtectionKind, Option<StaticKey>, i8, Option<AuthDigest>), String> {
+    auth: &str,
+    server: bool,
+    label: &str,
+) -> Result<ControlWrap, String> {
     let Some(wrap) = tls.get("control_wrap").or_else(|| tls.get("controlWrap")) else {
-        return Ok((ProtectionKind::None, None, -1, None));
+        return Ok(ControlWrap::NONE);
     };
     let kind = field_str(wrap, "type", "type").unwrap_or("");
     if kind.is_empty()
@@ -1434,14 +2985,14 @@ fn parse_control_wrap(
             .unwrap_or("")
             .is_empty()
     {
-        return Ok((ProtectionKind::None, None, -1, None));
+        return Ok(ControlWrap::NONE);
     }
-    let key_bytes = load_control_key(wrap)?;
+    let key_bytes = load_control_key(wrap, label)?;
     let key = StaticKey::parse(&key_bytes)
-        .map_err(|error| format!("openvpn: control_wrap key: {error}"))?;
+        .map_err(|error| format!("{label}: control_wrap key: {error}"))?;
     let direction_text = field_str(wrap, "direction", "direction").unwrap_or("");
     match kind {
-        "" => Err("openvpn: missing control wrap type".to_owned()),
+        "" => Err(format!("{label}: missing control wrap type")),
         "tls_auth" => {
             let direction = match direction_text {
                 "" => -1,
@@ -1449,40 +3000,45 @@ fn parse_control_wrap(
                 "client" => 1,
                 other => {
                     return Err(format!(
-                        "openvpn: unsupported key direction: {other} (expected \"server\" or \"client\")"
+                        "{label}: unsupported key direction: {other} (expected \"server\" or \"client\")"
                     ));
                 }
             };
-            Ok((
-                ProtectionKind::Auth,
-                Some(key),
+            let digest = AuthDigest::from_name(&auth.to_ascii_uppercase())
+                .ok_or_else(|| format!("{label}: unsupported tls-auth auth `{auth}`"))?;
+            Ok(ControlWrap {
+                kind: ProtectionKind::Auth,
+                key: Some(key),
                 direction,
-                Some(AuthDigest::Sha1),
-            ))
+                digest: Some(digest),
+            })
         }
         "tls_crypt" => {
             if !direction_text.is_empty() {
-                return Err(
-                    "openvpn: `tls.control_wrap.direction` is only supported by `tls_auth`"
-                        .to_owned(),
-                );
+                return Err(format!(
+                    "{label}: `tls.control_wrap.direction` is only supported by `tls_auth`"
+                ));
             }
-            Ok((ProtectionKind::Crypt, Some(key), 1, None))
+            Ok(ControlWrap {
+                kind: ProtectionKind::Crypt,
+                key: Some(key),
+                direction: i8::from(!server),
+                digest: None,
+            })
         }
         "tls_crypt_v2" => {
             if !direction_text.is_empty() {
-                return Err(
-                    "openvpn: `tls.control_wrap.direction` is only supported by `tls_auth`"
-                        .to_owned(),
-                );
+                return Err(format!(
+                    "{label}: `tls.control_wrap.direction` is only supported by `tls_auth`"
+                ));
             }
-            Err("openvpn: `tls_crypt_v2` is not carried".to_owned())
+            Err(format!("{label}: `tls_crypt_v2` is not carried"))
         }
-        other => Err(format!("openvpn: unknown control wrap type: {other}")),
+        other => Err(format!("{label}: unknown control wrap type: {other}")),
     }
 }
 
-fn load_control_key(wrap: &Json) -> Result<Vec<u8>, String> {
+fn load_control_key(wrap: &Json, label: &str) -> Result<Vec<u8>, String> {
     let inline = string_list(wrap.get("key"));
     if !inline.is_empty() {
         if inline.len() == 1 && inline[0].len() == 256 {
@@ -1492,9 +3048,9 @@ fn load_control_key(wrap: &Json) -> Result<Vec<u8>, String> {
     }
     let path = field_str(wrap, "key_path", "keyPath")
         .filter(|path| !path.is_empty())
-        .ok_or("openvpn: control_wrap needs `key` or `key_path`")?;
+        .ok_or_else(|| format!("{label}: control_wrap needs `key` or `key_path`"))?;
     std::fs::read(path)
-        .map_err(|error| format!("openvpn: cannot read control_wrap key `{path}`: {error}"))
+        .map_err(|error| format!("{label}: cannot read control_wrap key `{path}`: {error}"))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1505,8 +3061,6 @@ fn build_tls(tls: &Json, server_name: &str) -> Result<Arc<TlsConfig>, String> {
         ("certificate_profile", "certificateProfile"),
         ("ns_certificate_type", "nsCertificateType"),
         ("crl_path", "crlPath"),
-        ("groups", "groups"),
-        ("cipher", "cipher"),
     ] {
         if field_str(tls, field, camel).is_some_and(|value| !value.is_empty()) {
             return Err(format!("openvpn: `tls.{field}` is not carried"));
@@ -1534,7 +3088,28 @@ fn build_tls(tls: &Json, server_name: &str) -> Result<Arc<TlsConfig>, String> {
     let mut settings = vec![
         ("serverName", Json::Str(server_name.to_owned())),
         ("disableSystemRoot", Json::Bool(true)),
+        ("fingerprint", Json::Str("unsafe".to_owned())),
     ];
+    let groups = tls_group_names(tls)?;
+    if !groups.is_empty() {
+        settings.push(("curvePreferences", Json::Str(groups.join(","))));
+    }
+    if let Some(cipher_list) = tls_cipher_names(tls) {
+        settings.push(("cipherSuites", Json::Str(cipher_list)));
+    }
+    let version_min = field_str(tls, "version_min", "versionMin")
+        .filter(|value| !value.is_empty())
+        .unwrap_or("1.2");
+    let version_max = field_str(tls, "version_max", "versionMax")
+        .filter(|value| !value.is_empty())
+        .unwrap_or("1.3");
+    let min = tls_version_number(version_min)?;
+    let max = tls_version_number(version_max)?;
+    if min > max {
+        return Err("openvpn: `tls.version_min` is greater than `tls.version_max`".to_owned());
+    }
+    settings.push(("minVersion", Json::Str(version_min.to_owned())));
+    settings.push(("maxVersion", Json::Str(version_max.to_owned())));
     let mut certificates = Vec::new();
     let ca_inline = string_list(tls.get("certificate"));
     let ca_path =
@@ -1627,21 +3202,91 @@ fn build_tls(tls: &Json, server_name: &str) -> Result<Arc<TlsConfig>, String> {
         ]),
     )]);
     let mut config = crate::config::outbound_tls(&synthetic, server_name)?;
-    let version_min = field_str(tls, "version_min", "versionMin")
-        .filter(|value| !value.is_empty())
-        .unwrap_or("1.2");
-    let version_max = field_str(tls, "version_max", "versionMax")
-        .filter(|value| !value.is_empty())
-        .unwrap_or("1.3");
-    let min = tls_version_number(version_min)?;
-    let max = tls_version_number(version_max)?;
-    if min > max {
-        return Err("openvpn: `tls.version_min` is greater than `tls.version_max`".to_owned());
-    }
     let inner = Arc::make_mut(&mut config);
     inner.min_version = Some(min);
     inner.max_version = Some(max);
     Ok(config)
+}
+
+fn tls_group_names(tls: &Json) -> Result<Vec<String>, String> {
+    let mut groups = Vec::new();
+    match tls.get("groups") {
+        None => {}
+        Some(Json::Str(text)) => {
+            groups.extend(
+                text.split([':', ','])
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned),
+            );
+        }
+        Some(Json::Arr(items)) => {
+            for item in items {
+                let Some(text) = item.as_str() else {
+                    return Err("openvpn: `tls.groups` is not a list of strings".to_owned());
+                };
+                let name = text.trim();
+                if !name.is_empty() {
+                    groups.push(name.to_owned());
+                }
+            }
+        }
+        Some(_) => return Err("openvpn: `tls.groups` is not a list of strings".to_owned()),
+    }
+    Ok(groups)
+}
+
+fn openssl_cipher_name(name: &str) -> Option<&'static str> {
+    let name = name.trim();
+    Some(match name.to_ascii_uppercase().as_str() {
+        "TLS_CHACHA20_POLY1305_SHA256" | "TLS-CHACHA20-POLY1305-SHA256" => {
+            "TLS_CHACHA20_POLY1305_SHA256"
+        }
+        "TLS_AES_128_GCM_SHA256" | "TLS-AES-128-GCM-SHA256" => "TLS_AES_128_GCM_SHA256",
+        "TLS_AES_256_GCM_SHA384" | "TLS-AES-256-GCM-SHA384" => "TLS_AES_256_GCM_SHA384",
+        "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256" | "ECDHE-ECDSA-AES128-GCM-SHA256" => {
+            "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"
+        }
+        "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384" | "ECDHE-ECDSA-AES256-GCM-SHA384" => {
+            "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"
+        }
+        "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256" | "ECDHE-RSA-AES128-GCM-SHA256" => {
+            "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
+        }
+        "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384" | "ECDHE-RSA-AES256-GCM-SHA384" => {
+            "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"
+        }
+        "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256" | "ECDHE-ECDSA-CHACHA20-POLY1305" => {
+            "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256"
+        }
+        "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256" | "ECDHE-RSA-CHACHA20-POLY1305" => {
+            "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"
+        }
+        _ => return None,
+    })
+}
+
+fn tls_cipher_names(tls: &Json) -> Option<String> {
+    let mut names = Vec::new();
+    for field in [
+        ("cipher", "cipher"),
+        ("cipher_suites", "cipherSuites"),
+        ("ciphersuites", "ciphersuites"),
+    ] {
+        let Some(text) = field_str(tls, field.0, field.1).filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        for token in text.split(':') {
+            let name = match openssl_cipher_name(token) {
+                Some(name) => name.to_owned(),
+                None => token.trim().to_owned(),
+            };
+            if !name.is_empty() {
+                names.push(name);
+            }
+        }
+    }
+    (!names.is_empty()).then(|| names.join(":"))
 }
 
 fn tls_version_number(version: &str) -> Result<u16, String> {
@@ -1747,6 +3392,26 @@ fn build_device(
     })
 }
 
+fn parse_users(settings: &Json) -> Result<Vec<(String, String)>, String> {
+    let Some(node) = settings.get("users").or_else(|| settings.get("auth_users")) else {
+        return Ok(Vec::new());
+    };
+    let rows = node
+        .as_arr()
+        .ok_or_else(|| "openvpn_server: `users` must be a list".to_owned())?;
+    let mut users = Vec::with_capacity(rows.len());
+    for row in rows {
+        let username = field_str(row, "username", "username")
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "openvpn_server: every user needs `username`".to_owned())?;
+        let password = field_str(row, "password", "password")
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "openvpn_server: every user needs `password`".to_owned())?;
+        users.push((username.to_owned(), password.to_owned()));
+    }
+    Ok(users)
+}
+
 fn field_str<'a>(object: &'a Json, snake: &str, camel: &str) -> Option<&'a str> {
     object
         .get(snake)
@@ -1819,6 +3484,27 @@ mod tests {
     }
 
     #[test]
+    fn tls_client_offers_ed25519_with_the_stock_hello() {
+        let config = OpenVpnClientConfig::parse(&tls_settings("")).expect("parses");
+        assert_eq!(
+            config.tls.fingerprint,
+            Some(ferrox_core::tls::Fingerprint::stock())
+        );
+    }
+
+    #[test]
+    fn tls_groups_reach_the_configured_curves() {
+        let config = OpenVpnClientConfig::parse(&tls_settings(
+            r#","groups":"X25519MLKEM768:SecP256r1MLKEM768:MLKEM1024:MLKEM768""#,
+        ))
+        .expect("parses");
+        assert_eq!(
+            config.tls.curves.as_ref(),
+            &[0x11ec, 0x11eb, 0x0202, 0x0201]
+        );
+    }
+
+    #[test]
     fn the_config_refuses_an_unbuildable_tls_client() {
         let cases = [
             (
@@ -1854,8 +3540,88 @@ mod tests {
     }
 
     #[test]
+    fn tls_control_wrap_takes_its_auth_and_each_roles_direction() {
+        let key = "a".repeat(256);
+        let client_text = format!(
+            r#"{{"server":"vpn.test","server_port":1194,"auth":"SHA512","tls":{{"certificate":"{}","control_wrap":{{"type":"tls_auth","key":"{key}","direction":"client"}}}}}}"#,
+            tls_certificate()
+        );
+        let parsed = crate::json::parse(&client_text).expect("parses");
+        let client = OpenVpnClientConfig::parse(&parsed).expect("parses");
+        assert_eq!(client.protection_kind, ProtectionKind::Auth);
+        assert_eq!(client.control_direction, 1);
+        assert_eq!(client.control_digest, Some(AuthDigest::Sha512));
+
+        let crypt = OpenVpnClientConfig::parse(&tls_settings(&format!(
+            r#","control_wrap":{{"type":"tls_crypt","key":"{key}"}}"#
+        )))
+        .expect("parses");
+        assert_eq!(crypt.protection_kind, ProtectionKind::Crypt);
+        assert_eq!(crypt.control_direction, 1);
+        assert_eq!(crypt.control_digest, None);
+    }
+
+    #[test]
+    fn tls_server_parses_control_wrap_from_its_tls_options() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "ferrox-openvpn-server-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("creates");
+        let minted =
+            rcgen::generate_simple_self_signed(vec!["server.test".to_owned()]).expect("mints");
+        let cert = minted.cert.pem();
+        std::fs::write(dir.join("server.pem"), &cert).expect("writes");
+        std::fs::write(dir.join("server.key"), minted.signing_key.serialize_pem()).expect("writes");
+        std::fs::write(dir.join("ca.pem"), &cert).expect("writes");
+        let key = "a".repeat(256);
+
+        let auth_text = format!(
+            r#"{{"pki":{dir:?},"port":1194,"auth":"SHA512","tls":{{"control_wrap":{{"type":"tls_auth","key":"{key}","direction":"server"}}}}}}"#
+        );
+        let parsed = crate::json::parse(&auth_text).expect("parses");
+        let auth = OpenVpnServerConfig::parse(&parsed).expect("parses");
+        assert_eq!(auth.protection_kind, ProtectionKind::Auth);
+        assert_eq!(auth.control_direction, 0);
+        assert_eq!(auth.control_digest, Some(AuthDigest::Sha512));
+
+        let crypt_text = format!(
+            r#"{{"pki":{dir:?},"port":1194,"tls":{{"control_wrap":{{"type":"tls_crypt","key":"{key}"}}}}}}"#
+        );
+        let parsed = crate::json::parse(&crypt_text).expect("parses");
+        let crypt = OpenVpnServerConfig::parse(&parsed).expect("parses");
+        assert_eq!(crypt.protection_kind, ProtectionKind::Crypt);
+        assert_eq!(crypt.control_direction, 0);
+        assert_eq!(crypt.control_digest, None);
+
+        let bad_text = format!(
+            r#"{{"pki":{dir:?},"auth":"BLAKE2","tls":{{"control_wrap":{{"type":"tls_auth","key":"{key}"}}}}}}"#
+        );
+        let parsed = crate::json::parse(&bad_text).expect("parses");
+        assert_eq!(
+            OpenVpnServerConfig::parse(&parsed).expect_err("refuses"),
+            "openvpn_server: unsupported tls-auth auth `BLAKE2`"
+        );
+        std::fs::remove_dir_all(&dir).expect("cleans");
+    }
+
+    #[test]
     fn a_shaped_idle_read_is_a_poll_timeout() {
         assert!(TlsError::is_timeout(&io::Error::other(TlsError::Timeout)));
+    }
+
+    #[test]
+    fn a_flow_window_charges_only_bytes_beyond_what_was_sent() {
+        assert_eq!(unsent_bytes(1500, 1500, 1400), 1400);
+        assert_eq!(unsent_bytes(1500, 2900, 1400), 1400);
+        assert_eq!(unsent_bytes(1500, 100, 1400), 0);
+        assert_eq!(unsent_bytes(1500, 1000, 1400), 900);
+        assert_eq!(unsent_bytes(100, u32::MAX - 10, 1400), 1289);
+        assert_eq!(unsent_bytes(u32::MAX - 10, 100, 1400), 1400);
     }
 
     #[test]

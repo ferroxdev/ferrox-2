@@ -377,6 +377,50 @@ selftest_gaps() {
     && { echo "selftest: ferrox stopped acting as an SSTP client" >&2; failed=1; }
   [[ "$(matrix_engine_skip_reason openvpn vless-raw-down-8 client)" == *"OpenVPN"* ]] \
     || { echo "selftest: openvpn lost its non-OpenVPN skip" >&2; failed=1; }
+  matrix_server_serves ferrox openvpn-tcp-down-8 \
+    || { echo "selftest: ferrox stopped serving OpenVPN" >&2; failed=1; }
+  matrix_server_serves sing-box openvpn-tcp-down-8 \
+    || { echo "selftest: sing-box stopped serving OpenVPN" >&2; failed=1; }
+  matrix_server_serves openvpn3 openvpn-tcp-down-8 \
+    && { echo "selftest: OpenVPN 3 was taken for an OpenVPN server" >&2; failed=1; }
+  matrix_engine_skip_reason openvpn3 openvpn-tcp-down-8 server \
+    | grep -q "OpenVPN servers" \
+    || { echo "selftest: the OpenVPN 3 server skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason xray-core openvpn-tcp-down-8 client \
+    | grep -q "OpenVPN clients" \
+    || { echo "selftest: the xray-core OpenVPN client skip lost its reason" >&2; failed=1; }
+  [[ "$(matrix_reference_engine openvpn-udp-down-8 corevpn)" == corevpn ]] \
+    || { echo "selftest: the CoreVPN OpenVPN server lost its CoreVPN reference" >&2; failed=1; }
+  [[ "$(matrix_reference_engine openvpn-udp-down-8 ferrox)" == openvpn3 ]] \
+    || { echo "selftest: an OpenVPN cell lost its OpenVPN 3 reference" >&2; failed=1; }
+  matrix_server_serves corevpn openvpn-udp-down-8 \
+    || { echo "selftest: CoreVPN stopped serving the OpenVPN UDP cells" >&2; failed=1; }
+  matrix_server_serves corevpn vless-raw-down-8 \
+    && { echo "selftest: CoreVPN was taken for a non-OpenVPN server" >&2; failed=1; }
+  matrix_engine_skip_reason corevpn openvpn-tcp-down-8 server \
+    | grep -q "OpenVPN UDP cells" \
+    || { echo "selftest: the CoreVPN TCP server skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason corevpn openvpn-udp-down-8 server >/dev/null \
+    && { echo "selftest: the CoreVPN UDP server is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason corevpn openvpn-tcp-down-8 client \
+    | grep -q "OpenVPN UDP cells" \
+    || { echo "selftest: the CoreVPN TCP client skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason corevpn openvpn-udp-down-8 client openvpn \
+    | grep -q "post-quantum" \
+    || { echo "selftest: the CoreVPN client skip against official OpenVPN lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason openvpn openvpn-udp-down-8 client corevpn \
+    | grep -q "post-quantum" \
+    || { echo "selftest: the official OpenVPN client skip against CoreVPN lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason corevpn openvpn-udp-down-8 client ferrox >/dev/null \
+    && { echo "selftest: the CoreVPN client is skipped against ferrox" >&2; failed=1; }
+  matrix_engine_skip_reason corevpn openvpn-udp-down-8 client sing-box \
+    | grep -q "PUSH_REPLY" \
+    || { echo "selftest: the CoreVPN client skip against sing-box lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason openvpn3 openvpn-udp-down-8 client corevpn \
+    | grep -q "post-quantum" \
+    || { echo "selftest: the OpenVPN 3 client skip against CoreVPN lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason openvpn3 openvpn-udp-down-8 client ferrox >/dev/null \
+    && { echo "selftest: the OpenVPN 3 client is skipped against ferrox" >&2; failed=1; }
   [[ "$(matrix_reference_first sing-box xray-core=a ferrox=b xray-core-rust=c sing-box=d)" \
     == $'sing-box=d\nxray-core=a\nferrox=b\nxray-core-rust=c' ]] \
     || { echo "selftest: the selected reference is not first" >&2; failed=1; }
@@ -893,7 +937,7 @@ resolve_engine_list() {
     if [[ "$tier" == "smoke" ]]; then
       engines_list="ferrox,ferrox-splice,xray-core,xray-core-rust,sing-box"
     else
-      engines_list="ferrox,ferrox-splice,xray-core,aether,xray-core-rust,sing-box,xray-rust,mihomo,concord,openvpn,openvpn3"
+      engines_list="ferrox,ferrox-splice,xray-core,aether,xray-core-rust,sing-box,xray-rust,mihomo,concord,openvpn,openvpn3,corevpn"
     fi
   fi
   if ((all_clients)); then
@@ -934,7 +978,7 @@ plan_client_usable() {
 plan_server_usable() {
   local label="$1" id="$2"
   case "$label" in
-    ferrox | xray-core | sing-box | openvpn) ;;
+    ferrox | xray-core | sing-box | openvpn | corevpn) ;;
     *) return 1 ;;
   esac
   matrix_server_serves "$label" "$id" || return 1
@@ -963,7 +1007,7 @@ plan_needed_engines() {
   fi
   for id in ${ids[@]+"${ids[@]}"}; do
     serving=""
-    for label in ferrox xray-core sing-box openvpn; do
+    for label in ferrox xray-core sing-box openvpn corevpn; do
       plan_label_in "$label" $plan_labels || continue
       plan_server_usable "$label" "$id" && serving="${serving:+$serving }$label"
     done
@@ -974,7 +1018,6 @@ plan_needed_engines() {
     if [[ "$id" == slipstream-* ]]; then needs_reference=0; fi
     if [[ "$id" == warp-* ]] && (( shard_count > 1 )); then needs_reference=0; fi
     if matrix_http_h3_carrier "$id"; then needs_reference=0; fi
-    reference_engine="$(matrix_reference_engine "$id")"
     if [[ "$id" == hysteria-v1-* ]]; then
       plan_label_in sing-box $plan_labels || continue
       plan_label_in ferrox $plan_labels || continue
@@ -982,10 +1025,11 @@ plan_needed_engines() {
     else
       cell_labels="$plan_labels"
     fi
-    if (( needs_reference )) && ! plan_label_in "$reference_engine" $cell_labels; then
-      continue
-    fi
     for server in $serving; do
+      reference_engine="$(matrix_reference_engine "$id" "$server")"
+      if (( needs_reference )) && ! plan_label_in "$reference_engine" $cell_labels; then
+        continue
+      fi
       if (( needs_reference )) && ! plan_client_usable "$reference_engine" "$id" "$server"; then
         continue
       fi
@@ -1082,7 +1126,7 @@ done
   echo "engines skipped: ${skipped[*]:-<none>}" >&2
 } || true
 ordered=()
-for want in xray-core ferrox ferrox-splice aether xray-core-rust zeronet xray-rs rxray ours aerion sing-box xray-rust clash-rs mihomo concord corduit shar-core slipstream-rust slipstream-anonvector openvpn openvpn3; do
+for want in xray-core ferrox ferrox-splice aether xray-core-rust zeronet xray-rs rxray ours aerion sing-box xray-rust clash-rs mihomo concord corduit shar-core slipstream-rust slipstream-anonvector openvpn openvpn3 corevpn; do
   for have in ${built[@]+"${built[@]}"}; do
     [[ "${have%%=*}" == "$want" ]] && ordered+=("$have")
   done
@@ -1268,7 +1312,10 @@ ready = {"tag": "matrix-ready", "protocol": "socks", "listen": "127.0.0.1",
 server_tags = {o.get("tag") for o in direct}
 routing = doc.get("routing") or {}
 rules = [r for r in routing.get("rules", []) if r.get("outboundTag") in server_tags]
-server = {"inbounds": doc.get("inbounds", []) + [ready],
+inbounds = doc.get("inbounds", [])
+if "openvpn_server" not in doc:
+    inbounds = inbounds + [ready]
+server = {"inbounds": inbounds,
           "outbounds": direct or [{"tag": "direct", "protocol": "freedom", "settings": {}}]}
 if "openvpn_server" in doc:
     server["openvpn_server"] = doc["openvpn_server"]
@@ -1438,9 +1485,42 @@ sys.exit(1)
 PY
 }
 
+matrix_openvpn_sink_alias_added=0
+matrix_openvpn_sink_alias_add() {
+  [[ "$(uname -s)" == Linux ]] || return 1
+  local sink="${MATRIX_OPENVPN_SINK:-10.8.0.3}" ip
+  for ip in ip /usr/sbin/ip /sbin/ip; do
+    command -v "$ip" >/dev/null 2>&1 && break
+  done
+  command -v "$ip" >/dev/null 2>&1 || return 1
+  "$ip" -4 addr show dev lo 2>/dev/null | grep -Fq "$sink/" && return 0
+  local -a command=("$ip" -4 addr add "$sink/32" dev lo)
+  if [[ "$(id -u)" -ne 0 ]] && command -v sudo >/dev/null 2>&1; then
+    command=(sudo -n "${command[@]}")
+  fi
+  "${command[@]}" >/dev/null 2>&1 || return 1
+  matrix_openvpn_sink_alias_added=1
+  return 0
+}
+matrix_openvpn_sink_alias_del() {
+  (( matrix_openvpn_sink_alias_added )) || return 0
+  matrix_openvpn_sink_alias_added=0
+  local sink="${MATRIX_OPENVPN_SINK:-10.8.0.3}" ip
+  for ip in ip /usr/sbin/ip /sbin/ip; do
+    command -v "$ip" >/dev/null 2>&1 && break
+  done
+  command -v "$ip" >/dev/null 2>&1 || return 0
+  local -a command=("$ip" -4 addr del "$sink/32" dev lo)
+  if [[ "$(id -u)" -ne 0 ]] && command -v sudo >/dev/null 2>&1; then
+    command=(sudo -n "${command[@]}")
+  fi
+  "${command[@]}" >/dev/null 2>&1 || true
+}
+
 server_pid=""
 matrix_stop_udp_port=""
 matrix_stop_server() {
+  matrix_openvpn_sink_alias_del
   [[ -n "$server_pid" ]] || return 0
   local image owners owner pwsh list
   local -a images=(ferrox-app ferrox xray-core xray-core-rust sing-box aether mihomo sshd)
@@ -1500,7 +1580,7 @@ trap 'matrix_stop_server; exit 124' INT TERM
 
 servers=()
 serve_ssh=0
-for want in ferrox xray-core sing-box openvpn; do
+for want in ferrox xray-core sing-box openvpn corevpn; do
   if engine_path "$want" >/dev/null; then servers+=("$want"); fi
 done
 ((${#servers[@]})) || fail "no server engine: the grid needs ferrox or xray-core"
@@ -1523,7 +1603,7 @@ if [[ "$(uname -s)" == Linux ]] && engine_path openvpn >/dev/null \
     /*) export MATRIX_OPENVPN_PKI="$out/openvpn-pki" ;;
     *) export MATRIX_OPENVPN_PKI="$PWD/$out/openvpn-pki" ;;
   esac
-  export MATRIX_OPENVPN_SINK=10.8.0.1
+  export MATRIX_OPENVPN_SINK=10.8.0.3
   python3 scripts/run-openvpn.py pki "$MATRIX_OPENVPN_PKI" || fail "could not mint the OpenVPN matrix PKI"
 fi
 echo "servers: ${servers[*]}" >>"$out/commands.sh"
@@ -1605,6 +1685,24 @@ while read -r id traffic connections iterations payload duration_ms; do
       skipped_cells+=("$id--srv-$server ($skip_reason)")
       continue
     fi
+    cell_engines=(${engines[@]+"${engines[@]}"})
+    if [[ "$id" == hysteria-v1-* ]]; then
+      cell_engines=("sing-box=$(engine_path sing-box)" "ferrox=$(engine_path ferrox)")
+    fi
+    reference_engine="$(matrix_reference_engine "$id" "$server")"
+    needs_reference=1
+    if [[ "$id" == warp-* ]] && (( shard_count > 1 )); then
+      needs_reference=0
+    fi
+    if matrix_http_h3_carrier "$id"; then
+      needs_reference=0
+    fi
+    reference_first=()
+    while IFS= read -r have; do
+      reference_first+=("$have")
+    done < <(matrix_reference_first "$reference_engine" "${cell_engines[@]}")
+    cell_engines=("${reference_first[@]}")
+    build_engine_args "${cell_engines[@]}"
     cell="$id--srv-$server"
     celldir="$out/cells/$cell"
     rm -rf "$celldir"
@@ -1631,9 +1729,14 @@ while read -r id traffic connections iterations payload duration_ms; do
     }
     if [[ "$id" == openvpn-* ]]; then
       readyport="$srvport"
-      export MATRIX_OPENVPN_PORT="$srvport" FERROX_BENCH_SINK_IP="${MATRIX_OPENVPN_SINK:-10.8.0.1}"
+      export MATRIX_OPENVPN_PORT="$srvport" FERROX_BENCH_SINK_IP="${MATRIX_OPENVPN_SINK:-10.8.0.3}"
+      if [[ "$id" == openvpn-udp-* ]]; then
+        export MATRIX_OPENVPN_NETWORK=udp
+      else
+        export MATRIX_OPENVPN_NETWORK=tcp
+      fi
     else
-      unset MATRIX_OPENVPN_PORT FERROX_BENCH_SINK_IP
+      unset MATRIX_OPENVPN_PORT FERROX_BENCH_SINK_IP MATRIX_OPENVPN_NETWORK
     fi
     coverport=""
     if [[ "$id" == *reality* || "$id" == shadowtls-* ]]; then
@@ -1682,7 +1785,7 @@ while read -r id traffic connections iterations payload duration_ms; do
     client_args=(--outbound-config "$(cat "$celldir/client.json")")
     # A reference that cannot serve this cell has no co-resident twin, so the memory row prices
     # each client's own charge instead of charging ferrox for the binary its server shares.
-    if matrix_engine_skip_reason "$reference_engine" "$id" server >/dev/null \
+    if matrix_engine_skip_reason "$reference_engine" "$id" server "$server" >/dev/null \
       || { [[ "$id" == slipstream-* ]] && ! matrix_cell_measures_alone "$id" "${cell_engines[@]}"; }; then
       client_args+=(--reference-client-only)
     fi
@@ -1842,8 +1945,22 @@ PY
       server_bin="$(engine_path "$server")"
       matrix_stop_udp_port=""
       matrix_udp_carrier "$id" && matrix_stop_udp_port="$srvport"
+      if [[ "$id" == openvpn-* ]] && ! matrix_openvpn_sink_alias_add; then
+        cells_failed+=("$cell (cannot add the OpenVPN sink alias)")
+        echo "::error::$cell: cannot add ${MATRIX_OPENVPN_SINK:-10.8.0.3}/32 to lo" >&2
+        status=1
+        matrix_stop_server
+        continue
+      fi
       matrix_start_server "$server" "$server_bin" "$server_config" "$celldir"
-      if ! matrix_wait_tcp 127.0.0.1 "$readyport" || ! kill -0 "$server_pid" 2>/dev/null; then
+      if [[ "$id" == openvpn-udp-* ]]; then
+        ready=0
+        matrix_wait_udp 127.0.0.1 "$readyport" || ready=1
+      else
+        ready=0
+        matrix_wait_tcp 127.0.0.1 "$readyport" || ready=1
+      fi
+      if (( ready )) || ! kill -0 "$server_pid" 2>/dev/null; then
         cells_failed+=("$cell (server $server never listened on $readyport)")
         status=1
         {

@@ -133,6 +133,7 @@ pub struct PushedOptions {
     pub inactive_timeout: Option<Duration>,
     pub inactive_minimum_bytes: Option<u64>,
     pub session_timeout: Option<Duration>,
+    pub setenv: Vec<(String, String)>,
     pub errors: Vec<PushedOptionError>,
 }
 
@@ -171,6 +172,7 @@ struct WireOptions {
     inactive_timeout: Option<Duration>,
     inactive_minimum_bytes: Option<u64>,
     session_timeout: Option<Duration>,
+    setenv: Vec<(String, String)>,
 }
 
 const TIMEOUT_ACTION_RESTART: u8 = 1;
@@ -425,6 +427,12 @@ impl PushedOptions {
                         }
                     }
                 }
+                "setenv" => {
+                    let mut fields = value.split_whitespace();
+                    if let (Some(key), Some(value)) = (fields.next(), fields.next()) {
+                        wire.setenv.push((key.to_owned(), value.to_owned()));
+                    }
+                }
                 "session-timeout" => {
                     if !value.is_empty() {
                         wire.session_timeout = Some(seconds(&value));
@@ -487,6 +495,7 @@ fn finalize(
         inactive_timeout: wire.inactive_timeout,
         inactive_minimum_bytes: wire.inactive_minimum_bytes,
         session_timeout: wire.session_timeout,
+        setenv: wire.setenv,
         ..PushedOptions::default()
     };
     if wire.timeout_action == TIMEOUT_ACTION_RESTART {

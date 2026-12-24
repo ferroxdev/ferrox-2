@@ -20,6 +20,7 @@ mod keepalive;
 mod key_method;
 mod pushed;
 mod reliable;
+mod server_handshake;
 mod session;
 
 pub use challenge::{ServerChallenge, ServerChallengeKind, parse_server_pushed_challenge};
@@ -57,6 +58,10 @@ pub use reliable::{
     RELIABLE_FAST_RETRANSMISSION_ACK_THRESHOLD, RELIABLE_INITIAL_RETRANSMISSION_TIMEOUT,
     RELIABLE_MAXIMUM_ACKNOWLEDGMENTS_PER_PACKET, RELIABLE_MAXIMUM_RETRANSMISSION_TIMEOUT,
     RELIABLE_RECEIVE_BUFFER_SIZE, RELIABLE_SEND_BUFFER_SIZE,
+};
+pub use server_handshake::{
+    ServerHandshake, ServerHandshakeConfig, ServerHandshakeError, ServerPushConfig,
+    accept as accept_server_handshake, negotiate_server_cipher,
 };
 pub use session::{KEY_ID_MAX_VALUE, NegotiationState, SessionError, SessionManager, next_key_id};
 
