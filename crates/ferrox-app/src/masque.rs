@@ -3696,10 +3696,8 @@ impl ServerSpec {
                 ok |= crate::proxy::constant_time_eq(secret.as_bytes(), token);
             }
             ok
-        } else if scheme.eq_ignore_ascii_case("basic") {
-            self.authenticates(header)
         } else {
-            false
+            scheme.eq_ignore_ascii_case("basic") && self.authenticates(header)
         }
     }
 

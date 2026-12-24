@@ -3580,7 +3580,7 @@ fn ceiling_rate(flows: &[(u64, f64)]) -> Option<f64> {
             wall = wall.max(elapsed);
         }
     }
-    (moved > 0 && wall > 0.0).then(|| moved as f64 / wall / (1024.0 * 1024.0))
+    (moved > 0 && wall > 0.0).then_some(moved as f64 / wall / (1024.0 * 1024.0))
 }
 
 fn ceiling_flow(

@@ -184,10 +184,8 @@ pub(crate) fn entry_key(path: &Path) -> Option<PathBuf> {
     // NTFS and default APFS directories compare names without case unless the volume opted into case sensitivity.
     let fold = if cfg!(windows) {
         !windows_case_sensitive(&parent)
-    } else if cfg!(target_os = "macos") {
-        macos_case_insensitive(&parent)
     } else {
-        false
+        cfg!(target_os = "macos") && macos_case_insensitive(&parent)
     };
     let name = if fold {
         std::ffi::OsString::from(name.to_string_lossy().to_lowercase())
