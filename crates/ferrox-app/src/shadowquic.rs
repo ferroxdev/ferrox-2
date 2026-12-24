@@ -1,6 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, SocketAddr, TcpListener, ToSocketAddrs, UdpSocket};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -10,14 +11,12 @@ use brutal_core::{BrutalConfigCore, BrutalCore};
 use bytes::{Bytes, BytesMut};
 use ferrox_core::shadowquic as wire;
 use ferrox_core::shadowquic::{Address, SocksAddr};
-use quinn_proto_jls::congestion::{
-    BbrConfig, Controller, ControllerFactory, CubicConfig, NewRenoConfig,
-};
+use quinn_proto_jls::congestion::{Controller, ControllerFactory, CubicConfig, NewRenoConfig};
 use quinn_proto_jls::crypto::HmacKey;
 use quinn_proto_jls::rustls::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
 };
-use quinn_proto_jls::rustls::crypto::ring::default_provider;
+use quinn_proto_jls::rustls::crypto::ring::{cipher_suite, default_provider};
 use quinn_proto_jls::rustls::jls::{JlsClientConfig, JlsServerConfig, JlsUser};
 use quinn_proto_jls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use quinn_proto_jls::rustls::{DigitallySignedStruct, Error as TlsError, SignatureScheme};
@@ -348,10 +347,144 @@ fn parse_quic_versions(node: Option<&Json>) -> Result<Vec<u32>, String> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum CipherPreference {
+    Aes128Gcm,
+    Chacha20Poly1305,
+    Aes256Gcm,
+}
+
+impl CipherPreference {
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "aes128-gcm" | "aes-128-gcm" | "aes128gcm" | "tls-aes-128-gcm-sha256" => {
+                Some(Self::Aes128Gcm)
+            }
+            "chacha20-poly1305" | "chacha20poly1305" | "tls-chacha20-poly1305-sha256" => {
+                Some(Self::Chacha20Poly1305)
+            }
+            "aes256-gcm" | "aes-256-gcm" | "aes256gcm" | "tls-aes-256-gcm-sha384" => {
+                Some(Self::Aes256Gcm)
+            }
+            _ => None,
+        }
+    }
+
+    fn suite(self) -> quinn_proto_jls::rustls::SupportedCipherSuite {
+        match self {
+            Self::Aes128Gcm => cipher_suite::TLS13_AES_128_GCM_SHA256,
+            Self::Chacha20Poly1305 => cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+            Self::Aes256Gcm => cipher_suite::TLS13_AES_256_GCM_SHA384,
+        }
+    }
+}
+
+fn parse_cipher_preference(node: Option<&Json>) -> Vec<CipherPreference> {
+    let Some(node) = node else {
+        return Vec::new();
+    };
+    let values: Vec<&str> = match node {
+        Json::Arr(items) => items.iter().filter_map(Json::as_str).collect(),
+        Json::Str(text) => text
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|part| !part.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    };
+    let explicit_empty = matches!(node, Json::Arr(items) if items.is_empty());
+    let mut out = Vec::new();
+    for value in values {
+        if let Some(preference) = CipherPreference::parse(value)
+            && !out.contains(&preference)
+        {
+            out.push(preference);
+        }
+    }
+    if (explicit_empty || !out.is_empty()) && !out.contains(&CipherPreference::Aes128Gcm) {
+        out.push(CipherPreference::Aes128Gcm);
+    }
+    out
+}
+
+fn duration_field(node: Option<&Json>, default: Duration) -> Duration {
+    let Some(node) = node else {
+        return default;
+    };
+    match node {
+        Json::Num(n) if *n >= 0.0 => Duration::from_millis(*n as u64),
+        Json::Str(text) => {
+            let text = text.trim();
+            if let Some(value) = text.strip_suffix("ms") {
+                return value
+                    .trim()
+                    .parse::<u64>()
+                    .map_or(default, Duration::from_millis);
+            }
+            if let Some(value) = text.strip_suffix('s') {
+                return value
+                    .trim()
+                    .parse::<u64>()
+                    .map_or(default, |v| Duration::from_secs(v));
+            }
+            if let Some(value) = text.strip_suffix('m') {
+                return value
+                    .trim()
+                    .parse::<u64>()
+                    .map_or(default, |v| Duration::from_secs(v.saturating_mul(60)));
+            }
+            text.parse::<u64>().map_or(default, Duration::from_millis)
+        }
+        _ => default,
+    }
+}
+
+fn parse_port_hopping(node: Option<&Json>) -> (bool, Duration, Duration) {
+    let default_interval = Duration::from_millis(120_000);
+    let default_jitter = Duration::from_millis(30_000);
+    let Some(node) = node else {
+        return (false, default_interval, default_jitter);
+    };
+    match node {
+        Json::Bool(enable) => (*enable, default_interval, default_jitter),
+        Json::Obj(_) => (
+            node.get("enable")
+                .or_else(|| node.get("enabled"))
+                .and_then(Json::as_bool)
+                .unwrap_or(false),
+            duration_field(
+                node.get("interval")
+                    .or_else(|| node.get("interval_ms"))
+                    .or_else(|| node.get("intervalMs")),
+                default_interval,
+            ),
+            duration_field(
+                node.get("interval_jitter")
+                    .or_else(|| node.get("interval-jitter"))
+                    .or_else(|| node.get("intervalJitter"))
+                    .or_else(|| node.get("jitter")),
+                default_jitter,
+            ),
+        ),
+        _ => (false, default_interval, default_jitter),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum BbrProfile {
     Conservative,
     Standard,
     Aggressive,
+}
+
+#[derive(Clone, Copy)]
+struct BbrTuning {
+    high_gain: f64,
+    high_cwnd_gain: f64,
+    cwnd_gain: f64,
+    startup_rounds: u64,
+    loss_multiplier: f64,
+    drain_to_target: bool,
+    detect_overshooting: bool,
+    ack_aggregation: bool,
 }
 
 impl BbrProfile {
@@ -360,6 +493,41 @@ impl BbrProfile {
             "conservative" => Self::Conservative,
             "aggressive" => Self::Aggressive,
             _ => Self::Standard,
+        }
+    }
+
+    fn tuning(self) -> BbrTuning {
+        match self {
+            Self::Conservative => BbrTuning {
+                high_gain: 2.25,
+                high_cwnd_gain: 1.75,
+                cwnd_gain: 1.75,
+                startup_rounds: 2,
+                loss_multiplier: 1.0,
+                drain_to_target: true,
+                detect_overshooting: true,
+                ack_aggregation: false,
+            },
+            Self::Standard => BbrTuning {
+                high_gain: 2.89,
+                high_cwnd_gain: 2.0,
+                cwnd_gain: 2.0,
+                startup_rounds: 3,
+                loss_multiplier: 2.0,
+                drain_to_target: false,
+                detect_overshooting: false,
+                ack_aggregation: false,
+            },
+            Self::Aggressive => BbrTuning {
+                high_gain: 3.0,
+                high_cwnd_gain: 2.25,
+                cwnd_gain: 2.5,
+                startup_rounds: 4,
+                loss_multiplier: 2.0,
+                drain_to_target: false,
+                detect_overshooting: false,
+                ack_aggregation: true,
+            },
         }
     }
 }
@@ -385,33 +553,221 @@ impl SwitchState {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BbrMode {
+    Startup,
+    Drain,
+    ProbeDown,
+    ProbeCruise,
+    ProbeRefill,
+    ProbeUp,
+}
+
+#[derive(Clone)]
 struct ProfileBbr {
-    inner: Box<dyn Controller>,
-    profile: BbrProfile,
-    mtu: u16,
+    tuning: BbrTuning,
+    mtu: u64,
+    cwnd: u64,
+    initial: u64,
+    min_cwnd: u64,
+    mode: BbrMode,
+    min_rtt: Duration,
+    max_bandwidth: u64,
+    samples: VecDeque<(Instant, u64)>,
+    inflight: u64,
+    inflight_hi: Option<u64>,
+    inflight_lo: Option<u64>,
+    round_end_packet: u64,
+    max_sent_packet: u64,
+    full_bw: u64,
+    full_bw_rounds: u64,
+    ack_epoch_start: Option<Instant>,
+    ack_epoch_bytes: u64,
+    ack_agg_max: u64,
 }
 
 impl ProfileBbr {
-    fn scale(&self, bytes: u64) -> u64 {
-        match self.profile {
-            BbrProfile::Conservative => (bytes.saturating_mul(3) / 4).max(u64::from(self.mtu) * 4),
-            BbrProfile::Aggressive => bytes.saturating_mul(3) / 2,
-            BbrProfile::Standard => bytes,
+    fn new(profile: BbrProfile, cwnd: u32, initial_mtu: u16, current_mtu: u16) -> Self {
+        let mtu = u64::from(current_mtu.max(1));
+        let initial = if cwnd > 0 {
+            u64::from(cwnd) * u64::from(initial_mtu.max(1))
+        } else {
+            10 * mtu
+        };
+        let initial = initial.max(4 * mtu);
+        Self {
+            tuning: profile.tuning(),
+            mtu,
+            cwnd: initial,
+            initial,
+            min_cwnd: 4 * mtu,
+            mode: BbrMode::Startup,
+            min_rtt: Duration::ZERO,
+            max_bandwidth: 0,
+            samples: VecDeque::new(),
+            inflight: 0,
+            inflight_hi: None,
+            inflight_lo: None,
+            round_end_packet: 0,
+            max_sent_packet: 0,
+            full_bw: 0,
+            full_bw_rounds: 0,
+            ack_epoch_start: None,
+            ack_epoch_bytes: 0,
+            ack_agg_max: 0,
         }
+    }
+
+    fn bdp(&self) -> f64 {
+        self.max_bandwidth as f64 * self.min_rtt.as_secs_f64()
+    }
+
+    fn pacing_gain(&self) -> f64 {
+        match self.mode {
+            BbrMode::Startup => self.tuning.high_gain,
+            BbrMode::Drain => 1.0 / self.tuning.high_gain,
+            BbrMode::ProbeDown => 0.9,
+            BbrMode::ProbeCruise | BbrMode::ProbeRefill => 1.0,
+            BbrMode::ProbeUp => 1.25,
+        }
+    }
+
+    fn update_bandwidth(&mut self, now: Instant, bytes: u64, sent: Instant, app_limited: bool) {
+        if app_limited || self.min_rtt.is_zero() {
+            return;
+        }
+        let elapsed = now.saturating_duration_since(sent);
+        if elapsed.is_zero() {
+            return;
+        }
+        let rate = (bytes as f64 / elapsed.as_secs_f64()) as u64;
+        self.samples.push_back((now, rate));
+        let window = self
+            .min_rtt
+            .saturating_mul(2)
+            .max(Duration::from_millis(10));
+        while self
+            .samples
+            .front()
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) > window)
+        {
+            self.samples.pop_front();
+        }
+        self.max_bandwidth = self
+            .samples
+            .iter()
+            .map(|(_, rate)| *rate)
+            .max()
+            .unwrap_or(0);
+    }
+
+    fn recompute_cwnd(&mut self) {
+        self.min_cwnd = 4 * self.mtu;
+        let bdp = self.bdp();
+        let gain = if self.mode == BbrMode::Startup {
+            self.tuning.high_cwnd_gain
+        } else {
+            self.tuning.cwnd_gain
+        };
+        let mut cwnd = if self.max_bandwidth == 0 || bdp == 0.0 {
+            self.initial
+        } else {
+            (bdp * gain) as u64 + 3 * self.mtu
+        };
+        if self.mode == BbrMode::ProbeUp {
+            cwnd = cwnd.max((bdp * 1.25) as u64 + 3 * self.mtu);
+        }
+        if self.tuning.ack_aggregation {
+            cwnd = cwnd.saturating_add(self.ack_agg_max.min(bdp as u64));
+        }
+        if let Some(hi) = self.inflight_hi {
+            cwnd = cwnd.min(hi.max(self.min_cwnd));
+        }
+        if let Some(lo) = self.inflight_lo {
+            cwnd = cwnd.min(lo.max(self.min_cwnd));
+        }
+        self.cwnd = cwnd.max(self.min_cwnd);
+    }
+
+    fn enter(&mut self, mode: BbrMode) {
+        self.mode = mode;
+        if matches!(mode, BbrMode::ProbeDown | BbrMode::ProbeCruise) {
+            self.inflight_hi = None;
+            self.inflight_lo = None;
+        }
+        if mode == BbrMode::ProbeDown {
+            self.full_bw_rounds = 0;
+        }
+        self.round_end_packet = self.max_sent_packet;
+        self.recompute_cwnd();
+    }
+
+    fn round_start(&mut self) {
+        let grew = self.max_bandwidth > self.full_bw;
+        if grew {
+            self.full_bw = self.max_bandwidth;
+        }
+        match self.mode {
+            BbrMode::Startup => {
+                if grew && self.full_bw > 0 {
+                    self.full_bw_rounds = 0;
+                } else {
+                    self.full_bw_rounds += 1;
+                }
+                if self.full_bw_rounds >= self.tuning.startup_rounds {
+                    self.enter(BbrMode::Drain);
+                    return;
+                }
+            }
+            BbrMode::Drain => {
+                let target = self.bdp();
+                if !self.tuning.drain_to_target
+                    || self.max_bandwidth == 0
+                    || self.inflight as f64 <= target
+                {
+                    self.enter(BbrMode::ProbeDown);
+                    return;
+                }
+            }
+            BbrMode::ProbeDown => {
+                self.enter(BbrMode::ProbeCruise);
+                return;
+            }
+            BbrMode::ProbeCruise => {
+                self.enter(BbrMode::ProbeRefill);
+                return;
+            }
+            BbrMode::ProbeRefill => {
+                if self.inflight as f64 >= self.bdp() || self.max_bandwidth == 0 {
+                    self.enter(BbrMode::ProbeUp);
+                    return;
+                }
+            }
+            BbrMode::ProbeUp => {
+                self.full_bw_rounds += 1;
+                if self.full_bw_rounds >= 2 || self.tuning.detect_overshooting {
+                    self.enter(BbrMode::ProbeDown);
+                    return;
+                }
+            }
+        }
+        self.round_end_packet = self.max_sent_packet;
+        self.recompute_cwnd();
     }
 }
 
 impl Controller for ProfileBbr {
     fn initial_window(&self) -> u64 {
-        self.scale(self.inner.initial_window())
+        self.initial
     }
 
     fn window(&self) -> u64 {
-        self.scale(self.inner.window())
+        self.cwnd
     }
 
-    fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
-        self.inner.on_sent(now, bytes, last_packet_number);
+    fn on_sent(&mut self, _now: Instant, bytes: u64, last_packet_number: u64) {
+        self.inflight = self.inflight.saturating_add(bytes);
+        self.max_sent_packet = self.max_sent_packet.max(last_packet_number);
     }
 
     fn on_ack(
@@ -422,51 +778,114 @@ impl Controller for ProfileBbr {
         app_limited: bool,
         rtt: &RttEstimator,
     ) {
-        self.inner.on_ack(now, sent, bytes, app_limited, rtt);
+        self.inflight = self.inflight.saturating_sub(bytes);
+        let candidate = rtt.min();
+        if !candidate.is_zero() && (self.min_rtt.is_zero() || candidate < self.min_rtt) {
+            self.min_rtt = candidate;
+        }
+        self.update_bandwidth(now, bytes, sent, app_limited);
+        if self.tuning.ack_aggregation {
+            let epoch = self.ack_epoch_start.get_or_insert(now);
+            self.ack_epoch_bytes = self.ack_epoch_bytes.saturating_add(bytes);
+            let expected = (self.max_bandwidth as f64
+                * now.saturating_duration_since(*epoch).as_secs_f64())
+                as u64;
+            if self.ack_epoch_bytes <= expected {
+                self.ack_epoch_start = Some(now);
+                self.ack_epoch_bytes = bytes;
+            } else {
+                self.ack_agg_max = self.ack_agg_max.max(self.ack_epoch_bytes - expected);
+            }
+        }
+        self.recompute_cwnd();
     }
 
     fn on_end_acks(
         &mut self,
-        now: Instant,
+        _now: Instant,
         in_flight: u64,
         app_limited: bool,
         largest_packet_num_acked: Option<u64>,
     ) {
-        self.inner
-            .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
+        self.inflight = in_flight;
+        if let Some(packet) = largest_packet_num_acked
+            && packet > self.round_end_packet
+        {
+            self.round_start();
+        }
+        if app_limited && self.mode == BbrMode::Drain {
+            self.enter(BbrMode::ProbeDown);
+        }
+        self.recompute_cwnd();
     }
 
     fn on_congestion_event(
         &mut self,
-        now: Instant,
-        sent: Instant,
+        _now: Instant,
+        _sent: Instant,
         is_persistent_congestion: bool,
         is_ecn: bool,
         lost_bytes: u64,
     ) {
-        self.inner
-            .on_congestion_event(now, sent, is_persistent_congestion, is_ecn, lost_bytes);
+        let before = self.inflight;
+        self.inflight = self.inflight.saturating_sub(lost_bytes);
+        if is_persistent_congestion {
+            self.inflight_hi = Some(self.min_cwnd);
+            self.inflight_lo = Some(self.min_cwnd);
+            self.mode = BbrMode::Drain;
+            self.recompute_cwnd();
+            return;
+        }
+        if self.mode == BbrMode::Startup {
+            self.mode = BbrMode::Drain;
+        }
+        if is_ecn {
+            let cap = ((self.cwnd as f64 * 0.8) as u64).max(self.min_cwnd);
+            self.inflight_hi = Some(cap);
+            self.inflight_lo = Some(((cap as f64 * 0.85) as u64).max(self.min_cwnd));
+        } else if lost_bytes > 0 && before > 0 {
+            let fraction = lost_bytes as f64 / before as f64;
+            let threshold = 0.02 * self.tuning.loss_multiplier;
+            if fraction >= threshold {
+                let boundary = before.saturating_sub(lost_bytes).max(self.min_cwnd);
+                let reduce =
+                    (self.cwnd as f64 * (1.0 - 0.3 * fraction)).max(self.min_cwnd as f64) as u64;
+                self.inflight_hi = Some(self.inflight_hi.map_or(boundary, |old| old.min(boundary)));
+                self.inflight_lo = Some(self.inflight_lo.map_or(reduce, |old| old.min(reduce)));
+                if self.mode == BbrMode::ProbeUp {
+                    self.mode = BbrMode::ProbeDown;
+                }
+            }
+        }
+        self.recompute_cwnd();
     }
 
     fn on_spurious_congestion_event(&mut self) {
-        self.inner.on_spurious_congestion_event();
+        self.inflight_hi = None;
+        self.inflight_lo = None;
+        if matches!(self.mode, BbrMode::Drain | BbrMode::ProbeDown) {
+            self.mode = BbrMode::ProbeRefill;
+        }
+        self.recompute_cwnd();
     }
 
     fn on_mtu_update(&mut self, new_mtu: u16) {
-        self.mtu = new_mtu;
-        self.inner.on_mtu_update(new_mtu);
+        self.mtu = u64::from(new_mtu.max(1));
+        self.recompute_cwnd();
     }
 
+    #[allow(clippy::field_reassign_with_default)]
     fn metrics(&self) -> quinn_proto_jls::congestion::ControllerMetrics {
-        self.inner.metrics()
+        let mut metrics = quinn_proto_jls::congestion::ControllerMetrics::default();
+        metrics.congestion_window = self.cwnd;
+        metrics.ssthresh = self.inflight_hi;
+        metrics.pacing_rate = Some((self.max_bandwidth as f64 * self.pacing_gain()) as u64 * 8);
+        metrics.bandwidth_estimate = Some(self.max_bandwidth * 8);
+        metrics
     }
 
     fn clone_box(&self) -> Box<dyn Controller> {
-        Box::new(Self {
-            inner: self.inner.clone_box(),
-            profile: self.profile,
-            mtu: self.mtu,
-        })
+        Box::new(self.clone())
     }
 
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
@@ -481,22 +900,13 @@ struct BbrProfileFactory {
 }
 
 impl ControllerFactory for BbrProfileFactory {
-    fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
-        let mut config = BbrConfig::default();
-        if self.cwnd > 0 {
-            let _ = config.initial_window(u64::from(self.cwnd) * u64::from(self.initial_mtu));
-        }
-        let inner = Arc::new(config).build(now, current_mtu);
-        if self.profile == BbrProfile::Standard {
-            inner
-        } else {
-            let wrapped: Box<dyn Controller> = Box::new(ProfileBbr {
-                inner,
-                profile: self.profile,
-                mtu: current_mtu,
-            });
-            wrapped
-        }
+    fn build(self: Arc<Self>, _now: Instant, current_mtu: u16) -> Box<dyn Controller> {
+        Box::new(ProfileBbr::new(
+            self.profile,
+            self.cwnd,
+            self.initial_mtu,
+            current_mtu,
+        ))
     }
 }
 
@@ -530,23 +940,7 @@ fn build_controller(
         }
         MODE_CUBIC => Arc::new(CubicConfig::default()).build(now, mtu),
         MODE_NEWRENO => Arc::new(NewRenoConfig::default()).build(now, mtu),
-        _ => {
-            let mut config = BbrConfig::default();
-            if cwnd > 0 {
-                let _ = config.initial_window(u64::from(cwnd) * u64::from(mtu));
-            }
-            let inner = Arc::new(config).build(now, mtu);
-            if profile == BbrProfile::Standard {
-                inner
-            } else {
-                let wrapped: Box<dyn Controller> = Box::new(ProfileBbr {
-                    inner,
-                    profile,
-                    mtu,
-                });
-                wrapped
-            }
-        }
+        _ => Box::new(ProfileBbr::new(profile, cwnd, mtu, mtu)),
     }
 }
 
@@ -891,11 +1285,18 @@ fn jls_client_config(
     server_name: &str,
     alpn: &[Vec<u8>],
     zero_rtt: bool,
+    cipher_preference: &[CipherPreference],
     transport: Arc<TransportConfig>,
     versions: &[u32],
     max_datagram_frame_size: u64,
 ) -> Result<ClientConfig, String> {
-    let provider = Arc::new(default_provider());
+    let provider = if cipher_preference.is_empty() {
+        Arc::new(default_provider())
+    } else {
+        let mut provider = default_provider();
+        provider.cipher_suites = cipher_preference.iter().map(|p| p.suite()).collect();
+        Arc::new(provider)
+    };
     let mut tls = quinn_proto_jls::rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&quinn_proto_jls::rustls::version::TLS13])
         .map_err(|e| format!("shadowquic client tls: {e}"))?
@@ -920,17 +1321,14 @@ fn jls_client_config(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn jls_server_config(
+fn jls_server_tls(
     users: &[(String, String)],
     server_name: Option<&str>,
     jls_upstream: Option<&str>,
     jls_rate_limit: Option<u64>,
     alpn: &[Vec<u8>],
     zero_rtt: bool,
-    transport: Arc<TransportConfig>,
-    versions: &[u32],
-    max_datagram_frame_size: u64,
-) -> Result<ServerConfig, String> {
+) -> Result<quinn_proto_jls::rustls::ServerConfig, String> {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
         .map_err(|e| format!("shadowquic cert: {e}"))?;
     let cert_der = CertificateDer::from(cert.cert);
@@ -945,6 +1343,21 @@ fn jls_server_config(
     tls.alpn_protocols = alpn.to_vec();
     tls.max_early_data_size = if zero_rtt { u32::MAX } else { 0 };
     tls.send_half_rtt_data = zero_rtt;
+    tls.jls_config = Arc::new(jls_server_jls_config(
+        users,
+        server_name,
+        jls_upstream,
+        jls_rate_limit,
+    ));
+    Ok(tls)
+}
+
+fn jls_server_jls_config(
+    users: &[(String, String)],
+    server_name: Option<&str>,
+    jls_upstream: Option<&str>,
+    jls_rate_limit: Option<u64>,
+) -> JlsServerConfig {
     let mut jls = JlsServerConfig {
         enable: true,
         rate_limit: u64::MAX,
@@ -962,7 +1375,26 @@ fn jls_server_config(
     if let Some(name) = server_name {
         jls = jls.with_server_name(name.to_owned());
     }
-    tls.jls_config = Arc::new(jls);
+    jls
+}
+
+fn server_config_from_tls(
+    tls: &quinn_proto_jls::rustls::ServerConfig,
+    users: &[(String, String)],
+    server_name: Option<&str>,
+    jls_upstream: Option<&str>,
+    jls_rate_limit: Option<u64>,
+    transport: Arc<TransportConfig>,
+    versions: &[u32],
+    max_datagram_frame_size: u64,
+) -> Result<ServerConfig, String> {
+    let mut tls = tls.clone();
+    tls.jls_config = Arc::new(jls_server_jls_config(
+        users,
+        server_name,
+        jls_upstream,
+        jls_rate_limit,
+    ));
     let crypto = shadowquic_crypto::ShadowServerCrypto::from_config(
         Arc::new(tls),
         versions.to_vec(),
@@ -971,6 +1403,38 @@ fn jls_server_config(
     let mut config = ServerConfig::with_crypto(crypto);
     config.transport_config(transport);
     Ok(config)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn jls_server_config(
+    users: &[(String, String)],
+    server_name: Option<&str>,
+    jls_upstream: Option<&str>,
+    jls_rate_limit: Option<u64>,
+    alpn: &[Vec<u8>],
+    zero_rtt: bool,
+    transport: Arc<TransportConfig>,
+    versions: &[u32],
+    max_datagram_frame_size: u64,
+) -> Result<ServerConfig, String> {
+    let tls = jls_server_tls(
+        users,
+        server_name,
+        jls_upstream,
+        jls_rate_limit,
+        alpn,
+        zero_rtt,
+    )?;
+    server_config_from_tls(
+        &tls,
+        users,
+        server_name,
+        jls_upstream,
+        jls_rate_limit,
+        transport,
+        versions,
+        max_datagram_frame_size,
+    )
 }
 
 #[derive(Clone)]
@@ -1001,6 +1465,136 @@ enum Dispatch {
     Server(Arc<ServerCtx>),
 }
 
+#[derive(Default)]
+struct UserStatSlot {
+    tcp_sent: AtomicU64,
+    tcp_recv: AtomicU64,
+    udp_sent: AtomicU64,
+    udp_recv: AtomicU64,
+    tcp_conns: AtomicU64,
+    udp_conns: AtomicU64,
+}
+
+impl UserStatSlot {
+    fn reset_traffic(&self) {
+        for field in [
+            &self.tcp_sent,
+            &self.tcp_recv,
+            &self.udp_sent,
+            &self.udp_recv,
+        ] {
+            field.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn stats(&self, username: &str, conn_num: u32) -> wire::UserStats {
+        wire::UserStats {
+            tcp_sent: self.tcp_sent.load(Ordering::Relaxed),
+            tcp_recv: self.tcp_recv.load(Ordering::Relaxed),
+            udp_sent: self.udp_sent.load(Ordering::Relaxed),
+            udp_recv: self.udp_recv.load(Ordering::Relaxed),
+            tcp_conns: self.tcp_conns.load(Ordering::Relaxed),
+            udp_conns: self.udp_conns.load(Ordering::Relaxed),
+            conn_num,
+            username: username.to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct PersistedUser {
+    username: String,
+    password: String,
+    tcp_sent: u64,
+    tcp_recv: u64,
+    udp_sent: u64,
+    udp_recv: u64,
+}
+
+fn yaml_lookup<'a>(
+    map: &'a serde_yaml_ng::Mapping,
+    names: &[&str],
+) -> Option<&'a serde_yaml_ng::Value> {
+    names
+        .iter()
+        .find_map(|name| map.get(serde_yaml_ng::Value::String((*name).to_owned())))
+}
+
+fn load_user_store(path: &std::path::Path) -> Result<Option<Vec<PersistedUser>>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("shadowquic user store {}: {error}", path.display()))?;
+    let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text)
+        .map_err(|error| format!("shadowquic user store {}: {error}", path.display()))?;
+    let Some(root) = value.as_mapping() else {
+        return Err(format!(
+            "shadowquic user store {}: not a mapping",
+            path.display()
+        ));
+    };
+    let Some(items) = yaml_lookup(root, &["users"]).and_then(serde_yaml_ng::Value::as_sequence)
+    else {
+        return Ok(Some(Vec::new()));
+    };
+    let mut users = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(map) = item.as_mapping() else {
+            continue;
+        };
+        let username = yaml_lookup(map, &["username"])
+            .and_then(serde_yaml_ng::Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if username.is_empty() {
+            continue;
+        }
+        let password = yaml_lookup(map, &["password"])
+            .and_then(serde_yaml_ng::Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let number = |names: &[&str]| {
+            yaml_lookup(map, names)
+                .and_then(serde_yaml_ng::Value::as_u64)
+                .unwrap_or(0)
+        };
+        users.push(PersistedUser {
+            username,
+            password,
+            tcp_sent: number(&["tcp-sent", "tcp_sent", "tcpSent"]),
+            tcp_recv: number(&["tcp-recv", "tcp_recv", "tcpRecv"]),
+            udp_sent: number(&["udp-sent", "udp_sent", "udpSent"]),
+            udp_recv: number(&["udp-recv", "udp_recv", "udpRecv"]),
+        });
+    }
+    Ok(Some(users))
+}
+
+fn save_user_store(path: &std::path::Path, users: &[PersistedUser]) -> Result<(), String> {
+    let mut items = Vec::with_capacity(users.len());
+    for user in users {
+        let mut map = serde_yaml_ng::Mapping::new();
+        map.insert("username".into(), user.username.clone().into());
+        map.insert("password".into(), user.password.clone().into());
+        map.insert("tcp-sent".into(), user.tcp_sent.into());
+        map.insert("tcp-recv".into(), user.tcp_recv.into());
+        map.insert("udp-sent".into(), user.udp_sent.into());
+        map.insert("udp-recv".into(), user.udp_recv.into());
+        items.push(serde_yaml_ng::Value::Mapping(map));
+    }
+    let mut root = serde_yaml_ng::Mapping::new();
+    root.insert("users".into(), serde_yaml_ng::Value::Sequence(items));
+    let text = serde_yaml_ng::to_string(&serde_yaml_ng::Value::Mapping(root))
+        .map_err(|error| format!("shadowquic user store {}: {error}", path.display()))?;
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text)
+        .map_err(|error| format!("shadowquic user store {}: {error}", tmp.display()))?;
+    std::fs::rename(&tmp, path)
+        .map_err(|error| format!("shadowquic user store {}: {error}", path.display()))?;
+    Ok(())
+}
+
 struct ServerCtx {
     freedom: bool,
     plan: Option<Arc<proxy::RoutePlan>>,
@@ -1012,14 +1606,149 @@ struct ServerCtx {
     jls_rate_limit: u64,
     jls_proxy: Option<String>,
     max_datagram_frame_size: usize,
-    auth: Vec<[u8; 64]>,
+    max_datagram_frame_size_u64: u64,
+    half_close: Duration,
+    endpoint: Arc<Mutex<Endpoint>>,
+    tls: quinn_proto_jls::rustls::ServerConfig,
+    transport: Arc<TransportConfig>,
+    versions: Vec<u32>,
+    server_name: Option<String>,
+    jls_upstream: Option<String>,
+    users: Mutex<Vec<(String, String)>>,
+    auth: Mutex<Vec<[u8; 64]>>,
+    connections: Mutex<Vec<std::sync::Weak<ConnShared>>>,
+    stats: Mutex<HashMap<String, Arc<UserStatSlot>>>,
+    user_store: Option<PathBuf>,
+    store_flush_interval: u64,
+}
+
+impl ServerCtx {
+    fn slot_for(&self, username: &str) -> Arc<UserStatSlot> {
+        let mut stats = lock(&self.stats);
+        Arc::clone(
+            stats
+                .entry(username.to_owned())
+                .or_insert_with(|| Arc::new(UserStatSlot::default())),
+        )
+    }
+
+    fn slot_existing(&self, username: &str) -> Option<Arc<UserStatSlot>> {
+        lock(&self.stats).get(username).cloned()
+    }
+
+    fn conn_num(&self, username: &str) -> u32 {
+        let mut conns = lock(&self.connections);
+        conns.retain(|weak| weak.strong_count() > 0);
+        conns
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .filter(|shared| !shared.is_closed() && lock(&shared.user).as_deref() == Some(username))
+            .count() as u32
+    }
+
+    fn user_stats(&self, username: &str) -> wire::UserStats {
+        let conn_num = self.conn_num(username);
+        self.slot_existing(username).map_or_else(
+            || wire::UserStats {
+                conn_num,
+                username: username.to_owned(),
+                ..Default::default()
+            },
+            |slot| slot.stats(username, conn_num),
+        )
+    }
+
+    fn has_user(&self, username: &str) -> bool {
+        lock(&self.users).iter().any(|(user, _)| user == username)
+    }
+
+    fn user_names(&self) -> Vec<String> {
+        lock(&self.users)
+            .iter()
+            .map(|(user, _)| user.clone())
+            .collect()
+    }
+
+    fn close_user_connections(&self, username: &str) {
+        let conns = std::mem::take(&mut *lock(&self.connections));
+        let mut open = Vec::new();
+        for weak in conns {
+            let Some(shared) = weak.upgrade() else {
+                continue;
+            };
+            if shared.is_closed() {
+                continue;
+            }
+            if lock(&shared.user).as_deref() == Some(username) {
+                shared.close_now();
+            } else {
+                open.push(std::sync::Arc::downgrade(&shared));
+            }
+        }
+        lock(&self.connections).extend(open);
+    }
+
+    fn remove_user_state(&self, username: &str) {
+        lock(&self.stats).remove(username);
+        self.close_user_connections(username);
+    }
+
+    fn replace_users(&self, next: Vec<(String, String)>) -> Result<(), String> {
+        let mut users = lock(&self.users);
+        let config = server_config_from_tls(
+            &self.tls,
+            &next,
+            self.server_name.as_deref(),
+            self.jls_upstream.as_deref(),
+            Some(self.jls_rate_limit),
+            Arc::clone(&self.transport),
+            &self.versions,
+            self.max_datagram_frame_size_u64,
+        )?;
+        {
+            let mut endpoint = lock(&self.endpoint);
+            endpoint.set_server_config(Some(Arc::new(config)));
+        }
+        *users = next;
+        *lock(&self.auth) = users
+            .iter()
+            .map(|(username, password)| sunny_auth_hash(username, password))
+            .collect();
+        Ok(())
+    }
+
+    fn persist(&self) {
+        let Some(path) = &self.user_store else {
+            return;
+        };
+        let users = lock(&self.users).clone();
+        let stats = lock(&self.stats);
+        let entries = users
+            .iter()
+            .map(|(username, password)| {
+                let slot = stats.get(username);
+                PersistedUser {
+                    username: username.clone(),
+                    password: password.clone(),
+                    tcp_sent: slot.map_or(0, |s| s.tcp_sent.load(Ordering::Relaxed)),
+                    tcp_recv: slot.map_or(0, |s| s.tcp_recv.load(Ordering::Relaxed)),
+                    udp_sent: slot.map_or(0, |s| s.udp_sent.load(Ordering::Relaxed)),
+                    udp_recv: slot.map_or(0, |s| s.udp_recv.load(Ordering::Relaxed)),
+                }
+            })
+            .collect::<Vec<_>>();
+        drop(stats);
+        if let Err(error) = save_user_store(path, &entries) {
+            eprintln!("shadowquic inbound: {error}");
+        }
+    }
 }
 
 struct ConnShared {
     endpoint: Arc<Mutex<Endpoint>>,
     handle: ConnectionHandle,
     conn: Mutex<QuicConnection>,
-    sock: Arc<UdpSocket>,
+    sock: Mutex<Arc<UdpSocket>>,
     stop: Option<Shared>,
     wait_mutex: Mutex<()>,
     cv: Condvar,
@@ -1033,6 +1762,9 @@ struct ConnShared {
     next_id: AtomicU16,
     switch: Option<Arc<SwitchState>>,
     max_datagram_frame_size: usize,
+    user: Mutex<Option<String>>,
+    slot: OnceLock<Option<Arc<UserStatSlot>>>,
+    owner: Option<Arc<ServerCtx>>,
 }
 
 impl ConnShared {
@@ -1044,12 +1776,13 @@ impl ConnShared {
         stop: Option<Shared>,
         switch: Option<Arc<SwitchState>>,
         max_datagram_frame_size: usize,
+        owner: Option<Arc<ServerCtx>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             endpoint,
             handle,
             conn: Mutex::new(conn),
-            sock,
+            sock: Mutex::new(sock),
             stop,
             wait_mutex: Mutex::new(()),
             cv: Condvar::new(),
@@ -1063,7 +1796,20 @@ impl ConnShared {
             next_id: AtomicU16::new(1),
             switch,
             max_datagram_frame_size,
+            user: Mutex::new(None),
+            slot: OnceLock::new(),
+            owner,
         })
+    }
+
+    fn close_now(&self) {
+        self.with_conn(|conn| {
+            conn.close(Instant::now(), VarInt::from_u32(0), Bytes::new());
+        });
+    }
+
+    fn stat_slot(&self) -> Option<&Arc<UserStatSlot>> {
+        self.slot.get().and_then(Option::as_ref)
     }
 
     fn is_closed(&self) -> bool {
@@ -1072,6 +1818,10 @@ impl ConnShared {
                 .stop
                 .as_ref()
                 .is_some_and(|s| s.load(Ordering::Relaxed))
+    }
+
+    fn socket(&self) -> Arc<UdpSocket> {
+        Arc::clone(&lock(&self.sock))
     }
 
     fn version_mismatch(&self) -> bool {
@@ -1262,13 +2012,14 @@ fn flush_locked(shared: &ConnShared, ep: &mut Endpoint, conn: &mut QuicConnectio
         }
         break;
     }
+    let sock = shared.socket();
     let mut out = Vec::new();
     loop {
         out.clear();
         let Some(tx) = conn.poll_transmit(now, 1, &mut out) else {
             break;
         };
-        send_transmit(&shared.sock, &mut out, &tx);
+        send_transmit(&sock, &mut out, &tx);
     }
     shared.cv.notify_all();
     if delivered {
@@ -1289,6 +2040,13 @@ fn handle_conn_event(
                 shared.closed.store(true, Ordering::Release);
                 conn.close(now, VarInt::from_u32(0), Bytes::new());
                 return false;
+            }
+            if let Some(user) = conn.crypto_session().jls_chosen_user() {
+                *lock(&shared.user) = Some(user.clone());
+                if let Some(owner) = &shared.owner {
+                    let slot = owner.slot_for(&user);
+                    let _ = shared.slot.set(Some(slot));
+                }
             }
             shared.connected.store(true, Ordering::Release);
             false
@@ -1328,11 +2086,15 @@ struct Lane {
     stop: Shared,
     driver: Option<JoinHandle<()>>,
     dispatcher: Option<JoinHandle<()>>,
+    hopper: Option<JoinHandle<()>>,
 }
 
 impl Drop for Lane {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if let Some(hopper) = self.hopper.take() {
+            let _ = hopper.join();
+        }
         if let Some(driver) = self.driver.take() {
             let _ = driver.join();
         }
@@ -1404,6 +2166,7 @@ impl Lane {
             &cfg.server_name,
             &cfg.alpn,
             cfg.zero_rtt,
+            &cfg.cipher_preference,
             transport,
             &cfg.versions,
             cfg.max_datagram_frame_size,
@@ -1435,15 +2198,15 @@ impl Lane {
             None,
             None,
             usize::try_from(cfg.max_datagram_frame_size).unwrap_or(usize::MAX),
+            None,
         );
         let stop = Arc::new(AtomicBool::new(false));
         let driver = {
             let shared = Arc::clone(&shared);
-            let sock = Arc::clone(sock);
             let stop = Arc::clone(&stop);
             thread::Builder::new()
                 .name("ferrox-shadowquic-drive".to_owned())
-                .spawn(move || drive_client(&shared, &sock, &stop))
+                .spawn(move || drive_client(&shared, &stop))
                 .map_err(|error| (format!("shadowquic driver: {error}"), false))?
         };
         let dispatcher = {
@@ -1481,17 +2244,70 @@ impl Lane {
                 .name("ferrox-shadowquic-brutal".to_owned())
                 .spawn(move || negotiate_brutal_client(&shared, &switch, send_bps, receive_bps));
         }
+        let hopper = if cfg.port_hopping {
+            let shared = Arc::clone(&shared);
+            let stop = Arc::clone(&stop);
+            let interval = cfg.port_hopping_interval.max(Duration::from_millis(1));
+            let jitter = cfg.port_hopping_jitter;
+            Some(
+                thread::Builder::new()
+                    .name("ferrox-shadowquic-hop".to_owned())
+                    .spawn(move || port_hopper(&shared, addr, interval, jitter, &stop))
+                    .map_err(|error| (format!("shadowquic hopper: {error}"), false))?,
+            )
+        } else {
+            None
+        };
         Ok(Arc::new(Self {
             shared,
             stop,
             driver: Some(driver),
             dispatcher: Some(dispatcher),
+            hopper,
         }))
     }
 }
 
-fn drive_client(shared: &Arc<ConnShared>, sock: &Arc<UdpSocket>, stop: &Shared) {
-    let _ = sock.set_read_timeout(Some(POLL));
+fn port_hopper(
+    shared: &Arc<ConnShared>,
+    addr: SocketAddr,
+    interval: Duration,
+    jitter: Duration,
+    stop: &Shared,
+) {
+    let mut seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    while !stop.load(Ordering::Acquire) && !shared.is_closed() {
+        seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        let random = z ^ (z >> 31);
+        let extra = if jitter.is_zero() {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(random % (jitter.as_millis() as u64 + 1))
+        };
+        let wait = interval.saturating_add(extra);
+        let started = Instant::now();
+        while started.elapsed() < wait {
+            if stop.load(Ordering::Acquire) || shared.is_closed() {
+                return;
+            }
+            let left = wait.saturating_sub(started.elapsed());
+            thread::sleep(left.min(Duration::from_millis(100)));
+        }
+        if stop.load(Ordering::Acquire) || shared.is_closed() {
+            return;
+        }
+        if let Ok(sock) = quinn_udp_socket(&addr) {
+            *lock(&shared.sock) = Arc::new(sock);
+        }
+    }
+}
+
+fn drive_client(shared: &Arc<ConnShared>, stop: &Shared) {
     let mut buf = vec![0u8; 65535];
     while !stop.load(Ordering::Acquire) && !shared.is_closed() {
         {
@@ -1499,6 +2315,7 @@ fn drive_client(shared: &Arc<ConnShared>, sock: &Arc<UdpSocket>, stop: &Shared) 
             let mut conn = lock(&shared.conn);
             flush_locked(shared, &mut ep, &mut conn);
         }
+        let sock = shared.socket();
         match sock.recv_from(&mut buf) {
             Ok((n, from)) => {
                 let mut data = BytesMut::from(&buf[..n]);
@@ -1541,7 +2358,7 @@ fn feed_event(
             shared.with_conn(|conn| conn.handle_event(ev));
         }
         DatagramEvent::Response(tx) => {
-            send_transmit(&shared.sock, out, &tx);
+            send_transmit(&shared.socket(), out, &tx);
         }
         _ => {
             let _ = server;
@@ -1654,6 +2471,13 @@ fn handle_server_bidi(shared: &Arc<ConnShared>, id: StreamId, ctx: &Arc<ServerCt
     }
     match tag[0] {
         wire::REQ_CONNECT => serve_connect(stream, ctx),
+        wire::REQ_BIND => {
+            let Some(addr) = read_socks_addr(&stream, deadline) else {
+                stream.reset(VarInt::from_u32(1));
+                return;
+            };
+            serve_bind(stream, ctx, addr);
+        }
         wire::REQ_ASSOCIATE_DATAGRAM | wire::REQ_ASSOCIATE_STREAM => {
             let Some(addr) = read_socks_addr(&stream, deadline) else {
                 stream.reset(VarInt::from_u32(1));
@@ -1668,8 +2492,7 @@ fn handle_server_bidi(shared: &Arc<ConnShared>, id: StreamId, ctx: &Arc<ServerCt
                 stream.reset(VarInt::from_u32(1));
                 return;
             }
-            if ctx
-                .auth
+            if lock(&ctx.auth)
                 .iter()
                 .any(|hash| crate::proxy::constant_time_eq(hash, &credential))
             {
@@ -1687,11 +2510,122 @@ fn handle_server_bidi(shared: &Arc<ConnShared>, id: StreamId, ctx: &Arc<ServerCt
     }
 }
 
+fn serve_bind(stream: Arc<ShadowStream>, ctx: &ServerCtx, expected: SocksAddr) {
+    stream.mark_tcp();
+    if !ctx.freedom {
+        stream.reset(VarInt::from_u32(1));
+        return;
+    }
+    let local_ip = stream
+        .conn
+        .socket()
+        .local_addr()
+        .map_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), |addr| {
+            addr.ip()
+        });
+    let bind_ip = if local_ip.is_unspecified() {
+        if expected.address == Address::V6([0; 16]) {
+            IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+        } else {
+            IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+        }
+    } else {
+        local_ip
+    };
+    let Ok(listener) = TcpListener::bind(SocketAddr::new(bind_ip, 0)) else {
+        stream.reset(VarInt::from_u32(1));
+        return;
+    };
+    let Ok(bound) = listener.local_addr() else {
+        stream.reset(VarInt::from_u32(1));
+        return;
+    };
+    let bound_addr = SocksAddr {
+        address: match bound.ip() {
+            IpAddr::V4(ip) => Address::V4(ip.octets()),
+            IpAddr::V6(ip) => Address::V6(ip.octets()),
+        },
+        port: bound.port(),
+    };
+    let mut reply = Vec::new();
+    if bound_addr.encode(&mut reply).is_err() || stream.write_all_shadow(&reply).is_err() {
+        stream.reset(VarInt::from_u32(1));
+        return;
+    }
+    let expected_ip = match &expected.address {
+        Address::V4(octets) if *octets != [0; 4] => Some(IpAddr::from(*octets)),
+        Address::V6(octets) if *octets != [0; 16] => Some(IpAddr::from(*octets)),
+        Address::Domain(name) => String::from_utf8(name.clone())
+            .ok()
+            .and_then(|host| {
+                (host.as_str(), expected.port)
+                    .to_socket_addrs()
+                    .ok()
+                    .and_then(|mut addrs| addrs.next())
+            })
+            .map(|addr| addr.ip()),
+        _ => None,
+    };
+    if listener.set_nonblocking(true).is_err() {
+        stream.reset(VarInt::from_u32(1));
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let accepted = loop {
+        match listener.accept() {
+            Ok((socket, peer)) => {
+                if expected.port != 0 && peer.port() != expected.port {
+                    drop(socket);
+                    continue;
+                }
+                if expected_ip.is_some_and(|ip| peer.ip() != ip) {
+                    drop(socket);
+                    continue;
+                }
+                break Some(socket);
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline || stream.conn.is_closed() {
+                    break None;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break None,
+        }
+    };
+    let Some(socket) = accepted else {
+        stream.reset(VarInt::from_u32(1));
+        return;
+    };
+    let socket = Connection::from(socket);
+    let slot = stream.conn.stat_slot().cloned();
+    if let Some(slot) = &slot {
+        slot.tcp_conns.fetch_add(1, Ordering::Relaxed);
+    }
+    let finish: Option<Box<dyn FnOnce() + Send>> = slot.map(|slot| {
+        Box::new(move || {
+            slot.tcp_conns.fetch_sub(1, Ordering::Relaxed);
+        }) as Box<dyn FnOnce() + Send>
+    });
+    let half_close = if ctx.half_close.is_zero() {
+        Duration::MAX
+    } else {
+        ctx.half_close
+    };
+    crate::proxy::relay_shadow_stream(
+        &socket,
+        ShadowStreamHandle(stream),
+        finish,
+        Some(half_close),
+    );
+}
+
 fn serve_connect(stream: Arc<ShadowStream>, ctx: &ServerCtx) {
     let Some(addr) = read_socks_addr(&stream, Instant::now() + Duration::from_secs(10)) else {
         stream.reset(VarInt::from_u32(1));
         return;
     };
+    stream.mark_tcp();
     if !ctx.freedom {
         stream.reset(VarInt::from_u32(1));
         return;
@@ -1716,7 +2650,26 @@ fn serve_connect(stream: Arc<ShadowStream>, ctx: &ServerCtx) {
         stream.reset(VarInt::from_u32(1));
         return;
     };
-    crate::proxy::relay_shadow_stream(&upstream, ShadowStreamHandle(stream), None);
+    let slot = stream.conn.stat_slot().cloned();
+    if let Some(slot) = &slot {
+        slot.tcp_conns.fetch_add(1, Ordering::Relaxed);
+    }
+    let finish: Option<Box<dyn FnOnce() + Send>> = slot.map(|slot| {
+        Box::new(move || {
+            slot.tcp_conns.fetch_sub(1, Ordering::Relaxed);
+        }) as Box<dyn FnOnce() + Send>
+    });
+    let half_close = if ctx.half_close.is_zero() {
+        Duration::MAX
+    } else {
+        ctx.half_close
+    };
+    crate::proxy::relay_shadow_stream(
+        &upstream,
+        ShadowStreamHandle(stream),
+        finish,
+        Some(half_close),
+    );
 }
 
 struct ShadowStreamHandle(Arc<ShadowStream>);
@@ -1782,6 +2735,10 @@ fn deliver_udp_id(shared: &ConnShared, id: u16, payload: &[u8]) {
             let _ = sink.reply.send_to(frame, source);
         }
         UdpSink::Server { socket, dest } => {
+            if let Some(slot) = shared.stat_slot() {
+                slot.udp_sent
+                    .fetch_add(payload.len() as u64, Ordering::Relaxed);
+            }
             let _ = socket.send_to(payload, dest);
         }
     }
@@ -1828,6 +2785,10 @@ impl AssocSender {
     fn send(&self, addr: &SocksAddr, payload: &[u8]) -> bool {
         let _guard = lock(&self.send_lock);
         self.last.store(now_secs(), Ordering::Relaxed);
+        if let Some(slot) = self.shared.stat_slot() {
+            slot.udp_recv
+                .fetch_add(payload.len() as u64, Ordering::Relaxed);
+        }
         let Some((id, fresh)) = self.id_for(addr) else {
             return false;
         };
@@ -2048,6 +3009,164 @@ fn extension_conn_stats_response(
 }
 
 #[allow(clippy::too_many_lines)]
+fn read_user_string(stream: &ShadowStream, deadline: Instant) -> Result<String, ()> {
+    let mut head = [0u8; 4];
+    read_exact_shadow(stream, &mut head, deadline).map_err(|_| ())?;
+    let len = u32::from_be_bytes(head) as usize;
+    if len > 64 * 1024 {
+        return Err(());
+    }
+    let mut data = vec![0u8; len];
+    read_exact_shadow(stream, &mut data, deadline).map_err(|_| ())?;
+    String::from_utf8(data).map_err(|_| ())
+}
+
+fn write_user_reply(stream: &ShadowStream, reply: &[u8]) {
+    if stream.write_all_shadow(reply).is_ok() {
+        stream.finish();
+    } else {
+        stream.reset(VarInt::from_u32(1));
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn handle_user_extension(
+    shared: &Arc<ConnShared>,
+    stream: &Arc<ShadowStream>,
+    ctx: &ServerCtx,
+    deadline: Instant,
+    opcode: u8,
+) {
+    let arguments = match opcode {
+        wire::USER_ADD => match (
+            read_user_string(stream, deadline),
+            read_user_string(stream, deadline),
+        ) {
+            (Ok(username), Ok(password)) => Some((username, password)),
+            _ => None,
+        },
+        wire::USER_REMOVE | wire::USER_STATS | wire::USER_KILL | wire::USER_CLEAR_STATS => {
+            match read_user_string(stream, deadline) {
+                Ok(username) => Some((username, String::new())),
+                Err(()) => None,
+            }
+        }
+        wire::USER_LIST | wire::USER_ALL_STATS | wire::USER_CLEAR_ALL_STATS => {
+            Some((String::new(), String::new()))
+        }
+        _ => {
+            let mut reply = Vec::new();
+            wire::encode_user_err(wire::EXTENSION_ERR_NOT_AVAILABLE, None, &mut reply);
+            write_user_reply(stream, &reply);
+            return;
+        }
+    };
+    let Some((username, password)) = arguments else {
+        stream.reset(VarInt::from_u32(1));
+        return;
+    };
+    let admin = lock(&shared.user)
+        .as_deref()
+        .is_some_and(|name| name.starts_with("admin"));
+    let mut reply = Vec::new();
+    if !admin {
+        wire::encode_user_err(wire::EXTENSION_ERR_PERMISSION_DENIED, None, &mut reply);
+        write_user_reply(stream, &reply);
+        return;
+    }
+    match opcode {
+        wire::USER_ADD => {
+            let mut users = lock(&ctx.users).clone();
+            if let Some(existing) = users.iter_mut().find(|(name, _)| name == &username) {
+                existing.1 = password;
+            } else {
+                users.push((username, password));
+            }
+            match ctx.replace_users(users) {
+                Ok(()) => {
+                    wire::encode_user_ok_unit(&mut reply);
+                    ctx.persist();
+                }
+                Err(error) => {
+                    wire::encode_user_err(wire::EXTENSION_ERR_OTHER, Some(&error), &mut reply);
+                }
+            }
+        }
+        wire::USER_REMOVE => {
+            if !ctx.has_user(&username) {
+                wire::encode_user_err(wire::EXTENSION_ERR_NOT_FOUND, None, &mut reply);
+            } else {
+                let users = lock(&ctx.users)
+                    .iter()
+                    .filter(|(name, _)| name != &username)
+                    .cloned()
+                    .collect();
+                match ctx.replace_users(users) {
+                    Ok(()) => {
+                        ctx.remove_user_state(&username);
+                        wire::encode_user_ok_unit(&mut reply);
+                        ctx.persist();
+                    }
+                    Err(error) => {
+                        wire::encode_user_err(wire::EXTENSION_ERR_OTHER, Some(&error), &mut reply);
+                    }
+                }
+            }
+        }
+        wire::USER_LIST => {
+            let names = ctx.user_names();
+            wire::encode_user_ok_list(&names, &mut reply);
+        }
+        wire::USER_STATS => {
+            if !ctx.has_user(&username) {
+                wire::encode_user_err(wire::EXTENSION_ERR_NOT_FOUND, None, &mut reply);
+            } else {
+                wire::encode_user_ok_stats(&ctx.user_stats(&username), &mut reply);
+            }
+        }
+        wire::USER_KILL => {
+            if !ctx.has_user(&username) {
+                wire::encode_user_err(wire::EXTENSION_ERR_NOT_FOUND, None, &mut reply);
+            } else {
+                ctx.close_user_connections(&username);
+                wire::encode_user_ok_unit(&mut reply);
+            }
+        }
+        wire::USER_ALL_STATS => {
+            let stats = ctx
+                .user_names()
+                .into_iter()
+                .map(|name| ctx.user_stats(&name))
+                .collect::<Vec<_>>();
+            wire::encode_user_ok_all_stats(&stats, &mut reply);
+        }
+        wire::USER_CLEAR_STATS => {
+            if !ctx.has_user(&username) {
+                wire::encode_user_err(wire::EXTENSION_ERR_NOT_FOUND, None, &mut reply);
+            } else {
+                if let Some(slot) = ctx.slot_existing(&username) {
+                    slot.reset_traffic();
+                }
+                wire::encode_user_ok_unit(&mut reply);
+                ctx.persist();
+            }
+        }
+        wire::USER_CLEAR_ALL_STATS => {
+            let names = ctx.user_names();
+            for name in &names {
+                if let Some(slot) = ctx.slot_existing(name) {
+                    slot.reset_traffic();
+                }
+            }
+            wire::encode_user_ok_unit(&mut reply);
+            ctx.persist();
+        }
+        _ => unreachable!(),
+    }
+    write_user_reply(stream, &reply);
+}
+
+#[allow(clippy::too_many_lines)]
 fn handle_extension(
     shared: &Arc<ConnShared>,
     stream: &Arc<ShadowStream>,
@@ -2141,11 +3260,7 @@ fn handle_extension(
                 stream.reset(VarInt::from_u32(1));
                 return;
             }
-            let _ = stream.write_all_shadow(&[
-                wire::EXTENSION_RESULT_ERR,
-                wire::EXTENSION_ERR_NOT_AVAILABLE,
-            ]);
-            stream.finish();
+            handle_user_extension(shared, stream, ctx, deadline, subcommand[0]);
         }
         _ => {
             let _ = stream.write_all_shadow(&[
@@ -2166,6 +3281,10 @@ fn serve_server_udp(
     if !ctx.freedom {
         control.reset(VarInt::from_u32(1));
         return;
+    }
+    let udp_slot = shared.stat_slot().cloned();
+    if let Some(slot) = &udp_slot {
+        slot.udp_conns.fetch_add(1, Ordering::Relaxed);
     }
     let stop = Arc::new(AtomicBool::new(false));
     let sender = Arc::new(AssocSender::new(
@@ -2238,6 +3357,9 @@ fn serve_server_udp(
     sender.close_streams();
     control.reset(VarInt::from_u32(0));
     control.stop(VarInt::from_u32(0));
+    if let Some(slot) = udp_slot {
+        slot.udp_conns.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 fn register_target(
@@ -2294,14 +3416,26 @@ fn register_target(
     true
 }
 
+const STREAM_GENERIC: u8 = 0;
+const STREAM_TCP: u8 = 1;
+
 struct ShadowStream {
     conn: Arc<ConnShared>,
     id: StreamId,
+    kind: AtomicU8,
 }
 
 impl ShadowStream {
     fn new(conn: Arc<ConnShared>, id: StreamId) -> Self {
-        Self { conn, id }
+        Self {
+            conn,
+            id,
+            kind: AtomicU8::new(STREAM_GENERIC),
+        }
+    }
+
+    fn mark_tcp(&self) {
+        self.kind.store(STREAM_TCP, Ordering::Relaxed);
     }
 
     fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
@@ -2373,7 +3507,14 @@ impl ShadowStream {
             }
         });
         match outcome {
-            Outcome::Read(n) => Ok(Some(n)),
+            Outcome::Read(n) => {
+                if self.kind.load(Ordering::Relaxed) == STREAM_TCP
+                    && let Some(slot) = self.conn.stat_slot()
+                {
+                    slot.tcp_sent.fetch_add(n as u64, Ordering::Relaxed);
+                }
+                Ok(Some(n))
+            }
             Outcome::Eof => Ok(None),
             Outcome::Blocked => Err(io::Error::from(io::ErrorKind::WouldBlock)),
             Outcome::Reset => Err(io::Error::new(
@@ -2398,7 +3539,14 @@ impl ShadowStream {
             }
         });
         match outcome {
-            Outcome::Wrote(n) => Ok(n),
+            Outcome::Wrote(n) => {
+                if self.kind.load(Ordering::Relaxed) == STREAM_TCP
+                    && let Some(slot) = self.conn.stat_slot()
+                {
+                    slot.tcp_recv.fetch_add(n as u64, Ordering::Relaxed);
+                }
+                Ok(n)
+            }
             Outcome::Blocked => Err(WriteOutcome::Blocked),
             Outcome::Closed => Err(WriteOutcome::Closed),
         }
@@ -2524,6 +3672,7 @@ impl Duplicate for ShadowStream {
         Some(Self {
             conn: Arc::clone(&self.conn),
             id: self.id,
+            kind: AtomicU8::new(self.kind.load(Ordering::Relaxed)),
         })
     }
 }
@@ -2571,6 +3720,11 @@ pub(crate) struct ShadowOut {
     receive_bps: u64,
     cwnd: u32,
     bbr_profile: String,
+    half_close: Duration,
+    cipher_preference: Vec<CipherPreference>,
+    port_hopping: bool,
+    port_hopping_interval: Duration,
+    port_hopping_jitter: Duration,
     versions: Vec<u32>,
     max_datagram_frame_size: u64,
     initial_mtu: u16,
@@ -2607,7 +3761,17 @@ impl ShadowOut {
         let Ok(stream) = self.dial_stream(&addr) else {
             return;
         };
-        proxy::relay_shadow_stream(client, ShadowStreamHandle(Arc::new(stream)), None);
+        let half_close = if self.half_close.is_zero() {
+            Duration::MAX
+        } else {
+            self.half_close
+        };
+        proxy::relay_shadow_stream(
+            client,
+            ShadowStreamHandle(Arc::new(stream)),
+            None,
+            Some(half_close),
+        );
     }
 
     fn lane(&self) -> Result<Arc<Lane>, String> {
@@ -3028,6 +4192,21 @@ pub(crate) fn outbound(root: &Json) -> Result<Option<ShadowOut>, String> {
     }
     let versions = parse_quic_versions(field(&["quic_versions", "quicVersions", "quic-versions"]))?;
     let bbr_profile = bbr_profile_of(field(&["bbr_profile", "bbrProfile", "bbr-profile"]));
+    let half_close = duration_field(
+        field(&[
+            "half_close_timeout",
+            "halfCloseTimeout",
+            "half-close-timeout",
+        ]),
+        Duration::from_millis(60_000),
+    );
+    let cipher_preference = parse_cipher_preference(field(&[
+        "cipher_suite_preference",
+        "cipherSuitePreference",
+        "cipher-suite-preference",
+    ]));
+    let (port_hopping, port_hopping_interval, port_hopping_jitter) =
+        parse_port_hopping(field(&["port_hopping", "portHopping", "port-hopping"]));
     let cwnd = field(&["cwnd"])
         .and_then(Json::as_u32)
         .filter(|v| *v > 0)
@@ -3150,6 +4329,11 @@ pub(crate) fn outbound(root: &Json) -> Result<Option<ShadowOut>, String> {
         receive_bps,
         cwnd,
         bbr_profile,
+        half_close,
+        cipher_preference,
+        port_hopping,
+        port_hopping_interval,
+        port_hopping_jitter,
         versions,
         max_datagram_frame_size,
         initial_mtu,
@@ -3206,10 +4390,6 @@ pub(crate) fn serve_inbound(
     {
         users.push((username.to_owned(), password.to_owned()));
     }
-    if users.is_empty() {
-        eprintln!("shadowquic inbound `{label}`: no users configured");
-        return false;
-    }
     let jls = inbound
         .get("jls_upstream")
         .or_else(|| inbound.get("jls-upstream"))
@@ -3257,6 +4437,40 @@ pub(crate) fn serve_inbound(
             .iter()
             .find_map(|name| settings.get(name).or_else(|| inbound.get(name)))
     };
+    let user_store = field(&["user_store", "userStore", "user-store"])
+        .and_then(Json::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(PathBuf::from);
+    let store_flush_interval = field(&[
+        "store_flush_interval",
+        "storeFlushInterval",
+        "store-flush-interval",
+    ])
+    .and_then(Json::as_i64)
+    .and_then(|value| u64::try_from(value).ok())
+    .unwrap_or(60);
+    let mut restored = Vec::new();
+    if let Some(path) = &user_store {
+        match load_user_store(path) {
+            Ok(Some(stored)) => {
+                for entry in stored {
+                    if !users.iter().any(|(user, _)| user == &entry.username) {
+                        users.push((entry.username.clone(), entry.password.clone()));
+                    }
+                    restored.push(entry);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("shadowquic inbound `{label}`: {error}");
+                return false;
+            }
+        }
+    }
+    if users.is_empty() {
+        eprintln!("shadowquic inbound `{label}`: no users configured");
+        return false;
+    }
     let zero_rtt = field(&["zero_rtt", "zeroRtt", "zero-rtt"])
         .and_then(Json::as_bool)
         .unwrap_or(true);
@@ -3332,6 +4546,14 @@ pub(crate) fn serve_inbound(
         };
     let bbr_profile = bbr_profile_of(field(&["bbr_profile", "bbrProfile", "bbr-profile"]));
     let profile = BbrProfile::parse(&bbr_profile);
+    let half_close = duration_field(
+        field(&[
+            "half_close_timeout",
+            "halfCloseTimeout",
+            "half-close-timeout",
+        ]),
+        Duration::from_millis(60_000),
+    );
     let cwnd = field(&["cwnd"])
         .and_then(Json::as_u32)
         .filter(|v| *v > 0)
@@ -3450,14 +4672,27 @@ pub(crate) fn serve_inbound(
         profile,
         Some(SwitchSetup::Server(Arc::clone(&switch))),
     );
-    let config = match jls_server_config(
+    let tls = match jls_server_tls(
         &users,
         server_name.as_deref(),
         jls_addr.as_deref(),
         jls_rate_limit,
         &alpn,
         zero_rtt,
-        transport,
+    ) {
+        Ok(tls) => tls,
+        Err(error) => {
+            eprintln!("shadowquic inbound `{label}`: {error}");
+            return false;
+        }
+    };
+    let config = match server_config_from_tls(
+        &tls,
+        &users,
+        server_name.as_deref(),
+        jls_addr.as_deref(),
+        jls_rate_limit,
+        Arc::clone(&transport),
         &versions,
         max_datagram_frame_size,
     ) {
@@ -3468,7 +4703,7 @@ pub(crate) fn serve_inbound(
         }
     };
     let mut endpoint_config = EndpointConfig::new(reset_key());
-    endpoint_config.supported_versions(versions);
+    endpoint_config.supported_versions(versions.clone());
     let endpoint_config = Arc::new(endpoint_config);
     let endpoint = Endpoint::new(endpoint_config, Some(Arc::new(config)), false);
     let sock = match UdpSocket::bind(sockaddr) {
@@ -3489,6 +4724,15 @@ pub(crate) fn serve_inbound(
         .iter()
         .map(|(username, password)| sunny_auth_hash(username, password))
         .collect();
+    let mut stat_slots = HashMap::<String, Arc<UserStatSlot>>::new();
+    for entry in restored {
+        let slot = Arc::new(UserStatSlot::default());
+        slot.tcp_sent.store(entry.tcp_sent, Ordering::Relaxed);
+        slot.tcp_recv.store(entry.tcp_recv, Ordering::Relaxed);
+        slot.udp_sent.store(entry.udp_sent, Ordering::Relaxed);
+        slot.udp_recv.store(entry.udp_recv, Ordering::Relaxed);
+        stat_slots.insert(entry.username, slot);
+    }
     let ctx = Arc::new(ServerCtx {
         freedom,
         plan,
@@ -3500,12 +4744,51 @@ pub(crate) fn serve_inbound(
         jls_rate_limit: jls_rate_limit.unwrap_or(u64::MAX),
         jls_proxy,
         max_datagram_frame_size: usize::try_from(max_datagram_frame_size).unwrap_or(usize::MAX),
-        auth,
+        max_datagram_frame_size_u64: max_datagram_frame_size,
+        half_close,
+        endpoint: Arc::clone(&endpoint),
+        tls,
+        transport,
+        versions,
+        server_name,
+        jls_upstream: jls_addr.clone(),
+        users: Mutex::new(users),
+        auth: Mutex::new(auth),
+        connections: Mutex::new(Vec::new()),
+        stats: Mutex::new(stat_slots),
+        user_store,
+        store_flush_interval,
     });
     let spawned = thread::Builder::new()
         .name("ferrox-shadowquic-in".to_owned())
         .spawn(move || {
+            let flush_stop = Arc::new(AtomicBool::new(false));
+            if ctx.user_store.is_some() && ctx.store_flush_interval > 0 {
+                let flush_ctx = Arc::clone(&ctx);
+                let flush_stop = Arc::clone(&flush_stop);
+                let _ = thread::Builder::new()
+                    .name("ferrox-shadowquic-store".to_owned())
+                    .spawn(move || {
+                        let interval = Duration::from_secs(flush_ctx.store_flush_interval);
+                        while !flush_stop.load(Ordering::Acquire) {
+                            let started = Instant::now();
+                            while started.elapsed() < interval {
+                                if flush_stop.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                let left = interval.saturating_sub(started.elapsed());
+                                thread::sleep(left.min(Duration::from_millis(100)));
+                            }
+                            if flush_stop.load(Ordering::Acquire) {
+                                return;
+                            }
+                            flush_ctx.persist();
+                        }
+                    });
+            }
             run_server(&endpoint, &sock, &ctx, signal.as_ref(), jls_addr.as_deref());
+            flush_stop.store(true, Ordering::Release);
+            ctx.persist();
             drop(sock);
             if let Some(stop) = stop {
                 stop.mark_closed();
@@ -3622,7 +4905,9 @@ fn run_server(
                                     None,
                                     ctx.switch.take_last(),
                                     ctx.max_datagram_frame_size,
+                                    Some(Arc::clone(ctx)),
                                 );
+                                lock(&ctx.connections).push(Arc::downgrade(&shared));
                                 start_server_dispatch(Arc::clone(&shared), ctx, stop);
                                 conns.insert(handle, Arc::clone(&shared));
                                 {
@@ -3862,6 +5147,7 @@ mod tests {
                 "localhost",
                 &[b"h3".to_vec()],
                 true,
+                &[],
                 transport,
                 &[QUIC_VERSION_1],
                 65_527,

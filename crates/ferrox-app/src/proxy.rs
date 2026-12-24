@@ -19585,6 +19585,7 @@ pub(crate) fn relay_shadow_stream<S>(
     client: &Connection,
     stream: S,
     finish: Option<Box<dyn FnOnce() + Send>>,
+    half_close: Option<Duration>,
 ) where
     S: Read + LaneWrite + Duplicate + HalfShut + Send + 'static,
 {
@@ -19599,7 +19600,12 @@ pub(crate) fn relay_shadow_stream<S>(
     let _ = client.set_write_timeout(stall);
     let _ = upstream.set_write_timeout(stall);
     let close: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
-    let flow = relay_lanes_handoff(Half::socket(upstream), Half::socket(stream), &close);
+    let flow = relay_lanes_handoff_grace(
+        Half::socket(upstream),
+        Half::socket(stream),
+        &close,
+        half_close,
+    );
     flow.then(move || {
         if let Some(finish) = finish {
             finish();
@@ -19626,7 +19632,19 @@ fn relay_lanes_handoff<
     b: Half<B>,
     close: &Arc<dyn Fn() + Send + Sync>,
 ) -> Arc<RelayFinish> {
-    relay_lanes_on(a, b, close, lane_pool::submit)
+    relay_lanes_handoff_grace(a, b, close, None)
+}
+
+fn relay_lanes_handoff_grace<
+    A: Read + LaneWrite + Send + 'static + HalfShut,
+    B: Read + LaneWrite + Send + 'static + HalfShut,
+>(
+    a: Half<A>,
+    b: Half<B>,
+    close: &Arc<dyn Fn() + Send + Sync>,
+    grace: Option<Duration>,
+) -> Arc<RelayFinish> {
+    relay_lanes_on_grace(a, b, close, grace, lane_pool::submit)
 }
 
 /// A handoff whose two legs run on `submit`'s pool: SSH seats both legs of every flow at once, so its
@@ -19640,9 +19658,23 @@ fn relay_lanes_on<
     close: &Arc<dyn Fn() + Send + Sync>,
     submit: fn(lane_pool::Step, lane_pool::Complete),
 ) -> Arc<RelayFinish> {
+    relay_lanes_on_grace(a, b, close, None, submit)
+}
+
+fn relay_lanes_on_grace<
+    A: Read + LaneWrite + Send + 'static + HalfShut,
+    B: Read + LaneWrite + Send + 'static + HalfShut,
+>(
+    a: Half<A>,
+    b: Half<B>,
+    close: &Arc<dyn Fn() + Send + Sync>,
+    grace: Option<Duration>,
+    submit: fn(lane_pool::Step, lane_pool::Complete),
+) -> Arc<RelayFinish> {
     let a = Arc::new(a);
     let b = Arc::new(b);
     let flow = RelayFinish::new(false, Arc::clone(close), None);
+    flow.set_ended_limit(grace);
     let (up_a, up_b, up_flow) = (Arc::clone(&a), Arc::clone(&b), Arc::clone(&flow));
     let mut forward = RelayBuf::new();
     let mut forward_at = Forward::new();
@@ -49194,6 +49226,7 @@ pub(crate) struct RelayFinish {
     progress_at: Mutex<Option<std::time::Instant>>,
     started_at: std::time::Instant,
     idle_limit: Mutex<Option<Duration>>,
+    ended_limit: Mutex<Option<Duration>>,
     /// Lanes parked on the peer's read, so ending this flow hands its sibling back at once.
     parked: Mutex<Vec<std::sync::Weak<lane_pool::ReadySlot>>>,
     closed: AtomicBool,
@@ -49218,6 +49251,7 @@ impl RelayFinish {
             progress_at: Mutex::new(None),
             started_at: std::time::Instant::now(),
             idle_limit: Mutex::new(None),
+            ended_limit: Mutex::new(None),
             parked: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
             close_first,
@@ -49308,8 +49342,20 @@ impl RelayFinish {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = idle;
     }
 
+    pub(crate) fn set_ended_limit(&self, limit: Option<Duration>) {
+        *self
+            .ended_limit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = limit;
+    }
+
     /// True once the sibling ended and `idle` has run since: a lane waits for the last reply that follows its sibling's end, then hands its thread back.
     pub(crate) fn ended_and_idle(&self, idle: Duration) -> bool {
+        let idle = (*self
+            .ended_limit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+        .unwrap_or(idle);
         if let Some(limit) = *self
             .idle_limit
             .lock()

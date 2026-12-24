@@ -16,6 +16,18 @@ pub const EXTENSION_BRUTAL: u64 = 0x6d69_686f_6d6f_0001;
 pub const EXTENSION_RESULT_OK: u8 = 0x00;
 pub const EXTENSION_RESULT_ERR: u8 = 0x01;
 pub const EXTENSION_ERR_NOT_AVAILABLE: u8 = 0x00;
+pub const EXTENSION_ERR_PERMISSION_DENIED: u8 = 0x01;
+pub const EXTENSION_ERR_NOT_FOUND: u8 = 0x02;
+pub const EXTENSION_ERR_OTHER: u8 = 0xff;
+
+pub const USER_ADD: u8 = 0x00;
+pub const USER_REMOVE: u8 = 0x01;
+pub const USER_LIST: u8 = 0x02;
+pub const USER_STATS: u8 = 0x03;
+pub const USER_KILL: u8 = 0x04;
+pub const USER_ALL_STATS: u8 = 0x05;
+pub const USER_CLEAR_STATS: u8 = 0x06;
+pub const USER_CLEAR_ALL_STATS: u8 = 0x07;
 
 pub const BRUTAL_NEGOTIATION_VERSION: u8 = 1;
 pub const BRUTAL_NEGOTIATION_RX_AUTO: u8 = 1 << 0;
@@ -257,6 +269,70 @@ pub fn stream_header(id: u16, len: u16) -> [u8; 4] {
 #[must_use]
 pub fn datagram_header(id: u16) -> [u8; 2] {
     id.to_be_bytes()
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserStats {
+    pub tcp_sent: u64,
+    pub tcp_recv: u64,
+    pub udp_sent: u64,
+    pub udp_recv: u64,
+    pub tcp_conns: u64,
+    pub udp_conns: u64,
+    pub conn_num: u32,
+    pub username: String,
+}
+
+impl UserStats {
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&(56u32 + self.username.len() as u32).to_be_bytes());
+        out.extend_from_slice(&self.tcp_sent.to_be_bytes());
+        out.extend_from_slice(&self.tcp_recv.to_be_bytes());
+        out.extend_from_slice(&self.udp_sent.to_be_bytes());
+        out.extend_from_slice(&self.udp_recv.to_be_bytes());
+        out.extend_from_slice(&self.tcp_conns.to_be_bytes());
+        out.extend_from_slice(&self.udp_conns.to_be_bytes());
+        out.extend_from_slice(&self.conn_num.to_be_bytes());
+        encode_string(&self.username, out);
+    }
+}
+
+pub fn encode_string(text: &str, out: &mut Vec<u8>) {
+    out.extend_from_slice(&(text.len() as u32).to_be_bytes());
+    out.extend_from_slice(text.as_bytes());
+}
+
+pub fn encode_user_ok_unit(out: &mut Vec<u8>) {
+    out.push(EXTENSION_RESULT_OK);
+}
+
+pub fn encode_user_ok_list(names: &[String], out: &mut Vec<u8>) {
+    out.push(EXTENSION_RESULT_OK);
+    out.extend_from_slice(&(names.len() as u32).to_be_bytes());
+    for name in names {
+        encode_string(name, out);
+    }
+}
+
+pub fn encode_user_ok_stats(stats: &UserStats, out: &mut Vec<u8>) {
+    out.push(EXTENSION_RESULT_OK);
+    stats.encode(out);
+}
+
+pub fn encode_user_ok_all_stats(stats: &[UserStats], out: &mut Vec<u8>) {
+    out.push(EXTENSION_RESULT_OK);
+    out.extend_from_slice(&(stats.len() as u32).to_be_bytes());
+    for item in stats {
+        item.encode(out);
+    }
+}
+
+pub fn encode_user_err(kind: u8, message: Option<&str>, out: &mut Vec<u8>) {
+    out.push(EXTENSION_RESULT_ERR);
+    out.push(kind);
+    if let Some(message) = message {
+        encode_string(message, out);
+    }
 }
 
 #[cfg(test)]
