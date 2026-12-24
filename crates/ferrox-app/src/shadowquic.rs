@@ -419,11 +419,17 @@ fn duration_field(node: Option<&Json>, default: Duration) -> Duration {
                     .parse::<u64>()
                     .map_or(default, Duration::from_millis);
             }
+            if let Some(value) = text.strip_suffix("min") {
+                return value
+                    .trim()
+                    .parse::<u64>()
+                    .map_or(default, |v| Duration::from_secs(v.saturating_mul(60)));
+            }
             if let Some(value) = text.strip_suffix('s') {
                 return value
                     .trim()
                     .parse::<u64>()
-                    .map_or(default, |v| Duration::from_secs(v));
+                    .map_or(default, Duration::from_secs);
             }
             if let Some(value) = text.strip_suffix('m') {
                 return value
@@ -438,8 +444,8 @@ fn duration_field(node: Option<&Json>, default: Duration) -> Duration {
 }
 
 fn parse_port_hopping(node: Option<&Json>) -> (bool, Duration, Duration) {
-    let default_interval = Duration::from_millis(120_000);
-    let default_jitter = Duration::from_millis(30_000);
+    let default_interval = Duration::from_secs(120);
+    let default_jitter = Duration::from_secs(30);
     let Some(node) = node else {
         return (false, default_interval, default_jitter);
     };
@@ -586,6 +592,7 @@ struct ProfileBbr {
     ack_agg_max: u64,
 }
 
+#[allow(clippy::cast_precision_loss)]
 impl ProfileBbr {
     fn new(profile: BbrProfile, cwnd: u32, initial_mtu: u16, current_mtu: u16) -> Self {
         let mtu = u64::from(current_mtu.max(1));
@@ -756,6 +763,7 @@ impl ProfileBbr {
     }
 }
 
+#[allow(clippy::cast_precision_loss)]
 impl Controller for ProfileBbr {
     fn initial_window(&self) -> u64 {
         self.initial
@@ -1378,6 +1386,7 @@ fn jls_server_jls_config(
     jls
 }
 
+#[allow(clippy::too_many_arguments)]
 fn server_config_from_tls(
     tls: &quinn_proto_jls::rustls::ServerConfig,
     users: &[(String, String)],
@@ -1588,6 +1597,7 @@ struct ServerCtx {
     stats: Mutex<HashMap<String, Arc<UserStatSlot>>>,
     user_store: Option<PathBuf>,
     store_flush_interval: u64,
+    store_lock: Mutex<()>,
 }
 
 impl ServerCtx {
@@ -1689,6 +1699,7 @@ impl ServerCtx {
         let Some(path) = &self.user_store else {
             return;
         };
+        let _guard = lock(&self.store_lock);
         let users = lock(&self.users).clone();
         let stats = lock(&self.stats);
         let entries = users
@@ -1736,6 +1747,7 @@ struct ConnShared {
 }
 
 impl ConnShared {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         endpoint: Arc<Mutex<Endpoint>>,
         handle: ConnectionHandle,
@@ -2444,7 +2456,7 @@ fn handle_server_bidi(shared: &Arc<ConnShared>, id: StreamId, ctx: &Arc<ServerCt
                 stream.reset(VarInt::from_u32(1));
                 return;
             };
-            serve_bind(stream, ctx, addr);
+            serve_bind(stream, ctx, &addr);
         }
         wire::REQ_ASSOCIATE_DATAGRAM | wire::REQ_ASSOCIATE_STREAM => {
             let Some(addr) = read_socks_addr(&stream, deadline) else {
@@ -2478,7 +2490,8 @@ fn handle_server_bidi(shared: &Arc<ConnShared>, id: StreamId, ctx: &Arc<ServerCt
     }
 }
 
-fn serve_bind(stream: Arc<ShadowStream>, ctx: &ServerCtx, expected: SocksAddr) {
+#[allow(clippy::too_many_lines)]
+fn serve_bind(stream: Arc<ShadowStream>, ctx: &ServerCtx, expected: &SocksAddr) {
     stream.mark_tcp();
     if !ctx.freedom {
         stream.reset(VarInt::from_u32(1));
@@ -2704,7 +2717,7 @@ fn deliver_udp_id(shared: &ConnShared, id: u16, payload: &[u8]) {
         }
         UdpSink::Server { socket, dest } => {
             if let Some(slot) = shared.stat_slot() {
-                slot.udp_sent
+                slot.udp_recv
                     .fetch_add(payload.len() as u64, Ordering::Relaxed);
             }
             let _ = socket.send_to(payload, dest);
@@ -2754,7 +2767,7 @@ impl AssocSender {
         let _guard = lock(&self.send_lock);
         self.last.store(now_secs(), Ordering::Relaxed);
         if let Some(slot) = self.shared.stat_slot() {
-            slot.udp_recv
+            slot.udp_sent
                 .fetch_add(payload.len() as u64, Ordering::Relaxed);
         }
         let Some((id, fresh)) = self.id_for(addr) else {
@@ -3061,9 +3074,7 @@ fn handle_user_extension(
             }
         }
         wire::USER_REMOVE => {
-            if !ctx.has_user(&username) {
-                wire::encode_user_err(wire::EXTENSION_ERR_NOT_FOUND, None, &mut reply);
-            } else {
+            if ctx.has_user(&username) {
                 let users = lock(&ctx.users)
                     .iter()
                     .filter(|(name, _)| name != &username)
@@ -3079,6 +3090,8 @@ fn handle_user_extension(
                         wire::encode_user_err(wire::EXTENSION_ERR_OTHER, Some(&error), &mut reply);
                     }
                 }
+            } else {
+                wire::encode_user_err(wire::EXTENSION_ERR_NOT_FOUND, None, &mut reply);
             }
         }
         wire::USER_LIST => {
@@ -3086,18 +3099,18 @@ fn handle_user_extension(
             wire::encode_user_ok_list(&names, &mut reply);
         }
         wire::USER_STATS => {
-            if !ctx.has_user(&username) {
-                wire::encode_user_err(wire::EXTENSION_ERR_NOT_FOUND, None, &mut reply);
-            } else {
+            if ctx.has_user(&username) {
                 wire::encode_user_ok_stats(&ctx.user_stats(&username), &mut reply);
+            } else {
+                wire::encode_user_err(wire::EXTENSION_ERR_NOT_FOUND, None, &mut reply);
             }
         }
         wire::USER_KILL => {
-            if !ctx.has_user(&username) {
-                wire::encode_user_err(wire::EXTENSION_ERR_NOT_FOUND, None, &mut reply);
-            } else {
+            if ctx.has_user(&username) {
                 ctx.close_user_connections(&username);
                 wire::encode_user_ok_unit(&mut reply);
+            } else {
+                wire::encode_user_err(wire::EXTENSION_ERR_NOT_FOUND, None, &mut reply);
             }
         }
         wire::USER_ALL_STATS => {
@@ -3109,14 +3122,14 @@ fn handle_user_extension(
             wire::encode_user_ok_all_stats(&stats, &mut reply);
         }
         wire::USER_CLEAR_STATS => {
-            if !ctx.has_user(&username) {
-                wire::encode_user_err(wire::EXTENSION_ERR_NOT_FOUND, None, &mut reply);
-            } else {
+            if ctx.has_user(&username) {
                 if let Some(slot) = ctx.slot_existing(&username) {
                     slot.reset_traffic();
                 }
                 wire::encode_user_ok_unit(&mut reply);
                 ctx.persist();
+            } else {
+                wire::encode_user_err(wire::EXTENSION_ERR_NOT_FOUND, None, &mut reply);
             }
         }
         wire::USER_CLEAR_ALL_STATS => {
@@ -3479,7 +3492,7 @@ impl ShadowStream {
                 if self.kind.load(Ordering::Relaxed) == STREAM_TCP
                     && let Some(slot) = self.conn.stat_slot()
                 {
-                    slot.tcp_sent.fetch_add(n as u64, Ordering::Relaxed);
+                    slot.tcp_recv.fetch_add(n as u64, Ordering::Relaxed);
                 }
                 Ok(Some(n))
             }
@@ -3511,7 +3524,7 @@ impl ShadowStream {
                 if self.kind.load(Ordering::Relaxed) == STREAM_TCP
                     && let Some(slot) = self.conn.stat_slot()
                 {
-                    slot.tcp_recv.fetch_add(n as u64, Ordering::Relaxed);
+                    slot.tcp_sent.fetch_add(n as u64, Ordering::Relaxed);
                 }
                 Ok(n)
             }
@@ -4726,6 +4739,7 @@ pub(crate) fn serve_inbound(
         stats: Mutex::new(stat_slots),
         user_store,
         store_flush_interval,
+        store_lock: Mutex::new(()),
     });
     let spawned = thread::Builder::new()
         .name("ferrox-shadowquic-in".to_owned())
