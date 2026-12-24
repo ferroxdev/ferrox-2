@@ -520,12 +520,27 @@ impl WireGuardOut {
         }
         let socket = bind_socket_at(&config, bind_port.unwrap_or(0), inbound.is_some())?;
         let transport = match relay {
-            Some(relay) => Transport::Tailscale(TailscaleTransport {
-                socket,
-                relay,
-                active: Arc::new(AtomicUsize::new(0)),
-                pace: RefCell::new(TailscalePacer::new()),
-            }),
+            Some(relay) => {
+                let sender_socket = socket.try_clone().map_err(|error| {
+                    format!("cannot clone wireguard's tailscale socket: {error}")
+                })?;
+                let sender_relay = relay.sender_handle();
+                let active = Arc::new(AtomicUsize::new(0));
+                let sender_active = Arc::clone(&active);
+                let (jobs, queue) = mpsc::channel();
+                std::thread::Builder::new()
+                    .name("ferrox-wg-tailscale-send".to_owned())
+                    .spawn(move || {
+                        tailscale_sender(queue, sender_socket, sender_relay, sender_active)
+                    })
+                    .map_err(|error| format!("cannot start the tailscale sender: {error}"))?;
+                Transport::Tailscale(TailscaleTransport {
+                    socket,
+                    relay,
+                    active,
+                    jobs,
+                })
+            }
             None => Transport::Socket(socket),
         };
         Ok(Self::serve(
@@ -2110,11 +2125,11 @@ enum Transport {
     Lane(Lane),
 }
 
-const TAILSCALE_SEND_RATE: u64 = 300 * 1024 * 1024;
+const TAILSCALE_SEND_RATE: u64 = 240 * 1024 * 1024;
 const TAILSCALE_SHARED_SEND_RATE: u64 = 110 * 1024 * 1024;
 const TAILSCALE_SEND_BURST: usize = 32 * 1024;
 const TAILSCALE_CLIENT_WINDOWS: wg_stack::ClientWindows = wg_stack::ClientWindows {
-    send: 256 * 1024,
+    send: 512 * 1024,
     shared_send: 512 * 1024,
     recv: 512 * 1024,
 };
@@ -2143,7 +2158,7 @@ impl TailscalePacer {
             TAILSCALE_SEND_RATE
         } as f64;
         let bytes = bytes as f64;
-        let cap = (TAILSCALE_SEND_BURST as f64).max(bytes);
+        let cap = (TAILSCALE_SEND_BURST as f64 * 2.0).max(bytes);
         let now = Instant::now();
         let earned = now.saturating_duration_since(self.last).as_secs_f64() * rate;
         self.tokens = (self.tokens + earned).min(cap);
@@ -2160,67 +2175,65 @@ impl TailscalePacer {
     }
 }
 
+struct SendJob {
+    endpoint: SocketAddr,
+    ipv6: bool,
+    packets: Vec<Vec<u8>>,
+}
+
 struct TailscaleTransport {
     socket: UdpSocket,
     relay: RelayLane,
     active: Arc<AtomicUsize>,
-    pace: RefCell<TailscalePacer>,
+    jobs: Sender<SendJob>,
 }
 
-impl TailscaleTransport {
-    fn send_chunk(&self, endpoint: SocketAddr, packets: &[Vec<u8>], ipv6: bool) {
-        if self.relay.is_virtual(endpoint) {
-            if !self.relay.send_batch(endpoint, packets) {
-                for packet in packets {
-                    if !self.relay.send(endpoint, packet) {
-                        let _ = self.relay.uplink.try_send((endpoint, packet.clone()));
+fn tailscale_sender(
+    jobs: Receiver<SendJob>,
+    socket: UdpSocket,
+    relay: RelaySender,
+    active: Arc<AtomicUsize>,
+) {
+    let mut pace = TailscalePacer::new();
+    while let Ok(job) = jobs.recv() {
+        let uploaders = active.load(Ordering::Relaxed);
+        let mut start = 0;
+        while start < job.packets.len() {
+            let mut end = start;
+            let mut bytes = 0usize;
+            while end < job.packets.len() {
+                let len = job.packets[end].len();
+                if end > start && bytes.saturating_add(len) > TAILSCALE_SEND_BURST {
+                    break;
+                }
+                bytes = bytes.saturating_add(len);
+                end += 1;
+            }
+            pace.account(bytes, uploaders);
+            if relay.is_virtual(job.endpoint) {
+                if !relay.send_batch(job.endpoint, &job.packets[start..end]) {
+                    for packet in &job.packets[start..end] {
+                        if !relay.send(job.endpoint, packet) {
+                            let _ = relay.uplink.try_send((job.endpoint, packet.clone()));
+                        }
                     }
                 }
+            } else {
+                send_batch(&socket, job.ipv6, job.endpoint, &job.packets[start..end]);
             }
-        } else {
-            send_batch(&self.socket, ipv6, endpoint, packets);
+            start = end;
         }
     }
 }
 
-pub(crate) struct RelayLane {
+#[derive(Clone)]
+struct RelaySender {
     uplink: SyncSender<(SocketAddr, Vec<u8>)>,
-    downlink: Receiver<(SocketAddr, Vec<u8>)>,
     endpoints: Arc<RwLock<HashSet<SocketAddr>>>,
     client: Option<Arc<PeerRelayClient>>,
-    #[cfg(target_os = "linux")]
-    recycle: Option<Sender<Vec<u8>>>,
 }
 
-impl RelayLane {
-    pub(crate) fn new(
-        uplink: SyncSender<(SocketAddr, Vec<u8>)>,
-        downlink: Receiver<(SocketAddr, Vec<u8>)>,
-        endpoints: HashSet<SocketAddr>,
-        client: Option<Arc<PeerRelayClient>>,
-        recycle: Option<Sender<Vec<u8>>>,
-    ) -> Self {
-        #[cfg(not(target_os = "linux"))]
-        let _ = recycle;
-        Self {
-            uplink,
-            downlink,
-            endpoints: Arc::new(RwLock::new(endpoints)),
-            client,
-            #[cfg(target_os = "linux")]
-            recycle,
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn recycle(&self) -> Option<&Sender<Vec<u8>>> {
-        self.recycle.as_ref()
-    }
-
-    pub(crate) fn endpoints_handle(&self) -> Arc<RwLock<HashSet<SocketAddr>>> {
-        Arc::clone(&self.endpoints)
-    }
-
+impl RelaySender {
     fn is_virtual(&self, endpoint: SocketAddr) -> bool {
         self.endpoints
             .read()
@@ -2239,6 +2252,57 @@ impl RelayLane {
             .as_ref()
             .is_some_and(|client| client.send_batch(endpoint, packets))
     }
+}
+
+pub(crate) struct RelayLane {
+    downlink: Receiver<(SocketAddr, Vec<u8>)>,
+    sender: RelaySender,
+    #[cfg(target_os = "linux")]
+    recycle: Option<Sender<Vec<u8>>>,
+}
+
+impl RelayLane {
+    pub(crate) fn new(
+        uplink: SyncSender<(SocketAddr, Vec<u8>)>,
+        downlink: Receiver<(SocketAddr, Vec<u8>)>,
+        endpoints: HashSet<SocketAddr>,
+        client: Option<Arc<PeerRelayClient>>,
+        recycle: Option<Sender<Vec<u8>>>,
+    ) -> Self {
+        #[cfg(not(target_os = "linux"))]
+        let _ = recycle;
+        Self {
+            downlink,
+            sender: RelaySender {
+                uplink,
+                endpoints: Arc::new(RwLock::new(endpoints)),
+                client,
+            },
+            #[cfg(target_os = "linux")]
+            recycle,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn recycle(&self) -> Option<&Sender<Vec<u8>>> {
+        self.recycle.as_ref()
+    }
+
+    pub(crate) fn endpoints_handle(&self) -> Arc<RwLock<HashSet<SocketAddr>>> {
+        Arc::clone(&self.sender.endpoints)
+    }
+
+    fn sender_handle(&self) -> RelaySender {
+        self.sender.clone()
+    }
+
+    fn is_virtual(&self, endpoint: SocketAddr) -> bool {
+        self.sender.is_virtual(endpoint)
+    }
+
+    fn send(&self, endpoint: SocketAddr, packet: &[u8]) -> bool {
+        self.sender.send(endpoint, packet)
+    }
 
     fn recv(&self) -> Option<(SocketAddr, Vec<u8>)> {
         self.downlink.try_recv().ok()
@@ -2251,7 +2315,7 @@ impl RelayLane {
 
 impl Drop for RelayLane {
     fn drop(&mut self) {
-        if let Some(client) = &self.client {
+        if let Some(client) = &self.sender.client {
             client.close();
         }
     }
@@ -2397,7 +2461,11 @@ impl Transport {
             Self::Tailscale(tailscale) => {
                 if tailscale.relay.is_virtual(endpoint) {
                     if !tailscale.relay.send(endpoint, packet) {
-                        let _ = tailscale.relay.uplink.try_send((endpoint, packet.to_vec()));
+                        let _ = tailscale
+                            .relay
+                            .sender
+                            .uplink
+                            .try_send((endpoint, packet.to_vec()));
                     }
                 } else {
                     let _ = tailscale
@@ -2412,37 +2480,19 @@ impl Transport {
     }
 
     /// Send one endpoint's records, batching on a socket and looping a lane.
-    fn send_batch(&self, endpoint: SocketAddr, packets: &[Vec<u8>]) {
+    fn send_batch(&self, endpoint: SocketAddr, packets: Vec<Vec<u8>>) {
         match self {
-            Self::Socket(socket) => send_batch(socket, self.ipv6(), endpoint, packets),
+            Self::Socket(socket) => send_batch(socket, self.ipv6(), endpoint, &packets),
             Self::Tailscale(tailscale) => {
-                let uploaders = tailscale.active.load(Ordering::Relaxed);
-                if uploaders == 1 {
-                    let bytes: usize = packets.iter().map(Vec::len).sum();
-                    tailscale.pace.borrow_mut().account(bytes, uploaders);
-                    tailscale.send_chunk(endpoint, packets, self.ipv6());
-                } else {
-                    let mut start = 0;
-                    while start < packets.len() {
-                        let mut end = start;
-                        let mut bytes = 0usize;
-                        while end < packets.len() {
-                            let len = packets[end].len();
-                            if end > start && bytes.saturating_add(len) > TAILSCALE_SEND_BURST {
-                                break;
-                            }
-                            bytes = bytes.saturating_add(len);
-                            end += 1;
-                        }
-                        tailscale.pace.borrow_mut().account(bytes, uploaders);
-                        tailscale.send_chunk(endpoint, &packets[start..end], self.ipv6());
-                        start = end;
-                    }
-                }
+                let _ = tailscale.jobs.send(SendJob {
+                    endpoint,
+                    ipv6: self.ipv6(),
+                    packets,
+                });
             }
             Self::Lane(lane) => {
                 for packet in packets {
-                    let _ = lane.uplink.try_send((endpoint, packet.clone()));
+                    let _ = lane.uplink.try_send((endpoint, packet));
                 }
             }
         }
@@ -2549,7 +2599,6 @@ fn io(
                 }
                 pending = Some(index);
             }
-            trace_tcp("out", &packet[WG_HEADER_SIZE..]);
             peers[index]
                 .tunnel
                 .send_prefixed(now, packet, WG_HEADER_SIZE, &mut events);
@@ -3557,97 +3606,11 @@ fn deliver_data(
         return;
     }
     // Non-blocking into the bounded stack queue: a full queue drops this datagram (UDP semantics, the peer retransmits) instead of parking the io thread that must keep draining `to_tunnel` — parking here while the client stack blocks sending the other way is the AB–BA wedge the bounded pair must not reintroduce.
-    trace_tcp("in", &inner[at..]);
-    if to_stack
-        .try_send(Packet {
-            peer: peers[index].config.public,
-            bytes: inner.into(),
-            at,
-        })
-        .is_err()
-    {
-        static DROPS: AtomicUsize = AtomicUsize::new(0);
-        let count = DROPS.fetch_add(1, Ordering::Relaxed);
-        if count < 20 || count.is_multiple_of(1000) {
-            eprintln!("tailcat-diag stack-full n={count}");
-        }
-    }
-}
-
-struct TcpTrace {
-    last_ms: u128,
-    last_log_ms: u128,
-    max_end: u32,
-    max_ack: u32,
-    retrans: u64,
-}
-
-fn trace_tcp(direction: &str, packet: &[u8]) {
-    let Some(&first) = packet.first() else {
-        return;
-    };
-    let (ihl, protocol) = match first >> 4 {
-        4 => (usize::from(first & 0x0f) * 4, packet.get(9).copied()),
-        6 => (40, packet.get(6).copied()),
-        _ => return,
-    };
-    if ihl < 20 || packet.len() < ihl + 20 || protocol != Some(6) {
-        return;
-    }
-    let tcp = &packet[ihl..];
-    let flags = tcp[13];
-    let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
-    let ack = u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]);
-    let window = u16::from_be_bytes([tcp[14], tcp[15]]);
-    let tcp_header = usize::from(tcp[12] >> 4) * 4;
-    if tcp_header < 20 || packet.len() < ihl + tcp_header {
-        return;
-    }
-    let len = packet.len() - ihl - tcp_header;
-    let src_port = u16::from_be_bytes([tcp[0], tcp[1]]);
-    let dst_port = u16::from_be_bytes([tcp[2], tcp[3]]);
-    let port = if direction == "out" {
-        src_port
-    } else {
-        dst_port
-    };
-    static START: OnceLock<Instant> = OnceLock::new();
-    static STATE: OnceLock<Mutex<HashMap<(bool, u16), TcpTrace>>> = OnceLock::new();
-    let start = START.get_or_init(Instant::now);
-    let now_ms = start.elapsed().as_millis();
-    let is_out = direction == "out";
-    let mut map = STATE
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let entry = map.entry((is_out, port)).or_insert(TcpTrace {
-        last_ms: now_ms,
-        last_log_ms: 0,
-        max_end: seq,
-        max_ack: ack,
-        retrans: 0,
+    let _ = to_stack.try_send(Packet {
+        peer: peers[index].config.public,
+        bytes: inner.into(),
+        at,
     });
-    let gap = now_ms.saturating_sub(entry.last_ms);
-    let end = seq
-        .wrapping_add(u32::try_from(len).unwrap_or(u32::MAX))
-        .wrapping_add(u32::from(flags & 0x02 != 0))
-        .wrapping_add(u32::from(flags & 0x01 != 0));
-    let retrans = seq < entry.max_end && len > 0;
-    entry.max_end = entry.max_end.max(end);
-    entry.max_ack = entry.max_ack.max(ack);
-    if retrans {
-        entry.retrans += 1;
-    }
-    let print = retrans && (entry.retrans <= 20 || now_ms.saturating_sub(entry.last_log_ms) >= 100)
-        || gap >= 200;
-    if print {
-        entry.last_log_ms = now_ms;
-        eprintln!(
-            "tailcat-diag tcp {direction} port={port} len={len} seq={seq} ack={ack} win={window} flags={flags:#04x} gap={gap}ms retrans={retrans} n={} max_end={} max_ack={}",
-            entry.retrans, entry.max_end, entry.max_ack
-        );
-    }
-    entry.last_ms = now_ms;
 }
 
 /// Return a prefixed receive buffer after a copy, or drop a payload-only one.
@@ -3676,7 +3639,7 @@ fn flush_sends(
         return;
     };
     if ipv6 || endpoint.is_ipv4() {
-        transport.send_batch(endpoint, sends);
+        transport.send_batch(endpoint, std::mem::take(sends));
     }
     sends.clear();
 }
