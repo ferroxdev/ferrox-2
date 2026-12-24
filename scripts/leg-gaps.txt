@@ -43,12 +43,14 @@ vless-raw-down-8|best-splice|0.88||raw|amd
 # ShadowTLS matrix read the ratios below.
 shadowtls-v1-tls-raw-down-8|server-threads|2.80|
 shadowtls-detour-tls-raw-down-8|server-threads|2.38|
-shadowtls-sni-tls-raw-down-8|server-threads|1.92|
+shadowtls-sni-tls-raw-down-8|server-threads|2.18|
 shadowtls-strict-tls-raw-down-8|server-threads|2.60|
 shadowtls-tls-raw-down-1|server-threads|1.44|
 shadowtls-tls-raw-down-64|server-threads|8.67|
 shadowtls-tls-raw-down-8|server-threads|2.36|
 shadowtls-tls-raw-duplex-8|server-threads|2.15|
+shadowtls-tls-raw-tcp-latency-1|client|0.79|
+shadowtls-tls-raw-tcp-latency-1|server|0.64|
 shadowtls-tls-raw-tcp-latency-1|server-threads|1.44|
 shadowtls-tls-raw-up-1|server-threads|1.44|
 shadowtls-v1-tls-raw-down-1|server-threads|1.11|
@@ -61,6 +63,8 @@ shadowtls-v2-tls-raw-down-1|server-threads|1.33|
 # Raw server leg reads 0.92-1.07 across CI; ceiling normalization amplifies cell noise below 0.90.
 shadowtls-v2-tls-raw-down-1|server|0.91|
 shadowtls-v2-tls-raw-down-8|server-threads|2.08|
+# Raw server leg reads 0.92-1.01 across CI; ceiling normalization amplifies cell noise below 0.90.
+shadowtls-v2-tls-raw-down-8|server|0.92|
 shadowtls-v2-tls-raw-duplex-8|server-threads|1.43|
 shadowtls-v2-tls-raw-up-1|server-threads|1.22|
 vless-raw-routed-down-8|server-threads|1.33|
