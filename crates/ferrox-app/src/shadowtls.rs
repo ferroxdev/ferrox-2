@@ -1155,12 +1155,7 @@ impl WriteBatch {
     ) -> io::Result<()> {
         let mut at = 0usize;
         let mut count = 0usize;
-        let limit = if version == Version::V3 {
-            WRITE_BATCH
-        } else {
-            1
-        };
-        while at < data.len() && count < limit {
+        while at < data.len() && count < WRITE_BATCH {
             let take = (data.len() - at).min(MAX_PLAIN);
             let Some(framing) = encode_record(version, write, v2_sum, &data[at..at + take])? else {
                 return Err(io::Error::other(
@@ -4076,6 +4071,29 @@ mod tests {
         assert_eq!(first.len() - 5, MAX_PLAIN);
         let second = read_frame(&mut server).unwrap();
         assert_eq!(second.len() - 5, 1);
+    }
+
+    #[test]
+    fn a_batched_v2_write_spends_its_digest_once() {
+        let (client, mut server) = tcp_pair();
+        let mut writer = Writer {
+            io: client,
+            version: Version::V2,
+            write: None,
+            v2_sum: Some([0xa5; V2_TAG]),
+            batch: WriteBatch::default(),
+            scratch: Vec::new(),
+        };
+        writer.write_all(&[0x3c; MAX_PLAIN + 9]).unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+        let first = read_frame(&mut server).unwrap();
+        assert_eq!(first.len() - 5, V2_TAG + MAX_PLAIN);
+        assert_eq!(&first[5..5 + V2_TAG], &[0xa5; V2_TAG]);
+        assert!(first[5 + V2_TAG..].iter().all(|&byte| byte == 0x3c));
+        let second = read_frame(&mut server).unwrap();
+        assert_eq!(second.len() - 5, 9);
+        assert!(second[5..].iter().all(|&byte| byte == 0x3c));
     }
 
     #[test]
