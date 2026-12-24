@@ -4003,9 +4003,13 @@ fn string_field<'a>(node: &'a Json, names: &[&str]) -> Option<&'a str> {
         .find_map(|name| node.get(name).and_then(Json::as_str))
 }
 
+const U64_EXCLUSIVE_LIMIT: f64 = 18_446_744_073_709_551_616.0;
+
 fn u64_of(node: &Json) -> Option<u64> {
     match node {
-        Json::Num(n) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 && *n <= u64::MAX as f64 => {
+        Json::Num(n)
+            if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 && *n < U64_EXCLUSIVE_LIMIT =>
+        {
             Some(*n as u64)
         }
         _ => None,
@@ -4016,7 +4020,7 @@ fn parse_bps(node: &Json) -> Option<u64> {
     match node {
         Json::Num(n) if n.is_finite() && *n >= 0.0 => {
             let result = n.round();
-            (result <= u64::MAX as f64).then(|| result as u64)
+            (result < U64_EXCLUSIVE_LIMIT).then_some(result as u64)
         }
         Json::Str(text) => {
             let s = text.trim();
@@ -4035,7 +4039,7 @@ fn parse_bps(node: &Json) -> Option<u64> {
                 return None;
             }
             let result = value * multiplier;
-            (result <= u64::MAX as f64).then(|| result.round() as u64)
+            (result < U64_EXCLUSIVE_LIMIT).then_some(result.round() as u64)
         }
         _ => None,
     }
@@ -5476,7 +5480,7 @@ mod tests {
         assert_eq!(out.server_name, "sni.test");
         assert_eq!(out.username, "");
         assert_eq!(out.password, "");
-        assert!(out.alpn.is_empty());
+        assert_eq!(out.alpn, Vec::<Vec<u8>>::new());
         assert_eq!(out.cc, "brutal");
         let brutal = out.brutal.expect("brutal parameters");
         assert_eq!(brutal.bandwidth, 100 * 1024 * 1024);
