@@ -520,7 +520,11 @@ impl WireGuardOut {
         }
         let socket = bind_socket_at(&config, bind_port.unwrap_or(0), inbound.is_some())?;
         let transport = match relay {
-            Some(relay) => Transport::Tailscale(TailscaleTransport { socket, relay }),
+            Some(relay) => Transport::Tailscale(TailscaleTransport {
+                socket,
+                relay,
+                pace: RefCell::new(TailscalePacer::new()),
+            }),
             None => Transport::Socket(socket),
         };
         Ok(Self::serve(
@@ -592,6 +596,7 @@ impl WireGuardOut {
         let stop = Arc::new(AtomicBool::new(false));
         let inbound_enabled = inbound.is_some();
         let observe_raw = raw_tap.clone();
+        let windows = transport.relay().map(|_| TAILSCALE_CLIENT_WINDOWS);
         let io_packets = if inbound.is_some() || raw_tap.is_some() {
             let (dispatch_tx, dispatch_rx) = mpsc::sync_channel(STACK_DEPTH);
             let (server_tx, server_rx) = mpsc::sync_channel(STACK_DEPTH);
@@ -693,7 +698,7 @@ impl WireGuardOut {
                     stack_routes,
                     Some(recycle),
                     None,
-                    None,
+                    windows,
                     nat64,
                 );
             })
@@ -2102,9 +2107,55 @@ enum Transport {
     Lane(Lane),
 }
 
+const TAILSCALE_SEND_RATE: u64 = 300 * 1024 * 1024;
+const TAILSCALE_SEND_BURST: u64 = 32 * 1024;
+const TAILSCALE_CLIENT_WINDOWS: wg_stack::ClientWindows = wg_stack::ClientWindows {
+    send: 256 * 1024,
+    shared_send: 256 * 1024,
+    recv: 512 * 1024,
+};
+
+struct TailscalePacer {
+    tokens: f64,
+    last: Instant,
+}
+
+impl TailscalePacer {
+    fn new() -> Self {
+        Self {
+            tokens: 0.0,
+            last: Instant::now(),
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn account(&mut self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let rate = TAILSCALE_SEND_RATE as f64;
+        let bytes = bytes as f64;
+        let cap = (TAILSCALE_SEND_BURST as f64).max(bytes);
+        let now = Instant::now();
+        let earned = now.saturating_duration_since(self.last).as_secs_f64() * rate;
+        self.tokens = (self.tokens + earned).min(cap);
+        self.last = now;
+        while self.tokens < bytes {
+            let wait = (bytes - self.tokens) / rate;
+            std::thread::sleep(Duration::from_secs_f64(wait));
+            let after = Instant::now();
+            let earned = after.saturating_duration_since(self.last).as_secs_f64() * rate;
+            self.tokens = (self.tokens + earned).min(cap);
+            self.last = after;
+        }
+        self.tokens -= bytes;
+    }
+}
+
 struct TailscaleTransport {
     socket: UdpSocket,
     relay: RelayLane,
+    pace: RefCell<TailscalePacer>,
 }
 
 pub(crate) struct RelayLane {
@@ -2346,6 +2397,10 @@ impl Transport {
         match self {
             Self::Socket(socket) => send_batch(socket, self.ipv6(), endpoint, packets),
             Self::Tailscale(tailscale) => {
+                tailscale
+                    .pace
+                    .borrow_mut()
+                    .account(packets.iter().map(Vec::len).sum());
                 if tailscale.relay.is_virtual(endpoint) {
                     if !tailscale.relay.send_batch(endpoint, packets) {
                         for packet in packets {
