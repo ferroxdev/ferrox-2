@@ -1749,7 +1749,12 @@ pub(crate) fn client_with_nat64(
     stack.routes = routes;
     stack.device.recycle = recycle;
     stack.windows = windows;
+    let mut last_tick = StdInstant::now();
     loop {
+        if last_tick.elapsed() >= Duration::from_millis(200) {
+            last_tick = StdInstant::now();
+            crate::tailscale::relay_client::trace("stack-tick", "");
+        }
         while let Ok(flow) = flows.try_recv() {
             if let Err(error) = stack.connect(flow) {
                 eprintln!("wireguard client: {error}");
@@ -2521,7 +2526,16 @@ impl ClientStack {
                 let Some(packet) = self.device.tx.pop_front() else {
                     break;
                 };
-                if !send_packet(&self.to_tunnel, packet, self.headroom, self.fragment) {
+                let started = StdInstant::now();
+                let sent = send_packet(&self.to_tunnel, packet, self.headroom, self.fragment);
+                let spent = started.elapsed();
+                if spent >= Duration::from_millis(20) {
+                    crate::tailscale::relay_client::trace(
+                        "send-slow",
+                        &format!("stack ms={}", spent.as_millis()),
+                    );
+                }
+                if !sent {
                     return moved;
                 }
             }

@@ -3559,9 +3559,24 @@ fn trace_tcp(direction: &str, packet: &[u8]) {
     let flags = tcp[13];
     let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
     let ack = u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]);
+    let window = u16::from_be_bytes([tcp[14], tcp[15]]);
     let len = packet.len() - ihl - usize::from(tcp[12] >> 4) * 4;
     let seq_in = if direction == "tcp-in" { &IN } else { &OUT };
     let count = seq_in.fetch_add(1, Ordering::Relaxed);
+    static OUT_MAX_END: AtomicUsize = AtomicUsize::new(0);
+    static IN_MAX_ACK: AtomicUsize = AtomicUsize::new(0);
+    let (retrans, max_end) = if direction == "tcp-out" {
+        let end = usize::try_from(seq)
+            .unwrap_or(0)
+            .wrapping_add(len)
+            .wrapping_add(usize::from(flags & 0x02 != 0))
+            .wrapping_add(usize::from(flags & 0x01 != 0));
+        let previous = OUT_MAX_END.fetch_max(end, Ordering::Relaxed);
+        (usize::try_from(seq).unwrap_or(0) < previous, previous)
+    } else {
+        let previous = IN_MAX_ACK.fetch_max(usize::try_from(ack).unwrap_or(0), Ordering::Relaxed);
+        (false, previous)
+    };
     let last = if direction == "tcp-in" {
         LAST_IN.get_or_init(|| std::sync::Mutex::new((Instant::now(), Instant::now())))
     } else {
@@ -3573,7 +3588,7 @@ fn trace_tcp(direction: &str, packet: &[u8]) {
         let gap = now.duration_since(last.0).as_millis();
         let since = now.duration_since(last.1).as_millis();
         last.0 = now;
-        if count < 80 || gap >= 200 || since >= 200 {
+        if retrans || count < 80 || gap >= 200 || since >= 200 {
             last.1 = now;
             (gap, since)
         } else {
@@ -3582,7 +3597,9 @@ fn trace_tcp(direction: &str, packet: &[u8]) {
     };
     crate::tailscale::relay_client::trace(
         direction,
-        &format!("flags={flags:#04x} len={len} seq={seq} ack={ack} gap={gap}ms since={since}ms"),
+        &format!(
+            "flags={flags:#04x} len={len} seq={seq} ack={ack} win={window} gap={gap}ms since={since}ms retrans={retrans} max={max_end}"
+        ),
     );
 }
 
@@ -3734,6 +3751,7 @@ fn send_messages(
         };
     }
     let mut done = 0;
+    let mut failure = None;
     while done < packets.len() {
         // SAFETY: each header names its own iovec and packet, and `storage` outlives the call.
         let sent = unsafe {
@@ -3745,12 +3763,31 @@ fn send_messages(
             )
         };
         if sent <= 0 {
+            failure = Some(if sent < 0 {
+                std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+            } else {
+                0
+            });
             break;
         }
         done += usize::try_from(sent).unwrap_or(0);
     }
+    let mut fallback_failures = 0usize;
+    let mut fallback_error = None;
     for packet in &packets[done..] {
-        let _ = socket.send_to(packet, to);
+        if let Err(error) = socket.send_to(packet, to) {
+            fallback_failures += 1;
+            fallback_error = error.raw_os_error();
+        }
+    }
+    if done < packets.len() {
+        crate::tailscale::relay_client::trace(
+            "send-drop",
+            &format!(
+                "n={} done={done} fallback_fail={fallback_failures} err={failure:?}/{fallback_error:?}",
+                packets.len()
+            ),
+        );
     }
 }
 

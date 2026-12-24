@@ -37,7 +37,9 @@ pub(crate) fn trace(what: &str, detail: &str) {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicUsize, Ordering};
     static START: OnceLock<Instant> = OnceLock::new();
-    static COUNTS: [AtomicUsize; 14] = [
+    static COUNTS: [AtomicUsize; 16] = [
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
         AtomicUsize::new(0),
         AtomicUsize::new(0),
         AtomicUsize::new(0),
@@ -53,7 +55,7 @@ pub(crate) fn trace(what: &str, detail: &str) {
         AtomicUsize::new(0),
         AtomicUsize::new(0),
     ];
-    static LAST: OnceLock<std::sync::Mutex<[Option<Instant>; 14]>> = OnceLock::new();
+    static LAST: OnceLock<std::sync::Mutex<[Option<Instant>; 16]>> = OnceLock::new();
     let (slot, limit) = match what {
         "direct-in" => (0, 16),
         "wg-in" => (1, 24),
@@ -68,13 +70,15 @@ pub(crate) fn trace(what: &str, detail: &str) {
         "downlink-slow" => (10, 20),
         "send-slow" => (11, 20),
         "wg-unused" => (12, 20),
+        "stack-tick" => (14, 1),
+        "send-drop" => (15, 20),
         _ => (13, 120),
     };
     let at = COUNTS[slot].fetch_add(1, Ordering::Relaxed);
     let start = START.get_or_init(Instant::now);
     let now = Instant::now();
     let mut last = LAST
-        .get_or_init(|| std::sync::Mutex::new([None; 14]))
+        .get_or_init(|| std::sync::Mutex::new([None; 16]))
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let since = last[slot].map_or(Duration::ZERO, |at| now.duration_since(at));
