@@ -48126,6 +48126,15 @@ pub(crate) mod lane_pool {
             }
         }
 
+        #[test]
+        fn the_codec_pool_holds_at_most_two_lanes_per_relay_worker() {
+            let lanes = codec_lanes();
+            assert!(
+                lanes <= RELAY_LANES * 2,
+                "the codec pool opens {lanes} workers for {RELAY_LANES} relay lanes"
+            );
+        }
+
         /// A client pumps both legs of a flow at once, so its ceiling follows the cores that run
         /// them: two workers per core, floored at a server's set and capped at the widest cell's
         /// sixteen legs. A server keeps its thread peak.
@@ -58688,6 +58697,10 @@ mod tests {
         )
         .expect("config");
         assert!(!Detours::build(&tls, Some(&outbound), None, true).has("matrix-inner"));
+        assert!(
+            !Detours::build(&root, Some(&outbound), None, false).has("matrix-inner"),
+            "a non-freedom detour must keep the loopback path instead of claiming the flow and dropping it"
+        );
     }
 
     #[test]
