@@ -77,7 +77,7 @@ matrix_nested_carrier() {
 }
 
 # A WARP cell needs an external engine that speaks WARP. At this pin only Aether
-# qualifies: ZeroNet and xray-core are skipped for WARP cells.
+# qualifies: Zray-Core and xray-core are skipped for WARP cells.
 matrix_warp_needs_external_reference() {
   [[ "$1" == warp-* ]]
 }
@@ -602,8 +602,8 @@ matrix_engine_skip_reason() {
     fi
     if [[ "$role" == client ]]; then
       case "$engine" in
-        zeronet)
-          printf '%s\n' "zeronet at this pin implements its own AnyTLS v2 framing, not the standard AnyTLS dialect this matrix pairs"
+        zray-core)
+          printf '%s\n' "zray-core at this pin implements its own AnyTLS v2 framing, not the standard AnyTLS dialect this matrix pairs"
           return 0 ;;
         ferrox | sing-box | xray-core-rust | ours | aerion | clash-rs | mihomo | concord) ;;
         *)
@@ -631,7 +631,7 @@ matrix_engine_skip_reason() {
     fi
     if [[ "$role" == client ]]; then
       case "$engine" in
-        ferrox | sing-box | xray-core-rust | zeronet | ours) ;;
+        ferrox | sing-box | xray-core-rust | zray-core | ours) ;;
         *)
           printf '%s\n' "$engine at this pin has no TUIC client"
           return 0
@@ -671,12 +671,12 @@ matrix_engine_skip_reason() {
       return 0
     fi
   fi
-  if [[ "$engine" == zeronet && "$role" == server && "$id" == warp-* ]]; then
-    printf '%s\n' "ZeroNet at this pin has a WARP client, not a WARP server"
+  if [[ "$engine" == zray-core && "$role" == server && "$id" == warp-* ]]; then
+    printf '%s\n' "Zray-Core at this pin has a WARP client, not a WARP server"
     return 0
   fi
-  if [[ "$engine" == zeronet && "$id" == warp-* ]]; then
-    printf '%s\n' "ZeroNet at this pin drops ADDRESS_ASSIGN and dials from its configured address, which a shared WARP server has already assigned to another tunnel"
+  if [[ "$engine" == zray-core && "$id" == warp-* ]]; then
+    printf '%s\n' "Zray-Core at this pin drops ADDRESS_ASSIGN and dials from its configured address, which a shared WARP server has already assigned to another tunnel"
     return 0
   fi
   if [[ "$engine" == sing-box && "$id" == shadowsocks* && "$id" != shadowsocks-raw-* && "$id" != shadowsocks2022-raw-* ]]; then
@@ -689,7 +689,7 @@ matrix_engine_skip_reason() {
   fi
   if [[ "$id" == vless-vision-reality-android-* && "$role" == client ]]; then
     case "$engine" in
-      xray-core | xray-core-rust | sing-box | zeronet)
+      xray-core | xray-core-rust | sing-box | zray-core)
         printf '%s\n' "android's uTLS preset has no TLS 1.3 suites or key share, so REALITY cannot establish"
         return 0
         ;;
@@ -726,43 +726,43 @@ matrix_engine_skip_reason() {
         ;;
     esac
   fi
-  if [[ "$engine" == zeronet ]]; then
+  if [[ "$engine" == zray-core ]]; then
     case "$id" in
       *-xhttp-h3-*)
-        printf '%s\n' "zeronet at this pin has no xhttp over HTTP/3 dial"
+        printf '%s\n' "zray-core at this pin has no xhttp over HTTP/3 dial"
         return 0 ;;
       vless-raw-mux-udp-*) ;;
       vless-raw-mux-down-*|vless-raw-mux-mixed-*)
-        printf '%s\n' "zeronet's VLESS Mux.Cool TCP sessions do not complete against these matrix servers"
+        printf '%s\n' "zray-core's VLESS Mux.Cool TCP sessions do not complete against these matrix servers"
         return 0 ;;
       vless-raw-mux-up-*|vless-raw-mux-duplex-*)
         if [[ "$role" == client && "$server" == ferrox ]]; then
-          printf '%s\n' "zeronet's VLESS Mux.Cool upload closes early against ferrox's server"
+          printf '%s\n' "zray-core's VLESS Mux.Cool upload closes early against ferrox's server"
           return 0
         fi ;;
       vless-vision-reality-udp-*)
-        printf '%s\n' "zeronet's VLESS Vision REALITY UDP relay stalls against both matrix servers"
+        printf '%s\n' "zray-core's VLESS Vision REALITY UDP relay stalls against both matrix servers"
         return 0 ;;
       tuic-*-udp-*)
         if [[ "$role" == client && "$server" == ferrox ]]; then
-          printf '%s\n' "zeronet's TUIC UDP datagram exchange stalls against ferrox's TUIC server"
+          printf '%s\n' "zray-core's TUIC UDP datagram exchange stalls against ferrox's TUIC server"
           return 0
         fi ;;
       *reality-random-*|*reality-randomized-*)
-        printf '%s\n' "zeronet's REALITY random and randomized uTLS presets do not establish a handshake"
+        printf '%s\n' "zray-core's REALITY random and randomized uTLS presets do not establish a handshake"
         return 0 ;;
       shadowsocks-*|shadowsocks2022-*)
         case "$id" in
           shadowsocks-raw-*|shadowsocks2022-raw-*) ;;
           *)
-            printf '%s\n' "zeronet at this pin carries Shadowsocks only over the raw carrier"
+            printf '%s\n' "zray-core at this pin carries Shadowsocks only over the raw carrier"
             return 0
             ;;
         esac
         ;;
     esac
     if [[ "$role" == client && "$server" == ferrox && "$id" == vmess-grpc-* ]]; then
-      printf '%s\n' "zeronet's cleartext VMess gRPC session does not complete against ferrox's gRPC server"
+      printf '%s\n' "zray-core's cleartext VMess gRPC session does not complete against ferrox's gRPC server"
       return 0
     fi
   fi
@@ -927,8 +927,8 @@ matrix_engine_skip_reason() {
   case "$engine:$id" in
     sing-box:*-mux-*)
       printf '%s\n' "sing-box at this pin has no Mux.Cool carrier" ;;
-    zeronet:vmess-*-mux-*|zeronet:trojan-*-mux-*|zeronet:shadowsocks*-mux-*)
-      printf '%s\n' "zeronet at this pin supports Mux.Cool for VLESS only" ;;
+    zray-core:vmess-*-mux-*|zray-core:trojan-*-mux-*|zray-core:shadowsocks*-mux-*)
+      printf '%s\n' "zray-core at this pin supports Mux.Cool for VLESS only" ;;
     sing-box:*-quic-*)
       if [[ "$role" == client ]]; then
         printf '%s\n' "sing-box at this pin has no QUIC transport"
@@ -947,11 +947,11 @@ matrix_engine_skip_reason() {
       printf '%s\n' "xray-core has no QUIC transport at this pin; xhttp stream-one h3 replaces it" ;;
     xray-rust:*-quic-*)
       printf '%s\n' "xray-rust has no QUIC transport at this pin" ;;
-    zeronet:*-quic-*)
-      printf '%s\n' "zeronet at this pin has no VLESS over QUIC transport" ;;
+    zray-core:*-quic-*)
+      printf '%s\n' "zray-core at this pin has no VLESS over QUIC transport" ;;
     xray-core:*-xhttp-h2c-*)
       printf '%s\n' "xray-core at this pin speaks cleartext xhttp as HTTP/1.1, not h2c" ;;
-    xray-core-rust:*-xhttp-h2c-*|xray-rust:*-xhttp-h2c-*|zeronet:*-xhttp-h2c-*)
+    xray-core-rust:*-xhttp-h2c-*|xray-rust:*-xhttp-h2c-*|zray-core:*-xhttp-h2c-*)
       printf '%s\n' "$engine at this pin has no cleartext h2c xhttp dial" ;;
     xray-core:masque-h1-*|xray-core:masque-h2c-*)
       if [[ "$role" == server ]]; then
@@ -961,7 +961,7 @@ matrix_engine_skip_reason() {
       fi ;;
     aether:masque-h1-*|aether:masque-h2c-*)
       printf '%s\n' "Aether at this pin dials MASQUE over h3/h2, not h1/h2c" ;;
-    xray-core-rust:wireguard-*|zeronet:wireguard-*|xray-rust:wireguard-*)
+    xray-core-rust:wireguard-*|zray-core:wireguard-*|xray-rust:wireguard-*)
       printf '%s\n' "$engine at this pin has no WireGuard handler" ;;
     xray-rust:*-hysteria-*)
       printf '%s\n' "xray-rust at this pin has no VLESS over Hysteria; its Hysteria outbound is the native proxy protocol" ;;
@@ -985,7 +985,7 @@ matrix_engine_skip_reason() {
       printf '%s\n' "xray-core-rust's REALITY-gRPC dial does not complete against these matrix servers" ;;
     xray-core-rust:tuic-*-udp-*)
       printf '%s\n' "xray-core-rust's TUIC UDP relay cannot complete against either matrix server" ;;
-    xray-core-rust:masque-*|zeronet:masque-*|sing-box:masque-*|xray-rust:masque-*)
+    xray-core-rust:masque-*|zray-core:masque-*|sing-box:masque-*|xray-rust:masque-*)
       printf '%s\n' "$engine at this pin has no MASQUE CONNECT-IP outbound" ;;
     xray-core:warp-*)
       if [[ "$role" == server ]]; then

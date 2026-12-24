@@ -4,7 +4,7 @@ Re-derives every verdict from its interval with the whole-interval rule and
 every median from its repeats, so a matrix-results.json that disagrees with
 its own cells fails. Checks the manifest digests against the committed cell
 files, the PNGs it claims exist, and the README table against the medians it
-prints. Mirrors `upstream/zeronet/.../validate_results.py:11` and the
+prints. Mirrors `upstream/zray-core/.../validate_results.py:11` and the
 `revalidate` this workspace runs on every result.json: a report nobody can
 re-derive is a report nobody can check.
 """
@@ -51,7 +51,7 @@ THROUGHPUT_ENGINES = [
     "aether",
     "xray-core-rust",
     "xray-rust",
-    "zeronet",
+    "zray-core",
     "clash-rs",
     "corduit",
     "openvpn",
@@ -64,14 +64,6 @@ THROUGHPUT_ENGINES = [
     "aerion",
     "shar-core",
 ]
-DISPLAY_NAMES = {"zeronet": "zray-core"}
-
-
-def engine_label(name):
-    """Human-facing engine name; artifacts keep the internal engine id."""
-    return DISPLAY_NAMES.get(name, name)
-
-
 MEDIAN_METRICS = (
     "throughput_mib_s",
     "cpu_millis_per_gib",
@@ -506,7 +498,7 @@ def check_readme(readme_path, charts_dir, results):
     if header is None:
         fail("README has no throughput table header")
         return
-    expected_header = [engine_label(name) for name in engines]
+    expected_header = engines
     header_engines = header[2:2 + len(engines)]
     check(
         header_engines == expected_header,
@@ -600,7 +592,6 @@ def check_bundle_readme(path, results):
 def selftest():
     """Every chart the renderer omits is also not demanded here."""
     global failures
-    assert engine_label("zeronet") == "zray-core"
     charts = ("cpu-per-gib.png", "memory-rss.png", "memory-pss.png", "threads.png",
               "startup.png", "ceiling.png", "binary-size.png")
     with tempfile.TemporaryDirectory() as tmp:

@@ -162,12 +162,12 @@ build() {
         GOENV=off GOWORK=off CGO_ENABLED=0 \
         go build -tags "with_utls,with_quic,with_wireguard,with_sstp" -o "$OLDPWD/$binary" ./cmd/sing-box) || return 1
       ;;
-    zeronet)
+    zray-core)
       note "building the pinned Zray-Core at $rev"
-      (cd "upstream/$name" && CARGO_TARGET_DIR="$engine_build_dir/zeronet-target" \
+      (cd "upstream/$name" && CARGO_TARGET_DIR="$engine_build_dir/zray-core-target" \
         env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS cargo build --release --locked -p zray-cli --bin zray) || return 1
       local zray_bin
-      zray_bin="$(built "$engine_build_dir/zeronet-target/release/zray")" || return 1
+      zray_bin="$(built "$engine_build_dir/zray-core-target/release/zray")" || return 1
       cp "$zray_bin" "$binary" || return 1
       ;;
     xray-rs)
@@ -396,7 +396,7 @@ print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$part")" || 
 config_arg_for() {
   case "$1" in
     sing-box) echo short ;;
-    zeronet) echo positional ;;
+    zray-core) echo positional ;;
     xray-rs | rxray) echo short ;;
     ours) echo short ;;
     concord) echo short ;;

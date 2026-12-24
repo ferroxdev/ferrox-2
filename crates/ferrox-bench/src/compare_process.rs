@@ -1104,7 +1104,7 @@ impl Comparison {
                      hop, {} per repeat, min {low:.1} max {high:.1}, spread {}. Every \
                      row below is a relay, which is **two** hops, so 100% here is \
                      the generator saturating rather than a ceiling being exceeded. \
-                     ZeroNet's {:.0}% generator bound ([`stats::HARNESS_BOUND`]) \
+                     Zray-Core's {:.0}% generator bound ([`stats::HARNESS_BOUND`]) \
                      applies to a row over the *same* hops as the ceiling and so \
                      does not apply to any row here",
                     self.ceilings_mib_s.len(),
@@ -1417,7 +1417,7 @@ impl Comparison {
              bootstrap interval over {} resamples at seed {}. A row fails only when \
              its **whole** interval is beyond the {:.0}% tolerance: with three repeats \
              a 4% regression and a 40% one look identical until the interval is read \
-             (`upstream/zeronet/docs/benchmarks/harness/zbench/report.py:885`). Fewer \
+             (`upstream/zray-core/docs/benchmarks/harness/zbench/report.py:885`). Fewer \
              than {} usable pairs is `UNPROVEN`, which is not a pass: missing \
              data must never silently pass. A run whose gating rows all land \
              within noise passes — measured parity is not a regression — while \
@@ -1596,10 +1596,10 @@ fn carrier_of(scenario: &str) -> Option<&'static str> {
 fn carries(engine: &str, carrier: &str) -> bool {
     !matches!(
         (engine, carrier),
-        ("xray-rust" | "zeronet", "kcp" | "hysteria")
+        ("xray-rust" | "zray-core", "kcp" | "hysteria")
             | ("sing-box", "kcp" | "hysteria" | "xhttp")
             | ("mihomo", "kcp" | "hysteria" | "xhttp" | "quic")
-            | ("xray-core" | "xray-rust" | "zeronet", "quic")
+            | ("xray-core" | "xray-rust" | "zray-core", "quic")
             | ("ours" | "aerion" | "shar-core", "kcp" | "hysteria" | "quic")
     )
 }
@@ -1691,7 +1691,7 @@ pub fn run(
     if repeats < stats::MIN_RUNS {
         return Err(Error::Invalid(format!(
             "{repeats} repeats cannot be read: {} is the minimum worth reading \
-             (`upstream/zeronet/docs/benchmarks/README.md:251`), and below two \
+             (`upstream/zray-core/docs/benchmarks/README.md:251`), and below two \
              usable pairs a ratio has no interval at all, which is `unproven` \
              rather than a pass",
             stats::MIN_RUNS
@@ -2924,7 +2924,7 @@ mod tests {
     fn an_engine_without_the_scenarios_carrier_sits_out_with_a_reason() {
         let engines = vec![
             dialect_engine("xray-rust", parity::Dialect::Xray),
-            dialect_engine("zeronet", parity::Dialect::Xray),
+            dialect_engine("zray-core", parity::Dialect::Xray),
             dialect_engine("sing-box", parity::Dialect::SingBox),
             dialect_engine("xray-core", parity::Dialect::Xray),
         ];
@@ -2943,7 +2943,7 @@ mod tests {
         );
         let (names, skipped) =
             participant_names(&engines, &scenario_workload("vless-xhttp-down-8"));
-        assert_eq!(names, vec!["xray-rust", "zeronet", "xray-core"]);
+        assert_eq!(names, vec!["xray-rust", "zray-core", "xray-core"]);
         assert_eq!(skipped.len(), 1);
         assert!(skipped.iter().any(|(engine, _)| engine == "sing-box"));
         assert!(skipped.iter().all(|(_, reason)| reason.contains("xhttp")));
@@ -3941,7 +3941,7 @@ mod tests {
                     [(600, 3000, 10240), (610, 3100, 10250), (620, 3200, 10260)],
                 ),
                 synth_engine(
-                    "zeronet",
+                    "zray-core",
                     [
                         (1200, 4000, 16000),
                         (1210, 4100, 16100),
@@ -3969,13 +3969,13 @@ mod tests {
             !rows
                 .iter()
                 .any(|row| row.label == "throughput (xray-core vs ferrox)"
-                    || row.label == "throughput (zeronet vs ferrox)"),
+                    || row.label == "throughput (zray-core vs ferrox)"),
             "a peer row prices only the engine under test: {:?}",
             rows.iter().map(|row| &row.label).collect::<Vec<_>>()
         );
         let peer = rows
             .iter()
-            .find(|row| row.label == "throughput (ferrox vs zeronet)")
+            .find(|row| row.label == "throughput (ferrox vs zray-core)")
             .expect("the peer row is built");
         assert!(peer.gates, "the peer row decides the cell: {peer:?}");
         assert_eq!(
@@ -3990,7 +3990,7 @@ mod tests {
         let line = gate
             .lines
             .iter()
-            .find(|line| line.starts_with("throughput (ferrox vs zeronet)"))
+            .find(|line| line.starts_with("throughput (ferrox vs zray-core)"))
             .expect("the peer row is published");
         assert!(line.contains("BELOW THE COMPARATOR"), "{line}");
         assert!(line.contains("0.50x"), "{line}");
@@ -4003,7 +4003,7 @@ mod tests {
         let row = rows
             .iter()
             .find(|row| {
-                row.get("label").and_then(Json::as_str) == Some("throughput (ferrox vs zeronet)")
+                row.get("label").and_then(Json::as_str) == Some("throughput (ferrox vs zray-core)")
             })
             .expect("the peer row travels in the document");
         assert_eq!(row.get("gates").and_then(Json::as_bool), Some(true));
@@ -4022,7 +4022,7 @@ mod tests {
         for entry in &mut comparison.by_engine {
             let values: &[(u64, u64)] = match entry.engine {
                 "ferrox" => &[(50, 50), (900, 90), (2000, 200)],
-                "zeronet" => &[(100, 10), (1000, 100)],
+                "zray-core" => &[(100, 10), (1000, 100)],
                 _ => continue,
             };
             entry.runs = values
@@ -4038,7 +4038,7 @@ mod tests {
         let row = comparison
             .rows()
             .into_iter()
-            .find(|row| row.label == "throughput (ferrox vs zeronet)")
+            .find(|row| row.label == "throughput (ferrox vs zray-core)")
             .expect("the peer row is built");
         let against = row.against.expect("the peer row carries medians");
         assert_eq!(
@@ -4058,7 +4058,7 @@ mod tests {
         for entry in &mut comparison.by_engine {
             let values: &[(u64, u64)] = match entry.engine {
                 "ferrox" => &[(100, 100), (100, 100), (100, 100), (100, 100), (100, 100)],
-                "zeronet" => &[(0, 10), (0, 10), (0, 10), (200, 200), (200, 200)],
+                "zray-core" => &[(0, 10), (0, 10), (0, 10), (200, 200), (200, 200)],
                 _ => continue,
             };
             entry.runs = values
@@ -4074,7 +4074,7 @@ mod tests {
         let row = comparison
             .rows()
             .into_iter()
-            .find(|row| row.label == "throughput (ferrox vs zeronet)")
+            .find(|row| row.label == "throughput (ferrox vs zray-core)")
             .expect("the peer row is built");
         let against = row.against.expect("the peer row carries medians");
         assert_eq!(against.own_mib_s, 100.0);
@@ -4109,7 +4109,7 @@ mod tests {
     fn a_ferrox_implementation_is_not_a_comparator_peer() {
         let mut comparison = three_engine_comparison("upload");
         for entry in &mut comparison.by_engine {
-            if entry.engine == "zeronet" {
+            if entry.engine == "zray-core" {
                 entry.engine = "ferrox-splice";
             }
         }
@@ -4135,7 +4135,7 @@ mod tests {
     fn an_opt_in_comparator_is_published_without_deciding_the_job() {
         let mut comparison = three_engine_comparison("upload");
         for entry in &mut comparison.by_engine {
-            if entry.engine == "zeronet" {
+            if entry.engine == "zray-core" {
                 entry.engine = "clash-rs";
             }
         }
@@ -4169,7 +4169,7 @@ mod tests {
         for entry in &mut comparison.by_engine {
             match entry.engine {
                 "xray-core" => entry.engine = "slipstream-rust",
-                "zeronet" => entry.engine = "slipstream-anonvector",
+                "zray-core" => entry.engine = "slipstream-anonvector",
                 _ => {}
             }
         }
@@ -4269,7 +4269,7 @@ mod tests {
         comparison.workload.scenario = "vless-raw-down-8--srv-ferrox".into();
         let classless = filed_baseline(
             "classless",
-            "vless-raw-down-8--srv-ferrox|zeronet|0.50|359\n",
+            "vless-raw-down-8--srv-ferrox|zray-core|0.50|359\n",
         );
         let baseline = ComparatorBaseline::load(&classless, "any").expect("the baseline parses");
         let gate = comparison.gate_with_baseline(Some(&baseline));
@@ -4277,7 +4277,7 @@ mod tests {
         let row = comparison
             .rows_with_baseline(Some(&baseline))
             .into_iter()
-            .find(|row| row.label == "throughput (ferrox vs zeronet)")
+            .find(|row| row.label == "throughput (ferrox vs zray-core)")
             .expect("the peer row is built");
         assert!(
             !row.gates && row.filed,
@@ -4293,7 +4293,7 @@ mod tests {
 
         let intel_path = filed_baseline(
             "intel",
-            "vless-raw-down-8--srv-ferrox|zeronet|0.50|359|intel\n",
+            "vless-raw-down-8--srv-ferrox|zray-core|0.50|359|intel\n",
         );
         let intel = ComparatorBaseline::load(&intel_path, "intel").expect("the vendor row parses");
         assert!(comparison.gate_with_baseline(Some(&intel)).passed);
@@ -4356,7 +4356,7 @@ mod tests {
     fn a_filed_comparator_deficit_worse_than_its_record_still_fails() {
         let mut comparison = three_engine_comparison("upload");
         comparison.workload.scenario = "vless-raw-down-8--srv-ferrox".into();
-        let path = filed_baseline("worse", "vless-raw-down-8--srv-ferrox|zeronet|0.70|359\n");
+        let path = filed_baseline("worse", "vless-raw-down-8--srv-ferrox|zray-core|0.70|359\n");
         let baseline = ComparatorBaseline::load(&path, "any").expect("the baseline parses");
         let gate = comparison.gate_with_baseline(Some(&baseline));
         assert!(
@@ -4370,18 +4370,18 @@ mod tests {
     fn a_vendor_row_wins_over_the_classless_one_and_a_duplicate_is_rejected() {
         let path = filed_baseline(
             "precedence",
-            "vless-raw-down-8--srv-ferrox|zeronet|0.50|359\n             vless-raw-down-8--srv-ferrox|zeronet|0.80|359|intel\n",
+            "vless-raw-down-8--srv-ferrox|zray-core|0.50|359\n             vless-raw-down-8--srv-ferrox|zray-core|0.80|359|intel\n",
         );
         let intel = ComparatorBaseline::load(&path, "intel").expect("the baseline parses");
         assert_eq!(
             intel
-                .filed("vless-raw-down-8--srv-ferrox", "zeronet")
+                .filed("vless-raw-down-8--srv-ferrox", "zray-core")
                 .map(|filed| filed.ratio),
             Some(0.80)
         );
         let amd = ComparatorBaseline::load(&path, "amd").expect("the baseline parses");
         assert_eq!(
-            amd.filed("vless-raw-down-8--srv-ferrox", "zeronet")
+            amd.filed("vless-raw-down-8--srv-ferrox", "zray-core")
                 .map(|filed| filed.ratio),
             Some(0.50)
         );
@@ -4389,14 +4389,14 @@ mod tests {
 
         let duplicate = filed_baseline(
             "duplicate",
-            "vless-raw-down-8--srv-ferrox|zeronet|0.50|359\n             vless-raw-down-8--srv-ferrox|zeronet|0.50|359\n",
+            "vless-raw-down-8--srv-ferrox|zray-core|0.50|359\n             vless-raw-down-8--srv-ferrox|zray-core|0.50|359\n",
         );
         assert!(ComparatorBaseline::load(&duplicate, "any").is_err());
         let _ = std::fs::remove_file(duplicate);
 
         let not_a_deficit = filed_baseline(
             "not-a-deficit",
-            "vless-raw-down-8--srv-ferrox|zeronet|1.00|359\n",
+            "vless-raw-down-8--srv-ferrox|zray-core|1.00|359\n",
         );
         assert!(ComparatorBaseline::load(&not_a_deficit, "any").is_err());
         let _ = std::fs::remove_file(not_a_deficit);

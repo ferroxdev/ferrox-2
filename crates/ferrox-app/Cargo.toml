@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "ZeroNet-compatible application built on the released ferrox-core (MIT)"
+description = "Zray-Core-compatible application built on the released ferrox-core (MIT)"
 
 [lints]
 workspace = true

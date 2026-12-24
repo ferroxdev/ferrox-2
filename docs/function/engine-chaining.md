@@ -100,7 +100,7 @@ A hop without a datagram lane refuses the datagram instead of falling back to th
 - **Against sing-box: a single-resolution `detour`.** Sing-box reads one `DetourDialer` and resolves
   it once, which cannot spell an ordered list and leaves the second hop uninspected. The `detour`
   key now normalises into the same edge as `dialerProxy`, and the ordered list is the route.
-- **Against ZeroNet/LxBox: a per-flow chain walk and out-of-place nesting.** The ordered list is
+- **Against Zray-Core/LxBox: a per-flow chain walk and out-of-place nesting.** The ordered list is
   flattened and built once at startup, each earlier hop gets a private registry tag, and a nested
   chain outside the first position, a missing, self, duplicate or cyclic hop is refused before the
   route table is built.

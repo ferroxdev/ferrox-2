@@ -57,7 +57,7 @@ pub fn table() -> String {
     );
     let _ = writeln!(
         s,
-        "| 9 | `WireGuard` / MASQUE CONNECT-UDP (H1/H2c) / Aether (`ZeroNet` WARP paths), `Hysteria2` | implemented: Ferrox WireGuard, WARP MASQUE CONNECT-UDP over H1/H2c, and the Aether WARP server rows; planned: Hysteria2 | loopback tunnel benchmark per protocol vs pinned comparators |"
+        "| 9 | `WireGuard` / MASQUE CONNECT-UDP (H1/H2c) / Aether (`Zray-Core` WARP paths), `Hysteria2` | implemented: Ferrox WireGuard, WARP MASQUE CONNECT-UDP over H1/H2c, and the Aether WARP server rows; planned: Hysteria2 | loopback tunnel benchmark per protocol vs pinned comparators |"
     );
     let _ = writeln!(
         s,
@@ -79,7 +79,7 @@ pub fn table() -> String {
         s,
         "\n> Status cells above are read from the parser at report time for every row the\n\
          > `vless://` format can express; the rest mirror `transport.rs` until their rung\n\
-         > lands. Upstream suites with a seam (ZeroNet/Zray, xray-rust) check each\n\
+         > lands. Upstream suites with a seam (Zray-Core, xray-rust) check each\n\
          > implemented rung from their pins."
     );
     s

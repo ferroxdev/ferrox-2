@@ -108,7 +108,7 @@ pub fn compare_offline(link: &VlessLink) -> String {
     s.push_str("| sing-box | empty: built from pin in compare.yml; no live without secret | empty: needs FERROX_LIVE=1 + secret |\n");
     s.push_str("| xray-rust | empty: built from pin in compare.yml; no live without secret | empty: needs FERROX_LIVE=1 + secret |\n");
     s.push_str("| pattng | empty: unsafe rows need UnsafeOptIn harness; built from pin in compare.yml | empty: needs FERROX_LIVE=1 + secret |\n");
-    s.push_str("| zeronet/zray | empty: ferrox-app tracks its app surface on ferrox-core; built from pin in compare.yml | empty: needs FERROX_LIVE=1 + secret |\n");
+    s.push_str("| zray-core/zray | empty: ferrox-app tracks its app surface on ferrox-core; built from pin in compare.yml | empty: needs FERROX_LIVE=1 + secret |\n");
     s.push_str("\n> Credentials (uuid, pbk, sid, host) are never printed. A live column\n> appears only when CI is given a working config as a secret and\n> `FERROX_LIVE=1`; otherwise every live cell stays empty with its reason.\n");
     s
 }

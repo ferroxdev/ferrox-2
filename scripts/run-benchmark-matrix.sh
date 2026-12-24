@@ -388,9 +388,9 @@ selftest_gaps() {
   matrix_engine_skip_reason xray-core warp-masque-down-8 client \
     | grep -q "no WARP carrier" \
     || { echo "selftest: the xray-core WARP client skip lost its reason" >&2; failed=1; }
-  matrix_engine_skip_reason zeronet warp-masque-down-8 client \
+  matrix_engine_skip_reason zray-core warp-masque-down-8 client \
     | grep -q "ADDRESS_ASSIGN" \
-    || { echo "selftest: the ZeroNet WARP client skip lost its reason" >&2; failed=1; }
+    || { echo "selftest: the Zray-Core WARP client skip lost its reason" >&2; failed=1; }
   matrix_server_serves sing-box tuic-raw-down-8 \
     || { echo "selftest: sing-box stopped serving TUIC" >&2; failed=1; }
   matrix_server_serves sing-box anytls-tls-raw-down-8 \
@@ -469,9 +469,9 @@ selftest_gaps() {
   matrix_engine_skip_reason xray-core snell-raw-down-8 client \
     | grep -q "no Snell client" \
     || { echo "selftest: the xray-core Snell client skip lost its reason" >&2; failed=1; }
-  matrix_engine_skip_reason zeronet snell-raw-down-8 server \
+  matrix_engine_skip_reason zray-core snell-raw-down-8 server \
     | grep -q "Snell server comparators" \
-    || { echo "selftest: the ZeroNet Snell server skip lost its reason" >&2; failed=1; }
+    || { echo "selftest: the Zray-Core Snell server skip lost its reason" >&2; failed=1; }
   matrix_engine_skip_reason corduit snell-raw-down-8 client \
     | grep -q "rejects Snell" \
     || { echo "selftest: the Corduit Snell v4 skip lost its reason" >&2; failed=1; }
@@ -483,8 +483,8 @@ selftest_gaps() {
     || { echo "selftest: the Corduit Snell v6 skip lost its reason" >&2; failed=1; }
   matrix_engine_skip_reason xray-core-rust tuic-raw-down-8 client >/dev/null \
     && { echo "selftest: the xray-core-rust TUIC client is skipped" >&2; failed=1; }
-  matrix_engine_skip_reason zeronet tuic-raw-down-8 client >/dev/null \
-    && { echo "selftest: the ZeroNet TUIC client is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason zray-core tuic-raw-down-8 client >/dev/null \
+    && { echo "selftest: the Zray-Core TUIC client is skipped" >&2; failed=1; }
   matrix_engine_skip_reason sing-box tuic-raw-down-8 client >/dev/null \
     && { echo "selftest: the sing-box TUIC client is skipped" >&2; failed=1; }
   matrix_engine_skip_reason xray-core-rust anytls-tls-raw-down-8 client >/dev/null \
@@ -492,9 +492,9 @@ selftest_gaps() {
   matrix_engine_skip_reason xray-core-rust vless-hysteria-down-8 client \
     | grep -q "domain" \
     || { echo "selftest: the xray-core-rust VLESS-over-Hysteria skip lost its reason" >&2; failed=1; }
-  matrix_engine_skip_reason zeronet anytls-tls-raw-down-8 client \
+  matrix_engine_skip_reason zray-core anytls-tls-raw-down-8 client \
     | grep -q "AnyTLS v2" \
-    || { echo "selftest: the ZeroNet AnyTLS skip lost its reason" >&2; failed=1; }
+    || { echo "selftest: the Zray-Core AnyTLS skip lost its reason" >&2; failed=1; }
   matrix_engine_skip_reason sing-box anytls-tls-raw-down-8 client >/dev/null \
     && { echo "selftest: the sing-box AnyTLS client is skipped" >&2; failed=1; }
   matrix_engine_skip_reason ours anytls-tls-raw-down-8 client >/dev/null \
@@ -518,9 +518,9 @@ selftest_gaps() {
   matrix_engine_skip_reason ours shadowsocks-tls-ws-down-8 client \
     | grep -q "raw TCP" \
     || { echo "selftest: the ours non-raw Shadowsocks skip lost its reason" >&2; failed=1; }
-  matrix_engine_skip_reason zeronet shadowsocks-tls-ws-down-8 client \
+  matrix_engine_skip_reason zray-core shadowsocks-tls-ws-down-8 client \
     | grep -q "raw carrier" \
-    || { echo "selftest: the ZeroNet non-raw Shadowsocks skip lost its reason" >&2; failed=1; }
+    || { echo "selftest: the Zray-Core non-raw Shadowsocks skip lost its reason" >&2; failed=1; }
   matrix_engine_skip_reason ours vmess-raw-down-8 client \
     | grep -q "no VMess" \
     || { echo "selftest: the ours VMess skip lost its reason" >&2; failed=1; }
@@ -614,17 +614,17 @@ selftest_gaps() {
   matrix_engine_skip_reason ours vless-httpupgrade-ed-down-8 client \
     | grep -q "HTTPUpgrade" \
     || { echo "selftest: the ours HTTPUpgrade early-data skip lost its reason" >&2; failed=1; }
-  matrix_engine_skip_reason zeronet trojan-tls-xhttp-h3-down-8 client \
+  matrix_engine_skip_reason zray-core trojan-tls-xhttp-h3-down-8 client \
     | grep -q "HTTP/3" \
-    || { echo "selftest: the ZeroNet XHTTP h3 skip lost its reason" >&2; failed=1; }
-  matrix_engine_skip_reason zeronet vless-vision-reality-random-down-8 client \
+    || { echo "selftest: the Zray-Core XHTTP h3 skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason zray-core vless-vision-reality-random-down-8 client \
     | grep -q "REALITY" \
-    || { echo "selftest: the ZeroNet REALITY random skip lost its reason" >&2; failed=1; }
-  matrix_engine_skip_reason zeronet tuic-raw-udp-8 client ferrox \
+    || { echo "selftest: the Zray-Core REALITY random skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason zray-core tuic-raw-udp-8 client ferrox \
     | grep -q "TUIC UDP" \
-    || { echo "selftest: the ZeroNet TUIC UDP skip against ferrox lost its reason" >&2; failed=1; }
-  matrix_engine_skip_reason zeronet tuic-raw-udp-8 client sing-box >/dev/null \
-    && { echo "selftest: the ZeroNet TUIC UDP client against sing-box is skipped" >&2; failed=1; }
+    || { echo "selftest: the Zray-Core TUIC UDP skip against ferrox lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason zray-core tuic-raw-udp-8 client sing-box >/dev/null \
+    && { echo "selftest: the Zray-Core TUIC UDP client against sing-box is skipped" >&2; failed=1; }
   matrix_engine_skip_reason xray-core-rust vless-httpupgrade-ed-down-8 client xray-core \
     | grep -q "HTTPUpgrade early-data" \
     || { echo "selftest: the xray-core-rust HTTPUpgrade early-data skip lost its reason" >&2; failed=1; }
@@ -702,9 +702,9 @@ selftest_gaps() {
   matrix_engine_skip_reason xray-core tuic-raw-down-8 client \
     | grep -q "no TUIC client" \
     || { echo "selftest: the xray-core TUIC client skip lost its reason" >&2; failed=1; }
-  matrix_engine_skip_reason zeronet tuic-raw-down-8 server \
+  matrix_engine_skip_reason zray-core tuic-raw-down-8 server \
     | grep -q "TUIC server comparators" \
-    || { echo "selftest: the ZeroNet TUIC server skip lost its reason" >&2; failed=1; }
+    || { echo "selftest: the Zray-Core TUIC server skip lost its reason" >&2; failed=1; }
   matrix_engine_skip_reason xray-core vless-vision-reality-edge-down-8 server \
     | grep -q "edge, ios and random" \
     || { echo "selftest: the xray-core edge REALITY server skip lost its reason" >&2; failed=1; }
@@ -858,15 +858,8 @@ fi
 
 # The clients a normal run leaves out. The wildcard adds the measured strongest
 # of them; --all-clients adds the whole set for a run that refreshes the ranks.
-optional_clients=(zeronet xray-rs rxray ours aerion clash-rs corduit shar-core)
+optional_clients=(zray-core xray-rs rxray ours aerion clash-rs corduit shar-core)
 slipstream_clients=(slipstream-rust slipstream-anonvector)
-
-engine_label() {
-  case "$1" in
-    zeronet) printf 'zray-core' ;;
-    *) printf '%s' "$1" ;;
-  esac
-}
 
 engine_in_list() {
   local want="$1" have
@@ -892,7 +885,7 @@ resolve_wildcard() {
     engine_platform_supported "$engine" || continue
     append_engine "$engine"
     wildcard_picked="${wildcard_picked:+$wildcard_picked,}$engine"
-    note "wildcard: adding $engine ($(engine_label "$engine"), measured fastest outside the default set)"
+    note "wildcard: adding $engine (measured fastest outside the default set)"
     picked=$((picked + 1))
     (( picked >= want )) && break
   done <scripts/bench-wildcard.tsv
@@ -1098,7 +1091,7 @@ done
   echo "engines skipped: ${skipped[*]:-<none>}" >&2
 } || true
 ordered=()
-for want in xray-core ferrox ferrox-splice aether xray-core-rust zeronet xray-rs rxray ours aerion sing-box xray-rust clash-rs mihomo concord corduit shar-core slipstream-rust slipstream-anonvector openvpn openvpn3; do
+for want in xray-core ferrox ferrox-splice aether xray-core-rust zray-core xray-rs rxray ours aerion sing-box xray-rust clash-rs mihomo concord corduit shar-core slipstream-rust slipstream-anonvector openvpn openvpn3; do
   for have in ${built[@]+"${built[@]}"}; do
     [[ "${have%%=*}" == "$want" ]] && ordered+=("$have")
   done
@@ -1138,10 +1131,11 @@ for have in "${engines[@]}"; do [[ "${have%%=*}" == "ferrox" ]] && ferrox_presen
 
 
 manifest() {
-  local rustc_line
+  local rustc_line rustc_file
   rustc_line="$({ rustc -vV 2>/dev/null || true; } | tr '\n' ' ')"
-  if [[ -z "$rustc_line" && -f target/release/matrix-rustc.txt ]]; then
-    rustc_line="$(tr '\n' ' ' < target/release/matrix-rustc.txt)"
+  rustc_file="${ferrox_bin%/*}/matrix-rustc.txt"
+  if [[ -z "$rustc_line" && -f "$rustc_file" ]]; then
+    rustc_line="$(tr '\n' ' ' < "$rustc_file")"
   fi
   {
     echo "tier: $tier"
@@ -1173,7 +1167,7 @@ manifest() {
       label="${have%%=*}"
       echo "engine $label: ${have#*=} sha256=$(python3 -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "${have#*=}") mib=$(python3 -c 'import os,sys;print(f"{os.path.getsize(sys.argv[1]) / 1048576:.1f}")' "${have#*=}")"
     done
-    for pin in xray-core openvpn openvpn3 xray-core-rust sing-box xray-rust mihomo concord aether clash-rs corduit zeronet xray-rs rxray ours aerion shar-core slipstream-rust slipstream-anonvector; do
+    for pin in xray-core openvpn openvpn3 xray-core-rust sing-box xray-rust mihomo concord aether clash-rs corduit zray-core xray-rs rxray ours aerion shar-core slipstream-rust slipstream-anonvector; do
       echo "pin $pin: $(pin_of "$pin")"
     done
   } >"$out/manifest.txt"

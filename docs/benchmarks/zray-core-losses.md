@@ -1,21 +1,21 @@
-# Where zeronet beat ferrox (matrix #46)
+# Where zray-core beat ferrox (matrix #46)
 
-`zeronet` is being removed from the comparator set: its pinned rev
+`zray-core` is being removed from the comparator set: its pinned rev
 (`29e7a95e`) was force-pushed away upstream, so the fetch step cannot resolve it
 and every matrix run fails before it builds anything. Before the pin went, one
-full standard-tier run measured zeronet against ferrox across the whole grid.
-This page keeps the cells where zeronet was faster, so the knowledge survives
+full standard-tier run measured zray-core against ferrox across the whole grid.
+This page keeps the cells where zray-core was faster, so the knowledge survives
 the removal and a future slice can target them.
 
 Source: a benchmark-matrix CI run
 (#46, `main` @ `84a286ad`), standard tier, `linux-x86_64`, ubuntu-latest,
 4 vCPU (AMD EPYC 9V74), three repeats. Throughput is the median of the three
-repeats in MiB/s; the ratio is `zeronet / ferrox` for the same cell (same
-runner, same server), so a value above 1.00 means zeronet moved more bytes.
+repeats in MiB/s; the ratio is `zray-core / ferrox` for the same cell (same
+runner, same server), so a value above 1.00 means zray-core moved more bytes.
 
-## Throughput: 12 cells where zeronet outran ferrox
+## Throughput: 12 cells where zray-core outran ferrox
 
-| cell | server | ferrox | zeronet | zeronet/ferrox | xray-core | aether | sing-box |
+| cell | server | ferrox | zray-core | zray-core/ferrox | xray-core | aether | sing-box |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `tuic-raw-duplex-8--srv-sing-box` | sing-box | 192.6 | 295.1 | **1.53×** | — | — | 219.3 |
 | `tuic-raw-down-8--srv-sing-box` | sing-box | 302.5 | 441.8 | **1.46×** | — | — | 296.7 |
@@ -33,7 +33,7 @@ runner, same server), so a value above 1.00 means zeronet moved more bytes.
 The losses cluster in two places: **TUIC** (raw down/up/duplex, 1.27–1.53×) and
 **VLESS Mux.Cool** (`vless-raw-mux-*`, 1.10–1.45×). Those are the shapes to look
 at first if the gap matters. The rest are single-digit-percent deficits on
-xray-core-server WebSocket, raw-up and gRPC-bulk cells. In every row zeronet is
+xray-core-server WebSocket, raw-up and gRPC-bulk cells. In every row zray-core is
 also well under the pinned xray-core client where both run, so the cells are not
 xray-core's to win either.
 
@@ -42,7 +42,7 @@ xray-core's to win either.
 A CI run
 (`tuic-duplex-win` @ `6377051d`) re-ran the worst TUIC cells at the full tier.
 `tuic-raw-duplex-8--srv-sing-box` read ferrox **632.2 MiB/s** (three repeats
-705.9 / 632.2 / 632.2), **3.28×** the #46 leg and **2.14×** zeronet's 295.1;
+705.9 / 632.2 / 632.2), **3.28×** the #46 leg and **2.14×** zray-core's 295.1;
 sing-box read 420.9 in the same cell against 219.3 in #46, so that runner's own
 speed is part of the absolute ratio. The same-cell ratio moved **0.878 → 1.50**.
 The change is the client lane's blocking connection lock, described in
@@ -52,9 +52,9 @@ The change is the client lane's blocking connection lock, described in
 (0.847×), up from 0.593× on the prior branch run but still under the comparator.
 
 The final CI run
-(`zeronet-tuic-duplex` @ `0c764d6c`, standard tier, five repeats) read ferrox
+(`zray-core-tuic-duplex` @ `0c764d6c`, standard tier, five repeats) read ferrox
 **643.9 MiB/s** in `tuic-raw-duplex-8--srv-sing-box` against sing-box's 429.0:
-**3.34×** the #46 leg, **1.54×** the same-cell comparator, **2.18×** zeronet's
+**3.34×** the #46 leg, **1.54×** the same-cell comparator, **2.18×** zray-core's
 295.1.
 
 ### Mux.Cool after the lane pool
@@ -75,12 +75,12 @@ passes (`a_mux_flow_costs_a_shared_lane_not_a_thread` holds the delta).
   in `scripts/leg-gaps.txt` against #389; the session's per-frame downlink is
   the remaining cost.
 
-## CPU per GiB: 10 cells where zeronet used less
+## CPU per GiB: 10 cells where zray-core used less
 
-Lower is better. zeronet's CPU/GiB is below ferrox's in ten cells (values are
+Lower is better. zray-core's CPU/GiB is below ferrox's in ten cells (values are
 `ms/GiB`):
 
-| cell | server | ferrox | zeronet | zeronet/ferrox |
+| cell | server | ferrox | zray-core | zray-core/ferrox |
 | --- | --- | ---: | ---: | ---: |
 | `vless-tls-xhttp-h2-streamone-mux-down-8` | xray-core | 4000 | 1840 | 0.46× |
 | `tuic-raw-duplex-8` | sing-box | 8240 | 4800 | 0.58× |
@@ -93,12 +93,12 @@ Lower is better. zeronet's CPU/GiB is below ferrox's in ten cells (values are
 | `trojan-tls-xhttp-h2-down-8` | xray-core | 2320 | 2080 | 0.90× |
 | `vless-grpc-bulk-down-1` | ferrox | 1200 | 1120 | 0.93× |
 
-Again TUIC and Mux.Cool dominate; the TUIC CPU gap is where zeronet's throughput
+Again TUIC and Mux.Cool dominate; the TUIC CPU gap is where zray-core's throughput
 win and its CPU win are the same effect.
 
-## Peak RSS: zeronet is leaner almost everywhere
+## Peak RSS: zray-core is leaner almost everywhere
 
-zeronet's peak resident set is below ferrox's in 128 of the measured cells,
+zray-core's peak resident set is below ferrox's in 128 of the measured cells,
 typically 0.62–0.90× (for example ~12.5 MiB against ferrox's ~20 MiB on the
 REALITY/ShadowSocks TLS download cells). This is memory, not speed, and is
 recorded here only so the removal does not erase the fact; the ferrox RSS gap
@@ -106,9 +106,9 @@ against aether and xray-core is tracked separately by the RSS gate.
 
 ## What this means now
 
-- zeronet is no longer fetched or measured, so these rows cannot re-open the
+- zray-core is no longer fetched or measured, so these rows cannot re-open the
   gate. This page is the durable record.
-- The `scripts/comparator-gaps.txt` lines that named zeronet were removed with
+- The `scripts/comparator-gaps.txt` lines that named zray-core were removed with
   the comparator; they are folded into the tables above.
 - If any of these shapes become a priority, the TUIC lane and VLESS Mux.Cool
-  relay are the two levers with the largest, most consistent zeronet margin.
+  relay are the two levers with the largest, most consistent zray-core margin.

@@ -292,7 +292,7 @@ test_enabled  = false
 ferrox_binary = ""
 note          = "the Cloudflare serverless client and its Worker/Pages panel (v1.3.4, GPLv3): guided deployment, VLESS over Worker/Pages with domain fronting and a generated MITM CA, serverless DoH, Fake SNI + ECH, REAL Cloudflare-IP and WARP/MASQUE scanners from geo CIDRs, chain-proxy imports with optional MUX, SSH with an exit node, Tor bridges, my-IP/ISP metrics and a markdown release-notes reader. Read only; the GPLv3 tree is never copied into this MIT/Apache-2.0 source."
 
-[sources.zeronet]
+[sources.zray-core]
 repo          = "https://github.com/ZeroNetTeam/Zray-Core"
 rev           = "68308b69629578932d0217406d5c266e54abc8a6"
 topics        = "vless, reality, vision, xhttp, vmess, trojan, shadowsocks, zray"
@@ -303,7 +303,7 @@ suite         = "cargo test -p zero-runtime --test xray_oracle -- --ignored --te
 ferrox_binary = "ferrox-app"
 seam          = "ZRAY_XRAY_BINARY"
 baseline_env  = "ZRAY_ORACLE_LOG=1 ZRAY_TEST_LOG=debug"
-note          = "MIT-core Rust reimplementation formerly pinned as zeghostwriter/ZeroNet, now maintained by ZeroNetTeam as Zray-Core (GPL-3.0-only tree, read-only here). The old zero-runtime xray_oracle suite was reshaped upstream: its nine oracle rows now cover VLESS mux/REALITY/Vision/XUDP/encryption/TLS-hello-split and Hysteria, so the suite is recorded here but stays disabled until a conformance run proves which rows ferrox-app answers. Its zray-cli binary serves the benchmark matrix's positional-dialect client."
+note          = "MIT-core Rust reimplementation formerly pinned from its pre-rename repository, now maintained by ZeroNetTeam as Zray-Core (GPL-3.0-only tree, read-only here). The old zero-runtime xray_oracle suite was reshaped upstream: its nine oracle rows now cover VLESS mux/REALITY/Vision/XUDP/encryption/TLS-hello-split and Hysteria, so the suite is recorded here but stays disabled until a conformance run proves which rows ferrox-app answers. Its zray-cli binary serves the benchmark matrix's positional-dialect client."
 
 [sources.xray-rs]
 repo          = "https://github.com/abc15018045126/xray-rs"

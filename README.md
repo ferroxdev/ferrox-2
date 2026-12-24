@@ -66,7 +66,7 @@ Browse it with `cargo run -p ferrox-prompt -- rows` (see "Driving this with an a
 ```
 crates/ferrox-core       record layer, ChaCha20, AES-GCM, TLS interface + rustls, protocol parsers, transport superset, failure taxonomy
 crates/ferrox-bench      counting allocator, gates, benchmark report, comparator
-crates/ferrox-app        ZeroNet-compatible app on ferrox-core (MIT)
+crates/ferrox-app        Zray-Core-compatible app on ferrox-core (MIT)
 crates/ferrox-prompt     roadmap advisor; reads prompts.md, the only place a slice is written down
 docs/function            one page per connection method: counts, data-path graph, CI scope
 upstream/                pins plus derived reading copies, re-fetched by scripts/fetch-upstream.sh

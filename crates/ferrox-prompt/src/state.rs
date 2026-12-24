@@ -755,15 +755,15 @@ mod tests {
     #[test]
     fn pins_are_read_by_name_repo_and_enablement() {
         let pins = pins_from_text(
-            "[sources.xray-core]\nrepo = \"https://github.com/X/Y\"\nrev = \"abc\"\ntest_enabled  = false\nalways        = true\n\n[sources.zeronet]\nrepo = \"https://github.com/zeghostwriter/ZeroNet\"\ntest_enabled  = true\n",
+            "[sources.xray-core]\nrepo = \"https://github.com/X/Y\"\nrev = \"abc\"\ntest_enabled  = false\nalways        = true\n\n[sources.zray-core]\nrepo = \"https://github.com/zeghostwriter/Zray-Core\"\ntest_enabled  = true\n",
         );
         assert_eq!(pins.len(), 2);
         assert_eq!(pins[0].name, "xray-core");
         assert!(!pins[0].test_enabled);
         assert!(pins[0].always);
-        assert_eq!(pins[1].repo, "https://github.com/zeghostwriter/ZeroNet");
+        assert_eq!(pins[1].repo, "https://github.com/zeghostwriter/Zray-Core");
         assert!(pins[1].test_enabled);
-        assert_eq!(reference_names(&pins), "xray-core, zeronet");
+        assert_eq!(reference_names(&pins), "xray-core, zray-core");
     }
 
     #[test]

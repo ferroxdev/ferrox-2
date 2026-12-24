@@ -110,7 +110,7 @@ impl Fingerprint {
         self.0.map(|profile| profile.name)
     }
 
-    /// The xray default, widened to the spellings sing-box and zeronet accept: an empty
+    /// The xray default, widened to the spellings sing-box and zray-core accept: an empty
     /// name is Chrome, and a name no table knows is refused here rather than dialed as a hello no browser sends.
     pub fn resolve(name: &str) -> Option<Self> {
         let lower = name.trim();
@@ -740,7 +740,7 @@ mod tests {
         );
     }
 
-    /// zeronet's stock spellings join uTLS's two, and an unknown name stays `None` so the
+    /// zray-core's stock spellings join uTLS's two, and an unknown name stays `None` so the
     /// config boundary can choose the reference's stock fallback.
     #[test]
     fn stock_spellings_resolve_and_unknown_names_do_not() {
