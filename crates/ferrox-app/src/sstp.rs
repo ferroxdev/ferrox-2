@@ -339,6 +339,9 @@ impl Read for WokenIo {
                 }
             }
         }
+        if buf.len() >= self.prefetch.len() {
+            return self.io.read(buf);
+        }
         let n = self.io.read(&mut self.prefetch)?;
         if n == 0 {
             return Ok(0);
@@ -563,7 +566,7 @@ fn run_client(
                 active_until = Instant::now() + ACTIVE_HOLD;
                 match call.handle_packet(message, packet, now) {
                     Ok(inner) => {
-                        if let Some(payload) = inner
+                        if let Some((payload, at)) = inner
                             && let Some(tunnel) = &tunnel
                         {
                             if tunnel
@@ -571,7 +574,7 @@ fn run_client(
                                 .send(Packet {
                                     peer: [0; 32],
                                     bytes: Buf::Vec(payload),
-                                    at: 0,
+                                    at,
                                 })
                                 .is_err()
                             {
@@ -1329,12 +1332,12 @@ fn run_server_call<S: Read + Write>(
             Ok(Some((message, packet))) => {
                 active_until = Instant::now() + ACTIVE_HOLD;
                 match call.handle_packet(message, packet, now) {
-                    Ok(Some(payload)) => {
+                    Ok(Some((payload, at))) => {
                         if packets
                             .send(Packet {
                                 peer: [0; 32],
                                 bytes: Buf::Vec(payload),
-                                at: 0,
+                                at,
                             })
                             .is_err()
                         {

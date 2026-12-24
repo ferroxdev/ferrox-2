@@ -282,7 +282,7 @@ impl<S: Read + Write> Call<S> {
         message: u16,
         packet: Vec<u8>,
         now: Instant,
-    ) -> Result<Option<Vec<u8>>, String> {
+    ) -> Result<Option<(Vec<u8>, usize)>, String> {
         if self.connected {
             self.reset_echo(now);
         }
@@ -391,10 +391,15 @@ impl<S: Read + Write> Call<S> {
         Ok(())
     }
 
-    fn receive_data(&mut self, packet: Vec<u8>, now: Instant) -> Result<Option<Vec<u8>>, String> {
-        let Some((protocol, payload)) = self.link.decode_frame(packet)? else {
+    fn receive_data(
+        &mut self,
+        packet: Vec<u8>,
+        now: Instant,
+    ) -> Result<Option<(Vec<u8>, usize)>, String> {
+        let Some((protocol, frame, offset)) = self.link.decode_frame(packet)? else {
             return Ok(None);
         };
+        let payload = &frame[offset..];
         if protocol == ppp::IPV4 || protocol == ppp::IPV6 {
             if !self.connected || self.discovery.is_none() {
                 return Ok(None);
@@ -405,7 +410,7 @@ impl<S: Read + Write> Call<S> {
             } else {
                 local6.is_some()
             };
-            let source = ip::packet_source(&payload);
+            let source = ip::packet_source(payload);
             let Some(source) = source else {
                 return Ok(None);
             };
@@ -415,7 +420,7 @@ impl<S: Read + Write> Call<S> {
             let outcome = self
                 .discovery
                 .as_mut()
-                .map(|discovery| discovery.handle(&payload, now));
+                .map(|discovery| discovery.handle(payload, now));
             if let Some((reply, true)) = outcome {
                 if let Some(reply) = reply {
                     self.send_ip(&reply)?;
@@ -426,9 +431,9 @@ impl<S: Read + Write> Call<S> {
             if !self.accept_source(source) {
                 return Ok(None);
             }
-            return Ok(Some(payload));
+            return Ok(Some((frame, offset)));
         }
-        self.link.handle(protocol, &payload, now)?;
+        self.link.handle(protocol, payload, now)?;
         self.poll_output()?;
         self.update_network(now)?;
         Ok(None)

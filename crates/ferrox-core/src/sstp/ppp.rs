@@ -1320,38 +1320,35 @@ impl Link {
     }
 
     pub fn decode(&mut self, frame: &[u8]) -> Result<(u16, Vec<u8>), String> {
-        Ok(self
-            .decode_frame(frame.to_vec())?
-            .unwrap_or((0, Vec::new())))
+        let Some((protocol, mut frame, offset)) = self.decode_frame(frame.to_vec())? else {
+            return Ok((0, Vec::new()));
+        };
+        if offset > 0 {
+            frame.copy_within(offset.., 0);
+            frame.truncate(frame.len() - offset);
+        }
+        Ok((protocol, frame))
     }
 
     pub(super) fn decode_frame(
         &mut self,
-        mut frame: Vec<u8>,
-    ) -> Result<Option<(u16, Vec<u8>)>, String> {
+        frame: Vec<u8>,
+    ) -> Result<Option<(u16, Vec<u8>, usize)>, String> {
         if !frame_valid(&frame) {
             return Ok(None);
         }
         let (protocol, payload) = parse_frame(&frame);
         if protocol == COMPRESSED {
-            let mut decrypted = self.decrypt(payload)?;
+            let decrypted = self.decrypt(payload)?;
             if !frame_valid(&decrypted) {
                 return Ok(None);
             }
             let (protocol, payload) = parse_frame(&decrypted);
             let offset = decrypted.len() - payload.len();
-            if offset > 0 {
-                decrypted.copy_within(offset.., 0);
-                decrypted.truncate(decrypted.len() - offset);
-            }
-            return Ok(Some((protocol, decrypted)));
+            return Ok(Some((protocol, decrypted, offset)));
         }
         let offset = frame.len() - payload.len();
-        if offset > 0 {
-            frame.copy_within(offset.., 0);
-            frame.truncate(frame.len() - offset);
-        }
-        Ok(Some((protocol, frame)))
+        Ok(Some((protocol, frame, offset)))
     }
 
     fn reject_protocol(&mut self, protocol: u16, payload: &[u8]) -> Result<(), String> {
