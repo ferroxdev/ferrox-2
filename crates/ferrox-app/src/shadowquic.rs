@@ -2555,6 +2555,7 @@ fn read_exact_shadow(stream: &ShadowStream, buf: &mut [u8], deadline: Instant) -
     Ok(())
 }
 
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct ShadowOut {
     address: String,
     port: u16,
