@@ -206,7 +206,7 @@ fn addresses(answer: &Answer, qtype: u16) -> Option<(Vec<IpAddr>, u32)> {
 pub(crate) struct WireGuardOut {
     config: Arc<DeviceConfig>,
     flows: Sender<ClientFlow>,
-    to_tunnel: SyncSender<Vec<u8>>,
+    to_tunnel: wg_stack::ToTunnel,
     routes: UdpRoutes,
     stop: Arc<AtomicBool>,
     dns_servers: Vec<IpAddr>,
@@ -498,6 +498,7 @@ impl WireGuardOut {
             Some(wake) => wg_stack::ToTunnel::woken(to_tunnel.clone(), Arc::clone(wake)),
             None => to_tunnel.clone().into(),
         };
+        let out_tunnel = stack_tunnel.clone();
         let (recycle, recycled) = mpsc::channel();
         let io_recycle = recycle.clone();
         let (flows, flow_rx) = mpsc::channel();
@@ -605,7 +606,7 @@ impl WireGuardOut {
         Self {
             config: Arc::new(config),
             flows,
-            to_tunnel,
+            to_tunnel: out_tunnel,
             routes,
             stop,
             dns_servers,
@@ -633,7 +634,7 @@ impl WireGuardOut {
         Self {
             config: Arc::new(config),
             flows,
-            to_tunnel,
+            to_tunnel: to_tunnel.into(),
             routes: Arc::default(),
             stop: Arc::new(AtomicBool::new(false)),
             dns_servers,
@@ -2374,11 +2375,12 @@ fn io(
                                     && matches!(error.kind(), std::io::ErrorKind::WouldBlock)
                                 {
                                     waited = true;
-                                    if matches!(
-                                        wake.wait_socket(crate::proxy::wait_key(socket), IO_TICK),
-                                        Ok(crate::masque_h2::Readiness::Socket)
-                                    ) {
-                                        continue;
+                                    match wake
+                                        .wait_socket(crate::proxy::wait_key(socket), IO_TICK)
+                                    {
+                                        Ok(crate::masque_h2::Readiness::Socket) => continue,
+                                        Ok(_) => {}
+                                        Err(_) => return,
                                     }
                                 }
                                 break;
@@ -2441,62 +2443,65 @@ fn io(
                 }
                 #[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
                 {
-                    let mut received = 0;
-                    let mut nonblocking = false;
-                    if !matches!(wait_socket(socket, wait, IO_TICK), Ok(true)) {
-                        continue;
-                    }
-                    loop {
-                        match socket.recv_from(&mut buf) {
-                            Ok((n, source)) if n >= 4 => {
-                                let source = recv_endpoint(source, ipv6_socket);
-                                receive_datagram(
-                                    &mut peers,
-                                    &mut cookies,
-                                    now,
-                                    source,
-                                    &mut buf[..n],
-                                    &transport,
-                                    &to_stack,
-                                    &mut incoming,
-                                    routes.as_ref(),
-                                    ipv6_socket,
-                                    &mut sends,
-                                );
-                                received += 1;
-                                if received >= RX_BURST {
-                                    break;
-                                }
-                                if !nonblocking {
-                                    if socket.set_nonblocking(true).is_err() {
+                    let ready = match wait_socket(socket, wait, IO_TICK) {
+                        Ok(ready) => ready,
+                        Err(_) => return,
+                    };
+                    if ready {
+                        let mut received = 0;
+                        let mut nonblocking = false;
+                        loop {
+                            match socket.recv_from(&mut buf) {
+                                Ok((n, source)) if n >= 4 => {
+                                    let source = recv_endpoint(source, ipv6_socket);
+                                    receive_datagram(
+                                        &mut peers,
+                                        &mut cookies,
+                                        now,
+                                        source,
+                                        &mut buf[..n],
+                                        &transport,
+                                        &to_stack,
+                                        &mut incoming,
+                                        routes.as_ref(),
+                                        ipv6_socket,
+                                        &mut sends,
+                                    );
+                                    received += 1;
+                                    if received >= RX_BURST {
                                         break;
                                     }
-                                    nonblocking = true;
+                                    if !nonblocking {
+                                        if socket.set_nonblocking(true).is_err() {
+                                            break;
+                                        }
+                                        nonblocking = true;
+                                    }
                                 }
-                            }
-                            Ok(_) => break,
-                            Err(error)
-                                if matches!(
-                                    error.kind(),
-                                    std::io::ErrorKind::WouldBlock
-                                        | std::io::ErrorKind::TimedOut
-                                        | std::io::ErrorKind::Interrupted
-                                ) || crate::proxy::is_udp_gone(&error) =>
-                            {
-                                break;
-                            }
-                            Err(_) => {
-                                if nonblocking {
-                                    let _ = socket.set_nonblocking(false);
+                                Ok(_) => break,
+                                Err(error)
+                                    if matches!(
+                                        error.kind(),
+                                        std::io::ErrorKind::WouldBlock
+                                            | std::io::ErrorKind::TimedOut
+                                            | std::io::ErrorKind::Interrupted
+                                    ) || crate::proxy::is_udp_gone(&error) =>
+                                {
+                                    break;
                                 }
-                                return;
+                                Err(_) => {
+                                    if nonblocking {
+                                        let _ = socket.set_nonblocking(false);
+                                    }
+                                    return;
+                                }
                             }
                         }
-                    }
-                    if nonblocking {
-                        let _ = socket.set_nonblocking(false);
-                        // A mode switch does not promise the read timeout survived it, and this loop waits on that bound.
-                        let _ = socket.set_read_timeout(Some(IO_TICK));
+                        if nonblocking {
+                            let _ = socket.set_nonblocking(false);
+                            // A mode switch does not promise the read timeout survived it, and this loop waits on that bound.
+                            let _ = socket.set_read_timeout(Some(IO_TICK));
+                        }
                     }
                 }
                 if let Some(relay) = transport.relay() {
@@ -4802,7 +4807,7 @@ mod tests {
         let out = WireGuardOut {
             config: Arc::new(config),
             flows: mpsc::channel().0,
-            to_tunnel,
+            to_tunnel: to_tunnel.into(),
             routes: Arc::clone(&routes),
             stop: Arc::new(AtomicBool::new(false)),
             dns_servers: Vec::new(),
