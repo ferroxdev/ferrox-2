@@ -115,10 +115,14 @@ pub(crate) fn draft_shared(k: &[u8], ciphertext: &[u8]) -> [u8; 32] {
 
 /// The shares a profile names, in wire order. A reuse profile draws the plain
 /// X25519 share from the hybrid's ECDHE key, which is the shape Firefox sends.
-pub(crate) fn generate(groups: &[u16], reuse: bool) -> Result<Vec<Share>, String> {
-    let mut shares = Vec::with_capacity(groups.len());
+pub(crate) fn generate(
+    groups: impl IntoIterator<Item = u16>,
+    reuse: bool,
+) -> Result<Vec<Share>, String> {
+    let groups = groups.into_iter();
+    let mut shares = Vec::with_capacity(groups.size_hint().0);
     let mut reusable: Option<StaticSecret> = None;
-    for &group in groups {
+    for group in groups {
         let share = match group {
             GREASE => Share {
                 group,
@@ -229,7 +233,7 @@ mod tests {
     /// rather than in a heap buffer that is then wiped and copied.
     #[test]
     fn an_x25519_share_is_drawn_without_a_heap_buffer() {
-        let (shares, counts) = crate::alloc_count::measure(|| generate(&[X25519], false));
+        let (shares, counts) = crate::alloc_count::measure(|| generate([X25519], false));
         let shares = shares.expect("an X25519 share");
         assert_eq!(shares.len(), 1);
         assert_eq!(shares[0].data.len(), 32);
@@ -239,7 +243,7 @@ mod tests {
     #[test]
     fn the_draft_group_agrees_on_the_mixed_secret() {
         use ml_kem::kem::Key as KemKey;
-        let mut draft = generate(&[X25519_MLKEM768_DRAFT], false).expect("a draft share");
+        let mut draft = generate([X25519_MLKEM768_DRAFT], false).expect("a draft share");
         let client = draft.pop().expect("one share");
         let encoded = KemKey::<ml_kem::EncapsulationKey<MlKem768>>::try_from(&client.data[32..])
             .expect("the encapsulation key");

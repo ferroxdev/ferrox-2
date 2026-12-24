@@ -7,6 +7,12 @@
 # cell.json and vendor is intel, amd or apple. A row without a vendor governs
 # every host; a vendor row governs only that class and wins over the classless
 # one. The bench reads this same list, so a filed deficit does not fail the cell.
+shadowtls-v1-tls-raw-down-1--srv-ferrox|mihomo|0.77|569
+shadowtls-v1-tls-raw-down-1--srv-sing-box|mihomo|0.95|569
+shadowtls-v1-tls-raw-duplex-8--srv-sing-box|mihomo|0.99|569
+shadowtls-v1-tls-raw-up-1--srv-sing-box|mihomo|0.79|569
+shadowtls-v2-tls-raw-up-1--srv-ferrox|mihomo|0.84|569
+shadowtls-v2-tls-raw-up-1--srv-sing-box|mihomo|0.87|569
 # AnyTLS, after an earlier change removed the per-byte queue: a CI run, standard, ubuntu-latest.
 # TUIC, after an earlier change turned the client lane's batched send on and stopped GRO coalescing reads its reader takes one at a time: a CI run, standard, ubuntu-latest.
 tuic-raw-up-1--srv-ferrox|sing-box|0.85|204
@@ -18,15 +24,6 @@ anytls-tls-raw-down-8--srv-sing-box|sing-box|0.91|249
 anytls-tls-raw-duplex-8--srv-sing-box|sing-box|0.87|197
 http-raw-down-8--srv-ferrox|sing-box|0.89|359
 http-raw-down-8--srv-xray-core|sing-box|0.86|359
-# ShadowTLS v1 runs the same relay splice pump as vless-raw: on the self-pair the ferrox
-# server's threads/CPU dominate, on a sing-box server the ferrox client leg (#387).
-shadowtls-v1-tls-raw-down-1--srv-ferrox|sing-box|0.47|
-shadowtls-v1-tls-raw-down-1--srv-sing-box|sing-box|0.89|387
-shadowtls-v1-tls-raw-down-8--srv-ferrox|sing-box|0.45|
-shadowtls-v1-tls-raw-down-8--srv-sing-box|sing-box|0.80|387
-shadowtls-v1-tls-raw-duplex-8--srv-ferrox|sing-box|0.43|
-shadowtls-v1-tls-raw-duplex-8--srv-sing-box|sing-box|0.81|387
-shadowtls-v1-tls-raw-up-1--srv-ferrox|sing-box|0.48|
 socks-raw-down-8--srv-ferrox|sing-box|0.89|359
 socks-raw-down-8--srv-xray-core|sing-box|0.86|359
 trojan-httpupgrade-down-8--srv-ferrox|sing-box|0.76|359

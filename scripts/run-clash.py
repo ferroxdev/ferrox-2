@@ -154,6 +154,35 @@ def main():
         proxy.pop("tls", None)
         if proxy.get("servername"):
             proxy["sni"] = proxy.pop("servername")
+        shadow_tag = (stream.get("sockopt") or {}).get("dialerProxy")
+        if shadow_tag:
+            shadow = next(
+                (item for item in doc.get("outbounds") or []
+                 if item.get("tag") == shadow_tag and item.get("protocol") == "shadowtls"),
+                None,
+            )
+            if shadow is None:
+                fail(f"the dialerProxy `{shadow_tag}` names no ShadowTLS outbound")
+            shadow_settings = shadow.get("settings") or {}
+            shadow_servers = shadow_settings.get("servers")
+            if not isinstance(shadow_servers, list) or not shadow_servers:
+                fail("the ShadowTLS outbound names no server")
+            cover = shadow_servers[0]
+            if not cover.get("address") or not cover.get("port"):
+                fail("the ShadowTLS outbound names no server address and port")
+            proxy["server"] = cover["address"]
+            proxy["port"] = cover["port"]
+            proxy["skip-cert-verify"] = True
+            shadow_tls = {"version": int(cover.get("version") or 1)}
+            if cover.get("password"):
+                shadow_tls["password"] = cover["password"]
+            proxy["shadow-tls-opts"] = shadow_tls
+            shadow_stream = shadow.get("streamSettings") or {}
+            tls = shadow_stream.get("tlsSettings") or {}
+            if tls.get("serverName"):
+                proxy["sni"] = tls["serverName"]
+            if tls.get("alpn"):
+                proxy["alpn"] = tls["alpn"]
     elif protocol == "shadowsocks":
         proxy.update({
             "type": "ss",

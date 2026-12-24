@@ -303,7 +303,7 @@ def _shadowtls_chain(outbounds):
     settings = source.get("settings") or {}
     server = _first(settings.get("servers"), "`servers`")
     protocol = source.get("protocol")
-    if protocol not in ("socks", "http"):
+    if protocol not in ("socks", "http", "trojan"):
         raise ValueError(f"ShadowTLS dialer carries no `{protocol}` outbound here")
     proxy = {
         "type": protocol,
@@ -319,6 +319,8 @@ def _shadowtls_chain(outbounds):
             user = _first(users, "`servers[0].users`")
             proxy["username"] = user.get("user", "")
             proxy["password"] = user.get("pass", "")
+    elif protocol == "trojan":
+        proxy["password"] = server.get("password", "")
     shadow_settings = target.get("settings") or {}
     shadow_server = (
         _first(shadow_settings.get("servers"), "`servers`")
@@ -346,7 +348,10 @@ def _shadowtls_chain(outbounds):
     tls = _tls(target.get("streamSettings") or {})
     if tls is not None:
         shadow["tls"] = tls
-    return {"outbounds": [proxy, shadow], "route": {"final": proxy["tag"]}}
+    route = {"final": proxy["tag"]}
+    if protocol == "trojan":
+        route["rules"] = [{"action": "sniff", "timeout": "1ms"}]
+    return {"outbounds": [proxy, shadow], "route": route}
 
 
 def convert(document):

@@ -533,8 +533,8 @@ matrix_engine_skip_reason() {
         printf '%s\n' "the shared Clash adapter does not wire $engine's VLESS encryption field yet"; return 0 ;;
       masque-*|warp-*)
         printf '%s\n' "the shared Clash adapter does not wire $engine's MASQUE or WARP carrier yet"; return 0 ;;
-      shadowtls-*|snell-*|tuic-*|ssh-*)
-        printf '%s\n' "the shared Clash adapter does not wire $engine's ShadowTLS, Snell, TUIC or SSH outbound yet"; return 0 ;;
+      snell-*|tuic-*|ssh-*)
+        printf '%s\n' "the shared Clash adapter does not wire $engine's Snell, TUIC or SSH outbound yet"; return 0 ;;
       wireguard-*)
         printf '%s\n' "$engine's WireGuard needs the per-engine identity the matrix does not mint for it yet"; return 0 ;;
       http-raw-*|socks-raw-*)
@@ -1970,7 +1970,7 @@ shadowtls_server() {
   echo "\"protocol\": \"shadowtls\", \"settings\": {$settings}"
 }
 
-shadowtls_proxy_client() { echo "\"tag\": \"proxy\", \"protocol\": \"socks\", \"settings\": {\"servers\": [{\"address\": \"127.0.0.1\", \"port\": $1}]}, \"streamSettings\": {\"network\": \"tcp\", \"sockopt\": {\"dialerProxy\": \"shadowtls\"}}"; }
+shadowtls_proxy_client() { echo "\"tag\": \"proxy\", \"protocol\": \"trojan\", \"settings\": {\"servers\": [{\"address\": \"127.0.0.1\", \"port\": $1, \"password\": \"$PASSWORD\"}]}, \"streamSettings\": {\"network\": \"tcp\", \"sockopt\": {\"dialerProxy\": \"shadowtls\"}}"; }
 
 shadowtls_client() {
   local port="$1" version="$2" settings
@@ -1988,7 +1988,7 @@ shadowtls_server_config() {
   cover_json="$(cover_inbound "$cover")"
   cat <<EOF
 {"inbounds": [{"tag": "matrix-server", "listen": "127.0.0.1", "port": $port, $(shadowtls_server "$cover" "$version" "$variant"), "detour": "matrix-inner"},
-  {"tag": "matrix-inner", "listen": "127.0.0.1", "port": $inner, $(socks_server)},
+  {"tag": "matrix-inner", "listen": "127.0.0.1", "port": $inner, $(trojan_server)},
   $cover_json],
  "outbounds": [{$(shadowtls_proxy_client "$inner")}, {$(shadowtls_client "$port" "$version")}, {"tag": "direct", "protocol": "freedom", "settings": {"finalRules": [{"action": "allow"}]}}],
  "routing": {"rules": [{"type": "field", "inboundTag": ["harness-socks"], "outboundTag": "proxy"},
