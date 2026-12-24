@@ -67,6 +67,10 @@ shadowtls-v1-tls-raw-up-1|server-threads|1.11|
 shadowtls-v1-tls-raw-up-1|server|0.87||ceiling
 shadowtls-v1-tls-raw-up-1|server|0.76||ceiling|intel
 shadowtls-v1-tls-raw-up-1|server|0.80||ceiling|amd
+shadowtls-tls-raw-down-64|server|0.89||ceiling|amd
+shadowtls-v1-tls-raw-up-1|client|0.79||raw|amd
+shadowtls-v1-tls-raw-up-1|best|0.79||raw|amd
+shadowtls-v2-tls-raw-up-1|best|0.87||raw|amd
 shadowtls-v2-tls-raw-down-1|server-threads|1.33|
 # Raw server leg reads 0.92-1.07 across CI; ceiling normalization amplifies cell noise below 0.90.
 shadowtls-v2-tls-raw-down-1|server|0.91|

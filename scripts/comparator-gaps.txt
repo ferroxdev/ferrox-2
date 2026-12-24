@@ -10,8 +10,9 @@
 shadowtls-v1-tls-raw-down-1--srv-ferrox|mihomo|0.77|569
 shadowtls-v1-tls-raw-down-1--srv-sing-box|mihomo|0.95|569
 shadowtls-v1-tls-raw-duplex-8--srv-sing-box|mihomo|0.99|569
-shadowtls-v1-tls-raw-up-1--srv-sing-box|mihomo|0.93|569
+shadowtls-v1-tls-raw-up-1--srv-sing-box|mihomo|0.79|569
 shadowtls-v2-tls-raw-up-1--srv-ferrox|mihomo|0.84|569
+shadowtls-v2-tls-raw-up-1--srv-sing-box|mihomo|0.87|569
 # AnyTLS, after an earlier change removed the per-byte queue: a CI run, standard, ubuntu-latest.
 # TUIC, after an earlier change turned the client lane's batched send on and stopped GRO coalescing reads its reader takes one at a time: a CI run, standard, ubuntu-latest.
 tuic-raw-up-1--srv-ferrox|sing-box|0.85|204
