@@ -1120,7 +1120,7 @@ impl Reader {
     }
 }
 
-const WRITE_BATCH: usize = 8;
+const WRITE_BATCH: usize = 16;
 
 /// Records framed ahead for one `writev`; the body bytes stay in the caller's slice.
 struct WriteBatch {

@@ -45227,6 +45227,9 @@ fn relay_lanes(
     );
 }
 
+/// An encode batch frames sixteen 16 KiB records, so one writev carries the whole window.
+const ENCODE_WINDOW: usize = 4 * RELAY_BUFFER;
+
 struct TcpCopy {
     src: Connection,
     dst: Connection,
@@ -45247,9 +45250,8 @@ struct TcpCopy {
 
 impl TcpCopy {
     fn new(src: Connection, dst: Connection) -> Self {
-        // An encode batch frames eight 16 KiB records, so read the whole batch before one writev.
         let window = if dst.codec().is_some() {
-            2 * RELAY_BUFFER
+            ENCODE_WINDOW
         } else {
             RELAY_BUFFER
         };
@@ -45582,7 +45584,7 @@ fn codec_copy(mut src: &Connection, mut dst: &Connection) {
         return;
     }
     let window = if dst.codec().is_some() {
-        2 * RELAY_BUFFER
+        ENCODE_WINDOW
     } else {
         RELAY_BUFFER
     };
