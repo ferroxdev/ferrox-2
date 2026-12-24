@@ -4084,7 +4084,7 @@ mod tests {
             batch: WriteBatch::default(),
             scratch: Vec::new(),
         };
-        writer.write_all(&[0x3c; MAX_PLAIN + 9]).unwrap();
+        writer.write_all(&vec![0x3c; MAX_PLAIN + 9]).unwrap();
         writer.flush().unwrap();
         drop(writer);
         let first = read_frame(&mut server).unwrap();
