@@ -2111,7 +2111,7 @@ enum Transport {
 }
 
 const TAILSCALE_SEND_RATE: u64 = 300 * 1024 * 1024;
-const TAILSCALE_SHARED_SEND_RATE: u64 = 128 * 1024 * 1024;
+const TAILSCALE_SHARED_SEND_RATE: u64 = 90 * 1024 * 1024;
 const TAILSCALE_SEND_BURST: u64 = 16 * 1024;
 const TAILSCALE_CLIENT_WINDOWS: wg_stack::ClientWindows = wg_stack::ClientWindows {
     send: 256 * 1024,
