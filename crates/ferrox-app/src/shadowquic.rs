@@ -1524,9 +1524,6 @@ fn load_user_store(path: &std::path::Path) -> Result<Option<Vec<PersistedUser>>,
             .and_then(serde_yaml_ng::Value::as_str)
             .unwrap_or("")
             .to_owned();
-        if username.is_empty() {
-            continue;
-        }
         let password = yaml_lookup(map, &["password"])
             .and_then(serde_yaml_ng::Value::as_str)
             .unwrap_or("")
@@ -1620,7 +1617,11 @@ impl ServerCtx {
         conns
             .iter()
             .filter_map(std::sync::Weak::upgrade)
-            .filter(|shared| !shared.is_closed() && lock(&shared.user).as_deref() == Some(username))
+            .filter(|shared| {
+                !shared.is_closed()
+                    && shared.has_request.load(Ordering::Acquire)
+                    && lock(&shared.user).as_deref() == Some(username)
+            })
             .count() as u32
     }
 
@@ -1735,6 +1736,7 @@ struct ConnShared {
     inbox: Mutex<Vec<Inbox>>,
     connected: AtomicBool,
     closed: AtomicBool,
+    has_request: AtomicBool,
     version_mismatch: AtomicBool,
     error: Mutex<Option<String>>,
     udp: Mutex<HashMap<u16, UdpSink>>,
@@ -1770,6 +1772,7 @@ impl ConnShared {
             inbox: Mutex::new(Vec::new()),
             connected: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            has_request: AtomicBool::new(false),
             version_mismatch: AtomicBool::new(false),
             error: Mutex::new(None),
             udp: Mutex::new(HashMap::new()),
@@ -2450,7 +2453,7 @@ fn handle_server_bidi(shared: &Arc<ConnShared>, id: StreamId, ctx: &Arc<ServerCt
         return;
     }
     match tag[0] {
-        wire::REQ_CONNECT => serve_connect(stream, ctx),
+        wire::REQ_CONNECT => serve_connect(shared, stream, ctx),
         wire::REQ_BIND => {
             let Some(addr) = read_socks_addr(&stream, deadline) else {
                 stream.reset(VarInt::from_u32(1));
@@ -2464,6 +2467,7 @@ fn handle_server_bidi(shared: &Arc<ConnShared>, id: StreamId, ctx: &Arc<ServerCt
                 return;
             };
             let _ = addr;
+            shared.has_request.store(true, Ordering::Release);
             serve_server_udp(shared, &stream, tag[0] == wire::REQ_ASSOCIATE_STREAM, ctx);
         }
         wire::REQ_AUTHENTICATE => {
@@ -2601,11 +2605,12 @@ fn serve_bind(stream: Arc<ShadowStream>, ctx: &ServerCtx, expected: &SocksAddr) 
     );
 }
 
-fn serve_connect(stream: Arc<ShadowStream>, ctx: &ServerCtx) {
+fn serve_connect(shared: &Arc<ConnShared>, stream: Arc<ShadowStream>, ctx: &ServerCtx) {
     let Some(addr) = read_socks_addr(&stream, Instant::now() + Duration::from_secs(10)) else {
         stream.reset(VarInt::from_u32(1));
         return;
     };
+    shared.has_request.store(true, Ordering::Release);
     stream.mark_tcp();
     if !ctx.freedom {
         stream.reset(VarInt::from_u32(1));
@@ -2946,7 +2951,9 @@ fn negotiate_brutal_client(
         actual_tx = send_bps;
     }
     if !rx_auto && actual_tx > 0 {
-        state.bandwidth.store(actual_tx, Ordering::Release);
+        state
+            .bandwidth
+            .store(actual_tx.saturating_mul(8), Ordering::Release);
         state.mode.store(MODE_BRUTAL, Ordering::Release);
     } else {
         state.mode.store(MODE_BBR, Ordering::Release);
@@ -3199,7 +3206,9 @@ fn handle_extension(
                         client_rx
                     };
                     switch.mode.store(MODE_BRUTAL, Ordering::Release);
-                    switch.bandwidth.store(rx, Ordering::Release);
+                    switch
+                        .bandwidth
+                        .store(rx.saturating_mul(8), Ordering::Release);
                 } else {
                     switch.mode.store(MODE_BBR, Ordering::Release);
                     switch.bandwidth.store(0, Ordering::Release);
@@ -3994,9 +4003,77 @@ fn string_field<'a>(node: &'a Json, names: &[&str]) -> Option<&'a str> {
         .find_map(|name| node.get(name).and_then(Json::as_str))
 }
 
+fn u64_of(node: &Json) -> Option<u64> {
+    match node {
+        Json::Num(n) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 && *n <= u64::MAX as f64 => {
+            Some(*n as u64)
+        }
+        _ => None,
+    }
+}
+
+fn parse_bps(node: &Json) -> Option<u64> {
+    match node {
+        Json::Num(n) if n.is_finite() && *n >= 0.0 => {
+            let result = n.round();
+            (result <= u64::MAX as f64).then(|| result as u64)
+        }
+        Json::Str(text) => {
+            let s = text.trim();
+            if s.is_empty() {
+                return None;
+            }
+            let (num_str, multiplier) = match s.as_bytes().last().copied() {
+                Some(b'K' | b'k') => (&s[..s.len() - 1], 1024f64),
+                Some(b'M' | b'm') => (&s[..s.len() - 1], 1024f64 * 1024f64),
+                Some(b'G' | b'g') => (&s[..s.len() - 1], 1024f64 * 1024f64 * 1024f64),
+                Some(b'0'..=b'9') => (s, 1f64),
+                _ => return None,
+            };
+            let value: f64 = num_str.trim().parse().ok()?;
+            if !value.is_finite() || value < 0.0 {
+                return None;
+            }
+            let result = value * multiplier;
+            (result <= u64::MAX as f64).then(|| result.round() as u64)
+        }
+        _ => None,
+    }
+}
+
+fn cc_and_brutal<'a>(
+    cc_node: Option<&'a Json>,
+    brutal: Option<&'a Json>,
+) -> (String, Option<&'a Json>) {
+    if let Some(nested) = cc_node.and_then(|node| node.get("brutal")) {
+        return ("brutal".to_owned(), Some(nested));
+    }
+    let cc = cc_node
+        .and_then(Json::as_str)
+        .unwrap_or("bbr")
+        .to_ascii_lowercase();
+    (cc, brutal)
+}
+
+fn split_host_port(value: &str) -> Option<(&str, u16)> {
+    let (host, port) = if let Some(rest) = value.strip_prefix('[') {
+        let (host, port) = rest.split_once("]:")?;
+        (host, port)
+    } else if value.matches(':').count() == 1 {
+        let (host, port) = value.rsplit_once(':')?;
+        (host, port)
+    } else {
+        return None;
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((host, port.parse::<u16>().ok()?))
+}
+
 fn parse_rate(node: &Json) -> Option<u64> {
     let text = match node {
-        Json::Num(n) if *n >= 0.0 => {
+        Json::Num(n) if n.is_finite() && *n >= 0.0 => {
             return Some((*n as u64).saturating_mul(1_000_000) / 8);
         }
         Json::Str(text) => text.trim(),
@@ -4047,7 +4124,10 @@ fn brutal_of(cc: &str, node: Option<&Json>) -> Option<BrutalParams> {
     };
     let num = |names: &[&str]| names.iter().find_map(|name| number(node.get(name)));
     Some(BrutalParams {
-        bandwidth: num(&["bandwidth"]).unwrap_or(10_000_000.0) as u64,
+        bandwidth: node
+            .get("bandwidth")
+            .and_then(parse_bps)
+            .unwrap_or(10_000_000),
         min_window: num(&["min_window", "min-window"]).unwrap_or(16.0 * 1024.0) as u64,
         cwnd_gain: num(&["cwnd_gain", "cwnd-gain"]).unwrap_or(1.10),
         min_ack_rate: num(&["min_ack_rate", "min-ack-rate"]).unwrap_or(0.8),
@@ -4086,22 +4166,26 @@ pub(crate) fn outbound(root: &Json) -> Result<Option<ShadowOut>, String> {
                 .or_else(|| first.get(name))
         })
     };
-    let address = field(&["address", "server", "addr"])
+    let endpoint = field(&["address", "server", "addr"])
         .and_then(Json::as_str)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| "shadowquic outbound has no server address".to_owned())?;
-    let port = field(&["port", "server_port", "serverPort"])
-        .and_then(Json::as_port)
-        .ok_or_else(|| "shadowquic outbound has no server port".to_owned())?;
+    let explicit_port = field(&["port", "server_port", "serverPort"]).and_then(Json::as_port);
+    let (address, port) = if let Some((host, embedded_port)) = split_host_port(endpoint) {
+        (host, explicit_port.unwrap_or(embedded_port))
+    } else {
+        (
+            endpoint,
+            explicit_port.ok_or_else(|| "shadowquic outbound has no server port".to_owned())?,
+        )
+    };
     let username = field(&["username", "user"])
         .and_then(Json::as_str)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "shadowquic outbound has no username".to_owned())?;
+        .unwrap_or("");
     let password = field(&["password", "pass"])
         .and_then(Json::as_str)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "shadowquic outbound has no password".to_owned())?;
-    let server_name = field(&["server_name", "serverName", "sni"])
+        .unwrap_or("");
+    let server_name = field(&["server_name", "serverName", "server-name", "sni"])
         .and_then(Json::as_str)
         .filter(|value| !value.is_empty())
         .unwrap_or(address);
@@ -4117,11 +4201,6 @@ pub(crate) fn outbound(root: &Json) -> Result<Option<ShadowOut>, String> {
             .map(|part| part.trim().as_bytes().to_vec())
             .collect(),
         _ => vec![b"h3".to_vec()],
-    };
-    let alpn = if alpn.is_empty() {
-        vec![b"h3".to_vec()]
-    } else {
-        alpn
     };
     let zero_rtt = bool_field(settings, &["zero_rtt", "zeroRtt", "zero-rtt"])
         .or_else(|| bool_field(server, &["zero_rtt", "zeroRtt", "zero-rtt"]))
@@ -4153,22 +4232,22 @@ pub(crate) fn outbound(root: &Json) -> Result<Option<ShadowOut>, String> {
     })
     .or_else(|| bool_field(first, &["udp-over-stream"]))
     .unwrap_or(false);
-    let cc = field(&[
-        "congestion_control",
-        "congestionControl",
-        "congestion-controller",
-    ])
-    .and_then(Json::as_str)
-    .unwrap_or("bbr")
-    .to_ascii_lowercase();
-    let brutal_node = field(&["brutal", "brutal_params", "brutalParams", "brutal-params"]);
+    let (cc, brutal_node) = cc_and_brutal(
+        field(&[
+            "congestion_control",
+            "congestionControl",
+            "congestion-control",
+            "congestion-controller",
+        ]),
+        field(&["brutal", "brutal_params", "brutalParams", "brutal-params"]),
+    );
     let send_bps = field(&["up"]).map_or(0, rate_of);
     let receive_bps = field(&["down"]).map_or(0, rate_of);
     let negotiated = send_bps.max(receive_bps);
     let mut brutal = brutal_of(&cc, brutal_node);
     if brutal_node.is_none() && negotiated > 0 {
         let mut params = brutal.unwrap_or_default();
-        params.bandwidth = negotiated;
+        params.bandwidth = negotiated.saturating_mul(8);
         brutal = Some(params);
     }
     let versions = parse_quic_versions(field(&["quic_versions", "quicVersions", "quic-versions"]))?;
@@ -4358,9 +4437,7 @@ pub(crate) fn serve_inbound(
         for item in list {
             let username = string_field(item, &["username", "user", "name", "id"]).unwrap_or("");
             let password = string_field(item, &["password", "pass"]).unwrap_or("");
-            if !username.is_empty() && !password.is_empty() {
-                users.push((username.to_owned(), password.to_owned()));
-            }
+            users.push((username.to_owned(), password.to_owned()));
         }
     }
     if users.is_empty()
@@ -4387,14 +4464,31 @@ pub(crate) fn serve_inbound(
         .and_then(|node| string_field(node, &["proxy", "outbound"]))
         .map(str::to_owned)
         .filter(|value| !value.trim().is_empty());
-    let server_name = string_field(settings, &["server_name", "serverName", "sni"])
-        .or_else(|| string_field(inbound, &["server_name", "serverName", "sni"]))
-        .or_else(|| {
-            jls.and_then(|node| {
-                string_field(node, &["sni", "server_name", "serverName", "upstream_sni"])
-            })
+    let server_name = string_field(
+        settings,
+        &["server_name", "serverName", "server-name", "sni"],
+    )
+    .or_else(|| {
+        string_field(
+            inbound,
+            &["server_name", "serverName", "server-name", "sni"],
+        )
+    })
+    .or_else(|| {
+        jls.and_then(|node| {
+            string_field(
+                node,
+                &[
+                    "sni",
+                    "server_name",
+                    "serverName",
+                    "server-name",
+                    "upstream_sni",
+                ],
+            )
         })
-        .map(str::to_owned);
+    })
+    .map(str::to_owned);
     let alpn = match settings.get("alpn").or_else(|| inbound.get("alpn")) {
         Some(Json::Arr(items)) => items
             .iter()
@@ -4407,11 +4501,6 @@ pub(crate) fn serve_inbound(
             .map(|p| p.trim().as_bytes().to_vec())
             .collect(),
         _ => vec![b"h3".to_vec()],
-    };
-    let alpn = if alpn.is_empty() {
-        vec![b"h3".to_vec()]
-    } else {
-        alpn
     };
     let field = |names: &[&str]| {
         names
@@ -4448,10 +4537,6 @@ pub(crate) fn serve_inbound(
             }
         }
     }
-    if users.is_empty() {
-        eprintln!("shadowquic inbound `{label}`: no users configured");
-        return false;
-    }
     let zero_rtt = field(&["zero_rtt", "zeroRtt", "zero-rtt"])
         .and_then(Json::as_bool)
         .unwrap_or(true);
@@ -4475,25 +4560,22 @@ pub(crate) fn serve_inbound(
             .map(|disabled| !disabled)
         })
         .unwrap_or(true);
-    let mut cc = field(&[
-        "congestion_control",
-        "congestionControl",
-        "congestion-controller",
-    ])
-    .and_then(Json::as_str)
-    .unwrap_or("bbr")
-    .to_ascii_lowercase();
-    let brutal_node = field(&["brutal", "brutal_params", "brutalParams", "brutal-params"]);
+    let (cc, brutal_node) = cc_and_brutal(
+        field(&[
+            "congestion_control",
+            "congestionControl",
+            "congestion-control",
+            "congestion-controller",
+        ]),
+        field(&["brutal", "brutal_params", "brutalParams", "brutal-params"]),
+    );
     let up_bps = field(&["up"]).map_or(0, rate_of);
     let down_bps = field(&["down"]).map_or(0, rate_of);
     let negotiated = up_bps.max(down_bps);
     let mut brutal = brutal_of(&cc, brutal_node);
     if brutal_node.is_none() && negotiated > 0 {
         let mut params = brutal.unwrap_or_default();
-        if cc != "brutal" {
-            "brutal".clone_into(&mut cc);
-        }
-        params.bandwidth = negotiated;
+        params.bandwidth = negotiated.saturating_mul(8);
         brutal = Some(params);
     }
     let ignore_client_bandwidth = field(&[
@@ -4543,8 +4625,7 @@ pub(crate) fn serve_inbound(
         ["rate_limit", "rateLimit", "rate-limit"]
             .iter()
             .find_map(|name| node.get(name))
-            .and_then(Json::as_i64)
-            .and_then(|v| u64::try_from(v).ok())
+            .and_then(u64_of)
     });
     let max_streams = field(&[
         "max_concurrent_bidi_streams",
@@ -5157,7 +5238,10 @@ mod tests {
         assert_eq!(out.stream_window, Some(3072));
         assert_eq!(out.max_streams, 66);
         assert_eq!(out.cc, "brutal");
-        assert_eq!(out.brutal.expect("negotiated brutal").bandwidth, 12_500_000);
+        assert_eq!(
+            out.brutal.expect("negotiated brutal").bandwidth,
+            100_000_000
+        );
         assert_eq!(
             out.versions,
             vec![shadowquic_crypto::QUIC_VERSION_2, QUIC_VERSION_1]
@@ -5375,7 +5459,66 @@ mod tests {
             .expect("a shadowquic outbound");
         assert_eq!(out.cc, "bbr");
         assert_eq!(controller_mode(&out.cc, false), MODE_BBR);
-        assert_eq!(out.brutal.expect("negotiation rates").bandwidth, 2_500_000);
+        assert_eq!(out.brutal.expect("negotiation rates").bandwidth, 20_000_000);
+    }
+
+    #[test]
+    fn shadowquic_accepts_reference_connection_forms() {
+        let root = crate::json::parse(
+            r#"{"outbounds":[{"protocol":"shadowquic","addr":"edge.test:443","server-name":"sni.test","alpn":[],"congestion_control":{"brutal":{"bandwidth":"100m","min-window":2048}}}]}"#,
+        )
+        .expect("parses");
+        let out = outbound(&root)
+            .expect("the outbound is read")
+            .expect("a shadowquic outbound");
+        assert_eq!(out.address, "edge.test");
+        assert_eq!(out.port, 443);
+        assert_eq!(out.server_name, "sni.test");
+        assert_eq!(out.username, "");
+        assert_eq!(out.password, "");
+        assert!(out.alpn.is_empty());
+        assert_eq!(out.cc, "brutal");
+        let brutal = out.brutal.expect("brutal parameters");
+        assert_eq!(brutal.bandwidth, 100 * 1024 * 1024);
+        assert_eq!(brutal.min_window, 2048);
+    }
+
+    #[test]
+    fn inbound_accepts_no_users() {
+        let stop = Arc::new(proxy::Stop::new());
+        stop.stop();
+        let inbound = crate::json::parse(r#"{"users":[]}"#).expect("parses");
+        assert!(serve_inbound(
+            "127.0.0.1:0",
+            &inbound,
+            "test",
+            false,
+            Some(Arc::clone(&stop)),
+            None
+        ));
+        assert!(stop.wait_closed());
+    }
+
+    #[test]
+    fn shadowquic_store_keeps_empty_usernames() {
+        let path = std::env::temp_dir().join(format!(
+            "ferrox-shadowquic-users-{}-{:?}.yaml",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(
+            &path,
+            "users:\n  - username: \"\"\n    password: empty\n  - username: u\n    password: p\n",
+        )
+        .expect("writes store");
+        let loaded = load_user_store(&path)
+            .expect("reads store")
+            .expect("store has users");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].username, "");
+        assert_eq!(loaded[0].password, "empty");
+        assert_eq!(loaded[1].username, "u");
     }
 
     #[test]
