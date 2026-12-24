@@ -123,22 +123,63 @@ fn inbound_addresses(inbound: &Json) -> Vec<String> {
             return vec![format!("unix:{path}")];
         }
     }
-    let Some(field) = inbound.get("port") else {
-        return Vec::new();
+    let settings = inbound.get("settings");
+    let endpoint = ["bind-addr", "bind_addr", "bindAddr"]
+        .into_iter()
+        .find_map(|key| {
+            inbound
+                .get(key)
+                .or_else(|| settings.and_then(|settings| settings.get(key)))
+                .and_then(Json::as_str)
+                .filter(|value| !value.is_empty())
+        })
+        .or_else(|| {
+            inbound
+                .get("listen")
+                .and_then(Json::as_str)
+                .filter(|listen| !listen.is_empty())
+        });
+    let (host, embedded_port) = endpoint
+        .and_then(split_listen_host_port)
+        .map_or((endpoint.unwrap_or("0.0.0.0"), None), |(host, port)| {
+            (host, Some(port))
+        });
+    let ports = match inbound.get("port") {
+        Some(field) if !matches!(field, Json::Null) => {
+            let ports = inbound_ports(field);
+            if ports.is_empty() {
+                return Vec::new();
+            }
+            ports
+        }
+        _ => embedded_port.into_iter().collect(),
     };
-    let ports = inbound_ports(field);
     if ports.is_empty() {
         return Vec::new();
     }
-    let host = inbound
-        .get("listen")
-        .and_then(Json::as_str)
-        .filter(|listen| !listen.is_empty())
-        .unwrap_or("0.0.0.0");
     ports
         .into_iter()
-        .map(|port| format!("{host}:{port}"))
+        .map(|port| {
+            if host.contains(':') && !host.starts_with('[') {
+                format!("[{host}]:{port}")
+            } else {
+                format!("{host}:{port}")
+            }
+        })
         .collect()
+}
+
+fn split_listen_host_port(value: &str) -> Option<(&str, u16)> {
+    let (host, port) = if let Some(rest) = value.strip_prefix('[') {
+        let (host, port) = rest.split_once("]:")?;
+        (host, port)
+    } else if value.matches(':').count() == 1 {
+        value.rsplit_once(':')?
+    } else {
+        return None;
+    };
+    let port = port.parse::<u16>().ok()?;
+    (!host.is_empty()).then_some((host, port))
 }
 
 /// The ports a `port` field names, in the forms the reference `PortList` accepts: a JSON
@@ -59322,6 +59363,26 @@ mod tests {
         assert_eq!(
             addresses(r#"{"listen": "", "port": "402"}"#),
             ["0.0.0.0:402"]
+        );
+        assert_eq!(
+            addresses(r#"{"listen": "127.0.0.1:4523"}"#),
+            ["127.0.0.1:4523"]
+        );
+        assert_eq!(
+            addresses(r#"{"listen": "127.0.0.1:4523", "port": "5000-5001"}"#),
+            ["127.0.0.1:5000", "127.0.0.1:5001"]
+        );
+        assert_eq!(
+            addresses(r#"{"listen": "[::1]:4523"}"#),
+            ["[::1]:4523"]
+        );
+        assert_eq!(
+            addresses(r#"{"bind-addr": "192.0.2.8:1443"}"#),
+            ["192.0.2.8:1443"]
+        );
+        assert_eq!(
+            addresses(r#"{"settings": {"bind_addr": "[::]:1443"}}"#),
+            ["[::]:1443"]
         );
         assert_eq!(
             addresses(r#"{"port": "env:FERROX_UNSET_PORT_PIECE"}"#),
