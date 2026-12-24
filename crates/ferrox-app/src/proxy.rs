@@ -3377,6 +3377,17 @@ pub(crate) fn dial_through_proxy_stream(
     )
 }
 
+fn proxied(stream: Connection, peer: SocketAddr, frame_peer: bool) -> Connection {
+    if frame_peer {
+        Connection::Proxied {
+            inner: Box::new(stream),
+            peer,
+        }
+    } else {
+        stream
+    }
+}
+
 fn dial_through_pipe(
     target: SocketAddr,
     tag: &str,
@@ -3429,14 +3440,7 @@ fn dial_through_pipe(
         let _sockopts = DialSockoptsGuard::enter(sockopts);
         let _target = TargetStrategyGuard::enter(strategy);
         let stream = shadowtls.dial_stream(&Destination::Address(target))?;
-        return Ok(if frame_peer {
-            Connection::Proxied {
-                inner: Box::new(stream),
-                peer: target,
-            }
-        } else {
-            stream
-        });
+        return Ok(proxied(stream, target, frame_peer));
     }
     if codec && let Some(Outbound::Freedom(_)) = shared.outbound_ref(tag) {
         let _deadline = ProbeDeadlineGuard::enter(deadline);
@@ -3448,32 +3452,15 @@ fn dial_through_pipe(
         if let Some(stream) =
             direct_freedom_stream(lane, Some(&owned), &Destination::Address(target))
         {
-            return Ok(if frame_peer {
-                Connection::Proxied {
-                    inner: Box::new(stream),
-                    peer: target,
-                }
-            } else {
-                stream
-            });
+            return Ok(proxied(stream, target, frame_peer));
         }
     }
     let (client, server) =
         pair().ok_or_else(|| std::io::Error::other("dialerProxy: no loopback pipe"))?;
-    let (client, server) = if frame_peer {
-        (
-            Connection::Proxied {
-                inner: Box::new(client),
-                peer: target,
-            },
-            Connection::Proxied {
-                inner: Box::new(server),
-                peer: target,
-            },
-        )
-    } else {
-        (client, server)
-    };
+    let (client, server) = (
+        proxied(client, target, frame_peer),
+        proxied(server, target, frame_peer),
+    );
     let name = tag.to_owned();
     thread::Builder::new()
         .name("ferrox-dialer-proxy".to_owned())
