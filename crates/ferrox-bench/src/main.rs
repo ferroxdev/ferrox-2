@@ -855,18 +855,14 @@ fn gate5_section(args: &Args) -> Result<Gate5, String> {
             let Ok(config_arg) = parity::ConfigArg::parse(shape) else {
                 unreachable!("--config-arg was validated at parse time");
             };
-            let dialect = args
-                .dialects
-                .iter()
-                .find(|(name, _)| name == label)
-                .map_or_else(
-                    || parity::Dialect::Xray,
-                    |(_, shape)| {
-                        parity::Dialect::parse(shape).unwrap_or_else(|e| {
-                            unreachable!("--dialect was validated at parse time: {e}")
-                        })
-                    },
-                );
+            let dialect = args.dialects.iter().find(|(name, _)| name == label).map_or(
+                parity::Dialect::Xray,
+                |(_, shape)| {
+                    parity::Dialect::parse(shape).unwrap_or_else(|e| {
+                        unreachable!("--dialect was validated at parse time: {e}")
+                    })
+                },
+            );
             compare_process::Engine {
                 name: Box::leak(label.clone().into_boxed_str()),
                 path: path.into(),

@@ -631,6 +631,9 @@ fn serve_root(label: &str, root: &Json, seed: Option<&crate::xray_pb::Seed>, tes
     // Sized before the first lane, so every flow from here reads the ceiling its role named.
     if dials_a_proxy(root) {
         lane_pool::mark_proxy_peer();
+        if !test {
+            poll_warm();
+        }
     }
     // Armed before the first inbound opens, so every flow from here reads the budget the operator named.
     crate::budgets::apply_config(
@@ -1053,7 +1056,7 @@ fn serve_inbounds_counted(
     }
     let routed =
         |inbound: &Json, source_known: bool| routed_out(outbound, route, inbound, source_known);
-    let detours = Arc::new(Detours::build(root, outbound, route));
+    let detours = Arc::new(Detours::build(root, outbound, route, freedom));
     let redirect_targets = collect_redirect_targets(route, outbound);
     let mut inbounds = 0;
     let mut refused = 0;
@@ -3357,7 +3360,7 @@ pub(crate) fn dial_through_proxy(
 
 /// The same hop for a seam that returns a `Connection`: a Unix host rides an `AF_UNIX` socketpair
 /// so a small round trip pays no IP stack, the ends reporting the hop's target as their peer.
-fn dial_through_proxy_stream(
+pub(crate) fn dial_through_proxy_stream(
     target: SocketAddr,
     tag: &str,
     options: &crate::sockopt::SocketOptions,
@@ -3372,6 +3375,17 @@ fn dial_through_proxy_stream(
         cfg!(unix),
         true,
     )
+}
+
+fn proxied(stream: Connection, peer: SocketAddr, frame_peer: bool) -> Connection {
+    if frame_peer {
+        Connection::Proxied {
+            inner: Box::new(stream),
+            peer,
+        }
+    } else {
+        stream
+    }
 }
 
 fn dial_through_pipe(
@@ -3419,38 +3433,34 @@ fn dial_through_pipe(
     };
     if codec
         && let Some(Outbound::ShadowTls(shadowtls)) = shared.outbound_ref(tag)
-        && shadowtls.can_stream()
+        && crate::shadowtls::ShadowTlsOut::can_stream()
     {
         let _deadline = ProbeDeadlineGuard::enter(deadline);
         let _source = SendThroughGuard::enter(source);
         let _sockopts = DialSockoptsGuard::enter(sockopts);
         let _target = TargetStrategyGuard::enter(strategy);
         let stream = shadowtls.dial_stream(&Destination::Address(target))?;
-        return Ok(if frame_peer {
-            Connection::Proxied {
-                inner: Box::new(stream),
-                peer: target,
-            }
-        } else {
-            stream
-        });
+        return Ok(proxied(stream, target, frame_peer));
+    }
+    if codec && let Some(Outbound::Freedom(_)) = shared.outbound_ref(tag) {
+        let _deadline = ProbeDeadlineGuard::enter(deadline);
+        let _source = SendThroughGuard::enter(source);
+        let _sockopts = DialSockoptsGuard::enter(sockopts.clone());
+        let _target = TargetStrategyGuard::enter(strategy);
+        let lane = shared.outbound_ref(tag).expect("checked above");
+        let owned = std::borrow::Cow::Borrowed(tag);
+        if let Some(stream) =
+            direct_freedom_stream(lane, Some(&owned), &Destination::Address(target))
+        {
+            return Ok(proxied(stream, target, frame_peer));
+        }
     }
     let (client, server) =
         pair().ok_or_else(|| std::io::Error::other("dialerProxy: no loopback pipe"))?;
-    let (client, server) = if frame_peer {
-        (
-            Connection::Proxied {
-                inner: Box::new(client),
-                peer: target,
-            },
-            Connection::Proxied {
-                inner: Box::new(server),
-                peer: target,
-            },
-        )
-    } else {
-        (client, server)
-    };
+    let (client, server) = (
+        proxied(client, target, frame_peer),
+        proxied(server, target, frame_peer),
+    );
     let name = tag.to_owned();
     thread::Builder::new()
         .name("ferrox-dialer-proxy".to_owned())
@@ -4326,7 +4336,12 @@ enum Role {
 pub(crate) struct Detours(HashMap<String, Role>);
 
 impl Detours {
-    fn build(root: &Json, outbound: Option<&Outbound>, route: Option<&Arc<RouteShared>>) -> Self {
+    fn build(
+        root: &Json,
+        outbound: Option<&Outbound>,
+        route: Option<&Arc<RouteShared>>,
+        freedom: bool,
+    ) -> Self {
         let mut roles = HashMap::new();
         let Some(list) = root.get("inbounds").and_then(Json::as_arr) else {
             return Self(roles);
@@ -4334,10 +4349,34 @@ impl Detours {
         for inbound in list {
             let protocol =
                 canonical_protocol(inbound.get("protocol").and_then(Json::as_str).unwrap_or(""));
-            if !matches!(protocol, "socks" | "http" | "mixed") {
+            if crate::config::has_tcp_mask(inbound.get("streamSettings")) {
                 continue;
             }
-            if crate::config::has_tcp_mask(inbound.get("streamSettings")) {
+            if protocol == "trojan" {
+                if !freedom {
+                    continue;
+                }
+                let carrier = inbound_carrier(inbound);
+                if !matches!(carrier, Carrier::Raw(_))
+                    || !matches!(stream_security(inbound), "" | "none")
+                {
+                    continue;
+                }
+                let Some(tag) = inbound_tag(inbound) else {
+                    continue;
+                };
+                roles.insert(
+                    tag,
+                    Role::Trojan {
+                        keys: inbound_trojan_keys(inbound),
+                        carrier,
+                        freedom,
+                        account: inbound_account(inbound),
+                    },
+                );
+                continue;
+            }
+            if !matches!(protocol, "socks" | "http" | "mixed") {
                 continue;
             }
             let Some(tag) = inbound_tag(inbound) else {
@@ -44669,10 +44708,16 @@ struct TcpCopy {
 
 impl TcpCopy {
     fn new(src: Connection, dst: Connection) -> Self {
+        // An encode batch frames eight 16 KiB records, so read the whole batch before one writev.
+        let window = if dst.codec().is_some() {
+            2 * RELAY_BUFFER
+        } else {
+            RELAY_BUFFER
+        };
         Self {
             src,
             dst,
-            bytes: RelayBuf::with_len(RELAY_BUFFER).into_vec(),
+            bytes: RelayBuf::with_len(window).into_vec(),
             filled: 0,
             off: 0,
             eof: false,
@@ -44827,6 +44872,19 @@ fn poll_available() -> bool {
 fn poll_available() -> bool {
     poll_copy::available()
 }
+
+#[cfg(target_os = "linux")]
+fn poll_warm() {
+    poll_relay::warm();
+}
+
+#[cfg(all(not(target_os = "linux"), not(windows)))]
+fn poll_warm() {
+    poll_copy::warm();
+}
+
+#[cfg(windows)]
+fn poll_warm() {}
 
 #[cfg(target_os = "linux")]
 fn poll_handoff(
@@ -44997,12 +45055,18 @@ fn codec_copy(mut src: &Connection, mut dst: &Connection) {
         let _ = dst.shutdown(Shutdown::Write);
         return;
     }
-    let mut buffer = [0u8; 16 * 1024];
+    let window = if dst.codec().is_some() {
+        2 * RELAY_BUFFER
+    } else {
+        RELAY_BUFFER
+    };
+    let mut buffer = RelayBuf::with_window(window);
     loop {
-        match src.read(&mut buffer) {
+        let window = buffer.as_mut();
+        match src.read(window) {
             Ok(0) => break,
             Ok(read) => {
-                if dst.write_all(&buffer[..read]).is_err() {
+                if dst.write_all(&window[..read]).is_err() {
                     break;
                 }
             }
@@ -47778,11 +47842,14 @@ pub(crate) mod lane_pool {
         submit_to(&pool(), step, complete);
     }
 
-    /// A codec lane's pool width: eight workers per core, capped at the widest cell's flows, so a
-    /// 64-flow detour keeps every leg in flight instead of rotating eight lanes across the set.
+    /// A codec lane's pool width: two workers per relay lane, capped at sixteen, so a wide
+    /// detour parks its extra lanes on the reaper instead of growing a worker per leg.
     fn codec_lanes() -> usize {
-        std::thread::available_parallelism().map_or(16, |cores| {
-            cores.get().saturating_mul(8).clamp(RELAY_LANES, 64)
+        std::thread::available_parallelism().map_or(RELAY_LANES.saturating_mul(2), |cores| {
+            cores
+                .get()
+                .saturating_mul(4)
+                .clamp(RELAY_LANES, RELAY_LANES.saturating_mul(2))
         })
     }
 
@@ -48063,6 +48130,15 @@ pub(crate) mod lane_pool {
                 state.1 = true;
                 self.wake.notify_all();
             }
+        }
+
+        #[test]
+        fn the_codec_pool_holds_at_most_two_lanes_per_relay_worker() {
+            let lanes = codec_lanes();
+            assert!(
+                lanes <= RELAY_LANES * 2,
+                "the codec pool opens {lanes} workers for {RELAY_LANES} relay lanes"
+            );
         }
 
         /// A client pumps both legs of a flow at once, so its ceiling follows the cores that run
@@ -58608,6 +58684,29 @@ mod tests {
 
     fn freedom() -> Outbound {
         Outbound::Freedom(Arc::default())
+    }
+
+    #[test]
+    fn a_raw_trojan_detour_serves_in_process() {
+        let root = crate::json::parse(
+            r#"{"inbounds":[{"tag":"matrix-inner","listen":"127.0.0.1","port":1,"protocol":"trojan","settings":{"clients":[{"password":"x"}]}}]}"#,
+        )
+        .expect("config");
+        let outbound = freedom();
+        let detours = Detours::build(&root, Some(&outbound), None, true);
+        assert!(matches!(
+            detours.0.get("matrix-inner"),
+            Some(Role::Trojan { freedom: true, .. })
+        ));
+        let tls = crate::json::parse(
+            r#"{"inbounds":[{"tag":"matrix-inner","listen":"127.0.0.1","port":1,"protocol":"trojan","settings":{"clients":[{"password":"x"}]},"streamSettings":{"security":"tls"}}]}"#,
+        )
+        .expect("config");
+        assert!(!Detours::build(&tls, Some(&outbound), None, true).has("matrix-inner"));
+        assert!(
+            !Detours::build(&root, Some(&outbound), None, false).has("matrix-inner"),
+            "a non-freedom detour must keep the loopback path instead of claiming the flow and dropping it"
+        );
     }
 
     #[test]
@@ -102143,6 +102242,11 @@ mod poll_copy {
         }
     }
 
+    #[cfg(not(windows))]
+    pub(super) fn warm() {
+        let _ = workers();
+    }
+
     /// Windows keeps the lane pool: `WSAPoll` costs more per wake than a timed read, and the pool already runs both directions.
     pub(super) fn handoff(
         client_read: Connection,
@@ -102238,6 +102342,14 @@ mod poll_relay {
     #[cfg(test)]
     pub(crate) fn pool_width() -> usize {
         worker_count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn started_workers() -> usize {
+        workers()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 
     #[cfg(not(test))]
@@ -103235,6 +103347,19 @@ mod poll_relay {
 
     pub(super) fn available() -> bool {
         worker_count() > 0
+    }
+
+    pub(super) fn warm() {
+        let mut all = match workers().lock() {
+            Ok(all) => all,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        while all.len() < worker_count() {
+            let Some(worker) = Worker::spawn() else {
+                break;
+            };
+            all.push(worker);
+        }
     }
 
     /// Arm both directions on a worker and return their ends. An answer the dial has not seen
@@ -104360,6 +104485,24 @@ mod relay_tests {
             width >= 8,
             "the splice pump pools {width} lanes for an eight-flow cell, so the eighth flow's \
              wake queues behind another flow's service"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn warming_the_splice_pool_starts_every_lane_once() {
+        poll_relay::warm();
+        let width = poll_relay::pool_width();
+        assert_eq!(
+            poll_relay::started_workers(),
+            width,
+            "a warmed splice pool must have every lane already started"
+        );
+        poll_relay::warm();
+        assert_eq!(
+            poll_relay::started_workers(),
+            width,
+            "warming an already started splice pool must add no lane"
         );
     }
 

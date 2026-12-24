@@ -202,13 +202,14 @@ impl<S: Stream> Session<S> {
         stock: bool,
     ) -> Result<Self, TlsError> {
         let hello_name = if cfg.omit_sni { "" } else { &cfg.server_name };
-        let mut hello = Hello::build(
+        let mut hello = Hello::build_with_max_version(
             profile,
             hello_name,
             if stock { &[] } else { &cfg.alpn },
             !stock && cfg.websocket,
             &cfg.curves,
             cfg.client_random,
+            cfg.max_version,
         )?;
         if stock {
             if !cfg.cipher_suites.is_empty() {

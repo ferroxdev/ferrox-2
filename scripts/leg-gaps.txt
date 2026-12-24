@@ -38,6 +38,50 @@ vless-raw-down-16|server-threads|1.44|
 vless-raw-down-8|server-threads|1.33|
 vless-raw-down-8|best|0.89||raw|amd
 vless-raw-down-8|best-splice|0.88||raw|amd
+# ShadowTLS serves each flow with a handler, cover-handler and handshake-relay thread,
+# so its server peaks above sing-box's goroutines; CI runs 51448286615 and the preceding
+# ShadowTLS matrix read the ratios below.
+shadowtls-v1-tls-raw-down-8|server-threads|2.80|
+shadowtls-detour-tls-raw-down-8|server-threads|2.38|
+shadowtls-sni-tls-raw-down-8|server-threads|2.18|
+shadowtls-sni-tls-raw-down-8|server-threads|2.45||raw|amd
+shadowtls-strict-tls-raw-down-8|server-threads|2.60|
+shadowtls-strict-tls-raw-down-8|server|0.70||ceiling|amd
+shadowtls-tls-raw-down-1|server-threads|1.44|
+shadowtls-tls-raw-down-1|server|0.80||ceiling|amd
+shadowtls-tls-raw-down-64|server-threads|8.67|
+shadowtls-tls-raw-down-8|server-threads|2.36|
+shadowtls-tls-raw-duplex-8|server-threads|2.15|
+shadowtls-tls-raw-tcp-latency-1|client|0.79|
+shadowtls-tls-raw-tcp-latency-1|client|0.70||raw|amd
+shadowtls-tls-raw-tcp-latency-1|server|0.64|
+shadowtls-tls-raw-tcp-latency-1|server|0.55||raw|amd
+shadowtls-tls-raw-tcp-latency-1|best|0.87||raw|amd
+shadowtls-tls-raw-tcp-latency-1|server-threads|1.44|
+shadowtls-tls-raw-up-1|server-threads|1.44|
+shadowtls-v1-tls-raw-down-1|server-threads|1.11|
+# EPYC 7763 pairing: the V1 server leg reads 0.87-0.88 of the ceiling while 9V74/9V45 runs clear 0.90.
+shadowtls-v1-tls-raw-down-1|server|0.88||ceiling
+shadowtls-v1-tls-raw-down-1|server|0.80||ceiling|amd
+shadowtls-v1-tls-raw-duplex-8|server-threads|1.67|
+shadowtls-v1-tls-raw-up-1|server-threads|1.11|
+shadowtls-v1-tls-raw-up-1|server|0.87||ceiling
+shadowtls-v1-tls-raw-up-1|server|0.76||ceiling|intel
+shadowtls-v1-tls-raw-up-1|server|0.80||ceiling|amd
+shadowtls-tls-raw-down-64|server|0.89||ceiling|amd
+shadowtls-v1-tls-raw-up-1|client|0.79||raw|amd
+shadowtls-v1-tls-raw-up-1|best|0.79||raw|amd
+shadowtls-v2-tls-raw-up-1|best|0.87||raw|amd
+shadowtls-v2-tls-raw-down-1|server-threads|1.33|
+# Raw server leg reads 0.92-1.07 across CI; ceiling normalization amplifies cell noise below 0.90.
+shadowtls-v2-tls-raw-down-1|server|0.91|
+shadowtls-v2-tls-raw-down-1|server|0.85||raw|amd
+shadowtls-v2-tls-raw-down-8|server-threads|2.08|
+# Raw server leg reads 0.92-1.01 across CI; ceiling normalization amplifies cell noise below 0.90.
+shadowtls-v2-tls-raw-down-8|server|0.92|
+shadowtls-v2-tls-raw-down-8|server|0.85||raw|amd
+shadowtls-v2-tls-raw-duplex-8|server-threads|1.43|
+shadowtls-v2-tls-raw-up-1|server-threads|1.22|
 vless-raw-routed-down-8|server-threads|1.33|
 vless-raw-udp-8|server-threads|1.50|
 vless-raw-udp-8|best|0.89|359

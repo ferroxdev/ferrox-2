@@ -123,6 +123,26 @@ impl Hello {
         curves: &[u16],
         client_random: Option<[u8; 32]>,
     ) -> Result<Self, TlsError> {
+        Self::build_with_max_version(
+            profile,
+            server_name,
+            alpn,
+            websocket,
+            curves,
+            client_random,
+            None,
+        )
+    }
+
+    pub(crate) fn build_with_max_version(
+        profile: &'static Profile,
+        server_name: &str,
+        alpn: &[Vec<u8>],
+        websocket: bool,
+        curves: &[u16],
+        client_random: Option<[u8; 32]>,
+        max_version: Option<u16>,
+    ) -> Result<Self, TlsError> {
         if server_name.len() > 255 {
             return Err(TlsError::Other(
                 "tls client server name is too long".to_owned(),
@@ -146,7 +166,13 @@ impl Hello {
         } else {
             (curves, false)
         };
-        let shares = keys::generate(groups, reuse).map_err(TlsError::Other)?;
+        let shares = keys::generate(
+            groups.iter().copied().filter(|&group| {
+                max_version.is_none_or(|version| version >= 0x0304) || !hybrid_group(group)
+            }),
+            reuse,
+        )
+        .map_err(TlsError::Other)?;
         let ciphers = profile
             .ciphers
             .iter()
@@ -548,7 +574,7 @@ impl Hello {
                 "server asked for a retry group the hello already sent {group:#06x}"
             )));
         }
-        let shares = keys::generate(&[group], false).map_err(TlsError::Other)?;
+        let shares = keys::generate([group], false).map_err(TlsError::Other)?;
         self.ticket_now = now;
         let (msg, offer) = match self.offer.take() {
             Some(mut offer) => (
@@ -633,7 +659,7 @@ impl Hello {
         if !self.offers(group) {
             return Err(TlsError::NoSharedCipher);
         }
-        let mut pool = keys::generate(&[group], false).map_err(TlsError::Other)?;
+        let mut pool = keys::generate([group], false).map_err(TlsError::Other)?;
         let mut share = pool.pop().expect("one group");
         let point = std::mem::take(&mut share.data);
         let shared = share.agree(peer).map_err(TlsError::Other)?;
@@ -2319,6 +2345,28 @@ mod tests {
             hello.cipher_table().contains(&GREASE),
             "the GREASE cipher sentinel stays"
         );
+    }
+
+    /// A 1.2 ceiling drops the hybrid share before drawing it, so a TLS 1.2 dial
+    /// never pays for ML-KEM key generation the hello cannot carry.
+    #[test]
+    fn a_tls12_ceiling_draws_no_hybrid_share() {
+        let profile = Fingerprint::resolve("chrome")
+            .expect("a preset name resolves")
+            .profile()
+            .expect("a shaped profile");
+        let hello = Hello::build_with_max_version(
+            profile,
+            "example.com",
+            &[],
+            false,
+            &[],
+            None,
+            Some(0x0303),
+        )
+        .expect("a shaped hello");
+        assert!(hello.shares.iter().all(|share| !hybrid_group(share.group)));
+        assert!(hello.shares.iter().any(|share| share.group == keys::X25519));
     }
 
     /// A config naming only a hybrid group under a 1.2 ceiling keeps a non-empty

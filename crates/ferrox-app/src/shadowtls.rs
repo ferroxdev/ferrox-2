@@ -1155,12 +1155,7 @@ impl WriteBatch {
     ) -> io::Result<()> {
         let mut at = 0usize;
         let mut count = 0usize;
-        let limit = if version == Version::V3 {
-            WRITE_BATCH
-        } else {
-            1
-        };
-        while at < data.len() && count < limit {
+        while at < data.len() && count < WRITE_BATCH {
             let take = (data.len() - at).min(MAX_PLAIN);
             let Some(framing) = encode_record(version, write, v2_sum, &data[at..at + take])? else {
                 return Err(io::Error::other(
@@ -1988,8 +1983,8 @@ impl ShadowTlsOut {
         proxy::resolve_outbound(&self.address, self.port)
     }
 
-    pub(crate) fn can_stream(&self) -> bool {
-        self.version != Version::V1
+    pub(crate) fn can_stream() -> bool {
+        true
     }
 
     #[allow(clippy::too_many_lines)]
@@ -2118,9 +2113,6 @@ impl ShadowTlsOut {
     /// Establish the tunnel and return the plaintext stream a fused dialerProxy hands the relay,
     /// so the codec runs on the relay's leg instead of behind a loopback pipe and a second stage.
     pub(crate) fn dial_stream(self: &Arc<Self>, _target: &Destination) -> io::Result<Connection> {
-        if self.version == Version::V1 {
-            return Err(io::Error::other("shadowtls v1 has no framed stream"));
-        }
         let edge = self
             .edge()
             .ok_or_else(|| io::Error::other("shadowtls: cannot resolve the edge"))?;
@@ -2135,6 +2127,11 @@ impl ShadowTlsOut {
             return Err(io::Error::other(
                 "shadowtls outbound: strict mode needs TLS 1.3",
             ));
+        }
+        if state.version == Version::V1 && state.prefix.is_empty() {
+            let _ = state.io.set_read_timeout(None);
+            let _ = state.io.set_write_timeout(None);
+            return Ok(state.io);
         }
         let keys = if state.version == Version::V3 {
             state.post_keys()?
@@ -2304,6 +2301,7 @@ pub(crate) fn serve_inbound(
             let Ok(client) = stream else {
                 continue;
             };
+            let _ = client.set_nodelay(true);
             if active.load(Ordering::SeqCst) >= 1024 {
                 continue;
             }
@@ -2490,7 +2488,7 @@ fn dial_handshake(
         let mut options = crate::sockopt::SocketOptions::default();
         options.set_dialer_proxy(Some(tag));
         options.install_route(route);
-        return proxy::dial_through_proxy(edge, tag, &options, None);
+        return proxy::dial_through_proxy_stream(edge, tag, &options, None);
     }
     proxy::dial_or_report(&edge)
         .ok_or_else(|| io::Error::other(format!("shadowtls cannot dial {address}")))
@@ -3083,7 +3081,7 @@ fn serve_inner(
         (None, None, None)
     };
     let _ = upstream.shutdown(std::net::Shutdown::Both);
-    if version == Version::V3
+    if version != Version::V1
         && let Some(tag) = config.detour.as_deref()
         && detours.has(tag)
     {
@@ -4073,6 +4071,29 @@ mod tests {
         assert_eq!(first.len() - 5, MAX_PLAIN);
         let second = read_frame(&mut server).unwrap();
         assert_eq!(second.len() - 5, 1);
+    }
+
+    #[test]
+    fn a_batched_v2_write_spends_its_digest_once() {
+        let (client, mut server) = tcp_pair();
+        let mut writer = Writer {
+            io: client,
+            version: Version::V2,
+            write: None,
+            v2_sum: Some([0xa5; V2_TAG]),
+            batch: WriteBatch::default(),
+            scratch: Vec::new(),
+        };
+        writer.write_all(&vec![0x3c; MAX_PLAIN + 9]).unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+        let first = read_frame(&mut server).unwrap();
+        assert_eq!(first.len() - 5, V2_TAG + MAX_PLAIN);
+        assert_eq!(&first[5..5 + V2_TAG], &[0xa5; V2_TAG]);
+        assert!(first[5 + V2_TAG..].iter().all(|&byte| byte == 0x3c));
+        let second = read_frame(&mut server).unwrap();
+        assert_eq!(second.len() - 5, 9);
+        assert!(second[5..].iter().all(|&byte| byte == 0x3c));
     }
 
     #[test]
