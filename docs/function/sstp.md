@@ -52,7 +52,7 @@ Crypto in play here: RSA/ECDSA server certificates, MPPE RC4, and TLS 1.3. The T
 
 ## What was removed
 
-SSTP is new here, so there is no earlier SSTP path to remove. The implementation is a rewrite against the pinned sing-box `protocol/sstp` and Go `sing-sstp` references, not a port: one call state machine, one PPP/MPPE link, one address-pool router and one userspace-stack bridge serve both roles, and the endpoint reuses the tree's TLS and dial/listener machinery instead of adding a second stack.
+SSTP is new here, so there is no earlier SSTP path to remove. The implementation is a rewrite against the pinned sing-box `protocol/sstp` and Go `sing-sstp` references, not a port: one call state machine, one PPP/MPPE link, one address-pool router and one userspace-stack bridge serve both roles, and the endpoint reuses the tree's TLS and dial/listener machinery instead of adding a second stack. Within that path, one call reuses its SSTP read and write buffers across records, the receive path keeps the frame allocation and carries the PPP header offset instead of shifting the payload, and a pointer-identity test pins the receive allocation.
 
 What was not removed, and is open: no operation, syscall, copy or per-record duration has been blessed, so the four rows above stay `UNBLESSED`. The operations, syscalls and copies still need checker-backed counts, and the matrix's throughput cells do not replace a per-data-record clock.
 
