@@ -42,21 +42,36 @@ REQUIRED_RESULTS_KEYS = {
 }
 SETUP_CHART = "setup-latency.png"
 THROUGHPUT_ENGINES = [
-    "xray-core",
     "ferrox",
     "ferrox-splice",
+    "sing-box",
+    "xray-core",
+    "concord",
+    "mihomo",
     "aether",
     "xray-core-rust",
-    "zeronet",
-    "sing-box",
     "xray-rust",
+    "zeronet",
     "clash-rs",
-    "mihomo",
-    "concord",
     "corduit",
     "openvpn",
     "openvpn3",
+    "slipstream-rust",
+    "slipstream-anonvector",
+    "xray-rs",
+    "rxray",
+    "ours",
+    "aerion",
+    "shar-core",
 ]
+DISPLAY_NAMES = {"zeronet": "zray-core"}
+
+
+def engine_label(name):
+    """Human-facing engine name; artifacts keep the internal engine id."""
+    return DISPLAY_NAMES.get(name, name)
+
+
 MEDIAN_METRICS = (
     "throughput_mib_s",
     "cpu_millis_per_gib",
@@ -445,7 +460,7 @@ def readme_number(cell):
 
 
 def check_readme(readme_path, charts_dir, results):
-    """README tables match matrix-results.json medians, all five engines."""
+    """README tables match matrix-results.json medians, every measured engine."""
     try:
         text = Path(readme_path).read_text()
     except OSError as exc:
@@ -491,10 +506,11 @@ def check_readme(readme_path, charts_dir, results):
     if header is None:
         fail("README has no throughput table header")
         return
+    expected_header = [engine_label(name) for name in engines]
     header_engines = header[2:2 + len(engines)]
     check(
-        header_engines == engines,
-        f"README throughput header {header_engines} does not match {engines}",
+        header_engines == expected_header,
+        f"README throughput header {header_engines} does not match {expected_header}",
     )
     measured = {
         scenario.get("base", scenario["id"])
@@ -584,6 +600,7 @@ def check_bundle_readme(path, results):
 def selftest():
     """Every chart the renderer omits is also not demanded here."""
     global failures
+    assert engine_label("zeronet") == "zray-core"
     charts = ("cpu-per-gib.png", "memory-rss.png", "memory-pss.png", "threads.png",
               "startup.png", "ceiling.png", "binary-size.png")
     with tempfile.TemporaryDirectory() as tmp:

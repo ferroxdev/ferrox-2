@@ -62,12 +62,16 @@ jobs:
       - name: build the harness and ferrox engines
         shell: bash
         run: cargo build --locked --release -p ferrox-bench -p ferrox-app
+      - name: record the toolchain version
+        shell: bash
+        run: rustc -vV | tr '\n' ' ' > target/release/matrix-rustc.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: matrix-ferrox-${{ inputs.os }}
           path: |
             target/release/ferrox-bench*
             target/release/ferrox-app*
+            target/release/matrix-rustc.txt
           retention-days: 1
           if-no-files-found: error
           overwrite: true
@@ -85,20 +89,25 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        id: engine-cache
+        with:
+          path: target/parity-engines
+          key: matrix-engine-v2-${{ inputs.os }}-${{ matrix.engine }}-${{ hashFiles('upstream/pins.toml', 'scripts/lib-engines.sh', 'scripts/patch-*.py') }}
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        if: ${{ !contains(fromJSON('["xray-core","sing-box","mihomo","openvpn","openvpn3","xray-core-rust"]'), matrix.engine) }}
+        if: ${{ steps.engine-cache.outputs.cache-hit != 'true' && !contains(fromJSON('["xray-core","sing-box","mihomo","openvpn","openvpn3","xray-core-rust"]'), matrix.engine) }}
         with:
           toolchain: stable
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
-        if: ${{ contains(fromJSON('["xray-core","sing-box","mihomo"]'), matrix.engine) }}
+        if: ${{ steps.engine-cache.outputs.cache-hit != 'true' && contains(fromJSON('["xray-core","sing-box","mihomo"]'), matrix.engine) }}
         with:
           go-version: stable
           cache-dependency-path: upstream/pins.toml
       - name: install the QUIC build tool
-        if: runner.os == 'Windows'
+        if: ${{ runner.os == 'Windows' && steps.engine-cache.outputs.cache-hit != 'true' }}
         run: choco install nasm -y --no-progress || echo "nasm already installed"
       - name: install protoc
-        if: ${{ !contains(fromJSON('["xray-core","sing-box","mihomo","openvpn","openvpn3","xray-core-rust"]'), matrix.engine) }}
+        if: ${{ steps.engine-cache.outputs.cache-hit != 'true' && !contains(fromJSON('["xray-core","sing-box","mihomo","openvpn","openvpn3","xray-core-rust"]'), matrix.engine) }}
         shell: bash
         run: |
           case "$RUNNER_OS" in
@@ -107,17 +116,13 @@ jobs:
             Windows) choco install protoc -y --no-progress || echo "protoc already installed" ;;
           esac
       - name: install the OpenVPN build inputs
-        if: ${{ runner.os == 'Linux' && !contains(fromJSON('["xray-core","sing-box","mihomo","xray-core-rust"]'), matrix.engine) }}
+        if: ${{ runner.os == 'Linux' && steps.engine-cache.outputs.cache-hit != 'true' && !contains(fromJSON('["xray-core","sing-box","mihomo","xray-core-rust"]'), matrix.engine) }}
         shell: bash
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq cmake ninja-build g++ pkg-config \
             libasio-dev libcap-dev liblz4-dev libjsoncpp-dev libssl-dev libxxhash-dev \
             liblzo2-dev libnl-3-dev libnl-genl-3-dev libcap-ng-dev
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: target/parity-engines
-          key: matrix-engine-v1-${{ inputs.os }}-${{ matrix.engine }}-${{ hashFiles('upstream/pins.toml', 'scripts/lib-engines.sh', 'scripts/patch-*.py', 'scripts/run-*.py') }}
       - name: build the engine without moving traffic
         shell: bash
         env:
@@ -198,9 +203,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: stable
       # No pip cache here: this job installs nothing, so setup-python's post
       # step has no cache to save and fails on the empty folder.
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7

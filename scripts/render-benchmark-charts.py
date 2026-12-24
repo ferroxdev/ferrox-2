@@ -103,19 +103,29 @@ SETUP_PANELS = (
 )
 
 ENGINE_ORDER = [
-    "xray-core",
     "ferrox",
     "ferrox-splice",
+    "sing-box",
+    "xray-core",
+    "concord",
+    "mihomo",
     "aether",
     "xray-core-rust",
-    "zeronet",
-    "sing-box",
     "xray-rust",
+    "zeronet",
     "clash-rs",
-    "mihomo",
-    "concord",
     "corduit",
+    "openvpn",
+    "openvpn3",
+    "slipstream-rust",
+    "slipstream-anonvector",
+    "xray-rs",
+    "rxray",
+    "ours",
+    "aerion",
+    "shar-core",
 ]
+DISPLAY_NAMES = {"zeronet": "zray-core"}
 PALETTE = {
     "xray-core": "#4C78A8",
     "ferrox": "#F58518",
@@ -129,7 +139,25 @@ PALETTE = {
     "mihomo": "#8C564B",
     "concord": "#B6A2D9",
     "corduit": "#EECA3B",
+    "openvpn": "#FF9DA6",
+    "openvpn3": "#9D755D",
+    "slipstream-rust": "#59A14F",
+    "slipstream-anonvector": "#76B7B2",
 }
+
+
+def engine_label(name):
+    """Human-facing engine name; internal ids stay stable in the artifacts."""
+    return DISPLAY_NAMES.get(name, name)
+
+
+def wildcard_note(results):
+    """One sentence naming the wildcard clients selected for this run."""
+    raw = str(results.get("wildcard") or "")
+    labels = [engine_label(part.strip()) for part in raw.split(",") if part.strip()]
+    return f" Wildcard: {', '.join(labels)}." if labels else ""
+
+
 MISSING = "#BBBBBB"
 STATUS_TEXT = {"pass": "\u2713", "fail": "\u2717", "empty": "\u2014"}
 METRICS = ("throughput_mib_s", "cpu_millis_per_gib", "rss_mib", "pss_mib",
@@ -177,7 +205,8 @@ def parse_manifest(path):
             meta["engines"][name] = info
     for key in ("runner:", "cpu:", "memory:", "load:", "go:", "only:",
                 "exclude:", "probe-only:", "build-only:", "kernel:", "cpus:",
-                "commit:", "run:", "attempt:", "event:", "ref:", "image:"):
+                "wildcard:", "commit:", "run:", "attempt:", "event:", "ref:",
+                "image:"):
         for line in lines:
             if line.startswith(key):
                 meta[key[:-1]] = line[len(key):].strip()
@@ -335,8 +364,9 @@ def summary_bars(series, unit, title, path, foot, suffix="", reference=None,
     aggregate = statistics.fmean if mean else benchstats.median
     values = [aggregate(series[name]) for name in present]
     fig, ax = plt.subplots(figsize=(7.6, max(2.4, 0.5 * len(present) + 1.3)))
+    positions = list(range(len(present)))
     ax.barh(
-        present,
+        positions,
         values,
         height=0.62,
         color=[PALETTE.get(name, MISSING) for name in present],
@@ -355,6 +385,8 @@ def summary_bars(series, unit, title, path, foot, suffix="", reference=None,
             fontsize=8,
         )
     ax.set_xlim(0, span * 1.45)
+    ax.set_yticks(positions)
+    ax.set_yticklabels([engine_label(name) for name in present])
     ax.invert_yaxis()
     ax.set_xlabel(unit, fontsize=9)
     ax.set_title(title, fontsize=11, loc="left")
@@ -460,7 +492,7 @@ def setup_chart(cells, setup_index, path, foot):
                 color=PALETTE.get(engine, MISSING),
                 edgecolor="#444444",
                 linewidth=0.4,
-                label=engine if specs is stages else None,
+                label=engine_label(engine) if specs is stages else None,
             )
         ax.set_yticks(range(len(specs)))
         if len(specs) == 1:
@@ -661,7 +693,7 @@ def scenario_family_chart(base, group, path, foot, setup_index):
 
     def row_label(engine, server):
         """The y-axis label for an engine and its optional server."""
-        return engine if not server else f"{engine} · {server}"
+        return engine_label(engine) if not server else f"{engine_label(engine)} · {engine_label(server)}"
 
     def finish(ax, index):
         """Apply the shared axes styling for one panel."""
@@ -968,7 +1000,7 @@ def coverage_table(results):
         "✓ measured · ✗ failed · · not supported (skipped) · ? not attempted (no entry in the cell). "
         "Only ✗ rows are gaps. `ferrox` merges copy and splice; splice applies only to VLESS relay rows.",
         "",
-        "| scenario | server | " + " | ".join(engines) + " |",
+        "| scenario | server | " + " | ".join(engine_label(engine) for engine in engines) + " |",
         "| -------- | ------ | " + " | ".join(["---"] * len(engines)) + " |",
     ]
     failures = []
@@ -981,11 +1013,11 @@ def coverage_table(results):
             for raw_engine in raw_engines:
                 raw_status, raw_reason = variant_status(scenario, raw_engine, metric=None)
                 if raw_status == "failed":
-                    failures.append(f"`{scenario['id']}` / {raw_engine}: {raw_reason}")
+                    failures.append(f"`{scenario['id']}` / {engine_label(raw_engine)}: {raw_reason}")
                 elif raw_status == "skipped":
-                    skipped_groups.setdefault((raw_engine, raw_reason), set()).add(base)
+                    skipped_groups.setdefault((engine_label(raw_engine), raw_reason), set()).add(base)
                 elif raw_status == "absent" and engine != "ferrox":
-                    not_run_groups.setdefault(raw_engine, set()).add(base)
+                    not_run_groups.setdefault(engine_label(raw_engine), set()).add(base)
             if engine == "ferrox" and ferrox_status(scenario, metric=None)[0] == "absent":
                 not_run_groups.setdefault("ferrox (copy+splice)", set()).add(base)
         marks = []
@@ -1030,8 +1062,9 @@ def binary_size_chart(meta, path, foot):
     if not names:
         return None
     fig, ax = plt.subplots(figsize=(max(6.0, 1.2 * len(names)), 4.2))
+    positions = list(range(len(names)))
     ax.bar(
-        names,
+        positions,
         [sizes[name] for name in names],
         color=[PALETTE.get(name, MISSING) for name in names],
         edgecolor="black",
@@ -1039,6 +1072,8 @@ def binary_size_chart(meta, path, foot):
     )
     for tick, name in enumerate(names):
         ax.text(tick, sizes[name], f"{sizes[name]:.1f}", ha="center", va="bottom", fontsize=9)
+    ax.set_xticks(positions)
+    ax.set_xticklabels([engine_label(name) for name in names], rotation=25, ha="right")
     ax.set_ylabel("MiB", fontsize=9)
     ax.set_title("release binary size", fontsize=11)
     ax.grid(axis="y", linestyle=":", alpha=0.6)
@@ -1176,6 +1211,7 @@ def assemble(cells_dir, meta):
         "ref": meta.get("ref", "?"),
         "image": meta.get("image", "?").strip(),
         "repeats": meta.get("repeats", "?"),
+        "wildcard": meta.get("wildcard", ""),
         "reference": ", ".join(references) or "xray-core",
         "scenarios": scenarios,
         "manifest": meta.get("raw", []),
@@ -1389,10 +1425,10 @@ def leg_tables(results):
         )
         for variant in entry["variants"]:
             comparators = {
-                "client_reference": f"{entry['best_ref_name']} on {reference}",
-                "client_ferrox": f"{entry['best_ferrox_name']} on ferrox",
-                "server_ferrox": f"{token(variant)} on {reference}",
-                "self_pair": f"{reference} on {reference}",
+                "client_reference": f"{engine_label(entry['best_ref_name'])} on {engine_label(reference)}",
+                "client_ferrox": f"{engine_label(entry['best_ferrox_name'])} on ferrox",
+                "server_ferrox": f"{token(variant)} on {engine_label(reference)}",
+                "self_pair": f"{engine_label(reference)} on {engine_label(reference)}",
             }
             failed_servers = {
                 "client_reference": reference,
@@ -1468,7 +1504,7 @@ def throughput_table(results):
     """
     engines = display_engines(results)
     lines = [
-        "| scenario | server | " + " | ".join(engines) + " | leader | ferrox / best | verdict |",
+        "| scenario | server | " + " | ".join(engine_label(engine) for engine in engines) + " | leader | ferrox / best | verdict |",
         "| -------- | ------ | " + " | ".join(["--------"] * len(engines)) + " | ------ | ------------ | ------- |",
     ]
     positioned = 0
@@ -1519,7 +1555,9 @@ def throughput_table(results):
         if best and best > 0:
             leader_engines = [engine for engine, value in measured.items() if value == best]
             leader = ", ".join(
-                "**ferrox copy**" if engine == "ferrox" else "**ferrox splice**" if engine == "ferrox-splice" else engine
+                "**ferrox copy**" if engine == "ferrox"
+                else "**ferrox splice**" if engine == "ferrox-splice"
+                else engine_label(engine)
                 for engine in leader_engines
             )
             ferrox_values = {
@@ -1612,7 +1650,8 @@ def cost_table(results):
                 label = f"**{label}**"
             cells.append(label)
         lines.append(
-            f"| `{base}` | {server} | {labels.get(engine, engine)} | " + " | ".join(cells) + " |"
+            f"| `{base}` | {server} | {labels.get(engine, engine_label(engine))} | "
+            + " | ".join(cells) + " |"
         )
     intro = (
         "One row per engine per test; the bold value in a row's metric group is the "
@@ -1650,17 +1689,17 @@ def result_cell_status(scenario, engine):
 def throughput_verdict(scenario):
     """The gated throughput verdict, `worse` when any peer row is a deficit.
 
-    The first throughput row prices the gated engine against the reference; the
-    one-per-peer rows price it against every other engine in the cell. A deficit
-    in either is a worse cell, and only the peer row can see a loss the
-    reference ratio does not show.
+    The first gated throughput row prices the gated engine against the reference;
+    the one-per-peer rows price it against every other engine in the cell. A
+    deficit in any peer row is a worse cell, even when its gates flag is off and
+    the reference ratio alone would not show the loss.
     """
     verdict = "unproven"
     first = True
     for row in scenario.get("rows", []):
-        if not row.get("gates") or not str(row.get("label", "")).startswith("throughput"):
+        if not str(row.get("label", "")).startswith("throughput"):
             continue
-        if first:
+        if row.get("gates") and first:
             verdict = row.get("verdict", "unproven")
             first = False
         if row.get("deficit"):
@@ -1709,7 +1748,7 @@ def table_rows(results):
                         "scenario": scenario.get("id", "?"),
                         "base": scenario.get("base", ""),
                         "server": scenario.get("server", ""),
-                        "engine": engine,
+                        "engine": engine_label(engine),
                         "metric": label,
                         "value": "" if value is None else value,
                         "unit": unit,
@@ -1749,8 +1788,9 @@ def table_markdown(results):
             f"{results.get('repeats', '?')} repeats, host `{results.get('host', '?')}`, "
             f"CPU `{results.get('cpu', '?')}`, memory `{results.get('memory', '?')}`, "
             f"load `{results.get('load', '?')}`, kernel `{results.get('kernel', '?')}`, "
-            f"commit `{results.get('commit', '?')}` (run `{results.get('run_id', '?')}`). "
-            "Text-only companion to `README.md`: the same medians, verdicts and "
+            f"commit `{results.get('commit', '?')}` (run `{results.get('run_id', '?')}`)."
+            + wildcard_note(results)
+            + " Text-only companion to `README.md`: the same medians, verdicts and "
             "coverage, with no images."
         ),
         "",
@@ -1824,7 +1864,7 @@ def distribution_rows(results):
                     "scenario": scenario.get("id", "?"),
                     "base": scenario.get("base", ""),
                     "server": scenario.get("server", ""),
-                    "engine": engine,
+                    "engine": engine_label(engine),
                     "n": stats.get("n", 0),
                     "min": stats.get("min"),
                     "median": stats.get("median"),
@@ -1905,8 +1945,9 @@ def matrix_markdown(results, image_prefix, made=None):
         f"{results.get('repeats', '?')} repeats, host `{results.get('host', '?')}`, "
         f"CPU `{results.get('cpu', '?')}`, memory `{results.get('memory', '?')}`, "
         f"load `{results.get('load', '?')}`, kernel `{results.get('kernel', '?')}`, "
-        f"commit `{results.get('commit', '?')}` (run `{results.get('run_id', '?')}`). "
-        "Bars are medians; whiskers are 95% bootstrap intervals over the engine's own "
+        f"commit `{results.get('commit', '?')}` (run `{results.get('run_id', '?')}`)."
+        + wildcard_note(results)
+        + " Bars are medians; whiskers are 95% bootstrap intervals over the engine's own "
         "repeats.",
         "",
     ]

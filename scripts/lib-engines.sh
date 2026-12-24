@@ -78,7 +78,7 @@ shar_core_lib_name() {
 
 engine_platform_supported() {
   case "$1" in
-    ours) [[ "$(uname -s)" == Linux ]] ;;
+    ours | openvpn | openvpn3) [[ "$(uname -s)" == Linux ]] ;;
     aerion | shar-core | slipstream-rust | slipstream-anonvector) case "$(uname -s)" in Linux | Darwin) return 0 ;; *) return 1 ;; esac ;;
     mihomo | concord) case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) return 1 ;; *) return 0 ;; esac ;;
     *) return 0 ;;

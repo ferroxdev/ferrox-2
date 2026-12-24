@@ -24,6 +24,7 @@ selftest=0
 gool_shards=1
 cpu_class="any"
 wildcard=""
+wildcard_picked=""
 all_clients=0
 engines_typed=0
 while [[ $# -gt 0 ]]; do
@@ -32,6 +33,7 @@ while [[ $# -gt 0 ]]; do
     --out) out="$2"; shift 2 ;;
     --engines) engines_list="$2"; engines_typed=1; shift 2 ;;
     --wildcard) wildcard="$2"; shift 2 ;;
+    --wildcard-picked) wildcard_picked="$2"; shift 2 ;;
     --all-clients) all_clients=1; shift ;;
     --repeats) repeats="$2"; shift 2 ;;
     --bench-bin) bench_bin="$2"; shift 2 ;;
@@ -856,7 +858,15 @@ fi
 
 # The clients a normal run leaves out. The wildcard adds the measured strongest
 # of them; --all-clients adds the whole set for a run that refreshes the ranks.
-optional_clients=(zeronet xray-rs rxray ours aerion clash-rs corduit shar-core slipstream-rust slipstream-anonvector)
+optional_clients=(zeronet xray-rs rxray ours aerion clash-rs corduit shar-core)
+slipstream_clients=(slipstream-rust slipstream-anonvector)
+
+engine_label() {
+  case "$1" in
+    zeronet) printf 'zray-core' ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
 
 engine_in_list() {
   local want="$1" have
@@ -881,7 +891,8 @@ resolve_wildcard() {
     engine_in_list "$engine" && continue
     engine_platform_supported "$engine" || continue
     append_engine "$engine"
-    note "wildcard: adding $engine (measured fastest outside the default set)"
+    wildcard_picked="${wildcard_picked:+$wildcard_picked,}$engine"
+    note "wildcard: adding $engine ($(engine_label "$engine"), measured fastest outside the default set)"
     picked=$((picked + 1))
     (( picked >= want )) && break
   done <scripts/bench-wildcard.tsv
@@ -893,11 +904,11 @@ resolve_engine_list() {
     if [[ "$tier" == "smoke" ]]; then
       engines_list="ferrox,ferrox-splice,xray-core,xray-core-rust,sing-box"
     else
-      engines_list="ferrox,ferrox-splice,xray-core,aether,xray-core-rust,sing-box,xray-rust,mihomo,concord,openvpn,openvpn3"
+      engines_list="ferrox,ferrox-splice,xray-core,aether,xray-core-rust,sing-box,xray-rust,mihomo,concord,openvpn,openvpn3,slipstream-rust,slipstream-anonvector"
     fi
   fi
   if ((all_clients)); then
-    for engine in "${optional_clients[@]}"; do append_engine "$engine"; done
+    for engine in "${optional_clients[@]}" "${slipstream_clients[@]}"; do append_engine "$engine"; done
   elif [[ -n "$wildcard" ]]; then
     resolve_wildcard "$wildcard"
   elif [[ "$engines_typed" == 0 && "$tier" != "smoke" ]]; then
@@ -953,7 +964,12 @@ plan_needed_engines() {
     plan_labels="${plan_labels:+$plan_labels }$label"
   done
   if [[ -n "$plan_ids" ]]; then
-    read -ra ids <<<"$plan_ids"
+    local line
+    while IFS= read -r line; do
+      for id in $line; do
+        [[ -n "$id" ]] && ids+=("$id")
+      done
+    done <<<"$plan_ids"
   else
     ((gaps)) && load_gap_bases
     while read -r id _; do
@@ -1122,6 +1138,11 @@ for have in "${engines[@]}"; do [[ "${have%%=*}" == "ferrox" ]] && ferrox_presen
 
 
 manifest() {
+  local rustc_line
+  rustc_line="$({ rustc -vV 2>/dev/null || true; } | tr '\n' ' ')"
+  if [[ -z "$rustc_line" && -f target/release/matrix-rustc.txt ]]; then
+    rustc_line="$(tr '\n' ' ' < target/release/matrix-rustc.txt)"
+  fi
   {
     echo "tier: $tier"
     echo "date: $(date -u +%F)"
@@ -1132,7 +1153,7 @@ manifest() {
     echo "load: $(load_average)"
     echo "kernel: $(uname -sr)"
     echo "cpus: $(cpu_count)"
-    echo "rustc: $( (rustc -vV 2>/dev/null || echo 'no rustc toolchain') | tr '\n' ' ')"
+    echo "rustc: ${rustc_line:-no rustc toolchain}"
     echo "go: $(go version 2>/dev/null || echo 'no go toolchain')"
     echo "repeats: $repeats"
     ((${#only[@]})) && echo "only: ${only[*]}"
@@ -1141,6 +1162,7 @@ manifest() {
     ((build_only)) && echo "build-only: true"
     ((ab)) && echo "ab: quarter-bytes"
     ((gaps)) && echo "gaps: ${gap_bases[*]}"
+    [[ -z "$wildcard_picked" ]] || echo "wildcard: $wildcard_picked"
     echo "commit: $(matrix_commit)"
     echo "run: ${GITHUB_RUN_ID:-local}"
     echo "attempt: ${GITHUB_RUN_ATTEMPT:-1}"
@@ -1151,7 +1173,7 @@ manifest() {
       label="${have%%=*}"
       echo "engine $label: ${have#*=} sha256=$(python3 -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "${have#*=}") mib=$(python3 -c 'import os,sys;print(f"{os.path.getsize(sys.argv[1]) / 1048576:.1f}")' "${have#*=}")"
     done
-    for pin in xray-core xray-core-rust sing-box xray-rust mihomo concord aether clash-rs corduit zeronet xray-rs rxray ours aerion shar-core slipstream-rust slipstream-anonvector; do
+    for pin in xray-core openvpn openvpn3 xray-core-rust sing-box xray-rust mihomo concord aether clash-rs corduit zeronet xray-rs rxray ours aerion shar-core slipstream-rust slipstream-anonvector; do
       echo "pin $pin: $(pin_of "$pin")"
     done
   } >"$out/manifest.txt"
@@ -1956,6 +1978,7 @@ done < <(scenarios "$tier")
   for f in "${cells_failed[@]+"${cells_failed[@]}"}"; do echo "failed: $f"; done
   for s in "${skipped_cells[@]+"${skipped_cells[@]}"}"; do echo "skipped: $s"; done
   for s in "${skipped[@]+"${skipped[@]}"}"; do echo "skipped engine: $s"; done
+  [[ -z "$wildcard_picked" ]] || echo "wildcard: $wildcard_picked"
 } | tee "$out/summary.txt" >&2
 if ((cells_run == 0 && cells_skipped == 0 && ${#cells_reported[@]} == 0)); then
   echo "::error::no cells ran or skipped; the filters matched nothing, so this is not a passing run" >&2
