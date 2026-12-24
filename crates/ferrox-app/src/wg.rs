@@ -2956,11 +2956,15 @@ fn receive_datagram_owned(
     let Some(index) = peers.peer_for_receiver(receiver) else {
         return Some(packet);
     };
+    let packet_len = packet.len();
     let packet = peers[index]
         .tunnel
         .receive_owned(now, source, packet, incoming);
     if packet.is_some() {
-        crate::tailscale::relay_client::trace("wg-unused", &format!("from={source}"));
+        crate::tailscale::relay_client::trace(
+            "wg-unused",
+            &format!("from={source} len={packet_len}"),
+        );
     }
     flush(
         incoming,
@@ -3481,6 +3485,9 @@ fn deliver_data(
 }
 
 fn trace_tcp(direction: &str, packet: &[u8]) {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
     let Some(&first) = packet.first() else {
         return;
     };
@@ -3491,14 +3498,34 @@ fn trace_tcp(direction: &str, packet: &[u8]) {
     if ihl < 20 || packet.len() < ihl + 20 || packet[ihl - 9] != 6 {
         return;
     }
+    static IN: AtomicUsize = AtomicUsize::new(0);
+    static OUT: AtomicUsize = AtomicUsize::new(0);
+    static LAST_IN: OnceLock<std::sync::Mutex<Instant>> = OnceLock::new();
+    static LAST_OUT: OnceLock<std::sync::Mutex<Instant>> = OnceLock::new();
     let tcp = &packet[ihl..];
     let flags = tcp[13];
     let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
     let ack = u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]);
     let len = packet.len() - ihl - usize::from(tcp[12] >> 4) * 4;
+    let seq_in = if direction == "tcp-in" { &IN } else { &OUT };
+    let count = seq_in.fetch_add(1, Ordering::Relaxed);
+    let last = if direction == "tcp-in" {
+        LAST_IN.get_or_init(|| std::sync::Mutex::new(Instant::now()))
+    } else {
+        LAST_OUT.get_or_init(|| std::sync::Mutex::new(Instant::now()))
+    };
+    let gap = {
+        let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+        let gap = last.elapsed().as_millis();
+        *last = Instant::now();
+        gap
+    };
+    if count >= 40 && gap < 200 {
+        return;
+    }
     crate::tailscale::relay_client::trace(
         direction,
-        &format!("flags={flags:#04x} len={len} seq={seq} ack={ack}"),
+        &format!("flags={flags:#04x} len={len} seq={seq} ack={ack} gap={gap}ms"),
     );
 }
 

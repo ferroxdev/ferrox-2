@@ -37,9 +37,14 @@ pub(crate) fn trace(what: &str, detail: &str) {
     use std::sync::OnceLock;
     use std::sync::atomic::AtomicUsize;
     static START: OnceLock<Instant> = OnceLock::new();
-    static COUNT: AtomicUsize = AtomicUsize::new(0);
-    let at = COUNT.fetch_add(1, Ordering::Relaxed);
-    if at >= 300 {
+    static DIRECT: AtomicUsize = AtomicUsize::new(0);
+    static OTHER: AtomicUsize = AtomicUsize::new(0);
+    let (at, limit) = if what == "direct-in" {
+        (DIRECT.fetch_add(1, Ordering::Relaxed), 12)
+    } else {
+        (OTHER.fetch_add(1, Ordering::Relaxed), 400)
+    };
+    if at >= limit {
         return;
     }
     let start = START.get_or_init(Instant::now);
