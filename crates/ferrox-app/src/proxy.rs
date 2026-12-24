@@ -19649,18 +19649,6 @@ fn relay_lanes_handoff_grace<
 
 /// A handoff whose two legs run on `submit`'s pool: SSH seats both legs of every flow at once, so its
 /// lanes must not queue behind another carrier's.
-fn relay_lanes_on<
-    A: Read + LaneWrite + Send + 'static + HalfShut,
-    B: Read + LaneWrite + Send + 'static + HalfShut,
->(
-    a: Half<A>,
-    b: Half<B>,
-    close: &Arc<dyn Fn() + Send + Sync>,
-    submit: fn(lane_pool::Step, lane_pool::Complete),
-) -> Arc<RelayFinish> {
-    relay_lanes_on_grace(a, b, close, None, submit)
-}
-
 fn relay_lanes_on_grace<
     A: Read + LaneWrite + Send + 'static + HalfShut,
     B: Read + LaneWrite + Send + 'static + HalfShut,

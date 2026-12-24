@@ -1405,38 +1405,6 @@ fn server_config_from_tls(
     Ok(config)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn jls_server_config(
-    users: &[(String, String)],
-    server_name: Option<&str>,
-    jls_upstream: Option<&str>,
-    jls_rate_limit: Option<u64>,
-    alpn: &[Vec<u8>],
-    zero_rtt: bool,
-    transport: Arc<TransportConfig>,
-    versions: &[u32],
-    max_datagram_frame_size: u64,
-) -> Result<ServerConfig, String> {
-    let tls = jls_server_tls(
-        users,
-        server_name,
-        jls_upstream,
-        jls_rate_limit,
-        alpn,
-        zero_rtt,
-    )?;
-    server_config_from_tls(
-        &tls,
-        users,
-        server_name,
-        jls_upstream,
-        jls_rate_limit,
-        transport,
-        versions,
-        max_datagram_frame_size,
-    )
-}
-
 #[derive(Clone)]
 enum UdpSink {
     Client {
