@@ -1762,3 +1762,22 @@ fn random_interface_id() -> [u8; 8] {
 pub fn local_ipv6_link_local(iid: [u8; 8]) -> [u8; 16] {
     link_local(iid)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_frame_keeps_the_receive_allocation() {
+        let mut link = Link::new(AuthConfig::default(), 1500, Instant::now());
+        let frame = vec![0xff, 3, 0x00, 0x21, 0x45, 0, 0, 20];
+        let base = frame.as_ptr();
+        let capacity = frame.capacity();
+        let (protocol, decoded, offset) = link.decode_frame(frame).unwrap().unwrap();
+        assert_eq!(protocol, IPV4);
+        assert_eq!(offset, 4);
+        assert_eq!(decoded.as_ptr(), base);
+        assert_eq!(decoded.capacity(), capacity);
+        assert_eq!(&decoded[offset..], &[0x45, 0, 0, 20]);
+    }
+}
