@@ -2395,6 +2395,27 @@ impl Transport {
                 let _ = socket.send_to(packet, send_endpoint(endpoint, self.ipv6()));
             }
             Self::Tailscale(tailscale) => {
+                if tailscale.relay.is_virtual(endpoint) {
+                    if !tailscale.relay.send(endpoint, packet) {
+                        let _ = tailscale.relay.uplink.try_send((endpoint, packet.to_vec()));
+                    }
+                } else {
+                    let _ = tailscale
+                        .socket
+                        .send_to(packet, send_endpoint(endpoint, self.ipv6()));
+                }
+            }
+            Self::Lane(lane) => {
+                let _ = lane.uplink.try_send((endpoint, packet.to_vec()));
+            }
+        }
+    }
+
+    /// Send one endpoint's records, batching on a socket and looping a lane.
+    fn send_batch(&self, endpoint: SocketAddr, packets: &[Vec<u8>]) {
+        match self {
+            Self::Socket(socket) => send_batch(socket, self.ipv6(), endpoint, packets),
+            Self::Tailscale(tailscale) => {
                 let uploaders = tailscale.active.load(Ordering::Relaxed);
                 if uploaders == 1 {
                     let bytes: usize = packets.iter().map(Vec::len).sum();
@@ -2417,47 +2438,6 @@ impl Transport {
                         tailscale.send_chunk(endpoint, &packets[start..end], self.ipv6());
                         start = end;
                     }
-                }
-            }
-            Self::Lane(lane) => {
-                let _ = lane.uplink.try_send((endpoint, packet.to_vec()));
-            }
-        }
-    }
-
-    /// Send one endpoint's records, batching on a socket and looping a lane.
-    fn send_batch(&self, endpoint: SocketAddr, packets: &[Vec<u8>]) {
-        match self {
-            Self::Socket(socket) => send_batch(socket, self.ipv6(), endpoint, packets),
-            Self::Tailscale(tailscale) => {
-                let uploaders = tailscale.active.load(Ordering::Relaxed);
-                let mut start = 0;
-                while start < packets.len() {
-                    let mut end = start;
-                    let mut bytes = 0usize;
-                    while end < packets.len() {
-                        let len = packets[end].len();
-                        if end > start && bytes.saturating_add(len) > TAILSCALE_SEND_BURST {
-                            break;
-                        }
-                        bytes = bytes.saturating_add(len);
-                        end += 1;
-                    }
-                    tailscale.pace.borrow_mut().account(bytes, uploaders);
-                    let chunk = &packets[start..end];
-                    if tailscale.relay.is_virtual(endpoint) {
-                        if !tailscale.relay.send_batch(endpoint, chunk) {
-                            for packet in chunk {
-                                if !tailscale.relay.send(endpoint, packet) {
-                                    let _ =
-                                        tailscale.relay.uplink.try_send((endpoint, packet.clone()));
-                                }
-                            }
-                        }
-                    } else {
-                        send_batch(&tailscale.socket, self.ipv6(), endpoint, chunk);
-                    }
-                    start = end;
                 }
             }
             Self::Lane(lane) => {
