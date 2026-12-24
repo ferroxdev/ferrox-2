@@ -2375,8 +2375,7 @@ fn io(
                                     && matches!(error.kind(), std::io::ErrorKind::WouldBlock)
                                 {
                                     waited = true;
-                                    match wake
-                                        .wait_socket(crate::proxy::wait_key(socket), IO_TICK)
+                                    match wake.wait_socket(crate::proxy::wait_key(socket), IO_TICK)
                                     {
                                         Ok(crate::masque_h2::Readiness::Socket) => continue,
                                         Ok(_) => {}
