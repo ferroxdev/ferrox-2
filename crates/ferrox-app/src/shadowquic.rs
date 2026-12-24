@@ -258,7 +258,10 @@ impl BrutalCore {
 
     fn computed_window(&self) -> u64 {
         let bps = self.config.default_bandwidth_bps as f64;
-        let rtt = self.smoothed_rtt.unwrap_or(self.config.initial_rtt).as_secs_f64();
+        let rtt = self
+            .smoothed_rtt
+            .unwrap_or(self.config.initial_rtt)
+            .as_secs_f64();
         let ack_rate = if self.config.enable_ack_rate_compensation {
             self.ack_rate.max(self.config.min_ack_rate)
         } else {
