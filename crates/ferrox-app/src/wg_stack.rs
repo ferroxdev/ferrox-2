@@ -2275,7 +2275,7 @@ impl ClientStack {
                 SocketBuffer::new(vec![0u8; TCP_SEND_BUFFER]),
             );
             socket.set_nagle_enabled(false);
-            socket.set_ack_delay(Some(smoltcp::time::Duration::from_millis(1)));
+            socket.set_ack_delay(None);
             socket.set_congestion_control(CongestionControl::Cubic);
             if probe {
                 socket.set_timeout(Some(crate::budgets::dial().into()));
