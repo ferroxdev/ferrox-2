@@ -561,28 +561,28 @@ fn run_client(
         match call.poll_packet() {
             Ok(Some((message, packet))) => {
                 active_until = Instant::now() + ACTIVE_HOLD;
-                match call.handle_packet(message, &packet, now) {
+                match call.handle_packet(message, packet, now) {
                     Ok(inner) => {
-                        if let Some(tunnel) = &tunnel {
-                            for payload in inner {
-                                if tunnel
-                                    .packets
-                                    .send(Packet {
-                                        peer: [0; 32],
-                                        bytes: Buf::Vec(payload),
-                                        at: 0,
-                                    })
-                                    .is_err()
-                                {
-                                    if stop.load(Ordering::Relaxed) {
-                                        call.terminate();
-                                        call.disconnect();
-                                    }
-                                    return Ok(());
+                        if let Some(payload) = inner
+                            && let Some(tunnel) = &tunnel
+                        {
+                            if tunnel
+                                .packets
+                                .send(Packet {
+                                    peer: [0; 32],
+                                    bytes: Buf::Vec(payload),
+                                    at: 0,
+                                })
+                                .is_err()
+                            {
+                                if stop.load(Ordering::Relaxed) {
+                                    call.terminate();
+                                    call.disconnect();
                                 }
-                                if let Some(wake) = &stack_wake {
-                                    wake.post();
-                                }
+                                return Ok(());
+                            }
+                            if let Some(wake) = &stack_wake {
+                                wake.post();
                             }
                         }
                     }
@@ -1328,24 +1328,23 @@ fn run_server_call<S: Read + Write>(
         match call.poll_packet() {
             Ok(Some((message, packet))) => {
                 active_until = Instant::now() + ACTIVE_HOLD;
-                match call.handle_packet(message, &packet, now) {
-                    Ok(inner) => {
-                        for payload in inner {
-                            if packets
-                                .send(Packet {
-                                    peer: [0; 32],
-                                    bytes: Buf::Vec(payload),
-                                    at: 0,
-                                })
-                                .is_err()
-                            {
-                                return;
-                            }
-                            if let Some(wake) = stack_wake {
-                                wake.post();
-                            }
+                match call.handle_packet(message, packet, now) {
+                    Ok(Some(payload)) => {
+                        if packets
+                            .send(Packet {
+                                peer: [0; 32],
+                                bytes: Buf::Vec(payload),
+                                at: 0,
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                        if let Some(wake) = stack_wake {
+                            wake.post();
                         }
                     }
+                    Ok(None) => {}
                     Err(error) => {
                         if should_disconnect(&error) {
                             call.disconnect();
