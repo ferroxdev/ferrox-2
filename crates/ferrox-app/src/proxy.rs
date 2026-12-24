@@ -4353,6 +4353,9 @@ impl Detours {
                 continue;
             }
             if protocol == "trojan" {
+                if !freedom {
+                    continue;
+                }
                 let carrier = inbound_carrier(inbound);
                 if !matches!(carrier, Carrier::Raw(_))
                     || !matches!(stream_security(inbound), "" | "none")
@@ -47839,11 +47842,14 @@ pub(crate) mod lane_pool {
         submit_to(&pool(), step, complete);
     }
 
-    /// A codec lane's pool width: eight workers per core, capped at the widest cell's flows, so a
-    /// 64-flow detour keeps every leg in flight instead of rotating eight lanes across the set.
+    /// A codec lane's pool width: two workers per relay lane, capped at sixteen, so a wide
+    /// detour parks its extra lanes on the reaper instead of growing a worker per leg.
     fn codec_lanes() -> usize {
-        std::thread::available_parallelism().map_or(16, |cores| {
-            cores.get().saturating_mul(8).clamp(RELAY_LANES, 64)
+        std::thread::available_parallelism().map_or(RELAY_LANES.saturating_mul(2), |cores| {
+            cores
+                .get()
+                .saturating_mul(4)
+                .clamp(RELAY_LANES, RELAY_LANES.saturating_mul(2))
         })
     }
 
