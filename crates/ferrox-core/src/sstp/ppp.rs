@@ -1124,7 +1124,9 @@ impl Link {
             ));
         }
         let mut frame = Vec::with_capacity(4 + payload.len());
-        self.lcp_options.peer_framing.write_header(protocol, &mut frame);
+        self.lcp_options
+            .peer_framing
+            .write_header(protocol, &mut frame);
         frame.extend_from_slice(payload);
         self.outbox.push(frame);
         Ok(())
@@ -1318,7 +1320,9 @@ impl Link {
     }
 
     pub fn decode(&mut self, frame: &[u8]) -> Result<(u16, Vec<u8>), String> {
-        Ok(self.decode_frame(frame.to_vec())?.unwrap_or((0, Vec::new())))
+        Ok(self
+            .decode_frame(frame.to_vec())?
+            .unwrap_or((0, Vec::new())))
     }
 
     pub(super) fn decode_frame(
