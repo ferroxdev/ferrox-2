@@ -79,7 +79,7 @@ shar_core_lib_name() {
 engine_platform_supported() {
   case "$1" in
     ours) [[ "$(uname -s)" == Linux ]] ;;
-    aerion | shar-core) case "$(uname -s)" in Linux | Darwin) return 0 ;; *) return 1 ;; esac ;;
+    aerion | shar-core | slipstream-rust | slipstream-anonvector) case "$(uname -s)" in Linux | Darwin) return 0 ;; *) return 1 ;; esac ;;
     mihomo | concord) case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) return 1 ;; *) return 0 ;; esac ;;
     *) return 0 ;;
   esac
@@ -118,6 +118,7 @@ build() {
     { [[ "$name" != mihomo ]] || built "$engine_dir/mihomo-bin" >/dev/null; } &&
     { [[ "$name" != concord ]] || built "$engine_dir/concord-bin" >/dev/null; } &&
     { [[ "$name" != shar-core ]] || built "$engine_dir/$(shar_core_lib_name)" >/dev/null; } &&
+    { [[ "$name" != slipstream-rust && "$name" != slipstream-anonvector ]] || built "$engine_dir/$name-bin" >/dev/null; } &&
     { [[ "$name" != openvpn ]] || built "$engine_dir/openvpn-bin" >/dev/null; } &&
     { [[ "$name" != openvpn3 ]] || built "$engine_dir/openvpn3-bin" >/dev/null; }; then
     if [[ "$(cat "$binary.rev" 2>/dev/null)" == "$rev" ]]; then
@@ -131,6 +132,7 @@ build() {
       [[ "$name" != ours ]] || cp scripts/run-ours.py "$binary" || return 1
       [[ "$name" != aerion ]] || cp scripts/run-aerion.py "$binary" || return 1
       [[ "$name" != shar-core ]] || cp scripts/run-shar-core.py "$binary" || return 1
+      [[ "$name" != slipstream-rust && "$name" != slipstream-anonvector ]] || cp scripts/run-slipstream-rust.py "$binary" || return 1
       [[ "$name" != openvpn && "$name" != openvpn3 ]] || cp scripts/run-openvpn.py "$binary" || return 1
       echo "$cached"
       return 0
@@ -322,6 +324,23 @@ print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$part")" || 
       aerion_bin="$(built "$engine_build_dir/aerion-target/release/aerion")" || return 1
       cp "$aerion_bin" "$engine_dir/aerion-bin" || return 1
       cp scripts/run-aerion.py "$binary" || return 1
+      chmod +x "$binary"
+      ;;
+    slipstream-rust | slipstream-anonvector)
+      engine_platform_supported "$name" || {
+        note "$name is POSIX-only"
+        return 1
+      }
+      note "building the pinned $name at $rev (long: picoquic, openssl)"
+      (cd "upstream/$name" && git submodule update --init --recursive >&2 &&
+        CARGO_TARGET_DIR="$engine_build_dir/$name-target" \
+        env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
+        cargo build --release --locked -p slipstream-client --bin slipstream-client \
+          --features openssl-vendored,picoquic-minimal-build) || return 1
+      local slipstream_bin
+      slipstream_bin="$(built "$engine_build_dir/$name-target/release/slipstream-client")" || return 1
+      cp "$slipstream_bin" "$engine_dir/$name-bin" || return 1
+      cp scripts/run-slipstream-rust.py "$binary" || return 1
       chmod +x "$binary"
       ;;
     shar-core)

@@ -810,7 +810,7 @@ fn combo(options: &[&str], active: usize) -> ComboBoxText {
     combo
 }
 
-const PROTOCOLS: [Protocol; 18] = [
+const PROTOCOLS: [Protocol; 20] = [
     Protocol::Vless,
     Protocol::Vmess,
     Protocol::Trojan,
@@ -829,6 +829,8 @@ const PROTOCOLS: [Protocol; 18] = [
     Protocol::Http,
     Protocol::OpenVpn,
     Protocol::OpenConnect,
+    Protocol::Sstp,
+    Protocol::Slipstream,
 ];
 
 fn protocol_index(protocol: Protocol) -> u32 {
@@ -3383,6 +3385,22 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
     } else {
         None
     };
+    let sstp_form = if protocol == Protocol::Sstp {
+        existing
+            .as_ref()
+            .and_then(|profile| profile.raw.as_deref())
+            .and_then(ferrox_client::config::sstp_form_from_raw)
+    } else {
+        None
+    };
+    let slipstream_form = if protocol == Protocol::Slipstream {
+        existing
+            .as_ref()
+            .and_then(|profile| profile.raw.as_deref())
+            .and_then(ferrox_client::config::slipstream_form_from_raw)
+    } else {
+        None
+    };
     if let Some(form) = &openvpn_form {
         userinfo_entry.set_text(&ferrox_client::config::join_user_pass(
             &form.username,
@@ -3398,6 +3416,25 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
             &form.username,
             &form.password,
         ));
+    }
+    if let Some(form) = &sstp_form {
+        address_entry.set_text(&form.server);
+        port_spin.set_value(f64::from(form.port));
+        userinfo_entry.set_text(&ferrox_client::config::join_user_pass(
+            &form.username,
+            &form.password,
+        ));
+        sni_entry.set_text(&form.server_name);
+        transport_entry.set_text(&form.auth_methods);
+        path_entry.set_text(&form.identity);
+    }
+    if let Some(form) = &slipstream_form {
+        address_entry.set_text(&form.domain);
+        port_spin.set_value(f64::from(form.port));
+        transport_entry.set_text(&form.resolvers);
+        path_entry.set_text(&form.encoding);
+        security_entry.set_text(&form.congestion);
+        sni_entry.set_text(&form.server_name);
     }
     let ssh_box = GtkBox::new(Orientation::Vertical, 8);
     let private_key_view = TextView::new();
@@ -3492,15 +3529,139 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
     cookie_entry.set_visibility(false);
     openconnect_box.append(&labeled_row("Cookie", &cookie_entry));
     openconnect_box.set_visible(protocol == Protocol::OpenConnect);
+    let sstp_box = GtkBox::new(Orientation::Vertical, 8);
+    let sstp_mtu = spin(0, 65_535, sstp_form.as_ref().map_or(0, |form| form.mtu));
+    sstp_box.append(&labeled_row("SSTP MTU", &sstp_mtu));
+    let sstp_mppe = Switch::new();
+    sstp_mppe.set_active(sstp_form.as_ref().is_some_and(|form| form.mppe));
+    sstp_box.append(&labeled_row("MPPE", &sstp_mppe));
+    let sstp_insecure = Switch::new();
+    sstp_insecure.set_active(sstp_form.as_ref().is_some_and(|form| form.insecure));
+    sstp_box.append(&labeled_row("Allow insecure TLS", &sstp_insecure));
+    let sstp_disable_sni = Switch::new();
+    sstp_disable_sni.set_active(sstp_form.as_ref().is_some_and(|form| form.disable_sni));
+    sstp_box.append(&labeled_row("Disable SNI", &sstp_disable_sni));
+    let sstp_ca_view = TextView::new();
+    sstp_ca_view.buffer().set_text(
+        &sstp_form
+            .as_ref()
+            .map_or_else(String::new, |form| form.ca_cert.clone()),
+    );
+    sstp_ca_view.set_wrap_mode(gtk4::WrapMode::Char);
+    let sstp_ca_scroll = ScrolledWindow::new();
+    sstp_ca_scroll.set_child(Some(&sstp_ca_view));
+    sstp_ca_scroll.set_min_content_height(72);
+    sstp_box.append(&labeled_row(
+        "CA certificate (PEM or path)",
+        &sstp_ca_scroll,
+    ));
+    let sstp_client_cert_view = TextView::new();
+    sstp_client_cert_view.buffer().set_text(
+        &sstp_form
+            .as_ref()
+            .map_or_else(String::new, |form| form.client_cert.clone()),
+    );
+    sstp_client_cert_view.set_wrap_mode(gtk4::WrapMode::Char);
+    let sstp_client_cert_scroll = ScrolledWindow::new();
+    sstp_client_cert_scroll.set_child(Some(&sstp_client_cert_view));
+    sstp_client_cert_scroll.set_min_content_height(64);
+    sstp_box.append(&labeled_row(
+        "Client certificate (EAP-TLS)",
+        &sstp_client_cert_scroll,
+    ));
+    let sstp_client_key_view = TextView::new();
+    sstp_client_key_view.buffer().set_text(
+        &sstp_form
+            .as_ref()
+            .map_or_else(String::new, |form| form.client_key.clone()),
+    );
+    sstp_client_key_view.set_wrap_mode(gtk4::WrapMode::Char);
+    let sstp_client_key_scroll = ScrolledWindow::new();
+    sstp_client_key_scroll.set_child(Some(&sstp_client_key_view));
+    sstp_client_key_scroll.set_min_content_height(64);
+    sstp_box.append(&labeled_row("Client key", &sstp_client_key_scroll));
+    let sstp_cert_pins_entry = Entry::new();
+    sstp_cert_pins_entry.set_text(
+        &sstp_form
+            .as_ref()
+            .map_or_else(String::new, |form| form.cert_pins.clone()),
+    );
+    sstp_box.append(&labeled_row(
+        "Certificate SHA-256 pins",
+        &sstp_cert_pins_entry,
+    ));
+    let sstp_spki_pins_entry = Entry::new();
+    sstp_spki_pins_entry.set_text(
+        &sstp_form
+            .as_ref()
+            .map_or_else(String::new, |form| form.spki_pins.clone()),
+    );
+    sstp_box.append(&labeled_row("SPKI SHA-256 pins", &sstp_spki_pins_entry));
+    let sstp_alpn_entry = Entry::new();
+    sstp_alpn_entry.set_text(
+        &sstp_form
+            .as_ref()
+            .map_or_else(String::new, |form| form.alpn.clone()),
+    );
+    sstp_box.append(&labeled_row("ALPN", &sstp_alpn_entry));
+    sstp_box.set_visible(protocol == Protocol::Sstp);
+    let slipstream_box = GtkBox::new(Orientation::Vertical, 8);
+    let slipstream_source_port = spin(
+        0,
+        65_535,
+        slipstream_form.as_ref().map_or(0, |form| form.source_port),
+    );
+    slipstream_box.append(&labeled_row("Source port", &slipstream_source_port));
+    let slipstream_multipath = Switch::new();
+    slipstream_multipath.set_active(slipstream_form.as_ref().is_none_or(|form| form.multipath));
+    slipstream_box.append(&labeled_row("Multipath", &slipstream_multipath));
+    let slipstream_zero_rtt = Switch::new();
+    slipstream_zero_rtt.set_active(slipstream_form.as_ref().is_none_or(|form| form.zero_rtt));
+    slipstream_box.append(&labeled_row("0-RTT", &slipstream_zero_rtt));
+    let slipstream_per_stream = Switch::new();
+    slipstream_per_stream.set_active(
+        slipstream_form
+            .as_ref()
+            .is_none_or(|form| form.per_stream_destinations),
+    );
+    slipstream_box.append(&labeled_row(
+        "Per-stream destinations",
+        &slipstream_per_stream,
+    ));
+    let slipstream_batch = Switch::new();
+    slipstream_batch.set_active(slipstream_form.as_ref().is_some_and(|form| form.batch));
+    slipstream_box.append(&labeled_row("Batch responses", &slipstream_batch));
+    let slipstream_tcp_batch = Switch::new();
+    slipstream_tcp_batch.set_active(slipstream_form.as_ref().is_some_and(|form| form.tcp_batch));
+    slipstream_box.append(&labeled_row("Adaptive TCP batch", &slipstream_tcp_batch));
+    let slipstream_ca_view = TextView::new();
+    slipstream_ca_view.buffer().set_text(
+        &slipstream_form
+            .as_ref()
+            .map_or_else(String::new, |form| form.ca_cert.clone()),
+    );
+    slipstream_ca_view.set_wrap_mode(gtk4::WrapMode::Char);
+    let slipstream_ca_scroll = ScrolledWindow::new();
+    slipstream_ca_scroll.set_child(Some(&slipstream_ca_view));
+    slipstream_ca_scroll.set_min_content_height(72);
+    slipstream_box.append(&labeled_row(
+        "CA certificate (PEM or path)",
+        &slipstream_ca_scroll,
+    ));
+    slipstream_box.set_visible(protocol == Protocol::Slipstream);
     {
         let ssh_box = ssh_box.clone();
         let openvpn_box = openvpn_box.clone();
         let openconnect_box = openconnect_box.clone();
+        let sstp_box = sstp_box.clone();
+        let slipstream_box = slipstream_box.clone();
         protocol_combo.connect_changed(move |combo| {
             let selected = protocol_at(combo.active().unwrap_or(0));
             ssh_box.set_visible(selected == Protocol::Ssh);
             openvpn_box.set_visible(selected == Protocol::OpenVpn);
             openconnect_box.set_visible(selected == Protocol::OpenConnect);
+            sstp_box.set_visible(selected == Protocol::Sstp);
+            slipstream_box.set_visible(selected == Protocol::Slipstream);
         });
     }
     let enabled_sw = Switch::new();
@@ -3520,6 +3681,8 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
     content.append(&ssh_box);
     content.append(&openvpn_box);
     content.append(&openconnect_box);
+    content.append(&sstp_box);
+    content.append(&slipstream_box);
     let enabled_row = GtkBox::new(Orientation::Horizontal, 8);
     enabled_row.append(&Label::new(Some("Enabled")));
     enabled_row.append(&enabled_sw);
@@ -3561,13 +3724,33 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
         let auth_direction_entry = auth_direction_entry.clone();
         let auth_key_entry = auth_key_entry.clone();
         let auth_group_entry = auth_group_entry.clone();
+        let sstp_mtu = sstp_mtu.clone();
+        let sstp_mppe = sstp_mppe.clone();
+        let sstp_insecure = sstp_insecure.clone();
+        let sstp_disable_sni = sstp_disable_sni.clone();
+        let sstp_ca_view = sstp_ca_view.clone();
+        let sstp_client_cert_view = sstp_client_cert_view.clone();
+        let sstp_client_key_view = sstp_client_key_view.clone();
+        let sstp_cert_pins_entry = sstp_cert_pins_entry.clone();
+        let sstp_spki_pins_entry = sstp_spki_pins_entry.clone();
+        let sstp_alpn_entry = sstp_alpn_entry.clone();
+        let slipstream_source_port = slipstream_source_port.clone();
+        let slipstream_multipath = slipstream_multipath.clone();
+        let slipstream_zero_rtt = slipstream_zero_rtt.clone();
+        let slipstream_per_stream = slipstream_per_stream.clone();
+        let slipstream_batch = slipstream_batch.clone();
+        let slipstream_tcp_batch = slipstream_tcp_batch.clone();
+        let slipstream_ca_view = slipstream_ca_view.clone();
         let enabled_sw = enabled_sw.clone();
         let existing = existing.clone();
         save.connect_clicked(move |_| {
             let protocol = protocol_at(protocol_combo.active().unwrap_or(0));
             let new_name = name_entry.text().to_string();
             let new_enabled = enabled_sw.is_active();
-            if protocol == Protocol::OpenVpn || protocol == Protocol::OpenConnect {
+            if matches!(
+                protocol,
+                Protocol::OpenVpn | Protocol::OpenConnect | Protocol::Sstp | Protocol::Slipstream
+            ) {
                 if address_entry.text().trim().is_empty() {
                     error_dialog(&window, "a server address is required");
                     return;
@@ -3600,7 +3783,7 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
                             ..ferrox_client::config::OpenVpnForm::default()
                         },
                     )
-                } else {
+                } else if protocol == Protocol::OpenConnect {
                     let cookie = existing
                         .as_ref()
                         .and_then(|profile| profile.raw.as_deref())
@@ -3615,6 +3798,68 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
                             cookie,
                         },
                     )
+                } else if protocol == Protocol::Sstp {
+                    let view_text = |view: &TextView| {
+                        let buffer = view.buffer();
+                        buffer
+                            .text(&buffer.start_iter(), &buffer.end_iter(), false)
+                            .trim()
+                            .to_owned()
+                    };
+                    ferrox_client::config::sstp_outbound_json(&ferrox_client::config::SstpForm {
+                        server: address_entry.text().trim().to_owned(),
+                        port: spin_value(&port_spin),
+                        username,
+                        password,
+                        identity: path_entry.text().trim().to_owned(),
+                        auth_methods: transport_entry.text().trim().to_owned(),
+                        mppe: sstp_mppe.is_active(),
+                        mtu: spin_value(&sstp_mtu),
+                        server_name: sni_entry.text().trim().to_owned(),
+                        insecure: sstp_insecure.is_active(),
+                        disable_sni: sstp_disable_sni.is_active(),
+                        ca_cert: view_text(&sstp_ca_view),
+                        client_cert: view_text(&sstp_client_cert_view),
+                        client_key: view_text(&sstp_client_key_view),
+                        cert_pins: sstp_cert_pins_entry.text().trim().to_owned(),
+                        spki_pins: sstp_spki_pins_entry.text().trim().to_owned(),
+                        alpn: sstp_alpn_entry.text().trim().to_owned(),
+                    })
+                } else {
+                    let view_text = |view: &TextView| {
+                        let buffer = view.buffer();
+                        buffer
+                            .text(&buffer.start_iter(), &buffer.end_iter(), false)
+                            .trim()
+                            .to_owned()
+                    };
+                    ferrox_client::config::slipstream_outbound_json(
+                        &ferrox_client::config::SlipstreamForm {
+                            domain: address_entry.text().trim().to_owned(),
+                            resolvers: transport_entry.text().trim().to_owned(),
+                            port: spin_value(&port_spin),
+                            encoding: path_entry.text().trim().to_owned(),
+                            congestion: security_entry.text().trim().to_owned(),
+                            multipath: slipstream_multipath.is_active(),
+                            zero_rtt: slipstream_zero_rtt.is_active(),
+                            per_stream_destinations: slipstream_per_stream.is_active(),
+                            source_port: spin_value(&slipstream_source_port),
+                            server_name: sni_entry.text().trim().to_owned(),
+                            ca_cert: view_text(&slipstream_ca_view),
+                            batch: slipstream_batch.is_active(),
+                            tcp_batch: slipstream_tcp_batch.is_active(),
+                        },
+                    )
+                };
+                let endpoint = if protocol == Protocol::Slipstream {
+                    let resolvers = transport_entry.text().to_string();
+                    resolvers
+                        .split(',')
+                        .map(str::trim)
+                        .find(|resolver| !resolver.is_empty())
+                        .map_or_else(|| address_entry.text().trim().to_owned(), ToOwned::to_owned)
+                } else {
+                    address_entry.text().trim().to_owned()
                 };
                 let is_new = existing.is_none();
                 let mut updated = existing
@@ -3623,7 +3868,7 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
                 updated.name = new_name;
                 updated.protocol = protocol;
                 updated.address.clear();
-                updated.address.push_str(address_entry.text().trim());
+                updated.address.push_str(&endpoint);
                 updated.port = spin_value(&port_spin);
                 updated.link = None;
                 updated.raw = Some(raw);

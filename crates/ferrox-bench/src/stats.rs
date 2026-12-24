@@ -190,14 +190,14 @@ impl Gate {
         }
     }
 
-    /// A single-engine cell is a measurement, not a comparison: it has no second engine to pair against, so it is reported as measured rather than failed for a missing pair. It still has to land every repeat, because a missing repeat is missing data.
+    /// A cell with no gating comparator is a measurement, not a comparison: it has no gating engine to pair against, so it is reported as measured rather than failed for a missing pair. It still has to land every repeat, because a missing repeat is missing data.
     pub fn measurement_only(reference: &str, landed: usize, repeats: usize) -> Self {
         if landed == repeats {
             Self {
                 passed: true,
                 lines: vec![format!(
                     "measurement only: `{reference}` landed all {repeats} repeat(s) with no \
-                     comparator in this cell, so the row is measured, not gated against a \
+                     gating comparator in this cell, so the row is measured, not gated against a \
                      second engine"
                 )],
             }
@@ -206,7 +206,7 @@ impl Gate {
                 passed: false,
                 lines: vec![format!(
                     "measurement incomplete: `{reference}` landed {landed} of {repeats} \
-                     repeat(s) with no comparator in this cell; missing repeats are missing \
+                     repeat(s) with no gating comparator in this cell; missing repeats are missing \
                      data, not a pass"
                 )],
             }

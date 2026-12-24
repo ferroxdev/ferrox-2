@@ -629,6 +629,27 @@ private fun ProfileRow(
     }
 }
 
+private val RAW_PROTOCOLS = setOf(
+    Protocol.OPENVPN,
+    Protocol.OPENCONNECT,
+    Protocol.SSTP,
+    Protocol.SLIPSTREAM,
+)
+
+private fun jsonField(value: String): String =
+    value.replace("\\", "\\\\").replace("\"", "\\\"")
+
+private fun rawProtocolTemplate(protocol: Protocol, host: String): String? {
+    val safeHost = jsonField(host.ifBlank { "vpn.example.com" })
+    return when (protocol) {
+        Protocol.SSTP -> """{"protocol":"sstp","settings":{"server":"$safeHost","server_port":443,"username":"user","password":"pass","auth_methods":["mschapv2"]},"tls":{"enabled":true}}"""
+        Protocol.SLIPSTREAM -> """{"protocol":"slipstream","settings":{"domain":"tunnel.example.com","resolvers":["$safeHost"],"port":53,"encoding":"base32"}}"""
+        Protocol.OPENVPN -> """{"protocol":"openvpn","settings":{"servers":[{"address":"$safeHost","port":1194}],"username":"user","password":"pass"}}"""
+        Protocol.OPENCONNECT -> """{"protocol":"openconnect","settings":{"server":"https://$safeHost","username":"user","password":"pass"}}"""
+        else -> null
+    }
+}
+
 private fun credentialLabel(t: (String) -> String, protocol: Protocol): String = when (protocol) {
     Protocol.VLESS, Protocol.VMESS -> t("credential_uuid")
     Protocol.SHADOWSOCKS -> t("credential_method_password")
@@ -717,13 +738,14 @@ private fun ProfileEditorDialog(
         Protocol.SNELL,
         Protocol.NAIVE,
     )
-    val manual = protocol != Protocol.WIREGUARD && protocol != Protocol.UNKNOWN
+    val rawProtocol = protocol in RAW_PROTOCOLS
+    val manual = protocol != Protocol.WIREGUARD && protocol != Protocol.UNKNOWN && !rawProtocol
     val sshAuthValid = protocol != Protocol.SSH ||
         userinfo.isNotBlank() || privateKey.isNotBlank() || privateKeyPath.isNotBlank()
     val manualValid = manual && address.isNotBlank() &&
         portValue != null && portValue in 1..65535 &&
         (!credentialNeeded || userinfo.isNotBlank()) && sshAuthValid
-    val sourceValid = link.isNotBlank() || raw.isNotBlank() || manualValid
+    val sourceValid = raw.isNotBlank() || (!rawProtocol && (link.isNotBlank() || manualValid))
     val rawOnly = profile?.let { !it.raw.isNullOrBlank() && it.link.isNullOrBlank() } == true
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -756,6 +778,9 @@ private fun ProfileEditorDialog(
                     onSelect = { next ->
                         if (port.isBlank() || port == defaultSharePort(protocol).toString()) {
                             port = defaultSharePort(next).toString()
+                        }
+                        if (next in RAW_PROTOCOLS && raw.isBlank()) {
+                            rawProtocolTemplate(next, address.trim())?.let { raw = it }
                         }
                         protocol = next
                     },
@@ -853,13 +878,15 @@ private fun ProfileEditorDialog(
                         )
                     }
                 }
-                OutlinedTextField(
-                    value = link,
-                    onValueChange = { link = it },
-                    label = { Text(t("share_link")) },
-                    modifier = Modifier.fillMaxWidth(),
-                    maxLines = 4,
-                )
+                if (!rawProtocol) {
+                    OutlinedTextField(
+                        value = link,
+                        onValueChange = { link = it },
+                        label = { Text(t("share_link")) },
+                        modifier = Modifier.fillMaxWidth(),
+                        maxLines = 4,
+                    )
+                }
                 }
                 OutlinedTextField(
                     value = raw,
@@ -899,6 +926,22 @@ private fun ProfileEditorDialog(
         confirmButton = {
             TextButton(onClick = {
                 val base = profile ?: Profile()
+                if (rawProtocol) {
+                    onSave(
+                        base.copy(
+                            name = name.trim().ifBlank { address.trim().ifBlank { "Profile" } },
+                            protocol = protocol,
+                            address = address.trim(),
+                            port = portValue ?: 0,
+                            link = null,
+                            raw = raw.trim(),
+                            chosenOutbound = outbound.toIntOrNull() ?: -1,
+                            favorite = favorite,
+                            enabled = enabled,
+                        ),
+                    )
+                    return@TextButton
+                }
                 if (rawOnly) {
                     onSave(
                         base.copy(

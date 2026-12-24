@@ -400,6 +400,17 @@ private fun buildRaw(
 
 private fun translateOutbound(value: JsonObject): JsonObject? {
     val type = value.str("type")?.lowercase()
+    if (type == "sstp" || type == "sstp-client" || type == "slipstream") {
+        val outbound = value.toMutableMap()
+        outbound.remove("type")
+        if (type == "slipstream" && !outbound.containsKey("settings")) {
+            val settings = outbound.filterKeys { it != "protocol" }
+            outbound.keys.retainAll { it == "protocol" }
+            outbound["settings"] = JsonObject(settings)
+        }
+        outbound["protocol"] = JsonPrimitive(if (type == "sstp-client") "sstp" else type)
+        return JsonObject(outbound)
+    }
     val pair = if (value.containsKey("server_port") ||
         (type == "wireguard" && value.containsKey("peers"))
     ) {
@@ -497,6 +508,7 @@ private fun shareFromSingBox(value: JsonObject): Pair<Protocol, Share>? {
         Protocol.WIREGUARD -> value.str("private_key") ?: return null
         Protocol.SSH -> "${value.str("user") ?: ""}:${value.str("password") ?: ""}"
         Protocol.SOCKS, Protocol.HTTP -> "${value.str("username") ?: ""}:${value.str("password") ?: ""}"
+        Protocol.OPENVPN, Protocol.OPENCONNECT, Protocol.SSTP, Protocol.SLIPSTREAM,
         Protocol.UNKNOWN -> return null
     }
 
@@ -629,6 +641,7 @@ private fun shareFromClash(value: JsonObject): Pair<Protocol, Share>? {
         Protocol.WIREGUARD -> value.str("private-key") ?: return null
         Protocol.SSH -> "${value.str("username") ?: ""}:${value.str("password") ?: ""}"
         Protocol.SOCKS, Protocol.HTTP -> "${value.str("username") ?: ""}:${value.str("password") ?: ""}"
+        Protocol.OPENVPN, Protocol.OPENCONNECT, Protocol.SSTP, Protocol.SLIPSTREAM,
         Protocol.UNKNOWN -> return null
     }
 
@@ -831,6 +844,8 @@ private fun outboundFromShare(share: Share, protocol: Protocol): JsonObject = wh
     Protocol.NAIVE -> naiveOutbound(share)
     Protocol.SNELL -> snellOutbound(share)
     Protocol.WIREGUARD -> wireguardOutbound(share)
+    Protocol.OPENVPN, Protocol.OPENCONNECT, Protocol.SSTP, Protocol.SLIPSTREAM ->
+        throw ConfigException("this protocol needs a raw outbound")
     Protocol.UNKNOWN -> throw ConfigException("an unknown protocol needs a raw outbound")
 }
 

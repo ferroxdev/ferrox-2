@@ -127,6 +127,27 @@ matrix_reference_first() {
   done
 }
 
+matrix_slipstream_cell_engines() {
+  local have
+  for have in "$@"; do
+    case "${have%%=*}" in
+      ferrox | slipstream-rust | slipstream-anonvector) printf '%s\n' "$have" ;;
+    esac
+  done
+}
+
+matrix_cell_measures_alone() {
+  local id="$1" have
+  shift
+  [[ "$id" == slipstream-* ]] || return 0
+  for have in "$@"; do
+    case "${have%%=*}" in
+      slipstream-rust | slipstream-anonvector) return 1 ;;
+    esac
+  done
+  return 0
+}
+
 # A filter names a whole rung: the id itself or a `-`-separated child of it, so
 # `vless-raw-down-1` never selects `vless-raw-down-16`.
 scenario_matches() {
@@ -175,6 +196,8 @@ matrix_server_serves() {
     ferrox:*-http-h3-*) return 0 ;;
     xray-core:ssh-*) return 1 ;;
     xray-core:slipstream-*) return 1 ;;
+    slipstream-rust:slipstream-*) return 1 ;;
+    slipstream-anonvector:slipstream-*) return 1 ;;
     xray-core:*-http-h3-*) return 1 ;;
     sing-box:*-http-h3-*) return 1 ;;
     xray-core:sstp-*) return 1 ;;
@@ -242,6 +265,15 @@ matrix_engine_skip_reason() {
     printf '%s\n' "official OpenVPN carries only the OpenVPN cells"
     return 0
   fi
+  if [[ "$engine" == slipstream-rust || "$engine" == slipstream-anonvector ]]; then
+    case "$id" in
+      slipstream-*) ;;
+      *)
+        printf '%s\n' "$engine carries only the SlipStream cells"
+        return 0
+        ;;
+    esac
+  fi
   if [[ "$engine" == ferrox-splice ]]; then
     if [[ "$role" == server ]]; then
       printf '%s\n' "ferrox-splice is a client relay variant, not a server"
@@ -260,15 +292,28 @@ matrix_engine_skip_reason() {
     esac
   fi
   if [[ "$id" == slipstream-* ]]; then
-    if [[ "$engine" != ferrox ]]; then
-      if [[ "$role" == server ]]; then
-        printf '%s\n' "$engine cannot serve SlipStream; the pinned comparators take a fixed target"
-      else
-        printf '%s\n' "$engine has no SlipStream client at this pin"
-      fi
-      return 0
-    fi
-    return 1
+    case "$engine" in
+      ferrox) return 1 ;;
+      slipstream-rust | slipstream-anonvector)
+        if [[ "$role" == server ]]; then
+          printf '%s\n' "$engine cannot serve SlipStream in this matrix; raw upstream servers only dial a fixed target"
+          return 0
+        fi
+        if [[ -n "$server" && "$server" != ferrox ]]; then
+          printf '%s\n' "$engine runs SlipStream through the ferrox reference server only"
+          return 0
+        fi
+        return 1
+        ;;
+      *)
+        if [[ "$role" == server ]]; then
+          printf '%s\n' "$engine cannot serve SlipStream; the pinned comparators take a fixed target"
+        else
+          printf '%s\n' "$engine has no SlipStream client at this pin"
+        fi
+        return 0
+        ;;
+    esac
   fi
   if [[ "$id" == shadowtls-* ]]; then
     if [[ "$engine" != ferrox && "$engine" != sing-box && "$engine" != mihomo ]]; then
@@ -1564,9 +1609,9 @@ hysteria_v1_client_settings() {
 }
 
 slipstream_server() {
-  local dir
+  local dir target="${1:-5201}"
   dir="$(matrix_tls_dir)" || return 1
-  echo "\"protocol\": \"slipstream\", \"settings\": {\"domain\": \"slipstream.test\", \"targetAddress\": \"127.0.0.1:5201\", \"perStreamDestinations\": true, \"cert\": \"$dir/cert.pem\", \"key\": \"$dir/key.pem\"}"
+  echo "\"protocol\": \"slipstream\", \"settings\": {\"domain\": \"slipstream.test\", \"targetAddress\": \"127.0.0.1:$target\", \"perStreamDestinations\": true, \"cert\": \"$dir/cert.pem\", \"key\": \"$dir/key.pem\"}"
 }
 
 slipstream_client() {
@@ -2016,7 +2061,7 @@ sstp_client() {
 }
 
 scenario_config() {
-  local port="$2" cover="${3:-}" inner="${4:-}" shards="${5:-1}" cover_json=""
+  local port="$2" cover="${3:-}" inner="${4:-}" shards="${5:-1}" ready="${6:-}" cover_json=""
   if [[ -n "$cover" ]]; then cover_json="$(cover_inbound "$cover")"; fi
   case "$1" in
     ssh-*) server_config "$(ssh_server)" "$(ssh_client "$port")" "$port" ;;
@@ -2084,7 +2129,7 @@ scenario_config() {
     vless-kcp-*) server_config "$(vless_server ", $(kcp_settings)")" "$(vless_client ", $(kcp_settings)" "$port")" "$port" ;;
     vless-hysteria-*) server_config "$(vless_server ", $(hysteria_server_settings)")" "$(vless_client ", $(hysteria_client_settings)" "$port")" "$port" ;;
     hysteria-v1-*) server_config "$(hysteria_v1_server_settings)" "$(hysteria_v1_client_settings "$port")" "$port" ;;
-    slipstream-*) server_config "$(slipstream_server)" "$(slipstream_client "$port")" "$port" ;;
+    slipstream-*) server_config "$(slipstream_server "$ready")" "$(slipstream_client "$port")" "$port" ;;
     wireguard-kernel-raw-*) server_config "$(wireguard_server)" "$(wireguard_kernel_client "$port")" "$port" ;;
     wireguard-raw-*) server_config "$(wireguard_server)" "$(wireguard_client "$port")" "$port" ;;
     sstp-*) server_config "$(sstp_server)" "$(sstp_client "$port")" "$port" ;;
@@ -2210,6 +2255,8 @@ standard_scenarios() {
   echo "vless-hysteria-down-8 download 8 256 65536"
   echo "hysteria-v1-down-8 download 8 256 65536"
   echo "slipstream-raw-down-8 download 8 256 65536"
+  echo "slipstream-raw-up-1 upload 1 2048 65536"
+  echo "slipstream-raw-duplex-8 full-duplex 8 128 65536"
   echo "slipstream-raw-tcp-latency-1 tcp-latency 1 1000 64 0"
   echo "slipstream-raw-idle-100 held-open 100 1 1 10000"
   echo "slipstream-raw-reconnect-16 reconnect 16 32 1 0"

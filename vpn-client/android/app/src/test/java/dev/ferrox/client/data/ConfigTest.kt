@@ -788,4 +788,30 @@ class ConfigTest {
         val server = outbound["settings"]!!.jsonObject["servers"]!!.jsonArray[0].jsonObject
         assertEquals("3", server["version"]!!.jsonPrimitive.content)
     }
+
+    @Test
+    fun translatesSingBoxSstpAndSlipstreamRawOutbounds() {
+        val sstp = Profile(
+            name = "sstp",
+            protocol = Protocol.SSTP,
+            raw = """{"type":"sstp","tag":"s","server":"vpn.example","server_port":444,"username":"u","password":"p","tls":{"enabled":true,"server_name":"sni.example"}}""",
+        )
+        val sstpOutbound = parser.parseToJsonElement(build(sstp, Settings(), 1080, null).json)
+            .jsonObject["outbounds"]!!.jsonArray[0].jsonObject
+        assertEquals("sstp", sstpOutbound["protocol"]!!.jsonPrimitive.content)
+        assertEquals("vpn.example", sstpOutbound["server"]!!.jsonPrimitive.content)
+
+        val slipstream = Profile(
+            name = "slipstream",
+            protocol = Protocol.SLIPSTREAM,
+            raw = """{"type":"slipstream","tag":"l","domain":"tunnel.example","resolvers":["192.0.2.9"],"port":5353,"multipath":true}""",
+        )
+        val slipstreamOutbound = parser.parseToJsonElement(build(slipstream, Settings(), 1080, null).json)
+            .jsonObject["outbounds"]!!.jsonArray[0].jsonObject
+        assertEquals("slipstream", slipstreamOutbound["protocol"]!!.jsonPrimitive.content)
+        val settings = slipstreamOutbound["settings"]!!.jsonObject
+        assertEquals("tunnel.example", settings["domain"]!!.jsonPrimitive.content)
+        assertEquals("5353", settings["port"]!!.jsonPrimitive.content)
+        assertFalse(slipstreamOutbound.containsKey("type"))
+    }
 }

@@ -444,6 +444,8 @@ private fun defaultPort(protocol: Protocol, scheme: String): Int = when {
     protocol == Protocol.SSH -> 22
     protocol == Protocol.SOCKS -> 1080
     protocol == Protocol.HTTP -> 8080
+    protocol == Protocol.OPENVPN -> 1194
+    protocol == Protocol.SLIPSTREAM -> 53
     protocol == Protocol.UNKNOWN -> 0
     else -> 443
 }
@@ -510,6 +512,10 @@ private fun clashProtocol(type: String, cipher: String?): Protocol? = when (type
     "ssh" -> Protocol.SSH
     "socks", "socks5" -> Protocol.SOCKS
     "http" -> Protocol.HTTP
+    "openvpn" -> Protocol.OPENVPN
+    "openconnect" -> Protocol.OPENCONNECT
+    "sstp", "sstp-client" -> Protocol.SSTP
+    "slipstream" -> Protocol.SLIPSTREAM
     else -> null
 }
 
@@ -568,6 +574,10 @@ private fun xrayEndpoint(protocol: Protocol, settings: JsonObject?): Pair<String
         return parseHostPort(endpoint)
     }
     if (settings == null) return null
+    if (protocol == Protocol.SLIPSTREAM) return slipstreamEndpoint(settings)
+    if (protocol == Protocol.SSTP || protocol == Protocol.OPENVPN || protocol == Protocol.OPENCONNECT) {
+        return tunnelEndpoint(settings, protocol)
+    }
     if (protocol == Protocol.VLESS || protocol == Protocol.VMESS || protocol == Protocol.SNELL) {
         // A flat `address` on settings is authoritative: without a valid flat port there is no usable endpoint, never a silent fall-through to vnext (identity and dial would disagree).
         if (settings.string("address")?.isNotBlank() == true) {
@@ -577,6 +587,56 @@ private fun xrayEndpoint(protocol: Protocol, settings: JsonObject?): Pair<String
     val key = if (protocol == Protocol.VLESS || protocol == Protocol.VMESS) "vnext" else "servers"
     val first = (settings[key] as? JsonArray)?.firstOrNull() as? JsonObject ?: return null
     return endpointOf(first)
+}
+
+private fun tunnelEndpoint(settings: JsonObject, protocol: Protocol): Pair<String, Int>? {
+    val defaultPort = if (protocol == Protocol.OPENVPN) 1194 else 443
+    val server = (settings["servers"] as? JsonArray)?.firstOrNull() as? JsonObject
+        ?: (settings["server"] as? JsonObject)
+    val address = server?.string("address") ?: server?.string("server")
+        ?: settings.string("address") ?: settings.string("server") ?: return null
+    val rawPort = server?.int("port") ?: server?.int("server_port") ?: server?.int("serverPort")
+        ?: settings.int("port") ?: settings.int("server_port") ?: settings.int("serverPort")
+    val trimmed = address.trim()
+    val candidate = if (protocol == Protocol.OPENCONNECT) {
+        val rest = when {
+            trimmed.startsWith("https://") -> trimmed.removePrefix("https://")
+            trimmed.contains("://") -> return null
+            else -> trimmed
+        }
+        val authority = rest.substringBefore('/')
+        if (authority.any { it == '?' || it == '#' || it == '@' }) return null
+        authority
+    } else {
+        if (trimmed.contains("://") || trimmed.any { it == '/' || it == '?' || it == '#' || it == '@' }) return null
+        trimmed
+    }
+    val hostPort = parseHostPort(candidate)
+    val host = hostPort?.first ?: candidate.removeSurrounding("[", "]")
+    if (host.isBlank()) return null
+    val port = hostPort?.second ?: rawPort?.takeIf { it in 1..65535 } ?: defaultPort
+    return host to port
+}
+
+private fun slipstreamEndpoint(settings: JsonObject): Pair<String, Int>? {
+    val port = settings.int("port")?.takeIf { it in 1..65535 } ?: 53
+    val listed = settings["resolvers"] ?: settings["resolver"]
+    val resolver = when (listed) {
+        is JsonArray -> listed.firstNotNullOfOrNull { item ->
+            (item as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        }
+        is JsonPrimitive -> listed.contentOrNull?.split(',')?.map { it.trim() }?.firstOrNull { it.isNotEmpty() }
+        else -> null
+    }
+    val address = settings.string("address")?.trim()?.takeIf { it.isNotEmpty() }
+        ?: resolver
+        ?: settings.string("domain")?.trim()?.takeIf { it.isNotEmpty() }
+        ?: settings.string("zone")?.trim()?.takeIf { it.isNotEmpty() }
+        ?: return null
+    val hostPort = parseHostPort(address)
+    if (hostPort != null) return hostPort
+    val host = address.removeSurrounding("[", "]")
+    return if (host.isNotBlank()) host to port else null
 }
 
 // xray's simplified VLESS/VMess form puts `address`/`port` on `settings` itself, and it wins whenever `address` is set, even beside a `vnext`.
@@ -597,6 +657,10 @@ private fun xrayProtocol(name: String): Protocol? = when (name) {
     "ssh" -> Protocol.SSH
     "socks" -> Protocol.SOCKS
     "http" -> Protocol.HTTP
+    "openvpn" -> Protocol.OPENVPN
+    "openconnect" -> Protocol.OPENCONNECT
+    "sstp", "sstp-client" -> Protocol.SSTP
+    "slipstream" -> Protocol.SLIPSTREAM
     else -> null
 }
 
@@ -662,10 +726,23 @@ fun parseSingBox(text: String): ImportResult {
             continue
         }
         val peer = (outbound["peers"] as? JsonArray)?.firstOrNull() as? JsonObject
-        val server = (outbound.string("server") ?: peer?.string("server") ?: peer?.string("address"))
-            ?.removeSurrounding("[", "]")?.takeIf { it.isNotBlank() } ?: continue
-        val port = outbound.int("server_port") ?: outbound.int("port")
-            ?: peer?.int("server_port") ?: peer?.int("port") ?: 0
+        val tunnelOptions = outbound["settings"] as? JsonObject ?: outbound
+        val special = if (
+            protocol == Protocol.SSTP ||
+            protocol == Protocol.SLIPSTREAM ||
+            protocol == Protocol.OPENVPN ||
+            protocol == Protocol.OPENCONNECT
+        ) {
+            xrayEndpoint(protocol, tunnelOptions)
+        } else {
+            null
+        }
+        val server = special?.first
+            ?: (outbound.string("server") ?: peer?.string("server") ?: peer?.string("address"))
+                ?.removeSurrounding("[", "]")?.takeIf { it.isNotBlank() } ?: continue
+        val port = special?.second
+            ?: (outbound.int("server_port") ?: outbound.int("port")
+                ?: peer?.int("server_port") ?: peer?.int("port") ?: 0)
         if (port !in 1..65535) {
             warnings += "Skipped $name (invalid port)"
             continue
@@ -702,6 +779,10 @@ private fun singBoxProtocol(type: String, method: String?): Protocol? = when (ty
     "ssh" -> Protocol.SSH
     "socks" -> Protocol.SOCKS
     "http" -> Protocol.HTTP
+    "openvpn" -> Protocol.OPENVPN
+    "openconnect" -> Protocol.OPENCONNECT
+    "sstp", "sstp-client" -> Protocol.SSTP
+    "slipstream" -> Protocol.SLIPSTREAM
     else -> null
 }
 

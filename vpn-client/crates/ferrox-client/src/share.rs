@@ -63,6 +63,7 @@ pub fn default_port(protocol: Protocol) -> u16 {
         Protocol::Socks => 1080,
         Protocol::Http => 8080,
         Protocol::OpenVpn => 1194,
+        Protocol::Slipstream => 53,
         Protocol::Unknown
         | Protocol::Vless
         | Protocol::Vmess
@@ -73,7 +74,8 @@ pub fn default_port(protocol: Protocol) -> u16 {
         | Protocol::AnyTls
         | Protocol::ShadowTls
         | Protocol::Naive
-        | Protocol::OpenConnect => 443,
+        | Protocol::OpenConnect
+        | Protocol::Sstp => 443,
     }
 }
 
@@ -96,9 +98,8 @@ fn scheme(protocol: Protocol) -> Result<&'static str, String> {
         Protocol::Socks => Ok("socks"),
         Protocol::Http => Ok("http"),
         Protocol::OpenConnect => Ok("openconnect"),
-        // OpenVPN carries CA/key material no share link can spell: profiles hold the raw outbound instead (see `config::openvpn_outbound_json`).
-        Protocol::OpenVpn => {
-            Err("OpenVPN profiles carry a raw outbound, not a share link".to_owned())
+        Protocol::OpenVpn | Protocol::Sstp | Protocol::Slipstream => {
+            Err("this protocol carries a raw outbound, not a share link".to_owned())
         }
         Protocol::Unknown => Err("an unknown protocol cannot be built from fields".to_owned()),
     }

@@ -1292,24 +1292,48 @@ impl Controller {
         let protocol = fields
             .as_ref()
             .map_or(default_protocol, |fields| fields.protocol);
+        let sstp_form = if protocol == Protocol::Sstp {
+            profile
+                .and_then(|profile| profile.raw.as_deref())
+                .and_then(ferrox_client::config::sstp_form_from_raw)
+        } else {
+            None
+        };
+        let slipstream_form = if protocol == Protocol::Slipstream {
+            profile
+                .and_then(|profile| profile.raw.as_deref())
+                .and_then(ferrox_client::config::slipstream_form_from_raw)
+        } else {
+            None
+        };
         let name_value = profile.map_or_else(String::new, |profile| profile.name.clone());
-        let address_value = profile.map_or_else(String::new, |profile| {
-            if profile.address.is_empty() {
-                fields
-                    .as_ref()
-                    .map_or_else(String::new, |fields| fields.host.clone())
-            } else {
-                profile.address.clone()
-            }
-        });
+        let address_value = if let Some(form) = &sstp_form {
+            form.server.clone()
+        } else if let Some(form) = &slipstream_form {
+            form.domain.clone()
+        } else {
+            profile.map_or_else(String::new, |profile| {
+                if profile.address.is_empty() {
+                    fields
+                        .as_ref()
+                        .map_or_else(String::new, |fields| fields.host.clone())
+                } else {
+                    profile.address.clone()
+                }
+            })
+        };
         let port_default = default_port(protocol);
-        let port_value = profile.map_or(443, |profile| {
-            if profile.port == 0 {
-                fields.as_ref().map_or(port_default, |fields| fields.port)
-            } else {
-                profile.port
-            }
-        });
+        let port_value = if let Some(form) = sstp_form.as_ref().or(slipstream_form.as_ref()) {
+            form.port
+        } else {
+            profile.map_or(443, |profile| {
+                if profile.port == 0 {
+                    fields.as_ref().map_or(port_default, |fields| fields.port)
+                } else {
+                    profile.port
+                }
+            })
+        };
         let userinfo_value = fields
             .as_ref()
             .map_or_else(String::new, |fields| fields.userinfo.clone());
@@ -1379,6 +1403,40 @@ impl Controller {
                         security_value,
                     ),
                 }
+            } else if protocol == Protocol::Sstp {
+                match &sstp_form {
+                    Some(form) => (
+                        ferrox_client::config::join_user_pass(&form.username, &form.password),
+                        form.server_name.clone(),
+                        form.auth_methods.clone(),
+                        form.identity.clone(),
+                        security_value,
+                    ),
+                    None => (
+                        userinfo_value,
+                        sni_value,
+                        transport_value,
+                        path_value,
+                        security_value,
+                    ),
+                }
+            } else if protocol == Protocol::Slipstream {
+                match &slipstream_form {
+                    Some(form) => (
+                        userinfo_value,
+                        form.server_name.clone(),
+                        form.resolvers.clone(),
+                        form.encoding.clone(),
+                        form.congestion.clone(),
+                    ),
+                    None => (
+                        userinfo_value,
+                        sni_value,
+                        transport_value,
+                        path_value,
+                        security_value,
+                    ),
+                }
             } else {
                 (
                     userinfo_value,
@@ -1439,6 +1497,24 @@ impl Controller {
                     String::new(),
                 ),
             }
+        } else if let Some(form) = &sstp_form {
+            (
+                form.ca_cert.clone(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            )
+        } else if let Some(form) = &slipstream_form {
+            (
+                form.ca_cert.clone(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            )
         } else {
             (
                 String::new(),
@@ -1537,12 +1613,14 @@ impl Controller {
         let client_version =
             NSTextField::textFieldWithString(&NSString::from_str(&client_version_value), mtm);
         client_version.setFrame(rect(90.0, 326.0, 510.0, 26.0));
-        let tunnel_label =
-            NSTextField::labelWithString(&NSString::from_str("OpenVPN / OpenConnect"), mtm);
+        let tunnel_label = NSTextField::labelWithString(
+            &NSString::from_str("OpenVPN / OpenConnect / SSTP / SlipStream"),
+            mtm,
+        );
         tunnel_label.setFrame(rect(0.0, 734.0, 300.0, 18.0));
         tunnel_label.setFont(Some(&NSFont::boldSystemFontOfSize(13.0)));
         let ca_label =
-            NSTextField::labelWithString(&NSString::from_str("CA certificate (PEM)"), mtm);
+            NSTextField::labelWithString(&NSString::from_str("CA certificate (PEM or path)"), mtm);
         ca_label.setFrame(rect(0.0, 712.0, 160.0, 18.0));
         let ca_scroll = NSScrollView::initWithFrame(mtm.alloc(), rect(90.0, 614.0, 510.0, 96.0));
         ca_scroll.setHasVerticalScroller(true);
@@ -1672,13 +1750,17 @@ impl Controller {
         let new_name = name.stringValue().to_string();
         let new_enabled = enabled.state() == NSControlStateValueOn;
         let selected = protocol_at(protocol_box.indexOfSelectedItem());
-        if selected == Protocol::OpenVpn || selected == Protocol::OpenConnect {
+        if matches!(
+            selected,
+            Protocol::OpenVpn | Protocol::OpenConnect | Protocol::Sstp | Protocol::Slipstream
+        ) {
             if address.stringValue().to_string().trim().is_empty() {
                 show_warning(mtm, "a server address is required");
                 return;
             }
             let (username, password) =
                 ferrox_client::config::split_user_pass(&userinfo.stringValue().to_string());
+            let updated_port = port.stringValue().to_string().parse().unwrap_or(0);
             let raw = if selected == Protocol::OpenVpn {
                 let extra_servers = existing
                     .as_ref()
@@ -1687,7 +1769,7 @@ impl Controller {
                     .map_or_else(Vec::new, |form| form.extra_servers);
                 ferrox_client::config::openvpn_outbound_json(&ferrox_client::config::OpenVpnForm {
                     server: address.stringValue().to_string().trim().to_owned(),
-                    port: port.stringValue().to_string().parse().unwrap_or(0),
+                    port: updated_port,
                     network: transport
                         .stringValue()
                         .to_string()
@@ -1709,7 +1791,7 @@ impl Controller {
                     extra_servers,
                     ..ferrox_client::config::OpenVpnForm::default()
                 })
-            } else {
+            } else if selected == Protocol::OpenConnect {
                 let cookie = existing
                     .as_ref()
                     .and_then(|profile| profile.raw.as_deref())
@@ -1724,16 +1806,59 @@ impl Controller {
                         cookie,
                     },
                 )
+            } else if selected == Protocol::Sstp {
+                let current = ferrox_client::config::SstpForm {
+                    server: address.stringValue().to_string().trim().to_owned(),
+                    port: updated_port,
+                    username: username.clone(),
+                    password: password.clone(),
+                    identity: path.stringValue().to_string().trim().to_owned(),
+                    auth_methods: transport.stringValue().to_string().trim().to_owned(),
+                    server_name: sni.stringValue().to_string().trim().to_owned(),
+                    ca_cert: ca_view.string().to_string().trim().to_owned(),
+                    ..sstp_form.clone().unwrap_or_default()
+                };
+                let Some(options) = sstp_options_dialog(mtm, Some(&current)) else {
+                    return;
+                };
+                ferrox_client::config::sstp_outbound_json(&options)
+            } else {
+                let Some(options) = slipstream_options_dialog(mtm, slipstream_form.as_ref()) else {
+                    return;
+                };
+                ferrox_client::config::slipstream_outbound_json(
+                    &ferrox_client::config::SlipstreamForm {
+                        domain: address.stringValue().to_string().trim().to_owned(),
+                        resolvers: transport.stringValue().to_string().trim().to_owned(),
+                        port: updated_port,
+                        encoding: path.stringValue().to_string().trim().to_owned(),
+                        congestion: security.stringValue().to_string().trim().to_owned(),
+                        server_name: sni.stringValue().to_string().trim().to_owned(),
+                        ca_cert: ca_view.string().to_string().trim().to_owned(),
+                        ..options
+                    },
+                )
+            };
+            let endpoint = if selected == Protocol::Slipstream {
+                let resolvers = transport.stringValue().to_string();
+                resolvers
+                    .split(',')
+                    .map(str::trim)
+                    .find(|resolver| !resolver.is_empty())
+                    .map_or_else(
+                        || address.stringValue().to_string().trim().to_owned(),
+                        ToOwned::to_owned,
+                    )
+            } else {
+                address.stringValue().to_string().trim().to_owned()
             };
             let is_new = existing.is_none();
             let mut updated = existing.unwrap_or_else(|| Profile::new(new_name.clone(), selected));
             updated.name = new_name;
             updated.protocol = selected;
             updated.address.clear();
-            updated
-                .address
-                .push_str(address.stringValue().to_string().trim());
-            updated.port = port.stringValue().to_string().parse().unwrap_or(0);
+            updated.address.push_str(&endpoint);
+            updated.port = updated_port;
             updated.link = None;
             updated.raw = Some(raw);
             updated.enabled = new_enabled;
@@ -5056,7 +5181,7 @@ fn route_kind_from_index(index: isize) -> RouteKind {
     }
 }
 
-const PROTOCOLS: [Protocol; 18] = [
+const PROTOCOLS: [Protocol; 20] = [
     Protocol::Vless,
     Protocol::Vmess,
     Protocol::Trojan,
@@ -5075,6 +5200,8 @@ const PROTOCOLS: [Protocol; 18] = [
     Protocol::Http,
     Protocol::OpenVpn,
     Protocol::OpenConnect,
+    Protocol::Sstp,
+    Protocol::Slipstream,
 ];
 
 fn protocol_index(protocol: Protocol) -> isize {
@@ -5096,6 +5223,204 @@ fn show_warning(mtm: MainThreadMarker, message: &str) {
     alert.setMessageText(&NSString::from_str(message));
     alert.addButtonWithTitle(&NSString::from_str("OK"));
     alert.runModal();
+}
+
+fn option_checkbox(
+    mtm: MainThreadMarker,
+    title: &str,
+    x: f64,
+    y: f64,
+    width: f64,
+    on: bool,
+) -> Retained<NSButton> {
+    let checkbox = unsafe {
+        NSButton::buttonWithTitle_target_action(&NSString::from_str(title), None, None, mtm)
+    };
+    checkbox.setButtonType(NSButtonType::Switch);
+    checkbox.setFrame(rect(x, y, width, 24.0));
+    checkbox.setState(if on {
+        NSControlStateValueOn
+    } else {
+        NSControlStateValueOff
+    });
+    checkbox
+}
+
+#[allow(clippy::too_many_lines)]
+fn sstp_options_dialog(
+    mtm: MainThreadMarker,
+    existing: Option<&ferrox_client::config::SstpForm>,
+) -> Option<ferrox_client::config::SstpForm> {
+    let defaults = existing.cloned().unwrap_or_default();
+    let accessory = NSView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 600.0, 520.0));
+    let ca_label = NSTextField::labelWithString(&NSString::from_str("CA certificate"), mtm);
+    ca_label.setFrame(rect(0.0, 498.0, 140.0, 18.0));
+    let ca_scroll = NSScrollView::initWithFrame(mtm.alloc(), rect(0.0, 426.0, 600.0, 64.0));
+    ca_scroll.setHasVerticalScroller(true);
+    let ca_view = NSTextView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 600.0, 64.0));
+    ca_view.setEditable(true);
+    ca_view.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(11.0, 0.0)));
+    ca_view.setString(&NSString::from_str(&defaults.ca_cert));
+    ca_scroll.setDocumentView(Some(&ca_view));
+    let client_cert_label =
+        NSTextField::labelWithString(&NSString::from_str("Client certificate"), mtm);
+    client_cert_label.setFrame(rect(0.0, 398.0, 160.0, 18.0));
+    let client_cert_scroll =
+        NSScrollView::initWithFrame(mtm.alloc(), rect(0.0, 342.0, 600.0, 48.0));
+    client_cert_scroll.setHasVerticalScroller(true);
+    let client_cert_view = NSTextView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 600.0, 48.0));
+    client_cert_view.setEditable(true);
+    client_cert_view.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(11.0, 0.0)));
+    client_cert_view.setString(&NSString::from_str(&defaults.client_cert));
+    client_cert_scroll.setDocumentView(Some(&client_cert_view));
+    let client_key_label = NSTextField::labelWithString(&NSString::from_str("Client key"), mtm);
+    client_key_label.setFrame(rect(0.0, 318.0, 160.0, 18.0));
+    let client_key_scroll = NSScrollView::initWithFrame(mtm.alloc(), rect(0.0, 262.0, 600.0, 48.0));
+    client_key_scroll.setHasVerticalScroller(true);
+    let client_key_view = NSTextView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 600.0, 48.0));
+    client_key_view.setEditable(true);
+    client_key_view.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(11.0, 0.0)));
+    client_key_view.setString(&NSString::from_str(&defaults.client_key));
+    client_key_scroll.setDocumentView(Some(&client_key_view));
+    let cert_pins_label =
+        NSTextField::labelWithString(&NSString::from_str("Certificate SHA-256 pins"), mtm);
+    cert_pins_label.setFrame(rect(0.0, 230.0, 160.0, 18.0));
+    let cert_pins = NSTextField::textFieldWithString(&NSString::from_str(&defaults.cert_pins), mtm);
+    cert_pins.setFrame(rect(170.0, 224.0, 430.0, 26.0));
+    let spki_pins_label =
+        NSTextField::labelWithString(&NSString::from_str("SPKI SHA-256 pins"), mtm);
+    spki_pins_label.setFrame(rect(0.0, 194.0, 160.0, 18.0));
+    let spki_pins = NSTextField::textFieldWithString(&NSString::from_str(&defaults.spki_pins), mtm);
+    spki_pins.setFrame(rect(170.0, 188.0, 430.0, 26.0));
+    let mtu_label = NSTextField::labelWithString(&NSString::from_str("MTU"), mtm);
+    mtu_label.setFrame(rect(0.0, 152.0, 60.0, 18.0));
+    let mtu = NSTextField::textFieldWithString(&NSString::from_str(&defaults.mtu.to_string()), mtm);
+    mtu.setFrame(rect(70.0, 146.0, 110.0, 26.0));
+    let alpn_label = NSTextField::labelWithString(&NSString::from_str("ALPN"), mtm);
+    alpn_label.setFrame(rect(220.0, 152.0, 60.0, 18.0));
+    let alpn = NSTextField::textFieldWithString(&NSString::from_str(&defaults.alpn), mtm);
+    alpn.setFrame(rect(290.0, 146.0, 310.0, 26.0));
+    let mppe = option_checkbox(mtm, "MPPE", 0.0, 88.0, 140.0, defaults.mppe);
+    let insecure = option_checkbox(
+        mtm,
+        "Allow insecure TLS",
+        150.0,
+        88.0,
+        190.0,
+        defaults.insecure,
+    );
+    let disable_sni = option_checkbox(mtm, "Disable SNI", 350.0, 88.0, 150.0, defaults.disable_sni);
+    for view in [
+        &ca_label as &NSView,
+        &ca_scroll,
+        &client_cert_label,
+        &client_cert_scroll,
+        &client_key_label,
+        &client_key_scroll,
+        &cert_pins_label,
+        &cert_pins,
+        &spki_pins_label,
+        &spki_pins,
+        &mtu_label,
+        &mtu,
+        &alpn_label,
+        &alpn,
+        &mppe,
+        &insecure,
+        &disable_sni,
+    ] {
+        accessory.addSubview(view);
+    }
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str("SSTP client options"));
+    alert.setAccessoryView(Some(&accessory));
+    alert.addButtonWithTitle(&NSString::from_str("Save"));
+    alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+    if alert.runModal() != NSAlertFirstButtonReturn {
+        return None;
+    }
+    Some(ferrox_client::config::SstpForm {
+        mtu: mtu.stringValue().to_string().parse().unwrap_or(0),
+        mppe: mppe.state() == NSControlStateValueOn,
+        insecure: insecure.state() == NSControlStateValueOn,
+        disable_sni: disable_sni.state() == NSControlStateValueOn,
+        ca_cert: ca_view.string().to_string().trim().to_owned(),
+        client_cert: client_cert_view.string().to_string().trim().to_owned(),
+        client_key: client_key_view.string().to_string().trim().to_owned(),
+        cert_pins: cert_pins.stringValue().to_string().trim().to_owned(),
+        spki_pins: spki_pins.stringValue().to_string().trim().to_owned(),
+        alpn: alpn.stringValue().to_string().trim().to_owned(),
+        ..defaults
+    })
+}
+
+fn slipstream_options_dialog(
+    mtm: MainThreadMarker,
+    existing: Option<&ferrox_client::config::SlipstreamForm>,
+) -> Option<ferrox_client::config::SlipstreamForm> {
+    let defaults = existing
+        .cloned()
+        .unwrap_or_else(|| ferrox_client::config::SlipstreamForm {
+            multipath: true,
+            zero_rtt: true,
+            per_stream_destinations: true,
+            ..ferrox_client::config::SlipstreamForm::default()
+        });
+    let accessory = NSView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 600.0, 230.0));
+    let source_label = NSTextField::labelWithString(&NSString::from_str("Source port"), mtm);
+    source_label.setFrame(rect(0.0, 194.0, 90.0, 18.0));
+    let source_port = NSTextField::textFieldWithString(
+        &NSString::from_str(&defaults.source_port.to_string()),
+        mtm,
+    );
+    source_port.setFrame(rect(100.0, 188.0, 120.0, 26.0));
+    let multipath = option_checkbox(mtm, "Multipath", 0.0, 142.0, 160.0, defaults.multipath);
+    let zero_rtt = option_checkbox(mtm, "0-RTT", 180.0, 142.0, 140.0, defaults.zero_rtt);
+    let per_stream = option_checkbox(
+        mtm,
+        "Per-stream destinations",
+        340.0,
+        142.0,
+        230.0,
+        defaults.per_stream_destinations,
+    );
+    let batch = option_checkbox(mtm, "Batch responses", 0.0, 100.0, 200.0, defaults.batch);
+    let tcp_batch = option_checkbox(
+        mtm,
+        "Adaptive TCP batch",
+        220.0,
+        100.0,
+        220.0,
+        defaults.tcp_batch,
+    );
+    for view in [
+        &source_label as &NSView,
+        &source_port,
+        &multipath,
+        &zero_rtt,
+        &per_stream,
+        &batch,
+        &tcp_batch,
+    ] {
+        accessory.addSubview(view);
+    }
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str("SlipStream options"));
+    alert.setAccessoryView(Some(&accessory));
+    alert.addButtonWithTitle(&NSString::from_str("Save"));
+    alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+    if alert.runModal() != NSAlertFirstButtonReturn {
+        return None;
+    }
+    Some(ferrox_client::config::SlipstreamForm {
+        source_port: source_port.stringValue().to_string().parse().unwrap_or(0),
+        multipath: multipath.state() == NSControlStateValueOn,
+        zero_rtt: zero_rtt.state() == NSControlStateValueOn,
+        per_stream_destinations: per_stream.state() == NSControlStateValueOn,
+        batch: batch.state() == NSControlStateValueOn,
+        tcp_batch: tcp_batch.state() == NSControlStateValueOn,
+        ..defaults
+    })
 }
 
 fn route_action_label(action: RouteAction) -> &'static str {

@@ -44,6 +44,8 @@ pub enum Protocol {
     Http,
     OpenVpn,
     OpenConnect,
+    Sstp,
+    Slipstream,
     #[default]
     Unknown,
 }
@@ -69,6 +71,8 @@ impl Protocol {
             Self::Http => "HTTP",
             Self::OpenVpn => "OpenVPN",
             Self::OpenConnect => "OpenConnect",
+            Self::Sstp => "SSTP",
+            Self::Slipstream => "SlipStream",
             Self::Unknown => "Custom",
         }
     }
@@ -96,6 +100,8 @@ impl Protocol {
                 | Self::Http
                 | Self::OpenVpn
                 | Self::OpenConnect
+                | Self::Sstp
+                | Self::Slipstream
         )
     }
 }

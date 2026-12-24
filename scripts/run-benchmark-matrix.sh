@@ -186,6 +186,14 @@ matrix_graceful_stop() {
   return 0
 }
 
+matrix_commit() {
+  if [[ -n "${FERROX_MATRIX_COMMIT:-}" ]]; then
+    printf '%s\n' "$FERROX_MATRIX_COMMIT"
+  else
+    git rev-parse HEAD 2>/dev/null || echo 'no git metadata'
+  fi
+}
+
 selftest_gaps() {
   local base ids unfiled filed unreached=0 failed=0 stubborn started port
   load_gap_bases
@@ -244,6 +252,14 @@ selftest_gaps() {
     || { echo "selftest: Hysteria v1 lost its sing-box reference" >&2; failed=1; }
   [[ "$(matrix_reference_engine slipstream-raw-down-8)" == ferrox ]] \
     || { echo "selftest: SlipStream lost its ferrox reference" >&2; failed=1; }
+  [[ "$(matrix_slipstream_cell_engines xray-core=a ferrox=b ferrox-splice=c slipstream-rust=d slipstream-anonvector=e)" == $'ferrox=b\nslipstream-rust=d\nslipstream-anonvector=e' ]] \
+    || { echo "selftest: SlipStream cell engines kept a non-SlipStream engine" >&2; failed=1; }
+  matrix_cell_measures_alone slipstream-raw-down-8 ferrox=b \
+    || { echo "selftest: a comparator-less SlipStream cell stopped measuring alone" >&2; failed=1; }
+  matrix_cell_measures_alone slipstream-raw-down-8 ferrox=b slipstream-rust=d \
+    && { echo "selftest: a SlipStream cell with a comparator was taken for a single-engine measurement" >&2; failed=1; }
+  matrix_cell_measures_alone vless-raw-down-8 ferrox=b xray-core=a \
+    || { echo "selftest: a non-SlipStream cell stopped using the ordinary comparison path" >&2; failed=1; }
   only=(hysteria-v1-down-8); exact=1
   selected_xray_reference && { echo "selftest: Hysteria was taken for an xray-core reference" >&2; failed=1; }
   only=(slipstream-raw-down-8); exact=1
@@ -262,6 +278,23 @@ selftest_gaps() {
     || { echo "selftest: the xray-core SlipStream server skip lost its reason" >&2; failed=1; }
   matrix_engine_skip_reason ferrox slipstream-raw-down-8 client >/dev/null \
     && { echo "selftest: ferrox stopped acting as a SlipStream client" >&2; failed=1; }
+  matrix_server_serves slipstream-rust slipstream-raw-down-8 \
+    && { echo "selftest: slipstream-rust was taken for a SlipStream server" >&2; failed=1; }
+  matrix_server_serves slipstream-anonvector slipstream-raw-down-8 \
+    && { echo "selftest: slipstream-anonvector was taken for a SlipStream server" >&2; failed=1; }
+  matrix_engine_skip_reason slipstream-rust slipstream-raw-down-8 client \
+    >/dev/null && { echo "selftest: slipstream-rust was skipped as a SlipStream client" >&2; failed=1; }
+  matrix_engine_skip_reason slipstream-anonvector slipstream-raw-down-8 client \
+    >/dev/null && { echo "selftest: slipstream-anonvector was skipped as a SlipStream client" >&2; failed=1; }
+  matrix_engine_skip_reason slipstream-rust slipstream-raw-down-8 server \
+    | grep -q "fixed target" \
+    || { echo "selftest: the slipstream-rust server skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason slipstream-anonvector slipstream-raw-down-8 server \
+    | grep -q "fixed target" \
+    || { echo "selftest: the slipstream-anonvector server skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason slipstream-rust vless-raw-down-8 client \
+    | grep -q "SlipStream" \
+    || { echo "selftest: the slipstream-rust non-SlipStream skip lost its reason" >&2; failed=1; }
   only=(vless-raw-down-8); exact=1
   selected_xray_reference || { echo "selftest: VLESS stopped requiring an xray-core reference" >&2; failed=1; }
   only=(vless-raw-down-8 hysteria-v1-down-8); exact=1
@@ -389,7 +422,7 @@ selftest_gaps() {
     vmess-tls-http-h3-down-8 trojan-tls-http-h3-down-8; do
     grep -qx "$id" <<<"$ids" || { echo "selftest: the full matrix dropped $id" >&2; failed=1; }
   done
-  for id in slipstream-raw-down-8 slipstream-raw-tcp-latency-1 slipstream-raw-idle-100 slipstream-raw-reconnect-16; do
+  for id in slipstream-raw-down-8 slipstream-raw-up-1 slipstream-raw-duplex-8 slipstream-raw-tcp-latency-1 slipstream-raw-idle-100 slipstream-raw-reconnect-16; do
     grep -qx "$id" <<<"$ids" || { echo "selftest: the full matrix dropped $id" >&2; failed=1; }
   done
   for id in shadowsocks-tls-http-h3-down-8 shadowsocks2022-tls-http-h3-down-8; do
@@ -798,6 +831,8 @@ selftest_gaps() {
   [[ "$(cell_iterations 2048)" == 512 && "$(cell_iterations 8)" == 2 \
     && "$(cell_iterations 1)" == 1 ]] \
     || { echo "selftest: the A/B byte divisor is not a quarter with a floor of one" >&2; failed=1; }
+  [[ "$(FERROX_MATRIX_COMMIT=abc123 matrix_commit)" == abc123 ]] \
+    || { echo "selftest: a base arm cannot label its own commit" >&2; failed=1; }
   for port in "$(matrix_srvport)" "$(matrix_udp_srvport)" "$(matrix_tcp_udp_srvport)"; do
     [[ "$port" =~ ^[0-9]+$ ]] && ((port >= 20000 && port <= 45000)) \
       || { echo "selftest: a server port left the 20000-45000 band ($port)" >&2; failed=1; }
@@ -819,7 +854,7 @@ fi
 
 # The clients a normal run leaves out. The wildcard adds the measured strongest
 # of them; --all-clients adds the whole set for a run that refreshes the ranks.
-optional_clients=(zeronet xray-rs rxray ours aerion clash-rs corduit shar-core)
+optional_clients=(zeronet xray-rs rxray ours aerion clash-rs corduit shar-core slipstream-rust slipstream-anonvector)
 
 engine_in_list() {
   local want="$1" have
@@ -1045,7 +1080,7 @@ done
   echo "engines skipped: ${skipped[*]:-<none>}" >&2
 } || true
 ordered=()
-for want in xray-core ferrox ferrox-splice aether xray-core-rust zeronet xray-rs rxray ours aerion sing-box xray-rust clash-rs mihomo concord corduit shar-core openvpn openvpn3; do
+for want in xray-core ferrox ferrox-splice aether xray-core-rust zeronet xray-rs rxray ours aerion sing-box xray-rust clash-rs mihomo concord corduit shar-core slipstream-rust slipstream-anonvector openvpn openvpn3; do
   for have in ${built[@]+"${built[@]}"}; do
     [[ "${have%%=*}" == "$want" ]] && ordered+=("$have")
   done
@@ -1104,7 +1139,7 @@ manifest() {
     ((build_only)) && echo "build-only: true"
     ((ab)) && echo "ab: quarter-bytes"
     ((gaps)) && echo "gaps: ${gap_bases[*]}"
-    echo "commit: $(git rev-parse HEAD 2>/dev/null || echo 'no git metadata')"
+    echo "commit: $(matrix_commit)"
     echo "run: ${GITHUB_RUN_ID:-local}"
     echo "attempt: ${GITHUB_RUN_ATTEMPT:-1}"
     echo "event: ${GITHUB_EVENT_NAME:-local}"
@@ -1114,7 +1149,7 @@ manifest() {
       label="${have%%=*}"
       echo "engine $label: ${have#*=} sha256=$(python3 -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "${have#*=}") mib=$(python3 -c 'import os,sys;print(f"{os.path.getsize(sys.argv[1]) / 1048576:.1f}")' "${have#*=}")"
     done
-    for pin in xray-core xray-core-rust sing-box xray-rust mihomo concord aether clash-rs corduit zeronet xray-rs rxray ours aerion shar-core; do
+    for pin in xray-core xray-core-rust sing-box xray-rust mihomo concord aether clash-rs corduit zeronet xray-rs rxray ours aerion shar-core slipstream-rust slipstream-anonvector; do
       echo "pin $pin: $(pin_of "$pin")"
     done
   } >"$out/manifest.txt"
@@ -1519,7 +1554,7 @@ while read -r id traffic connections iterations payload duration_ms; do
     continue
   fi
   if [[ "$id" == slipstream-* ]] && ! engine_path ferrox >/dev/null; then
-    skip_scenario_cells "$id" "SlipStream is a ferrox-only cell and ferrox is not selected"
+    skip_scenario_cells "$id" "SlipStream cells need ferrox as their server and it is not selected"
     continue
   fi
   if matrix_warp_needs_external_reference "$id" && (( shard_count == 1 )) \
@@ -1532,6 +1567,13 @@ while read -r id traffic connections iterations payload duration_ms; do
     gool_sharded=1
   fi
   cell_engines=(${engines[@]+"${engines[@]}"})
+  if [[ "$id" == slipstream-* ]]; then
+    slipstream_engines=()
+    while IFS= read -r have; do
+      slipstream_engines+=("$have")
+    done < <(matrix_slipstream_cell_engines "${cell_engines[@]}")
+    cell_engines=("${slipstream_engines[@]}")
+  fi
   if [[ "$id" == hysteria-v1-* ]]; then
     cell_engines=("sing-box=$(engine_path sing-box)" "ferrox=$(engine_path ferrox)")
   fi
@@ -1624,7 +1666,7 @@ while read -r id traffic connections iterations payload duration_ms; do
         continue
       }
     fi
-    config="$(scenario_config "$id" "$srvport" "$coverport" "$innerport" "$shard_count")" || {
+    config="$(scenario_config "$id" "$srvport" "$coverport" "$innerport" "$shard_count" "$readyport")" || {
       cells_failed+=("$cell (unknown scenario)")
       status=1
       continue
@@ -1638,7 +1680,8 @@ while read -r id traffic connections iterations payload duration_ms; do
     client_args=(--outbound-config "$(cat "$celldir/client.json")")
     # A reference that cannot serve this cell has no co-resident twin, so the memory row prices
     # each client's own charge instead of charging ferrox for the binary its server shares.
-    if matrix_engine_skip_reason "$reference_engine" "$id" server >/dev/null; then
+    if matrix_engine_skip_reason "$reference_engine" "$id" server >/dev/null \
+      || { [[ "$id" == slipstream-* ]] && ! matrix_cell_measures_alone "$id" "${cell_engines[@]}"; }; then
       client_args+=(--reference-client-only)
     fi
     reference_seen=0
@@ -1827,7 +1870,8 @@ PY
     vendor="$cpu_class"
     [[ "$vendor" == "any" ]] && vendor="$(cpu_vendor)"
     single_engine_args=()
-    if (( needs_reference == 0 )); then
+    if (( needs_reference == 0 )) \
+      && matrix_cell_measures_alone "$id" "${cell_engines[@]}"; then
       single_engine_args+=(--allow-single-engine)
     fi
     bench_cmd=(env RUST_BACKTRACE=full "$bench_bin" "${engine_args[@]}"

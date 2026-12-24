@@ -873,6 +873,10 @@ fn parse_clash(text: &str) -> Result<Vec<Profile>, ImportError> {
             "ssh" => Protocol::Ssh,
             "socks5" | "socks" => Protocol::Socks,
             "http" => Protocol::Http,
+            "sstp" | "sstp-client" => Protocol::Sstp,
+            "slipstream" => Protocol::Slipstream,
+            "openvpn" => Protocol::OpenVpn,
+            "openconnect" => Protocol::OpenConnect,
             _ => Protocol::Unknown,
         };
         let mut profile = Profile::new(
@@ -1004,6 +1008,10 @@ fn xray_protocol(name: &str) -> Option<Protocol> {
         "ssh" => Some(Protocol::Ssh),
         "socks" => Some(Protocol::Socks),
         "http" => Some(Protocol::Http),
+        "openvpn" => Some(Protocol::OpenVpn),
+        "openconnect" => Some(Protocol::OpenConnect),
+        "sstp" | "sstp-client" => Some(Protocol::Sstp),
+        "slipstream" => Some(Protocol::Slipstream),
         _ => None,
     }
 }
@@ -1021,6 +1029,15 @@ fn xray_endpoint(protocol: Protocol, settings: Option<&Value>) -> Option<(String
             .and_then(Value::as_str)?;
         return parse_host_port(endpoint);
     }
+    if matches!(protocol, Protocol::Slipstream) {
+        return slipstream_endpoint(settings);
+    }
+    if matches!(
+        protocol,
+        Protocol::Sstp | Protocol::OpenVpn | Protocol::OpenConnect
+    ) {
+        return tunnel_endpoint(settings, protocol);
+    }
     let vnext = matches!(protocol, Protocol::Vless | Protocol::Vmess);
     // A flat `address` on settings is authoritative: without a valid flat port there is no usable endpoint, never a silent fall-through to vnext.
     if matches!(
@@ -1035,6 +1052,130 @@ fn xray_endpoint(protocol: Protocol, settings: Option<&Value>) -> Option<(String
     }
     let key = if vnext { "vnext" } else { "servers" };
     endpoint_of(settings.get(key).and_then(Value::as_array)?.first()?)
+}
+
+fn host_port_or_default(text: &str, default_port: u16) -> Option<(String, u16)> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if text.contains("://") || text.contains(['/', '?', '#', '@']) {
+        return None;
+    }
+    if let Some(endpoint) = parse_host_port(text) {
+        return Some(endpoint);
+    }
+    if text.contains(':') && !text.starts_with('[') {
+        return None;
+    }
+    let host = text
+        .strip_prefix('[')
+        .map_or(text, |rest| rest.strip_suffix(']').unwrap_or(rest));
+    (!host.is_empty()).then(|| (host.to_owned(), default_port))
+}
+
+fn tunnel_endpoint(settings: &Value, protocol: Protocol) -> Option<(String, u16)> {
+    let default_port = if protocol == Protocol::OpenVpn {
+        1194
+    } else {
+        443
+    };
+    let first_server = settings
+        .get("servers")
+        .and_then(Value::as_array)
+        .and_then(|servers| servers.first());
+    let server = settings
+        .get("server")
+        .filter(|server| server.is_object())
+        .or(first_server);
+    let address = server
+        .and_then(|server| server.get("address").or_else(|| server.get("server")))
+        .or_else(|| settings.get("address"))
+        .or_else(|| settings.get("server").filter(|server| server.is_string()))
+        .and_then(Value::as_str)?;
+    let port = server
+        .and_then(|server| {
+            server
+                .get("port")
+                .or_else(|| server.get("server_port"))
+                .or_else(|| server.get("serverPort"))
+        })
+        .or_else(|| settings.get("port"))
+        .or_else(|| settings.get("server_port"))
+        .or_else(|| settings.get("serverPort"))
+        .and_then(|port| {
+            port.as_u64()
+                .or_else(|| port.as_str().and_then(|text| text.parse().ok()))
+        })
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|port| *port != 0)
+        .unwrap_or(default_port);
+    if protocol == Protocol::OpenConnect {
+        let address = address.trim();
+        let rest = if let Some(rest) = address.strip_prefix("https://") {
+            rest
+        } else if address.contains("://") {
+            return None;
+        } else {
+            address
+        };
+        let authority = rest.split('/').next().unwrap_or(rest);
+        if authority.contains(['?', '#', '@']) {
+            return None;
+        }
+        return host_port_or_default(authority, port);
+    }
+    if let Some((host, embedded)) = parse_host_port(address) {
+        return Some((host, embedded));
+    }
+    host_port_or_default(address, port)
+}
+
+fn slipstream_endpoint(settings: &Value) -> Option<(String, u16)> {
+    let port = settings
+        .get("port")
+        .and_then(|port| {
+            port.as_u64()
+                .or_else(|| port.as_str().and_then(|text| text.parse().ok()))
+        })
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|port| *port != 0)
+        .unwrap_or(53);
+    let address = settings
+        .get("address")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|address| !address.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            let listed = settings
+                .get("resolvers")
+                .or_else(|| settings.get("resolver"))?;
+            match listed {
+                Value::String(text) => text
+                    .split(',')
+                    .map(str::trim)
+                    .find(|resolver| !resolver.is_empty())
+                    .map(ToOwned::to_owned),
+                Value::Array(items) => items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .find(|resolver| !resolver.is_empty())
+                    .map(ToOwned::to_owned),
+                _ => None,
+            }
+        })
+        .or_else(|| {
+            settings
+                .get("domain")
+                .or_else(|| settings.get("zone"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|domain| !domain.is_empty())
+                .map(ToOwned::to_owned)
+        })?;
+    host_port_or_default(&address, port)
 }
 
 fn endpoint_of(entry: &Value) -> Option<(String, u16)> {
@@ -1101,6 +1242,10 @@ fn parse_singbox(text: &str) -> Result<Vec<Profile>, ImportError> {
             "ssh" => Protocol::Ssh,
             "socks" => Protocol::Socks,
             "http" => Protocol::Http,
+            "openvpn" => Protocol::OpenVpn,
+            "openconnect" => Protocol::OpenConnect,
+            "sstp" | "sstp-client" => Protocol::Sstp,
+            "slipstream" => Protocol::Slipstream,
             "direct" | "block" | "dns" | "selector" | "urltest" => continue,
             _ => Protocol::Unknown,
         };
@@ -1112,16 +1257,33 @@ fn parse_singbox(text: &str) -> Result<Vec<Profile>, ImportError> {
                 .to_owned(),
             protocol,
         );
-        outbound
-            .get("server")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .clone_into(&mut profile.address);
-        profile.port = outbound
-            .get("server_port")
-            .and_then(Value::as_u64)
-            .and_then(|n| u16::try_from(n).ok())
-            .unwrap_or(0);
+        if protocol == Protocol::Slipstream {
+            let settings = outbound.get("settings").unwrap_or(outbound);
+            if let Some((address, port)) = slipstream_endpoint(settings) {
+                profile.address = address;
+                profile.port = port;
+            }
+        } else if matches!(
+            protocol,
+            Protocol::Sstp | Protocol::OpenVpn | Protocol::OpenConnect
+        ) {
+            let settings = outbound.get("settings").unwrap_or(outbound);
+            if let Some((address, port)) = tunnel_endpoint(settings, protocol) {
+                profile.address = address;
+                profile.port = port;
+            }
+        } else {
+            outbound
+                .get("server")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .clone_into(&mut profile.address);
+            profile.port = outbound
+                .get("server_port")
+                .and_then(Value::as_u64)
+                .and_then(|n| u16::try_from(n).ok())
+                .unwrap_or(0);
+        }
         profile.raw = Some(outbound.to_string()).filter(|raw| raw.len() <= MAX_RAW_PROFILE_BYTES);
         if profiles.len() >= MAX_PROFILES {
             return Err(ImportError("sing-box: too many outbounds".to_owned()));
@@ -1177,6 +1339,34 @@ mod tests {
             parse_link("trojan://secret@example.com:443?sni=example.com#T").expect("trojan");
         assert_eq!(profile.protocol, Protocol::Trojan);
         assert_eq!(profile.port, 443);
+    }
+
+    #[test]
+    fn raw_protocol_endpoints_keep_hosts_and_default_ports() {
+        let raw = r#"{"outbounds":[
+            {"protocol":"sstp","tag":"S","settings":{"server":"sstp.example.com","server_port":444}},
+            {"protocol":"openvpn","tag":"O","settings":{"servers":[{"address":"ovpn.example.com:1195"}]}},
+            {"protocol":"openconnect","tag":"C","settings":{"server":"https://oc.example.com:8443/group"}},
+            {"protocol":"slipstream","tag":"L","settings":{"domain":"tunnel.example.com","resolvers":["192.0.2.9"]}}
+        ]}"#;
+        let profiles = parse_xray(raw).expect("xray");
+        let endpoints: Vec<(Protocol, &str, u16)> = profiles
+            .iter()
+            .map(|profile| (profile.protocol, profile.address.as_str(), profile.port))
+            .collect();
+        assert_eq!(
+            endpoints,
+            vec![
+                (Protocol::Sstp, "sstp.example.com", 444),
+                (Protocol::OpenVpn, "ovpn.example.com", 1195),
+                (Protocol::OpenConnect, "oc.example.com", 8443),
+                (Protocol::Slipstream, "192.0.2.9", 53),
+            ]
+        );
+        let fallback =
+            slipstream_endpoint(&serde_json::json!({"domain":"tunnel.example.com","port":5353}))
+                .expect("domain fallback");
+        assert_eq!(fallback, ("tunnel.example.com".to_owned(), 5353));
     }
 
     #[test]

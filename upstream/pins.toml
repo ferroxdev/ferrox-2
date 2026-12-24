@@ -177,6 +177,16 @@ test_enabled  = false
 ferrox_binary = ""
 note          = "Rust rewrite of EndPositive/slipstream with tokio and picoquic FFI; its slipstream-client/slipstream-server CLIs are the second Rust comparator and the upstream slipstream-turbo forks"
 
+[sources.slipstream-anonvector]
+repo          = "https://github.com/anonvector/slipstream-rust"
+rev           = "60a5e38c7414b35e4c2fddf8d4d89a4341470c6a"
+topics        = "dns covert, qname, txt, multi-resolver, multipath, tokio, android"
+default_branch = "main"
+path          = "crates"
+test_enabled  = false
+ferrox_binary = ""
+note          = "anonvector's SlipNet fork of Mygod/slipstream-rust; its slipstream-client CLI is the comparator the Android app ships and adds the FFI crate while keeping the base32 wire and flags"
+
 [sources.quiche]
 repo          = "https://github.com/cloudflare/quiche"
 rev           = "7055f78a110c6e5697d9c7236e03a342bec7942c"

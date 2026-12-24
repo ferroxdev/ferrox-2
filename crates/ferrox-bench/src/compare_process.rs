@@ -499,7 +499,16 @@ fn row_json(row: &stats::Row) -> Json {
 fn opt_in_comparator(engine: &str) -> bool {
     matches!(
         engine,
-        "clash-rs" | "corduit" | "concord" | "xray-rs" | "rxray" | "ours" | "aerion" | "shar-core"
+        "clash-rs"
+            | "corduit"
+            | "concord"
+            | "xray-rs"
+            | "rxray"
+            | "ours"
+            | "aerion"
+            | "shar-core"
+            | "slipstream-rust"
+            | "slipstream-anonvector"
     )
 }
 
@@ -620,10 +629,16 @@ impl Comparison {
     }
 
     fn reference(&self) -> Option<&'static str> {
-        // The caller puts the selected reference first; a later engine with runs does not substitute.
+        // The caller puts the selected reference first; prefer an ordinary reference over a publish-only peer.
         self.by_engine
             .iter()
-            .find(|e| e.engine != "ferrox")
+            .find(|e| !ferrox_implementation(e.engine) && !opt_in_comparator(e.engine))
+            .or_else(|| {
+                self.by_engine
+                    .iter()
+                    .find(|e| !ferrox_implementation(e.engine))
+            })
+            .or_else(|| self.by_engine.iter().find(|e| e.engine == "ferrox"))
             .or_else(|| self.by_engine.first())
             .map(|e| e.engine)
     }
@@ -660,8 +675,9 @@ impl Comparison {
         let Some(reference) = self.reference() else {
             return stats::Gate::no_comparison();
         };
+        let pinned_reference = opt_in_comparator(reference);
         // A cell whose reference landed no run has no baseline: no-reference and failed, because zero reference runs is missing data, not parity. The machine-wide escape below needs the reference to have run.
-        if self.runs(reference).is_empty() {
+        if !pinned_reference && self.runs(reference).is_empty() {
             let failures: Vec<&str> = self
                 .failures
                 .iter()
@@ -724,6 +740,11 @@ impl Comparison {
                 self.gated.unwrap_or("")
             ));
         }
+        if pinned_reference {
+            return self.gated.map_or_else(stats::Gate::no_comparison, |gated| {
+                stats::Gate::measurement_only(gated, self.runs(gated).len(), self.repeats)
+            });
+        }
         stats::gate_rows(&self.rows_with_baseline(baseline))
     }
 
@@ -749,10 +770,11 @@ impl Comparison {
         if candidates.is_empty() {
             return Vec::new();
         }
+        let pinned_reference = opt_in_comparator(reference);
         candidates
             .into_iter()
             .flat_map(|candidate| {
-                let gates = Some(candidate) == self.gated;
+                let gates = Some(candidate) == self.gated && !pinned_reference;
                 let priced = prices_per_gib(self.runs(candidate), self.runs(reference));
                 let latency = self.latency_cells(candidate).len() == self.runs(candidate).len()
                     && self.latency_cells(reference).len() == self.runs(reference).len()
@@ -4139,6 +4161,97 @@ mod tests {
             .expect("the row travels in the document");
         assert_eq!(row.get("gates").and_then(Json::as_bool), Some(false));
         assert_eq!(row.get("never_below").and_then(Json::as_bool), Some(true));
+    }
+
+    #[test]
+    fn an_opt_in_reference_publishes_without_deciding_the_cell() {
+        let mut comparison = three_engine_comparison("upload");
+        for entry in &mut comparison.by_engine {
+            match entry.engine {
+                "xray-core" => entry.engine = "slipstream-rust",
+                "zeronet" => entry.engine = "slipstream-anonvector",
+                _ => {}
+            }
+        }
+        let rows = comparison.rows();
+        let row = rows
+            .iter()
+            .find(|row| row.label == "throughput (ferrox vs slipstream-rust)")
+            .expect("the gated engine is priced against the pinned reference");
+        assert!(!row.gates, "an opt-in reference must not gate: {row:?}");
+        let gate = comparison.gate();
+        assert!(gate.passed, "{:?}", gate.lines);
+        assert!(
+            gate.lines
+                .iter()
+                .any(|line| line.starts_with("measurement only")),
+            "the gate rests on the gated engine's repeats: {:?}",
+            gate.lines
+        );
+    }
+
+    #[test]
+    fn a_pinned_reference_that_landed_no_run_still_keeps_the_gated_measurement() {
+        let mut comparison = three_engine_comparison("upload");
+        let mut pinned = synth_engine(
+            "slipstream-rust",
+            [(300, 6000, 20480), (310, 6200, 20500), (320, 6400, 20600)],
+        );
+        pinned.runs.clear();
+        comparison.by_engine = vec![
+            pinned,
+            synth_engine(
+                "ferrox",
+                [(600, 3000, 10240), (610, 3100, 10250), (620, 3200, 10260)],
+            ),
+        ];
+        let gate = comparison.gate();
+        assert!(gate.passed, "{:?}", gate.lines);
+        assert!(
+            gate.lines
+                .iter()
+                .any(|line| line.starts_with("measurement only")),
+            "{:?}",
+            gate.lines
+        );
+    }
+
+    #[test]
+    fn an_opt_in_reference_does_not_shadow_an_ordinary_reference() {
+        let mut comparison = three_engine_comparison("upload");
+        let pinned = synth_engine(
+            "slipstream-rust",
+            [(300, 6000, 20480), (310, 6200, 20500), (320, 6400, 20600)],
+        );
+        comparison.by_engine = vec![
+            pinned,
+            synth_engine(
+                "xray-core",
+                [(300, 6000, 20480), (310, 6200, 20500), (320, 6400, 20600)],
+            ),
+            synth_engine(
+                "ferrox",
+                [(600, 3000, 10240), (610, 3100, 10250), (620, 3200, 10260)],
+            ),
+        ];
+        assert_eq!(comparison.reference(), Some("xray-core"));
+        let row = comparison
+            .rows()
+            .into_iter()
+            .find(|row| row.label == "throughput (ferrox vs xray-core)")
+            .expect("the ordinary reference gates the engine under test");
+        assert!(
+            row.gates,
+            "the ordinary reference must decide the cell: {row:?}"
+        );
+    }
+
+    #[test]
+    fn a_relay_implementation_does_not_shadow_the_reference() {
+        let mut comparison = three_engine_comparison("upload");
+        comparison.by_engine.swap(0, 1);
+        comparison.by_engine[0].engine = "ferrox-splice";
+        assert_eq!(comparison.reference(), Some("xray-core"));
     }
 
     fn filed_baseline(name: &str, body: &str) -> PathBuf {

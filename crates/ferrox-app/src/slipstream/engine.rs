@@ -20,6 +20,8 @@ pub(super) const CID_LEN: usize = 8;
 const WINDOW: u64 = 8 * 1024 * 1024;
 const MAX_STREAMS: u64 = 256;
 const MAX_INFLIGHT: usize = 32;
+const MAX_SENT: usize = MAX_INFLIGHT * 4;
+const MAX_RETIRED: usize = 1024;
 const SEND_QUEUE: usize = 256 * 1024;
 const COMPACT_FLOOR: usize = 32 * 1024;
 const ACK_WINDOW: u64 = 1024;
@@ -198,6 +200,12 @@ struct InFlight {
     sent_at: Instant,
     size: usize,
     frames: Vec<u8>,
+    stream: Option<(u64, usize)>,
+}
+
+struct Replay {
+    frames: Vec<u8>,
+    stream: Option<(u64, usize)>,
 }
 
 struct PathState {
@@ -230,7 +238,7 @@ enum Control {
     MaxData(u64),
     MaxStreams(u64),
     MaxStreamData(u64, u64),
-    ResetStream(u64, u64),
+    ResetStream(u64, u64, u64),
     StopSending(u64, u64),
     Raw(Vec<u8>),
 }
@@ -242,7 +250,7 @@ pub(super) struct Engine {
     early_local: Option<DirectionalKeys>,
     early_remote: Option<DirectionalKeys>,
     early_captured: bool,
-    early_replay: VecDeque<Vec<u8>>,
+    early_replay: VecDeque<Replay>,
     level: usize,
     dcid: Vec<u8>,
     scid: Vec<u8>,
@@ -270,7 +278,8 @@ pub(super) struct Engine {
     crypto_recv: [BTreeMap<u64, Vec<u8>>; 3],
     crypto_next: [u64; 3],
     streams: BTreeMap<u64, Stream>,
-    remote_next: u64,
+    remote_retired: BTreeSet<u64>,
+    remote_retired_floor: u64,
     send_ready: BTreeSet<u64>,
     new_streams: Vec<u64>,
     next_stream: u64,
@@ -283,6 +292,7 @@ pub(super) struct Engine {
     srtt: Option<Duration>,
     rttvar: Duration,
     poll_pending: bool,
+    local_stream_dest: bool,
     peer_stream_dest: bool,
     congestion: CongestionState,
     inflight: u64,
@@ -321,6 +331,7 @@ impl Engine {
             send_limit,
             CongestionState::new(congestion, true),
         )?;
+        engine.local_stream_dest = stream_dest;
         engine.peer_stream_dest = remembered_stream_dest;
         Ok(engine)
     }
@@ -337,7 +348,7 @@ impl Engine {
         let params = transport_params(Some(odcid), &scid, stream_dest);
         let tls = rustls::quic::ServerConnection::new(config, Version::V1, params)
             .map_err(|error| format!("slipstream: tls server: {error}"))?;
-        Self::new(
+        let mut engine = Self::new(
             tls.into(),
             Side::Server,
             client_scid,
@@ -345,7 +356,9 @@ impl Engine {
             odcid,
             send_limit,
             CongestionState::new(Congestion::Dcubic, false),
-        )
+        )?;
+        engine.local_stream_dest = stream_dest;
+        Ok(engine)
     }
 
     fn new(
@@ -403,7 +416,8 @@ impl Engine {
             crypto_recv: std::array::from_fn(|_| BTreeMap::new()),
             crypto_next: [0; 3],
             streams: BTreeMap::new(),
-            remote_next: if side == Side::Client { 1 } else { 0 },
+            remote_retired: BTreeSet::new(),
+            remote_retired_floor: 0,
             send_ready: BTreeSet::new(),
             new_streams: Vec::new(),
             next_stream: 0,
@@ -416,6 +430,7 @@ impl Engine {
             srtt: None,
             rttvar: Duration::ZERO,
             poll_pending: false,
+            local_stream_dest: false,
             peer_stream_dest: false,
             congestion,
             inflight: 0,
@@ -511,7 +526,7 @@ impl Engine {
     }
 
     pub(super) fn peer_stream_dest(&self) -> bool {
-        self.peer_stream_dest
+        self.local_stream_dest && self.peer_stream_dest
     }
 
     pub(super) fn early_send_available(&self) -> bool {
@@ -620,7 +635,10 @@ impl Engine {
                     kept.push(packet);
                 } else {
                     inflight = inflight.saturating_sub(packet.size as u64);
-                    self.early_replay.push_back(packet.frames);
+                    self.early_replay.push_back(Replay {
+                        frames: packet.frames,
+                        stream: packet.stream,
+                    });
                 }
             } else {
                 kept.push(packet);
@@ -736,12 +754,7 @@ impl Engine {
             (count, changed, changed.is_some())
         };
         if count > 0 {
-            self.local_consumed += count as u64;
-            if self.local_consumed + WINDOW / 2 > self.local_data_limit {
-                self.local_data_limit = self.local_consumed + WINDOW;
-                self.controls
-                    .push_back(Control::MaxData(self.local_data_limit));
-            }
+            self.consume_local(count as u64);
         }
         if stream_limit_changed && let Some(limit) = stream_limit {
             self.controls.push_back(Control::MaxStreamData(id, limit));
@@ -785,15 +798,56 @@ impl Engine {
         }
     }
 
+    fn is_remote_retired(&self, id: u64) -> bool {
+        id < self.remote_retired_floor || self.remote_retired.contains(&id)
+    }
+
+    fn retire_remote(&mut self, id: u64) {
+        if !self.is_remote_bidi(id) || self.is_remote_retired(id) {
+            return;
+        }
+        self.remote_retired.insert(id);
+        while self.remote_retired.len() > MAX_RETIRED {
+            let Some(oldest) = self.remote_retired.pop_first() else {
+                break;
+            };
+            self.remote_retired_floor = self.remote_retired_floor.max(oldest.saturating_add(4));
+        }
+    }
+
+    fn consume_local(&mut self, count: u64) {
+        if count == 0 {
+            return;
+        }
+        self.local_consumed = self.local_consumed.saturating_add(count);
+        if self.local_consumed + WINDOW / 2 > self.local_data_limit {
+            self.local_data_limit = self.local_consumed + WINDOW;
+            self.controls
+                .push_back(Control::MaxData(self.local_data_limit));
+        }
+    }
+
+    fn release_unread(&mut self, stream: &Stream) {
+        self.consume_local(stream.recv_max.saturating_sub(stream.read_offset));
+    }
+
     pub(super) fn retire_stream(&mut self, id: u64) -> bool {
-        let Some(stream) = self.streams.get(&id) else {
-            return false;
+        let unread = {
+            let Some(stream) = self.streams.get(&id) else {
+                return false;
+            };
+            if !(stream.eof && stream.fin_queued && stream.fin_sent) {
+                return false;
+            }
+            stream.recv_max.saturating_sub(stream.read_offset)
         };
-        if !(stream.eof && stream.fin_queued && stream.fin_sent) {
-            return false;
+        if self.is_remote_bidi(id) {
+            self.retire_remote(id);
         }
         self.streams.remove(&id);
         self.send_ready.remove(&id);
+        self.new_streams.retain(|stream| *stream != id);
+        self.consume_local(unread);
         self.credit_stream(id);
         true
     }
@@ -802,12 +856,53 @@ impl Engine {
         std::mem::take(&mut self.new_streams)
     }
 
+    fn drop_send_frames(&mut self, id: u64) {
+        let mut inflight = self.inflight;
+        self.sent.retain_mut(|packet| {
+            let Some((stream_id, start)) = packet.stream else {
+                return true;
+            };
+            if stream_id != id {
+                return true;
+            }
+            if start == 0 {
+                inflight = inflight.saturating_sub(packet.size as u64);
+                return false;
+            }
+            packet.frames.truncate(start.min(packet.frames.len()));
+            packet.stream = None;
+            true
+        });
+        self.inflight = inflight;
+        self.early_replay.retain_mut(|replay| {
+            let Some((stream_id, start)) = replay.stream else {
+                return true;
+            };
+            if stream_id != id {
+                return true;
+            }
+            if start == 0 {
+                return false;
+            }
+            replay.frames.truncate(start.min(replay.frames.len()));
+            replay.stream = None;
+            true
+        });
+    }
+
     pub(super) fn reset_stream(&mut self, id: u64) {
-        if self.streams.remove(&id).is_none() {
+        let Some(stream) = self.streams.remove(&id) else {
             return;
+        };
+        self.release_unread(&stream);
+        if self.is_remote_bidi(id) {
+            self.retire_remote(id);
         }
         self.send_ready.remove(&id);
-        self.controls.push_back(Control::ResetStream(id, 0));
+        self.new_streams.retain(|stream| *stream != id);
+        self.drop_send_frames(id);
+        self.controls
+            .push_back(Control::ResetStream(id, 0, stream.send_offset));
         self.controls.push_back(Control::StopSending(id, 0));
         self.credit_stream(id);
     }
@@ -822,6 +917,14 @@ impl Engine {
 
     pub(super) fn flush(&mut self, now: Instant) -> Res<Vec<(u64, Vec<u8>)>> {
         self.flush_batch(now, 12, None)
+    }
+
+    fn can_queue_frames(&self) -> bool {
+        self.sent.len() < MAX_SENT
+    }
+
+    pub(super) fn flush_limit(&mut self, now: Instant, limit: usize) -> Res<Vec<(u64, Vec<u8>)>> {
+        self.flush_batch(now, limit.max(1), None)
     }
 
     pub(super) fn flush_one(&mut self, now: Instant) -> Res<Vec<(u64, Vec<u8>)>> {
@@ -861,7 +964,10 @@ impl Engine {
             if self.keys(space).is_none() {
                 continue;
             }
-            if self.retransmit_space(space, now, &mut out)? && out.len() >= limit {
+            if out.len() < limit
+                && self.retransmit_space(space, now, &mut out)?
+                && out.len() >= limit
+            {
                 return Ok(out);
             }
             while out.len() < limit {
@@ -869,17 +975,23 @@ impl Engine {
                 let ack_room = self.pending_ack_len(space, 0);
                 if self.crypto_send[space].is_empty() {
                     if self.ack_pending[space] {
-                        self.emit(space, 0, Vec::new(), now, &mut out)?;
+                        self.emit(space, 0, Vec::new(), None, now, &mut out)?;
                     }
                     break;
                 }
                 let room = max_plain.saturating_sub(ack_room).saturating_sub(8);
                 if room == 0 {
                     if ack_room > 0 {
-                        self.emit(space, 0, Vec::new(), now, &mut out)?;
+                        self.emit(space, 0, Vec::new(), None, now, &mut out)?;
                         if out.len() < limit {
                             continue;
                         }
+                    }
+                    break;
+                }
+                if !self.can_queue_frames() {
+                    if self.ack_pending[space] {
+                        self.emit(space, 0, Vec::new(), None, now, &mut out)?;
                     }
                     break;
                 }
@@ -892,10 +1004,10 @@ impl Engine {
                 frame.extend_from_slice(&self.crypto_send[space][..take]);
                 self.crypto_send[space].drain(..take);
                 self.crypto_offset[space] += take as u64;
-                self.emit(space, 0, frame, now, &mut out)?;
+                self.emit(space, 0, frame, None, now, &mut out)?;
             }
         }
-        if !self.ready && self.poll_pending {
+        if !self.ready && self.poll_pending && self.can_queue_frames() {
             let space = if self.keys[HANDSHAKE].is_some() {
                 HANDSHAKE
             } else if self.keys[INITIAL].is_some() {
@@ -904,12 +1016,15 @@ impl Engine {
                 ONE_RTT
             };
             if out.is_empty() {
-                self.emit(space, 0, vec![0x01], now, &mut out)?;
+                self.emit(space, 0, vec![0x01], None, now, &mut out)?;
             }
             self.poll_pending = false;
         }
         if self.early_send_available() {
-            if self.retransmit_space(EARLY, now, &mut out)? && out.len() >= limit {
+            if out.len() < limit
+                && self.retransmit_space(EARLY, now, &mut out)?
+                && out.len() >= limit
+            {
                 return Ok(out);
             }
             while out.len() < limit {
@@ -919,7 +1034,7 @@ impl Engine {
                 if usable <= 2 {
                     if ack_room > 0 {
                         let before = out.len();
-                        self.emit(EARLY, 0, Vec::new(), now, &mut out)?;
+                        self.emit(EARLY, 0, Vec::new(), None, now, &mut out)?;
                         if out.len() == before {
                             break;
                         }
@@ -928,11 +1043,16 @@ impl Engine {
                     break;
                 }
                 let mut frames = Vec::new();
-                self.append_controls(0, &mut frames, usable, false);
+                let mut stream = None;
                 let mut data_sent = false;
-                if self.append_stream(&mut frames, usable) {
-                    data_sent = true;
-                    self.poll_pending = false;
+                if self.can_queue_frames() {
+                    self.append_controls(0, &mut frames, usable, false);
+                    let start = frames.len();
+                    if self.append_stream(&mut frames, usable) {
+                        stream = Some((self.stream_rr, start));
+                        data_sent = true;
+                        self.poll_pending = false;
+                    }
                 }
                 let has_frames = !frames.is_empty();
                 let ack = self.path_ack_pending(0);
@@ -940,7 +1060,7 @@ impl Engine {
                     break;
                 }
                 let before = out.len();
-                self.emit(EARLY, 0, frames, now, &mut out)?;
+                self.emit(EARLY, 0, frames, stream, now, &mut out)?;
                 if out.len() == before || (!data_sent && !ack) {
                     break;
                 }
@@ -949,7 +1069,11 @@ impl Engine {
         if self.keys[ONE_RTT].is_none() {
             return Ok(out);
         }
-        if self.ready && self.retransmit_space(ONE_RTT, now, &mut out)? && out.len() >= limit {
+        if out.len() < limit
+            && self.ready
+            && self.retransmit_space(ONE_RTT, now, &mut out)?
+            && out.len() >= limit
+        {
             return Ok(out);
         }
         let active = match force_path {
@@ -966,9 +1090,12 @@ impl Engine {
         };
         let mut idle = 0usize;
         while out.len() < limit {
-            if let Some(frames) = self.early_replay.pop_front() {
+            if !self.early_replay.is_empty() && self.can_queue_frames() {
+                let Some(replay) = self.early_replay.pop_front() else {
+                    break;
+                };
                 let before = out.len();
-                self.emit(ONE_RTT, 0, frames, now, &mut out)?;
+                self.emit(ONE_RTT, 0, replay.frames, replay.stream, now, &mut out)?;
                 if out.len() == before {
                     break;
                 }
@@ -987,7 +1114,7 @@ impl Engine {
                     break;
                 }
                 let before = out.len();
-                self.emit(ONE_RTT, path, Vec::new(), now, &mut out)?;
+                self.emit(ONE_RTT, path, Vec::new(), None, now, &mut out)?;
                 if out.len() == before {
                     idle += 1;
                     if idle >= active.len() {
@@ -999,20 +1126,26 @@ impl Engine {
                 continue;
             }
             let mut frames = Vec::new();
-            self.append_controls(path, &mut frames, usable, true);
-            if self.send_handshake_done && frames.len() < usable {
-                frames.push(0x1e);
-                self.send_handshake_done = false;
-            }
-            let mut data_sent = self.ready && self.append_crypto(ONE_RTT, &mut frames, usable);
-            if self.ready {
-                if self.append_stream(&mut frames, usable) {
-                    data_sent = true;
-                    self.poll_pending = false;
-                } else if self.poll_pending && frames.len() < usable {
-                    frames.push(0x20);
-                    self.poll_pending = false;
-                    data_sent = true;
+            let mut stream = None;
+            let mut data_sent = false;
+            if self.can_queue_frames() {
+                self.append_controls(path, &mut frames, usable, true);
+                if self.send_handshake_done && frames.len() < usable {
+                    frames.push(0x1e);
+                    self.send_handshake_done = false;
+                }
+                data_sent = self.ready && self.append_crypto(ONE_RTT, &mut frames, usable);
+                if self.ready {
+                    let start = frames.len();
+                    if self.append_stream(&mut frames, usable) {
+                        stream = Some((self.stream_rr, start));
+                        data_sent = true;
+                        self.poll_pending = false;
+                    } else if self.poll_pending && frames.len() < usable {
+                        frames.push(0x20);
+                        self.poll_pending = false;
+                        data_sent = true;
+                    }
                 }
             }
             let has_frames = !frames.is_empty();
@@ -1025,7 +1158,7 @@ impl Engine {
                 continue;
             }
             let before = out.len();
-            self.emit(ONE_RTT, path, frames, now, &mut out)?;
+            self.emit(ONE_RTT, path, frames, stream, now, &mut out)?;
             if out.len() == before {
                 idle += 1;
                 if idle >= active.len() {
@@ -1107,6 +1240,9 @@ impl Engine {
         max_plain: usize,
         allow_path: bool,
     ) {
+        if !self.can_queue_frames() {
+            return;
+        }
         while let Some(control) = self.controls.pop_front() {
             if !allow_path && matches!(&control, Control::Raw(_)) {
                 self.controls.push_front(control);
@@ -1127,11 +1263,11 @@ impl Engine {
                     put_varint(&mut encoded, *id);
                     put_varint(&mut encoded, *value);
                 }
-                Control::ResetStream(id, error) => {
+                Control::ResetStream(id, error, final_size) => {
                     encoded.push(0x04);
                     put_varint(&mut encoded, *id);
                     put_varint(&mut encoded, *error);
-                    put_varint(&mut encoded, 0);
+                    put_varint(&mut encoded, *final_size);
                 }
                 Control::StopSending(id, error) => {
                     encoded.push(0x05);
@@ -1196,16 +1332,33 @@ impl Engine {
     }
 
     fn append_stream(&mut self, frames: &mut Vec<u8>, max_plain: usize) -> bool {
+        if !self.can_queue_frames() {
+            return false;
+        }
         if self.congestion.enabled && self.congestion.window() <= self.inflight_bytes() {
             return false;
         }
-        let Some(id) = self.next_send_stream() else {
+        let remaining = max_plain.saturating_sub(frames.len());
+        if remaining <= 1 {
             return false;
-        };
+        }
+        let attempts = self.send_ready.len();
+        for _ in 0..attempts {
+            let Some(id) = self.next_send_stream() else {
+                return false;
+            };
+            if self.try_send_stream(id, frames, remaining) {
+                return true;
+            }
+            self.stream_rr = id;
+        }
+        false
+    }
+
+    fn try_send_stream(&mut self, id: u64, frames: &mut Vec<u8>, remaining: usize) -> bool {
         let Some(peer_limit) = self.stream_send_limit(id) else {
             return false;
         };
-        let remaining = max_plain.saturating_sub(frames.len());
         let base = 1 + varint_len(id);
         if remaining <= base {
             return false;
@@ -1348,6 +1501,7 @@ impl Engine {
         space: usize,
         path: u64,
         frames: Vec<u8>,
+        stream: Option<(u64, usize)>,
         now: Instant,
         out: &mut Vec<(u64, Vec<u8>)>,
     ) -> Res<()> {
@@ -1437,7 +1591,7 @@ impl Engine {
         } else if self.ack_seen[space].is_empty() {
             self.ack_seen[space] = seen;
         }
-        if !frames.is_empty() {
+        if !frames.is_empty() && !(frames.len() == 1 && frames[0] == 0x20) {
             let size = packet.len() as u64;
             self.sent.push(InFlight {
                 pn,
@@ -1446,12 +1600,9 @@ impl Engine {
                 sent_at: now,
                 size: packet.len(),
                 frames,
+                stream,
             });
             self.inflight = self.inflight.saturating_add(size);
-            if self.sent.len() > MAX_INFLIGHT * 4 {
-                let removed = self.sent.remove(0);
-                self.inflight = self.inflight.saturating_sub(removed.size as u64);
-            }
         }
         out.push((path, packet));
         Ok(())
@@ -1491,7 +1642,14 @@ impl Engine {
         let packet = self.sent.remove(index);
         self.inflight = self.inflight.saturating_sub(packet.size as u64);
         self.congestion.on_loss();
-        self.emit(packet.space, packet.path, packet.frames, now, out)?;
+        self.emit(
+            packet.space,
+            packet.path,
+            packet.frames,
+            packet.stream,
+            now,
+            out,
+        )?;
         Ok(true)
     }
 
@@ -1739,28 +1897,90 @@ impl Engine {
                         break;
                     };
                     let _error = get_varint(payload, &mut at);
-                    let _final_size = get_varint(payload, &mut at);
+                    let Some(final_size) = get_varint(payload, &mut at) else {
+                        break;
+                    };
+                    let mut released = 0;
+                    let mut known = false;
+                    let fresh = self.new_streams.contains(&id);
                     if let Some(stream) = self.streams.get_mut(&id) {
+                        known = true;
+                        if final_size < stream.recv_max {
+                            return Err("slipstream: final size below received data".to_owned());
+                        }
+                        if stream.fin_at.is_some_and(|known| known != final_size)
+                            || (stream.reset && final_size != stream.recv_max)
+                        {
+                            return Err("slipstream: inconsistent final size".to_owned());
+                        }
+                        if final_size > stream.local_limit {
+                            return Err("slipstream: stream flow control violated".to_owned());
+                        }
+                        let added = final_size.saturating_sub(stream.recv_max);
+                        if self.local_received.saturating_add(added) > self.local_data_limit {
+                            return Err("slipstream: connection flow control violated".to_owned());
+                        }
+                        self.local_received = self.local_received.saturating_add(added);
+                        stream.recv_max = final_size;
+                        released = final_size.saturating_sub(stream.read_offset);
+                        stream.read_offset = final_size;
                         stream.reset = true;
                         stream.eof = true;
                         stream.recv = Vec::new();
                         stream.recv_start = 0;
                         stream.recv_map.clear();
                     }
+                    if known && fresh {
+                        self.new_streams.retain(|stream| *stream != id);
+                    }
+                    if !known && self.is_remote_bidi(id) {
+                        if id / 4 >= self.local_max_bidi {
+                            return Err("slipstream: stream limit violated".to_owned());
+                        }
+                        if !self.is_remote_retired(id) {
+                            if final_size > WINDOW {
+                                return Err("slipstream: stream flow control violated".to_owned());
+                            }
+                            if self.local_received.saturating_add(final_size)
+                                > self.local_data_limit
+                            {
+                                return Err(
+                                    "slipstream: connection flow control violated".to_owned()
+                                );
+                            }
+                            self.local_received = self.local_received.saturating_add(final_size);
+                            released = final_size;
+                            self.retire_remote(id);
+                            self.credit_stream(id);
+                        }
+                    }
+                    self.consume_local(released);
                 }
                 0x05 => {
                     let Some(id) = get_varint(payload, &mut at) else {
                         break;
                     };
-                    let _ = get_varint(payload, &mut at);
-                    if let Some(stream) = self.streams.get_mut(&id) {
+                    let Some(error) = get_varint(payload, &mut at) else {
+                        break;
+                    };
+                    let mut reset = None;
+                    if let Some(stream) = self.streams.get_mut(&id)
+                        && !stream.fin_sent
+                    {
+                        let final_size = stream.send_offset;
                         stream.send = Vec::new();
                         stream.send_start = 0;
                         stream.write_closed = true;
                         stream.fin_queued = true;
                         stream.fin_sent = true;
+                        reset = Some((id, error, final_size));
                     }
                     self.send_ready.remove(&id);
+                    if let Some((id, error, final_size)) = reset {
+                        self.drop_send_frames(id);
+                        self.controls
+                            .push_back(Control::ResetStream(id, error, final_size));
+                    }
                 }
                 0x06 => {
                     if space == EARLY {
@@ -2076,16 +2296,12 @@ impl Engine {
             return Ok(());
         }
         if !self.streams.contains_key(&id) {
-            if !self.is_remote_bidi(id) {
-                return Ok(());
-            }
-            if id < self.remote_next {
+            if !self.is_remote_bidi(id) || self.is_remote_retired(id) {
                 return Ok(());
             }
             if id / 4 >= self.local_max_bidi {
                 return Err("slipstream: stream limit violated".to_owned());
             }
-            self.remote_next = id.saturating_add(4);
             if end > WINDOW {
                 return Err("slipstream: stream flow control violated".to_owned());
             }
@@ -2117,12 +2333,23 @@ impl Engine {
             if self.local_received + added > self.local_data_limit {
                 return Err("slipstream: connection flow control violated".to_owned());
             }
+            if let Some(known) = stream.fin_at
+                && end > known
+            {
+                return Err("slipstream: data past fin".to_owned());
+            }
             if fin {
                 match stream.fin_at {
                     Some(previous) if previous != end => {
                         return Err("slipstream: inconsistent fin".to_owned());
                     }
-                    _ => stream.fin_at = Some(end),
+                    Some(_) => {}
+                    None => {
+                        if end < stream.recv_max {
+                            return Err("slipstream: fin below received data".to_owned());
+                        }
+                        stream.fin_at = Some(end);
+                    }
                 }
             }
             stream.recv_max = stream.recv_max.max(end);
@@ -2549,6 +2776,480 @@ pub(super) fn destination_cid(datagram: &[u8]) -> Option<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    fn test_server() -> Engine {
+        let minted =
+            rcgen::generate_simple_self_signed(vec!["slipstream.test".to_owned()]).expect("mints");
+        let provider = rustls::crypto::ring::default_provider();
+        let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("versions")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(minted.cert.der().to_vec())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(minted.signing_key.serialize_der())),
+            )
+            .expect("identity");
+        config.max_early_data_size = u32::MAX;
+        Engine::server(&[0; 8], vec![1; 8], Arc::new(config), 1200, false).expect("engine")
+    }
+
+    #[test]
+    fn out_of_order_remote_streams_are_accepted() {
+        let mut engine = test_server();
+        engine.feed_stream(8, 0, b"later", false).expect("stream 8");
+        engine
+            .feed_stream(4, 0, b"earlier", false)
+            .expect("stream 4");
+        let mut out = [0u8; 16];
+        assert_eq!(engine.read_stream(8, &mut out), Ok(5));
+        assert_eq!(&out[..5], b"later");
+        assert_eq!(engine.read_stream(4, &mut out), Ok(7));
+        assert_eq!(&out[..7], b"earlier");
+        assert_eq!(engine.take_new_streams(), vec![8, 4]);
+    }
+
+    #[test]
+    fn retired_remote_streams_ignore_late_frames() {
+        let mut engine = test_server();
+        engine.feed_stream(8, 0, b"first", false).expect("stream 8");
+        engine.reset_stream(8);
+        assert!(!engine.streams.contains_key(&8));
+        engine
+            .feed_stream(8, 0, b"late", false)
+            .expect("late frame");
+        assert!(!engine.streams.contains_key(&8));
+        assert!(engine.take_new_streams().is_empty());
+    }
+
+    #[test]
+    fn reset_before_stream_retires_the_remote_stream() {
+        let mut engine = test_server();
+        engine
+            .handle_frames(ONE_RTT, 0, &[0x04, 8, 0, 0], Instant::now())
+            .expect("reset");
+        engine
+            .feed_stream(8, 0, b"late", false)
+            .expect("late frame");
+        assert!(!engine.streams.contains_key(&8));
+        assert!(engine.take_new_streams().is_empty());
+    }
+
+    #[test]
+    fn reset_hides_a_fresh_stream_from_the_application() {
+        let mut engine = test_server();
+        engine.feed_stream(8, 0, b"abc", false).expect("stream");
+        engine
+            .handle_frames(ONE_RTT, 0, &[0x04, 8, 0, 3], Instant::now())
+            .expect("reset");
+        assert!(engine.take_new_streams().is_empty());
+        let stream = engine.streams.get(&8).expect("stream");
+        assert!(stream.reset);
+    }
+
+    #[test]
+    fn reset_for_unknown_remote_stream_credits_once() {
+        let mut engine = test_server();
+        let before = engine.local_max_bidi;
+        engine
+            .handle_frames(ONE_RTT, 0, &[0x04, 8, 0, 0], Instant::now())
+            .expect("reset");
+        assert_eq!(engine.local_max_bidi, before + 1);
+        assert_eq!(engine.controls.len(), 1);
+        assert!(
+            matches!(engine.controls.front(), Some(Control::MaxStreams(value)) if *value == before + 1)
+        );
+        engine
+            .handle_frames(ONE_RTT, 0, &[0x04, 8, 0, 0], Instant::now())
+            .expect("duplicate reset");
+        assert_eq!(engine.local_max_bidi, before + 1);
+        assert_eq!(engine.controls.len(), 1);
+    }
+
+    #[test]
+    fn remote_retired_history_is_bounded() {
+        let mut engine = test_server();
+        let now = Instant::now();
+        for index in 0..=MAX_RETIRED as u64 {
+            let mut payload = vec![0x04];
+            put_varint(&mut payload, index * 4);
+            put_varint(&mut payload, 0);
+            put_varint(&mut payload, 0);
+            engine
+                .handle_frames(ONE_RTT, 0, &payload, now)
+                .expect("reset");
+        }
+        let before = engine.local_max_bidi;
+        assert_eq!(engine.remote_retired.len(), MAX_RETIRED);
+        assert_eq!(engine.remote_retired_floor, 4);
+        assert!(engine.is_remote_retired(0));
+        assert!(engine.is_remote_retired(4));
+        let controls = engine.controls.len();
+        engine
+            .handle_frames(ONE_RTT, 0, &[0x04, 0, 0, 0], now)
+            .expect("old reset");
+        assert_eq!(engine.local_max_bidi, before);
+        assert_eq!(engine.controls.len(), controls);
+        engine
+            .feed_stream(0, 0, b"late", false)
+            .expect("late frame");
+        assert!(!engine.streams.contains_key(&0));
+    }
+
+    #[test]
+    fn local_reset_releases_unread_connection_credit() {
+        let mut engine = test_server();
+        engine.feed_stream(8, 0, b"abcdef", false).expect("stream");
+        let mut out = [0u8; 1];
+        assert_eq!(engine.read_stream(8, &mut out), Ok(1));
+        engine.controls.clear();
+        engine.local_data_limit = engine.local_consumed + WINDOW / 2;
+        engine.reset_stream(8);
+        assert_eq!(engine.local_consumed, 6);
+        assert_eq!(engine.local_data_limit, 6 + WINDOW);
+        assert!(
+            matches!(engine.controls.front(), Some(Control::MaxData(limit)) if *limit == 6 + WINDOW)
+        );
+    }
+
+    #[test]
+    fn peer_reset_releases_unread_connection_credit_once() {
+        let mut engine = test_server();
+        engine.feed_stream(8, 0, b"abcdef", false).expect("stream");
+        engine.local_data_limit = engine.local_consumed + WINDOW / 2;
+        engine
+            .handle_frames(ONE_RTT, 0, &[0x04, 8, 0, 6], Instant::now())
+            .expect("reset");
+        assert_eq!(engine.local_consumed, 6);
+        let max_data = |engine: &Engine| {
+            engine
+                .controls
+                .iter()
+                .filter(|control| matches!(control, Control::MaxData(_)))
+                .count()
+        };
+        assert_eq!(max_data(&engine), 1);
+        engine.reset_stream(8);
+        assert_eq!(engine.local_consumed, 6);
+        assert_eq!(max_data(&engine), 1);
+    }
+
+    #[test]
+    fn peer_reset_credits_final_size_beyond_received_data() {
+        let mut engine = test_server();
+        engine.feed_stream(4, 0, b"abc", false).expect("stream");
+        engine.local_data_limit = engine.local_consumed + WINDOW / 2;
+        engine
+            .handle_frames(ONE_RTT, 0, &[0x04, 4, 0, 5], Instant::now())
+            .expect("reset");
+        let stream = engine.streams.get(&4).expect("stream");
+        assert_eq!(stream.recv_max, 5);
+        assert_eq!(engine.local_received, 5);
+        assert_eq!(engine.local_consumed, 5);
+        assert_eq!(engine.local_data_limit, 5 + WINDOW);
+    }
+
+    #[test]
+    fn reset_below_received_data_is_rejected() {
+        let mut engine = test_server();
+        engine.feed_stream(4, 0, b"abc", false).expect("stream");
+        assert!(
+            engine
+                .handle_frames(ONE_RTT, 0, &[0x04, 4, 0, 2], Instant::now())
+                .is_err()
+        );
+        let stream = engine.streams.get(&4).expect("stream");
+        assert!(!stream.reset);
+        assert_eq!(stream.recv_max, 3);
+    }
+
+    #[test]
+    fn reset_final_size_must_agree_with_fin_and_previous_reset() {
+        let mut engine = test_server();
+        engine.feed_stream(4, 0, b"abc", true).expect("fin");
+        assert!(
+            engine
+                .handle_frames(ONE_RTT, 0, &[0x04, 4, 0, 4], Instant::now())
+                .is_err()
+        );
+        let stream = engine.streams.get(&4).expect("stream");
+        assert!(!stream.reset);
+        assert_eq!(stream.recv_max, 3);
+        engine
+            .handle_frames(ONE_RTT, 0, &[0x04, 4, 0, 3], Instant::now())
+            .expect("reset");
+        assert!(
+            engine
+                .handle_frames(ONE_RTT, 0, &[0x04, 4, 0, 4], Instant::now())
+                .is_err()
+        );
+        assert_eq!(engine.local_received, 3);
+        assert_eq!(engine.local_consumed, 3);
+    }
+
+    #[test]
+    fn reset_above_flow_control_is_rejected() {
+        let mut engine = test_server();
+        engine.feed_stream(4, 0, b"abc", false).expect("stream");
+        engine.local_data_limit = engine.local_received;
+        assert!(
+            engine
+                .handle_frames(ONE_RTT, 0, &[0x04, 4, 0, 4], Instant::now())
+                .is_err()
+        );
+        let stream = engine.streams.get(&4).expect("stream");
+        assert!(!stream.reset);
+        assert_eq!(engine.local_received, 3);
+        engine.local_data_limit = 3 + WINDOW;
+        engine.streams.get_mut(&4).expect("stream").local_limit = 3;
+        assert!(
+            engine
+                .handle_frames(ONE_RTT, 0, &[0x04, 4, 0, 4], Instant::now())
+                .is_err()
+        );
+        assert_eq!(engine.local_received, 3);
+    }
+
+    #[test]
+    fn stream_dest_requires_both_ends() {
+        let mut engine = test_server();
+        engine.local_stream_dest = true;
+        engine.peer_stream_dest = true;
+        assert!(engine.peer_stream_dest());
+        engine.local_stream_dest = false;
+        assert!(!engine.peer_stream_dest());
+        engine.local_stream_dest = true;
+        engine.peer_stream_dest = false;
+        assert!(!engine.peer_stream_dest());
+    }
+
+    #[test]
+    fn reset_reports_sent_final_size() {
+        let mut engine = ready_server();
+        engine.feed_stream(4, 0, b"x", false).expect("stream");
+        assert_eq!(engine.write_stream(4, b"abc"), Ok(3));
+        let mut frames = Vec::new();
+        assert!(engine.append_stream(&mut frames, 1200));
+        engine.controls.clear();
+        engine.reset_stream(4);
+        assert!(matches!(
+            engine.controls.front(),
+            Some(Control::ResetStream(4, 0, 3))
+        ));
+        let mut encoded = Vec::new();
+        engine.append_controls(0, &mut encoded, 1200, false);
+        assert_eq!(&encoded[..4], &[0x04, 4, 0, 3]);
+    }
+
+    #[test]
+    fn stop_sending_resets_the_send_side() {
+        let mut engine = ready_server();
+        engine.feed_stream(4, 0, b"x", false).expect("stream");
+        assert_eq!(engine.write_stream(4, b"abc"), Ok(3));
+        let mut frames = Vec::new();
+        assert!(engine.append_stream(&mut frames, 1200));
+        engine.controls.clear();
+        engine
+            .handle_frames(ONE_RTT, 0, &[0x05, 4, 7], Instant::now())
+            .expect("stop");
+        assert!(matches!(
+            engine.controls.front(),
+            Some(Control::ResetStream(4, 7, 3))
+        ));
+        assert_eq!(engine.stream_send_buffered(4), 0);
+        assert!(engine.stream_write_done(4));
+        let mut encoded = Vec::new();
+        engine.append_controls(0, &mut encoded, 1200, false);
+        assert_eq!(&encoded[..4], &[0x04, 4, 7, 3]);
+    }
+
+    #[test]
+    fn stream_data_past_fin_is_rejected() {
+        let mut engine = test_server();
+        engine.feed_stream(4, 0, b"abc", true).expect("fin");
+        assert!(engine.feed_stream(4, 3, b"x", false).is_err());
+        let stream = engine.streams.get(&4).expect("stream");
+        assert_eq!(stream.recv_max, 3);
+        assert_eq!(stream.fin_at, Some(3));
+        assert_eq!(engine.local_received, 3);
+    }
+
+    #[test]
+    fn fin_below_highest_received_byte_is_rejected() {
+        let mut engine = test_server();
+        engine.feed_stream(4, 0, b"abc", false).expect("data");
+        assert!(engine.feed_stream(4, 2, &[], true).is_err());
+        let stream = engine.streams.get(&4).expect("stream");
+        assert_eq!(stream.recv_max, 3);
+        assert_eq!(stream.fin_at, None);
+    }
+
+    #[test]
+    fn flow_control_blocked_stream_does_not_starve_another() {
+        let mut engine = ready_server();
+        engine.feed_stream(4, 0, b"x", false).expect("stream 4");
+        engine.feed_stream(8, 0, b"x", false).expect("stream 8");
+        assert_eq!(engine.write_stream(4, b"blocked"), Ok(7));
+        assert_eq!(engine.write_stream(8, b"ready"), Ok(5));
+        engine.streams.get_mut(&4).expect("stream 4").send_limit = 0;
+        let mut frames = Vec::new();
+        assert!(engine.append_stream(&mut frames, 1200));
+        assert_eq!(engine.stream_send_buffered(4), 7);
+        assert_eq!(engine.stream_send_buffered(8), 0);
+    }
+
+    fn ready_server() -> Engine {
+        let mut engine = test_server();
+        let suite = rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256
+            .tls13()
+            .and_then(rustls::Tls13CipherSuite::quic_suite)
+            .unwrap_or_else(|| panic!("quic suite"));
+        engine.keys[ONE_RTT] = Some(suite.keys(&[2; 8], Side::Server, Version::V1));
+        engine.ready = true;
+        engine.peer_params = true;
+        engine.tls_idle = true;
+        engine
+    }
+
+    #[test]
+    fn reset_drops_inflight_stream_frames() {
+        let mut engine = ready_server();
+        let now = Instant::now();
+        engine.feed_stream(4, 0, b"x", false).expect("stream");
+        assert_eq!(engine.write_stream(4, b"abc"), Ok(3));
+        let out = engine.flush(now).expect("stream packet");
+        assert_eq!(out.len(), 1);
+        assert_eq!(engine.sent.len(), 1);
+        engine.reset_stream(4);
+        assert!(engine.sent.is_empty());
+        assert_eq!(engine.inflight, 0);
+        let out = engine
+            .flush(now + Duration::from_secs(1))
+            .expect("reset packet");
+        assert_eq!(out.len(), 1);
+        assert_eq!(engine.sent.len(), 1);
+        assert_eq!(engine.sent[0].frames.first(), Some(&0x04));
+    }
+
+    #[test]
+    fn reset_preserves_other_frames_in_same_packet() {
+        let mut engine = ready_server();
+        let now = Instant::now();
+        engine.feed_stream(4, 0, b"x", false).expect("stream");
+        assert_eq!(engine.write_stream(4, b"abc"), Ok(3));
+        engine
+            .controls
+            .push_back(Control::MaxStreams(MAX_STREAMS + 1));
+        let out = engine.flush(now).expect("mixed packet");
+        assert_eq!(out.len(), 1);
+        let control = engine.sent[0].frames[..3].to_vec();
+        assert_eq!(control[0], 0x12);
+        assert!(engine.sent[0].frames.len() > control.len());
+        engine.reset_stream(4);
+        assert_eq!(engine.sent.len(), 1);
+        assert_eq!(engine.sent[0].frames, control);
+    }
+
+    #[test]
+    fn stop_sending_drops_inflight_stream_frames() {
+        let mut engine = ready_server();
+        let now = Instant::now();
+        engine.feed_stream(4, 0, b"x", false).expect("stream");
+        assert_eq!(engine.write_stream(4, b"abc"), Ok(3));
+        let out = engine.flush(now).expect("stream packet");
+        assert_eq!(out.len(), 1);
+        engine
+            .handle_frames(ONE_RTT, 0, &[0x05, 4, 1], now)
+            .expect("stop sending");
+        assert!(engine.sent.is_empty());
+        let out = engine
+            .flush(now + Duration::from_secs(1))
+            .expect("reset packet");
+        assert_eq!(out.len(), 1);
+        assert_eq!(engine.sent[0].frames.first(), Some(&0x04));
+    }
+
+    #[test]
+    fn reset_drops_replayed_stream_frames() {
+        let mut engine = ready_server();
+        engine.feed_stream(4, 0, b"x", false).expect("stream");
+        engine.early_replay.push_back(Replay {
+            frames: vec![0x12, 0x41, 0x01, 0x0a, 4, 3, b'a', b'b', b'c'],
+            stream: Some((4, 3)),
+        });
+        engine.reset_stream(4);
+        assert_eq!(engine.early_replay.len(), 1);
+        let replay = engine.early_replay.front().expect("replay");
+        assert_eq!(replay.frames, vec![0x12, 0x41, 0x01]);
+        assert_eq!(replay.stream, None);
+    }
+
+    #[test]
+    fn poll_frames_do_not_exhaust_the_sent_cap() {
+        let mut engine = ready_server();
+        let now = Instant::now();
+        for _ in 0..=MAX_SENT {
+            engine.queue_poll();
+            let out = engine.flush(now).expect("poll");
+            assert_eq!(out.len(), 1);
+        }
+        assert!(engine.sent.is_empty());
+        assert_eq!(engine.inflight, 0);
+    }
+
+    #[test]
+    fn global_sent_cap_holds_reliable_frames_but_still_acks() {
+        let mut engine = ready_server();
+        let now = Instant::now();
+        engine.feed_stream(4, 0, b"x", false).expect("stream");
+        assert_eq!(engine.write_stream(4, b"payload"), Ok(7));
+        engine.close_write(4).expect("close");
+        engine
+            .controls
+            .push_back(Control::MaxStreams(MAX_STREAMS + 1));
+        engine.poll_pending = true;
+        engine.send_handshake_done = true;
+        engine.crypto_send[ONE_RTT].extend_from_slice(b"crypto");
+        engine.early_replay.push_back(Replay {
+            frames: vec![0x06, 0x00, 0x01, b'x'],
+            stream: None,
+        });
+        for pn in 0..MAX_SENT as u64 {
+            engine.sent.push(InFlight {
+                pn,
+                space: ONE_RTT,
+                path: 0,
+                sent_at: now,
+                size: 1200,
+                frames: vec![0x01],
+                stream: None,
+            });
+        }
+        engine.inflight = 1200 * MAX_SENT as u64;
+        let initial_crypto = engine.crypto_send[INITIAL].clone();
+        let out = engine.flush(now).expect("flush at cap");
+        assert!(out.is_empty());
+        assert_eq!(engine.sent.len(), MAX_SENT);
+        assert_eq!(engine.crypto_send[INITIAL], initial_crypto);
+        assert_eq!(engine.crypto_send[ONE_RTT].as_slice(), b"crypto");
+        assert_eq!(engine.controls.len(), 1);
+        assert_eq!(engine.early_replay.len(), 1);
+        assert!(engine.poll_pending);
+        assert!(engine.send_handshake_done);
+        assert_eq!(
+            engine.streams.get(&4).map(|stream| stream.send_offset),
+            Some(0)
+        );
+        assert_eq!(engine.stream_send_buffered(4), 7);
+
+        let path = engine.paths.get_mut(&0).expect("path");
+        path.ack_seen.push(1);
+        path.ack_pending = true;
+        let out = engine.flush(now).expect("ack at cap");
+        assert_eq!(out.len(), 1);
+        assert_eq!(engine.sent.len(), MAX_SENT);
+    }
 
     #[test]
     fn an_ack_that_spans_many_ranges_keeps_the_older_packets_pending() {

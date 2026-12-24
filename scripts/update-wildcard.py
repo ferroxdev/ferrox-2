@@ -26,6 +26,8 @@ OPTIONAL = (
     "clash-rs",
     "corduit",
     "shar-core",
+    "slipstream-rust",
+    "slipstream-anonvector",
 )
 
 HEADER = """\
