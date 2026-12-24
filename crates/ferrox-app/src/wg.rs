@@ -2385,6 +2385,7 @@ fn io(
     let mut incoming = Vec::new();
     let mut events = Vec::new();
     let mut sends = Vec::new();
+    crate::tailscale::relay_client::trace("io-start", "");
     loop {
         if stop
             .as_ref()
@@ -2927,6 +2928,10 @@ fn receive_datagram_owned(
         return Some(packet);
     };
     let kind = u32::from(first);
+    crate::tailscale::relay_client::trace(
+        "wg-in",
+        &format!("kind={kind} len={} source={source}", packet.len()),
+    );
     if kind == TYPE_INITIATION {
         if packet.len() != INITIATION_SIZE {
             return Some(packet);
@@ -3424,6 +3429,10 @@ fn deliver_data(
     to_stack: &SyncSender<Packet>,
     recycle: Option<&Sender<Vec<u8>>>,
 ) {
+    crate::tailscale::relay_client::trace(
+        "data-enter",
+        &format!("at={at} len={} peer={peer:?}", inner.len()),
+    );
     let Some(index) = peer else {
         recycle_slot(inner, at, recycle);
         return;

@@ -35,15 +35,27 @@ const MAX_DIRECT_ENDPOINTS: usize = 64;
 
 pub(crate) fn trace(what: &str, detail: &str) {
     use std::sync::OnceLock;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     static START: OnceLock<Instant> = OnceLock::new();
-    static DIRECT: AtomicUsize = AtomicUsize::new(0);
-    static OTHER: AtomicUsize = AtomicUsize::new(0);
-    let (at, limit) = if what == "direct-in" {
-        (DIRECT.fetch_add(1, Ordering::Relaxed), 12)
-    } else {
-        (OTHER.fetch_add(1, Ordering::Relaxed), 400)
+    static COUNTS: [AtomicUsize; 8] = [
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+    ];
+    let (counter, limit) = match what {
+        "direct-in" => (&COUNTS[0], 12),
+        "wg-in" => (&COUNTS[1], 40),
+        "data-enter" => (&COUNTS[2], 40),
+        "tcp-in" => (&COUNTS[3], 80),
+        "tcp-out" => (&COUNTS[4], 80),
+        _ => (&COUNTS[5], 120),
     };
+    let at = counter.fetch_add(1, Ordering::Relaxed);
     if at >= limit {
         return;
     }
