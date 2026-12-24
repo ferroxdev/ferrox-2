@@ -2208,9 +2208,13 @@ fn io(
         }
         let now = started.elapsed().as_millis() as u64;
         let mut pending = None;
+        let mut drained = 0;
         for _ in 0..TX_DRAIN {
             let packet = match from_tunnel.try_recv() {
-                Ok(packet) => packet,
+                Ok(packet) => {
+                    drained += 1;
+                    packet
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     if let Some(index) = pending {
@@ -2271,6 +2275,9 @@ fn io(
                 &mut sends,
                 Some(&recycle),
             );
+        }
+        if drained == TX_DRAIN && let Some(wake) = &wake {
+            wake.post();
         }
         for index in 0..peers.len() {
             peers[index].tunnel.poll(now, &mut events);
