@@ -33,6 +33,22 @@ const PING_TIMEOUT: Duration = Duration::from_secs(5);
 const STUN_REFRESH: Duration = Duration::from_secs(30);
 const MAX_DIRECT_ENDPOINTS: usize = 64;
 
+pub(crate) fn trace(what: &str, detail: &str) {
+    use std::sync::OnceLock;
+    use std::sync::atomic::AtomicUsize;
+    static START: OnceLock<Instant> = OnceLock::new();
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    let at = COUNT.fetch_add(1, Ordering::Relaxed);
+    if at >= 300 {
+        return;
+    }
+    let start = START.get_or_init(Instant::now);
+    eprintln!(
+        "tailcat trace {:>6}ms {what} {detail}",
+        start.elapsed().as_millis()
+    );
+}
+
 pub(crate) struct RelayProbes {
     pub(crate) local: Vec<SocketAddr>,
     pub(crate) stun: Vec<SocketAddr>,
@@ -1468,12 +1484,17 @@ impl Manager {
                 || target.endpoints.contains(&from)
         });
         if let Some(index) = found {
+            let len = packet.bytes().len();
+            trace("direct-in", &format!("from={from} len={len}"));
             self.install_direct(index, from, now);
             let endpoint = self.targets[index].endpoint;
             match packet.0 {
                 Cow::Borrowed(bytes) => self.send_downlink(endpoint, bytes.to_vec()),
                 Cow::Owned(bytes) => self.send_downlink(endpoint, bytes),
             }
+        } else {
+            let len = packet.bytes().len();
+            trace("direct-drop", &format!("from={from} len={len}"));
         }
         None
     }

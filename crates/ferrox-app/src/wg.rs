@@ -2454,6 +2454,7 @@ fn io(
                 }
                 pending = Some(index);
             }
+            trace_tcp("tcp-out", &packet[WG_HEADER_SIZE..]);
             peers[index]
                 .tunnel
                 .send_prefixed(now, packet, WG_HEADER_SIZE, &mut events);
@@ -2958,6 +2959,9 @@ fn receive_datagram_owned(
     let packet = peers[index]
         .tunnel
         .receive_owned(now, source, packet, incoming);
+    if packet.is_some() {
+        crate::tailscale::relay_client::trace("wg-unused", &format!("from={source}"));
+    }
     flush(
         incoming,
         transport,
@@ -3421,13 +3425,16 @@ fn deliver_data(
         return;
     };
     let Some(source) = wg_stack::inner_addresses(&inner[at..]).map(|(source, _)| source) else {
+        crate::tailscale::relay_client::trace("data-drop", "inner address");
         recycle_slot(inner, at, recycle);
         return;
     };
     if peers.peer_for(source) != Some(index) {
+        crate::tailscale::relay_client::trace("data-drop", "peer owner");
         recycle_slot(inner, at, recycle);
         return;
     }
+    trace_tcp("tcp-in", &inner[at..]);
     if let Some(routes) = routes
         && !wg_stack::ipv4_fragment(&inner[at..])
         && let Some(port) = ferrox_core::foxy::connectip::udp_from_packet(&inner[at..])
@@ -3461,11 +3468,38 @@ fn deliver_data(
         return;
     }
     // Non-blocking into the bounded stack queue: a full queue drops this datagram (UDP semantics, the peer retransmits) instead of parking the io thread that must keep draining `to_tunnel` — parking here while the client stack blocks sending the other way is the AB–BA wedge the bounded pair must not reintroduce.
-    let _ = to_stack.try_send(Packet {
-        peer: peers[index].config.public,
-        bytes: inner.into(),
-        at,
-    });
+    if to_stack
+        .try_send(Packet {
+            peer: peers[index].config.public,
+            bytes: inner.into(),
+            at,
+        })
+        .is_err()
+    {
+        crate::tailscale::relay_client::trace("stack-full", "");
+    }
+}
+
+fn trace_tcp(direction: &str, packet: &[u8]) {
+    let Some(&first) = packet.first() else {
+        return;
+    };
+    if first >> 4 != 4 {
+        return;
+    }
+    let ihl = usize::from(first & 0x0f) * 4;
+    if ihl < 20 || packet.len() < ihl + 20 || packet[ihl - 9] != 6 {
+        return;
+    }
+    let tcp = &packet[ihl..];
+    let flags = tcp[13];
+    let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
+    let ack = u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]);
+    let len = packet.len() - ihl - usize::from(tcp[12] >> 4) * 4;
+    crate::tailscale::relay_client::trace(
+        direction,
+        &format!("flags={flags:#04x} len={len} seq={seq} ack={ack}"),
+    );
 }
 
 /// Return a prefixed receive buffer after a copy, or drop a payload-only one.
