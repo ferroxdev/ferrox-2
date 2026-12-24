@@ -3495,7 +3495,7 @@ fn trace_tcp(direction: &str, packet: &[u8]) {
         return;
     }
     let ihl = usize::from(first & 0x0f) * 4;
-    if ihl < 20 || packet.len() < ihl + 20 || packet[ihl - 9] != 6 {
+    if ihl < 20 || packet.len() < ihl + 20 || packet[9] != 6 {
         return;
     }
     static IN: AtomicUsize = AtomicUsize::new(0);
