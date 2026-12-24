@@ -24,10 +24,10 @@ use quinn_proto_jls::rustls::{DigitallySignedStruct, Error as TlsError, Signatur
 use quinn_proto_jls::{
     ClientConfig, Connection as QuicConnection, ConnectionError, ConnectionHandle, DatagramEvent,
     Dir, Endpoint, EndpointConfig, Event, IdleTimeout, MtuDiscoveryConfig, ReadError,
-    ReadableError, RttEstimator, ServerConfig, StreamEvent, StreamId, TransportConfig, VarInt,
-    WriteError,
+    ReadableError, RttEstimator, ServerConfig, StreamEvent, StreamId, Transmit, TransportConfig,
+    VarInt, WriteError,
 };
-use ring::hmac;
+use ring::{digest, hmac};
 
 use crate::conn::Connection;
 use crate::json::Json;
@@ -39,7 +39,12 @@ const IO_WAIT: Duration = Duration::from_millis(20);
 const UDP_IDLE: Duration = Duration::from_secs(60);
 const FORWARD_IDLE: Duration = Duration::from_secs(120);
 const MAX_UDP_FRAME: usize = 65535;
-const MAX_STREAMS: u32 = 1000;
+const MAX_WINDOW_BASE: u64 = 4 * 12_500_000 * 100 / 1000;
+const MAX_STREAM_WINDOW: u64 = MAX_WINDOW_BASE;
+const MAX_SEND_WINDOW: u64 = MAX_WINDOW_BASE * 8;
+const MAX_DATAGRAM_WINDOW: u64 = MAX_WINDOW_BASE * 2;
+const DEFAULT_OUTBOUND_STREAMS: u32 = 500;
+const DEFAULT_INBOUND_STREAMS: u32 = 1000;
 
 type Shared = Arc<std::sync::atomic::AtomicBool>;
 
@@ -769,11 +774,15 @@ fn transport_config(
     initial_mtu: u16,
     min_mtu: u16,
     mtu_discovery: bool,
+    gso: bool,
+    blackhole_detection: bool,
+    blackhole_threshold: usize,
     keep_alive: Duration,
     stream_window: Option<u64>,
     conn_window: Option<u64>,
     send_window: Option<u64>,
     datagram: bool,
+    server: bool,
     max_datagram_frame_size: Option<u64>,
     max_idle: Option<Duration>,
     cwnd: u32,
@@ -785,8 +794,17 @@ fn transport_config(
     t.max_concurrent_uni_streams(VarInt::from_u32(max_uni));
     t.initial_mtu(initial_mtu);
     t.min_mtu(min_mtu);
-    t.enable_segmentation_offload(false);
-    t.mtu_discovery_config(mtu_discovery.then(MtuDiscoveryConfig::default));
+    t.enable_segmentation_offload(gso);
+    if mtu_discovery {
+        let mut mtu = MtuDiscoveryConfig::default();
+        mtu.interval(Duration::from_secs(90));
+        mtu.black_hole_cooldown(Duration::from_secs(120));
+        mtu.black_hole_threshold(blackhole_threshold);
+        mtu.blackhole_reset_mtu(blackhole_detection);
+        t.mtu_discovery_config(Some(mtu));
+    } else {
+        t.mtu_discovery_config(None);
+    }
     if !keep_alive.is_zero() {
         t.keep_alive_interval(Some(keep_alive));
     }
@@ -805,8 +823,7 @@ fn transport_config(
         t.max_idle_timeout(Some(timeout));
     }
     if datagram || over_stream {
-        t.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
-        t.datagram_send_buffer_size(4 * 1024 * 1024);
+        t.datagram_receive_buffer_size(Some(MAX_DATAGRAM_WINDOW as usize));
     } else {
         let _ = zero_rtt;
     }
@@ -814,7 +831,10 @@ fn transport_config(
         let capped = usize::try_from(size)
             .unwrap_or(usize::MAX)
             .min(u16::MAX as usize);
-        t.datagram_receive_buffer_size(Some(capped.max(4 * 1024 * 1024)));
+        t.datagram_receive_buffer_size(Some(capped.max(MAX_DATAGRAM_WINDOW as usize)));
+    }
+    if server {
+        t.datagram_send_buffer_size(MAX_DATAGRAM_WINDOW as usize);
     }
     if let Some(setup) = switch {
         match setup {
@@ -992,6 +1012,7 @@ struct ServerCtx {
     jls_rate_limit: u64,
     jls_proxy: Option<String>,
     max_datagram_frame_size: usize,
+    auth: Vec<[u8; 64]>,
 }
 
 struct ConnShared {
@@ -1143,6 +1164,81 @@ fn open_stream_on(shared: &Arc<ConnShared>, dir: Dir, deadline: Instant) -> Opti
     }
 }
 
+fn send_packet(sock: &UdpSocket, data: &[u8], tx: &Transmit) {
+    let Some(segment) = tx
+        .segment_size
+        .filter(|size| *size > 0 && *size < data.len())
+    else {
+        let _ = sock.send_to(data, tx.destination);
+        return;
+    };
+    #[cfg(target_os = "linux")]
+    if send_segmented(sock, data, segment, tx.destination) {
+        return;
+    }
+    for chunk in data.chunks(segment) {
+        let _ = sock.send_to(chunk, tx.destination);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn send_segmented(sock: &UdpSocket, data: &[u8], segment: usize, destination: SocketAddr) -> bool {
+    use std::os::fd::AsRawFd as _;
+    #[repr(C)]
+    struct Segment {
+        header: libc::cmsghdr,
+        size: u16,
+    }
+    let Ok(size) = u16::try_from(segment) else {
+        return false;
+    };
+    let (mut storage, name_len) = proxy::sockaddr_of(destination);
+    let mut part = libc::iovec {
+        iov_base: data.as_ptr().cast_mut().cast(),
+        iov_len: data.len(),
+    };
+    let mut control = Segment {
+        header: libc::cmsghdr {
+            cmsg_len: unsafe { libc::CMSG_LEN(2) } as usize,
+            cmsg_level: libc::SOL_UDP,
+            cmsg_type: libc::UDP_SEGMENT,
+        },
+        size,
+    };
+    let message = libc::msghdr {
+        msg_name: (&raw mut storage).cast(),
+        msg_namelen: name_len,
+        msg_iov: &raw mut part,
+        msg_iovlen: 1,
+        msg_control: (&raw mut control).cast(),
+        msg_controllen: unsafe { libc::CMSG_SPACE(2) } as usize,
+        msg_flags: 0,
+    };
+    let sent = unsafe { libc::sendmsg(sock.as_raw_fd(), &raw const message, libc::MSG_NOSIGNAL) };
+    sent == isize::try_from(data.len()).unwrap_or(isize::MAX)
+}
+
+fn normalize_transmit(out: &mut [u8], tx: &Transmit) {
+    if tx.size == 0 || tx.size > out.len() {
+        return;
+    }
+    if let Some(segment) = tx.segment_size.filter(|size| *size > 0 && *size < tx.size) {
+        for chunk in out[..tx.size].chunks_mut(segment) {
+            shadowquic_crypto::normalize_outgoing(chunk);
+        }
+    } else {
+        shadowquic_crypto::normalize_outgoing(&mut out[..tx.size]);
+    }
+}
+
+fn send_transmit(sock: &UdpSocket, out: &mut [u8], tx: &Transmit) {
+    if tx.size == 0 || tx.size > out.len() {
+        return;
+    }
+    normalize_transmit(out, tx);
+    send_packet(sock, &out[..tx.size], tx);
+}
+
 fn flush_locked(shared: &ConnShared, ep: &mut Endpoint, conn: &mut QuicConnection) {
     let now = Instant::now();
     let mut delivered = false;
@@ -1172,9 +1268,7 @@ fn flush_locked(shared: &ConnShared, ep: &mut Endpoint, conn: &mut QuicConnectio
         let Some(tx) = conn.poll_transmit(now, 1, &mut out) else {
             break;
         };
-        let size = tx.size;
-        shadowquic_crypto::normalize_outgoing(&mut out[..size]);
-        let _ = shared.sock.send_to(&out[..size], tx.destination);
+        send_transmit(&shared.sock, &mut out, &tx);
     }
     shared.cv.notify_all();
     if delivered {
@@ -1281,15 +1375,19 @@ impl Lane {
             cfg.brutal.as_ref(),
             cfg.over_stream,
             cfg.max_streams,
-            cfg.max_streams,
+            cfg.max_uni_streams,
             cfg.initial_mtu,
             cfg.min_mtu,
             cfg.mtu_discovery,
+            cfg.gso,
+            cfg.blackhole_detection,
+            cfg.blackhole_threshold,
             cfg.keep_alive,
             cfg.stream_window,
             cfg.conn_window,
             cfg.send_window,
             true,
+            false,
             Some(cfg.max_datagram_frame_size),
             None,
             cfg.cwnd,
@@ -1443,9 +1541,7 @@ fn feed_event(
             shared.with_conn(|conn| conn.handle_event(ev));
         }
         DatagramEvent::Response(tx) => {
-            if tx.size > 0 && tx.size <= out.len() {
-                let _ = shared.sock.send_to(&out[..tx.size], tx.destination);
-            }
+            send_transmit(&shared.sock, out, &tx);
         }
         _ => {
             let _ = server;
@@ -1538,6 +1634,16 @@ fn spawn_server_bidi(shared: Arc<ConnShared>, id: StreamId, ctx: Arc<ServerCtx>)
         .spawn(move || handle_server_bidi(&shared, id, &ctx));
 }
 
+fn sunny_auth_hash(username: &str, password: &str) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    let input = format!("{username}:{password}");
+    let digest = digest::digest(&digest::SHA256, input.as_bytes());
+    let bytes = digest.as_ref();
+    let len = bytes.len().min(out.len());
+    out[..len].copy_from_slice(&bytes[..len]);
+    out
+}
+
 fn handle_server_bidi(shared: &Arc<ConnShared>, id: StreamId, ctx: &Arc<ServerCtx>) {
     let stream = Arc::new(ShadowStream::new(Arc::clone(shared), id));
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -1555,6 +1661,24 @@ fn handle_server_bidi(shared: &Arc<ConnShared>, id: StreamId, ctx: &Arc<ServerCt
             };
             let _ = addr;
             serve_server_udp(shared, &stream, tag[0] == wire::REQ_ASSOCIATE_STREAM, ctx);
+        }
+        wire::REQ_AUTHENTICATE => {
+            let mut credential = [0u8; 64];
+            if read_exact_shadow(&stream, &mut credential, deadline).is_err() {
+                stream.reset(VarInt::from_u32(1));
+                return;
+            }
+            if ctx
+                .auth
+                .iter()
+                .any(|hash| crate::proxy::constant_time_eq(hash, &credential))
+            {
+                stream.finish();
+            } else {
+                shared.with_conn(|conn| {
+                    conn.close(Instant::now(), VarInt::from_u32(263), Bytes::new());
+                });
+            }
         }
         wire::REQ_EXTENSION => handle_extension(shared, &stream, ctx, deadline),
         _ => {
@@ -2456,6 +2580,10 @@ pub(crate) struct ShadowOut {
     conn_window: Option<u64>,
     send_window: Option<u64>,
     max_streams: u32,
+    max_uni_streams: u32,
+    gso: bool,
+    blackhole_detection: bool,
+    blackhole_threshold: usize,
     lane: Mutex<Option<Arc<Lane>>>,
 }
 
@@ -2949,7 +3077,7 @@ pub(crate) fn outbound(root: &Json) -> Result<Option<ShadowOut>, String> {
     ])
     .and_then(Json::as_i64)
     .filter(|v| *v > 0)
-    .map(|v| v as u64);
+    .map_or(Some(MAX_STREAM_WINDOW), |v| Some(v as u64));
     let conn_window = field(&[
         "receive_window",
         "receive-window",
@@ -2967,12 +3095,45 @@ pub(crate) fn outbound(root: &Json) -> Result<Option<ShadowOut>, String> {
         .map(|v| v as u64);
     let max_streams = field(&[
         "max_concurrent_bidi_streams",
+        "maxConcurrentBidiStreams",
+        "max-concurrent-bidi-streams",
         "max_open_streams",
         "max-open-streams",
     ])
     .and_then(Json::as_u32)
     .filter(|v| *v > 0)
-    .unwrap_or(1024);
+    .unwrap_or(DEFAULT_OUTBOUND_STREAMS);
+    let max_uni_streams = field(&[
+        "max_concurrent_uni_streams",
+        "maxConcurrentUniStreams",
+        "max-concurrent-uni-streams",
+    ])
+    .and_then(Json::as_u32)
+    .filter(|v| *v > 0)
+    .unwrap_or(max_streams);
+    let gso = field(&["gso"])
+        .and_then(Json::as_bool)
+        .or_else(|| {
+            field(&["disable_gso", "disableGso", "disable-gso"])
+                .and_then(Json::as_bool)
+                .map(|disabled| !disabled)
+        })
+        .unwrap_or(true);
+    let blackhole_detection = field(&[
+        "blackhole_detection",
+        "blackholeDetection",
+        "blackhole-detection",
+    ])
+    .and_then(Json::as_bool)
+    .unwrap_or(false);
+    let blackhole_threshold = field(&[
+        "blackhole_threshold",
+        "blackholeThreshold",
+        "blackhole-threshold",
+    ])
+    .and_then(Json::as_i64)
+    .and_then(|v| usize::try_from(v).ok())
+    .unwrap_or(15);
     Ok(Some(ShadowOut {
         address: address.to_owned(),
         port,
@@ -2998,6 +3159,10 @@ pub(crate) fn outbound(root: &Json) -> Result<Option<ShadowOut>, String> {
         conn_window,
         send_window,
         max_streams,
+        max_uni_streams,
+        gso,
+        blackhole_detection,
+        blackhole_threshold,
         lane: Mutex::new(None),
     }))
 }
@@ -3180,11 +3345,44 @@ pub(crate) fn serve_inbound(
     let max_streams = field(&[
         "max_concurrent_bidi_streams",
         "maxConcurrentBidiStreams",
+        "max-concurrent-bidi-streams",
         "max_open_streams",
         "max-open-streams",
     ])
     .and_then(Json::as_u32)
-    .unwrap_or(MAX_STREAMS);
+    .filter(|v| *v > 0)
+    .unwrap_or(DEFAULT_INBOUND_STREAMS);
+    let max_uni_streams = field(&[
+        "max_concurrent_uni_streams",
+        "maxConcurrentUniStreams",
+        "max-concurrent-uni-streams",
+    ])
+    .and_then(Json::as_u32)
+    .filter(|v| *v > 0)
+    .unwrap_or(max_streams);
+    let gso = field(&["gso"])
+        .and_then(Json::as_bool)
+        .or_else(|| {
+            field(&["disable_gso", "disableGso", "disable-gso"])
+                .and_then(Json::as_bool)
+                .map(|disabled| !disabled)
+        })
+        .unwrap_or(true);
+    let blackhole_detection = field(&[
+        "blackhole_detection",
+        "blackholeDetection",
+        "blackhole-detection",
+    ])
+    .and_then(Json::as_bool)
+    .unwrap_or(false);
+    let blackhole_threshold = field(&[
+        "blackhole_threshold",
+        "blackholeThreshold",
+        "blackhole-threshold",
+    ])
+    .and_then(Json::as_i64)
+    .and_then(|v| usize::try_from(v).ok())
+    .unwrap_or(15);
     let keep_alive = field(&[
         "keep_alive_interval",
         "keepAliveInterval",
@@ -3203,7 +3401,7 @@ pub(crate) fn serve_inbound(
     ])
     .and_then(Json::as_i64)
     .filter(|v| *v > 0)
-    .map(|v| v as u64);
+    .map_or(Some(MAX_STREAM_WINDOW), |v| Some(v as u64));
     let conn_window = field(&[
         "receive_window",
         "receive-window",
@@ -3218,7 +3416,7 @@ pub(crate) fn serve_inbound(
     let send_window = field(&["send_window", "send-window", "sendWindow"])
         .and_then(Json::as_i64)
         .filter(|v| *v > 0)
-        .map(|v| v as u64);
+        .map_or(Some(MAX_SEND_WINDOW), |v| Some(v as u64));
     let switch = Arc::new(ServerSwitchFactory::new(
         controller_mode(&cc, false),
         brutal.as_ref().map_or(0, |params| params.bandwidth),
@@ -3232,14 +3430,18 @@ pub(crate) fn serve_inbound(
         brutal.as_ref(),
         false,
         max_streams,
-        max_streams,
+        max_uni_streams,
         initial_mtu,
         min_mtu,
         mtu_discovery,
+        gso,
+        blackhole_detection,
+        blackhole_threshold,
         keep_alive,
         stream_window,
         conn_window,
         send_window,
+        true,
         true,
         Some(max_datagram_frame_size),
         Some(max_idle),
@@ -3282,6 +3484,10 @@ pub(crate) fn serve_inbound(
     let sock = Arc::new(sock);
     let endpoint = Arc::new(Mutex::new(endpoint));
     let signal = stop.as_ref().map(|s| s.shared());
+    let auth = users
+        .iter()
+        .map(|(username, password)| sunny_auth_hash(username, password))
+        .collect();
     let ctx = Arc::new(ServerCtx {
         freedom,
         plan,
@@ -3293,6 +3499,7 @@ pub(crate) fn serve_inbound(
         jls_rate_limit: jls_rate_limit.unwrap_or(u64::MAX),
         jls_proxy,
         max_datagram_frame_size: usize::try_from(max_datagram_frame_size).unwrap_or(usize::MAX),
+        auth,
     });
     let spawned = thread::Builder::new()
         .name("ferrox-shadowquic-in".to_owned())
@@ -3324,8 +3531,14 @@ impl Forward {
         lock(&self.up_rate).allow(bytes)
     }
 
-    fn send_upstream(&self, data: &[u8]) {
-        let _ = self.socket.send(data);
+    fn send_upstream(&self, data: &[u8], segment: Option<usize>) {
+        if let Some(segment) = segment.filter(|size| *size > 0 && *size < data.len()) {
+            for chunk in data.chunks(segment) {
+                let _ = self.socket.send(chunk);
+            }
+        } else {
+            let _ = self.socket.send(data);
+        }
     }
 
     fn stop(&self) {
@@ -3365,7 +3578,7 @@ fn run_server(
                 if let Some(forward) = forwards.get(&from) {
                     forward.last.store(now_secs(), Ordering::Relaxed);
                     if forward.allow_up(n) {
-                        forward.send_upstream(&buf[..n]);
+                        forward.send_upstream(&buf[..n], None);
                     }
                     continue;
                 }
@@ -3435,11 +3648,12 @@ fn run_server(
                                             for tx in &error.response {
                                                 let end =
                                                     pos.saturating_add(tx.size).min(out.len());
-                                                if tx.size > 0 && pos <= end {
-                                                    shadowquic_crypto::normalize_outgoing(
-                                                        &mut out[pos..end],
+                                                if pos < end {
+                                                    normalize_transmit(&mut out[pos..end], tx);
+                                                    forward.send_upstream(
+                                                        &out[pos..end],
+                                                        tx.segment_size,
                                                     );
-                                                    forward.send_upstream(&out[pos..end]);
                                                 }
                                                 pos = end;
                                             }
@@ -3455,9 +3669,8 @@ fn run_server(
                                 let mut pos = 0usize;
                                 for tx in &error.response {
                                     let end = pos.saturating_add(tx.size).min(out.len());
-                                    if tx.size > 0 && pos <= end {
-                                        shadowquic_crypto::normalize_outgoing(&mut out[pos..end]);
-                                        let _ = sock.send_to(&out[pos..end], tx.destination);
+                                    if pos < end {
+                                        send_transmit(sock, &mut out[pos..end], tx);
                                     }
                                     pos = end;
                                 }
@@ -3465,10 +3678,7 @@ fn run_server(
                         }
                     }
                     Some(DatagramEvent::Response(tx)) => {
-                        if tx.size > 0 && tx.size <= out.len() {
-                            shadowquic_crypto::normalize_outgoing(&mut out[..tx.size]);
-                            let _ = sock.send_to(&out[..tx.size], tx.destination);
-                        }
+                        send_transmit(sock, &mut out, &tx);
                     }
                     Some(DatagramEvent::JlsUpstreamMigrate(tx)) => {
                         if let Some(upstream) = jls_upstream
@@ -3483,9 +3693,11 @@ fn run_server(
                             )
                         {
                             let end = tx.size.min(out.len());
-                            shadowquic_crypto::normalize_outgoing(&mut out[..end]);
-                            forward.send_upstream(&out[..end]);
-                            install_forward(&mut forwards, tx.destination, forward);
+                            if end > 0 {
+                                normalize_transmit(&mut out[..end], &tx);
+                                forward.send_upstream(&out[..end], tx.segment_size);
+                                install_forward(&mut forwards, tx.destination, forward);
+                            }
                         }
                     }
                     None => {}
@@ -3627,11 +3839,15 @@ mod tests {
             1300,
             1290,
             true,
+            true,
+            false,
+            15,
             Duration::ZERO,
             None,
             None,
             None,
             true,
+            false,
             Some(1400),
             None,
             32,
@@ -3756,7 +3972,67 @@ mod tests {
             .expect("a shadowquic outbound");
         assert_eq!(plain.cwnd, 32);
         assert_eq!(plain.max_datagram_frame_size, 1400);
-        assert_eq!(plain.max_streams, 1024);
+        assert_eq!(plain.max_streams, 500);
+        assert_eq!(plain.max_uni_streams, 500);
+        assert!(plain.gso);
+        assert!(!plain.blackhole_detection);
+        assert_eq!(plain.blackhole_threshold, 15);
+        assert_eq!(plain.stream_window, Some(MAX_STREAM_WINDOW));
+        assert_eq!(plain.send_window, None);
+    }
+
+    #[test]
+    fn shadowquic_outbound_reads_transport_extensions() {
+        let root = crate::json::parse(
+            r#"{"outbounds":[{"protocol":"shadowquic","server":"edge.test","port":443,"username":"u","password":"p","gso":false,"blackhole-detection":true,"blackhole-threshold":7,"max-concurrent-bidi-streams":11,"max-concurrent-uni-streams":13,"send-window":9000}]}"#,
+        )
+        .expect("parses");
+        let out = outbound(&root)
+            .expect("the outbound is read")
+            .expect("a shadowquic outbound");
+        assert!(!out.gso);
+        assert!(out.blackhole_detection);
+        assert_eq!(out.blackhole_threshold, 7);
+        assert_eq!(out.max_streams, 11);
+        assert_eq!(out.max_uni_streams, 13);
+        assert_eq!(out.send_window, Some(9000));
+    }
+
+    #[test]
+    fn segmented_transmit_sends_each_segment() {
+        let receiver = UdpSocket::bind(("127.0.0.1", 0)).expect("binds receiver");
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("sets timeout");
+        let sender = UdpSocket::bind(("127.0.0.1", 0)).expect("binds sender");
+        let mut payload = [0x40u8; 24];
+        let tx = Transmit {
+            destination: receiver.local_addr().expect("receiver address"),
+            ecn: None,
+            size: payload.len(),
+            segment_size: Some(8),
+            src_ip: None,
+        };
+        send_transmit(&sender, &mut payload, &tx);
+        let mut got = [0u8; 64];
+        for expected in [&payload[0..8], &payload[8..16], &payload[16..24]] {
+            let (n, _) = receiver.recv_from(&mut got).expect("receives segment");
+            assert_eq!(&got[..n], expected);
+        }
+    }
+
+    #[test]
+    fn sunny_auth_hash_is_sha256_padded_to_credential() {
+        let hash = sunny_auth_hash("u", "p");
+        assert_eq!(
+            &hash[..32],
+            &[
+                0xfd, 0x8f, 0x31, 0x44, 0x19, 0xe0, 0xa5, 0x7e, 0x5d, 0xb9, 0x89, 0xf5, 0xe6, 0xe5,
+                0x2a, 0x21, 0x16, 0x88, 0x68, 0x2b, 0xe2, 0xcb, 0x94, 0xc4, 0xc1, 0x29, 0x38, 0xd7,
+                0xd8, 0x42, 0xc2, 0xe0,
+            ]
+        );
+        assert_eq!(&hash[32..], &[0u8; 32]);
     }
 
     #[test]
