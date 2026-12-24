@@ -2246,11 +2246,7 @@ impl ClientStack {
             } else {
                 mtu
             };
-            self.fragment = if capped {
-                self.fragment.min(mtu)
-            } else {
-                mtu
-            };
+            self.fragment = if capped { self.fragment.min(mtu) } else { mtu };
         }
         if self.addresses != config.addresses {
             self.addresses.clone_from(&config.addresses);
@@ -3963,14 +3959,7 @@ pub(crate) fn resolve_over_tunnel_within(
         return crate::proxy::resolve_endpoint(host, port);
     }
     resolve_name_over_tunnel(
-        config,
-        to_tunnel,
-        routes,
-        servers,
-        host,
-        port,
-        timeout,
-        None,
+        config, to_tunnel, routes, servers, host, port, timeout, None,
     )
 }
 
@@ -3993,14 +3982,7 @@ pub(crate) fn resolve_over_tunnel_search(
     let label = host.strip_suffix('.').unwrap_or(host);
     if search_domains.is_empty() || label.is_empty() || label.contains('.') {
         return resolve_name_over_tunnel(
-            config,
-            to_tunnel,
-            routes,
-            servers,
-            host,
-            port,
-            timeout,
-            None,
+            config, to_tunnel, routes, servers, host, port, timeout, None,
         );
     }
     let deadline = StdInstant::now() + timeout.min(DNS_TIMEOUT);
@@ -4075,8 +4057,7 @@ fn resolve_name_over_tunnel(
                 Some(deadline) => deadline.checked_duration_since(StdInstant::now())?,
                 None => timeout,
             };
-            if let Some(ip) =
-                query_tunnel(to_tunnel, routes, source, *server, &name, qtype, left)
+            if let Some(ip) = query_tunnel(to_tunnel, routes, source, *server, &name, qtype, left)
                 && family == ip.is_ipv4()
             {
                 return Some(SocketAddr::new(ip, port));
