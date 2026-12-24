@@ -2086,7 +2086,10 @@ fn server_turn(
         return false;
     }
     #[cfg(not(unix))]
-    let _ = wake;
+    if let Some(wake) = wake {
+        let _ = wake.wait(tick);
+        return false;
+    }
     match packets.recv_timeout(tick) {
         Ok(packet) => stack.receive(packet),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -2316,7 +2319,9 @@ impl ClientStack {
             let Some(local_port) = self.free_port() else {
                 break;
             };
-            let recv_buffer = self.windows.map_or(self.recv_buffer, |windows| windows.recv);
+            let recv_buffer = self
+                .windows
+                .map_or(self.recv_buffer, |windows| windows.recv);
             let mut socket = TcpSocket::new(
                 SocketBuffer::new(vec![0u8; recv_buffer]),
                 SocketBuffer::new(vec![0u8; self.send_buffer]),
