@@ -40,6 +40,21 @@ export struct ProfileForm {
     auth-direction: string,
     auth-group: string,
     cookie: string,
+    mtu: int,
+    source-port: int,
+    mppe: bool,
+    insecure: bool,
+    disable-sni: bool,
+    client-cert: string,
+    client-key: string,
+    cert-pins: string,
+    spki-pins: string,
+    alpn: string,
+    multipath: bool,
+    zero-rtt: bool,
+    per-stream: bool,
+    batch: bool,
+    tcp-batch: bool,
     enabled: bool,
 }
 
@@ -661,6 +676,21 @@ export component AppWindow inherits Window {
     in-out property <string> edit-auth-direction: "";
     in-out property <string> edit-auth-group: "";
     in-out property <string> edit-cookie: "";
+    in-out property <int> edit-mtu: 0;
+    in-out property <int> edit-source-port: 0;
+    in-out property <bool> edit-mppe: false;
+    in-out property <bool> edit-insecure: false;
+    in-out property <bool> edit-disable-sni: false;
+    in-out property <string> edit-client-cert: "";
+    in-out property <string> edit-client-key: "";
+    in-out property <string> edit-cert-pins: "";
+    in-out property <string> edit-spki-pins: "";
+    in-out property <string> edit-alpn: "";
+    in-out property <bool> edit-multipath: true;
+    in-out property <bool> edit-zero-rtt: true;
+    in-out property <bool> edit-per-stream: true;
+    in-out property <bool> edit-batch: false;
+    in-out property <bool> edit-tcp-batch: false;
     in-out property <bool> edit-enabled: true;
 
     pure function default_port(protocol: int) -> int {
@@ -670,6 +700,7 @@ export component AppWindow inherits Window {
         if (protocol == 14) { return 1080; }
         if (protocol == 15) { return 8080; }
         if (protocol == 16) { return 1194; }
+        if (protocol == 19) { return 53; }
         return 443;
     }
     in-out property <bool> connected: false;
@@ -2339,7 +2370,7 @@ export component AppWindow inherits Window {
                     ComboBox {
                         vertical-stretch: 0;
                         width: 100%;
-                        model: ["VLESS", "VMess", "Trojan", "Shadowsocks", "Shadowsocks 2022", "Hysteria", "Hysteria2", "TUIC", "AnyTLS", "ShadowTLS", "Snell", "Naive", "WireGuard", "SSH", "SOCKS", "HTTP", "OpenVPN", "OpenConnect"];
+                        model: ["VLESS", "VMess", "Trojan", "Shadowsocks", "Shadowsocks 2022", "Hysteria", "Hysteria2", "TUIC", "AnyTLS", "ShadowTLS", "Snell", "Naive", "WireGuard", "SSH", "SOCKS", "HTTP", "OpenVPN", "OpenConnect", "SSTP", "SlipStream"];
                         current-index <=> root.edit-protocol;
                         selected(value) => {
                             if (root.edit-prev-protocol >= 0 && root.edit-port == root.default_port(root.edit-prev-protocol)) {
@@ -2366,9 +2397,12 @@ export component AppWindow inherits Window {
                             Toggle { text: "Enabled"; checked <=> root.edit-enabled; }
                         }
                     }
-                    FieldLabel { text: "CREDENTIAL (UUID / PASSWORD / METHOD:PASSWORD / PSK)"; }
-                    LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-userinfo; placeholder-text: "uuid, password, method:password or PSK"; input-type: password; }
-                    HorizontalLayout {
+                    if (root.edit-protocol != 19) : VerticalLayout {
+                        spacing: 8px;
+                        FieldLabel { text: "CREDENTIAL (UUID / PASSWORD / METHOD:PASSWORD / PSK)"; }
+                        LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-userinfo; placeholder-text: "uuid, password, method:password or PSK"; input-type: password; }
+                    }
+                    if (root.edit-protocol != 18 && root.edit-protocol != 19) : HorizontalLayout {
                         spacing: 12px;
                         VerticalLayout {
                             horizontal-stretch: 1;
@@ -2381,7 +2415,7 @@ export component AppWindow inherits Window {
                             LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-transport; placeholder-text: "ws, grpc, http, h2, kcp, quic"; }
                         }
                     }
-                    HorizontalLayout {
+                    if (root.edit-protocol != 18 && root.edit-protocol != 19) : HorizontalLayout {
                         spacing: 12px;
                         VerticalLayout {
                             horizontal-stretch: 1;
@@ -2461,6 +2495,113 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
+                    if (root.edit-protocol == 18) : VerticalLayout {
+                        spacing: 8px;
+                        HorizontalLayout {
+                            spacing: 12px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                FieldLabel { text: "SERVER NAME (SNI)"; }
+                                LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-sni; placeholder-text: "vpn.example.com"; }
+                            }
+                            VerticalLayout {
+                                FieldLabel { text: "MTU"; }
+                                SpinBox { value <=> root.edit-mtu; minimum: 0; maximum: 65535; }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                FieldLabel { text: "AUTH METHODS"; }
+                                LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-transport; placeholder-text: "pap,chap,mschapv2,eap"; }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                FieldLabel { text: "IDENTITY"; }
+                                LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-path; }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            Toggle { text: "MPPE"; checked <=> root.edit-mppe; }
+                            Toggle { text: "Allow insecure TLS"; checked <=> root.edit-insecure; }
+                            Toggle { text: "Disable SNI"; checked <=> root.edit-disable-sni; }
+                        }
+                        FieldLabel { text: "CA CERTIFICATE (PEM OR PATH)"; }
+                        TextEdit { height: 72px; vertical-stretch: 0; text <=> root.edit-ca-cert; }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                FieldLabel { text: "CLIENT CERTIFICATE (EAP-TLS)"; }
+                                TextEdit { height: 56px; vertical-stretch: 0; text <=> root.edit-client-cert; }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                FieldLabel { text: "CLIENT KEY"; }
+                                TextEdit { height: 56px; vertical-stretch: 0; text <=> root.edit-client-key; }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                FieldLabel { text: "CERT SHA-256 PINS"; }
+                                LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-cert-pins; }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                FieldLabel { text: "SPKI SHA-256 PINS"; }
+                                LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-spki-pins; }
+                            }
+                        }
+                        FieldLabel { text: "ALPN"; }
+                        LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-alpn; placeholder-text: "http/1.1"; }
+                    }
+                    if (root.edit-protocol == 19) : VerticalLayout {
+                        spacing: 8px;
+                        FieldLabel { text: "RESOLVERS (HOST[:PORT], COMMA-SEPARATED)"; }
+                        LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-transport; placeholder-text: "ns1.example.com, 203.0.113.1:53"; }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                FieldLabel { text: "ENCODING"; }
+                                LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-path; placeholder-text: "base32, base64ci, cobs255"; }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                FieldLabel { text: "CONGESTION"; }
+                                LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-security; placeholder-text: "dcubic, bbr"; }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                FieldLabel { text: "SERVER NAME (SNI)"; }
+                                LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-sni; placeholder-text: "dns.example.com"; }
+                            }
+                            VerticalLayout {
+                                FieldLabel { text: "SOURCE PORT"; }
+                                SpinBox { value <=> root.edit-source-port; minimum: 0; maximum: 65535; }
+                            }
+                        }
+                        FieldLabel { text: "CA CERTIFICATE (PEM OR PATH)"; }
+                        TextEdit { height: 72px; vertical-stretch: 0; text <=> root.edit-ca-cert; }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            Toggle { text: "Multipath"; checked <=> root.edit-multipath; }
+                            Toggle { text: "0-RTT"; checked <=> root.edit-zero-rtt; }
+                            Toggle { text: "Per-stream destinations"; checked <=> root.edit-per-stream; }
+                        }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            Toggle { text: "Batch responses"; checked <=> root.edit-batch; }
+                            Toggle { text: "Adaptive TCP batch"; checked <=> root.edit-tcp-batch; }
+                        }
+                    }
                     Rectangle { vertical-stretch: 1; background: transparent; }
                     HorizontalLayout {
                         spacing: 8px;
@@ -2492,6 +2633,21 @@ export component AppWindow inherits Window {
                                     auth-direction: root.edit-auth-direction,
                                     auth-group: root.edit-auth-group,
                                     cookie: root.edit-cookie,
+                                    mtu: root.edit-mtu,
+                                    source-port: root.edit-source-port,
+                                    mppe: root.edit-mppe,
+                                    insecure: root.edit-insecure,
+                                    disable-sni: root.edit-disable-sni,
+                                    client-cert: root.edit-client-cert,
+                                    client-key: root.edit-client-key,
+                                    cert-pins: root.edit-cert-pins,
+                                    spki-pins: root.edit-spki-pins,
+                                    alpn: root.edit-alpn,
+                                    multipath: root.edit-multipath,
+                                    zero-rtt: root.edit-zero-rtt,
+                                    per-stream: root.edit-per-stream,
+                                    batch: root.edit-batch,
+                                    tcp-batch: root.edit-tcp-batch,
                                     enabled: root.edit-enabled,
                                 })) {
                                     root.show-profile = false;

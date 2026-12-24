@@ -34,6 +34,10 @@ enum class Protocol {
     @SerialName("ssh") SSH,
     @SerialName("socks") SOCKS,
     @SerialName("http") HTTP,
+    @SerialName("openvpn") OPENVPN,
+    @SerialName("openconnect") OPENCONNECT,
+    @SerialName("sstp") SSTP,
+    @SerialName("slipstream") SLIPSTREAM,
     @SerialName("unknown") UNKNOWN;
 
     val label: String
@@ -54,6 +58,10 @@ enum class Protocol {
             SSH -> "SSH"
             SOCKS -> "SOCKS"
             HTTP -> "HTTP"
+            OPENVPN -> "OpenVPN"
+            OPENCONNECT -> "OpenConnect"
+            SSTP -> "SSTP"
+            SLIPSTREAM -> "SlipStream"
             UNKNOWN -> "Custom"
         }
 

@@ -121,6 +121,7 @@ fn protocols_for(label: &str) -> &'static [&'static str] {
             "tuic",
         ],
         "shar-core" => &["vless", "trojan", "shadowsocks", "shadowsocks2022"],
+        "slipstream-rust" | "slipstream-anonvector" => &["slipstream"],
         _ => &[],
     }
 }

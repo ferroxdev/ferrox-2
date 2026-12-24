@@ -28,6 +28,8 @@ fun defaultSharePort(protocol: Protocol): Int = when (protocol) {
     Protocol.SSH -> 22
     Protocol.SOCKS -> 1080
     Protocol.HTTP -> 8080
+    Protocol.OPENVPN -> 1194
+    Protocol.SLIPSTREAM -> 53
     else -> 443
 }
 
@@ -48,6 +50,10 @@ private fun schemeOf(protocol: Protocol): String? = when (protocol) {
     Protocol.SSH -> "ssh"
     Protocol.SOCKS -> "socks"
     Protocol.HTTP -> "http"
+    Protocol.OPENVPN,
+    Protocol.OPENCONNECT,
+    Protocol.SSTP,
+    Protocol.SLIPSTREAM,
     Protocol.UNKNOWN -> null
 }
 

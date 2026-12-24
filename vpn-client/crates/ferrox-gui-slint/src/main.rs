@@ -531,6 +531,27 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
                 })
                 .into(),
         );
+        ui.set_edit_ca_cert(String::new().into());
+        ui.set_edit_auth_key(String::new().into());
+        ui.set_edit_auth_key_path(String::new().into());
+        ui.set_edit_auth_direction(String::new().into());
+        ui.set_edit_auth_group(String::new().into());
+        ui.set_edit_cookie(String::new().into());
+        ui.set_edit_mtu(0);
+        ui.set_edit_source_port(0);
+        ui.set_edit_mppe(false);
+        ui.set_edit_insecure(false);
+        ui.set_edit_disable_sni(false);
+        ui.set_edit_client_cert(String::new().into());
+        ui.set_edit_client_key(String::new().into());
+        ui.set_edit_cert_pins(String::new().into());
+        ui.set_edit_spki_pins(String::new().into());
+        ui.set_edit_alpn(String::new().into());
+        ui.set_edit_multipath(true);
+        ui.set_edit_zero_rtt(true);
+        ui.set_edit_per_stream(true);
+        ui.set_edit_batch(false);
+        ui.set_edit_tcp_batch(false);
         if protocol == Protocol::OpenVpn
             && let Some(form) = profile
                 .raw
@@ -561,6 +582,49 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
             ui.set_edit_auth_group(form.auth_group.into());
             ui.set_edit_cookie(form.cookie.into());
         }
+        if protocol == Protocol::Sstp
+            && let Some(form) = profile
+                .raw
+                .as_deref()
+                .and_then(ferrox_client::config::sstp_form_from_raw)
+        {
+            ui.set_edit_userinfo(
+                ferrox_client::config::join_user_pass(&form.username, &form.password).into(),
+            );
+            ui.set_edit_sni(form.server_name.into());
+            ui.set_edit_transport(form.auth_methods.into());
+            ui.set_edit_path(form.identity.into());
+            ui.set_edit_ca_cert(form.ca_cert.into());
+            ui.set_edit_mtu(i32::from(form.mtu));
+            ui.set_edit_mppe(form.mppe);
+            ui.set_edit_insecure(form.insecure);
+            ui.set_edit_disable_sni(form.disable_sni);
+            ui.set_edit_client_cert(form.client_cert.into());
+            ui.set_edit_client_key(form.client_key.into());
+            ui.set_edit_cert_pins(form.cert_pins.into());
+            ui.set_edit_spki_pins(form.spki_pins.into());
+            ui.set_edit_alpn(form.alpn.into());
+        }
+        if protocol == Protocol::Slipstream
+            && let Some(form) = profile
+                .raw
+                .as_deref()
+                .and_then(ferrox_client::config::slipstream_form_from_raw)
+        {
+            ui.set_edit_address(form.domain.into());
+            ui.set_edit_port(i32::from(form.port));
+            ui.set_edit_transport(form.resolvers.into());
+            ui.set_edit_path(form.encoding.into());
+            ui.set_edit_security(form.congestion.into());
+            ui.set_edit_sni(form.server_name.into());
+            ui.set_edit_ca_cert(form.ca_cert.into());
+            ui.set_edit_source_port(i32::from(form.source_port));
+            ui.set_edit_multipath(form.multipath);
+            ui.set_edit_zero_rtt(form.zero_rtt);
+            ui.set_edit_per_stream(form.per_stream_destinations);
+            ui.set_edit_batch(form.batch);
+            ui.set_edit_tcp_batch(form.tcp_batch);
+        }
         ui.set_edit_enabled(profile.enabled);
         ui.set_show_profile(true);
     });
@@ -582,7 +646,10 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
             profiles.iter().find(|profile| profile.id == id).cloned()
         });
         let selected = protocol_at(form.protocol);
-        if selected == Protocol::OpenVpn || selected == Protocol::OpenConnect {
+        if matches!(
+            selected,
+            Protocol::OpenVpn | Protocol::OpenConnect | Protocol::Sstp | Protocol::Slipstream
+        ) {
             // Tunnel protocols carry a raw outbound (CA/key material, full server URLs): the generic fields map onto the settings document the shared builders in ferrox-client produce.
             if form.address.trim().is_empty() {
                 show_toast(
@@ -594,6 +661,7 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
                 return false;
             }
             let (username, password) = ferrox_client::config::split_user_pass(&form.userinfo);
+            let port = u16::try_from(form.port).unwrap_or(0);
             let raw = if selected == Protocol::OpenVpn {
                 let extra_servers = existing
                     .as_ref()
@@ -616,7 +684,7 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
                     extra_servers,
                     ..ferrox_client::config::OpenVpnForm::default()
                 })
-            } else {
+            } else if selected == Protocol::OpenConnect {
                 ferrox_client::config::openconnect_outbound_json(
                     &ferrox_client::config::OpenConnectForm {
                         server: form.address.trim().to_owned(),
@@ -626,14 +694,61 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
                         cookie: form.cookie.trim().to_owned(),
                     },
                 )
+            } else if selected == Protocol::Sstp {
+                ferrox_client::config::sstp_outbound_json(&ferrox_client::config::SstpForm {
+                    server: form.address.trim().to_owned(),
+                    port,
+                    username,
+                    password,
+                    identity: form.path.trim().to_owned(),
+                    auth_methods: form.transport.trim().to_owned(),
+                    mppe: form.mppe,
+                    mtu: u16::try_from(form.mtu).unwrap_or(0),
+                    server_name: form.sni.trim().to_owned(),
+                    insecure: form.insecure,
+                    disable_sni: form.disable_sni,
+                    ca_cert: form.ca_cert.trim().to_owned(),
+                    client_cert: form.client_cert.trim().to_owned(),
+                    client_key: form.client_key.trim().to_owned(),
+                    cert_pins: form.cert_pins.trim().to_owned(),
+                    spki_pins: form.spki_pins.trim().to_owned(),
+                    alpn: form.alpn.trim().to_owned(),
+                })
+            } else {
+                ferrox_client::config::slipstream_outbound_json(
+                    &ferrox_client::config::SlipstreamForm {
+                        domain: form.address.trim().to_owned(),
+                        resolvers: form.transport.trim().to_owned(),
+                        port,
+                        encoding: form.path.trim().to_owned(),
+                        congestion: form.security.trim().to_owned(),
+                        multipath: form.multipath,
+                        zero_rtt: form.zero_rtt,
+                        per_stream_destinations: form.per_stream,
+                        source_port: u16::try_from(form.source_port).unwrap_or(0),
+                        server_name: form.sni.trim().to_owned(),
+                        ca_cert: form.ca_cert.trim().to_owned(),
+                        batch: form.batch,
+                        tcp_batch: form.tcp_batch,
+                    },
+                )
+            };
+            let endpoint = if selected == Protocol::Slipstream {
+                form.transport
+                    .split([',', '\n'])
+                    .map(str::trim)
+                    .find(|resolver| !resolver.is_empty())
+                    .unwrap_or_else(|| form.address.trim())
+            } else {
+                form.address.trim()
             };
             let mut updated =
                 existing.unwrap_or_else(|| Profile::new(form.name.to_string(), selected));
             updated.name = form.name.to_string();
             updated.protocol = selected;
             updated.address.clear();
-            updated.address.push_str(form.address.trim());
-            updated.port = u16::try_from(form.port).unwrap_or(0);
+            updated.address.push_str(endpoint);
+            updated.port = port;
             updated.link = None;
             updated.raw = Some(raw);
             updated.enabled = form.enabled;
@@ -1944,7 +2059,7 @@ fn parse_id(value: &str) -> Option<u64> {
     value.parse().ok()
 }
 
-const PROTOCOLS: [Protocol; 18] = [
+const PROTOCOLS: [Protocol; 20] = [
     Protocol::Vless,
     Protocol::Vmess,
     Protocol::Trojan,
@@ -1963,6 +2078,8 @@ const PROTOCOLS: [Protocol; 18] = [
     Protocol::Http,
     Protocol::OpenVpn,
     Protocol::OpenConnect,
+    Protocol::Sstp,
+    Protocol::Slipstream,
 ];
 
 fn protocol_at(index: i32) -> Protocol {

@@ -406,7 +406,12 @@ impl SlipstreamClient {
 
     fn emit(&mut self, probe: bool) -> Res<usize> {
         let now = Instant::now();
-        let packets = self.engine.flush(now)?;
+        self.prune_pending(now);
+        let room = MAX_PENDING.saturating_sub(self.pending.len());
+        if room == 0 {
+            return Ok(0);
+        }
+        let packets = self.engine.flush_limit(now, room.min(12))?;
         let sent = packets.len();
         for (path, packet) in packets {
             let txn = self.txn;
@@ -419,17 +424,8 @@ impl SlipstreamClient {
 
     fn emit_query(&mut self, txn: u16, probe: bool, now: Instant, path: u64) -> Res<()> {
         self.prune_pending(now);
-        while self.pending.len() >= MAX_PENDING {
-            let Some(oldest) = self
-                .pending
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, pending)| pending.at)
-                .map(|(index, _)| index)
-            else {
-                break;
-            };
-            self.pending.swap_remove(oldest);
+        if self.pending.len() >= MAX_PENDING {
+            return Err("slipstream: query queue full".to_owned());
         }
         let index = usize::try_from(path).unwrap_or(0) % self.endpoints.len();
         let endpoint = self.endpoints[index].clone();
@@ -565,6 +561,9 @@ impl SlipstreamClient {
     }
 
     fn handle_response(&mut self, mut count: usize, from: SocketAddr) -> Res<()> {
+        if count < 2 {
+            return Ok(());
+        }
         let txn = u16::from_be_bytes([self.packet[0], self.packet[1]]);
         let pending = self
             .pending
@@ -1240,4 +1239,98 @@ fn split_authority(authority: &str) -> Option<(String, Option<u16>)> {
         return Some((host.to_owned(), Some(port.parse::<u16>().ok()?)));
     }
     (!authority.is_empty()).then(|| (authority.to_owned(), None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_client() -> SlipstreamClient {
+        let options = SlipstreamOptions::default();
+        let config = client_config(&options).expect("config");
+        let name = ServerName::try_from(SNI).expect("name").to_owned();
+        let engine = Engine::client(
+            config,
+            name,
+            1200,
+            crate::slipstream::Congestion::Dcubic,
+            false,
+            false,
+        )
+        .expect("engine");
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").expect("bind"));
+        let wake_target = socket.local_addr().expect("addr");
+        SlipstreamClient {
+            zone: Zone::parse("resolver.test").expect("zone"),
+            endpoints: Vec::new(),
+            socket,
+            wake_target,
+            engine,
+            txn: 1,
+            pending: Vec::new(),
+            incoming: std::collections::VecDeque::new(),
+            tls_dot: None,
+            tls_doh: None,
+            last_send: Instant::now(),
+            last_payload: None,
+            empty_polls: 0,
+            pending_polls: 0,
+            wake: Arc::new(AtomicBool::new(false)),
+            packet: vec![0u8; 4096],
+            query: Vec::new(),
+            format: QueryFormat::default(),
+            rx_scratch: vec![0u8; 2048],
+            read_wait: None,
+        }
+    }
+
+    #[test]
+    fn short_response_keeps_pending() {
+        let mut client = test_client();
+        client.packet[0] = 0x02;
+        client.packet[1] = 0x03;
+        client.pending.push(Pending {
+            txn: 0x0203,
+            at: Instant::now(),
+            probe: false,
+            wire: None,
+        });
+        let from = client.wake_target;
+        client.handle_response(1, from).expect("short response");
+        assert_eq!(client.pending.len(), 1);
+    }
+
+    #[test]
+    fn query_queue_full_keeps_pending_entries() {
+        let mut client = test_client();
+        client.endpoints.push(Endpoint {
+            address: client.wake_target,
+            host: "127.0.0.1".to_owned(),
+            transport: Transport::Udp,
+            path: String::new(),
+        });
+        let now = Instant::now();
+        for txn in 0..MAX_PENDING {
+            client.pending.push(Pending {
+                txn: txn as u16,
+                at: now,
+                probe: false,
+                wire: None,
+            });
+        }
+        let before: Vec<u16> = client.pending.iter().map(|pending| pending.txn).collect();
+        let error = client
+            .emit_query(0xffff, false, now, 0)
+            .expect_err("queue full");
+        assert!(error.contains("query queue full"));
+        assert_eq!(client.pending.len(), MAX_PENDING);
+        assert_eq!(
+            client
+                .pending
+                .iter()
+                .map(|pending| pending.txn)
+                .collect::<Vec<_>>(),
+            before
+        );
+    }
 }

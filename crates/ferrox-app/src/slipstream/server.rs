@@ -154,30 +154,41 @@ struct TcpRequest {
     reply: mpsc::SyncSender<Vec<u8>>,
 }
 
-impl Conn {
-    fn take_packets(&mut self, path: u64, limit: usize) -> Vec<Vec<u8>> {
-        let mut packets = Vec::with_capacity(limit);
-        while packets.len() < limit {
-            if let Some(position) = self
-                .pending
-                .iter()
-                .position(|(pending_path, _)| *pending_path == path)
-            {
-                if let Some((_, packet)) = self.pending.remove(position) {
-                    packets.push(packet);
-                }
-            } else if packets.is_empty() {
-                if let Some((_, packet)) = self.pending.pop_front() {
-                    packets.push(packet);
-                } else {
-                    break;
-                }
+fn take_packets(pending: &mut VecDeque<(u64, Vec<u8>)>, path: u64, limit: usize) -> Vec<Vec<u8>> {
+    let mut packets = Vec::with_capacity(limit);
+    while packets.len() < limit {
+        if let Some(position) = pending
+            .iter()
+            .position(|(pending_path, _)| *pending_path == path)
+        {
+            if let Some((_, packet)) = pending.remove(position) {
+                packets.push(packet);
+            }
+        } else if packets.is_empty() {
+            if let Some((_, packet)) = pending.pop_front() {
+                packets.push(packet);
             } else {
                 break;
             }
+        } else {
+            break;
         }
-        packets
     }
+    packets
+}
+
+fn apply_flush(
+    pending: &mut VecDeque<(u64, Vec<u8>)>,
+    path: u64,
+    max_packets: usize,
+    flushed: Res<Vec<(u64, Vec<u8>)>>,
+) -> Res<Vec<Vec<u8>>> {
+    let packets = flushed?;
+    pending.extend(packets);
+    while pending.len() > MAX_PENDING {
+        pending.pop_front();
+    }
+    Ok(take_packets(pending, path, max_packets))
 }
 
 struct DedupEntry {
@@ -618,7 +629,8 @@ impl SlipstreamServer {
                         .iter()
                         .filter(|(pending_path, _)| *pending_path == path)
                         .count();
-                    if pending_on_path < max_packets {
+                    let room = MAX_PENDING.saturating_sub(conn.pending.len());
+                    if pending_on_path < max_packets && room > 0 {
                         let capacity = dns::response_capacity(query.question.len(), budget);
                         let per_packet = if max_packets > 1 {
                             ((capacity.saturating_sub(3 + 2 * max_packets) / max_packets)
@@ -627,15 +639,20 @@ impl SlipstreamServer {
                         } else {
                             capacity
                         };
+                        let limit = max_packets.min(room);
                         conn.engine.set_send_limit(per_packet);
                         let flushed = if conn.engine.is_ready() {
-                            conn.engine.flush_on_path(path, max_packets, now)
+                            conn.engine.flush_on_path(path, limit, now)
                         } else {
-                            conn.engine.flush(now)
+                            conn.engine.flush_limit(now, limit)
                         };
-                        enqueue_packets(&mut conn.pending, flushed.unwrap_or_default());
+                        match apply_flush(&mut conn.pending, path, max_packets, flushed) {
+                            Ok(taken) => packets = taken,
+                            Err(_) => fatal = true,
+                        }
+                    } else {
+                        packets = take_packets(&mut conn.pending, path, max_packets);
                     }
-                    packets = conn.take_packets(path, max_packets);
                     if packets.len() >= 2 {
                         conn.big_dl_until = Some(now + BIG_DL_HOLD);
                     }
@@ -930,15 +947,6 @@ fn serve_tcp_conn(mut stream: TcpStream, peer: SocketAddr, tx: mpsc::Sender<TcpR
                 return;
             }
         }
-    }
-}
-
-fn enqueue_packets(pending: &mut VecDeque<(u64, Vec<u8>)>, packets: Vec<(u64, Vec<u8>)>) {
-    for packet in packets {
-        if pending.len() >= MAX_PENDING {
-            pending.pop_front();
-        }
-        pending.push_back(packet);
     }
 }
 
@@ -1275,7 +1283,30 @@ fn io_string(error: io::Error) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_stream_dest;
+    use super::{MAX_PENDING, apply_flush, parse_stream_dest};
+    use std::collections::VecDeque;
+
+    #[test]
+    fn flush_error_keeps_pending_packets_out_of_the_response() {
+        let mut pending = VecDeque::from([(0, vec![1, 2, 3])]);
+        assert!(apply_flush(&mut pending, 0, 1, Err("flush failed".to_owned())).is_err());
+        assert_eq!(pending.len(), 1);
+        let packets = apply_flush(&mut pending, 0, 1, Ok(Vec::new())).expect("flush");
+        assert_eq!(packets, vec![vec![1, 2, 3]]);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn flush_keeps_pending_at_its_cap() {
+        let mut pending = VecDeque::new();
+        for value in 0..MAX_PENDING {
+            pending.push_back((0, vec![value as u8]));
+        }
+        let packets = apply_flush(&mut pending, 0, 0, Ok(vec![(0, vec![0xff])])).expect("flush");
+        assert!(packets.is_empty());
+        assert_eq!(pending.len(), MAX_PENDING);
+        assert_eq!(pending.back(), Some(&(0, vec![0xff])));
+    }
 
     #[test]
     fn stream_destination_prefix_roundtrips() {

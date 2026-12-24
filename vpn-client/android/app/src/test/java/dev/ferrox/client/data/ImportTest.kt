@@ -380,4 +380,39 @@ class ImportTest {
         val singbox = """{"outbounds":[{"type":"vless","server":"example.com","server_port":443}]}"""
         assertTrue(looksLikeSingBox(singbox))
     }
+
+    @Test
+    fun extractsEndpointsForRawOnlyProtocols() {
+        val xray = """
+            {"outbounds":[
+              {"protocol":"sstp","tag":"s","settings":{"server":"sstp.example","server_port":444}},
+              {"protocol":"openvpn","tag":"o","settings":{"servers":[{"address":"ovpn.example:1195"}]}},
+              {"protocol":"openconnect","tag":"c","settings":{"server":"https://oc.example:8443/group"}},
+              {"protocol":"slipstream","tag":"l","settings":{"domain":"tunnel.example","resolvers":["192.0.2.9"]}}
+            ]}
+        """.trimIndent()
+        val result = importText(xray)
+        assertTrue(result is ImportResult.Profiles)
+        val profiles = (result as ImportResult.Profiles).profiles
+        assertEquals(Protocol.SSTP, profiles[0].protocol)
+        assertEquals("sstp.example", profiles[0].address)
+        assertEquals(444, profiles[0].port)
+        assertEquals(Protocol.OPENVPN, profiles[1].protocol)
+        assertEquals("ovpn.example", profiles[1].address)
+        assertEquals(1195, profiles[1].port)
+        assertEquals(Protocol.OPENCONNECT, profiles[2].protocol)
+        assertEquals("oc.example", profiles[2].address)
+        assertEquals(8443, profiles[2].port)
+        assertEquals(Protocol.SLIPSTREAM, profiles[3].protocol)
+        assertEquals("192.0.2.9", profiles[3].address)
+        assertEquals(53, profiles[3].port)
+
+        val singbox = """{"outbounds":[{"type":"sstp","tag":"s","server":"vpn.example","server_port":444,"username":"u","password":"p","tls":{"enabled":true}}]}"""
+        val imported = importText(singbox, ImportHint.SINGBOX)
+        assertTrue(imported is ImportResult.Profiles)
+        val profile = (imported as ImportResult.Profiles).profiles.single()
+        assertEquals(Protocol.SSTP, profile.protocol)
+        assertEquals("vpn.example", profile.address)
+        assertEquals(444, profile.port)
+    }
 }

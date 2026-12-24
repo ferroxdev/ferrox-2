@@ -935,7 +935,39 @@ fn build_raw(
             insecure: has_insecure(&document),
         });
     }
-    if value.get("type").is_some() {
+    if let Some(kind) = value
+        .get("type")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+    {
+        if matches!(kind.as_str(), "sstp" | "sstp-client" | "slipstream") {
+            let mut outbound = value;
+            let protocol_name = outbound
+                .as_object_mut()
+                .and_then(|outbound| outbound.remove("type"))
+                .unwrap_or_else(|| json!("sstp"));
+            let object = outbound
+                .as_object_mut()
+                .ok_or("raw outbound must be a JSON object")?;
+            if kind == "slipstream" && !object.contains_key("settings") {
+                let settings_value = object
+                    .iter()
+                    .filter(|(key, _)| key.as_str() != "protocol")
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect::<Map<_, _>>();
+                object.retain(|key, _| key == "protocol");
+                object.insert("settings".to_owned(), Value::Object(settings_value));
+            }
+            object.insert("protocol".to_owned(), protocol_name);
+            let document = xray_document(outbound, settings, socks_port);
+            return Ok(EngineConfig {
+                kind: EngineKind::Ferrox,
+                json: serde_json::to_string_pretty(&document)
+                    .map_err(|error| format!("config: {error}"))?,
+                protocol,
+                insecure: has_insecure(&document),
+            });
+        }
         let document = singbox_document(&value, settings, socks_port);
         return Ok(EngineConfig {
             kind: EngineKind::SingBox,
@@ -1957,6 +1989,441 @@ pub fn openconnect_form_from_raw(raw: &str) -> Option<OpenConnectForm> {
     })
 }
 
+/// The editable `SSTP` client fields every GUI form shares.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SstpForm {
+    pub server: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+    pub identity: String,
+    pub auth_methods: String,
+    pub mppe: bool,
+    pub mtu: u16,
+    pub server_name: String,
+    pub insecure: bool,
+    pub disable_sni: bool,
+    pub ca_cert: String,
+    pub client_cert: String,
+    pub client_key: String,
+    pub cert_pins: String,
+    pub spki_pins: String,
+    pub alpn: String,
+}
+
+fn split_list(value: &str) -> Vec<String> {
+    value
+        .split(|character: char| character == ',' || character.is_whitespace())
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn json_text_list(value: &str) -> Vec<String> {
+    value
+        .split([',', '\n'])
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn json_flag(value: Option<&Value>) -> Option<bool> {
+    match value? {
+        Value::Bool(flag) => Some(*flag),
+        Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Some(true),
+            "0" | "false" | "no" | "off" => Some(false),
+            _ => None,
+        },
+        Value::Number(number) => number.as_u64().map(|number| number != 0),
+        _ => None,
+    }
+}
+
+fn json_strings(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(","),
+        _ => String::new(),
+    }
+}
+
+fn add_cert_file(block: &mut Map<String, Value>, inline_key: &str, path_key: &str, value: &str) {
+    let value = value.trim();
+    if value.is_empty() {
+        return;
+    }
+    if value.contains("-----BEGIN") {
+        block.insert(inline_key.to_owned(), json!(value));
+    } else {
+        block.insert(path_key.to_owned(), json!([value]));
+    }
+}
+
+fn add_sstp_tls(block: &mut Map<String, Value>, form: &SstpForm, alpn: bool, client_auth: bool) {
+    block.insert("enabled".to_owned(), json!(true));
+    if !form.server_name.trim().is_empty() {
+        block.insert("server_name".to_owned(), json!(form.server_name.trim()));
+    }
+    if form.insecure {
+        block.insert("insecure".to_owned(), json!(true));
+    }
+    if form.disable_sni {
+        block.insert("disable_sni".to_owned(), json!(true));
+    }
+    add_cert_file(block, "certificate", "certificate_path", &form.ca_cert);
+    if client_auth {
+        add_cert_file(
+            block,
+            "client_certificate",
+            "client_certificate_path",
+            &form.client_cert,
+        );
+        add_cert_file(block, "client_key", "client_key_path", &form.client_key);
+    }
+    let cert_pins = split_list(&form.cert_pins);
+    if !cert_pins.is_empty() {
+        block.insert("certificate_sha256".to_owned(), json!(cert_pins));
+    }
+    let spki_pins = split_list(&form.spki_pins);
+    if !spki_pins.is_empty() {
+        block.insert("certificate_public_key_sha256".to_owned(), json!(spki_pins));
+    }
+    if alpn {
+        let alpn = json_text_list(&form.alpn);
+        if !alpn.is_empty() {
+            block.insert("alpn".to_owned(), json!(alpn));
+        }
+    }
+}
+
+/// Build the SSTP client outbound a form saves into `Profile.raw`.
+pub fn sstp_outbound_json(form: &SstpForm) -> String {
+    let mut settings = Map::new();
+    settings.insert("server".to_owned(), json!(form.server.trim()));
+    if form.port != 0 {
+        settings.insert("server_port".to_owned(), json!(form.port));
+    }
+    if !form.username.is_empty() {
+        settings.insert("username".to_owned(), json!(form.username));
+    }
+    if !form.password.is_empty() {
+        settings.insert("password".to_owned(), json!(form.password));
+    }
+    if !form.identity.is_empty() {
+        settings.insert("identity".to_owned(), json!(form.identity));
+    }
+    let methods = split_list(&form.auth_methods);
+    if !methods.is_empty() {
+        settings.insert("auth_methods".to_owned(), json!(methods));
+    }
+    if form.mppe {
+        settings.insert("mppe".to_owned(), json!(true));
+    }
+    if form.mtu != 0 {
+        settings.insert("mtu".to_owned(), json!(form.mtu));
+    }
+    let mut outer = Map::new();
+    add_sstp_tls(&mut outer, form, true, false);
+    if !form.client_cert.trim().is_empty() || !form.client_key.trim().is_empty() {
+        let mut inner = Map::new();
+        add_sstp_tls(&mut inner, form, false, true);
+        settings.insert("eap_tls".to_owned(), Value::Object(inner));
+    }
+    json!({"protocol": "sstp", "settings": settings, "tls": outer}).to_string()
+}
+
+/// Read the form back out of an SSTP raw outbound; `None` for any other shape.
+#[allow(clippy::too_many_lines)]
+pub fn sstp_form_from_raw(raw: &str) -> Option<SstpForm> {
+    let value: Value = serde_json::from_str(raw).ok()?;
+    let protocol = value
+        .get("protocol")
+        .or_else(|| value.get("type"))
+        .and_then(Value::as_str)?;
+    if !matches!(protocol, "sstp" | "sstp-client") {
+        return None;
+    }
+    let settings = value.get("settings").filter(|value| value.is_object());
+    let entry = settings
+        .and_then(|settings| settings.get("servers"))
+        .and_then(Value::as_array)
+        .and_then(|servers| servers.first())
+        .or_else(|| {
+            settings
+                .and_then(|settings| settings.get("server"))
+                .filter(|value| value.is_object())
+        })
+        .or_else(|| value.get("server").filter(|value| value.is_object()));
+    let lookup = |keys: &[&str]| -> Option<&Value> {
+        keys.iter().find_map(|key| {
+            entry
+                .and_then(|entry| entry.get(*key))
+                .or_else(|| settings.and_then(|settings| settings.get(*key)))
+                .or_else(|| value.get(*key))
+        })
+    };
+    let text = |keys: &[&str]| -> String {
+        lookup(keys)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let flag = |keys: &[&str]| -> bool { json_flag(lookup(keys)).unwrap_or(false) };
+    let server = text(&["address", "server"]);
+    if server.is_empty() {
+        return None;
+    }
+    let port = lookup(&["port", "server_port", "serverPort"])
+        .and_then(|value| {
+            value
+                .as_u64()
+                .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+        })
+        .and_then(|port| u16::try_from(port).ok())
+        .unwrap_or(443);
+    let mtu = lookup(&["mtu"])
+        .and_then(Value::as_u64)
+        .and_then(|mtu| u16::try_from(mtu).ok())
+        .unwrap_or(0);
+    let tls = value
+        .get("tls")
+        .or_else(|| settings.and_then(|settings| settings.get("tls")))
+        .or_else(|| {
+            value
+                .get("streamSettings")
+                .and_then(|stream| stream.get("tlsSettings"))
+        });
+    let tls_lookup = |keys: &[&str]| -> Option<&Value> {
+        tls.and_then(|tls| keys.iter().find_map(|key| tls.get(*key)))
+    };
+    let tls_text = |keys: &[&str]| -> String { json_strings(tls_lookup(keys)) };
+    let eap = settings
+        .and_then(|settings| settings.get("eap_tls"))
+        .or_else(|| settings.and_then(|settings| settings.get("eapTls")))
+        .filter(|value| value.is_object());
+    let eap_text = |keys: &[&str]| -> String {
+        json_strings(eap.and_then(|eap| keys.iter().find_map(|key| eap.get(*key))))
+    };
+    let mut ca_cert = tls_text(&["certificate"]);
+    if ca_cert.is_empty() {
+        ca_cert = tls_text(&["certificate_path", "certificatePath"]);
+    }
+    if ca_cert.is_empty() {
+        ca_cert = eap_text(&["certificate", "certificate_path", "certificatePath"]);
+    }
+    let mut client_cert = tls_text(&["client_certificate", "clientCertificate"]);
+    if client_cert.is_empty() {
+        client_cert = tls_text(&["client_certificate_path", "clientCertificatePath"]);
+    }
+    if client_cert.is_empty() {
+        client_cert = eap_text(&[
+            "client_certificate",
+            "clientCertificate",
+            "client_certificate_path",
+            "clientCertificatePath",
+        ]);
+    }
+    let mut client_key = tls_text(&["client_key", "clientKey"]);
+    if client_key.is_empty() {
+        client_key = tls_text(&["client_key_path", "clientKeyPath"]);
+    }
+    if client_key.is_empty() {
+        client_key = eap_text(&[
+            "client_key",
+            "clientKey",
+            "client_key_path",
+            "clientKeyPath",
+        ]);
+    }
+    Some(SstpForm {
+        server,
+        port,
+        username: text(&["username"]),
+        password: text(&["password"]),
+        identity: text(&["identity"]),
+        auth_methods: json_strings(lookup(&["auth_methods", "authMethods"])),
+        mppe: flag(&["mppe"]),
+        mtu,
+        server_name: tls_text(&["server_name", "serverName"]),
+        insecure: json_flag(tls_lookup(&["insecure", "allowInsecure"])).unwrap_or(false),
+        disable_sni: json_flag(tls_lookup(&["disable_sni", "disableSni"])).unwrap_or(false),
+        ca_cert,
+        client_cert,
+        client_key,
+        cert_pins: json_strings(tls_lookup(&["certificate_sha256"])),
+        spki_pins: json_strings(tls_lookup(&["certificate_public_key_sha256"])),
+        alpn: json_strings(tls_lookup(&["alpn"])),
+    })
+}
+
+/// The editable `SlipStream` client fields every GUI form shares.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct SlipstreamForm {
+    pub domain: String,
+    pub resolvers: String,
+    pub port: u16,
+    pub encoding: String,
+    pub congestion: String,
+    pub multipath: bool,
+    pub zero_rtt: bool,
+    pub per_stream_destinations: bool,
+    pub source_port: u16,
+    pub server_name: String,
+    pub ca_cert: String,
+    pub batch: bool,
+    pub tcp_batch: bool,
+}
+
+/// Build the `SlipStream` outbound a form saves into `Profile.raw`.
+pub fn slipstream_outbound_json(form: &SlipstreamForm) -> String {
+    let mut settings = Map::new();
+    settings.insert("domain".to_owned(), json!(form.domain.trim()));
+    if form.port != 0 {
+        settings.insert("port".to_owned(), json!(form.port));
+    }
+    let resolvers = json_text_list(&form.resolvers);
+    if !resolvers.is_empty() {
+        settings.insert("resolvers".to_owned(), json!(resolvers));
+    }
+    if !form.encoding.trim().is_empty() {
+        settings.insert("encoding".to_owned(), json!(form.encoding.trim()));
+    }
+    if !form.congestion.trim().is_empty() {
+        settings.insert(
+            "congestionControl".to_owned(),
+            json!(form.congestion.trim()),
+        );
+    }
+    settings.insert("multipath".to_owned(), json!(form.multipath));
+    settings.insert("zeroRtt".to_owned(), json!(form.zero_rtt));
+    settings.insert(
+        "perStreamDestinations".to_owned(),
+        json!(form.per_stream_destinations),
+    );
+    if form.source_port != 0 {
+        settings.insert("sourcePort".to_owned(), json!(form.source_port));
+    }
+    if !form.server_name.trim().is_empty() {
+        settings.insert("serverName".to_owned(), json!(form.server_name.trim()));
+    }
+    if !form.ca_cert.trim().is_empty() {
+        settings.insert("caCert".to_owned(), json!(form.ca_cert.trim()));
+    }
+    settings.insert("batch".to_owned(), json!(form.batch));
+    settings.insert("tcpBatch".to_owned(), json!(form.tcp_batch));
+    json!({"protocol": "slipstream", "settings": settings}).to_string()
+}
+
+/// Read the form back out of a `SlipStream` raw outbound; `None` for any other shape.
+pub fn slipstream_form_from_raw(raw: &str) -> Option<SlipstreamForm> {
+    let value: Value = serde_json::from_str(raw).ok()?;
+    let protocol = value
+        .get("protocol")
+        .or_else(|| value.get("type"))
+        .and_then(Value::as_str)?;
+    if protocol != "slipstream" {
+        return None;
+    }
+    let settings = value.get("settings").filter(|value| value.is_object());
+    let lookup = |keys: &[&str]| -> Option<&Value> {
+        keys.iter().find_map(|key| {
+            settings
+                .and_then(|settings| settings.get(*key))
+                .or_else(|| value.get(*key))
+        })
+    };
+    let text = |keys: &[&str]| -> String {
+        lookup(keys)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let mut resolvers = json_strings(lookup(&["address"]));
+    let listed = json_strings(lookup(&["resolvers", "resolver"]));
+    if !listed.is_empty() {
+        if !resolvers.is_empty() {
+            resolvers.push(',');
+        }
+        resolvers.push_str(&listed);
+    }
+    let port = lookup(&["port"])
+        .and_then(|value| value.as_u64().or_else(|| value.as_str()?.parse().ok()))
+        .and_then(|port| u16::try_from(port).ok())
+        .unwrap_or(53);
+    let flag =
+        |keys: &[&str], default: bool| -> bool { json_flag(lookup(keys)).unwrap_or(default) };
+    Some(SlipstreamForm {
+        domain: text(&["domain", "zone"]),
+        resolvers,
+        port,
+        encoding: text(&["encoding", "dnsEncoding", "dns-encoding", "qnameEncoding"]),
+        congestion: text(&["congestionControl", "congestion-control", "congestion"]),
+        multipath: flag(
+            &[
+                "multipath",
+                "parallelResolvers",
+                "parallel-resolvers",
+                "parallel",
+            ],
+            true,
+        ),
+        zero_rtt: flag(
+            &["zeroRtt", "zero-rtt", "0rtt", "enable0Rtt", "resumption"],
+            true,
+        ),
+        per_stream_destinations: flag(
+            &[
+                "perStreamDestinations",
+                "per-stream-destinations",
+                "perStreamTargets",
+                "dynamicTargets",
+            ],
+            true,
+        ),
+        source_port: lookup(&[
+            "sourcePort",
+            "source-port",
+            "bindPort",
+            "bind-port",
+            "localPort",
+        ])
+        .and_then(Value::as_u64)
+        .and_then(|port| u16::try_from(port).ok())
+        .unwrap_or(0),
+        server_name: text(&["serverName", "server-name", "sni"]),
+        ca_cert: json_strings(lookup(&[
+            "caCert",
+            "ca-cert",
+            "caCertificate",
+            "ca",
+            "certificate",
+        ])),
+        batch: flag(
+            &["batch", "batchResponses", "batch-responses", "batching"],
+            false,
+        ),
+        tcp_batch: flag(
+            &[
+                "tcpBatch",
+                "tcp-batch",
+                "adaptiveTcp",
+                "adaptive-tcp",
+                "tcpFallback",
+                "tcp-fallback",
+            ],
+            false,
+        ),
+    })
+}
+
 fn fake_dns_block(dns: &DnsSettings) -> Option<Value> {
     dns.fake_dns
         .then(|| json!({"ipPool": "198.18.0.0/15", "poolSize": 32768}))
@@ -2137,8 +2604,8 @@ pub fn outbound_from_link(link: &str, protocol: Protocol) -> Result<Value, Strin
         Protocol::Snell => snell_outbound(&share),
         Protocol::Naive => naive_outbound(&share),
         Protocol::Wireguard => wireguard_outbound(&share)?,
-        // Both tunnel protocols are carried as raw outbounds (CA/key material and full server URLs have no share-link spelling the editor round-trips); a bare link for either is refused here rather than misbuilt.
-        Protocol::OpenVpn | Protocol::OpenConnect => {
+        // Tunnel protocols are carried as raw outbounds; a bare link is refused here rather than misbuilt.
+        Protocol::OpenVpn | Protocol::OpenConnect | Protocol::Sstp | Protocol::Slipstream => {
             return Err(
                 "this protocol is carried as a raw outbound; import it as a profile".to_owned(),
             );
@@ -4567,6 +5034,97 @@ mod tests {
         assert_eq!(rule["port"], 53);
         assert_eq!(rule["outboundTag"], DNS_OUT_TAG);
         assert_eq!(rule["inboundTag"], json!(["tun-in"]));
+    }
+
+    #[test]
+    fn sstp_form_round_trips_and_builds_native() {
+        let form = SstpForm {
+            server: "vpn.example.com".to_owned(),
+            port: 4443,
+            username: "u".to_owned(),
+            password: "p".to_owned(),
+            identity: "id".to_owned(),
+            auth_methods: "mschapv2,eap_tls".to_owned(),
+            mppe: true,
+            mtu: 1400,
+            server_name: "sni.example.com".to_owned(),
+            insecure: false,
+            disable_sni: true,
+            ca_cert: "/etc/ssl/ca.pem".to_owned(),
+            client_cert: "/etc/ssl/client.pem".to_owned(),
+            client_key: "/etc/ssl/client.key".to_owned(),
+            cert_pins: String::new(),
+            spki_pins: String::new(),
+            alpn: "sstp-v1".to_owned(),
+        };
+        let raw = sstp_outbound_json(&form);
+        let value: Value = serde_json::from_str(&raw).expect("json");
+        assert_eq!(value["settings"]["server"], "vpn.example.com");
+        assert_eq!(
+            value["settings"]["eap_tls"]["client_certificate_path"][0],
+            "/etc/ssl/client.pem"
+        );
+        assert!(value["tls"].get("client_certificate_path").is_none());
+        assert_eq!(sstp_form_from_raw(&raw).expect("round trip"), form);
+        let config = build(
+            &Profile {
+                protocol: Protocol::Sstp,
+                raw: Some(raw),
+                ..Profile::default()
+            },
+            &settings(),
+            12345,
+        )
+        .expect("config");
+        assert_eq!(config.kind, EngineKind::Ferrox);
+    }
+
+    #[test]
+    fn sstp_pins_round_trip_without_a_ca_bundle() {
+        let pin = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let form = SstpForm {
+            server: "vpn.example.com".to_owned(),
+            port: 443,
+            cert_pins: pin.to_owned(),
+            ..SstpForm::default()
+        };
+        let raw = sstp_outbound_json(&form);
+        let parsed = sstp_form_from_raw(&raw).expect("round trip");
+        assert_eq!(parsed.server, form.server);
+        assert_eq!(parsed.port, 443);
+        assert_eq!(parsed.cert_pins, pin);
+    }
+
+    #[test]
+    fn slipstream_form_round_trips_and_builds_native() {
+        let form = SlipstreamForm {
+            domain: "t.example.com".to_owned(),
+            resolvers: "9.9.9.9:53,1.1.1.1".to_owned(),
+            port: 5353,
+            encoding: "cobs255".to_owned(),
+            congestion: "bbr".to_owned(),
+            multipath: false,
+            zero_rtt: false,
+            per_stream_destinations: false,
+            source_port: 1234,
+            server_name: "sni.example.com".to_owned(),
+            ca_cert: "/etc/ssl/ca.pem".to_owned(),
+            batch: true,
+            tcp_batch: true,
+        };
+        let raw = slipstream_outbound_json(&form);
+        assert_eq!(slipstream_form_from_raw(&raw).expect("round trip"), form);
+        let config = build(
+            &Profile {
+                protocol: Protocol::Slipstream,
+                raw: Some(raw),
+                ..Profile::default()
+            },
+            &settings(),
+            12345,
+        )
+        .expect("config");
+        assert_eq!(config.kind, EngineKind::Ferrox);
     }
 
     #[test]
