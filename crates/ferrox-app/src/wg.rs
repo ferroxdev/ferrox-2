@@ -2276,7 +2276,9 @@ fn io(
                 Some(&recycle),
             );
         }
-        if drained == TX_DRAIN && let Some(wake) = &wake {
+        if drained == TX_DRAIN
+            && let Some(wake) = &wake
+        {
             wake.post();
         }
         for index in 0..peers.len() {
