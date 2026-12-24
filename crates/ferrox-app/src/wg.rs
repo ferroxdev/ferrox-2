@@ -493,6 +493,11 @@ impl WireGuardOut {
         // Bounded both ways: a flooding carrier stalls its own IO thread (kernel drops) instead of growing RSS without limit while the stack drains in bursts.
         let (stack_tx, packets_rx) = mpsc::sync_channel(wg_stack::RX_PACKETS);
         let (to_tunnel, from_tunnel) = mpsc::sync_channel(wg_stack::RX_PACKETS);
+        let wake = crate::masque_h2::Wake::new();
+        let stack_tunnel = match wake.as_ref() {
+            Some(wake) => wg_stack::ToTunnel::woken(to_tunnel.clone(), Arc::clone(wake)),
+            None => to_tunnel.clone().into(),
+        };
         let (recycle, recycled) = mpsc::channel();
         let io_recycle = recycle.clone();
         let (flows, flow_rx) = mpsc::channel();
@@ -515,7 +520,7 @@ impl WireGuardOut {
                 eprintln!("wireguard: cannot start the inbound dispatcher; the device stays inert");
             }
             let stack_config = config.clone();
-            let stack_tunnel = to_tunnel.clone();
+            let stack_tunnel = stack_tunnel.clone();
             let stack_recycle = recycle.clone();
             let stack_stop = Arc::clone(&stop);
             let fragment = stack_config.mtu;
@@ -551,6 +556,7 @@ impl WireGuardOut {
         let io_config = config.clone();
         let io_routes = Arc::clone(&routes);
         let io_stop = Arc::clone(&stop);
+        let io_wake = wake;
         if std::thread::Builder::new()
             .name("ferrox-wg-io".to_owned())
             .spawn(move || {
@@ -564,6 +570,7 @@ impl WireGuardOut {
                     io_recycle,
                     recycled,
                     noise,
+                    io_wake,
                 );
             })
             .is_err()
@@ -573,7 +580,6 @@ impl WireGuardOut {
         }
         let stack_config = config.clone();
         let stack_fragment = config.mtu;
-        let stack_tunnel = to_tunnel.clone();
         let stack_routes = Arc::clone(&routes);
         if std::thread::Builder::new()
             .name("ferrox-wg-stack".to_owned())
@@ -1693,6 +1699,11 @@ pub(crate) fn serve_inbound(
     };
     let (packets_tx, packets_rx) = mpsc::sync_channel(wg_stack::RX_PACKETS);
     let (to_tunnel, from_tunnel) = mpsc::sync_channel(wg_stack::RX_PACKETS);
+    let wake = crate::masque_h2::Wake::new();
+    let stack_tunnel = match wake.as_ref() {
+        Some(wake) => wg_stack::ToTunnel::woken(to_tunnel, Arc::clone(wake)),
+        None => to_tunnel.into(),
+    };
     let (recycle, recycled) = mpsc::channel();
     let io_recycle = recycle.clone();
     let io_config = config.clone();
@@ -1702,7 +1713,6 @@ pub(crate) fn serve_inbound(
     let io_closed = stop.cloned();
     let stack_config = config;
     let stack_fragment = stack_config.mtu;
-    let stack_tunnel = to_tunnel;
     let stack_out = out.clone();
     let stack = match std::thread::Builder::new()
         .name("ferrox-wg-server-stack".to_owned())
@@ -1751,6 +1761,7 @@ pub(crate) fn serve_inbound(
                 io_recycle,
                 recycled,
                 crate::noize::WireGuardNoize::off(),
+                wake,
             );
             // The stack can still start relay workers from queued packets; closure covers its end.
             let _ = stack.join();
@@ -2170,6 +2181,7 @@ fn io(
     recycle: Sender<Vec<u8>>,
     recycled: Receiver<Vec<u8>>,
     noise: crate::noize::WireGuardNoize,
+    wake: Option<Arc<crate::masque_h2::Wake>>,
 ) {
     transport.set_read_timeout(IO_TICK);
     transport.widen();
@@ -2280,12 +2292,14 @@ fn io(
                 let Some(socket) = transport.socket() else {
                     return;
                 };
+                let wait = wake.as_deref();
                 #[cfg(target_os = "linux")]
                 {
                     let mut first = true;
                     let mut received = 0;
+                    let mut waited = false;
                     loop {
-                        match receive_batch.recv(socket, first) {
+                        match receive_batch.recv(socket, first && wait.is_none()) {
                             Ok(0) => break,
                             Ok(got) => {
                                 first = false;
@@ -2345,6 +2359,19 @@ fn io(
                                         | std::io::ErrorKind::Interrupted
                                 ) || crate::proxy::is_udp_gone(&error) =>
                             {
+                                if let Some(wake) = wait
+                                    && !waited
+                                    && received == 0
+                                    && matches!(error.kind(), std::io::ErrorKind::WouldBlock)
+                                {
+                                    waited = true;
+                                    if matches!(
+                                        wake.wait_socket(crate::proxy::wait_key(socket), IO_TICK),
+                                        Ok(crate::masque_h2::Readiness::Socket)
+                                    ) {
+                                        continue;
+                                    }
+                                }
                                 break;
                             }
                             Err(_) => return,
@@ -2354,7 +2381,7 @@ fn io(
                 #[cfg(windows)]
                 {
                     let mut received = 0;
-                    match wait_readable(socket, IO_TICK) {
+                    match wait_socket(socket, wait, IO_TICK) {
                         Ok(true) => loop {
                             match socket.recv_from(&mut buf) {
                                 Ok((n, source)) => {
@@ -2407,6 +2434,9 @@ fn io(
                 {
                     let mut received = 0;
                     let mut nonblocking = false;
+                    if !matches!(wait_socket(socket, wait, IO_TICK), Ok(true)) {
+                        continue;
+                    }
                     loop {
                         match socket.recv_from(&mut buf) {
                             Ok((n, source)) if n >= 4 => {
@@ -3627,6 +3657,32 @@ fn bind_dual_stack_at(port: u16) -> Result<UdpSocket, String> {
         .bind(&address.into())
         .map_err(|error| format!("cannot bind wireguard's dual-stack socket: {error}"))?;
     Ok(socket.into())
+}
+
+#[cfg(windows)]
+fn wait_socket(
+    socket: &UdpSocket,
+    wake: Option<&crate::masque_h2::Wake>,
+    timeout: Duration,
+) -> std::io::Result<bool> {
+    match wake {
+        Some(wake) => Ok(wake.wait_socket(crate::proxy::wait_key(socket), timeout)?
+            == crate::masque_h2::Readiness::Socket),
+        None => wait_readable(socket, timeout),
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn wait_socket(
+    socket: &UdpSocket,
+    wake: Option<&crate::masque_h2::Wake>,
+    timeout: Duration,
+) -> std::io::Result<bool> {
+    match wake {
+        Some(wake) => Ok(wake.wait_socket(crate::proxy::wait_key(socket), timeout)?
+            == crate::masque_h2::Readiness::Socket),
+        None => Ok(true),
+    }
 }
 
 /// Wait for a datagram without asking `recv_from` to do the waiting:
