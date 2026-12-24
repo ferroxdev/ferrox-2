@@ -56,6 +56,7 @@ shadowtls-tls-raw-tcp-latency-1|client|0.79|
 shadowtls-tls-raw-tcp-latency-1|client|0.70||raw|amd
 shadowtls-tls-raw-tcp-latency-1|server|0.64|
 shadowtls-tls-raw-tcp-latency-1|server|0.55||raw|amd
+shadowtls-tls-raw-tcp-latency-1|best|0.87||raw|amd
 shadowtls-tls-raw-tcp-latency-1|server-threads|1.44|
 shadowtls-tls-raw-up-1|server-threads|1.44|
 shadowtls-v1-tls-raw-down-1|server-threads|1.11|
