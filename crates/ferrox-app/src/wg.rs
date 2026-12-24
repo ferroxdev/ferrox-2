@@ -2114,7 +2114,7 @@ const TAILSCALE_SEND_RATE: u64 = 300 * 1024 * 1024;
 const TAILSCALE_SHARED_SEND_RATE: u64 = 110 * 1024 * 1024;
 const TAILSCALE_SEND_BURST: usize = 32 * 1024;
 const TAILSCALE_CLIENT_WINDOWS: wg_stack::ClientWindows = wg_stack::ClientWindows {
-    send: 512 * 1024,
+    send: 256 * 1024,
     shared_send: 512 * 1024,
     recv: 512 * 1024,
 };
@@ -2165,6 +2165,22 @@ struct TailscaleTransport {
     relay: RelayLane,
     active: Arc<AtomicUsize>,
     pace: RefCell<TailscalePacer>,
+}
+
+impl TailscaleTransport {
+    fn send_chunk(&self, endpoint: SocketAddr, packets: &[Vec<u8>], ipv6: bool) {
+        if self.relay.is_virtual(endpoint) {
+            if !self.relay.send_batch(endpoint, packets) {
+                for packet in packets {
+                    if !self.relay.send(endpoint, packet) {
+                        let _ = self.relay.uplink.try_send((endpoint, packet.clone()));
+                    }
+                }
+            }
+        } else {
+            send_batch(&self.socket, ipv6, endpoint, packets);
+        }
+    }
 }
 
 pub(crate) struct RelayLane {
@@ -2379,14 +2395,28 @@ impl Transport {
                 let _ = socket.send_to(packet, send_endpoint(endpoint, self.ipv6()));
             }
             Self::Tailscale(tailscale) => {
-                if tailscale.relay.is_virtual(endpoint) {
-                    if !tailscale.relay.send(endpoint, packet) {
-                        let _ = tailscale.relay.uplink.try_send((endpoint, packet.to_vec()));
-                    }
+                let uploaders = tailscale.active.load(Ordering::Relaxed);
+                if uploaders == 1 {
+                    let bytes: usize = packets.iter().map(Vec::len).sum();
+                    tailscale.pace.borrow_mut().account(bytes, uploaders);
+                    tailscale.send_chunk(endpoint, packets, self.ipv6());
                 } else {
-                    let _ = tailscale
-                        .socket
-                        .send_to(packet, send_endpoint(endpoint, self.ipv6()));
+                    let mut start = 0;
+                    while start < packets.len() {
+                        let mut end = start;
+                        let mut bytes = 0usize;
+                        while end < packets.len() {
+                            let len = packets[end].len();
+                            if end > start && bytes.saturating_add(len) > TAILSCALE_SEND_BURST {
+                                break;
+                            }
+                            bytes = bytes.saturating_add(len);
+                            end += 1;
+                        }
+                        tailscale.pace.borrow_mut().account(bytes, uploaders);
+                        tailscale.send_chunk(endpoint, &packets[start..end], self.ipv6());
+                        start = end;
+                    }
                 }
             }
             Self::Lane(lane) => {
