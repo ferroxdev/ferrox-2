@@ -523,6 +523,7 @@ impl WireGuardOut {
             Some(relay) => Transport::Tailscale(TailscaleTransport {
                 socket,
                 relay,
+                active: Arc::new(AtomicUsize::new(0)),
                 pace: RefCell::new(TailscalePacer::new()),
             }),
             None => Transport::Socket(socket),
@@ -596,6 +597,7 @@ impl WireGuardOut {
         let stop = Arc::new(AtomicBool::new(false));
         let inbound_enabled = inbound.is_some();
         let observe_raw = raw_tap.clone();
+        let active = transport.active();
         let windows = transport.relay().map(|_| TAILSCALE_CLIENT_WINDOWS);
         let io_packets = if inbound.is_some() || raw_tap.is_some() {
             let (dispatch_tx, dispatch_rx) = mpsc::sync_channel(STACK_DEPTH);
@@ -700,6 +702,7 @@ impl WireGuardOut {
                     None,
                     windows,
                     nat64,
+                    active,
                 );
             })
             .is_err()
@@ -2108,7 +2111,8 @@ enum Transport {
 }
 
 const TAILSCALE_SEND_RATE: u64 = 300 * 1024 * 1024;
-const TAILSCALE_SEND_BURST: u64 = 32 * 1024;
+const TAILSCALE_SHARED_SEND_RATE: u64 = 128 * 1024 * 1024;
+const TAILSCALE_SEND_BURST: u64 = 16 * 1024;
 const TAILSCALE_CLIENT_WINDOWS: wg_stack::ClientWindows = wg_stack::ClientWindows {
     send: 256 * 1024,
     shared_send: 256 * 1024,
@@ -2129,11 +2133,15 @@ impl TailscalePacer {
     }
 
     #[allow(clippy::cast_precision_loss)]
-    fn account(&mut self, bytes: usize) {
+    fn account(&mut self, bytes: usize, uploaders: usize) {
         if bytes == 0 {
             return;
         }
-        let rate = TAILSCALE_SEND_RATE as f64;
+        let rate = if uploaders > 1 {
+            TAILSCALE_SHARED_SEND_RATE
+        } else {
+            TAILSCALE_SEND_RATE
+        } as f64;
         let bytes = bytes as f64;
         let cap = (TAILSCALE_SEND_BURST as f64).max(bytes);
         let now = Instant::now();
@@ -2155,6 +2163,7 @@ impl TailscalePacer {
 struct TailscaleTransport {
     socket: UdpSocket,
     relay: RelayLane,
+    active: Arc<AtomicUsize>,
     pace: RefCell<TailscalePacer>,
 }
 
@@ -2335,6 +2344,13 @@ impl Transport {
         }
     }
 
+    fn active(&self) -> Option<Arc<AtomicUsize>> {
+        match self {
+            Self::Tailscale(tailscale) => Some(Arc::clone(&tailscale.active)),
+            Self::Socket(_) | Self::Lane(_) => None,
+        }
+    }
+
     fn is_virtual(&self, endpoint: SocketAddr) -> bool {
         self.relay().is_some_and(|relay| relay.is_virtual(endpoint))
     }
@@ -2358,7 +2374,6 @@ impl Transport {
 
     /// Send one record to `endpoint`; a lane ignores it and dials its own server.
     fn send_to(&self, packet: &[u8], endpoint: SocketAddr) {
-        let started = Instant::now();
         match self {
             Self::Socket(socket) => {
                 let _ = socket.send_to(packet, send_endpoint(endpoint, self.ipv6()));
@@ -2378,29 +2393,18 @@ impl Transport {
                 let _ = lane.uplink.try_send((endpoint, packet.to_vec()));
             }
         }
-        let spent = started.elapsed();
-        if spent >= Duration::from_millis(20) {
-            crate::tailscale::relay_client::trace(
-                "send-slow",
-                &format!(
-                    "one to={endpoint} len={} ms={}",
-                    packet.len(),
-                    spent.as_millis()
-                ),
-            );
-        }
     }
 
     /// Send one endpoint's records, batching on a socket and looping a lane.
     fn send_batch(&self, endpoint: SocketAddr, packets: &[Vec<u8>]) {
-        let started = Instant::now();
         match self {
             Self::Socket(socket) => send_batch(socket, self.ipv6(), endpoint, packets),
             Self::Tailscale(tailscale) => {
+                let uploaders = tailscale.active.load(Ordering::Relaxed);
                 tailscale
                     .pace
                     .borrow_mut()
-                    .account(packets.iter().map(Vec::len).sum());
+                    .account(packets.iter().map(Vec::len).sum(), uploaders);
                 if tailscale.relay.is_virtual(endpoint) {
                     if !tailscale.relay.send_batch(endpoint, packets) {
                         for packet in packets {
@@ -2418,17 +2422,6 @@ impl Transport {
                     let _ = lane.uplink.try_send((endpoint, packet.clone()));
                 }
             }
-        }
-        let spent = started.elapsed();
-        if spent >= Duration::from_millis(20) {
-            crate::tailscale::relay_client::trace(
-                "send-slow",
-                &format!(
-                    "batch to={endpoint} n={} ms={}",
-                    packets.len(),
-                    spent.as_millis()
-                ),
-            );
         }
     }
 }
@@ -2464,13 +2457,7 @@ fn io(
     let mut incoming = Vec::new();
     let mut events = Vec::new();
     let mut sends = Vec::new();
-    crate::tailscale::relay_client::trace("io-start", "");
-    let mut last_tick = Instant::now();
     loop {
-        if last_tick.elapsed() >= Duration::from_millis(200) {
-            last_tick = Instant::now();
-            crate::tailscale::relay_client::trace("io-tick", "");
-        }
         if stop
             .as_ref()
             .is_some_and(|stop| stop.load(Ordering::Relaxed))
@@ -2539,7 +2526,6 @@ fn io(
                 }
                 pending = Some(index);
             }
-            trace_tcp("tcp-out", &packet[WG_HEADER_SIZE..]);
             peers[index]
                 .tunnel
                 .send_prefixed(now, packet, WG_HEADER_SIZE, &mut events);
@@ -3012,10 +2998,6 @@ fn receive_datagram_owned(
         return Some(packet);
     };
     let kind = u32::from(first);
-    crate::tailscale::relay_client::trace(
-        "wg-in",
-        &format!("kind={kind} len={} source={source}", packet.len()),
-    );
     if kind == TYPE_INITIATION {
         if packet.len() != INITIATION_SIZE {
             return Some(packet);
@@ -3045,16 +3027,9 @@ fn receive_datagram_owned(
     let Some(index) = peers.peer_for_receiver(receiver) else {
         return Some(packet);
     };
-    let packet_len = packet.len();
     let packet = peers[index]
         .tunnel
         .receive_owned(now, source, packet, incoming);
-    if packet.is_some() {
-        crate::tailscale::relay_client::trace(
-            "wg-unused",
-            &format!("from={source} len={packet_len}"),
-        );
-    }
     flush(
         incoming,
         transport,
@@ -3513,36 +3488,18 @@ fn deliver_data(
     to_stack: &SyncSender<Packet>,
     recycle: Option<&Sender<Vec<u8>>>,
 ) {
-    crate::tailscale::relay_client::trace(
-        "data-enter",
-        &format!("at={at} len={} peer={peer:?}", inner.len()),
-    );
     let Some(index) = peer else {
         recycle_slot(inner, at, recycle);
         return;
     };
     let Some(source) = wg_stack::inner_addresses(&inner[at..]).map(|(source, _)| source) else {
-        crate::tailscale::relay_client::trace("data-drop", "inner address");
         recycle_slot(inner, at, recycle);
         return;
     };
     if peers.peer_for(source) != Some(index) {
-        crate::tailscale::relay_client::trace("data-drop", "peer owner");
         recycle_slot(inner, at, recycle);
         return;
     }
-    if inner.len() > at + 10 {
-        crate::tailscale::relay_client::trace(
-            "data-proto",
-            &format!(
-                "first={:#04x} proto={} len={}",
-                inner[at],
-                inner[at + 9],
-                inner.len() - at
-            ),
-        );
-    }
-    trace_tcp("tcp-in", &inner[at..]);
     if let Some(routes) = routes
         && !wg_stack::ipv4_fragment(&inner[at..])
         && let Some(port) = ferrox_core::foxy::connectip::udp_from_packet(&inner[at..])
@@ -3576,86 +3533,11 @@ fn deliver_data(
         return;
     }
     // Non-blocking into the bounded stack queue: a full queue drops this datagram (UDP semantics, the peer retransmits) instead of parking the io thread that must keep draining `to_tunnel` — parking here while the client stack blocks sending the other way is the AB–BA wedge the bounded pair must not reintroduce.
-    if to_stack
-        .try_send(Packet {
-            peer: peers[index].config.public,
-            bytes: inner.into(),
-            at,
-        })
-        .is_err()
-    {
-        crate::tailscale::relay_client::trace("stack-full", "");
-    }
-}
-
-fn trace_tcp(direction: &str, packet: &[u8]) {
-    use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Instant;
-    let Some(&first) = packet.first() else {
-        return;
-    };
-    let (ihl, protocol) = match first >> 4 {
-        4 => {
-            let ihl = usize::from(first & 0x0f) * 4;
-            (ihl, packet.get(9).copied())
-        }
-        6 => (40, packet.get(6).copied()),
-        _ => return,
-    };
-    if ihl < 20 || packet.len() < ihl + 20 || protocol != Some(6) {
-        return;
-    }
-    static IN: AtomicUsize = AtomicUsize::new(0);
-    static OUT: AtomicUsize = AtomicUsize::new(0);
-    static LAST_IN: OnceLock<std::sync::Mutex<(Instant, Instant)>> = OnceLock::new();
-    static LAST_OUT: OnceLock<std::sync::Mutex<(Instant, Instant)>> = OnceLock::new();
-    let tcp = &packet[ihl..];
-    let flags = tcp[13];
-    let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
-    let ack = u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]);
-    let window = u16::from_be_bytes([tcp[14], tcp[15]]);
-    let len = packet.len() - ihl - usize::from(tcp[12] >> 4) * 4;
-    let seq_in = if direction == "tcp-in" { &IN } else { &OUT };
-    let count = seq_in.fetch_add(1, Ordering::Relaxed);
-    static OUT_MAX_END: AtomicUsize = AtomicUsize::new(0);
-    static IN_MAX_ACK: AtomicUsize = AtomicUsize::new(0);
-    let (retrans, max_end) = if direction == "tcp-out" {
-        let end = usize::try_from(seq)
-            .unwrap_or(0)
-            .wrapping_add(len)
-            .wrapping_add(usize::from(flags & 0x02 != 0))
-            .wrapping_add(usize::from(flags & 0x01 != 0));
-        let previous = OUT_MAX_END.fetch_max(end, Ordering::Relaxed);
-        (usize::try_from(seq).unwrap_or(0) < previous, previous)
-    } else {
-        let previous = IN_MAX_ACK.fetch_max(usize::try_from(ack).unwrap_or(0), Ordering::Relaxed);
-        (false, previous)
-    };
-    let last = if direction == "tcp-in" {
-        LAST_IN.get_or_init(|| std::sync::Mutex::new((Instant::now(), Instant::now())))
-    } else {
-        LAST_OUT.get_or_init(|| std::sync::Mutex::new((Instant::now(), Instant::now())))
-    };
-    let now = Instant::now();
-    let (gap, since) = {
-        let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
-        let gap = now.duration_since(last.0).as_millis();
-        let since = now.duration_since(last.1).as_millis();
-        last.0 = now;
-        if retrans || count < 80 || gap >= 200 || since >= 200 {
-            last.1 = now;
-            (gap, since)
-        } else {
-            return;
-        }
-    };
-    crate::tailscale::relay_client::trace(
-        direction,
-        &format!(
-            "flags={flags:#04x} len={len} seq={seq} ack={ack} win={window} gap={gap}ms since={since}ms retrans={retrans} max={max_end}"
-        ),
-    );
+    let _ = to_stack.try_send(Packet {
+        peer: peers[index].config.public,
+        bytes: inner.into(),
+        at,
+    });
 }
 
 /// Return a prefixed receive buffer after a copy, or drop a payload-only one.
@@ -3806,7 +3688,6 @@ fn send_messages(
         };
     }
     let mut done = 0;
-    let mut failure = None;
     while done < packets.len() {
         // SAFETY: each header names its own iovec and packet, and `storage` outlives the call.
         let sent = unsafe {
@@ -3818,31 +3699,12 @@ fn send_messages(
             )
         };
         if sent <= 0 {
-            failure = Some(if sent < 0 {
-                std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
-            } else {
-                0
-            });
             break;
         }
         done += usize::try_from(sent).unwrap_or(0);
     }
-    let mut fallback_failures = 0usize;
-    let mut fallback_error = None;
     for packet in &packets[done..] {
-        if let Err(error) = socket.send_to(packet, to) {
-            fallback_failures += 1;
-            fallback_error = error.raw_os_error();
-        }
-    }
-    if done < packets.len() {
-        crate::tailscale::relay_client::trace(
-            "send-drop",
-            &format!(
-                "n={} done={done} fallback_fail={fallback_failures} err={failure:?}/{fallback_error:?}",
-                packets.len()
-            ),
-        );
+        let _ = socket.send_to(packet, to);
     }
 }
 

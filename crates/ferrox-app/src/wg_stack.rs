@@ -1727,7 +1727,7 @@ pub(crate) fn client(
 ) {
     client_with_nat64(
         config, to_tunnel, packets, flows, headroom, fragment, routes, recycle, wake, windows,
-        false,
+        false, None,
     );
 }
 
@@ -1744,17 +1744,14 @@ pub(crate) fn client_with_nat64(
     wake: Option<Arc<crate::masque_h2::Wake>>,
     windows: Option<ClientWindows>,
     nat64: bool,
+    active_uploaders: Option<Arc<AtomicUsize>>,
 ) {
     let mut stack = ClientStack::new_with_nat64(&config, to_tunnel, headroom, fragment, nat64);
     stack.routes = routes;
     stack.device.recycle = recycle;
     stack.windows = windows;
-    let mut last_tick = StdInstant::now();
+    stack.active_uploaders = active_uploaders;
     loop {
-        if last_tick.elapsed() >= Duration::from_millis(200) {
-            last_tick = StdInstant::now();
-            crate::tailscale::relay_client::trace("stack-tick", "");
-        }
         while let Ok(flow) = flows.try_recv() {
             if let Err(error) = stack.connect(flow) {
                 eprintln!("wireguard client: {error}");
@@ -2183,6 +2180,7 @@ struct ClientStack {
     fragment: usize,
     routes: UdpRoutes,
     windows: Option<ClientWindows>,
+    active_uploaders: Option<Arc<AtomicUsize>>,
     started: StdInstant,
     nat64: bool,
 }
@@ -2238,6 +2236,7 @@ impl ClientStack {
             fragment,
             routes: Arc::default(),
             windows: None,
+            active_uploaders: None,
             started: StdInstant::now(),
             nat64,
         }
@@ -2443,6 +2442,9 @@ impl ClientStack {
             .filter(|flow| !flow.pending && !flow.done && !flow.up_eof)
             .count()
             .max(1);
+        if let Some(active) = &self.active_uploaders {
+            active.store(uploaders, Ordering::Relaxed);
+        }
         self.windows.map(|windows| {
             let total = if uploaders == 1 {
                 windows.send
@@ -2526,16 +2528,7 @@ impl ClientStack {
                 let Some(packet) = self.device.tx.pop_front() else {
                     break;
                 };
-                let started = StdInstant::now();
-                let sent = send_packet(&self.to_tunnel, packet, self.headroom, self.fragment);
-                let spent = started.elapsed();
-                if spent >= Duration::from_millis(20) {
-                    crate::tailscale::relay_client::trace(
-                        "send-slow",
-                        &format!("stack ms={}", spent.as_millis()),
-                    );
-                }
-                if !sent {
+                if !send_packet(&self.to_tunnel, packet, self.headroom, self.fragment) {
                     return moved;
                 }
             }
