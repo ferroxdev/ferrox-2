@@ -691,7 +691,7 @@ impl ToTunnel {
     }
 
     /// Offer a packet without waiting; the caller keeps it on `Full` so backpressure costs no segment.
-    fn try_send(&self, packet: Vec<u8>) -> Result<(), mpsc::TrySendError<Vec<u8>>> {
+    pub(crate) fn try_send(&self, packet: Vec<u8>) -> Result<(), mpsc::TrySendError<Vec<u8>>> {
         match self {
             Self::Unbounded(sender) => sender
                 .send(packet)
