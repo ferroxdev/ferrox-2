@@ -198,8 +198,10 @@ fn http_date() -> String {
 }
 
 pub struct Conn<S> {
-    reader: BufReader<S>,
-    frame: Vec<u8>,
+    io: S,
+    buf: Vec<u8>,
+    pos: usize,
+    len: usize,
     out: Vec<u8>,
     nonce: [u8; 32],
     hash_protocol: u8,
@@ -213,9 +215,28 @@ impl<S> fmt::Debug for Conn<S> {
     }
 }
 
+impl<S> Conn<S> {
+    fn from_reader(reader: BufReader<S>) -> Self {
+        let unread = reader.buffer().to_vec();
+        let io = reader.into_inner();
+        let mut buf = vec![0u8; READ_BUFFER];
+        let len = unread.len().min(buf.len());
+        buf[..len].copy_from_slice(&unread[..len]);
+        Self {
+            io,
+            buf,
+            pos: 0,
+            len,
+            out: Vec::new(),
+            nonce: [0; 32],
+            hash_protocol: 0,
+        }
+    }
+}
+
 impl<S: Read + Write> Conn<S> {
     pub fn stream_mut(&mut self) -> &mut S {
-        self.reader.get_mut()
+        &mut self.io
     }
 
     pub fn client_handshake(mut io: S, host: &str) -> Result<Self> {
@@ -226,47 +247,35 @@ impl<S: Read + Write> Conn<S> {
         );
         io.write_all(request.as_bytes())?;
         io.flush()?;
-        let mut conn = Self {
-            reader: BufReader::with_capacity(READ_BUFFER, io),
-            frame: Vec::new(),
-            out: Vec::new(),
-            nonce: [0; 32],
-            hash_protocol: 0,
-        };
+        let mut reader = BufReader::with_capacity(READ_BUFFER, io);
         loop {
-            let line = read_http_line(&mut conn.reader)?;
+            let line = read_http_line(&mut reader)?;
             let fields: Vec<&str> = line.split_whitespace().collect();
             if fields.len() < 2 || !fields[0].starts_with("HTTP/1.") {
                 return Err(Error::Other(format!("invalid SSTP HTTP response: {line}")));
             }
-            read_http_headers(&mut conn.reader)?;
+            read_http_headers(&mut reader)?;
             match fields[1] {
                 "100" => {}
-                "200" => return Ok(conn),
+                "200" => return Ok(Self::from_reader(reader)),
                 _ => return Err(Error::Other(format!("SSTP HTTP request failed: {line}"))),
             }
         }
     }
 
     pub fn server_handshake(io: S) -> Result<Self> {
-        let mut conn = Self {
-            reader: BufReader::with_capacity(READ_BUFFER, io),
-            frame: Vec::new(),
-            out: Vec::new(),
-            nonce: [0; 32],
-            hash_protocol: 0,
-        };
-        let line = read_http_line(&mut conn.reader)?;
-        read_http_headers(&mut conn.reader)?;
+        let mut reader = BufReader::with_capacity(READ_BUFFER, io);
+        let line = read_http_line(&mut reader)?;
+        read_http_headers(&mut reader)?;
         let fields: Vec<&str> = line.split_whitespace().collect();
         if fields.len() != 3 || fields[2] != "HTTP/1.1" {
-            conn.reader.get_mut().write_all(
+            reader.get_mut().write_all(
                 b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             )?;
             return Err(Error::Other(format!("invalid SSTP HTTP request: {line}")));
         }
         let Some(path) = request_path(fields[1]) else {
-            conn.reader.get_mut().write_all(
+            reader.get_mut().write_all(
                 b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             )?;
             return Err(Error::Other(format!(
@@ -276,34 +285,41 @@ impl<S: Read + Write> Conn<S> {
         if !fields[0].eq_ignore_ascii_case(DUPLEX_METHOD)
             || !path.eq_ignore_ascii_case(DUPLEX_PATH.as_bytes())
         {
-            conn.reader.get_mut().write_all(
+            reader.get_mut().write_all(
                 b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             )?;
             return Err(Error::Other(format!(
                 "unexpected SSTP HTTP request: {line}"
             )));
         }
-        conn.reader.get_mut().write_all(
+        reader.get_mut().write_all(
             format!(
                 "HTTP/1.1 200 OK\r\n{CONTENT_LENGTH}Date: {}\r\n\r\n",
                 http_date()
             )
             .as_bytes(),
         )?;
-        conn.reader.get_mut().flush()?;
-        Ok(conn)
+        reader.get_mut().flush()?;
+        Ok(Self::from_reader(reader))
     }
 
-    fn read_more(&mut self, need: usize) -> Result<()> {
-        let mut scratch = [0u8; 4096];
-        while self.frame.len() < need {
-            let want = (need - self.frame.len()).min(scratch.len());
-            match self.reader.read(&mut scratch[..want]) {
+    fn ensure(&mut self, need: usize) -> Result<()> {
+        while self.len - self.pos < need {
+            if self.pos > 0 {
+                self.buf.copy_within(self.pos..self.len, 0);
+                self.len -= self.pos;
+                self.pos = 0;
+            }
+            if self.len == self.buf.len() {
+                return Err(Error::Other("SSTP read buffer is full".to_owned()));
+            }
+            match self.io.read(&mut self.buf[self.len..]) {
                 Ok(0) => {
-                    self.frame.clear();
+                    self.pos = 0;
+                    self.len = 0;
                     return Err(Error::Other("unexpected end of SSTP stream".to_owned()));
                 }
-                Ok(size) => self.frame.extend_from_slice(&scratch[..size]),
+                Ok(size) => self.len += size,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(error) => return Err(error.into()),
             }
@@ -312,41 +328,60 @@ impl<S: Read + Write> Conn<S> {
     }
 
     fn read_packet_raw(&mut self) -> Result<(u16, Vec<u8>)> {
-        self.read_more(HEADER_SIZE)?;
-        if self.frame[0] != VERSION {
-            let version = self.frame[0];
-            self.frame.clear();
+        self.ensure(HEADER_SIZE)?;
+        let start = self.pos;
+        if self.buf[start] != VERSION {
+            let version = self.buf[start];
+            self.pos = 0;
+            self.len = 0;
             return Err(Error::Other(format!("unsupported SSTP version: {version}")));
         }
-        let length =
-            usize::from(u16::from_be_bytes([self.frame[2], self.frame[3]])) & MAX_PACKET_SIZE;
+        let length = usize::from(u16::from_be_bytes([
+            self.buf[start + 2],
+            self.buf[start + 3],
+        ])) & MAX_PACKET_SIZE;
         if length < HEADER_SIZE {
-            self.frame.clear();
+            self.pos = 0;
+            self.len = 0;
             return Err(Error::Other(format!(
                 "invalid SSTP packet length: {length}"
             )));
         }
-        self.read_more(length)?;
-        let frame = std::mem::take(&mut self.frame);
-        let control = frame[1] & 1 != 0;
-        if !control {
-            return Ok((DATA, frame[HEADER_SIZE..].to_vec()));
+        self.ensure(length)?;
+        let start = self.pos;
+        let end = start + length;
+        self.pos = end;
+        if self.pos == self.len {
+            self.pos = 0;
+            self.len = 0;
         }
-        if frame.len() < 8 {
+        let control = self.buf[start + 1] & 1 != 0;
+        if !control {
+            return Ok((DATA, self.buf[start + HEADER_SIZE..end].to_vec()));
+        }
+        if length < 8 {
+            self.pos = 0;
+            self.len = 0;
             return Err(Error::InvalidControl("short control header".to_owned()));
         }
-        let message = u16::from_be_bytes([frame[4], frame[5]]);
+        let message = u16::from_be_bytes([self.buf[start + 4], self.buf[start + 5]]);
         if message == DATA || message > ECHO_RESPONSE {
+            self.pos = 0;
+            self.len = 0;
             return Err(Error::InvalidControl(format!(
                 "unknown message type: {message}"
             )));
         }
-        if message >= CALL_DISCONNECT_ACK && u16::from_be_bytes([frame[6], frame[7]]) != 0 {
+        if message >= CALL_DISCONNECT_ACK
+            && u16::from_be_bytes([self.buf[start + 6], self.buf[start + 7]]) != 0
+        {
+            self.pos = 0;
+            self.len = 0;
             return Err(Error::InvalidControl(format!(
                 "unexpected attributes in message {message}"
             )));
         }
-        Ok((message, frame))
+        Ok((message, self.buf[start..end].to_vec()))
     }
 
     pub fn read_packet(&mut self) -> Result<(u16, Vec<u8>)> {
@@ -362,8 +397,8 @@ impl<S: Read + Write> Conn<S> {
     }
 
     fn write_frame(&mut self, frame: &[u8]) -> Result<()> {
-        self.reader.get_mut().write_all(frame)?;
-        self.reader.get_mut().flush()?;
+        self.io.write_all(frame)?;
+        self.io.flush()?;
         Ok(())
     }
 
@@ -371,11 +406,39 @@ impl<S: Read + Write> Conn<S> {
         self.write_data_batch(std::iter::once(payload))
     }
 
+    pub fn begin_data(&mut self) {
+        self.out.clear();
+    }
+
+    pub fn push_data(&mut self, encode: impl FnOnce(&mut Vec<u8>)) -> Result<()> {
+        let start = self.out.len();
+        self.out.extend_from_slice(&[VERSION, 0, 0, 0]);
+        encode(&mut self.out);
+        let length = self.out.len() - start;
+        if length > MAX_PACKET_SIZE {
+            self.out.truncate(start);
+            return Err(Error::Other(format!(
+                "SSTP data packet exceeds maximum length: {length}"
+            )));
+        }
+        self.out[start + 2..start + 4].copy_from_slice(&(length as u16).to_be_bytes());
+        Ok(())
+    }
+
+    pub fn flush_data(&mut self) -> Result<()> {
+        if self.out.is_empty() {
+            return Ok(());
+        }
+        self.io.write_all(self.out.as_slice())?;
+        self.io.flush()?;
+        Ok(())
+    }
+
     pub fn write_data_batch<'a>(
         &mut self,
         payloads: impl IntoIterator<Item = &'a [u8]>,
     ) -> Result<()> {
-        self.out.clear();
+        self.begin_data();
         for payload in payloads {
             let length = HEADER_SIZE + payload.len();
             if length > MAX_PACKET_SIZE {
@@ -389,14 +452,7 @@ impl<S: Read + Write> Conn<S> {
             self.out.extend_from_slice(&(length as u16).to_be_bytes());
             self.out.extend_from_slice(payload);
         }
-        if self.out.is_empty() {
-            return Ok(());
-        }
-        let Self { reader, out, .. } = self;
-        let io = reader.get_mut();
-        io.write_all(out.as_slice())?;
-        io.flush()?;
-        Ok(())
+        self.flush_data()
     }
 
     pub fn write_control(&mut self, message: u16) -> Result<()> {

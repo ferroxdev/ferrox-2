@@ -252,11 +252,9 @@ impl<S: Read + Write> Call<S> {
         if !self.connected || self.discovery.is_none() {
             return Ok(());
         }
-        let (local4, local6, mtu) = {
-            let config = self.link.configuration();
-            (config.local4, config.local6, config.mtu)
-        };
-        let mut frames = Vec::new();
+        let (local4, local6, mtu) = self.link.send_state();
+        let Self { conn, link, .. } = self;
+        conn.begin_data();
         for packet in packets {
             let Some(destination) = ip::packet_destination(packet) else {
                 continue;
@@ -273,21 +271,18 @@ impl<S: Read + Write> Call<S> {
             } else {
                 ppp::IPV6
             };
-            frames.push(self.link.encode_packet(protocol, packet));
+            conn.push_data(|out| link.encode_packet_into(protocol, packet, out))?;
         }
-        if !frames.is_empty() {
-            self.conn
-                .write_data_batch(frames.iter().map(Vec::as_slice))?;
-        }
+        conn.flush_data()?;
         Ok(())
     }
 
     pub fn handle_packet(
         &mut self,
         message: u16,
-        packet: &[u8],
+        packet: Vec<u8>,
         now: Instant,
-    ) -> Result<Vec<Vec<u8>>, String> {
+    ) -> Result<Option<Vec<u8>>, String> {
         if self.connected {
             self.reset_echo(now);
         }
@@ -295,23 +290,23 @@ impl<S: Read + Write> Call<S> {
             DATA => self.receive_data(packet, now),
             CALL_ABORT => {
                 let _ = self.conn.write_control(CALL_ABORT);
-                Err(wire::status_error(packet).err().map_or_else(
+                Err(wire::status_error(&packet).err().map_or_else(
                     || "SSTP peer aborted the call".to_owned(),
                     |error| error.to_string(),
                 ))
             }
             CALL_DISCONNECT => {
                 let _ = self.conn.write_control(CALL_DISCONNECT_ACK);
-                if let Err(error) = wire::status_error(packet) {
+                if let Err(error) = wire::status_error(&packet) {
                     return Err(error.to_string());
                 }
                 Err("SSTP peer disconnected".to_owned())
             }
             ECHO_REQUEST => {
                 self.conn.write_control(ECHO_RESPONSE)?;
-                Ok(Vec::new())
+                Ok(None)
             }
-            ECHO_RESPONSE => Ok(Vec::new()),
+            ECHO_RESPONSE => Ok(None),
             CALL_CONNECTED if self.server && self.network_started && !self.connected => {
                 let Some(result) = self.link.authenticated() else {
                     let _ = self
@@ -321,7 +316,7 @@ impl<S: Read + Write> Call<S> {
                 };
                 if let Err(error) =
                     self.conn
-                        .verify_connected(packet, &self.certificate, &result.hlak)
+                        .verify_connected(&packet, &self.certificate, &result.hlak)
                 {
                     let _ = self.conn.write_status(
                         CALL_ABORT,
@@ -333,7 +328,7 @@ impl<S: Read + Write> Call<S> {
                 self.connected = true;
                 self.reset_echo(now);
                 self.update_network(now)?;
-                Ok(Vec::new())
+                Ok(None)
             }
             _ => {
                 let _ = self
@@ -364,6 +359,7 @@ impl<S: Read + Write> Call<S> {
             self.poll_output()?;
             return Ok(Vec::new());
         }
+        let pending_before = self.discovery.as_ref().is_some_and(Discovery::pending);
         let reply = if self.connected {
             self.discovery
                 .as_mut()
@@ -371,11 +367,15 @@ impl<S: Read + Write> Call<S> {
         } else {
             None
         };
+        let pending_after = self.discovery.as_ref().is_some_and(Discovery::pending);
+        let changed = reply.is_some() || pending_before != pending_after;
         if let Some(reply) = reply {
             self.send_ip(&reply)?;
         }
         self.poll_output()?;
-        self.update_configuration();
+        if changed {
+            self.update_configuration();
+        }
         Ok(Vec::new())
     }
 
@@ -391,26 +391,26 @@ impl<S: Read + Write> Call<S> {
         Ok(())
     }
 
-    fn receive_data(&mut self, packet: &[u8], now: Instant) -> Result<Vec<Vec<u8>>, String> {
+    fn receive_data(&mut self, packet: Vec<u8>, now: Instant) -> Result<Option<Vec<u8>>, String> {
         let Some((protocol, payload)) = self.link.decode_frame(packet)? else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         if protocol == ppp::IPV4 || protocol == ppp::IPV6 {
             if !self.connected || self.discovery.is_none() {
-                return Ok(Vec::new());
+                return Ok(None);
             }
-            let link = self.link.configuration();
+            let (local4, local6, _) = self.link.send_state();
             let ready = if protocol == ppp::IPV4 {
-                link.local4 != [0; 4]
+                local4 != [0; 4]
             } else {
-                link.local6.is_some()
+                local6.is_some()
             };
             let source = ip::packet_source(&payload);
             let Some(source) = source else {
-                return Ok(Vec::new());
+                return Ok(None);
             };
             if !ready || source.is_ipv4() != (protocol == ppp::IPV4) {
-                return Ok(Vec::new());
+                return Ok(None);
             }
             let outcome = self
                 .discovery
@@ -421,17 +421,17 @@ impl<S: Read + Write> Call<S> {
                     self.send_ip(&reply)?;
                 }
                 self.update_configuration();
-                return Ok(Vec::new());
+                return Ok(None);
             }
             if !self.accept_source(source) {
-                return Ok(Vec::new());
+                return Ok(None);
             }
-            return Ok(vec![payload]);
+            return Ok(Some(payload));
         }
         self.link.handle(protocol, &payload, now)?;
         self.poll_output()?;
         self.update_network(now)?;
-        Ok(Vec::new())
+        Ok(None)
     }
 
     fn accept_source(&mut self, source: IpAddr) -> bool {
