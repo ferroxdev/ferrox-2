@@ -103773,6 +103773,7 @@ mod poll_relay {
         Udp(usize, UdpRow),
     }
 
+    #[allow(clippy::large_enum_variant)]
     enum Job {
         Splice(Flow),
         Udp(UdpFlow),
