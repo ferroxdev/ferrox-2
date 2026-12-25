@@ -6321,7 +6321,7 @@ impl RoutePlan {
             return (
                 self.target(tag),
                 Some(std::borrow::Cow::Borrowed(
-                    self.shared.stable_tag(tag).unwrap_or(tag),
+                    self.stable_tag(tag).unwrap_or(tag),
                 )),
             );
         }
