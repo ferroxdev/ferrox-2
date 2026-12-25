@@ -49448,7 +49448,7 @@ pub(crate) struct RelayFinish {
     progress_at: Mutex<Option<std::time::Instant>>,
     started_at: std::time::Instant,
     idle_limit: Mutex<Option<Duration>>,
-    ended_limit: Mutex<Option<Duration>>,
+    ended_limit: OnceLock<Duration>,
     /// Lanes parked on the peer's read, so ending this flow hands its sibling back at once.
     parked: Mutex<Vec<std::sync::Weak<lane_pool::ReadySlot>>>,
     closed: AtomicBool,
@@ -49473,7 +49473,7 @@ impl RelayFinish {
             progress_at: Mutex::new(None),
             started_at: std::time::Instant::now(),
             idle_limit: Mutex::new(None),
-            ended_limit: Mutex::new(None),
+            ended_limit: OnceLock::new(),
             parked: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
             close_first,
@@ -49565,19 +49565,14 @@ impl RelayFinish {
     }
 
     pub(crate) fn set_ended_limit(&self, limit: Option<Duration>) {
-        *self
-            .ended_limit
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = limit;
+        if let Some(limit) = limit {
+            let _ = self.ended_limit.set(limit);
+        }
     }
 
     /// True once the sibling ended and `idle` has run since: a lane waits for the last reply that follows its sibling's end, then hands its thread back.
     pub(crate) fn ended_and_idle(&self, idle: Duration) -> bool {
-        let idle = (*self
-            .ended_limit
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner))
-        .unwrap_or(idle);
+        let idle = self.ended_limit.get().copied().unwrap_or(idle);
         if let Some(limit) = *self
             .idle_limit
             .lock()
@@ -60202,6 +60197,19 @@ mod tests {
         assert!(!finish.ended_and_idle(idle), "the write restarts the grace");
         std::thread::sleep(idle + Duration::from_millis(1));
         assert!(finish.ended_and_idle(idle), "the grace runs from the write");
+    }
+
+    #[test]
+    fn a_custom_ended_limit_replaces_the_reply_grace() {
+        let finish = RelayFinish::new(true, Arc::new(|| {}), None);
+        let past = std::time::Instant::now()
+            .checked_sub(Duration::from_millis(60))
+            .expect("a clock past the custom grace");
+        *finish.ended_at.lock().expect("ended") = Some(past);
+        finish.set_ended_limit(Some(Duration::from_millis(50)));
+        assert!(finish.ended_and_idle(Duration::from_secs(1)));
+        let limit = finish.ended_limit.get().copied();
+        assert_eq!(limit, Some(Duration::from_millis(50)));
     }
 
     /// A carried flow with both directions open still closes at the account's `connIdle`.
