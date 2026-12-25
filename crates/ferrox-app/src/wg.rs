@@ -3642,14 +3642,23 @@ fn trace_tcp(direction: &str, packet: &[u8]) {
     let Some(&first) = packet.first() else {
         return;
     };
-    let (ihl, protocol) = match first >> 4 {
-        4 => (usize::from(first & 0x0f) * 4, packet.get(9).copied()),
-        6 => (40, packet.get(6).copied()),
+    let (ihl, protocol, total) = match first >> 4 {
+        4 => (
+            usize::from(first & 0x0f) * 4,
+            packet.get(9).copied(),
+            usize::from(u16::from_be_bytes([packet[2], packet[3]])),
+        ),
+        6 => (
+            40,
+            packet.get(6).copied(),
+            40 + usize::from(u16::from_be_bytes([packet[4], packet[5]])),
+        ),
         _ => return,
     };
-    if ihl < 20 || packet.len() < ihl + 20 || protocol != Some(6) {
+    if ihl < 20 || packet.len() < ihl + 20 || protocol != Some(6) || total > packet.len() {
         return;
     }
+    let packet = &packet[..total];
     let tcp = &packet[ihl..];
     let flags = tcp[13];
     let win = u16::from_be_bytes([tcp[14], tcp[15]]);
