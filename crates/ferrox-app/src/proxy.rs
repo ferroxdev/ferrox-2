@@ -45003,7 +45003,7 @@ pub(crate) fn relay_handoff(client: &Connection, target: &Connection) {
     relay_handoff_with(client, target, None, true);
 }
 
-/// A ShadowTLS v1 plain splice runs on the handler thread while the inline budget has room.
+/// A `ShadowTLS` v1 plain splice runs on the handler thread while the inline budget has room.
 pub(crate) fn relay_handoff_inline(client: &Connection, target: &Connection) {
     #[cfg(target_os = "linux")]
     if !client.masked()
@@ -104167,6 +104167,7 @@ mod poll_relay {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn pump(
         worker: Option<&Worker>,
         jobs: &mut Vec<Job>,
