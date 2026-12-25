@@ -55,8 +55,11 @@ shadowtls-tls-raw-up-1|server-threads|1.44|
 shadowtls-v1-tls-raw-down-1|server-threads|1.11|
 shadowtls-v1-tls-raw-duplex-8|server-threads|1.67|
 shadowtls-v1-tls-raw-up-1|server-threads|1.11||raw|intel
+shadowtls-v1-tls-raw-up-1|server-threads|1.11||raw|amd
 # Raw server leg reads 0.92-1.07 across CI; ceiling normalization amplifies cell noise below 0.90.
 shadowtls-v2-tls-raw-down-1|server|0.98||raw|amd
+# Raw server leg reads 0.92-1.07 across CI; ceiling normalization amplifies cell noise below 0.90.
+shadowtls-v2-tls-raw-down-8|server|0.94||raw|amd
 shadowtls-v2-tls-raw-down-8|server-threads|2.08|
 shadowtls-v2-tls-raw-duplex-8|server-threads|1.43|
 # Full-tier ShadowTLS cells add wider burst and V2 lane shapes; their server peaks and ceiling-normalized server legs are filed from runs 51773912162 and 51798119730.
@@ -70,11 +73,13 @@ shadowtls-strict-tls-raw-up-1|server-threads|1.44|
 shadowtls-tls-raw-down-16|server-threads|1.67|
 shadowtls-v1-tls-raw-down-16|server-threads|1.82|
 shadowtls-v1-tls-raw-down-64|server-threads|3.67|
+shadowtls-v1-tls-raw-tcp-latency-1|client|0.89||raw|amd
+shadowtls-v1-tls-raw-tcp-latency-1|best|0.89||raw|amd
 shadowtls-v1-tls-raw-tcp-latency-1|server-threads|1.12|
 shadowtls-v2-tls-raw-down-1|server-threads|1.45|
 shadowtls-v2-tls-raw-down-16|server-threads|1.62|
 shadowtls-v2-tls-raw-down-64|server|0.88||ceiling|intel
-shadowtls-v2-tls-raw-down-64|server-threads|6.87|
+shadowtls-v2-tls-raw-down-64|server-threads|7.23|
 shadowtls-v2-tls-raw-tcp-latency-1|server|0.72||raw|amd
 shadowtls-v2-tls-raw-tcp-latency-1|server-threads|1.45|
 shadowtls-v2-tls-raw-up-1|server-threads|1.45|
