@@ -427,7 +427,7 @@ topics        = "shadowquic, quic, brutal pacing"
 default_branch = "main"
 test_enabled  = false
 ferrox_binary = ""
-note          = "the standalone ShadowQUIC client library; the mihomo carrier is transport/shadowquic at the mihomo pin — read for the wire's pacing extensions; no seam wires it to ferrox-app."
+note          = "the full Rust ShadowQUIC client and server binary at this pin. ci.yml's shadowquic-proof job builds it and scripts/shadowquic-proof.py proves 20 live rows in both directions (CONNECT datagram/stream, UDP associate datagram/stream, IPv4/domain, v2 to v1 fallback, wrong-password rejection); no upstream test suite injects ferrox-app, so test_enabled stays false. The mihomo carrier is transport/shadowquic at the mihomo pin."
 
 [sources.mieru]
 repo          = "https://github.com/enfein/mieru"

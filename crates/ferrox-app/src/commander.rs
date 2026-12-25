@@ -3736,6 +3736,61 @@ mod tests {
         assert!(api.remove_inbound(&remove).is_ok());
     }
 
+    /// A `ShadowQUIC` inbound binds its UDP port and frees it when its handler is removed.
+    #[test]
+    fn shadowquic_inbound_stops_with_its_handler() {
+        let root = crate::json::parse(
+            r#"{"outbounds":[{"tag":"default","protocol":"freedom"}],"routing":{}}"#,
+        )
+        .expect("parses");
+        let api = Api::new(ApiConfig {
+            tag: "api".to_owned(),
+            listen: None,
+            handler: true,
+            stats: false,
+            logger: false,
+            observatory: false,
+            routing: false,
+        });
+        let runtime = std::sync::Arc::new(crate::proxy::test_runtime(&root));
+        api.set_runtime(std::sync::Arc::clone(&runtime));
+        let port = free_udp_port();
+        let inbound = format!(
+            r#"{{"tag":"shadowquic","protocol":"shadowquic","listen":"127.0.0.1","port":{port},"settings":{{"users":[{{"username":"u","password":"secret"}}]}}}}"#
+        );
+        let config = crate::json::parse(&format!(
+            r#"{{"outbounds":[{{"tag":"default","protocol":"freedom"}}],"routing":{{}},"inbounds":[{inbound}]}}"#
+        ))
+        .expect("parses the shadowquic inbound");
+        assert_eq!(
+            crate::proxy::serve_dynamic_inbounds(
+                &runtime,
+                &config,
+                &crate::xray_pb::Seed::default(),
+                &api,
+            ),
+            1
+        );
+        assert!(std::net::UdpSocket::bind(("127.0.0.1", port)).is_err());
+        let mut remove = Vec::new();
+        field_str(&mut remove, 1, "shadowquic");
+        assert!(api.remove_inbound(&remove).is_ok());
+        drop(
+            std::net::UdpSocket::bind(("127.0.0.1", port))
+                .unwrap_or_else(|error| panic!("shadowquic left its QUIC port bound: {error}")),
+        );
+        assert_eq!(
+            crate::proxy::serve_dynamic_inbounds(
+                &runtime,
+                &config,
+                &crate::xray_pb::Seed::default(),
+                &api,
+            ),
+            1
+        );
+        assert!(api.remove_inbound(&remove).is_ok());
+    }
+
     #[test]
     fn alter_outbound_reports_what_the_reference_reports() {
         let mut operation = Vec::new();

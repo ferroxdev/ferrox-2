@@ -1,0 +1,81 @@
+use std::fmt::Write as _;
+use std::hint::black_box;
+use std::time::Instant;
+
+use ferrox_core::shadowquic::{self as wire, Address, SocksAddr};
+
+const PACKETS: usize = 65_536;
+const ROUNDS: usize = 9;
+const ID: u16 = 0x1234;
+
+fn sample() -> SocksAddr {
+    SocksAddr {
+        address: Address::Domain(b"example.com".to_vec()),
+        port: 443,
+    }
+}
+
+fn direct(destination: &SocksAddr, out: &mut Vec<u8>) -> usize {
+    out.clear();
+    wire::encode_udp_control(destination, ID, out).expect("the frame fits");
+    out.len()
+}
+
+fn staged(destination: &SocksAddr) -> Vec<u8> {
+    let mut out = Vec::new();
+    wire::encode_udp_control(destination, ID, &mut out).expect("the frame fits");
+    out
+}
+
+fn time_direct(destination: &SocksAddr, out: &mut Vec<u8>) -> f64 {
+    let start = Instant::now();
+    for _ in 0..PACKETS {
+        let len = direct(black_box(destination), out);
+        let _ = black_box(&out[..len]);
+    }
+    start.elapsed().as_nanos() as f64 / PACKETS as f64
+}
+
+fn time_staged(destination: &SocksAddr) -> f64 {
+    let start = Instant::now();
+    for _ in 0..PACKETS {
+        let out = black_box(staged(black_box(destination)));
+        let _ = black_box(out.len());
+    }
+    start.elapsed().as_nanos() as f64 / PACKETS as f64
+}
+
+pub(crate) fn report() -> String {
+    let destination = sample();
+    let mut buffer = Vec::with_capacity(64);
+    let direct_len = direct(&destination, &mut buffer);
+    let staged_frame = staged(&destination);
+    assert_eq!(
+        &buffer[..direct_len],
+        staged_frame.as_slice(),
+        "both paths write one control frame"
+    );
+    let mut direct_best = f64::MAX;
+    let mut staged_best = f64::MAX;
+    for round in 0..ROUNDS {
+        if round % 2 == 0 {
+            direct_best = direct_best.min(time_direct(&destination, &mut buffer));
+            staged_best = staged_best.min(time_staged(&destination));
+        } else {
+            staged_best = staged_best.min(time_staged(&destination));
+            direct_best = direct_best.min(time_direct(&destination, &mut buffer));
+        }
+    }
+    let mut out = String::new();
+    let _ = writeln!(out, "\n## ShadowQUIC UDP control frame\n");
+    let _ = writeln!(out, "| path | ns/frame |");
+    let _ = writeln!(out, "|---|---:|");
+    let _ = writeln!(out, "| caller buffer, no allocation | {direct_best:.1} |");
+    let _ = writeln!(out, "| staging allocation | {staged_best:.1} |");
+    let _ = writeln!(
+        out,
+        "| speedup | {:.2}x |",
+        staged_best / direct_best.max(f64::MIN_POSITIVE)
+    );
+    out
+}

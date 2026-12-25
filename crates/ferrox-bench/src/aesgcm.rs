@@ -374,15 +374,13 @@ pub(crate) fn report(rows: &[Row], windows: &[Window], engine_backend: &str) -> 
     let _ = writeln!(
         out,
         "The crate both hot paths used to seal with, against the fused engine that\n\
-         replaces it above 512 bytes: the same arithmetic re-associated so four blocks\n\
-         share one reduction, with the `CTR` pass fused into the `GHASH` pass so the\n\
-         message is read once. At 256 and 512 bytes the dispatch hands the band to the\n\
-         crate, so those rows price the dispatch against the crate it calls; at 128 and\n\
-         below the fused engine runs with its two passes separate so the AES and\n\
-         carry-less-multiply pipes overlap on a message already in cache. Every row\n\
-         asserts equal ciphertext and equal tag *before* either side is timed; the\n\
-         in-place rows go to the same 0.95x bar as gates 3, 4, 7 and 8, while\n\
-         source-seal rows are reported only.\n\
+         replaces it and now owns every row. On `aarch64` lengths above 512 bytes fuse\n\
+         `CTR` into `GHASH` so the message is read once, while 512 bytes and below run\n\
+         the two passes separately with eight blocks per group; on `x86_64` the selected\n\
+         backend names its fused group width. The 256- and 512-byte rows no longer hand\n\
+         the band to the crate. Every row asserts equal ciphertext and equal tag *before*\n\
+         either side is timed; the in-place rows go to the same 0.95x bar as gates 3, 4,\n\
+         7 and 8, while source-seal rows are reported only.\n\
          \n\
          | | |\n\
          | --- | --- |\n\
