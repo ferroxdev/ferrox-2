@@ -843,6 +843,15 @@ struct ControlStream {
     reference_acked: usize,
     credit_hint: Arc<AtomicUsize>,
     control_idle: Option<Arc<AtomicBool>>,
+    debug_last: Instant,
+    debug_sent_payload: u64,
+    debug_sent_control: u64,
+    debug_batches: u64,
+    debug_recv: u64,
+    debug_recv_none: u64,
+    debug_recv_us: u64,
+    debug_blocked: u64,
+    debug_pumps: u64,
 }
 
 impl std::fmt::Debug for ControlStream {
@@ -904,6 +913,15 @@ impl ControlStream {
             reference_acked: 0,
             credit_hint,
             control_idle: None,
+            debug_last: started,
+            debug_sent_payload: 0,
+            debug_sent_control: 0,
+            debug_batches: 0,
+            debug_recv: 0,
+            debug_recv_none: 0,
+            debug_recv_us: 0,
+            debug_blocked: 0,
+            debug_pumps: 0,
         }
     }
 
@@ -1029,6 +1047,63 @@ impl ControlStream {
                 .min(window);
         }
         self.acked_snapshot = snapshot;
+        if now.duration_since(self.debug_last) >= Duration::from_millis(200)
+            && self.acked.is_some()
+        {
+            let since = now.duration_since(self.debug_last);
+            let acked = self.acked.as_ref().expect("checked above");
+            let total: u64 = acked
+                .totals
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .values()
+                .copied()
+                .filter(|value| *value != wg_stack::FLOW_CLOSED)
+                .sum();
+            let (min_avail, max_window) = self.flow_credits.values().fold(
+                (usize::MAX, 0usize),
+                |(min_a, max_w), credit| (min_a.min(credit.available), max_w.max(credit.window)),
+            );
+            let deferred: usize = self.outbound_deferred.values().map(VecDeque::len).sum();
+            let cap = self.credit_cap();
+            let send_cap = acked.credit_cap.load(Ordering::Relaxed);
+            let queued = acked.inner_queued.load(Ordering::Relaxed);
+            let retx = acked.inner_retx.load(Ordering::Relaxed);
+            let polls = acked.inner_polls.load(Ordering::Relaxed);
+            eprintln!(
+                "openvpn-debug t={:?} cap={} flow_cap_send={} flows={} win={} avail={} deferred={} control={} q={} acked={} sent={} ctl={} batches={} recv={} none={} recvms={} blocked={} pumps={} retx={} polls={}",
+                self.started.elapsed(),
+                cap,
+                send_cap,
+                self.flow_credits.len(),
+                max_window,
+                if min_avail == usize::MAX { 0 } else { min_avail },
+                deferred,
+                self.outbound_control.len(),
+                queued,
+                total,
+                self.debug_sent_payload,
+                self.debug_sent_control,
+                self.debug_batches,
+                self.debug_recv,
+                self.debug_recv_none,
+                self.debug_recv_us / 1000,
+                self.debug_blocked,
+                self.debug_pumps,
+                retx,
+                polls,
+            );
+            let _ = since;
+            self.debug_last = now;
+            self.debug_sent_payload = 0;
+            self.debug_sent_control = 0;
+            self.debug_batches = 0;
+            self.debug_recv = 0;
+            self.debug_recv_none = 0;
+            self.debug_recv_us = 0;
+            self.debug_blocked = 0;
+            self.debug_pumps = 0;
+        }
         for credit in self.flow_credits.values_mut() {
             if now.duration_since(credit.last_progress) >= UDP_CREDIT_STALL {
                 credit.available = per_flow;
@@ -1233,6 +1308,9 @@ impl ControlStream {
             if payload {
                 self.last_payload_out = Some(Instant::now());
             }
+            if blocked {
+                self.debug_blocked += 1;
+            }
             if let Some(acked) = &self.acked {
                 acked.credit_wait.store(blocked, Ordering::Relaxed);
             }
@@ -1253,6 +1331,14 @@ impl ControlStream {
         if self.outbound_batch.is_empty() {
             return Ok(());
         }
+        let payload_in_batch = self
+            .outbound_batch
+            .iter()
+            .filter(|packet| packet.len() > self.datagram_overhead() + 64)
+            .count();
+        self.debug_sent_payload += payload_in_batch as u64;
+        self.debug_sent_control += self.outbound_batch.len().saturating_sub(payload_in_batch) as u64;
+        self.debug_batches += 1;
         let result = self.wire.send_batch(&mut self.outbound_batch);
         self.outbound_batch.clear();
         self.wire.flush_pending()?;
@@ -1320,7 +1406,12 @@ impl ControlStream {
         } else {
             timeout
         };
-        if let Some(raw) = self.wire.receive(timeout, self.wake.as_deref())? {
+        self.debug_pumps += 1;
+        let receive_started = Instant::now();
+        let received_packet = self.wire.receive(timeout, self.wake.as_deref())?;
+        self.debug_recv_us += u64::try_from(receive_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        if let Some(raw) = received_packet {
+            self.debug_recv += 1;
             self.process_packet_with(raw, acknowledge)?;
             while let Some(raw) = self.wire.try_receive() {
                 self.process_packet_with(raw, acknowledge)?;
@@ -1369,6 +1460,8 @@ impl ControlStream {
                 shared.inbound.extend(self.inbound_batch.drain(..));
             }
             self.flush_outgoing()?;
+        } else {
+            self.debug_recv_none += 1;
         }
         Ok(())
     }
@@ -1726,6 +1819,9 @@ fn run_client(
         ferrox_credit: AtomicBool::new(false),
         credit_wait: AtomicBool::new(false),
         credit_cap: AtomicUsize::new(0),
+        inner_queued: AtomicUsize::new(0),
+        inner_retx: AtomicUsize::new(0),
+        inner_polls: AtomicUsize::new(0),
     });
     let credit_hint = Arc::new(AtomicUsize::new(UDP_CREDIT));
     let mut stream = ControlStream::new(

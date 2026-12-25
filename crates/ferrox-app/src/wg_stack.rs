@@ -278,6 +278,9 @@ pub(crate) struct FlowAckedCounters {
     pub ferrox_credit: AtomicBool,
     pub credit_wait: AtomicBool,
     pub credit_cap: AtomicUsize,
+    pub inner_queued: AtomicUsize,
+    pub inner_retx: AtomicUsize,
+    pub inner_polls: AtomicUsize,
 }
 
 pub(crate) type FlowAcked = Arc<FlowAckedCounters>;
@@ -2461,6 +2464,19 @@ impl ClientStack {
             .retx
             .as_mut()
             .map_or_else(Vec::new, |retx| retx.due(StdInstant::now()));
+        if let Some(counter) = &self.acked {
+            counter.inner_polls.fetch_add(1, Ordering::Relaxed);
+            if !due.is_empty() {
+                counter.inner_retx.fetch_add(due.len(), Ordering::Relaxed);
+            }
+            let mut queued = 0usize;
+            for flow in &self.flows {
+                queued = queued.saturating_add(
+                    self.sockets.get::<TcpSocket>(flow.handle).send_queue(),
+                );
+            }
+            counter.inner_queued.store(queued, Ordering::Relaxed);
+        }
         for packet in due.into_iter().rev() {
             self.device.tx.push_front(packet);
         }
