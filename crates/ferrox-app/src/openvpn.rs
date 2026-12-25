@@ -934,7 +934,11 @@ impl ControlStream {
     }
 
     fn initial_window(&self) -> usize {
-        let flows = self.flow_credits.len().max(self.outbound_ports.len()).max(1);
+        let flows = self
+            .flow_credits
+            .len()
+            .max(self.outbound_ports.len())
+            .max(1);
         (self.credit_cap() / flows).max(UDP_CREDIT_MIN)
     }
 
@@ -1163,7 +1167,11 @@ impl ControlStream {
                     }
                 }
             }
-            let flows = self.flow_credits.len().max(self.outbound_ports.len()).max(1);
+            let flows = self
+                .flow_credits
+                .len()
+                .max(self.outbound_ports.len())
+                .max(1);
             let initial = (cap / flows).max(UDP_CREDIT_MIN);
             let mut taken = 0usize;
             let mut payload = false;
@@ -1835,8 +1843,8 @@ fn run_client(
                 OPENVPN_SEND_BUFFER,
                 OPENVPN_RECV_BUFFER,
                 !tcp,
-                !tcp,
-                (!tcp).then_some(Duration::from_micros(100)),
+                tcp,
+                Some(Duration::from_micros(100)),
                 Some(acked),
             );
         })
@@ -2706,7 +2714,7 @@ fn run_server_wire(
                 false,
                 None,
                 !tcp,
-                !tcp,
+                false,
                 false,
                 None,
                 stack_turn_wake,
