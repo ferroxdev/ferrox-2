@@ -2854,6 +2854,9 @@ impl AssocSender {
         if let Some(id) = ids.get(&key) {
             return Some((*id, false));
         }
+        if ids.len() >= usize::from(u16::MAX) {
+            return None;
+        }
         let mut id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
         if id == 0 {
             id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
@@ -2877,6 +2880,10 @@ impl AssocSender {
                 return false;
             }
             if self.control.write_all_shadow(&control_frame).is_err() {
+                let mut key = Vec::new();
+                if addr.encode(&mut key).is_ok() {
+                    lock(&self.ids).remove(&key);
+                }
                 return false;
             }
         }
@@ -3985,14 +3992,14 @@ impl ShadowOut {
         });
         let assoc_stop = Arc::new(AtomicBool::new(false));
         let map_ids = Arc::new(Mutex::new(Vec::<u16>::new()));
-        {
+        let reader = {
             let shared = Arc::clone(&lane.shared);
             let control = Arc::clone(&control);
             let sink = Arc::clone(&sink);
             let activity = Arc::clone(&activity);
             let stop = Arc::clone(&assoc_stop);
             let map_ids = Arc::clone(&map_ids);
-            let _ = thread::Builder::new()
+            thread::Builder::new()
                 .name("ferrox-shadowquic-ctrl".to_owned())
                 .spawn(move || {
                     let mut pending = Vec::new();
@@ -4052,8 +4059,8 @@ impl ShadowOut {
                         }
                     }
                     stop.store(true, Ordering::Release);
-                });
-        }
+                })
+        };
         let mut buf = vec![0u8; 65535];
         let _ = relay.set_read_timeout(Some(POLL));
         while !assoc_stop.load(Ordering::Relaxed)
@@ -4092,6 +4099,11 @@ impl ShadowOut {
             }
         }
         assoc_stop.store(true, Ordering::Release);
+        control.reset(VarInt::from_u32(0));
+        control.stop(VarInt::from_u32(0));
+        if let Ok(reader) = reader {
+            let _ = reader.join();
+        }
         let ids = std::mem::take(&mut *lock(&map_ids));
         let mut map = lock(&lane.shared.udp);
         for id in ids {
@@ -4099,8 +4111,6 @@ impl ShadowOut {
             let _ = take_udp_pending(&mut map, id);
         }
         sender.close_streams();
-        control.reset(VarInt::from_u32(0));
-        control.stop(VarInt::from_u32(0));
     }
 }
 
@@ -5991,7 +6001,8 @@ mod tests {
 
         let mut state = UdpState::default();
         for id in 1..=u16::try_from(MAX_PENDING_UDP_IDS + 4).expect("fits") {
-            assert!(queue_udp_pending(&mut state, id, b"x"));
+            let accepted = queue_udp_pending(&mut state, id, b"x");
+            assert_eq!(accepted, usize::from(id) <= MAX_PENDING_UDP_IDS);
         }
         assert_eq!(state.pending.len(), MAX_PENDING_UDP_IDS);
 
