@@ -352,9 +352,7 @@ impl<S: Read + Write> Conn<S> {
                 "unknown message type: {message}"
             )));
         }
-        if message >= CALL_DISCONNECT_ACK
-            && u16::from_be_bytes([packet[6], packet[7]]) != 0
-        {
+        if message >= CALL_DISCONNECT_ACK && u16::from_be_bytes([packet[6], packet[7]]) != 0 {
             self.buf = Bytes::new();
             return Err(Error::InvalidControl(format!(
                 "unexpected attributes in message {message}"
