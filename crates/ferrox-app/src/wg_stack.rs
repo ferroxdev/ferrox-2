@@ -1747,6 +1747,7 @@ pub(crate) fn client(
         TCP_SEND_BUFFER,
         DIAL_RECV_BUFFER,
         false,
+        true,
         None,
         None,
     );
@@ -1767,6 +1768,7 @@ pub(crate) fn client_with_buffers(
     send_buffer: usize,
     recv_buffer: usize,
     retx: bool,
+    cubic: bool,
     ack_delay: Option<Duration>,
     acked: Option<FlowAcked>,
 ) {
@@ -1775,6 +1777,7 @@ pub(crate) fn client_with_buffers(
     stack.recv_buffer = recv_buffer;
     stack.race_charge = send_buffer + recv_buffer;
     stack.retx = retx.then(Retx::default);
+    stack.cubic = cubic;
     stack.ack_delay = ack_delay;
     stack.acked = acked;
     stack.park_on_full = wake.is_some();
@@ -2142,6 +2145,7 @@ struct ClientStack {
     windows: Option<ClientWindows>,
     started: StdInstant,
     retx: Option<Retx>,
+    cubic: bool,
     ack_delay: Option<Duration>,
     acked: Option<FlowAcked>,
     #[cfg(unix)]
@@ -2194,6 +2198,7 @@ impl ClientStack {
             windows: None,
             started: StdInstant::now(),
             retx: None,
+            cubic: true,
             ack_delay: None,
             acked: None,
             #[cfg(unix)]
@@ -2339,7 +2344,11 @@ impl ClientStack {
                     u64::try_from(delay.as_micros()).unwrap_or(u64::MAX),
                 )
             }));
-            socket.set_congestion_control(CongestionControl::Cubic);
+            socket.set_congestion_control(if self.cubic {
+                CongestionControl::Cubic
+            } else {
+                CongestionControl::None
+            });
             if probe {
                 socket.set_timeout(Some(crate::budgets::dial().into()));
             }

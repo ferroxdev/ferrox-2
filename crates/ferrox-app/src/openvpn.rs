@@ -37,15 +37,16 @@ const TCP_FRAME_OVERHEAD: usize = 2;
 const TCP_READ_CHUNK: usize = 65_536;
 const TCP_WRITE_FRAMES: usize = 64;
 const TUNNEL_BATCH: usize = 256;
-const UDP_BATCH: usize = 128;
+const UDP_BATCH: usize = 256;
 const OPENVPN_SEND_BUFFER: usize = 1536 * 1024;
 const OPENVPN_RECV_BUFFER: usize = 2048 * 1024;
 const UDP_BUFFER: usize = 65_535;
 const UDP_CREDIT: usize = 344 * 1024;
-const UDP_CREDIT_REFERENCE_INITIAL: usize = 128 * 1024;
-const UDP_CREDIT_REFERENCE_MAX: usize = UDP_CREDIT_MAX;
+const UDP_CREDIT_REFERENCE_INITIAL: usize = 64 * 1024;
+const UDP_CREDIT_REFERENCE_MAX: usize = UDP_CREDIT;
 const UDP_CREDIT_REFERENCE_SAMPLE: usize = 2 * 1024 * 1024;
 const UDP_CREDIT_MAX: usize = 1024 * 1024;
+const UDP_CREDIT_MIN: usize = 16 * 1024;
 const UDP_CREDIT_STALL: Duration = Duration::from_secs(1);
 const UDP_ACK_BATCH_RATE: u128 = 12_000;
 const UDP_ACK_BATCH_SAMPLE: Duration = Duration::from_millis(50);
@@ -933,7 +934,8 @@ impl ControlStream {
     }
 
     fn initial_window(&self) -> usize {
-        self.credit_cap()
+        let flows = self.flow_credits.len().max(self.outbound_ports.len()).max(1);
+        (self.credit_cap() / flows).max(UDP_CREDIT_MIN)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -975,13 +977,15 @@ impl ControlStream {
             {
                 self.reference_cap = (self.reference_cap * 2).min(UDP_CREDIT_REFERENCE_MAX);
                 self.reference_acked = 0;
-                let cap = self.reference_cap;
-                for credit in self.flow_credits.values_mut() {
-                    credit.ssthresh = credit.ssthresh.max(cap);
-                }
             }
         }
         let cap = self.credit_cap();
+        let per_flow = (cap / self.flow_credits.len().max(1)).max(UDP_CREDIT_MIN);
+        for credit in self.flow_credits.values_mut() {
+            credit.ssthresh = per_flow;
+            credit.window = credit.window.min(per_flow);
+            credit.available = credit.available.min(per_flow);
+        }
         for (port, total) in snapshot.drain(..) {
             if total == wg_stack::FLOW_CLOSED {
                 self.acked_seen.remove(&port);
@@ -995,20 +999,19 @@ impl ControlStream {
             if delta == 0 {
                 continue;
             }
-            let initial = self.initial_window();
             let credit = self.flow_credits.entry(port).or_insert(FlowCredit {
-                available: initial,
-                window: initial,
-                ssthresh: cap,
+                available: per_flow,
+                window: per_flow,
+                ssthresh: per_flow,
                 last_progress: now,
             });
             credit.last_progress = now;
             let before = credit.window;
             let window = if before < credit.ssthresh {
-                before.saturating_add(delta).min(cap)
+                before.saturating_add(delta).min(per_flow)
             } else {
                 let step = delta.saturating_mul(1460) / before.max(1);
-                before.saturating_add(step).min(cap)
+                before.saturating_add(step).min(per_flow)
             };
             let growth = window.saturating_sub(before);
             credit.window = window;
@@ -1019,12 +1022,11 @@ impl ControlStream {
                 .min(window);
         }
         self.acked_snapshot = snapshot;
-        let initial = self.initial_window();
         for credit in self.flow_credits.values_mut() {
             if now.duration_since(credit.last_progress) >= UDP_CREDIT_STALL {
-                credit.available = initial;
-                credit.window = initial;
-                credit.ssthresh = cap;
+                credit.available = per_flow;
+                credit.window = per_flow;
+                credit.ssthresh = per_flow;
                 credit.last_progress = now;
             }
         }
@@ -1140,7 +1142,6 @@ impl ControlStream {
         self.wire.flush_pending()?;
         let udp = matches!(&self.wire, Wire::Udp { .. } | Wire::UdpServer { .. });
         let limit = if udp { UDP_BATCH } else { usize::MAX };
-        let initial = self.initial_window();
         let cap = self.credit_cap();
         if udp && self.acked.is_some() {
             {
@@ -1162,6 +1163,8 @@ impl ControlStream {
                     }
                 }
             }
+            let flows = self.flow_credits.len().max(self.outbound_ports.len()).max(1);
+            let initial = (cap / flows).max(UDP_CREDIT_MIN);
             let mut taken = 0usize;
             let mut payload = false;
             while taken < limit {
@@ -1184,7 +1187,7 @@ impl ControlStream {
                     let credit = self.flow_credits.entry(packet_port).or_insert(FlowCredit {
                         available: initial,
                         window: initial,
-                        ssthresh: cap,
+                        ssthresh: initial,
                         last_progress: Instant::now(),
                     });
                     if charge <= credit.available {
@@ -1832,7 +1835,8 @@ fn run_client(
                 OPENVPN_SEND_BUFFER,
                 OPENVPN_RECV_BUFFER,
                 !tcp,
-                Some(Duration::from_micros(100)),
+                !tcp,
+                (!tcp).then_some(Duration::from_micros(100)),
                 Some(acked),
             );
         })
