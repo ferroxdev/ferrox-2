@@ -1310,10 +1310,10 @@ fn serve_session(
     }
     let device = config.device();
     let fragment = device.mtu;
-    let (to_tunnel, from_tunnel) = mpsc::sync_channel::<Vec<u8>>(256);
+    let (to_tunnel, from_tunnel) = mpsc::sync_channel::<Buf>(256);
     let to_tunnel: ToTunnel = match &wake {
-        Some(wake) => ToTunnel::woken(to_tunnel, Arc::clone(wake)),
-        None => to_tunnel.into(),
+        Some(wake) => ToTunnel::shared_woken(to_tunnel, Arc::clone(wake)),
+        None => ToTunnel::shared(to_tunnel),
     };
     let (packets_tx, packets_rx) = mpsc::sync_channel::<Packet>(256);
     let session_stop = Arc::new(AtomicBool::new(false));
@@ -1363,7 +1363,7 @@ fn serve_session(
 fn run_server_call<S: Read + Write + RecordAlignment>(
     call: &mut Call<S>,
     raw: &Connection,
-    from_tunnel: &Receiver<Vec<u8>>,
+    from_tunnel: &Receiver<Buf>,
     packets: &SyncSender<Packet>,
     stop: &AtomicBool,
     halted: &Arc<AtomicBool>,
@@ -1390,7 +1390,7 @@ fn run_server_call<S: Read + Write + RecordAlignment>(
         }
         let full_batch = outbound.len() == 64;
         if !outbound.is_empty() {
-            if let Err(error) = call.send_ips(outbound.iter().map(Vec::as_slice)) {
+            if let Err(error) = call.send_ips(outbound.iter().map(|packet| &packet[..])) {
                 eprintln!("sstp session: {error}");
                 return;
             }

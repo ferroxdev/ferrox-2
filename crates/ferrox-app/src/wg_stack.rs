@@ -305,7 +305,7 @@ impl Drop for LanePacket {
 /// packet `smoltcp` emits is left in `tx` for the tunnel writer.
 struct QueueDevice {
     rx: VecDeque<(Buf, usize)>,
-    tx: VecDeque<Vec<u8>>,
+    tx: VecDeque<Buf>,
     mtu: usize,
     headroom: usize,
     recycle: Option<Sender<Vec<u8>>>,
@@ -393,7 +393,7 @@ impl Drop for QueueRx {
 
 /// The transmit token that prepends tunnel headroom and a tag to one segment.
 struct QueueTx<'a> {
-    tx: &'a mut VecDeque<Vec<u8>>,
+    tx: &'a mut VecDeque<Buf>,
     headroom: usize,
 }
 
@@ -407,7 +407,7 @@ impl TxToken for QueueTx<'_> {
         let mut buffer = Vec::with_capacity(self.headroom + len + WG_TAG_SIZE);
         buffer.resize(self.headroom + len, 0);
         let answer = f(&mut buffer[self.headroom..]);
-        self.tx.push_back(buffer);
+        self.tx.push_back(Buf::Vec(buffer));
         answer
     }
 }
@@ -675,6 +675,8 @@ pub(crate) enum ToTunnel {
     Unbounded(Sender<Vec<u8>>),
     Bounded(SyncSender<Vec<u8>>),
     Woken(SyncSender<Vec<u8>>, Arc<crate::masque_h2::Wake>),
+    Shared(SyncSender<Buf>),
+    SharedWoken(SyncSender<Buf>, Arc<crate::masque_h2::Wake>),
 }
 
 impl ToTunnel {
@@ -682,22 +684,81 @@ impl ToTunnel {
         Self::Woken(sender, wake)
     }
 
+    pub(crate) fn shared(sender: SyncSender<Buf>) -> Self {
+        Self::Shared(sender)
+    }
+
+    pub(crate) fn shared_woken(
+        sender: SyncSender<Buf>,
+        wake: Arc<crate::masque_h2::Wake>,
+    ) -> Self {
+        Self::SharedWoken(sender, wake)
+    }
+
+    pub(crate) fn shares_buffers(&self) -> bool {
+        matches!(self, Self::Shared(_) | Self::SharedWoken(_, _))
+    }
+
     pub(crate) fn send(&self, packet: Vec<u8>) -> Result<(), mpsc::SendError<Vec<u8>>> {
+        self.send_buf(Buf::Vec(packet))
+            .map_err(|error| mpsc::SendError(error.0.into_vec()))
+    }
+
+    pub(crate) fn send_buf(&self, packet: Buf) -> Result<(), mpsc::SendError<Buf>> {
         match self {
-            Self::Unbounded(sender) => sender.send(packet),
-            Self::Bounded(sender) => sender.send(packet),
-            Self::Woken(sender, wake) => sender.send(packet).inspect(|()| wake.post()),
+            Self::Unbounded(sender) => sender
+                .send(packet.into_vec())
+                .map_err(|error| mpsc::SendError(Buf::Vec(error.0))),
+            Self::Bounded(sender) => sender
+                .send(packet.into_vec())
+                .map_err(|error| mpsc::SendError(Buf::Vec(error.0))),
+            Self::Woken(sender, wake) => sender
+                .send(packet.into_vec())
+                .map_err(|error| mpsc::SendError(Buf::Vec(error.0)))
+                .inspect(|()| wake.post()),
+            Self::Shared(sender) => sender.send(packet),
+            Self::SharedWoken(sender, wake) => sender.send(packet).inspect(|()| wake.post()),
         }
     }
 
     /// Offer a packet without waiting; the caller keeps it on `Full` so backpressure costs no segment.
     pub(crate) fn try_send(&self, packet: Vec<u8>) -> Result<(), mpsc::TrySendError<Vec<u8>>> {
+        self.try_send_buf(Buf::Vec(packet)).map_err(|error| match error {
+            mpsc::TrySendError::Full(packet) => mpsc::TrySendError::Full(packet.into_vec()),
+            mpsc::TrySendError::Disconnected(packet) => {
+                mpsc::TrySendError::Disconnected(packet.into_vec())
+            }
+        })
+    }
+
+    pub(crate) fn try_send_buf(&self, packet: Buf) -> Result<(), mpsc::TrySendError<Buf>> {
         match self {
             Self::Unbounded(sender) => sender
-                .send(packet)
-                .map_err(|error| mpsc::TrySendError::Disconnected(error.0)),
-            Self::Bounded(sender) => sender.try_send(packet),
-            Self::Woken(sender, wake) => sender.try_send(packet).inspect(|()| wake.post()),
+                .send(packet.into_vec())
+                .map_err(|error| mpsc::TrySendError::Disconnected(Buf::Vec(error.0))),
+            Self::Bounded(sender) => sender
+                .try_send(packet.into_vec())
+                .map_err(|error| match error {
+                    mpsc::TrySendError::Full(packet) => {
+                        mpsc::TrySendError::Full(Buf::Vec(packet))
+                    }
+                    mpsc::TrySendError::Disconnected(packet) => {
+                        mpsc::TrySendError::Disconnected(Buf::Vec(packet))
+                    }
+                }),
+            Self::Woken(sender, wake) => sender
+                .try_send(packet.into_vec())
+                .map_err(|error| match error {
+                    mpsc::TrySendError::Full(packet) => {
+                        mpsc::TrySendError::Full(Buf::Vec(packet))
+                    }
+                    mpsc::TrySendError::Disconnected(packet) => {
+                        mpsc::TrySendError::Disconnected(Buf::Vec(packet))
+                    }
+                })
+                .inspect(|()| wake.post()),
+            Self::Shared(sender) => sender.try_send(packet),
+            Self::SharedWoken(sender, wake) => sender.try_send(packet).inspect(|()| wake.post()),
         }
     }
 
@@ -709,25 +770,20 @@ impl ToTunnel {
     ) -> Result<(), mpsc::SendError<Vec<u8>>> {
         match self {
             Self::Unbounded(sender) => sender.send(packet),
-            Self::Bounded(sender) | Self::Woken(sender, _) => {
-                let mut packet = packet;
+            _ => {
+                let mut packet = Buf::Vec(packet);
                 loop {
-                    match sender.try_send(packet) {
-                        Ok(()) => {
-                            if let Self::Woken(_, wake) = self {
-                                wake.post();
-                            }
-                            return Ok(());
-                        }
+                    match self.try_send_buf(packet) {
+                        Ok(()) => return Ok(()),
                         Err(mpsc::TrySendError::Full(returned)) => {
                             packet = returned;
                             if StdInstant::now() >= deadline {
-                                return Err(mpsc::SendError(packet));
+                                return Err(mpsc::SendError(packet.into_vec()));
                             }
                             std::thread::sleep(std::time::Duration::from_millis(1));
                         }
                         Err(mpsc::TrySendError::Disconnected(returned)) => {
-                            return Err(mpsc::SendError(returned));
+                            return Err(mpsc::SendError(returned.into_vec()));
                         }
                     }
                 }
@@ -738,31 +794,29 @@ impl ToTunnel {
     /// A bounded lane's reply reader must leave when its owner stops, even while the queue is full.
     fn send_or_stop(
         &self,
-        mut packet: Vec<u8>,
+        packet: Vec<u8>,
         stop: &AtomicBool,
     ) -> Result<(), mpsc::SendError<Vec<u8>>> {
         match self {
             Self::Unbounded(sender) => sender.send(packet),
-            Self::Bounded(sender) | Self::Woken(sender, _) => loop {
-                match sender.try_send(packet) {
-                    Ok(()) => {
-                        if let Self::Woken(_, wake) = self {
-                            wake.post();
+            _ => {
+                let mut packet = Buf::Vec(packet);
+                loop {
+                    match self.try_send_buf(packet) {
+                        Ok(()) => return Ok(()),
+                        Err(mpsc::TrySendError::Full(again)) => {
+                            if stop.load(Ordering::Relaxed) {
+                                return Err(mpsc::SendError(again.into_vec()));
+                            }
+                            packet = again;
+                            std::thread::sleep(Duration::from_millis(1));
                         }
-                        return Ok(());
-                    }
-                    Err(mpsc::TrySendError::Full(again)) => {
-                        if stop.load(Ordering::Relaxed) {
-                            return Err(mpsc::SendError(again));
+                        Err(mpsc::TrySendError::Disconnected(again)) => {
+                            return Err(mpsc::SendError(again.into_vec()));
                         }
-                        packet = again;
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                    Err(mpsc::TrySendError::Disconnected(again)) => {
-                        return Err(mpsc::SendError(again));
                     }
                 }
-            },
+            }
         }
     }
 }
@@ -1428,36 +1482,36 @@ fn lower_syn_ack_mss(packet: &mut [u8], at: usize, mtu: usize) {
 }
 
 /// Send one inner packet, split to the tunnel's datagram size when it is wider.
-fn send_packet(to_tunnel: &ToTunnel, packet: Vec<u8>, headroom: usize, limit: usize) -> bool {
+fn send_packet(to_tunnel: &ToTunnel, packet: Buf, headroom: usize, limit: usize) -> bool {
     if packet.len().saturating_sub(headroom) <= limit {
-        return to_tunnel.send(packet).is_ok();
+        return to_tunnel.send_buf(packet).is_ok();
     }
-    match fragment_packet_owned(packet, headroom, limit) {
+    match fragment_packet_owned(packet.into_vec(), headroom, limit) {
         Ok(fragments) => fragments
             .into_iter()
-            .all(|fragment| to_tunnel.send(fragment).is_ok()),
-        Err(packet) => to_tunnel.send(packet).is_ok(),
+            .all(|fragment| to_tunnel.send_buf(Buf::Vec(fragment)).is_ok()),
+        Err(packet) => to_tunnel.send_buf(Buf::Vec(packet)).is_ok(),
     }
 }
 
 /// The outcome of offering one server packet to the tunnel writer.
 enum Flush {
     Sent,
-    Blocked(Vec<u8>),
+    Blocked(Buf),
     /// A fragmented run whose later fragments the full queue refused: the unsent tail, in order, for the stack to stash and finish before any newer packet.
     Partial(Vec<Vec<u8>>),
     Closed,
 }
 
-fn try_send_packet(to_tunnel: &ToTunnel, packet: Vec<u8>, headroom: usize, limit: usize) -> Flush {
+fn try_send_packet(to_tunnel: &ToTunnel, packet: Buf, headroom: usize, limit: usize) -> Flush {
     if packet.len().saturating_sub(headroom) <= limit {
-        return match to_tunnel.try_send(packet) {
+        return match to_tunnel.try_send_buf(packet) {
             Ok(()) => Flush::Sent,
             Err(mpsc::TrySendError::Full(packet)) => Flush::Blocked(packet),
             Err(mpsc::TrySendError::Disconnected(_)) => Flush::Closed,
         };
     }
-    match fragment_packet_owned(packet, headroom, limit) {
+    match fragment_packet_owned(packet.into_vec(), headroom, limit) {
         Ok(fragments) => {
             let mut fragments = fragments.into_iter();
             let mut unsent = Vec::new();
@@ -1478,7 +1532,7 @@ fn try_send_packet(to_tunnel: &ToTunnel, packet: Vec<u8>, headroom: usize, limit
                 Flush::Partial(unsent)
             }
         }
-        Err(packet) => match to_tunnel.try_send(packet) {
+        Err(packet) => match to_tunnel.try_send_buf(Buf::Vec(packet)) {
             Ok(()) => Flush::Sent,
             Err(mpsc::TrySendError::Full(packet)) => Flush::Blocked(packet),
             Err(mpsc::TrySendError::Disconnected(_)) => Flush::Closed,
@@ -2661,7 +2715,7 @@ struct RetxKey {
 
 struct RetxSeg {
     end: u32,
-    packet: Vec<u8>,
+    packet: Buf,
     sent_at: StdInstant,
     retransmitted: bool,
 }
@@ -2788,7 +2842,8 @@ impl Retx {
         }
     }
 
-    fn record(&mut self, seg: TcpSegment, packet: Vec<u8>, now: StdInstant) {
+    fn record(&mut self, seg: TcpSegment, packet: impl Into<Buf>, now: StdInstant) {
+        let packet = packet.into();
         let (key, dir) = seg.key_dir();
         let rk = RetxKey { key, dir };
         if seg.flags & 0x04 != 0 {
@@ -2830,7 +2885,7 @@ impl Retx {
         });
     }
 
-    fn due(&mut self, now: StdInstant) -> Vec<Vec<u8>> {
+    fn due(&mut self, now: StdInstant) -> Vec<Buf> {
         let mut out = Vec::new();
         self.flows.retain(|_, flow| {
             let age = now.saturating_duration_since(flow.last_progress);
@@ -3261,11 +3316,25 @@ impl ServerStack {
             let Some(mut packet) = self.device.tx.pop_front() else {
                 break;
             };
-            lower_syn_ack_mss(&mut packet, self.headroom, self.syn_mss_mtu);
+            if let Buf::Vec(buffer) = &mut packet {
+                lower_syn_ack_mss(buffer, self.headroom, self.syn_mss_mtu);
+            }
             let seg = parse_tcp(&packet[self.headroom..]);
-            let copy = seg
-                .filter(|seg| seg.payload > 0 || seg.flags & 0x05 != 0)
-                .map(|seg| (seg, packet.clone()));
+            let wants_record = seg.filter(|seg| seg.payload > 0 || seg.flags & 0x05 != 0);
+            let (packet, copy) = match (wants_record, self.to_tunnel.shares_buffers()) {
+                (Some(seg), true) => {
+                    let bytes = match packet {
+                        Buf::Bytes(bytes) => bytes,
+                        Buf::Vec(buffer) => bytes::Bytes::from(buffer),
+                    };
+                    (Buf::Bytes(bytes.clone()), Some((seg, Buf::Bytes(bytes))))
+                }
+                (Some(seg), false) => {
+                    let copy = Buf::Vec(packet.as_ref().to_vec());
+                    (packet, Some((seg, copy)))
+                }
+                (None, _) => (packet, None),
+            };
             let sent_at = StdInstant::now();
             match try_send_packet(&self.to_tunnel, packet, self.headroom, self.fragment) {
                 Flush::Sent => {
@@ -3928,7 +3997,8 @@ pub(crate) fn lane_send(
     } else {
         config.mtu
     };
-    udp_datagram(&datagram, &mut packet) && send_packet(to_tunnel, packet, headroom, limit)
+    udp_datagram(&datagram, &mut packet)
+        && send_packet(to_tunnel, Buf::Vec(packet), headroom, limit)
 }
 
 /// Resolve a name through the tunnel against the configured DNS servers: the
@@ -9029,11 +9099,11 @@ mod retx_tests {
         retx.record(parse_tcp(&second).unwrap(), second.clone(), now);
         assert_eq!(
             retx.due(now + Duration::from_millis(1)),
-            Vec::<Vec<u8>>::new()
+            Vec::<Buf>::new()
         );
         assert_eq!(
             retx.due(now + Duration::from_millis(20)),
-            vec![first.clone()]
+            vec![Buf::Vec(first.clone())]
         );
         retx.observe(
             &ack(peer, local, (40000, 80), 1101),
@@ -9087,5 +9157,29 @@ mod retx_tests {
             1,
             "sack retransmits without waiting for the rto"
         );
+    }
+
+    #[test]
+    fn shared_retransmit_keeps_the_sent_buffer() {
+        let now = StdInstant::now();
+        let peer = [10, 0, 0, 2];
+        let local = [10, 0, 0, 1];
+        let raw = packet(local, peer, (80, 40000), 1001, 1, 0x18, &[9; 100]);
+        let base = raw.as_ptr();
+        let shared = bytes::Bytes::from(raw);
+        assert_eq!(shared.as_ptr(), base);
+        let (sender, receiver) = mpsc::sync_channel::<Buf>(1);
+        let tunnel = ToTunnel::shared(sender);
+        tunnel
+            .try_send_buf(Buf::Bytes(shared.clone()))
+            .expect("offered");
+        let sent = receiver.recv().expect("packet");
+        assert_eq!(sent.as_ref().as_ptr(), base);
+        let seg = parse_tcp(&sent).unwrap();
+        let mut retx = Retx::default();
+        retx.record(seg, sent, now);
+        let due = retx.due(now + Duration::from_millis(20));
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].as_ref().as_ptr(), base);
     }
 }
