@@ -2130,8 +2130,8 @@ const TAILSCALE_SHARED_SEND_RATE: u64 = 110 * 1024 * 1024;
 const TAILSCALE_SEND_BURST: usize = 32 * 1024;
 const TAILSCALE_CLIENT_WINDOWS: wg_stack::ClientWindows = wg_stack::ClientWindows {
     send: 512 * 1024,
-    shared_send: 512 * 1024,
-    recv: 64 * 1024,
+    shared_send: 128 * 1024,
+    recv: 512 * 1024,
 };
 
 struct TailscalePacer {
