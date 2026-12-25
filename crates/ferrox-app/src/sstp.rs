@@ -34,7 +34,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_TCP_SESSIONS: usize = 256;
 const CLIENT_WINDOWS: wg_stack::ClientWindows = wg_stack::ClientWindows {
     send: 640 * 1024,
-    shared_send: 192 * 1024,
+    shared_send: 384 * 1024,
     recv: 88 * 1024,
 };
 const SMALL_PACKET_MAX: usize = 128;
@@ -129,7 +129,7 @@ impl SstpOut {
         let config = ClientConfig::parse(outbound)?;
         let (flows, flow_rx) = mpsc::channel();
         let (to_tunnel, from_tunnel) = mpsc::sync_channel::<Vec<u8>>(256);
-        let (packets_tx, packets_rx) = mpsc::sync_channel::<Packet>(256);
+        let (packets_tx, packets_rx) = mpsc::sync_channel::<Packet>(1024);
         let routes: UdpRoutes = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
         let ready = Arc::new((Mutex::new(None), Condvar::new()));
