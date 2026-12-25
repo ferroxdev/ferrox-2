@@ -2243,9 +2243,9 @@ impl Lane {
                             interval,
                             jitter,
                             &stop,
-                            socket_options,
+                            socket_options.as_ref(),
                             bind_addr,
-                        )
+                        );
                     })
                     .map_err(|error| (format!("shadowquic hopper: {error}"), false))?,
             )
@@ -2268,7 +2268,7 @@ fn port_hopper(
     interval: Duration,
     jitter: Duration,
     stop: &Shared,
-    socket_options: Option<Arc<crate::sockopt::SocketOptions>>,
+    socket_options: Option<&Arc<crate::sockopt::SocketOptions>>,
     bind_addr: Option<SocketAddr>,
 ) {
     let mut seed = std::time::SystemTime::now()
@@ -2297,7 +2297,7 @@ fn port_hopper(
         if stop.load(Ordering::Acquire) || shared.is_closed() {
             return;
         }
-        if let Ok(sock) = quinn_udp_socket(&addr, socket_options.as_deref(), bind_addr) {
+        if let Ok(sock) = quinn_udp_socket(&addr, socket_options.map(Arc::as_ref), bind_addr) {
             *lock(&shared.sock) = Arc::new(sock);
         }
     }
