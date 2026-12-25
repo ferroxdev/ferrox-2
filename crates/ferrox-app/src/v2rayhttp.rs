@@ -433,6 +433,17 @@ fn h2_groups<T>(parts: &[&[u8]], apply: impl FnOnce(&[&[&[u8]]]) -> T) -> T {
     if parts.len() <= 4 {
         return apply(&[parts]);
     }
+    const STACKED: usize = 16;
+    if parts.len() <= STACKED * 4 {
+        const EMPTY: &[&[u8]] = &[];
+        let mut groups = [EMPTY; STACKED];
+        let mut used = 0;
+        for chunk in parts.chunks(4) {
+            groups[used] = chunk;
+            used += 1;
+        }
+        return apply(&groups[..used]);
+    }
     let groups: Vec<&[&[u8]]> = parts.chunks(4).collect();
     apply(&groups)
 }
@@ -2203,8 +2214,17 @@ mod tests {
             .open_unowned_result(&block, false, Instant::now() + Duration::from_secs(1))
             .expect("stream");
         let mut sink = HttpSink::h2(stream);
+        let parts = [
+            b"head".as_slice(),
+            b"one".as_slice(),
+            b"two".as_slice(),
+            b"three".as_slice(),
+            b"body".as_slice(),
+        ];
+        // Warm the platform mutexes the first write locks.
+        assert!(sink.write_slices(&parts));
+        out.lock().expect("out").clear();
         out.lock().expect("out").reserve(4096);
-        let parts = [b"head".as_slice(), b"body".as_slice()];
         let (sent, counts) = ferrox_core::alloc_count::measure(|| sink.write_slices(&parts));
         assert!(sent);
         assert_eq!(counts.allocs, 0, "a small scatter stays on the stack");
