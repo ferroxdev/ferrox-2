@@ -699,7 +699,7 @@ pub fn decode(text: &[u8]) -> Option<Vec<u8>> {
         let (done, written) = unsafe { x86::decode_prefix_avx2(text, ptr) };
         at = done;
         out_at = written;
-    } else if text.len() >= 16 && std::is_x86_feature_detected!("ssse3") {
+    } else if text.len() >= 32 && std::is_x86_feature_detected!("ssse3") {
         // SAFETY: the feature is present, and the buffer reserves four bytes past the exact decoded length, so the wide store stays inside it.
         let (done, written) = unsafe { x86::decode_prefix(text, ptr) };
         at = done;
