@@ -2,6 +2,7 @@ use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::Ipv6Addr;
 
+use bytes::Bytes;
 use sha2::Digest as _;
 
 pub const VERSION: u8 = 0x10;
@@ -199,9 +200,8 @@ fn http_date() -> String {
 
 pub struct Conn<S> {
     io: S,
-    buf: Vec<u8>,
-    pos: usize,
-    len: usize,
+    buf: Bytes,
+    scratch: Vec<u8>,
     out: Vec<u8>,
     nonce: [u8; 32],
     hash_protocol: u8,
@@ -217,16 +217,12 @@ impl<S> fmt::Debug for Conn<S> {
 
 impl<S> Conn<S> {
     fn from_reader(reader: BufReader<S>) -> Self {
-        let unread = reader.buffer().to_vec();
+        let buf = Bytes::copy_from_slice(reader.buffer());
         let io = reader.into_inner();
-        let mut buf = vec![0u8; READ_BUFFER];
-        let len = unread.len().min(buf.len());
-        buf[..len].copy_from_slice(&unread[..len]);
         Self {
             io,
             buf,
-            pos: 0,
-            len,
+            scratch: vec![0u8; READ_BUFFER],
             out: Vec::new(),
             nonce: [0; 32],
             hash_protocol: 0,
@@ -303,23 +299,21 @@ impl<S: Read + Write> Conn<S> {
         Ok(Self::from_reader(reader))
     }
 
-    fn ensure(&mut self, need: usize) -> Result<()> {
-        while self.len - self.pos < need {
-            if self.pos > 0 {
-                self.buf.copy_within(self.pos..self.len, 0);
-                self.len -= self.pos;
-                self.pos = 0;
-            }
-            if self.len == self.buf.len() {
+    fn fill(&mut self, need: usize) -> Result<()> {
+        while self.buf.len() < need {
+            let carry = self.buf.len();
+            if carry == self.scratch.len() {
                 return Err(Error::Other("SSTP read buffer is full".to_owned()));
             }
-            match self.io.read(&mut self.buf[self.len..]) {
+            self.scratch[..carry].copy_from_slice(&self.buf);
+            match self.io.read(&mut self.scratch[carry..]) {
                 Ok(0) => {
-                    self.pos = 0;
-                    self.len = 0;
+                    self.buf = Bytes::new();
                     return Err(Error::Other("unexpected end of SSTP stream".to_owned()));
                 }
-                Ok(size) => self.len += size,
+                Ok(size) => {
+                    self.buf = Bytes::copy_from_slice(&self.scratch[..carry + size]);
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(error) => return Err(error.into()),
             }
@@ -327,68 +321,53 @@ impl<S: Read + Write> Conn<S> {
         Ok(())
     }
 
-    fn read_packet_raw(&mut self) -> Result<(u16, Vec<u8>)> {
-        self.ensure(HEADER_SIZE)?;
-        let start = self.pos;
-        if self.buf[start] != VERSION {
-            let version = self.buf[start];
-            self.pos = 0;
-            self.len = 0;
+    fn read_packet_raw(&mut self) -> Result<(u16, Bytes)> {
+        self.fill(HEADER_SIZE)?;
+        if self.buf[0] != VERSION {
+            let version = self.buf[0];
+            self.buf = Bytes::new();
             return Err(Error::Other(format!("unsupported SSTP version: {version}")));
         }
-        let length = usize::from(u16::from_be_bytes([
-            self.buf[start + 2],
-            self.buf[start + 3],
-        ])) & MAX_PACKET_SIZE;
+        let length = usize::from(u16::from_be_bytes([self.buf[2], self.buf[3]])) & MAX_PACKET_SIZE;
         if length < HEADER_SIZE {
-            self.pos = 0;
-            self.len = 0;
+            self.buf = Bytes::new();
             return Err(Error::Other(format!(
                 "invalid SSTP packet length: {length}"
             )));
         }
-        self.ensure(length)?;
-        let start = self.pos;
-        let end = start + length;
-        self.pos = end;
-        if self.pos == self.len {
-            self.pos = 0;
-            self.len = 0;
-        }
-        let control = self.buf[start + 1] & 1 != 0;
+        self.fill(length)?;
+        let packet = self.buf.split_to(length);
+        let control = packet[1] & 1 != 0;
         if !control {
-            return Ok((DATA, self.buf[start + HEADER_SIZE..end].to_vec()));
+            return Ok((DATA, packet.slice(HEADER_SIZE..)));
         }
         if length < 8 {
-            self.pos = 0;
-            self.len = 0;
+            self.buf = Bytes::new();
             return Err(Error::InvalidControl("short control header".to_owned()));
         }
-        let message = u16::from_be_bytes([self.buf[start + 4], self.buf[start + 5]]);
+        let message = u16::from_be_bytes([packet[4], packet[5]]);
         if message == DATA || message > ECHO_RESPONSE {
-            self.pos = 0;
-            self.len = 0;
+            self.buf = Bytes::new();
             return Err(Error::InvalidControl(format!(
                 "unknown message type: {message}"
             )));
         }
         if message >= CALL_DISCONNECT_ACK
-            && u16::from_be_bytes([self.buf[start + 6], self.buf[start + 7]]) != 0
+            && u16::from_be_bytes([packet[6], packet[7]]) != 0
         {
-            self.pos = 0;
-            self.len = 0;
+            self.buf = Bytes::new();
             return Err(Error::InvalidControl(format!(
                 "unexpected attributes in message {message}"
             )));
         }
-        Ok((message, self.buf[start..end].to_vec()))
+        Ok((message, packet))
     }
 
-    pub fn read_packet(&mut self) -> Result<(u16, Vec<u8>)> {
+    pub fn read_packet(&mut self) -> Result<(u16, Bytes)> {
         self.read_packet_raw()
     }
 
-    pub fn poll_packet(&mut self) -> Result<Option<(u16, Vec<u8>)>> {
+    pub fn poll_packet(&mut self) -> Result<Option<(u16, Bytes)>> {
         match self.read_packet_raw() {
             Err(Error::Timeout) => Ok(None),
             Ok(packet) => Ok(Some(packet)),
@@ -788,4 +767,29 @@ pub fn data_packet(payload: &[u8]) -> Vec<u8> {
     frame.extend_from_slice(&((HEADER_SIZE + payload.len()) as u16).to_be_bytes());
     frame.extend_from_slice(payload);
     frame
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufReader, Cursor};
+
+    #[test]
+    fn data_payloads_slice_the_read_chunk() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&[VERSION, 0, 0, 8, 1, 2, 3, 4]);
+        data.extend_from_slice(&[VERSION, 0, 0, 9, 5, 6, 7, 8, 9]);
+        let reader = BufReader::with_capacity(READ_BUFFER, Cursor::new(data));
+        let mut conn = Conn::from_reader(reader);
+        let (message, first) = conn.read_packet().unwrap();
+        assert_eq!(message, DATA);
+        assert_eq!(&first[..], &[1, 2, 3, 4]);
+        let (message, second) = conn.read_packet().unwrap();
+        assert_eq!(message, DATA);
+        assert_eq!(&second[..], &[5, 6, 7, 8, 9]);
+        assert_eq!(
+            second.as_ptr() as usize - first.as_ptr() as usize,
+            first.len() + HEADER_SIZE
+        );
+    }
 }

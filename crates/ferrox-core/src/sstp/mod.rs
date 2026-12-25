@@ -3,11 +3,14 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
+
 pub mod auth;
 pub mod ip;
 pub mod ppp;
 pub mod wire;
 
+use crate::tls::RecordAlignment;
 use wire::{
     CALL_ABORT, CALL_CONNECT_ACK, CALL_CONNECT_NAK, CALL_CONNECT_REQUEST, CALL_CONNECTED,
     CALL_DISCONNECT, CALL_DISCONNECT_ACK, DATA, ECHO_REQUEST, ECHO_RESPONSE,
@@ -121,7 +124,7 @@ impl<S: Read + Write> std::fmt::Debug for Call<S> {
     }
 }
 
-impl<S: Read + Write> Call<S> {
+impl<S: Read + Write + RecordAlignment> Call<S> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         stream: S,
@@ -170,7 +173,7 @@ impl<S: Read + Write> Call<S> {
         self.conn.stream_mut()
     }
 
-    pub fn read_packet(&mut self) -> Result<(u16, Vec<u8>), String> {
+    pub fn read_packet(&mut self) -> Result<(u16, Bytes), String> {
         match self.conn.read_packet() {
             Ok(packet) => Ok(packet),
             Err(wire::Error::InvalidControl(message)) => {
@@ -183,7 +186,7 @@ impl<S: Read + Write> Call<S> {
         }
     }
 
-    pub fn poll_packet(&mut self) -> Result<Option<(u16, Vec<u8>)>, String> {
+    pub fn poll_packet(&mut self) -> Result<Option<(u16, Bytes)>, String> {
         match self.conn.poll_packet() {
             Ok(packet) => Ok(packet),
             Err(wire::Error::InvalidControl(message)) => {
@@ -252,9 +255,38 @@ impl<S: Read + Write> Call<S> {
         if !self.connected || self.discovery.is_none() {
             return Ok(());
         }
+        let encrypted = self.link.sends_encrypted();
+        let framing = self.link.peer_framing();
         let (local4, local6, mtu) = self.link.send_state();
         let Self { conn, link, .. } = self;
-        conn.begin_data();
+        if encrypted {
+            conn.begin_data();
+            for packet in packets {
+                let Some(destination) = ip::packet_destination(packet) else {
+                    continue;
+                };
+                let allowed = match destination {
+                    IpAddr::V4(_) => local4 != [0; 4],
+                    IpAddr::V6(_) => local6.is_some(),
+                };
+                if !allowed || u32::try_from(packet.len()).is_ok_and(|length| length > mtu) {
+                    continue;
+                }
+                let protocol = if destination.is_ipv4() {
+                    ppp::IPV4
+                } else {
+                    ppp::IPV6
+                };
+                conn.push_data(|out| link.encode_packet_into(protocol, packet, out))?;
+            }
+            conn.flush_data()?;
+            return Ok(());
+        }
+        const BATCH: usize = 64;
+        let mut headers = [[0u8; 8]; BATCH];
+        let mut header_lengths = [0usize; BATCH];
+        let mut payloads: [&[u8]; BATCH] = [&[]; BATCH];
+        let mut count = 0;
         for packet in packets {
             let Some(destination) = ip::packet_destination(packet) else {
                 continue;
@@ -271,18 +303,48 @@ impl<S: Read + Write> Call<S> {
             } else {
                 ppp::IPV6
             };
-            conn.push_data(|out| link.encode_packet_into(protocol, packet, out))?;
+            let (ppp_header, ppp_length) = framing.header_bytes(protocol);
+            let total = wire::HEADER_SIZE + ppp_length + packet.len();
+            if total > wire::MAX_PACKET_SIZE {
+                return Err(format!("SSTP data packet exceeds maximum length: {total}"));
+            }
+            let header = &mut headers[count];
+            header[0] = wire::VERSION;
+            header[1] = 0;
+            header[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+            header[4..4 + ppp_length].copy_from_slice(&ppp_header[..ppp_length]);
+            header_lengths[count] = wire::HEADER_SIZE + ppp_length;
+            payloads[count] = packet;
+            count += 1;
+            if count == BATCH {
+                write_data_parts(
+                    conn.stream_mut(),
+                    &headers,
+                    &header_lengths,
+                    &payloads,
+                    count,
+                )?;
+                count = 0;
+            }
         }
-        conn.flush_data()?;
+        if count > 0 {
+            write_data_parts(
+                conn.stream_mut(),
+                &headers,
+                &header_lengths,
+                &payloads,
+                count,
+            )?;
+        }
         Ok(())
     }
 
     pub fn handle_packet(
         &mut self,
         message: u16,
-        packet: Vec<u8>,
+        packet: Bytes,
         now: Instant,
-    ) -> Result<Option<(Vec<u8>, usize)>, String> {
+    ) -> Result<Option<(Bytes, usize)>, String> {
         if self.connected {
             self.reset_echo(now);
         }
@@ -393,9 +455,9 @@ impl<S: Read + Write> Call<S> {
 
     fn receive_data(
         &mut self,
-        packet: Vec<u8>,
+        packet: Bytes,
         now: Instant,
-    ) -> Result<Option<(Vec<u8>, usize)>, String> {
+    ) -> Result<Option<(Bytes, usize)>, String> {
         let Some((protocol, frame, offset)) = self.link.decode_frame(packet)? else {
             return Ok(None);
         };
@@ -628,7 +690,24 @@ impl<S: Read + Write> Drop for Call<S> {
     }
 }
 
-fn connect_packet<S: Read + Write>(conn: &mut wire::Conn<S>) -> Result<(u16, Vec<u8>), String> {
+fn write_data_parts<S: Write + RecordAlignment>(
+    stream: &mut S,
+    headers: &[[u8; 8]; 64],
+    header_lengths: &[usize; 64],
+    payloads: &[&[u8]; 64],
+    count: usize,
+) -> Result<(), String> {
+    let mut parts: [&[u8]; 128] = [&[]; 128];
+    for index in 0..count {
+        parts[2 * index] = &headers[index][..header_lengths[index]];
+        parts[2 * index + 1] = payloads[index];
+    }
+    stream
+        .write_all_slices(&parts[..2 * count])
+        .map_err(|error| error.to_string())
+}
+
+fn connect_packet<S: Read + Write>(conn: &mut wire::Conn<S>) -> Result<(u16, Bytes), String> {
     match conn.read_packet() {
         Ok(packet) => Ok(packet),
         Err(wire::Error::InvalidControl(message)) => {

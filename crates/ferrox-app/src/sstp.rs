@@ -11,7 +11,7 @@ use ferrox_core::sstp::ip::{DiscoveryConfig, Pool};
 use ferrox_core::sstp::{Call, Setup, should_disconnect};
 use ferrox_core::tls::{
     Anchors, CertEntry, ClientAuthMode, Fingerprint, ServerClientAuth, TlsConfig, TlsError,
-    TlsProvider, TlsServerConfig,
+    RecordAlignment, TlsProvider, TlsServerConfig,
 };
 
 use crate::conn::{Connection, dial_tcp};
@@ -620,7 +620,7 @@ fn run_client(
                                 .packets
                                 .send(Packet {
                                     peer: [0; 32],
-                                    bytes: Buf::Vec(payload),
+                                    bytes: Buf::Bytes(payload),
                                     at,
                                 })
                                 .is_err()
@@ -1356,7 +1356,7 @@ fn serve_session(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_server_call<S: Read + Write>(
+fn run_server_call<S: Read + Write + RecordAlignment>(
     call: &mut Call<S>,
     raw: &Connection,
     from_tunnel: &Receiver<Vec<u8>>,
@@ -1421,7 +1421,7 @@ fn run_server_call<S: Read + Write>(
                         if packets
                             .send(Packet {
                                 peer: [0; 32],
-                                bytes: Buf::Vec(payload),
+                                bytes: Buf::Bytes(payload),
                                 at,
                             })
                             .is_err()
