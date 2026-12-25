@@ -103298,17 +103298,16 @@ mod poll_relay {
     fn note_spliced(_moved: usize) {}
 
     /// A blocking socket parks the worker inside a splice when a wake arrives for a
-    /// queue that has gone — `SPLICE_F_NONBLOCK` guards the pipe half only. `held` stops
-    /// the descriptor being recycled under a restore that writes back the flags it found.
+    /// queue that has gone — `SPLICE_F_NONBLOCK` guards the pipe half only. The flow keeps
+    /// the socket open until its guards restore the flags.
     struct SpliceGuard {
-        held: Connection,
+        fd: libc::c_int,
         saved: libc::c_int,
     }
 
     impl SpliceGuard {
         fn arm(socket: &Connection) -> std::io::Result<Option<Self>> {
-            let held = socket.try_clone()?;
-            let fd = held.as_raw_fd();
+            let fd = socket.as_raw_fd();
             let saved = unsafe { libc::fcntl(fd, libc::F_GETFL) };
             if saved < 0 {
                 return Err(std::io::Error::last_os_error());
@@ -103319,14 +103318,14 @@ mod poll_relay {
             if unsafe { libc::fcntl(fd, libc::F_SETFL, saved | libc::O_NONBLOCK) } < 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            Ok(Some(Self { held, saved }))
+            Ok(Some(Self { fd, saved }))
         }
     }
 
     impl Drop for SpliceGuard {
         fn drop(&mut self) {
             unsafe {
-                libc::fcntl(self.held.as_raw_fd(), libc::F_SETFL, self.saved);
+                libc::fcntl(self.fd, libc::F_SETFL, self.saved);
             }
         }
     }
@@ -104258,6 +104257,8 @@ mod poll_relay {
         WORKERS.get_or_init(|| Mutex::new(Vec::new()))
     }
 
+    static SPAWNING: AtomicUsize = AtomicUsize::new(0);
+
     fn next() -> Option<Arc<Worker>> {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let mut all = match workers().lock() {
@@ -104271,12 +104272,37 @@ mod poll_relay {
             worker.active.fetch_add(1, Ordering::Relaxed);
             return Some(Arc::clone(worker));
         }
-        if all.len() < worker_count()
-            && let Some(worker) = Worker::spawn()
-        {
+        if all.is_empty() {
+            let worker = Worker::spawn()?;
             worker.active.store(1, Ordering::Relaxed);
             all.push(Arc::clone(&worker));
             return Some(worker);
+        }
+        if all.len() + SPAWNING.load(Ordering::Relaxed) < worker_count() {
+            SPAWNING.fetch_add(1, Ordering::Relaxed);
+            drop(all);
+            let spawned = Worker::spawn();
+            SPAWNING.fetch_sub(1, Ordering::Relaxed);
+            if let Some(worker) = spawned {
+                worker.active.store(1, Ordering::Relaxed);
+                let mut all = match workers().lock() {
+                    Ok(all) => all,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                all.push(Arc::clone(&worker));
+                return Some(worker);
+            }
+            all = match workers().lock() {
+                Ok(all) => all,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some(worker) = all
+                .iter()
+                .find(|worker| worker.active.load(Ordering::Relaxed) == 0)
+            {
+                worker.active.fetch_add(1, Ordering::Relaxed);
+                return Some(Arc::clone(worker));
+            }
         }
         if all.is_empty() {
             return None;
