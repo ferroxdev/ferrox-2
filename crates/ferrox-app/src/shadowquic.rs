@@ -1607,6 +1607,10 @@ struct ServerCtx {
 }
 
 impl ServerCtx {
+    fn direct_live(&self) -> bool {
+        self.freedom && self.plan.as_ref().is_none_or(|plan| plan.direct_open(true))
+    }
+
     fn slot_for(&self, username: &str) -> Arc<UserStatSlot> {
         let mut stats = lock(&self.stats);
         Arc::clone(
@@ -2517,7 +2521,7 @@ fn handle_server_bidi(shared: &Arc<ConnShared>, id: StreamId, ctx: &Arc<ServerCt
 #[allow(clippy::too_many_lines)]
 fn serve_bind(stream: Arc<ShadowStream>, ctx: &ServerCtx, expected: &SocksAddr) {
     stream.mark_tcp();
-    if !ctx.freedom {
+    if !ctx.direct_live() {
         stream.reset(VarInt::from_u32(1));
         return;
     }
@@ -2641,7 +2645,7 @@ fn serve_connect(shared: &Arc<ConnShared>, stream: Arc<ShadowStream>, ctx: &Serv
     };
     shared.has_request.store(true, Ordering::Release);
     stream.mark_tcp();
-    if !ctx.freedom {
+    if !ctx.direct_live() {
         stream.reset(VarInt::from_u32(1));
         return;
     }
@@ -2736,7 +2740,7 @@ fn deliver_datagram(shared: &Arc<ConnShared>, data: &[u8]) {
 }
 
 fn udp_reply_frame(destination: &SocksAddr, payload: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(payload.len() + 22);
+    let mut out = Vec::with_capacity(payload.len() + 3 + 1 + 1 + 255 + 2);
     out.extend_from_slice(&[0, 0, 0]);
     destination.encode(&mut out).ok()?;
     out.extend_from_slice(payload);
@@ -3348,7 +3352,7 @@ fn serve_server_udp(
     over_stream: bool,
     ctx: &Arc<ServerCtx>,
 ) {
-    if !ctx.freedom {
+    if !ctx.direct_live() {
         control.reset(VarInt::from_u32(1));
         return;
     }

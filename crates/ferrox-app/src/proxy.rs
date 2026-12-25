@@ -6132,6 +6132,29 @@ impl RoutePlan {
         self
     }
 
+    /// Whether a direct-only server inbound still has a live freedom lane to serve with.
+    pub(crate) fn direct_open(&self, redirects: bool) -> bool {
+        if let Some(tag) = self.preferred_outbound.as_deref()
+            && self.shared.live_outbound(tag)
+            && self.shared.member(tag).is_some()
+        {
+            return handler_direct(&self.shared, tag, redirects);
+        }
+        if let Some(tag) = self.shared.default_tag.as_deref() {
+            return self.shared.live_outbound(tag)
+                && self.shared.member(tag).is_some()
+                && handler_direct(&self.shared, tag, redirects);
+        }
+        let redirect = direct_redirect(&self.shared.default);
+        matches!(&self.shared.default, Outbound::Freedom(lane) if lane_plain_except_redirect(lane))
+            && redirect_proves(redirect, redirect, redirects)
+            && dial_settings_plain(
+                self.shared.default_source,
+                self.shared.default_sockopts.as_ref(),
+                self.shared.default_strategy,
+            )
+    }
+
     fn with_local_rewrites(mut self, addresses: Vec<IpAddr>) -> Self {
         self.local_rewrites = addresses;
         self
@@ -59431,6 +59454,44 @@ mod tests {
             Some("default"),
             "a removed preferred outbound falls back to the configured default"
         );
+    }
+
+    #[test]
+    fn a_removed_direct_outbound_closes_the_server_inbound() {
+        let root = crate::json::parse(
+            r#"{"inbounds":[{"tag":"in","protocol":"shadowquic","listen":"127.0.0.1","port":0,"default-outbound":"direct","settings":{"users":[{"username":"u","password":"p"}]}}],"outbounds":[{"tag":"remote","protocol":"blackhole"},{"tag":"direct","protocol":"freedom"}]}"#,
+        )
+        .expect("parses");
+        let routing = routing_for(&root)
+            .expect("routing parses")
+            .expect("an inbound default builds a route");
+        let portals = crate::reverse::Portals::default();
+        let shared = route_shared(&root, routing, &portals, None).expect("shared");
+        let plan = RoutePlan::new(Arc::clone(&shared), Some("in".to_owned()), None, false)
+            .with_preferred_outbound(Some("direct".to_owned()));
+        assert!(plan.direct_open(true), "the preferred direction is live");
+        shared.remove_outbound("direct");
+        assert!(
+            !plan.direct_open(true),
+            "the fallback is the non-freedom default, so the inbound cannot serve"
+        );
+    }
+
+    #[test]
+    fn a_default_freedom_outbound_removed_closes_direct_lanes() {
+        let root = crate::json::parse(
+            r#"{"inbounds":[{"tag":"in","protocol":"shadowquic","listen":"127.0.0.1","port":0,"settings":{"users":[{"username":"u","password":"p"}]}}],"outbounds":[{"tag":"direct","protocol":"freedom"}]}"#,
+        )
+        .expect("parses");
+        let routing = routing_for(&root)
+            .expect("routing parses")
+            .expect("a route builds for the listener");
+        let portals = crate::reverse::Portals::default();
+        let shared = route_shared(&root, routing, &portals, None).expect("shared");
+        let plan = RoutePlan::new(Arc::clone(&shared), Some("in".to_owned()), None, false);
+        assert!(plan.direct_open(true));
+        shared.remove_outbound("direct");
+        assert!(!plan.direct_open(true));
     }
 
     #[test]
