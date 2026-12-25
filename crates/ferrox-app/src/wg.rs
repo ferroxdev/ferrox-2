@@ -2131,7 +2131,7 @@ const TAILSCALE_SEND_BURST: usize = 32 * 1024;
 const TAILSCALE_CLIENT_WINDOWS: wg_stack::ClientWindows = wg_stack::ClientWindows {
     send: 512 * 1024,
     shared_send: 1024 * 1024,
-    recv: 1024 * 1024,
+    recv: 512 * 1024,
 };
 
 struct TailscalePacer {
@@ -2510,7 +2510,7 @@ fn io(
     config: DeviceConfig,
     transport: Transport,
     from_tunnel: Receiver<Vec<u8>>,
-    to_stack: SyncSender<Packet>,
+    to_stack_sender: SyncSender<Packet>,
     routes: Option<UdpRoutes>,
     stop: Option<Arc<AtomicBool>>,
     recycle: Sender<Vec<u8>>,
@@ -2520,6 +2520,10 @@ fn io(
 ) {
     transport.set_read_timeout(IO_TICK);
     transport.widen();
+    let to_stack = ToStack {
+        sender: &to_stack_sender,
+        lossless: transport.relay().is_some(),
+    };
     let ipv6_socket = transport.ipv6();
     let epoch = tai64n_now();
     let mut peers = peers(&config, epoch, noise);
@@ -2988,6 +2992,22 @@ fn io(
     }
 }
 
+/// A stack input that drops when full unless its receiver never blocks toward the tunnel.
+struct ToStack<'a> {
+    sender: &'a SyncSender<Packet>,
+    lossless: bool,
+}
+
+impl ToStack<'_> {
+    fn deliver(&self, packet: Packet) {
+        if self.lossless {
+            let _ = self.sender.send(packet);
+        } else {
+            let _ = self.sender.try_send(packet);
+        }
+    }
+}
+
 /// Read one datagram's message kind without slicing past a short packet.
 #[allow(clippy::too_many_arguments)]
 fn receive_datagram(
@@ -2997,7 +3017,7 @@ fn receive_datagram(
     source: SocketAddr,
     packet: &mut [u8],
     transport: &Transport,
-    to_stack: &SyncSender<Packet>,
+    to_stack: &ToStack<'_>,
     incoming: &mut Vec<Event>,
     routes: Option<&UdpRoutes>,
     ipv6_socket: bool,
@@ -3062,7 +3082,7 @@ fn receive_datagram_owned(
     source: SocketAddr,
     mut packet: Vec<u8>,
     transport: &Transport,
-    to_stack: &SyncSender<Packet>,
+    to_stack: &ToStack<'_>,
     incoming: &mut Vec<Event>,
     routes: Option<&UdpRoutes>,
     ipv6_socket: bool,
@@ -3303,7 +3323,7 @@ fn handle_initiation(
     source: SocketAddr,
     packet: &[u8],
     transport: &Transport,
-    to_stack: &SyncSender<Packet>,
+    to_stack: &ToStack<'_>,
     cookies: &mut CookieGuard,
     ipv6: bool,
     sends: &mut Vec<Vec<u8>>,
@@ -3464,7 +3484,7 @@ fn retire_learned(peers: &[Peer], index: usize, current: IpAddr, owner: usize) {
 fn flush(
     events: &mut Vec<Event>,
     transport: &Transport,
-    to_stack: &SyncSender<Packet>,
+    to_stack: &ToStack<'_>,
     routes: Option<&UdpRoutes>,
     peers: &Peers,
     peer: Option<usize>,
@@ -3560,7 +3580,7 @@ fn deliver_data(
     peers: &Peers,
     peer: Option<usize>,
     routes: Option<&UdpRoutes>,
-    to_stack: &SyncSender<Packet>,
+    to_stack: &ToStack<'_>,
     recycle: Option<&Sender<Vec<u8>>>,
 ) {
     let Some(index) = peer else {
@@ -3607,8 +3627,7 @@ fn deliver_data(
         recycle_slot(inner, at, recycle);
         return;
     }
-    // Non-blocking into the bounded stack queue: a full queue drops this datagram (UDP semantics, the peer retransmits) instead of parking the io thread that must keep draining `to_tunnel` — parking here while the client stack blocks sending the other way is the AB–BA wedge the bounded pair must not reintroduce.
-    let _ = to_stack.try_send(Packet {
+    to_stack.deliver(Packet {
         peer: peers[index].config.public,
         bytes: inner.into(),
         at,
@@ -4433,6 +4452,10 @@ mod tests {
         let peers = peers(&config, [0; 12], crate::noize::WireGuardNoize::off());
         let socket = UdpSocket::bind("127.0.0.1:0").expect("socket");
         let (to_stack, packets) = mpsc::sync_channel(256);
+        let to_stack = ToStack {
+            sender: &to_stack,
+            lossless: false,
+        };
         let mut packet = vec![0u8; 20];
         packet[0] = 0x45;
         packet[12..16].copy_from_slice(&[10, 0, 0, 2]);
@@ -4666,6 +4689,10 @@ mod tests {
             .expect("timeout");
         let source = client.local_addr().expect("the client's address");
         let (to_stack, _keep) = mpsc::sync_channel(256);
+        let to_stack = ToStack {
+            sender: &to_stack,
+            lossless: false,
+        };
         let mut cookies = CookieGuard::default();
         let mut initiator = Tunnel::new(
             client_private,
@@ -4721,6 +4748,10 @@ mod tests {
             return;
         };
         let (to_stack, _stack) = mpsc::sync_channel(256);
+        let to_stack = ToStack {
+            sender: &to_stack,
+            lossless: false,
+        };
         let mut peers = Peers::new(Vec::new());
         let mut cookies = CookieGuard::default();
         let mut incoming = Vec::new();
@@ -5478,6 +5509,10 @@ mod tests {
             .local_addr()
             .expect("address");
         let (to_stack, _packets) = mpsc::sync_channel(256);
+        let to_stack = ToStack {
+            sender: &to_stack,
+            lossless: false,
+        };
         let mut sends = Vec::new();
         let mut capacity = 0;
         for _ in 0..2 {
@@ -5846,6 +5881,10 @@ mod tests {
 
         let mut peer = peers(&config, [0; 12], crate::noize::WireGuardNoize::off());
         let (to_stack, _) = mpsc::sync_channel(256);
+        let to_stack = ToStack {
+            sender: &to_stack,
+            lossless: false,
+        };
         let mut guard = CookieGuard::default();
         let mut initiator = Tunnel::new(
             client_private,
@@ -5943,6 +5982,10 @@ mod tests {
             .expect("timeout");
         let mut peer = peers(&config, [0; 12], crate::noize::WireGuardNoize::off());
         let (to_stack, _) = mpsc::sync_channel(256);
+        let to_stack = ToStack {
+            sender: &to_stack,
+            lossless: false,
+        };
         let mut guard = CookieGuard::default();
         let mut junk = [0u8; INITIATION_SIZE];
         junk[0] = 1;
@@ -5988,6 +6031,35 @@ mod tests {
         assert_eq!(n, 92);
     }
 
+    #[test]
+    fn a_lossless_stack_input_waits_while_a_dropping_one_discards() {
+        let (to_stack, packets) = mpsc::sync_channel(1);
+        let lossless = ToStack {
+            sender: &to_stack,
+            lossless: true,
+        };
+        let dropping = ToStack {
+            sender: &to_stack,
+            lossless: false,
+        };
+        let packet = || Packet {
+            peer: [0; 32],
+            bytes: wg_stack::Buf::from(vec![0u8; 1]),
+            at: 0,
+        };
+        to_stack.send(packet()).expect("first packet");
+        dropping.deliver(packet());
+        assert!(packets.try_recv().is_ok(), "the full queue drops");
+        to_stack.send(packet()).expect("first packet");
+        std::thread::scope(|scope| {
+            let sender = &lossless;
+            let blocked = scope.spawn(move || sender.deliver(packet()));
+            assert!(packets.try_recv().is_ok(), "the blocked sender waits");
+            assert!(packets.recv_timeout(Duration::from_secs(1)).is_ok());
+            blocked.join().expect("the sender completes");
+        });
+    }
+
     /// A routed datagram reaches its lane in the buffer the tunnel read, not a copy of it, and the
     /// lane hands that same allocation back to the pool instead of freeing it.
     #[test]
@@ -6012,6 +6084,10 @@ mod tests {
         };
         let peers = peers(&config, [0; 12], crate::noize::WireGuardNoize::off());
         let (to_stack, _stack) = mpsc::sync_channel(256);
+        let to_stack = ToStack {
+            sender: &to_stack,
+            lossless: false,
+        };
         let routes: UdpRoutes = Arc::default();
         let (lane, received) = mpsc::channel();
         routes.lock().expect("routes").insert(9, Arc::new(lane));
