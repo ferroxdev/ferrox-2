@@ -3575,14 +3575,14 @@ fn register_target(
     };
     let sender = Arc::clone(sender);
     let stop = Arc::clone(stop);
-    let shared = Arc::clone(shared);
+    let thread_shared = Arc::clone(shared);
     let reply = addr.clone();
     let tracked_socket = Arc::clone(&socket);
     if thread::Builder::new()
         .name("ferrox-shadowquic-udp".to_owned())
         .spawn(move || {
             let mut buf = vec![0u8; 65535];
-            while !stop.load(Ordering::Relaxed) && !shared.is_closed() {
+            while !stop.load(Ordering::Relaxed) && !thread_shared.is_closed() {
                 match socket.recv(&mut buf) {
                     Ok(n) => {
                         sender.send(&reply, &buf[..n]);
@@ -3607,7 +3607,7 @@ fn register_target(
     sockets.push(tracked_socket);
     if let Some(pending) = pending {
         for payload in pending {
-            deliver_udp_sink(&shared, sink, &payload);
+            deliver_udp_sink(shared, sink.clone(), &payload);
         }
     }
     true
