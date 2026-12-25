@@ -46,7 +46,6 @@ const UDP_CREDIT_REFERENCE_INITIAL: usize = 64 * 1024;
 const UDP_CREDIT_REFERENCE_MAX: usize = UDP_CREDIT;
 const UDP_CREDIT_REFERENCE_SAMPLE: usize = 2 * 1024 * 1024;
 const UDP_CREDIT_MAX: usize = 1024 * 1024;
-const UDP_CREDIT_MIN: usize = 16 * 1024;
 const UDP_CREDIT_STALL: Duration = Duration::from_secs(1);
 const UDP_ACK_BATCH_RATE: u128 = 12_000;
 const UDP_ACK_BATCH_SAMPLE: Duration = Duration::from_millis(50);
