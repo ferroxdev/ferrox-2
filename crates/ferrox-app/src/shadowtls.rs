@@ -555,11 +555,11 @@ impl CodecStream {
             .peek(buf)
     }
 
-    /// Whether this codec is v3 over unmasked sockets, whose records a lane can decode and relay
-    /// without two live threads; a mask's encoded length keeps the blocking pair-thread copy.
+    /// Whether this codec is v2 or v3 over unmasked sockets, whose records a lane can decode and
+    /// relay without two live threads; a mask's encoded length keeps the blocking pair-thread copy.
     pub(crate) fn can_lane(&self) -> bool {
         let reader = self.reader.lock().unwrap_or_else(PoisonError::into_inner);
-        if reader.version != Version::V3 || reader.io.inner.has_mask() {
+        if reader.version == Version::V1 || reader.io.inner.has_mask() {
             return false;
         }
         drop(reader);
@@ -567,7 +567,7 @@ impl CodecStream {
         !writer.io.has_mask()
     }
 
-    /// One decode lane step: offer the next v3 record's plaintext straight to `to`.
+    /// One decode lane step: offer the next v2 or v3 record's plaintext straight to `to`.
     #[cfg(any(unix, windows))]
     pub(crate) fn pump_step(&self, to: &mut Connection) -> crate::proxy::lane_pool::Next {
         self.reader
@@ -816,6 +816,81 @@ impl Reader {
         }
     }
 
+    /// One v2 lane step: read its record header, read a chunk of the payload, and offer it to
+    /// `to`, parking the partial write so the next step resumes the same record.
+    #[cfg(any(unix, windows))]
+    fn pump_step_v2(&mut self, to: &mut Connection) -> crate::proxy::lane_pool::Next {
+        use crate::proxy::lane_pool::Next;
+        loop {
+            if self.at < self.pending_end {
+                let payload = &self.frame[self.at..self.pending_end];
+                match to.write(payload) {
+                    Ok(0) => return Next::Idle,
+                    Ok(n) => {
+                        self.at += n;
+                        if self.at < self.pending_end {
+                            return Next::Retry;
+                        }
+                        self.at = 0;
+                        self.pending_end = 0;
+                        return Next::More;
+                    }
+                    Err(error) if is_timeout(&error) => {
+                        #[cfg(unix)]
+                        crate::proxy::note_wait_fd_write(crate::proxy::wait_key(&*to));
+                        return Next::Idle;
+                    }
+                    Err(_) => return Next::Done,
+                }
+            }
+            if self.io.at >= self.io.prefix.len() {
+                match self.io.inner.wait_readable(std::time::Duration::ZERO) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        note_wait(
+                            &self.io.inner,
+                            &io::Error::new(io::ErrorKind::TimedOut, "shadowtls lane idle"),
+                        );
+                        return Next::Idle;
+                    }
+                    Err(_) => return Next::Done,
+                }
+            }
+            if self.remaining == 0 {
+                match self.v2_fill_header() {
+                    Ok(()) => {}
+                    Err(error) if is_timeout(&error) => {
+                        note_wait(&self.io.inner, &error);
+                        return Next::Idle;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => return Next::Done,
+                }
+                if self.remaining == 0 {
+                    continue;
+                }
+            }
+            let take = self.remaining.min(MAX_PLAIN);
+            if self.frame.len() < take {
+                self.frame.resize(take, 0);
+            }
+            match self.io.read(&mut self.frame[..take]) {
+                Ok(0) => return Next::Done,
+                Ok(n) => {
+                    self.remaining -= n;
+                    self.at = 0;
+                    self.pending_end = n;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if is_timeout(&error) => {
+                    note_wait(&self.io.inner, &error);
+                    return Next::Idle;
+                }
+                Err(_) => return Next::Done,
+            }
+        }
+    }
+
     /// One decode lane step: read ahead a socket block, verify every record it holds, and offer
     /// those payloads straight from the read buffer to `to`, so one read and one vectored write
     /// carry several records.
@@ -823,6 +898,9 @@ impl Reader {
     #[allow(clippy::too_many_lines)]
     fn pump_step(&mut self, to: &mut Connection) -> crate::proxy::lane_pool::Next {
         use crate::proxy::lane_pool::Next;
+        if self.version == Version::V2 {
+            return self.pump_step_v2(to);
+        }
         const READ_AHEAD: usize = 4 * (MAX_PLAIN + 5 + TAG);
         let mut read_this_step = false;
         loop {
@@ -3131,64 +3209,49 @@ fn serve_inner(
     let Some(detour) = dial_detour(&target, &client, upstream)? else {
         return Ok(());
     };
-    let duplicated = (detour.try_clone(), detour.try_clone(), client.try_clone());
-    let (Ok(detour_read), Ok(detour_write), Ok(client_read)) = duplicated else {
+    let (Ok(client_read), Ok(client_write)) = (client.try_clone(), client.try_clone()) else {
         eprintln!("shadowtls inbound: cannot duplicate a socket for the inner relay");
         let _ = client.shutdown(std::net::Shutdown::Both);
         let _ = detour.shutdown(std::net::Shutdown::Both);
         return Ok(());
     };
-    let client_write = client;
-    let spawned = std::thread::Builder::new()
-        .name("ferrox-shadowtls-inner-write".to_owned())
-        .spawn(move || {
-            let mut detour = detour_write;
-            if !first.is_empty() && detour.write_all(&first).is_err() {
-                return;
-            }
-            let mut reader = Reader {
-                io: Prefixed {
-                    inner: client_read,
-                    prefix: Vec::new(),
-                    at: 0,
-                },
-                version,
-                read: read_hash,
-                ignore,
-                frame: Vec::new(),
-                init: 0,
-                bulk: BulkRead::default(),
-                at: 0,
-                pending_end: 0,
-                remaining: 0,
-                head: [0u8; 5],
-                head_at: 0,
-                body_at: 0,
-                filling: false,
-            };
-            reader.pump_to(&mut detour);
-            let _ = detour.shutdown(std::net::Shutdown::Write);
-        });
-    let spawned_read = std::thread::Builder::new()
-        .name("ferrox-shadowtls-inner-read".to_owned())
-        .spawn(move || {
-            let mut source = detour_read;
-            let mut writer = Writer {
-                io: client_write,
-                version,
-                write: write_hash,
-                v2_sum: None,
-                batch: WriteBatch::default(),
-                scratch: Vec::new(),
-            };
-            pump(&mut source, &mut writer);
-            let _ = writer.flush();
-            let _ = writer.io.shutdown(std::net::Shutdown::Write);
-        });
-    if spawned.is_err() || spawned_read.is_err() {
-        eprintln!("shadowtls inbound: cannot spawn an inner relay thread");
-        let _ = detour.shutdown(std::net::Shutdown::Both);
-    }
+    let reader = Reader {
+        io: Prefixed {
+            inner: client_read,
+            prefix: first,
+            at: 0,
+        },
+        version,
+        read: read_hash,
+        ignore,
+        frame: Vec::new(),
+        init: 0,
+        bulk: BulkRead::default(),
+        at: 0,
+        pending_end: 0,
+        remaining: 0,
+        head: [0u8; 5],
+        head_at: 0,
+        body_at: 0,
+        filling: false,
+    };
+    let writer = Writer {
+        io: client_write,
+        version,
+        write: write_hash,
+        v2_sum: None,
+        batch: WriteBatch::default(),
+        scratch: Vec::new(),
+    };
+    let codec = Arc::new(CodecStream {
+        reader: Mutex::new(reader),
+        writer: Mutex::new(writer),
+    });
+    let stream = Connection::Codec {
+        inner: Box::new(client),
+        codec,
+    };
+    crate::proxy::relay_handoff(&stream, &detour);
     Ok(())
 }
 
