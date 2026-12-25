@@ -39,6 +39,7 @@ const FORWARD_IDLE: Duration = Duration::from_secs(120);
 const MAX_UDP_FRAME: usize = 65535;
 const MAX_PENDING_UDP_PER_ID: usize = 32;
 const MAX_PENDING_UDP_IDS: usize = 1024;
+const MAX_PENDING_UDP_BYTES: usize = 1024 * 1024;
 const MAX_WINDOW_BASE: u64 = 4 * 12_500_000 * 100 / 1000;
 const MAX_STREAM_WINDOW: u64 = MAX_WINDOW_BASE;
 const MAX_SEND_WINDOW: u64 = MAX_WINDOW_BASE * 8;
@@ -1438,6 +1439,7 @@ struct ClientSink {
 struct UdpState {
     sinks: HashMap<u16, UdpSink>,
     pending: HashMap<u16, VecDeque<Vec<u8>>>,
+    pending_bytes: usize,
 }
 
 enum Inbox {
@@ -2751,11 +2753,23 @@ fn queue_udp_pending(state: &mut UdpState, id: u16, payload: &[u8]) -> bool {
     if !state.pending.contains_key(&id) && state.pending.len() >= MAX_PENDING_UDP_IDS {
         return false;
     }
+    if state.pending_bytes.saturating_add(payload.len()) > MAX_PENDING_UDP_BYTES {
+        return false;
+    }
     let queue = state.pending.entry(id).or_default();
     if queue.len() < MAX_PENDING_UDP_PER_ID {
         queue.push_back(payload.to_vec());
+        state.pending_bytes += payload.len();
     }
     true
+}
+
+fn take_udp_pending(state: &mut UdpState, id: u16) -> Option<VecDeque<Vec<u8>>> {
+    let pending = state.pending.remove(&id)?;
+    state.pending_bytes = state
+        .pending_bytes
+        .saturating_sub(pending.iter().map(Vec::len).sum::<usize>());
+    Some(pending)
 }
 
 fn deliver_udp_sink(shared: &ConnShared, sink: UdpSink, payload: &[u8]) {
@@ -2807,7 +2821,7 @@ fn deliver_udp_id(shared: &ConnShared, id: u16, payload: &[u8]) {
 }
 
 fn discard_udp_pending(shared: &ConnShared, id: u16) {
-    lock(&shared.udp).pending.remove(&id);
+    let _ = take_udp_pending(&mut lock(&shared.udp), id);
 }
 
 struct AssocSender {
@@ -3429,7 +3443,7 @@ fn serve_server_udp(
     let mut map = lock(&shared.udp);
     for id in &registered {
         map.sinks.remove(id);
-        map.pending.remove(id);
+        let _ = take_udp_pending(&mut map, *id);
     }
     for sock in sockets {
         let _ = sock.set_read_timeout(Some(Duration::from_millis(1)));
@@ -3470,7 +3484,7 @@ fn register_target(
             return false;
         }
         state.sinks.insert(id, sink.clone());
-        state.pending.remove(&id)
+        take_udp_pending(&mut state, id)
     };
     if let Some(pending) = pending {
         for payload in pending {
@@ -4012,7 +4026,7 @@ impl ShadowOut {
                                             let pending = {
                                                 let mut state = lock(&shared.udp);
                                                 state.sinks.insert(id, sink_addr.clone());
-                                                state.pending.remove(&id)
+                                                take_udp_pending(&mut state, id)
                                             };
                                             if let Some(pending) = pending {
                                                 for payload in pending {
@@ -4082,7 +4096,7 @@ impl ShadowOut {
         let mut map = lock(&lane.shared.udp);
         for id in ids {
             map.sinks.remove(&id);
-            map.pending.remove(&id);
+            let _ = take_udp_pending(&mut map, id);
         }
         sender.close_streams();
         control.reset(VarInt::from_u32(0));
@@ -5947,5 +5961,63 @@ mod tests {
         got.extend_from_slice(&rest);
         assert_eq!(got, payload);
         stop.stop();
+    }
+
+    #[test]
+    fn udp_reply_frame_keeps_the_original_domain() {
+        let destination = SocksAddr {
+            address: Address::Domain(b"example.test".to_vec()),
+            port: 5353,
+        };
+        let payload = b"reply";
+        let frame = udp_reply_frame(&destination, payload).expect("a reply frame");
+        let mut expected = vec![0, 0, 0];
+        destination.encode(&mut expected).expect("encodes");
+        expected.extend_from_slice(payload);
+        assert_eq!(frame, expected);
+    }
+
+    #[test]
+    fn udp_pending_is_bounded_per_id_and_overall() {
+        let mut state = UdpState::default();
+        for _ in 0..(MAX_PENDING_UDP_PER_ID + 4) {
+            assert!(queue_udp_pending(&mut state, 1, b"x"));
+        }
+        assert_eq!(
+            state.pending.get(&1).map(VecDeque::len),
+            Some(MAX_PENDING_UDP_PER_ID)
+        );
+        assert_eq!(state.pending_bytes, MAX_PENDING_UDP_PER_ID);
+
+        let mut state = UdpState::default();
+        for id in 1..=u16::try_from(MAX_PENDING_UDP_IDS + 4).expect("fits") {
+            assert!(queue_udp_pending(&mut state, id, b"x"));
+        }
+        assert_eq!(state.pending.len(), MAX_PENDING_UDP_IDS);
+
+        let mut state = UdpState::default();
+        let half = vec![0u8; MAX_PENDING_UDP_BYTES / 2];
+        assert!(queue_udp_pending(&mut state, 1, &half));
+        assert!(queue_udp_pending(&mut state, 2, &half));
+        assert!(!queue_udp_pending(&mut state, 3, b"x"));
+        assert_eq!(state.pending_bytes, MAX_PENDING_UDP_BYTES);
+        let _ = take_udp_pending(&mut state, 1).expect("pending");
+        assert_eq!(state.pending_bytes, MAX_PENDING_UDP_BYTES / 2);
+    }
+
+    #[test]
+    fn inbound_accepts_a_hostname_bind_address() {
+        let stop = Arc::new(proxy::Stop::new());
+        stop.stop();
+        let inbound = crate::json::parse(r#"{"users":[]}"#).expect("parses");
+        assert!(serve_inbound(
+            "localhost:0",
+            &inbound,
+            "test",
+            false,
+            Some(Arc::clone(&stop)),
+            None
+        ));
+        assert!(stop.wait_closed());
     }
 }
