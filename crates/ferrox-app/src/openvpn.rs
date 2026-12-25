@@ -37,7 +37,7 @@ const TCP_FRAME_OVERHEAD: usize = 2;
 const TCP_READ_CHUNK: usize = 65_536;
 const TCP_WRITE_FRAMES: usize = 64;
 const TUNNEL_BATCH: usize = 256;
-const UDP_BATCH: usize = 256;
+const UDP_BATCH: usize = 128;
 const OPENVPN_SEND_BUFFER: usize = 1536 * 1024;
 const OPENVPN_RECV_BUFFER: usize = 2048 * 1024;
 const UDP_BUFFER: usize = 65_535;
@@ -1843,7 +1843,7 @@ fn run_client(
                 OPENVPN_SEND_BUFFER,
                 OPENVPN_RECV_BUFFER,
                 !tcp,
-                tcp,
+                true,
                 Some(Duration::from_micros(100)),
                 Some(acked),
             );
@@ -2714,7 +2714,7 @@ fn run_server_wire(
                 false,
                 None,
                 !tcp,
-                false,
+                !tcp,
                 false,
                 None,
                 stack_turn_wake,
