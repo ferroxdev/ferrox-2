@@ -45003,6 +45003,21 @@ pub(crate) fn relay_handoff(client: &Connection, target: &Connection) {
     relay_handoff_with(client, target, None, true);
 }
 
+/// A ShadowTLS v1 plain splice runs on the handler thread while the inline budget has room.
+pub(crate) fn relay_handoff_inline(client: &Connection, target: &Connection) {
+    #[cfg(target_os = "linux")]
+    if !client.masked()
+        && !target.masked()
+        && !client.metered()
+        && !target.metered()
+        && poll_relay::available()
+        && poll_relay::handoff_inline(client, target)
+    {
+        return;
+    }
+    relay_handoff_with(client, target, None, true);
+}
+
 /// The success and refusal a lazy VLESS answer reports: the rung counts useful only when the header validates.
 struct AnswerHooks {
     success: Box<dyn FnOnce() + Send>,
@@ -104148,100 +104163,167 @@ mod poll_relay {
         let mut owners: Vec<Owner> = Vec::with_capacity(64);
         loop {
             jobs.extend(worker.take());
-            for job in &mut jobs {
-                if let Job::Udp(flow) = job {
-                    flow.settle();
-                }
+            pump(Some(worker), &mut jobs, &mut pfds, &mut owners);
+        }
+    }
+
+    fn pump(
+        worker: Option<&Worker>,
+        jobs: &mut Vec<Job>,
+        pfds: &mut Vec<libc::pollfd>,
+        owners: &mut Vec<Owner>,
+    ) {
+        for job in jobs.iter_mut() {
+            if let Job::Udp(flow) = job {
+                flow.settle();
             }
-            expire_answers(&mut jobs);
-            if jobs.iter().any(Job::finished) {
-                let before = jobs.len();
-                jobs.retain(|job| !job.finished());
+        }
+        expire_answers(jobs);
+        if jobs.iter().any(Job::finished) {
+            let before = jobs.len();
+            jobs.retain(|job| !job.finished());
+            if let Some(worker) = worker {
                 worker
                     .active
                     .fetch_sub(before - jobs.len(), Ordering::Relaxed);
             }
-            for job in &mut jobs {
-                if let Job::Splice(flow) = job {
-                    for direction in &mut flow.directions {
-                        if direction.can_drain() && direction.stalled.is_none() {
-                            direction.stalled = Some(std::time::Instant::now());
-                        }
+        }
+        if worker.is_none() && jobs.is_empty() {
+            return;
+        }
+        for job in jobs.iter_mut() {
+            if let Job::Splice(flow) = job {
+                for direction in &mut flow.directions {
+                    if direction.can_drain() && direction.stalled.is_none() {
+                        direction.stalled = Some(std::time::Instant::now());
                     }
                 }
             }
-            pfds.clear();
-            owners.clear();
+        }
+        pfds.clear();
+        owners.clear();
+        if let Some(worker) = worker {
             pfds.push(libc::pollfd {
                 fd: worker.wake[0],
                 events: libc::POLLIN,
                 revents: 0,
             });
             owners.push(Owner::Wake);
-            for (job_index, job) in jobs.iter().enumerate() {
-                match job {
-                    Job::Splice(flow) => {
-                        for (direction_index, direction) in flow.directions.iter().enumerate() {
-                            if direction.ended {
-                                continue;
-                            }
-                            if direction.can_ingest() {
-                                pfds.push(libc::pollfd {
-                                    fd: direction.src.as_raw_fd(),
-                                    events: libc::POLLIN,
-                                    revents: 0,
-                                });
-                                owners.push(Owner::Splice(job_index, direction_index));
-                            }
-                            if direction.can_drain() {
-                                pfds.push(libc::pollfd {
-                                    fd: direction.dst.as_raw_fd(),
-                                    events: libc::POLLOUT,
-                                    revents: 0,
-                                });
-                                owners.push(Owner::Splice(job_index, direction_index));
-                            }
+        }
+        for (job_index, job) in jobs.iter().enumerate() {
+            match job {
+                Job::Splice(flow) => {
+                    for (direction_index, direction) in flow.directions.iter().enumerate() {
+                        if direction.ended {
+                            continue;
+                        }
+                        if direction.can_ingest() {
+                            pfds.push(libc::pollfd {
+                                fd: direction.src.as_raw_fd(),
+                                events: libc::POLLIN,
+                                revents: 0,
+                            });
+                            owners.push(Owner::Splice(job_index, direction_index));
+                        }
+                        if direction.can_drain() {
+                            pfds.push(libc::pollfd {
+                                fd: direction.dst.as_raw_fd(),
+                                events: libc::POLLOUT,
+                                revents: 0,
+                            });
+                            owners.push(Owner::Splice(job_index, direction_index));
                         }
                     }
-                    Job::Udp(flow) => flow.arm(&mut pfds, &mut owners, job_index),
                 }
+                Job::Udp(flow) => flow.arm(pfds, owners, job_index),
             }
-            let timeout = poll_timeout(&jobs);
-            let answered =
-                unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout) };
-            if answered < 0 {
+        }
+        let timeout = poll_timeout(jobs);
+        let answered =
+            unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout) };
+        if answered < 0 {
+            return;
+        }
+        for job in jobs.iter_mut() {
+            if let Job::Splice(flow) = job
+                && flow.directions.iter().any(Direction::stalled_for_budget)
+            {
+                flow.give_up();
+            }
+        }
+        for (index, entry) in pfds.iter().enumerate() {
+            if entry.revents == 0 {
                 continue;
             }
-            for job in &mut jobs {
-                if let Job::Splice(flow) = job
-                    && flow.directions.iter().any(Direction::stalled_for_budget)
-                {
-                    flow.give_up();
-                }
-            }
-            for (index, entry) in pfds.iter().enumerate() {
-                if entry.revents == 0 {
-                    continue;
-                }
-                match owners[index] {
-                    Owner::Wake => worker.drain_wake(),
-                    Owner::Splice(job, direction) => {
-                        if let Some(Job::Splice(flow)) = jobs.get_mut(job)
-                            && let Some(direction) = flow.directions.get_mut(direction)
-                        {
-                            direction.advance();
-                        }
+            match owners[index] {
+                Owner::Wake => {
+                    if let Some(worker) = worker {
+                        worker.drain_wake();
                     }
-                    Owner::Udp(job, row) => {
-                        if let Some(Job::Udp(flow)) = jobs.get_mut(job) {
-                            flow.advance(row);
-                        }
+                }
+                Owner::Splice(job, direction) => {
+                    if let Some(Job::Splice(flow)) = jobs.get_mut(job)
+                        && let Some(direction) = flow.directions.get_mut(direction)
+                    {
+                        direction.advance();
+                    }
+                }
+                Owner::Udp(job, row) => {
+                    if let Some(Job::Udp(flow)) = jobs.get_mut(job) {
+                        flow.advance(row);
                     }
                 }
             }
         }
     }
 
+    fn run_inline(mut jobs: Vec<Job>) {
+        let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(64);
+        let mut owners: Vec<Owner> = Vec::with_capacity(64);
+        while !jobs.is_empty() {
+            pump(None, &mut jobs, &mut pfds, &mut owners);
+        }
+    }
+
+    /// Run one plain v1 splice flow on the connection thread already carrying it, up to the
+    /// worker ceiling; beyond that the shared pool takes it so wide cells keep their cap.
+    pub(super) fn handoff_inline(client: &Connection, target: &Connection) -> bool {
+        static INLINE: AtomicUsize = AtomicUsize::new(0);
+        let slot = INLINE.fetch_add(1, Ordering::Relaxed);
+        if slot >= worker_count() {
+            INLINE.fetch_sub(1, Ordering::Relaxed);
+            return false;
+        }
+        let run = (|| {
+            let first_pipe = SplicePipe::new()?;
+            let second_pipe = SplicePipe::new()?;
+            let client_read = client.try_clone().ok()?;
+            let target_read = target.try_clone().ok()?;
+            let target_write = target.try_clone().ok()?;
+            let client_write = client.try_clone().ok()?;
+            let guards = arm_flow(&client_read, &target_write, &target_read, &client_write)?;
+            let forward_stall = client_read
+                .policy()
+                .or_else(|| target_write.policy())
+                .and_then(|flow| flow.conn_idle())
+                .unwrap_or_else(crate::budgets::relay_stall);
+            let reply_stall = target_read
+                .policy()
+                .or_else(|| client_write.policy())
+                .and_then(|flow| flow.conn_idle())
+                .unwrap_or_else(crate::budgets::relay_stall);
+            let first = Direction::new(client_read, target_write, Some(first_pipe), forward_stall);
+            let second = Direction::new(target_read, client_write, Some(second_pipe), reply_stall);
+            run_inline(vec![Job::Splice(Flow {
+                directions: vec![first, second],
+                guards: Some(guards),
+                done: Vec::new(),
+            })]);
+            Some(())
+        })();
+        INLINE.fetch_sub(1, Ordering::Relaxed);
+        run.is_some()
+    }
     /// A lane is parked in `poll`, not busy, so the pool sizes to the widest cell's flows: eight,
     /// one per flow, doubled from the cores and capped at sixteen.
     fn worker_count() -> usize {
