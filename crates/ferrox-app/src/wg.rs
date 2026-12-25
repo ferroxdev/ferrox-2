@@ -543,6 +543,7 @@ impl WireGuardOut {
                         false,
                         None,
                         None,
+                        true,
                     );
                 })
                 .is_err()
@@ -1733,6 +1734,7 @@ pub(crate) fn serve_inbound(
                 false,
                 None,
                 None,
+                true,
             );
         }) {
         Ok(handle) => handle,

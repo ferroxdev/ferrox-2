@@ -1334,6 +1334,7 @@ fn serve_session(
                 true,
                 None,
                 stack_wake_for_thread,
+                false,
             );
         });
     if stack.is_err() {
