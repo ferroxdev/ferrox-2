@@ -3608,11 +3608,20 @@ fn deliver_data(
     }
     // Non-blocking into the bounded stack queue: a full queue drops this datagram (UDP semantics, the peer retransmits) instead of parking the io thread that must keep draining `to_tunnel` — parking here while the client stack blocks sending the other way is the AB–BA wedge the bounded pair must not reintroduce.
     trace_tcp("in", &inner[at..]);
-    let _ = to_stack.try_send(Packet {
-        peer: peers[index].config.public,
-        bytes: inner.into(),
-        at,
-    });
+    if to_stack
+        .try_send(Packet {
+            peer: peers[index].config.public,
+            bytes: inner.into(),
+            at,
+        })
+        .is_err()
+    {
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+        let count = DROPS.fetch_add(1, Ordering::Relaxed);
+        if count < 20 || count.is_multiple_of(1000) {
+            eprintln!("tailcat-diag stack-full n={count}");
+        }
+    }
 }
 
 struct TcpTrace {
