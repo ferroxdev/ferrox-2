@@ -934,12 +934,7 @@ impl ControlStream {
     }
 
     fn initial_window(&self) -> usize {
-        let flows = self
-            .flow_credits
-            .len()
-            .max(self.outbound_ports.len())
-            .max(1);
-        (self.credit_cap() / flows).max(UDP_CREDIT_MIN)
+        self.credit_cap()
     }
 
     #[allow(clippy::too_many_lines)]
@@ -987,7 +982,7 @@ impl ControlStream {
         if matches!(&self.wire, Wire::Udp { .. } | Wire::UdpServer { .. }) {
             acked.credit_cap.store(cap, Ordering::Relaxed);
         }
-        let per_flow = (cap / self.flow_credits.len().max(1)).max(UDP_CREDIT_MIN);
+        let per_flow = cap;
         for credit in self.flow_credits.values_mut() {
             credit.ssthresh = per_flow;
             credit.window = credit.window.min(per_flow);
@@ -1170,12 +1165,7 @@ impl ControlStream {
                     }
                 }
             }
-            let flows = self
-                .flow_credits
-                .len()
-                .max(self.outbound_ports.len())
-                .max(1);
-            let initial = (cap / flows).max(UDP_CREDIT_MIN);
+            let initial = cap;
             let mut taken = 0usize;
             let mut payload = false;
             let control_limit = if udp { (limit / 3).max(1) } else { limit };
