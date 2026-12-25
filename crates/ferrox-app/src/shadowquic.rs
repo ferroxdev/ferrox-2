@@ -1,8 +1,8 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, ToSocketAddrs, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -1426,7 +1426,6 @@ enum UdpSink {
     },
     Server {
         socket: Arc<UdpSocket>,
-        dest: SocketAddr,
         activity: Arc<AtomicU64>,
     },
 }
@@ -1441,6 +1440,38 @@ struct UdpState {
     sinks: HashMap<u16, UdpSink>,
     pending: HashMap<u16, VecDeque<Vec<u8>>>,
     pending_bytes: usize,
+}
+
+struct UdpIds {
+    next: u16,
+    used: HashSet<u16>,
+}
+
+impl UdpIds {
+    fn new() -> Self {
+        Self {
+            next: 1,
+            used: HashSet::new(),
+        }
+    }
+
+    fn allocate(&mut self) -> Option<u16> {
+        if self.used.len() >= MAX_UDP_TARGETS {
+            return None;
+        }
+        for _ in 0..u16::MAX {
+            let id = self.next;
+            self.next = if id == u16::MAX { 1 } else { id + 1 };
+            if self.used.insert(id) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    fn release(&mut self, id: u16) {
+        self.used.remove(&id);
+    }
 }
 
 enum Inbox {
@@ -1756,7 +1787,7 @@ struct ConnShared {
     version_mismatch: AtomicBool,
     error: Mutex<Option<String>>,
     udp: Mutex<UdpState>,
-    next_id: AtomicU16,
+    out_ids: Mutex<UdpIds>,
     switch: Option<Arc<SwitchState>>,
     max_datagram_frame_size: usize,
     user: Mutex<Option<String>>,
@@ -1792,7 +1823,7 @@ impl ConnShared {
             version_mismatch: AtomicBool::new(false),
             error: Mutex::new(None),
             udp: Mutex::new(UdpState::default()),
-            next_id: AtomicU16::new(1),
+            out_ids: Mutex::new(UdpIds::new()),
             switch,
             max_datagram_frame_size,
             user: Mutex::new(None),
@@ -2807,17 +2838,13 @@ fn deliver_udp_sink(shared: &ConnShared, sink: UdpSink, payload: &[u8]) {
             };
             let _ = sink.reply.send_to(&out, source);
         }
-        UdpSink::Server {
-            socket,
-            dest,
-            activity,
-        } => {
+        UdpSink::Server { socket, activity } => {
             activity.store(now_secs(), Ordering::Relaxed);
             if let Some(slot) = shared.stat_slot() {
                 slot.udp_recv
                     .fetch_add(payload.len() as u64, Ordering::Relaxed);
             }
-            let _ = socket.send_to(payload, dest);
+            let _ = socket.send(payload);
         }
     }
 }
@@ -2850,6 +2877,7 @@ struct AssocSender {
     uni: Mutex<HashMap<u16, Arc<ShadowStream>>>,
     send_lock: Mutex<()>,
     over_stream: bool,
+    closed: AtomicBool,
     last: Arc<AtomicU64>,
 }
 
@@ -2862,6 +2890,7 @@ impl AssocSender {
             uni: Mutex::new(HashMap::new()),
             send_lock: Mutex::new(()),
             over_stream,
+            closed: AtomicBool::new(false),
             last: Arc::new(AtomicU64::new(now_secs())),
         }
     }
@@ -2873,22 +2902,35 @@ impl AssocSender {
         if let Some(id) = ids.get(&key) {
             return Some((*id, false));
         }
-        if ids.len() >= usize::from(u16::MAX) {
+        if ids.len() >= MAX_UDP_TARGETS {
             return None;
         }
-        let mut id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
-        if id == 0 {
-            id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
-        }
+        let id = lock(&self.shared.out_ids).allocate()?;
         ids.insert(key, id);
         Some((id, true))
     }
 
+    fn unmap(&self, addr: &SocksAddr) {
+        let mut key = Vec::new();
+        if addr.encode(&mut key).is_err() {
+            return;
+        }
+        let id = lock(&self.ids).remove(&key);
+        if let Some(id) = id {
+            lock(&self.shared.out_ids).release(id);
+        }
+    }
+
     fn send(&self, addr: &SocksAddr, payload: &[u8]) -> bool {
-        if self.over_stream && payload.len() > MAX_UDP_FRAME {
+        if self.closed.load(Ordering::Acquire)
+            || (self.over_stream && payload.len() > MAX_UDP_FRAME)
+        {
             return false;
         }
         let _guard = lock(&self.send_lock);
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
         self.last.store(now_secs(), Ordering::Relaxed);
         let Some((id, fresh)) = self.id_for(addr) else {
             return false;
@@ -2896,13 +2938,11 @@ impl AssocSender {
         if fresh {
             let mut control_frame = Vec::with_capacity(64);
             if wire::encode_udp_control(addr, id, &mut control_frame).is_err() {
+                self.unmap(addr);
                 return false;
             }
             if self.control.write_all_shadow(&control_frame).is_err() {
-                let mut key = Vec::new();
-                if addr.encode(&mut key).is_ok() {
-                    lock(&self.ids).remove(&key);
-                }
+                self.unmap(addr);
                 return false;
             }
         }
@@ -2956,12 +2996,24 @@ impl AssocSender {
     }
 
     fn close_streams(&self) {
+        self.closed.store(true, Ordering::Release);
         let streams: Vec<_> = {
             let mut uni = lock(&self.uni);
             uni.drain().map(|(_, stream)| stream).collect()
         };
         for stream in streams {
             stream.reset(VarInt::from_u32(0));
+        }
+    }
+
+    fn release_ids(&self) {
+        let ids: Vec<u16> = {
+            let mut map = lock(&self.ids);
+            map.drain().map(|(_, id)| id).collect()
+        };
+        let mut out = lock(&self.shared.out_ids);
+        for id in ids {
+            out.release(id);
         }
     }
 }
@@ -3478,6 +3530,7 @@ fn serve_server_udp(
         let _ = sock.set_read_timeout(Some(Duration::from_millis(1)));
     }
     sender.close_streams();
+    sender.release_ids();
     control.reset(VarInt::from_u32(0));
     control.stop(VarInt::from_u32(0));
     if let Some(slot) = udp_slot {
@@ -3500,11 +3553,13 @@ fn register_target(
     let Some(socket) = proxy::flow_udp_socket(target.is_ipv6()) else {
         return false;
     };
+    if socket.connect(target).is_err() {
+        return false;
+    }
     let _ = socket.set_read_timeout(Some(POLL));
     let socket = Arc::new(socket);
     let sink = UdpSink::Server {
         socket: Arc::clone(&socket),
-        dest: target,
         activity: Arc::clone(activity),
     };
     let pending = {
@@ -3528,14 +3583,9 @@ fn register_target(
         .spawn(move || {
             let mut buf = vec![0u8; 65535];
             while !stop.load(Ordering::Relaxed) && !shared.is_closed() {
-                match socket.recv_from(&mut buf) {
-                    Ok((n, from)) => {
-                        let addr = if matches!(reply.address, Address::Domain(_)) {
-                            reply.clone()
-                        } else {
-                            socks_addr_of(&Destination::Address(from))
-                        };
-                        sender.send(&addr, &buf[..n]);
+                match socket.recv(&mut buf) {
+                    Ok(n) => {
+                        sender.send(&reply, &buf[..n]);
                     }
                     Err(error)
                         if matches!(
@@ -3557,7 +3607,7 @@ fn register_target(
     sockets.push(tracked_socket);
     if let Some(pending) = pending {
         for payload in pending {
-            deliver_udp_sink(shared, sink, &payload);
+            deliver_udp_sink(&shared, sink, &payload);
         }
     }
     true
@@ -4154,6 +4204,7 @@ impl ShadowOut {
             let _ = take_udp_pending(&mut map, id);
         }
         sender.close_streams();
+        sender.release_ids();
     }
 }
 
@@ -6111,6 +6162,24 @@ mod tests {
         assert!(!state.pending.contains_key(&latest));
         assert_eq!(state.pending_bytes, 0);
         assert_eq!(state.sinks.len(), MAX_UDP_TARGETS);
+    }
+
+    #[test]
+    fn udp_context_ids_wrap_without_zero_and_respect_the_target_cap() {
+        let mut ids = UdpIds {
+            next: u16::MAX,
+            used: HashSet::new(),
+        };
+        assert_eq!(ids.allocate(), Some(u16::MAX));
+        assert_eq!(ids.allocate(), Some(1));
+
+        let mut ids = UdpIds::new();
+        for _ in 0..MAX_UDP_TARGETS {
+            assert!(ids.allocate().is_some());
+        }
+        assert_eq!(ids.allocate(), None);
+        ids.release(7);
+        assert!(ids.allocate().is_some());
     }
 
     #[test]
