@@ -299,6 +299,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "brutal-core"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a3441b0526d2687bf3568a1c4d0c5fea23f7c40cfdc5e342d9c5ca702c961307"
+dependencies = [
+ "tracing",
+]
+
+[[package]]
 name = "bstr"
 version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -967,6 +976,7 @@ name = "ferrox-bench"
 version = "0.0.1"
 dependencies = [
  "aes-gcm 0.11.1",
+ "brutal-core",
  "chacha20",
  "ferrox-core",
  "libc",
