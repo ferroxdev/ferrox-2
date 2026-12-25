@@ -1178,7 +1178,8 @@ impl ControlStream {
             let initial = (cap / flows).max(UDP_CREDIT_MIN);
             let mut taken = 0usize;
             let mut payload = false;
-            while taken < limit {
+            let control_limit = if udp { (limit / 3).max(1) } else { limit };
+            while taken < control_limit {
                 let Some((packet, _, _, _)) = self.outbound_control.pop_front() else {
                     break;
                 };
@@ -1222,6 +1223,13 @@ impl ControlStream {
                 }
             }
             self.outbound_ports = active;
+            while taken < limit {
+                let Some((packet, _, _, _)) = self.outbound_control.pop_front() else {
+                    break;
+                };
+                self.outbound_batch.push(packet);
+                taken += 1;
+            }
             if payload {
                 self.last_payload_out = Some(Instant::now());
             }
