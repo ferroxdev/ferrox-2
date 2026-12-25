@@ -56,15 +56,30 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
+      - name: fingerprint the toolchain
+        id: rust
+        shell: bash
+        run: |
+          version="$(rustc --version | cut -d' ' -f2)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          mkdir -p target/release
+          rustc -vV | tr '\n' ' ' > target/release/matrix-rustc.txt
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        id: harness-cache
+        with:
+          path: |
+            target/release/ferrox-bench*
+            target/release/ferrox-app*
+            target/release/matrix-rustc.txt
+          key: matrix-harness-v1-${{ inputs.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/*.rs', 'crates/**/Cargo.toml', 'crates/**/build.rs', '.cargo/**') }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        if: steps.harness-cache.outputs.cache-hit != 'true'
         with:
           shared-key: benchmark-matrix
       - name: build the harness and ferrox engines
+        if: steps.harness-cache.outputs.cache-hit != 'true'
         shell: bash
         run: cargo build --locked --release -p ferrox-bench -p ferrox-app
-      - name: record the toolchain version
-        shell: bash
-        run: rustc -vV | tr '\n' ' ' > target/release/matrix-rustc.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: matrix-ferrox-${{ inputs.os }}
