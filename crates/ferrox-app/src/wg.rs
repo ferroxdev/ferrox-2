@@ -3615,7 +3615,7 @@ fn deliver_data(
     });
 }
 
-struct TcpDiag {
+struct FlowDiag {
     seen: HashSet<u32>,
     max_end: u32,
     in_packets: u64,
@@ -3625,8 +3625,13 @@ struct TcpDiag {
     missing: u64,
     in_max_ack: u32,
     out_data: u64,
+    out_bytes: u64,
     out_ack_only: u64,
     out_max_ack: u32,
+}
+
+struct TcpDiag {
+    flows: HashMap<u16, FlowDiag>,
     last_ms: u128,
 }
 
@@ -3651,6 +3656,10 @@ fn trace_tcp(direction: &str, packet: &[u8]) {
         return;
     }
     let len = packet.len() - ihl - tcp_header;
+    let src_port = u16::from_be_bytes([tcp[0], tcp[1]]);
+    let dst_port = u16::from_be_bytes([tcp[2], tcp[3]]);
+    let is_out = direction == "out";
+    let port = if is_out { src_port } else { dst_port };
     static START: OnceLock<Instant> = OnceLock::new();
     static STATE: OnceLock<Mutex<TcpDiag>> = OnceLock::new();
     let start = START.get_or_init(Instant::now);
@@ -3658,72 +3667,82 @@ fn trace_tcp(direction: &str, packet: &[u8]) {
     let mut state = STATE
         .get_or_init(|| {
             Mutex::new(TcpDiag {
-                seen: HashSet::new(),
-                max_end: 0,
-                in_packets: 0,
-                in_bytes: 0,
-                old: 0,
-                dup: 0,
-                missing: 0,
-                in_max_ack: 0,
-                out_data: 0,
-                out_ack_only: 0,
-                out_max_ack: 0,
+                flows: HashMap::new(),
                 last_ms: 0,
             })
         })
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let is_out = direction == "out";
+    let flow = state.flows.entry(port).or_insert_with(|| FlowDiag {
+        seen: HashSet::new(),
+        max_end: 0,
+        in_packets: 0,
+        in_bytes: 0,
+        old: 0,
+        dup: 0,
+        missing: 0,
+        in_max_ack: 0,
+        out_data: 0,
+        out_bytes: 0,
+        out_ack_only: 0,
+        out_max_ack: 0,
+    });
     if is_out {
         if flags & 0x10 != 0 {
-            state.out_max_ack = state.out_max_ack.max(ack);
+            flow.out_max_ack = flow.out_max_ack.max(ack);
         }
         if len > 0 {
-            state.out_data += 1;
+            flow.out_data += 1;
+            flow.out_bytes += len as u64;
         } else if flags & 0x10 != 0 {
-            state.out_ack_only += 1;
+            flow.out_ack_only += 1;
         }
     } else {
         if flags & 0x10 != 0 {
-            state.in_max_ack = state.in_max_ack.max(ack);
+            flow.in_max_ack = flow.in_max_ack.max(ack);
         }
         if len > 0 {
             let end = seq.wrapping_add(u32::try_from(len).unwrap_or(u32::MAX));
-            state.in_packets += 1;
-            state.in_bytes += len as u64;
-            if state.max_end == 0 {
-                state.max_end = end;
-                state.seen.insert(seq);
-            } else if seq < state.max_end {
-                state.old += 1;
-                if state.seen.insert(seq) {
-                    state.missing += 1;
+            flow.in_packets += 1;
+            flow.in_bytes += len as u64;
+            if flow.max_end == 0 {
+                flow.max_end = end;
+                flow.seen.insert(seq);
+            } else if seq < flow.max_end {
+                flow.old += 1;
+                if flow.seen.insert(seq) {
+                    flow.missing += 1;
                 } else {
-                    state.dup += 1;
+                    flow.dup += 1;
                 }
             } else {
-                state.seen.insert(seq);
-                state.max_end = state.max_end.max(end);
+                flow.seen.insert(seq);
+                flow.max_end = flow.max_end.max(end);
             }
         }
     }
-    if now_ms.saturating_sub(state.last_ms) >= 250 {
+    if now_ms.saturating_sub(state.last_ms) >= 500 {
         state.last_ms = now_ms;
-        let unacked = state.max_end.wrapping_sub(state.out_max_ack);
-        let missing = state.missing;
-        let dup = state.dup;
-        let old = state.old;
-        let in_packets = state.in_packets;
-        let in_bytes = state.in_bytes;
-        let out_data = state.out_data;
-        let out_ack_only = state.out_ack_only;
-        let in_max_ack = state.in_max_ack;
-        let out_max_ack = state.out_max_ack;
-        let max_end = state.max_end;
-        eprintln!(
-            "tailcat-diag t={now_ms}ms in_pkts={in_packets} in_bytes={in_bytes} old={old} dup={dup} missing={missing} max_end={max_end} in_ack={in_max_ack} out_data={out_data} out_ack={out_ack_only} out_ack_max={out_max_ack} unacked={unacked}"
-        );
+        let mut ports: Vec<u16> = state.flows.keys().copied().collect();
+        ports.sort_unstable();
+        for port in ports {
+            let flow = &state.flows[&port];
+            let unacked = flow.max_end.wrapping_sub(flow.out_max_ack);
+            eprintln!(
+                "tailcat-diag t={now_ms}ms port={port} in_pkts={} in_bytes={} old={} dup={} missing={} max_end={} in_ack={} out_data={} out_bytes={} out_ack={} out_ack_max={} unacked={unacked}",
+                flow.in_packets,
+                flow.in_bytes,
+                flow.old,
+                flow.dup,
+                flow.missing,
+                flow.max_end,
+                flow.in_max_ack,
+                flow.out_data,
+                flow.out_bytes,
+                flow.out_ack_only,
+                flow.out_max_ack,
+            );
+        }
     }
 }
 
