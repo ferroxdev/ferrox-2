@@ -3989,18 +3989,17 @@ impl ShadowOut {
                                         Ok(Some((addr, id, used))) => {
                                             pending.drain(..used);
                                             let dest = destination_of(&addr);
-                                            if proxy::direct_destination(&dest)
-                                                .filter(|a| {
+                                            let Some(_) =
+                                                proxy::direct_destination(&dest).filter(|a| {
                                                     !proxy::direct_blocked(
                                                         crate::router::Network::Udp,
                                                         *a,
                                                     )
                                                 })
-                                                .is_none()
-                                            {
+                                            else {
                                                 discard_udp_pending(&shared, id);
                                                 continue;
-                                            }
+                                            };
                                             let sink_addr = UdpSink::Client {
                                                 sink: Arc::clone(&sink),
                                                 destination: addr,
