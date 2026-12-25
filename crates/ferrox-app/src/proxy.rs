@@ -922,12 +922,15 @@ fn routed_out(
     source_known: bool,
 ) -> Option<Outbound> {
     match route {
-        Some(shared) => Some(Outbound::Route(Arc::new(RoutePlan::new(
-            Arc::clone(shared),
-            inbound_tag(inbound),
-            inbound_name(inbound),
-            source_known,
-        )))),
+        Some(shared) => Some(Outbound::Route(Arc::new(
+            RoutePlan::new(
+                Arc::clone(shared),
+                inbound_tag(inbound),
+                inbound_name(inbound),
+                source_known,
+            )
+            .with_preferred_outbound(inbound_default_outbound(inbound)),
+        ))),
         None => outbound.cloned(),
     }
 }
@@ -1154,13 +1157,17 @@ fn serve_inbounds_counted(
                 .as_ref()
                 .filter(|_| block_ok_inbound(protocol))
                 .map(|shared| {
-                    Arc::new(RoutePlan::new(
-                        Arc::clone(shared),
-                        handler_tag.clone(),
-                        inbound_name(inbound),
-                        false,
-                    ))
+                    Arc::new(
+                        RoutePlan::new(
+                            Arc::clone(shared),
+                            handler_tag.clone(),
+                            inbound_name(inbound),
+                            false,
+                        )
+                        .with_preferred_outbound(inbound_default_outbound(inbound)),
+                    )
                 });
+            let inbound_freedom = inbound_server_freedom(route, inbound, protocol, freedom);
             let handler_raw = seed.and_then(|seed| {
                 let tag = handler_tag.as_deref().unwrap_or_default();
                 seed.inbounds
@@ -1204,7 +1211,7 @@ fn serve_inbounds_counted(
                         if let Some(wake) = serve_vless_inbound_wake(
                             address,
                             inbound,
-                            freedom,
+                            inbound_freedom,
                             label,
                             portals,
                             handler_stop.as_ref(),
@@ -1222,7 +1229,7 @@ fn serve_inbounds_counted(
                         if serve_trojan_inbound_wake(
                             address,
                             inbound,
-                            freedom,
+                            inbound_freedom,
                             handler_stop.as_ref(),
                             &mut wake_address,
                         ) {
@@ -1237,7 +1244,7 @@ fn serve_inbounds_counted(
                         if serve_vmess_inbound_users(
                             address,
                             inbound,
-                            freedom,
+                            inbound_freedom,
                             handler_stop.as_ref().map(Arc::clone),
                             users,
                             &mut wake_address,
@@ -1252,7 +1259,7 @@ fn serve_inbounds_counted(
                         let listeners = serve_shadowsocks_inbound_wake(
                             address,
                             inbound,
-                            freedom,
+                            inbound_freedom,
                             &configured,
                             handler_stop.as_ref(),
                             &mut wake_address,
@@ -1270,7 +1277,7 @@ fn serve_inbounds_counted(
                         if serve_hysteria_inbound(
                             address,
                             inbound,
-                            freedom,
+                            inbound_freedom,
                             label,
                             tier2_plan.clone(),
                         ) {
@@ -1282,7 +1289,7 @@ fn serve_inbounds_counted(
                             address,
                             inbound,
                             label,
-                            freedom,
+                            inbound_freedom,
                             handler_stop.clone(),
                             tier2_plan.clone(),
                         ) {
@@ -1297,7 +1304,7 @@ fn serve_inbounds_counted(
                             address,
                             inbound,
                             label,
-                            freedom,
+                            inbound_freedom,
                             handler_stop.clone(),
                             tier2_plan.clone(),
                         ) {
@@ -1312,7 +1319,7 @@ fn serve_inbounds_counted(
                             address,
                             inbound,
                             label,
-                            freedom,
+                            inbound_freedom,
                             handler_stop.clone(),
                             tier2_plan.clone(),
                         ) {
@@ -1343,7 +1350,7 @@ fn serve_inbounds_counted(
                             address,
                             inbound,
                             label,
-                            freedom,
+                            inbound_freedom,
                             handler_stop.as_ref(),
                         ) {
                             if let Some(stop) = &handler_stop {
@@ -1357,7 +1364,7 @@ fn serve_inbounds_counted(
                             address,
                             inbound,
                             label,
-                            freedom,
+                            inbound_freedom,
                             handler_stop.as_ref(),
                             &mut wake_address,
                             tier2_plan.clone(),
@@ -1951,6 +1958,7 @@ fn serve_inbounds_counted(
                         "vless" | "naive" | "hysteria" | "tuic" | "shadowquic" | "anytls" | "snell"
                     ),
                     block_ok_inbound(protocol),
+                    inbound_default_outbound(inbound),
                 );
             }
             let handler_users = vmess_users;
@@ -3321,7 +3329,10 @@ fn parse_outbound_sockopt(
 fn routing_for(root: &Json) -> Result<Option<crate::router::Routing>, String> {
     match crate::router::Routing::parse(root)? {
         Some(routing) => Ok(Some(routing)),
-        None if dial_settings_present(root)? || crate::group::is_present(root) => {
+        None if dial_settings_present(root)?
+            || crate::group::is_present(root)
+            || inbound_default_outbound_present(root) =>
+        {
             Ok(Some(crate::router::Routing::empty()))
         }
         None => Ok(None),
@@ -5186,6 +5197,7 @@ struct ServerInbound {
     portal: bool,
     redirects: bool,
     block_ok: bool,
+    default_outbound: Option<String>,
 }
 
 /// Routing once its assets are read: the rules, every outbound a rule names, and the first
@@ -5318,6 +5330,27 @@ impl RouteShared {
         self.tagged.get(tag)
     }
 
+    fn live_outbound(&self, tag: &str) -> bool {
+        if tag.is_empty() {
+            return false;
+        }
+        if self.changed.load(Ordering::Relaxed) {
+            let dynamic = self
+                .dynamic
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if dynamic.removed.contains(tag) {
+                return false;
+            }
+            if dynamic.added.contains_key(tag) {
+                return true;
+            }
+        }
+        self.tagged.contains_key(tag)
+            || self.default_tag.as_deref() == Some(tag)
+            || crate::reverse::portal_for_tag(tag).is_some()
+    }
+
     /// One group member by tag, live so a removed member blocks and a replacement is reached.
     pub(crate) fn member(&self, tag: &str) -> Option<Outbound> {
         if self.changed.load(Ordering::Relaxed) {
@@ -5441,6 +5474,7 @@ impl RouteShared {
 
     /// Remember a direct-dial server inbound the management API added, so a later rule that can
     /// reach it is proved against the lane it really serves.
+    #[allow(clippy::too_many_arguments)]
     fn record_server_inbound(
         &self,
         tag: Option<String>,
@@ -5448,6 +5482,7 @@ impl RouteShared {
         portal: bool,
         redirects: bool,
         block_ok: bool,
+        default_outbound: Option<String>,
     ) {
         let mut inbounds = self
             .server_inbounds
@@ -5459,6 +5494,7 @@ impl RouteShared {
                 && inbound.portal == portal
                 && inbound.redirects == redirects
                 && inbound.block_ok == block_ok
+                && inbound.default_outbound == default_outbound
         }) {
             inbounds.push(ServerInbound {
                 tag,
@@ -5466,6 +5502,7 @@ impl RouteShared {
                 portal,
                 redirects,
                 block_ok,
+                default_outbound,
             });
         }
     }
@@ -5547,6 +5584,7 @@ impl RouteShared {
                     self,
                     inbound.tag.as_deref(),
                     &inbound.networks,
+                    inbound.default_outbound.as_deref(),
                     tag,
                     &out,
                     inbound.portal,
@@ -5798,6 +5836,7 @@ impl Runtime {
                     route,
                     inbound.tag.as_deref(),
                     &inbound.networks,
+                    inbound.default_outbound.as_deref(),
                     inbound.portal,
                     inbound.redirects,
                     inbound.block_ok,
@@ -5840,6 +5879,7 @@ impl Runtime {
                     route,
                     inbound.tag.as_deref(),
                     &inbound.networks,
+                    inbound.default_outbound.as_deref(),
                     inbound.portal,
                     inbound.redirects,
                     inbound.block_ok,
@@ -5922,6 +5962,7 @@ impl Runtime {
                 route,
                 inbound.tag.as_deref(),
                 &inbound.networks,
+                inbound.default_outbound.as_deref(),
                 inbound.portal,
                 inbound.redirects,
                 inbound.block_ok,
@@ -5937,7 +5978,17 @@ impl Runtime {
 /// The runtime a management test starts from: the same route and outbound the config names.
 #[cfg(test)]
 pub(crate) fn test_runtime(root: &Json) -> Runtime {
-    let routing = crate::router::Routing::parse_in(root, Vec::new()).expect("routing parses");
+    let routing = match crate::router::Routing::parse_in(root, Vec::new()).expect("routing parses")
+    {
+        Some(routing) => Some(routing),
+        None if dial_settings_present(root).expect("dial settings")
+            || crate::group::is_present(root)
+            || inbound_default_outbound_present(root) =>
+        {
+            Some(crate::router::Routing::empty())
+        }
+        None => None,
+    };
     let portals = Arc::new(crate::reverse::Portals::default());
     let route = routing.map(|routing| route_shared(root, routing, &portals, None).expect("shared"));
     let outbound = find_outbound(root).expect("outbound builds");
@@ -5996,6 +6047,7 @@ pub(crate) struct RoutePlan {
     source_known: bool,
     skip_dns: bool,
     local_rewrites: Vec<IpAddr>,
+    preferred_outbound: Option<String>,
 }
 
 /// The one decision a SOCKS association can carry, or `Split` when each datagram names its own.
@@ -6071,7 +6123,13 @@ impl RoutePlan {
             source_known,
             skip_dns: false,
             local_rewrites: Vec::new(),
+            preferred_outbound: None,
         }
+    }
+
+    fn with_preferred_outbound(mut self, tag: Option<String>) -> Self {
+        self.preferred_outbound = tag;
+        self
     }
 
     fn with_local_rewrites(mut self, addresses: Vec<IpAddr>) -> Self {
@@ -6097,15 +6155,18 @@ impl RoutePlan {
     /// The lane a SOCKS association picks, read from the live table so a rule the management API
     /// added or removed after startup reaches the UDP path.
     fn association(&self) -> Association {
+        let fallback = self
+            .preferred_outbound
+            .as_deref()
+            .filter(|tag| self.shared.live_outbound(tag))
+            .or(self.shared.default_tag.as_deref());
         match self
             .shared
             .routing
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .udp_tag(
-                self.inbound_tag.as_deref(),
-                self.shared.default_tag.as_deref(),
-            ) {
+            .udp_tag(self.inbound_tag.as_deref(), fallback)
+        {
             Ok(None) => Association::Default,
             Ok(Some(tag)) => Association::Tag(tag.to_owned()),
             Err(()) => Association::Split,
@@ -6254,6 +6315,16 @@ impl RoutePlan {
     /// The fallback lane, resolved through the same dynamic table so removing the default tag
     /// blocks it instead of serving a handler the operator dropped.
     fn default_lane(&self) -> (Picked<'_>, Option<std::borrow::Cow<'_, str>>) {
+        if let Some(tag) = self.preferred_outbound.as_deref()
+            && self.shared.live_outbound(tag)
+        {
+            return (
+                self.target(tag),
+                Some(std::borrow::Cow::Borrowed(
+                    self.shared.stable_tag(tag).unwrap_or(tag),
+                )),
+            );
+        }
         match self.shared.default_tag.as_deref() {
             Some(tag) => (self.target(tag), Some(std::borrow::Cow::Borrowed(tag))),
             None => (Picked::Static(&self.shared.default), None),
@@ -6603,6 +6674,38 @@ fn inbound_tag(inbound: &Json) -> Option<String> {
         .and_then(Json::as_str)
         .filter(|tag| !tag.is_empty())
         .map(str::to_owned)
+}
+
+/// The outbound an inbound prefers when no rule picks one.
+fn inbound_default_outbound(inbound: &Json) -> Option<String> {
+    let settings = inbound.get("settings");
+    ["default-outbound", "default_outbound", "defaultOutbound"]
+        .into_iter()
+        .find_map(|key| {
+            inbound
+                .get(key)
+                .or_else(|| settings.and_then(|settings| settings.get(key)))
+        })
+        .and_then(Json::as_str)
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+        .map(str::to_owned)
+}
+
+fn inbound_default_outbound_tags(root: &Json) -> Vec<String> {
+    let mut tags = Vec::new();
+    for inbound in root.get("inbounds").and_then(Json::as_arr).unwrap_or(&[]) {
+        if let Some(tag) = inbound_default_outbound(inbound)
+            && !tags.contains(&tag)
+        {
+            tags.push(tag);
+        }
+    }
+    tags
+}
+
+fn inbound_default_outbound_present(root: &Json) -> bool {
+    !inbound_default_outbound_tags(root).is_empty()
 }
 
 /// The handler an event names for an inbound: the reference's proxy name, which the `mixed`
@@ -7157,6 +7260,7 @@ fn route_shared_with_api(
                     "vless" | "naive" | "hysteria" | "tuic" | "shadowquic" | "anytls" | "snell"
                 ),
                 block_ok: block_ok_inbound(protocol),
+                default_outbound: inbound_default_outbound(inbound),
             })
         })
         .collect();
@@ -7326,6 +7430,7 @@ fn route_shared_with_api(
         || !sockopts.is_empty()
         || default_strategy.is_some()
         || !strategies.is_empty();
+    let preferred_tags = inbound_default_outbound_tags(root);
     let mut targets: Vec<&str> = if routing.script().is_some() {
         configs.keys().copied().collect()
     } else {
@@ -7341,6 +7446,20 @@ fn route_shared_with_api(
         && configs.contains_key(tag)
     {
         targets.push(tag);
+    }
+    for tag in &preferred_tags {
+        let known = configs.contains_key(tag.as_str())
+            || portals.get(tag.as_str()).is_some()
+            || api.is_some_and(|api| api.routed() && api.tag() == tag.as_str())
+            || (crate::metrics::tag().as_deref() == Some(tag.as_str())
+                && crate::metrics::tagged_address().is_some());
+        if known {
+            targets.push(tag.as_str());
+        } else {
+            eprintln!(
+                "warning: inbound default-outbound `{tag}` names no outbound; using the default outbound"
+            );
+        }
     }
     add_dialer_proxy_targets(&configs, default_tag.as_deref(), first, &mut targets)?;
     for tag in groups.keys() {
@@ -7581,6 +7700,28 @@ fn server_networks(inbound: &Json) -> Option<Vec<crate::router::Network>> {
     }
 }
 
+fn inbound_server_freedom(
+    route: Option<&Arc<RouteShared>>,
+    inbound: &Json,
+    protocol: &str,
+    default: bool,
+) -> bool {
+    let Some(tag) = inbound_default_outbound(inbound) else {
+        return default;
+    };
+    let Some(shared) = route else {
+        return default;
+    };
+    if !shared.live_outbound(&tag) || shared.member(&tag).is_none() {
+        return default;
+    }
+    let redirects = matches!(
+        canonical_protocol(protocol),
+        "vless" | "naive" | "hysteria" | "tuic" | "shadowquic" | "anytls" | "snell"
+    );
+    handler_direct(shared, &tag, redirects)
+}
+
 /// A server inbound dials direct, so every rule that can reach it must name a freedom outbound and
 /// the fallback must be one too; anything else refuses the start rather than serving the wrong lane.
 fn prove_server_route(shared: &RouteShared, inbound: &Json, label: &str) {
@@ -7602,6 +7743,7 @@ fn prove_server_route(shared: &RouteShared, inbound: &Json, label: &str) {
         shared,
         tag.as_deref(),
         &networks,
+        inbound_default_outbound(inbound).as_deref(),
         portal,
         redirects,
         block_ok_inbound(protocol),
@@ -7661,33 +7803,43 @@ fn server_proof<'a>(
     shared: &'a RouteShared,
     inbound: Option<&'a str>,
     networks: &'a [crate::router::Network],
+    preferred_outbound: Option<&str>,
     portal: bool,
     redirects: bool,
     block_ok: bool,
 ) -> crate::router::ServerProof<'a> {
-    let default_direct = if let Some(tag) = shared.default_tag.as_deref() {
-        handler_direct(shared, tag, redirects)
-            || (portal && matches!(&shared.default, Outbound::Block(_)) && !shared.has_freedom())
+    let preferred =
+        preferred_outbound.filter(|tag| shared.live_outbound(tag) && shared.member(tag).is_some());
+    let (fallback_tag, fallback_out) = if let Some(tag) = preferred {
+        (Some(tag.to_owned()), shared.member(tag))
+    } else if let Some(tag) = shared.default_tag.as_deref() {
+        (Some(tag.to_owned()), Some(shared.default.clone()))
     } else {
-        let redirect = direct_redirect(&shared.default);
-        (matches!(&shared.default, Outbound::Freedom(lane) if lane_plain_except_redirect(lane))
+        (None, Some(shared.default.clone()))
+    };
+    let fallback = fallback_out.as_ref().expect("the fallback outbound");
+    let default_direct = if let Some(tag) = fallback_tag.as_deref() {
+        handler_direct(shared, tag, redirects)
+            || (portal && matches!(fallback, Outbound::Block(_)) && !shared.has_freedom())
+    } else {
+        let redirect = direct_redirect(fallback);
+        (matches!(fallback, Outbound::Freedom(lane) if lane_plain_except_redirect(lane))
             && redirect_proves(redirect, redirect, redirects)
             && dial_settings_plain(
                 shared.default_source,
                 shared.default_sockopts.as_ref(),
                 shared.default_strategy,
             ))
-            || (portal && matches!(&shared.default, Outbound::Block(_)) && !shared.has_freedom())
+            || (portal && matches!(fallback, Outbound::Block(_)) && !shared.has_freedom())
     };
-    let blocks = matches!(&shared.default, Outbound::Freedom(lane) if lane.blocks_any());
-    let default_tag = shared.default_tag.clone();
+    let blocks = matches!(fallback, Outbound::Freedom(lane) if lane.blocks_any());
     crate::router::ServerProof {
         inbound,
         default_direct,
         networks,
         direct: Box::new(move |named| handler_direct(shared, named, redirects)),
         direct_policy: Box::new(move |named| {
-            !portal || !blocks || default_tag.as_deref() == Some(named)
+            !portal || !blocks || fallback_tag.as_deref() == Some(named)
         }),
         block: Box::new(move |named| block_ok && handler_block(shared, named)),
         portal_rule: Box::new(move |rule| {
@@ -7755,6 +7907,7 @@ fn server_proof_for_candidate<'a>(
     shared: &'a RouteShared,
     inbound: Option<&'a str>,
     networks: &'a [crate::router::Network],
+    preferred_outbound: Option<&str>,
     tag: &'a str,
     candidate: &'a Outbound,
     portal: bool,
@@ -7763,12 +7916,22 @@ fn server_proof_for_candidate<'a>(
 ) -> crate::router::ServerProof<'a> {
     let direct =
         move |named: &str| handler_direct_with(shared, named, Some((tag, candidate)), redirects);
-    let candidate_is_default = shared.default_tag.as_deref() == Some(tag);
     let has_freedom = shared.has_freedom() || matches!(candidate, Outbound::Freedom(_));
-    let default_direct = if candidate_is_default {
-        direct(tag) || (portal && matches!(&shared.default, Outbound::Block(_)) && !has_freedom)
-    } else if let Some(default) = shared.default_tag.as_deref() {
-        direct(default) || (portal && matches!(&shared.default, Outbound::Block(_)) && !has_freedom)
+    let preferred = preferred_outbound.filter(|name| {
+        *name == tag || (shared.live_outbound(name) && shared.member(name).is_some())
+    });
+    let fallback_tag = preferred
+        .map(str::to_owned)
+        .or_else(|| shared.default_tag.clone());
+    let default_direct = if let Some(name) = fallback_tag.as_deref() {
+        direct(name)
+            || (portal
+                && if name == tag {
+                    matches!(candidate, Outbound::Block(_))
+                } else {
+                    matches!(shared.member(name), Some(Outbound::Block(_)))
+                }
+                && !has_freedom)
     } else {
         let redirect = direct_redirect(&shared.default);
         (matches!(&shared.default, Outbound::Freedom(lane) if lane_plain_except_redirect(lane))
@@ -7780,15 +7943,22 @@ fn server_proof_for_candidate<'a>(
             ))
             || (portal && matches!(&shared.default, Outbound::Block(_)) && !has_freedom)
     };
-    let blocks = matches!(&shared.default, Outbound::Freedom(lane) if lane.blocks_any());
-    let default_tag = shared.default_tag.clone();
+    let blocks = if let Some(name) = fallback_tag.as_deref() {
+        if name == tag {
+            matches!(candidate, Outbound::Freedom(lane) if lane.blocks_any())
+        } else {
+            matches!(shared.member(name), Some(Outbound::Freedom(lane)) if lane.blocks_any())
+        }
+    } else {
+        matches!(&shared.default, Outbound::Freedom(lane) if lane.blocks_any())
+    };
     crate::router::ServerProof {
         inbound,
         default_direct,
         networks,
         direct: Box::new(direct),
         direct_policy: Box::new(move |named| {
-            !portal || !blocks || default_tag.as_deref() == Some(named)
+            !portal || !blocks || fallback_tag.as_deref() == Some(named)
         }),
         block: Box::new(move |named| {
             block_ok && handler_block_with(shared, named, Some((tag, candidate)))
@@ -59119,6 +59289,7 @@ mod tests {
             false,
             true,
             false,
+            None,
         );
         let runtime = Runtime::new(None, Some(Arc::clone(&shared)), true, Arc::clone(&portals));
         let rules =
@@ -59229,6 +59400,102 @@ mod tests {
         shared.remove_outbound("nobody");
         shared.remove_outbound("default");
         assert!(matches!(&*plan.default_lane().0, Outbound::Block(_)));
+    }
+
+    #[test]
+    fn an_inbound_default_outbound_selects_the_fallback_lane() {
+        let root = crate::json::parse(
+            r#"{"inbounds":[{"tag":"in","protocol":"socks","listen":"127.0.0.1","port":0,"default-outbound":"alt"}],"outbounds":[{"tag":"default","protocol":"freedom"},{"tag":"alt","protocol":"freedom"}]}"#,
+        )
+        .expect("parses");
+        let routing = routing_for(&root)
+            .expect("routing parses")
+            .expect("an inbound default builds a route");
+        let portals = crate::reverse::Portals::default();
+        let shared = route_shared(&root, routing, &portals, None).expect("shared");
+        let inbound = &root
+            .get("inbounds")
+            .and_then(Json::as_arr)
+            .expect("inbounds")[0];
+        let out = routed_out(None, Some(&shared), inbound, true).expect("route");
+        let Outbound::Route(plan) = out else {
+            panic!("an inbound default-outbound routes through a plan");
+        };
+        let (picked, tag) = plan.default_lane();
+        assert_eq!(tag.as_deref(), Some("alt"));
+        assert_eq!(picked.id(), plan.target("alt").id());
+        shared.remove_outbound("alt");
+        let (_, tag) = plan.default_lane();
+        assert_eq!(
+            tag.as_deref(),
+            Some("default"),
+            "a removed preferred outbound falls back to the configured default"
+        );
+    }
+
+    #[test]
+    fn an_unknown_inbound_default_outbound_falls_back_to_the_default() {
+        let root = crate::json::parse(
+            r#"{"inbounds":[{"tag":"in","protocol":"socks","listen":"127.0.0.1","port":0,"default-outbound":"missing"}],"outbounds":[{"tag":"default","protocol":"freedom"}]}"#,
+        )
+        .expect("parses");
+        let routing = routing_for(&root)
+            .expect("routing parses")
+            .expect("an inbound default builds a route");
+        let portals = crate::reverse::Portals::default();
+        let shared = route_shared(&root, routing, &portals, None).expect("shared");
+        let inbound = &root
+            .get("inbounds")
+            .and_then(Json::as_arr)
+            .expect("inbounds")[0];
+        let out = routed_out(None, Some(&shared), inbound, true).expect("route");
+        let Outbound::Route(plan) = out else {
+            panic!("an inbound default-outbound routes through a plan");
+        };
+        let (_, tag) = plan.default_lane();
+        assert_eq!(tag.as_deref(), Some("default"));
+    }
+
+    #[test]
+    fn a_server_inbound_proves_its_preferred_direct_outbound() {
+        let root = crate::json::parse(
+            r#"{"inbounds":[{"tag":"in","protocol":"shadowquic","listen":"127.0.0.1","port":0,"default-outbound":"direct","settings":{"users":[{"username":"u","password":"p"}]}}],"outbounds":[{"tag":"remote","protocol":"blackhole"},{"tag":"direct","protocol":"freedom"}]}"#,
+        )
+        .expect("parses");
+        let routing = routing_for(&root)
+            .expect("routing parses")
+            .expect("an inbound default builds a route");
+        let portals = crate::reverse::Portals::default();
+        let shared = route_shared(&root, routing, &portals, None).expect("shared");
+        let inbound = &root
+            .get("inbounds")
+            .and_then(Json::as_arr)
+            .expect("inbounds")[0];
+        let networks = [crate::router::Network::Tcp, crate::router::Network::Udp];
+        let proof = server_proof(
+            &shared,
+            Some("in"),
+            &networks,
+            Some("direct"),
+            false,
+            true,
+            true,
+        );
+        assert!(proof.default_direct);
+        assert!(
+            shared
+                .routing
+                .read()
+                .expect("routing")
+                .server_routes(&proof)
+                .is_ok()
+        );
+        assert!(inbound_server_freedom(
+            Some(&shared),
+            inbound,
+            "shadowquic",
+            false
+        ));
     }
 
     /// The Soar outbound tries its own resolver first, then each `resolvers` entry on port 53
@@ -94203,12 +94470,12 @@ mod tests {
         )
         .expect("shared");
         let networks = [crate::router::Network::Tcp, crate::router::Network::Udp];
-        let trojan = server_proof(&shared, Some("in"), &networks, false, false, false);
+        let trojan = server_proof(&shared, Some("in"), &networks, None, false, false, false);
         assert!(
             !trojan.default_direct,
             "an untagged redirect does not prove a trojan route"
         );
-        let vless = server_proof(&shared, Some("in"), &networks, false, true, false);
+        let vless = server_proof(&shared, Some("in"), &networks, None, false, true, false);
         assert!(
             vless.default_direct,
             "the selected startup redirect proves a vless route"
@@ -94223,7 +94490,7 @@ mod tests {
         )
         .expect("shared");
         assert!(
-            server_proof(&plain, Some("in"), &networks, false, false, false).default_direct,
+            server_proof(&plain, Some("in"), &networks, None, false, false, false).default_direct,
             "an untagged plain freedom still proves a trojan route"
         );
     }
