@@ -4895,7 +4895,12 @@ mod math_order19_pending_cost {
         let new_shared = shared(None);
         for shared in [&old_shared, &new_shared] {
             drop(shared.writer.lock().unwrap_or_else(PoisonError::into_inner));
-            drop(shared.pending.lock().unwrap_or_else(PoisonError::into_inner));
+            drop(
+                shared
+                    .pending
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
         }
         let mut old_stream = stream_for(&old_shared);
         let mut new_stream = stream_for(&new_shared);
