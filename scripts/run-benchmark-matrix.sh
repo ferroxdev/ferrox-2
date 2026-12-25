@@ -1598,7 +1598,7 @@ if [[ "$(uname -s)" != MINGW* && "$(uname -s)" != MSYS* && "$(uname -s)" != CYGW
   serve_ssh=1
 fi
 if [[ "$(uname -s)" == Linux ]] && engine_path openvpn >/dev/null \
-  && scenarios "$tier" | awk '{print $1}' | grep -q '^openvpn-'; then
+  && scenarios "$tier" | awk '$1 ~ /^openvpn-/ { found = 1 } END { exit !found }'; then
   case "$out" in
     /*) export MATRIX_OPENVPN_PKI="$out/openvpn-pki" ;;
     *) export MATRIX_OPENVPN_PKI="$PWD/$out/openvpn-pki" ;;
