@@ -48534,6 +48534,31 @@ pub(crate) mod lane_pool {
         }
     }
 
+    /// A setup pool an inbound owns, so a handshake that dials another inbound in the same process
+    /// cannot wait on the worker that would answer it.
+    pub(crate) struct SetupLanes(std::sync::Arc<Pool>);
+
+    impl SetupLanes {
+        pub(crate) fn new(lanes: usize) -> Self {
+            Self(spawn_pool_full(lanes, Some(SETUP_OVERFLOW_QUEUE), true))
+        }
+
+        pub(crate) fn submit(&self, body: impl FnOnce() + Send + 'static) {
+            #[cfg(test)]
+            let body = crate::budgets::carrying(body);
+            let mut body = Some(body);
+            let step: Step = Box::new(move || {
+                if let Some(body) = body.take() {
+                    body();
+                }
+                Next::Done
+            });
+            if let Err(lane) = submit_to_with(&self.0, step, Box::new(|| {}), false) {
+                spawn_off_pool(lane);
+            }
+        }
+    }
+
     fn submit_to(pool: &std::sync::Arc<Pool>, step: Step, complete: Complete) {
         let _ = submit_to_with(pool, step, complete, true);
     }
