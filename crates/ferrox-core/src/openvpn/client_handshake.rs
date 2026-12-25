@@ -178,7 +178,9 @@ pub(super) fn read_key_method2_raw(
 ) -> Result<(Vec<u8>, Vec<u8>), KeyMethodReadError> {
     let mut out = Vec::with_capacity(256);
     let mut header = [0u8; 5];
-    stream.read_exact(&mut header).map_err(KeyMethodReadError::Io)?;
+    stream
+        .read_exact(&mut header)
+        .map_err(KeyMethodReadError::Io)?;
     out.extend_from_slice(&header);
     if header[4] & 0x0f != 2 {
         return Err(KeyMethodReadError::KeyMethod("unsupported key-method"));
@@ -186,18 +188,26 @@ pub(super) fn read_key_method2_raw(
     let source_len = if from_server { 64 } else { 48 + 64 };
     let start = out.len();
     out.resize(start + source_len, 0);
-    stream.read_exact(&mut out[start..]).map_err(KeyMethodReadError::Io)?;
+    stream
+        .read_exact(&mut out[start..])
+        .map_err(KeyMethodReadError::Io)?;
     let mut length_bytes = [0u8; 2];
-    stream.read_exact(&mut length_bytes).map_err(KeyMethodReadError::Io)?;
+    stream
+        .read_exact(&mut length_bytes)
+        .map_err(KeyMethodReadError::Io)?;
     let length = usize::from(u16::from_be_bytes(length_bytes));
     out.extend_from_slice(&length_bytes);
     let start = out.len();
     out.resize(start + length, 0);
-    stream.read_exact(&mut out[start..]).map_err(KeyMethodReadError::Io)?;
+    stream
+        .read_exact(&mut out[start..])
+        .map_err(KeyMethodReadError::Io)?;
     let mut leftover = Vec::new();
     for _ in 0..3 {
         let mut prefix = [0u8; 2];
-        stream.read_exact(&mut prefix).map_err(KeyMethodReadError::Io)?;
+        stream
+            .read_exact(&mut prefix)
+            .map_err(KeyMethodReadError::Io)?;
         let length = usize::from(u16::from_be_bytes(prefix));
         if from_server && length > KEY_METHOD_FIELD_MAX {
             leftover.extend_from_slice(&prefix);
@@ -206,7 +216,9 @@ pub(super) fn read_key_method2_raw(
         out.extend_from_slice(&prefix);
         let start = out.len();
         out.resize(start + length, 0);
-        stream.read_exact(&mut out[start..]).map_err(KeyMethodReadError::Io)?;
+        stream
+            .read_exact(&mut out[start..])
+            .map_err(KeyMethodReadError::Io)?;
     }
     Ok((out, leftover))
 }

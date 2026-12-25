@@ -431,7 +431,7 @@ jobs:
             exit 0
           fi
           files=(
-            Cargo.toml crates/ferrox-core/Cargo.toml crates/ferrox-bench/Cargo.toml
+            Cargo.toml crates/ferrox-bench/Cargo.toml
             crates/ferrox-core/src/hysteria.rs crates/ferrox-core/src/hysteria_v1.rs
             crates/ferrox-core/src/foxy crates/ferrox-core/src/keystream.rs
             crates/ferrox-core/src/alloc_count.rs
@@ -528,7 +528,7 @@ jobs:
             exit 0
           fi
           files=(
-            Cargo.toml crates/ferrox-core/Cargo.toml crates/ferrox-bench/Cargo.toml
+            Cargo.toml crates/ferrox-bench/Cargo.toml
             crates/ferrox-core/src/foxy crates/ferrox-core/src/b64.rs
             crates/ferrox-core/src/alloc_count.rs
             crates/ferrox-bench/src/bin/foxy-proof.rs scripts/foxy-proof.py
