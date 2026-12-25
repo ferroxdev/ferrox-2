@@ -2490,6 +2490,7 @@ pub(crate) fn serve_inbound(
     let route = route.cloned();
     let config = Arc::new(config);
     let active = Arc::new(AtomicUsize::new(0));
+    let setup = proxy::lane_pool::SetupLanes::new(proxy::lane_pool::SETUP_LANES * 2);
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             if halted.load(Ordering::SeqCst) {
@@ -2509,26 +2510,19 @@ pub(crate) fn serve_inbound(
             let route = route.clone();
             let active = Arc::clone(&active);
             let detours = Arc::clone(&detours);
-            let mut work = Some((client, config, halted, route, active, detours));
-            proxy::lane_pool::submit_setup(
-                Box::new(move || {
-                    if let Some((client, config, halted, route, active, detours)) = work.take() {
-                        let _guard = ActiveGuard(active);
-                        let budget = crate::budgets::handshake();
-                        let waited = accepted_at.elapsed();
-                        if waited < budget {
-                            let _cap = crate::budgets::cap_handshake(budget.saturating_sub(waited));
-                            if let Err(error) =
-                                handle_client(client, &config, &halted, route.as_ref(), &detours)
-                            {
-                                eprintln!("shadowtls inbound: {error}");
-                            }
-                        }
+            setup.submit(move || {
+                let _guard = ActiveGuard(active);
+                let budget = crate::budgets::handshake();
+                let waited = accepted_at.elapsed();
+                if waited < budget {
+                    let _cap = crate::budgets::cap_handshake(budget.saturating_sub(waited));
+                    if let Err(error) =
+                        handle_client(client, &config, &halted, route.as_ref(), &detours)
+                    {
+                        eprintln!("shadowtls inbound: {error}");
                     }
-                    proxy::lane_pool::Next::Done
-                }),
-                Box::new(|| {}),
-            );
+                }
+            });
         }
     });
     true
