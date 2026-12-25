@@ -3628,6 +3628,9 @@ struct FlowDiag {
     out_bytes: u64,
     out_ack_only: u64,
     out_max_ack: u32,
+    out_win_min: u16,
+    out_win_max: u16,
+    samples: u8,
 }
 
 struct TcpDiag {
@@ -3649,6 +3652,7 @@ fn trace_tcp(direction: &str, packet: &[u8]) {
     }
     let tcp = &packet[ihl..];
     let flags = tcp[13];
+    let win = u16::from_be_bytes([tcp[14], tcp[15]]);
     let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
     let ack = u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]);
     let tcp_header = usize::from(tcp[12] >> 4) * 4;
@@ -3686,10 +3690,15 @@ fn trace_tcp(direction: &str, packet: &[u8]) {
         out_bytes: 0,
         out_ack_only: 0,
         out_max_ack: 0,
+        out_win_min: u16::MAX,
+        out_win_max: 0,
+        samples: 0,
     });
     if is_out {
         if flags & 0x10 != 0 {
             flow.out_max_ack = flow.out_max_ack.max(ack);
+            flow.out_win_min = flow.out_win_min.min(win);
+            flow.out_win_max = flow.out_win_max.max(win);
         }
         if len > 0 {
             flow.out_data += 1;
@@ -3714,6 +3723,14 @@ fn trace_tcp(direction: &str, packet: &[u8]) {
                     flow.missing += 1;
                 } else {
                     flow.dup += 1;
+                    if flow.samples < 3 {
+                        flow.samples += 1;
+                        eprintln!(
+                            "tailcat-sample port={port} pkt_len={} ihl={ihl} tcp_hdr={tcp_header} len={len} flags=0x{flags:02x} seq={seq} ack={ack} win={win} max_end={}",
+                            packet.len(),
+                            flow.max_end
+                        );
+                    }
                 }
             } else {
                 flow.seen.insert(seq);
@@ -3729,7 +3746,7 @@ fn trace_tcp(direction: &str, packet: &[u8]) {
             let flow = &state.flows[&port];
             let unacked = flow.max_end.wrapping_sub(flow.out_max_ack);
             eprintln!(
-                "tailcat-diag t={now_ms}ms port={port} in_pkts={} in_bytes={} old={} dup={} missing={} max_end={} in_ack={} out_data={} out_bytes={} out_ack={} out_ack_max={} unacked={unacked}",
+                "tailcat-diag t={now_ms}ms port={port} in_pkts={} in_bytes={} old={} dup={} missing={} max_end={} in_ack={} out_data={} out_bytes={} out_ack={} out_ack_max={} unacked={unacked} out_win={}..{}",
                 flow.in_packets,
                 flow.in_bytes,
                 flow.old,
@@ -3741,6 +3758,8 @@ fn trace_tcp(direction: &str, packet: &[u8]) {
                 flow.out_bytes,
                 flow.out_ack_only,
                 flow.out_max_ack,
+                flow.out_win_min,
+                flow.out_win_max,
             );
         }
     }
