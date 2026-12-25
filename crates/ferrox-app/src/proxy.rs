@@ -23106,7 +23106,11 @@ fn xdrive_relay_until(app: &Connection, mut down: crate::xdrive::Conn, response_
     let mut buf = RelayBuf::new().into_vec();
     loop {
         match down.read(&mut buf) {
-            Ok(n) if n > 0 => {
+            Ok(0) => {
+                crate::proxy::echo_trace("xdrive down eof");
+                break;
+            }
+            Ok(n) => {
                 crate::proxy::echo_trace(&format!("xdrive down data {n}"));
                 if ended {
                     response_deadline = Some(Instant::now() + response_wait);
@@ -23126,10 +23130,6 @@ fn xdrive_relay_until(app: &Connection, mut down: crate::xdrive::Conn, response_
                     crate::proxy::echo_trace("xdrive down deadline");
                     break;
                 }
-            }
-            Ok(0) => {
-                crate::proxy::echo_trace("xdrive down eof");
-                break;
             }
             Err(error) => {
                 crate::proxy::echo_trace(&format!("xdrive down err {error:?}"));
