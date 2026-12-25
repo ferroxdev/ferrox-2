@@ -177,39 +177,38 @@ pub(super) fn read_key_method2_raw(
     from_server: bool,
 ) -> Result<(Vec<u8>, Vec<u8>), KeyMethodReadError> {
     let mut out = Vec::with_capacity(256);
-    out.extend_from_slice(&read_exact(stream, 5).map_err(KeyMethodReadError::Io)?);
-    let method = out[4];
-    if method & 0x0f != 2 {
+    let mut header = [0u8; 5];
+    stream.read_exact(&mut header).map_err(KeyMethodReadError::Io)?;
+    out.extend_from_slice(&header);
+    if header[4] & 0x0f != 2 {
         return Err(KeyMethodReadError::KeyMethod("unsupported key-method"));
     }
     let source_len = if from_server { 64 } else { 48 + 64 };
-    out.extend_from_slice(&read_exact(stream, source_len).map_err(KeyMethodReadError::Io)?);
-    let length = read_exact(stream, 2).map_err(KeyMethodReadError::Io)?;
-    let length = u16::from_be_bytes([length[0], length[1]]);
-    out.extend_from_slice(&length.to_be_bytes());
-    out.extend_from_slice(
-        &read_exact(stream, usize::from(length)).map_err(KeyMethodReadError::Io)?,
-    );
+    let start = out.len();
+    out.resize(start + source_len, 0);
+    stream.read_exact(&mut out[start..]).map_err(KeyMethodReadError::Io)?;
+    let mut length_bytes = [0u8; 2];
+    stream.read_exact(&mut length_bytes).map_err(KeyMethodReadError::Io)?;
+    let length = usize::from(u16::from_be_bytes(length_bytes));
+    out.extend_from_slice(&length_bytes);
+    let start = out.len();
+    out.resize(start + length, 0);
+    stream.read_exact(&mut out[start..]).map_err(KeyMethodReadError::Io)?;
     let mut leftover = Vec::new();
     for _ in 0..3 {
-        let prefix = read_exact(stream, 2).map_err(KeyMethodReadError::Io)?;
-        let length = u16::from_be_bytes([prefix[0], prefix[1]]);
-        if from_server && usize::from(length) > KEY_METHOD_FIELD_MAX {
-            leftover = prefix;
+        let mut prefix = [0u8; 2];
+        stream.read_exact(&mut prefix).map_err(KeyMethodReadError::Io)?;
+        let length = usize::from(u16::from_be_bytes(prefix));
+        if from_server && length > KEY_METHOD_FIELD_MAX {
+            leftover.extend_from_slice(&prefix);
             break;
         }
         out.extend_from_slice(&prefix);
-        out.extend_from_slice(
-            &read_exact(stream, usize::from(length)).map_err(KeyMethodReadError::Io)?,
-        );
+        let start = out.len();
+        out.resize(start + length, 0);
+        stream.read_exact(&mut out[start..]).map_err(KeyMethodReadError::Io)?;
     }
     Ok((out, leftover))
-}
-
-fn read_exact(stream: &mut impl Read, length: usize) -> std::io::Result<Vec<u8>> {
-    let mut buffer = vec![0u8; length];
-    stream.read_exact(&mut buffer)?;
-    Ok(buffer)
 }
 
 fn read_push_reply(stream: &mut impl Read) -> Result<String, ClientHandshakeError> {

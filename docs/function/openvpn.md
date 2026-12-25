@@ -166,7 +166,8 @@ saved on every row: `pushed_options_parse` 1.01x (59 -> 27 allocations,
 `client_handshake_no_push` 1.01x (21 -> 5, 2 619 -> 1 577) and
 `client_handshake_with_push` 1.01x (46 -> 15, 4 997 -> 2 712). Those figures
 price the operations in memory, not a network data record, so the four rows
-above stay `UNBLESSED`.
+above stay `UNBLESSED`. The gate now checks all 12 rows for identical bytes and
+no allocation growth; those savings are the merged baseline.
 
 ## What was removed
 
