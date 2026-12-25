@@ -1132,10 +1132,11 @@ for have in "${engines[@]}"; do [[ "${have%%=*}" == "ferrox" ]] && ferrox_presen
 
 manifest() {
   local rustc_line rustc_file
-  rustc_line="$({ rustc -vV 2>/dev/null || true; } | tr '\n' ' ')"
-  rustc_file="${ferrox_bin%/*}/matrix-rustc.txt"
-  if [[ -z "$rustc_line" && -f "$rustc_file" ]]; then
+  rustc_file="$(dirname "$ferrox_bin")/matrix-rustc.txt"
+  if [[ -f "$rustc_file" ]]; then
     rustc_line="$(tr '\n' ' ' < "$rustc_file")"
+  else
+    rustc_line="$({ rustc -vV 2>/dev/null || true; } | tr '\n' ' ')"
   fi
   {
     echo "tier: $tier"
