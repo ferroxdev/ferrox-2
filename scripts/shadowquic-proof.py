@@ -139,34 +139,61 @@ class Child:
             return f"could not read log: {error}"
 
 
+def bind_dual_host(kind):
+    socktype = socket.SOCK_STREAM if kind == "tcp" else socket.SOCK_DGRAM
+    for _ in range(50):
+        sockets = []
+        try:
+            v4 = socket.socket(socket.AF_INET, socktype)
+            sockets.append(v4)
+            v4.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            v4.bind(("127.0.0.1", 0))
+            port = v4.getsockname()[1]
+            if kind == "tcp":
+                v4.listen(64)
+            v6 = socket.socket(socket.AF_INET6, socktype)
+            sockets.append(v6)
+            v6.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            v6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            v6.bind(("::1", port))
+            if kind == "tcp":
+                v6.listen(64)
+            return sockets, port
+        except OSError:
+            for sock in sockets:
+                sock.close()
+    raise RuntimeError(f"could not bind {kind} echo sockets on IPv4 and IPv6")
+
+
 class EchoServers:
     def __init__(self):
         self.stop_event = threading.Event()
         self.lock = threading.Lock()
         self.tcp_bytes = 0
         self.udp_bytes = 0
-        self.tcp_listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.tcp_listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.tcp_listener.bind(("127.0.0.1", 0))
-        self.tcp_listener.listen(64)
-        self.tcp_port = self.tcp_listener.getsockname()[1]
-        self.udp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.udp_socket.bind(("127.0.0.1", 0))
-        self.udp_port = self.udp_socket.getsockname()[1]
+        self.tcp_listeners, self.tcp_port = bind_dual_host("tcp")
+        self.udp_sockets, self.udp_port = bind_dual_host("udp")
         self.threads = [
-            threading.Thread(target=self._serve_tcp, name="echo-tcp", daemon=True),
-            threading.Thread(target=self._serve_udp, name="echo-udp", daemon=True),
+            threading.Thread(
+                target=self._serve_tcp, args=(listener,), name="echo-tcp", daemon=True
+            )
+            for listener in self.tcp_listeners
+        ] + [
+            threading.Thread(
+                target=self._serve_udp, args=(sock,), name="echo-udp", daemon=True
+            )
+            for sock in self.udp_sockets
         ]
 
     def start(self):
         for thread in self.threads:
             thread.start()
 
-    def _serve_tcp(self):
-        self.tcp_listener.settimeout(0.2)
+    def _serve_tcp(self, listener):
+        listener.settimeout(0.2)
         while not self.stop_event.is_set():
             try:
-                connection, _ = self.tcp_listener.accept()
+                connection, _ = listener.accept()
             except socket.timeout:
                 continue
             except OSError:
@@ -191,11 +218,11 @@ class EchoServers:
             finally:
                 connection.close()
 
-    def _serve_udp(self):
-        self.udp_socket.settimeout(0.2)
+    def _serve_udp(self, sock):
+        sock.settimeout(0.2)
         while not self.stop_event.is_set():
             try:
-                data, peer = self.udp_socket.recvfrom(65535)
+                data, peer = sock.recvfrom(65535)
             except socket.timeout:
                 continue
             except OSError:
@@ -203,7 +230,7 @@ class EchoServers:
             with self.lock:
                 self.udp_bytes += len(data)
             try:
-                self.udp_socket.sendto(data, peer)
+                sock.sendto(data, peer)
             except OSError:
                 break
 
@@ -213,7 +240,7 @@ class EchoServers:
 
     def stop(self):
         self.stop_event.set()
-        for listener in (self.tcp_listener, self.udp_socket):
+        for listener in self.tcp_listeners + self.udp_sockets:
             try:
                 listener.close()
             except OSError:
