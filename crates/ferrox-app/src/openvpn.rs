@@ -3,7 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -42,14 +42,11 @@ const OPENVPN_SEND_BUFFER: usize = 1536 * 1024;
 const OPENVPN_RECV_BUFFER: usize = 2048 * 1024;
 const UDP_BUFFER: usize = 65_535;
 const UDP_CREDIT: usize = 344 * 1024;
-const UDP_CREDIT_REFERENCE_INITIAL: usize = 64 * 1024;
-const UDP_CREDIT_REFERENCE_MAX: usize = UDP_CREDIT;
+const UDP_CREDIT_REFERENCE_INITIAL: usize = 128 * 1024;
+const UDP_CREDIT_REFERENCE_MAX: usize = UDP_CREDIT_MAX;
 const UDP_CREDIT_REFERENCE_SAMPLE: usize = 2 * 1024 * 1024;
-const UDP_CREDIT_MIN: usize = 64 * 1024;
 const UDP_CREDIT_MAX: usize = 1024 * 1024;
 const UDP_CREDIT_STALL: Duration = Duration::from_secs(1);
-const UDP_CREDIT_REFERENCE_STEP: Duration = Duration::ZERO;
-const UDP_CREDIT_REFERENCE_HOLD: Duration = Duration::from_secs(2);
 const UDP_ACK_BATCH_RATE: u128 = 12_000;
 const UDP_ACK_BATCH_SAMPLE: Duration = Duration::from_millis(50);
 const UDP_ACK_BATCH_WINDOW: Duration = Duration::from_micros(500);
@@ -838,14 +835,11 @@ struct ControlStream {
     acked: Option<FlowAcked>,
     acked_snapshot: Vec<(u16, u64)>,
     acked_seen: HashMap<u16, u64>,
-    retrans_seen: u64,
     flow_credits: HashMap<u16, FlowCredit>,
     flow_seq: HashMap<u16, u32>,
     udp_credit_cap: usize,
     reference_cap: usize,
-    reference_since: Option<Instant>,
     reference_acked: usize,
-    reference_hold_until: Instant,
     credit_hint: Arc<AtomicUsize>,
     control_idle: Option<Arc<AtomicBool>>,
 }
@@ -902,14 +896,11 @@ impl ControlStream {
             acked: None,
             acked_snapshot: Vec::new(),
             acked_seen: HashMap::new(),
-            retrans_seen: 0,
             flow_credits: HashMap::new(),
             flow_seq: HashMap::new(),
             udp_credit_cap: UDP_CREDIT,
             reference_cap: UDP_CREDIT_REFERENCE_INITIAL,
-            reference_since: None,
             reference_acked: 0,
-            reference_hold_until: started,
             credit_hint,
             control_idle: None,
         }
@@ -960,9 +951,6 @@ impl ControlStream {
             return;
         };
         let now = Instant::now();
-        let retrans = acked.retrans.load(Ordering::Relaxed);
-        let loss = retrans > self.retrans_seen;
-        self.retrans_seen = retrans;
         let ferrox = acked.ferrox_credit.load(Ordering::Relaxed);
         let mut snapshot = std::mem::take(&mut self.acked_snapshot);
         snapshot.clear();
@@ -980,31 +968,12 @@ impl ControlStream {
             let seen = self.acked_seen.get(port).copied().unwrap_or(0);
             sum.saturating_add(usize::try_from(total.saturating_sub(seen)).unwrap_or(usize::MAX))
         });
-        if !ferrox && loss && now >= self.reference_hold_until {
-            self.reference_cap = (self.reference_cap / 2).max(UDP_CREDIT_REFERENCE_INITIAL);
-            self.reference_hold_until = now + UDP_CREDIT_REFERENCE_HOLD;
-            self.reference_since = None;
-            self.reference_acked = 0;
-        }
-        let cap = self.credit_cap();
-        if loss {
-            for credit in self.flow_credits.values_mut() {
-                let half = (credit.window / 2).max(UDP_CREDIT_MIN).min(cap);
-                credit.ssthresh = half;
-                credit.window = half;
-                credit.available = credit.available.min(half);
-            }
-        }
-        if !ferrox && acknowledged > 0 && !loss {
-            let since = *self.reference_since.get_or_insert(now);
+        if !ferrox && acknowledged > 0 {
             self.reference_acked = self.reference_acked.saturating_add(acknowledged);
-            if now >= self.reference_hold_until
-                && now.saturating_duration_since(since) >= UDP_CREDIT_REFERENCE_STEP
-                && self.reference_acked >= UDP_CREDIT_REFERENCE_SAMPLE
+            if self.reference_acked >= UDP_CREDIT_REFERENCE_SAMPLE
                 && self.reference_cap < UDP_CREDIT_REFERENCE_MAX
             {
                 self.reference_cap = (self.reference_cap * 2).min(UDP_CREDIT_REFERENCE_MAX);
-                self.reference_since = Some(now);
                 self.reference_acked = 0;
                 let cap = self.reference_cap;
                 for credit in self.flow_credits.values_mut() {
@@ -1173,7 +1142,7 @@ impl ControlStream {
         let limit = if udp { UDP_BATCH } else { usize::MAX };
         let initial = self.initial_window();
         let cap = self.credit_cap();
-        if self.acked.is_some() {
+        if udp && self.acked.is_some() {
             {
                 let mut shared = self
                     .shared
@@ -1731,7 +1700,6 @@ fn run_client(
     let handshaking = Arc::new(AtomicBool::new(true));
     let acked: FlowAcked = Arc::new(wg_stack::FlowAckedCounters {
         totals: Mutex::new(HashMap::new()),
-        retrans: AtomicU64::new(0),
         wake: wake.clone(),
         ferrox_credit: AtomicBool::new(false),
         credit_wait: AtomicBool::new(false),
@@ -2305,7 +2273,7 @@ impl OpenVpnServerConfig {
             ping: Some(10),
             ping_restart: Some(60),
             setenv: if network.starts_with("udp") {
-                vec![("FERROX_UDP_CREDIT".to_owned(), UDP_CREDIT.to_string())]
+                vec![("FERROX_UDP_CREDIT".to_owned(), UDP_CREDIT_MAX.to_string())]
             } else {
                 Vec::new()
             },

@@ -274,7 +274,6 @@ pub(crate) type UdpRoutes = Arc<Mutex<HashMap<u16, Arc<Sender<LanePacket>>>>>;
 
 pub(crate) struct FlowAckedCounters {
     pub totals: Mutex<HashMap<u16, u64>>,
-    pub retrans: AtomicU64,
     pub wake: Option<Arc<crate::masque_h2::Wake>>,
     pub ferrox_credit: AtomicBool,
     pub credit_wait: AtomicBool,
@@ -2446,11 +2445,6 @@ impl ClientStack {
             .retx
             .as_mut()
             .map_or_else(Vec::new, |retx| retx.due(StdInstant::now()));
-        if !due.is_empty()
-            && let Some(acked) = &self.acked
-        {
-            acked.retrans.fetch_add(due.len() as u64, Ordering::Relaxed);
-        }
         for packet in due.into_iter().rev() {
             self.device.tx.push_front(packet);
         }
