@@ -3071,7 +3071,11 @@ mod tests {
         let per_os = workflows.join("benchmark-matrix-os.yml");
         let text = std::fs::read_to_string(&per_os)
             .unwrap_or_else(|e| panic!("reading {}: {e}", per_os.display()));
-        for (name, need) in [("cells", "build"), ("collect", "cells")] {
+        for (name, need) in [
+            ("cells", "build-ferrox"),
+            ("cells", "build-engines"),
+            ("collect", "cells"),
+        ] {
             let body = job(&text, name, &per_os);
             let needs = body
                 .lines()
