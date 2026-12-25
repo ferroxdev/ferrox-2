@@ -45094,7 +45094,7 @@ fn relay_handoff_with(
     let Ok(client_write) = client.try_clone() else {
         return;
     };
-    // A fused v3 codec decodes resumably on a lane; v1/v2 keep the blocking pair-thread copy.
+    // A fused v2 or v3 codec decodes resumably on a lane; v1 keeps the blocking pair-thread copy.
     if target_write.is_codec() || client_write.is_codec() {
         relay_codec(client_read, target_write, target_read, client_write, answer);
         return;
@@ -45484,8 +45484,8 @@ fn relay_codec(
     join(&done);
 }
 
-/// Decode one v3 record and offer its plaintext to `dst` without waiting; the reader keeps a partial
-/// record across a parked step, so the lane resumes the same record rather than a torn one.
+/// Decode one v2 or v3 record and offer its plaintext to `dst` without waiting; the reader keeps a
+/// partial record across a parked step, so the lane resumes the same record rather than a torn one.
 #[cfg(any(unix, windows))]
 struct CodecPump {
     codec: Arc<crate::shadowtls::CodecStream>,
