@@ -43,6 +43,8 @@ vless-raw-down-8|best-splice|0.88||raw|amd
 # ShadowTLS matrix read the ratios below.
 shadowtls-v1-tls-raw-down-8|server-threads|2.80|
 shadowtls-detour-tls-raw-down-8|server-threads|2.38|
+# Raw detour server leg reads 1.01x sing-box; ceiling normalization reads 0.81x on EPYC.
+shadowtls-detour-tls-raw-down-8|server|0.81||ceiling|amd
 shadowtls-sni-tls-raw-down-8|server-threads|2.18|
 shadowtls-sni-tls-raw-down-8|server-threads|2.45||raw|amd
 shadowtls-strict-tls-raw-down-8|server-threads|2.60|
