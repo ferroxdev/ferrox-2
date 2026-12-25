@@ -121,7 +121,10 @@ impl std::fmt::Debug for TuicOut {
     }
 }
 
-type LaneKey = (Option<IpAddr>, Option<Arc<crate::sockopt::SocketOptions>>);
+type LaneKey = (
+    Option<SocketAddr>,
+    Option<Arc<crate::sockopt::SocketOptions>>,
+);
 
 struct LaneLease(Arc<Lane>);
 
@@ -402,88 +405,105 @@ impl TuicOut {
         let options = proxy::dial_options();
         let source = proxy::flow_source().ok()?;
         let key = (source, options.clone());
-        let mut held = self.lanes.lock().ok()?;
-        for pool in held.values_mut() {
-            pool.retain(|lane| {
-                lane.leases.load(Ordering::Acquire) > 0
-                    || !(lane.stop.load(Ordering::Relaxed)
-                        || lane.conn.lock().is_ok_and(|conn| conn.is_closed()))
-            });
-        }
-        held.retain(|_, pool| !pool.is_empty());
-        let live = |lane: &Arc<Lane>| {
-            !lane.stop.load(Ordering::Relaxed)
-                && lane
-                    .conn
-                    .lock()
-                    .is_ok_and(|conn| lane_established(&conn, lane))
-        };
-        while held.values().map(Vec::len).sum::<usize>() >= MAX_TUIC_LANES {
-            let (key, at) = held.iter().find_map(|(key, pool)| {
-                pool.iter()
-                    .position(|lane| lane.leases.load(Ordering::Acquire) == 0)
-                    .map(|at| (key.clone(), at))
-            })?;
-            if let Some(pool) = held.get_mut(&key) {
-                pool.remove(at);
+        loop {
+            let mut held = self.lanes.lock().ok()?;
+            for pool in held.values_mut() {
+                pool.retain(|lane| {
+                    lane.leases.load(Ordering::Acquire) > 0
+                        || !(lane.stop.load(Ordering::Relaxed)
+                            || lane.conn.lock().is_ok_and(|conn| conn.is_closed()))
+                });
             }
-        }
-        let pool = held.entry(key).or_default();
-        let credit = |lane: &Arc<Lane>| {
-            lane.conn.lock().map_or(0, |conn| {
-                if lane_established(&conn, lane) {
-                    conn.peer_streams_left_bidi()
-                } else {
-                    0
+            held.retain(|_, pool| !pool.is_empty());
+            let live = |lane: &Arc<Lane>| {
+                !lane.stop.load(Ordering::Relaxed)
+                    && lane
+                        .conn
+                        .lock()
+                        .is_ok_and(|conn| lane_established(&conn, lane))
+            };
+            while held.values().map(Vec::len).sum::<usize>() >= MAX_TUIC_LANES {
+                let (key, at) = held.iter().find_map(|(key, pool)| {
+                    pool.iter()
+                        .position(|lane| lane.leases.load(Ordering::Acquire) == 0)
+                        .map(|at| (key.clone(), at))
+                })?;
+                if let Some(pool) = held.get_mut(&key) {
+                    pool.remove(at);
                 }
-            })
-        };
-        let pick = match want {
-            #[cfg(test)]
-            LaneWant::Fresh => pool
-                .iter()
-                .find(|lane| lane.leases.load(Ordering::Acquire) == 0 && live(lane))
-                .map(Arc::clone),
-            LaneWant::Shared => pool.iter().find(|lane| live(lane)).map(Arc::clone),
-            LaneWant::Flow => {
-                let best = pool
-                    .iter()
-                    .filter(|lane| !lane.stop.load(Ordering::Relaxed) && credit(lane) > 0)
-                    .min_by_key(|lane| lane.leases.load(Ordering::Acquire));
-                match best {
-                    // Every live lane is busy and the burst has cores to spare, so a new flow opens a connection of its own rather than queueing behind one pump.
-                    Some(lane)
-                        if lane.leases.load(Ordering::Acquire) >= 1
-                            && pool.len() < lanes_for_burst() =>
-                    {
-                        None
+            }
+            let pool = held.entry(key.clone()).or_default();
+            let credit = |lane: &Arc<Lane>| {
+                lane.conn.lock().map_or(0, |conn| {
+                    if lane_established(&conn, lane) {
+                        conn.peer_streams_left_bidi()
+                    } else {
+                        0
                     }
-                    Some(lane) => Some(Arc::clone(lane)),
-                    None => None,
+                })
+            };
+            let pick = match want {
+                #[cfg(test)]
+                LaneWant::Fresh => pool
+                    .iter()
+                    .find(|lane| lane.leases.load(Ordering::Acquire) == 0 && live(lane))
+                    .map(Arc::clone),
+                LaneWant::Shared => pool.iter().find(|lane| live(lane)).map(Arc::clone),
+                LaneWant::Flow => {
+                    let best = pool
+                        .iter()
+                        .filter(|lane| !lane.stop.load(Ordering::Relaxed) && credit(lane) > 0)
+                        .min_by_key(|lane| lane.leases.load(Ordering::Acquire));
+                    match best {
+                        // Every live lane is busy and the burst has cores to spare, so a new flow opens a connection of its own rather than queueing behind one pump.
+                        Some(lane)
+                            if lane.leases.load(Ordering::Acquire) >= 1
+                                && pool.len() < lanes_for_burst() =>
+                        {
+                            None
+                        }
+                        Some(lane) => Some(Arc::clone(lane)),
+                        None => None,
+                    }
                 }
+            };
+            if let Some(lane) = pick {
+                lane.leases.fetch_add(1, Ordering::AcqRel);
+                return Some(LaneLease(lane));
             }
-        };
-        if let Some(lane) = pick {
+            if pool.len() < LANES_PER_KEY {
+                drop(held);
+                let lane = self.connect_lane(source, options.clone())?;
+                let mut held = self.lanes.lock().ok()?;
+                for pool in held.values_mut() {
+                    pool.retain(|lane| {
+                        lane.leases.load(Ordering::Acquire) > 0
+                            || !(lane.stop.load(Ordering::Relaxed)
+                                || lane.conn.lock().is_ok_and(|conn| conn.is_closed()))
+                    });
+                }
+                held.retain(|_, pool| !pool.is_empty());
+                let total = held.values().map(Vec::len).sum::<usize>();
+                let pool = held.entry(key.clone()).or_default();
+                if total < MAX_TUIC_LANES && pool.len() < LANES_PER_KEY {
+                    lane.leases.fetch_add(1, Ordering::AcqRel);
+                    pool.push(Arc::clone(&lane));
+                    return Some(LaneLease(lane));
+                }
+                continue;
+            }
+            let lane = pool
+                .iter()
+                .filter(|lane| live(lane))
+                .min_by_key(|lane| lane.leases.load(Ordering::Acquire))?;
             lane.leases.fetch_add(1, Ordering::AcqRel);
-            return Some(LaneLease(lane));
+            return Some(LaneLease(Arc::clone(lane)));
         }
-        if pool.len() < LANES_PER_KEY {
-            let lane = self.connect_lane(source, options)?;
-            lane.leases.fetch_add(1, Ordering::AcqRel);
-            pool.push(Arc::clone(&lane));
-            return Some(LaneLease(lane));
-        }
-        let lane = pool
-            .iter()
-            .filter(|lane| live(lane))
-            .min_by_key(|lane| lane.leases.load(Ordering::Acquire))?;
-        lane.leases.fetch_add(1, Ordering::AcqRel);
-        Some(LaneLease(Arc::clone(lane)))
     }
 
     fn connect_lane(
         &self,
-        source: Option<IpAddr>,
+        source: Option<SocketAddr>,
         options: Option<Arc<crate::sockopt::SocketOptions>>,
     ) -> Option<Arc<Lane>> {
         let (socket, peer, local) =
@@ -906,26 +926,7 @@ fn export_token(
     uuid: &[u8; 16],
     password: &[u8],
 ) -> Option<[u8; wire::TOKEN_LEN]> {
-    use foreign_types::ForeignTypeRef as _;
-    let mut token = [0u8; wire::TOKEN_LEN];
-    let ssl = <QuicheConnection as AsMut<boring::ssl::SslRef>>::as_mut(conn);
-    let ok = unsafe {
-        boring_sys::SSL_export_keying_material(
-            ssl.as_ptr(),
-            token.as_mut_ptr(),
-            token.len(),
-            uuid.as_ptr().cast(),
-            uuid.len(),
-            if password.is_empty() {
-                std::ptr::null()
-            } else {
-                password.as_ptr()
-            },
-            password.len(),
-            i32::from(!password.is_empty()),
-        )
-    };
-    (ok == 1).then_some(token)
+    quic::export_token(conn, uuid, password)
 }
 
 #[allow(clippy::too_many_arguments)]

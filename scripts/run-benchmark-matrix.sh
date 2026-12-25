@@ -306,6 +306,32 @@ selftest_gaps() {
     || { echo "selftest: Snell lost its sing-box reference" >&2; failed=1; }
   [[ "$(matrix_reference_engine tuic-raw-down-8)" == sing-box ]] \
     || { echo "selftest: TUIC lost its sing-box reference" >&2; failed=1; }
+  [[ "$(matrix_reference_engine juicity-raw-down-8)" == juicity ]] \
+    || { echo "selftest: Juicity lost its reference" >&2; failed=1; }
+  matrix_server_serves juicity juicity-raw-down-8 \
+    || { echo "selftest: the Juicity reference cannot serve Juicity" >&2; failed=1; }
+  matrix_engine_skip_reason juicity juicity-raw-down-8 server >/dev/null \
+    && { echo "selftest: the Juicity reference server is skipped" >&2; failed=1; }
+  matrix_server_serves sing-box juicity-raw-down-8 \
+    && { echo "selftest: sing-box was taken for a Juicity server" >&2; failed=1; }
+  [[ "$(matrix_engine_skip_reason sing-box juicity-raw-down-8 client)" == *"no Juicity client"* ]] \
+    || { echo "selftest: the sing-box Juicity client skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason juicity juicity-raw-down-8 client >/dev/null \
+    && { echo "selftest: the Juicity reference client is skipped" >&2; failed=1; }
+  [[ "$(matrix_engine_skip_reason juicity vless-raw-down-8 client)" == *"only the Juicity cells"* ]] \
+    || { echo "selftest: the Juicity engine ran outside its cells" >&2; failed=1; }
+  matrix_engine_skip_reason zeronet juicity-raw-down-8 client >/dev/null \
+    && { echo "selftest: the ZeroNet Juicity client is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason v2raya juicity-raw-down-8 client >/dev/null \
+    && { echo "selftest: the v2rayA Juicity client is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason v2raya juicity-raw-udp-8 client \
+    | grep -q "no UDP lane" \
+    || { echo "selftest: the v2rayA Juicity UDP skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason v2raya juicity-raw-down-8 server \
+    | grep -q "cannot serve Juicity" \
+    || { echo "selftest: the v2rayA Juicity server skip lost its reason" >&2; failed=1; }
+  [[ "$(matrix_engine_skip_reason v2raya vless-raw-down-8 client)" == *"only the Juicity cells"* ]] \
+    || { echo "selftest: v2rayA ran outside its cells" >&2; failed=1; }
   [[ "$(matrix_reference_engine ssh-raw-down-8)" == sing-box ]] \
     || { echo "selftest: SSH lost its sing-box reference" >&2; failed=1; }
   [[ "$(matrix_reference_engine sstp-tls-raw-down-8)" == sing-box ]] \
@@ -893,7 +919,7 @@ resolve_engine_list() {
     if [[ "$tier" == "smoke" ]]; then
       engines_list="ferrox,ferrox-splice,xray-core,xray-core-rust,sing-box"
     else
-      engines_list="ferrox,ferrox-splice,xray-core,aether,xray-core-rust,sing-box,xray-rust,mihomo,concord,openvpn,openvpn3"
+      engines_list="ferrox,ferrox-splice,xray-core,aether,xray-core-rust,sing-box,xray-rust,mihomo,concord,openvpn,openvpn3,juicity,v2raya"
     fi
   fi
   if ((all_clients)); then
@@ -934,7 +960,7 @@ plan_client_usable() {
 plan_server_usable() {
   local label="$1" id="$2"
   case "$label" in
-    ferrox | xray-core | sing-box | openvpn) ;;
+    ferrox | xray-core | sing-box | openvpn | juicity) ;;
     *) return 1 ;;
   esac
   matrix_server_serves "$label" "$id" || return 1
@@ -963,7 +989,7 @@ plan_needed_engines() {
   fi
   for id in ${ids[@]+"${ids[@]}"}; do
     serving=""
-    for label in ferrox xray-core sing-box openvpn; do
+    for label in ferrox xray-core sing-box openvpn juicity; do
       plan_label_in "$label" $plan_labels || continue
       plan_server_usable "$label" "$id" && serving="${serving:+$serving }$label"
     done
@@ -1082,7 +1108,7 @@ done
   echo "engines skipped: ${skipped[*]:-<none>}" >&2
 } || true
 ordered=()
-for want in xray-core ferrox ferrox-splice aether xray-core-rust zeronet xray-rs rxray ours aerion sing-box xray-rust clash-rs mihomo concord corduit shar-core slipstream-rust slipstream-anonvector openvpn openvpn3; do
+for want in xray-core ferrox ferrox-splice aether xray-core-rust zeronet xray-rs rxray ours aerion sing-box xray-rust clash-rs mihomo concord corduit shar-core slipstream-rust slipstream-anonvector openvpn openvpn3 juicity v2raya; do
   for have in ${built[@]+"${built[@]}"}; do
     [[ "${have%%=*}" == "$want" ]] && ordered+=("$have")
   done
@@ -1151,7 +1177,7 @@ manifest() {
       label="${have%%=*}"
       echo "engine $label: ${have#*=} sha256=$(python3 -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "${have#*=}") mib=$(python3 -c 'import os,sys;print(f"{os.path.getsize(sys.argv[1]) / 1048576:.1f}")' "${have#*=}")"
     done
-    for pin in xray-core xray-core-rust sing-box xray-rust mihomo concord aether clash-rs corduit zeronet xray-rs rxray ours aerion shar-core slipstream-rust slipstream-anonvector; do
+    for pin in xray-core xray-core-rust sing-box xray-rust mihomo concord aether clash-rs corduit zeronet v2raya xray-rs rxray ours aerion shar-core slipstream-rust slipstream-anonvector; do
       echo "pin $pin: $(pin_of "$pin")"
     done
   } >"$out/manifest.txt"
@@ -1443,7 +1469,7 @@ matrix_stop_udp_port=""
 matrix_stop_server() {
   [[ -n "$server_pid" ]] || return 0
   local image owners owner pwsh list
-  local -a images=(ferrox-app ferrox xray-core xray-core-rust sing-box aether mihomo sshd)
+  local -a images=(ferrox-app ferrox xray-core xray-core-rust sing-box aether mihomo juicity-server-bin juicity-client-bin v2raya-bin sshd)
   matrix_graceful_stop "$server_pid"
   case "$(uname -s)" in
     MINGW* | MSYS* | CYGWIN*) ;;
@@ -1500,7 +1526,7 @@ trap 'matrix_stop_server; exit 124' INT TERM
 
 servers=()
 serve_ssh=0
-for want in ferrox xray-core sing-box openvpn; do
+for want in ferrox xray-core sing-box openvpn juicity; do
   if engine_path "$want" >/dev/null; then servers+=("$want"); fi
 done
 ((${#servers[@]})) || fail "no server engine: the grid needs ferrox or xray-core"

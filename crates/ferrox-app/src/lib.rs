@@ -49,6 +49,7 @@ mod hysteria;
 mod hysteria_realm;
 mod hysteria_v1;
 mod json;
+mod juicity;
 mod limit;
 mod lint;
 mod masque;

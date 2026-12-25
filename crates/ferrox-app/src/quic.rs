@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The buffers quiche keeps: `Bytes` is what `stream_send_zc` appends without copying, a clone is a refcount bump, and a datagram can be a `Bytes` slice of the caller's buffer rather than a fresh `Vec`.
@@ -109,7 +109,7 @@ impl QuicServer {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct PoolKey {
     server: QuicServer,
-    source: Option<IpAddr>,
+    source: Option<SocketAddr>,
     options: Option<Arc<crate::sockopt::SocketOptions>>,
 }
 
@@ -224,7 +224,11 @@ impl PooledStream {
             stop: Arc::new(AtomicBool::new(false)),
             stalled: Arc::new(AtomicBool::new(false)),
             blocking_send: false,
+            flush_on_read: true,
+            drained_wait: false,
+            read_unflushed: 0,
             window_poll: crate::budgets::RELAY_POLL,
+            waiter: None,
             owner: None,
         }
     }
@@ -336,6 +340,9 @@ pub(crate) fn hysteria_client_cid(
 }
 
 pub(crate) const MAX_DATAGRAM: usize = 1350;
+
+/// The widest UDP payload a lane may put on the wire: Juicity advertises the quic-go ceiling of 1452 bytes, so its packets and the batch slots that hold them are sized for it while the shared default stays at 1350.
+pub(crate) const WIRE_DATAGRAM: usize = 1452;
 
 /// A datagram larger than the reader's room: `EMSGSIZE` is `InvalidData` on unix but `Uncategorized` (`WSAEMSGSIZE`) on Windows.
 pub(crate) fn oversized_datagram(error: &std::io::Error) -> bool {
@@ -965,6 +972,34 @@ pub(crate) fn quiche_config(roots: &[Vec<u8>], cc: Option<&str>) -> Option<quich
     quiche_config_alpn(roots, cc, &[ALPN])
 }
 
+/// The RFC 5705 exporter a TUIC or Juicity handshake turns into its authentication token.
+pub(crate) fn export_token(
+    conn: &mut QuicheConnection,
+    label: &[u8],
+    context: &[u8],
+) -> Option<[u8; 32]> {
+    use foreign_types::ForeignTypeRef as _;
+    let mut token = [0u8; 32];
+    let ssl = <QuicheConnection as AsMut<boring::ssl::SslRef>>::as_mut(conn);
+    let ok = unsafe {
+        boring_sys::SSL_export_keying_material(
+            ssl.as_ptr(),
+            token.as_mut_ptr(),
+            token.len(),
+            label.as_ptr().cast(),
+            label.len(),
+            if context.is_empty() {
+                std::ptr::null()
+            } else {
+                context.as_ptr()
+            },
+            context.len(),
+            i32::from(!context.is_empty()),
+        )
+    };
+    (ok == 1).then_some(token)
+}
+
 /// A dial that accepts the presented chain, as `allowInsecure` names: no anchor is read, so no staged bundle is needed.
 pub(crate) fn quiche_config_insecure(cc: Option<&str>) -> Option<quiche::Config> {
     quiche_config_insecure_alpn(cc, &[ALPN])
@@ -1132,10 +1167,10 @@ fn debug_staged(staged: Option<Instant>) {
 #[cfg(target_os = "linux")]
 const SEND_SLOTS: usize = 64;
 
-/// The most full packets one GSO datagram may carry: 48 × 1350 stays under the 65507-byte UDP ceiling, so a
+/// The most full packets one GSO datagram may carry: 45 × 1452 stays under the 65507-byte UDP ceiling, so a
 /// sixty-four packet sweep leaves as two GSO datagrams instead of one that the kernel refuses whole.
 #[cfg(target_os = "linux")]
-const GSO_SEGMENTS: usize = 48;
+const GSO_SEGMENTS: usize = 45;
 
 /// One paced egress sweep's allowance, in the millisecond grain of non-Linux timers.
 #[cfg(not(target_os = "linux"))]
@@ -1159,7 +1194,7 @@ pub(crate) fn flush_paced(conn: &mut QuicheConnection, sock: &Datagram) -> Optio
     if sock.held.holding.load(Ordering::Relaxed) {
         return None;
     }
-    let mut room = Unfilled::<MAX_DATAGRAM>::new();
+    let mut room = Unfilled::<WIRE_DATAGRAM>::new();
     let out = room.as_mut();
     let deadline = Instant::now() + PACING_SLACK;
     let mut sent = 0usize;
@@ -1196,7 +1231,7 @@ pub(crate) fn flush_egress(conn: &mut QuicheConnection, sock: &Datagram) {
         flush_burst(conn, sock);
         return;
     }
-    let mut room = Unfilled::<MAX_DATAGRAM>::new();
+    let mut room = Unfilled::<WIRE_DATAGRAM>::new();
     let out = room.as_mut();
     while let Ok((written, info)) = conn.send(out) {
         if !sock.send_or_hold(&out[..written], info.to) {
@@ -1208,8 +1243,8 @@ pub(crate) fn flush_egress(conn: &mut QuicheConnection, sock: &Datagram) {
 /// Every datagram quiche has ready, in batches of `SEND_SLOTS`. Each packet is written straight into its own slot and addressed by the peer quiche named for it, and only the slots a sweep fills pay a header, so the batch costs neither a copy nor any wiring the per-packet loop did not already make.
 #[cfg(target_os = "linux")]
 fn flush_burst(conn: &mut QuicheConnection, sock: &Datagram) {
-    let mut slots: [Unfilled<MAX_DATAGRAM>; SEND_SLOTS] =
-        std::array::from_fn(|_| Unfilled::<MAX_DATAGRAM>::new());
+    let mut slots: [Unfilled<WIRE_DATAGRAM>; SEND_SLOTS] =
+        std::array::from_fn(|_| Unfilled::<WIRE_DATAGRAM>::new());
     let mut lens = [0usize; SEND_SLOTS];
     let mut tos: [Option<SocketAddr>; SEND_SLOTS] = [None; SEND_SLOTS];
     // The sweep is over when quiche has nothing more to hand, so a frame wider than the slots leaves in batch after batch, exactly as the per-packet loop drained it.
@@ -1236,14 +1271,14 @@ fn flush_burst(conn: &mut QuicheConnection, sock: &Datagram) {
     }
 }
 
-/// One GSO datagram carries up to `GSO_SEGMENTS` packets: the kernel cuts it at `MAX_DATAGRAM` before the wire, so
+/// One GSO datagram carries up to `GSO_SEGMENTS` packets: the kernel cuts it at the segment size before the wire, so
 /// a burst that was one `sendmmsg` with sixty-four headers becomes one `sendmsg` with one header and one control
-/// message. Every packet in the run goes to the same peer and every one but the last is a full `MAX_DATAGRAM`
-/// segment. A batch that cannot be one GSO datagram keeps the `sendmmsg` path.
+/// message. Every packet in the run goes to the same peer and every one but the last is a full segment. A batch
+/// that cannot be one GSO datagram keeps the `sendmmsg` path.
 #[cfg(target_os = "linux")]
 fn send_batch(
     sock: &Datagram,
-    slots: &[Unfilled<MAX_DATAGRAM>; SEND_SLOTS],
+    slots: &[Unfilled<WIRE_DATAGRAM>; SEND_SLOTS],
     want: usize,
     lens: &[usize],
     tos: &[Option<SocketAddr>],
@@ -1273,21 +1308,21 @@ fn send_batch(
     true
 }
 
-/// Whether the slots below `want` are one GSO datagram: every packet but the last is a full `MAX_DATAGRAM` segment,
-/// and every packet goes to the same peer.
+/// Whether the slots below `want` are one GSO datagram: every packet but the last is a full segment of the first
+/// packet's size, and every packet goes to the same peer.
 #[cfg(target_os = "linux")]
 fn can_gso(lens: &[usize], tos: &[Option<SocketAddr>]) -> bool {
     let Some(to) = tos.first().copied().flatten() else {
         return false;
     };
+    let Some(&size) = lens.first() else {
+        return false;
+    };
     lens.len() >= 2
+        && size > 0
         && tos.iter().all(|peer| *peer == Some(to))
-        && lens[..lens.len() - 1]
-            .iter()
-            .all(|len| *len == MAX_DATAGRAM)
-        && lens
-            .last()
-            .is_some_and(|len| *len > 0 && *len <= MAX_DATAGRAM)
+        && lens[..lens.len() - 1].iter().all(|len| *len == size)
+        && lens.last().is_some_and(|len| *len > 0 && *len <= size)
 }
 
 /// The result of trying the one-datagram path: `Unsupported` is the kernel refusing the control message, which
@@ -1305,7 +1340,7 @@ enum Gso {
 #[cfg(target_os = "linux")]
 fn send_gso(
     sock: &Datagram,
-    slots: &[Unfilled<MAX_DATAGRAM>; SEND_SLOTS],
+    slots: &[Unfilled<WIRE_DATAGRAM>; SEND_SLOTS],
     lens: &[usize],
     start: usize,
     want: usize,
@@ -1339,7 +1374,7 @@ fn send_gso(
             cmsg_level: libc::SOL_UDP,
             cmsg_type: libc::UDP_SEGMENT,
         },
-        size: MAX_DATAGRAM as u16,
+        size: lens[start] as u16,
     };
     let message = libc::msghdr {
         msg_name: (&raw mut storage).cast(),
@@ -1380,7 +1415,7 @@ fn send_gso(
 #[cfg(target_os = "linux")]
 fn send_mmsg(
     sock: &Datagram,
-    slots: &[Unfilled<MAX_DATAGRAM>; SEND_SLOTS],
+    slots: &[Unfilled<WIRE_DATAGRAM>; SEND_SLOTS],
     want: usize,
     start: usize,
     lens: &[usize],
@@ -1460,9 +1495,9 @@ pub(crate) const RECV_SLOTS: usize = 16;
 const GRO_SEGMENTS: usize = 64;
 
 /// The largest coalesced datagram a GSO peer can hand back: a full `GRO_SEGMENTS` burst of
-/// `MAX_DATAGRAM` packets.
+/// `WIRE_DATAGRAM` packets.
 #[cfg(target_os = "linux")]
-const GRO_ROOM: usize = MAX_DATAGRAM * GRO_SEGMENTS;
+const GRO_ROOM: usize = WIRE_DATAGRAM * GRO_SEGMENTS;
 
 /// Room for one `UDP_GRO` control message, which is a header and a segment size.
 #[cfg(target_os = "linux")]
@@ -2936,7 +2971,7 @@ pub(crate) struct Datagram {
     options: Option<Arc<crate::sockopt::SocketOptions>>,
     /// The source the flow named, not the one the kernel picked: a route move must
     /// not replace an explicit bind with a default source.
-    fixed_source: Option<IpAddr>,
+    fixed_source: Option<SocketAddr>,
     /// A hopped client dial: the server port moves on a schedule and the socket
     /// with it, so a UDP flow keeps ending and a new one starting to a filter.
     /// Shared behind an `Arc` so a writer clone and a reader clone move together.
@@ -3113,7 +3148,7 @@ const RELAY_HEADER: usize = 22;
 const SALAMANDER_SALT: usize = ferrox_core::hysteria_v1::XPLUS_SALT;
 
 /// The widest frame a masked lane reads: the largest datagram plus the salt in front of it. A receive room this wide unmasks where the wire bytes landed; a narrower one reads into a scratch a salt wider and copies the plaintext back.
-pub(crate) const RECV_ROOM: usize = MAX_DATAGRAM + SALAMANDER_SALT;
+pub(crate) const RECV_ROOM: usize = WIRE_DATAGRAM + SALAMANDER_SALT;
 
 /// Read one datagram and unmask it where it landed when the caller's room holds the salt too, so no second buffer carries the plaintext.
 fn masked_read(
@@ -3180,8 +3215,10 @@ pub(crate) struct Hopper {
     interval_ms: (u64, u64),
     bind: &'static str,
     /// The dial's resolved source and socket options, re-applied on every rotation rebind so a moved flow egresses where the outbound says.
-    source: Option<IpAddr>,
-    sockopts: Option<Arc<crate::sockopt::SocketOptions>>,
+    settings: Mutex<(
+        Option<SocketAddr>,
+        Option<Arc<crate::sockopt::SocketOptions>>,
+    )>,
     /// The socket the dial opened with, kept so a poisoned schedule lock — unreachable
     /// while the guarded sections panic-free — can still carry a fixed flow.
     anchor: Arc<UdpSocket>,
@@ -3207,7 +3244,10 @@ impl Hopper {
         interval_ms: (u64, u64),
         bind: &'static str,
         first: &UdpSocket,
-        settings: (Option<IpAddr>, Option<Arc<crate::sockopt::SocketOptions>>),
+        settings: (
+            Option<SocketAddr>,
+            Option<Arc<crate::sockopt::SocketOptions>>,
+        ),
     ) -> std::io::Result<Self> {
         ports.sort_unstable();
         ports.dedup();
@@ -3227,8 +3267,7 @@ impl Hopper {
             remote: true,
             interval_ms,
             bind,
-            source,
-            sockopts,
+            settings: Mutex::new((source, sockopts)),
             timeout: Mutex::new(None),
             anchor,
             state: Mutex::new(HopState {
@@ -3248,7 +3287,10 @@ impl Hopper {
         server: SocketAddr,
         spec: &ferrox_core::kcp::HopSpec,
         first: &UdpSocket,
-        settings: (Option<IpAddr>, Option<Arc<crate::sockopt::SocketOptions>>),
+        settings: (
+            Option<SocketAddr>,
+            Option<Arc<crate::sockopt::SocketOptions>>,
+        ),
     ) -> std::io::Result<Self> {
         let mut ports = spec.remote_ports.clone();
         if ports.is_empty() {
@@ -3294,8 +3336,7 @@ impl Hopper {
             } else {
                 "0.0.0.0:0"
             },
-            source,
-            sockopts,
+            settings: Mutex::new((source, sockopts)),
             timeout: Mutex::new(None),
             anchor,
             state: Mutex::new(HopState {
@@ -3310,7 +3351,10 @@ impl Hopper {
 
     /// Bind a rotated socket egressing per the dial's captured source and options; a dialer-proxy option or a source of the other family refuses (no plain fallback may widen the egress).
     fn bind_hopped(
-        settings: (Option<IpAddr>, Option<Arc<crate::sockopt::SocketOptions>>),
+        settings: (
+            Option<SocketAddr>,
+            Option<Arc<crate::sockopt::SocketOptions>>,
+        ),
         dest: SocketAddr,
     ) -> Option<UdpSocket> {
         use socket2::{Domain, Protocol, SockAddr, Socket, Type};
@@ -3321,7 +3365,7 @@ impl Hopper {
         {
             return None;
         }
-        if source.is_some_and(|ip| ip.is_ipv6() != dest.is_ipv6()) {
+        if source.is_some_and(|source| source.is_ipv6() != dest.is_ipv6()) {
             return None;
         }
         let domain = if dest.is_ipv6() {
@@ -3336,19 +3380,31 @@ impl Hopper {
             options.apply_to_datagram(&socket, dest).ok()?;
             crate::sockopt::apply_underlay(Some(options.as_ref()), &socket, dest, false).ok()?;
         }
-        let bind = match source {
-            Some(ip) => SocketAddr::new(ip, 0),
-            None => SocketAddr::new(
+        let mut bind = source.unwrap_or_else(|| {
+            SocketAddr::new(
                 if dest.is_ipv6() {
                     IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
                 } else {
                     IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
                 },
                 0,
-            ),
-        };
+            )
+        });
+        bind.set_port(0);
         socket.bind(&SockAddr::from(bind)).ok()?;
         Some(UdpSocket::from(socket))
+    }
+
+    fn set_source(&self, source: Option<SocketAddr>) {
+        if let Ok(mut settings) = self.settings.lock() {
+            settings.0 = source;
+        }
+    }
+
+    fn set_options(&self, options: Option<Arc<crate::sockopt::SocketOptions>>) {
+        if let Ok(mut settings) = self.settings.lock() {
+            settings.1 = options;
+        }
     }
 
     /// Stamp the dial's current read timeout onto a freshly bound socket, so a
@@ -3400,17 +3456,19 @@ impl Hopper {
                     .current
                     .local_addr()
                     .is_ok_and(|local| local.is_ipv6() != ip.is_ipv6());
-            let settings_captured = self.source.is_some() || self.sockopts.is_some();
+            let (source, sockopts) = self
+                .settings
+                .lock()
+                .map_or((None, None), |settings| (settings.0, settings.1.clone()));
+            let settings_captured = source.is_some() || sockopts.is_some();
             let rebound = if rebind {
-                Self::bind_hopped(
-                    (self.source, self.sockopts.clone()),
-                    SocketAddr::new(ip, port),
+                Self::bind_hopped((source, sockopts.clone()), SocketAddr::new(ip, port)).or_else(
+                    || {
+                        (!settings_captured)
+                            .then(|| bind_datagram_plain(bind).ok())
+                            .flatten()
+                    },
                 )
-                .or_else(|| {
-                    (!settings_captured)
-                        .then(|| bind_datagram_plain(bind).ok())
-                        .flatten()
-                })
             } else {
                 None
             };
@@ -4145,12 +4203,18 @@ impl Datagram {
         mut self,
         options: Option<Arc<crate::sockopt::SocketOptions>>,
     ) -> Self {
+        if let Some(hop) = &self.hop {
+            hop.set_options(options.clone());
+        }
         self.options = options;
         self
     }
 
     /// Keep the flow's explicit source so a route move cannot replace it with a kernel default.
-    pub(crate) fn with_source(mut self, source: Option<IpAddr>) -> Self {
+    pub(crate) fn with_source(mut self, source: Option<SocketAddr>) -> Self {
+        if let Some(hop) = &self.hop {
+            hop.set_source(source);
+        }
         self.fixed_source = source;
         self
     }
@@ -4799,9 +4863,14 @@ pub(crate) fn udp_to_server_with_source(
     address: &str,
     port: u16,
     options: Option<&crate::sockopt::SocketOptions>,
-    source: Option<IpAddr>,
+    source: Option<SocketAddr>,
 ) -> Option<(UdpSocket, SocketAddr, SocketAddr)> {
-    let peer = crate::proxy::resolve_outbound_with_options_source(options, address, port, source)?;
+    let peer = crate::proxy::resolve_outbound_with_options_source(
+        options,
+        address,
+        port,
+        source.map(|source| source.ip()),
+    )?;
     let (sock, local) = datagram_to_with_source(peer, options, source)?;
     Some((sock, peer, local))
 }
@@ -4816,7 +4885,7 @@ pub(crate) fn datagram_to(peer: SocketAddr) -> Option<(UdpSocket, SocketAddr)> {
 fn datagram_to_with_source(
     peer: SocketAddr,
     options: Option<&crate::sockopt::SocketOptions>,
-    source: Option<IpAddr>,
+    source: Option<SocketAddr>,
 ) -> Option<(UdpSocket, SocketAddr)> {
     let bind = if peer.is_ipv6() {
         "[::]:0"
@@ -4825,7 +4894,10 @@ fn datagram_to_with_source(
     };
     let explicit = source.is_some();
     let at = match source {
-        Some(ip) if ip.is_ipv4() == peer.is_ipv4() => SocketAddr::new(ip, 0),
+        Some(mut source) if source.is_ipv4() == peer.is_ipv4() => {
+            source.set_port(0);
+            source
+        }
         Some(_) => return None,
         None => match probe_source(peer, options)? {
             SocketAddr::V4(addr) => SocketAddr::new(IpAddr::V4(*addr.ip()), 0),
@@ -5922,6 +5994,137 @@ fn build_pooled_peers_within(
     None
 }
 
+/// A blocked stream reader's wake: the connection driver bumps the sequence once the connection has bytes for that stream, so the reader does not wait a poll grain.
+pub(crate) struct StreamRegistry {
+    waiters: Mutex<HashMap<u64, std::sync::Weak<StreamWake>>>,
+}
+
+impl StreamRegistry {
+    /// An empty reader wake table for one connection.
+    pub(crate) fn new() -> Self {
+        Self {
+            waiters: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Register a blocked read on `id`.
+    pub(crate) fn waiter(self: &Arc<Self>, id: u64) -> Arc<StreamWaiter> {
+        let wake = Arc::new(StreamWake {
+            seq: Mutex::new(0),
+            wake: Condvar::new(),
+        });
+        if let Ok(mut waiters) = self.waiters.lock() {
+            waiters.insert(id, Arc::downgrade(&wake));
+        }
+        Arc::new(StreamWaiter {
+            id,
+            registry: Arc::clone(self),
+            wake,
+        })
+    }
+
+    /// Wake readers whose streams the connection just made readable.
+    pub(crate) fn wake_ready(&self, conn: &mut QuicheConnection) {
+        let Ok(waiters) = self.waiters.lock() else {
+            return;
+        };
+        if waiters.is_empty() {
+            return;
+        }
+        if conn.is_closed() || conn.is_draining() {
+            for weak in waiters.values() {
+                if let Some(wake) = weak.upgrade() {
+                    wake.notify();
+                }
+            }
+            return;
+        }
+        for id in conn.readable() {
+            if let Some(wake) = waiters.get(&id).and_then(std::sync::Weak::upgrade) {
+                wake.notify();
+            }
+        }
+    }
+}
+
+struct StreamWake {
+    seq: Mutex<u64>,
+    wake: Condvar,
+}
+
+impl StreamWake {
+    fn seq(&self) -> u64 {
+        *self
+            .seq
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn notify(&self) {
+        let mut seq = self
+            .seq
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *seq = seq.wrapping_add(1);
+        self.wake.notify_all();
+    }
+
+    fn wait(&self, seen: u64, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut seq = self
+            .seq
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if *seq != seen {
+                return;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            match self.wake.wait_timeout(seq, left) {
+                Ok((guard, _)) => seq = guard,
+                Err(poison) => {
+                    let _ = poison.into_inner();
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// One stream's wake handle.
+pub(crate) struct StreamWaiter {
+    id: u64,
+    registry: Arc<StreamRegistry>,
+    wake: Arc<StreamWake>,
+}
+
+impl StreamWaiter {
+    fn seq(&self) -> u64 {
+        self.wake.seq()
+    }
+
+    fn wait(&self, seen: u64, timeout: Duration) {
+        self.wake.wait(seen, timeout);
+    }
+}
+
+impl Drop for StreamWaiter {
+    fn drop(&mut self) {
+        if let Ok(mut waiters) = self.registry.waiters.lock() {
+            let remove = waiters.get(&self.id).is_some_and(|weak| {
+                weak.upgrade()
+                    .is_some_and(|wake| Arc::ptr_eq(&wake, &self.wake))
+            });
+            if remove {
+                waiters.remove(&self.id);
+            }
+        }
+    }
+}
+
 /// One VLESS session on a serving connection: stream bytes through the shared connection lock.
 #[derive(Clone)]
 pub(crate) struct QuicStream {
@@ -5944,14 +6147,25 @@ pub(crate) struct QuicStream {
     stalled: Arc<AtomicBool>,
     /// A client-side relay lane takes the connection lock instead of spinning off it: the driver's hold is one batch, and a lock answer is not a window.
     blocking_send: bool,
+    /// Whether a short read flushes egress for the window update; a carrier whose driver coalesces ACKs handles it there instead.
+    flush_on_read: bool,
+    /// Whether an empty relay read waits for the connection driver's drained wake instead of socket readability.
+    drained_wait: bool,
+    /// Relayed bytes consumed since the last window-update flush.
+    read_unflushed: usize,
     /// How long a flow-control-blocked write waits before asking quiche again.
     window_poll: Duration,
+    /// The connection's reader wake, when its driver announces readable streams.
+    waiter: Option<Arc<StreamWaiter>>,
     /// The serving connection's identity, absent on a client-side handle whose sessions no listener owns.
     owner: Option<Arc<ConnectionToken>>,
 }
 
 /// How long one stream read polls quiche before idling: FIN and close land inside the next quantum.
 const STREAM_QUANTUM: Duration = Duration::from_millis(100);
+
+/// Consumed relayed bytes between window-update flushes: a quarter of the initial stream window keeps the peer's credit open without an egress sweep after every full read.
+const WINDOW_UPDATE_BYTES: usize = MAX_STREAM_DATA as usize / 4;
 
 /// What a flow-control-blocked writer waits before it asks quiche again: the window reopens on an ack that lands in microseconds, and a quantum of 5 ms caps a stream at window/quantum.
 const SEND_POLL: Duration = Duration::from_micros(250);
@@ -5979,6 +6193,11 @@ impl Read for QuicStream {
         };
         let deadline = Instant::now() + quantum;
         loop {
+            let seen = if relayed {
+                None
+            } else {
+                self.waiter.as_deref().map(StreamWaiter::seq)
+            };
             match self.conn.lock() {
                 Ok(mut conn) => {
                     let (n, fin) = match conn.stream_recv(self.id, buf) {
@@ -5999,9 +6218,12 @@ impl Read for QuicStream {
                     if n > 0 {
                         self.peer_fin.store(fin, Ordering::Relaxed);
                         self.activity.touch();
-                        // A short read is the window's tail: flush it now, because the idle driver will not carry the MAX_STREAM_DATA that lets the peer continue.
-                        if !relayed || n < buf.len() {
-                            flush_egress(&mut conn, &self.sock);
+                        if self.flush_on_read {
+                            self.read_unflushed += n;
+                            if !relayed || fin || self.read_unflushed >= WINDOW_UPDATE_BYTES {
+                                self.read_unflushed = 0;
+                                flush_egress(&mut conn, &self.sock);
+                            }
                         }
                         self.meter.read(n);
                         return Ok(n);
@@ -6028,7 +6250,11 @@ impl Read for QuicStream {
                 return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
             }
             let left = deadline.saturating_duration_since(Instant::now());
-            std::thread::sleep(STREAM_POLL.min(left));
+            let wait = STREAM_POLL.min(left);
+            match (&self.waiter, seen) {
+                (Some(waiter), Some(seen)) => waiter.wait(seen, wait),
+                _ => std::thread::sleep(wait),
+            }
         }
     }
 }
@@ -6158,7 +6384,11 @@ impl QuicStream {
     /// filled the stream, and a wake meant for another stream costs one `stream_recv` that says done.
     fn note_datagram_wait(&self) {
         if let Some(sock) = self.sock.waits_here() {
-            crate::proxy::note_wait_fd(crate::proxy::wait_key(sock));
+            if self.drained_wait {
+                crate::proxy::note_drained_wait(crate::proxy::wait_key(sock));
+            } else {
+                crate::proxy::note_wait_fd(crate::proxy::wait_key(sock));
+            }
         }
     }
 
@@ -6182,7 +6412,11 @@ impl QuicStream {
             stop: Arc::new(AtomicBool::new(false)),
             stalled: Arc::new(AtomicBool::new(false)),
             blocking_send: false,
+            flush_on_read: true,
+            drained_wait: false,
+            read_unflushed: 0,
             window_poll: crate::budgets::RELAY_POLL,
+            waiter: None,
             owner: None,
         }
     }
@@ -6199,6 +6433,24 @@ impl QuicStream {
     pub(crate) fn with_blocking_send(mut self) -> Self {
         self.blocking_send = true;
         self
+    }
+
+    /// Let the connection driver flush read-side updates with the ACKs it coalesces.
+    pub(crate) fn with_deferred_read_flush(mut self) -> Self {
+        self.flush_on_read = false;
+        self
+    }
+
+    /// Wake this stream's blocking reads when the connection driver sees it readable.
+    pub(crate) fn with_registry(mut self, registry: &Arc<StreamRegistry>) -> Self {
+        self.waiter = Some(registry.waiter(self.id));
+        self
+    }
+
+    /// A relayed read parks on the driver's drained wait instead of a per-stream condvar.
+    pub(crate) fn detach_waiter(&mut self) {
+        self.waiter = None;
+        self.drained_wait = true;
     }
 
     /// A lone client lane has no other lane to yield to, so it waits the send quantum; a pooled
@@ -6840,16 +7092,26 @@ fn route_batch(
             end += 1;
         }
         if let Ok(mut conn) = state.conn.lock() {
+            const ACK_BATCH: usize = 16;
+            let mut acked = 0usize;
             for index in at..end {
                 let Some((bytes, from)) = batch.at(index) else {
                     continue;
                 };
                 let info = quiche::RecvInfo { from, to: local };
                 let _ = conn.recv(bytes, info);
+                acked += 1;
+                // Flush every `ACK_BATCH` packets so a coalesced burst does not hold the peer's ACK clock.
+                if acked == ACK_BATCH {
+                    learn_ids(&mut routes.conns, &state, &conn);
+                    flush_egress(&mut conn, sock);
+                    acked = 0;
+                }
             }
-            // The peer cannot use an id before this run's flush carries it, so the run learns once after every packet.
-            learn_ids(&mut routes.conns, &state, &conn);
-            flush_egress(&mut conn, sock);
+            if acked > 0 {
+                learn_ids(&mut routes.conns, &state, &conn);
+                flush_egress(&mut conn, sock);
+            }
             if conn.is_established() && !state.established.swap(true, Ordering::Relaxed) {
                 routes.unverified = routes.unverified.saturating_sub(1);
             }
@@ -6963,7 +7225,11 @@ fn reap(
             stop,
             stalled: Arc::new(AtomicBool::new(false)),
             blocking_send: false,
+            flush_on_read: true,
+            drained_wait: false,
+            read_unflushed: 0,
             window_poll: crate::budgets::RELAY_POLL,
+            waiter: None,
             owner: Some(owner),
         };
         let serve = Arc::clone(serve);
@@ -7619,8 +7885,8 @@ mod tests {
         let receiver = Datagram::plain(bind_datagram("127.0.0.1:0").expect("receiver binds"));
         let peer = receiver.local_addr().expect("receiver address");
         let sender = Datagram::plain(bind_datagram("127.0.0.1:0").expect("sender binds"));
-        let mut slots: [Unfilled<MAX_DATAGRAM>; SEND_SLOTS] =
-            std::array::from_fn(|_| Unfilled::<MAX_DATAGRAM>::new());
+        let mut slots: [Unfilled<WIRE_DATAGRAM>; SEND_SLOTS] =
+            std::array::from_fn(|_| Unfilled::<WIRE_DATAGRAM>::new());
         for (at, slot) in slots.iter_mut().enumerate().take(2) {
             slot.as_mut()
                 .fill(u8::try_from(at + 1).expect("two slots fit a byte"));
@@ -8680,6 +8946,25 @@ mod tests {
         assert!(quiche_config(&roots, None).is_some());
         assert!(quiche_config(&roots, Some("bbr")).is_some());
         assert!(quiche_config(&roots, Some("no-such-cc")).is_none());
+    }
+
+    /// A source attached after construction must still reach the hop's re-bind settings.
+    #[test]
+    fn a_hopped_dial_keeps_the_flows_source_after_with_source() {
+        let server: SocketAddr = "127.0.0.1:443".parse().expect("server");
+        let first = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let source: SocketAddr = "127.0.0.2:0".parse().expect("source");
+        let hop = Datagram::hopped(server, vec![443, 8443], (0, 0), "0.0.0.0:0", &first, None)
+            .expect("hops")
+            .with_source(Some(source));
+        let settings = hop
+            .hop
+            .as_ref()
+            .expect("a hop")
+            .settings
+            .lock()
+            .expect("lock");
+        assert_eq!(settings.0, Some(source));
     }
 
     /// A handful of listeners stand in for the ports a firewall forwards to one
@@ -9746,7 +10031,11 @@ mod tests {
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             blocking_send: false,
+            flush_on_read: true,
+            drained_wait: false,
+            read_unflushed: 0,
             window_poll: crate::budgets::RELAY_POLL,
+            waiter: None,
             owner: None,
         };
         let error = stream
@@ -9773,7 +10062,11 @@ mod tests {
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             blocking_send: false,
+            flush_on_read: true,
+            drained_wait: false,
+            read_unflushed: 0,
             window_poll: crate::budgets::RELAY_POLL,
+            waiter: None,
             owner: None,
         };
         let payload = [0x5au8; 8192];
@@ -9813,7 +10106,11 @@ mod tests {
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             blocking_send: false,
+            flush_on_read: true,
+            drained_wait: true,
+            read_unflushed: 0,
             window_poll: crate::budgets::RELAY_POLL,
+            waiter: None,
             owner: None,
         };
         let _step = crate::proxy::RelayStep::enter();
@@ -9823,6 +10120,10 @@ mod tests {
             crate::proxy::take_wait_fd(),
             Some(waited),
             "the empty read left the lane on the clock instead of the socket"
+        );
+        assert!(
+            crate::proxy::take_wait_drained(),
+            "a stream read waited on socket readability instead of the driver drain"
         );
     }
 
@@ -9861,7 +10162,11 @@ mod tests {
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             blocking_send: false,
+            flush_on_read: true,
+            drained_wait: false,
+            read_unflushed: 0,
             window_poll: crate::budgets::RELAY_POLL,
+            waiter: None,
             owner: None,
         };
         let started = Instant::now();
@@ -9913,7 +10218,11 @@ mod tests {
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             blocking_send: false,
+            flush_on_read: true,
+            drained_wait: false,
+            read_unflushed: 0,
             window_poll: crate::budgets::RELAY_POLL,
+            waiter: None,
             owner: None,
         };
         let started = Instant::now();
@@ -9946,7 +10255,11 @@ mod tests {
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             blocking_send: false,
+            flush_on_read: true,
+            drained_wait: false,
+            read_unflushed: 0,
             window_poll: crate::budgets::RELAY_POLL,
+            waiter: None,
             owner: None,
         };
         let moved = Datagram::plain(bind_datagram("127.0.0.1:0").expect("binds"));
@@ -11036,7 +11349,11 @@ mod tests {
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             blocking_send: false,
+            flush_on_read: true,
+            drained_wait: false,
+            read_unflushed: 0,
             window_poll: crate::budgets::RELAY_POLL,
+            waiter: None,
             owner: None,
         };
         assert!(!stream.preface_h3(), "the first call found no lock");
