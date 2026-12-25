@@ -42,7 +42,7 @@ const OPENVPN_SEND_BUFFER: usize = 1536 * 1024;
 const OPENVPN_RECV_BUFFER: usize = 2048 * 1024;
 const UDP_BUFFER: usize = 65_535;
 const UDP_CREDIT: usize = 344 * 1024;
-const UDP_CREDIT_REFERENCE_INITIAL: usize = 128 * 1024;
+const UDP_CREDIT_REFERENCE_INITIAL: usize = 64 * 1024;
 const UDP_CREDIT_REFERENCE_MAX: usize = UDP_CREDIT;
 const UDP_CREDIT_REFERENCE_SAMPLE: usize = 2 * 1024 * 1024;
 const UDP_CREDIT_MIN: usize = 64 * 1024;
@@ -1173,7 +1173,7 @@ impl ControlStream {
         let limit = if udp { UDP_BATCH } else { usize::MAX };
         let initial = self.initial_window();
         let cap = self.credit_cap();
-        if udp && self.acked.is_some() {
+        if self.acked.is_some() {
             {
                 let mut shared = self
                     .shared
