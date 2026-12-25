@@ -143,34 +143,11 @@ jobs:
           if-no-files-found: ignore
           overwrite: true
 
-  build:
-    name: merge the engines (${{ inputs.os }})
-    needs: [build-ferrox, build-engines]
-    if: always() && needs.build-ferrox.result == 'success' && (needs.build-engines.result == 'success' || needs.build-engines.result == 'skipped')
-    runs-on: ${{ inputs.os }}
-    timeout-minutes: 10
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        if: inputs.trees != ''
-        with:
-          pattern: matrix-engine-${{ inputs.os }}-*
-          path: target/parity-engines
-          merge-multiple: true
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: inputs.trees != ''
-        with:
-          name: matrix-engines-${{ inputs.os }}
-          path: target/parity-engines/
-          retention-days: 1
-          include-hidden-files: true
-          if-no-files-found: error
-          overwrite: true
-
   cells:
     name: measure ${{ matrix.cell }} (${{ inputs.os }})
     runs-on: ${{ inputs.os }}
-    needs: build
-    if: always() && needs.build.result == 'success'
+    needs: [build-ferrox, build-engines]
+    if: always() && needs.build-ferrox.result == 'success' && (needs.build-engines.result == 'success' || needs.build-engines.result == 'skipped')
     timeout-minutes: 240
     strategy:
       fail-fast: false
@@ -209,7 +186,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: install the loopback sshd the SSH cells are served by
-        if: runner.os == 'Linux' && contains(inputs.cells, 'ssh-')
+        if: runner.os == 'Linux' && contains(matrix.cell, 'ssh-')
         shell: bash
         run: |
           command -v sshd >/dev/null || {
@@ -218,7 +195,7 @@ jobs:
           }
           sudo mkdir -p /run/sshd
       - name: add the inner hop's loopback address
-        if: runner.os == 'macOS' && contains(inputs.cells, 'warp-mim-')
+        if: runner.os == 'macOS' && contains(matrix.cell, 'warp-mim-')
         shell: bash
         run: |
           if ! ifconfig lo0 | grep -q 'inet 127\.0\.0\.2 '; then
@@ -231,17 +208,18 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         if: inputs.trees != ''
         with:
-          name: matrix-engines-${{ inputs.os }}
+          pattern: matrix-engine-${{ inputs.os }}-*
           path: target/parity-engines
+          merge-multiple: true
       - name: install the OpenVPN runtime libraries
-        if: runner.os == 'Linux' && contains(inputs.cells, 'openvpn-')
+        if: runner.os == 'Linux' && contains(matrix.cell, 'openvpn-')
         shell: bash
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq liblz4-dev libjsoncpp-dev libxxhash-dev \
             libcap-dev liblzo2-dev libcap-ng-dev libnl-3-dev libnl-genl-3-dev
       - name: allow the kernel WireGuard client to open a link
-        if: runner.os == 'Linux' && contains(inputs.cells, 'wireguard-kernel')
+        if: runner.os == 'Linux' && contains(matrix.cell, 'wireguard-kernel')
         shell: bash
         run: |
           sudo modprobe wireguard || true
@@ -434,7 +412,7 @@ jobs:
 
   result:
     name: result
-    needs: [build, cells, collect]
+    needs: [build-ferrox, build-engines, cells, collect]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
