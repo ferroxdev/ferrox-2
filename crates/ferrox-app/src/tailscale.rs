@@ -87,6 +87,19 @@ fn registered(tag: &str) -> Option<Arc<TailscaleOut>> {
     entries.get(tag)?.upgrade()
 }
 
+pub(crate) fn certificate_domains(tag: &str) -> Result<Vec<String>, String> {
+    let out = registered(tag).ok_or_else(|| format!("tailscale endpoint not found: {tag}"))?;
+    out.cert_domains()
+}
+
+pub(crate) fn set_dns(tag: &str, name: &str, value: &str) -> Result<String, String> {
+    let out = registered(tag).ok_or_else(|| format!("tailscale endpoint not found: {tag}"))?;
+    out.set_dns(name, value)?;
+    Ok(name.to_owned())
+}
+
+pub(crate) fn clear_dns(_tag: &str, _name: &str) {}
+
 fn opt_str(settings: &Json, key: &str) -> Result<Option<String>, String> {
     match settings.get(key) {
         None | Some(Json::Null) => Ok(None),
@@ -492,6 +505,22 @@ impl TailscaleOut {
         if let Some(runtime) = &self.runtime {
             runtime.start();
         }
+    }
+
+    pub(crate) fn cert_domains(&self) -> Result<Vec<String>, String> {
+        let Some(runtime) = &self.runtime else {
+            return Err("tailscale endpoint is not ready".to_owned());
+        };
+        self.ensure_started();
+        Ok(runtime.cert_domains())
+    }
+
+    pub(crate) fn set_dns(&self, name: &str, value: &str) -> Result<(), String> {
+        let Some(runtime) = &self.runtime else {
+            return Err("tailscale endpoint is not ready".to_owned());
+        };
+        self.ensure_started();
+        runtime.set_dns(name, value)
     }
 
     #[allow(dead_code)]

@@ -716,6 +716,20 @@ impl Runtime {
         )
     }
 
+    pub(crate) fn cert_domains(&self) -> Vec<String> {
+        self.state().dns.cert_domains.clone()
+    }
+
+    pub(crate) fn set_dns(&self, name: &str, value: &str) -> Result<(), String> {
+        let url = self
+            .config
+            .control_url
+            .as_deref()
+            .unwrap_or(DEFAULT_CONTROL_URL);
+        let control = Control::connect(url, &self.keys)?;
+        control.set_dns(name, value)
+    }
+
     pub(crate) fn lookup_dns(&self, name: &str, v6: bool, search: bool) -> DnsLookup {
         if !self.wait_state(Duration::from_secs(5)) {
             return DnsLookup::Failed;

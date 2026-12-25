@@ -53,6 +53,8 @@ const TCP_SEND_BUFFER: usize = 1024 * 1024;
 /// A tunnelled server flow bounds its queue so one round trip of data fits the
 /// tunnel's client window.
 const SERVER_TCP_SEND_BUFFER: usize = 128 * 1024;
+/// Tailroom kept past a packet for tunnel trailers.
+const TRAILER_ROOM: usize = 64;
 /// One turn drains at most this many local reads into a flow, so a download
 /// does not wait a whole tick for each buffer when the peer is far ahead.
 const UP_BURST: usize = 64;
@@ -308,6 +310,7 @@ struct QueueDevice {
     tx: VecDeque<Vec<u8>>,
     mtu: usize,
     headroom: usize,
+    tailroom: usize,
     recycle: Option<Sender<Vec<u8>>>,
     tun_recycle: Option<SyncSender<Vec<u8>>>,
 }
@@ -320,6 +323,7 @@ impl QueueDevice {
             tx: VecDeque::new(),
             mtu,
             headroom,
+            tailroom: WG_TAG_SIZE,
             recycle: None,
             tun_recycle: None,
         }
@@ -395,6 +399,7 @@ impl Drop for QueueRx {
 struct QueueTx<'a> {
     tx: &'a mut VecDeque<Vec<u8>>,
     headroom: usize,
+    tailroom: usize,
 }
 
 /// Build an outgoing segment in one buffer with its tunnel headroom reserved.
@@ -404,7 +409,7 @@ impl TxToken for QueueTx<'_> {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut buffer = Vec::with_capacity(self.headroom + len + WG_TAG_SIZE);
+        let mut buffer = Vec::with_capacity(self.headroom + len + self.tailroom);
         buffer.resize(self.headroom + len, 0);
         let answer = f(&mut buffer[self.headroom..]);
         self.tx.push_back(buffer);
@@ -443,6 +448,7 @@ impl Device for QueueDevice {
             QueueTx {
                 tx: &mut self.tx,
                 headroom: self.headroom,
+                tailroom: self.tailroom,
             },
         ))
     }
@@ -452,6 +458,7 @@ impl Device for QueueDevice {
         Some(QueueTx {
             tx: &mut self.tx,
             headroom: self.headroom,
+            tailroom: self.tailroom,
         })
     }
 
@@ -1537,7 +1544,7 @@ fn fragment_ipv4(
         let at = index * piece;
         let length = piece.min(payload_len - at);
         let more = at + length < payload_len;
-        let mut fragment = Vec::with_capacity(headroom + header + length + WG_TAG_SIZE);
+        let mut fragment = Vec::with_capacity(headroom + header + length + TRAILER_ROOM);
         fragment.resize(headroom, 0);
         fragment.extend_from_slice(&packet[headroom..headroom + header]);
         fragment
@@ -1597,7 +1604,7 @@ fn fragment_ipv6(
     while at < payload_len {
         let body = piece.min(payload_len - at);
         let more = at + body < payload_len;
-        let mut fragment = Vec::with_capacity(headroom + IPV6_HEADER + 8 + body + WG_TAG_SIZE);
+        let mut fragment = Vec::with_capacity(headroom + IPV6_HEADER + 8 + body + TRAILER_ROOM);
         fragment.resize(headroom, 0);
         fragment.extend_from_slice(&packet[headroom..headroom + IPV6_HEADER]);
         let length = (8 + body) as u16;
@@ -1630,7 +1637,7 @@ fn fragment_ipv6(
         packet.truncate(payload_at + 8 + body);
         packet
     } else {
-        let mut fragment = Vec::with_capacity(headroom + IPV6_HEADER + 8 + body + WG_TAG_SIZE);
+        let mut fragment = Vec::with_capacity(headroom + IPV6_HEADER + 8 + body + TRAILER_ROOM);
         fragment.resize(headroom, 0);
         fragment.extend_from_slice(&packet[headroom..headroom + IPV6_HEADER]);
         let length = (8 + body) as u16;
@@ -1847,6 +1854,95 @@ pub(crate) fn server_with_tap(
             return;
         }
     }
+}
+
+/// Run the server stack over batches of decrypted peer packets.
+#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
+pub(crate) fn server_batched(
+    config: DeviceConfig,
+    to_tunnel: impl Into<ToTunnel>,
+    packets: Receiver<Vec<Packet>>,
+    out: Outbound,
+    headroom: usize,
+    fragment: usize,
+    recycle: Option<Sender<Vec<u8>>>,
+    stop: Option<Arc<AtomicBool>>,
+    loopback_rewrites: bool,
+    udp_idle: Option<Duration>,
+    wake: Option<Arc<crate::masque_h2::Wake>>,
+) {
+    let mut stack = ServerStack::with_mtu(&config, to_tunnel, out, headroom, INNER_MTU, fragment)
+        .with_loopback_rewrites(loopback_rewrites)
+        .with_udp_idle(udp_idle);
+    stack.device.tailroom = headroom.max(TRAILER_ROOM);
+    stack.device.recycle = recycle;
+    stack.wake.clone_from(&wake);
+    loop {
+        if stop
+            .as_ref()
+            .is_some_and(|stop| stop.load(Ordering::Relaxed))
+        {
+            return;
+        }
+        if server_turn_batched(&mut stack, &packets, TICK, wake.as_deref()) {
+            return;
+        }
+    }
+}
+
+/// One batched server turn, or true once the inbound is closed.
+fn server_turn_batched(
+    stack: &mut ServerStack,
+    packets: &Receiver<Vec<Packet>>,
+    tick: Duration,
+    wake: Option<&crate::masque_h2::Wake>,
+) -> bool {
+    let mut closed = false;
+    let mut queued = 0usize;
+    while queued < RX_BURST {
+        match packets.try_recv() {
+            Ok(batch) => {
+                queued += batch.len();
+                for packet in batch {
+                    stack.receive(packet);
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => break,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                closed = true;
+                break;
+            }
+        }
+    }
+    let progressed = stack.poll();
+    if closed {
+        return true;
+    }
+    if progressed {
+        return false;
+    }
+    if let Some(wake) = wake {
+        #[cfg(unix)]
+        {
+            stack.wait_activity(wake);
+            return false;
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = wake.wait(tick);
+            return false;
+        }
+    }
+    match packets.recv_timeout(tick) {
+        Ok(batch) => {
+            for packet in batch {
+                stack.receive(packet);
+            }
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return true,
+    }
+    false
 }
 
 /// Run the server stack over a TUN until its reader is dropped.

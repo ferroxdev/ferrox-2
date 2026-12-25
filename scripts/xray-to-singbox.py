@@ -375,6 +375,18 @@ def convert(document):
             "outbounds": [{"type": "direct", "tag": "direct"}],
             "route": {"final": tag},
         }
+    if protocol in ("ikev2", "ikev2-client"):
+        endpoint = _ikev2_client(settings, tag)
+        return {
+            "endpoints": [endpoint],
+            "outbounds": [{"type": "direct", "tag": "direct"}],
+            "route": {
+                "rules": [{"inbound": [tag], "outbound": "direct"}],
+                "final": tag,
+            },
+        }
+    outbound = {"type": protocol, "tag": tag}
+
     if protocol == "sstp":
         server = _first(settings.get("servers"), "`servers`")
         tls = _tls(stream)
@@ -529,6 +541,50 @@ def _certificate(settings):
         raise ValueError("`tlsSettings.certificates[0]` needs a file and a key")
     return certificate["certificateFile"], certificate["keyFile"]
 
+
+def _ikev2_client(settings, tag):
+    if not isinstance(settings, dict):
+        raise ValueError("the IKEv2 outbound has no settings object")
+    server = settings.get("server") or settings.get("address") or settings.get("host")
+    if not server:
+        raise ValueError("the IKEv2 outbound has no `server`")
+    port = settings.get("server_port", settings.get("port"))
+    if port is None:
+        raise ValueError("the IKEv2 outbound has no `server_port`")
+    endpoint = {
+        "type": "ikev2-client",
+        "tag": tag,
+        "server": server,
+        "server_port": int(port),
+    }
+    for field in (
+        "pre_shared_key", "local_id", "remote_id", "mtu", "transport",
+        "nat_traversal_port",
+    ):
+        if field in settings:
+            endpoint[field] = settings[field]
+    return endpoint
+
+
+def _ikev2_server(inbound):
+    settings = inbound.get("settings") or {}
+    if not isinstance(settings, dict):
+        raise ValueError("the IKEv2 inbound has no settings object")
+    if "address" not in settings:
+        raise ValueError("the IKEv2 server needs an `address` pool")
+    endpoint = {
+        "type": "ikev2-server",
+        "tag": inbound.get("tag", "ikev2-in"),
+        "listen": inbound.get("listen", "127.0.0.1"),
+        "listen_port": int(inbound["port"]),
+    }
+    for field in (
+        "pre_shared_key", "local_id", "address", "mtu", "nat_traversal_port",
+        "tcp_encapsulation", "tcp_port",
+    ):
+        if field in settings:
+            endpoint[field] = settings[field]
+    return endpoint
 
 def _sstp_server(inbound):
     settings = inbound.get("settings") or {}
@@ -880,6 +936,8 @@ def convert_server(document):
             converted.setdefault("endpoints", []).append(_wireguard_server(inbound))
         elif inbound.get("protocol") == "sstp":
             converted.setdefault("endpoints", []).append(_sstp_server(inbound))
+        elif inbound.get("protocol") == "ikev2-server":
+            converted.setdefault("endpoints", []).append(_ikev2_server(inbound))
         else:
             converted["inbounds"].append(_server_inbound(inbound))
     return converted

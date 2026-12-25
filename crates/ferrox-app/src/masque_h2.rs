@@ -171,7 +171,6 @@ impl Wake {
         wait_ready(io, self, timeout)
     }
 
-    #[cfg(not(unix))]
     pub(crate) fn wait(&self, timeout: Duration) -> std::io::Result<Readiness> {
         wait_wake(self, timeout)
     }
@@ -280,6 +279,31 @@ fn wait_fd(fd: crate::proxy::WaitFd, wake: &Wake, timeout: Duration) -> std::io:
         return Ok(Readiness::Wake);
     }
     Ok(Readiness::Timeout)
+}
+
+#[cfg(unix)]
+fn wait_wake(wake: &Wake, timeout: Duration) -> std::io::Result<Readiness> {
+    let mut row = libc::pollfd {
+        fd: wake.pipe.key(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let millis = poll_millis(timeout);
+    loop {
+        // SAFETY: one live descriptor this wake holds; poll writes only its `revents`.
+        let ready = unsafe { libc::poll(&raw mut row, 1, millis) };
+        if ready > 0 {
+            wake.take();
+            return Ok(Readiness::Wake);
+        }
+        if ready == 0 {
+            return Ok(Readiness::Timeout);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
 }
 
 #[cfg(windows)]

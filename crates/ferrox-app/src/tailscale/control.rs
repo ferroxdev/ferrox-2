@@ -655,6 +655,32 @@ impl Control {
         Ok((status, reader))
     }
 
+    pub(crate) fn set_dns(&self, name: &str, value: &str) -> Result<(), String> {
+        let mut body = String::new();
+        crate::json::write(
+            &Json::Obj(vec![
+                (
+                    "Version".to_owned(),
+                    Json::Num(f64::from(CAPABILITY_VERSION)),
+                ),
+                ("NodeKey".to_owned(), Json::Str(self.node_key.clone())),
+                ("Name".to_owned(), Json::Str(name.to_owned())),
+                ("Type".to_owned(), Json::Str("TXT".to_owned())),
+                ("Value".to_owned(), Json::Str(value.to_owned())),
+            ]),
+            &mut body,
+        );
+        let deadline = Instant::now() + crate::budgets::handshake().max(Duration::from_secs(30));
+        let (status, mut reader) = self.post("/machine/set-dns", body.as_bytes(), deadline)?;
+        let payload = read_to_end(&mut reader, Vec::new(), MAX_KEY_BODY, deadline)?;
+        if !(200..300).contains(&status) {
+            let text = String::from_utf8_lossy(&payload);
+            let text: String = text.chars().take(256).collect();
+            return Err(format!("tailscale: set-dns returned {status}: {text}"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn register(&self, body: &str, deadline: Instant) -> Result<(u16, Vec<u8>), String> {
         let (status, mut reader) = self.post(REGISTER_PATH, body.as_bytes(), deadline)?;
         let payload = read_to_end(&mut reader, Vec::new(), MAX_KEY_BODY, deadline)?;
