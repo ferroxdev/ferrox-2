@@ -60,7 +60,7 @@ jobs:
         id: rust
         shell: bash
         run: |
-          version="$(rustc --version | cut -d' ' -f2)"
+          version="$(rustc -vV | sed -n 's/^commit-hash: //p')"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           mkdir -p target/release
           rustc -vV | tr '\n' ' ' > target/release/matrix-rustc.txt
@@ -71,7 +71,7 @@ jobs:
             target/release/ferrox-bench*
             target/release/ferrox-app*
             target/release/matrix-rustc.txt
-          key: matrix-harness-v1-${{ inputs.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/*.rs', 'crates/**/Cargo.toml', 'crates/**/build.rs', '.cargo/**') }}
+          key: matrix-harness-v1-${{ inputs.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/*.rs', 'crates/**/Cargo.toml', 'crates/**/build.rs', 'upstream/pins.toml', '.cargo/**') }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         if: steps.harness-cache.outputs.cache-hit != 'true'
         with:
