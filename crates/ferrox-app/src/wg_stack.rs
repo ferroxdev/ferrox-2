@@ -1797,7 +1797,6 @@ pub(crate) fn server(
     delayed_ack: bool,
     server_send_buffer: Option<usize>,
     wake: Option<Arc<crate::masque_h2::Wake>>,
-    retx: bool,
 ) {
     server_with_tap(
         config,
@@ -1814,7 +1813,6 @@ pub(crate) fn server(
         delayed_ack,
         server_send_buffer,
         wake,
-        retx,
     );
 }
 
@@ -1835,15 +1833,13 @@ pub(crate) fn server_with_tap(
     delayed_ack: bool,
     server_send_buffer: Option<usize>,
     wake: Option<Arc<crate::masque_h2::Wake>>,
-    retx: bool,
 ) {
     let mut stack = ServerStack::with_mtu(&config, to_tunnel, out, headroom, INNER_MTU, fragment)
         .with_loopback_rewrites(loopback_rewrites)
         .with_udp_idle(udp_idle)
         .with_tap(tap)
         .with_delayed_ack(delayed_ack)
-        .with_server_send_buffer(server_send_buffer)
-        .with_retx(retx);
+        .with_server_send_buffer(server_send_buffer);
     stack.device.recycle = recycle;
     stack.wake.clone_from(&wake);
     loop {
@@ -2922,7 +2918,6 @@ struct ServerStack {
     tap: Option<Arc<dyn ServerTap>>,
     delayed_ack: bool,
     server_send_buffer: usize,
-    retx_enabled: bool,
     wake: Option<Arc<crate::masque_h2::Wake>>,
 }
 
@@ -3007,7 +3002,6 @@ impl ServerStack {
             tap: None,
             delayed_ack: false,
             server_send_buffer: SERVER_TCP_SEND_BUFFER,
-            retx_enabled: true,
             wake: None,
         }
     }
@@ -3048,11 +3042,6 @@ impl ServerStack {
         if let Some(server_send_buffer) = server_send_buffer {
             self.server_send_buffer = server_send_buffer;
         }
-        self
-    }
-
-    fn with_retx(mut self, retx: bool) -> Self {
-        self.retx_enabled = retx;
         self
     }
 
@@ -3109,9 +3098,7 @@ impl ServerStack {
         match protocol {
             Some(PROTOCOL_TCP) => {
                 // `lower_syn_mss` rewrites only a SYN's MSS option, so only a SYN pays the copy that makes the incoming datagram mutable; a data segment is pushed where it lies.
-                if self.retx_enabled {
-                    self.retx.observe(&bytes[at..], StdInstant::now());
-                }
+                self.retx.observe(&bytes[at..], StdInstant::now());
                 if is_syn(&bytes[at..]) {
                     let mut owned = bytes.into_vec();
                     lower_syn_mss(&mut owned, at, self.syn_mss_mtu);
@@ -3252,11 +3239,9 @@ impl ServerStack {
             moved |= pump(flow, &mut self.sockets, up_ready, None);
         }
         self.iface.poll(now, &mut self.device, &mut self.sockets);
-        if self.retx_enabled {
-            let retx_at = StdInstant::now();
-            for packet in self.retx.due(retx_at) {
-                self.device.tx.push_front(packet);
-            }
+        let retx_at = StdInstant::now();
+        for packet in self.retx.due(retx_at) {
+            self.device.tx.push_front(packet);
         }
         // Finish a stashed fragment tail before any newer packet, so its run stays whole and in order.
         while let Some(packet) = self.pending_tx.pop_front() {
@@ -3277,17 +3262,14 @@ impl ServerStack {
                 break;
             };
             lower_syn_ack_mss(&mut packet, self.headroom, self.syn_mss_mtu);
-            let copy = if self.retx_enabled {
-                parse_tcp(&packet[self.headroom..]).and_then(|seg| {
-                    (seg.payload > 0 || seg.flags & 0x05 != 0)
-                        .then(|| (seg, packet.clone(), StdInstant::now()))
-                })
-            } else {
-                None
-            };
+            let seg = parse_tcp(&packet[self.headroom..]);
+            let copy = seg
+                .filter(|seg| seg.payload > 0 || seg.flags & 0x05 != 0)
+                .map(|seg| (seg, packet.clone()));
+            let sent_at = StdInstant::now();
             match try_send_packet(&self.to_tunnel, packet, self.headroom, self.fragment) {
                 Flush::Sent => {
-                    if let Some((seg, copy, sent_at)) = copy {
+                    if let Some((seg, copy)) = copy {
                         self.retx.record(seg, copy, sent_at);
                     }
                 }
@@ -3296,7 +3278,7 @@ impl ServerStack {
                     break;
                 }
                 Flush::Partial(fragments) => {
-                    if let Some((seg, copy, sent_at)) = copy {
+                    if let Some((seg, copy)) = copy {
                         self.retx.record(seg, copy, sent_at);
                     }
                     self.pending_tx.extend(fragments);
