@@ -3982,7 +3982,10 @@ pub(crate) fn echo_trace(stage: &str) {
             .get_or_init(std::time::Instant::now)
             .elapsed()
             .as_millis();
-        println!("echo-trace: t={at} {stage}");
+        println!(
+            "echo-trace: t={at} tid={:?} {stage}",
+            std::thread::current().id()
+        );
     }
 }
 
@@ -22796,7 +22799,10 @@ fn dial_vmess_hysteria(
     let closer = flow.clone();
     let finish_flow = flow.clone();
     let close: Arc<dyn Fn() + Send + Sync> = Arc::new(move || closer.close());
-    let finish: Arc<dyn Fn() + Send + Sync> = Arc::new(move || finish_flow.close());
+    let finish: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        crate::proxy::echo_trace("hysteria finish");
+        finish_flow.close();
+    });
     crate::vmess::pump_relay_carried_with_finish(
         client,
         reader,
@@ -23054,6 +23060,11 @@ fn xdrive_relay(app: &Connection, down: crate::xdrive::Conn) {
 }
 
 fn xdrive_relay_until(app: &Connection, mut down: crate::xdrive::Conn, response_wait: Duration) {
+    crate::proxy::echo_trace(&format!(
+        "xdrive relay app={:?}->{:?}",
+        app.local_addr().ok(),
+        app.peer_addr().ok()
+    ));
     let Ok(app_read) = app.try_clone() else {
         return;
     };
@@ -23067,7 +23078,14 @@ fn xdrive_relay_until(app: &Connection, mut down: crate::xdrive::Conn, response_
         let mut wrote = true;
         loop {
             match app_read.read(&mut buf) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => {
+                    crate::proxy::echo_trace("xdrive fwd eof");
+                    break;
+                }
+                Err(error) => {
+                    crate::proxy::echo_trace(&format!("xdrive fwd err {error:?}"));
+                    break;
+                }
                 Ok(n) => {
                     if up.write_all(&buf[..n]).is_err() {
                         wrote = false;
@@ -23077,7 +23095,10 @@ fn xdrive_relay_until(app: &Connection, mut down: crate::xdrive::Conn, response_
             }
         }
         if !wrote || up.end_write().is_err() {
+            crate::proxy::echo_trace("xdrive fwd end failed");
             up.abort();
+        } else {
+            crate::proxy::echo_trace("xdrive fwd ended");
         }
     });
     let mut ended = false;
@@ -23086,25 +23107,37 @@ fn xdrive_relay_until(app: &Connection, mut down: crate::xdrive::Conn, response_
     loop {
         match down.read(&mut buf) {
             Ok(n) if n > 0 => {
+                crate::proxy::echo_trace(&format!("xdrive down data {n}"));
                 if ended {
                     response_deadline = Some(Instant::now() + response_wait);
                 }
                 if app_write.write_all(&buf[..n]).is_err() {
+                    crate::proxy::echo_trace("xdrive app write failed");
                     break;
                 }
             }
             Err(error) if is_timeout(&error) => {
                 if !ended && done.try_recv().is_ok() {
+                    crate::proxy::echo_trace("xdrive down ended");
                     ended = true;
                     response_deadline = Some(Instant::now() + response_wait);
                 }
                 if ended && response_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    crate::proxy::echo_trace("xdrive down deadline");
                     break;
                 }
             }
-            _ => break,
+            Ok(0) => {
+                crate::proxy::echo_trace("xdrive down eof");
+                break;
+            }
+            Err(error) => {
+                crate::proxy::echo_trace(&format!("xdrive down err {error:?}"));
+                break;
+            }
         }
     }
+    crate::proxy::echo_trace("xdrive app shutdown");
     let _ = app_write.shutdown(Shutdown::Write);
     join(&done);
 }

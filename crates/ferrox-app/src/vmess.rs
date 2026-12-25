@@ -2221,6 +2221,7 @@ fn forward_step(
 ) -> (Next, bool) {
     match plain_read.read(buf) {
         Ok(0) => {
+            crate::proxy::echo_trace("relay fwd eof");
             // A clean end tells the peer this direction is done; the other direction keeps relaying.
             staging.clear();
             if let Some(prefix) = head.take() {
@@ -2327,6 +2328,11 @@ fn backward_step<R: Read + crate::proxy::RelayPoll>(
             }
         }
         Opened::End => {
+            crate::proxy::echo_trace(if reader.corrupt() {
+                "relay bwd corrupt"
+            } else {
+                "relay bwd end"
+            });
             if reader.corrupt() {
                 // A frame that will not open ends both directions.
                 close();
