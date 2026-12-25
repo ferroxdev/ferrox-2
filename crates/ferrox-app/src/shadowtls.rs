@@ -2503,24 +2503,32 @@ pub(crate) fn serve_inbound(
                 continue;
             }
             active.fetch_add(1, Ordering::SeqCst);
+            let accepted_at = Instant::now();
             let config = Arc::clone(&config);
             let halted = Arc::clone(&halted);
             let route = route.clone();
             let active = Arc::clone(&active);
             let detours = Arc::clone(&detours);
-            let spawned = std::thread::Builder::new()
-                .name("ferrox-shadowtls-in".to_owned())
-                .spawn(move || {
-                    let _guard = ActiveGuard(active);
-                    if let Err(error) =
-                        handle_client(client, &config, &halted, route.as_ref(), &detours)
-                    {
-                        eprintln!("shadowtls inbound: {error}");
+            let mut work = Some((client, config, halted, route, active, detours));
+            proxy::lane_pool::submit_setup(
+                Box::new(move || {
+                    if let Some((client, config, halted, route, active, detours)) = work.take() {
+                        let _guard = ActiveGuard(active);
+                        let budget = crate::budgets::handshake();
+                        let waited = accepted_at.elapsed();
+                        if waited < budget {
+                            let _cap = crate::budgets::cap_handshake(budget.saturating_sub(waited));
+                            if let Err(error) =
+                                handle_client(client, &config, &halted, route.as_ref(), &detours)
+                            {
+                                eprintln!("shadowtls inbound: {error}");
+                            }
+                        }
                     }
-                });
-            if spawned.is_err() {
-                eprintln!("shadowtls inbound: cannot spawn a flow thread");
-            }
+                    proxy::lane_pool::Next::Done
+                }),
+                Box::new(|| {}),
+            );
         }
     });
     true
