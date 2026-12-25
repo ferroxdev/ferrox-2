@@ -816,10 +816,142 @@ impl Reader {
         }
     }
 
-    /// One v2 lane step: read its record header, read a chunk of the payload, and offer it to
-    /// `to`, parking the partial write so the next step resumes the same record.
+    /// One v2 lane step: resuming any partial record left by a peek, read a socket block, offer
+    /// every complete record's payload straight to `to`, and keep the partial tail for next time.
     #[cfg(any(unix, windows))]
+    #[allow(clippy::too_many_lines)]
     fn pump_step_v2(&mut self, to: &mut Connection) -> crate::proxy::lane_pool::Next {
+        use crate::proxy::lane_pool::Next;
+        if self.at < self.pending_end || self.remaining > 0 || self.head_at > 0 {
+            return self.pump_step_v2_resuming(to);
+        }
+        const READ_AHEAD: usize = 4 * (MAX_PLAIN + 5 + V2_TAG);
+        let mut read_this_step = false;
+        loop {
+            if self.bulk.span_at < self.bulk.span_used {
+                let written = {
+                    let mut slices: [std::io::IoSlice<'_>; BULK_SPANS] =
+                        std::array::from_fn(|_| std::io::IoSlice::new(&[]));
+                    let mut count = 0;
+                    for index in self.bulk.span_at..self.bulk.span_used {
+                        let (start, end) = self.bulk.spans[index];
+                        slices[count] = std::io::IoSlice::new(&self.bulk.raw[start..end]);
+                        count += 1;
+                    }
+                    to.write_vectored(&slices[..count])
+                };
+                match written {
+                    Ok(0) => return Next::Idle,
+                    Ok(mut n) => {
+                        while n > 0 && self.bulk.span_at < self.bulk.span_used {
+                            let (start, end) = &mut self.bulk.spans[self.bulk.span_at];
+                            let len = *end - *start;
+                            if n >= len {
+                                n -= len;
+                                *start = *end;
+                                self.bulk.span_at += 1;
+                            } else {
+                                *start += n;
+                                n = 0;
+                            }
+                        }
+                        if self.bulk.span_at == self.bulk.span_used {
+                            self.bulk.span_at = 0;
+                            self.bulk.span_used = 0;
+                        } else {
+                            return Next::Retry;
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) if is_timeout(&error) => {
+                        #[cfg(unix)]
+                        crate::proxy::note_wait_fd_write(crate::proxy::wait_key(&*to));
+                        return Next::Idle;
+                    }
+                    Err(_) => return Next::Done,
+                }
+                continue;
+            }
+            while self.bulk.span_used < BULK_SPANS && self.bulk.end - self.bulk.at >= 5 {
+                let start = self.bulk.at;
+                if self.bulk.raw[start] != 23 {
+                    return Next::Done;
+                }
+                let total = 5 + usize::from(u16::from_be_bytes([
+                    self.bulk.raw[start + 3],
+                    self.bulk.raw[start + 4],
+                ]));
+                if self.bulk.end - start < total {
+                    break;
+                }
+                let end = start + total;
+                if total > 5 {
+                    self.bulk.spans[self.bulk.span_used] = (start + 5, end);
+                    self.bulk.span_used += 1;
+                }
+                self.bulk.at = end;
+            }
+            if self.bulk.span_used > 0 {
+                continue;
+            }
+            if read_this_step {
+                if self.bulk.at == self.bulk.end {
+                    self.bulk.at = 0;
+                    self.bulk.end = 0;
+                }
+                return Next::More;
+            }
+            if self.bulk.at > 0 {
+                let remaining = self.bulk.end - self.bulk.at;
+                if remaining > 0 {
+                    self.bulk.raw.copy_within(self.bulk.at..self.bulk.end, 0);
+                }
+                self.bulk.at = 0;
+                self.bulk.end = remaining;
+            }
+            if self.bulk.raw.is_empty() && self.io.at >= self.io.prefix.len() {
+                match self.io.inner.wait_readable(std::time::Duration::ZERO) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        note_wait(
+                            &self.io.inner,
+                            &io::Error::new(io::ErrorKind::TimedOut, "shadowtls lane idle"),
+                        );
+                        return Next::Idle;
+                    }
+                    Err(_) => return Next::Done,
+                }
+            }
+            let mut needed = READ_AHEAD;
+            if self.bulk.end >= 5 {
+                let total =
+                    5 + usize::from(u16::from_be_bytes([self.bulk.raw[3], self.bulk.raw[4]]));
+                needed = needed.max(total);
+            }
+            if self.bulk.raw.len() < needed {
+                self.bulk.raw.resize(needed, 0);
+            }
+            let end = self.bulk.end;
+            match self.io.read(&mut self.bulk.raw[end..]) {
+                Ok(0) => return Next::Done,
+                Ok(n) => {
+                    self.bulk.end += n;
+                    read_this_step = true;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if is_timeout(&error) => {
+                    note_wait(&self.io.inner, &error);
+                    return Next::Idle;
+                }
+                Err(_) => return Next::Done,
+            }
+        }
+    }
+
+    /// One resuming v2 lane step, for a reader a peek left mid-record; it finishes that record
+    /// from `frame`/its remaining bytes before the bulk path takes over.
+    #[cfg(any(unix, windows))]
+    fn pump_step_v2_resuming(&mut self, to: &mut Connection) -> crate::proxy::lane_pool::Next {
         use crate::proxy::lane_pool::Next;
         loop {
             if self.at < self.pending_end {
@@ -838,19 +970,6 @@ impl Reader {
                     Err(error) if is_timeout(&error) => {
                         #[cfg(unix)]
                         crate::proxy::note_wait_fd_write(crate::proxy::wait_key(&*to));
-                        return Next::Idle;
-                    }
-                    Err(_) => return Next::Done,
-                }
-            }
-            if self.io.at >= self.io.prefix.len() {
-                match self.io.inner.wait_readable(std::time::Duration::ZERO) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        note_wait(
-                            &self.io.inner,
-                            &io::Error::new(io::ErrorKind::TimedOut, "shadowtls lane idle"),
-                        );
                         return Next::Idle;
                     }
                     Err(_) => return Next::Done,
@@ -881,7 +1000,7 @@ impl Reader {
                     self.at = 0;
                     self.pending_end = n;
                 }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) if is_timeout(&error) => {
                     note_wait(&self.io.inner, &error);
                     return Next::Idle;
@@ -898,10 +1017,10 @@ impl Reader {
     #[allow(clippy::too_many_lines)]
     fn pump_step(&mut self, to: &mut Connection) -> crate::proxy::lane_pool::Next {
         use crate::proxy::lane_pool::Next;
+        const READ_AHEAD: usize = 4 * (MAX_PLAIN + 5 + TAG);
         if self.version == Version::V2 {
             return self.pump_step_v2(to);
         }
-        const READ_AHEAD: usize = 4 * (MAX_PLAIN + 5 + TAG);
         let mut read_this_step = false;
         loop {
             if self.at < self.pending_end {
