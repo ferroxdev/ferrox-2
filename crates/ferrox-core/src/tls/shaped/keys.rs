@@ -9,6 +9,9 @@ pub(crate) const P256: u16 = 0x0017;
 pub(crate) const P384: u16 = 0x0018;
 pub(crate) const X25519_MLKEM768: u16 = 0x11ec;
 pub(crate) const X25519_MLKEM768_DRAFT: u16 = 0x6399;
+pub(crate) const SECP256R1_MLKEM768: u16 = 0x11eb;
+pub(crate) const MLKEM768: u16 = 0x0201;
+pub(crate) const MLKEM1024: u16 = 0x0202;
 
 const MLKEM_EK: usize = 1184;
 const MLKEM_CT: usize = 1088;

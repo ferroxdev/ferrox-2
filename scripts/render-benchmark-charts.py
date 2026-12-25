@@ -115,6 +115,9 @@ ENGINE_ORDER = [
     "mihomo",
     "concord",
     "corduit",
+    "openvpn",
+    "openvpn3",
+    "corevpn",
 ]
 PALETTE = {
     "xray-core": "#4C78A8",
@@ -129,6 +132,9 @@ PALETTE = {
     "mihomo": "#8C564B",
     "concord": "#B6A2D9",
     "corduit": "#EECA3B",
+    "openvpn": "#2E8B57",
+    "openvpn3": "#C0392B",
+    "corevpn": "#7F8C8D",
 }
 MISSING = "#BBBBBB"
 STATUS_TEXT = {"pass": "\u2713", "fail": "\u2717", "empty": "\u2014"}

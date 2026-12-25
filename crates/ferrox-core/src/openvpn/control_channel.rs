@@ -112,6 +112,12 @@ impl ControlChannel {
         self.outgoing.pending_acknowledgment_count()
     }
 
+    /// Whether every reliable control packet has been acknowledged.
+    #[must_use]
+    pub fn has_unacknowledged_control(&self) -> bool {
+        self.outgoing.in_flight_count() != 0
+    }
+
     /// Whether a payload is ready for the TLS reader.
     #[must_use]
     pub fn has_readable(&self) -> bool {
@@ -205,6 +211,39 @@ impl ControlChannel {
         }
         let packet = self.session.new_hard_reset_client_v2_packet();
         let encoded = self.encode_packet(&packet, now_seconds)?;
+        assert!(self.outgoing.insert_packet(packet));
+        Ok(encoded)
+    }
+
+    /// Queue the server hard reset, acknowledging the client reset that arrived.
+    pub fn send_hard_reset_server(
+        &mut self,
+        now_seconds: u32,
+    ) -> Result<Vec<u8>, ControlChannelError> {
+        if self.outgoing.in_flight_count() >= super::RELIABLE_SEND_BUFFER_SIZE {
+            return Err(ControlChannelError::SendBufferFull);
+        }
+        let acknowledgment_ids = self
+            .outgoing
+            .take_acknowledgment_ids(RELIABLE_MAXIMUM_ACKNOWLEDGMENTS_PER_PACKET);
+        let packet = match self
+            .session
+            .new_hard_reset_server_v2_packet(&acknowledgment_ids)
+        {
+            Ok(packet) => packet,
+            Err(error) => {
+                self.outgoing.return_acknowledgment_ids(&acknowledgment_ids);
+                return Err(ControlChannelError::Session(error));
+            }
+        };
+        let encoded = match self.encode_packet(&packet, now_seconds) {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                self.outgoing
+                    .return_acknowledgment_ids(&packet.acknowledgment_ids);
+                return Err(error);
+            }
+        };
         assert!(self.outgoing.insert_packet(packet));
         Ok(encoded)
     }

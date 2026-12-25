@@ -10,7 +10,7 @@
 //! datagram lane dials them, so this file builds and parses their packets
 //! directly and leaves their routing to the caller.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, UdpSocket};
 #[cfg(unix)]
@@ -29,7 +29,7 @@ use ferrox_core::foxy::connectip::{
 use ferrox_core::wireguard::transport::HEADER_SIZE as WG_HEADER_SIZE;
 use ferrox_core::wireguard::transport::TAG_SIZE as WG_TAG_SIZE;
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
-use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::phy::{Checksum, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp::{
     CongestionControl, RecvError, SendError, Socket as TcpSocket, SocketBuffer, State,
 };
@@ -52,7 +52,7 @@ const DIAL_RECV_BUFFER: usize = 512 * 1024;
 const TCP_SEND_BUFFER: usize = 1024 * 1024;
 /// A tunnelled server flow bounds its queue so one round trip of data fits the
 /// tunnel's client window.
-const SERVER_TCP_SEND_BUFFER: usize = 128 * 1024;
+const SERVER_TCP_SEND_BUFFER: usize = 1024 * 1024;
 /// One turn drains at most this many local reads into a flow, so a download
 /// does not wait a whole tick for each buffer when the peer is far ahead.
 const UP_BURST: usize = 64;
@@ -272,6 +272,23 @@ impl Drop for FlowLease {
 /// to the lane that asked.
 pub(crate) type UdpRoutes = Arc<Mutex<HashMap<u16, Arc<Sender<LanePacket>>>>>;
 
+pub(crate) struct FlowAckedCounters {
+    pub totals: Mutex<HashMap<u16, u64>>,
+    pub wake: Option<Arc<crate::masque_h2::Wake>>,
+    pub ferrox_credit: AtomicBool,
+    pub credit_wait: AtomicBool,
+    pub credit_cap: AtomicUsize,
+    pub inner_queued: AtomicUsize,
+    pub inner_can_send: AtomicUsize,
+    pub inner_out: AtomicUsize,
+    pub inner_retx: AtomicUsize,
+    pub inner_polls: AtomicUsize,
+}
+
+pub(crate) type FlowAcked = Arc<FlowAckedCounters>;
+
+pub(crate) const FLOW_CLOSED: u64 = u64::MAX;
+
 /// An inner packet bound for a client lane: the buffer the tunnel read it into, the offset its IP
 /// packet starts at, and the pool that owns the buffer, so the lane reads the packet where it lies
 /// and hands the buffer back instead of a copy outliving a dropped original.
@@ -460,6 +477,11 @@ impl Device for QueueDevice {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ip;
         caps.max_transmission_unit = self.mtu;
+        caps.checksum.ipv4 = Checksum::Tx;
+        caps.checksum.tcp = Checksum::Tx;
+        caps.checksum.udp = Checksum::Tx;
+        caps.checksum.icmpv4 = Checksum::Tx;
+        caps.checksum.icmpv6 = Checksum::Tx;
         caps
     }
 }
@@ -493,6 +515,10 @@ impl Readiness {
                 events: libc::POLLIN,
                 revents: 0,
             });
+        }
+        if self.fds.is_empty() {
+            self.ready.clear();
+            return &self.ready;
         }
         let answered =
             unsafe { libc::poll(self.fds.as_mut_ptr(), self.fds.len() as libc::nfds_t, 0) };
@@ -552,6 +578,7 @@ struct Flow {
     cancelled: Option<Arc<AtomicBool>>,
     /// Token of the dial handoff this flow awaits: smoltcp reuses freed handles, so a stale dial result for a recycled handle must not install into this flow.
     generation: u64,
+    tx_last: usize,
 }
 
 impl Flow {
@@ -575,6 +602,7 @@ impl Flow {
             lease: None,
             cancelled: None,
             generation: 0,
+            tx_last: 0,
         }
     }
 
@@ -592,6 +620,7 @@ impl Flow {
         ports: &mut HashSet<u16>,
         retiring: &mut Vec<(SocketHandle, u16, bool)>,
         race_bytes: &mut usize,
+        race_charge: usize,
     ) {
         if self.races.is_empty() {
             if !self.established && sockets.get::<TcpSocket>(self.handle).state() == State::Closed {
@@ -624,7 +653,7 @@ impl Flow {
                 }
                 self.handle = handle;
                 self.local_port = port;
-                *race_bytes -= RACE_BYTES;
+                *race_bytes -= race_charge;
                 return;
             }
             if primary != State::Closed {
@@ -638,7 +667,7 @@ impl Flow {
                 for (handle, port) in self.races.drain(..) {
                     sockets.remove(handle);
                     ports.remove(&port);
-                    *race_bytes -= RACE_BYTES;
+                    *race_bytes -= race_charge;
                 }
                 self.done = true;
                 return;
@@ -648,7 +677,7 @@ impl Flow {
             let (handle, port) = self.races.remove(next);
             self.handle = handle;
             self.local_port = port;
-            *race_bytes -= RACE_BYTES;
+            *race_bytes -= race_charge;
         }
         let closed: Vec<usize> = self
             .races
@@ -662,7 +691,7 @@ impl Flow {
             let (handle, port) = self.races.swap_remove(index);
             sockets.remove(handle);
             ports.remove(&port);
-            *race_bytes -= RACE_BYTES;
+            *race_bytes -= race_charge;
         }
     }
 }
@@ -1107,6 +1136,13 @@ impl Reassembly {
             self.next_expiry = None;
         }
         Some(part)
+    }
+
+    /// How long until the next set expires.
+    #[cfg(unix)]
+    fn wait(&self, now: StdInstant) -> Option<Duration> {
+        self.next_expiry
+            .map(|expiry| expiry.saturating_duration_since(now))
     }
 
     /// Drop sets past the timeout, reading the clock only when one is due.
@@ -1666,6 +1702,9 @@ fn receive_client(stack: &mut ClientStack, packet: Packet) {
         }
     };
     if inner_protocol(&bytes[at..]) == Some(PROTOCOL_TCP) {
+        if let Some(retx) = stack.retx.as_mut() {
+            retx.observe(&bytes[at..], StdInstant::now());
+        }
         stack.device.push(bytes, at);
         return;
     }
@@ -1700,7 +1739,54 @@ pub(crate) fn client(
     wake: Option<Arc<crate::masque_h2::Wake>>,
     windows: Option<ClientWindows>,
 ) {
+    client_with_buffers(
+        config,
+        to_tunnel,
+        packets,
+        flows,
+        headroom,
+        fragment,
+        routes,
+        recycle,
+        wake,
+        windows,
+        TCP_SEND_BUFFER,
+        DIAL_RECV_BUFFER,
+        false,
+        true,
+        None,
+        None,
+    );
+}
+
+#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
+pub(crate) fn client_with_buffers(
+    config: DeviceConfig,
+    to_tunnel: impl Into<ToTunnel>,
+    packets: Packets,
+    flows: Receiver<ClientFlow>,
+    headroom: usize,
+    fragment: usize,
+    routes: UdpRoutes,
+    recycle: Option<Sender<Vec<u8>>>,
+    wake: Option<Arc<crate::masque_h2::Wake>>,
+    windows: Option<ClientWindows>,
+    send_buffer: usize,
+    recv_buffer: usize,
+    retx: bool,
+    cubic: bool,
+    ack_delay: Option<Duration>,
+    acked: Option<FlowAcked>,
+) {
     let mut stack = ClientStack::new(&config, to_tunnel, headroom, fragment);
+    stack.send_buffer = send_buffer;
+    stack.recv_buffer = recv_buffer;
+    stack.race_charge = send_buffer + recv_buffer;
+    stack.retx = retx.then(Retx::default);
+    stack.cubic = cubic;
+    stack.ack_delay = ack_delay;
+    stack.acked = acked;
+    stack.park_on_full = wake.is_some();
     stack.routes = routes;
     stack.device.recycle = recycle;
     stack.windows = windows;
@@ -1761,6 +1847,7 @@ fn retire(
     ports: &mut HashSet<u16>,
     retiring: &mut Vec<(SocketHandle, u16, bool)>,
     race_bytes: &mut usize,
+    race_charge: usize,
 ) {
     retiring.retain(|(handle, port, charged)| {
         if sockets.get::<TcpSocket>(*handle).state() != State::Closed {
@@ -1769,14 +1856,18 @@ fn retire(
         sockets.remove(*handle);
         ports.remove(port);
         if *charged {
-            *race_bytes -= RACE_BYTES;
+            *race_bytes -= race_charge;
         }
         false
     });
 }
 
 /// Run the server stack until its inbound is dropped. `fragment` is the widest inner packet a single tunnel record carries: a masque carrier keeps `TUNNEL_FRAGMENT` regardless of the headroom it reserves, a `WireGuard` carrier uses `config.mtu`.
-#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
+#[allow(
+    clippy::fn_params_excessive_bools,
+    clippy::needless_pass_by_value,
+    clippy::too_many_arguments
+)]
 pub(crate) fn server(
     config: DeviceConfig,
     to_tunnel: impl Into<ToTunnel>,
@@ -1788,6 +1879,8 @@ pub(crate) fn server(
     stop: Option<Arc<AtomicBool>>,
     loopback_rewrites: bool,
     udp_idle: Option<Duration>,
+    retx: bool,
+    cubic: bool,
     delayed_ack: bool,
     server_send_buffer: Option<usize>,
     wake: Option<Arc<crate::masque_h2::Wake>>,
@@ -1804,6 +1897,8 @@ pub(crate) fn server(
         loopback_rewrites,
         udp_idle,
         None,
+        retx,
+        cubic,
         delayed_ack,
         server_send_buffer,
         wake,
@@ -1811,7 +1906,11 @@ pub(crate) fn server(
 }
 
 /// Run the server stack with an optional destination tap claimed before dialing.
-#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
+#[allow(
+    clippy::fn_params_excessive_bools,
+    clippy::needless_pass_by_value,
+    clippy::too_many_arguments
+)]
 pub(crate) fn server_with_tap(
     config: DeviceConfig,
     to_tunnel: impl Into<ToTunnel>,
@@ -1824,6 +1923,8 @@ pub(crate) fn server_with_tap(
     loopback_rewrites: bool,
     udp_idle: Option<Duration>,
     tap: Option<Arc<dyn ServerTap>>,
+    retx: bool,
+    cubic: bool,
     delayed_ack: bool,
     server_send_buffer: Option<usize>,
     wake: Option<Arc<crate::masque_h2::Wake>>,
@@ -1832,8 +1933,10 @@ pub(crate) fn server_with_tap(
         .with_loopback_rewrites(loopback_rewrites)
         .with_udp_idle(udp_idle)
         .with_tap(tap)
+        .with_retx(retx)
         .with_delayed_ack(delayed_ack)
         .with_server_send_buffer(server_send_buffer);
+    stack.cubic = cubic;
     stack.device.recycle = recycle;
     stack.wake.clone_from(&wake);
     loop {
@@ -1968,50 +2071,6 @@ fn wait_for_tun(stack: &ServerStack, wake: &std::os::unix::net::UnixStream) -> b
     fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
 }
 
-/// Poll each active local stream and the wake descriptor for the next turn.
-#[cfg(unix)]
-fn wait_flows_activity(
-    flows: &[Flow],
-    sockets: &SocketSet<'_>,
-    wake: &crate::masque_h2::Wake,
-    send_cap: Option<usize>,
-) {
-    let mut fds: Vec<libc::pollfd> = flows
-        .iter()
-        .filter(|flow| {
-            let socket = sockets.get::<TcpSocket>(flow.handle);
-            !flow.pending
-                && !flow.done
-                && !flow.up_eof
-                && socket.can_send()
-                && send_cap.is_none_or(|cap| socket.send_queue() < cap)
-        })
-        .map(|flow| libc::pollfd {
-            fd: flow.local.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        })
-        .collect();
-    fds.push(libc::pollfd {
-        fd: wake.key(),
-        events: libc::POLLIN,
-        revents: 0,
-    });
-    let millis = i32::try_from(TICK.as_micros().div_ceil(1000).max(1)).unwrap_or(i32::MAX);
-    loop {
-        let answered = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, millis) };
-        if answered > 0 && fds.last().is_some_and(|entry| entry.revents != 0) {
-            wake.take();
-        }
-        if answered >= 0 {
-            return;
-        }
-        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-            return;
-        }
-    }
-}
-
 /// One server turn, or true once the inbound is closed.
 fn server_turn(
     stack: &mut ServerStack,
@@ -2037,17 +2096,15 @@ fn server_turn(
     if progressed {
         return false;
     }
+    #[cfg(unix)]
     if let Some(wake) = wake {
-        #[cfg(unix)]
-        {
-            stack.wait_activity(wake);
-            return false;
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = wake.wait(tick);
-            return false;
-        }
+        stack.wait_activity(wake, tick);
+        return false;
+    }
+    #[cfg(not(unix))]
+    if let Some(wake) = wake {
+        let _ = wake.wait(tick);
+        return false;
     }
     match packets.recv_timeout(tick) {
         Ok(packet) => stack.receive(packet),
@@ -2055,13 +2112,6 @@ fn server_turn(
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return true,
     }
     false
-}
-
-impl ServerStack {
-    #[cfg(unix)]
-    fn wait_activity(&self, wake: &crate::masque_h2::Wake) {
-        wait_flows_activity(&self.flows, &self.sockets, wake, None);
-    }
 }
 
 impl Drop for ServerStack {
@@ -2087,8 +2137,12 @@ struct ClientStack {
     next_port: u16,
     race_bytes: usize,
     retiring: Vec<(SocketHandle, u16, bool)>,
+    pending_tx: VecDeque<Vec<u8>>,
     to_tunnel: ToTunnel,
-    pending_tx: std::collections::VecDeque<Vec<u8>>,
+    send_buffer: usize,
+    recv_buffer: usize,
+    race_charge: usize,
+    park_on_full: bool,
     addresses: Vec<IpAddr>,
     peers: Vec<PeerConfig>,
     reassembly: Reassembly,
@@ -2096,6 +2150,12 @@ struct ClientStack {
     routes: UdpRoutes,
     windows: Option<ClientWindows>,
     started: StdInstant,
+    retx: Option<Retx>,
+    cubic: bool,
+    ack_delay: Option<Duration>,
+    acked: Option<FlowAcked>,
+    #[cfg(unix)]
+    poll_fds: Vec<libc::pollfd>,
 }
 
 impl ClientStack {
@@ -2130,8 +2190,12 @@ impl ClientStack {
             next_port: 49_152,
             race_bytes: 0,
             retiring: Vec::new(),
+            pending_tx: VecDeque::new(),
             to_tunnel: to_tunnel.into(),
-            pending_tx: std::collections::VecDeque::new(),
+            send_buffer: TCP_SEND_BUFFER,
+            recv_buffer: DIAL_RECV_BUFFER,
+            race_charge: RACE_BYTES,
+            park_on_full: false,
             addresses: config.addresses.clone(),
             peers: config.peers.clone(),
             reassembly: Reassembly::default(),
@@ -2139,6 +2203,12 @@ impl ClientStack {
             routes: Arc::default(),
             windows: None,
             started: StdInstant::now(),
+            retx: None,
+            cubic: true,
+            ack_delay: None,
+            acked: None,
+            #[cfg(unix)]
+            poll_fds: Vec::new(),
         }
     }
 
@@ -2261,7 +2331,7 @@ impl ClientStack {
             {
                 continue;
             }
-            if !candidates.is_empty() && self.race_bytes + RACE_BYTES > RACE_BUDGET {
+            if !candidates.is_empty() && self.race_bytes + self.race_charge > RACE_BUDGET {
                 break;
             }
             let Some(local_port) = self.free_port() else {
@@ -2269,14 +2339,22 @@ impl ClientStack {
             };
             let recv_buffer = self
                 .windows
-                .map_or(DIAL_RECV_BUFFER, |windows| windows.recv);
+                .map_or(self.recv_buffer, |windows| windows.recv);
             let mut socket = TcpSocket::new(
                 SocketBuffer::new(vec![0u8; recv_buffer]),
-                SocketBuffer::new(vec![0u8; TCP_SEND_BUFFER]),
+                SocketBuffer::new(vec![0u8; self.send_buffer]),
             );
             socket.set_nagle_enabled(false);
-            socket.set_ack_delay(None);
-            socket.set_congestion_control(CongestionControl::Cubic);
+            socket.set_ack_delay(self.ack_delay.map(|delay| {
+                smoltcp::time::Duration::from_micros(
+                    u64::try_from(delay.as_micros()).unwrap_or(u64::MAX),
+                )
+            }));
+            socket.set_congestion_control(if self.cubic {
+                CongestionControl::Cubic
+            } else {
+                CongestionControl::None
+            });
             if probe {
                 socket.set_timeout(Some(crate::budgets::dial().into()));
             }
@@ -2291,7 +2369,7 @@ impl ClientStack {
             let handle = self.sockets.add(socket);
             self.ports.insert(local_port);
             if !candidates.is_empty() {
-                self.race_bytes += RACE_BYTES;
+                self.race_bytes += self.race_charge;
             }
             candidates.push((handle, local_port));
         }
@@ -2331,6 +2409,12 @@ impl ClientStack {
             .filter(|flow| !flow.pending && !flow.done && !flow.up_eof)
             .count()
             .max(1);
+        if let Some(counter) = &self.acked {
+            let cap = counter.credit_cap.load(Ordering::Relaxed);
+            if cap > 0 {
+                return Some((cap / uploaders).max(1));
+            }
+        }
         self.windows.map(|windows| {
             let total = if uploaders == 1 {
                 windows.send
@@ -2342,6 +2426,7 @@ impl ClientStack {
     }
 
     /// Drive the interface, every flow, and the queued transmits one turn.
+    #[allow(clippy::too_many_lines)]
     fn poll(&mut self) -> bool {
         let now = self.now();
         self.reassembly.expire_due();
@@ -2366,62 +2451,113 @@ impl ClientStack {
                 &mut self.ports,
                 &mut retiring,
                 &mut self.race_bytes,
+                self.race_charge,
             );
-            moved |= pump(flow, &mut self.sockets, up_ready, send_cap);
+            moved |= pump(
+                flow,
+                &mut self.sockets,
+                up_ready,
+                send_cap,
+                self.acked.as_deref(),
+            );
         }
         self.iface.poll(now, &mut self.device, &mut self.sockets);
+        let due = self
+            .retx
+            .as_mut()
+            .map_or_else(Vec::new, |retx| retx.due(StdInstant::now()));
+        if let Some(counter) = &self.acked {
+            counter.inner_polls.fetch_add(1, Ordering::Relaxed);
+            if !due.is_empty() {
+                counter.inner_retx.fetch_add(due.len(), Ordering::Relaxed);
+            }
+            let mut queued = 0usize;
+            let mut can_send = 0usize;
+            for flow in &self.flows {
+                let socket = self.sockets.get::<TcpSocket>(flow.handle);
+                queued = queued.saturating_add(socket.send_queue());
+                if socket.can_send() {
+                    can_send += 1;
+                }
+            }
+            counter.inner_queued.store(queued, Ordering::Relaxed);
+            counter.inner_can_send.store(can_send, Ordering::Relaxed);
+            counter
+                .inner_out
+                .store(self.device.tx.len() + self.pending_tx.len(), Ordering::Relaxed);
+        }
+        for packet in due.into_iter().rev() {
+            self.device.tx.push_front(packet);
+        }
         retire(
             &mut self.sockets,
             &mut self.ports,
             &mut retiring,
             &mut self.race_bytes,
+            self.race_charge,
         );
         self.retiring = retiring;
-        if self.windows.is_some() {
-            while let Some(packet) = self.pending_tx.pop_front() {
-                match self.to_tunnel.try_send(packet) {
-                    Ok(()) => moved = true,
-                    Err(mpsc::TrySendError::Full(packet)) => {
-                        self.pending_tx.push_front(packet);
-                        break;
-                    }
-                    Err(mpsc::TrySendError::Disconnected(_)) => return moved,
+        let mut blocked = false;
+        while let Some(packet) = self.pending_tx.pop_front() {
+            match self.to_tunnel.try_send(packet) {
+                Ok(()) => moved = true,
+                Err(mpsc::TrySendError::Full(packet)) => {
+                    self.pending_tx.push_front(packet);
+                    blocked = true;
+                    break;
                 }
+                Err(mpsc::TrySendError::Disconnected(_)) => return moved,
             }
-            for _ in 0..TX_BURST {
-                if !self.pending_tx.is_empty() {
-                    break;
-                }
-                let Some(packet) = self.device.tx.pop_front() else {
-                    break;
-                };
-                match try_send_packet(&self.to_tunnel, packet, self.headroom, self.fragment) {
-                    Flush::Sent => moved = true,
-                    Flush::Blocked(packet) => {
-                        self.device.tx.push_front(packet);
-                        break;
-                    }
-                    Flush::Partial(fragments) => {
-                        moved = true;
-                        self.pending_tx.extend(fragments);
-                        break;
-                    }
-                    Flush::Closed => return moved,
-                }
+        }
+        for _ in 0..TX_BURST {
+            if !self.pending_tx.is_empty() {
+                break;
             }
-        } else {
-            for _ in 0..TX_BURST {
-                let Some(packet) = self.device.tx.pop_front() else {
+            let Some(packet) = self.device.tx.pop_front() else {
+                break;
+            };
+            let seg = self.retx.as_ref().and_then(|_| {
+                parse_tcp(&packet[self.headroom..])
+                    .filter(|seg| seg.payload > 0 || seg.flags & 0x05 != 0)
+            });
+            let sent_at = StdInstant::now();
+            let recorded = if let (Some(retx), Some(seg)) = (self.retx.as_mut(), seg) {
+                retx.record(seg, &packet, sent_at)
+            } else {
+                false
+            };
+            match try_send_packet(&self.to_tunnel, packet, self.headroom, self.fragment) {
+                Flush::Sent => moved = true,
+                Flush::Blocked(packet) => {
+                    if recorded && let (Some(retx), Some(seg)) = (self.retx.as_mut(), seg) {
+                        retx.unrecord(seg);
+                    }
+                    self.device.tx.push_front(packet);
+                    blocked = true;
                     break;
-                };
-                if !send_packet(&self.to_tunnel, packet, self.headroom, self.fragment) {
-                    return moved;
                 }
+                Flush::Partial(fragments) => {
+                    moved = true;
+                    self.pending_tx.extend(fragments);
+                    blocked = true;
+                    break;
+                }
+                Flush::Closed => return moved,
             }
         }
         let mut retiring = std::mem::take(&mut self.retiring);
+        let acked = self.acked.as_deref();
         self.flows.retain_mut(|flow| {
             if flow.done {
+                if let Some(acks) = acked {
+                    acks.totals
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(flow.local_port, FLOW_CLOSED);
+                    if let Some(wake) = &acks.wake {
+                        wake.post();
+                    }
+                }
                 let _ = flow.local.shutdown(Shutdown::Both);
                 self.sockets.remove(flow.handle);
                 self.ports.remove(&flow.local_port);
@@ -2437,14 +2573,93 @@ impl ClientStack {
         self.retiring = retiring;
         if self.windows.is_some() {
             moved
+        } else if blocked && self.park_on_full {
+            false
         } else {
-            moved || !self.device.tx.is_empty()
+            moved || !self.device.tx.is_empty() || !self.pending_tx.is_empty()
         }
     }
 
+    /// How long the stack may sleep before its next timer or expiry is due.
     #[cfg(unix)]
-    fn wait_activity(&self, wake: &crate::masque_h2::Wake) {
-        wait_flows_activity(&self.flows, &self.sockets, wake, self.send_cap());
+    fn wait_timeout(&mut self, now: StdInstant) -> Option<Duration> {
+        let smoltcp_now =
+            Instant::from_millis(now.saturating_duration_since(self.started).as_millis() as i64);
+        let mut wait = {
+            let iface = &mut self.iface;
+            iface
+                .poll_delay(smoltcp_now, &self.sockets)
+                .map(|delay| Duration::from_micros(delay.total_micros()))
+        };
+        if let Some(retx) = &self.retx
+            && let Some(next) = retx.wait(now)
+        {
+            wait = Some(wait.map_or(next, |wait| wait.min(next)));
+        }
+        if let Some(next) = self.reassembly.wait(now) {
+            wait = Some(wait.map_or(next, |wait| wait.min(next)));
+        }
+        wait
+    }
+
+    #[cfg(unix)]
+    fn wait_activity(&mut self, wake: &crate::masque_h2::Wake) {
+        if wake.wait_start() {
+            return;
+        }
+        let timeout = self.wait_timeout(StdInstant::now());
+        let blocked = !self.pending_tx.is_empty() || !self.device.tx.is_empty();
+        let send_cap = self.send_cap();
+        let fds = &mut self.poll_fds;
+        fds.clear();
+        if !blocked {
+            for flow in &self.flows {
+                if flow.pending || flow.done {
+                    continue;
+                }
+                let mut events = 0;
+                if flow.down_pending() {
+                    events |= libc::POLLOUT;
+                }
+                let socket = self.sockets.get::<TcpSocket>(flow.handle);
+                if !flow.up_eof
+                    && socket.can_send()
+                    && send_cap.is_none_or(|cap| socket.send_queue() < cap)
+                {
+                    events |= libc::POLLIN;
+                }
+                if events == 0 {
+                    continue;
+                }
+                fds.push(libc::pollfd {
+                    fd: flow.local.as_raw_fd(),
+                    events,
+                    revents: 0,
+                });
+            }
+        }
+        fds.push(libc::pollfd {
+            fd: wake.key(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        let millis = timeout.map_or(-1, |wait| {
+            i32::try_from(wait.as_micros().div_ceil(1000).max(1)).unwrap_or(i32::MAX)
+        });
+        loop {
+            let answered =
+                unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, millis) };
+            if answered > 0 && fds.last().is_some_and(|entry| entry.revents != 0) {
+                wake.take();
+            }
+            if answered >= 0 {
+                break;
+            }
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                break;
+            }
+        }
+        wake.wait_stop();
     }
 
     fn now(&self) -> Instant {
@@ -2612,7 +2827,7 @@ fn parse_tcp(packet: &[u8]) -> Option<TcpSegment> {
 }
 
 const RETX_INITIAL_RTO: Duration = Duration::from_millis(10);
-const RETX_MIN_RTO: Duration = Duration::from_millis(2);
+const RETX_MIN_RTO: Duration = Duration::from_millis(20);
 const RETX_MAX_RTO: Duration = Duration::from_millis(250);
 const RETX_SEGMENTS: usize = 1024;
 const RETX_FLOWS: usize = 4096;
@@ -2627,6 +2842,7 @@ struct RetxKey {
 }
 
 struct RetxSeg {
+    seq: u32,
     end: u32,
     packet: Vec<u8>,
     sent_at: StdInstant,
@@ -2636,7 +2852,7 @@ struct RetxSeg {
 struct RetxFlow {
     una: u32,
     max_seq: u32,
-    segments: BTreeMap<u32, RetxSeg>,
+    segments: VecDeque<RetxSeg>,
     last_progress: StdInstant,
     last_retx: Option<StdInstant>,
     srtt: Option<Duration>,
@@ -2651,7 +2867,7 @@ impl RetxFlow {
         Self {
             una: seq,
             max_seq: seq,
-            segments: BTreeMap::new(),
+            segments: VecDeque::new(),
             last_progress: now,
             last_retx: None,
             srtt: None,
@@ -2668,24 +2884,24 @@ impl RetxFlow {
         })
     }
 
-    fn advance(&mut self, ack: u32, now: StdInstant) -> bool {
+    fn advance(&mut self, ack: u32, now: StdInstant, pool: &mut Vec<Vec<u8>>) -> bool {
         let delta = ack.wrapping_sub(self.una);
         if delta == 0 || delta >= 1 << 30 || ack.wrapping_sub(self.max_seq).cast_signed() > 0 {
             return false;
         }
         self.una = ack;
         let mut sample = None;
-        while let Some(&seq) = self.segments.keys().next() {
-            let Some(seg) = self.segments.get(&seq) else {
-                break;
-            };
+        while let Some(seg) = self.segments.front() {
             if seg.end.wrapping_sub(ack).cast_signed() > 0 {
                 break;
             }
+            let seg = self.segments.pop_front().expect("front was just observed");
             if !seg.retransmitted {
                 sample = Some(now.saturating_duration_since(seg.sent_at));
             }
-            self.segments.remove(&seq);
+            if pool.len() < RETX_SEGMENTS {
+                pool.push(seg.packet);
+            }
         }
         if let Some(sample) = sample {
             match self.srtt {
@@ -2722,10 +2938,14 @@ impl RetxFlow {
 #[derive(Default)]
 struct Retx {
     flows: HashMap<RetxKey, RetxFlow>,
+    pool: Vec<Vec<u8>>,
 }
 
 impl Retx {
     fn observe(&mut self, packet: &[u8], now: StdInstant) {
+        if self.flows.is_empty() {
+            return;
+        }
         let Some(seg) = parse_tcp(packet) else {
             return;
         };
@@ -2742,7 +2962,7 @@ impl Retx {
             return;
         };
         let dup = seg.payload == 0 && seg.ack == flow.una && !flow.segments.is_empty();
-        if flow.advance(seg.ack, now) {
+        if flow.advance(seg.ack, now, &mut self.pool) {
             return;
         }
         if dup {
@@ -2755,12 +2975,12 @@ impl Retx {
         }
     }
 
-    fn record(&mut self, seg: TcpSegment, packet: Vec<u8>, now: StdInstant) {
+    fn record(&mut self, seg: TcpSegment, packet: &[u8], now: StdInstant) -> bool {
         let (key, dir) = seg.key_dir();
         let rk = RetxKey { key, dir };
         if seg.flags & 0x04 != 0 {
             self.flows.remove(&rk);
-            return;
+            return false;
         }
         let data_end = seg.seq.wrapping_add(seg.payload as u32);
         let last_seq = if seg.flags & 0x01 != 0 {
@@ -2770,44 +2990,131 @@ impl Retx {
         };
         if !self.flows.contains_key(&rk) {
             if seg.payload == 0 || self.flows.len() >= RETX_FLOWS {
-                return;
+                return false;
             }
             self.flows.insert(rk, RetxFlow::new(now, seg.seq));
         }
         let Some(flow) = self.flows.get_mut(&rk) else {
-            return;
+            return false;
         };
         if last_seq.wrapping_sub(flow.max_seq).cast_signed() > 0 {
             flow.max_seq = last_seq;
         }
         if seg.payload == 0 || data_end.wrapping_sub(flow.una).cast_signed() <= 0 {
-            return;
+            return false;
         }
         if flow.segments.len() >= RETX_SEGMENTS {
-            return;
+            return false;
+        }
+        if let Some(last) = flow.segments.back() {
+            if seg.seq == last.seq {
+                return false;
+            }
+            if seg.seq.wrapping_sub(last.seq).cast_signed() < 0
+                && flow.segments.iter().any(|existing| existing.seq == seg.seq)
+            {
+                return false;
+            }
         }
         if flow.segments.is_empty() {
             flow.last_progress = now;
         }
-        flow.segments.entry(seg.seq).or_insert(RetxSeg {
+        let mut copy = self.pool.pop().unwrap_or_default();
+        copy.clear();
+        copy.extend_from_slice(packet);
+        let item = RetxSeg {
+            seq: seg.seq,
             end: data_end,
-            packet,
+            packet: copy,
             sent_at: now,
             retransmitted: false,
-        });
+        };
+        if flow
+            .segments
+            .back()
+            .is_none_or(|last| seg.seq.wrapping_sub(last.seq).cast_signed() > 0)
+        {
+            flow.segments.push_back(item);
+        } else {
+            let position = flow
+                .segments
+                .iter()
+                .position(|existing| seg.seq.wrapping_sub(existing.seq).cast_signed() < 0)
+                .unwrap_or(flow.segments.len());
+            flow.segments.insert(position, item);
+        }
+        true
+    }
+
+    fn unrecord(&mut self, seg: TcpSegment) {
+        let (key, dir) = seg.key_dir();
+        let rk = RetxKey { key, dir };
+        let Some(flow) = self.flows.get_mut(&rk) else {
+            return;
+        };
+        if let Some(position) = flow
+            .segments
+            .iter()
+            .position(|existing| existing.seq == seg.seq)
+            && let Some(seg) = flow.segments.remove(position)
+        {
+            self.pool.push(seg.packet);
+        }
+    }
+
+    /// How long until the earliest flow expiry, retransmit or duplicate-ACK probe.
+    #[cfg(unix)]
+    fn wait(&self, now: StdInstant) -> Option<Duration> {
+        let sooner = |wait: &mut Option<Duration>, delay: Duration| {
+            *wait = Some(wait.map_or(delay, |current| current.min(delay)));
+        };
+        let mut wait: Option<Duration> = None;
+        for flow in self.flows.values() {
+            let activity = flow
+                .last_retx
+                .map_or(flow.last_progress, |last| last.max(flow.last_progress));
+            let ttl = if flow.segments.is_empty() {
+                RETX_EMPTY_TTL
+            } else {
+                RETX_FLOW_TTL
+            };
+            sooner(&mut wait, (activity + ttl).saturating_duration_since(now));
+            let Some(seg) = flow.segments.front() else {
+                continue;
+            };
+            if seg.seq.wrapping_sub(flow.una).cast_signed() > 0
+                || seg.end.wrapping_sub(flow.una).cast_signed() <= 0
+            {
+                continue;
+            }
+            if flow.need_retx {
+                let at = flow
+                    .last_retx
+                    .map_or(now, |last| last + Duration::from_millis(1));
+                sooner(&mut wait, at.saturating_duration_since(now));
+            }
+            sooner(
+                &mut wait,
+                (activity + flow.rto).saturating_duration_since(now),
+            );
+        }
+        wait
     }
 
     fn due(&mut self, now: StdInstant) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         self.flows.retain(|_, flow| {
-            let age = now.saturating_duration_since(flow.last_progress);
+            let activity = flow
+                .last_retx
+                .map_or(flow.last_progress, |last| last.max(flow.last_progress));
+            let age = now.saturating_duration_since(activity);
             age < RETX_FLOW_TTL && (!flow.segments.is_empty() || age < RETX_EMPTY_TTL)
         });
         for flow in self.flows.values_mut() {
-            let Some((&seq, seg)) = flow.segments.iter().next() else {
+            let Some(seg) = flow.segments.front() else {
                 continue;
             };
-            if seq.wrapping_sub(flow.una).cast_signed() > 0 {
+            if seg.seq.wrapping_sub(flow.una).cast_signed() > 0 {
                 continue;
             }
             if seg.end.wrapping_sub(flow.una).cast_signed() <= 0 {
@@ -2831,7 +3138,7 @@ impl Retx {
             {
                 continue;
             }
-            let Some((_, seg)) = flow.segments.iter_mut().next() else {
+            let Some(seg) = flow.segments.front_mut() else {
                 continue;
             };
             out.push(seg.packet.clone());
@@ -2839,7 +3146,7 @@ impl Retx {
             flow.last_retx = Some(now);
             flow.need_retx = false;
             flow.dups = 0;
-            if !dup_due {
+            if time_due {
                 flow.rto = (flow.rto * 2).min(RETX_MAX_RTO);
             }
         }
@@ -2853,6 +3160,7 @@ pub(crate) trait ServerTap: Send + Sync {
     fn serve(&self, local: SocketAddr, remote: SocketAddr, stream: Connection);
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct ServerStack {
     device: QueueDevice,
     headroom: usize,
@@ -2860,6 +3168,8 @@ struct ServerStack {
     sockets: SocketSet<'static>,
     flows: Vec<Flow>,
     readiness: Readiness,
+    #[cfg(unix)]
+    poll_fds: Vec<libc::pollfd>,
     listeners: HashMap<u16, Vec<Listener>>,
     syn_ports: Vec<u16>,
     udp: HashMap<([u8; 32], SocketAddr, SocketAddr), UdpLane>,
@@ -2882,6 +3192,8 @@ struct ServerStack {
     dial_rx: std::sync::mpsc::Receiver<(SocketHandle, u64, Option<Connection>)>,
     next_dial_generation: u64,
     retx: Retx,
+    retx_enabled: bool,
+    cubic: bool,
     tap: Option<Arc<dyn ServerTap>>,
     delayed_ack: bool,
     server_send_buffer: usize,
@@ -2945,6 +3257,8 @@ impl ServerStack {
             sockets: SocketSet::new(Vec::new()),
             flows: Vec::new(),
             readiness: Readiness::new(),
+            #[cfg(unix)]
+            poll_fds: Vec::new(),
             listeners: HashMap::new(),
             syn_ports: Vec::new(),
             udp: HashMap::new(),
@@ -2966,6 +3280,8 @@ impl ServerStack {
             dial_rx,
             next_dial_generation: 1,
             retx: Retx::default(),
+            retx_enabled: true,
+            cubic: false,
             tap: None,
             delayed_ack: false,
             server_send_buffer: SERVER_TCP_SEND_BUFFER,
@@ -3009,6 +3325,11 @@ impl ServerStack {
         if let Some(server_send_buffer) = server_send_buffer {
             self.server_send_buffer = server_send_buffer;
         }
+        self
+    }
+
+    fn with_retx(mut self, enabled: bool) -> Self {
+        self.retx_enabled = enabled;
         self
     }
 
@@ -3065,7 +3386,9 @@ impl ServerStack {
         match protocol {
             Some(PROTOCOL_TCP) => {
                 // `lower_syn_mss` rewrites only a SYN's MSS option, so only a SYN pays the copy that makes the incoming datagram mutable; a data segment is pushed where it lies.
-                self.retx.observe(&bytes[at..], StdInstant::now());
+                if self.retx_enabled {
+                    self.retx.observe(&bytes[at..], StdInstant::now());
+                }
                 if is_syn(&bytes[at..]) {
                     let mut owned = bytes.into_vec();
                     lower_syn_mss(&mut owned, at, self.syn_mss_mtu);
@@ -3203,12 +3526,14 @@ impl ServerStack {
         let ready = self.readiness.sync(&self.flows);
         let mut moved = false;
         for (flow, &up_ready) in self.flows.iter_mut().zip(ready) {
-            moved |= pump(flow, &mut self.sockets, up_ready, None);
+            moved |= pump(flow, &mut self.sockets, up_ready, None, None);
         }
         self.iface.poll(now, &mut self.device, &mut self.sockets);
-        let retx_at = StdInstant::now();
-        for packet in self.retx.due(retx_at) {
-            self.device.tx.push_front(packet);
+        if self.retx_enabled {
+            let retx_at = StdInstant::now();
+            for packet in self.retx.due(retx_at).into_iter().rev() {
+                self.device.tx.push_front(packet);
+            }
         }
         // Finish a stashed fragment tail before any newer packet, so its run stays whole and in order.
         while let Some(packet) = self.pending_tx.pop_front() {
@@ -3229,25 +3554,21 @@ impl ServerStack {
                 break;
             };
             lower_syn_ack_mss(&mut packet, self.headroom, self.syn_mss_mtu);
-            let seg = parse_tcp(&packet[self.headroom..]);
-            let copy = seg
-                .filter(|seg| seg.payload > 0 || seg.flags & 0x05 != 0)
-                .map(|seg| (seg, packet.clone()));
+            let seg = parse_tcp(&packet[self.headroom..])
+                .filter(|seg| seg.payload > 0 || seg.flags & 0x05 != 0);
             let sent_at = StdInstant::now();
+            let recorded =
+                self.retx_enabled && seg.is_some_and(|seg| self.retx.record(seg, &packet, sent_at));
             match try_send_packet(&self.to_tunnel, packet, self.headroom, self.fragment) {
-                Flush::Sent => {
-                    if let Some((seg, copy)) = copy {
-                        self.retx.record(seg, copy, sent_at);
-                    }
-                }
+                Flush::Sent => {}
                 Flush::Blocked(packet) => {
+                    if recorded && let Some(seg) = seg {
+                        self.retx.unrecord(seg);
+                    }
                     self.device.tx.push_front(packet);
                     break;
                 }
                 Flush::Partial(fragments) => {
-                    if let Some((seg, copy)) = copy {
-                        self.retx.record(seg, copy, sent_at);
-                    }
                     self.pending_tx.extend(fragments);
                     break;
                 }
@@ -3323,7 +3644,11 @@ impl ServerStack {
             .delayed_ack
             .then(|| smoltcp::time::Duration::from_millis(1));
         socket.set_ack_delay(ack_delay);
-        socket.set_congestion_control(CongestionControl::None);
+        socket.set_congestion_control(if self.cubic {
+            CongestionControl::Cubic
+        } else {
+            CongestionControl::None
+        });
         if socket.listen(IpListenEndpoint { addr: None, port }).is_ok() {
             let handle = self.sockets.add(socket);
             listeners.push(Listener {
@@ -3449,6 +3774,78 @@ impl ServerStack {
         self.iface.set_any_ip(true);
     }
 
+    #[cfg(unix)]
+    fn wait_timeout(&mut self, now: StdInstant, cap: Duration) -> Duration {
+        let smoltcp_now =
+            Instant::from_millis(now.saturating_duration_since(self.started).as_millis() as i64);
+        let mut wait = {
+            let iface = &mut self.iface;
+            iface
+                .poll_delay(smoltcp_now, &self.sockets)
+                .map(|delay| Duration::from_micros(delay.total_micros()))
+        };
+        if let Some(next) = self.retx.wait(now) {
+            wait = Some(wait.map_or(next, |wait| wait.min(next)));
+        }
+        if let Some(next) = self.reassembly.wait(now) {
+            wait = Some(wait.map_or(next, |wait| wait.min(next)));
+        }
+        wait.map_or(cap, |wait| wait.min(cap))
+    }
+
+    #[cfg(unix)]
+    fn wait_activity(&mut self, wake: &crate::masque_h2::Wake, cap: Duration) {
+        if wake.wait_start() {
+            return;
+        }
+        let timeout = self.wait_timeout(StdInstant::now(), cap);
+        let blocked = !self.pending_tx.is_empty() || !self.device.tx.is_empty();
+        let fds = &mut self.poll_fds;
+        fds.clear();
+        if !blocked {
+            for flow in &self.flows {
+                if flow.pending || flow.done {
+                    continue;
+                }
+                let mut events = 0;
+                if flow.down_pending() {
+                    events |= libc::POLLOUT;
+                }
+                if !flow.up_eof && self.sockets.get::<TcpSocket>(flow.handle).can_send() {
+                    events |= libc::POLLIN;
+                }
+                if events == 0 {
+                    continue;
+                }
+                fds.push(libc::pollfd {
+                    fd: flow.local.as_raw_fd(),
+                    events,
+                    revents: 0,
+                });
+            }
+        }
+        fds.push(libc::pollfd {
+            fd: wake.key(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        let millis = i32::try_from(timeout.as_micros().div_ceil(1000).max(1)).unwrap_or(i32::MAX);
+        loop {
+            let answered =
+                unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, millis) };
+            if answered > 0 && fds.last().is_some_and(|entry| entry.revents != 0) {
+                wake.take();
+            }
+            if answered >= 0 {
+                break;
+            }
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                break;
+            }
+        }
+        wake.wait_stop();
+    }
+
     fn now(&self) -> Instant {
         Instant::from_millis(self.started.elapsed().as_millis() as i64)
     }
@@ -3525,12 +3922,33 @@ fn pump(
     sockets: &mut SocketSet<'_>,
     up_ready: bool,
     send_cap: Option<usize>,
+    acked: Option<&FlowAckedCounters>,
 ) -> bool {
+    let socket = sockets.get_mut::<TcpSocket>(flow.handle);
+    let queued = socket.send_queue();
+    if let Some(counter) = acked
+        && let Some(delta) = flow.tx_last.checked_sub(queued)
+    {
+        let mut acks = counter
+            .totals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = acks.entry(flow.local_port).or_insert(0);
+        if *entry == FLOW_CLOSED {
+            *entry = 0;
+        }
+        *entry = entry.saturating_add(delta as u64);
+        if delta > 0
+            && counter.credit_wait.load(Ordering::Relaxed)
+            && let Some(wake) = &counter.wake
+        {
+            wake.post();
+        }
+    }
     if flow.pending {
         return false;
     }
     let mut moved = false;
-    let socket = sockets.get_mut::<TcpSocket>(flow.handle);
     if matches!(socket.state(), State::Established | State::CloseWait) {
         if !flow.established {
             socket.set_timeout(None);
@@ -3653,6 +4071,7 @@ fn pump(
     if flow.sent_fin && flow.down_eof && socket.state() == State::Closed {
         flow.done = true;
     }
+    flow.tx_last = socket.send_queue();
     moved
 }
 
@@ -8845,12 +9264,9 @@ mod retx_tests {
         let mut retx = Retx::default();
         let first = packet(local, peer, (80, 40000), 1001, 1, 0x18, &[1; 100]);
         let second = packet(local, peer, (80, 40000), 1101, 1, 0x18, &[2; 100]);
-        retx.record(parse_tcp(&first).unwrap(), first.clone(), now);
-        retx.record(parse_tcp(&second).unwrap(), second.clone(), now);
-        assert_eq!(
-            retx.due(now + Duration::from_millis(1)),
-            Vec::<Vec<u8>>::new()
-        );
+        retx.record(parse_tcp(&first).unwrap(), &first, now);
+        retx.record(parse_tcp(&second).unwrap(), &second, now);
+        assert_eq!(retx.due(now + Duration::from_millis(1)).len(), 0);
         assert_eq!(
             retx.due(now + Duration::from_millis(20)),
             vec![first.clone()]
@@ -8862,7 +9278,22 @@ mod retx_tests {
         let flow = retx.flows.values().next().expect("flow");
         assert_eq!(flow.una, 1101);
         assert_eq!(flow.segments.len(), 1);
-        assert_eq!(flow.segments.values().next().unwrap().packet, second);
+        assert_eq!(flow.segments.front().unwrap().packet, second);
+    }
+
+    #[test]
+    fn an_active_retransmit_flow_outlives_the_flow_ttl() {
+        let now = StdInstant::now();
+        let peer = [10, 0, 0, 2];
+        let local = [10, 0, 0, 1];
+        let mut retx = Retx::default();
+        let data = packet(local, peer, (80, 40000), 1001, 1, 0x18, &[6; 100]);
+        retx.record(parse_tcp(&data).unwrap(), &data, now);
+        assert_eq!(retx.due(now + Duration::from_millis(20)).len(), 1);
+        let second = now + Duration::from_millis(20) + Duration::from_secs(59);
+        assert_eq!(retx.due(second).len(), 1);
+        let late = second + RETX_FLOW_TTL + Duration::from_secs(1);
+        assert_eq!(retx.due(late).len(), 0);
     }
 
     #[test]
@@ -8872,14 +9303,14 @@ mod retx_tests {
         let local = [10, 0, 0, 1];
         let mut retx = Retx::default();
         let fin = packet(local, peer, (80, 40000), 1001, 1, 0x19, &[3; 10]);
-        retx.record(parse_tcp(&fin).unwrap(), fin, now);
+        retx.record(parse_tcp(&fin).unwrap(), &fin, now);
         retx.observe(
             &ack(peer, local, (40000, 80), 1012),
             now + Duration::from_millis(1),
         );
         assert!(retx.flows.values().all(|flow| flow.segments.is_empty()));
         let data = packet(local, peer, (80, 40000), 1012, 1, 0x18, &[4; 10]);
-        retx.record(parse_tcp(&data).unwrap(), data, now);
+        retx.record(parse_tcp(&data).unwrap(), &data, now);
         let rst = packet(peer, local, (40000, 80), 1012, 1, 0x14, &[]);
         retx.observe(&rst, now);
         assert_eq!(retx.flows.len(), 0);
@@ -8892,7 +9323,7 @@ mod retx_tests {
         let local = [10, 0, 0, 1];
         let mut retx = Retx::default();
         let data = packet(local, peer, (80, 40000), 1001, 1, 0x18, &[5; 100]);
-        retx.record(parse_tcp(&data).unwrap(), data, now);
+        retx.record(parse_tcp(&data).unwrap(), &data, now);
         let mut nr = packet(peer, local, (40000, 80), 1, 1001, 0x10, &[0; 12]);
         nr[32] = 8 << 4;
         nr[40] = 5;

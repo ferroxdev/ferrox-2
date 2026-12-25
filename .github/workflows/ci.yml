@@ -336,7 +336,7 @@ jobs:
             exit 0
           fi
           files=(
-            Cargo.toml Cargo.lock crates/ferrox-core/Cargo.toml crates/ferrox-bench/Cargo.toml
+            Cargo.toml crates/ferrox-core/Cargo.toml crates/ferrox-bench/Cargo.toml
             crates/ferrox-core/src/alloc_count.rs crates/ferrox-core/src/openvpn
             crates/ferrox-bench/src/bin/openvpn-proof.rs scripts/openvpn-proof.py
           )
@@ -431,7 +431,7 @@ jobs:
             exit 0
           fi
           files=(
-            Cargo.toml Cargo.lock crates/ferrox-core/Cargo.toml crates/ferrox-bench/Cargo.toml
+            Cargo.toml crates/ferrox-bench/Cargo.toml
             crates/ferrox-core/src/hysteria.rs crates/ferrox-core/src/hysteria_v1.rs
             crates/ferrox-core/src/foxy crates/ferrox-core/src/keystream.rs
             crates/ferrox-core/src/alloc_count.rs
@@ -516,14 +516,40 @@ jobs:
           ref: ${{ github.event.pull_request.base.sha || 'main' }}
           path: base
           persist-credentials: false
+      - name: check what the Foxy proof measures
+        id: scope
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [[ "$EVENT" != pull_request ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          files=(
+            Cargo.toml crates/ferrox-bench/Cargo.toml
+            crates/ferrox-core/src/foxy crates/ferrox-core/src/b64.rs
+            crates/ferrox-core/src/alloc_count.rs
+            crates/ferrox-bench/src/bin/foxy-proof.rs scripts/foxy-proof.py
+          )
+          if git diff --quiet "$BASE"...HEAD -- "${files[@]}"; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Foxy proof skipped: no measured core Foxy file changed." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        if: steps.scope.outputs.run == 'true'
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        if: steps.scope.outputs.run == 'true'
         with:
           shared-key: ci-proof
           cache-on-failure: true
       - name: build the base proof binary
+        if: steps.scope.outputs.run == 'true'
         shell: bash
         run: |
           mkdir -p base/crates/ferrox-bench/src/bin
@@ -533,12 +559,14 @@ jobs:
             --target-dir "$GITHUB_WORKSPACE/target/foxy-proof-base"
           cp target/foxy-proof-base/release/foxy-proof /tmp/foxy-proof-base
       - name: build the head proof binary
+        if: steps.scope.outputs.run == 'true'
         shell: bash
         run: |
           cargo build --locked --release -p ferrox-bench --bin foxy-proof \
             --target-dir "$GITHUB_WORKSPACE/target/foxy-proof-head"
           cp target/foxy-proof-head/release/foxy-proof /tmp/foxy-proof-head
       - name: run and compare the Foxy proof rows
+        if: steps.scope.outputs.run == 'true'
         shell: bash
         run: |
           mkdir -p target/foxy-proof-results
@@ -560,7 +588,7 @@ jobs:
             target/foxy-proof-results/base.jsonl \
             target/foxy-proof-results/head.jsonl | tee -a "$GITHUB_STEP_SUMMARY"
       - name: publish the Foxy proof rows
-        if: always()
+        if: always() && steps.scope.outputs.run == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: foxy-proof

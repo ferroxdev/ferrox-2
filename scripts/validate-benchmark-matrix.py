@@ -56,6 +56,7 @@ THROUGHPUT_ENGINES = [
     "corduit",
     "openvpn",
     "openvpn3",
+    "corevpn",
 ]
 MEDIAN_METRICS = (
     "throughput_mib_s",

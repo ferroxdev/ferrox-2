@@ -5290,6 +5290,7 @@ pub(crate) mod loopback {
             curves: Vec::new(),
             send_tickets: true,
             reject_unknown_sni: false,
+            client_ca: None,
             server_config_cache: std::sync::Arc::default(),
             issuer: None,
             ech_server_keys: None,

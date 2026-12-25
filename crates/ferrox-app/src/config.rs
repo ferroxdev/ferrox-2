@@ -764,6 +764,7 @@ pub(crate) fn tls_identity_from_settings(
         curves: Vec::new(),
         send_tickets: true,
         reject_unknown_sni: false,
+        client_ca: None,
         server_config_cache: std::sync::Arc::default(),
         issuer,
         ech_server_keys: None,
@@ -1393,13 +1394,15 @@ fn tls_curves(tls: Option<&Json>, shaped: bool) -> Result<std::sync::Arc<[u16]>,
 /// The TLS group id an xray curve name stands for, lowercased as `ParseCurveName` compares them.
 pub(crate) fn curve_id(name: &str) -> Option<u16> {
     Some(match name.to_ascii_lowercase().as_str() {
-        "curvep256" | "p256" => 0x0017,
-        "curvep384" | "p384" => 0x0018,
-        "curvep521" | "p521" => 0x0019,
+        "curvep256" | "p256" | "prime256v1" | "secp256r1" => 0x0017,
+        "curvep384" | "p384" | "secp384r1" => 0x0018,
+        "curvep521" | "p521" | "secp521r1" => 0x0019,
         "x25519" => 0x001d,
-        "x25519mlkem768" => 0x11ec,
-        "secp256r1mlkem768" => 0x11eb,
-        "secp384r1mlkem1024" => 0x11ed,
+        "x25519mlkem768" | "mlkem768x25519" => 0x11ec,
+        "secp256r1mlkem768" | "p256mlkem768" | "mlkem768p256" => 0x11eb,
+        "secp384r1mlkem1024" | "p384mlkem1024" | "mlkem1024p384" => 0x11ed,
+        "mlkem768" => 0x0201,
+        "mlkem1024" => 0x0202,
         _ => return None,
     })
 }
@@ -7042,9 +7045,18 @@ mod tests {
             "the shaped hello draws a share for the ML-KEM hybrid it can carry"
         );
         assert_eq!(
-            dial(r#""fingerprint": "unsafe", "curvePreferences": ["x25519mlkem768", "x25519"]"#),
+            dial(
+                r#""fingerprint": "unsafe", "curvePreferences": ["x25519mlkem768", "secp256r1mlkem768", "mlkem1024", "mlkem768", "x25519"]"#,
+            ),
+            vec![0x11ec, 0x11eb, 0x0202, 0x0201, 0x001d],
+            "the stock client offers the ML-KEM groups aws-lc-rs carries"
+        );
+        assert_eq!(
+            dial(
+                r#""fingerprint": "unsafe", "curvePreferences": ["secp384r1mlkem1024", "x25519"]"#,
+            ),
             vec![0x001d],
-            "a group ring cannot carry is dropped, not replaced by a stock one"
+            "a group the provider cannot carry is dropped, not replaced by a stock one"
         );
     }
 
