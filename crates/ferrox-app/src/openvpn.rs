@@ -973,82 +973,7 @@ impl ControlStream {
             self.flow_credits.clear();
             self.acked_seen.clear();
         }
-        let Some(acked) = self.acked.clone() else {
-            return;
-        };
         let now = Instant::now();
-        let ferrox = acked.ferrox_credit.load(Ordering::Relaxed);
-        let mut snapshot = std::mem::take(&mut self.acked_snapshot);
-        snapshot.clear();
-        {
-            let totals = acked
-                .totals
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            snapshot.extend(totals.iter().map(|(port, total)| (*port, *total)));
-        }
-        let acknowledged = snapshot.iter().fold(0usize, |sum, (port, total)| {
-            if *total == wg_stack::FLOW_CLOSED {
-                return sum;
-            }
-            let seen = self.acked_seen.get(port).copied().unwrap_or(0);
-            sum.saturating_add(usize::try_from(total.saturating_sub(seen)).unwrap_or(usize::MAX))
-        });
-        if !ferrox && acknowledged > 0 {
-            self.reference_acked = self.reference_acked.saturating_add(acknowledged);
-            if self.reference_acked >= UDP_CREDIT_REFERENCE_SAMPLE
-                && self.reference_cap < UDP_CREDIT_REFERENCE_MAX
-            {
-                self.reference_cap = (self.reference_cap * 2).min(UDP_CREDIT_REFERENCE_MAX);
-                self.reference_acked = 0;
-            }
-        }
-        let cap = self.credit_cap();
-        if matches!(&self.wire, Wire::Udp { .. } | Wire::UdpServer { .. }) {
-            acked.credit_cap.store(cap, Ordering::Relaxed);
-        }
-        let per_flow = (cap / self.flow_credits.len().max(1)).max(UDP_CREDIT_MIN);
-        for credit in self.flow_credits.values_mut() {
-            credit.ssthresh = per_flow;
-            credit.window = credit.window.min(per_flow);
-            credit.available = credit.available.min(per_flow);
-        }
-        for (port, total) in snapshot.drain(..) {
-            if total == wg_stack::FLOW_CLOSED {
-                self.acked_seen.remove(&port);
-                self.flow_credits.remove(&port);
-                self.flow_seq.remove(&port);
-                continue;
-            }
-            let seen = self.acked_seen.entry(port).or_insert(0);
-            let delta = usize::try_from(total.saturating_sub(*seen)).unwrap_or(usize::MAX);
-            *seen = total;
-            if delta == 0 {
-                continue;
-            }
-            let credit = self.flow_credits.entry(port).or_insert(FlowCredit {
-                available: per_flow,
-                window: per_flow,
-                ssthresh: per_flow,
-                last_progress: now,
-            });
-            credit.last_progress = now;
-            let before = credit.window;
-            let window = if before < credit.ssthresh {
-                before.saturating_add(delta).min(per_flow)
-            } else {
-                let step = delta.saturating_mul(1460) / before.max(1);
-                before.saturating_add(step).min(per_flow)
-            };
-            let growth = window.saturating_sub(before);
-            credit.window = window;
-            credit.available = credit
-                .available
-                .saturating_add(delta)
-                .saturating_add(growth)
-                .min(window);
-        }
-        self.acked_snapshot = snapshot;
         if now.duration_since(self.debug_last) >= Duration::from_millis(200) {
             let role = match &self.wire {
                 Wire::Udp { .. } => "client",
@@ -1121,6 +1046,81 @@ impl ControlStream {
             self.debug_blocked = 0;
             self.debug_pumps = 0;
         }
+        let Some(acked) = self.acked.clone() else {
+            return;
+        };
+        let ferrox = acked.ferrox_credit.load(Ordering::Relaxed);
+        let mut snapshot = std::mem::take(&mut self.acked_snapshot);
+        snapshot.clear();
+        {
+            let totals = acked
+                .totals
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            snapshot.extend(totals.iter().map(|(port, total)| (*port, *total)));
+        }
+        let acknowledged = snapshot.iter().fold(0usize, |sum, (port, total)| {
+            if *total == wg_stack::FLOW_CLOSED {
+                return sum;
+            }
+            let seen = self.acked_seen.get(port).copied().unwrap_or(0);
+            sum.saturating_add(usize::try_from(total.saturating_sub(seen)).unwrap_or(usize::MAX))
+        });
+        if !ferrox && acknowledged > 0 {
+            self.reference_acked = self.reference_acked.saturating_add(acknowledged);
+            if self.reference_acked >= UDP_CREDIT_REFERENCE_SAMPLE
+                && self.reference_cap < UDP_CREDIT_REFERENCE_MAX
+            {
+                self.reference_cap = (self.reference_cap * 2).min(UDP_CREDIT_REFERENCE_MAX);
+                self.reference_acked = 0;
+            }
+        }
+        let cap = self.credit_cap();
+        if matches!(&self.wire, Wire::Udp { .. } | Wire::UdpServer { .. }) {
+            acked.credit_cap.store(cap, Ordering::Relaxed);
+        }
+        let per_flow = (cap / self.flow_credits.len().max(1)).max(UDP_CREDIT_MIN);
+        for credit in self.flow_credits.values_mut() {
+            credit.ssthresh = per_flow;
+            credit.window = credit.window.min(per_flow);
+            credit.available = credit.available.min(per_flow);
+        }
+        for (port, total) in snapshot.drain(..) {
+            if total == wg_stack::FLOW_CLOSED {
+                self.acked_seen.remove(&port);
+                self.flow_credits.remove(&port);
+                self.flow_seq.remove(&port);
+                continue;
+            }
+            let seen = self.acked_seen.entry(port).or_insert(0);
+            let delta = usize::try_from(total.saturating_sub(*seen)).unwrap_or(usize::MAX);
+            *seen = total;
+            if delta == 0 {
+                continue;
+            }
+            let credit = self.flow_credits.entry(port).or_insert(FlowCredit {
+                available: per_flow,
+                window: per_flow,
+                ssthresh: per_flow,
+                last_progress: now,
+            });
+            credit.last_progress = now;
+            let before = credit.window;
+            let window = if before < credit.ssthresh {
+                before.saturating_add(delta).min(per_flow)
+            } else {
+                let step = delta.saturating_mul(1460) / before.max(1);
+                before.saturating_add(step).min(per_flow)
+            };
+            let growth = window.saturating_sub(before);
+            credit.window = window;
+            credit.available = credit
+                .available
+                .saturating_add(delta)
+                .saturating_add(growth)
+                .min(window);
+        }
+        self.acked_snapshot = snapshot;
         for credit in self.flow_credits.values_mut() {
             if now.duration_since(credit.last_progress) >= UDP_CREDIT_STALL {
                 credit.available = per_flow;
