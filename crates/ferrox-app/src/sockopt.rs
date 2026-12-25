@@ -806,6 +806,13 @@ impl SocketOptions {
         self.dialer_proxy.as_deref()
     }
 
+    /// The same options without the device bind, for a loopback peer the reference leaves unbound.
+    pub(crate) fn without_interface(&self) -> Self {
+        let mut options = self.clone();
+        options.interface = None;
+        options
+    }
+
     /// The happy-eyeballs race this socket config asks for, or `None` for one address.
     pub(crate) fn happy_eyeballs(&self) -> Option<HappyEyeballs> {
         self.happy_eyeballs

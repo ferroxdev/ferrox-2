@@ -2231,10 +2231,22 @@ impl Lane {
             let stop = Arc::clone(&stop);
             let interval = cfg.port_hopping_interval.max(Duration::from_millis(1));
             let jitter = cfg.port_hopping_jitter;
+            let socket_options = cfg.socket_options.clone();
+            let bind_addr = cfg.bind_addr;
             Some(
                 thread::Builder::new()
                     .name("ferrox-shadowquic-hop".to_owned())
-                    .spawn(move || port_hopper(&shared, addr, interval, jitter, &stop))
+                    .spawn(move || {
+                        port_hopper(
+                            &shared,
+                            addr,
+                            interval,
+                            jitter,
+                            &stop,
+                            socket_options,
+                            bind_addr,
+                        )
+                    })
                     .map_err(|error| (format!("shadowquic hopper: {error}"), false))?,
             )
         } else {
@@ -2256,6 +2268,8 @@ fn port_hopper(
     interval: Duration,
     jitter: Duration,
     stop: &Shared,
+    socket_options: Option<Arc<crate::sockopt::SocketOptions>>,
+    bind_addr: Option<SocketAddr>,
 ) {
     let mut seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2283,7 +2297,7 @@ fn port_hopper(
         if stop.load(Ordering::Acquire) || shared.is_closed() {
             return;
         }
-        if let Ok(sock) = quinn_udp_socket(&addr) {
+        if let Ok(sock) = quinn_udp_socket(&addr, socket_options.as_deref(), bind_addr) {
             *lock(&shared.sock) = Arc::new(sock);
         }
     }
@@ -3728,6 +3742,8 @@ pub(crate) struct ShadowOut {
     gso: bool,
     blackhole_detection: bool,
     blackhole_threshold: usize,
+    socket_options: Option<Arc<crate::sockopt::SocketOptions>>,
+    bind_addr: Option<SocketAddr>,
     lane: Mutex<Option<Arc<Lane>>>,
 }
 
@@ -3772,7 +3788,7 @@ impl ShadowOut {
             return Ok(Arc::clone(lane));
         }
         let addr = self.resolve()?;
-        let sock = quinn_udp_socket(&addr)?;
+        let sock = quinn_udp_socket(&addr, self.socket_options.as_deref(), self.bind_addr)?;
         let lane = Lane::connect(self, addr, sock)?;
         *guard = Some(Arc::clone(&lane));
         Ok(lane)
@@ -3970,13 +3986,32 @@ impl ShadowOut {
     }
 }
 
-fn quinn_udp_socket(addr: &SocketAddr) -> Result<UdpSocket, String> {
-    let bind = if addr.is_ipv6() {
-        "[::]:0"
-    } else {
-        "0.0.0.0:0"
-    };
-    let sock = UdpSocket::bind(bind).map_err(|e| format!("shadowquic udp bind: {e}"))?;
+fn quinn_udp_socket(
+    addr: &SocketAddr,
+    options: Option<&crate::sockopt::SocketOptions>,
+    bind_addr: Option<SocketAddr>,
+) -> Result<UdpSocket, String> {
+    let options = options.map(|options| {
+        if addr.ip().is_loopback() {
+            std::borrow::Cow::Owned(options.without_interface())
+        } else {
+            std::borrow::Cow::Borrowed(options)
+        }
+    });
+    let options = options.as_deref();
+    let sock = match (options, bind_addr) {
+        (_, Some(bind)) => crate::sockopt::bind_datagram_at_underlay(options, bind, *addr),
+        (Some(options), None) => crate::sockopt::probe_datagram(Some(options), *addr),
+        (None, None) => {
+            let bind = if addr.is_ipv6() {
+                "[::]:0"
+            } else {
+                "0.0.0.0:0"
+            };
+            UdpSocket::bind(bind)
+        }
+    }
+    .map_err(|e| format!("shadowquic udp bind: {e}"))?;
     sock.connect(addr)
         .map_err(|e| format!("shadowquic udp connect: {e}"))?;
     let _ = sock.set_read_timeout(Some(POLL));
@@ -4000,6 +4035,52 @@ fn string_field<'a>(node: &'a Json, names: &[&str]) -> Option<&'a str> {
     names
         .iter()
         .find_map(|name| node.get(name).and_then(Json::as_str))
+}
+
+fn socket_opt_string(value: Option<&Json>, name: &str) -> Result<Option<String>, String> {
+    match value {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::Str(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(format!("shadowquic {name} is not a string")),
+    }
+}
+
+fn socket_opt_u32(value: Option<&Json>, name: &str) -> Result<Option<u32>, String> {
+    match value {
+        None | Some(Json::Null) => Ok(None),
+        Some(value) => value
+            .as_u32()
+            .map(Some)
+            .ok_or_else(|| format!("shadowquic {name} is not a uint32")),
+    }
+}
+
+fn nested_socket_opt(node: Option<&Json>) -> Result<(Option<String>, Option<u32>), String> {
+    let Some(node) = node else {
+        return Ok((None, None));
+    };
+    if matches!(node, Json::Null) {
+        return Ok((None, None));
+    }
+    if !matches!(node, Json::Obj(_)) {
+        return Err("shadowquic socket_opt is not an object".to_owned());
+    }
+    let bind = ["bind_interface", "bindInterface", "bind-interface"]
+        .into_iter()
+        .find_map(|name| node.get(name).map(|value| (name, value)));
+    let mark = ["fw_mark", "fwMark", "fw-mark"]
+        .into_iter()
+        .find_map(|name| node.get(name).map(|value| (name, value)));
+    Ok((
+        socket_opt_string(
+            bind.map(|(_, value)| value),
+            bind.map_or("bind-interface", |(name, _)| name),
+        )?,
+        socket_opt_u32(
+            mark.map(|(_, value)| value),
+            mark.map_or("fw-mark", |(name, _)| name),
+        )?,
+    ))
 }
 
 const U64_EXCLUSIVE_LIMIT: f64 = 18_446_744_073_709_551_616.0;
@@ -4377,6 +4458,85 @@ pub(crate) fn outbound(root: &Json) -> Result<Option<ShadowOut>, String> {
     .and_then(Json::as_i64)
     .and_then(|v| usize::try_from(v).ok())
     .unwrap_or(15);
+    let nested_socket = field(&["socket_opt", "socketOpt", "socket-opt"]);
+    let (nested_bind, nested_mark) = nested_socket_opt(nested_socket)?;
+    let flat_bind = ["bind_interface", "bindInterface", "bind-interface"]
+        .into_iter()
+        .find_map(|name| field(&[name]).map(|value| (name, value)));
+    let flat_mark = ["fw_mark", "fwMark", "fw-mark"]
+        .into_iter()
+        .find_map(|name| field(&[name]).map(|value| (name, value)));
+    let bind_interface = match flat_bind {
+        Some((name, value)) => socket_opt_string(Some(value), name)?,
+        None => nested_bind,
+    };
+    let fw_mark = match flat_mark {
+        Some((name, value)) => socket_opt_u32(Some(value), name)?,
+        None => nested_mark,
+    };
+    let stream_sockopt = field(&["streamSettings", "stream_settings", "stream-settings"])
+        .and_then(|settings| settings.get("sockopt"));
+    let mut entries = Vec::new();
+    let mut has_socket_options = false;
+    if let Some(node) = stream_sockopt {
+        match node {
+            Json::Null => {}
+            Json::Obj(pairs) => {
+                entries.extend(pairs.iter().cloned());
+                has_socket_options = true;
+            }
+            _ => {
+                let _ = crate::sockopt::parse_outbound(Some(node))?;
+            }
+        }
+    }
+    if nested_socket.is_some_and(|node| !matches!(node, Json::Null)) {
+        has_socket_options = true;
+    }
+    let mut bind_addr = None;
+    if let Some(bind) = bind_interface {
+        entries.retain(|(key, _)| key != "interface");
+        match bind.parse::<SocketAddr>() {
+            Ok(addr) => bind_addr = Some(addr),
+            Err(_) => entries.push(("interface".to_owned(), Json::Str(bind))),
+        }
+        has_socket_options = true;
+    }
+    if let Some(mark) = fw_mark {
+        entries.retain(|(key, _)| key != "mark");
+        let bits = i32::from_ne_bytes(mark.to_ne_bytes());
+        entries.push(("mark".to_owned(), Json::Num(f64::from(bits))));
+        has_socket_options = true;
+    }
+    let socket_options = if has_socket_options {
+        crate::sockopt::parse_outbound(Some(&Json::Obj(entries)))?.map(Arc::new)
+    } else {
+        None
+    };
+    if field(&["protect_path", "protectPath", "protect-path"])
+        .and_then(Json::as_str)
+        .is_some_and(|path| !path.is_empty())
+    {
+        eprintln!(
+            "warning: shadowquic protect-path is not wired; the client socket is not protected"
+        );
+    }
+    if field(&["dns"])
+        .and_then(Json::as_str)
+        .is_some_and(|dns| !dns.is_empty())
+    {
+        eprintln!(
+            "warning: shadowquic dns is not wired; the installed resolver resolves destinations"
+        );
+    }
+    if field(&["addr_resolver", "addrResolver", "addr-resolver"])
+        .and_then(Json::as_str)
+        .is_some_and(|resolver| !resolver.is_empty())
+    {
+        eprintln!(
+            "warning: shadowquic addr-resolver is not wired; the installed resolver resolves the server address"
+        );
+    }
     Ok(Some(ShadowOut {
         address: address.to_owned(),
         port,
@@ -4411,6 +4571,8 @@ pub(crate) fn outbound(root: &Json) -> Result<Option<ShadowOut>, String> {
         gso,
         blackhole_detection,
         blackhole_threshold,
+        socket_options,
+        bind_addr,
         lane: Mutex::new(None),
     }))
 }
@@ -5335,6 +5497,76 @@ mod tests {
         assert_eq!(plain.blackhole_threshold, 15);
         assert_eq!(plain.stream_window, Some(MAX_STREAM_WINDOW));
         assert_eq!(plain.send_window, None);
+    }
+
+    #[test]
+    fn shadowquic_outbound_reads_socket_options_and_loopback_skips_device_bind() {
+        let root = crate::json::parse(
+            r#"{"outbounds":[{"protocol":"shadowquic","server":"127.0.0.1","port":443,"username":"u","password":"p","socket_opt":{"bind-interface":"ferrox-no-device"}}]}"#,
+        )
+        .expect("parses");
+        let out = outbound(&root)
+            .expect("the outbound is read")
+            .expect("a shadowquic outbound");
+        assert_eq!(out.bind_addr, None);
+        assert!(out.socket_options.is_some());
+        let peer: SocketAddr = "127.0.0.1:9".parse().expect("peer");
+        let socket = quinn_udp_socket(&peer, out.socket_options.as_deref(), out.bind_addr)
+            .expect("loopback skips the device bind");
+        assert!(socket.local_addr().expect("local").ip().is_loopback());
+    }
+
+    #[test]
+    fn shadowquic_outbound_reads_a_fw_mark() {
+        let root = crate::json::parse(
+            r#"{"outbounds":[{"protocol":"shadowquic","server":"edge.test","port":443,"username":"u","password":"p","fw-mark":1234}]}"#,
+        )
+        .expect("parses");
+        let out = outbound(&root)
+            .expect("the outbound is read")
+            .expect("a shadowquic outbound");
+        assert_eq!(out.bind_addr, None);
+        assert!(out.socket_options.is_some());
+    }
+
+    #[test]
+    fn shadowquic_outbound_binds_the_configured_interface_address() {
+        let root = crate::json::parse(
+            r#"{"outbounds":[{"protocol":"shadowquic","server":"127.0.0.1","port":443,"username":"u","password":"p","bind-interface":"127.0.0.1:0"}]}"#,
+        )
+        .expect("parses");
+        let out = outbound(&root)
+            .expect("the outbound is read")
+            .expect("a shadowquic outbound");
+        assert_eq!(
+            out.bind_addr,
+            Some("127.0.0.1:0".parse().expect("configured bind"))
+        );
+        let peer: SocketAddr = "127.0.0.1:9".parse().expect("peer");
+        let socket = quinn_udp_socket(&peer, out.socket_options.as_deref(), out.bind_addr)
+            .expect("binds the configured address");
+        assert_eq!(
+            socket.local_addr().expect("local").ip(),
+            std::net::IpAddr::from([127, 0, 0, 1])
+        );
+    }
+
+    #[test]
+    fn shadowquic_outbound_reads_naive_reference_resolver_fields() {
+        let root = crate::json::parse(
+            r#"{"outbounds":[{"protocol":"shadowquic","server":"edge.test","port":443,"username":"u","password":"p","dns":"udp://127.0.0.1:53","addr-resolver":"udp://127.0.0.1:53","protect-path":"/tmp/protect.sock"}]}"#,
+        )
+        .expect("parses");
+        assert!(outbound(&root).expect("the outbound is read").is_some());
+    }
+
+    #[test]
+    fn shadowquic_outbound_rejects_a_non_uint32_fw_mark() {
+        let root = crate::json::parse(
+            r#"{"outbounds":[{"protocol":"shadowquic","server":"edge.test","port":443,"username":"u","password":"p","fw-mark":-1}]}"#,
+        )
+        .expect("parses");
+        assert!(outbound(&root).is_err());
     }
 
     #[test]
