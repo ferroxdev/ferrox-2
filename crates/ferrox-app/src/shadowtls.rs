@@ -822,10 +822,10 @@ impl Reader {
     #[allow(clippy::too_many_lines)]
     fn pump_step_v2(&mut self, to: &mut Connection) -> crate::proxy::lane_pool::Next {
         use crate::proxy::lane_pool::Next;
+        const READ_AHEAD: usize = 4 * (MAX_PLAIN + 5 + V2_TAG);
         if self.at < self.pending_end || self.remaining > 0 || self.head_at > 0 {
             return self.pump_step_v2_resuming(to);
         }
-        const READ_AHEAD: usize = 4 * (MAX_PLAIN + 5 + V2_TAG);
         let mut read_this_step = false;
         loop {
             if self.bulk.span_at < self.bulk.span_used {
