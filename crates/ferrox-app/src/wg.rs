@@ -44,6 +44,8 @@ use crate::wireguard::{DeviceConfig, PeerConfig};
 /// packet waits before the tunnel encrypts it, because a packet queued while
 /// the read waits has no datagram to interrupt it.
 const IO_TICK: Duration = Duration::from_millis(1);
+/// The relay-only wait is short so a direct socket packet does not sit behind it.
+const RELAY_TICK: Duration = Duration::from_micros(100);
 const STACK_DEPTH: usize = 2048;
 const TUNNEL_DEPTH: usize = 1024;
 /// The kernel queue one socket keeps for a fast link, as the reference's bind
@@ -2911,7 +2913,7 @@ fn io(
                     && socket_received == 0
                     && !tunnel_worked
                     && let Some(relay) = transport.relay()
-                    && let Some((source, mut payload)) = relay.recv_timeout(IO_TICK)
+                    && let Some((source, mut payload)) = relay.recv_timeout(RELAY_TICK)
                     && payload.len() >= 4
                 {
                     receive_datagram(
@@ -3121,7 +3123,7 @@ fn receive_datagram_owned(
 /// a backlog on the stack's channel cannot leave a burst wider than a peer's
 /// receive queue.
 const RX_BURST: usize = 256;
-const TX_DRAIN: usize = 16;
+const TX_DRAIN: usize = 128;
 
 #[cfg(target_os = "linux")]
 const RX_BATCH: usize = 64;
