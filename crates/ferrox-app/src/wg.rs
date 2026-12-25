@@ -2308,6 +2308,7 @@ impl RelayLane {
         self.downlink.try_recv().ok()
     }
 
+    #[cfg(all(not(target_os = "linux"), not(windows)))]
     fn recv_timeout(&self, timeout: Duration) -> Option<(SocketAddr, Vec<u8>)> {
         self.downlink.recv_timeout(timeout).ok()
     }
