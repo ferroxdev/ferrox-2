@@ -2910,23 +2910,31 @@ fn io(
                 if relay_received == 0
                     && socket_received == 0
                     && !tunnel_worked
-                    && let Some(relay) = transport.relay()
-                    && let Some((source, mut payload)) = relay.recv_timeout(IO_TICK)
-                    && payload.len() >= 4
+                    && transport.relay().is_some()
                 {
-                    receive_datagram(
-                        &mut peers,
-                        &mut cookies,
-                        now,
-                        source,
-                        &mut payload,
-                        &transport,
-                        &to_stack,
-                        &mut incoming,
-                        routes.as_ref(),
-                        ipv6_socket,
-                        &mut sends,
-                    );
+                    #[cfg(any(target_os = "linux", windows))]
+                    {
+                        let _ = wait_readable(socket, IO_TICK);
+                    }
+                    #[cfg(all(not(target_os = "linux"), not(windows)))]
+                    if let Some(relay) = transport.relay()
+                        && let Some((source, mut payload)) = relay.recv_timeout(IO_TICK)
+                        && payload.len() >= 4
+                    {
+                        receive_datagram(
+                            &mut peers,
+                            &mut cookies,
+                            now,
+                            source,
+                            &mut payload,
+                            &transport,
+                            &to_stack,
+                            &mut incoming,
+                            routes.as_ref(),
+                            ipv6_socket,
+                            &mut sends,
+                        );
+                    }
                 }
             }
             Transport::Lane(lane) => {
@@ -4175,6 +4183,29 @@ fn bind_dual_stack_at(port: u16) -> Result<UdpSocket, String> {
         .bind(&address.into())
         .map_err(|error| format!("cannot bind wireguard's dual-stack socket: {error}"))?;
     Ok(socket.into())
+}
+
+#[cfg(target_os = "linux")]
+fn wait_readable(socket: &UdpSocket, timeout: Duration) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd as _;
+    let mut row = libc::pollfd {
+        fd: socket.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+    let ready = loop {
+        let ready = unsafe { libc::poll(&mut row, 1, millis) };
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        break ready;
+    };
+    Ok(ready > 0 && row.revents & (libc::POLLIN | libc::POLLERR | libc::POLLNVAL) != 0)
 }
 
 /// Wait for a datagram without asking `recv_from` to do the waiting:
