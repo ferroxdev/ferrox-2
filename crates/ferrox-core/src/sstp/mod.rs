@@ -19,6 +19,7 @@ use wire::{
 const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(60);
 const HELLO_INTERVAL: Duration = Duration::from_secs(60);
 const DISCONNECT_POLLS: usize = 100;
+const DATA_BATCH: usize = 64;
 
 #[derive(Debug)]
 pub enum Setup {
@@ -282,10 +283,9 @@ impl<S: Read + Write + RecordAlignment> Call<S> {
             conn.flush_data()?;
             return Ok(());
         }
-        const BATCH: usize = 64;
-        let mut headers = [[0u8; 8]; BATCH];
-        let mut header_lengths = [0usize; BATCH];
-        let mut payloads: [&[u8]; BATCH] = [&[]; BATCH];
+        let mut headers = [[0u8; 8]; DATA_BATCH];
+        let mut header_lengths = [0usize; DATA_BATCH];
+        let mut payloads: [&[u8]; DATA_BATCH] = [&[]; DATA_BATCH];
         let mut count = 0;
         for packet in packets {
             let Some(destination) = ip::packet_destination(packet) else {
@@ -316,7 +316,7 @@ impl<S: Read + Write + RecordAlignment> Call<S> {
             header_lengths[count] = wire::HEADER_SIZE + ppp_length;
             payloads[count] = packet;
             count += 1;
-            if count == BATCH {
+            if count == DATA_BATCH {
                 write_data_parts(
                     conn.stream_mut(),
                     &headers,
@@ -692,12 +692,12 @@ impl<S: Read + Write> Drop for Call<S> {
 
 fn write_data_parts<S: Write + RecordAlignment>(
     stream: &mut S,
-    headers: &[[u8; 8]; 64],
-    header_lengths: &[usize; 64],
-    payloads: &[&[u8]; 64],
+    headers: &[[u8; 8]; DATA_BATCH],
+    header_lengths: &[usize; DATA_BATCH],
+    payloads: &[&[u8]; DATA_BATCH],
     count: usize,
 ) -> Result<(), String> {
-    let mut parts: [&[u8]; 128] = [&[]; 128];
+    let mut parts: [&[u8]; 2 * DATA_BATCH] = [&[]; 2 * DATA_BATCH];
     for index in 0..count {
         parts[2 * index] = &headers[index][..header_lengths[index]];
         parts[2 * index + 1] = payloads[index];
