@@ -1344,8 +1344,7 @@ impl Link {
     }
 
     pub fn decode(&mut self, frame: &[u8]) -> Result<(u16, Vec<u8>), String> {
-        let Some((protocol, frame, offset)) =
-            self.decode_frame(Bytes::copy_from_slice(frame))?
+        let Some((protocol, frame, offset)) = self.decode_frame(Bytes::copy_from_slice(frame))?
         else {
             return Ok((0, Vec::new()));
         };

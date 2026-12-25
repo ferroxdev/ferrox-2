@@ -10,8 +10,8 @@ use ferrox_core::sstp::auth::{AuthConfig, EapTlsConfig, User, certificate_identi
 use ferrox_core::sstp::ip::{DiscoveryConfig, Pool};
 use ferrox_core::sstp::{Call, Setup, should_disconnect};
 use ferrox_core::tls::{
-    Anchors, CertEntry, ClientAuthMode, Fingerprint, ServerClientAuth, TlsConfig, TlsError,
-    RecordAlignment, TlsProvider, TlsServerConfig,
+    Anchors, CertEntry, ClientAuthMode, Fingerprint, RecordAlignment, ServerClientAuth, TlsConfig,
+    TlsError, TlsProvider, TlsServerConfig,
 };
 
 use crate::conn::{Connection, dial_tcp};
