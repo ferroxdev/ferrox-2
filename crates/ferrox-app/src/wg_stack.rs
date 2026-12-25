@@ -2387,7 +2387,11 @@ impl ClientStack {
             );
             socket.set_nagle_enabled(false);
             socket.set_ack_delay(None);
-            socket.set_congestion_control(CongestionControl::Cubic);
+            socket.set_congestion_control(if self.windows.is_some() {
+                CongestionControl::None
+            } else {
+                CongestionControl::Cubic
+            });
             if probe {
                 socket.set_timeout(Some(crate::budgets::dial().into()));
             }
