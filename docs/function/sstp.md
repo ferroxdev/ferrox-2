@@ -48,7 +48,7 @@ Crypto in play here: RSA/ECDSA server certificates, MPPE RC4, and TLS 1.3. The T
 
 ## Are we faster than pinned projects?
 
-`benchmark-matrix.yml` run `51218881662` (standard tier, Linux x86_64, three repeats, commit `ab838b48`) priced eight `sstp-tls-raw` rows against sing-box. Ferrox's median led all eight: download on the ferrox server 371 vs 346 MiB/s (1.07x, within-noise), download on the sing-box server 421 vs 379 (1.11x, within-noise), duplex on ferrox 387 vs 237 (1.63x, better), duplex on sing-box 309 vs 271 (1.14x, within-noise), upload on ferrox 629 vs 595 (1.06x, within-noise), upload on sing-box 607 vs 561 (1.08x, within-noise), and latency 1 ms on both servers (1.38x and 1.29x, unproven at that resolution). The leg table still marked two sub-0.90 ratios: the copy server leg on down-8 at 0.88x (371 vs 421 MiB/s) and the server leg under the reference client on duplex-8 at 0.88x (237 vs 271 MiB/s).
+`benchmark-matrix.yml` run `51701653436` (standard tier, Linux x86_64, three repeats, commit `958f61ac`) priced eight `sstp-tls-raw` rows against sing-box. Ferrox's median led all eight priced rows: download on the ferrox server 414 vs 255 MiB/s (1.62x, better), download on the sing-box server 434 vs 278 (1.56x, better), duplex on ferrox 611 vs 382 (1.60x, better), duplex on sing-box 374 vs 370 (1.01x, within-noise), upload on ferrox 764 vs 545 (1.40x, better), upload on sing-box 498 vs 419 (1.19x, better), and latency 215 vs 296 us on the ferrox server (1.38x) and 243 vs 314 us on the sing-box server (1.28x), both unproven at that resolution. The leg table marked no sub-0.90 ratio; the lowest was the down-8 server leg under the reference client at 0.92x.
 
 ## What was removed
 
@@ -58,7 +58,7 @@ What was not removed, and is open: no operation, syscall, copy or per-record dur
 
 ## Time
 
-`benchmark-matrix.yml` run `51218881662` measured the four `sstp-tls-raw` cells above, but it reports throughput and round-trip latency, not the cost of one data record. `nanoseconds-per-data-record` therefore stays `UNBLESSED` and no local duration is quoted.
+`benchmark-matrix.yml` run `51701653436` measured the four `sstp-tls-raw` cells above, but it reports throughput and round-trip latency, not the cost of one data record. `nanoseconds-per-data-record` therefore stays `UNBLESSED` and no local duration is quoted.
 
 <!-- scope:begin -->
 - scenarios: sstp
