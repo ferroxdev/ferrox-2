@@ -953,7 +953,7 @@ impl ControlStream {
             self.flow_credits.clear();
             self.acked_seen.clear();
         }
-        let Some(acked) = &self.acked else {
+        let Some(acked) = self.acked.clone() else {
             return;
         };
         let now = Instant::now();
@@ -984,6 +984,9 @@ impl ControlStream {
             }
         }
         let cap = self.credit_cap();
+        if matches!(&self.wire, Wire::Udp { .. } | Wire::UdpServer { .. }) {
+            acked.credit_cap.store(cap, Ordering::Relaxed);
+        }
         let per_flow = (cap / self.flow_credits.len().max(1)).max(UDP_CREDIT_MIN);
         for credit in self.flow_credits.values_mut() {
             credit.ssthresh = per_flow;
@@ -1714,6 +1717,7 @@ fn run_client(
         wake: wake.clone(),
         ferrox_credit: AtomicBool::new(false),
         credit_wait: AtomicBool::new(false),
+        credit_cap: AtomicUsize::new(0),
     });
     let credit_hint = Arc::new(AtomicUsize::new(UDP_CREDIT));
     let mut stream = ControlStream::new(

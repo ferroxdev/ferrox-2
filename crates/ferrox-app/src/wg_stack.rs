@@ -277,6 +277,7 @@ pub(crate) struct FlowAckedCounters {
     pub wake: Option<Arc<crate::masque_h2::Wake>>,
     pub ferrox_credit: AtomicBool,
     pub credit_wait: AtomicBool,
+    pub credit_cap: AtomicUsize,
 }
 
 pub(crate) type FlowAcked = Arc<FlowAckedCounters>;
@@ -2403,6 +2404,12 @@ impl ClientStack {
             .filter(|flow| !flow.pending && !flow.done && !flow.up_eof)
             .count()
             .max(1);
+        if let Some(counter) = &self.acked {
+            let cap = counter.credit_cap.load(Ordering::Relaxed);
+            if cap > 0 {
+                return Some((cap / uploaders).max(1));
+            }
+        }
         self.windows.map(|windows| {
             let total = if uploaders == 1 {
                 windows.send
