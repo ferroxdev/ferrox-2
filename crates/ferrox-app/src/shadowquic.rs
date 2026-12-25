@@ -37,6 +37,8 @@ const IO_WAIT: Duration = Duration::from_millis(20);
 const UDP_IDLE: Duration = Duration::from_secs(60);
 const FORWARD_IDLE: Duration = Duration::from_secs(120);
 const MAX_UDP_FRAME: usize = 65535;
+const MAX_PENDING_UDP_PER_ID: usize = 32;
+const MAX_PENDING_UDP_IDS: usize = 1024;
 const MAX_WINDOW_BASE: u64 = 4 * 12_500_000 * 100 / 1000;
 const MAX_STREAM_WINDOW: u64 = MAX_WINDOW_BASE;
 const MAX_SEND_WINDOW: u64 = MAX_WINDOW_BASE * 8;
@@ -1417,17 +1419,25 @@ fn server_config_from_tls(
 enum UdpSink {
     Client {
         sink: Arc<ClientSink>,
-        destination: SocketAddr,
+        destination: SocksAddr,
+        activity: Arc<AtomicU64>,
     },
     Server {
         socket: Arc<UdpSocket>,
         dest: SocketAddr,
+        activity: Arc<AtomicU64>,
     },
 }
 
 struct ClientSink {
     reply: UdpSocket,
     source: OnceLock<SocketAddr>,
+}
+
+#[derive(Default)]
+struct UdpState {
+    sinks: HashMap<u16, UdpSink>,
+    pending: HashMap<u16, VecDeque<Vec<u8>>>,
 }
 
 enum Inbox {
@@ -1738,7 +1748,7 @@ struct ConnShared {
     has_request: AtomicBool,
     version_mismatch: AtomicBool,
     error: Mutex<Option<String>>,
-    udp: Mutex<HashMap<u16, UdpSink>>,
+    udp: Mutex<UdpState>,
     next_id: AtomicU16,
     switch: Option<Arc<SwitchState>>,
     max_datagram_frame_size: usize,
@@ -1774,7 +1784,7 @@ impl ConnShared {
             has_request: AtomicBool::new(false),
             version_mismatch: AtomicBool::new(false),
             error: Mutex::new(None),
-            udp: Mutex::new(HashMap::new()),
+            udp: Mutex::new(UdpState::default()),
             next_id: AtomicU16::new(1),
             switch,
             max_datagram_frame_size,
@@ -1866,9 +1876,6 @@ impl ConnShared {
     }
 
     fn send_datagram(&self, data: Vec<u8>) -> bool {
-        if data.len() > self.max_datagram_frame_size {
-            return false;
-        }
         self.with_conn(|conn| {
             if conn.is_closed() {
                 return false;
@@ -2514,6 +2521,15 @@ fn serve_bind(stream: Arc<ShadowStream>, ctx: &ServerCtx, expected: &SocksAddr) 
         stream.reset(VarInt::from_u32(1));
         return;
     }
+    let asked = destination_of(expected);
+    if ctx
+        .plan
+        .as_ref()
+        .is_some_and(|plan| plan.tier2_blocked(&asked, crate::router::Network::Tcp))
+    {
+        stream.reset(VarInt::from_u32(1));
+        return;
+    }
     let local_ip = stream
         .conn
         .socket()
@@ -2719,21 +2735,47 @@ fn deliver_datagram(shared: &Arc<ConnShared>, data: &[u8]) {
     deliver_udp_id(shared, id, &data[2..]);
 }
 
-fn deliver_udp_id(shared: &ConnShared, id: u16, payload: &[u8]) {
-    let sink = lock(&shared.udp).get(&id).cloned();
-    let Some(sink) = sink else {
-        return;
-    };
+fn udp_reply_frame(destination: &SocksAddr, payload: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(payload.len() + 22);
+    out.extend_from_slice(&[0, 0, 0]);
+    destination.encode(&mut out).ok()?;
+    out.extend_from_slice(payload);
+    Some(out)
+}
+
+fn queue_udp_pending(state: &mut UdpState, id: u16, payload: &[u8]) -> bool {
+    if !state.pending.contains_key(&id) && state.pending.len() >= MAX_PENDING_UDP_IDS {
+        return false;
+    }
+    let queue = state.pending.entry(id).or_default();
+    if queue.len() < MAX_PENDING_UDP_PER_ID {
+        queue.push_back(payload.to_vec());
+    }
+    true
+}
+
+fn deliver_udp_sink(shared: &ConnShared, sink: UdpSink, payload: &[u8]) {
     match sink {
-        UdpSink::Client { sink, destination } => {
+        UdpSink::Client {
+            sink,
+            destination,
+            activity,
+        } => {
+            activity.store(now_secs(), Ordering::Relaxed);
             let Some(source) = sink.source.get().copied() else {
                 return;
             };
-            let mut out = Vec::with_capacity(payload.len() + 22);
-            let frame = proxy::socks_udp_frame(&mut out, &destination, payload);
-            let _ = sink.reply.send_to(frame, source);
+            let Some(out) = udp_reply_frame(&destination, payload) else {
+                return;
+            };
+            let _ = sink.reply.send_to(&out, source);
         }
-        UdpSink::Server { socket, dest } => {
+        UdpSink::Server {
+            socket,
+            dest,
+            activity,
+        } => {
+            activity.store(now_secs(), Ordering::Relaxed);
             if let Some(slot) = shared.stat_slot() {
                 slot.udp_recv
                     .fetch_add(payload.len() as u64, Ordering::Relaxed);
@@ -2743,6 +2785,27 @@ fn deliver_udp_id(shared: &ConnShared, id: u16, payload: &[u8]) {
     }
 }
 
+fn deliver_udp_id(shared: &ConnShared, id: u16, payload: &[u8]) {
+    let sink = {
+        let mut state = lock(&shared.udp);
+        if let Some(sink) = state.sinks.get(&id).cloned() {
+            Some(sink)
+        } else {
+            if !queue_udp_pending(&mut state, id, payload) {
+                return;
+            }
+            None
+        }
+    };
+    if let Some(sink) = sink {
+        deliver_udp_sink(shared, sink, payload);
+    }
+}
+
+fn discard_udp_pending(shared: &ConnShared, id: u16) {
+    lock(&shared.udp).pending.remove(&id);
+}
+
 struct AssocSender {
     shared: Arc<ConnShared>,
     control: Arc<ShadowStream>,
@@ -2750,7 +2813,7 @@ struct AssocSender {
     uni: Mutex<HashMap<u16, Arc<ShadowStream>>>,
     send_lock: Mutex<()>,
     over_stream: bool,
-    last: AtomicU64,
+    last: Arc<AtomicU64>,
 }
 
 impl AssocSender {
@@ -2762,7 +2825,7 @@ impl AssocSender {
             uni: Mutex::new(HashMap::new()),
             send_lock: Mutex::new(()),
             over_stream,
-            last: AtomicU64::new(now_secs()),
+            last: Arc::new(AtomicU64::new(now_secs())),
         }
     }
 
@@ -2782,6 +2845,9 @@ impl AssocSender {
     }
 
     fn send(&self, addr: &SocksAddr, payload: &[u8]) -> bool {
+        if self.over_stream && payload.len() > MAX_UDP_FRAME {
+            return false;
+        }
         let _guard = lock(&self.send_lock);
         self.last.store(now_secs(), Ordering::Relaxed);
         let Some((id, fresh)) = self.id_for(addr) else {
@@ -2801,8 +2867,9 @@ impl AssocSender {
             let Some(stream) = stream else {
                 return false;
             };
-            let len = u16::try_from(payload.len()).unwrap_or(u16::MAX);
-            let payload = &payload[..usize::from(len)];
+            let Ok(len) = u16::try_from(payload.len()) else {
+                return false;
+            };
             let mut frame = Vec::with_capacity(2 + payload.len());
             frame.extend_from_slice(&len.to_be_bytes());
             frame.extend_from_slice(payload);
@@ -3295,6 +3362,7 @@ fn serve_server_udp(
         Arc::clone(control),
         over_stream,
     ));
+    let activity = Arc::clone(&sender.last);
     let mut registered = Vec::<u16>::new();
     let mut sockets = Vec::<Arc<UdpSocket>>::new();
     let mut pending = Vec::new();
@@ -3320,11 +3388,13 @@ fn serve_server_udp(
                             if ctx.plan.as_ref().is_some_and(|plan| {
                                 plan.tier2_blocked(&dest, crate::router::Network::Udp)
                             }) {
+                                discard_udp_pending(shared, id);
                                 continue;
                             }
                             let Some(target) = proxy::direct_destination(&dest).filter(|a| {
                                 !proxy::direct_blocked(crate::router::Network::Udp, *a)
                             }) else {
+                                discard_udp_pending(shared, id);
                                 continue;
                             };
                             let _ = register_target(
@@ -3333,6 +3403,8 @@ fn serve_server_udp(
                                 &stop,
                                 id,
                                 target,
+                                &addr,
+                                &activity,
                                 &mut registered,
                                 &mut sockets,
                             );
@@ -3352,7 +3424,8 @@ fn serve_server_udp(
     stop.store(true, Ordering::Release);
     let mut map = lock(&shared.udp);
     for id in &registered {
-        map.remove(id);
+        map.sinks.remove(id);
+        map.pending.remove(id);
     }
     for sock in sockets {
         let _ = sock.set_read_timeout(Some(Duration::from_millis(1)));
@@ -3365,12 +3438,15 @@ fn serve_server_udp(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn register_target(
     shared: &Arc<ConnShared>,
     sender: &Arc<AssocSender>,
     stop: &Shared,
     id: u16,
     target: SocketAddr,
+    addr: &SocksAddr,
+    activity: &Arc<AtomicU64>,
     registered: &mut Vec<u16>,
     sockets: &mut Vec<Arc<UdpSocket>>,
 ) -> bool {
@@ -3379,24 +3455,30 @@ fn register_target(
     };
     let _ = socket.set_read_timeout(Some(POLL));
     let socket = Arc::new(socket);
-    {
-        let mut map = lock(&shared.udp);
-        if map.contains_key(&id) {
+    let sink = UdpSink::Server {
+        socket: Arc::clone(&socket),
+        dest: target,
+        activity: Arc::clone(activity),
+    };
+    let pending = {
+        let mut state = lock(&shared.udp);
+        if state.sinks.contains_key(&id) {
             return false;
         }
-        map.insert(
-            id,
-            UdpSink::Server {
-                socket: Arc::clone(&socket),
-                dest: target,
-            },
-        );
+        state.sinks.insert(id, sink.clone());
+        state.pending.remove(&id)
+    };
+    if let Some(pending) = pending {
+        for payload in pending {
+            deliver_udp_sink(shared, sink.clone(), &payload);
+        }
     }
     registered.push(id);
     sockets.push(Arc::clone(&socket));
     let sender = Arc::clone(sender);
     let stop = Arc::clone(stop);
     let shared = Arc::clone(shared);
+    let reply = addr.clone();
     let _ = thread::Builder::new()
         .name("ferrox-shadowquic-udp".to_owned())
         .spawn(move || {
@@ -3404,7 +3486,11 @@ fn register_target(
             while !stop.load(Ordering::Relaxed) && !shared.is_closed() {
                 match socket.recv_from(&mut buf) {
                     Ok((n, from)) => {
-                        let addr = socks_addr_of(&Destination::Address(from));
+                        let addr = if matches!(reply.address, Address::Domain(_)) {
+                            reply.clone()
+                        } else {
+                            socks_addr_of(&Destination::Address(from))
+                        };
                         sender.send(&addr, &buf[..n]);
                     }
                     Err(error)
@@ -3869,21 +3955,23 @@ impl ShadowOut {
         let Ok(reply) = relay.try_clone() else {
             return;
         };
-        let sink = Arc::new(ClientSink {
-            reply,
-            source: OnceLock::new(),
-        });
         let sender = Arc::new(AssocSender::new(
             Arc::clone(&lane.shared),
             Arc::clone(&control),
             over_stream,
         ));
+        let activity = Arc::clone(&sender.last);
+        let sink = Arc::new(ClientSink {
+            reply,
+            source: OnceLock::new(),
+        });
         let assoc_stop = Arc::new(AtomicBool::new(false));
         let map_ids = Arc::new(Mutex::new(Vec::<u16>::new()));
         {
             let shared = Arc::clone(&lane.shared);
             let control = Arc::clone(&control);
             let sink = Arc::clone(&sink);
+            let activity = Arc::clone(&activity);
             let stop = Arc::clone(&assoc_stop);
             let map_ids = Arc::clone(&map_ids);
             let _ = thread::Builder::new()
@@ -3901,23 +3989,37 @@ impl ShadowOut {
                                         Ok(Some((addr, id, used))) => {
                                             pending.drain(..used);
                                             let dest = destination_of(&addr);
-                                            let Some(target) = proxy::direct_destination(&dest)
+                                            if proxy::direct_destination(&dest)
                                                 .filter(|a| {
                                                     !proxy::direct_blocked(
                                                         crate::router::Network::Udp,
                                                         *a,
                                                     )
                                                 })
-                                            else {
+                                                .is_none()
+                                            {
+                                                discard_udp_pending(&shared, id);
                                                 continue;
+                                            }
+                                            let sink_addr = UdpSink::Client {
+                                                sink: Arc::clone(&sink),
+                                                destination: addr,
+                                                activity: Arc::clone(&activity),
                                             };
-                                            lock(&shared.udp).insert(
-                                                id,
-                                                UdpSink::Client {
-                                                    sink: Arc::clone(&sink),
-                                                    destination: target,
-                                                },
-                                            );
+                                            let pending = {
+                                                let mut state = lock(&shared.udp);
+                                                state.sinks.insert(id, sink_addr.clone());
+                                                state.pending.remove(&id)
+                                            };
+                                            if let Some(pending) = pending {
+                                                for payload in pending {
+                                                    deliver_udp_sink(
+                                                        &shared,
+                                                        sink_addr.clone(),
+                                                        &payload,
+                                                    );
+                                                }
+                                            }
                                             lock(&map_ids).push(id);
                                         }
                                         Ok(None) => break,
@@ -3937,7 +4039,6 @@ impl ShadowOut {
         }
         let mut buf = vec![0u8; 65535];
         let _ = relay.set_read_timeout(Some(POLL));
-        let mut last = Instant::now();
         while !assoc_stop.load(Ordering::Relaxed)
             && !lane.shared.is_closed()
             && cancel.is_none_or(|c| !c.load(Ordering::Relaxed))
@@ -3961,7 +4062,6 @@ impl ShadowOut {
                     };
                     let addr = socks_addr_of(&dest);
                     sender.send(&addr, payload);
-                    last = Instant::now();
                 }
                 Err(error)
                     if matches!(
@@ -3970,7 +4070,7 @@ impl ShadowOut {
                     ) => {}
                 Err(_) => break,
             }
-            if last.elapsed() > UDP_IDLE {
+            if now_secs().saturating_sub(activity.load(Ordering::Relaxed)) >= UDP_IDLE.as_secs() {
                 break;
             }
         }
@@ -3978,7 +4078,8 @@ impl ShadowOut {
         let ids = std::mem::take(&mut *lock(&map_ids));
         let mut map = lock(&lane.shared.udp);
         for id in ids {
-            map.remove(&id);
+            map.sinks.remove(&id);
+            map.pending.remove(&id);
         }
         sender.close_streams();
         control.reset(VarInt::from_u32(0));
@@ -4588,6 +4689,8 @@ pub(crate) fn serve_inbound(
 ) -> bool {
     let settings = inbound.get("settings").unwrap_or(inbound);
     let sockaddr: SocketAddr = if let Ok(addr) = address.parse() {
+        addr
+    } else if let Some(addr) = address.to_socket_addrs().ok().and_then(|mut it| it.next()) {
         addr
     } else {
         eprintln!("shadowquic inbound `{label}`: bad bind address `{address}`");
