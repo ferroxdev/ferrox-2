@@ -1,11 +1,11 @@
 # Where zray-core beat ferrox (matrix #46)
 
-`zray-core` is being removed from the comparator set: its pinned rev
-(`29e7a95e`) was force-pushed away upstream, so the fetch step cannot resolve it
-and every matrix run fails before it builds anything. Before the pin went, one
-full standard-tier run measured zray-core against ferrox across the whole grid.
-This page keeps the cells where zray-core was faster, so the knowledge survives
-the removal and a future slice can target them.
+`zray-core` is back in the comparator set at its pinned rev (`68308b69`): the
+earlier pin (`29e7a95e`) was force-pushed away upstream, so the fetch step could
+not resolve it and every matrix run failed before it built anything. Before that
+pin went, one full standard-tier run measured zray-core against ferrox across
+the whole grid. This page keeps the cells where zray-core was faster, so the
+record is available when choosing a slice.
 
 Source: a benchmark-matrix CI run
 (#46, `main` @ `84a286ad`), standard tier, `linux-x86_64`, ubuntu-latest,
@@ -106,9 +106,9 @@ against aether and xray-core is tracked separately by the RSS gate.
 
 ## What this means now
 
-- zray-core is no longer fetched or measured, so these rows cannot re-open the
-  gate. This page is the durable record.
-- The `scripts/comparator-gaps.txt` lines that named zray-core were removed with
-  the comparator; they are folded into the tables above.
+- zray-core gates its rows when the wildcard or `--engines` selects it; the
+  cells above and the gaps it still owns are what a slice would have to close.
+- The four `scripts/comparator-gaps.txt` lines that name zray-core track the
+  cells it still outran ferrox after the TUIC and Mux.Cool fixes.
 - If any of these shapes become a priority, the TUIC lane and VLESS Mux.Cool
   relay are the two levers with the largest, most consistent zray-core margin.
