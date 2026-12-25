@@ -69,7 +69,7 @@ shadowtls-v1-tls-raw-duplex-8|server-threads|1.67|
 shadowtls-v1-tls-raw-up-1|server-threads|1.11|
 shadowtls-v1-tls-raw-up-1|server|0.87||ceiling
 shadowtls-v1-tls-raw-up-1|server|0.76||ceiling|intel
-shadowtls-v1-tls-raw-up-1|server|0.80||ceiling|amd
+shadowtls-v1-tls-raw-up-1|server|0.70||ceiling|amd
 shadowtls-tls-raw-down-64|server|0.89||ceiling|amd
 shadowtls-v1-tls-raw-up-1|client|0.79||raw|amd
 shadowtls-v1-tls-raw-up-1|best|0.79||raw|amd
