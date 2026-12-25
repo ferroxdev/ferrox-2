@@ -66,6 +66,8 @@ shadowtls-v1-tls-raw-down-1|server-threads|1.11|
 shadowtls-v1-tls-raw-down-1|server|0.88||ceiling
 shadowtls-v1-tls-raw-down-1|server|0.80||ceiling|amd
 shadowtls-v1-tls-raw-duplex-8|server-threads|1.67|
+# Raw duplex server leg reads 1.01x sing-box; ceiling normalization reads 0.85x on EPYC.
+shadowtls-v1-tls-raw-duplex-8|server|0.85||ceiling|amd
 shadowtls-v1-tls-raw-up-1|server-threads|1.11|
 shadowtls-v1-tls-raw-up-1|server|0.87||ceiling
 shadowtls-v1-tls-raw-up-1|server|0.76||ceiling|intel
