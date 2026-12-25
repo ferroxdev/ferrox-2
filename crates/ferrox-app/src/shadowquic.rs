@@ -41,6 +41,7 @@ const MAX_PENDING_UDP_PER_ID: usize = 32;
 const MAX_PENDING_UDP_IDS: usize = 1024;
 const MAX_PENDING_UDP_BYTES: usize = 1024 * 1024;
 const MAX_UDP_TARGETS: usize = 256;
+const MAX_UDP_CONTROL_FRAME: usize = 2 + 255 + 2 + 2;
 const MAX_WINDOW_BASE: u64 = 4 * 12_500_000 * 100 / 1000;
 const MAX_STREAM_WINDOW: u64 = MAX_WINDOW_BASE;
 const MAX_SEND_WINDOW: u64 = MAX_WINDOW_BASE * 8;
@@ -3088,6 +3089,10 @@ fn parse_control(buf: &[u8]) -> Result<Option<(SocksAddr, u16, usize)>, ()> {
     }
 }
 
+fn udp_control_overflow(pending: &[u8]) -> bool {
+    pending.len() > MAX_UDP_CONTROL_FRAME
+}
+
 fn negotiate_brutal_client(
     shared: &Arc<ConnShared>,
     state: &Arc<SwitchState>,
@@ -3514,6 +3519,10 @@ fn serve_server_udp(
                             break;
                         }
                     }
+                }
+                if udp_control_overflow(&pending) {
+                    stop.store(true, Ordering::Release);
+                    break;
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
@@ -4145,6 +4154,10 @@ impl ShadowOut {
                                             break;
                                         }
                                     }
+                                }
+                                if udp_control_overflow(&pending) {
+                                    stop.store(true, Ordering::Release);
+                                    break;
                                 }
                             }
                             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
@@ -6180,6 +6193,21 @@ mod tests {
         assert_eq!(ids.allocate(), None);
         ids.release(7);
         assert!(ids.allocate().is_some());
+    }
+
+    #[test]
+    fn udp_control_pending_rejects_more_than_one_maximal_frame() {
+        let destination = SocksAddr {
+            address: Address::Domain(vec![b'a'; 255]),
+            port: u16::MAX,
+        };
+        let mut frame = Vec::new();
+        wire::encode_udp_control(&destination, u16::MAX, &mut frame).expect("encodes");
+        assert_eq!(frame.len(), MAX_UDP_CONTROL_FRAME);
+        assert!(!udp_control_overflow(&frame));
+        assert!(!udp_control_overflow(&frame[..frame.len() - 1]));
+        frame.push(0);
+        assert!(udp_control_overflow(&frame));
     }
 
     #[test]
