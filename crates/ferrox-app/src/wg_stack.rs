@@ -1855,7 +1855,11 @@ fn retire(
 }
 
 /// Run the server stack until its inbound is dropped. `fragment` is the widest inner packet a single tunnel record carries: a masque carrier keeps `TUNNEL_FRAGMENT` regardless of the headroom it reserves, a `WireGuard` carrier uses `config.mtu`.
-#[allow(clippy::fn_params_excessive_bools, clippy::needless_pass_by_value, clippy::too_many_arguments)]
+#[allow(
+    clippy::fn_params_excessive_bools,
+    clippy::needless_pass_by_value,
+    clippy::too_many_arguments
+)]
 pub(crate) fn server(
     config: DeviceConfig,
     to_tunnel: impl Into<ToTunnel>,
@@ -1894,7 +1898,11 @@ pub(crate) fn server(
 }
 
 /// Run the server stack with an optional destination tap claimed before dialing.
-#[allow(clippy::fn_params_excessive_bools, clippy::needless_pass_by_value, clippy::too_many_arguments)]
+#[allow(
+    clippy::fn_params_excessive_bools,
+    clippy::needless_pass_by_value,
+    clippy::too_many_arguments
+)]
 pub(crate) fn server_with_tap(
     config: DeviceConfig,
     to_tunnel: impl Into<ToTunnel>,
