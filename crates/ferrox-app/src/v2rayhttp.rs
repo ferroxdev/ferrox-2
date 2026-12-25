@@ -427,15 +427,15 @@ impl HttpSink {
 }
 
 fn h2_groups<T>(parts: &[&[u8]], apply: impl FnOnce(&[&[&[u8]]]) -> T) -> T {
+    const STACKED: usize = 16;
+    const EMPTY: &[&[u8]] = &[];
     if parts.is_empty() {
         return apply(&[]);
     }
     if parts.len() <= 4 {
         return apply(&[parts]);
     }
-    const STACKED: usize = 16;
     if parts.len() <= STACKED * 4 {
-        const EMPTY: &[&[u8]] = &[];
         let mut groups = [EMPTY; STACKED];
         let mut used = 0;
         for chunk in parts.chunks(4) {
