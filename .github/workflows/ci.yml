@@ -503,7 +503,7 @@ jobs:
   shadowquic-proof:
     name: ShadowQUIC proof
     needs: plan
-    if: needs.plan.outputs.rust == 'true' && contains(needs.plan.outputs.methods, 'shadowquic')
+    if: contains(needs.plan.outputs.methods, 'shadowquic') || needs.plan.outputs.wide == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:

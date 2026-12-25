@@ -28,7 +28,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `shadowquic` (protocol, implemented): both roles, TCP CONNECT, UDP associate as QUIC datagrams or uni-stream frames, QUIC v1 and v2, mandatory JLS with optional failed-auth forwarding to `jls_upstream` through the chosen outbound, rate-limited forwarding, mihomo brutal-negotiation request handling, live controller switching with preserved brutal parameters, profile-aware BBRv2-style congestion control, the user-management extension with YAML persistence and per-user statistics, `REQ_BIND`, half-close relay grace, cipher-suite preference, port hopping and reference JSON spellings. The pinned references carry an outbound client; this tree also serves an inbound listener on the same codec.
+Ledger row `shadowquic` (protocol, implemented): both roles, TCP CONNECT, UDP associate as QUIC datagrams or uni-stream frames, QUIC v1 and v2, mandatory JLS with optional failed-auth forwarding to `jls_upstream` through the chosen outbound, rate-limited forwarding, mihomo brutal-negotiation request handling, live controller switching with preserved brutal parameters, profile-aware BBRv2-style congestion control, the user-management extension with YAML persistence and per-user statistics, `REQ_BIND`, half-close relay grace, cipher-suite preference, port hopping and reference JSON spellings. The pinned upstream at `3995810f` ships both a client and a server binary: CI run `51856250332`'s `shadowquic-proof` job `160320611205` (`.github/workflows/ci.yml`, `scripts/shadowquic-proof.py`) proved 20 live rows against it — 16 interop rows with Ferrox as client or server over CONNECT datagram/stream and UDP associate datagram/stream, IPv4 and domain targets, QUIC v1; two QUIC v2-to-v1 fallback rows; and one wrong-password rejection in each direction. The proof gates exact echoed bytes, not duration. The proof does not exercise the tree's extra `REQ_BIND` server, JLS failed-auth forwarding target, brutal negotiation or user-management rows.
 
 ## Security, stability and explainability improvements
 
@@ -44,7 +44,7 @@ The handshake is TLS 1.3 inside QUIC: X25519 key exchange and any RSA/ECDSA cert
 
 ## Are we faster than pinned projects?
 
-`udp-control-allocations` = 0 on the measured request path. CI prices one domain control frame at **10.5 ns** in the caller's buffer against **52.8 ns** through a staging allocation, **5.04x** faster; a live tunnel ratio against a reference server is not claimed because the pinned references ship no ShadowQUIC server.
+`udp-control-allocations` = 0 on the measured request path. CI prices one domain control frame at **10.5 ns** in the caller's buffer against **52.8 ns** through a staging allocation, **5.04x** faster. No live tunnel throughput ratio is claimed: `scripts/shadowquic-proof.py` proves the 20 live interoperability and rejection rows by exact bytes, not by timing; a timed comparator would need its own gate.
 
 ## What was removed
 
@@ -55,6 +55,6 @@ This is a rewrite against the pinned `shadowquic`/`jls-quic-go`/`jls-tls` and mi
 CI's `bench.yml` run (`51366789638`) measured the UDP control frame at **10.5 ns** on linux x86_64, **6.8 ns** on linux aarch64, **6.4 ns** on macos aarch64 and **6.2 ns** on windows x86_64, against **52.8**, **53.9**, **75.8** and **151.7 ns** through a staging allocation: **5.04x**, **7.96x**, **11.76x** and **24.35x** faster. These are the codec's dispatch and allocation costs, not a live QUIC tunnel, and no local duration is quoted.
 
 <!-- scope:begin -->
-- paths: crates/ferrox-app/src/shadowquic.rs, crates/ferrox-app/src/shadowquic_crypto.rs, crates/ferrox-core/src/shadowquic.rs
+- paths: crates/ferrox-app/src/shadowquic.rs, crates/ferrox-app/src/shadowquic_crypto.rs, crates/ferrox-core/src/shadowquic.rs, scripts/shadowquic-proof.py
 - symbols: shadowquic
 <!-- scope:end -->
