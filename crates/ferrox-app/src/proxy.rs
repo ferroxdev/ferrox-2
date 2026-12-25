@@ -104282,7 +104282,6 @@ mod poll_relay {
             SPAWNING.fetch_add(1, Ordering::Relaxed);
             drop(all);
             let spawned = Worker::spawn();
-            SPAWNING.fetch_sub(1, Ordering::Relaxed);
             if let Some(worker) = spawned {
                 worker.active.store(1, Ordering::Relaxed);
                 let mut all = match workers().lock() {
@@ -104290,8 +104289,10 @@ mod poll_relay {
                     Err(poisoned) => poisoned.into_inner(),
                 };
                 all.push(Arc::clone(&worker));
+                SPAWNING.fetch_sub(1, Ordering::Relaxed);
                 return Some(worker);
             }
+            SPAWNING.fetch_sub(1, Ordering::Relaxed);
             all = match workers().lock() {
                 Ok(all) => all,
                 Err(poisoned) => poisoned.into_inner(),
