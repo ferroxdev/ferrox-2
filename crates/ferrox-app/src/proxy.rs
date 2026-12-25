@@ -59480,7 +59480,7 @@ mod tests {
     #[test]
     fn a_default_freedom_outbound_removed_closes_direct_lanes() {
         let root = crate::json::parse(
-            r#"{"inbounds":[{"tag":"in","protocol":"shadowquic","listen":"127.0.0.1","port":0,"settings":{"users":[{"username":"u","password":"p"}]}}],"outbounds":[{"tag":"direct","protocol":"freedom"}]}"#,
+            r#"{"inbounds":[{"tag":"in","protocol":"shadowquic","listen":"127.0.0.1","port":0,"settings":{"users":[{"username":"u","password":"p"}]}}],"outbounds":[{"tag":"direct","protocol":"freedom"}],"routing":{"rules":[{"type":"field","inboundTag":["other"],"outboundTag":"direct"}]}}"#,
         )
         .expect("parses");
         let routing = routing_for(&root)
