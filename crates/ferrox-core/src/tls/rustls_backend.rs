@@ -2036,10 +2036,37 @@ impl<S: Stream + super::RecordAlignment> super::RecordAlignment for RustlsServer
         }
         match &mut self.inner {
             ServerInner::Rustls { conn, io } => {
-                coalesce(&mut conn.writer(), parts)?;
+                const CHUNK: usize = 32 * 1024;
+                if parts.iter().map(|part| part.len()).sum::<usize>() <= CHUNK {
+                    coalesce(&mut conn.writer(), parts)?;
+                } else {
+                    let mut batch: Vec<&[u8]> = Vec::with_capacity(parts.len() + 1);
+                    let mut room = CHUNK;
+                    for part in parts {
+                        let mut rest = *part;
+                        while !rest.is_empty() {
+                            let take = rest.len().min(room);
+                            batch.push(&rest[..take]);
+                            rest = &rest[take..];
+                            room -= take;
+                            if room == 0 {
+                                coalesce(&mut conn.writer(), &batch)?;
+                                while conn.wants_write() {
+                                    if conn.write_tls(&mut *io)? == 0 {
+                                        break;
+                                    }
+                                }
+                                batch.clear();
+                                room = CHUNK;
+                            }
+                        }
+                    }
+                    if !batch.is_empty() {
+                        coalesce(&mut conn.writer(), &batch)?;
+                    }
+                }
                 while conn.wants_write() {
-                    let wrote = conn.write_tls(&mut *io)?;
-                    if wrote == 0 {
+                    if conn.write_tls(&mut *io)? == 0 {
                         break;
                     }
                 }
