@@ -2130,7 +2130,7 @@ const TAILSCALE_SHARED_SEND_RATE: u64 = 110 * 1024 * 1024;
 const TAILSCALE_SEND_BURST: usize = 32 * 1024;
 const TAILSCALE_CLIENT_WINDOWS: wg_stack::ClientWindows = wg_stack::ClientWindows {
     send: 512 * 1024,
-    shared_send: 128 * 1024,
+    shared_send: 512 * 1024,
     recv: 512 * 1024,
 };
 
@@ -2576,7 +2576,6 @@ fn io(
             if packet.len() < WG_HEADER_SIZE {
                 continue;
             }
-            trace_tcp("out", &packet[WG_HEADER_SIZE..]);
             let Some((_, destination)) = wg_stack::inner_addresses(&packet[WG_HEADER_SIZE..])
             else {
                 continue;
@@ -3607,171 +3606,11 @@ fn deliver_data(
         return;
     }
     // Non-blocking into the bounded stack queue: a full queue drops this datagram (UDP semantics, the peer retransmits) instead of parking the io thread that must keep draining `to_tunnel` — parking here while the client stack blocks sending the other way is the AB–BA wedge the bounded pair must not reintroduce.
-    trace_tcp("in", &inner[at..]);
     let _ = to_stack.try_send(Packet {
         peer: peers[index].config.public,
         bytes: inner.into(),
         at,
     });
-}
-
-struct FlowDiag {
-    seen: HashSet<u32>,
-    max_end: u32,
-    in_packets: u64,
-    in_bytes: u64,
-    old: u64,
-    dup: u64,
-    missing: u64,
-    in_max_ack: u32,
-    out_data: u64,
-    out_bytes: u64,
-    out_ack_only: u64,
-    out_max_ack: u32,
-    out_win_min: u16,
-    out_win_max: u16,
-    samples: u8,
-}
-
-struct TcpDiag {
-    flows: HashMap<u16, FlowDiag>,
-    last_ms: u128,
-}
-
-fn trace_tcp(direction: &str, packet: &[u8]) {
-    let Some(&first) = packet.first() else {
-        return;
-    };
-    let (ihl, protocol, total) = match first >> 4 {
-        4 => (
-            usize::from(first & 0x0f) * 4,
-            packet.get(9).copied(),
-            usize::from(u16::from_be_bytes([packet[2], packet[3]])),
-        ),
-        6 => (
-            40,
-            packet.get(6).copied(),
-            40 + usize::from(u16::from_be_bytes([packet[4], packet[5]])),
-        ),
-        _ => return,
-    };
-    if ihl < 20 || packet.len() < ihl + 20 || protocol != Some(6) || total > packet.len() {
-        return;
-    }
-    let packet = &packet[..total];
-    let tcp = &packet[ihl..];
-    let flags = tcp[13];
-    let win = u16::from_be_bytes([tcp[14], tcp[15]]);
-    let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
-    let ack = u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]);
-    let tcp_header = usize::from(tcp[12] >> 4) * 4;
-    if tcp_header < 20 || packet.len() < ihl + tcp_header {
-        return;
-    }
-    let len = packet.len() - ihl - tcp_header;
-    let src_port = u16::from_be_bytes([tcp[0], tcp[1]]);
-    let dst_port = u16::from_be_bytes([tcp[2], tcp[3]]);
-    let is_out = direction == "out";
-    let port = if is_out { src_port } else { dst_port };
-    static START: OnceLock<Instant> = OnceLock::new();
-    static STATE: OnceLock<Mutex<TcpDiag>> = OnceLock::new();
-    let start = START.get_or_init(Instant::now);
-    let now_ms = start.elapsed().as_millis();
-    let mut state = STATE
-        .get_or_init(|| {
-            Mutex::new(TcpDiag {
-                flows: HashMap::new(),
-                last_ms: 0,
-            })
-        })
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let flow = state.flows.entry(port).or_insert_with(|| FlowDiag {
-        seen: HashSet::new(),
-        max_end: 0,
-        in_packets: 0,
-        in_bytes: 0,
-        old: 0,
-        dup: 0,
-        missing: 0,
-        in_max_ack: 0,
-        out_data: 0,
-        out_bytes: 0,
-        out_ack_only: 0,
-        out_max_ack: 0,
-        out_win_min: u16::MAX,
-        out_win_max: 0,
-        samples: 0,
-    });
-    if is_out {
-        if flags & 0x10 != 0 {
-            flow.out_max_ack = flow.out_max_ack.max(ack);
-            flow.out_win_min = flow.out_win_min.min(win);
-            flow.out_win_max = flow.out_win_max.max(win);
-        }
-        if len > 0 {
-            flow.out_data += 1;
-            flow.out_bytes += len as u64;
-        } else if flags & 0x10 != 0 {
-            flow.out_ack_only += 1;
-        }
-    } else {
-        if flags & 0x10 != 0 {
-            flow.in_max_ack = flow.in_max_ack.max(ack);
-        }
-        if len > 0 {
-            let end = seq.wrapping_add(u32::try_from(len).unwrap_or(u32::MAX));
-            flow.in_packets += 1;
-            flow.in_bytes += len as u64;
-            if flow.max_end == 0 {
-                flow.max_end = end;
-                flow.seen.insert(seq);
-            } else if seq < flow.max_end {
-                flow.old += 1;
-                if flow.seen.insert(seq) {
-                    flow.missing += 1;
-                } else {
-                    flow.dup += 1;
-                    if flow.samples < 3 {
-                        flow.samples += 1;
-                        eprintln!(
-                            "tailcat-sample port={port} pkt_len={} ihl={ihl} tcp_hdr={tcp_header} len={len} flags=0x{flags:02x} seq={seq} ack={ack} win={win} max_end={}",
-                            packet.len(),
-                            flow.max_end
-                        );
-                    }
-                }
-            } else {
-                flow.seen.insert(seq);
-                flow.max_end = flow.max_end.max(end);
-            }
-        }
-    }
-    if now_ms.saturating_sub(state.last_ms) >= 500 {
-        state.last_ms = now_ms;
-        let mut ports: Vec<u16> = state.flows.keys().copied().collect();
-        ports.sort_unstable();
-        for port in ports {
-            let flow = &state.flows[&port];
-            let unacked = flow.max_end.wrapping_sub(flow.out_max_ack);
-            eprintln!(
-                "tailcat-diag t={now_ms}ms port={port} in_pkts={} in_bytes={} old={} dup={} missing={} max_end={} in_ack={} out_data={} out_bytes={} out_ack={} out_ack_max={} unacked={unacked} out_win={}..{}",
-                flow.in_packets,
-                flow.in_bytes,
-                flow.old,
-                flow.dup,
-                flow.missing,
-                flow.max_end,
-                flow.in_max_ack,
-                flow.out_data,
-                flow.out_bytes,
-                flow.out_ack_only,
-                flow.out_max_ack,
-                flow.out_win_min,
-                flow.out_win_max,
-            );
-        }
-    }
 }
 
 /// Return a prefixed receive buffer after a copy, or drop a payload-only one.
