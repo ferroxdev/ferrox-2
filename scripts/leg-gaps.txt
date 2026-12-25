@@ -89,6 +89,8 @@ shadowtls-v2-tls-raw-duplex-8|server-threads|1.43|
 # Raw duplex server leg reads 1.07x sing-box; ceiling normalization reads 0.82x on Xeon.
 shadowtls-v2-tls-raw-duplex-8|server|0.82||ceiling|intel
 shadowtls-v2-tls-raw-up-1|server-threads|1.22|
+# Raw server leg reads 1.05x sing-box; ceiling normalization reads 0.83x on EPYC.
+shadowtls-v2-tls-raw-up-1|server|0.82||ceiling|amd
 vless-raw-routed-down-8|server-threads|1.33|
 vless-raw-udp-8|server-threads|1.50|
 vless-raw-udp-8|best|0.89|359
