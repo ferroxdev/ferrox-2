@@ -2998,6 +2998,7 @@ impl AssocSender {
 
     fn close_streams(&self) {
         self.closed.store(true, Ordering::Release);
+        let _send = lock(&self.send_lock);
         let streams: Vec<_> = {
             let mut uni = lock(&self.uni);
             uni.drain().map(|(_, stream)| stream).collect()
@@ -3466,6 +3467,7 @@ fn serve_server_udp(
     let activity = Arc::clone(&sender.last);
     let mut registered = Vec::<u16>::new();
     let mut sockets = Vec::<Arc<UdpSocket>>::new();
+    let mut threads = Vec::<JoinHandle<()>>::new();
     let mut pending = Vec::new();
     loop {
         if stop.load(Ordering::Relaxed)
@@ -3508,6 +3510,7 @@ fn serve_server_udp(
                                 &activity,
                                 &mut registered,
                                 &mut sockets,
+                                &mut threads,
                             );
                             if stop.load(Ordering::Relaxed) {
                                 break;
@@ -3530,15 +3533,19 @@ fn serve_server_udp(
         }
     }
     stop.store(true, Ordering::Release);
+    for sock in &sockets {
+        let _ = sock.set_read_timeout(Some(Duration::from_millis(1)));
+    }
+    sender.close_streams();
+    for thread in threads {
+        let _ = thread.join();
+    }
     let mut map = lock(&shared.udp);
     for id in &registered {
         map.sinks.remove(id);
         let _ = take_udp_pending(&mut map, *id);
     }
-    for sock in sockets {
-        let _ = sock.set_read_timeout(Some(Duration::from_millis(1)));
-    }
-    sender.close_streams();
+    drop(map);
     sender.release_ids();
     control.reset(VarInt::from_u32(0));
     control.stop(VarInt::from_u32(0));
@@ -3558,6 +3565,7 @@ fn register_target(
     activity: &Arc<AtomicU64>,
     registered: &mut Vec<u16>,
     sockets: &mut Vec<Arc<UdpSocket>>,
+    threads: &mut Vec<JoinHandle<()>>,
 ) -> bool {
     let Some(socket) = proxy::flow_udp_socket(target.is_ipv6()) else {
         return false;
@@ -3587,7 +3595,7 @@ fn register_target(
     let thread_shared = Arc::clone(shared);
     let reply = addr.clone();
     let tracked_socket = Arc::clone(&socket);
-    if thread::Builder::new()
+    let thread = match thread::Builder::new()
         .name("ferrox-shadowquic-udp".to_owned())
         .spawn(move || {
             let mut buf = vec![0u8; 65535];
@@ -3604,14 +3612,17 @@ fn register_target(
                     Err(_) => break,
                 }
             }
-        })
-        .is_err()
-    {
-        let mut state = lock(&shared.udp);
-        state.sinks.remove(&id);
-        let _ = take_udp_pending(&mut state, id);
-        return false;
-    }
+        }) {
+        Ok(thread) => thread,
+        Err(error) => {
+            eprintln!("shadowquic udp target thread: {error}");
+            let mut state = lock(&shared.udp);
+            state.sinks.remove(&id);
+            let _ = take_udp_pending(&mut state, id);
+            return false;
+        }
+    };
+    threads.push(thread);
     registered.push(id);
     sockets.push(tracked_socket);
     if let Some(pending) = pending {
@@ -5224,14 +5235,17 @@ pub(crate) fn serve_inbound(
         store_flush_interval,
         store_lock: Mutex::new(()),
     });
+    let label = label.to_owned();
+    let thread_label = label.clone();
     let spawned = thread::Builder::new()
         .name("ferrox-shadowquic-in".to_owned())
         .spawn(move || {
             let flush_stop = Arc::new(AtomicBool::new(false));
+            let mut flush_thread = None;
             if ctx.user_store.is_some() && ctx.store_flush_interval > 0 {
                 let flush_ctx = Arc::clone(&ctx);
                 let flush_stop = Arc::clone(&flush_stop);
-                let _ = thread::Builder::new()
+                match thread::Builder::new()
                     .name("ferrox-shadowquic-store".to_owned())
                     .spawn(move || {
                         let interval = Duration::from_secs(flush_ctx.store_flush_interval);
@@ -5249,18 +5263,32 @@ pub(crate) fn serve_inbound(
                             }
                             flush_ctx.persist();
                         }
-                    });
+                    }) {
+                    Ok(thread) => flush_thread = Some(thread),
+                    Err(error) => {
+                        eprintln!(
+                            "shadowquic inbound `{thread_label}`: cannot start store thread: {error}"
+                        );
+                        if let Some(stop) = stop.as_ref() {
+                            stop.mark_closed();
+                        }
+                        return;
+                    }
+                }
             }
             run_server(&endpoint, &sock, &ctx, signal.as_ref(), jls_addr.as_deref());
             flush_stop.store(true, Ordering::Release);
+            if let Some(thread) = flush_thread {
+                let _ = thread.join();
+            }
             ctx.persist();
             drop(sock);
             if let Some(stop) = stop {
                 stop.mark_closed();
             }
         });
-    if spawned.is_err() {
-        eprintln!("shadowquic inbound `{label}`: cannot start server thread");
+    if let Err(error) = spawned {
+        eprintln!("shadowquic inbound `{label}`: cannot start server thread: {error}");
         return false;
     }
     true
@@ -5272,7 +5300,8 @@ struct Forward {
     proxy_stop: Option<Arc<AtomicBool>>,
     last: AtomicU64,
     up_rate: Mutex<BitRateLimiter>,
-    down_rate: Mutex<BitRateLimiter>,
+    down_rate: Arc<Mutex<BitRateLimiter>>,
+    thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Forward {
@@ -5295,6 +5324,16 @@ impl Forward {
         if let Some(stop) = &self.proxy_stop {
             stop.store(true, Ordering::Relaxed);
         }
+        let thread = { lock(&self.thread).take() };
+        if let Some(thread) = thread {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Forward {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -5317,6 +5356,7 @@ fn run_server(
     jls_upstream: Option<&str>,
 ) {
     let mut conns: HashMap<ConnectionHandle, Arc<ConnShared>> = HashMap::new();
+    let mut dispatchers: HashMap<ConnectionHandle, JoinHandle<()>> = HashMap::new();
     let mut forwards: HashMap<SocketAddr, Arc<Forward>> = HashMap::new();
     let mut buf = vec![0u8; 65535];
     let mut out = Vec::new();
@@ -5373,8 +5413,16 @@ fn run_server(
                                     Some(Arc::clone(ctx)),
                                 );
                                 lock(&ctx.connections).push(Arc::downgrade(&shared));
-                                start_server_dispatch(Arc::clone(&shared), ctx, stop);
+                                let Some(dispatcher) =
+                                    start_server_dispatch(Arc::clone(&shared), ctx, stop)
+                                else {
+                                    shared.closed.store(true, Ordering::Release);
+                                    shared.cv.notify_all();
+                                    shared.inbox_cv.notify_all();
+                                    continue;
+                                };
                                 conns.insert(handle, Arc::clone(&shared));
+                                dispatchers.insert(handle, dispatcher);
                                 {
                                     let mut ep = lock(endpoint);
                                     let mut conn = lock(&shared.conn);
@@ -5481,7 +5529,13 @@ fn run_server(
             }
         }
         for handle in dead {
-            conns.remove(&handle);
+            if let Some(shared) = conns.remove(&handle) {
+                shared.cv.notify_all();
+                shared.inbox_cv.notify_all();
+            }
+            if let Some(dispatcher) = dispatchers.remove(&handle) {
+                let _ = dispatcher.join();
+            }
         }
         let _ = deadline;
     }
@@ -5493,16 +5547,30 @@ fn run_server(
         shared.cv.notify_all();
         shared.inbox_cv.notify_all();
     }
+    for dispatcher in dispatchers.into_values() {
+        let _ = dispatcher.join();
+    }
 }
 
-fn start_server_dispatch(shared: Arc<ConnShared>, ctx: &Arc<ServerCtx>, stop: Option<&Shared>) {
+fn start_server_dispatch(
+    shared: Arc<ConnShared>,
+    ctx: &Arc<ServerCtx>,
+    stop: Option<&Shared>,
+) -> Option<JoinHandle<()>> {
     let role = Dispatch::Server(Arc::clone(ctx));
     let stop = stop
         .cloned()
         .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-    let _ = thread::Builder::new()
+    match thread::Builder::new()
         .name("ferrox-shadowquic-dispatch".to_owned())
-        .spawn(move || dispatch_loop(&shared, &role, &stop));
+        .spawn(move || dispatch_loop(&shared, &role, &stop))
+    {
+        Ok(thread) => Some(thread),
+        Err(error) => {
+            eprintln!("shadowquic server dispatch thread: {error}");
+            None
+        }
+    }
 }
 
 fn make_forward(
@@ -5540,25 +5608,19 @@ fn make_forward(
     let _ = socket.set_read_timeout(Some(POLL));
     let socket = Arc::new(socket);
     let stop = Arc::new(AtomicBool::new(false));
-    let forward = Arc::new(Forward {
-        socket: Arc::clone(&socket),
-        stop: Arc::clone(&stop),
-        proxy_stop,
-        last: AtomicU64::new(now_secs()),
-        up_rate: Mutex::new(BitRateLimiter::new(rate_limit)),
-        down_rate: Mutex::new(BitRateLimiter::new(rate_limit)),
-    });
-    let local = Arc::clone(local);
-    let thread_forward = Arc::clone(&forward);
+    let down_rate = Arc::new(Mutex::new(BitRateLimiter::new(rate_limit)));
+    let thread_socket = Arc::clone(&socket);
     let thread_stop = Arc::clone(&stop);
-    let _ = thread::Builder::new()
+    let thread_rate = Arc::clone(&down_rate);
+    let local = Arc::clone(local);
+    let thread = match thread::Builder::new()
         .name("ferrox-shadowquic-fwd".to_owned())
         .spawn(move || {
             let mut buf = vec![0u8; 65535];
             while !thread_stop.load(Ordering::Acquire) {
-                match thread_forward.socket.recv_from(&mut buf) {
+                match thread_socket.recv_from(&mut buf) {
                     Ok((n, _)) => {
-                        if lock(&thread_forward.down_rate).allow(n) {
+                        if lock(&thread_rate).allow(n) {
                             let _ = local.send_to(&buf[..n], client);
                         }
                     }
@@ -5570,8 +5632,22 @@ fn make_forward(
                     Err(_) => break,
                 }
             }
-        });
-    Some(forward)
+        }) {
+        Ok(thread) => thread,
+        Err(error) => {
+            eprintln!("shadowquic forward thread: {error}");
+            return None;
+        }
+    };
+    Some(Arc::new(Forward {
+        socket,
+        stop,
+        proxy_stop,
+        last: AtomicU64::new(now_secs()),
+        up_rate: Mutex::new(BitRateLimiter::new(rate_limit)),
+        down_rate,
+        thread: Mutex::new(Some(thread)),
+    }))
 }
 
 #[cfg(test)]
