@@ -279,6 +279,8 @@ pub(crate) struct FlowAckedCounters {
     pub credit_wait: AtomicBool,
     pub credit_cap: AtomicUsize,
     pub inner_queued: AtomicUsize,
+    pub inner_can_send: AtomicUsize,
+    pub inner_out: AtomicUsize,
     pub inner_retx: AtomicUsize,
     pub inner_polls: AtomicUsize,
 }
@@ -2470,12 +2472,19 @@ impl ClientStack {
                 counter.inner_retx.fetch_add(due.len(), Ordering::Relaxed);
             }
             let mut queued = 0usize;
+            let mut can_send = 0usize;
             for flow in &self.flows {
-                queued = queued.saturating_add(
-                    self.sockets.get::<TcpSocket>(flow.handle).send_queue(),
-                );
+                let socket = self.sockets.get::<TcpSocket>(flow.handle);
+                queued = queued.saturating_add(socket.send_queue());
+                if socket.can_send() {
+                    can_send += 1;
+                }
             }
             counter.inner_queued.store(queued, Ordering::Relaxed);
+            counter.inner_can_send.store(can_send, Ordering::Relaxed);
+            counter
+                .inner_out
+                .store(self.device.tx.len() + self.pending_tx.len(), Ordering::Relaxed);
         }
         for packet in due.into_iter().rev() {
             self.device.tx.push_front(packet);

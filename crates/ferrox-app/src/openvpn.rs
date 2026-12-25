@@ -844,8 +844,9 @@ struct ControlStream {
     credit_hint: Arc<AtomicUsize>,
     control_idle: Option<Arc<AtomicBool>>,
     debug_last: Instant,
-    debug_sent_payload: u64,
-    debug_sent_control: u64,
+    debug_payload_packets: u64,
+    debug_payload_bytes: u64,
+    debug_control_packets: u64,
     debug_batches: u64,
     debug_recv: u64,
     debug_recv_none: u64,
@@ -914,8 +915,9 @@ impl ControlStream {
             credit_hint,
             control_idle: None,
             debug_last: started,
-            debug_sent_payload: 0,
-            debug_sent_control: 0,
+            debug_payload_packets: 0,
+            debug_payload_bytes: 0,
+            debug_control_packets: 0,
             debug_batches: 0,
             debug_recv: 0,
             debug_recv_none: 0,
@@ -1047,31 +1049,43 @@ impl ControlStream {
                 .min(window);
         }
         self.acked_snapshot = snapshot;
-        if now.duration_since(self.debug_last) >= Duration::from_millis(200)
-            && self.acked.is_some()
-        {
-            let since = now.duration_since(self.debug_last);
-            let acked = self.acked.as_ref().expect("checked above");
-            let total: u64 = acked
-                .totals
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .values()
-                .copied()
-                .filter(|value| *value != wg_stack::FLOW_CLOSED)
-                .sum();
+        if now.duration_since(self.debug_last) >= Duration::from_millis(200) {
+            let role = match &self.wire {
+                Wire::Udp { .. } => "client",
+                Wire::UdpServer { .. } => "server",
+                Wire::Tcp { .. } => "tcp",
+            };
+            let (total, send_cap, queued, can_send, out, retx, polls) = self.acked.as_ref().map_or(
+                (0, 0, 0, 0, 0, 0, 0),
+                |acked| {
+                    let total: u64 = acked
+                        .totals
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .values()
+                        .copied()
+                        .filter(|value| *value != wg_stack::FLOW_CLOSED)
+                        .sum();
+                    (
+                        total,
+                        acked.credit_cap.load(Ordering::Relaxed),
+                        acked.inner_queued.load(Ordering::Relaxed),
+                        acked.inner_can_send.load(Ordering::Relaxed),
+                        acked.inner_out.load(Ordering::Relaxed),
+                        acked.inner_retx.load(Ordering::Relaxed),
+                        acked.inner_polls.load(Ordering::Relaxed),
+                    )
+                },
+            );
             let (min_avail, max_window) = self.flow_credits.values().fold(
                 (usize::MAX, 0usize),
                 |(min_a, max_w), credit| (min_a.min(credit.available), max_w.max(credit.window)),
             );
             let deferred: usize = self.outbound_deferred.values().map(VecDeque::len).sum();
             let cap = self.credit_cap();
-            let send_cap = acked.credit_cap.load(Ordering::Relaxed);
-            let queued = acked.inner_queued.load(Ordering::Relaxed);
-            let retx = acked.inner_retx.load(Ordering::Relaxed);
-            let polls = acked.inner_polls.load(Ordering::Relaxed);
             eprintln!(
-                "openvpn-debug t={:?} cap={} flow_cap_send={} flows={} win={} avail={} deferred={} control={} q={} acked={} sent={} ctl={} batches={} recv={} none={} recvms={} blocked={} pumps={} retx={} polls={}",
+                "openvpn-debug role={} t={:?} wire_cap={} flow_cap_send={} flows={} win={} avail={} deferred={} control={} q={} sendable={} out={} acked={} pkt={} bytes={} ctl={} batches={} recv={} none={} recvms={} blocked={} pumps={} retx={} polls={}",
+                role,
                 self.started.elapsed(),
                 cap,
                 send_cap,
@@ -1081,9 +1095,12 @@ impl ControlStream {
                 deferred,
                 self.outbound_control.len(),
                 queued,
+                can_send,
+                out,
                 total,
-                self.debug_sent_payload,
-                self.debug_sent_control,
+                self.debug_payload_packets,
+                self.debug_payload_bytes,
+                self.debug_control_packets,
                 self.debug_batches,
                 self.debug_recv,
                 self.debug_recv_none,
@@ -1093,10 +1110,10 @@ impl ControlStream {
                 retx,
                 polls,
             );
-            let _ = since;
             self.debug_last = now;
-            self.debug_sent_payload = 0;
-            self.debug_sent_control = 0;
+            self.debug_payload_packets = 0;
+            self.debug_payload_bytes = 0;
+            self.debug_control_packets = 0;
             self.debug_batches = 0;
             self.debug_recv = 0;
             self.debug_recv_none = 0;
@@ -1259,6 +1276,7 @@ impl ControlStream {
                     break;
                 };
                 self.outbound_batch.push(packet);
+                self.debug_control_packets += 1;
                 taken += 1;
             }
             let mut blocked = false;
@@ -1284,6 +1302,8 @@ impl ControlStream {
                                 .insert(packet_port, sequence.wrapping_add(weight as u32));
                         }
                         self.outbound_batch.push(packet);
+                        self.debug_payload_packets += 1;
+                        self.debug_payload_bytes += weight as u64;
                         taken += 1;
                         payload = true;
                     } else {
@@ -1303,6 +1323,7 @@ impl ControlStream {
                     break;
                 };
                 self.outbound_batch.push(packet);
+                self.debug_control_packets += 1;
                 taken += 1;
             }
             if payload {
@@ -1321,23 +1342,22 @@ impl ControlStream {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut taken = 0usize;
             while taken < limit {
-                let Some((packet, _, _, _)) = shared.outbound.pop_front() else {
+                let Some((packet, weight, _, _)) = shared.outbound.pop_front() else {
                     break;
                 };
                 self.outbound_batch.push(packet);
+                if weight == 0 {
+                    self.debug_control_packets += 1;
+                } else {
+                    self.debug_payload_packets += 1;
+                    self.debug_payload_bytes += weight as u64;
+                }
                 taken += 1;
             }
         }
         if self.outbound_batch.is_empty() {
             return Ok(());
         }
-        let payload_in_batch = self
-            .outbound_batch
-            .iter()
-            .filter(|packet| packet.len() > self.datagram_overhead() + 64)
-            .count();
-        self.debug_sent_payload += payload_in_batch as u64;
-        self.debug_sent_control += self.outbound_batch.len().saturating_sub(payload_in_batch) as u64;
         self.debug_batches += 1;
         let result = self.wire.send_batch(&mut self.outbound_batch);
         self.outbound_batch.clear();
@@ -1360,6 +1380,7 @@ impl ControlStream {
         let Some(first) = raw.first().copied() else {
             return Ok(());
         };
+        self.debug_recv += 1;
         let opcode = Opcode::from_byte(first);
         if matches!(opcode, Opcode::DATA_V1 | Opcode::DATA_V2) {
             if raw.len() > UDP_ACK_BATCH_RAW_MAX {
@@ -1411,7 +1432,6 @@ impl ControlStream {
         let received_packet = self.wire.receive(timeout, self.wake.as_deref())?;
         self.debug_recv_us += u64::try_from(receive_started.elapsed().as_micros()).unwrap_or(u64::MAX);
         if let Some(raw) = received_packet {
-            self.debug_recv += 1;
             self.process_packet_with(raw, acknowledge)?;
             while let Some(raw) = self.wire.try_receive() {
                 self.process_packet_with(raw, acknowledge)?;
@@ -1820,6 +1840,8 @@ fn run_client(
         credit_wait: AtomicBool::new(false),
         credit_cap: AtomicUsize::new(0),
         inner_queued: AtomicUsize::new(0),
+        inner_can_send: AtomicUsize::new(0),
+        inner_out: AtomicUsize::new(0),
         inner_retx: AtomicUsize::new(0),
         inner_polls: AtomicUsize::new(0),
     });
