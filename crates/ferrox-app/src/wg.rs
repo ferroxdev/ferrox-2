@@ -531,7 +531,7 @@ impl WireGuardOut {
                 std::thread::Builder::new()
                     .name("ferrox-wg-tailscale-send".to_owned())
                     .spawn(move || {
-                        tailscale_sender(queue, sender_socket, sender_relay, sender_active)
+                        tailscale_sender(&queue, &sender_socket, &sender_relay, &sender_active);
                     })
                     .map_err(|error| format!("cannot start the tailscale sender: {error}"))?;
                 Transport::Tailscale(TailscaleTransport {
@@ -2140,6 +2140,7 @@ struct TailscalePacer {
 }
 
 impl TailscalePacer {
+    #[allow(clippy::cast_precision_loss)]
     fn new() -> Self {
         Self {
             tokens: TAILSCALE_SEND_BURST as f64 * 2.0,
@@ -2190,10 +2191,10 @@ struct TailscaleTransport {
 }
 
 fn tailscale_sender(
-    jobs: Receiver<SendJob>,
-    socket: UdpSocket,
-    relay: RelaySender,
-    active: Arc<AtomicUsize>,
+    jobs: &Receiver<SendJob>,
+    socket: &UdpSocket,
+    relay: &RelaySender,
+    active: &Arc<AtomicUsize>,
 ) {
     let mut pace = TailscalePacer::new();
     while let Ok(job) = jobs.recv() {
@@ -2220,7 +2221,7 @@ fn tailscale_sender(
                     }
                 }
             } else {
-                send_batch(&socket, job.ipv6, job.endpoint, &job.packets[start..end]);
+                send_batch(socket, job.ipv6, job.endpoint, &job.packets[start..end]);
             }
             start = end;
         }
@@ -2481,18 +2482,18 @@ impl Transport {
     }
 
     /// Send one endpoint's records, batching on a socket and looping a lane.
-    fn send_batch(&self, endpoint: SocketAddr, packets: Vec<Vec<u8>>) {
+    fn send_batch(&self, endpoint: SocketAddr, packets: &mut Vec<Vec<u8>>) {
         match self {
-            Self::Socket(socket) => send_batch(socket, self.ipv6(), endpoint, &packets),
+            Self::Socket(socket) => send_batch(socket, self.ipv6(), endpoint, packets),
             Self::Tailscale(tailscale) => {
                 let _ = tailscale.jobs.send(SendJob {
                     endpoint,
                     ipv6: self.ipv6(),
-                    packets,
+                    packets: std::mem::take(packets),
                 });
             }
             Self::Lane(lane) => {
-                for packet in packets {
+                for packet in packets.drain(..) {
                     let _ = lane.uplink.try_send((endpoint, packet));
                 }
             }
@@ -3640,7 +3641,7 @@ fn flush_sends(
         return;
     };
     if ipv6 || endpoint.is_ipv4() {
-        transport.send_batch(endpoint, std::mem::take(sends));
+        transport.send_batch(endpoint, sends);
     }
     sends.clear();
 }
