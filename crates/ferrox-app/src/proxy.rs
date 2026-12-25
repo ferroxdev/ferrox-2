@@ -103235,9 +103235,9 @@ mod poll_relay {
     use std::time::Duration;
 
     const SPLICE_F_NONBLOCK: libc::c_uint = 0x002;
-    /// Sixteen rounds per wake, the buffered pump's `MAX_COPY_ROUNDS`: the poll amortises over a
-    /// burst while the sibling direction and a worker's other flows still turn between wakes.
-    const MAX_SPLICE_ROUNDS: usize = 16;
+    /// Sixty-four rounds per wake: the poll amortises over a multi-megabyte burst while the
+    /// sibling direction and a worker's other flows still turn between wakes.
+    const MAX_SPLICE_ROUNDS: usize = 64;
     /// A copy direction reads and drains a window per step; the bound keeps one busy leg from
     /// holding the worker while its sibling and the other flows wait a turn.
     const MAX_COPY_ROUNDS: usize = 16;
