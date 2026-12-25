@@ -44,8 +44,6 @@ use crate::wireguard::{DeviceConfig, PeerConfig};
 /// packet waits before the tunnel encrypts it, because a packet queued while
 /// the read waits has no datagram to interrupt it.
 const IO_TICK: Duration = Duration::from_millis(1);
-/// The relay-only wait is short so a direct socket packet does not sit behind it.
-const RELAY_TICK: Duration = Duration::from_micros(100);
 const STACK_DEPTH: usize = 2048;
 const TUNNEL_DEPTH: usize = 1024;
 /// The kernel queue one socket keeps for a fast link, as the reference's bind
@@ -2578,6 +2576,7 @@ fn io(
             if packet.len() < WG_HEADER_SIZE {
                 continue;
             }
+            trace_tcp("out", &packet[WG_HEADER_SIZE..]);
             let Some((_, destination)) = wg_stack::inner_addresses(&packet[WG_HEADER_SIZE..])
             else {
                 continue;
@@ -2913,7 +2912,7 @@ fn io(
                     && socket_received == 0
                     && !tunnel_worked
                     && let Some(relay) = transport.relay()
-                    && let Some((source, mut payload)) = relay.recv_timeout(RELAY_TICK)
+                    && let Some((source, mut payload)) = relay.recv_timeout(IO_TICK)
                     && payload.len() >= 4
                 {
                     receive_datagram(
@@ -3608,11 +3607,124 @@ fn deliver_data(
         return;
     }
     // Non-blocking into the bounded stack queue: a full queue drops this datagram (UDP semantics, the peer retransmits) instead of parking the io thread that must keep draining `to_tunnel` — parking here while the client stack blocks sending the other way is the AB–BA wedge the bounded pair must not reintroduce.
+    trace_tcp("in", &inner[at..]);
     let _ = to_stack.try_send(Packet {
         peer: peers[index].config.public,
         bytes: inner.into(),
         at,
     });
+}
+
+struct TcpDiag {
+    seen: HashSet<u32>,
+    max_end: u32,
+    in_packets: u64,
+    in_bytes: u64,
+    old: u64,
+    dup: u64,
+    missing: u64,
+    in_max_ack: u32,
+    out_data: u64,
+    out_ack_only: u64,
+    out_max_ack: u32,
+    last_ms: u128,
+}
+
+fn trace_tcp(direction: &str, packet: &[u8]) {
+    let Some(&first) = packet.first() else {
+        return;
+    };
+    let (ihl, protocol) = match first >> 4 {
+        4 => (usize::from(first & 0x0f) * 4, packet.get(9).copied()),
+        6 => (40, packet.get(6).copied()),
+        _ => return,
+    };
+    if ihl < 20 || packet.len() < ihl + 20 || protocol != Some(6) {
+        return;
+    }
+    let tcp = &packet[ihl..];
+    let flags = tcp[13];
+    let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
+    let ack = u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]);
+    let tcp_header = usize::from(tcp[12] >> 4) * 4;
+    if tcp_header < 20 || packet.len() < ihl + tcp_header {
+        return;
+    }
+    let len = packet.len() - ihl - tcp_header;
+    static START: OnceLock<Instant> = OnceLock::new();
+    static STATE: OnceLock<Mutex<TcpDiag>> = OnceLock::new();
+    let start = START.get_or_init(Instant::now);
+    let now_ms = start.elapsed().as_millis();
+    let mut state = STATE
+        .get_or_init(|| {
+            Mutex::new(TcpDiag {
+                seen: HashSet::new(),
+                max_end: 0,
+                in_packets: 0,
+                in_bytes: 0,
+                old: 0,
+                dup: 0,
+                missing: 0,
+                in_max_ack: 0,
+                out_data: 0,
+                out_ack_only: 0,
+                out_max_ack: 0,
+                last_ms: 0,
+            })
+        })
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let is_out = direction == "out";
+    if is_out {
+        if flags & 0x10 != 0 {
+            state.out_max_ack = state.out_max_ack.max(ack);
+        }
+        if len > 0 {
+            state.out_data += 1;
+        } else if flags & 0x10 != 0 {
+            state.out_ack_only += 1;
+        }
+    } else {
+        if flags & 0x10 != 0 {
+            state.in_max_ack = state.in_max_ack.max(ack);
+        }
+        if len > 0 {
+            let end = seq.wrapping_add(u32::try_from(len).unwrap_or(u32::MAX));
+            state.in_packets += 1;
+            state.in_bytes += len as u64;
+            if state.max_end == 0 {
+                state.max_end = end;
+                state.seen.insert(seq);
+            } else if seq < state.max_end {
+                state.old += 1;
+                if state.seen.insert(seq) {
+                    state.missing += 1;
+                } else {
+                    state.dup += 1;
+                }
+            } else {
+                state.seen.insert(seq);
+                state.max_end = state.max_end.max(end);
+            }
+        }
+    }
+    if now_ms.saturating_sub(state.last_ms) >= 250 {
+        state.last_ms = now_ms;
+        let unacked = state.max_end.wrapping_sub(state.out_max_ack);
+        let missing = state.missing;
+        let dup = state.dup;
+        let old = state.old;
+        let in_packets = state.in_packets;
+        let in_bytes = state.in_bytes;
+        let out_data = state.out_data;
+        let out_ack_only = state.out_ack_only;
+        let in_max_ack = state.in_max_ack;
+        let out_max_ack = state.out_max_ack;
+        let max_end = state.max_end;
+        eprintln!(
+            "tailcat-diag t={now_ms}ms in_pkts={in_packets} in_bytes={in_bytes} old={old} dup={dup} missing={missing} max_end={max_end} in_ack={in_max_ack} out_data={out_data} out_ack={out_ack_only} out_ack_max={out_max_ack} unacked={unacked}"
+        );
+    }
 }
 
 /// Return a prefixed receive buffer after a copy, or drop a payload-only one.
