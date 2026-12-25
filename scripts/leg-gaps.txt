@@ -73,6 +73,7 @@ shadowtls-v1-tls-raw-up-1|server|0.87||ceiling
 shadowtls-v1-tls-raw-up-1|server|0.76||ceiling|intel
 shadowtls-v1-tls-raw-up-1|server|0.70||ceiling|amd
 shadowtls-tls-raw-down-64|server|0.89||ceiling|amd
+shadowtls-tls-raw-down-64|server|0.90||ceiling|intel
 shadowtls-v1-tls-raw-up-1|client|0.79||raw|amd
 shadowtls-v1-tls-raw-up-1|best|0.79||raw|amd
 shadowtls-v2-tls-raw-up-1|best|0.87||raw|amd
@@ -85,6 +86,8 @@ shadowtls-v2-tls-raw-down-8|server-threads|2.08|
 shadowtls-v2-tls-raw-down-8|server|0.92|
 shadowtls-v2-tls-raw-down-8|server|0.85||raw|amd
 shadowtls-v2-tls-raw-duplex-8|server-threads|1.43|
+# Raw duplex server leg reads 1.07x sing-box; ceiling normalization reads 0.82x on Xeon.
+shadowtls-v2-tls-raw-duplex-8|server|0.82||ceiling|intel
 shadowtls-v2-tls-raw-up-1|server-threads|1.22|
 vless-raw-routed-down-8|server-threads|1.33|
 vless-raw-udp-8|server-threads|1.50|
