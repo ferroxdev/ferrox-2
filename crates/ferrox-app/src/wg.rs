@@ -2142,7 +2142,7 @@ struct TailscalePacer {
 impl TailscalePacer {
     fn new() -> Self {
         Self {
-            tokens: 0.0,
+            tokens: TAILSCALE_SEND_BURST as f64 * 2.0,
             last: Instant::now(),
         }
     }
@@ -2158,20 +2158,21 @@ impl TailscalePacer {
             TAILSCALE_SEND_RATE
         } as f64;
         let bytes = bytes as f64;
-        let cap = (TAILSCALE_SEND_BURST as f64 * 2.0).max(bytes);
+        let burst = TAILSCALE_SEND_BURST as f64 * 2.0;
+        let cap = burst.max(bytes);
         let now = Instant::now();
         let earned = now.saturating_duration_since(self.last).as_secs_f64() * rate;
         self.tokens = (self.tokens + earned).min(cap);
         self.last = now;
-        while self.tokens < bytes {
-            let wait = (bytes - self.tokens) / rate;
+        self.tokens -= bytes;
+        if self.tokens < -burst {
+            let wait = (-self.tokens) / rate;
             std::thread::sleep(Duration::from_secs_f64(wait));
             let after = Instant::now();
             let earned = after.saturating_duration_since(self.last).as_secs_f64() * rate;
             self.tokens = (self.tokens + earned).min(cap);
             self.last = after;
         }
-        self.tokens -= bytes;
     }
 }
 
