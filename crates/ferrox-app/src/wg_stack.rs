@@ -688,10 +688,7 @@ impl ToTunnel {
         Self::Shared(sender)
     }
 
-    pub(crate) fn shared_woken(
-        sender: SyncSender<Buf>,
-        wake: Arc<crate::masque_h2::Wake>,
-    ) -> Self {
+    pub(crate) fn shared_woken(sender: SyncSender<Buf>, wake: Arc<crate::masque_h2::Wake>) -> Self {
         Self::SharedWoken(sender, wake)
     }
 
@@ -723,12 +720,13 @@ impl ToTunnel {
 
     /// Offer a packet without waiting; the caller keeps it on `Full` so backpressure costs no segment.
     pub(crate) fn try_send(&self, packet: Vec<u8>) -> Result<(), mpsc::TrySendError<Vec<u8>>> {
-        self.try_send_buf(Buf::Vec(packet)).map_err(|error| match error {
-            mpsc::TrySendError::Full(packet) => mpsc::TrySendError::Full(packet.into_vec()),
-            mpsc::TrySendError::Disconnected(packet) => {
-                mpsc::TrySendError::Disconnected(packet.into_vec())
-            }
-        })
+        self.try_send_buf(Buf::Vec(packet))
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(packet) => mpsc::TrySendError::Full(packet.into_vec()),
+                mpsc::TrySendError::Disconnected(packet) => {
+                    mpsc::TrySendError::Disconnected(packet.into_vec())
+                }
+            })
     }
 
     pub(crate) fn try_send_buf(&self, packet: Buf) -> Result<(), mpsc::TrySendError<Buf>> {
@@ -736,22 +734,22 @@ impl ToTunnel {
             Self::Unbounded(sender) => sender
                 .send(packet.into_vec())
                 .map_err(|error| mpsc::TrySendError::Disconnected(Buf::Vec(error.0))),
-            Self::Bounded(sender) => sender
-                .try_send(packet.into_vec())
-                .map_err(|error| match error {
-                    mpsc::TrySendError::Full(packet) => {
-                        mpsc::TrySendError::Full(Buf::Vec(packet))
-                    }
-                    mpsc::TrySendError::Disconnected(packet) => {
-                        mpsc::TrySendError::Disconnected(Buf::Vec(packet))
-                    }
-                }),
+            Self::Bounded(sender) => {
+                sender
+                    .try_send(packet.into_vec())
+                    .map_err(|error| match error {
+                        mpsc::TrySendError::Full(packet) => {
+                            mpsc::TrySendError::Full(Buf::Vec(packet))
+                        }
+                        mpsc::TrySendError::Disconnected(packet) => {
+                            mpsc::TrySendError::Disconnected(Buf::Vec(packet))
+                        }
+                    })
+            }
             Self::Woken(sender, wake) => sender
                 .try_send(packet.into_vec())
                 .map_err(|error| match error {
-                    mpsc::TrySendError::Full(packet) => {
-                        mpsc::TrySendError::Full(Buf::Vec(packet))
-                    }
+                    mpsc::TrySendError::Full(packet) => mpsc::TrySendError::Full(Buf::Vec(packet)),
                     mpsc::TrySendError::Disconnected(packet) => {
                         mpsc::TrySendError::Disconnected(Buf::Vec(packet))
                     }
@@ -9097,10 +9095,7 @@ mod retx_tests {
         let second = packet(local, peer, (80, 40000), 1101, 1, 0x18, &[2; 100]);
         retx.record(parse_tcp(&first).unwrap(), first.clone(), now);
         retx.record(parse_tcp(&second).unwrap(), second.clone(), now);
-        assert_eq!(
-            retx.due(now + Duration::from_millis(1)),
-            Vec::<Buf>::new()
-        );
+        assert_eq!(retx.due(now + Duration::from_millis(1)), Vec::<Buf>::new());
         assert_eq!(
             retx.due(now + Duration::from_millis(20)),
             vec![Buf::Vec(first.clone())]
