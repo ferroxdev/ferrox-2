@@ -10,7 +10,8 @@
 //! datagram lane dials them, so this file builds and parses their packets
 //! directly and leaves their routing to the caller.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, UdpSocket};
 #[cfg(unix)]
@@ -766,24 +767,22 @@ impl ToTunnel {
         packet: Vec<u8>,
         deadline: StdInstant,
     ) -> Result<(), mpsc::SendError<Vec<u8>>> {
-        match self {
-            Self::Unbounded(sender) => sender.send(packet),
-            _ => {
-                let mut packet = Buf::Vec(packet);
-                loop {
-                    match self.try_send_buf(packet) {
-                        Ok(()) => return Ok(()),
-                        Err(mpsc::TrySendError::Full(returned)) => {
-                            packet = returned;
-                            if StdInstant::now() >= deadline {
-                                return Err(mpsc::SendError(packet.into_vec()));
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(1));
-                        }
-                        Err(mpsc::TrySendError::Disconnected(returned)) => {
-                            return Err(mpsc::SendError(returned.into_vec()));
-                        }
+        if let Self::Unbounded(sender) = self {
+            return sender.send(packet);
+        }
+        let mut packet = Buf::Vec(packet);
+        loop {
+            match self.try_send_buf(packet) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::TrySendError::Full(returned)) => {
+                    packet = returned;
+                    if StdInstant::now() >= deadline {
+                        return Err(mpsc::SendError(packet.into_vec()));
                     }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(mpsc::TrySendError::Disconnected(returned)) => {
+                    return Err(mpsc::SendError(returned.into_vec()));
                 }
             }
         }
@@ -795,24 +794,22 @@ impl ToTunnel {
         packet: Vec<u8>,
         stop: &AtomicBool,
     ) -> Result<(), mpsc::SendError<Vec<u8>>> {
-        match self {
-            Self::Unbounded(sender) => sender.send(packet),
-            _ => {
-                let mut packet = Buf::Vec(packet);
-                loop {
-                    match self.try_send_buf(packet) {
-                        Ok(()) => return Ok(()),
-                        Err(mpsc::TrySendError::Full(again)) => {
-                            if stop.load(Ordering::Relaxed) {
-                                return Err(mpsc::SendError(again.into_vec()));
-                            }
-                            packet = again;
-                            std::thread::sleep(Duration::from_millis(1));
-                        }
-                        Err(mpsc::TrySendError::Disconnected(again)) => {
-                            return Err(mpsc::SendError(again.into_vec()));
-                        }
+        if let Self::Unbounded(sender) = self {
+            return sender.send(packet);
+        }
+        let mut packet = Buf::Vec(packet);
+        loop {
+            match self.try_send_buf(packet) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::TrySendError::Full(again)) => {
+                    if stop.load(Ordering::Relaxed) {
+                        return Err(mpsc::SendError(again.into_vec()));
                     }
+                    packet = again;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(mpsc::TrySendError::Disconnected(again)) => {
+                    return Err(mpsc::SendError(again.into_vec()));
                 }
             }
         }
@@ -2712,6 +2709,7 @@ struct RetxKey {
 }
 
 struct RetxSeg {
+    seq: u32,
     end: u32,
     packet: Buf,
     sent_at: StdInstant,
@@ -2721,7 +2719,7 @@ struct RetxSeg {
 struct RetxFlow {
     una: u32,
     max_seq: u32,
-    segments: BTreeMap<u32, RetxSeg>,
+    segments: VecDeque<RetxSeg>,
     last_progress: StdInstant,
     last_retx: Option<StdInstant>,
     srtt: Option<Duration>,
@@ -2736,7 +2734,7 @@ impl RetxFlow {
         Self {
             una: seq,
             max_seq: seq,
-            segments: BTreeMap::new(),
+            segments: VecDeque::new(),
             last_progress: now,
             last_retx: None,
             srtt: None,
@@ -2760,17 +2758,17 @@ impl RetxFlow {
         }
         self.una = ack;
         let mut sample = None;
-        while let Some(&seq) = self.segments.keys().next() {
-            let Some(seg) = self.segments.get(&seq) else {
+        while self
+            .segments
+            .front()
+            .is_some_and(|seg| seg.end.wrapping_sub(ack).cast_signed() <= 0)
+        {
+            let Some(seg) = self.segments.pop_front() else {
                 break;
             };
-            if seg.end.wrapping_sub(ack).cast_signed() > 0 {
-                break;
-            }
             if !seg.retransmitted {
                 sample = Some(now.saturating_duration_since(seg.sent_at));
             }
-            self.segments.remove(&seq);
         }
         if let Some(sample) = sample {
             match self.srtt {
@@ -2854,15 +2852,17 @@ impl Retx {
         } else {
             data_end
         };
-        if !self.flows.contains_key(&rk) {
-            if seg.payload == 0 || self.flows.len() >= RETX_FLOWS {
-                return;
+        let at_cap = self.flows.len() >= RETX_FLOWS;
+        let flow = match self.flows.entry(rk) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                if seg.payload == 0 || at_cap {
+                    return;
+                }
+                entry.insert(RetxFlow::new(now, seg.seq))
             }
-            self.flows.insert(rk, RetxFlow::new(now, seg.seq));
-        }
-        let Some(flow) = self.flows.get_mut(&rk) else {
-            return;
         };
+        let previous_max = flow.max_seq;
         if last_seq.wrapping_sub(flow.max_seq).cast_signed() > 0 {
             flow.max_seq = last_seq;
         }
@@ -2872,10 +2872,16 @@ impl Retx {
         if flow.segments.len() >= RETX_SEGMENTS {
             return;
         }
+        if seg.seq.wrapping_sub(previous_max).cast_signed() < 0
+            && flow.segments.iter().any(|held| held.seq == seg.seq)
+        {
+            return;
+        }
         if flow.segments.is_empty() {
             flow.last_progress = now;
         }
-        flow.segments.entry(seg.seq).or_insert(RetxSeg {
+        flow.segments.push_back(RetxSeg {
+            seq: seg.seq,
             end: data_end,
             packet,
             sent_at: now,
@@ -2890,13 +2896,13 @@ impl Retx {
             age < RETX_FLOW_TTL && (!flow.segments.is_empty() || age < RETX_EMPTY_TTL)
         });
         for flow in self.flows.values_mut() {
-            let Some((&seq, seg)) = flow.segments.iter().next() else {
+            let Some(head) = flow.segments.front() else {
                 continue;
             };
-            if seq.wrapping_sub(flow.una).cast_signed() > 0 {
+            if head.seq.wrapping_sub(flow.una).cast_signed() > 0 {
                 continue;
             }
-            if seg.end.wrapping_sub(flow.una).cast_signed() <= 0 {
+            if head.end.wrapping_sub(flow.una).cast_signed() <= 0 {
                 continue;
             }
             let waited = now.saturating_duration_since(flow.last_progress);
@@ -2917,7 +2923,7 @@ impl Retx {
             {
                 continue;
             }
-            let Some((_, seg)) = flow.segments.iter_mut().next() else {
+            let Some(seg) = flow.segments.front_mut() else {
                 continue;
             };
             out.push(seg.packet.clone());
@@ -3307,6 +3313,7 @@ impl ServerStack {
                 Err(mpsc::TrySendError::Disconnected(_)) => return moved,
             }
         }
+        let shares_buffers = self.to_tunnel.shares_buffers();
         for _ in 0..TX_BURST {
             if !self.pending_tx.is_empty() {
                 break;
@@ -3314,12 +3321,14 @@ impl ServerStack {
             let Some(mut packet) = self.device.tx.pop_front() else {
                 break;
             };
-            if let Buf::Vec(buffer) = &mut packet {
+            let seg = parse_tcp(&packet[self.headroom..]);
+            if seg.is_some_and(|seg| seg.flags & 0x12 == 0x12)
+                && let Buf::Vec(buffer) = &mut packet
+            {
                 lower_syn_ack_mss(buffer, self.headroom, self.syn_mss_mtu);
             }
-            let seg = parse_tcp(&packet[self.headroom..]);
             let wants_record = seg.filter(|seg| seg.payload > 0 || seg.flags & 0x05 != 0);
-            let (packet, copy) = match (wants_record, self.to_tunnel.shares_buffers()) {
+            let (packet, copy) = match (wants_record, shares_buffers) {
                 (Some(seg), true) => {
                     let bytes = match packet {
                         Buf::Bytes(bytes) => bytes,
@@ -3333,11 +3342,10 @@ impl ServerStack {
                 }
                 (None, _) => (packet, None),
             };
-            let sent_at = StdInstant::now();
             match try_send_packet(&self.to_tunnel, packet, self.headroom, self.fragment) {
                 Flush::Sent => {
                     if let Some((seg, copy)) = copy {
-                        self.retx.record(seg, copy, sent_at);
+                        self.retx.record(seg, copy, StdInstant::now());
                     }
                 }
                 Flush::Blocked(packet) => {
@@ -3346,7 +3354,7 @@ impl ServerStack {
                 }
                 Flush::Partial(fragments) => {
                     if let Some((seg, copy)) = copy {
-                        self.retx.record(seg, copy, sent_at);
+                        self.retx.record(seg, copy, StdInstant::now());
                     }
                     self.pending_tx.extend(fragments);
                     break;
@@ -9107,7 +9115,7 @@ mod retx_tests {
         let flow = retx.flows.values().next().expect("flow");
         assert_eq!(flow.una, 1101);
         assert_eq!(flow.segments.len(), 1);
-        assert_eq!(flow.segments.values().next().unwrap().packet, second);
+        assert_eq!(flow.segments.front().unwrap().packet, second);
     }
 
     #[test]
