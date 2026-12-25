@@ -40,6 +40,7 @@ const MAX_UDP_FRAME: usize = 65535;
 const MAX_PENDING_UDP_PER_ID: usize = 32;
 const MAX_PENDING_UDP_IDS: usize = 1024;
 const MAX_PENDING_UDP_BYTES: usize = 1024 * 1024;
+const MAX_UDP_TARGETS: usize = 256;
 const MAX_WINDOW_BASE: u64 = 4 * 12_500_000 * 100 / 1000;
 const MAX_STREAM_WINDOW: u64 = MAX_WINDOW_BASE;
 const MAX_SEND_WINDOW: u64 = MAX_WINDOW_BASE * 8;
@@ -2772,6 +2773,24 @@ fn take_udp_pending(state: &mut UdpState, id: u16) -> Option<VecDeque<Vec<u8>>> 
     Some(pending)
 }
 
+enum SinkInstall {
+    Duplicate,
+    Full,
+    Ready(Option<VecDeque<Vec<u8>>>),
+}
+
+fn install_udp_sink(state: &mut UdpState, id: u16, sink: UdpSink) -> SinkInstall {
+    if state.sinks.contains_key(&id) {
+        return SinkInstall::Duplicate;
+    }
+    if state.sinks.len() >= MAX_UDP_TARGETS {
+        let _ = take_udp_pending(state, id);
+        return SinkInstall::Full;
+    }
+    state.sinks.insert(id, sink);
+    SinkInstall::Ready(take_udp_pending(state, id))
+}
+
 fn deliver_udp_sink(shared: &ConnShared, sink: UdpSink, payload: &[u8]) {
     match sink {
         UdpSink::Client {
@@ -3433,6 +3452,9 @@ fn serve_server_udp(
                                 &mut registered,
                                 &mut sockets,
                             );
+                            if stop.load(Ordering::Relaxed) {
+                                break;
+                            }
                         }
                         Ok(None) => break,
                         Err(()) => {
@@ -3487,24 +3509,21 @@ fn register_target(
     };
     let pending = {
         let mut state = lock(&shared.udp);
-        if state.sinks.contains_key(&id) {
-            return false;
+        match install_udp_sink(&mut state, id, sink.clone()) {
+            SinkInstall::Duplicate => return false,
+            SinkInstall::Full => {
+                stop.store(true, Ordering::Release);
+                return false;
+            }
+            SinkInstall::Ready(pending) => pending,
         }
-        state.sinks.insert(id, sink.clone());
-        take_udp_pending(&mut state, id)
     };
-    if let Some(pending) = pending {
-        for payload in pending {
-            deliver_udp_sink(shared, sink.clone(), &payload);
-        }
-    }
-    registered.push(id);
-    sockets.push(Arc::clone(&socket));
     let sender = Arc::clone(sender);
     let stop = Arc::clone(stop);
     let shared = Arc::clone(shared);
     let reply = addr.clone();
-    let _ = thread::Builder::new()
+    let tracked_socket = Arc::clone(&socket);
+    if thread::Builder::new()
         .name("ferrox-shadowquic-udp".to_owned())
         .spawn(move || {
             let mut buf = vec![0u8; 65535];
@@ -3526,7 +3545,21 @@ fn register_target(
                     Err(_) => break,
                 }
             }
-        });
+        })
+        .is_err()
+    {
+        let mut state = lock(&shared.udp);
+        state.sinks.remove(&id);
+        let _ = take_udp_pending(&mut state, id);
+        return false;
+    }
+    registered.push(id);
+    sockets.push(tracked_socket);
+    if let Some(pending) = pending {
+        for payload in pending {
+            deliver_udp_sink(shared, sink, &payload);
+        }
+    }
     true
 }
 
@@ -4032,8 +4065,18 @@ impl ShadowOut {
                                             };
                                             let pending = {
                                                 let mut state = lock(&shared.udp);
-                                                state.sinks.insert(id, sink_addr.clone());
-                                                take_udp_pending(&mut state, id)
+                                                match install_udp_sink(
+                                                    &mut state,
+                                                    id,
+                                                    sink_addr.clone(),
+                                                ) {
+                                                    SinkInstall::Duplicate => continue,
+                                                    SinkInstall::Full => {
+                                                        stop.store(true, Ordering::Release);
+                                                        break;
+                                                    }
+                                                    SinkInstall::Ready(pending) => pending,
+                                                }
                                             };
                                             if let Some(pending) = pending {
                                                 for payload in pending {
@@ -6014,6 +6057,60 @@ mod tests {
         assert_eq!(state.pending_bytes, MAX_PENDING_UDP_BYTES);
         let _ = take_udp_pending(&mut state, 1).expect("pending");
         assert_eq!(state.pending_bytes, MAX_PENDING_UDP_BYTES / 2);
+    }
+
+    #[test]
+    fn udp_sinks_refuse_duplicates_and_a_full_target_table() {
+        let reply = UdpSocket::bind(("127.0.0.1", 0)).expect("binds reply");
+        let client = Arc::new(ClientSink {
+            reply,
+            source: OnceLock::new(),
+        });
+        let sink = |destination: SocksAddr| UdpSink::Client {
+            sink: Arc::clone(&client),
+            destination,
+            activity: Arc::new(AtomicU64::new(0)),
+        };
+        let first = SocksAddr {
+            address: Address::V4([127, 0, 0, 1]),
+            port: 53,
+        };
+        let second = SocksAddr {
+            address: Address::V4([127, 0, 0, 1]),
+            port: 54,
+        };
+        let mut state = UdpState::default();
+        assert!(matches!(
+            install_udp_sink(&mut state, 7, sink(first.clone())),
+            SinkInstall::Ready(_)
+        ));
+        assert!(matches!(
+            install_udp_sink(&mut state, 7, sink(second.clone())),
+            SinkInstall::Duplicate
+        ));
+        match state.sinks.get(&7) {
+            Some(UdpSink::Client { destination, .. }) => assert_eq!(destination, &first),
+            _ => panic!("the first sink must remain"),
+        }
+
+        let mut state = UdpState::default();
+        for id in 1..=MAX_UDP_TARGETS {
+            let id = u16::try_from(id).expect("target id fits");
+            assert!(matches!(
+                install_udp_sink(&mut state, id, sink(first.clone())),
+                SinkInstall::Ready(_)
+            ));
+        }
+        let latest = 1000;
+        assert!(queue_udp_pending(&mut state, latest, b"late"));
+        assert!(matches!(
+            install_udp_sink(&mut state, latest, sink(second)),
+            SinkInstall::Full
+        ));
+        assert!(!state.sinks.contains_key(&latest));
+        assert!(!state.pending.contains_key(&latest));
+        assert_eq!(state.pending_bytes, 0);
+        assert_eq!(state.sinks.len(), MAX_UDP_TARGETS);
     }
 
     #[test]
