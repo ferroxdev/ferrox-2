@@ -3444,6 +3444,7 @@ fn handle_extension(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn serve_server_udp(
     shared: &Arc<ConnShared>,
     control: &Arc<ShadowStream>,
@@ -5300,7 +5301,6 @@ struct Forward {
     proxy_stop: Option<Arc<AtomicBool>>,
     last: AtomicU64,
     up_rate: Mutex<BitRateLimiter>,
-    down_rate: Arc<Mutex<BitRateLimiter>>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -5645,7 +5645,6 @@ fn make_forward(
         proxy_stop,
         last: AtomicU64::new(now_secs()),
         up_rate: Mutex::new(BitRateLimiter::new(rate_limit)),
-        down_rate,
         thread: Mutex::new(Some(thread)),
     }))
 }
