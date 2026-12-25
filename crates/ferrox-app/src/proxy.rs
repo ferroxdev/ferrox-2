@@ -103241,6 +103241,8 @@ mod poll_relay {
     /// A copy direction reads and drains a window per step; the bound keeps one busy leg from
     /// holding the worker while its sibling and the other flows wait a turn.
     const MAX_COPY_ROUNDS: usize = 16;
+    /// The datagram pump keeps the bound the splice pump had before streams were lengthened.
+    const MAX_UDP_ROUNDS: usize = 16;
 
     fn retryable() -> bool {
         matches!(
@@ -103854,12 +103856,12 @@ mod poll_relay {
 
         fn advance(&mut self, row: UdpRow) {
             match row {
-                UdpRow::ClientRead => self.read_client(MAX_SPLICE_ROUNDS),
+                UdpRow::ClientRead => self.read_client(MAX_UDP_ROUNDS),
                 UdpRow::UdpWrite => {
                     let _ = self.try_send();
-                    self.read_client(MAX_SPLICE_ROUNDS);
+                    self.read_client(MAX_UDP_ROUNDS);
                 }
-                UdpRow::UdpRead => self.read_udp(MAX_SPLICE_ROUNDS),
+                UdpRow::UdpRead => self.read_udp(MAX_UDP_ROUNDS),
                 UdpRow::ClientWrite => self.write_client(),
             }
             self.settle();
@@ -104405,7 +104407,7 @@ mod poll_relay {
             reply_done: false,
             done: false,
         };
-        flow.read_client(MAX_SPLICE_ROUNDS);
+        flow.read_client(MAX_UDP_ROUNDS);
         worker.push(Job::Udp(flow));
         true
     }
