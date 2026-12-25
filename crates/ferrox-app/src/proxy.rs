@@ -103235,9 +103235,10 @@ mod poll_relay {
     use std::time::Duration;
 
     const SPLICE_F_NONBLOCK: libc::c_uint = 0x002;
-    /// Sixty-four rounds per wake: the poll amortises over a multi-megabyte burst while the
-    /// sibling direction and a worker's other flows still turn between wakes.
+    /// Sixty-four rounds per wake for the datagram pump, matching the splice burst.
     const MAX_SPLICE_ROUNDS: usize = 64;
+    /// The stream splice pump advances a longer burst per wake before the sibling turns.
+    const MAX_STREAM_ROUNDS: usize = 256;
     /// A copy direction reads and drains a window per step; the bound keeps one busy leg from
     /// holding the worker while its sibling and the other flows wait a turn.
     const MAX_COPY_ROUNDS: usize = 16;
@@ -103589,7 +103590,7 @@ mod poll_relay {
             let capacity = pipe.capacity;
             let pipe_read = pipe.fds[0];
             let pipe_write = pipe.fds[1];
-            for _ in 0..MAX_SPLICE_ROUNDS {
+            for _ in 0..MAX_STREAM_ROUNDS {
                 let mut progressed = false;
                 if self.can_ingest() {
                     let moved = unsafe {
