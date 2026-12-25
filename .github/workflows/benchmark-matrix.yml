@@ -135,8 +135,8 @@ jobs:
             esac
           fi
           case "$tier" in smoke | standard | full) ;; *) echo "::error::unknown tier $tier" >&2; exit 2 ;; esac
-          if [[ -n "$WANT_REPEATS" && ! "$WANT_REPEATS" =~ ^[1-9][0-9]*$ ]]; then
-            echo "::error::repeats must be a positive integer, got: $WANT_REPEATS" >&2
+          if [[ -n "$WANT_REPEATS" && ! "$WANT_REPEATS" =~ ^([3-9]|[1-9][0-9]+)$ ]]; then
+            echo "::error::repeats must be at least 3 (blank = tier default), got: $WANT_REPEATS" >&2
             exit 2
           fi
           if [[ -n "$WANT_ENGINES" && ! "$WANT_ENGINES" =~ ^[A-Za-z0-9_-]+(,[A-Za-z0-9_-]+)*$ ]]; then
