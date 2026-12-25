@@ -2922,7 +2922,7 @@ struct ServerStack {
     tap: Option<Arc<dyn ServerTap>>,
     delayed_ack: bool,
     server_send_buffer: usize,
-    retx: bool,
+    retx_enabled: bool,
     wake: Option<Arc<crate::masque_h2::Wake>>,
 }
 
@@ -3007,7 +3007,7 @@ impl ServerStack {
             tap: None,
             delayed_ack: false,
             server_send_buffer: SERVER_TCP_SEND_BUFFER,
-            retx: true,
+            retx_enabled: true,
             wake: None,
         }
     }
@@ -3052,7 +3052,7 @@ impl ServerStack {
     }
 
     fn with_retx(mut self, retx: bool) -> Self {
-        self.retx = retx;
+        self.retx_enabled = retx;
         self
     }
 
@@ -3109,7 +3109,7 @@ impl ServerStack {
         match protocol {
             Some(PROTOCOL_TCP) => {
                 // `lower_syn_mss` rewrites only a SYN's MSS option, so only a SYN pays the copy that makes the incoming datagram mutable; a data segment is pushed where it lies.
-                if self.retx {
+                if self.retx_enabled {
                     self.retx.observe(&bytes[at..], StdInstant::now());
                 }
                 if is_syn(&bytes[at..]) {
@@ -3252,7 +3252,7 @@ impl ServerStack {
             moved |= pump(flow, &mut self.sockets, up_ready, None);
         }
         self.iface.poll(now, &mut self.device, &mut self.sockets);
-        if self.retx {
+        if self.retx_enabled {
             let retx_at = StdInstant::now();
             for packet in self.retx.due(retx_at) {
                 self.device.tx.push_front(packet);
@@ -3277,7 +3277,7 @@ impl ServerStack {
                 break;
             };
             lower_syn_ack_mss(&mut packet, self.headroom, self.syn_mss_mtu);
-            let copy = if self.retx {
+            let copy = if self.retx_enabled {
                 parse_tcp(&packet[self.headroom..]).and_then(|seg| {
                     (seg.payload > 0 || seg.flags & 0x05 != 0)
                         .then(|| (seg, packet.clone(), StdInstant::now()))
