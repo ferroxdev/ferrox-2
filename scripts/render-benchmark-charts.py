@@ -142,6 +142,11 @@ PALETTE = {
     "openvpn3": "#9D755D",
     "slipstream-rust": "#59A14F",
     "slipstream-anonvector": "#76B7B2",
+    "xray-rs": "#1F77B4",
+    "rxray": "#9E2A2B",
+    "ours": "#2E7D32",
+    "aerion": "#6B4C9A",
+    "shar-core": "#7F6000",
 }
 
 
