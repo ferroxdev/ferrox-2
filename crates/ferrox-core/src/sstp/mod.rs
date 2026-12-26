@@ -187,6 +187,10 @@ impl<S: Read + Write + RecordAlignment> Call<S> {
         }
     }
 
+    pub fn has_buffered_packet(&self) -> bool {
+        self.conn.has_buffered_packet()
+    }
+
     pub fn poll_packet(&mut self) -> Result<Option<(u16, Bytes)>, String> {
         match self.conn.poll_packet() {
             Ok(packet) => Ok(packet),
