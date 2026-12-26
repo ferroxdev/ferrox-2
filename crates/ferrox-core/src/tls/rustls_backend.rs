@@ -1750,7 +1750,10 @@ impl<S: Stream> RustlsServerProvider<S> {
         let mut conn =
             rustls::ServerConnection::new(Arc::new(config)).map_err(|e| map_error(&e))?;
         conn.set_buffer_limit(Some(256 * 1024));
-        Ok(Self::plain(ServerInner::Rustls { conn: Box::new(conn), io }))
+        Ok(Self::plain(ServerInner::Rustls {
+            conn: Box::new(conn),
+            io,
+        }))
     }
 
     /// `shaped` is the caller's verdict, because a `ClientHello` peek is what tells a TLS 1.2 client
