@@ -734,10 +734,9 @@ impl ToTunnel {
 
     pub(crate) fn batched(&self) -> Self {
         match self {
-            Self::Woken(sender, wake) => Self::Batched(
-                sender.clone(),
-                Arc::new(BatchWake::new(Arc::clone(wake))),
-            ),
+            Self::Woken(sender, wake) => {
+                Self::Batched(sender.clone(), Arc::new(BatchWake::new(Arc::clone(wake))))
+            }
             other => other.clone(),
         }
     }

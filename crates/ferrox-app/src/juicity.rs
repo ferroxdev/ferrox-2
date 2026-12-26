@@ -5342,6 +5342,7 @@ mod tests {
                 reload: None,
                 ocsp: None,
             }],
+            client_ca: None,
             alpn: Vec::new(),
             min_version: None,
             max_version: None,

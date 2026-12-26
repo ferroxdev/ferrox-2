@@ -821,7 +821,7 @@ struct ControlStream {
     reference_acked: usize,
     credit_hint: Arc<AtomicUsize>,
     control_idle: Option<Arc<AtomicBool>>,
-                                        }
+}
 
 impl std::fmt::Debug for ControlStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

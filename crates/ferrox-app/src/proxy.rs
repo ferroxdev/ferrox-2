@@ -7767,7 +7767,7 @@ fn server_networks(inbound: &Json) -> Option<Vec<crate::router::Network>> {
             }
             (!networks.is_empty()).then_some(networks)
         }
-"vless" | "trojan" | "vmess" | "hysteria" | "tuic" | "shadowquic" | "juicity" | "naive"
+        "vless" | "trojan" | "vmess" | "hysteria" | "tuic" | "shadowquic" | "juicity" | "naive"
         | "anytls" | "snell" => Some(vec![
             crate::router::Network::Tcp,
             crate::router::Network::Udp,
