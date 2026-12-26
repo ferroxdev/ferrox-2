@@ -1,6 +1,6 @@
 # Ferrox vs psiphon-tunnel-core config map
 
-Pinned reference: `upstream/psiphon-tunnel-core` (`upstream/pins.toml`). This lane: `crates/ferrox-app/src/psiphon.rs`.
+Pinned reference: `upstream/psiphon-tunnel-core` @ `2956a96` (`upstream/pins.toml`). This lane: `crates/ferrox-app/src/psiphon.rs`.
 
 `KNOWN_SETTINGS` is the config surface the native lane accepts without an `ignores …` warning. It is deliberately wider than the JSON tags of `psiphon.Config`: the Aether config dialect, the Android fork and the reference's older aliases each have their own spelling. Every JSON field of the pinned `psiphon.Config` is therefore either in `KNOWN_SETTINGS` or in the gap table below.
 
