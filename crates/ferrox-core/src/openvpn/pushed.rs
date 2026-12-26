@@ -97,7 +97,7 @@ pub struct PushedOptionError {
 }
 
 /// What a `PUSH_REPLY` or `PUSH_UPDATE` asked for.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct PushedOptions {
     pub kind: PushedKind,
@@ -133,7 +133,52 @@ pub struct PushedOptions {
     pub inactive_timeout: Option<Duration>,
     pub inactive_minimum_bytes: Option<u64>,
     pub session_timeout: Option<Duration>,
+    pub setenv: Vec<(String, String)>,
     pub errors: Vec<PushedOptionError>,
+}
+
+impl std::fmt::Debug for PushedOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = f.debug_struct("PushedOptions");
+        debug
+            .field("kind", &self.kind)
+            .field("continuation", &self.continuation)
+            .field("topology", &self.topology)
+            .field("tun_mtu", &self.tun_mtu)
+            .field("local_addresses", &self.local_addresses)
+            .field("route_gateway", &self.route_gateway)
+            .field("route_gateway_vpn", &self.route_gateway_vpn)
+            .field("routes", &self.routes)
+            .field("excluded_routes", &self.excluded_routes)
+            .field("dns_lines", &self.dns_lines)
+            .field("dhcp_options", &self.dhcp_options)
+            .field("block_ipv6", &self.block_ipv6)
+            .field("block_outside_dns", &self.block_outside_dns)
+            .field("redirect_gateway", &self.redirect_gateway)
+            .field("redirect_private", &self.redirect_private)
+            .field("redirect_gateway_flags", &self.redirect_gateway_flags)
+            .field("route_metric", &self.route_metric)
+            .field("ping_interval", &self.ping_interval)
+            .field("ping_restart", &self.ping_restart)
+            .field("ping_exit", &self.ping_exit)
+            .field("ping_timer_remote", &self.ping_timer_remote)
+            .field("auth_token", &self.auth_token)
+            .field("auth_token_user", &self.auth_token_user)
+            .field("peer_id", &self.peer_id)
+            .field("selected_cipher", &self.selected_cipher)
+            .field("selected_auth", &self.selected_auth)
+            .field("protocol_flags", &self.protocol_flags)
+            .field("key_derivation", &self.key_derivation)
+            .field("explicit_exit_notify", &self.explicit_exit_notify)
+            .field("compression", &self.compression)
+            .field("inactive_timeout", &self.inactive_timeout)
+            .field("inactive_minimum_bytes", &self.inactive_minimum_bytes)
+            .field("session_timeout", &self.session_timeout);
+        if !self.setenv.is_empty() {
+            debug.field("setenv", &self.setenv);
+        }
+        debug.field("errors", &self.errors).finish()
+    }
 }
 
 #[derive(Default)]
@@ -171,6 +216,7 @@ struct WireOptions {
     inactive_timeout: Option<Duration>,
     inactive_minimum_bytes: Option<u64>,
     session_timeout: Option<Duration>,
+    setenv: Vec<(String, String)>,
 }
 
 const TIMEOUT_ACTION_RESTART: u8 = 1;
@@ -425,6 +471,12 @@ impl PushedOptions {
                         }
                     }
                 }
+                "setenv" => {
+                    let mut fields = value.split_whitespace();
+                    if let (Some(key), Some(value)) = (fields.next(), fields.next()) {
+                        wire.setenv.push((key.to_owned(), value.to_owned()));
+                    }
+                }
                 "session-timeout" => {
                     if !value.is_empty() {
                         wire.session_timeout = Some(seconds(&value));
@@ -487,6 +539,7 @@ fn finalize(
         inactive_timeout: wire.inactive_timeout,
         inactive_minimum_bytes: wire.inactive_minimum_bytes,
         session_timeout: wire.session_timeout,
+        setenv: wire.setenv,
         ..PushedOptions::default()
     };
     if wire.timeout_action == TIMEOUT_ACTION_RESTART {

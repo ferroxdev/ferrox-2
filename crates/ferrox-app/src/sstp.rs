@@ -1244,6 +1244,8 @@ fn serve_session(
                 false,
                 None,
                 true,
+                false,
+                true,
                 Some(SERVER_SEND_BUFFER),
                 stack_wake_for_thread,
             );
@@ -1895,6 +1897,7 @@ fn cipher_suites_for(list: Option<&Json>, min: u16, max: u16) -> Vec<u16> {
 fn eap_server_identity(certs: Vec<CertEntry>) -> TlsServerConfig {
     TlsServerConfig {
         certs,
+        client_ca: None,
         alpn: Vec::new(),
         min_version: None,
         max_version: None,

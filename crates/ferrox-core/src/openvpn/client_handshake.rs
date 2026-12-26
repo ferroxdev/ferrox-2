@@ -10,6 +10,10 @@ use super::{
 /// The most a pushed reply may occupy before it is refused.
 const PUSH_REPLY_MAX: usize = 64 * 1024;
 
+/// An optional key-method string never reaches this; a control directive's
+/// leading two ASCII bytes always do.
+const KEY_METHOD_FIELD_MAX: usize = 16 * 1024;
+
 /// What the client sends during the exchange.
 #[derive(Clone, Copy, Debug)]
 pub struct ClientHandshakeConfig<'a> {
@@ -75,7 +79,11 @@ pub fn exchange(
         encode_client_message(config, &key_source).map_err(ClientHandshakeError::KeyMethod)?;
     stream.write_all(&client_message)?;
     stream.flush()?;
-    let response = read_key_method2(stream)?;
+    if config.request_push {
+        stream.write_all(b"PUSH_REQUEST\0")?;
+        stream.flush()?;
+    }
+    let (response, leftover) = read_key_method2_raw(stream, true)?;
     let server = KeyMethod2Message::decode_server_key_source(&response)
         .map_err(ClientHandshakeError::KeyMethod)?;
     let key_material = derive_key_material(
@@ -88,9 +96,8 @@ pub fn exchange(
         config.server_session_id,
     );
     let pushed = if config.request_push {
-        stream.write_all(b"PUSH_REQUEST\0")?;
-        stream.flush()?;
-        let reply = read_push_reply(stream)?;
+        let mut replies = std::io::Cursor::new(leftover).chain(stream);
+        let reply = read_push_reply(&mut replies)?;
         let pushed = PushedOptions::parse(&reply, config.pushed_remote_host)
             .ok_or(ClientHandshakeError::PushReply)?;
         if pushed
@@ -146,27 +153,74 @@ fn encode_client_message(
     Ok(out)
 }
 
-fn read_key_method2(stream: &mut impl Read) -> Result<Vec<u8>, ClientHandshakeError> {
-    let mut prefix = [0u8; 5];
-    stream.read_exact(&mut prefix)?;
-    if prefix[4] & 0x0f != 2 {
-        return Err(ClientHandshakeError::KeyMethod("unsupported key-method"));
+/// Why a key-method-2 record could not be read off the TLS stream.
+#[derive(Debug)]
+pub(super) enum KeyMethodReadError {
+    Io(std::io::Error),
+    KeyMethod(&'static str),
+}
+
+impl From<KeyMethodReadError> for ClientHandshakeError {
+    fn from(error: KeyMethodReadError) -> Self {
+        match error {
+            KeyMethodReadError::Io(error) => Self::Io(error),
+            KeyMethodReadError::KeyMethod(reason) => Self::KeyMethod(reason),
+        }
     }
+}
+
+/// Read one key-method-2 record: its five-byte header, key source, the option
+/// string and the trailing strings; a server may omit the last strings, so
+/// their bytes and any following control directive are returned as leftover.
+pub(super) fn read_key_method2_raw(
+    stream: &mut impl Read,
+    from_server: bool,
+) -> Result<(Vec<u8>, Vec<u8>), KeyMethodReadError> {
     let mut out = Vec::with_capacity(256);
-    out.extend_from_slice(&prefix);
-    let mut block = [0u8; 64];
-    stream.read_exact(&mut block)?;
-    out.extend_from_slice(&block);
-    for _ in 0..4 {
-        let mut length_bytes = [0u8; 2];
-        stream.read_exact(&mut length_bytes)?;
-        let length = usize::from(u16::from_be_bytes(length_bytes));
-        out.extend_from_slice(&length_bytes);
+    let mut header = [0u8; 5];
+    stream
+        .read_exact(&mut header)
+        .map_err(KeyMethodReadError::Io)?;
+    out.extend_from_slice(&header);
+    if header[4] & 0x0f != 2 {
+        return Err(KeyMethodReadError::KeyMethod("unsupported key-method"));
+    }
+    let source_len = if from_server { 64 } else { 48 + 64 };
+    let start = out.len();
+    out.resize(start + source_len, 0);
+    stream
+        .read_exact(&mut out[start..])
+        .map_err(KeyMethodReadError::Io)?;
+    let mut length_bytes = [0u8; 2];
+    stream
+        .read_exact(&mut length_bytes)
+        .map_err(KeyMethodReadError::Io)?;
+    let length = usize::from(u16::from_be_bytes(length_bytes));
+    out.extend_from_slice(&length_bytes);
+    let start = out.len();
+    out.resize(start + length, 0);
+    stream
+        .read_exact(&mut out[start..])
+        .map_err(KeyMethodReadError::Io)?;
+    let mut leftover = Vec::new();
+    for _ in 0..3 {
+        let mut prefix = [0u8; 2];
+        stream
+            .read_exact(&mut prefix)
+            .map_err(KeyMethodReadError::Io)?;
+        let length = usize::from(u16::from_be_bytes(prefix));
+        if from_server && length > KEY_METHOD_FIELD_MAX {
+            leftover.extend_from_slice(&prefix);
+            break;
+        }
+        out.extend_from_slice(&prefix);
         let start = out.len();
         out.resize(start + length, 0);
-        stream.read_exact(&mut out[start..])?;
+        stream
+            .read_exact(&mut out[start..])
+            .map_err(KeyMethodReadError::Io)?;
     }
-    Ok(out)
+    Ok((out, leftover))
 }
 
 fn read_push_reply(stream: &mut impl Read) -> Result<String, ClientHandshakeError> {
@@ -250,6 +304,28 @@ mod tests {
     }
 
     #[test]
+    fn a_key_method_record_keeps_its_length_prefixes_on_the_stream() {
+        let message = KeyMethod2Message {
+            options_string: "V4".to_owned(),
+            username: "user".to_owned(),
+            password: "pass".to_owned(),
+            peer_info: "IV_PROTO=134\n".to_owned(),
+            key_source: KeySource {
+                pre_master: vec![9; 48],
+                random1: [3; 32],
+                random2: [4; 32],
+            },
+        };
+        let encoded = message.encode(false).expect("a client message");
+        let mut stream = Cursor::new(encoded.clone());
+        let (raw, leftover) = read_key_method2_raw(&mut stream, false).expect("the record reads");
+        assert_eq!(raw, encoded);
+        assert_eq!(leftover, Vec::new());
+        let parsed = KeyMethod2Message::decode(&raw, false).expect("the client message decodes");
+        assert_eq!(parsed, message);
+    }
+
+    #[test]
     fn the_client_sends_key_method_two_then_asks_for_the_push_reply() {
         let options = tls_options_string(
             TlsProtocol::Udp4,
@@ -291,6 +367,54 @@ mod tests {
                 .expect("the client message");
         assert_eq!(client_message.options_string, options);
         assert!(sent.ends_with(b"PUSH_REQUEST\0"));
+    }
+
+    #[test]
+    fn a_server_that_omits_peer_info_still_reaches_the_push_reply() {
+        let options = tls_options_string(
+            TlsProtocol::Udp4,
+            true,
+            false,
+            CompressionSettings::default(),
+            None,
+            None,
+            1500,
+        );
+        let push = "ifconfig 10.8.0.2 255.255.255.255,cipher AES-256-GCM,peer-id 5";
+        let mut bytes = KeyMethod2Message {
+            options_string: options.clone(),
+            username: String::new(),
+            password: String::new(),
+            peer_info: String::new(),
+            key_source: KeySource {
+                pre_master: Vec::new(),
+                random1: [7; 32],
+                random2: [8; 32],
+            },
+        }
+        .encode(true)
+        .expect("a server message");
+        bytes.truncate(bytes.len() - 3);
+        bytes.extend_from_slice(format!("PUSH_REPLY,{push}\0").as_bytes());
+        let mut stream = Duplex {
+            input: Cursor::new(bytes),
+            output: Vec::new(),
+        };
+        let config = ClientHandshakeConfig {
+            client_session_id: &CLIENT,
+            server_session_id: &SERVER,
+            options_string: &options,
+            username: "",
+            password: "",
+            peer_info: "",
+            request_push: true,
+            pushed_remote_host: None,
+        };
+        let result = exchange(&mut stream, &config).expect("the exchange completes");
+        let pushed = result.pushed.expect("a pushed reply");
+        assert_eq!(pushed.selected_cipher.as_deref(), Some("AES-256-GCM"));
+        assert_eq!(pushed.peer_id, Some(5));
+        assert!(stream.output.ends_with(b"PUSH_REQUEST\0"));
     }
 
     #[test]

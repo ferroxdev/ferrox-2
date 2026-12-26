@@ -126,6 +126,7 @@ ENGINE_ORDER = [
     "shar-core",
     "juicity",
     "v2raya",
+    "corevpn",
 ]
 PALETTE = {
     "xray-core": "#4C78A8",
@@ -151,6 +152,7 @@ PALETTE = {
     "shar-core": "#7F6000",
     "juicity": "#FF9DA6",
     "v2raya": "#F2CF5B",
+    "corevpn": "#7F8C8D",
 }
 
 

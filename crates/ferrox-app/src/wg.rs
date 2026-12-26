@@ -8,7 +8,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 #[cfg(target_os = "linux")]
 use std::sync::atomic::AtomicU64;
@@ -534,6 +534,8 @@ impl WireGuardOut {
                         true,
                         udp_idle,
                         tap,
+                        true,
+                        false,
                         false,
                         None,
                         None,
@@ -1718,6 +1720,8 @@ pub(crate) fn serve_inbound(
                 stack_stop,
                 false,
                 None,
+                true,
+                false,
                 false,
                 None,
                 None,
@@ -2136,14 +2140,22 @@ impl Transport {
     /// Send one endpoint's records, batching on a socket and looping a lane.
     fn send_batch(&self, endpoint: SocketAddr, packets: &[Vec<u8>]) {
         match self {
-            Self::Socket(socket) => send_batch(socket, self.ipv6(), endpoint, packets),
+            Self::Socket(socket) => {
+                let _ = send_batch(socket, self.ipv6(), Some(endpoint), packets, true);
+            }
             Self::Tailscale(tailscale) => {
                 if tailscale.relay.is_virtual(endpoint) {
                     for packet in packets {
                         let _ = tailscale.relay.uplink.try_send((endpoint, packet.clone()));
                     }
                 } else {
-                    send_batch(&tailscale.socket, self.ipv6(), endpoint, packets);
+                    let _ = send_batch(
+                        &tailscale.socket,
+                        self.ipv6(),
+                        Some(endpoint),
+                        packets,
+                        true,
+                    );
                 }
             }
             Self::Lane(lane) => {
@@ -3171,7 +3183,7 @@ fn recycle_slot(inner: Vec<u8>, at: usize, recycle: Option<&Sender<Vec<u8>>>) {
 /// The most transport packets one socket batch carries. A batch that cannot be
 /// taken whole falls back to the socket for the rest, so a full queue still
 /// names every packet.
-const SEND_BATCH: usize = 64;
+pub(crate) const SEND_BATCH: usize = 64;
 
 fn flush_sends(
     transport: &Transport,
@@ -3201,10 +3213,19 @@ static GSO_SUPPORTED: AtomicBool = AtomicBool::new(!cfg!(target_arch = "aarch64"
 /// Send one endpoint's transport records, coalescing equal-sized runs where the
 /// kernel accepts `UDP_SEGMENT` and batching the rest with `sendmmsg`.
 #[cfg(target_os = "linux")]
-fn send_batch(socket: &UdpSocket, ipv6: bool, endpoint: SocketAddr, packets: &[Vec<u8>]) {
+pub(crate) fn send_batch(
+    socket: &UdpSocket,
+    ipv6: bool,
+    endpoint: Option<SocketAddr>,
+    packets: &[Vec<u8>],
+    allow_gso: bool,
+) -> io::Result<()> {
     debug_assert!(packets.len() <= SEND_BATCH);
-    let to = send_endpoint(endpoint, ipv6);
-    let (storage, name_len) = crate::proxy::sockaddr_of(to);
+    let to = endpoint.map(|endpoint| send_endpoint(endpoint, ipv6));
+    let (storage, name_len) = match to {
+        Some(to) => crate::proxy::sockaddr_of(to),
+        None => (unsafe { std::mem::zeroed() }, 0),
+    };
     let max_payload = if ipv6 { 65_527 } else { 65_507 };
     let mut iovecs: [libc::iovec; SEND_BATCH] = std::array::from_fn(|_| libc::iovec {
         iov_base: std::ptr::null_mut(),
@@ -3228,7 +3249,7 @@ fn send_batch(socket: &UdpSocket, ipv6: bool, endpoint: SocketAddr, packets: &[V
             end += 1;
             shorter = len < gso;
         }
-        if end - start > 1 && gso <= 65_535 && GSO_SUPPORTED.load(Ordering::Relaxed) {
+        if allow_gso && end - start > 1 && gso <= 65_535 && GSO_SUPPORTED.load(Ordering::Relaxed) {
             for (at, packet) in packets[start..end].iter().enumerate() {
                 iovecs[at] = libc::iovec {
                     iov_base: packet.as_ptr().cast_mut().cast(),
@@ -3269,9 +3290,10 @@ fn send_batch(socket: &UdpSocket, ipv6: bool, endpoint: SocketAddr, packets: &[V
             &packets[start..end],
             &mut iovecs,
             &mut headers,
-        );
+        )?;
         start = end;
     }
+    Ok(())
 }
 
 /// Hand every record to one endpoint with `sendmmsg`, then `send_to` for what
@@ -3281,11 +3303,11 @@ fn send_messages(
     socket: &UdpSocket,
     storage: &libc::sockaddr_storage,
     name_len: libc::socklen_t,
-    to: SocketAddr,
+    to: Option<SocketAddr>,
     packets: &[Vec<u8>],
     iovecs: &mut [libc::iovec; SEND_BATCH],
     headers: &mut [libc::mmsghdr; SEND_BATCH],
-) {
+) -> io::Result<()> {
     use std::os::fd::AsRawFd as _;
 
     for (at, packet) in packets.iter().enumerate() {
@@ -3294,7 +3316,11 @@ fn send_messages(
             iov_len: packet.len(),
         };
         headers[at].msg_hdr = libc::msghdr {
-            msg_name: (&raw const *storage).cast_mut().cast(),
+            msg_name: if name_len == 0 {
+                std::ptr::null_mut()
+            } else {
+                (&raw const *storage).cast_mut().cast()
+            },
             msg_namelen: name_len,
             msg_iov: (&raw mut iovecs[at]).cast(),
             msg_iovlen: 1,
@@ -3320,8 +3346,12 @@ fn send_messages(
         done += usize::try_from(sent).unwrap_or(0);
     }
     for packet in &packets[done..] {
-        let _ = socket.send_to(packet, to);
+        match to {
+            Some(to) => socket.send_to(packet, to)?,
+            None => socket.send(packet)?,
+        };
     }
+    Ok(())
 }
 
 /// Send concatenated records as one `UDP_SEGMENT` payload, so the kernel splits
@@ -3353,7 +3383,11 @@ fn send_segments(
         std::ptr::copy_nonoverlapping(gso.to_ne_bytes().as_ptr(), libc::CMSG_DATA(header), 2);
     }
     let message = libc::msghdr {
-        msg_name: (&raw const *storage).cast_mut().cast(),
+        msg_name: if name_len == 0 {
+            std::ptr::null_mut()
+        } else {
+            (&raw const *storage).cast_mut().cast()
+        },
         msg_namelen: name_len,
         msg_iov: iovecs.as_mut_ptr(),
         msg_iovlen: iovecs.len(),
@@ -3370,11 +3404,20 @@ fn send_segments(
 }
 
 #[cfg(not(target_os = "linux"))]
-fn send_batch(socket: &UdpSocket, ipv6: bool, endpoint: SocketAddr, packets: &[Vec<u8>]) {
-    let to = send_endpoint(endpoint, ipv6);
+pub(crate) fn send_batch(
+    socket: &UdpSocket,
+    ipv6: bool,
+    endpoint: Option<SocketAddr>,
+    packets: &[Vec<u8>],
+    _allow_gso: bool,
+) -> io::Result<()> {
     for packet in packets {
-        let _ = socket.send_to(packet, to);
+        match endpoint {
+            Some(endpoint) => socket.send_to(packet, send_endpoint(endpoint, ipv6))?,
+            None => socket.send(packet)?,
+        };
     }
+    Ok(())
 }
 
 fn tai64n_now() -> [u8; 12] {
@@ -3655,10 +3698,27 @@ fn wait_readable(socket: &UdpSocket, timeout: Duration) -> std::io::Result<bool>
 /// Ask the kernel for the queue the reference gives its `WireGuard` socket. It
 /// may cap the request at `net.core.*mem_max`; the default is the smaller
 /// number, and a larger ask never costs the flow anything.
-fn widen(socket: &UdpSocket) {
+pub(crate) fn widen(socket: &UdpSocket) {
     let sock = socket2::SockRef::from(socket);
     let _ = sock.set_recv_buffer_size(SOCKET_BUFFER);
     let _ = sock.set_send_buffer_size(SOCKET_BUFFER);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd as _;
+        let value = libc::c_int::try_from(SOCKET_BUFFER).unwrap_or(libc::c_int::MAX);
+        for option in [libc::SO_RCVBUFFORCE, libc::SO_SNDBUFFORCE] {
+            // SAFETY: `value` lives for the call and `socket` owns the descriptor.
+            let _ = unsafe {
+                libc::setsockopt(
+                    socket.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    option,
+                    (&raw const value).cast(),
+                    std::mem::size_of_val(&value) as libc::socklen_t,
+                )
+            };
+        }
+    }
 }
 
 fn is_initiation(packet: &[u8]) -> bool {
@@ -3995,9 +4055,33 @@ mod tests {
         send_batch(
             &sender,
             false,
-            receiver.local_addr().expect("address"),
+            Some(receiver.local_addr().expect("address")),
             &packets,
-        );
+            true,
+        )
+        .expect("sends");
+        let mut got = Vec::new();
+        for _ in 0..packets.len() {
+            let mut buf = [0u8; 64];
+            let (n, _) = receiver.recv_from(&mut buf).expect("datagram");
+            got.push(buf[..n].to_vec());
+        }
+        assert_eq!(got, packets);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_connected_batch_sends_every_transport_packet_in_order() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").expect("receiver");
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        let sender = UdpSocket::bind("127.0.0.1:0").expect("sender");
+        sender
+            .connect(receiver.local_addr().expect("address"))
+            .expect("connect");
+        let packets: Vec<Vec<u8>> = (0..4).map(|i| vec![i; 32]).collect();
+        send_batch(&sender, false, None, &packets, true).expect("sends");
         let mut got = Vec::new();
         for _ in 0..packets.len() {
             let mut buf = [0u8; 64];
@@ -4022,9 +4106,11 @@ mod tests {
         send_batch(
             &sender,
             false,
-            receiver.local_addr().expect("address"),
+            Some(receiver.local_addr().expect("address")),
             &packets,
-        );
+            true,
+        )
+        .expect("sends");
         let mut got = Vec::new();
         for _ in 0..packets.len() {
             let mut buf = [0u8; 256];
@@ -4056,11 +4142,12 @@ mod tests {
             &sender,
             &storage,
             name_len,
-            to,
+            Some(to),
             &packets,
             &mut iovecs,
             &mut headers,
-        );
+        )
+        .expect("sends");
         let mut got = Vec::new();
         for _ in 0..packets.len() {
             let mut buf = [0u8; 64];

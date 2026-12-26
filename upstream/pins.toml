@@ -41,6 +41,16 @@ test_enabled  = false
 ferrox_binary = ""
 note          = "the official OpenVPN 3 C++ client at release/3.11.8; read against the client lane's control channel, key method and data channel, and the second official client for the benchmark matrix"
 
+[sources.corevpn]
+repo          = "https://github.com/quinnjr/corevpn"
+rev           = "113128088c3887f6e9af3abb6fdd655f9228008b"
+topics        = "openvpn, server, client, udp, post-quantum"
+default_branch = "main"
+path          = "crates"
+test_enabled  = false
+ferrox_binary = ""
+note          = "the CoreVPN 0.7.0 OpenVPN-compatible UDP server and client with post-quantum TLS groups and ML-DSA certificates; row 143's UDP comparator"
+
 [sources.amneziawg-go]
 repo          = "https://github.com/amnezia-vpn/amneziawg-go"
 rev           = "b5928efb6ca19f0153958460c3d141f04abc5c2e"

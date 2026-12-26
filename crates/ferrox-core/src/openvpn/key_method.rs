@@ -252,7 +252,7 @@ pub fn server_peer_info(ciphers: &[&str]) -> String {
     let _ = write!(
         peer_info,
         "{}",
-        TLS_IV_PROTO_DATA_V2 | TLS_IV_PROTO_TLS_KEY_EXPORT | TLS_IV_PROTO_CC_EXIT_NOTIFY
+        TLS_IV_PROTO_DATA_V2 | TLS_IV_PROTO_CC_EXIT_NOTIFY
     );
     peer_info.push('\n');
     if supports_ncp_v2(ciphers) {
@@ -370,6 +370,13 @@ mod tests {
         assert!(peer_info.starts_with("IV_PROTO="));
         assert!(peer_info.contains("IV_NCP=2\nIV_CIPHERS=AES-256-GCM:AES-128-GCM\n"));
         assert!(!peer_info.contains("IV_VER="));
+        assert!(
+            !peer_info.contains(&format!(
+                "IV_PROTO={}",
+                TLS_IV_PROTO_DATA_V2 | TLS_IV_PROTO_TLS_KEY_EXPORT | TLS_IV_PROTO_CC_EXIT_NOTIFY
+            )),
+            "the server derives the PRF, so it must not offer the exporter"
+        );
     }
 
     #[test]

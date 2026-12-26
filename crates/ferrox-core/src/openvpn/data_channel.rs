@@ -73,8 +73,12 @@ impl DataChannel {
         self.write_prefix(&mut prefix_bytes[..prefix]);
         let mut out = Vec::with_capacity(self.header_length() + payload.len());
         out.extend_from_slice(&prefix_bytes[..prefix]);
-        self.codec
-            .encode_append(packet_id, &prefix_bytes[..prefix], payload, &mut out);
+        let aad = if self.peer_id.is_some() {
+            &prefix_bytes[..prefix]
+        } else {
+            &[]
+        };
+        self.codec.encode_append(packet_id, aad, payload, &mut out);
         Some(out)
     }
 
@@ -97,9 +101,12 @@ impl DataChannel {
         let (head, payload) = packet.split_at_mut(header);
         head[..prefix].copy_from_slice(&prefix_bytes[..prefix]);
         head[prefix..prefix + 4].copy_from_slice(&packet_id.to_be_bytes());
-        let tag = self
-            .codec
-            .seal_in_place(packet_id, &prefix_bytes[..prefix], payload);
+        let aad = if self.peer_id.is_some() {
+            &prefix_bytes[..prefix]
+        } else {
+            &[]
+        };
+        let tag = self.codec.seal_in_place(packet_id, aad, payload);
         head[prefix + 4..prefix + 20].copy_from_slice(&tag);
         Some(packet)
     }
@@ -136,10 +143,14 @@ impl DataChannel {
         tag.copy_from_slice(&raw[prefix + 4..prefix + 20]);
         let mut aad = [0u8; 4];
         aad[..prefix].copy_from_slice(&raw[..prefix]);
+        let aad = if opcode == Opcode::DATA_V2 {
+            &aad[..prefix]
+        } else {
+            &[]
+        };
         let opened = {
             let (_, payload) = raw.split_at_mut(header);
-            self.codec
-                .open_in_place(packet_id, &aad[..prefix], payload, &tag)?
+            self.codec.open_in_place(packet_id, aad, payload, &tag)?
         };
         raw.truncate(header + opened);
         Some((packet_id, raw, header))
@@ -171,6 +182,7 @@ impl DataChannel {
             (Opcode::DATA_V1, None) => {}
             _ => return None,
         }
+        let aad = if opcode == Opcode::DATA_V2 { aad } else { &[] };
         let (packet_id, payload) = self.codec.decode(aad, sealed)?;
         Some(Packet {
             opcode,
@@ -251,6 +263,31 @@ mod tests {
         assert_eq!(raw[0], (Opcode::DATA_V1.0 << 3));
         let packet = server.decode(&raw).expect("the server opens it");
         assert_eq!(packet.payload, b"v1");
+    }
+
+    #[test]
+    fn a_v1_record_authenticates_only_its_packet_id() {
+        let (mut client, mut reference) = channels();
+        client.peer_id = None;
+        let raw = client.encode(b"v1").expect("an id");
+        let (id, plaintext) = reference
+            .codec
+            .decode(&[], &raw[1..])
+            .expect("the packet id alone authenticates the record");
+        assert_eq!(id, 1);
+        assert_eq!(plaintext, b"v1");
+
+        let (mut client, mut reference) = channels();
+        client.peer_id = None;
+        let mut packet = vec![0u8; client.header_length()];
+        packet.extend_from_slice(b"owned");
+        let raw = client.encode_owned(packet).expect("an id");
+        let (id, plaintext) = reference
+            .codec
+            .decode(&[], &raw[1..])
+            .expect("the packet id alone authenticates the owned record");
+        assert_eq!(id, 1);
+        assert_eq!(plaintext, b"owned");
     }
 
     #[test]

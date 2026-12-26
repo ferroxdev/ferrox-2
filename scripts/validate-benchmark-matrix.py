@@ -65,6 +65,7 @@ THROUGHPUT_ENGINES = [
     "shar-core",
     "juicity",
     "v2raya",
+    "corevpn",
 ]
 MEDIAN_METRICS = (
     "throughput_mib_s",

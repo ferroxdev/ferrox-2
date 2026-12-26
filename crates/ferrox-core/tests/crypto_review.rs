@@ -127,6 +127,7 @@ fn the_tls_server_config_debug_output_redacts_ech_keys() {
         curves: Vec::new(),
         send_tickets: true,
         reject_unknown_sni: false,
+        client_ca: None,
         server_config_cache: std::sync::Arc::default(),
         issuer: None,
         ech_server_keys: Some(std::sync::Arc::from(&[0xABu8; 32][..])),
