@@ -46,8 +46,6 @@ const UDP_CREDIT_REFERENCE_INITIAL: usize = 64 * 1024;
 const UDP_CREDIT_REFERENCE_MAX: usize = UDP_CREDIT;
 const UDP_CREDIT_REFERENCE_SAMPLE: usize = 2 * 1024 * 1024;
 const UDP_CREDIT_MAX: usize = 1024 * 1024;
-const UDP_CREDIT_MIN: usize = 16 * 1024;
-const UDP_CREDIT_STALL: Duration = Duration::from_secs(1);
 const UDP_ACK_BATCH_RATE: u128 = 12_000;
 const UDP_ACK_BATCH_SAMPLE: Duration = Duration::from_millis(50);
 const UDP_ACK_BATCH_WINDOW: Duration = Duration::from_micros(500);
@@ -174,22 +172,6 @@ impl ControlWrap {
 struct RawQueues {
     outbound: VecDeque<(Vec<u8>, usize, u16, u32)>,
     inbound: VecDeque<Vec<u8>>,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct FlowCredit {
-    available: usize,
-    window: usize,
-    ssthresh: usize,
-    last_progress: Instant,
-}
-
-fn unsent_bytes(high: u32, sequence: u32, weight: usize) -> usize {
-    let covered = high.wrapping_sub(sequence);
-    if covered > u32::MAX / 2 {
-        return weight;
-    }
-    weight.saturating_sub(covered as usize)
 }
 
 fn check_frame(packet: &[u8]) -> io::Result<()> {
@@ -823,9 +805,6 @@ struct ControlStream {
     handshaking: Arc<AtomicBool>,
     protection_overhead: usize,
     outbound_batch: Vec<Vec<u8>>,
-    outbound_control: VecDeque<OutboundPacket>,
-    outbound_deferred: HashMap<u16, VecDeque<OutboundPacket>>,
-    outbound_ports: Vec<u16>,
     inbound_batch: Vec<Vec<u8>>,
     last_payload_out: Option<Instant>,
     last_large_inbound: Option<Instant>,
@@ -836,8 +815,6 @@ struct ControlStream {
     acked: Option<FlowAcked>,
     acked_snapshot: Vec<(u16, u64)>,
     acked_seen: HashMap<u16, u64>,
-    flow_credits: HashMap<u16, FlowCredit>,
-    flow_seq: HashMap<u16, u32>,
     udp_credit_cap: usize,
     reference_cap: usize,
     reference_acked: usize,
@@ -851,7 +828,6 @@ struct ControlStream {
     debug_recv: u64,
     debug_recv_none: u64,
     debug_recv_us: u64,
-    debug_blocked: u64,
     debug_pumps: u64,
 }
 
@@ -894,9 +870,6 @@ impl ControlStream {
             handshaking,
             protection_overhead,
             outbound_batch: Vec::new(),
-            outbound_control: VecDeque::new(),
-            outbound_deferred: HashMap::new(),
-            outbound_ports: Vec::new(),
             inbound_batch: Vec::new(),
             last_payload_out: None,
             last_large_inbound: None,
@@ -907,8 +880,6 @@ impl ControlStream {
             acked: None,
             acked_snapshot: Vec::new(),
             acked_seen: HashMap::new(),
-            flow_credits: HashMap::new(),
-            flow_seq: HashMap::new(),
             udp_credit_cap: UDP_CREDIT,
             reference_cap: UDP_CREDIT_REFERENCE_INITIAL,
             reference_acked: 0,
@@ -922,7 +893,6 @@ impl ControlStream {
             debug_recv: 0,
             debug_recv_none: 0,
             debug_recv_us: 0,
-            debug_blocked: 0,
             debug_pumps: 0,
         }
     }
@@ -953,26 +923,13 @@ impl ControlStream {
         }
     }
 
-    fn initial_window(&self) -> usize {
-        let flows = self
-            .flow_credits
-            .len()
-            .max(self.outbound_ports.len())
-            .max(1);
-        (self.credit_cap() / flows).max(UDP_CREDIT_MIN)
-    }
-
     #[allow(clippy::too_many_lines)]
     fn refresh_credit(&mut self) {
         let hint = self
             .credit_hint
             .load(Ordering::Relaxed)
             .clamp(UDP_CREDIT, UDP_CREDIT_MAX);
-        if hint != self.udp_credit_cap {
-            self.udp_credit_cap = hint;
-            self.flow_credits.clear();
-            self.acked_seen.clear();
-        }
+        self.udp_credit_cap = hint;
         let now = Instant::now();
         if now.duration_since(self.debug_last) >= Duration::from_millis(200) {
             let role = match &self.wire {
@@ -1002,23 +959,14 @@ impl ControlStream {
                     )
                 },
             );
-            let (min_avail, max_window) = self.flow_credits.values().fold(
-                (usize::MAX, 0usize),
-                |(min_a, max_w), credit| (min_a.min(credit.available), max_w.max(credit.window)),
-            );
-            let deferred: usize = self.outbound_deferred.values().map(VecDeque::len).sum();
             let cap = self.credit_cap();
             eprintln!(
-                "openvpn-debug role={} t={:?} wire_cap={} flow_cap_send={} flows={} win={} avail={} deferred={} control={} q={} sendable={} out={} acked={} pkt={} bytes={} ctl={} batches={} recv={} none={} recvms={} blocked={} pumps={} retx={} polls={}",
+                "openvpn-debug role={} t={:?} wire_cap={} flow_cap_send={} flows={} win=0 avail=0 deferred=0 control=0 q={} sendable={} out={} acked={} pkt={} bytes={} ctl={} batches={} recv={} none={} recvms={} blocked=0 pumps={} retx={} polls={}",
                 role,
                 self.started.elapsed(),
                 cap,
                 send_cap,
-                self.flow_credits.len(),
-                max_window,
-                if min_avail == usize::MAX { 0 } else { min_avail },
-                deferred,
-                self.outbound_control.len(),
+                self.acked_seen.len(),
                 queued,
                 can_send,
                 out,
@@ -1030,7 +978,6 @@ impl ControlStream {
                 self.debug_recv,
                 self.debug_recv_none,
                 self.debug_recv_us / 1000,
-                self.debug_blocked,
                 self.debug_pumps,
                 retx,
                 polls,
@@ -1043,7 +990,6 @@ impl ControlStream {
             self.debug_recv = 0;
             self.debug_recv_none = 0;
             self.debug_recv_us = 0;
-            self.debug_blocked = 0;
             self.debug_pumps = 0;
         }
         let Some(acked) = self.acked.clone() else {
@@ -1059,13 +1005,17 @@ impl ControlStream {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             snapshot.extend(totals.iter().map(|(port, total)| (*port, *total)));
         }
-        let acknowledged = snapshot.iter().fold(0usize, |sum, (port, total)| {
-            if *total == wg_stack::FLOW_CLOSED {
-                return sum;
+        let mut acknowledged = 0usize;
+        for (port, total) in snapshot.drain(..) {
+            if total == wg_stack::FLOW_CLOSED {
+                self.acked_seen.remove(&port);
+                continue;
             }
-            let seen = self.acked_seen.get(port).copied().unwrap_or(0);
-            sum.saturating_add(usize::try_from(total.saturating_sub(seen)).unwrap_or(usize::MAX))
-        });
+            let seen = self.acked_seen.entry(port).or_insert(0);
+            let delta = usize::try_from(total.saturating_sub(*seen)).unwrap_or(usize::MAX);
+            *seen = total;
+            acknowledged = acknowledged.saturating_add(delta);
+        }
         if !ferrox && acknowledged > 0 {
             self.reference_acked = self.reference_acked.saturating_add(acknowledged);
             if self.reference_acked >= UDP_CREDIT_REFERENCE_SAMPLE
@@ -1079,102 +1029,15 @@ impl ControlStream {
         if matches!(&self.wire, Wire::Udp { .. } | Wire::UdpServer { .. }) {
             acked.credit_cap.store(cap, Ordering::Relaxed);
         }
-        let per_flow = (cap / self.flow_credits.len().max(1)).max(UDP_CREDIT_MIN);
-        for credit in self.flow_credits.values_mut() {
-            credit.ssthresh = per_flow;
-            credit.window = credit.window.min(per_flow);
-            credit.available = credit.available.min(per_flow);
-        }
-        for (port, total) in snapshot.drain(..) {
-            if total == wg_stack::FLOW_CLOSED {
-                self.acked_seen.remove(&port);
-                self.flow_credits.remove(&port);
-                self.flow_seq.remove(&port);
-                continue;
-            }
-            let seen = self.acked_seen.entry(port).or_insert(0);
-            let delta = usize::try_from(total.saturating_sub(*seen)).unwrap_or(usize::MAX);
-            *seen = total;
-            if delta == 0 {
-                continue;
-            }
-            let credit = self.flow_credits.entry(port).or_insert(FlowCredit {
-                available: per_flow,
-                window: per_flow,
-                ssthresh: per_flow,
-                last_progress: now,
-            });
-            credit.last_progress = now;
-            let before = credit.window;
-            let window = if before < credit.ssthresh {
-                before.saturating_add(delta).min(per_flow)
-            } else {
-                let step = delta.saturating_mul(1460) / before.max(1);
-                before.saturating_add(step).min(per_flow)
-            };
-            let growth = window.saturating_sub(before);
-            credit.window = window;
-            credit.available = credit
-                .available
-                .saturating_add(delta)
-                .saturating_add(growth)
-                .min(window);
-        }
-        self.acked_snapshot = snapshot;
-        for credit in self.flow_credits.values_mut() {
-            if now.duration_since(credit.last_progress) >= UDP_CREDIT_STALL {
-                credit.available = per_flow;
-                credit.window = per_flow;
-                credit.ssthresh = per_flow;
-                credit.last_progress = now;
-            }
-        }
     }
 
-    fn flow_charge(&self, port: u16, sequence: u32, weight: usize) -> usize {
-        let Some(high) = self.flow_seq.get(&port) else {
-            return weight;
-        };
-        unsent_bytes(*high, sequence, weight)
-    }
-
-    fn outbound_ready(&mut self) -> bool {
-        let initial = self.initial_window();
-        if self.acked.is_none() {
-            return !self
-                .shared
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .outbound
-                .is_empty();
-        }
-        if !self.outbound_control.is_empty() {
-            return true;
-        }
-        for port in &self.outbound_ports {
-            let Some(queue) = self.outbound_deferred.get(port) else {
-                continue;
-            };
-            let Some(front) = queue.front() else {
-                continue;
-            };
-            if self
-                .flow_credits
-                .get(&front.2)
-                .map_or(initial, |credit| credit.available)
-                >= self.flow_charge(front.2, front.3, front.1)
-            {
-                return true;
-            }
-            if queue
-                .iter()
-                .skip(1)
-                .any(|item| self.flow_charge(item.2, item.3, item.1) == 0)
-            {
-                return true;
-            }
-        }
-        false
+    fn outbound_ready(&self) -> bool {
+        !self
+            .shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .outbound
+            .is_empty()
     }
 
     fn datagram_overhead(&self) -> usize {
@@ -1242,126 +1105,12 @@ impl ControlStream {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
     fn flush_raw(&mut self) -> io::Result<()> {
         self.wire.flush_pending()?;
         let udp = matches!(&self.wire, Wire::Udp { .. } | Wire::UdpServer { .. });
         let limit = if udp { UDP_BATCH } else { usize::MAX };
-        let cap = self.credit_cap();
-        if udp && self.acked.is_some() {
-            {
-                let mut shared = self
-                    .shared
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                while let Some(item) = shared.outbound.pop_front() {
-                    if item.1 == 0 {
-                        self.outbound_control.push_back(item);
-                    } else {
-                        let port = item.2;
-                        let sequence = item.3;
-                        if let Some(queue) = self.outbound_deferred.get_mut(&port) {
-                            queue.retain(|(_, _, _, old)| *old != sequence);
-                            queue.push_back(item);
-                        } else {
-                            self.outbound_deferred.insert(port, VecDeque::from([item]));
-                            self.outbound_ports.push(port);
-                        }
-                    }
-                }
-            }
-            let flows = self
-                .flow_credits
-                .len()
-                .max(self.outbound_ports.len())
-                .max(1);
-            let initial = (cap / flows).max(UDP_CREDIT_MIN);
-            let mut taken = 0usize;
-            let mut payload = false;
-            let control_limit = if udp { (limit / 3).max(1) } else { limit };
-            while taken < control_limit {
-                let Some((packet, _, _, _)) = self.outbound_control.pop_front() else {
-                    break;
-                };
-                self.outbound_batch.push(packet);
-                self.debug_control_packets += 1;
-                taken += 1;
-            }
-            let mut blocked = false;
-            let mut active = Vec::with_capacity(self.outbound_ports.len());
-            let mut ports = std::mem::take(&mut self.outbound_ports);
-            for port in ports.drain(..) {
-                let mut queue = self.outbound_deferred.remove(&port).unwrap_or_default();
-                while taken < limit {
-                    let Some(item) = queue.pop_front() else {
-                        break;
-                    };
-                    let (packet, weight, packet_port, sequence) = item;
-                    let charge = self.flow_charge(packet_port, sequence, weight);
-                    let credit = self.flow_credits.entry(packet_port).or_insert(FlowCredit {
-                        available: initial,
-                        window: initial,
-                        ssthresh: initial,
-                        last_progress: Instant::now(),
-                    });
-                    if charge <= credit.available {
-                        credit.available -= charge;
-                        if charge > 0 {
-                            self.flow_seq
-                                .insert(packet_port, sequence.wrapping_add(weight as u32));
-                        }
-                        self.outbound_batch.push(packet);
-                        self.debug_payload_packets += 1;
-                        self.debug_payload_bytes += weight as u64;
-                        taken += 1;
-                        payload = true;
-                    } else {
-                        let mut kept = VecDeque::from([(packet, weight, packet_port, sequence)]);
-                        blocked = true;
-                        while taken < limit {
-                            let Some(item) = queue.pop_front() else {
-                                break;
-                            };
-                            let (packet, weight, packet_port, sequence) = item;
-                            if self.flow_charge(packet_port, sequence, weight) == 0 {
-                                self.outbound_batch.push(packet);
-                                self.debug_payload_packets += 1;
-                                self.debug_payload_bytes += weight as u64;
-                                taken += 1;
-                                payload = true;
-                            } else {
-                                kept.push_back((packet, weight, packet_port, sequence));
-                            }
-                        }
-                        kept.extend(queue);
-                        queue = kept;
-                        break;
-                    }
-                }
-                if !queue.is_empty() {
-                    self.outbound_deferred.insert(port, queue);
-                    active.push(port);
-                }
-            }
-            self.outbound_ports = active;
-            while taken < limit {
-                let Some((packet, _, _, _)) = self.outbound_control.pop_front() else {
-                    break;
-                };
-                self.outbound_batch.push(packet);
-                self.debug_control_packets += 1;
-                taken += 1;
-            }
-            if payload {
-                self.last_payload_out = Some(Instant::now());
-            }
-            if blocked {
-                self.debug_blocked += 1;
-            }
-            if let Some(acked) = &self.acked {
-                acked.credit_wait.store(blocked, Ordering::Relaxed);
-            }
-        } else {
+        let mut payload = false;
+        {
             let mut shared = self
                 .shared
                 .lock()
@@ -1377,9 +1126,13 @@ impl ControlStream {
                 } else {
                     self.debug_payload_packets += 1;
                     self.debug_payload_bytes += weight as u64;
+                    payload = true;
                 }
                 taken += 1;
             }
+        }
+        if payload {
+            self.last_payload_out = Some(Instant::now());
         }
         if self.outbound_batch.is_empty() {
             return Ok(());
@@ -3755,16 +3508,6 @@ mod tests {
     #[test]
     fn a_shaped_idle_read_is_a_poll_timeout() {
         assert!(TlsError::is_timeout(&io::Error::other(TlsError::Timeout)));
-    }
-
-    #[test]
-    fn a_flow_window_charges_only_bytes_beyond_what_was_sent() {
-        assert_eq!(unsent_bytes(1500, 1500, 1400), 1400);
-        assert_eq!(unsent_bytes(1500, 2900, 1400), 1400);
-        assert_eq!(unsent_bytes(1500, 100, 1400), 0);
-        assert_eq!(unsent_bytes(1500, 1000, 1400), 900);
-        assert_eq!(unsent_bytes(100, u32::MAX - 10, 1400), 1289);
-        assert_eq!(unsent_bytes(u32::MAX - 10, 100, 1400), 1400);
     }
 
     #[test]
