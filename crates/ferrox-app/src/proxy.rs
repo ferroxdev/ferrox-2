@@ -86030,12 +86030,17 @@ mod tests {
                     return;
                 };
                 if n == 0 {
+                    echo_trace("TEST target saw eof");
                     break;
                 }
                 got.extend_from_slice(&buf[..n]);
             }
             assert_eq!(got, b"half close");
-            let _ = stream.write_all(b"seen");
+            echo_trace("TEST target writing seen");
+            let wrote = stream.write_all(b"seen");
+            echo_trace(&format!("TEST target wrote {wrote:?}"));
+            let closed = stream.shutdown(Shutdown::Write);
+            echo_trace(&format!("TEST target shutdown {closed:?}"));
         });
         let id = [0x61u8; 16];
         let (addr, roots, stop, driver) = quic_serve_vmess(id);
@@ -90193,12 +90198,17 @@ mod tests {
                     return;
                 };
                 if n == 0 {
+                    echo_trace("TEST target saw eof");
                     break;
                 }
                 got.extend_from_slice(&buf[..n]);
             }
             assert_eq!(got, b"half close");
-            let _ = stream.write_all(b"seen");
+            echo_trace("TEST target writing seen");
+            let wrote = stream.write_all(b"seen");
+            echo_trace(&format!("TEST target wrote {wrote:?}"));
+            let closed = stream.shutdown(Shutdown::Write);
+            echo_trace(&format!("TEST target shutdown {closed:?}"));
         });
         let id = [0x61u8; 16];
         let (port, roots) = hysteria_vmess_loop("vmess-half-close-auth", id, "");

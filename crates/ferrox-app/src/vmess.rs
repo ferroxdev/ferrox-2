@@ -2340,7 +2340,8 @@ fn backward_step<R: Read + crate::proxy::RelayPoll>(
                 return Next::Done;
             }
             // A marker or a clean carrier FIN ends this direction only.
-            let _ = out.shutdown(Shutdown::Write);
+            let shut = out.shutdown(Shutdown::Write);
+            crate::proxy::echo_trace(&format!("relay bwd shutdown {shut:?}"));
             if flow.ended() {
                 return Next::Done;
             }
