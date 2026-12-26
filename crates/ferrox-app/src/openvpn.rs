@@ -170,7 +170,7 @@ impl ControlWrap {
 
 #[derive(Debug)]
 struct RawQueues {
-    outbound: VecDeque<(Vec<u8>, usize, u16, u32)>,
+    outbound: VecDeque<OutboundPacket>,
     inbound: VecDeque<Vec<u8>>,
 }
 
