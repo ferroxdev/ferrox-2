@@ -262,6 +262,22 @@ jobs:
           if [[ -z "$RUST_TEST_THREADS" ]]; then unset RUST_TEST_THREADS; fi
           ./scripts/watch-test.sh --out "target/ci/test-${{ matrix.key }}.log" -- \
             cargo test --workspace --locked 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: stress the two half-close windows tests
+        if: matrix.shard == '1/4' || matrix.shard == '4/4'
+        shell: bash
+        env:
+          FERROX_ECHO_TRACE: 1
+          RUST_TEST_THREADS: 1
+        run: |
+          if [[ "${{ matrix.shard }}" == "1/4" ]]; then
+            test_name=proxy::tests::an_xdrive_relay_reads_a_response_after_the_upload_ends
+          else
+            test_name=proxy::tests::hysteria_carries_a_markerless_vmess_half_close
+          fi
+          for i in $(seq 1 150); do
+            echo "stress $i: $test_name"
+            cargo nextest run --workspace --locked --test-threads=1 -E "test(=$test_name)" || exit 1
+          done
       - name: test the traffic client
         if: matrix.shard == '' || matrix.shard == '1/4'
         shell: bash
