@@ -956,8 +956,8 @@ fn parse_xray(text: &str) -> Result<Vec<Profile>, ImportError> {
         profile.port = port;
         let mut raw_outbound = (*outbound).clone();
         normalize_xray_outbound(&mut raw_outbound);
-        profile.raw = Some(raw_outbound.to_string())
-            .filter(|raw| raw.len() <= MAX_RAW_PROFILE_BYTES);
+        profile.raw =
+            Some(raw_outbound.to_string()).filter(|raw| raw.len() <= MAX_RAW_PROFILE_BYTES);
         if profiles.len() >= MAX_PROFILES {
             return Err(ImportError("xray: too many outbounds".to_owned()));
         }
@@ -1579,13 +1579,13 @@ mod tests {
 
     #[test]
     fn juicity_imports_from_clash_and_singbox() {
-        let clash = "proxies:\n  - name: J\n    type: juicity\n    server: j.example\n    port: 443\n";
+        let clash =
+            "proxies:\n  - name: J\n    type: juicity\n    server: j.example\n    port: 443\n";
         let profiles = parse_subscription(clash, SubscriptionFormat::Clash).expect("clash");
         assert_eq!(profiles[0].protocol, Protocol::Juicity);
         assert_eq!(profiles[0].address, "j.example");
         let singbox = r#"{"outbounds":[{"type":"juicity","tag":"J","server":"j.example","server_port":443}]}"#;
-        let profiles =
-            parse_subscription(singbox, SubscriptionFormat::SingBox).expect("sing-box");
+        let profiles = parse_subscription(singbox, SubscriptionFormat::SingBox).expect("sing-box");
         assert_eq!(profiles[0].protocol, Protocol::Juicity);
         assert_eq!(profiles[0].address, "j.example");
         assert_eq!(profiles[0].port, 443);

@@ -2099,9 +2099,7 @@ fn inbound_sockets(inbound: &Json, protocol: &str) -> (bool, bool) {
         | "redirect" | "sstp" => (true, false),
         "naive" => crate::naive::inbound_sockets(inbound),
         "hysteria" | "tuic" | "shadowquic" | "juicity" | "wireguard" | "soar" | "dnstt"
-        | "slipstream" => {
-            (false, true)
-        }
+        | "slipstream" => (false, true),
         "masque" => {
             let security = inbound
                 .get("streamSettings")
@@ -3750,7 +3748,7 @@ pub(crate) fn dial_udp_through_proxy(
     options: &crate::sockopt::SocketOptions,
 ) -> Option<(UdpSocket, Arc<AtomicBool>)> {
     let shared = options.route()?;
-    dial_udp_through_shared(shared.as_ref(), target, tag)
+    dial_udp_through_shared(shared.as_ref(), target, tag, Some(options))
 }
 
 /// Hand datagrams to a named outbound from an inbound's route plan, without a per-flow socket
@@ -3760,7 +3758,7 @@ pub(crate) fn dial_udp_via_plan(
     target: SocketAddr,
     tag: &str,
 ) -> Option<(UdpSocket, Arc<AtomicBool>)> {
-    dial_udp_through_shared(plan.shared.as_ref(), target, tag)
+    dial_udp_through_shared(plan.shared.as_ref(), target, tag, None)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -3768,6 +3766,7 @@ fn dial_udp_through_shared(
     shared: &RouteShared,
     target: SocketAddr,
     tag: &str,
+    parent: Option<&crate::sockopt::SocketOptions>,
 ) -> Option<(UdpSocket, Arc<AtomicBool>)> {
     if OUTBOUND_TAG.with(|cell| cell.borrow().as_deref() == Some(tag)) {
         return None;
@@ -3788,7 +3787,10 @@ fn dial_udp_through_shared(
         return None;
     }
     let (source, sockopts, strategy) = shared.tag_dial_settings(&leaf);
-    let sockopts = inherit_protect_path(sockopts, options);
+    let sockopts = match parent {
+        Some(options) => inherit_protect_path(sockopts, options),
+        None => sockopts,
+    };
     let relay = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).ok()?;
     let relay_addr = relay.local_addr().ok()?;
     relay.set_read_timeout(Some(budgets::udp_idle())).ok()?;
@@ -7864,8 +7866,7 @@ fn server_networks(inbound: &Json) -> Option<Vec<crate::router::Network>> {
             (!networks.is_empty()).then_some(networks)
         }
         "vless" | "trojan" | "vmess" | "hysteria" | "tuic" | "shadowquic" | "juicity" | "naive"
-        | "anytls"
-        | "snell" => Some(vec![
+        | "anytls" | "snell" => Some(vec![
             crate::router::Network::Tcp,
             crate::router::Network::Udp,
         ]),
