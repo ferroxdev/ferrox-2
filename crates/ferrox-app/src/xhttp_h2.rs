@@ -127,7 +127,7 @@ impl<'a> DataBatch<'a> {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn flush(&mut self, conn: &H2Conn) -> bool {
+    fn flush(&mut self, conn: &Arc<H2Conn>) -> bool {
         if self.used == 0 {
             return true;
         }
@@ -830,8 +830,14 @@ const CONTROL_QUEUE_MAX: usize = 1024;
 
 type SharedWriter = Arc<Mutex<Box<dyn crate::proxy::FrameWrite + Send>>>;
 
+struct ControlEntry {
+    len: u8,
+    frame: [u8; CONTROL_MAX],
+    after: Option<Box<dyn FnOnce() + Send>>,
+}
+
 struct ControlQueue {
-    frames: Mutex<VecDeque<(u8, [u8; CONTROL_MAX])>>,
+    frames: Mutex<VecDeque<ControlEntry>>,
     go: Condvar,
     stop: AtomicBool,
     /// Frames queued or taken into a batch and not yet written: the shutdown grace starts from zero
@@ -861,7 +867,7 @@ impl Control {
             .spawn(move || {
                 let mut batch = [0u8; CONTROL_MAX * CONTROL_BATCH];
                 loop {
-                    let (total, used) = {
+                    let (total, used, after) = {
                         let mut queue =
                             worker.frames.lock().unwrap_or_else(PoisonError::into_inner);
                         loop {
@@ -878,16 +884,20 @@ impl Control {
                         }
                         let mut used = 0;
                         let mut total = 0;
+                        let mut after: [Option<Box<dyn FnOnce() + Send>>; CONTROL_BATCH] =
+                            std::array::from_fn(|_| None);
                         while used < CONTROL_BATCH {
-                            let Some((len, frame)) = queue.pop_front() else {
+                            let Some(entry) = queue.pop_front() else {
                                 break;
                             };
                             let at = total;
-                            batch[at..at + len as usize].copy_from_slice(&frame[..len as usize]);
-                            total += len as usize;
+                            batch[at..at + entry.len as usize]
+                                .copy_from_slice(&entry.frame[..entry.len as usize]);
+                            total += entry.len as usize;
+                            after[used] = entry.after;
                             used += 1;
                         }
-                        (total, used)
+                        (total, used, after)
                     };
                     let Ok(mut out) = write.lock() else {
                         worker.dead.store(true, Ordering::SeqCst);
@@ -897,11 +907,15 @@ impl Control {
                         worker.dead.store(true, Ordering::SeqCst);
                         return;
                     }
+                    drop(out);
                     let completed = std::time::Instant::now();
                     worker.pending.fetch_sub(used, Ordering::SeqCst);
                     if worker.pending.load(Ordering::SeqCst) == 0 {
                         *worker.done.lock().unwrap_or_else(PoisonError::into_inner) =
                             Some(completed);
+                    }
+                    for action in after.into_iter().flatten() {
+                        action();
                     }
                 }
             });
@@ -916,6 +930,24 @@ impl Control {
     /// worker is gone, or the peer has let `CONTROL_QUEUE_MAX` frames sit unread. A caller
     /// that gets `false` ends the connection rather than drop a credit on a live one.
     fn send(&self, len: usize, frame: [u8; CONTROL_MAX]) -> bool {
+        self.enqueue(len, frame, None)
+    }
+
+    fn send_after(
+        &self,
+        len: usize,
+        frame: [u8; CONTROL_MAX],
+        after: Box<dyn FnOnce() + Send>,
+    ) -> bool {
+        self.enqueue(len, frame, Some(after))
+    }
+
+    fn enqueue(
+        &self,
+        len: usize,
+        frame: [u8; CONTROL_MAX],
+        after: Option<Box<dyn FnOnce() + Send>>,
+    ) -> bool {
         match self {
             Control::Inline => true,
             Control::Threaded(queue) => {
@@ -926,7 +958,11 @@ impl Control {
                 if frames.len() >= CONTROL_QUEUE_MAX {
                     return false;
                 }
-                frames.push_back((len as u8, frame));
+                frames.push_back(ControlEntry {
+                    len: len as u8,
+                    frame,
+                    after,
+                });
                 queue.pending.fetch_add(1, Ordering::SeqCst);
                 *queue.done.lock().unwrap_or_else(PoisonError::into_inner) = None;
                 drop(frames);
@@ -971,6 +1007,18 @@ impl Control {
                 queue.go.notify_all();
             }
         }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct PeerSettings {
+    max_frame: Option<u32>,
+    window: Option<u64>,
+}
+
+impl PeerSettings {
+    fn is_empty(self) -> bool {
+        self.max_frame.is_none() && self.window.is_none()
     }
 }
 
@@ -1718,6 +1766,40 @@ impl H2Conn {
         }
     }
 
+    fn send_control_after(
+        &self,
+        kind: u8,
+        flags: u8,
+        id: u32,
+        body: &[u8],
+        after: Box<dyn FnOnce() + Send>,
+    ) -> bool {
+        if body.len() + 9 > CONTROL_MAX {
+            return false;
+        }
+        match &self.control {
+            Control::Inline => {
+                if self.frame(kind, flags, id, body) {
+                    after();
+                    true
+                } else {
+                    false
+                }
+            }
+            Control::Threaded(_) => {
+                let mut frame = [0u8; CONTROL_MAX];
+                frame[..9].copy_from_slice(&frame_head(body.len(), kind, flags, id));
+                frame[9..9 + body.len()].copy_from_slice(body);
+                if self.control.send_after(9 + body.len(), frame, after) {
+                    true
+                } else {
+                    self.dead.store(true, Ordering::SeqCst);
+                    false
+                }
+            }
+        }
+    }
+
     /// Refuse the connection: the GOAWAY goes out now, and `refused` remembers that the peer still has to be given the window to read it.
     fn refuse(&self, code: u32) {
         self.refused.store(true, Ordering::SeqCst);
@@ -1732,7 +1814,12 @@ impl H2Conn {
         self.refuse(E_COMPRESSION);
     }
 
-    fn send_data(&self, stream: u32, cached: Option<&H2Stream>, mut payload: &[u8]) -> bool {
+    fn send_data(
+        self: &Arc<Self>,
+        stream: u32,
+        cached: Option<&H2Stream>,
+        mut payload: &[u8],
+    ) -> bool {
         if payload.is_empty() {
             return true;
         }
@@ -1769,7 +1856,7 @@ impl H2Conn {
 
     /// The non-blocking offer reports accepted bytes, so a normal wait is never read as a break.
     fn send_data_progress(
-        &self,
+        self: &Arc<Self>,
         stream: u32,
         cached: Option<&H2Stream>,
         mut payload: &[u8],
@@ -1826,7 +1913,12 @@ impl H2Conn {
         Ok(sent)
     }
 
-    fn send_grouped(&self, stream: u32, cached: Option<&H2Stream>, groups: &[&[&[u8]]]) -> bool {
+    fn send_grouped(
+        self: &Arc<Self>,
+        stream: u32,
+        cached: Option<&H2Stream>,
+        groups: &[&[&[u8]]],
+    ) -> bool {
         let owned = if cached.is_none() {
             self.streams
                 .lock()
@@ -2102,7 +2194,12 @@ impl H2Conn {
     /// The caller already knows its batch does not fit, so any wait here is the poll it would pay
     /// anyway; holding the connection window across the recheck is what keeps a grant that landed
     /// between the caller's look and this wait from being slept out as a whole poll.
-    fn wait_room(&self, stream: u32, cached: Option<&H2Stream>, turn: std::time::Duration) {
+    fn wait_room(
+        self: &Arc<Self>,
+        stream: u32,
+        cached: Option<&H2Stream>,
+        turn: std::time::Duration,
+    ) {
         if self.client_read.is_some() && self.room(stream, cached) == 0 {
             // A client shares its transport with the frame reader: a lane waiting for credit reads the grant itself.
             let _ = self.pump_read(|| false, true, None);
@@ -2179,7 +2276,12 @@ impl H2Conn {
     }
 
     /// Take what the two windows allow, waiting only after the frames already reserved have reached the peer.
-    fn credit(&self, state: &H2Stream, need: u64, batch: &mut DataBatch<'_>) -> Option<usize> {
+    fn credit(
+        self: &Arc<Self>,
+        state: &H2Stream,
+        need: u64,
+        batch: &mut DataBatch<'_>,
+    ) -> Option<usize> {
         if let Some(take) = self.take_send_window(state, need, false) {
             return Some(take);
         }
@@ -2189,7 +2291,12 @@ impl H2Conn {
         self.take_send_window(state, need, true)
     }
 
-    fn take_send_window(&self, stream: &H2Stream, need: u64, blocking: bool) -> Option<usize> {
+    fn take_send_window(
+        self: &Arc<Self>,
+        stream: &H2Stream,
+        need: u64,
+        blocking: bool,
+    ) -> Option<usize> {
         let mut conn = self
             .send_conn
             .lock()
@@ -2905,63 +3012,88 @@ impl H2Conn {
 }
 
 impl H2Conn {
-    fn apply_settings(&self, body: &[u8]) -> bool {
+    fn apply_settings(self: &Arc<Self>, body: &[u8]) -> bool {
+        let mut update = PeerSettings::default();
         let mut at = 0;
         while at + 6 <= body.len() {
             let id = u16::from_be_bytes([body[at], body[at + 1]]);
             let value =
                 u32::from_be_bytes([body[at + 2], body[at + 3], body[at + 4], body[at + 5]]);
             at += 6;
-            if id == S_MAX_FRAME {
-                self.max_frame.store(
-                    usize::try_from(value)
-                        .unwrap_or(crate::h2::FRAME_CAP)
-                        .clamp(16_384, 16_777_215),
-                    Ordering::SeqCst,
-                );
-            } else if id == S_MAX_CONCURRENT {
-                let _gate = self
-                    .open_gate
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                self.peer_max.store(
-                    usize::try_from(value).unwrap_or(usize::MAX),
-                    Ordering::SeqCst,
-                );
-            } else if id == S_WINDOW {
-                let value = u64::from(value.min((1 << 31) - 1));
-                // A sender holds the batch gate across its write and the connection window while it decides to wait.
-                let _gate = self
-                    .batch_gate
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                let conn = self
-                    .send_conn
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                // The stream table gates the snapshot and the delta so neither misses nor doubles the other.
-                let streams = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
-                let mut previous = self
-                    .peer_initial
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                let delta = value.cast_signed() - (*previous).cast_signed();
-                *previous = value;
-                drop(previous);
-                let max = i64::from(u32::MAX >> 1);
-                for state in streams.values() {
-                    let mut window = state
-                        .send_window
+            match id {
+                S_MAX_FRAME => update.max_frame = Some(value),
+                S_MAX_CONCURRENT => {
+                    let _gate = self
+                        .open_gate
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner);
-                    *window = window.saturating_add(delta).min(max);
+                    self.peer_max.store(
+                        usize::try_from(value).unwrap_or(usize::MAX),
+                        Ordering::SeqCst,
+                    );
                 }
-                drop(streams);
-                drop(conn);
-                self.wake.notify_all();
+                S_WINDOW => update.window = Some(u64::from(value.min((1 << 31) - 1))),
+                _ => {}
             }
         }
-        self.send_control(T_SETTINGS, F_ACK, 0, &[])
+        if update.is_empty() {
+            return self.send_control(T_SETTINGS, F_ACK, 0, &[]);
+        }
+        // A peer may apply its local SETTINGS only after receiving this ACK, so the new limits cannot open a DATA frame ahead of it.
+        let conn = Arc::downgrade(self);
+        self.send_control_after(
+            T_SETTINGS,
+            F_ACK,
+            0,
+            &[],
+            Box::new(move || {
+                if let Some(conn) = conn.upgrade() {
+                    conn.commit_settings(update);
+                }
+            }),
+        )
+    }
+
+    fn commit_settings(&self, update: PeerSettings) {
+        if let Some(value) = update.max_frame {
+            self.max_frame.store(
+                usize::try_from(value)
+                    .unwrap_or(crate::h2::FRAME_CAP)
+                    .clamp(16_384, 16_777_215),
+                Ordering::SeqCst,
+            );
+        }
+        if let Some(value) = update.window {
+            // A sender holds the batch gate across its write and the connection window while it decides to wait.
+            let _gate = self
+                .batch_gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let conn = self
+                .send_conn
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            // The stream table gates the snapshot and the delta so neither misses nor doubles the other.
+            let streams = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut previous = self
+                .peer_initial
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let delta = value.cast_signed() - (*previous).cast_signed();
+            *previous = value;
+            drop(previous);
+            let max = i64::from(u32::MAX >> 1);
+            for state in streams.values() {
+                let mut window = state
+                    .send_window
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                *window = window.saturating_add(delta).min(max);
+            }
+            drop(streams);
+            drop(conn);
+            self.wake.notify_all();
+        }
     }
 
     /// Insert a stream with the initial window the peer has published so far. The stream table is
@@ -3135,7 +3267,7 @@ impl H2Conn {
     /// demand, so a read and a credit-starved write both make progress without a parser thread.
     /// A lane step that cannot finish the frame yields the poll instead of sleeping in it.
     fn pump_read(
-        &self,
+        self: &Arc<Self>,
         ready: impl Fn() -> bool,
         yieldable: bool,
         deadline: Option<std::time::Instant>,
@@ -3241,7 +3373,7 @@ impl H2Conn {
     /// peer's end. A `GOAWAY` read here sets the flag the pool retires on, and a stream still
     /// attached keeps its frames: the drain only ever settles a transport nobody is reading.
     #[cfg(any(unix, windows))]
-    fn settle_idle(&self) {
+    fn settle_idle(self: &Arc<Self>) {
         for _ in 0..IDLE_FRAMES {
             let attached = !self
                 .streams
@@ -3274,7 +3406,7 @@ fn header_block_violation(kind: u8, sid: u32, pending: Option<u32>) -> bool {
     clippy::too_many_lines,
     reason = "one arm per frame kind; splitting the dispatcher would scatter the protocol"
 )]
-fn client_frame(conn: &H2Conn, kind: u8, flags: u8, sid: u32, body: Vec<u8>) -> bool {
+fn client_frame(conn: &Arc<H2Conn>, kind: u8, flags: u8, sid: u32, body: Vec<u8>) -> bool {
     let pending = conn
         .client_head
         .lock()
@@ -4873,7 +5005,7 @@ fn take_unread_credit(st: &mut StreamState) -> u32 {
 
 /// The frames both roles answer the same way: settings, pings and flow-control credit. `None`
 /// leaves the frame to the role that owns the stream lifecycle.
-fn control_frame(conn: &H2Conn, kind: u8, flags: u8, sid: u32, body: &[u8]) -> Option<bool> {
+fn control_frame(conn: &Arc<H2Conn>, kind: u8, flags: u8, sid: u32, body: &[u8]) -> Option<bool> {
     match kind {
         T_SETTINGS => {
             // A payload that is not a whole number of six-byte settings is a connection error, and the peer owes the reason before the close.
@@ -8713,6 +8845,55 @@ mod tests {
             "the window update did not take the stream table before publishing"
         );
         assert_eq!(conn.peer_window(), 100_000);
+    }
+
+    /// A peer that waits for the ACK before widening its receive window must not see DATA under the new window first.
+    #[test]
+    fn a_settings_window_opens_only_after_the_ack_is_on_the_wire() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let slices = Arc::new(AtomicUsize::new(0));
+        let conn = conn_with(
+            Box::new(Counted {
+                written: Arc::clone(&written),
+                slices,
+            }),
+            true,
+        );
+        let state = conn.attach_stream(1, false).expect("stream");
+        let held = conn.write.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut body = Vec::with_capacity(6);
+        body.extend_from_slice(&S_WINDOW.to_be_bytes());
+        body.extend_from_slice(&262_140u32.to_be_bytes());
+        assert!(conn.apply_settings(&body), "the settings are queued");
+        assert_eq!(
+            conn.peer_window(),
+            65_535,
+            "the window opened before the ACK was written"
+        );
+        assert_eq!(
+            *state
+                .send_window
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            65_535,
+            "the stream window opened before the ACK was written"
+        );
+        drop(held);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while conn.peer_window() != 262_140 {
+            assert!(
+                Instant::now() < deadline,
+                "the window did not open after the ACK was written"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        let out = written
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert_eq!(out.len(), 9, "a frame was written before the settings ACK");
+        let (len, kind, flags, sid) = read_head(&mut &out[..]).expect("the ACK frame head");
+        assert_eq!((len, kind, flags, sid), (0, T_SETTINGS, F_ACK, 0));
     }
 
     /// A request head larger than the peer's frame limit has to leave as `HEADERS` plus

@@ -3362,6 +3362,18 @@ fn decode_userinfo(raw: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// The user and password a URL's userinfo names, percent-decoded per component as UTF-8.
+pub(crate) fn decode_userinfo_parts(raw: &str) -> Result<(String, String), String> {
+    let (user, password) = raw.split_once(':').unwrap_or((raw, ""));
+    let user = decode_userinfo_component(user)?;
+    let password = decode_userinfo_component(password)?;
+    let user =
+        String::from_utf8(user).map_err(|_| "URL userinfo username is not UTF-8".to_owned())?;
+    let password =
+        String::from_utf8(password).map_err(|_| "URL userinfo password is not UTF-8".to_owned())?;
+    Ok((user, password))
+}
+
 fn decode_userinfo_component(raw: &str) -> Result<Vec<u8>, String> {
     let bytes = raw.as_bytes();
     if !bytes.contains(&b'%') {

@@ -56,6 +56,8 @@ THROUGHPUT_ENGINES = [
     "corduit",
     "openvpn",
     "openvpn3",
+    "juicity",
+    "v2raya",
 ]
 MEDIAN_METRICS = (
     "throughput_mib_s",

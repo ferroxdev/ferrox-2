@@ -93,6 +93,8 @@ fn foxy_edge_json(edge: &ferrox_core::foxy::Candidate, reading: FoxyReading) -> 
 pub(crate) fn serve_json(label: &str, body: &str, test: bool, expand_env: bool) -> ! {
     let mut root = crate::json::parse_expanded(body, expand_env)
         .unwrap_or_else(|error| exit(&format!("bad config {label}: {error}")));
+    crate::juicity::normalize_native(&mut root)
+        .unwrap_or_else(|error| exit(&format!("bad config {label}: {error}")));
     crate::json::order_by_priority(&mut root);
     crate::lint::run(&mut root)
         .unwrap_or_else(|error| exit(&format!("bad config {label}: {error}")));
@@ -712,6 +714,7 @@ fn serve_root(label: &str, root: &Json, seed: Option<&crate::xray_pb::Seed>, tes
                             | "hysteria"
                             | "tuic"
                             | "shadowquic"
+                            | "juicity"
                             | "anytls"
                             | "shadowtls"
                             | "snell"
@@ -1312,6 +1315,21 @@ fn serve_inbounds_counted(
                             inbound,
                             label,
                             inbound_freedom,
+                            handler_stop.clone(),
+                            tier2_plan.clone(),
+                        ) {
+                            if let Some(stop) = &handler_stop {
+                                handler_stops.push((Arc::clone(stop), address.clone()));
+                            }
+                            inbounds += 1;
+                        }
+                    }
+                    "juicity" => {
+                        if crate::juicity::serve_inbound(
+                            address,
+                            inbound,
+                            label,
+                            freedom,
                             handler_stop.clone(),
                             tier2_plan.clone(),
                         ) {
@@ -1962,10 +1980,18 @@ fn serve_inbounds_counted(
                     portal_inbound(protocol),
                     matches!(
                         canonical_protocol(protocol),
-                        "vless" | "naive" | "hysteria" | "tuic" | "shadowquic" | "anytls" | "snell"
+                        "vless"
+                            | "naive"
+                            | "hysteria"
+                            | "tuic"
+                            | "shadowquic"
+                            | "juicity"
+                            | "anytls"
+                            | "snell"
                     ),
                     block_ok_inbound(protocol),
                     inbound_default_outbound(inbound),
+                    route_dial_inbound(protocol),
                 );
             }
             let handler_users = vmess_users;
@@ -2079,9 +2105,8 @@ fn inbound_sockets(inbound: &Json, protocol: &str) -> (bool, bool) {
         "socks" | "http" | "mixed" | "anytls" | "shadowtls" | "snell" | "hc" | "blackhole"
         | "redirect" | "sstp" => (true, false),
         "naive" => crate::naive::inbound_sockets(inbound),
-        "hysteria" | "tuic" | "shadowquic" | "wireguard" | "soar" | "dnstt" | "slipstream" => {
-            (false, true)
-        }
+        "hysteria" | "tuic" | "shadowquic" | "juicity" | "wireguard" | "soar" | "dnstt"
+        | "slipstream" => (false, true),
         "masque" => {
             let security = inbound
                 .get("streamSettings")
@@ -2315,6 +2340,7 @@ const SERVED_INBOUNDS: [&str; 28] = [
     "hysteria",
     "tuic",
     "shadowquic",
+    "juicity",
     "anytls",
     "shadowtls",
     "snell",
@@ -3009,8 +3035,9 @@ impl Drop for OutboundTag {
 
 /// xray's `sendThrough`: the source a flow leaves from, one address or a fresh host in a CIDR.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SendThrough {
+pub(crate) enum SendThrough {
     Address(IpAddr),
+    Scoped { ip: IpAddr, scope: u32 },
     Cidr { base: IpAddr, prefix: u8 },
 }
 
@@ -3018,7 +3045,7 @@ impl SendThrough {
     /// The source one dial binds; a CIDR rolls a host in its subnet as `ParseRandomIP` does.
     fn address(self) -> Result<IpAddr, std::io::Error> {
         let (base, prefix) = match self {
-            Self::Address(address) => return Ok(address),
+            Self::Address(address) | Self::Scoped { ip: address, .. } => return Ok(address),
             Self::Cidr { base, prefix } => (base, prefix),
         };
         let bits = if base.is_ipv4() { 32 } else { 128 };
@@ -3054,6 +3081,37 @@ impl SendThrough {
             }
         })
     }
+
+    fn socket_addr(self) -> Result<SocketAddr, std::io::Error> {
+        let ip = self.address()?;
+        if let Self::Scoped { scope, .. } = self
+            && let IpAddr::V6(ip) = ip
+        {
+            return Ok(SocketAddr::V6(std::net::SocketAddrV6::new(ip, 0, 0, scope)));
+        }
+        Ok(SocketAddr::new(ip, 0))
+    }
+}
+
+/// A literal source address, with an IPv6 `%zone` resolved to the scope index a bind takes.
+pub(crate) fn parse_source_address(text: &str) -> Result<SendThrough, String> {
+    let text = text.trim();
+    let (raw, zone) = match text.rsplit_once('%') {
+        Some((raw, zone)) => (raw, Some(zone)),
+        None => (text, None),
+    };
+    let ip = raw
+        .parse::<IpAddr>()
+        .map_err(|_| format!("`{text}` is not an IP address"))?;
+    let Some(zone) = zone else {
+        return Ok(SendThrough::Address(ip));
+    };
+    if !ip.is_ipv6() {
+        return Err(format!("`{text}` has a zone on a non-IPv6 address"));
+    }
+    let scope = crate::sockopt::scope_index(zone)
+        .map_err(|error| format!("`{text}` has an unusable IPv6 zone: {error}"))?;
+    Ok(SendThrough::Scoped { ip, scope })
 }
 
 #[cfg(test)]
@@ -3087,6 +3145,10 @@ thread_local! {
 
 fn resolve_source(send: Option<SendThrough>) -> Result<Option<IpAddr>, std::io::Error> {
     send.map(SendThrough::address).transpose()
+}
+
+fn resolve_source_addr(send: Option<SendThrough>) -> Result<Option<SocketAddr>, std::io::Error> {
+    send.map(SendThrough::socket_addr).transpose()
 }
 
 thread_local! {
@@ -3141,18 +3203,18 @@ pub(crate) fn flow_sockopts() -> Option<Arc<crate::sockopt::SocketOptions>> {
 }
 
 /// The source the flow on this thread leaves from, for a carrier that binds its own datagram socket.
-pub(crate) fn flow_source() -> std::io::Result<Option<IpAddr>> {
-    resolve_source(SEND_THROUGH.with(std::cell::Cell::get))
+pub(crate) fn flow_source() -> std::io::Result<Option<SocketAddr>> {
+    resolve_source_addr(SEND_THROUGH.with(std::cell::Cell::get))
 }
 
 /// The resolved source and socket options a socket-rebinding carrier (hop, rotation) must re-apply on every fresh bind, captured while the dial thread-locals are armed.
 pub(crate) fn flow_bind_settings() -> (
-    Option<IpAddr>,
+    Option<SocketAddr>,
     Option<std::sync::Arc<crate::sockopt::SocketOptions>>,
 ) {
     let dial = FlowDial::capture();
     (
-        resolve_source(dial.source).ok().flatten(),
+        resolve_source_addr(dial.source).ok().flatten(),
         dial.sockopts.clone(),
     )
 }
@@ -3224,11 +3286,27 @@ impl FlowDial {
         }
     }
 
+    /// A native carrier's dial policy: one source address and a wire mark, without xray's tags.
+    pub(crate) fn native(source: Option<SendThrough>, mark: Option<i32>) -> Self {
+        Self {
+            source,
+            sockopts: mark
+                .map(|mark| Arc::new(crate::sockopt::SocketOptions::default().with_mark(mark))),
+            strategy: None,
+        }
+    }
+
     pub(crate) fn run<T>(&self, f: impl FnOnce() -> T) -> T {
         let _source = SendThroughGuard::enter(self.source);
         let _sockopts = DialSockoptsGuard::enter(self.sockopts.clone());
         let _strategy = TargetStrategyGuard::enter(self.strategy);
         f()
+    }
+
+    pub(crate) fn dialer_proxy(&self) -> Option<&str> {
+        self.sockopts
+            .as_deref()
+            .and_then(crate::sockopt::SocketOptions::dialer_proxy)
     }
 }
 
@@ -3264,9 +3342,7 @@ fn parse_send_through(outbound: &Json) -> Result<Option<SendThrough>, String> {
         );
         return Ok(None);
     }
-    text.parse::<IpAddr>()
-        .map(|address| Some(SendThrough::Address(address)))
-        .map_err(|_| refuse())
+    parse_source_address(text).map(Some).map_err(|_| refuse())
 }
 
 /// Whether any outbound names a dial setting, so a config with no `routing` block still builds the
@@ -3351,7 +3427,7 @@ fn routing_for(root: &Json) -> Result<Option<crate::router::Routing>, String> {
 /// took; the plain dial stays the same.
 fn dial_from(
     target: &SocketAddr,
-    source: Option<IpAddr>,
+    source: Option<SocketAddr>,
     sockopts: Option<&crate::sockopt::SocketOptions>,
     fast: bool,
     timeout: std::time::Duration,
@@ -3361,7 +3437,7 @@ fn dial_from(
 
 pub(crate) fn dial_from_stopping(
     target: &SocketAddr,
-    source: Option<IpAddr>,
+    source: Option<SocketAddr>,
     sockopts: Option<&crate::sockopt::SocketOptions>,
     fast: bool,
     timeout: std::time::Duration,
@@ -3395,7 +3471,7 @@ pub(crate) fn dial_from_stopping(
         }
         crate::sockopt::apply_underlay(sockopts, &socket, *target, true)?;
         if let Some(source) = source {
-            socket.bind(&SockAddr::from(SocketAddr::new(source, 0)))?;
+            socket.bind(&SockAddr::from(source))?;
         }
         let armed = fast && crate::fastopen::arm(&socket).is_ok();
         crate::conn::connect_bounded_stopping(&socket, &SockAddr::from(*target), budget, stop)?;
@@ -3416,6 +3492,28 @@ pub(crate) fn dial_from_stopping(
         }
         result => result,
     }
+}
+
+/// Carry a client protector to the hops a dialer names, unless a hop sets its own.
+fn inherit_protect_path(
+    sockopts: Option<Arc<crate::sockopt::SocketOptions>>,
+    parent: &crate::sockopt::SocketOptions,
+) -> Option<Arc<crate::sockopt::SocketOptions>> {
+    let Some(path) = parent.protect_path() else {
+        return sockopts;
+    };
+    if sockopts
+        .as_deref()
+        .is_some_and(|options| options.protect_path().is_some())
+    {
+        return sockopts;
+    }
+    let options = sockopts
+        .as_deref()
+        .cloned()
+        .unwrap_or_default()
+        .with_fallback_protect_path(Some(path));
+    Some(Arc::new(options))
 }
 
 /// Hand the target to the outbound a `dialerProxy` names over a loopback pipe, then return the
@@ -3510,6 +3608,7 @@ fn dial_through_pipe(
             shared.strategies.get(tag).copied(),
         )
     };
+    let sockopts = inherit_protect_path(sockopts, options);
     if codec
         && let Some(Outbound::ShadowTls(shadowtls)) = shared.outbound_ref(tag)
         && crate::shadowtls::ShadowTlsOut::can_stream()
@@ -3599,6 +3698,7 @@ fn udp_lane_supported(out: &Outbound) -> bool {
         | Outbound::Hysteria(_)
         | Outbound::Tuic(_)
         | Outbound::ShadowQuic(_)
+        | Outbound::Juicity(_)
         | Outbound::Foxy(_)
         | Outbound::WireGuard(_)
         | Outbound::OpenVpn(_)
@@ -3656,7 +3756,7 @@ pub(crate) fn dial_udp_through_proxy(
     options: &crate::sockopt::SocketOptions,
 ) -> Option<(UdpSocket, Arc<AtomicBool>)> {
     let shared = options.route()?;
-    dial_udp_through_shared(shared.as_ref(), target, tag)
+    dial_udp_through_shared(shared.as_ref(), target, tag, Some(options))
 }
 
 /// Hand datagrams to a named outbound from an inbound's route plan, without a per-flow socket
@@ -3666,7 +3766,7 @@ pub(crate) fn dial_udp_via_plan(
     target: SocketAddr,
     tag: &str,
 ) -> Option<(UdpSocket, Arc<AtomicBool>)> {
-    dial_udp_through_shared(plan.shared.as_ref(), target, tag)
+    dial_udp_through_shared(plan.shared.as_ref(), target, tag, None)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -3674,6 +3774,7 @@ fn dial_udp_through_shared(
     shared: &RouteShared,
     target: SocketAddr,
     tag: &str,
+    parent: Option<&crate::sockopt::SocketOptions>,
 ) -> Option<(UdpSocket, Arc<AtomicBool>)> {
     if OUTBOUND_TAG.with(|cell| cell.borrow().as_deref() == Some(tag)) {
         return None;
@@ -3694,6 +3795,10 @@ fn dial_udp_through_shared(
         return None;
     }
     let (source, sockopts, strategy) = shared.tag_dial_settings(&leaf);
+    let sockopts = match parent {
+        Some(options) => inherit_protect_path(sockopts, options),
+        None => sockopts,
+    };
     let relay = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).ok()?;
     let relay_addr = relay.local_addr().ok()?;
     relay.set_read_timeout(Some(budgets::udp_idle())).ok()?;
@@ -3849,7 +3954,7 @@ fn dial_kind_until(
         no_delay(&stream);
         return Ok((outbound_metered(stream), Fast::Off));
     }
-    let source = resolve_source(SEND_THROUGH.with(std::cell::Cell::get))
+    let source = resolve_source_addr(SEND_THROUGH.with(std::cell::Cell::get))
         .map_err(|_| Failure::new(Stage::SocketConnected, Kind::Local))?;
     if let Some(candidates) = race
         && let Some(happy) = sockopts
@@ -4824,6 +4929,7 @@ pub(crate) enum Outbound {
     Shadowsocks(ShadowsocksOut),
     Hysteria(Box<HysteriaOut>),
     Tuic(Arc<crate::tuic::TuicOut>),
+    Juicity(Arc<crate::juicity::JuicityOut>),
     AnyTls(Arc<crate::anytls::AnyTlsOut>),
     ShadowTls(Arc<crate::shadowtls::ShadowTlsOut>),
     ShadowQuic(Arc<crate::shadowquic::ShadowOut>),
@@ -4896,6 +5002,7 @@ impl Outbound {
             Self::Shadowsocks(ss) => resolve_outbound(&ss.address, ss.port),
             Self::Hysteria(hy) => resolve_outbound(&hy.address, hy.port),
             Self::Tuic(tuic) => tuic.edge(),
+            Self::Juicity(juicity) => juicity.edge(),
             Self::AnyTls(anytls) => anytls.edge(),
             Self::ShadowTls(shadowtls) => shadowtls.edge(),
             Self::ShadowQuic(shadowquic) => shadowquic.edge(),
@@ -5199,6 +5306,7 @@ fn unpin_dynamic(id: u64, pins: &[std::net::IpAddr]) {
 
 /// One direct-dial server inbound remembered for a later rule proof.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 struct ServerInbound {
     tag: Option<String>,
     networks: Vec<crate::router::Network>,
@@ -5206,6 +5314,7 @@ struct ServerInbound {
     redirects: bool,
     block_ok: bool,
     default_outbound: Option<String>,
+    route_dial: bool,
 }
 
 /// Routing once its assets are read: the rules, every outbound a rule names, and the first
@@ -5482,7 +5591,7 @@ impl RouteShared {
 
     /// Remember a direct-dial server inbound the management API added, so a later rule that can
     /// reach it is proved against the lane it really serves.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
     fn record_server_inbound(
         &self,
         tag: Option<String>,
@@ -5491,6 +5600,7 @@ impl RouteShared {
         redirects: bool,
         block_ok: bool,
         default_outbound: Option<String>,
+        route_dial: bool,
     ) {
         let mut inbounds = self
             .server_inbounds
@@ -5503,6 +5613,7 @@ impl RouteShared {
                 && inbound.redirects == redirects
                 && inbound.block_ok == block_ok
                 && inbound.default_outbound == default_outbound
+                && inbound.route_dial == route_dial
         }) {
             inbounds.push(ServerInbound {
                 tag,
@@ -5511,6 +5622,7 @@ impl RouteShared {
                 redirects,
                 block_ok,
                 default_outbound,
+                route_dial,
             });
         }
     }
@@ -5598,6 +5710,7 @@ impl RouteShared {
                     inbound.portal,
                     inbound.redirects,
                     inbound.block_ok,
+                    inbound.route_dial,
                 ))?;
             }
         }
@@ -5848,6 +5961,7 @@ impl Runtime {
                     inbound.portal,
                     inbound.redirects,
                     inbound.block_ok,
+                    inbound.route_dial,
                 )
             })
             .collect();
@@ -5891,6 +6005,7 @@ impl Runtime {
                     inbound.portal,
                     inbound.redirects,
                     inbound.block_ok,
+                    inbound.route_dial,
                 )
             })
             .collect();
@@ -5974,6 +6089,7 @@ impl Runtime {
                 inbound.portal,
                 inbound.redirects,
                 inbound.block_ok,
+                inbound.route_dial,
             )) {
                 balancer.force(&previous);
                 return Err(reason);
@@ -6146,12 +6262,12 @@ impl RoutePlan {
             && self.shared.live_outbound(tag)
             && self.shared.member(tag).is_some()
         {
-            return handler_direct(&self.shared, tag, redirects);
+            return handler_direct_route(&self.shared, tag, redirects, false);
         }
         if let Some(tag) = self.shared.default_tag.as_deref() {
             return self.shared.live_outbound(tag)
                 && self.shared.member(tag).is_some()
-                && handler_direct(&self.shared, tag, redirects);
+                && handler_direct_route(&self.shared, tag, redirects, false);
         }
         let redirect = direct_redirect(&self.shared.default);
         matches!(&self.shared.default, Outbound::Freedom(lane) if lane_plain_except_redirect(lane))
@@ -6160,6 +6276,7 @@ impl RoutePlan {
                 self.shared.default_source,
                 self.shared.default_sockopts.as_ref(),
                 self.shared.default_strategy,
+                false,
             )
     }
 
@@ -6387,6 +6504,32 @@ impl RoutePlan {
             &*self.pick(asked, network, None, None),
             Outbound::Freedom(_)
         )
+    }
+
+    /// The dial settings of the freedom lane a flow picks, or `None` when the rules block it or pick another outbound.
+    pub(crate) fn freedom_dial(
+        &self,
+        asked: &Destination,
+        network: crate::router::Network,
+    ) -> Option<FlowDial> {
+        let (lane, tag) =
+            self.lane_with_protocol_untracked(asked, network, None, FlowFacts::default());
+        if !matches!(&*lane, Outbound::Freedom(_)) {
+            return None;
+        }
+        let (source, sockopts, strategy) = match tag.as_deref() {
+            Some(tag) => self.shared.tag_dial_settings(tag),
+            None => (
+                self.shared.default_source,
+                self.shared.default_sockopts.clone(),
+                self.shared.default_strategy,
+            ),
+        };
+        Some(FlowDial {
+            source,
+            sockopts,
+            strategy,
+        })
     }
 
     fn pick_with_protocol(
@@ -7139,6 +7282,7 @@ fn chain_hop_can_dial_through(out: &Outbound) -> bool {
         | Outbound::Hysteria(_)
         | Outbound::Tuic(_)
         | Outbound::ShadowQuic(_)
+        | Outbound::Juicity(_)
         | Outbound::Naive(_)
         | Outbound::Foxy(_)
         | Outbound::Veepn(_)
@@ -7288,10 +7432,18 @@ fn route_shared_with_api(
                 portal: portal_inbound(protocol),
                 redirects: matches!(
                     canonical_protocol(protocol),
-                    "vless" | "naive" | "hysteria" | "tuic" | "shadowquic" | "anytls" | "snell"
+                    "vless"
+                        | "naive"
+                        | "hysteria"
+                        | "tuic"
+                        | "shadowquic"
+                        | "juicity"
+                        | "anytls"
+                        | "snell"
                 ),
                 block_ok: block_ok_inbound(protocol),
                 default_outbound: inbound_default_outbound(inbound),
+                route_dial: route_dial_inbound(protocol),
             })
         })
         .collect();
@@ -7721,8 +7873,8 @@ fn server_networks(inbound: &Json) -> Option<Vec<crate::router::Network>> {
             }
             (!networks.is_empty()).then_some(networks)
         }
-        "vless" | "trojan" | "vmess" | "hysteria" | "tuic" | "shadowquic" | "naive" | "anytls"
-        | "snell" => Some(vec![
+        "vless" | "trojan" | "vmess" | "hysteria" | "tuic" | "shadowquic" | "juicity" | "naive"
+        | "anytls" | "snell" => Some(vec![
             crate::router::Network::Tcp,
             crate::router::Network::Udp,
         ]),
@@ -7748,9 +7900,9 @@ fn inbound_server_freedom(
     }
     let redirects = matches!(
         canonical_protocol(protocol),
-        "vless" | "naive" | "hysteria" | "tuic" | "shadowquic" | "anytls" | "snell"
+        "vless" | "naive" | "hysteria" | "tuic" | "shadowquic" | "juicity" | "anytls" | "snell"
     );
-    handler_direct(shared, &tag, redirects)
+    handler_direct_route(shared, &tag, redirects, route_dial_inbound(protocol))
 }
 
 /// A server inbound dials direct, so every rule that can reach it must name a freedom outbound and
@@ -7764,7 +7916,7 @@ fn prove_server_route(shared: &RouteShared, inbound: &Json, label: &str) {
     let portal = portal_inbound(protocol);
     let redirects = matches!(
         canonical_protocol(protocol),
-        "vless" | "naive" | "hysteria" | "tuic" | "shadowquic" | "anytls" | "snell"
+        "vless" | "naive" | "hysteria" | "tuic" | "shadowquic" | "juicity" | "anytls" | "snell"
     );
     let routing = shared
         .routing
@@ -7778,6 +7930,7 @@ fn prove_server_route(shared: &RouteShared, inbound: &Json, label: &str) {
         portal,
         redirects,
         block_ok_inbound(protocol),
+        route_dial_inbound(protocol),
     )) {
         exit(&format!("bad config {label}: {error}"));
     }
@@ -7785,9 +7938,19 @@ fn prove_server_route(shared: &RouteShared, inbound: &Json, label: &str) {
 
 /// A direct-only handler cannot observe a group member removed after its proof, so a group is
 /// never a direct target for one; ordinary Freedom classification still uses `direct_tag`.
+#[cfg(test)]
 fn handler_direct(shared: &RouteShared, tag: &str, redirects: bool) -> bool {
+    handler_direct_route(shared, tag, redirects, false)
+}
+
+fn handler_direct_route(
+    shared: &RouteShared,
+    tag: &str,
+    redirects: bool,
+    route_dial: bool,
+) -> bool {
     !matches!(shared.member(tag), Some(Outbound::Group(_)))
-        && direct_tag_with(shared, tag, None, redirects)
+        && direct_tag_with_policy(shared, tag, None, redirects, route_dial)
 }
 
 fn handler_direct_with(
@@ -7795,12 +7958,13 @@ fn handler_direct_with(
     tag: &str,
     candidate: Option<(&str, &Outbound)>,
     redirects: bool,
+    route_dial: bool,
 ) -> bool {
     let group = match candidate {
         Some((name, out)) if name == tag => matches!(out, Outbound::Group(_)),
         _ => matches!(shared.member(tag), Some(Outbound::Group(_))),
     };
-    !group && direct_tag_with(shared, tag, candidate, redirects)
+    !group && direct_tag_with_policy(shared, tag, candidate, redirects, route_dial)
 }
 
 fn handler_block(shared: &RouteShared, tag: &str) -> bool {
@@ -7830,6 +7994,7 @@ fn handler_block_with(
 }
 
 /// A server inbound's fixed direct dial, as the rules that reach it must see it.
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 fn server_proof<'a>(
     shared: &'a RouteShared,
     inbound: Option<&'a str>,
@@ -7838,6 +8003,7 @@ fn server_proof<'a>(
     portal: bool,
     redirects: bool,
     block_ok: bool,
+    route_dial: bool,
 ) -> crate::router::ServerProof<'a> {
     let preferred =
         preferred_outbound.filter(|tag| shared.live_outbound(tag) && shared.member(tag).is_some());
@@ -7850,7 +8016,7 @@ fn server_proof<'a>(
     };
     let fallback = fallback_out.as_ref().expect("the fallback outbound");
     let default_direct = if let Some(tag) = fallback_tag.as_deref() {
-        handler_direct(shared, tag, redirects)
+        handler_direct_route(shared, tag, redirects, route_dial)
             || (portal && matches!(fallback, Outbound::Block(_)) && !shared.has_freedom())
     } else {
         let redirect = direct_redirect(fallback);
@@ -7860,6 +8026,7 @@ fn server_proof<'a>(
                 shared.default_source,
                 shared.default_sockopts.as_ref(),
                 shared.default_strategy,
+                route_dial,
             ))
             || (portal && matches!(fallback, Outbound::Block(_)) && !shared.has_freedom())
     };
@@ -7868,7 +8035,7 @@ fn server_proof<'a>(
         inbound,
         default_direct,
         networks,
-        direct: Box::new(move |named| handler_direct(shared, named, redirects)),
+        direct: Box::new(move |named| handler_direct_route(shared, named, redirects, route_dial)),
         direct_policy: Box::new(move |named| {
             !portal || !blocks || fallback_tag.as_deref() == Some(named)
         }),
@@ -7933,7 +8100,7 @@ fn redirect_proves(
 
 /// One server inbound's proof against a candidate outbound that is not published yet, so an
 /// `AddOutbound` cannot replace a proven direct lane with a blocked one.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 fn server_proof_for_candidate<'a>(
     shared: &'a RouteShared,
     inbound: Option<&'a str>,
@@ -7944,9 +8111,11 @@ fn server_proof_for_candidate<'a>(
     portal: bool,
     redirects: bool,
     block_ok: bool,
+    route_dial: bool,
 ) -> crate::router::ServerProof<'a> {
-    let direct =
-        move |named: &str| handler_direct_with(shared, named, Some((tag, candidate)), redirects);
+    let direct = move |named: &str| {
+        handler_direct_with(shared, named, Some((tag, candidate)), redirects, route_dial)
+    };
     let has_freedom = shared.has_freedom() || matches!(candidate, Outbound::Freedom(_));
     let preferred = preferred_outbound.filter(|name| {
         *name == tag || (shared.live_outbound(name) && shared.member(name).is_some())
@@ -7971,6 +8140,7 @@ fn server_proof_for_candidate<'a>(
                 shared.default_source,
                 shared.default_sockopts.as_ref(),
                 shared.default_strategy,
+                route_dial,
             ))
             || (portal && matches!(&shared.default, Outbound::Block(_)) && !has_freedom)
     };
@@ -8038,6 +8208,7 @@ fn direct_member(
     candidate: Option<(&str, &Outbound)>,
     check: &mut DirectCheck,
     redirects: bool,
+    route_dial: bool,
 ) -> bool {
     if let Some(done) = check.done.get(tag) {
         return *done;
@@ -8047,11 +8218,11 @@ fn direct_member(
     }
     let direct = match candidate {
         Some((name, out)) if name == tag => {
-            direct_out(shared, tag, out, candidate, check, redirects)
+            direct_out(shared, tag, out, candidate, check, redirects, route_dial)
         }
-        _ => shared
-            .member(tag)
-            .is_some_and(|out| direct_out(shared, tag, &out, candidate, check, redirects)),
+        _ => shared.member(tag).is_some_and(|out| {
+            direct_out(shared, tag, &out, candidate, check, redirects, route_dial)
+        }),
     };
     check.active.remove(tag);
     check.done.insert(tag.to_owned(), direct);
@@ -8071,8 +8242,14 @@ fn dial_settings_plain(
     source: Option<SendThrough>,
     sockopts: Option<&std::sync::Arc<crate::sockopt::SocketOptions>>,
     strategy: Option<FreedomDomain>,
+    route_dial: bool,
 ) -> bool {
-    source.is_none() && sockopts.is_none() && matches!(strategy, None | Some(FreedomDomain::AsIs))
+    source.is_none()
+        && matches!(strategy, None | Some(FreedomDomain::AsIs))
+        && match sockopts {
+            None => true,
+            Some(options) => route_dial && options.only_dialer_proxy(),
+        }
 }
 
 fn direct_out(
@@ -8082,6 +8259,7 @@ fn direct_out(
     candidate: Option<(&str, &Outbound)>,
     check: &mut DirectCheck,
     redirects: bool,
+    route_dial: bool,
 ) -> bool {
     match out {
         Outbound::Freedom(lane) => {
@@ -8093,12 +8271,12 @@ fn direct_out(
                     direct_redirect(&shared.default),
                     redirects,
                 )
-                && dial_settings_plain(source, sockopts.as_ref(), strategy)
+                && dial_settings_plain(source, sockopts.as_ref(), strategy, route_dial)
         }
         Outbound::Group(group) => group
             .members()
             .iter()
-            .all(|member| direct_member(shared, member, candidate, check, redirects)),
+            .all(|member| direct_member(shared, member, candidate, check, redirects, route_dial)),
         _ => false,
     }
 }
@@ -8110,11 +8288,22 @@ fn direct_tag(shared: &RouteShared, tag: &str) -> bool {
     direct_tag_with(shared, tag, None, true)
 }
 
+#[cfg(test)]
 fn direct_tag_with(
     shared: &RouteShared,
     tag: &str,
     candidate: Option<(&str, &Outbound)>,
     redirects: bool,
+) -> bool {
+    direct_tag_with_policy(shared, tag, candidate, redirects, false)
+}
+
+fn direct_tag_with_policy(
+    shared: &RouteShared,
+    tag: &str,
+    candidate: Option<(&str, &Outbound)>,
+    redirects: bool,
+    route_dial: bool,
 ) -> bool {
     let is_candidate = candidate.is_some_and(|(name, _)| name == tag);
     let default_redirect = direct_redirect(&shared.default);
@@ -8145,7 +8334,7 @@ fn direct_tag_with(
                     if lane_plain_except_redirect(lane)
                         && redirect_proves(lane.redirect.as_ref(), default_redirect, redirects)
             )
-            && dial_settings_plain(source, sockopts.as_ref(), strategy)
+            && dial_settings_plain(source, sockopts.as_ref(), strategy, route_dial)
     };
     default_freedom
         || direct_member(
@@ -8154,6 +8343,7 @@ fn direct_tag_with(
             candidate,
             &mut DirectCheck::default(),
             redirects,
+            route_dial,
         )
 }
 
@@ -8162,11 +8352,16 @@ fn portal_inbound(protocol: &str) -> bool {
     matches!(canonical_protocol(protocol), "vless" | "vmess")
 }
 
+/// Protocols whose per-flow handler honors the picked lane's dial settings, so a `dialerProxy` freedom lane is not a direct dial.
+fn route_dial_inbound(protocol: &str) -> bool {
+    canonical_protocol(protocol) == "juicity"
+}
+
 /// Protocols whose per-flow handler consults the route plan, so a reachable block lane is a refusal, not a wrong dial.
 fn block_ok_inbound(protocol: &str) -> bool {
     matches!(
         canonical_protocol(protocol),
-        "naive" | "tuic" | "shadowquic" | "anytls" | "hysteria"
+        "naive" | "tuic" | "shadowquic" | "juicity" | "anytls" | "hysteria"
     )
 }
 
@@ -19791,9 +19986,10 @@ impl HalfShut for crate::quic::QuicStream {
 /// the two lanes share this crate's relay and its FIN on the stream's own end.
 pub(crate) fn relay_quic_stream(
     client: &Connection,
-    stream: crate::quic::QuicStream,
+    mut stream: crate::quic::QuicStream,
     finish: Option<Box<dyn FnOnce() + Send>>,
 ) {
+    stream.detach_waiter();
     let Some(upstream) = client.try_clone().ok() else {
         stream.close();
         drop(stream);
@@ -20522,9 +20718,24 @@ thread_local! {
     static WAIT_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    /// Whether the socket wait above is woken only by the connection driver draining it.
+    static WAIT_DRAINED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub(crate) fn note_wait_fd(fd: WaitFd) {
     if relay_step_owns_poll() {
         WAIT_WRITE.with(|slot| slot.set(false));
+        WAIT_DRAINED.with(|slot| slot.set(false));
+        WAIT_FD.with(|slot| slot.set(Some(fd)));
+    }
+}
+
+/// A QUIC stream lane is fed only after its driver drains the socket, so its wait is named by `note_drained` rather than by socket readability.
+pub(crate) fn note_drained_wait(fd: WaitFd) {
+    if relay_step_owns_poll() {
+        WAIT_WRITE.with(|slot| slot.set(false));
+        WAIT_DRAINED.with(|slot| slot.set(true));
         WAIT_FD.with(|slot| slot.set(Some(fd)));
     }
 }
@@ -20534,6 +20745,7 @@ pub(crate) fn note_wait_fd_write(fd: WaitFd) {
     if relay_step_owns_poll() {
         WAIT_FD.with(|slot| slot.set(Some(fd)));
         WAIT_WRITE.with(|slot| slot.set(true));
+        WAIT_DRAINED.with(|slot| slot.set(false));
     }
 }
 
@@ -20545,6 +20757,10 @@ pub(crate) fn take_wait_write() -> bool {
     WAIT_WRITE.with(std::cell::Cell::take)
 }
 
+pub(crate) fn take_wait_drained() -> bool {
+    WAIT_DRAINED.with(std::cell::Cell::take)
+}
+
 /// Whether the step's last wait is for writability, so a refused offer can park the lane instead of
 /// retaking its turn on the clock.
 pub(crate) fn write_wait_pending() -> bool {
@@ -20554,6 +20770,7 @@ pub(crate) fn write_wait_pending() -> bool {
 pub(crate) fn forget_wait_fd() {
     WAIT_FD.with(|slot| slot.set(None));
     WAIT_WRITE.with(|slot| slot.set(false));
+    WAIT_DRAINED.with(|slot| slot.set(false));
 }
 
 thread_local! {
@@ -22990,7 +23207,7 @@ fn kcp_dial_session(
         return ferrox_core::kcp::dial(server, config.clone(), conv).ok();
     }
     let bind = match source {
-        Some(ip) if ip.is_ipv4() == server.is_ipv4() => SocketAddr::new(ip, 0),
+        Some(source) if source.is_ipv4() == server.is_ipv4() => source,
         Some(_) => return None,
         None if server.is_ipv6() => "[::]:0".parse().ok()?,
         None => "0.0.0.0:0".parse().ok()?,
@@ -39334,6 +39551,7 @@ fn dial_socks_outbound(
         }
         Outbound::Tuic(tuic) => tuic.dial(client, target),
         Outbound::ShadowQuic(shadowquic) => shadowquic.dial(client, target),
+        Outbound::Juicity(juicity) => juicity.dial(client, target),
         Outbound::AnyTls(anytls) => anytls.dial(client, target),
         Outbound::ShadowTls(shadowtls) => shadowtls.dial(client, target),
         Outbound::Snell(snell) => snell.dial(client, target),
@@ -41485,6 +41703,7 @@ fn serve_udp_lane_with(
         Outbound::ShadowQuic(shadowquic) => {
             shadowquic.serve_udp(relay, associate, peer, stop);
         }
+        Outbound::Juicity(juicity) => juicity.serve_udp(relay, associate, peer, stop),
         Outbound::Snell(snell) => snell.serve_udp(relay, associate, peer, stop),
         Outbound::Foxy(foxy) => match foxy.carrier {
             // One tunnel for all destinations: later ones ride the first one opened.
@@ -42358,8 +42577,8 @@ pub(crate) fn flow_udp_socket(want_v6: bool) -> Option<UdpSocket> {
     {
         return None;
     }
-    let source = resolve_source(dial.source).ok()?;
-    if source.is_some_and(|ip| ip.is_ipv6() != want_v6) {
+    let source = resolve_source_addr(dial.source).ok()?;
+    if source.is_some_and(|source| source.is_ipv6() != want_v6) {
         return None;
     }
     let domain = if want_v6 { Domain::IPV6 } else { Domain::IPV4 };
@@ -42379,7 +42598,7 @@ pub(crate) fn flow_udp_socket(want_v6: bool) -> Option<UdpSocket> {
         options.apply_to_datagram(&socket, probe).ok()?;
     }
     let bind = match source {
-        Some(ip) => SocketAddr::new(ip, 0),
+        Some(source) => source,
         None => SocketAddr::new(
             if want_v6 {
                 IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
@@ -42457,7 +42676,7 @@ fn datagram_uplink(
         return dial_udp_through_proxy(dest, tag, options)
             .map(|(socket, stop)| (socket, Some(stop)));
     }
-    let source = resolve_source(send_through).ok()?;
+    let source = resolve_source_addr(send_through).ok()?;
     let domain = if dest.is_ipv4() {
         Domain::IPV4
     } else {
@@ -42470,17 +42689,14 @@ fn datagram_uplink(
         sockopts.apply_to_datagram(&socket, dest).ok()?;
     }
     crate::sockopt::apply_underlay(sockopts, &socket, dest, false).ok()?;
-    let bind = source.map_or_else(
-        || {
-            let any = if dest.is_ipv4() {
-                IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
-            } else {
-                IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
-            };
-            SocketAddr::new(any, 0)
-        },
-        |source| SocketAddr::new(source, 0),
-    );
+    let bind = source.unwrap_or_else(|| {
+        let any = if dest.is_ipv4() {
+            IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+        } else {
+            IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+        };
+        SocketAddr::new(any, 0)
+    });
     socket.bind(&SockAddr::from(bind)).ok()?;
     socket.set_read_timeout(Some(budgets::udp_idle())).ok()?;
     socket.connect(&SockAddr::from(dest)).ok()?;
@@ -46757,6 +46973,7 @@ pub(crate) mod lane_pool {
         fd: WaitFd,
         /// The side of the descriptor the lane waits on: a full carrier wants a write, an empty one a read.
         write: bool,
+        drained_only: bool,
         finish: Option<std::sync::Arc<crate::proxy::RelayFinish>>,
         lane: Mutex<Option<Lane>>,
         pool: std::sync::Weak<Pool>,
@@ -47325,9 +47542,11 @@ pub(crate) mod lane_pool {
             crate::proxy::forget_wait_idle();
             crate::proxy::take_wait_fd();
             crate::proxy::take_wait_write();
+            crate::proxy::take_wait_drained();
             return Err(lane);
         }
         let write = crate::proxy::write_wait_pending();
+        let drained_only = crate::proxy::take_wait_drained();
         let Some(fd) = crate::proxy::take_wait_fd() else {
             crate::proxy::forget_wait_idle();
             crate::proxy::take_wait_write();
@@ -47346,6 +47565,7 @@ pub(crate) mod lane_pool {
             due: std::sync::OnceLock::new(),
             fd,
             write,
+            drained_only,
             finish: crate::proxy::take_wait_finish(),
             lane: Mutex::new(None),
             pool: std::sync::Arc::downgrade(pool),
@@ -47475,6 +47695,7 @@ pub(crate) mod lane_pool {
         #[cfg(windows)]
         wake: WaitFd,
         fds: IdMap<WaitFd, Vec<u64>>,
+        drained: IdMap<WaitFd, Vec<u64>>,
         slots: IdMap<u64, std::sync::Arc<ReadySlot>>,
         due: std::collections::BinaryHeap<std::cmp::Reverse<(std::time::Instant, u64)>>,
         #[cfg(target_os = "linux")]
@@ -47495,6 +47716,7 @@ pub(crate) mod lane_pool {
             let mut reactor = Self {
                 ep,
                 fds: IdMap::default(),
+                drained: IdMap::default(),
                 slots: IdMap::default(),
                 due: std::collections::BinaryHeap::new(),
                 events: Vec::new(),
@@ -47517,6 +47739,7 @@ pub(crate) mod lane_pool {
             let mut reactor = Self {
                 kq,
                 fds: IdMap::default(),
+                drained: IdMap::default(),
                 slots: IdMap::default(),
                 due: std::collections::BinaryHeap::new(),
                 events: Vec::new(),
@@ -47543,6 +47766,7 @@ pub(crate) mod lane_pool {
             Some(Self {
                 wake,
                 fds: IdMap::default(),
+                drained: IdMap::default(),
                 slots: IdMap::default(),
                 due: std::collections::BinaryHeap::new(),
             })
@@ -47773,6 +47997,7 @@ pub(crate) mod lane_pool {
             Some(Self {
                 wake,
                 fds: IdMap::default(),
+                drained: IdMap::default(),
                 slots: IdMap::default(),
                 due: std::collections::BinaryHeap::new(),
                 rows: Vec::new(),
@@ -47861,9 +48086,14 @@ pub(crate) mod lane_pool {
             }
             let fd = slot.fd;
             let id = slot.id;
+            let drained_only = slot.drained_only;
+            self.slots.insert(id, slot);
+            if drained_only {
+                self.drained.entry(fd).or_default().push(id);
+                return None;
+            }
             // A stale id can outlive its closed descriptor, so a reused number is added again.
             self.fds.entry(fd).or_default().push(id);
-            self.slots.insert(id, slot);
             if !self.refresh(fd) {
                 // A descriptor the reactor cannot watch keeps the poll's pace instead of spinning the worker.
                 self.due.push(std::cmp::Reverse((
@@ -47906,7 +48136,21 @@ pub(crate) mod lane_pool {
             let Some(slot) = self.slots.remove(&id) else {
                 return;
             };
-            self.settle_fd(slot.fd);
+            if slot.drained_only {
+                self.remove_drained(slot.fd, id);
+            } else {
+                self.settle_fd(slot.fd);
+            }
+        }
+
+        fn remove_drained(&mut self, fd: WaitFd, id: u64) {
+            let Some(ids) = self.drained.get_mut(&fd) else {
+                return;
+            };
+            ids.retain(|&other| other != id);
+            if ids.is_empty() {
+                self.drained.remove(&fd);
+            }
         }
 
         /// Hands every slot the ready event matches back to the queue, leaving the others parked.
@@ -47946,6 +48190,24 @@ pub(crate) mod lane_pool {
             }
         }
 
+        fn wake_drained(&mut self, fd: WaitFd, lanes: &mut Vec<Lane>) {
+            let Some(ids) = self.drained.remove(&fd) else {
+                return;
+            };
+            for id in ids {
+                let Some(slot) = self.slots.remove(&id) else {
+                    continue;
+                };
+                let Some(lane) = slot.take_lane() else {
+                    continue;
+                };
+                if let Some(flow) = slot.finish.as_ref() {
+                    flow.unwatch_park(&slot);
+                }
+                lanes.push(lane);
+            }
+        }
+
         fn wake_due(&mut self, now: std::time::Instant, ready: &mut Vec<Lane>) {
             while let Some(std::cmp::Reverse((at, id))) = self.due.peek().copied() {
                 if at > now {
@@ -47955,7 +48217,11 @@ pub(crate) mod lane_pool {
                 let Some(slot) = self.slots.remove(&id) else {
                     continue;
                 };
-                self.settle_fd(slot.fd);
+                if slot.drained_only {
+                    self.remove_drained(slot.fd, id);
+                } else {
+                    self.settle_fd(slot.fd);
+                }
                 let Some(lane) = slot.take_lane() else {
                     continue;
                 };
@@ -48054,6 +48320,7 @@ pub(crate) mod lane_pool {
                     },
                     &mut ready,
                 );
+                reactor.wake_drained(fd, &mut ready);
             }
             let now = std::time::Instant::now();
             // Only a slot that has left is stale; a parked one keeps its deadline or the lane waits forever.
@@ -48771,6 +49038,7 @@ pub(crate) mod lane_pool {
                 due: std::sync::OnceLock::new(),
                 fd,
                 write: false,
+                drained_only: false,
                 finish: None,
                 lane: Mutex::new(None),
                 pool: std::sync::Weak::new(),
@@ -48805,6 +49073,7 @@ pub(crate) mod lane_pool {
                 due: std::sync::OnceLock::new(),
                 fd: 0,
                 write: false,
+                drained_only: false,
                 finish: Some(std::sync::Arc::clone(&flow)),
                 lane: Mutex::new(None),
                 pool: std::sync::Weak::new(),
@@ -48840,6 +49109,7 @@ pub(crate) mod lane_pool {
                     due: std::sync::OnceLock::new(),
                     fd,
                     write: false,
+                    drained_only: false,
                     finish: None,
                     lane: Mutex::new(None),
                     pool: std::sync::Arc::downgrade(&pool),
@@ -48921,6 +49191,7 @@ pub(crate) mod lane_pool {
                 due: std::sync::OnceLock::new(),
                 fd,
                 write: false,
+                drained_only: false,
                 finish: None,
                 lane: Mutex::new(None),
                 pool: std::sync::Arc::downgrade(&pool),
@@ -48966,6 +49237,7 @@ pub(crate) mod lane_pool {
                     due: std::sync::OnceLock::new(),
                     fd,
                     write,
+                    drained_only: false,
                     finish: None,
                     lane: Mutex::new(None),
                     pool: std::sync::Arc::downgrade(&pool),
@@ -54161,6 +54433,14 @@ fn outbound_refusal(outbound: &Json, protocol: &str) -> Option<String> {
         | "urltest" | "dnstt" | "slipstream" => None,
         // A lane without an outbound this binary builds: the name is xray's, not a typo to diagnose.
         "hysteria" => hysteria_outbound_refusal(outbound),
+        "juicity" => {
+            let settings = settings?;
+            if lane_server(Some(settings), "servers").is_none() && settings.get("address").is_none()
+            {
+                return Some("no server entry in the juicity settings".to_owned());
+            }
+            None
+        }
         "openvpn" => crate::openvpn::refusal(settings),
         "openconnect" => crate::openconnect::refusal(settings),
         "tailscale" => crate::tailscale::refusal(outbound),
@@ -54310,6 +54590,9 @@ fn find_outbound_with(root: &Json, test: bool) -> Result<Option<Outbound>, Strin
     }
     if let Some(shadowquic) = crate::shadowquic::outbound(root)? {
         return Ok(Some(Outbound::ShadowQuic(Arc::new(shadowquic))));
+    }
+    if let Some(juicity) = crate::juicity::outbound(root)? {
+        return Ok(Some(Outbound::Juicity(Arc::new(juicity))));
     }
     if let Some(anytls) = crate::anytls::outbound(root)? {
         return Ok(Some(Outbound::AnyTls(Arc::new(anytls))));
@@ -58518,6 +58801,22 @@ mod tests {
         assert!(constant_time_eq(b"", b""));
     }
 
+    #[test]
+    fn a_dialer_hop_inherits_a_protector_until_it_names_its_own() {
+        use crate::sockopt::SocketOptions;
+        let path = |path: &str| Some(std::sync::Arc::from(path));
+        let outer = SocketOptions::default().with_protect_path(path("/outer.sock"));
+        let inherited = inherit_protect_path(None, &outer).expect("inherits");
+        assert_eq!(inherited.protect_path().as_deref(), Some("/outer.sock"));
+        let own = SocketOptions::default().with_protect_path(path("/hop.sock"));
+        let kept = inherit_protect_path(Some(std::sync::Arc::new(own)), &outer);
+        assert_eq!(
+            kept.expect("keeps").protect_path().as_deref(),
+            Some("/hop.sock")
+        );
+        assert!(inherit_protect_path(None, &SocketOptions::default()).is_none());
+    }
+
     /// A bridge datagram borrows the configured outbound and its tag; the clone belongs to the
     /// lane spawn, not to every datagram.
     #[test]
@@ -59391,6 +59690,7 @@ mod tests {
             true,
             false,
             None,
+            false,
         );
         let runtime = Runtime::new(None, Some(Arc::clone(&shared)), true, Arc::clone(&portals));
         let rules =
@@ -59619,6 +59919,7 @@ mod tests {
             false,
             true,
             true,
+            false,
         );
         assert!(proof.default_direct);
         assert!(
@@ -94622,12 +94923,30 @@ mod tests {
         )
         .expect("shared");
         let networks = [crate::router::Network::Tcp, crate::router::Network::Udp];
-        let trojan = server_proof(&shared, Some("in"), &networks, None, false, false, false);
+        let trojan = server_proof(
+            &shared,
+            Some("in"),
+            &networks,
+            None,
+            false,
+            false,
+            false,
+            false,
+        );
         assert!(
             !trojan.default_direct,
             "an untagged redirect does not prove a trojan route"
         );
-        let vless = server_proof(&shared, Some("in"), &networks, None, false, true, false);
+        let vless = server_proof(
+            &shared,
+            Some("in"),
+            &networks,
+            None,
+            false,
+            true,
+            false,
+            false,
+        );
         assert!(
             vless.default_direct,
             "the selected startup redirect proves a vless route"
@@ -94642,8 +94961,62 @@ mod tests {
         )
         .expect("shared");
         assert!(
-            server_proof(&plain, Some("in"), &networks, None, false, false, false).default_direct,
+            server_proof(
+                &plain,
+                Some("in"),
+                &networks,
+                None,
+                false,
+                false,
+                false,
+                false,
+            )
+            .default_direct,
             "an untagged plain freedom still proves a trojan route"
+        );
+    }
+
+    #[test]
+    fn a_dialer_proxy_default_freedom_proves_only_where_the_inbound_routes_dial_settings() {
+        let root = crate::json::parse(
+            r#"{"outbounds":[{"tag":"direct","protocol":"freedom","streamSettings":{"sockopt":{"dialerProxy":"hop"}}},{"tag":"hop","protocol":"freedom"}]}"#,
+        )
+        .expect("parses");
+        let shared = route_shared(
+            &root,
+            crate::router::Routing::empty(),
+            &crate::reverse::Portals::default(),
+            None,
+        )
+        .expect("shared");
+        let networks = [crate::router::Network::Tcp, crate::router::Network::Udp];
+        assert!(
+            !server_proof(
+                &shared,
+                Some("in"),
+                &networks,
+                None,
+                false,
+                false,
+                false,
+                false,
+            )
+            .default_direct,
+            "an inbound whose handler dials directly refuses a proxy-only default"
+        );
+        assert!(
+            server_proof(
+                &shared,
+                Some("in"),
+                &networks,
+                None,
+                false,
+                false,
+                false,
+                true,
+            )
+            .default_direct,
+            "a route-dial handler carries the dialerProxy through its per-flow lane"
         );
     }
 
@@ -98111,6 +98484,27 @@ mod tests {
             u32::from(base),
             "the roll stays inside the /15"
         );
+        let zoned = crate::json::parse(r#"{"sendThrough":"fe80::1%1"}"#).expect("parses");
+        assert_eq!(
+            parse_send_through(&zoned).expect("parses"),
+            Some(SendThrough::Scoped {
+                ip: "fe80::1".parse().expect("ip"),
+                scope: 1,
+            })
+        );
+        {
+            let _guard = SendThroughGuard::enter(parse_send_through(&zoned).expect("parses"));
+            let source = flow_source().expect("resolves").expect("a source");
+            assert_eq!(
+                source,
+                SocketAddr::V6(std::net::SocketAddrV6::new(
+                    "fe80::1".parse().expect("ip"),
+                    0,
+                    0,
+                    1,
+                ))
+            );
+        }
         let bad = crate::json::parse(r#"{"sendThrough":"198.18.0.0/33"}"#).expect("parses");
         assert_eq!(
             parse_send_through(&bad),
@@ -102415,11 +102809,52 @@ mod poll_copy {
         )
     }
 
+    /// Darwin wakes a non-blocking writer at its 2 KiB default low-water mark; half the socket buffer lets one wake carry the 64 KiB copy.
+    #[cfg(target_vendor = "apple")]
+    fn raise_send_lowat(connection: &Connection) {
+        use std::os::fd::AsRawFd;
+        let fd = connection.as_raw_fd();
+        let mut buffer: libc::c_int = 0;
+        let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: `buffer` and `length` are writable for `getsockopt`, on the descriptor `connection` owns.
+        let read = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                std::ptr::addr_of_mut!(buffer).cast(),
+                &mut length,
+            )
+        };
+        if read != 0 || buffer <= 0 {
+            return;
+        }
+        let lowat = (buffer / 2)
+            .min(libc::c_int::try_from(super::RELAY_BUFFER).unwrap_or(libc::c_int::MAX));
+        if lowat <= 0 {
+            return;
+        }
+        // SAFETY: `lowat` is a live `c_int` sized as the kernel reads `SO_SNDLOWAT`, on the descriptor `connection` owns.
+        let _ = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_SNDLOWAT,
+                std::ptr::addr_of!(lowat).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+    }
+
     fn arm(connections: [&Connection; 4]) -> bool {
         for connection in connections {
             if connection.set_nonblocking(true).is_err() {
                 return false;
             }
+        }
+        #[cfg(target_vendor = "apple")]
+        for connection in connections {
+            raise_send_lowat(connection);
         }
         true
     }
@@ -102861,6 +103296,45 @@ mod poll_copy {
             done: vec![first_tx, second_tx],
         });
         (first_rx, second_rx)
+    }
+
+    #[cfg(all(test, target_vendor = "apple"))]
+    mod tests {
+        use super::{Connection, raise_send_lowat};
+        use crate::proxy::RELAY_BUFFER;
+        use std::os::fd::AsRawFd;
+
+        fn send_option(connection: &Connection, option: libc::c_int) -> libc::c_int {
+            let mut value: libc::c_int = 0;
+            let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            // SAFETY: `value` and `length` are writable for `getsockopt`, on the descriptor `connection` owns.
+            let got = unsafe {
+                libc::getsockopt(
+                    connection.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    option,
+                    std::ptr::addr_of_mut!(value).cast(),
+                    &mut length,
+                )
+            };
+            assert_eq!(got, 0, "getsockopt {option} refused");
+            value
+        }
+
+        #[test]
+        fn apple_send_lowat_rises_to_half_the_socket_buffer() {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("binds");
+            let _client = std::net::TcpStream::connect(listener.local_addr().expect("address"))
+                .expect("connects");
+            let (server, _) = listener.accept().expect("accepts");
+            let connection = Connection::Tcp(server);
+            let buffer = send_option(&connection, libc::SO_SNDBUF);
+            raise_send_lowat(&connection);
+            assert_eq!(
+                send_option(&connection, libc::SO_SNDLOWAT),
+                (buffer / 2).min(libc::c_int::try_from(RELAY_BUFFER).expect("window"))
+            );
+        }
     }
 }
 

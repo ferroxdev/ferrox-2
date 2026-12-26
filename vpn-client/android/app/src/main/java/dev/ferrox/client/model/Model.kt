@@ -26,6 +26,7 @@ enum class Protocol {
     @SerialName("hysteria") HYSTERIA,
     @SerialName("hysteria2") HYSTERIA2,
     @SerialName("tuic") TUIC,
+    @SerialName("juicity") JUICITY,
     @SerialName("anytls") ANYTLS,
     @SerialName("shadowtls") SHADOWTLS,
     @SerialName("naive") NAIVE,
@@ -50,6 +51,7 @@ enum class Protocol {
             HYSTERIA -> "Hysteria"
             HYSTERIA2 -> "Hysteria2"
             TUIC -> "TUIC"
+            JUICITY -> "Juicity"
             ANYTLS -> "AnyTLS"
             SHADOWTLS -> "ShadowTLS"
             NAIVE -> "Naive"
