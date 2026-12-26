@@ -1000,12 +1000,52 @@ unsafe fn escape_mask(bytes: *const u8) -> u32 {
     _mm256_movemask_epi8(bad) as u32
 }
 
+#[cfg(target_arch = "aarch64")]
+fn escape_mask_neon(bytes: *const u8) -> u32 {
+    use core::arch::aarch64::{
+        vaddv_u8, vandq_u8, vceqq_u8, vcgeq_u8, vcleq_u8, vdupq_n_u8, vget_high_u8, vget_low_u8,
+        vld1q_u8, vorrq_u8,
+    };
+    const BITS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+    // SAFETY: the caller holds sixteen readable octets at `bytes`, and NEON is mandatory on aarch64.
+    unsafe {
+        let data = vld1q_u8(bytes);
+        let bad_range = vorrq_u8(
+            vcleq_u8(data, vdupq_n_u8(b' ')),
+            vcgeq_u8(data, vdupq_n_u8(0x7f)),
+        );
+        let brackets = vorrq_u8(
+            vorrq_u8(
+                vceqq_u8(data, vdupq_n_u8(b'\\')),
+                vceqq_u8(data, vdupq_n_u8(b'[')),
+            ),
+            vceqq_u8(data, vdupq_n_u8(b']')),
+        );
+        let weighted = vandq_u8(vorrq_u8(bad_range, brackets), vld1q_u8(BITS.as_ptr()));
+        u32::from(vaddv_u8(vget_low_u8(weighted)))
+            | (u32::from(vaddv_u8(vget_high_u8(weighted))) << 8)
+    }
+}
+
 /// A field holds one token: a path, tag or account that carries a control byte, whitespace or a
 /// bracket is escaped, not written through, so nothing a peer names can start a second field or record.
 fn push_escaped(out: &mut String, value: &str) {
     let bytes = value.as_bytes();
     let mut start = 0;
     let mut at = 0;
+    #[cfg(target_arch = "aarch64")]
+    if bytes.len() >= 16 {
+        while at + 16 <= bytes.len() {
+            // SAFETY: the load stays inside the sixteen bytes still ahead.
+            let mask = unsafe { escape_mask_neon(bytes.as_ptr().add(at)) };
+            if mask == 0 {
+                at += 16;
+                continue;
+            }
+            at += mask.trailing_zeros() as usize;
+            break;
+        }
+    }
     #[cfg(target_arch = "x86_64")]
     if bytes.len() >= 32 && std::is_x86_feature_detected!("avx2") {
         while at + 32 <= bytes.len() {
