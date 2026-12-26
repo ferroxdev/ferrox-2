@@ -1152,20 +1152,18 @@ impl ControlStream {
             return true;
         }
         for port in &self.outbound_ports {
-            let Some(front) = self
-                .outbound_deferred
-                .get(port)
-                .and_then(|queue| queue.front())
-            else {
+            let Some(queue) = self.outbound_deferred.get(port) else {
                 continue;
             };
-            if self
-                .flow_credits
-                .get(port)
-                .map_or(initial, |credit| credit.available)
-                >= self.flow_charge(front.2, front.3, front.1)
-            {
-                return true;
+            for item in queue {
+                if self
+                    .flow_credits
+                    .get(&item.2)
+                    .map_or(initial, |credit| credit.available)
+                    >= self.flow_charge(item.2, item.3, item.1)
+                {
+                    return true;
+                }
             }
         }
         false
@@ -1285,9 +1283,10 @@ impl ControlStream {
             for port in ports.drain(..) {
                 let mut queue = self.outbound_deferred.remove(&port).unwrap_or_default();
                 while taken < limit {
-                    let Some((packet, weight, packet_port, sequence)) = queue.pop_front() else {
+                    let Some(item) = queue.pop_front() else {
                         break;
                     };
+                    let (packet, weight, packet_port, sequence) = item;
                     let charge = self.flow_charge(packet_port, sequence, weight);
                     let credit = self.flow_credits.entry(packet_port).or_insert(FlowCredit {
                         available: initial,
@@ -1307,8 +1306,25 @@ impl ControlStream {
                         taken += 1;
                         payload = true;
                     } else {
-                        queue.push_front((packet, weight, packet_port, sequence));
+                        let mut kept = VecDeque::from([(packet, weight, packet_port, sequence)]);
                         blocked = true;
+                        while taken < limit {
+                            let Some(item) = queue.pop_front() else {
+                                break;
+                            };
+                            let (packet, weight, packet_port, sequence) = item;
+                            if self.flow_charge(packet_port, sequence, weight) == 0 {
+                                self.outbound_batch.push(packet);
+                                self.debug_payload_packets += 1;
+                                self.debug_payload_bytes += weight as u64;
+                                taken += 1;
+                                payload = true;
+                            } else {
+                                kept.push_back((packet, weight, packet_port, sequence));
+                            }
+                        }
+                        kept.extend(queue);
+                        queue = kept;
                         break;
                     }
                 }
@@ -2153,7 +2169,9 @@ fn process_inbound(
     shared: &Arc<Mutex<RawQueues>>,
     stop: &AtomicBool,
 ) {
+    let size = raw.len();
     let Some((_, mut buffer, offset)) = data.decode_owned(raw) else {
+        eprintln!("openvpn-debug decode refused {size} bytes");
         return;
     };
     let identity_compression = compression.is_identity();
@@ -2218,6 +2236,8 @@ fn finish_inbound(
             bytes: Buf::Vec(buffer),
             at: offset,
         });
+    } else {
+        eprintln!("openvpn-debug pending full");
     }
 }
 

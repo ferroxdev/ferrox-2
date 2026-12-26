@@ -3199,6 +3199,10 @@ struct ServerStack {
     server_send_buffer: usize,
     wake: Option<Arc<crate::masque_h2::Wake>>,
     debug_last: StdInstant,
+    debug_rx_data: u64,
+    debug_rx_ack: u64,
+    debug_tx_data: u64,
+    debug_tx_ack: u64,
 }
 
 impl ServerStack {
@@ -3288,6 +3292,10 @@ impl ServerStack {
             server_send_buffer: SERVER_TCP_SEND_BUFFER,
             wake: None,
             debug_last: StdInstant::now(),
+            debug_rx_data: 0,
+            debug_rx_ack: 0,
+            debug_tx_data: 0,
+            debug_tx_ack: 0,
         }
     }
 
@@ -3388,6 +3396,13 @@ impl ServerStack {
         match protocol {
             Some(PROTOCOL_TCP) => {
                 // `lower_syn_mss` rewrites only a SYN's MSS option, so only a SYN pays the copy that makes the incoming datagram mutable; a data segment is pushed where it lies.
+                if let Some(seg) = parse_tcp(&bytes[at..]) {
+                    if seg.payload > 0 {
+                        self.debug_rx_data += 1;
+                    } else if seg.flags & 0x10 != 0 {
+                        self.debug_rx_ack += 1;
+                    }
+                }
                 if self.retx_enabled {
                     self.retx.observe(&bytes[at..], StdInstant::now());
                 }
@@ -3559,6 +3574,13 @@ impl ServerStack {
             let seg = parse_tcp(&packet[self.headroom..])
                 .filter(|seg| seg.payload > 0 || seg.flags & 0x05 != 0);
             let sent_at = StdInstant::now();
+            if let Some(seg) = seg {
+                if seg.payload > 0 {
+                    self.debug_tx_data += 1;
+                } else if seg.flags & 0x10 != 0 {
+                    self.debug_tx_ack += 1;
+                }
+            }
             let recorded =
                 self.retx_enabled && seg.is_some_and(|seg| self.retx.record(seg, &packet, sent_at));
             match try_send_packet(&self.to_tunnel, packet, self.headroom, self.fragment) {
@@ -3642,7 +3664,7 @@ impl ServerStack {
                 down_pending += usize::from(flow.down_pending());
             }
             eprintln!(
-                "wgserver-debug t={:?} flows={} q={} recvq={} sendable={} recvable={} up={} down={} rx={} tx={} pend={} stalled={} workers={}",
+                "wgserver-debug t={:?} flows={} q={} recvq={} sendable={} recvable={} up={} down={} rx={} tx={} pend={} stalled={} workers={} rxdata={} rxack={} txdata={} txack={}",
                 self.started.elapsed(),
                 self.flows.len(),
                 queued,
@@ -3656,7 +3678,15 @@ impl ServerStack {
                 self.pending_tx.len(),
                 self.flows.iter().filter(|flow| flow.pending).count(),
                 self.workers.iter().filter(|w| !w.is_finished()).count(),
+                self.debug_rx_data,
+                self.debug_rx_ack,
+                self.debug_tx_data,
+                self.debug_tx_ack,
             );
+            self.debug_rx_data = 0;
+            self.debug_rx_ack = 0;
+            self.debug_tx_data = 0;
+            self.debug_tx_ack = 0;
             self.debug_last = now;
         }
         moved || !self.device.tx.is_empty() || !self.pending_tx.is_empty()
