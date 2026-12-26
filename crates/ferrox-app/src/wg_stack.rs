@@ -697,9 +697,20 @@ impl ToTunnel {
         matches!(self, Self::Shared(_) | Self::SharedWoken(_, _))
     }
 
+    pub(crate) fn notify(&self) {
+        if let Self::SharedWoken(_, wake) = self {
+            wake.post();
+        }
+    }
+
     pub(crate) fn send(&self, packet: Vec<u8>) -> Result<(), mpsc::SendError<Vec<u8>>> {
-        self.send_buf(Buf::Vec(packet))
-            .map_err(|error| mpsc::SendError(error.0.into_vec()))
+        let sent = self
+            .send_buf(Buf::Vec(packet))
+            .map_err(|error| mpsc::SendError(error.0.into_vec()));
+        if sent.is_ok() {
+            self.notify();
+        }
+        sent
     }
 
     pub(crate) fn send_buf(&self, packet: Buf) -> Result<(), mpsc::SendError<Buf>> {
@@ -715,19 +726,24 @@ impl ToTunnel {
                 .map_err(|error| mpsc::SendError(Buf::Vec(error.0)))
                 .inspect(|()| wake.post()),
             Self::Shared(sender) => sender.send(packet),
-            Self::SharedWoken(sender, wake) => sender.send(packet).inspect(|()| wake.post()),
+            Self::SharedWoken(sender, _) => sender.send(packet),
         }
     }
 
     /// Offer a packet without waiting; the caller keeps it on `Full` so backpressure costs no segment.
     pub(crate) fn try_send(&self, packet: Vec<u8>) -> Result<(), mpsc::TrySendError<Vec<u8>>> {
-        self.try_send_buf(Buf::Vec(packet))
+        let sent = self
+            .try_send_buf(Buf::Vec(packet))
             .map_err(|error| match error {
                 mpsc::TrySendError::Full(packet) => mpsc::TrySendError::Full(packet.into_vec()),
                 mpsc::TrySendError::Disconnected(packet) => {
                     mpsc::TrySendError::Disconnected(packet.into_vec())
                 }
-            })
+            });
+        if sent.is_ok() {
+            self.notify();
+        }
+        sent
     }
 
     pub(crate) fn try_send_buf(&self, packet: Buf) -> Result<(), mpsc::TrySendError<Buf>> {
@@ -757,7 +773,7 @@ impl ToTunnel {
                 })
                 .inspect(|()| wake.post()),
             Self::Shared(sender) => sender.try_send(packet),
-            Self::SharedWoken(sender, wake) => sender.try_send(packet).inspect(|()| wake.post()),
+            Self::SharedWoken(sender, _) => sender.try_send(packet),
         }
     }
 
@@ -773,7 +789,10 @@ impl ToTunnel {
         let mut packet = Buf::Vec(packet);
         loop {
             match self.try_send_buf(packet) {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    self.notify();
+                    return Ok(());
+                }
                 Err(mpsc::TrySendError::Full(returned)) => {
                     packet = returned;
                     if StdInstant::now() >= deadline {
@@ -800,7 +819,10 @@ impl ToTunnel {
         let mut packet = Buf::Vec(packet);
         loop {
             match self.try_send_buf(packet) {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    self.notify();
+                    return Ok(());
+                }
                 Err(mpsc::TrySendError::Full(again)) => {
                     if stop.load(Ordering::Relaxed) {
                         return Err(mpsc::SendError(again.into_vec()));
@@ -3182,7 +3204,11 @@ impl ServerStack {
 
     /// Answer an echo aimed at one of the server's own tunnel addresses.
     fn answer_echo(&self, packet: &[u8]) -> bool {
-        answer_echo(packet, &self.addresses, &self.to_tunnel, self.headroom)
+        let sent = answer_echo(packet, &self.addresses, &self.to_tunnel, self.headroom);
+        if sent {
+            self.to_tunnel.notify();
+        }
+        sent
     }
 
     /// Open or reuse the lane a client's inner datagram names.
@@ -3291,10 +3317,11 @@ impl ServerStack {
         for packet in self.retx.due(retx_at) {
             self.device.tx.push_front(packet);
         }
+        let mut sent = false;
         // Finish a stashed fragment tail before any newer packet, so its run stays whole and in order.
         while let Some(packet) = self.pending_tx.pop_front() {
             match self.to_tunnel.try_send(packet) {
-                Ok(()) => {}
+                Ok(()) => sent = true,
                 Err(mpsc::TrySendError::Full(packet)) => {
                     self.pending_tx.push_front(packet);
                     break;
@@ -3333,6 +3360,7 @@ impl ServerStack {
             };
             match try_send_packet(&self.to_tunnel, packet, self.headroom, self.fragment) {
                 Flush::Sent => {
+                    sent = true;
                     if let Some((seg, copy)) = copy {
                         self.retx.record(seg, copy, StdInstant::now());
                     }
@@ -3342,6 +3370,7 @@ impl ServerStack {
                     break;
                 }
                 Flush::Partial(fragments) => {
+                    sent = true;
                     if let Some((seg, copy)) = copy {
                         self.retx.record(seg, copy, StdInstant::now());
                     }
@@ -3397,6 +3426,9 @@ impl ServerStack {
             if let Some(lane) = self.udp.remove(&key) {
                 lane.stop.store(true, Ordering::Relaxed);
             }
+        }
+        if sent {
+            self.to_tunnel.notify();
         }
         moved || !self.device.tx.is_empty() || !self.pending_tx.is_empty()
     }
