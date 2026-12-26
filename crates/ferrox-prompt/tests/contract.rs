@@ -506,8 +506,7 @@ fn a_row_is_picked_by_key_by_number_or_by_name_and_fills_the_template() {
         assert_eq!(picked.method, row.method);
     }
 
-    // A whole method name names one row, and a part of one names what it can.
-    // A template that draws open rows renders the first open row whose inputs it can fill.
+    // A whole method name names one row; the open template renders the first open row it can fill.
     let template = library
         .prompts
         .iter()
