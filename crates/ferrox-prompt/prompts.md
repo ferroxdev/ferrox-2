@@ -1,6 +1,6 @@
 # Ferrox prompt library
 
-Twenty-two reusable templates. `ferrox-prompt` fills each one from the live matrix in `docs/matrix.md` and the pins in `upstream/pins.toml`, so `next` names the concrete row to work on rather than a hand-transcribed idea; `issue <number>` fills the one template that takes a regression issue. If the tool and these files disagree, the files are right — that is why `ferrox-prompt check` is a CI step and `tests/contract.rs` locks the properties below.
+Twenty-three reusable templates. `ferrox-prompt` fills each one from the live matrix in `docs/matrix.md` and the pins in `upstream/pins.toml`, so `next` names the concrete row to work on rather than a hand-transcribed idea; `issue <number>` fills the one template that takes a regression issue. If the tool and these files disagree, the files are right — that is why `ferrox-prompt check` is a CI step and `tests/contract.rs` locks the properties below.
 
 ## Grammar
 
@@ -471,4 +471,18 @@ Phase 2 — Study upstream. Read the relevant pinned implementations in {referen
 Phase 3 — Performance passes. First, the focused pass: move the thing the issue touched towards the best upstream form without changing a wire byte: fewer retired instructions, copies, branches, locks and allocations. Re-measure the exact count with `scripts/count-ops.sh` where the runner can provision it; land only the changes that count proves (`UNBLESSED` otherwise), and write down the arithmetic for any regression you revert. Then the open-ended pass: make it faster, leaner and more capable than every reference in {references} together. Carry each winner as far as it goes rather than stopping after one; change the basis or the order, factor, recast and prove equivalence. Mine hot loops and algebraic structure, every SIMD width the ladder runs, cache locality and branch prediction, batched or vectored I/O and lock-free handoffs, and remove ops, copies, allocations, syscalls, atomics, zeroing and checks nothing reads. Sweep the bytes both ways after the change: the block, byte, counter and panic-threshold totals must stay put, not merely agree at one length. Where the wire shape is fixed, say so.
 
 Phase 4 — Before every push, run the shared local gate. Nothing connection-dependent is local evidence; the CI jobs are where a dial, a benchmark and Miri count.
+```
+
+## P23 · Take the short fast-and-lean pass
+
+**When to use:** A shipped row is implemented and the goal is one focused pass on its throughput and CPU without the wider audit or migration: the compact original speedup template.
+**Status:** todo
+**Leverage:** 5
+**Effort:** medium
+**Targets:** implemented
+**Gates:** `./scripts/check.sh`; CI: `bench.yml`; CI: §ops.yml
+**Random weight:** 9
+
+```text
+Speed up {method} — matrix row {index} of table {section}, state "{state}" — until it matches the best implementation among {references}. Where bytes move, throughput and leanness at bit-identical output: fewer retired instructions, fewer copies, fewer branches. Think in eliminated work, not added code: factor the math, fuse passes that touch the buffer twice, hoist per-record dispatch, narrow a parse that re-checks what a caller already checked. Re-measure the exact count with `scripts/count-ops.sh`. Fail fast on errors and repair their cause; never swallow one.
 ```
