@@ -10,7 +10,7 @@ section between the benchmark-matrix markers from the same numbers, so the
 table cannot disagree with the plots.
 
 The chart set covers every image the two pinned harnesses publish, plus the
-two only a shipped binary has: ZeroNet's throughput / CPU / idle+peak memory
+two only a shipped binary has: Zray-Core's throughput / CPU / idle+peak memory
 / connect-time / coverage / resolution / capability charts and xray-rust's
 throughput / CPU / latency / memory / tunnel charts map to throughput,
 cpu-per-gib, memory-rss, setup-latency, coverage and ceiling here; binary
@@ -103,18 +103,27 @@ SETUP_PANELS = (
 )
 
 ENGINE_ORDER = [
-    "xray-core",
     "ferrox",
     "ferrox-splice",
+    "sing-box",
+    "xray-core",
+    "concord",
+    "mihomo",
     "aether",
     "xray-core-rust",
-    "zeronet",
-    "sing-box",
     "xray-rust",
+    "zray-core",
     "clash-rs",
-    "mihomo",
-    "concord",
     "corduit",
+    "openvpn",
+    "openvpn3",
+    "slipstream-rust",
+    "slipstream-anonvector",
+    "xray-rs",
+    "rxray",
+    "ours",
+    "aerion",
+    "shar-core",
     "juicity",
     "v2raya",
 ]
@@ -124,16 +133,34 @@ PALETTE = {
     "ferrox-splice": "#D4520A",
     "aether": "#9467BD",
     "xray-core-rust": "#72B7B2",
-    "zeronet": "#17BECF",
+    "zray-core": "#17BECF",
     "sing-box": "#B279A2",
     "xray-rust": "#E45756",
     "clash-rs": "#54A24B",
     "mihomo": "#8C564B",
     "concord": "#B6A2D9",
     "corduit": "#EECA3B",
+    "openvpn": "#A0CBE8",
+    "openvpn3": "#9D755D",
+    "slipstream-rust": "#59A14F",
+    "slipstream-anonvector": "#76B7B2",
+    "xray-rs": "#1F77B4",
+    "rxray": "#9E2A2B",
+    "ours": "#2E7D32",
+    "aerion": "#6B4C9A",
+    "shar-core": "#7F6000",
     "juicity": "#FF9DA6",
     "v2raya": "#F2CF5B",
 }
+
+
+def wildcard_note(results):
+    """One sentence naming the wildcard clients selected for this run."""
+    raw = str(results.get("wildcard") or "")
+    labels = [part.strip() for part in raw.split(",") if part.strip()]
+    return f" Wildcard: {', '.join(labels)}." if labels else ""
+
+
 MISSING = "#BBBBBB"
 STATUS_TEXT = {"pass": "\u2713", "fail": "\u2717", "empty": "\u2014"}
 METRICS = ("throughput_mib_s", "cpu_millis_per_gib", "rss_mib", "pss_mib",
@@ -181,7 +208,8 @@ def parse_manifest(path):
             meta["engines"][name] = info
     for key in ("runner:", "cpu:", "memory:", "load:", "go:", "only:",
                 "exclude:", "probe-only:", "build-only:", "kernel:", "cpus:",
-                "commit:", "run:", "attempt:", "event:", "ref:", "image:"):
+                "wildcard:", "commit:", "run:", "attempt:", "event:", "ref:",
+                "image:"):
         for line in lines:
             if line.startswith(key):
                 meta[key[:-1]] = line[len(key):].strip()
@@ -339,8 +367,9 @@ def summary_bars(series, unit, title, path, foot, suffix="", reference=None,
     aggregate = statistics.fmean if mean else benchstats.median
     values = [aggregate(series[name]) for name in present]
     fig, ax = plt.subplots(figsize=(7.6, max(2.4, 0.5 * len(present) + 1.3)))
+    positions = list(range(len(present)))
     ax.barh(
-        present,
+        positions,
         values,
         height=0.62,
         color=[PALETTE.get(name, MISSING) for name in present],
@@ -359,6 +388,8 @@ def summary_bars(series, unit, title, path, foot, suffix="", reference=None,
             fontsize=8,
         )
     ax.set_xlim(0, span * 1.45)
+    ax.set_yticks(positions)
+    ax.set_yticklabels(present)
     ax.invert_yaxis()
     ax.set_xlabel(unit, fontsize=9)
     ax.set_title(title, fontsize=11, loc="left")
@@ -1034,8 +1065,9 @@ def binary_size_chart(meta, path, foot):
     if not names:
         return None
     fig, ax = plt.subplots(figsize=(max(6.0, 1.2 * len(names)), 4.2))
+    positions = list(range(len(names)))
     ax.bar(
-        names,
+        positions,
         [sizes[name] for name in names],
         color=[PALETTE.get(name, MISSING) for name in names],
         edgecolor="black",
@@ -1043,6 +1075,8 @@ def binary_size_chart(meta, path, foot):
     )
     for tick, name in enumerate(names):
         ax.text(tick, sizes[name], f"{sizes[name]:.1f}", ha="center", va="bottom", fontsize=9)
+    ax.set_xticks(positions)
+    ax.set_xticklabels(names, rotation=25, ha="right")
     ax.set_ylabel("MiB", fontsize=9)
     ax.set_title("release binary size", fontsize=11)
     ax.grid(axis="y", linestyle=":", alpha=0.6)
@@ -1180,6 +1214,7 @@ def assemble(cells_dir, meta):
         "ref": meta.get("ref", "?"),
         "image": meta.get("image", "?").strip(),
         "repeats": meta.get("repeats", "?"),
+        "wildcard": meta.get("wildcard", ""),
         "reference": ", ".join(references) or "xray-core",
         "scenarios": scenarios,
         "manifest": meta.get("raw", []),
@@ -1523,7 +1558,9 @@ def throughput_table(results):
         if best and best > 0:
             leader_engines = [engine for engine, value in measured.items() if value == best]
             leader = ", ".join(
-                "**ferrox copy**" if engine == "ferrox" else "**ferrox splice**" if engine == "ferrox-splice" else engine
+                "**ferrox copy**" if engine == "ferrox"
+                else "**ferrox splice**" if engine == "ferrox-splice"
+                else engine
                 for engine in leader_engines
             )
             ferrox_values = {
@@ -1616,7 +1653,8 @@ def cost_table(results):
                 label = f"**{label}**"
             cells.append(label)
         lines.append(
-            f"| `{base}` | {server} | {labels.get(engine, engine)} | " + " | ".join(cells) + " |"
+            f"| `{base}` | {server} | {labels.get(engine, engine)} | "
+            + " | ".join(cells) + " |"
         )
     intro = (
         "One row per engine per test; the bold value in a row's metric group is the "
@@ -1654,17 +1692,17 @@ def result_cell_status(scenario, engine):
 def throughput_verdict(scenario):
     """The gated throughput verdict, `worse` when any peer row is a deficit.
 
-    The first throughput row prices the gated engine against the reference; the
-    one-per-peer rows price it against every other engine in the cell. A deficit
-    in either is a worse cell, and only the peer row can see a loss the
-    reference ratio does not show.
+    The first gated throughput row prices the gated engine against the reference;
+    the one-per-peer rows price it against every other engine in the cell. A
+    deficit in any peer row is a worse cell, even when its gates flag is off and
+    the reference ratio alone would not show the loss.
     """
     verdict = "unproven"
     first = True
     for row in scenario.get("rows", []):
-        if not row.get("gates") or not str(row.get("label", "")).startswith("throughput"):
+        if not str(row.get("label", "")).startswith("throughput"):
             continue
-        if first:
+        if row.get("gates") and first:
             verdict = row.get("verdict", "unproven")
             first = False
         if row.get("deficit"):
@@ -1753,8 +1791,9 @@ def table_markdown(results):
             f"{results.get('repeats', '?')} repeats, host `{results.get('host', '?')}`, "
             f"CPU `{results.get('cpu', '?')}`, memory `{results.get('memory', '?')}`, "
             f"load `{results.get('load', '?')}`, kernel `{results.get('kernel', '?')}`, "
-            f"commit `{results.get('commit', '?')}` (run `{results.get('run_id', '?')}`). "
-            "Text-only companion to `README.md`: the same medians, verdicts and "
+            f"commit `{results.get('commit', '?')}` (run `{results.get('run_id', '?')}`)."
+            + wildcard_note(results)
+            + " Text-only companion to `README.md`: the same medians, verdicts and "
             "coverage, with no images."
         ),
         "",
@@ -1909,8 +1948,9 @@ def matrix_markdown(results, image_prefix, made=None):
         f"{results.get('repeats', '?')} repeats, host `{results.get('host', '?')}`, "
         f"CPU `{results.get('cpu', '?')}`, memory `{results.get('memory', '?')}`, "
         f"load `{results.get('load', '?')}`, kernel `{results.get('kernel', '?')}`, "
-        f"commit `{results.get('commit', '?')}` (run `{results.get('run_id', '?')}`). "
-        "Bars are medians; whiskers are 95% bootstrap intervals over the engine's own "
+        f"commit `{results.get('commit', '?')}` (run `{results.get('run_id', '?')}`)."
+        + wildcard_note(results)
+        + " Bars are medians; whiskers are 95% bootstrap intervals over the engine's own "
         "repeats.",
         "",
     ]

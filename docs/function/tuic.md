@@ -76,7 +76,7 @@ Zero-copy/zero-allocation on the hot path: `single-fragment-payload-copies-per-p
 
 The UUID compare folded one byte at a time; it now calls the relay's word-folded `constant_time_eq`, taking the warm 24-byte compare from **5398** to **2844** retired instructions (`ops.yml`, `eq_fast`).
 
-Against sing-box and ZeroNet this is a rewrite, not a port: no upstream line or test enters this tree. One wire codec and one association table serve both roles, where the references keep separate inbound and outbound framing. Against Xray-core no removal is claimed: the pinned tree carries no TUIC transport to compare with.
+Against sing-box and Zray-Core this is a rewrite, not a port: no upstream line or test enters this tree. One wire codec and one association table serve both roles, where the references keep separate inbound and outbound framing. Against Xray-core no removal is claimed: the pinned tree carries no TUIC transport to compare with.
 
 
 ## Time

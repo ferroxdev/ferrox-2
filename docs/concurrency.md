@@ -31,7 +31,7 @@ A masked leg, or a host where the arm fails, still falls back to one spawned blo
 
 A duration suggests; a thread count proves. `threads_peak` per engine per cell is recorded beside the paired throughput and CPU intervals in the same run. Measured cell `vless-raw-down-8` at five repeats; one-flow control `vless-raw-down-1`:
 
-| cell | ferrox before | ferrox now | xray-core | zeronet |
+| cell | ferrox before | ferrox now | xray-core | zray-core |
 | --- | ---: | ---: | ---: | ---: |
 | ubuntu x86_64, 8 connections | 31 | 10 | 17 | 5 |
 | ubuntu aarch64, 8 connections | — | — | 17 | 5 |

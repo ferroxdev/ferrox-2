@@ -735,7 +735,7 @@ impl Defrag {
 ///
 /// Every datagram on the wire becomes `salt (8 random bytes) || payload XORed against the keystream`, where the keystream is `BLAKE2b-256(password || salt)` tiled cyclically over the payload. A fresh salt per datagram makes each packet look like noise, so the QUIC header a filter would match never reaches the wire. This is obfuscation, not encryption: QUIC and TLS above still authenticate and protect the bytes, and a peer without the same password reads noise that QUIC then drops.
 ///
-/// The construction is pinned to what the references emit: the salt is hashed *after* the password, so the key input is `password || salt`, and the mask is `key[i mod 32]`. Both `upstream/xray-core/transport/internet/finalmask/salamander` (Go) and `upstream/zeronet/crates/zero-transport/src/salamander.rs` (Rust) agree on that order, and the oracle vectors in the test are computed with Python `hashlib.blake2b` — independent of this code and of both references.
+/// The construction is pinned to what the references emit: the salt is hashed *after* the password, so the key input is `password || salt`, and the mask is `key[i mod 32]`. Both `upstream/xray-core/transport/internet/finalmask/salamander` (Go) and `upstream/zray-core/crates/zero-transport/src/salamander.rs` (Rust) agree on that order, and the oracle vectors in the test are computed with Python `hashlib.blake2b` — independent of this code and of both references.
 pub struct Salamander {
     password: Vec<u8>,
 }
@@ -2629,7 +2629,7 @@ mod tests {
 
     #[test]
     fn the_salamander_mask_matches_an_independent_blake2b_computation() {
-        // Each vector is `salt || payload ^ blake2b-256(password || salt)[i % 32]`, produced with Python's `hashlib.blake2b` — independent of this code, of the Go `finalmask/salamander` and of the Rust `zeronet` reference. v3_32 is the keystream itself (zero payload), v3_33 is the one byte past the 32-byte cycle that re-reads `key[0]`, and v4 is the shortest datagram that carries a payload byte.
+        // Each vector is `salt || payload ^ blake2b-256(password || salt)[i % 32]`, produced with Python's `hashlib.blake2b` — independent of this code, of the Go `finalmask/salamander` and of the Rust `zray-core` reference. v3_32 is the keystream itself (zero payload), v3_33 is the one byte past the 32-byte cycle that re-reads `key[0]`, and v4 is the shortest datagram that carries a payload byte.
         let cases = [
             (
                 "gawrgura",

@@ -99,7 +99,7 @@ Zero-copy/zero-allocation on the hot path: `download-staging-copies-per-byte` = 
 
 The Basic credential compare and the SSH packet MAC compare folded one byte at a time; both now call the relay's word-folded `constant_time_eq`, taking the warm compares from **4499** to **2457** and **6425** to **3999** retired instructions (`ops.yml`).
 
-The protocol reference is the pinned `psiphon-tunnel-core` console client; both live workflows now run it (or the engine the Windows client bundles) on the same runner and server as the native lane, with the SOCKS fronts on the same port, each HTTP front on its own port, and `TargetServerEntry` plus `LimitTunnelProtocols` pinning the server and SSH/OSSH shape, so a ratio compares the implementations rather than two carriers. Xray-core, `sing-box` and ZeroNet carry no Psiphon lane.
+The protocol reference is the pinned `psiphon-tunnel-core` console client; both live workflows now run it (or the engine the Windows client bundles) on the same runner and server as the native lane, with the SOCKS fronts on the same port, each HTTP front on its own port, and `TargetServerEntry` plus `LimitTunnelProtocols` pinning the server and SSH/OSSH shape, so a ratio compares the implementations rather than two carriers. Xray-core, `sing-box` and Zray-Core carry no Psiphon lane.
 
 
 ## References

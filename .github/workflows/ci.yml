@@ -79,9 +79,9 @@ jobs:
           EVENT: ${{ github.event_name }}
           WANT: ${{ inputs.macos }}
         run: |
-          matrix='{"include":[{"name":"linux x86_64","os":"ubuntu-latest"},{"name":"windows x86_64","os":"windows-latest"}]}'
+          matrix='{"include":[{"name":"linux x86_64","os":"ubuntu-latest","key":"ubuntu-latest","shard":""},{"name":"windows x86_64 1/4","os":"windows-latest","key":"windows-latest-1","shard":"1/4"},{"name":"windows x86_64 2/4","os":"windows-latest","key":"windows-latest-2","shard":"2/4"},{"name":"windows x86_64 3/4","os":"windows-latest","key":"windows-latest-3","shard":"3/4"},{"name":"windows x86_64 4/4","os":"windows-latest","key":"windows-latest-4","shard":"4/4"}]}'
           if [[ "$MACOS" == "true" || ( "$EVENT" == "workflow_dispatch" && "$WANT" == "true" ) ]]; then
-            matrix='{"include":[{"name":"linux x86_64","os":"ubuntu-latest"},{"name":"macos aarch64","os":"macos-latest"},{"name":"windows x86_64","os":"windows-latest"}]}'
+            matrix='{"include":[{"name":"linux x86_64","os":"ubuntu-latest","key":"ubuntu-latest","shard":""},{"name":"macos aarch64","os":"macos-latest","key":"macos-latest","shard":""},{"name":"windows x86_64 1/4","os":"windows-latest","key":"windows-latest-1","shard":"1/4"},{"name":"windows x86_64 2/4","os":"windows-latest","key":"windows-latest-2","shard":"2/4"},{"name":"windows x86_64 3/4","os":"windows-latest","key":"windows-latest-3","shard":"3/4"},{"name":"windows x86_64 4/4","os":"windows-latest","key":"windows-latest-4","shard":"4/4"}]}'
           fi
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
@@ -219,12 +219,18 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
+          prefix-key: v1-workspace
           shared-key: ci
           cache-on-failure: true
+          cache-workspace-crates: true
       - name: install the QUIC build tool
         if: runner.os == 'Windows'
         shell: bash
         run: choco install nasm -y --no-progress || { choco list --local-only 2>/dev/null | grep -iq nasm; }
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+        if: matrix.shard != ''
+        with:
+          tool: nextest
       - name: load the kernel TLS module
         if: runner.os == 'Linux'
         run: sudo modprobe tls
@@ -240,10 +246,24 @@ jobs:
           # The Windows image runs the relay pool's ceiling against four cores, so the multi-flow loopback tests run in series there.
           RUST_TEST_THREADS: ${{ runner.os == 'Windows' && '1' || '' }}
         run: |
+          mkdir -p target/ci
+          if [[ -n "${{ matrix.shard }}" ]]; then
+            cat > target/ci/nextest.toml <<'EOF'
+          [profile.ci]
+          fail-fast = false
+          slow-timeout = { period = "240s", terminate-after = 1 }
+          EOF
+            cargo nextest run --workspace --locked --no-fail-fast \
+              --config-file target/ci/nextest.toml --profile ci \
+              --test-threads=1 --partition "count:${{ matrix.shard }}" \
+              2>&1 | tee "target/ci/test-${{ matrix.key }}.log" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit "${PIPESTATUS[0]}"
+          fi
           if [[ -z "$RUST_TEST_THREADS" ]]; then unset RUST_TEST_THREADS; fi
-          ./scripts/watch-test.sh --out "target/ci/test-${{ matrix.os }}.log" -- \
+          ./scripts/watch-test.sh --out "target/ci/test-${{ matrix.key }}.log" -- \
             cargo test --workspace --locked 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
       - name: test the traffic client
+        if: matrix.shard == '' || matrix.shard == '1/4'
         shell: bash
         run: cargo test --locked --manifest-path scripts/tun-bench/Cargo.toml
       - name: open the privileged device and the route table
@@ -279,7 +299,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: test-log-${{ matrix.os }}
+          name: test-log-${{ matrix.key }}
           path: target/ci/*.log
           retention-days: 14
           if-no-files-found: error

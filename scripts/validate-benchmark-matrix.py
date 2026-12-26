@@ -4,7 +4,7 @@ Re-derives every verdict from its interval with the whole-interval rule and
 every median from its repeats, so a matrix-results.json that disagrees with
 its own cells fails. Checks the manifest digests against the committed cell
 files, the PNGs it claims exist, and the README table against the medians it
-prints. Mirrors `upstream/zeronet/.../validate_results.py:11` and the
+prints. Mirrors `upstream/zray-core/.../validate_results.py:11` and the
 `revalidate` this workspace runs on every result.json: a report nobody can
 re-derive is a report nobody can check.
 """
@@ -42,20 +42,27 @@ REQUIRED_RESULTS_KEYS = {
 }
 SETUP_CHART = "setup-latency.png"
 THROUGHPUT_ENGINES = [
-    "xray-core",
     "ferrox",
     "ferrox-splice",
+    "sing-box",
+    "xray-core",
+    "concord",
+    "mihomo",
     "aether",
     "xray-core-rust",
-    "zeronet",
-    "sing-box",
     "xray-rust",
+    "zray-core",
     "clash-rs",
-    "mihomo",
-    "concord",
     "corduit",
     "openvpn",
     "openvpn3",
+    "slipstream-rust",
+    "slipstream-anonvector",
+    "xray-rs",
+    "rxray",
+    "ours",
+    "aerion",
+    "shar-core",
     "juicity",
     "v2raya",
 ]
@@ -447,7 +454,7 @@ def readme_number(cell):
 
 
 def check_readme(readme_path, charts_dir, results):
-    """README tables match matrix-results.json medians, all five engines."""
+    """README tables match matrix-results.json medians, every measured engine."""
     try:
         text = Path(readme_path).read_text()
     except OSError as exc:
@@ -493,10 +500,11 @@ def check_readme(readme_path, charts_dir, results):
     if header is None:
         fail("README has no throughput table header")
         return
+    expected_header = engines
     header_engines = header[2:2 + len(engines)]
     check(
-        header_engines == engines,
-        f"README throughput header {header_engines} does not match {engines}",
+        header_engines == expected_header,
+        f"README throughput header {header_engines} does not match {expected_header}",
     )
     measured = {
         scenario.get("base", scenario["id"])

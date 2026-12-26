@@ -52177,7 +52177,7 @@ pub(crate) fn write_all_runs<const N: usize>(
     write_all_parts::<N>(out, &made[..pieces])
 }
 
-/// The app's payload pumped while the carrier still owes its answer, because a server may hold that answer until it sees payload — xray flushes its buffered response on the first downstream write and zeronet's `HeaderFirst::hold` waits for the first payload outright — so a client that stops sending to wait hangs both ways.
+/// The app's payload pumped while the carrier still owes its answer, because a server may hold that answer until it sees payload — xray flushes its buffered response on the first downstream write and zray-core's `HeaderFirst::hold` waits for the first payload outright — so a client that stops sending to wait hangs both ways.
 pub(crate) struct Pump {
     stop: std::sync::mpsc::Sender<()>,
     running: Option<RelayEnd>,
@@ -55912,7 +55912,7 @@ fn loopback_carrier(carrier: &Carrier) -> bool {
 }
 
 /// How many loopback hops a single flow may take before the chain is refused. The reference has
-/// no cap and can spin on a tag cycle; `ZeroNet`'s bound is the shape kept here.
+/// no cap and can spin on a tag cycle; `Zray-Core`'s bound is the shape kept here.
 const MAX_LOOPBACK_DEPTH: u8 = 8;
 
 /// A loopback's named-inbound tag, its own sniffer, and the dial an unrouted config still uses.
@@ -70345,7 +70345,7 @@ mod tests {
         );
     }
 
-    /// A server that holds its `[0, 0]` until the first payload arrives — xray with padding and zeronet both do — must not deadlock the client: the client has to start the upload before it waits on the response.
+    /// A server that holds its `[0, 0]` until the first payload arrives — xray with padding and zray-core both do — must not deadlock the client: the client has to start the upload before it waits on the response.
     #[test]
     fn vless_client_pumps_the_upload_before_reading_the_response() {
         let id = [0x26u8; 16];

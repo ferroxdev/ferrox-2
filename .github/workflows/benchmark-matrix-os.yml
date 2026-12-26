@@ -56,10 +56,28 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
+      - name: fingerprint the toolchain
+        id: rust
+        shell: bash
+        run: |
+          version="$(rustc -vV | sed -n 's/^commit-hash: //p')"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          mkdir -p target/release
+          rustc -vV | tr '\n' ' ' > target/release/matrix-rustc.txt
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        id: harness-cache
+        with:
+          path: |
+            target/release/ferrox-bench*
+            target/release/ferrox-app*
+            target/release/matrix-rustc.txt
+          key: matrix-harness-v1-${{ inputs.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/*.rs', 'crates/**/Cargo.toml', 'crates/**/build.rs', 'upstream/pins.toml', '.cargo/**') }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        if: steps.harness-cache.outputs.cache-hit != 'true'
         with:
           shared-key: benchmark-matrix
       - name: build the harness and ferrox engines
+        if: steps.harness-cache.outputs.cache-hit != 'true'
         shell: bash
         run: cargo build --locked --release -p ferrox-bench -p ferrox-app
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -68,6 +86,7 @@ jobs:
           path: |
             target/release/ferrox-bench*
             target/release/ferrox-app*
+            target/release/matrix-rustc.txt
           retention-days: 1
           if-no-files-found: error
           overwrite: true
@@ -85,20 +104,25 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        id: engine-cache
+        with:
+          path: target/parity-engines
+          key: matrix-engine-v2-${{ inputs.os }}-${{ matrix.engine }}-${{ hashFiles('upstream/pins.toml', 'scripts/lib-engines.sh', 'scripts/patch-*.py') }}
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        if: ${{ !contains(fromJSON('["xray-core","sing-box","mihomo","openvpn","openvpn3","xray-core-rust"]'), matrix.engine) }}
+        if: ${{ steps.engine-cache.outputs.cache-hit != 'true' && !contains(fromJSON('["xray-core","sing-box","mihomo","openvpn","openvpn3","xray-core-rust"]'), matrix.engine) }}
         with:
           toolchain: stable
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
-        if: ${{ contains(fromJSON('["xray-core","sing-box","mihomo"]'), matrix.engine) }}
+        if: ${{ steps.engine-cache.outputs.cache-hit != 'true' && contains(fromJSON('["xray-core","sing-box","mihomo"]'), matrix.engine) }}
         with:
           go-version: stable
           cache-dependency-path: upstream/pins.toml
       - name: install the QUIC build tool
-        if: runner.os == 'Windows'
+        if: ${{ runner.os == 'Windows' && steps.engine-cache.outputs.cache-hit != 'true' }}
         run: choco install nasm -y --no-progress || echo "nasm already installed"
       - name: install protoc
-        if: ${{ !contains(fromJSON('["xray-core","sing-box","mihomo","openvpn","openvpn3","xray-core-rust"]'), matrix.engine) }}
+        if: ${{ steps.engine-cache.outputs.cache-hit != 'true' && !contains(fromJSON('["xray-core","sing-box","mihomo","openvpn","openvpn3","xray-core-rust"]'), matrix.engine) }}
         shell: bash
         run: |
           case "$RUNNER_OS" in
@@ -107,17 +131,13 @@ jobs:
             Windows) choco install protoc -y --no-progress || echo "protoc already installed" ;;
           esac
       - name: install the OpenVPN build inputs
-        if: ${{ runner.os == 'Linux' && !contains(fromJSON('["xray-core","sing-box","mihomo","xray-core-rust"]'), matrix.engine) }}
+        if: ${{ runner.os == 'Linux' && steps.engine-cache.outputs.cache-hit != 'true' && !contains(fromJSON('["xray-core","sing-box","mihomo","xray-core-rust"]'), matrix.engine) }}
         shell: bash
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq cmake ninja-build g++ pkg-config \
             libasio-dev libcap-dev liblz4-dev libjsoncpp-dev libssl-dev libxxhash-dev \
             liblzo2-dev libnl-3-dev libnl-genl-3-dev libcap-ng-dev
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: target/parity-engines
-          key: matrix-engine-v1-${{ inputs.os }}-${{ matrix.engine }}-${{ hashFiles('upstream/pins.toml', 'scripts/lib-engines.sh', 'scripts/patch-*.py', 'scripts/run-*.py') }}
       - name: build the engine without moving traffic
         shell: bash
         env:
@@ -138,34 +158,11 @@ jobs:
           if-no-files-found: ignore
           overwrite: true
 
-  build:
-    name: merge the engines (${{ inputs.os }})
-    needs: [build-ferrox, build-engines]
-    if: always() && needs.build-ferrox.result == 'success' && (needs.build-engines.result == 'success' || needs.build-engines.result == 'skipped')
-    runs-on: ${{ inputs.os }}
-    timeout-minutes: 10
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        if: inputs.trees != ''
-        with:
-          pattern: matrix-engine-${{ inputs.os }}-*
-          path: target/parity-engines
-          merge-multiple: true
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: inputs.trees != ''
-        with:
-          name: matrix-engines-${{ inputs.os }}
-          path: target/parity-engines/
-          retention-days: 1
-          include-hidden-files: true
-          if-no-files-found: error
-          overwrite: true
-
   cells:
     name: measure ${{ matrix.cell }} (${{ inputs.os }})
     runs-on: ${{ inputs.os }}
-    needs: build
-    if: always() && needs.build.result == 'success'
+    needs: [build-ferrox, build-engines]
+    if: always() && needs.build-ferrox.result == 'success' && (needs.build-engines.result == 'success' || needs.build-engines.result == 'skipped')
     timeout-minutes: 240
     strategy:
       fail-fast: false
@@ -198,16 +195,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: stable
       # No pip cache here: this job installs nothing, so setup-python's post
       # step has no cache to save and fails on the empty folder.
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - name: install the loopback sshd the SSH cells are served by
-        if: runner.os == 'Linux' && contains(inputs.cells, 'ssh-')
+        if: runner.os == 'Linux' && contains(matrix.cell, 'ssh-')
         shell: bash
         run: |
           command -v sshd >/dev/null || {
@@ -216,7 +210,7 @@ jobs:
           }
           sudo mkdir -p /run/sshd
       - name: add the inner hop's loopback address
-        if: runner.os == 'macOS' && contains(inputs.cells, 'warp-mim-')
+        if: runner.os == 'macOS' && contains(matrix.cell, 'warp-mim-')
         shell: bash
         run: |
           if ! ifconfig lo0 | grep -q 'inet 127\.0\.0\.2 '; then
@@ -229,17 +223,18 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         if: inputs.trees != ''
         with:
-          name: matrix-engines-${{ inputs.os }}
+          pattern: matrix-engine-${{ inputs.os }}-*
           path: target/parity-engines
+          merge-multiple: true
       - name: install the OpenVPN runtime libraries
-        if: runner.os == 'Linux' && contains(inputs.cells, 'openvpn-')
+        if: runner.os == 'Linux' && contains(matrix.cell, 'openvpn-')
         shell: bash
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq liblz4-dev libjsoncpp-dev libxxhash-dev \
             libcap-dev liblzo2-dev libcap-ng-dev libnl-3-dev libnl-genl-3-dev
       - name: allow the kernel WireGuard client to open a link
-        if: runner.os == 'Linux' && contains(inputs.cells, 'wireguard-kernel')
+        if: runner.os == 'Linux' && contains(matrix.cell, 'wireguard-kernel')
         shell: bash
         run: |
           sudo modprobe wireguard || true
@@ -432,7 +427,7 @@ jobs:
 
   result:
     name: result
-    needs: [build, cells, collect]
+    needs: [build-ferrox, build-engines, cells, collect]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

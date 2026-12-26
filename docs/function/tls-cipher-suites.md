@@ -106,7 +106,7 @@ The derivation is byte-identical to `crypto/tls` for every case the oracle reach
 - **A copy of the suite order on every dial.** The config cache keys on the anchors, pins, `ALPN` and suite order, and building that key cloned the `Vec<u16>` order on every lookup — a heap buffer and a six-byte copy on each repeat handshake for a list the config named once. The order now lives behind one `Arc<[u16]>`, so a repeat dial's key is a reference-count bump. `a_repeat_dial_keys_the_config_without_copying_the_suite_order` measures the cached lookup at 0 allocations (it was 1 allocation / 6 bytes), and `a_crafted_list_reorders_the_dialer_hello_to_the_reference` still holds the field byte-identical.
 - The two-pass shape a naive re-order would use. Rather than copy the config list and then sort it with a comparator that recomputes membership, `hello_ids` walks the fixed `crypto/tls` preference array once and takes the intersection — one `contains` per preference entry, no second pass, and the TLS 1.3 append is a `extend_from_slice`, not a per-element compare. Byte-identity across the whole input the reference sees is the gate.
 
-Against the references, no removal is claimed: xray-core hands the list to Go's `crypto/tls`, sing-box takes it through `utls`, and ZeroNet vendors rustls, so each inherits its library's suite order and SCSV. The mixed-list and ECH lanes here are this tree's own dispatch, not a cheaper shape of theirs.
+Against the references, no removal is claimed: xray-core hands the list to Go's `crypto/tls`, sing-box takes it through `utls`, and Zray-Core vendors rustls, so each inherits its library's suite order and SCSV. The mixed-list and ECH lanes here are this tree's own dispatch, not a cheaper shape of theirs.
 
 
 ## Time

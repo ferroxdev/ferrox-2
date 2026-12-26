@@ -7,4 +7,4 @@
 # `ratio` is the engine's median throughput against ferrox across the priced
 # cells of the run named in `basis`. Regenerate after a full run with:
 #   python3 scripts/update-wildcard.py <results-root>
-zeronet 1.10 matrix #46 (ubuntu-latest, AMD EPYC): the strongest measured client outside the default set after the TUIC and Mux.Cool fixes
+zray-core 1.10 matrix #46 (ubuntu-latest, AMD EPYC): the strongest measured client outside the default set after the TUIC and Mux.Cool fixes

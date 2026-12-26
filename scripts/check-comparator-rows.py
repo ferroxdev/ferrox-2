@@ -310,7 +310,7 @@ def selftest():
     with tempfile.TemporaryDirectory() as temp:
         cells = Path(temp) / "cells"
         baseline = Path(temp) / "comparator-gaps.txt"
-        write_fixture(cells, "vless-raw-down-8--srv-ferrox", "zeronet", 0.24)
+        write_fixture(cells, "vless-raw-down-8--srv-ferrox", "zray-core", 0.24)
         write_fixture(
             cells, "vless-ws-down-8--srv-ferrox", "aether", 0.90, deficit=False, runner_bound=True
         )
@@ -336,13 +336,13 @@ def selftest():
         if proc.returncode != 0:
             return f"a pinned opt-in comparator failed: {proc.stderr}"
 
-        baseline.write_text("vless-raw-down-8--srv-ferrox|zeronet|0.20|359\n")
+        baseline.write_text("vless-raw-down-8--srv-ferrox|zray-core|0.20|359\n")
         proc = run_self(cells, baseline)
         if proc.returncode != 0:
             return f"a filed deficit failed: {proc.stderr}"
 
         already = Path(temp) / "already"
-        write_fixture(already, "vless-raw-down-8--srv-ferrox", "zeronet", 0.24, gates=False, filed=True)
+        write_fixture(already, "vless-raw-down-8--srv-ferrox", "zray-core", 0.24, gates=False, filed=True)
         proc = run_self(already, baseline)
         if proc.returncode != 0:
             return f"a deficit the bench already filed failed: {proc.stderr}"
@@ -391,7 +391,7 @@ def selftest():
             return f"a fixed reference row was not reported: {proc.stderr}"
 
         baseline.write_text(
-            "vless-raw-down-8--srv-ferrox|zeronet|0.20|359|intel\n"
+            "vless-raw-down-8--srv-ferrox|zray-core|0.20|359|intel\n"
         )
         proc = run_self(cells, baseline, cpu_class="intel")
         if proc.returncode != 0:
@@ -401,8 +401,8 @@ def selftest():
             return "a vendor row governed another vendor"
 
         baseline.write_text(
-            "vless-raw-down-8--srv-ferrox|zeronet|0.20|359\n"
-            "vless-raw-down-8--srv-ferrox|zeronet|0.40|359|intel\n"
+            "vless-raw-down-8--srv-ferrox|zray-core|0.20|359\n"
+            "vless-raw-down-8--srv-ferrox|zray-core|0.40|359|intel\n"
         )
         proc = run_self(cells, baseline, cpu_class="intel")
         if proc.returncode == 0:
@@ -423,18 +423,18 @@ def selftest():
         if "no longer gaps" in proc.stderr:
             return f"another vendor's row was reported fixed: {proc.stderr}"
 
-        baseline.write_text("vless-raw-down-8--srv-ferrox|zeronet|0.40|359\n")
+        baseline.write_text("vless-raw-down-8--srv-ferrox|zray-core|0.40|359\n")
         proc = run_self(cells, baseline)
         if proc.returncode == 0:
             return "a deficit worse than its filed ratio passed"
 
-        baseline.write_text("vless-raw-down-8--srv-ferrox|zeronet|0.40|359\n")
+        baseline.write_text("vless-raw-down-8--srv-ferrox|zray-core|0.40|359\n")
         proc = run_self(cells, None)
         if proc.returncode == 0:
             return "--no-baseline did not fail a deficit"
 
         baseline.write_text(
-            "vless-raw-down-8--srv-ferrox|zeronet|0.24|359\n"
+            "vless-raw-down-8--srv-ferrox|zray-core|0.24|359\n"
             "vless-ws-down-8--srv-ferrox|aether|0.50|359\n"
         )
         proc = run_self(cells, baseline)
@@ -444,7 +444,7 @@ def selftest():
             return f"a filed line whose cell no longer gaps was not reported: {proc.stderr}"
 
         baseline.write_text(
-            "vless-raw-down-8--srv-ferrox|zeronet|0.24|359\n"
+            "vless-raw-down-8--srv-ferrox|zray-core|0.24|359\n"
             "vless-raw-down-8--srv-ferrox|sing-box|0.50|359\n"
         )
         proc = run_self(cells, baseline)
@@ -455,13 +455,13 @@ def selftest():
         if "no longer gaps" in proc.stderr:
             return f"a filed line whose peer did not run was called fixed: {proc.stderr}"
 
-        baseline.write_text("vless-raw-down-8--srv-ferrox|zeronet|nan|359\n")
+        baseline.write_text("vless-raw-down-8--srv-ferrox|zray-core|nan|359\n")
         proc = run_self(cells, baseline)
         if proc.returncode == 0 or "between 0 and 1" not in proc.stderr:
             return f"a non-finite baseline ratio was accepted: {proc.stderr}"
 
         nonfinite = Path(temp) / "nonfinite"
-        write_fixture(nonfinite, "vless-raw-down-8--srv-ferrox", "zeronet", float("nan"))
+        write_fixture(nonfinite, "vless-raw-down-8--srv-ferrox", "zray-core", float("nan"))
         proc = run_self(nonfinite, None)
         if proc.returncode == 0 or "non-finite ratio" not in proc.stderr:
             return f"a non-finite cell ratio was accepted: {proc.stderr}"

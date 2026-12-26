@@ -7,7 +7,7 @@ pub enum EngineFamily {
     Ferrox,
     XrayCore,
     XrayRust,
-    Zeronet,
+    ZrayCore,
     SingBox,
 }
 
@@ -17,11 +17,11 @@ impl EngineFamily {
             "ferrox" => Ok(Self::Ferrox),
             "xray-core" => Ok(Self::XrayCore),
             "xray-rust" => Ok(Self::XrayRust),
-            "zeronet" | "zray" => Ok(Self::Zeronet),
+            "zray-core" | "zray" => Ok(Self::ZrayCore),
             "sing-box" | "singbox" => Ok(Self::SingBox),
             other => Err(format!(
                 "unknown speedtest engine `{other}`: ferrox, xray-core, \
-                 xray-rust, zeronet, sing-box"
+                 xray-rust, zray-core, sing-box"
             )),
         }
     }
@@ -386,7 +386,7 @@ mod tests {
         for engine in [
             EngineFamily::XrayCore,
             EngineFamily::XrayRust,
-            EngineFamily::Zeronet,
+            EngineFamily::ZrayCore,
             EngineFamily::SingBox,
         ] {
             let doc = doc_text(&link, engine);

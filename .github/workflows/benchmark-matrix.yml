@@ -31,7 +31,7 @@ on:
         default: ""
         type: string
       all_clients:
-        description: "Measure every client in the optional set (the full-run population for the wildcard ranking)"
+        description: "Measure every client outside the default set (the full-run population for the wildcard ranking)"
         required: false
         default: false
         type: boolean
@@ -135,8 +135,8 @@ jobs:
             esac
           fi
           case "$tier" in smoke | standard | full) ;; *) echo "::error::unknown tier $tier" >&2; exit 2 ;; esac
-          if [[ -n "$WANT_REPEATS" && ! "$WANT_REPEATS" =~ ^[1-9][0-9]*$ ]]; then
-            echo "::error::repeats must be a positive integer, got: $WANT_REPEATS" >&2
+          if [[ -n "$WANT_REPEATS" && ! "$WANT_REPEATS" =~ ^([3-9]|[1-9][0-9]+)$ ]]; then
+            echo "::error::repeats must be at least 3 (blank = tier default), got: $WANT_REPEATS" >&2
             exit 2
           fi
           if [[ -n "$WANT_ENGINES" && ! "$WANT_ENGINES" =~ ^[A-Za-z0-9_-]+(,[A-Za-z0-9_-]+)*$ ]]; then
@@ -203,15 +203,25 @@ jobs:
           elif [[ -n "$WANT_WILDCARD" ]]; then
             plan_args+=(--wildcard "$WANT_WILDCARD")
           fi
-          if ! needed="$(MATRIX_GOOL_SHARDS="${WANT_SHARDS:-1}" "${plan_args[@]}")"; then
+          plan_log="$(mktemp)"
+          if ! needed="$(MATRIX_GOOL_SHARDS="${WANT_SHARDS:-1}" "${plan_args[@]}" 2>"$plan_log")"; then
+            cat "$plan_log" >&2
+            rm -f "$plan_log"
             echo "::error::could not plan the engines these cells need" >&2
             exit 1
           fi
+          cat "$plan_log" >&2
+          wildcard_picked="$(awk '/^note: wildcard: adding / {
+            name = $4
+            if (out) out = out "," name; else out = name
+          } END { print out }' "$plan_log")"
+          rm -f "$plan_log"
           if [[ -z "$needed" ]]; then
             echo "::error::no engine can run the selected cells" >&2
             exit 1
           fi
           flags="$flags --engines $needed"
+          [[ -z "$wildcard_picked" ]] || flags="$flags --wildcard-picked $wildcard_picked"
           trees=""
           for label in ${needed//,/ }; do
             case "$label" in ferrox | ferrox-splice) continue ;; esac
@@ -228,6 +238,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "tier $tier cells: $cells"
           echo "engines: $needed"
+          echo "wildcard: ${wildcard_picked:-none}"
 
   run-os:
     name: build and measure (${{ matrix.os }})

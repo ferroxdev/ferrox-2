@@ -60,7 +60,7 @@ Not yet priced against a pinned comparator in CI; the counts above are the gate,
 - **A read-ahead buffered handshake.** The kTLS dial and listener drive rustls one TLS record at a time, so no post-handshake record is consumed before `setsockopt`; the stock `complete_io` path would read ciphertext the kernel must then decrypt.
 - **A fallback when the kernel refuses.** A config that asks for kTLS and cannot get it fails instead of sending userspace ciphertext, so the bytes on the wire never diverge silently.
 
-Against the references: Xray-core and ZeroNet expose no kTLS setting, so there is no counterpart to remove there — this tree reads the option from sing-box's `kernel_tx`/`kernel_rx` spelling. sing-box reaches the kernel through its `badtls` fork and reimplements the record layer around it; this tree hands rustls's unbuffered connection the same `SOL_TLS` requests, so the kernel driver is shared while the second TLS stack is what was removed.
+Against the references: Xray-core and Zray-Core expose no kTLS setting, so there is no counterpart to remove there — this tree reads the option from sing-box's `kernel_tx`/`kernel_rx` spelling. sing-box reaches the kernel through its `badtls` fork and reimplements the record layer around it; this tree hands rustls's unbuffered connection the same `SOL_TLS` requests, so the kernel driver is shared while the second TLS stack is what was removed.
 
 
 ## Time

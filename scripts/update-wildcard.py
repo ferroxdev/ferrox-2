@@ -18,7 +18,7 @@ import sys
 # The clients a normal run does not include. Keeping this list here means a new
 # comparator enters the wildcard by being measured, not by editing the runner.
 OPTIONAL = (
-    "zeronet",
+    "zray-core",
     "xray-rs",
     "rxray",
     "ours",
@@ -26,8 +26,6 @@ OPTIONAL = (
     "clash-rs",
     "corduit",
     "shar-core",
-    "slipstream-rust",
-    "slipstream-anonvector",
 )
 
 HEADER = """\

@@ -18,7 +18,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// The API host Aether dials first, and the host `ZeroNet` still uses.
+/// The API host Aether dials first, and the host `Zray-Core` still uses.
 const API_HOSTS: [&str; 2] = ["api.devices.cloudflare.com", "api.cloudflareclient.com"];
 /// The API version both pinned clients call.
 const API_VERSION: &str = "v0a4471";

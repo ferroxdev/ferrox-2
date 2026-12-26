@@ -903,7 +903,7 @@ mod tests {
             pairs: 5,
         };
         let ours = "throughput (ferrox vs xray-core)";
-        let theirs = "throughput (zeronet vs xray-core)";
+        let theirs = "throughput (zray-core vs xray-core)";
         let g = gate_rows(&[
             Row::gating(ours, Direction::Higher, Some(better)),
             Row::reported(theirs, Direction::Higher, Some(worse)),
@@ -949,7 +949,7 @@ mod tests {
             high: 1.40,
             pairs: 5,
         };
-        let theirs = "throughput (zeronet vs xray-core)";
+        let theirs = "throughput (zray-core vs xray-core)";
         let g = gate_rows(&[Row::reported(theirs, Direction::Higher, Some(better))]);
         assert!(!g.passed);
         assert!(g.lines[0].contains("no gated row"), "{:?}", g.lines);
@@ -1181,7 +1181,7 @@ mod tests {
     #[test]
     fn the_never_below_rule_fails_a_comparator_above_and_warns_under_the_target() {
         let below = gate_rows(&[Row::never_below(
-            "throughput (ferrox vs zeronet)",
+            "throughput (ferrox vs zray-core)",
             Some(interval(0.20, 0.24, 0.30)),
             415.0,
             1707.0,
@@ -1237,7 +1237,7 @@ mod tests {
     #[test]
     fn a_never_below_row_at_the_one_hop_ceiling_reports_instead_of_failing() {
         let gate = gate_rows(&[Row::never_below(
-            "throughput (ferrox vs zeronet)",
+            "throughput (ferrox vs zray-core)",
             Some(interval(0.90, 0.96, 0.99)),
             1650.0,
             1707.0,
@@ -1259,7 +1259,7 @@ mod tests {
     #[test]
     fn a_never_below_row_that_never_paired_is_unproven_and_fails() {
         let gate = gate_rows(&[Row::never_below(
-            "throughput (ferrox vs zeronet)",
+            "throughput (ferrox vs zray-core)",
             None,
             415.0,
             1707.0,

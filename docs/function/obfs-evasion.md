@@ -100,7 +100,7 @@ CI-priced ratios on record: 1.64, 1.77, 1.70, 1.83 (see Time).
 
 
 
-- **zeronet** `zero-evasion` and `zero-config`: the `sniSpoof` field set and defaults, the five methods, the 517-byte decoy with wildcard names, the record version rewrite, the empty record, the urgent byte and `ReadPastMark`, the label-boundary `tlssni` cut, the noise kinds, `count`, `randRange`, `quic`, the `finalmask.udp` spelling and the `RandBetween` bounds.
+- **zray-core** `zero-evasion` and `zero-config`: the `sniSpoof` field set and defaults, the five methods, the 517-byte decoy with wildcard names, the record version rewrite, the empty record, the urgent byte and `ReadPastMark`, the label-boundary `tlssni` cut, the noise kinds, `count`, `randRange`, `quic`, the `finalmask.udp` spelling and the `RandBetween` bounds.
 - **xray-core** `transport/internet/finalmask`: the `finalmask.udp[type=noise]` container, the `settings.noises` freedom schema and the `Fragment` stage the TLS cut reuses.
 - **sing-box** `common/tlsfragment` and `option/tls.go`: `splitRecord`'s one boundary per SNI label and `fragmentFallbackDelay`, moved under the backend so the cut lands on the ClientHello records.
 - **LxBox** `docs/spec/features/016-DPI_HARDENING/`: the mixed-case name, first letter upper and the rest drawn, applied in place and shared with every shape.

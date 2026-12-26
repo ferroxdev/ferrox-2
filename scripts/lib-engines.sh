@@ -78,7 +78,7 @@ shar_core_lib_name() {
 
 engine_platform_supported() {
   case "$1" in
-    ours) [[ "$(uname -s)" == Linux ]] ;;
+    ours | openvpn | openvpn3) [[ "$(uname -s)" == Linux ]] ;;
     aerion | shar-core | slipstream-rust | slipstream-anonvector) case "$(uname -s)" in Linux | Darwin) return 0 ;; *) return 1 ;; esac ;;
     mihomo | concord) case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) return 1 ;; *) return 0 ;; esac ;;
     *) return 0 ;;
@@ -182,12 +182,12 @@ build() {
       cp scripts/run-v2raya.py "$binary" || return 1
       chmod +x "$binary"
       ;;
-    zeronet)
+    zray-core)
       note "building the pinned Zray-Core at $rev"
-      (cd "upstream/$name" && CARGO_TARGET_DIR="$engine_build_dir/zeronet-target" \
+      (cd "upstream/$name" && CARGO_TARGET_DIR="$engine_build_dir/zray-core-target" \
         env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS cargo build --release --locked -p zray-cli --bin zray) || return 1
       local zray_bin
-      zray_bin="$(built "$engine_build_dir/zeronet-target/release/zray")" || return 1
+      zray_bin="$(built "$engine_build_dir/zray-core-target/release/zray")" || return 1
       cp "$zray_bin" "$binary" || return 1
       ;;
     xray-rs)
@@ -416,7 +416,7 @@ print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$part")" || 
 config_arg_for() {
   case "$1" in
     sing-box) echo short ;;
-    zeronet) echo positional ;;
+    zray-core) echo positional ;;
     xray-rs | rxray) echo short ;;
     ours) echo short ;;
     concord) echo short ;;

@@ -2185,10 +2185,32 @@ impl Connection {
         }
     }
 
+    /// On Windows a half-close's `shutdown` is refused while a sibling leg's timed-out blocking read retires; the read ends within the timer quantum, so retry before dropping the FIN.
+    fn shutdown_stream(stream: &TcpStream, how: Shutdown) -> io::Result<()> {
+        #[cfg(windows)]
+        {
+            let refused = |error: &io::Error| {
+                matches!(how, Shutdown::Write) && error.kind() == io::ErrorKind::NotConnected
+            };
+            let mut retries = 0u32;
+            loop {
+                match stream.shutdown(how) {
+                    Err(error) if refused(&error) && retries < 32 => {
+                        std::thread::sleep(Duration::from_millis(1));
+                        retries += 1;
+                    }
+                    result => return result,
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        stream.shutdown(how)
+    }
+
     /// Which direction of the full-duplex connection to tear down: the relay's half-close edge.
     pub(crate) fn shutdown(&self, how: Shutdown) -> io::Result<()> {
         match self {
-            Connection::Tcp(stream) => stream.shutdown(how),
+            Connection::Tcp(stream) => Self::shutdown_stream(stream, how),
             Connection::Masked(masked) => {
                 if let Some(state) = &masked.xmc
                     && let Some(Ok(session)) = state.session.get()
@@ -2199,7 +2221,7 @@ impl Connection {
                 if matches!(how, Shutdown::Write | Shutdown::Both) {
                     let _ = masked.flush_chain();
                 }
-                masked.stream.shutdown(how)
+                Self::shutdown_stream(&masked.stream, how)
             }
             Connection::Metered(metered) => metered.inner.shutdown(how),
             Connection::Codec { inner, codec } => {

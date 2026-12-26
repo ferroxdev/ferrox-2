@@ -113,7 +113,7 @@ Zero-copy/zero-allocation on the hot path: `datagram-payload-copies-per-forwarde
 
 The client's bytes are the pinned references' bytes, checked by a differential. `scripts/socks5-oracle` drives pinned `xray-core`'s `ClientHandshake` and `EncodeUDPPacket` over an in-memory pipe and prints every octet; the Rust side replays the same `script.txt` and the runs are compared octet for octet: six handshakes (no-auth and credentialed, over IPv4, domain, IPv6 and a name spelling an IPv4 address) and four datagram frames. The oracle is a Go program over the pinned module, so it is a reference and not a copy.
 
-The one place the tree diverges is the method list. The pinned writers offer exactly the one method they will use — `[5, 1, 0]` without a credential, `[5, 1, 2]` with one — and so does this client. `zeronet`'s `connect_socks5` offers two (`[5, 2, 0, 2]`), which reaches one more server; this tree's front answers `[5, 2]` when configured with accounts and `[5, 0]` when not. One method is what the references write.
+The one place the tree diverges is the method list. The pinned writers offer exactly the one method they will use — `[5, 1, 0]` without a credential, `[5, 1, 2]` with one — and so does this client. `zray-core`'s `connect_socks5` offers two (`[5, 2, 0, 2]`), which reaches one more server; this tree's front answers `[5, 2]` when configured with accounts and `[5, 0]` when not. One method is what the references write.
 
 
 ## HTTP fallback

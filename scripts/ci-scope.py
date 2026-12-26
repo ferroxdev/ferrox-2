@@ -176,14 +176,34 @@ def pages_for(name: str, scopes: dict) -> list[str]:
             if matches(page, name, scope.get("symbols", []))]
 
 
+def code_changed(path: str, lines: list[str]) -> bool:
+    """Whether a hunk moves code, not just a comment or blank line."""
+    for line in lines:
+        row = line[1:].strip() if line[:1] in "+-" else line.strip()
+        if not row:
+            continue
+        if path.endswith(".rs") and row.startswith("//"):
+            continue
+        if path.endswith((".py", ".sh", ".bash")) \
+                and row.startswith("#") and not row.startswith("#!"):
+            continue
+        return True
+    return False
+
+
 def hunk_pages(root: str, base: str, path: str,
-               hunks: list[tuple[int, int, int, int]], lines: list[str],
+               hunks: list[list], lines: list[str],
                scopes: dict) -> list[tuple[str, list[str]]]:
     """What one shared file's change is, name by name, and who claims each.
 
     A Rust hunk is read from both sides of the diff because a deletion has no new
     lines to look at, and removing a rung is still a change to that rung.
+    Comment-only hunks owe no method proof.
     """
+    code_hunks = [hunk for hunk in hunks
+                  if len(hunk) < 5 or code_changed(path, hunk[4])]
+    if not code_hunks:
+        return []
     if path in PAGE_KEYED:
         return row_pages(lines, scopes)
     if path in SYMBOL_KEYED:
@@ -195,7 +215,8 @@ def hunk_pages(root: str, base: str, path: str,
                              capture_output=True, text=True, cwd=root,
                              stdin=subprocess.DEVNULL, timeout=60)
         blobs[side] = out.stdout if out.returncode == 0 else ""
-    for old_start, old_count, new_start, new_count in hunks:
+    for hunk in code_hunks:
+        old_start, old_count, new_start, new_count = hunk[:4]
         resolved: list[tuple[str, list[str]]] = []
         unresolved = False
         for blob, start, count in ((blobs["old"], old_start, old_count),
@@ -222,8 +243,9 @@ def hunk_pages(root: str, base: str, path: str,
 def parse_diff(text: str) -> tuple[dict[str, list], dict[str, list[str]]]:
     """`path -> hunks` and `path -> changed lines` from a `git diff -U0`.
 
-    A hunk is the old and new start and count; the changed lines are the body's
-    `+` and `-` rows, which is what a data file's row key is read from.
+    A hunk is the old and new start and count plus its changed lines; the body's
+    `+` and `-` rows are what a data file's row key and a comment-only hunk are
+    read from.
     """
     hunks: dict[str, list] = {}
     bodies: dict[str, list[str]] = {}
@@ -245,11 +267,13 @@ def parse_diff(text: str) -> tuple[dict[str, list], dict[str, list[str]]]:
             match = re.match(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line)
             if match:
                 hunks.setdefault(path, []).append(
-                    (int(match.group(1)), int(match.group(2) or 1),
-                     int(match.group(3)), int(match.group(4) or 1)))
+                    [int(match.group(1)), int(match.group(2) or 1),
+                     int(match.group(3)), int(match.group(4) or 1), []])
             continue
         if line[:1] in "+-" and not line.startswith(("+++", "---")):
             bodies.setdefault(path, []).append(line)
+            if path in hunks and hunks[path]:
+                hunks[path][-1][4].append(line)
     return hunks, bodies
 
 
@@ -374,13 +398,15 @@ def filter_suite(pin: str, suite: str, patterns: list[str]) -> str:
 
 
 def classify(changed: list[str], scopes: dict[str, dict[str, list[str]]],
-             names: dict[str, list[tuple[str, list[str]]]] | None = None) -> dict:
+             names: dict[str, list[tuple[str, list[str]]]] | None = None,
+             comment_only: set[str] | None = None) -> dict:
     """Which methods a diff touches, or why it touches everything.
 
     `names` maps a changed shared path to the pairs `(thing, pages)` its hunks
     resolve to — an item name in a Rust file, a row key or symbol in a data file;
     without it (a path list from `--changed-file`, or no diff at all) a file no
-    page claims stays shared, which is the wide answer.
+    page claims stays shared, which is the wide answer. `comment_only` names
+    files whose hunks move no code, so they owe no method measurement.
     """
     methods: set[str] = set()
     unclaimed: set[str] = set()
@@ -399,6 +425,8 @@ def classify(changed: list[str], scopes: dict[str, dict[str, list[str]]],
                 or path.startswith(".cargo/") \
                 or (path.endswith(".toml") and path.startswith("crates/")):
             rust = True
+        if comment_only and path in comment_only:
+            continue
         page = re.match(r"^docs/function/([A-Za-z0-9_.-]+)\.md$", path)
         if page and page.group(1) in scopes:
             methods.add(page.group(1))
@@ -414,6 +442,8 @@ def classify(changed: list[str], scopes: dict[str, dict[str, list[str]]],
                 shared = f"{path} is claimed by {' and '.join(sorted(owners))}"
                 continue
             found = (names or {}).get(path)
+            if found is not None and not found:
+                continue
             if found:
                 # Every hunk of this shared file belongs to a thing a page claims,
                 # so the file is not what this change is; those things are.
@@ -533,12 +563,19 @@ def build_plan(root: str, changed: list[str], hunks: dict | None = None,
     """Classify a change list and fill in the matrix, rows and suites it owes."""
     scopes = pages(root)
     attributed = None
+    comment_only: set[str] | None = None
     if base and hunks is not None:
         base = merge_base(root, base)
         attributed = {path: hunk_pages(root, base, path, hunks.get(path, []),
                                        (bodies or {}).get(path, []), scopes)
                       for path in shared_paths(changed, scopes)}
-    plan = classify(changed, scopes, attributed)
+        comment_only = {
+            path for path in changed
+            if not path.startswith(TOOL) and hunks.get(path)
+            and not any(len(hunk) < 5 or code_changed(path, hunk[4])
+                        for hunk in hunks[path])
+        }
+    plan = classify(changed, scopes, attributed, comment_only)
     measure(root, scopes, plan)
     return plan
 
@@ -1007,6 +1044,28 @@ def cmd_selftest(args: argparse.Namespace) -> int:
     failed += 0 if ok else 1
     print(f"selftest: {'ok  ' if ok else 'FAIL'} a counts hunk is read as its row key "
           f"({hunks} {rows})")
+    comment_diff = """diff --git a/crates/ferrox-core/src/hysteria.rs b/crates/ferrox-core/src/hysteria.rs
+--- a/crates/ferrox-core/src/hysteria.rs
++++ b/crates/ferrox-core/src/hysteria.rs
+@@ -735 +735 @@
+-/// old zeronet path
++/// new zray-core path
+@@ -740 +740 @@
+-let value = 1;
++let value = 2;
+"""
+    comment_hunks, _ = parse_diff(comment_diff)
+    comment_lines = comment_hunks["crates/ferrox-core/src/hysteria.rs"]
+    ok = not code_changed("crates/ferrox-core/src/hysteria.rs", comment_lines[0][4]) \
+        and code_changed("crates/ferrox-core/src/hysteria.rs", comment_lines[1][4])
+    failed += 0 if ok else 1
+    print(f"selftest: {'ok  ' if ok else 'FAIL'} a comment-only hunk is not code")
+    plan = classify(["crates/ferrox-core/src/hysteria.rs"], scopes,
+                    comment_only={"crates/ferrox-core/src/hysteria.rs"})
+    ok = not plan["wide"] and not plan["methods"] and plan["rust"]
+    failed += 0 if ok else 1
+    print(f"selftest: {'ok  ' if ok else 'FAIL'} a comment-only file owes no proof "
+          f"-> wide={plan['wide']} methods={plan['methods']} rust={plan['rust']}")
     # The declarations have to name what is really in the tree, or the narrowing is
     # a claim about a function that does not exist.
     for label, name, want in [

@@ -170,7 +170,7 @@ impl Target<'_> {
 /// The pinned writers offer exactly the one method they will use — `[5, 1, 0]` without a
 /// credential and `[5, 1, 2]` with one, which is what `xray-core`'s `ClientHandshake` and
 /// `hev-socks5-core`'s `hev_socks5_client_write_auth_methods` each write. Offering both
-/// (`[5, 2, 0, 2]`, as `zeronet`'s `connect_socks5` does) reaches one more server: this
+/// (`[5, 2, 0, 2]`, as `zray-core`'s `connect_socks5` does) reaches one more server: this
 /// tree's own front answers `[5, 2]` when it is configured with accounts and `[5, 0]`
 /// when it is not, so a client that offers `USER` first and `NONE` second is answered
 /// with whichever the front wants, and a client that offers only the method the front

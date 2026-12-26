@@ -245,7 +245,7 @@ The reader has a second poll. `lane_pool` hands a relay at most `RELAY_LANES` wo
 
 ## Time
 
-CI `vless-xhttp-down-8` (standard tier, 3 repeats, linux x86_64, gate passed — an autohub config, `path: /share` and no mode, so the served and dialled shapes meet the same resolution): **3.31× xray-core's throughput** (medians 4141 vs 1251 MiB/s), **3.37× leaner CPU** (657 vs 2218 ms/GiB), **3.87× leaner peak RSS** (10.1 vs 39.2 MiB) and **47.7× fewer kernel calls per GiB** — on 43 threads against xray's 16, and ahead of zeronet too (1.54× throughput, 1.60× CPU).
+CI `vless-xhttp-down-8` (standard tier, 3 repeats, linux x86_64, gate passed — an autohub config, `path: /share` and no mode, so the served and dialled shapes meet the same resolution): **3.31× xray-core's throughput** (medians 4141 vs 1251 MiB/s), **3.37× leaner CPU** (657 vs 2218 ms/GiB), **3.87× leaner peak RSS** (10.1 vs 39.2 MiB) and **47.7× fewer kernel calls per GiB** — on 43 threads against xray's 16, and ahead of zray-core too (1.54× throughput, 1.60× CPU).
 
 On the 4-logical-CPU `ubuntu-latest` cell the same scenario is harness-bound at the `rust` row: full tier, 5 repeats, a CI run measured **1477 vs 163 MiB/s** (9.06x) on this tree's server and **328 vs 154** (2.13x) against the reference, with `xray-core-rust` at **448** and **568** MiB/s against a 545 MiB/s one-hop ceiling. The 0.58x `rust` ratio that cell yields is therefore an upper bound, not a replacement for the 0.36x filed floor. What it does show is the server-thread leg: **15 threads against the reference's 15** under the xray-core client, closing the down-8 1.73x gap; the up and duplex cells still peak at 1.09–1.12x.
 
