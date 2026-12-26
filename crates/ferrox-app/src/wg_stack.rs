@@ -405,10 +405,11 @@ impl TxToken for QueueTx<'_> {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut buffer = Vec::with_capacity(self.headroom + len + WG_TAG_SIZE);
-        buffer.resize(self.headroom + len, 0);
-        let answer = f(&mut buffer[self.headroom..]);
-        self.tx.push_back(Buf::Vec(buffer));
+        let mut room = crate::proxy::uninit_room(self.headroom + len);
+        room[..self.headroom].fill(std::mem::MaybeUninit::new(0));
+        let answer = f(crate::proxy::room_as_mut_bytes(&mut room[self.headroom..]));
+        room.reserve(WG_TAG_SIZE);
+        self.tx.push_back(Buf::Vec(crate::proxy::assume_filled(room)));
         answer
     }
 }
@@ -1454,15 +1455,6 @@ fn lower_syn_mss(packet: &mut [u8], at: usize, mtu: usize) {
 }
 
 /// Whether the segment is a TCP SYN, the only packet `lower_syn_mss` rewrites.
-fn is_syn(packet: &[u8]) -> bool {
-    let Some((ip_header, _, _)) = tcp_view(packet) else {
-        return false;
-    };
-    packet
-        .get(ip_header + 13)
-        .is_some_and(|flags| flags & 0x02 != 0)
-}
-
 fn lower_syn_ack_mss(packet: &mut [u8], at: usize, mtu: usize) {
     let Some((ip_header, _, _)) = tcp_view(&packet[at..]) else {
         return;
@@ -2808,10 +2800,15 @@ struct Retx {
 }
 
 impl Retx {
+    #[cfg(test)]
     fn observe(&mut self, packet: &[u8], now: StdInstant) {
         let Some(seg) = parse_tcp(packet) else {
             return;
         };
+        self.observe_segment(&seg, now);
+    }
+
+    fn observe_segment(&mut self, seg: &TcpSegment, now: StdInstant) {
         let (key, dir) = seg.key_dir();
         let rk = RetxKey { key, dir: 1 - dir };
         if seg.flags & 0x04 != 0 {
@@ -2953,7 +2950,6 @@ struct ServerStack {
     flows: Vec<Flow>,
     readiness: Readiness,
     listeners: HashMap<u16, Vec<Listener>>,
-    syn_ports: Vec<u16>,
     udp: HashMap<([u8; 32], SocketAddr, SocketAddr), UdpLane>,
     to_tunnel: ToTunnel,
     /// Fragment tails a full tunnel queue refused mid-run, drained before any newer packet so a run is never interleaved or torn by later traffic.
@@ -3038,7 +3034,6 @@ impl ServerStack {
             flows: Vec::new(),
             readiness: Readiness::new(),
             listeners: HashMap::new(),
-            syn_ports: Vec::new(),
             udp: HashMap::new(),
             to_tunnel: to_tunnel.into(),
             pending_tx: std::collections::VecDeque::new(),
@@ -3156,12 +3151,17 @@ impl ServerStack {
         let protocol = inner_protocol(&bytes[at..]);
         match protocol {
             Some(PROTOCOL_TCP) => {
-                // `lower_syn_mss` rewrites only a SYN's MSS option, so only a SYN pays the copy that makes the incoming datagram mutable; a data segment is pushed where it lies.
-                self.retx.observe(&bytes[at..], StdInstant::now());
-                if is_syn(&bytes[at..]) {
-                    let mut owned = bytes.into_vec();
-                    lower_syn_mss(&mut owned, at, self.syn_mss_mtu);
-                    bytes = Buf::from(owned);
+                if let Some(seg) = parse_tcp(&bytes[at..]) {
+                    self.retx.observe_segment(&seg, StdInstant::now());
+                    if seg.flags & 0x02 != 0 {
+                        if seg.flags & 0x10 == 0 {
+                            self.listen(seg.dst_port);
+                        }
+                        // `lower_syn_mss` rewrites only a SYN's MSS option, so only a SYN pays the copy that makes the incoming datagram mutable; a data segment is pushed where it lies.
+                        let mut owned = bytes.into_vec();
+                        lower_syn_mss(&mut owned, at, self.syn_mss_mtu);
+                        bytes = Buf::from(owned);
+                    }
                 }
                 self.device.push(bytes, at);
             }
@@ -3253,17 +3253,7 @@ impl ServerStack {
     #[allow(clippy::too_many_lines)]
     fn poll(&mut self) -> bool {
         self.reap_workers();
-        self.syn_ports.clear();
         self.reassembly.expire_due();
-        for (packet, at) in &self.device.rx {
-            if let Some(port) = tcp_syn_port(&packet[*at..]) {
-                self.syn_ports.push(port);
-            }
-        }
-        for i in 0..self.syn_ports.len() {
-            let port = self.syn_ports[i];
-            self.listen(port);
-        }
         let now = self.now();
         self.iface.poll(now, &mut self.device, &mut self.sockets);
         self.handoff();
@@ -3813,6 +3803,7 @@ fn add_default_routes(iface: &mut Interface, addresses: &[IpAddr]) {
 
 /// The destination port of an unfragmented TCP SYN, the packet that raises a
 /// listener on a server that owns none of the addresses it receives.
+#[cfg(test)]
 fn tcp_syn_port(packet: &[u8]) -> Option<u16> {
     let tcp = match packet.first()? >> 4 {
         4 => {
