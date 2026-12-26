@@ -44,6 +44,12 @@ const MAX_UNDERLAY_AUTH: usize =
 #[cfg(unix)]
 const MAX_SERVER_WORKERS: usize = 32;
 
+#[cfg(test)]
+std::thread_local! {
+    static SHORT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SALT_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn lanes_for_burst() -> usize {
     static CORES: OnceLock<usize> = OnceLock::new();
     let cores =
@@ -3467,14 +3473,32 @@ impl Server {
         let mut ids = std::mem::take(&mut self.group_ids);
         ids.clear();
         let mut count = 0;
+        let mut last: Option<([u8; SCID_LEN], usize)> = None;
         for at in 0..taken {
             let Some((bytes, from)) = batch.at(at) else {
                 continue;
             };
-            if bytes.first().is_some_and(|byte| byte & 0x40 == 0) {
+            let Some(&first) = bytes.first() else {
+                continue;
+            };
+            if first & 0x40 == 0 {
                 self.underlay
                     .route_datagram(bytes, from, Arc::clone(&self.sock));
                 continue;
+            }
+            let mut short = None;
+            if first & 0x80 == 0
+                && let Some(dcid) = bytes.get(1..=SCID_LEN)
+            {
+                if let Some((cached, idx)) = last.as_ref()
+                    && dcid == cached.as_slice()
+                {
+                    groups[*idx].packets.push(at);
+                    continue;
+                }
+                let mut key = [0u8; SCID_LEN];
+                key.copy_from_slice(dcid);
+                short = Some(key);
             }
             let Some(session) = self.session_for(bytes, from) else {
                 continue;
@@ -3496,6 +3520,7 @@ impl Server {
                 ids.insert(key, idx);
                 idx
             };
+            last = short.map(|key| (key, idx));
             groups[idx].packets.push(at);
         }
         for group in groups.iter_mut().take(count) {
@@ -3514,6 +3539,8 @@ impl Server {
             return None;
         }
         if bytes[0] & 0x80 == 0 {
+            #[cfg(test)]
+            SHORT_LOOKUPS.with(|lookups| lookups.set(lookups.get() + 1));
             return self.conns.get(&bytes[1..=SCID_LEN]).cloned();
         }
         let header = quiche::Header::from_slice(bytes, SCID_LEN).ok()?;
@@ -3669,7 +3696,6 @@ impl Server {
             }
         }
         let state = &mut *inner;
-        state.seen.retain(|id| !conn.stream_closed(*id));
         state.readable.clear();
         state.readable.extend(conn.readable());
         let mut ids = std::mem::take(&mut state.readable);
@@ -4060,8 +4086,6 @@ impl UnderlayHub {
         {
             return;
         }
-        let mut salt = [0u8; wire::UNDERLAY_SALT_LEN];
-        salt.copy_from_slice(&bytes[..wire::UNDERLAY_SALT_LEN]);
         let mut start = None;
         {
             let mut state = self.lock();
@@ -4070,6 +4094,10 @@ impl UnderlayHub {
             }
             let now = Instant::now();
             if state.starting.contains_key(&from) {
+                let mut salt = [0u8; wire::UNDERLAY_SALT_LEN];
+                salt.copy_from_slice(&bytes[..wire::UNDERLAY_SALT_LEN]);
+                #[cfg(test)]
+                SALT_COPIES.with(|copies| copies.set(copies.get() + 1));
                 enqueue_underlay(
                     &mut state,
                     salt,
@@ -4086,6 +4114,10 @@ impl UnderlayHub {
                 self.deliver(&session, bytes);
                 return;
             }
+            let mut salt = [0u8; wire::UNDERLAY_SALT_LEN];
+            salt.copy_from_slice(&bytes[..wire::UNDERLAY_SALT_LEN]);
+            #[cfg(test)]
+            SALT_COPIES.with(|copies| copies.set(copies.get() + 1));
             if let Some(pending) = state.pending.get_mut(&salt)
                 && !pending.working
                 && let Some(auth) = pending.auth.as_ref()
@@ -4101,7 +4133,7 @@ impl UnderlayHub {
                 pending.working = true;
                 pending.deadline = now + self.evict_timeout;
                 state.starting.insert(from, salt);
-                start = Some(auth);
+                start = Some((auth, salt));
             }
             enqueue_underlay(
                 &mut state,
@@ -4113,7 +4145,7 @@ impl UnderlayHub {
                 start.is_some(),
             );
         }
-        if let Some(auth) = start {
+        if let Some((auth, salt)) = start {
             self.spawn_session(salt, auth, from, reply);
         }
     }
@@ -5158,6 +5190,240 @@ mod tests {
             .join(",")
     }
 
+    fn quic_identity(name: &str) -> ferrox_core::tls::TlsServerConfig {
+        let minted = rcgen::generate_simple_self_signed(vec![name.to_owned()]).expect("mints");
+        let roots = crate::quic::parse_ca_pem(minted.cert.pem().as_bytes());
+        assert_ne!(roots, Vec::<Vec<u8>>::new());
+        ferrox_core::tls::TlsServerConfig {
+            certs: vec![ferrox_core::tls::CertEntry {
+                cert_chain: roots,
+                key_der: minted.signing_key.serialize_der(),
+                key_kind: ferrox_core::tls::ServerKeyKind::Pkcs8,
+                reload: None,
+                ocsp: None,
+            }],
+            alpn: Vec::new(),
+            min_version: None,
+            max_version: None,
+            cipher_suites: Vec::new(),
+            curves: Vec::new(),
+            send_tickets: true,
+            reject_unknown_sni: false,
+            server_config_cache: std::sync::Arc::default(),
+            issuer: None,
+            ech_server_keys: None,
+            master_key_log: None,
+            kernel_tx: false,
+            kernel_rx: false,
+        }
+    }
+
+    fn pass_flight(from: &mut QuicheConnection, to: &mut QuicheConnection) {
+        let mut out = [0u8; 2048];
+        while let Ok((written, info)) = from.send(&mut out) {
+            let _ = to.recv(
+                &mut out[..written],
+                quiche::RecvInfo {
+                    from: info.from,
+                    to: info.to,
+                },
+            );
+        }
+    }
+
+    fn handshaken_pair(
+        identity: &ferrox_core::tls::TlsServerConfig,
+    ) -> (QuicheConnection, QuicheConnection) {
+        let client_addr: SocketAddr = "127.0.0.1:40001".parse().expect("address");
+        let server_addr: SocketAddr = "127.0.0.1:40002".parse().expect("address");
+        let mut server_config = crate::quic::serve_config(identity).expect("serves");
+        let mut client_config = crate::quic::quiche_config_insecure(None).expect("trusts");
+        let mut server_cid = [0u8; SCID_LEN];
+        crate::entropy::fill(&mut server_cid).expect("entropy");
+        let server_cid = quiche::ConnectionId::from_ref(&server_cid);
+        let mut server = quiche::accept_with_buf_factory::<crate::quic::BytesBufFactory>(
+            &server_cid,
+            None,
+            server_addr,
+            client_addr,
+            &mut server_config,
+        )
+        .expect("accepts");
+        let mut client_cid = [0u8; SCID_LEN];
+        crate::entropy::fill(&mut client_cid).expect("entropy");
+        let client_cid = quiche::ConnectionId::from_ref(&client_cid);
+        let mut client = quiche::connect_with_buffer_factory::<crate::quic::BytesBufFactory>(
+            Some("juicity.test"),
+            &client_cid,
+            client_addr,
+            server_addr,
+            &mut client_config,
+        )
+        .expect("connects");
+        for _ in 0..64 {
+            pass_flight(&mut client, &mut server);
+            pass_flight(&mut server, &mut client);
+            if client.is_established() && server.is_established() {
+                break;
+            }
+        }
+        assert!(
+            client.is_established() && server.is_established(),
+            "the test pair handshakes"
+        );
+        (client, server)
+    }
+
+    fn test_server(sock: Arc<Datagram>, local: SocketAddr, template: quiche::Config) -> Server {
+        let stop = Arc::new(AtomicBool::new(false));
+        Server {
+            sock,
+            local,
+            users: Vec::new(),
+            template,
+            freedom: false,
+            auth_timeout: Duration::from_secs(10),
+            udp_timeout: Duration::from_secs(60),
+            keep_alive: None,
+            disable_udp_443: false,
+            meter: crate::stats::Meter::default(),
+            stop: Arc::clone(&stop),
+            live: Arc::new(AtomicUsize::new(0)),
+            conns: HashMap::new(),
+            next: None,
+            sessions: 0,
+            udp_sockets: Arc::new(AtomicUsize::new(0)),
+            plan: None,
+            underlay: Arc::new(UnderlayHub::new(
+                Arc::clone(&stop),
+                Arc::new(AtomicUsize::new(0)),
+                Duration::from_secs(10),
+                Duration::from_secs(60),
+                false,
+                false,
+                None,
+                proxy::FlowDial::native(None, None),
+            )),
+            dial: proxy::FlowDial::native(None, None),
+            groups: Vec::new(),
+            group_ids: HashMap::new(),
+            dead: HashSet::new(),
+            seen: HashSet::new(),
+        }
+    }
+
+    #[test]
+    fn a_turn_leaves_the_closed_stream_sweep_to_the_tick() {
+        let identity = quic_identity("juicity.test");
+        let (mut client, mut server_conn) = handshaken_pair(&identity);
+        client
+            .stream_send(2, b"x", true)
+            .expect("opens a unidirectional stream");
+        pass_flight(&mut client, &mut server_conn);
+        let mut room = [0u8; 16];
+        let _ = server_conn.stream_recv(2, &mut room);
+        let _ = server_conn.stream_shutdown(2, quiche::Shutdown::Read, 0);
+        assert!(
+            server_conn.stream_closed(2),
+            "the peer finished its unidirectional stream"
+        );
+        let mut seen = HashSet::new();
+        seen.insert(2);
+        let session = Arc::new(Session {
+            conn: Arc::new(Mutex::new(server_conn)),
+            registry: Arc::new(quic::StreamRegistry::new()),
+            born: Instant::now(),
+            auth_from: Mutex::new(None),
+            last_ping: Mutex::new(Instant::now()),
+            inner: Mutex::new(Inner {
+                authed: true,
+                auth: Vec::new(),
+                auth_id: None,
+                underlay_auth: Vec::new(),
+                seen,
+                readable: Vec::new(),
+            }),
+        });
+        let sock = Arc::new(Datagram::plain(
+            UdpSocket::bind("127.0.0.1:0").expect("binds"),
+        ));
+        let local = sock.local_addr().expect("address");
+        let template = crate::quic::serve_config(&identity).expect("template");
+        let mut server = test_server(Arc::clone(&sock), local, template);
+        server
+            .conns
+            .insert(vec![7u8; SCID_LEN], Arc::clone(&session));
+        server.turn(&session);
+        assert!(
+            session.inner.lock().expect("inner").seen.contains(&2),
+            "a turn leaves the closed stream cleanup to the tick"
+        );
+        server.tick();
+        assert!(
+            !session.inner.lock().expect("inner").seen.contains(&2),
+            "the periodic tick sweeps the closed stream"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_run_for_one_short_header_dcid_looks_up_its_session_once() {
+        let identity = quic_identity("juicity.test");
+        let sock = Arc::new(Datagram::plain(
+            UdpSocket::bind("127.0.0.1:0").expect("binds"),
+        ));
+        let local = sock.local_addr().expect("address");
+        let mut template = crate::quic::serve_config(&identity).expect("template");
+        let dcid = [0x33u8; SCID_LEN];
+        let cid = quiche::ConnectionId::from_ref(&dcid);
+        let conn = quiche::accept_with_buf_factory::<crate::quic::BytesBufFactory>(
+            &cid,
+            None,
+            local,
+            "127.0.0.1:40001".parse().expect("peer"),
+            &mut template,
+        )
+        .expect("accepts");
+        let session = Arc::new(Session {
+            conn: Arc::new(Mutex::new(conn)),
+            registry: Arc::new(quic::StreamRegistry::new()),
+            born: Instant::now(),
+            auth_from: Mutex::new(None),
+            last_ping: Mutex::new(Instant::now()),
+            inner: Mutex::new(Inner {
+                authed: true,
+                auth: Vec::new(),
+                auth_id: None,
+                underlay_auth: Vec::new(),
+                seen: HashSet::new(),
+                readable: Vec::new(),
+            }),
+        });
+        let mut server = test_server(Arc::clone(&sock), local, template);
+        server.conns.insert(dcid.to_vec(), session);
+        let sender = UdpSocket::bind("127.0.0.1:0").expect("sender binds");
+        let mut packet = vec![0x40u8];
+        packet.extend_from_slice(&dcid);
+        packet.push(0);
+        for _ in 0..4 {
+            sender.send_to(&packet, local).expect("sends");
+        }
+        let mut batch = quic::Batch::new();
+        assert_eq!(quic::recv_batch(&sock, &mut batch), quic::Drain::Read);
+        assert_eq!(
+            batch.len(),
+            4,
+            "the four short-header packets arrive together"
+        );
+        SHORT_LOOKUPS.with(|lookups| lookups.set(0));
+        server.route_batch(&mut batch);
+        assert_eq!(
+            SHORT_LOOKUPS.with(std::cell::Cell::get),
+            1,
+            "one run of packets for one DCID costs one session lookup"
+        );
+    }
+
     #[test]
     fn a_juicity_outbound_reads_the_reference_spellings() {
         let root = crate::json::parse(
@@ -5738,6 +6004,49 @@ mod tests {
         let pending = state.pending.get(&salt).expect("pending auth");
         assert!(pending.auth.is_some());
         assert!(!pending.working);
+    }
+
+    #[test]
+    fn an_established_underlay_session_routes_without_copying_the_salt() {
+        let (hub, target, target_addr, reply) = underlay_hub();
+        let psk = [9u8; wire::UNDERLAY_KEY_LEN];
+        let salt = [7u8; wire::UNDERLAY_SALT_LEN];
+        let from: SocketAddr = "127.0.0.1:40000".parse().expect("address");
+        hub.sockets.fetch_add(1, Ordering::Relaxed);
+        let session = Arc::new(UnderlaySession {
+            key: psk,
+            target: target_addr,
+            source: from,
+            reply: Arc::clone(&reply),
+            socket: UnderlaySocket::Direct(UdpSocket::bind("127.0.0.1:0").expect("binds")),
+            activity: Arc::new(Activity::new()),
+            stop: Arc::new(AtomicBool::new(false)),
+            worker: Mutex::new(None),
+            sockets: Arc::clone(&hub.sockets),
+        });
+        hub.lock().sessions.insert(from, session);
+        let mut established = underlay_packet(&psk, &salt, b"one");
+        SALT_COPIES.with(|copies| copies.set(0));
+        hub.route_datagram(&mut established, from, Arc::clone(&reply));
+        let mut buf = [0u8; 64];
+        let (n, _) = target.recv_from(&mut buf).expect("delivered");
+        assert_eq!(&buf[..n], b"one");
+        assert_eq!(
+            SALT_COPIES.with(std::cell::Cell::get),
+            0,
+            "an established session routes without copying salt"
+        );
+        let queued_from: SocketAddr = "127.0.0.1:40003".parse().expect("address");
+        let queued_salt = [8u8; wire::UNDERLAY_SALT_LEN];
+        let mut queued = underlay_packet(&[4u8; wire::UNDERLAY_KEY_LEN], &queued_salt, b"two");
+        SALT_COPIES.with(|copies| copies.set(0));
+        hub.route_datagram(&mut queued, queued_from, Arc::clone(&reply));
+        assert_eq!(
+            SALT_COPIES.with(std::cell::Cell::get),
+            1,
+            "a queued datagram reads its salt once"
+        );
+        hub.close();
     }
 
     fn underlay_packet(
