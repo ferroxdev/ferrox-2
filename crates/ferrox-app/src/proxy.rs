@@ -3982,10 +3982,21 @@ pub(crate) fn echo_trace(stage: &str) {
             .get_or_init(std::time::Instant::now)
             .elapsed()
             .as_millis();
-        println!(
-            "echo-trace: t={at} tid={:?} {stage}",
+        let line = format!(
+            "echo-trace: t={at} tid={:?} {stage}\n",
             std::thread::current().id()
         );
+        print!("{line}");
+        if let Ok(mut log) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../target/ci/echo-trace.log"
+            ))
+        {
+            let _ = log.write_all(line.as_bytes());
+        }
     }
 }
 
