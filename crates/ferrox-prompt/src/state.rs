@@ -535,13 +535,19 @@ fn superset_sources() -> &'static std::collections::HashMap<String, Vec<String>>
             if !line.starts_with('|') {
                 continue;
             }
-            let cells: Vec<&str> = line.split('|').collect();
-            if cells.len() < 6 {
+            let cells = cells(line);
+            if cells.len() < 5
+                || cells[0].is_empty()
+                || cells[0] == "row"
+                || cells[0]
+                    .chars()
+                    .all(|character| character == '-' || character == ':')
+            {
                 continue;
             }
-            let refs = cells[3];
+            let refs = &cells[3];
             let mut sources: Vec<String> = Vec::new();
-            let mut pages: Vec<String> = Vec::new();
+            let mut pages: Vec<String> = vec![format!("docs/function/{}.md", cells[0])];
             for reference in refs.split(',') {
                 let reference = reference.trim();
                 if let Some(rest) = reference.strip_prefix("upstream/") {
@@ -553,6 +559,7 @@ fn superset_sources() -> &'static std::collections::HashMap<String, Vec<String>>
                     && std::path::Path::new(reference)
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+                    && !pages.iter().any(|page| page.as_str() == reference)
                 {
                     pages.push(reference.to_owned());
                 }
@@ -570,7 +577,19 @@ fn superset_sources() -> &'static std::collections::HashMap<String, Vec<String>>
     })
 }
 
-/// The pins one row should be compared against, detected through the superset ledger: the row's own method page(s) name the ledger rows whose references are the pinned sources that row was read against. Rows with no ledger page fall back to topic/name matching over the row text (`references_for`).
+/// Whether `name` appears in `text` as a whole token, case-insensitively; hyphens stay inside a name so `sing-box` does not claim `sing-box-extended`.
+fn names_pin(text: &str, name: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let needle = name.to_ascii_lowercase();
+    let boundary = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_';
+    lower.match_indices(needle.as_str()).any(|(at, _)| {
+        let before = at.checked_sub(1).map(|index| lower.as_bytes()[index]);
+        let after = lower.as_bytes().get(at + needle.len()).copied();
+        before.is_none_or(|byte| !boundary(byte)) && after.is_none_or(|byte| !boundary(byte))
+    })
+}
+
+/// The pins one row should be compared against: the superset ledger's sources for the row's page, else pins named exactly in the row's `supported today by` cell.
 pub fn references_for_row(pins: &[Pin], row: &MethodRow) -> String {
     let mut hits: Vec<String> = Vec::new();
     let mut pages: Vec<&str> = Vec::new();
@@ -602,21 +621,25 @@ pub fn references_for_row(pins: &[Pin], row: &MethodRow) -> String {
             }
         }
     }
-    if hits.is_empty() {
-        return references_for(pins, &row.text);
+    if !hits.is_empty() {
+        let matched: Vec<&str> = pins
+            .iter()
+            .filter(|pin| hits.contains(&pin.name))
+            .map(|pin| pin.name.as_str())
+            .collect();
+        if !matched.is_empty() {
+            return matched.join(", ");
+        }
     }
-    let matched: Vec<&str> = pins
-        .iter()
-        .filter(|pin| pin.always || hits.contains(&pin.name))
+    let support = cells(&row.text).pop().unwrap_or_default();
+    pins.iter()
+        .filter(|pin| names_pin(&support, &pin.name))
         .map(|pin| pin.name.as_str())
-        .collect();
-    if matched.is_empty() {
-        return references_for(pins, &row.text);
-    }
-    matched.join(", ")
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
-/// The pins one row should be compared against: the `always` set plus every pin the row's own text names or topics; all pins when a row matches nothing, so the blank is never empty.
+/// The pins a rowless template compares against: the `always` set plus pins its text names or topics, else the full pin list.
 pub fn references_for(pins: &[Pin], row: &str) -> String {
     let lower = row.to_ascii_lowercase();
     let matched: Vec<&str> = pins
@@ -736,12 +759,64 @@ mod tests {
         let refs = references_for_row(&pins, quic);
         assert!(refs.contains("quiche"), "{refs}");
         assert!(refs.contains("xray-core"), "{refs}");
-        // A row whose page the ledger does not carry falls back to topic matching instead of going blank.
+        // A row whose page the ledger does not carry takes only pins named exactly in its support cell.
         let bare = rows
             .iter()
             .find(|row| !row.real_page)
             .expect("a greenfield row");
-        assert_ne!(references_for_row(&pins, bare), "");
+        let bare_refs = references_for_row(&pins, bare);
+        let support = cells(&bare.text).pop().unwrap_or_default();
+        for pin in &pins {
+            if !names_pin(&support, &pin.name) {
+                assert!(
+                    !names_pin(&bare_refs, &pin.name),
+                    "{pin:?} rode into {bare_refs}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_tun_row_names_its_ledger_sources_without_the_always_set() {
+        let pins = pins_from_text(include_str!("../../../upstream/pins.toml"));
+        let rows = methods_from_text(include_str!("../../../docs/matrix.md"));
+        let tun = rows
+            .iter()
+            .find(|row| row.method == "TUN inbound (native)")
+            .expect("row A98");
+        assert_eq!(
+            references_for_row(&pins, tun),
+            "xray-core, sing-box, xray-rust, zeronet"
+        );
+    }
+
+    #[test]
+    fn a_row_names_only_exact_support_pins_and_empty_stays_empty() {
+        let pins = pins_from_text(
+            "[sources.xray-core]\nalways = true\n\n[sources.sing-box]\nalways = true\n\n[sources.sing-box-extended]\nalways = true\n\n[sources.mihomo]\ntopics = \"quic\"\n\n[sources.mieru]\ntopics = \"mieru\"\n",
+        );
+        let row = MethodRow {
+            section: 'A',
+            index: "999".to_owned(),
+            method: "Sudoku protocol".to_owned(),
+            state: "planned".to_owned(),
+            implemented: false,
+            gap: Gap::Planned,
+            high_priority: false,
+            page: "docs/function/missing.md".to_owned(),
+            real_page: false,
+            text:
+                "| 999 | Sudoku protocol | planned | notes | sing-box-extended (pinned), mihomo |"
+                    .to_owned(),
+        };
+        assert_eq!(references_for_row(&pins, &row), "sing-box-extended, mihomo");
+        let empty = MethodRow {
+            text: "| 998 | No support | planned | notes | — |".to_owned(),
+            index: "998".to_owned(),
+            method: "No support".to_owned(),
+            ..row
+        };
+        assert_eq!(references_for_row(&pins, &empty), "");
     }
 
     #[test]
