@@ -1490,13 +1490,14 @@ fn flow_key(packet: &[u8]) -> Option<FlowKey> {
 }
 
 /// Reorder a batch so each flow's packets reach the peer together.
-fn group_flows(packets: &mut [Vec<u8>]) {
+fn group_flows<T: AsRef<[u8]>>(packets: &mut [T]) {
     if !(2..=64).contains(&packets.len()) {
         return;
     }
     let mut keys = [None; 64];
     for (slot, packet) in packets.iter().enumerate() {
-        let Some(key) = flow_key(packet) else {
+        let bytes: &[u8] = packet.as_ref();
+        let Some(key) = flow_key(bytes) else {
             return;
         };
         keys[slot] = Some(key);
