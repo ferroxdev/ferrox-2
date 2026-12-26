@@ -5,7 +5,9 @@
 //! builder does not translate, is sent to the optional sing-box sidecar rather
 //! than being dialled as direct: a missing translation is never a silent bypass.
 
-use crate::import::{ImportError, Share, split_share};
+use crate::import::{
+    ImportError, Share, normalize_xray_document, normalize_xray_outbound, split_share,
+};
 use crate::model::{
     DnsSettings, FoxyAccount, LaneKind, LaneRegion, LaneSettings, Profile, Protocol, RouteAction,
     RouteKind, RoutingRule, Settings, now_ms,
@@ -926,6 +928,7 @@ fn build_raw(
         serde_json::from_str(raw).map_err(|error| format!("raw outbound is not JSON: {error}"))?;
     if value.get("inbounds").is_some() || value.get("outbounds").is_some() {
         let mut document = value;
+        normalize_xray_document(&mut document);
         prepare_document(&mut document, settings, socks_port, chosen_outbound)?;
         return Ok(EngineConfig {
             kind: EngineKind::Ferrox,
@@ -978,7 +981,9 @@ fn build_raw(
         });
     }
     if value.get("protocol").is_some() {
-        let document = xray_document(value, settings, socks_port);
+        let mut outbound = value;
+        normalize_xray_outbound(&mut outbound);
+        let document = xray_document(outbound, settings, socks_port);
         return Ok(EngineConfig {
             kind: EngineKind::Ferrox,
             json: serde_json::to_string_pretty(&document)
@@ -2599,6 +2604,7 @@ pub fn outbound_from_link(link: &str, protocol: Protocol) -> Result<Value, Strin
         Protocol::Http => server_outbound("http", &share)?,
         Protocol::Hysteria | Protocol::Hysteria2 => hysteria_outbound(&share, protocol),
         Protocol::Tuic => tuic_outbound(&share),
+        Protocol::Juicity => juicity_outbound(&share),
         Protocol::AnyTls => anytls_outbound(&share),
         Protocol::ShadowTls => shadowtls_outbound(&share),
         Protocol::Snell => snell_outbound(&share),
@@ -3181,6 +3187,57 @@ fn tuic_outbound(share: &Share) -> Value {
     pin_tls(&mut tls, share);
     json!({
         "protocol": "tuic",
+        "settings": settings,
+        "streamSettings": {"security": "tls", "tlsSettings": tls}
+    })
+}
+
+fn juicity_outbound(share: &Share) -> Value {
+    let (uuid, password) = userinfo(share);
+    let mut settings = json!({
+        "address": &share.host,
+        "port": share.port,
+        "uuid": uuid,
+        "password": password.unwrap_or("")
+    });
+    if let Some(congestion) = get(share, "congestion_control").or_else(|| get(share, "congestion"))
+    {
+        settings["congestion_control"] = Value::String(congestion.to_owned());
+    }
+    if let Some(rtt) = get(share, "enable_0rtt").or_else(|| get(share, "zero-rtt")) {
+        let rtt = rtt.trim().to_ascii_lowercase();
+        settings["enable_0rtt"] =
+            Value::Bool(!matches!(rtt.as_str(), "0" | "f" | "false" | "no" | "off"));
+    }
+    if let Some(interval) = get(share, "keep_alive_interval")
+        .or_else(|| get(share, "heartbeat"))
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        settings["keep_alive_interval"] = Value::from(interval);
+    }
+    if let Some(pin) =
+        get(share, "pinned_certchain_sha256").or_else(|| get(share, "pinnedcertchainsha256"))
+    {
+        settings["pinned_certchain_sha256"] = Value::String(pin.to_owned());
+    }
+    if truthy(get(share, "underlay")) {
+        settings["underlay"] = Value::Bool(true);
+    }
+    let sni = get(share, "sni")
+        .or_else(|| get(share, "peer"))
+        .unwrap_or(share.host.as_str());
+    let mut tls = json!({"serverName": sni, "alpn": ["h3"]});
+    if truthy(
+        get(share, "allow_insecure")
+            .or_else(|| get(share, "allowinsecure"))
+            .or_else(|| get(share, "insecure"))
+            .or_else(|| get(share, "skipverify")),
+    ) {
+        tls["allowInsecure"] = Value::Bool(true);
+    }
+    pin_tls(&mut tls, share);
+    json!({
+        "protocol": "juicity",
         "settings": settings,
         "streamSettings": {"security": "tls", "tlsSettings": tls}
     })
@@ -4063,6 +4120,43 @@ mod tests {
     }
 
     #[test]
+    fn a_juicity_link_builds_quic_and_tls_settings() {
+        let profile = Profile {
+            link: Some(
+                "juicity://11111111-1111-1111-1111-111111111111:pw@example.com:443?peer=edge.example&congestion_control=cubic&enable_0rtt=OFF&heartbeat=15&underlay=1&skipVerify=1&pinned_certchain_sha256=y6a_I2P07FuA8XjUdFWfxZFoPSVK4V63XiVdRX2LseA%3D&pinnedPeerCertSha256=AB12&ech=abc&vcn=front.example#J"
+                    .to_owned(),
+            ),
+            protocol: Protocol::Juicity,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings(), 1000).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let outbound = &value["outbounds"][0];
+        assert_eq!(outbound["protocol"], "juicity");
+        let settings = &outbound["settings"];
+        assert_eq!(settings["address"], "example.com");
+        assert_eq!(settings["port"], 443);
+        assert_eq!(settings["uuid"], "11111111-1111-1111-1111-111111111111");
+        assert_eq!(settings["password"], "pw");
+        assert_eq!(settings["congestion_control"], "cubic");
+        assert_eq!(settings["enable_0rtt"], false);
+        assert_eq!(settings["keep_alive_interval"], 15);
+        assert_eq!(
+            settings["pinned_certchain_sha256"],
+            "y6a_I2P07FuA8XjUdFWfxZFoPSVK4V63XiVdRX2LseA="
+        );
+        assert_eq!(settings["underlay"], true);
+        let tls = &outbound["streamSettings"]["tlsSettings"];
+        assert_eq!(outbound["streamSettings"]["security"], "tls");
+        assert_eq!(tls["serverName"], "edge.example");
+        assert_eq!(tls["alpn"], serde_json::json!(["h3"]));
+        assert_eq!(tls["allowInsecure"], true);
+        assert_eq!(tls["pinnedPeerCertSha256"], "AB12");
+        assert_eq!(tls["echConfigList"], "abc");
+        assert_eq!(tls["verifyPeerCertByName"], "front.example");
+    }
+
+    #[test]
     fn a_tls_pin_survives_the_bespoke_builders() {
         for (link, protocol) in [
             (
@@ -4072,6 +4166,10 @@ mod tests {
             (
                 "tuic://11111111-1111-1111-1111-111111111111:pw@example.com:443?pinnedPeerCertSha256=AB12#T",
                 Protocol::Tuic,
+            ),
+            (
+                "juicity://11111111-1111-1111-1111-111111111111:pw@example.com:443?pinnedPeerCertSha256=AB12#J",
+                Protocol::Juicity,
             ),
             (
                 "anytls://pw@example.com:443?pinnedPeerCertSha256=AB12#A",

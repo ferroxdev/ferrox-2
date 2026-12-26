@@ -2370,7 +2370,7 @@ export component AppWindow inherits Window {
                     ComboBox {
                         vertical-stretch: 0;
                         width: 100%;
-                        model: ["VLESS", "VMess", "Trojan", "Shadowsocks", "Shadowsocks 2022", "Hysteria", "Hysteria2", "TUIC", "AnyTLS", "ShadowTLS", "Snell", "Naive", "WireGuard", "SSH", "SOCKS", "HTTP", "OpenVPN", "OpenConnect", "SSTP", "SlipStream"];
+                        model: ["VLESS", "VMess", "Trojan", "Shadowsocks", "Shadowsocks 2022", "Hysteria", "Hysteria2", "TUIC", "AnyTLS", "ShadowTLS", "Snell", "Naive", "WireGuard", "SSH", "SOCKS", "HTTP", "OpenVPN", "OpenConnect", "SSTP", "SlipStream", "Juicity"];
                         current-index <=> root.edit-protocol;
                         selected(value) => {
                             if (root.edit-prev-protocol >= 0 && root.edit-port == root.default_port(root.edit-prev-protocol)) {

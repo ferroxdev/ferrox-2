@@ -91,7 +91,7 @@ pub(crate) fn split_share(link: &str) -> Result<Share, ImportError> {
     let scheme_lower = scheme.to_ascii_lowercase();
     if (matches!(
         scheme_lower.as_str(),
-        "vless" | "trojan" | "tuic" | "anytls" | "shadowtls" | "naive"
+        "vless" | "trojan" | "tuic" | "juicity" | "anytls" | "shadowtls" | "shadow-tls" | "naive"
     ) || scheme_lower.starts_with("naive+"))
         && userinfo.is_empty()
     {
@@ -223,8 +223,9 @@ pub fn parse_link(link: &str) -> Result<Profile, ImportError> {
         "hysteria2" | "hy2" => plain_profile(&share, "Hysteria2", Protocol::Hysteria2),
         "hysteria" | "hy" => plain_profile(&share, "Hysteria", Protocol::Hysteria),
         "tuic" => plain_profile(&share, "TUIC", Protocol::Tuic),
+        "juicity" => plain_profile(&share, "Juicity", Protocol::Juicity),
         "anytls" => plain_profile(&share, "AnyTLS", Protocol::AnyTls),
-        "shadowtls" => plain_profile(&share, "ShadowTLS", Protocol::ShadowTls),
+        "shadowtls" | "shadow-tls" => plain_profile(&share, "ShadowTLS", Protocol::ShadowTls),
         "snell" => plain_profile(&share, "Snell", Protocol::Snell),
         "naive+https" | "naive+http" | "naive" => plain_profile(&share, "Naive", Protocol::Naive),
         "wireguard" | "wg" => plain_profile(&share, "WireGuard", Protocol::Wireguard),
@@ -862,13 +863,14 @@ fn parse_clash(text: &str) -> Result<Vec<Profile>, ImportError> {
             "vmess" => Protocol::Vmess,
             "trojan" => Protocol::Trojan,
             "ss" | "shadowsocks" => Protocol::Shadowsocks,
-            "hysteria" => Protocol::Hysteria,
+            "hysteria" | "hy" => Protocol::Hysteria,
             "hysteria2" | "hy2" => Protocol::Hysteria2,
             "tuic" => Protocol::Tuic,
+            "juicity" => Protocol::Juicity,
             "anytls" => Protocol::AnyTls,
-            "shadowtls" => Protocol::ShadowTls,
+            "shadowtls" | "shadow-tls" => Protocol::ShadowTls,
             "snell" => Protocol::Snell,
-            "naive" => Protocol::Naive,
+            "naive" | "naive+https" | "naive+http" => Protocol::Naive,
             "wireguard" => Protocol::Wireguard,
             "ssh" => Protocol::Ssh,
             "socks5" | "socks" => Protocol::Socks,
@@ -952,7 +954,10 @@ fn parse_xray(text: &str) -> Result<Vec<Profile>, ImportError> {
         );
         profile.address = address;
         profile.port = port;
-        profile.raw = Some(outbound.to_string()).filter(|raw| raw.len() <= MAX_RAW_PROFILE_BYTES);
+        let mut raw_outbound = (*outbound).clone();
+        normalize_xray_outbound(&mut raw_outbound);
+        profile.raw = Some(raw_outbound.to_string())
+            .filter(|raw| raw.len() <= MAX_RAW_PROFILE_BYTES);
         if profiles.len() >= MAX_PROFILES {
             return Err(ImportError("xray: too many outbounds".to_owned()));
         }
@@ -966,7 +971,9 @@ fn parse_xray(text: &str) -> Result<Vec<Profile>, ImportError> {
 
 fn whole_xray_profile(value: &Value, outbounds: &[&Value]) -> Option<Profile> {
     // A document with routing runs whole; splitting it to fit the per-outbound cap would drop the rules.
-    let serialized = value.to_string();
+    let mut whole = value.clone();
+    normalize_xray_document(&mut whole);
+    let serialized = whole.to_string();
     for (index, outbound) in outbounds.iter().enumerate() {
         let name = outbound
             .get("protocol")
@@ -997,14 +1004,54 @@ fn whole_xray_profile(value: &Value, outbounds: &[&Value]) -> Option<Profile> {
     None
 }
 
+pub(crate) fn normalize_xray_outbound(outbound: &mut Value) {
+    let Some(object) = outbound.as_object_mut() else {
+        return;
+    };
+    let Some(name) = object
+        .get("protocol")
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase)
+    else {
+        return;
+    };
+    let canonical = match name.as_str() {
+        "ss" | "ss2022" => "shadowsocks",
+        "hy" | "hysteria2" | "hy2" => "hysteria",
+        "shadow-tls" => "shadowtls",
+        "naive+https" | "naive+http" => "naive",
+        "wg" => "wireguard",
+        _ => return,
+    };
+    object.insert("protocol".to_owned(), Value::String(canonical.to_owned()));
+}
+
+pub(crate) fn normalize_xray_document(value: &mut Value) {
+    if let Some(outbounds) = value.get_mut("outbounds").and_then(Value::as_array_mut) {
+        for outbound in outbounds {
+            normalize_xray_outbound(outbound);
+        }
+    } else {
+        normalize_xray_outbound(value);
+    }
+}
+
 fn xray_protocol(name: &str) -> Option<Protocol> {
     match name {
         "vless" => Some(Protocol::Vless),
         "vmess" => Some(Protocol::Vmess),
         "trojan" => Some(Protocol::Trojan),
-        "shadowsocks" => Some(Protocol::Shadowsocks),
+        "shadowsocks" | "ss" => Some(Protocol::Shadowsocks),
+        "ss2022" => Some(Protocol::Shadowsocks2022),
+        "hysteria" | "hy" => Some(Protocol::Hysteria),
+        "hysteria2" | "hy2" => Some(Protocol::Hysteria2),
+        "tuic" => Some(Protocol::Tuic),
+        "juicity" => Some(Protocol::Juicity),
+        "anytls" => Some(Protocol::AnyTls),
+        "shadowtls" | "shadow-tls" => Some(Protocol::ShadowTls),
         "snell" => Some(Protocol::Snell),
-        "wireguard" => Some(Protocol::Wireguard),
+        "naive" | "naive+https" | "naive+http" => Some(Protocol::Naive),
+        "wireguard" | "wg" => Some(Protocol::Wireguard),
         "ssh" => Some(Protocol::Ssh),
         "socks" => Some(Protocol::Socks),
         "http" => Some(Protocol::Http),
@@ -1016,8 +1063,8 @@ fn xray_protocol(name: &str) -> Option<Protocol> {
     }
 }
 
-/// The dial pair: `peers[0]` for `WireGuard`, xray's simplified `settings.address` for `VLESS`,
-/// `VMess` and `Snell` (it wins even beside a `vnext`), else `vnext[0]`/`servers[0]`.
+/// The dial pair: `peers[0]` for `WireGuard`, xray's simplified `settings.address` whenever it is
+/// set (it wins even beside a `vnext`), else `vnext[0]`/`servers[0]`.
 fn xray_endpoint(protocol: Protocol, settings: Option<&Value>) -> Option<(String, u16)> {
     let settings = settings?;
     if matches!(protocol, Protocol::Wireguard) {
@@ -1040,10 +1087,7 @@ fn xray_endpoint(protocol: Protocol, settings: Option<&Value>) -> Option<(String
     }
     let vnext = matches!(protocol, Protocol::Vless | Protocol::Vmess);
     // A flat `address` on settings is authoritative: without a valid flat port there is no usable endpoint, never a silent fall-through to vnext.
-    if matches!(
-        protocol,
-        Protocol::Vless | Protocol::Vmess | Protocol::Snell
-    ) && settings
+    if settings
         .get("address")
         .and_then(Value::as_str)
         .is_some_and(|address| !address.trim().is_empty())
@@ -1231,13 +1275,14 @@ fn parse_singbox(text: &str) -> Result<Vec<Profile>, ImportError> {
             "vmess" => Protocol::Vmess,
             "trojan" => Protocol::Trojan,
             "shadowsocks" => Protocol::Shadowsocks,
-            "hysteria" => Protocol::Hysteria,
-            "hysteria2" => Protocol::Hysteria2,
+            "hysteria" | "hy" => Protocol::Hysteria,
+            "hysteria2" | "hy2" => Protocol::Hysteria2,
             "tuic" => Protocol::Tuic,
+            "juicity" => Protocol::Juicity,
             "anytls" => Protocol::AnyTls,
-            "shadowtls" => Protocol::ShadowTls,
+            "shadowtls" | "shadow-tls" => Protocol::ShadowTls,
             "snell" => Protocol::Snell,
-            "naive" => Protocol::Naive,
+            "naive" | "naive+https" | "naive+http" => Protocol::Naive,
             "wireguard" => Protocol::Wireguard,
             "ssh" => Protocol::Ssh,
             "socks" => Protocol::Socks,
@@ -1378,6 +1423,18 @@ mod tests {
     }
 
     #[test]
+    fn a_juicity_link_parses() {
+        let profile = parse_link(
+            "juicity://11111111-1111-1111-1111-111111111111:pw@example.com:443?peer=edge.example#J",
+        )
+        .expect("juicity");
+        assert_eq!(profile.protocol, Protocol::Juicity);
+        assert_eq!(profile.address, "example.com");
+        assert_eq!(profile.port, 443);
+        assert_eq!(profile.name, "J");
+    }
+
+    #[test]
     fn a_portless_snell_link_uses_the_snell_default() {
         let profile = parse_link("snell://the-psk@example.com#S").expect("snell");
         assert_eq!(profile.protocol, Protocol::Snell);
@@ -1403,6 +1460,10 @@ mod tests {
             ("socks://example.com#S".to_owned(), 1080),
             ("http://example.com#H".to_owned(), 80),
             ("https://example.com#H".to_owned(), 443),
+            (
+                "juicity://11111111-1111-1111-1111-111111111111:pw@example.com#J".to_owned(),
+                443,
+            ),
             (
                 "vless://11111111-1111-1111-1111-111111111111@example.com#V".to_owned(),
                 443,
@@ -1458,6 +1519,7 @@ mod tests {
         assert!(parse_link("vless://11111111-1111-1111-1111-111111111111@:443").is_err());
         assert!(parse_link("trojan://@example.com:443").is_err());
         assert!(parse_link("vless://@example.com:443").is_err());
+        assert!(parse_link("juicity://@example.com:443").is_err());
         assert!(parse_link("vless://11111111-1111-1111-1111-111111111111@example.com:0").is_err());
     }
 
@@ -1516,6 +1578,20 @@ mod tests {
     }
 
     #[test]
+    fn juicity_imports_from_clash_and_singbox() {
+        let clash = "proxies:\n  - name: J\n    type: juicity\n    server: j.example\n    port: 443\n";
+        let profiles = parse_subscription(clash, SubscriptionFormat::Clash).expect("clash");
+        assert_eq!(profiles[0].protocol, Protocol::Juicity);
+        assert_eq!(profiles[0].address, "j.example");
+        let singbox = r#"{"outbounds":[{"type":"juicity","tag":"J","server":"j.example","server_port":443}]}"#;
+        let profiles =
+            parse_subscription(singbox, SubscriptionFormat::SingBox).expect("sing-box");
+        assert_eq!(profiles[0].protocol, Protocol::Juicity);
+        assert_eq!(profiles[0].address, "j.example");
+        assert_eq!(profiles[0].port, 443);
+    }
+
+    #[test]
     fn xray_flat_vless_settings_import() {
         let json = r#"{"protocol":"vless","tag":"flat","settings":{"address":"edge.example","port":443,"id":"11111111-1111-1111-1111-111111111111"}}"#;
         assert_eq!(detect_format(json), SubscriptionFormat::Xray);
@@ -1539,6 +1615,34 @@ mod tests {
             assert_eq!(profiles[0].address, "edge.example");
             assert_eq!(profiles[0].port, 8388);
         }
+    }
+
+    #[test]
+    fn xray_newer_protocols_import_with_flat_or_listed_endpoints() {
+        let body = r#"{"outbounds":[
+            {"protocol":"juicity","tag":"J","settings":{"address":"j.example","port":443}},
+            {"protocol":"hysteria2","tag":"H","settings":{"servers":[{"address":"h.example","port":8443}]}},
+            {"protocol":"tuic","tag":"T","settings":{"address":"t.example","port":443}},
+            {"protocol":"anytls","tag":"A","settings":{"servers":[{"address":"a.example","port":443}]}},
+            {"protocol":"shadow-tls","tag":"S","settings":{"address":"s.example","port":443}},
+            {"protocol":"naive","tag":"N","settings":{"servers":[{"address":"n.example","port":443}]}}
+        ]}"#;
+        let profiles = parse_subscription(body, SubscriptionFormat::Xray).expect("xray");
+        let endpoints: Vec<(Protocol, &str, u16)> = profiles
+            .iter()
+            .map(|profile| (profile.protocol, profile.address.as_str(), profile.port))
+            .collect();
+        assert_eq!(
+            endpoints,
+            vec![
+                (Protocol::Juicity, "j.example", 443),
+                (Protocol::Hysteria2, "h.example", 8443),
+                (Protocol::Tuic, "t.example", 443),
+                (Protocol::AnyTls, "a.example", 443),
+                (Protocol::ShadowTls, "s.example", 443),
+                (Protocol::Naive, "n.example", 443),
+            ]
+        );
     }
 
     #[test]

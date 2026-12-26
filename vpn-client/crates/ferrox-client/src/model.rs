@@ -34,6 +34,7 @@ pub enum Protocol {
     Hysteria,
     Hysteria2,
     Tuic,
+    Juicity,
     AnyTls,
     ShadowTls,
     Snell,
@@ -61,6 +62,7 @@ impl Protocol {
             Self::Hysteria => "Hysteria",
             Self::Hysteria2 => "Hysteria2",
             Self::Tuic => "TUIC",
+            Self::Juicity => "Juicity",
             Self::AnyTls => "AnyTLS",
             Self::ShadowTls => "ShadowTLS",
             Self::Snell => "Snell",
@@ -90,6 +92,7 @@ impl Protocol {
                 | Self::Hysteria
                 | Self::Hysteria2
                 | Self::Tuic
+                | Self::Juicity
                 | Self::AnyTls
                 | Self::ShadowTls
                 | Self::Snell
