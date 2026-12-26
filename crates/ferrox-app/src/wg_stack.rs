@@ -2705,7 +2705,7 @@ fn parse_tcp(packet: &[u8]) -> Option<TcpSegment> {
 }
 
 const RETX_INITIAL_RTO: Duration = Duration::from_millis(10);
-const RETX_MIN_RTO: Duration = Duration::from_millis(10);
+const RETX_MIN_RTO: Duration = Duration::from_millis(2);
 const RETX_MAX_RTO: Duration = Duration::from_millis(250);
 const RETX_SEGMENTS: usize = 1024;
 const RETX_FLOWS: usize = 4096;
