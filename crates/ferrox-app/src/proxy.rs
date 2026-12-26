@@ -40474,7 +40474,41 @@ pub(crate) fn wire_name_ok(host: &str) -> bool {
     bytes[at..].iter().all(|&byte| wire_byte_ok(byte))
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn wire_name_ok(host: &str) -> bool {
+    use core::arch::aarch64::{vceqq_u8, vcleq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vorrq_u8};
+    let bytes = host.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut at = 0usize;
+    if bytes.len() >= 16 {
+        // SAFETY: NEON is mandatory on aarch64, and every load stays inside `bytes`.
+        unsafe {
+            let space = vdupq_n_u8(b' ');
+            let delimiters = *b"/\\?#@[]:";
+            let mut delimiter_vectors = [vdupq_n_u8(0); 8];
+            for (slot, &delimiter) in delimiter_vectors.iter_mut().zip(&delimiters) {
+                *slot = vdupq_n_u8(delimiter);
+            }
+            let delete = vdupq_n_u8(0x7f);
+            while at + 16 <= bytes.len() {
+                let word = vld1q_u8(bytes.as_ptr().add(at));
+                let mut bad = vorrq_u8(vcleq_u8(word, space), vceqq_u8(word, delete));
+                for delimiter in delimiter_vectors {
+                    bad = vorrq_u8(bad, vceqq_u8(word, delimiter));
+                }
+                if vmaxvq_u8(bad) != 0 {
+                    return false;
+                }
+                at += 16;
+            }
+        }
+    }
+    bytes[at..].iter().all(|&byte| wire_byte_ok(byte))
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(crate) fn wire_name_ok(host: &str) -> bool {
     !host.is_empty() && host.bytes().all(wire_byte_ok)
 }
