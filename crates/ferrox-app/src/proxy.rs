@@ -2031,6 +2031,8 @@ fn serve_inbounds_counted(
                             false,
                             false,
                             true,
+                            inbound_default_outbound(&inbound),
+                            route_dial_inbound("openvpn"),
                         );
                     }
                 }
