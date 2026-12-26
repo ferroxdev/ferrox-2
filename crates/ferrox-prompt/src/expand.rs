@@ -459,7 +459,8 @@ update the pins, nothing per-method here
             high_priority: true,
             page: "docs/function/half.md".to_owned(),
             real_page: true,
-            text: "| 1 | A high-priority half-wired row | partial — high priority |".to_owned(),
+            text: "| 1 | A high-priority half-wired row | partial — high priority | xray-core |"
+                .to_owned(),
         });
         made.methods.push(MethodRow {
             section: 'D',
