@@ -141,6 +141,83 @@ mod x86 {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    #[allow(
+        clippy::wildcard_imports,
+        reason = "arch intrinsics: the module's whole API is register operations"
+    )]
+    use core::arch::aarch64::*;
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn nibbles_to_ascii(nibbles: uint8x16_t) -> uint8x16_t {
+        unsafe {
+            let ascii = vaddq_u8(nibbles, vdupq_n_u8(b'0'));
+            let letters = vcgtq_u8(nibbles, vdupq_n_u8(9));
+            vaddq_u8(ascii, vandq_u8(letters, vdupq_n_u8(39)))
+        }
+    }
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn nibbles(raw: uint8x16_t) -> (uint8x16_t, uint8x16_t) {
+        unsafe {
+            let digit = vsubq_u8(raw, vdupq_n_u8(b'0'));
+            let digit_ok = vcleq_u8(digit, vdupq_n_u8(9));
+            let lower = vorrq_u8(raw, vdupq_n_u8(0x20));
+            let alpha = vsubq_u8(lower, vdupq_n_u8(b'a'));
+            let alpha_ok = vcleq_u8(alpha, vdupq_n_u8(5));
+            let valid = vorrq_u8(digit_ok, alpha_ok);
+            let alpha_value = vaddq_u8(alpha, vdupq_n_u8(10));
+            (vbslq_u8(digit_ok, digit, alpha_value), valid)
+        }
+    }
+
+    /// Thirty-two ASCII octets become sixteen decoded octets, or the whole block is refused.
+    pub(super) fn decode_prefix(text: &[u8], out: *mut u8) -> (usize, usize) {
+        let mut at = 0usize;
+        let mut out_at = 0usize;
+        // SAFETY: NEON is mandatory on aarch64, every load stays inside `text`, and every store stays inside `out.len() / 2` octets.
+        unsafe {
+            while at + 32 <= text.len() {
+                let first = vld1q_u8(text.as_ptr().add(at));
+                let second = vld1q_u8(text.as_ptr().add(at + 16));
+                let (low, first_valid) = nibbles(first);
+                let (high, second_valid) = nibbles(second);
+                if vminvq_u8(vandq_u8(first_valid, second_valid)) != 0xff {
+                    break;
+                }
+                let even = vuzp1q_u8(low, high);
+                let odd = vuzp2q_u8(low, high);
+                vst1q_u8(out.add(out_at), vorrq_u8(vshlq_n_u8::<4>(even), odd));
+                at += 32;
+                out_at += 16;
+            }
+        }
+        (at, out_at)
+    }
+
+    /// Sixteen input octets become thirty-two lowercase hex octets.
+    pub(super) fn encode_prefix(bytes: &[u8], out: *mut u8) -> (usize, usize) {
+        let mut at = 0usize;
+        let mut out_at = 0usize;
+        // SAFETY: NEON is mandatory on aarch64, every load stays inside `bytes`, and every store stays inside `bytes.len() * 2` octets.
+        unsafe {
+            while at + 16 <= bytes.len() {
+                let raw = vld1q_u8(bytes.as_ptr().add(at));
+                let low = vandq_u8(raw, vdupq_n_u8(0x0f));
+                let high = vshrq_n_u8::<4>(raw);
+                vst1q_u8(out.add(out_at), nibbles_to_ascii(vzip1q_u8(high, low)));
+                vst1q_u8(out.add(out_at + 16), nibbles_to_ascii(vzip2q_u8(high, low)));
+                at += 16;
+                out_at += 32;
+            }
+        }
+        (at, out_at)
+    }
+}
+
 pub fn encode_into(bytes: &[u8], out: &mut Vec<u8>) {
     out.reserve(bytes.len() * 2);
     let len = out.len();
@@ -161,7 +238,17 @@ pub fn encode_into(bytes: &[u8], out: &mut Vec<u8>) {
             }
             encode_tail(bytes, at, dst);
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        {
+            let at = if bytes.len() >= 16 {
+                let (at, _) = neon::encode_prefix(bytes, dst);
+                at
+            } else {
+                0
+            };
+            encode_tail(bytes, at, dst);
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         encode_tail(bytes, 0, dst);
         out.set_len(len + bytes.len() * 2);
     }
@@ -238,7 +325,13 @@ pub fn decode(text: &[u8]) -> Option<Vec<u8>> {
     } else {
         (0, 0)
     };
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    let (mut at, mut out_at) = if text.len() >= 32 {
+        neon::decode_prefix(text, ptr)
+    } else {
+        (0, 0)
+    };
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let (mut at, mut out_at) = (0usize, 0usize);
     while at < text.len() {
         let hi = VALUES[usize::from(text[at])];
@@ -270,7 +363,13 @@ pub fn decode_into<const N: usize>(text: &[u8]) -> Option<[u8; N]> {
     } else {
         (0, 0)
     };
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    let (mut at, mut out_at) = if N >= 16 {
+        neon::decode_prefix(text, ptr)
+    } else {
+        (0, 0)
+    };
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let (mut at, mut out_at) = (0usize, 0usize);
     while at < text.len() {
         let hi = VALUES[usize::from(text[at])];
@@ -328,6 +427,33 @@ mod tests {
                 .map(|index| (index as u8).wrapping_mul(37))
                 .collect();
             assert_eq!(encode(&bytes), reference_encode(&bytes), "len {len}");
+        }
+    }
+
+    #[test]
+    fn an_invalid_octet_at_any_position_refuses_the_whole_block() {
+        let bytes: Vec<u8> = (0..64u8).collect();
+        let valid = encode(&bytes);
+        for bad in [b'g', b'G', b'/', b':', b'@', b'`', 0x80, 0xff] {
+            for pos in 0..valid.len() {
+                let mut text = valid.clone().into_bytes();
+                text[pos] = bad;
+                assert_eq!(decode(&text), None, "pos {pos} bad {bad:02x}");
+                if pos < 64 {
+                    assert_eq!(
+                        decode_into::<32>(&text[..64]),
+                        None,
+                        "pos {pos} bad {bad:02x}"
+                    );
+                }
+                if pos < 32 {
+                    assert_eq!(
+                        decode_into::<16>(&text[..32]),
+                        None,
+                        "pos {pos} bad {bad:02x}"
+                    );
+                }
+            }
         }
     }
 
