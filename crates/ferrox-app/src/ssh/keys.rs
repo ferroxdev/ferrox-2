@@ -29,6 +29,10 @@ pub(super) struct RsaPrivate {
 }
 
 impl PrivateKey {
+    pub(super) fn from_ed25519_seed(seed: [u8; 32]) -> Self {
+        Self::Ed25519 { seed }
+    }
+
     pub(super) fn parse(text: &[u8]) -> io::Result<Self> {
         let text = std::str::from_utf8(text).map_err(|_| truncated("private key is not UTF-8"))?;
         if let Some(body) = pem_body(text, "OPENSSH PRIVATE KEY") {

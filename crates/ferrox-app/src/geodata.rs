@@ -1279,6 +1279,7 @@ fn fetch(url: &str, outbound: &Outbound, writer: &mut impl Write) -> Result<(), 
             Some(outbound),
             Some(deadline),
             false,
+            &[],
             &mut |head, body| {
                 if (300..400).contains(&head.status) {
                     redirect = Some(head.header("location").map(str::to_owned));
@@ -1305,6 +1306,14 @@ fn fetch(url: &str, outbound: &Outbound, writer: &mut impl Write) -> Result<(), 
 /// A remote rule set's bytes, dialled directly rather than through an outbound: the routing block
 /// is parsed before the outbound registry exists, so the fetch cannot name a lane yet.
 pub(crate) fn fetch_remote(url: &str) -> Result<Vec<u8>, String> {
+    fetch_remote_with(url, &[])
+}
+
+pub(crate) fn fetch_remote_header(url: &str, name: &str, value: &str) -> Result<Vec<u8>, String> {
+    fetch_remote_with(url, &[(name.to_owned(), value.to_owned())])
+}
+
+fn fetch_remote_with(url: &str, extra: &[(String, String)]) -> Result<Vec<u8>, String> {
     let deadline = Instant::now()
         .checked_add(FETCH_BUDGET)
         .ok_or_else(|| "remote fetch budget overflows".to_owned())?;
@@ -1320,6 +1329,7 @@ pub(crate) fn fetch_remote(url: &str) -> Result<Vec<u8>, String> {
             None,
             Some(deadline),
             global_only,
+            extra,
             &mut |head, body| {
                 if (300..400).contains(&head.status) {
                     redirect = Some(head.header("location").map(str::to_owned));
@@ -1638,6 +1648,7 @@ fn request_any(
     outbound: Option<&Outbound>,
     deadline: Option<Instant>,
     global_only: bool,
+    extra: &[(String, String)],
     consume: &mut dyn FnMut(&ResponseHead, &mut dyn BufRead) -> Result<(), String>,
 ) -> Result<(), String> {
     let url = HttpUrl::parse(url)?;
@@ -1654,7 +1665,7 @@ fn request_any(
     };
     let mut stream = DeadlineIo::new(stream, deadline);
     if !url.tls {
-        write_request(&url, &mut stream)?;
+        write_request(&url, &mut stream, extra)?;
         stream.end_request();
         let mut reader = BufReader::new(stream);
         let head = read_head(&mut reader)?;
@@ -1671,9 +1682,9 @@ fn request_any(
         .map_err(|error| error.to_string())?;
     session.handshake().map_err(|error| error.to_string())?;
     if session.alpn() == Some(b"h2") {
-        return request_h2(&url, &mut session, consume);
+        return request_h2(&url, &mut session, extra, consume);
     }
-    write_request(&url, &mut session)?;
+    write_request(&url, &mut session, extra)?;
     let mut reader = BufReader::new(session);
     let head = read_head(&mut reader)?;
     consume(&head, &mut reader)
@@ -1892,6 +1903,7 @@ fn read_h2_head(stream: &mut (impl Read + Write)) -> Result<(ResponseHead, bool,
 fn request_h2(
     url: &HttpUrl,
     stream: &mut (impl Read + Write),
+    extra: &[(String, String)],
     consume: &mut dyn FnMut(&ResponseHead, &mut dyn BufRead) -> Result<(), String>,
 ) -> Result<(), String> {
     stream
@@ -1902,7 +1914,7 @@ fn request_h2(
     settings.extend_from_slice(&0u32.to_be_bytes());
     write_h2_frame(stream, crate::h2::T_SETTINGS, 0, 0, &settings)
         .map_err(|error| error.to_string())?;
-    let block = crate::h2::block_encode(&[
+    let mut headers: Vec<(&str, &str)> = vec![
         (":method", "GET"),
         (":scheme", "https"),
         (":path", url.path.as_str()),
@@ -1910,7 +1922,11 @@ fn request_h2(
         ("user-agent", USER_AGENT),
         ("accept", "*/*"),
         ("accept-encoding", "gzip"),
-    ]);
+    ];
+    for (name, value) in extra {
+        headers.push((name.as_str(), value.as_str()));
+    }
+    let block = crate::h2::block_encode(&headers);
     if block.len() > crate::h2::HEAD_CAP {
         return Err(format!(
             "geodata h2 request headers exceed {} bytes",
@@ -2317,11 +2333,22 @@ fn no_proxy_matches(host: &str, list: Option<&str>) -> bool {
         })
 }
 
-fn write_request(url: &HttpUrl, stream: &mut impl Write) -> Result<(), String> {
-    let head = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {USER_AGENT}\r\nAccept: */*\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n",
+fn write_request(
+    url: &HttpUrl,
+    stream: &mut impl Write,
+    extra: &[(String, String)],
+) -> Result<(), String> {
+    let mut head = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {USER_AGENT}\r\nAccept: */*\r\nAccept-Encoding: gzip\r\n",
         url.path, url.authority
     );
+    for (name, value) in extra {
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
+    }
+    head.push_str("Connection: close\r\n\r\n");
     stream
         .write_all(head.as_bytes())
         .map_err(|error| error.to_string())?;
@@ -3545,7 +3572,7 @@ mod tests {
         };
         let url = HttpUrl::parse("https://example.test/geosite.dat").expect("url");
         let mut decoded = Vec::new();
-        request_h2(&url, &mut stream, &mut |head, body| {
+        request_h2(&url, &mut stream, &[], &mut |head, body| {
             check_body_status(head)?;
             write_stream_body(head, body, &mut decoded)
         })
@@ -3615,7 +3642,7 @@ mod tests {
         };
         let url = HttpUrl::parse("https://example.test/geosite.dat").expect("url");
         let mut decoded = Vec::new();
-        request_h2(&url, &mut stream, &mut |head, body| {
+        request_h2(&url, &mut stream, &[], &mut |head, body| {
             check_body_status(head)?;
             write_stream_body(head, body, &mut decoded)
         })
@@ -3639,7 +3666,7 @@ mod tests {
         };
         let long = "a".repeat(40_000);
         let url = HttpUrl::parse(&format!("https://example.test/{long}")).expect("url");
-        request_h2(&url, &mut stream, &mut |head, _| {
+        request_h2(&url, &mut stream, &[], &mut |head, _| {
             assert_eq!(head.status, 200);
             Ok(())
         })
@@ -3695,7 +3722,7 @@ mod tests {
             output: Vec::new(),
         };
         let url = HttpUrl::parse("https://example.test/geosite.dat").expect("url");
-        let error = request_h2(&url, &mut stream, &mut |head, body| {
+        let error = request_h2(&url, &mut stream, &[], &mut |head, body| {
             check_body_status(head)?;
             write_stream_body(head, body, &mut Vec::new())
         })

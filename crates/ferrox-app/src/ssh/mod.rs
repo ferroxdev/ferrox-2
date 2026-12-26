@@ -3,6 +3,8 @@
 
 mod keys;
 mod packet;
+pub(crate) mod recording;
+pub(crate) mod server;
 mod session;
 mod wire;
 

@@ -598,6 +598,19 @@ fn upgrade(
         .ok_or_else(|| "tailscale: control HTTP/2 setup failed".to_owned())
 }
 
+fn notify_path(url: &str) -> Result<String, String> {
+    let rest = match url.split_once("://") {
+        Some((scheme, rest)) if scheme == "http" || scheme == "https" => rest,
+        Some(_) => return Err("tailscale: notify URL has an invalid scheme".to_owned()),
+        None => url,
+    };
+    if rest.starts_with('/') {
+        return Ok(rest.to_owned());
+    }
+    let path = rest.find('/').map_or("/", |at| &rest[at..]);
+    Ok(path.to_owned())
+}
+
 pub(crate) struct Control {
     client: Arc<H2Client>,
     endpoint: Endpoint,
@@ -618,6 +631,12 @@ impl Control {
             endpoint,
             node_key: state.node.public_text("nodekey"),
         })
+    }
+
+    pub(crate) fn notify(&self, url: &str, body: &[u8], deadline: Instant) -> Result<u16, String> {
+        let path = notify_path(url)?;
+        let (status, _reader) = self.post(&path, body, deadline)?;
+        Ok(status)
     }
 
     pub(crate) fn post(
@@ -653,6 +672,43 @@ impl Control {
             return Err("tailscale: control response head timed out".to_owned());
         };
         Ok((status, reader))
+    }
+
+    pub(crate) fn get(&self, url: &str, deadline: Instant) -> Result<(u16, Vec<u8>), String> {
+        let path = if let Some(rest) = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"))
+        {
+            rest.find('/')
+                .map_or_else(|| "/".to_owned(), |at| rest[at..].to_owned())
+        } else if url.starts_with('/') {
+            url.to_owned()
+        } else {
+            format!("/{url}")
+        };
+        let block = block_encode(&[
+            (":method", "GET"),
+            (":scheme", self.endpoint.scheme),
+            (":authority", self.endpoint.authority.as_str()),
+            (":path", path.as_str()),
+            ("user-agent", "ferrox"),
+            ("ts-lb", self.node_key.as_str()),
+        ]);
+        let (mut reader, out) = self
+            .client
+            .open_unowned_result(&block, false, deadline)
+            .map_err(|error| match error {
+                H2OpenError::Full => "tailscale: control stream table is full".to_owned(),
+                H2OpenError::Closed | H2OpenError::Failed => {
+                    "tailscale: control stream open failed".to_owned()
+                }
+            })?;
+        out.end();
+        let Some((status, _padding)) = reader.wait_head(deadline) else {
+            return Err("tailscale: control response head timed out".to_owned());
+        };
+        let payload = read_to_end(&mut reader, Vec::new(), MAX_KEY_BODY, deadline)?;
+        Ok((status, payload))
     }
 
     pub(crate) fn register(&self, body: &str, deadline: Instant) -> Result<(u16, Vec<u8>), String> {

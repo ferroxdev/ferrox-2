@@ -811,6 +811,9 @@ fn serve_root(label: &str, root: &Json, seed: Option<&crate::xray_pb::Seed>, tes
             .unwrap_or_else(|error| exit(&format!("bad config {label}: {error}")));
     }
     crate::tailscale::serve_inbounds(route.as_ref(), outbound.as_ref(), test);
+    crate::tailscale::serve_tailcat_inbounds(root, route.as_ref(), outbound.as_ref(), test);
+    let services = crate::tailscale::serve_services(root, route.as_ref(), test)
+        .unwrap_or_else(|error| exit(&format!("bad config {label}: {error}")));
     if let Some(observatory) = &observatory {
         crate::observatory::spawn(root, observatory, route.as_ref())
             .unwrap_or_else(|error| exit(&format!("bad config {label}: {error}")));
@@ -849,7 +852,7 @@ fn serve_root(label: &str, root: &Json, seed: Option<&crate::xray_pb::Seed>, tes
         test,
         false,
     );
-    if inbounds == 0 {
+    if inbounds == 0 && services == 0 {
         match refused.as_deref().unwrap_or(&[]).first() {
             Some(reason) => exit(&format!("bad config {label}: {reason}")),
             None => exit(&format!("no servable inbound in {label}")),
@@ -1140,6 +1143,10 @@ fn serve_inbounds_counted(
             if !inbound_served(protocol) {
                 refuse_inbound(protocol, label, inbound);
                 refused += 1;
+                continue;
+            }
+            if protocol == "tailcat" {
+                inbounds += 1;
                 continue;
             }
             if fallible && let Err(reason) = preflight_inbound(inbound, protocol, &addresses) {
@@ -2050,7 +2057,7 @@ fn serve_inbounds(
 /// The listener lanes an inbound opens: the device's own (a tun names no socket), else one
 /// address per port the reference expands. `None` is an inbound that bound nothing, skipped.
 fn serve_addresses(inbound: &Json, protocol: &str) -> Option<Vec<String>> {
-    if crate::tun::is_device(protocol) || protocol == "cloudflared" {
+    if crate::tun::is_device(protocol) || protocol == "cloudflared" || protocol == "tailcat" {
         return Some(vec![String::new()]);
     }
     let mut addresses = inbound_addresses(inbound);
@@ -2325,7 +2332,7 @@ fn refuse_inbound(protocol: &str, label: &str, inbound: &Json) {
 }
 
 /// Served inbounds; the `tun` device inbound opens a native interface and relays TCP flows.
-const SERVED_INBOUNDS: [&str; 28] = [
+const SERVED_INBOUNDS: [&str; 29] = [
     "vless",
     "trojan",
     "vmess",
@@ -2343,6 +2350,7 @@ const SERVED_INBOUNDS: [&str; 28] = [
     "mixed",
     "tun",
     "wireguard",
+    "tailcat",
     "masque",
     "soar",
     "dnstt",
@@ -3427,7 +3435,7 @@ fn dial_from(
     dial_from_stopping(target, source, sockopts, fast, timeout, None)
 }
 
-fn dial_from_stopping(
+pub(crate) fn dial_from_stopping(
     target: &SocketAddr,
     source: Option<SocketAddr>,
     sockopts: Option<&crate::sockopt::SocketOptions>,
@@ -50706,6 +50714,52 @@ pub(crate) trait FrameWrite: Write + Send {
     fn shutdown_both(&mut self) {}
 }
 
+impl<T: FrameWrite + ?Sized> FrameWrite for Box<T> {
+    fn write_slices(&mut self, parts: &[&[u8]]) -> bool {
+        (**self).write_slices(parts)
+    }
+
+    fn write_ready(&mut self, parts: &[&[u8]]) -> Option<std::io::Result<usize>> {
+        (**self).write_ready(parts)
+    }
+
+    fn ready_is_partial(&self) -> bool {
+        (**self).ready_is_partial()
+    }
+
+    fn offer_slices(&mut self, parts: &[&[u8]]) -> Accepted {
+        (**self).offer_slices(parts)
+    }
+
+    fn room(&self) -> u64 {
+        (**self).room()
+    }
+
+    fn wait_room(&self, turn: Duration) {
+        (**self).wait_room(turn);
+    }
+
+    fn settle(&mut self) -> Settle {
+        (**self).settle()
+    }
+
+    fn arm_write(&mut self, timeout: Duration) {
+        (**self).arm_write(timeout);
+    }
+
+    fn clear_write_timeout(&mut self) {
+        (**self).clear_write_timeout();
+    }
+
+    fn shutdown_write(&mut self) {
+        (**self).shutdown_write();
+    }
+
+    fn shutdown_both(&mut self) {
+        (**self).shutdown_both();
+    }
+}
+
 impl FrameWrite for Connection {
     fn write_slices(&mut self, parts: &[&[u8]]) -> bool {
         write_all_parts::<VECTOR_PARTS>(self, parts).is_ok()
@@ -54391,6 +54445,7 @@ fn outbound_refusal(outbound: &Json, protocol: &str) -> Option<String> {
         "openconnect" => crate::openconnect::refusal(settings),
         "tailscale" => crate::tailscale::refusal(outbound),
         "sstp" => crate::sstp::refusal(outbound),
+        "tailcat" => crate::tailscale::tailcat_refusal(outbound),
         "dokodemo-door" => Some("the `dokodemo-door` outbound is not carried".to_owned()),
         _ => Some(format!("unknown outbound protocol: {protocol}")),
     }
@@ -54578,6 +54633,9 @@ fn find_outbound_with(root: &Json, test: bool) -> Result<Option<Outbound>, Strin
             .map_err(|reason| format!("sstp outbound: {reason}"))?;
         return Ok(Some(Outbound::Sstp(Arc::new(sstp))));
     }
+    if let Some(tailcat) = find_tailcat_outbound(root, test)? {
+        return Ok(Some(Outbound::Tailscale(tailcat)));
+    }
     if let Some(wireguard) = find_wireguard_outbound(root)? {
         return Ok(Some(Outbound::WireGuard(Arc::new(wireguard))));
     }
@@ -54689,6 +54747,31 @@ fn find_tailscale_outbound(
     crate::tailscale::TailscaleOut::new(outbound, test)
         .map(Some)
         .map_err(|reason| format!("tailscale outbound: {reason}"))
+}
+
+fn find_tailcat_outbound(
+    root: &Json,
+    test: bool,
+) -> Result<Option<Arc<crate::tailscale::TailscaleOut>>, String> {
+    let Some(outbound) = root
+        .get("outbounds")
+        .and_then(Json::as_arr)
+        .and_then(|outbounds| outbounds.first())
+    else {
+        return Ok(None);
+    };
+    if canonical_protocol(
+        outbound
+            .get("protocol")
+            .and_then(Json::as_str)
+            .unwrap_or(""),
+    ) != "tailcat"
+    {
+        return Ok(None);
+    }
+    crate::tailscale::TailscaleOut::new_tailcat(outbound, test)
+        .map(Some)
+        .map_err(|reason| format!("tailcat outbound: {reason}"))
 }
 
 /// The `WireGuard` outbound's device config, built once at startup so a bad key or

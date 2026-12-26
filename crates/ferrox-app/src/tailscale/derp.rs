@@ -2,9 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
+use std::sync::RwLock;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use crate::json::Json;
@@ -13,28 +14,47 @@ use crate::psiphon_box::CryptoBox;
 
 use super::control::{self, PrefixReader};
 use super::keys::KeyPair;
+use super::relay::RelayServer;
+use super::relay_client::PeerRelayClient;
 
-const FRAME_SERVER_KEY: u8 = 0x01;
-const FRAME_CLIENT_INFO: u8 = 0x02;
-const FRAME_SERVER_INFO: u8 = 0x03;
-const FRAME_SEND_PACKET: u8 = 0x04;
-const FRAME_RECV_PACKET: u8 = 0x05;
-const FRAME_KEEP_ALIVE: u8 = 0x06;
-const FRAME_NOTE_PREFERRED: u8 = 0x07;
-const FRAME_PEER_GONE: u8 = 0x08;
-const FRAME_PING: u8 = 0x12;
-const FRAME_PONG: u8 = 0x13;
+pub(super) const FRAME_SERVER_KEY: u8 = 0x01;
+pub(super) const FRAME_CLIENT_INFO: u8 = 0x02;
+pub(super) const FRAME_SERVER_INFO: u8 = 0x03;
+pub(super) const FRAME_SEND_PACKET: u8 = 0x04;
+pub(super) const FRAME_RECV_PACKET: u8 = 0x05;
+pub(super) const FRAME_KEEP_ALIVE: u8 = 0x06;
+pub(super) const FRAME_NOTE_PREFERRED: u8 = 0x07;
+pub(super) const FRAME_PEER_GONE: u8 = 0x08;
+pub(super) const FRAME_PEER_PRESENT: u8 = 0x09;
+pub(super) const FRAME_FORWARD_PACKET: u8 = 0x0a;
+pub(super) const FRAME_WATCH_CONNS: u8 = 0x10;
+pub(super) const FRAME_CLOSE_PEER: u8 = 0x11;
+pub(super) const FRAME_PING: u8 = 0x12;
+pub(super) const FRAME_PONG: u8 = 0x13;
 const FRAME_HEALTH: u8 = 0x14;
 const FRAME_RESTARTING: u8 = 0x15;
 
-const HEADER_LEN: usize = 5;
-const MAX_FRAME_BODY: usize = (1 << 20) + 64;
-const MAX_PACKET_SIZE: usize = 64 << 10;
-const PROTOCOL_VERSION: u32 = 2;
+pub(super) const HEADER_LEN: usize = 5;
+pub(super) const MAX_FRAME_BODY: usize = (1 << 20) + 64;
+pub(super) const MAX_PACKET_SIZE: usize = 64 << 10;
+pub(super) const PROTOCOL_VERSION: u32 = 2;
+pub(super) const RELAY_DEPTH: usize = 1024;
 const SERVER_INFO_DEFAULT_PORT: u16 = 443;
-const DERP_MAGIC: [u8; 8] = [0x44, 0x45, 0x52, 0x50, 0xf0, 0x9f, 0x94, 0x91];
-const CLIENT_INFO_BODY: &[u8] =
-    br#"{"can_ack_pings":false,"is_prober":false,"mesh_key":"none","version":2}"#;
+pub(super) const DERP_MAGIC: [u8; 8] = [0x44, 0x45, 0x52, 0x50, 0xf0, 0x9f, 0x94, 0x91];
+fn client_info_body(mesh_key: Option<[u8; 32]>) -> Vec<u8> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut body = String::from(r#"{"can_ack_pings":false,"is_prober":false"#);
+    if let Some(key) = mesh_key {
+        body.push_str(",\"meshKey\":\"");
+        for &byte in &key {
+            body.push(char::from(HEX[usize::from(byte >> 4)]));
+            body.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+        body.push('"');
+    }
+    body.push_str(",\"version\":2}");
+    body.into_bytes()
+}
 
 pub(crate) fn relay_endpoint(key: &[u8; 32]) -> SocketAddr {
     let ip = Ipv4Addr::new(0xc6, 0x12 | (key[0] & 1), key[1], key[2]);
@@ -60,6 +80,7 @@ pub(crate) struct DerpNode {
     pub(crate) name: String,
     pub(crate) region_id: u32,
     pub(crate) host_name: String,
+    pub(crate) cert_name: String,
     pub(crate) ipv4: Option<Ipv4Addr>,
     pub(crate) ipv6: Option<Ipv6Addr>,
     pub(crate) port: u16,
@@ -70,16 +91,30 @@ pub(crate) struct DerpNode {
 
 #[derive(Debug)]
 pub(crate) enum DerpEvent {
-    Packet { src: [u8; 32], payload: Vec<u8> },
-    PeerGone { key: [u8; 32], reason: u8 },
+    Packet {
+        src: [u8; 32],
+        payload: Vec<u8>,
+    },
+    PeerGone {
+        key: [u8; 32],
+        reason: u8,
+    },
+    PeerPresent {
+        key: [u8; 32],
+        addr: SocketAddr,
+        flags: u8,
+    },
     Health(String),
-    Restarting { reconnect: u32, total: u32 },
+    Restarting {
+        reconnect: u32,
+        total: u32,
+    },
     Closed,
 }
 
-struct Frame {
-    kind: u8,
-    body: Vec<u8>,
+pub(super) struct Frame {
+    pub(super) kind: u8,
+    pub(super) body: Vec<u8>,
 }
 
 fn field_str(value: &Json, key: &str, what: &str) -> Result<Option<String>, String> {
@@ -144,6 +179,7 @@ fn parse_node(value: &Json, region_id: u32) -> Result<DerpNode, String> {
         name: field_str(value, "Name", "node")?.unwrap_or_default(),
         region_id,
         host_name: field_str(value, "HostName", "node")?.unwrap_or_default(),
+        cert_name: field_str(value, "CertName", "node")?.unwrap_or_default(),
         ipv4: field_ipv4(value, "IPv4", "node")?,
         ipv6: field_ipv6(value, "IPv6", "node")?,
         port,
@@ -240,13 +276,35 @@ pub(crate) struct DerpClient {
     pub(crate) node_key: [u8; 32],
 }
 
-fn tls_config(server_name: &str) -> ferrox_core::tls::TlsConfig {
-    ferrox_core::tls::TlsConfig {
+fn tls_config(node: &DerpNode, host: &str) -> Result<ferrox_core::tls::TlsConfig, String> {
+    let mut server_name = host;
+    let mut cert_pins: Arc<[[u8; 32]]> = Arc::default();
+    if let Some(hex) = node.cert_name.strip_prefix("sha256-raw:") {
+        let bytes = hex
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| {
+                let text = std::str::from_utf8(pair).ok()?;
+                u8::from_str_radix(text, 16).ok()
+            })
+            .collect::<Option<Vec<_>>>()
+            .filter(|bytes| bytes.len() == 32)
+            .ok_or_else(|| "tailscale: DERP CertName pin is not 32 hex bytes".to_owned())?;
+        let mut pin = [0u8; 32];
+        pin.copy_from_slice(&bytes);
+        cert_pins = Arc::from(vec![pin]);
+    } else if !node.cert_name.is_empty() {
+        server_name = &node.cert_name;
+    }
+    Ok(ferrox_core::tls::TlsConfig {
         server_name: server_name.to_owned(),
         roots: crate::quic::system_roots(),
         alpn: Arc::from(vec![b"http/1.1".to_vec()]),
+        cert_pins,
         ..Default::default()
-    }
+    })
 }
 
 fn resolve(node: &DerpNode) -> Result<(String, SocketAddr), String> {
@@ -333,37 +391,45 @@ fn write_all_until<W: Write + ?Sized>(
     Ok(())
 }
 
-fn write_frame<W: Write + ?Sized>(
+pub(super) fn write_frame<W: Write + ?Sized>(
     writer: &mut W,
     kind: u8,
     parts: &[&[u8]],
     deadline: Instant,
 ) -> Result<(), String> {
+    let frame = encode_frame(kind, parts)?;
+    write_all_until(writer, &frame, deadline)?;
+    writer
+        .flush()
+        .map_err(|error| format!("tailscale: DERP flush: {error}"))
+}
+
+pub(super) fn encode_frame(kind: u8, parts: &[&[u8]]) -> Result<Vec<u8>, String> {
     let length: usize = parts.iter().map(|part| part.len()).sum();
     if length > MAX_FRAME_BODY {
         return Err("tailscale: DERP frame is too large".to_owned());
     }
     let length =
         u32::try_from(length).map_err(|_| "tailscale: DERP frame is too large".to_owned())?;
-    let mut header = [0u8; HEADER_LEN];
-    header[0] = kind;
-    header[1..].copy_from_slice(&length.to_be_bytes());
-    write_all_until(writer, &header, deadline)?;
+    let mut out = Vec::with_capacity(HEADER_LEN + length as usize);
+    out.push(kind);
+    out.extend_from_slice(&length.to_be_bytes());
     for part in parts {
-        write_all_until(writer, part, deadline)?;
+        out.extend_from_slice(part);
     }
-    writer
-        .flush()
-        .map_err(|error| format!("tailscale: DERP flush: {error}"))
+    Ok(out)
 }
 
-enum FrameRead {
+pub(super) enum FrameRead {
     Frame(Frame),
     Eof,
     Timeout,
 }
 
-fn read_frame<R: Read + ?Sized>(reader: &mut R, deadline: Instant) -> Result<FrameRead, String> {
+pub(super) fn read_frame<R: Read + ?Sized>(
+    reader: &mut R,
+    deadline: Instant,
+) -> Result<FrameRead, String> {
     let mut header = [0u8; HEADER_LEN];
     match read_exact_until(reader, &mut header, deadline)? {
         ReadStatus::Eof => return Ok(FrameRead::Eof),
@@ -390,7 +456,7 @@ fn read_frame<R: Read + ?Sized>(reader: &mut R, deadline: Instant) -> Result<Fra
     }))
 }
 
-fn parse_public(bytes: &[u8]) -> Result<[u8; 32], String> {
+pub(super) fn parse_public(bytes: &[u8]) -> Result<[u8; 32], String> {
     bytes
         .try_into()
         .map_err(|_| "tailscale: DERP key has the wrong length".to_owned())
@@ -419,6 +485,16 @@ fn handshake<R: Read + ?Sized, W: Write + ?Sized>(
     node: &KeyPair,
     deadline: Instant,
 ) -> Result<[u8; 32], String> {
+    handshake_with_mesh(reader, writer, node, None, deadline)
+}
+
+fn handshake_with_mesh<R: Read + ?Sized, W: Write + ?Sized>(
+    reader: &mut R,
+    writer: &mut W,
+    node: &KeyPair,
+    mesh_key: Option<[u8; 32]>,
+    deadline: Instant,
+) -> Result<[u8; 32], String> {
     let server_key = handshake_frame(reader, deadline, "server key")?;
     if server_key.kind != FRAME_SERVER_KEY || server_key.body.len() != 40 {
         return Err("tailscale: DERP server did not send a server key".to_owned());
@@ -433,7 +509,7 @@ fn handshake<R: Read + ?Sized, W: Write + ?Sized>(
     let mut nonce = [0u8; 24];
     getrandom::fill(&mut nonce).map_err(|error| format!("tailscale: DERP nonce: {error}"))?;
     let encrypted = cipher
-        .encrypt(&nonce, CLIENT_INFO_BODY)
+        .encrypt(&nonce, &client_info_body(mesh_key))
         .ok_or_else(|| "tailscale: DERP client info encryption failed".to_owned())?;
     write_frame(
         writer,
@@ -473,42 +549,108 @@ impl DerpClient {
         deadline: Instant,
     ) -> Result<Self, String> {
         let (host, address) = resolve(node)?;
-        let config = tls_config(&host);
-        let Some(mut session) =
-            crate::proxy::dial_tls_session_until(&address, &config, None, Some(deadline))
-        else {
-            return Err(format!("tailscale: DERP TLS handshake to `{host}` failed"));
-        };
-        let authority = if node.port == 443 {
-            host.clone()
+        let config = Arc::new(tls_config(node, &host)?);
+        Self::connect_to(&host, address, node.port, Some(config), key, None, deadline)
+    }
+
+    pub(crate) fn connect_to(
+        host: &str,
+        address: SocketAddr,
+        port: u16,
+        tls: Option<Arc<ferrox_core::tls::TlsConfig>>,
+        key: &KeyPair,
+        mesh_key: Option<[u8; 32]>,
+        deadline: Instant,
+    ) -> Result<Self, String> {
+        let authority = if port == 443 {
+            host.to_owned()
+        } else if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]:{port}")
         } else {
-            format!("{host}:{}", node.port)
+            format!("{host}:{port}")
         };
         let request = format!(
             "GET /derp HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: ferrox\r\nConnection: Upgrade\r\nUpgrade: DERP\r\nContent-Length: 0\r\n\r\n"
         );
-        session
-            .write_all(request.as_bytes())
-            .map_err(|error| format!("tailscale: DERP upgrade request: {error}"))?;
-        session
-            .flush()
-            .map_err(|error| format!("tailscale: DERP upgrade flush: {error}"))?;
-        let Some((mut reader, mut writer)) = crate::proxy::tls_client_halves(session) else {
-            return Err("tailscale: DERP TLS split failed".to_owned());
-        };
+        let (mut reader, mut writer): (Box<dyn Read + Send>, Box<dyn FrameWrite + Send>) =
+            if let Some(config) = tls {
+                let Some(mut session) =
+                    crate::proxy::dial_tls_session_until(&address, &config, None, Some(deadline))
+                else {
+                    return Err(format!("tailscale: DERP TLS handshake to `{host}` failed"));
+                };
+                session
+                    .write_all(request.as_bytes())
+                    .map_err(|error| format!("tailscale: DERP upgrade request: {error}"))?;
+                session
+                    .flush()
+                    .map_err(|error| format!("tailscale: DERP upgrade flush: {error}"))?;
+                let Some((reader, writer)) = crate::proxy::tls_client_halves(session) else {
+                    return Err("tailscale: DERP TLS split failed".to_owned());
+                };
+                (reader, writer)
+            } else {
+                let stream = std::net::TcpStream::connect_timeout(
+                    &address,
+                    deadline.saturating_duration_since(Instant::now()),
+                )
+                .map_err(|error| format!("tailscale: DERP connect to `{host}`: {error}"))?;
+                let _ = stream.set_nodelay(true);
+                let _ = stream.set_read_timeout(Some(crate::budgets::RELAY_POLL));
+                let write_stream = stream
+                    .try_clone()
+                    .map_err(|error| format!("tailscale: DERP clone socket: {error}"))?;
+                let mut writer = crate::conn::Connection::Tcp(write_stream);
+                writer
+                    .write_all(request.as_bytes())
+                    .map_err(|error| format!("tailscale: DERP upgrade request: {error}"))?;
+                writer
+                    .flush()
+                    .map_err(|error| format!("tailscale: DERP upgrade flush: {error}"))?;
+                (Box::new(stream), Box::new(writer))
+            };
         writer.arm_write(crate::budgets::RELAY_POLL);
         let (status, _headers, rest) = control::read_head(&mut *reader, deadline)?;
         if status != 101 {
             return Err(format!("tailscale: DERP upgrade returned {status}"));
         }
         let mut reader = PrefixReader::new(rest, reader);
-        let server_key = handshake(&mut reader, &mut *writer, key, deadline)?;
+        let server_key = handshake_with_mesh(&mut reader, &mut *writer, key, mesh_key, deadline)?;
         Ok(Self {
             reader: Box::new(reader),
             writer,
             server_key,
             node_key: key.public,
         })
+    }
+
+    pub(crate) fn watch_connections(&mut self, deadline: Instant) -> Result<(), String> {
+        self.writer.arm_write(crate::budgets::RELAY_POLL);
+        write_frame(&mut *self.writer, FRAME_WATCH_CONNS, &[], deadline)
+    }
+
+    pub(crate) fn forward_packet(
+        &mut self,
+        src: [u8; 32],
+        dst: [u8; 32],
+        payload: &[u8],
+        deadline: Instant,
+    ) -> Result<(), String> {
+        if payload.len() > MAX_PACKET_SIZE {
+            return Err("tailscale: DERP packet is too large".to_owned());
+        }
+        self.writer.arm_write(crate::budgets::RELAY_POLL);
+        write_frame(
+            &mut *self.writer,
+            FRAME_FORWARD_PACKET,
+            &[&src, &dst, payload],
+            deadline,
+        )
+    }
+
+    pub(crate) fn close_peer(&mut self, target: [u8; 32], deadline: Instant) -> Result<(), String> {
+        self.writer.arm_write(crate::budgets::RELAY_POLL);
+        write_frame(&mut *self.writer, FRAME_CLOSE_PEER, &[&target], deadline)
     }
 
     pub(crate) fn send_packet(
@@ -539,9 +681,9 @@ impl DerpClient {
             .ok_or_else(|| "tailscale: DERP read timed out".to_owned())
     }
 
-    fn receive_step(&mut self, deadline: Instant) -> Result<Option<DerpEvent>, String> {
+    pub(crate) fn receive_step(&mut self, deadline: Instant) -> Result<Option<DerpEvent>, String> {
         loop {
-            let frame = match read_frame(&mut *self.reader, deadline)? {
+            let mut frame = match read_frame(&mut *self.reader, deadline)? {
                 FrameRead::Frame(frame) => frame,
                 FrameRead::Eof => return Ok(Some(DerpEvent::Closed)),
                 FrameRead::Timeout => return Ok(None),
@@ -561,11 +703,16 @@ impl DerpClient {
                         return Err("tailscale: DERP recv packet has no source".to_owned());
                     }
                     let src = parse_public(&frame.body[..32])?;
-                    let payload = frame.body[32..].to_vec();
-                    if payload.len() > MAX_PACKET_SIZE {
+                    let length = frame.body.len() - 32;
+                    if length > MAX_PACKET_SIZE {
                         return Err("tailscale: DERP packet is too large".to_owned());
                     }
-                    return Ok(Some(DerpEvent::Packet { src, payload }));
+                    frame.body.copy_within(32.., 0);
+                    frame.body.truncate(length);
+                    return Ok(Some(DerpEvent::Packet {
+                        src,
+                        payload: frame.body,
+                    }));
                 }
                 FRAME_PEER_GONE => {
                     if frame.body.len() < 33 {
@@ -574,6 +721,26 @@ impl DerpClient {
                     return Ok(Some(DerpEvent::PeerGone {
                         key: parse_public(&frame.body[..32])?,
                         reason: frame.body[32],
+                    }));
+                }
+                FRAME_PEER_PRESENT => {
+                    if frame.body.len() < 50 {
+                        return Err("tailscale: DERP peer present has the wrong length".to_owned());
+                    }
+                    let key = parse_public(&frame.body[..32])?;
+                    let mut bytes = [0u8; 16];
+                    bytes.copy_from_slice(&frame.body[32..48]);
+                    let ip = if bytes[..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff] {
+                        IpAddr::V4(Ipv4Addr::new(bytes[12], bytes[13], bytes[14], bytes[15]))
+                    } else {
+                        IpAddr::V6(Ipv6Addr::from(bytes))
+                    };
+                    let port = u16::from_be_bytes([frame.body[48], frame.body[49]]);
+                    let flags = frame.body.get(50).copied().unwrap_or(1);
+                    return Ok(Some(DerpEvent::PeerPresent {
+                        key,
+                        addr: SocketAddr::new(ip, port),
+                        flags,
                     }));
                 }
                 FRAME_HEALTH => {
@@ -599,33 +766,191 @@ impl DerpClient {
     }
 }
 
+pub(crate) fn relay_probes(map: &DerpMap) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    for region in map.regions.values() {
+        for node in &region.nodes {
+            if let Some(ip) = node.ipv4 {
+                let address = SocketAddr::new(std::net::IpAddr::V4(ip), node.port);
+                if !out.contains(&address) {
+                    out.push(address);
+                }
+            }
+            if let Some(ip) = node.ipv6 {
+                let address = SocketAddr::new(std::net::IpAddr::V6(ip), node.port);
+                if !out.contains(&address) {
+                    out.push(address);
+                }
+            }
+            if node.ipv4.is_none()
+                && node.ipv6.is_none()
+                && let Ok((_, address)) = resolve(node)
+                && !out.contains(&address)
+            {
+                out.push(address);
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn stun_probes(map: &DerpMap) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    for region in map.regions.values() {
+        for node in &region.nodes {
+            let port = node.stun_port.unwrap_or(3478);
+            for ip in [node.ipv4.map(IpAddr::V4), node.ipv6.map(IpAddr::V6)]
+                .into_iter()
+                .flatten()
+            {
+                let address = SocketAddr::new(ip, port);
+                if !out.contains(&address) {
+                    out.push(address);
+                }
+            }
+            if node.ipv4.is_none()
+                && node.ipv6.is_none()
+                && let Ok((_, address)) = resolve(node)
+            {
+                let address = SocketAddr::new(address.ip(), port);
+                if !out.contains(&address) {
+                    out.push(address);
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) enum RelayAction {
+    Drop,
+    Deliver,
+    Reply(Vec<u8>),
+}
+
+pub(crate) trait RelayHook: Send + Sync {
+    fn incoming(&self, region: u32, source: [u8; 32], packet: &[u8]) -> RelayAction {
+        let _ = (region, source, packet);
+        RelayAction::Deliver
+    }
+
+    fn outgoing(&self, region: u32) -> Option<([u8; 32], Vec<u8>)> {
+        let _ = region;
+        None
+    }
+}
+
+pub(crate) struct RelayDirectory {
+    targets: RwLock<HashMap<SocketAddr, (u32, [u8; 32])>>,
+    reverse: RwLock<HashMap<[u8; 32], SocketAddr>>,
+}
+
+impl RelayDirectory {
+    pub(crate) fn new(targets: HashMap<SocketAddr, (u32, [u8; 32])>) -> Self {
+        let reverse = targets
+            .iter()
+            .map(|(endpoint, (_, node_key))| (*node_key, *endpoint))
+            .collect();
+        Self {
+            targets: RwLock::new(targets),
+            reverse: RwLock::new(reverse),
+        }
+    }
+
+    pub(crate) fn add(&self, endpoint: SocketAddr, region: u32, node_key: [u8; 32]) {
+        self.targets
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(endpoint, (region, node_key));
+        self.reverse
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(node_key, endpoint);
+    }
+
+    fn target(&self, endpoint: SocketAddr) -> Option<(u32, [u8; 32])> {
+        self.targets
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&endpoint)
+            .copied()
+    }
+
+    fn endpoint(&self, node_key: [u8; 32]) -> Option<SocketAddr> {
+        self.reverse
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&node_key)
+            .copied()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_relay(
     uplink: Receiver<(SocketAddr, Vec<u8>)>,
     downlink: &SyncSender<(SocketAddr, Vec<u8>)>,
     targets: HashMap<SocketAddr, (u32, [u8; 32])>,
     map: &DerpMap,
     key: &KeyPair,
+    relay: Option<&Arc<RelayServer>>,
+    relay_client: Option<&Arc<PeerRelayClient>>,
+    hook: Option<Arc<dyn RelayHook>>,
 ) {
-    let mut regions = BTreeSet::new();
-    let mut reverse = HashMap::new();
-    for (endpoint, (region, node_key)) in &targets {
-        regions.insert(*region);
-        reverse.insert(*node_key, *endpoint);
-    }
-    let reverse = Arc::new(reverse);
+    let regions: BTreeSet<u32> = targets.values().map(|(region, _)| *region).collect();
+    let directory = Arc::new(RelayDirectory::new(targets));
+    spawn_relay_directory(
+        uplink,
+        downlink,
+        directory,
+        regions,
+        map,
+        key,
+        relay,
+        relay_client,
+        hook,
+    );
+}
+
+#[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
+pub(crate) fn spawn_relay_directory(
+    uplink: Receiver<(SocketAddr, Vec<u8>)>,
+    downlink: &SyncSender<(SocketAddr, Vec<u8>)>,
+    directory: Arc<RelayDirectory>,
+    regions: BTreeSet<u32>,
+    map: &DerpMap,
+    key: &KeyPair,
+    relay: Option<&Arc<RelayServer>>,
+    relay_client: Option<&Arc<PeerRelayClient>>,
+    hook: Option<Arc<dyn RelayHook>>,
+) {
     let mut senders = HashMap::new();
     for region in regions {
         let nodes: Vec<DerpNode> = map.nodes(region).into_iter().cloned().collect();
         if nodes.is_empty() {
             continue;
         }
-        let (tx, rx) = std::sync::mpsc::sync_channel(256);
+        let (tx, rx) = std::sync::mpsc::sync_channel(RELAY_DEPTH);
         let node_key = key.clone();
         let out = downlink.clone();
-        let reverse = Arc::clone(&reverse);
+        let directory = Arc::clone(&directory);
+        let relay = relay.cloned();
+        let relay_client = relay_client.cloned();
+        let hook = hook.clone();
         let spawned = std::thread::Builder::new()
             .name(format!("ferrox-derp-{region}"))
-            .spawn(move || relay_region(&nodes, &node_key, &rx, &out, &reverse));
+            .spawn(move || {
+                relay_region(
+                    region,
+                    &nodes,
+                    &node_key,
+                    &rx,
+                    &out,
+                    &directory,
+                    relay.as_ref(),
+                    relay_client.as_ref(),
+                    hook.as_ref(),
+                );
+            });
         if spawned.is_ok() {
             senders.insert(region, tx);
         }
@@ -633,18 +958,17 @@ pub(crate) fn spawn_relay(
     if senders.is_empty() {
         return;
     }
-    let targets = Arc::new(targets);
     let spawned = std::thread::Builder::new()
         .name("ferrox-derp".to_owned())
         .spawn(move || {
             loop {
                 match uplink.recv_timeout(Duration::from_millis(50)) {
                     Ok((endpoint, payload)) => {
-                        let Some((region, node_key)) = targets.get(&endpoint) else {
+                        let Some((region, node_key)) = directory.target(endpoint) else {
                             continue;
                         };
-                        if let Some(sender) = senders.get(region) {
-                            let _ = sender.try_send((*node_key, payload));
+                        if let Some(sender) = senders.get(&region) {
+                            let _ = sender.send((node_key, payload));
                         }
                     }
                     Err(RecvTimeoutError::Timeout) => {}
@@ -671,12 +995,17 @@ fn send_relay_packet(
     None
 }
 
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn relay_region(
+    region: u32,
     nodes: &[DerpNode],
     key: &KeyPair,
     out: &Receiver<([u8; 32], Vec<u8>)>,
     downlink: &SyncSender<(SocketAddr, Vec<u8>)>,
-    reverse: &HashMap<[u8; 32], SocketAddr>,
+    directory: &RelayDirectory,
+    relay: Option<&Arc<RelayServer>>,
+    relay_client: Option<&Arc<PeerRelayClient>>,
+    hook: Option<&Arc<dyn RelayHook>>,
 ) {
     let mut client: Option<DerpClient> = None;
     let mut preferred = 0usize;
@@ -718,6 +1047,9 @@ fn relay_region(
             }
         }
         let mut send_error = None;
+        if let Some(packet) = hook.and_then(|hook| hook.outgoing(region)) {
+            pending.push_back(packet);
+        }
         if let Some(current) = client.as_mut() {
             while let Some(packet) = pending.pop_front() {
                 send_error = send_relay_packet(current, &mut pending, packet);
@@ -752,11 +1084,36 @@ fn relay_region(
         };
         match current.receive_step(Instant::now() + Duration::from_millis(5)) {
             Ok(Some(DerpEvent::Packet { src, payload })) => {
-                if let Some(endpoint) = reverse.get(&src) {
-                    match downlink.try_send((*endpoint, payload)) {
-                        Ok(()) | Err(TrySendError::Full(_)) => {}
-                        Err(TrySendError::Disconnected(_)) => return,
+                match hook.map(|hook| hook.incoming(region, src, &payload)) {
+                    Some(RelayAction::Drop) => continue,
+                    Some(RelayAction::Reply(reply)) => {
+                        if let Some(error) = send_relay_packet(current, &mut pending, (src, reply))
+                        {
+                            eprintln!("tailscale: DERP send failed: {error}");
+                            client = None;
+                            preferred = (preferred + 1) % nodes.len();
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                        continue;
                     }
+                    Some(RelayAction::Deliver) | None => {}
+                }
+                if relay_client.is_some_and(|client| client.handle_derp(src, &payload)) {
+                    continue;
+                }
+                if let Some(reply) = relay.and_then(|relay| relay.handle_derp(src, &payload)) {
+                    if let Some(error) = send_relay_packet(current, &mut pending, (src, reply)) {
+                        eprintln!("tailscale: DERP send failed: {error}");
+                        client = None;
+                        preferred = (preferred + 1) % nodes.len();
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    continue;
+                }
+                if let Some(endpoint) = directory.endpoint(src)
+                    && downlink.send((endpoint, payload)).is_err()
+                {
+                    return;
                 }
             }
             Ok(Some(DerpEvent::Closed | DerpEvent::Restarting { .. })) => {
@@ -767,7 +1124,7 @@ fn relay_region(
             Ok(Some(DerpEvent::Health(text))) => {
                 eprintln!("tailscale: DERP health: {text}");
             }
-            Ok(Some(DerpEvent::PeerGone { .. }) | None) => {}
+            Ok(Some(DerpEvent::PeerGone { .. } | DerpEvent::PeerPresent { .. }) | None) => {}
             Err(error) => {
                 eprintln!("tailscale: DERP receive failed: {error}");
                 client = None;

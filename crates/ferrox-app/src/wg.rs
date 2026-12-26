@@ -14,7 +14,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, U
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ferrox_core::dns::{Answer, build_query, parse_answer};
@@ -34,6 +34,7 @@ use ferrox_core::wireguard::transport::{
 use crate::conn::Connection;
 use crate::json::Json;
 use crate::proxy::{Destination, Outbound};
+use crate::tailscale::relay_client::PeerRelayClient;
 #[cfg(target_os = "linux")]
 use crate::wg_kernel::KernelWireGuard;
 use crate::wg_stack::{self, ClientFlow, Packet, UdpRoutes, ip_bytes};
@@ -43,6 +44,15 @@ use crate::wireguard::{DeviceConfig, PeerConfig};
 /// packet waits before the tunnel encrypts it, because a packet queued while
 /// the read waits has no datagram to interrupt it.
 const IO_TICK: Duration = Duration::from_millis(1);
+const STACK_DEPTH: usize = 2048;
+const TUNNEL_DEPTH: usize = 1024;
+const CLIENT_SHARDS_MAX: usize = 4;
+
+/// Leave a core for the tunnel reader and the inbound side while giving the client stack more than one poller on larger machines.
+fn client_shards() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, |cpus| cpus.get().div_ceil(2).clamp(1, CLIENT_SHARDS_MAX))
+}
 /// The kernel queue one socket keeps for a fast link, as the reference's bind
 /// asks for: a default queue holds a few milliseconds of a gigabit stream and
 /// a single scheduling gap drops the datagrams a TCP flow then retransmits.
@@ -200,6 +210,14 @@ fn addresses(answer: &Answer, qtype: u16) -> Option<(Vec<IpAddr>, u32)> {
     (!addrs.is_empty()).then_some((addrs, ttl))
 }
 
+/// Decrypted inner packets that belong to the host's TUN rather than the
+/// userspace client or server stacks.
+pub(crate) trait RawPacketTap: Send + Sync + std::fmt::Debug {
+    fn outbound(&self, _packet: &[u8]) {}
+    fn wants(&self, packet: &[u8]) -> bool;
+    fn deliver(&self, packet: Vec<u8>);
+}
+
 /// A client outbound: the flow channel, the inner-packet queue the stack and
 /// the datagram lanes write, and the lane table the reader routes replies by.
 #[derive(Debug)]
@@ -216,6 +234,8 @@ pub(crate) struct WireGuardOut {
     resolved: Mutex<HashMap<String, Resolved>>,
     inbound: bool,
     udp_idle: Option<Duration>,
+    raw_tap: Option<Arc<dyn RawPacketTap>>,
+    nat64: bool,
     #[cfg(target_os = "linux")]
     kernel: Option<Arc<KernelWireGuard>>,
 }
@@ -243,20 +263,186 @@ impl Drop for DnsRouteGuard {
 }
 
 type InboundKey = ([u8; 32], IpAddr, u16, IpAddr, u16);
-type InboundFlow = (bool, Instant);
+
+const FRAGMENT_ROUTE_TTL: Duration = Duration::from_secs(30);
+const FRAGMENT_ROUTE_KEYS: usize = 1024;
+const FRAGMENT_ROUTE_PENDING: usize = 256;
+
+#[derive(Default)]
+struct ClientRouting {
+    fragments: HashMap<wg_stack::FragmentKey, (usize, Instant)>,
+    pending: HashMap<wg_stack::FragmentKey, (Vec<Packet>, Instant)>,
+    pending_packets: usize,
+}
+
+impl ClientRouting {
+    fn prune(&mut self, now: Instant) {
+        self.fragments
+            .retain(|_, (_, seen)| now.saturating_duration_since(*seen) < FRAGMENT_ROUTE_TTL);
+        let mut dropped = 0;
+        self.pending.retain(|_, (packets, seen)| {
+            if now.saturating_duration_since(*seen) < FRAGMENT_ROUTE_TTL {
+                true
+            } else {
+                dropped += packets.len();
+                false
+            }
+        });
+        self.pending_packets = self.pending_packets.saturating_sub(dropped);
+        while self.fragments.len() + self.pending.len() > FRAGMENT_ROUTE_KEYS {
+            let fragment = self
+                .fragments
+                .iter()
+                .min_by_key(|(_, (_, seen))| *seen)
+                .map(|(key, (_, seen))| (*key, *seen));
+            let pending = self
+                .pending
+                .iter()
+                .min_by_key(|(_, (_, seen))| *seen)
+                .map(|(key, (packets, seen))| (*key, *seen, packets.len()));
+            let drop_fragment = match (fragment, pending) {
+                (Some((_, fragment_seen)), Some((_, pending_seen, _))) => {
+                    fragment_seen <= pending_seen
+                }
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if drop_fragment {
+                if let Some((key, _)) = fragment {
+                    self.fragments.remove(&key);
+                }
+            } else if let Some((key, _, len)) = pending {
+                self.pending.remove(&key);
+                self.pending_packets = self.pending_packets.saturating_sub(len);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+struct ClientPackets {
+    senders: Vec<SyncSender<Packet>>,
+    routing: Mutex<ClientRouting>,
+}
+
+impl ClientPackets {
+    fn new(senders: Vec<SyncSender<Packet>>) -> Self {
+        debug_assert!(!senders.is_empty());
+        Self {
+            senders,
+            routing: Mutex::new(ClientRouting::default()),
+        }
+    }
+
+    fn send_to(&self, shard: usize, packet: Packet, lossless: bool) {
+        let Some(sender) = self.senders.get(shard).or_else(|| self.senders.first()) else {
+            return;
+        };
+        if lossless {
+            let _ = sender.send(packet);
+        } else {
+            let _ = sender.try_send(packet);
+        }
+    }
+
+    fn shard_for(&self, packet: &Packet) -> usize {
+        let shards = self.senders.len().max(1);
+        wg_stack::tcp_flow(&packet.bytes[packet.at..])
+            .and_then(|(_, _, _, destination_port, _)| {
+                wg_stack::client_port_shard(destination_port, shards)
+            })
+            .unwrap_or(0)
+    }
+
+    fn deliver(&self, packet: Packet, lossless: bool) {
+        if self.senders.len() <= 1 {
+            self.send_to(0, packet, lossless);
+            return;
+        }
+        let at = packet.at;
+        if let Some((key, offset)) = wg_stack::fragment_route(packet.peer, &packet.bytes[at..]) {
+            self.deliver_fragment(key, offset, packet, lossless);
+            return;
+        }
+        let shard = self.shard_for(&packet);
+        self.send_to(shard, packet, lossless);
+    }
+
+    fn deliver_fragment(
+        &self,
+        key: wg_stack::FragmentKey,
+        offset: usize,
+        packet: Packet,
+        lossless: bool,
+    ) {
+        let now = Instant::now();
+        if offset == 0 {
+            let shard = self.shard_for(&packet);
+            let pending = {
+                let mut routing = self
+                    .routing
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                routing.fragments.insert(key, (shard, now));
+                let pending = routing.pending.remove(&key).map(|(packets, _)| packets);
+                if let Some(packets) = &pending {
+                    routing.pending_packets = routing.pending_packets.saturating_sub(packets.len());
+                }
+                if routing.fragments.len() + routing.pending.len() > FRAGMENT_ROUTE_KEYS {
+                    routing.prune(now);
+                }
+                pending
+            };
+            if let Some(packets) = pending {
+                for held in packets {
+                    self.send_to(shard, held, lossless);
+                }
+            }
+            self.send_to(shard, packet, lossless);
+            return;
+        }
+        let mut routing = self
+            .routing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((shard, _)) = routing.fragments.get(&key) {
+            let shard = *shard;
+            drop(routing);
+            self.send_to(shard, packet, lossless);
+            return;
+        }
+        if routing.pending_packets >= FRAGMENT_ROUTE_PENDING {
+            return;
+        }
+        {
+            let entry = routing
+                .pending
+                .entry(key)
+                .or_insert_with(|| (Vec::new(), now));
+            entry.0.push(packet);
+            entry.1 = now;
+        }
+        routing.pending_packets += 1;
+        if routing.fragments.len() + routing.pending.len() > FRAGMENT_ROUTE_KEYS {
+            routing.prune(now);
+        }
+    }
+}
 
 /// Split decrypted inner packets between the client stack's outbound TCP replies
 /// and the server stack that terminates inbound tailnet flows.
 #[allow(clippy::needless_pass_by_value)]
 fn dispatch_inbound(
     packets: Receiver<Packet>,
-    client: SyncSender<Packet>,
-    server: SyncSender<Packet>,
+    client: ClientPackets,
+    server: Option<SyncSender<Packet>>,
+    raw: Option<Arc<dyn RawPacketTap>>,
     stop: Arc<AtomicBool>,
 ) {
     const FLOW_TTL: Duration = Duration::from_secs(120);
     const FLOWS_MAX: usize = 4096;
-    let mut flows: HashMap<InboundKey, InboundFlow> = HashMap::new();
+    let mut flows: HashMap<InboundKey, (bool, Instant)> = HashMap::new();
     loop {
         if stop.load(Ordering::Relaxed) {
             return;
@@ -267,7 +453,9 @@ fn dispatch_inbound(
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         };
         let now = Instant::now();
-        let client_side = match wg_stack::tcp_flow(&packet.bytes[packet.at..]) {
+        let inner = &packet.bytes[packet.at..];
+        let raw_wanted = raw.as_ref().is_some_and(|tap| tap.wants(inner));
+        let side = match wg_stack::tcp_flow(inner) {
             Some((source, source_port, destination, destination_port, flags)) => {
                 let key = (
                     packet.peer,
@@ -279,30 +467,56 @@ fn dispatch_inbound(
                 let syn = flags & 0x02 != 0;
                 let ack = flags & 0x10 != 0;
                 let reset = flags & 0x04 != 0;
-                let side = if syn && !ack {
-                    flows.insert(key, (false, now));
-                    false
-                } else if syn && ack {
-                    flows.insert(key, (true, now));
-                    true
-                } else if let Some((side, seen)) = flows.get_mut(&key) {
+                let side = if let Some((side, seen)) = flows.get_mut(&key) {
                     *seen = now;
-                    *side
+                    Some(*side)
+                } else if syn && !ack {
+                    if raw_wanted {
+                        None
+                    } else {
+                        flows.insert(key, (false, now));
+                        Some(false)
+                    }
+                } else if syn && ack {
+                    if raw_wanted {
+                        None
+                    } else {
+                        flows.insert(key, (true, now));
+                        Some(true)
+                    }
+                } else if reset {
+                    Some(true)
                 } else {
-                    reset
+                    None
                 };
                 if reset {
                     flows.remove(&key);
                 }
                 side
             }
-            None => false,
+            None => None,
         };
-        let _ = if client_side {
-            client.try_send(packet)
+        if let Some(client_side) = side {
+            if client_side {
+                client.deliver(packet, false);
+            } else if let Some(server) = &server {
+                let _ = server.try_send(packet);
+            } else if raw_wanted {
+                if let Some(tap) = &raw {
+                    tap.deliver(inner.to_vec());
+                }
+            } else {
+                client.deliver(packet, false);
+            }
+        } else if raw_wanted {
+            if let Some(tap) = &raw {
+                tap.deliver(inner.to_vec());
+            }
+        } else if let Some(server) = &server {
+            let _ = server.try_send(packet);
         } else {
-            server.try_send(packet)
-        };
+            client.deliver(packet, false);
+        }
         if flows.len() > FLOWS_MAX {
             flows.retain(|_, (_, seen)| now.saturating_duration_since(*seen) < FLOW_TTL);
             while flows.len() > FLOWS_MAX {
@@ -320,6 +534,15 @@ fn dispatch_inbound(
 }
 
 impl WireGuardOut {
+    pub(crate) fn inject_packet(&self, packet: &[u8]) -> bool {
+        if let Some(tap) = &self.raw_tap {
+            tap.outbound(packet);
+        }
+        let mut framed = vec![0u8; WG_HEADER_SIZE];
+        framed.extend_from_slice(packet);
+        self.to_tunnel.try_send(framed).is_ok()
+    }
+
     pub(crate) fn matches_config(&self, next: &DeviceConfig) -> bool {
         self.config.secret == next.secret
             && self.config.addresses == next.addresses
@@ -353,6 +576,7 @@ impl WireGuardOut {
         inbound: Option<Outbound>,
         udp_idle: Option<Duration>,
         tap: Option<Arc<dyn wg_stack::ServerTap>>,
+        raw_tap: Option<Arc<dyn RawPacketTap>>,
     ) -> Result<Self, String> {
         Self::with_dns_port_and_noise_and_bind(
             config,
@@ -363,6 +587,35 @@ impl WireGuardOut {
             inbound,
             udp_idle,
             tap,
+            raw_tap,
+            false,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_tailcat(
+        config: DeviceConfig,
+        bind_port: Option<u16>,
+        relay: Option<RelayLane>,
+        inbound: Option<Outbound>,
+        udp_idle: Option<Duration>,
+        tap: Option<Arc<dyn wg_stack::ServerTap>>,
+        raw_tap: Option<Arc<dyn RawPacketTap>>,
+        peer_updates: Option<Receiver<PeerConfig>>,
+    ) -> Result<Self, String> {
+        Self::with_dns_port_and_noise_and_bind(
+            config,
+            DNS_PORT,
+            crate::noize::WireGuardNoize::off(),
+            bind_port,
+            relay,
+            inbound,
+            udp_idle,
+            tap,
+            raw_tap,
+            true,
+            peer_updates,
         )
     }
 
@@ -385,7 +638,7 @@ impl WireGuardOut {
         noise: crate::noize::WireGuardNoize,
     ) -> Result<Self, String> {
         Self::with_dns_port_and_noise_and_bind(
-            config, dns_port, noise, None, None, None, None, None,
+            config, dns_port, noise, None, None, None, None, None, None, false, None,
         )
     }
 
@@ -399,6 +652,9 @@ impl WireGuardOut {
         inbound: Option<Outbound>,
         udp_idle: Option<Duration>,
         tap: Option<Arc<dyn wg_stack::ServerTap>>,
+        raw_tap: Option<Arc<dyn RawPacketTap>>,
+        nat64: bool,
+        peer_updates: Option<Receiver<PeerConfig>>,
     ) -> Result<Self, String> {
         if config.is_client == Some(false) {
             return Err("a wireguard outbound must set `isClient: true`".to_owned());
@@ -435,9 +691,29 @@ impl WireGuardOut {
                 "wireguard: `noKernelTun` is false, but the kernel device is Linux-only; serving the userspace stack"
             );
         }
-        let socket = bind_socket_at(&config, bind_port.unwrap_or(0))?;
+        let socket = bind_socket_at(&config, bind_port.unwrap_or(0), inbound.is_some())?;
         let transport = match relay {
-            Some(relay) => Transport::Tailscale(TailscaleTransport { socket, relay }),
+            Some(relay) => {
+                let sender_socket = socket.try_clone().map_err(|error| {
+                    format!("cannot clone wireguard's tailscale socket: {error}")
+                })?;
+                let sender_relay = relay.sender_handle();
+                let active = Arc::new(AtomicUsize::new(0));
+                let sender_active = Arc::clone(&active);
+                let (jobs, queue) = mpsc::channel();
+                std::thread::Builder::new()
+                    .name("ferrox-wg-tailscale-send".to_owned())
+                    .spawn(move || {
+                        tailscale_sender(&queue, &sender_socket, &sender_relay, &sender_active);
+                    })
+                    .map_err(|error| format!("cannot start the tailscale sender: {error}"))?;
+                Transport::Tailscale(TailscaleTransport {
+                    socket,
+                    relay,
+                    active,
+                    jobs,
+                })
+            }
             None => Transport::Socket(socket),
         };
         Ok(Self::serve(
@@ -449,6 +725,9 @@ impl WireGuardOut {
             inbound,
             udp_idle,
             tap,
+            raw_tap,
+            nat64,
+            peer_updates,
         ))
     }
 
@@ -475,6 +754,9 @@ impl WireGuardOut {
             None,
             None,
             None,
+            None,
+            false,
+            None,
         ))
     }
 
@@ -489,64 +771,129 @@ impl WireGuardOut {
         inbound: Option<Outbound>,
         udp_idle: Option<Duration>,
         tap: Option<Arc<dyn wg_stack::ServerTap>>,
+        raw_tap: Option<Arc<dyn RawPacketTap>>,
+        nat64: bool,
+        peer_updates: Option<Receiver<PeerConfig>>,
     ) -> Self {
         // Bounded both ways: a flooding carrier stalls its own IO thread (kernel drops) instead of growing RSS without limit while the stack drains in bursts.
-        let (stack_tx, packets_rx) = mpsc::sync_channel(256);
-        let (to_tunnel, from_tunnel) = mpsc::sync_channel(256);
+        let shards = if transport.relay().is_some() {
+            client_shards()
+        } else {
+            1
+        };
+        let depth = STACK_DEPTH.div_ceil(shards).max(1);
+        let mut stack_senders = Vec::with_capacity(shards);
+        let mut stack_receivers = Vec::with_capacity(shards);
+        for _ in 0..shards {
+            let (sender, receiver) = mpsc::sync_channel(depth);
+            stack_senders.push(sender);
+            stack_receivers.push(receiver);
+        }
+        let (to_tunnel, from_tunnel) = mpsc::sync_channel(TUNNEL_DEPTH);
         let (recycle, recycled) = mpsc::channel();
         let io_recycle = recycle.clone();
         let (flows, flow_rx) = mpsc::channel();
-        let routes: UdpRoutes = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
+        let mut flow_receivers = Vec::with_capacity(shards);
+        if shards == 1 {
+            flow_receivers.push(flow_rx);
+        } else {
+            let mut flow_senders = Vec::with_capacity(shards);
+            for _ in 0..shards {
+                let (sender, receiver) = mpsc::channel();
+                flow_senders.push(sender);
+                flow_receivers.push(receiver);
+            }
+            if std::thread::Builder::new()
+                .name("ferrox-wg-flows".to_owned())
+                .spawn(move || {
+                    let mut next = 0usize;
+                    while let Ok(mut flow) = flow_rx.recv() {
+                        for offset in 0..shards {
+                            let at = (next + offset) % shards;
+                            match flow_senders[at].send(flow) {
+                                Ok(()) => {
+                                    next = (at + 1) % shards;
+                                    break;
+                                }
+                                Err(error) => flow = error.0,
+                            }
+                        }
+                    }
+                })
+                .is_err()
+            {
+                stop.store(true, Ordering::Relaxed);
+                eprintln!("wireguard: cannot start the flow dispatcher; the device stays inert");
+            }
+        }
+        let routes: UdpRoutes = Arc::default();
         let inbound_enabled = inbound.is_some();
-        let io_packets = if let Some(outbound) = inbound {
-            let (dispatch_tx, dispatch_rx) = mpsc::sync_channel(256);
-            let (server_tx, server_rx) = mpsc::sync_channel(256);
-            let dispatch_client = stack_tx.clone();
+        let observe_raw = raw_tap.clone();
+        let active = transport.active();
+        let windows = transport.relay().map(|_| TAILSCALE_CLIENT_WINDOWS);
+        let io_packets = if inbound.is_some() || raw_tap.is_some() {
+            let (dispatch_tx, dispatch_rx) = mpsc::sync_channel(STACK_DEPTH);
+            let (server_tx, server_rx) = mpsc::sync_channel(STACK_DEPTH);
+            let dispatch_client = ClientPackets::new(stack_senders);
+            let dispatch_server = inbound.is_some().then_some(server_tx);
+            let dispatch_raw = raw_tap;
             let dispatch_stop = Arc::clone(&stop);
             if std::thread::Builder::new()
                 .name("ferrox-wg-dispatch".to_owned())
                 .spawn(move || {
-                    dispatch_inbound(dispatch_rx, dispatch_client, server_tx, dispatch_stop);
+                    dispatch_inbound(
+                        dispatch_rx,
+                        dispatch_client,
+                        dispatch_server,
+                        dispatch_raw,
+                        dispatch_stop,
+                    );
                 })
                 .is_err()
             {
                 stop.store(true, Ordering::Relaxed);
                 eprintln!("wireguard: cannot start the inbound dispatcher; the device stays inert");
             }
-            let stack_config = config.clone();
-            let stack_tunnel = to_tunnel.clone();
-            let stack_recycle = recycle.clone();
-            let stack_stop = Arc::clone(&stop);
-            let fragment = stack_config.mtu;
-            if std::thread::Builder::new()
-                .name("ferrox-wg-inbound".to_owned())
-                .spawn(move || {
-                    wg_stack::server_with_tap(
-                        stack_config,
-                        stack_tunnel,
-                        server_rx,
-                        outbound,
-                        WG_HEADER_SIZE,
-                        fragment,
-                        Some(stack_recycle),
-                        Some(stack_stop),
-                        true,
-                        udp_idle,
-                        tap,
-                        false,
-                        None,
-                        None,
-                    );
-                })
-                .is_err()
-            {
-                stop.store(true, Ordering::Relaxed);
-                eprintln!("wireguard: cannot start the inbound stack; the device stays inert");
+            if let Some(outbound) = inbound {
+                let stack_config = config.clone();
+                let stack_tunnel = to_tunnel.clone();
+                let stack_recycle = recycle.clone();
+                let stack_stop = Arc::clone(&stop);
+                let fragment = stack_config.mtu;
+                if std::thread::Builder::new()
+                    .name("ferrox-wg-inbound".to_owned())
+                    .spawn(move || {
+                        wg_stack::server_with_tap_nat64(
+                            stack_config,
+                            stack_tunnel,
+                            server_rx,
+                            outbound,
+                            WG_HEADER_SIZE,
+                            fragment,
+                            Some(stack_recycle),
+                            Some(stack_stop),
+                            true,
+                            udp_idle,
+                            tap,
+                            false,
+                            None,
+                            None,
+                            nat64,
+                        );
+                    })
+                    .is_err()
+                {
+                    stop.store(true, Ordering::Relaxed);
+                    eprintln!("wireguard: cannot start the inbound stack; the device stays inert");
+                }
             }
-            dispatch_tx
+            StackInput::Single(dispatch_tx)
+        } else if shards == 1 {
+            let sender = stack_senders.pop().expect("one client stack sender");
+            StackInput::Single(sender)
         } else {
-            stack_tx.clone()
+            StackInput::Sharded(ClientPackets::new(stack_senders))
         };
         let io_config = config.clone();
         let io_routes = Arc::clone(&routes);
@@ -564,6 +911,7 @@ impl WireGuardOut {
                     io_recycle,
                     recycled,
                     noise,
+                    peer_updates,
                 );
             })
             .is_err()
@@ -571,30 +919,45 @@ impl WireGuardOut {
             stop.store(true, Ordering::Relaxed);
             eprintln!("wireguard: cannot start the io thread; the device stays inert");
         }
-        let stack_config = config.clone();
         let stack_fragment = config.mtu;
-        let stack_tunnel = to_tunnel.clone();
-        let stack_routes = Arc::clone(&routes);
-        if std::thread::Builder::new()
-            .name("ferrox-wg-stack".to_owned())
-            .spawn(move || {
-                wg_stack::client(
-                    stack_config,
-                    stack_tunnel,
-                    packets_rx,
-                    flow_rx,
-                    WG_HEADER_SIZE,
-                    stack_fragment,
-                    stack_routes,
-                    Some(recycle),
-                    None,
-                    None,
-                );
-            })
-            .is_err()
+        for (shard, (packets_rx, flow_rx)) in
+            stack_receivers.into_iter().zip(flow_receivers).enumerate()
         {
-            stop.store(true, Ordering::Relaxed);
-            eprintln!("wireguard: cannot start the stack thread; the device stays inert");
+            let stack_config = config.clone();
+            let stack_tunnel = to_tunnel.clone();
+            let stack_routes = Arc::clone(&routes);
+            let stack_recycle = recycle.clone();
+            let stack_active = active.clone();
+            let name = if shards == 1 {
+                "ferrox-wg-stack".to_owned()
+            } else {
+                format!("ferrox-wg-stack-{shard}")
+            };
+            if std::thread::Builder::new()
+                .name(name)
+                .spawn(move || {
+                    wg_stack::client_with_nat64(
+                        stack_config,
+                        stack_tunnel,
+                        packets_rx,
+                        flow_rx,
+                        WG_HEADER_SIZE,
+                        stack_fragment,
+                        stack_routes,
+                        Some(stack_recycle),
+                        None,
+                        windows,
+                        nat64,
+                        stack_active,
+                        shard,
+                        shards,
+                    );
+                })
+                .is_err()
+            {
+                stop.store(true, Ordering::Relaxed);
+                eprintln!("wireguard: cannot start the stack thread; the device stays inert");
+            }
         }
         Self {
             config: Arc::new(config),
@@ -609,6 +972,8 @@ impl WireGuardOut {
             resolved: Mutex::new(HashMap::new()),
             inbound: inbound_enabled,
             udp_idle,
+            raw_tap: observe_raw,
+            nat64,
             #[cfg(target_os = "linux")]
             kernel: None,
         }
@@ -637,6 +1002,8 @@ impl WireGuardOut {
             resolved: Mutex::new(HashMap::new()),
             inbound: false,
             udp_idle,
+            raw_tap: None,
+            nat64: false,
             kernel: Some(Arc::new(kernel)),
         }
     }
@@ -668,12 +1035,24 @@ impl WireGuardOut {
     }
 
     pub(crate) fn serve_tcp(&self, client: Connection, asked: &Destination, prefix: &[u8]) {
+        self.serve_tcp_resolving(client, asked, prefix, &|host, port| {
+            self.resolve(host, port)
+        });
+    }
+
+    pub(crate) fn serve_tcp_resolving(
+        &self,
+        client: Connection,
+        asked: &Destination,
+        prefix: &[u8],
+        resolve: &dyn Fn(&str, u16) -> Vec<SocketAddr>,
+    ) {
         #[cfg(target_os = "linux")]
         if let Some(kernel) = &self.kernel {
             self.serve_tcp_kernel(kernel, client, asked, prefix);
             return;
         }
-        let destinations = self.destinations(asked);
+        let destinations = self.destinations_with(asked, resolve);
         if destinations.is_empty() {
             Self::missing_destination(asked);
             return;
@@ -725,6 +1104,13 @@ impl WireGuardOut {
         let resolved = |host: &str, port: u16| -> Vec<SocketAddr> {
             resolve(host, port)
                 .into_iter()
+                .map(|address| {
+                    if self.nat64 {
+                        wg_stack::nat64_map(address)
+                    } else {
+                        address
+                    }
+                })
                 .filter(|address| {
                     self.config
                         .peers
@@ -733,7 +1119,7 @@ impl WireGuardOut {
                 })
                 .collect()
         };
-        if !wg_stack::client_udp_with_idle(
+        if !wg_stack::client_udp_with_idle_nat64(
             relay,
             &self.config,
             &self.to_tunnel,
@@ -744,6 +1130,7 @@ impl WireGuardOut {
             WG_HEADER_SIZE,
             cancel,
             self.udp_idle,
+            self.nat64,
         ) {
             eprintln!("wireguard: the UDP relay port is already in use");
         }
@@ -1046,19 +1433,35 @@ impl WireGuardOut {
     /// The addresses to race: a literal stands, and a name becomes every answer
     /// a peer routes. The stack caps how many it dials at once.
     fn destinations(&self, asked: &Destination) -> Vec<SocketAddr> {
-        let mut addresses = match asked {
+        self.destinations_with(asked, &|host, port| self.resolve(host, port))
+    }
+
+    fn destinations_with(
+        &self,
+        asked: &Destination,
+        resolve: &dyn Fn(&str, u16) -> Vec<SocketAddr>,
+    ) -> Vec<SocketAddr> {
+        let target = |address: SocketAddr| {
+            if self.nat64 {
+                wg_stack::nat64_map(address)
+            } else {
+                address
+            }
+        };
+        let mut addresses: Vec<SocketAddr> = match asked {
             Destination::Address(address) => {
+                let mapped = target(*address);
                 if self
                     .config
                     .peers
                     .iter()
-                    .any(|peer| peer.routes(address.ip()))
+                    .any(|peer| peer.routes(mapped.ip()))
                 {
-                    return vec![*address];
+                    return vec![mapped];
                 }
                 return Vec::new();
             }
-            Destination::Name(host, port) => self.resolve(host, *port),
+            Destination::Name(host, port) => resolve(host, *port).into_iter().map(target).collect(),
         };
         addresses.retain(|address| {
             self.config
@@ -1691,8 +2094,8 @@ pub(crate) fn serve_inbound(
         let _ = socket.set_read_timeout(Some(IO_TICK));
         (Transport::Socket(socket), port, None)
     };
-    let (packets_tx, packets_rx) = mpsc::sync_channel(256);
-    let (to_tunnel, from_tunnel) = mpsc::sync_channel(256);
+    let (packets_tx, packets_rx) = mpsc::sync_channel(STACK_DEPTH);
+    let (to_tunnel, from_tunnel) = mpsc::sync_channel(TUNNEL_DEPTH);
     let (recycle, recycled) = mpsc::channel();
     let io_recycle = recycle.clone();
     let io_config = config.clone();
@@ -1745,12 +2148,13 @@ pub(crate) fn serve_inbound(
                 io_config,
                 transport,
                 from_tunnel,
-                io_packets,
+                StackInput::Single(io_packets),
                 None,
                 io_stop,
                 io_recycle,
                 recycled,
                 crate::noize::WireGuardNoize::off(),
+                None,
             );
             // The stack can still start relay workers from queued packets; closure covers its end.
             let _ = stack.join();
@@ -1955,15 +2359,142 @@ enum Transport {
     Lane(Lane),
 }
 
+const TAILSCALE_SEND_RATE: u64 = 240 * 1024 * 1024;
+const TAILSCALE_SHARED_SEND_RATE: u64 = 110 * 1024 * 1024;
+const TAILSCALE_SEND_BURST: usize = 32 * 1024;
+const TAILSCALE_CLIENT_WINDOWS: wg_stack::ClientWindows = wg_stack::ClientWindows {
+    send: 1024 * 1024,
+    shared_send: 8 * 1024 * 1024,
+    recv: 512 * 1024,
+};
+
+struct TailscalePacer {
+    tokens: f64,
+    last: Instant,
+}
+
+impl TailscalePacer {
+    #[allow(clippy::cast_precision_loss)]
+    fn new() -> Self {
+        Self {
+            tokens: TAILSCALE_SEND_BURST as f64 * 2.0,
+            last: Instant::now(),
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn account(&mut self, bytes: usize, uploaders: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let rate = if uploaders > 1 {
+            TAILSCALE_SHARED_SEND_RATE
+        } else {
+            TAILSCALE_SEND_RATE
+        } as f64;
+        let bytes = bytes as f64;
+        let burst = TAILSCALE_SEND_BURST as f64 * 2.0;
+        let cap = burst.max(bytes);
+        let now = Instant::now();
+        let earned = now.saturating_duration_since(self.last).as_secs_f64() * rate;
+        self.tokens = (self.tokens + earned).min(cap);
+        self.last = now;
+        self.tokens -= bytes;
+        if self.tokens < -burst {
+            let wait = (-self.tokens) / rate;
+            std::thread::sleep(Duration::from_secs_f64(wait));
+            let after = Instant::now();
+            let earned = after.saturating_duration_since(self.last).as_secs_f64() * rate;
+            self.tokens = (self.tokens + earned).min(cap);
+            self.last = after;
+        }
+    }
+}
+
+struct SendJob {
+    endpoint: SocketAddr,
+    ipv6: bool,
+    packets: Vec<Vec<u8>>,
+}
+
 struct TailscaleTransport {
     socket: UdpSocket,
     relay: RelayLane,
+    active: Arc<AtomicUsize>,
+    jobs: Sender<SendJob>,
+}
+
+fn tailscale_sender(
+    jobs: &Receiver<SendJob>,
+    socket: &UdpSocket,
+    relay: &RelaySender,
+    active: &Arc<AtomicUsize>,
+) {
+    let mut pace = TailscalePacer::new();
+    while let Ok(job) = jobs.recv() {
+        let uploaders = active.load(Ordering::Relaxed);
+        let mut start = 0;
+        while start < job.packets.len() {
+            let mut end = start;
+            let mut bytes = 0usize;
+            while end < job.packets.len() {
+                let len = job.packets[end].len();
+                if end > start && bytes.saturating_add(len) > TAILSCALE_SEND_BURST {
+                    break;
+                }
+                bytes = bytes.saturating_add(len);
+                end += 1;
+            }
+            pace.account(bytes, uploaders);
+            if relay.is_virtual(job.endpoint) {
+                if !relay.send_batch(job.endpoint, &job.packets[start..end]) {
+                    for packet in &job.packets[start..end] {
+                        if !relay.send(job.endpoint, packet) {
+                            let _ = relay.uplink.try_send((job.endpoint, packet.clone()));
+                        }
+                    }
+                }
+            } else {
+                send_batch(socket, job.ipv6, job.endpoint, &job.packets[start..end]);
+            }
+            start = end;
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RelaySender {
+    uplink: SyncSender<(SocketAddr, Vec<u8>)>,
+    endpoints: Arc<RwLock<HashSet<SocketAddr>>>,
+    client: Option<Arc<PeerRelayClient>>,
+}
+
+impl RelaySender {
+    fn is_virtual(&self, endpoint: SocketAddr) -> bool {
+        self.endpoints
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&endpoint)
+    }
+
+    fn send(&self, endpoint: SocketAddr, packet: &[u8]) -> bool {
+        self.client
+            .as_ref()
+            .is_some_and(|client| client.send(endpoint, packet))
+    }
+
+    fn send_batch(&self, endpoint: SocketAddr, packets: &[Vec<u8>]) -> bool {
+        self.client
+            .as_ref()
+            .is_some_and(|client| client.send_batch(endpoint, packets))
+    }
 }
 
 pub(crate) struct RelayLane {
-    uplink: SyncSender<(SocketAddr, Vec<u8>)>,
     downlink: Receiver<(SocketAddr, Vec<u8>)>,
-    endpoints: HashSet<SocketAddr>,
+    sender: RelaySender,
+    #[cfg(target_os = "linux")]
+    recycle: Option<Sender<Vec<u8>>>,
 }
 
 impl RelayLane {
@@ -1971,20 +2502,58 @@ impl RelayLane {
         uplink: SyncSender<(SocketAddr, Vec<u8>)>,
         downlink: Receiver<(SocketAddr, Vec<u8>)>,
         endpoints: HashSet<SocketAddr>,
+        client: Option<Arc<PeerRelayClient>>,
+        recycle: Option<Sender<Vec<u8>>>,
     ) -> Self {
+        #[cfg(not(target_os = "linux"))]
+        let _ = recycle;
         Self {
-            uplink,
             downlink,
-            endpoints,
+            sender: RelaySender {
+                uplink,
+                endpoints: Arc::new(RwLock::new(endpoints)),
+                client,
+            },
+            #[cfg(target_os = "linux")]
+            recycle,
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn recycle(&self) -> Option<&Sender<Vec<u8>>> {
+        self.recycle.as_ref()
+    }
+
+    pub(crate) fn endpoints_handle(&self) -> Arc<RwLock<HashSet<SocketAddr>>> {
+        Arc::clone(&self.sender.endpoints)
+    }
+
+    fn sender_handle(&self) -> RelaySender {
+        self.sender.clone()
+    }
+
     fn is_virtual(&self, endpoint: SocketAddr) -> bool {
-        self.endpoints.contains(&endpoint)
+        self.sender.is_virtual(endpoint)
+    }
+
+    fn send(&self, endpoint: SocketAddr, packet: &[u8]) -> bool {
+        self.sender.send(endpoint, packet)
     }
 
     fn recv(&self) -> Option<(SocketAddr, Vec<u8>)> {
         self.downlink.try_recv().ok()
+    }
+
+    fn recv_timeout(&self, timeout: Duration) -> Option<(SocketAddr, Vec<u8>)> {
+        self.downlink.recv_timeout(timeout).ok()
+    }
+}
+
+impl Drop for RelayLane {
+    fn drop(&mut self) {
+        if let Some(client) = &self.sender.client {
+            client.close();
+        }
     }
 }
 
@@ -2091,6 +2660,13 @@ impl Transport {
         }
     }
 
+    fn active(&self) -> Option<Arc<AtomicUsize>> {
+        match self {
+            Self::Tailscale(tailscale) => Some(Arc::clone(&tailscale.active)),
+            Self::Socket(_) | Self::Lane(_) => None,
+        }
+    }
+
     fn is_virtual(&self, endpoint: SocketAddr) -> bool {
         self.relay().is_some_and(|relay| relay.is_virtual(endpoint))
     }
@@ -2120,7 +2696,13 @@ impl Transport {
             }
             Self::Tailscale(tailscale) => {
                 if tailscale.relay.is_virtual(endpoint) {
-                    let _ = tailscale.relay.uplink.try_send((endpoint, packet.to_vec()));
+                    if !tailscale.relay.send(endpoint, packet) {
+                        let _ = tailscale
+                            .relay
+                            .sender
+                            .uplink
+                            .try_send((endpoint, packet.to_vec()));
+                    }
                 } else {
                     let _ = tailscale
                         .socket
@@ -2134,21 +2716,19 @@ impl Transport {
     }
 
     /// Send one endpoint's records, batching on a socket and looping a lane.
-    fn send_batch(&self, endpoint: SocketAddr, packets: &[Vec<u8>]) {
+    fn send_batch(&self, endpoint: SocketAddr, packets: &mut Vec<Vec<u8>>) {
         match self {
             Self::Socket(socket) => send_batch(socket, self.ipv6(), endpoint, packets),
             Self::Tailscale(tailscale) => {
-                if tailscale.relay.is_virtual(endpoint) {
-                    for packet in packets {
-                        let _ = tailscale.relay.uplink.try_send((endpoint, packet.clone()));
-                    }
-                } else {
-                    send_batch(&tailscale.socket, self.ipv6(), endpoint, packets);
-                }
+                let _ = tailscale.jobs.send(SendJob {
+                    endpoint,
+                    ipv6: self.ipv6(),
+                    packets: std::mem::take(packets),
+                });
             }
             Self::Lane(lane) => {
-                for packet in packets {
-                    let _ = lane.uplink.try_send((endpoint, packet.clone()));
+                for packet in packets.drain(..) {
+                    let _ = lane.uplink.try_send((endpoint, packet));
                 }
             }
         }
@@ -2164,15 +2744,20 @@ fn io(
     config: DeviceConfig,
     transport: Transport,
     from_tunnel: Receiver<Vec<u8>>,
-    to_stack: SyncSender<Packet>,
+    to_stack_input: StackInput,
     routes: Option<UdpRoutes>,
     stop: Option<Arc<AtomicBool>>,
     recycle: Sender<Vec<u8>>,
     recycled: Receiver<Vec<u8>>,
     noise: crate::noize::WireGuardNoize,
+    peer_updates: Option<Receiver<PeerConfig>>,
 ) {
     transport.set_read_timeout(IO_TICK);
     transport.widen();
+    let to_stack = match &to_stack_input {
+        StackInput::Single(sender) => ToStack::single(sender, transport.relay().is_some()),
+        StackInput::Sharded(shards) => ToStack::sharded(shards, transport.relay().is_some()),
+    };
     let ipv6_socket = transport.ipv6();
     let epoch = tai64n_now();
     let mut peers = peers(&config, epoch, noise);
@@ -2180,8 +2765,6 @@ fn io(
     let started = Instant::now();
     #[cfg(target_os = "linux")]
     let mut receive_batch = ReceiveBatch::new(config.mtu, recycled);
-    #[cfg(not(target_os = "linux"))]
-    let _ = recycled;
     #[cfg(not(target_os = "linux"))]
     let mut buf = vec![0u8; 65_535];
     let mut incoming = Vec::new();
@@ -2194,11 +2777,24 @@ fn io(
         {
             return;
         }
+        #[cfg(target_os = "linux")]
+        if let Some(relay_recycle) = transport.relay().and_then(RelayLane::recycle) {
+            receive_batch.forward_recycled(relay_recycle);
+        } else {
+            receive_batch.drain_recycled();
+        }
+        #[cfg(not(target_os = "linux"))]
+        while recycled.try_recv().is_ok() {}
+        apply_peer_updates(&mut peers, &config, peer_updates.as_ref(), epoch, noise);
         let now = started.elapsed().as_millis() as u64;
         let mut pending = None;
+        let mut tunnel_worked = false;
         for _ in 0..TX_DRAIN {
             let packet = match from_tunnel.try_recv() {
-                Ok(packet) => packet,
+                Ok(packet) => {
+                    tunnel_worked = true;
+                    packet
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     if let Some(index) = pending {
@@ -2280,15 +2876,81 @@ fn io(
                 let Some(socket) = transport.socket() else {
                     return;
                 };
+                let mut relay_received = 0usize;
+                if let Some(relay) = transport.relay() {
+                    #[cfg(target_os = "linux")]
+                    let relay_recycle = relay.recycle();
+                    while let Some((source, payload)) = relay.recv() {
+                        #[cfg(target_os = "linux")]
+                        {
+                            let returned = if payload.len() >= 4 {
+                                receive_datagram_owned(
+                                    &mut peers,
+                                    &mut cookies,
+                                    now,
+                                    source,
+                                    payload,
+                                    &transport,
+                                    &to_stack,
+                                    &mut incoming,
+                                    routes.as_ref(),
+                                    ipv6_socket,
+                                    &mut sends,
+                                    relay_recycle.or(Some(&recycle)),
+                                )
+                            } else {
+                                Some(payload)
+                            };
+                            if let Some(back) = returned {
+                                if let Some(relay_recycle) = relay_recycle {
+                                    let _ = relay_recycle.send(back);
+                                } else {
+                                    receive_batch.put_back(back);
+                                }
+                            }
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            let mut payload = payload;
+                            if payload.len() >= 4 {
+                                receive_datagram(
+                                    &mut peers,
+                                    &mut cookies,
+                                    now,
+                                    source,
+                                    &mut payload,
+                                    &transport,
+                                    &to_stack,
+                                    &mut incoming,
+                                    routes.as_ref(),
+                                    ipv6_socket,
+                                    &mut sends,
+                                );
+                            }
+                        }
+                        relay_received += 1;
+                        if relay_received >= RX_BURST {
+                            break;
+                        }
+                    }
+                }
+                let socket_received: usize;
                 #[cfg(target_os = "linux")]
                 {
-                    let mut first = true;
-                    let mut received = 0;
+                    let mut first = transport.relay().is_none();
+                    let mut received = relay_received;
                     loop {
                         match receive_batch.recv(socket, first) {
                             Ok(0) => break,
                             Ok(got) => {
                                 first = false;
+                                apply_peer_updates(
+                                    &mut peers,
+                                    &config,
+                                    peer_updates.as_ref(),
+                                    epoch,
+                                    noise,
+                                );
                                 for at in 0..got {
                                     if receive_batch.truncated(at) {
                                         continue;
@@ -2350,15 +3012,28 @@ fn io(
                             Err(_) => return,
                         }
                     }
+                    socket_received = received - relay_received;
                 }
                 #[cfg(windows)]
                 {
-                    let mut received = 0;
-                    match wait_readable(socket, IO_TICK) {
+                    let mut received = relay_received;
+                    let timeout = if transport.relay().is_none() {
+                        IO_TICK
+                    } else {
+                        Duration::ZERO
+                    };
+                    match wait_readable(socket, timeout) {
                         Ok(true) => loop {
                             match socket.recv_from(&mut buf) {
                                 Ok((n, source)) => {
                                     received += 1;
+                                    apply_peer_updates(
+                                        &mut peers,
+                                        &config,
+                                        peer_updates.as_ref(),
+                                        epoch,
+                                        noise,
+                                    );
                                     if n >= 4 {
                                         let source = recv_endpoint(source, ipv6_socket);
                                         receive_datagram(
@@ -2402,14 +3077,25 @@ fn io(
                         Ok(false) => {}
                         Err(_) => return,
                     }
+                    socket_received = received - relay_received;
                 }
                 #[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
                 {
-                    let mut received = 0;
+                    let mut received = relay_received;
                     let mut nonblocking = false;
+                    if transport.relay().is_some() && socket.set_nonblocking(true).is_ok() {
+                        nonblocking = true;
+                    }
                     loop {
                         match socket.recv_from(&mut buf) {
                             Ok((n, source)) if n >= 4 => {
+                                apply_peer_updates(
+                                    &mut peers,
+                                    &config,
+                                    peer_updates.as_ref(),
+                                    epoch,
+                                    noise,
+                                );
                                 let source = recv_endpoint(source, ipv6_socket);
                                 receive_datagram(
                                     &mut peers,
@@ -2459,30 +3145,28 @@ fn io(
                         // A mode switch does not promise the read timeout survived it, and this loop waits on that bound.
                         let _ = socket.set_read_timeout(Some(IO_TICK));
                     }
+                    socket_received = received - relay_received;
                 }
-                if let Some(relay) = transport.relay() {
-                    let mut received = 0;
-                    while let Some((source, mut payload)) = relay.recv() {
-                        if payload.len() >= 4 {
-                            receive_datagram(
-                                &mut peers,
-                                &mut cookies,
-                                now,
-                                source,
-                                &mut payload,
-                                &transport,
-                                &to_stack,
-                                &mut incoming,
-                                routes.as_ref(),
-                                ipv6_socket,
-                                &mut sends,
-                            );
-                        }
-                        received += 1;
-                        if received >= RX_BURST {
-                            break;
-                        }
-                    }
+                if relay_received == 0
+                    && socket_received == 0
+                    && !tunnel_worked
+                    && let Some(relay) = transport.relay()
+                    && let Some((source, mut payload)) = relay.recv_timeout(IO_TICK)
+                    && payload.len() >= 4
+                {
+                    receive_datagram(
+                        &mut peers,
+                        &mut cookies,
+                        now,
+                        source,
+                        &mut payload,
+                        &transport,
+                        &to_stack,
+                        &mut incoming,
+                        routes.as_ref(),
+                        ipv6_socket,
+                        &mut sends,
+                    );
                 }
             }
             Transport::Lane(lane) => {
@@ -2542,6 +3226,52 @@ fn io(
     }
 }
 
+/// The client packet sink the tunnel writes: one stack, or the sharded group that owns the flow's port.
+enum StackInput {
+    Single(SyncSender<Packet>),
+    Sharded(ClientPackets),
+}
+
+enum ToStackSender<'a> {
+    Single(&'a SyncSender<Packet>),
+    Sharded(&'a ClientPackets),
+}
+
+/// A stack input that drops when full unless its receiver never blocks toward the tunnel.
+struct ToStack<'a> {
+    sender: ToStackSender<'a>,
+    lossless: bool,
+}
+
+impl<'a> ToStack<'a> {
+    fn single(sender: &'a SyncSender<Packet>, lossless: bool) -> Self {
+        Self {
+            sender: ToStackSender::Single(sender),
+            lossless,
+        }
+    }
+
+    fn sharded(shards: &'a ClientPackets, lossless: bool) -> Self {
+        Self {
+            sender: ToStackSender::Sharded(shards),
+            lossless,
+        }
+    }
+
+    fn deliver(&self, packet: Packet) {
+        match self.sender {
+            ToStackSender::Single(sender) => {
+                if self.lossless {
+                    let _ = sender.send(packet);
+                } else {
+                    let _ = sender.try_send(packet);
+                }
+            }
+            ToStackSender::Sharded(shards) => shards.deliver(packet, self.lossless),
+        }
+    }
+}
+
 /// Read one datagram's message kind without slicing past a short packet.
 #[allow(clippy::too_many_arguments)]
 fn receive_datagram(
@@ -2551,7 +3281,7 @@ fn receive_datagram(
     source: SocketAddr,
     packet: &mut [u8],
     transport: &Transport,
-    to_stack: &SyncSender<Packet>,
+    to_stack: &ToStack<'_>,
     incoming: &mut Vec<Event>,
     routes: Option<&UdpRoutes>,
     ipv6_socket: bool,
@@ -2616,7 +3346,7 @@ fn receive_datagram_owned(
     source: SocketAddr,
     mut packet: Vec<u8>,
     transport: &Transport,
-    to_stack: &SyncSender<Packet>,
+    to_stack: &ToStack<'_>,
     incoming: &mut Vec<Event>,
     routes: Option<&UdpRoutes>,
     ipv6_socket: bool,
@@ -2795,7 +3525,6 @@ impl ReceiveBatch {
 
     /// Hand out one received slot and leave a replacement for the next read.
     fn take(&mut self, at: usize) -> Option<Vec<u8>> {
-        self.drain_recycled();
         let replacement = if let Some(buffer) = self.spare.pop() {
             buffer
         } else if self.extra < RX_BATCH {
@@ -2833,6 +3562,17 @@ impl ReceiveBatch {
         }
     }
 
+    /// Hand slots the stack returned to the relay manager that owns their pool.
+    fn forward_recycled(&mut self, target: &Sender<Vec<u8>>) {
+        while let Ok(buffer) = self.recycled.try_recv() {
+            if buffer.capacity() >= crate::tailscale::relay_client::RECV_SLOT_BYTES {
+                let _ = target.send(buffer);
+            } else {
+                self.put_back(buffer);
+            }
+        }
+    }
+
     /// The sender address the kernel wrote for this slot.
     fn source(&self, at: usize) -> Option<SocketAddr> {
         crate::proxy::socket_addr_of(&self.names[at], self.headers[at].msg_hdr.msg_namelen)
@@ -2847,27 +3587,25 @@ fn handle_initiation(
     source: SocketAddr,
     packet: &[u8],
     transport: &Transport,
-    to_stack: &SyncSender<Packet>,
+    to_stack: &ToStack<'_>,
     cookies: &mut CookieGuard,
     ipv6: bool,
     sends: &mut Vec<Vec<u8>>,
 ) {
-    let Some(peer) = peers.first() else {
+    let Some(first) = peers.first() else {
         return;
     };
-    if !check_mac1(packet, &peer.tunnel.public()) {
+    let public = first.tunnel.public();
+    if !check_mac1(packet, &public) {
         return;
     }
     if cookies.observe(now) {
         let (source_bytes, source_width) = endpoint_bytes(source);
         let source_bytes = &source_bytes[..source_width];
         if !cookies.check(now, packet, source_bytes) {
-            if let Some(reply) = cookies.reply(
-                now,
-                packet,
-                source_bytes,
-                &cookie_encryption_key(&peer.tunnel.public()),
-            ) {
+            if let Some(reply) =
+                cookies.reply(now, packet, source_bytes, &cookie_encryption_key(&public))
+            {
                 transport.send_to(&reply, source);
             }
             return;
@@ -3010,7 +3748,7 @@ fn retire_learned(peers: &[Peer], index: usize, current: IpAddr, owner: usize) {
 fn flush(
     events: &mut Vec<Event>,
     transport: &Transport,
-    to_stack: &SyncSender<Packet>,
+    to_stack: &ToStack<'_>,
     routes: Option<&UdpRoutes>,
     peers: &Peers,
     peer: Option<usize>,
@@ -3106,7 +3844,7 @@ fn deliver_data(
     peers: &Peers,
     peer: Option<usize>,
     routes: Option<&UdpRoutes>,
-    to_stack: &SyncSender<Packet>,
+    to_stack: &ToStack<'_>,
     recycle: Option<&Sender<Vec<u8>>>,
 ) {
     let Some(index) = peer else {
@@ -3153,8 +3891,7 @@ fn deliver_data(
         recycle_slot(inner, at, recycle);
         return;
     }
-    // Non-blocking into the bounded stack queue: a full queue drops this datagram (UDP semantics, the peer retransmits) instead of parking the io thread that must keep draining `to_tunnel` — parking here while the client stack blocks sending the other way is the AB–BA wedge the bounded pair must not reintroduce.
-    let _ = to_stack.try_send(Packet {
+    to_stack.deliver(Packet {
         peer: peers[index].config.public,
         bytes: inner.into(),
         at,
@@ -3201,7 +3938,12 @@ static GSO_SUPPORTED: AtomicBool = AtomicBool::new(!cfg!(target_arch = "aarch64"
 /// Send one endpoint's transport records, coalescing equal-sized runs where the
 /// kernel accepts `UDP_SEGMENT` and batching the rest with `sendmmsg`.
 #[cfg(target_os = "linux")]
-fn send_batch(socket: &UdpSocket, ipv6: bool, endpoint: SocketAddr, packets: &[Vec<u8>]) {
+pub(crate) fn send_batch(
+    socket: &UdpSocket,
+    ipv6: bool,
+    endpoint: SocketAddr,
+    packets: &[Vec<u8>],
+) {
     debug_assert!(packets.len() <= SEND_BATCH);
     let to = send_endpoint(endpoint, ipv6);
     let (storage, name_len) = crate::proxy::sockaddr_of(to);
@@ -3369,8 +4111,55 @@ fn send_segments(
     Ok(sent as usize)
 }
 
+/// Send one endpoint's records one datagram each, batching syscalls with
+/// `sendmmsg` without coalescing them into a GSO payload.
+#[cfg(target_os = "linux")]
+pub(crate) fn send_batch_plain(
+    socket: &UdpSocket,
+    ipv6: bool,
+    endpoint: SocketAddr,
+    packets: &[Vec<u8>],
+) {
+    debug_assert!(packets.len() <= SEND_BATCH);
+    let to = send_endpoint(endpoint, ipv6);
+    let (storage, name_len) = crate::proxy::sockaddr_of(to);
+    let mut iovecs: [libc::iovec; SEND_BATCH] = std::array::from_fn(|_| libc::iovec {
+        iov_base: std::ptr::null_mut(),
+        iov_len: 0,
+    });
+    let mut headers: [libc::mmsghdr; SEND_BATCH] =
+        std::array::from_fn(|_| unsafe { std::mem::zeroed() });
+    send_messages(
+        socket,
+        &storage,
+        name_len,
+        to,
+        packets,
+        &mut iovecs,
+        &mut headers,
+    );
+}
+
 #[cfg(not(target_os = "linux"))]
-fn send_batch(socket: &UdpSocket, ipv6: bool, endpoint: SocketAddr, packets: &[Vec<u8>]) {
+pub(crate) fn send_batch_plain(
+    socket: &UdpSocket,
+    ipv6: bool,
+    endpoint: SocketAddr,
+    packets: &[Vec<u8>],
+) {
+    let to = send_endpoint(endpoint, ipv6);
+    for packet in packets {
+        let _ = socket.send_to(packet, to);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn send_batch(
+    socket: &UdpSocket,
+    ipv6: bool,
+    endpoint: SocketAddr,
+    packets: &[Vec<u8>],
+) {
     let to = send_endpoint(endpoint, ipv6);
     for packet in packets {
         let _ = socket.send_to(packet, to);
@@ -3384,33 +4173,67 @@ fn tai64n_now() -> [u8; 12] {
     tai64n(now.as_secs(), now.subsec_nanos())
 }
 
+fn apply_peer_updates(
+    peers: &mut Peers,
+    config: &DeviceConfig,
+    updates: Option<&Receiver<PeerConfig>>,
+    epoch: [u8; 12],
+    noise: crate::noize::WireGuardNoize,
+) {
+    let Some(updates) = updates else {
+        return;
+    };
+    let mut changed = false;
+    while let Ok(peer) = updates.try_recv() {
+        if peers.iter().any(|have| have.config.public == peer.public) {
+            continue;
+        }
+        let added = new_peer(config, &peer, epoch, noise);
+        peers.peers.push(added);
+        changed = true;
+    }
+    if changed {
+        peers.routes = Routes::new(&peers.peers);
+        peers.receivers = Receivers([None; 64]);
+    }
+}
+
+fn new_peer(
+    config: &DeviceConfig,
+    peer: &PeerConfig,
+    epoch: [u8; 12],
+    noise: crate::noize::WireGuardNoize,
+) -> Peer {
+    Peer {
+        config: peer.clone(),
+        tunnel: Tunnel::new(
+            config.secret,
+            peer.public,
+            peer.preshared,
+            canonical_endpoint(peer.endpoint.unwrap_or_else(|| {
+                let address = config
+                    .addresses
+                    .iter()
+                    .find(|address| address.is_ipv4())
+                    .or_else(|| config.addresses.first())
+                    .copied()
+                    .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+                SocketAddr::new(address, 0)
+            })),
+            peer.keepalive,
+            config.reserved,
+            epoch,
+        ),
+        noise: PeerNoise::new(noise),
+    }
+}
+
 fn peers(config: &DeviceConfig, epoch: [u8; 12], noise: crate::noize::WireGuardNoize) -> Peers {
     Peers::new(
         config
             .peers
             .iter()
-            .map(|peer| Peer {
-                config: peer.clone(),
-                tunnel: Tunnel::new(
-                    config.secret,
-                    peer.public,
-                    peer.preshared,
-                    canonical_endpoint(peer.endpoint.unwrap_or_else(|| {
-                        let address = config
-                            .addresses
-                            .iter()
-                            .find(|address| address.is_ipv4())
-                            .or_else(|| config.addresses.first())
-                            .copied()
-                            .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
-                        SocketAddr::new(address, 0)
-                    })),
-                    peer.keepalive,
-                    config.reserved,
-                    epoch,
-                ),
-                noise: PeerNoise::new(noise),
-            })
+            .map(|peer| new_peer(config, peer, epoch, noise))
             .collect(),
     )
 }
@@ -3563,10 +4386,14 @@ fn peer_for_scan<A: Allowed>(peers: &[A], destination: IpAddr) -> Option<usize> 
 
 #[cfg(test)]
 fn bind_socket(config: &DeviceConfig) -> Result<UdpSocket, String> {
-    bind_socket_at(config, 0)
+    bind_socket_at(config, 0, false)
 }
 
-fn bind_socket_at(config: &DeviceConfig, port: u16) -> Result<UdpSocket, String> {
+fn bind_socket_at(
+    config: &DeviceConfig,
+    port: u16,
+    allow_empty: bool,
+) -> Result<UdpSocket, String> {
     let mut v4 = false;
     let mut v6 = false;
     let mut any = false;
@@ -3587,6 +4414,12 @@ fn bind_socket_at(config: &DeviceConfig, port: u16) -> Result<UdpSocket, String>
         }
     }
     if !any {
+        if allow_empty {
+            return bind_dual_stack_at(port).or_else(|_| {
+                UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port))
+                    .map_err(|error| format!("cannot bind wireguard's UDP socket: {error}"))
+            });
+        }
         return Err("wireguard client: no peer has an `endpoint`".to_owned());
     }
     if v4 && v6 {
@@ -3655,7 +4488,7 @@ fn wait_readable(socket: &UdpSocket, timeout: Duration) -> std::io::Result<bool>
 /// Ask the kernel for the queue the reference gives its `WireGuard` socket. It
 /// may cap the request at `net.core.*mem_max`; the default is the smaller
 /// number, and a larger ask never costs the flow anything.
-fn widen(socket: &UdpSocket) {
+pub(crate) fn widen(socket: &UdpSocket) {
     let sock = socket2::SockRef::from(socket);
     let _ = sock.set_recv_buffer_size(SOCKET_BUFFER);
     let _ = sock.set_send_buffer_size(SOCKET_BUFFER);
@@ -3883,6 +4716,7 @@ mod tests {
         let peers = peers(&config, [0; 12], crate::noize::WireGuardNoize::off());
         let socket = UdpSocket::bind("127.0.0.1:0").expect("socket");
         let (to_stack, packets) = mpsc::sync_channel(256);
+        let to_stack = ToStack::single(&to_stack, false);
         let mut packet = vec![0u8; 20];
         packet[0] = 0x45;
         packet[12..16].copy_from_slice(&[10, 0, 0, 2]);
@@ -3963,6 +4797,7 @@ mod tests {
         let base = first.as_ptr();
         let capacity = first.capacity();
         recycle.send(first).expect("the slot comes back");
+        batch.drain_recycled();
         let _ = batch.take(0).expect("a replacement");
         assert_eq!(batch.slots[0].as_ptr(), base);
         assert_eq!(batch.slots[0].capacity(), capacity);
@@ -4115,6 +4950,7 @@ mod tests {
             .expect("timeout");
         let source = client.local_addr().expect("the client's address");
         let (to_stack, _keep) = mpsc::sync_channel(256);
+        let to_stack = ToStack::single(&to_stack, false);
         let mut cookies = CookieGuard::default();
         let mut initiator = Tunnel::new(
             client_private,
@@ -4170,6 +5006,7 @@ mod tests {
             return;
         };
         let (to_stack, _stack) = mpsc::sync_channel(256);
+        let to_stack = ToStack::single(&to_stack, false);
         let mut peers = Peers::new(Vec::new());
         let mut cookies = CookieGuard::default();
         let mut incoming = Vec::new();
@@ -4747,6 +5584,8 @@ mod tests {
             resolved: Mutex::new(HashMap::new()),
             inbound: false,
             udp_idle: None,
+            raw_tap: None,
+            nat64: false,
             #[cfg(target_os = "linux")]
             kernel: None,
         };
@@ -4925,6 +5764,7 @@ mod tests {
             .local_addr()
             .expect("address");
         let (to_stack, _packets) = mpsc::sync_channel(256);
+        let to_stack = ToStack::single(&to_stack, false);
         let mut sends = Vec::new();
         let mut capacity = 0;
         for _ in 0..2 {
@@ -5293,6 +6133,7 @@ mod tests {
 
         let mut peer = peers(&config, [0; 12], crate::noize::WireGuardNoize::off());
         let (to_stack, _) = mpsc::sync_channel(256);
+        let to_stack = ToStack::single(&to_stack, false);
         let mut guard = CookieGuard::default();
         let mut initiator = Tunnel::new(
             client_private,
@@ -5390,6 +6231,7 @@ mod tests {
             .expect("timeout");
         let mut peer = peers(&config, [0; 12], crate::noize::WireGuardNoize::off());
         let (to_stack, _) = mpsc::sync_channel(256);
+        let to_stack = ToStack::single(&to_stack, false);
         let mut guard = CookieGuard::default();
         let mut junk = [0u8; INITIATION_SIZE];
         junk[0] = 1;
@@ -5435,6 +6277,71 @@ mod tests {
         assert_eq!(n, 92);
     }
 
+    #[test]
+    fn a_lossless_stack_input_waits_while_a_dropping_one_discards() {
+        let (to_stack, packets) = mpsc::sync_channel(1);
+        let lossless = ToStack::single(&to_stack, true);
+        let dropping = ToStack::single(&to_stack, false);
+        let packet = || Packet {
+            peer: [0; 32],
+            bytes: wg_stack::Buf::from(vec![0u8; 1]),
+            at: 0,
+        };
+        to_stack.send(packet()).expect("first packet");
+        dropping.deliver(packet());
+        assert!(packets.try_recv().is_ok(), "the full queue drops");
+        to_stack.send(packet()).expect("first packet");
+        std::thread::scope(|scope| {
+            let sender = &lossless;
+            let blocked = scope.spawn(move || sender.deliver(packet()));
+            assert!(packets.try_recv().is_ok(), "the blocked sender waits");
+            assert!(packets.recv_timeout(Duration::from_secs(1)).is_ok());
+            blocked.join().expect("the sender completes");
+        });
+    }
+
+    #[test]
+    fn a_sharded_client_routes_replies_and_fragments_by_their_port() {
+        let (shard0, packets0) = mpsc::sync_channel(4);
+        let (shard1, packets1) = mpsc::sync_channel(4);
+        let client = ClientPackets::new(vec![shard0, shard1]);
+        let mut first = vec![0u8; 44];
+        first[0] = 0x45;
+        first[2..4].copy_from_slice(&44u16.to_be_bytes());
+        first[4..6].copy_from_slice(&0x1234u16.to_be_bytes());
+        first[6..8].copy_from_slice(&0x2000u16.to_be_bytes());
+        first[8] = 64;
+        first[9] = 6;
+        first[12..16].copy_from_slice(&[10, 0, 0, 2]);
+        first[16..20].copy_from_slice(&[192, 0, 2, 1]);
+        first[20..22].copy_from_slice(&55_555u16.to_be_bytes());
+        first[22..24].copy_from_slice(&60_000u16.to_be_bytes());
+        let mut fragment = vec![0u8; 28];
+        fragment[..20].copy_from_slice(&first[..20]);
+        fragment[2..4].copy_from_slice(&28u16.to_be_bytes());
+        fragment[6..8].copy_from_slice(&3u16.to_be_bytes());
+        let packet = |bytes: Vec<u8>| Packet {
+            peer: [0; 32],
+            bytes: wg_stack::Buf::from(bytes),
+            at: 0,
+        };
+        client.deliver(packet(fragment.clone()), false);
+        assert!(packets0.try_recv().is_err() && packets1.try_recv().is_err());
+        client.deliver(packet(first), false);
+        assert!(packets0.try_recv().is_err());
+        assert!(packets1.recv_timeout(Duration::from_secs(1)).is_ok());
+        assert!(packets1.recv_timeout(Duration::from_secs(1)).is_ok());
+        let mut other = vec![0u8; 40];
+        other[0] = 0x45;
+        other[9] = 6;
+        other[12..16].copy_from_slice(&[10, 0, 0, 2]);
+        other[16..20].copy_from_slice(&[192, 0, 2, 1]);
+        other[22..24].copy_from_slice(&50_000u16.to_be_bytes());
+        client.deliver(packet(other), false);
+        assert!(packets0.recv_timeout(Duration::from_secs(1)).is_ok());
+        assert!(packets1.try_recv().is_err());
+    }
+
     /// A routed datagram reaches its lane in the buffer the tunnel read, not a copy of it, and the
     /// lane hands that same allocation back to the pool instead of freeing it.
     #[test]
@@ -5459,6 +6366,7 @@ mod tests {
         };
         let peers = peers(&config, [0; 12], crate::noize::WireGuardNoize::off());
         let (to_stack, _stack) = mpsc::sync_channel(256);
+        let to_stack = ToStack::single(&to_stack, false);
         let routes: UdpRoutes = Arc::default();
         let (lane, received) = mpsc::channel();
         routes.lock().expect("routes").insert(9, Arc::new(lane));
