@@ -2712,6 +2712,11 @@ const RETX_FLOWS: usize = 4096;
 const RETX_FLOW_TTL: Duration = Duration::from_secs(60);
 const RETX_EMPTY_TTL: Duration = Duration::from_secs(10);
 const RETX_DUP_ACKS: u32 = 3;
+static DIAG_RECORDS: AtomicU64 = AtomicU64::new(0);
+static DIAG_RETX: AtomicU64 = AtomicU64::new(0);
+static DIAG_SACK: AtomicU64 = AtomicU64::new(0);
+static DIAG_DUP3: AtomicU64 = AtomicU64::new(0);
+static DIAG_TIMEOUT: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct RetxKey {
@@ -2846,7 +2851,11 @@ impl Retx {
         }
         if dup {
             flow.dups = flow.dups.saturating_add(1);
-            if seg.sack || flow.dups >= RETX_DUP_ACKS {
+            if seg.sack {
+                DIAG_SACK.fetch_add(1, Ordering::Relaxed);
+                flow.need_retx = true;
+            } else if flow.dups >= RETX_DUP_ACKS {
+                DIAG_DUP3.fetch_add(1, Ordering::Relaxed);
                 flow.need_retx = true;
             }
         } else if seg.ack.wrapping_sub(flow.una).cast_signed() < 0 {
@@ -2903,6 +2912,16 @@ impl Retx {
             sent_at: now,
             retransmitted: false,
         });
+        let records = DIAG_RECORDS.fetch_add(1, Ordering::Relaxed) + 1;
+        if records % 65_536 == 0 {
+            eprintln!(
+                "diag retx records={records} retx={} sack={} dup3={} timeout={}",
+                DIAG_RETX.load(Ordering::Relaxed),
+                DIAG_SACK.load(Ordering::Relaxed),
+                DIAG_DUP3.load(Ordering::Relaxed),
+                DIAG_TIMEOUT.load(Ordering::Relaxed),
+            );
+        }
     }
 
     fn due(&mut self, now: StdInstant) -> Vec<Buf> {
@@ -2933,6 +2952,9 @@ impl Retx {
             if !dup_due && !time_due {
                 continue;
             }
+            if !dup_due {
+                DIAG_TIMEOUT.fetch_add(1, Ordering::Relaxed);
+            }
             if flow
                 .last_retx
                 .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(1))
@@ -2943,6 +2965,16 @@ impl Retx {
                 continue;
             };
             out.push(seg.packet.clone());
+            let retx = DIAG_RETX.fetch_add(1, Ordering::Relaxed) + 1;
+            if retx.is_power_of_two() {
+                eprintln!(
+                    "diag retx fired={retx} records={} sack={} dup3={} timeout={}",
+                    DIAG_RECORDS.load(Ordering::Relaxed),
+                    DIAG_SACK.load(Ordering::Relaxed),
+                    DIAG_DUP3.load(Ordering::Relaxed),
+                    DIAG_TIMEOUT.load(Ordering::Relaxed),
+                );
+            }
             seg.retransmitted = true;
             flow.last_retx = Some(now);
             flow.need_retx = false;
