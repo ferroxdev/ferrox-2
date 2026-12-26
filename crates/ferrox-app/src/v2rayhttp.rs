@@ -2204,6 +2204,9 @@ mod tests {
             .expect("stream");
         let mut sink = HttpSink::h2(stream);
         out.lock().expect("out").reserve(4096);
+        // Prime the sink's platform locks before counting the scatter.
+        let warm: &[u8] = b"warm";
+        assert!(sink.write_slices(&[warm]));
         let parts = [b"head".as_slice(), b"body".as_slice()];
         let (sent, counts) = ferrox_core::alloc_count::measure(|| sink.write_slices(&parts));
         assert!(sent);
