@@ -5570,7 +5570,7 @@ mod tests {
         for round in 0..4000usize {
             let client = std::thread::spawn(move || std::net::TcpStream::connect(addr));
             let (server, _) = listener.accept().expect("accepts");
-            let mut reader = server.try_clone().expect("clones");
+            let reader = server.try_clone().expect("clones");
             reader
                 .set_read_timeout(Some(std::time::Duration::from_millis(1)))
                 .expect("timeout");
