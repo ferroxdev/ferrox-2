@@ -1453,6 +1453,7 @@ fn run_server_call<S: Read + Write + RecordAlignment>(
             }
             Ok(None) => {
                 if !outbound.is_empty() {
+                    group_flows(&mut outbound);
                     if let Err(error) = call.send_ips(outbound.iter().map(|packet| &packet[..])) {
                         eprintln!("sstp session: {error}");
                         return;
