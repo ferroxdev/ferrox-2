@@ -39,6 +39,7 @@ const CLIENT_WINDOWS: wg_stack::ClientWindows = wg_stack::ClientWindows {
 };
 const SMALL_PACKET_MAX: usize = 128;
 const SMALL_BATCH: usize = 32;
+const SERVER_DATA_BATCH: usize = 256;
 const READ_PREFETCH: usize = 64 * 1024;
 const DEFAULT_ALPN: &[u8] = b"http/1.1";
 const DEFAULT_DNS: [IpAddr; 2] = [
@@ -1310,7 +1311,7 @@ fn serve_session(
     }
     let device = config.device();
     let fragment = device.mtu;
-    let (to_tunnel, from_tunnel) = mpsc::sync_channel::<Buf>(256);
+    let (to_tunnel, from_tunnel) = mpsc::sync_channel::<Buf>(SERVER_DATA_BATCH);
     let to_tunnel: ToTunnel = match &wake {
         Some(wake) => ToTunnel::shared_woken(to_tunnel, Arc::clone(wake)),
         None => ToTunnel::shared(to_tunnel),
@@ -1373,7 +1374,7 @@ fn run_server_call<S: Read + Write + RecordAlignment>(
 ) {
     let mut read_wait = Some(IO_POLL);
     let mut active_until = Instant::now() + ACTIVE_HOLD;
-    let mut outbound = Vec::with_capacity(64);
+    let mut outbound = Vec::with_capacity(SERVER_DATA_BATCH);
     loop {
         if stop.load(Ordering::Relaxed) || halted.load(Ordering::Relaxed) {
             call.terminate();
@@ -1381,14 +1382,14 @@ fn run_server_call<S: Read + Write + RecordAlignment>(
             return;
         }
         let now = Instant::now();
-        while outbound.len() < 64 {
+        while outbound.len() < SERVER_DATA_BATCH {
             match from_tunnel.try_recv() {
                 Ok(packet) => outbound.push(packet),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
             }
         }
-        let full_batch = outbound.len() == 64;
+        let full_batch = outbound.len() == SERVER_DATA_BATCH;
         if !outbound.is_empty() && (!wake_enabled || full_batch) {
             group_flows(&mut outbound);
             if let Err(error) = call.send_ips(outbound.iter().map(|packet| &packet[..])) {
@@ -1491,10 +1492,10 @@ fn flow_key(packet: &[u8]) -> Option<FlowKey> {
 
 /// Reorder a batch so each flow's packets reach the peer together.
 fn group_flows<T: AsRef<[u8]>>(packets: &mut [T]) {
-    if !(2..=64).contains(&packets.len()) {
+    if !(2..=SERVER_DATA_BATCH).contains(&packets.len()) {
         return;
     }
-    let mut keys = [None; 64];
+    let mut keys = [None; SERVER_DATA_BATCH];
     for (slot, packet) in packets.iter().enumerate() {
         let bytes: &[u8] = packet.as_ref();
         let Some(key) = flow_key(bytes) else {
@@ -2435,6 +2436,31 @@ mod tests {
         group_flows(&mut packets);
         let tags: Vec<u8> = packets.iter().map(|packet| packet[40]).collect();
         assert_eq!(tags, [1, 3, 2, 4]);
+    }
+
+    #[test]
+    fn groups_a_full_server_batch_by_tcp_flow() {
+        let mut packets = Vec::new();
+        for round in 0..32u8 {
+            for flow in 0..8u8 {
+                packets.push(tcp_packet(
+                    [10, 0, 0, 2],
+                    1000 + u16::from(flow),
+                    [10, 0, 0, 1],
+                    80,
+                    round * 8 + flow,
+                ));
+            }
+        }
+        group_flows(&mut packets);
+        for flow in 0..8u8 {
+            for (round, packet) in packets[usize::from(flow) * 32..(usize::from(flow) + 1) * 32]
+                .iter()
+                .enumerate()
+            {
+                assert_eq!(packet[40], round as u8 * 8 + flow);
+            }
+        }
     }
 
     #[test]
