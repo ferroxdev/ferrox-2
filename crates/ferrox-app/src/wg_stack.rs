@@ -3198,6 +3198,7 @@ struct ServerStack {
     delayed_ack: bool,
     server_send_buffer: usize,
     wake: Option<Arc<crate::masque_h2::Wake>>,
+    debug_last: StdInstant,
 }
 
 impl ServerStack {
@@ -3286,6 +3287,7 @@ impl ServerStack {
             delayed_ack: false,
             server_send_buffer: SERVER_TCP_SEND_BUFFER,
             wake: None,
+            debug_last: StdInstant::now(),
         }
     }
 
@@ -3621,6 +3623,41 @@ impl ServerStack {
             if let Some(lane) = self.udp.remove(&key) {
                 lane.stop.store(true, Ordering::Relaxed);
             }
+        }
+        let now = StdInstant::now();
+        if !self.flows.is_empty() && now.duration_since(self.debug_last) >= Duration::from_millis(200) {
+            let mut queued = 0usize;
+            let mut recvq = 0usize;
+            let mut can_send = 0usize;
+            let mut can_recv = 0usize;
+            let mut up_pending = 0usize;
+            let mut down_pending = 0usize;
+            for flow in &self.flows {
+                let socket = self.sockets.get::<TcpSocket>(flow.handle);
+                queued += socket.send_queue();
+                recvq += socket.recv_queue();
+                can_send += usize::from(socket.can_send());
+                can_recv += usize::from(socket.can_recv());
+                up_pending += usize::from(flow.pending_up());
+                down_pending += usize::from(flow.down_pending());
+            }
+            eprintln!(
+                "wgserver-debug t={:?} flows={} q={} recvq={} sendable={} recvable={} up={} down={} rx={} tx={} pend={} stalled={} workers={}",
+                self.started.elapsed(),
+                self.flows.len(),
+                queued,
+                recvq,
+                can_send,
+                can_recv,
+                up_pending,
+                down_pending,
+                self.device.rx.len(),
+                self.device.tx.len(),
+                self.pending_tx.len(),
+                self.flows.iter().filter(|flow| flow.pending).count(),
+                self.workers.iter().filter(|w| !w.is_finished()).count(),
+            );
+            self.debug_last = now;
         }
         moved || !self.device.tx.is_empty() || !self.pending_tx.is_empty()
     }
