@@ -97431,6 +97431,9 @@ mod tests {
         let _turn = crate::foxy_account::loopback::EDGE
             .lock()
             .expect("one loopback lane at a time");
+        crate::foxy_account::loopback::ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+        crate::foxy_account::loopback::TWO_FACTOR
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         let (address, roots) = crate::foxy_account::loopback::edge();
         let account = std::sync::Arc::new(crate::foxy_account::loopback::account(address, roots));
         assert!(
