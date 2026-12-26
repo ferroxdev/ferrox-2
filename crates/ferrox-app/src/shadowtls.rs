@@ -147,6 +147,26 @@ unsafe fn xor_avx2(data: &mut [u8], mask: &[u8; 32]) -> usize {
     at
 }
 
+#[cfg(target_arch = "aarch64")]
+fn xor_neon(data: &mut [u8], mask: &[u8; 32]) -> usize {
+    use core::arch::aarch64::{veorq_u8, vld1q_u8, vst1q_u8};
+    let ptr = data.as_mut_ptr();
+    let mut at = 0;
+    // SAFETY: NEON is mandatory on aarch64, key holds 32 octets, and every load and store stays inside the whole 32-octet blocks.
+    unsafe {
+        let key0 = vld1q_u8(mask.as_ptr());
+        let key1 = vld1q_u8(mask.as_ptr().add(16));
+        while at + 32 <= data.len() {
+            let low = vld1q_u8(ptr.add(at));
+            let high = vld1q_u8(ptr.add(at + 16));
+            vst1q_u8(ptr.add(at), veorq_u8(low, key0));
+            vst1q_u8(ptr.add(at + 16), veorq_u8(high, key1));
+            at += 32;
+        }
+    }
+    at
+}
+
 fn xor(data: &mut [u8], mask: &[u8; 32]) {
     #[cfg(target_arch = "x86_64")]
     let at = if data.len() >= 32 && is_x86_feature_detected!("avx2") {
@@ -154,7 +174,13 @@ fn xor(data: &mut [u8], mask: &[u8; 32]) {
     } else {
         0
     };
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    let at = if data.len() >= 32 {
+        xor_neon(data, mask)
+    } else {
+        0
+    };
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let at = 0;
     let mut chunks = data[at..].chunks_exact_mut(mask.len());
     for chunk in &mut chunks {
