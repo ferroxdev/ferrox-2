@@ -98104,6 +98104,7 @@ mod tests {
 
     /// An edge that names no protocol the lane speaks is silent on that carrier, so the flow that learns it pays one dial and the next pays none.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn a_silent_carrier_is_dialled_once_rather_than_once_per_rung() {
         use ferrox_core::tls::TlsProvider as _;
         use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
