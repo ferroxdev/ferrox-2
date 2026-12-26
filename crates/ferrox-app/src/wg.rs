@@ -888,7 +888,7 @@ impl WireGuardOut {
                     eprintln!("wireguard: cannot start the inbound stack; the device stays inert");
                 }
             }
-            dispatch_tx
+            StackInput::Single(dispatch_tx)
         } else if shards == 1 {
             let sender = stack_senders.pop().expect("one client stack sender");
             StackInput::Single(sender)

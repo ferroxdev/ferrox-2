@@ -1739,7 +1739,7 @@ pub(crate) fn client(
 
 fn client_port_range(shard: usize, shards: usize) -> (u16, u16) {
     const FIRST: usize = 49_152;
-    const SPAN: usize = usize::from(u16::MAX) - FIRST + 1;
+    const SPAN: usize = u16::MAX as usize - FIRST + 1;
     let shards = shards.max(1);
     let shard = shard.min(shards - 1);
     let size = SPAN.div_ceil(shards).max(1);
@@ -1754,7 +1754,7 @@ fn client_port_range(shard: usize, shards: usize) -> (u16, u16) {
 /// Which client stack owns an ephemeral destination port in a sharded client.
 pub(crate) fn client_port_shard(port: u16, shards: usize) -> Option<usize> {
     const FIRST: usize = 49_152;
-    const SPAN: usize = usize::from(u16::MAX) - FIRST + 1;
+    const SPAN: usize = u16::MAX as usize - FIRST + 1;
     let shards = shards.max(1);
     if shards == 1 {
         return Some(0);
@@ -2616,7 +2616,8 @@ impl ClientStack {
 
     #[cfg(unix)]
     fn wait_activity(&mut self, wake: &crate::masque_h2::Wake) {
-        wait_flows_activity(&self.flows, &self.sockets, wake, self.send_cap());
+        let send_cap = self.send_cap();
+        wait_flows_activity(&self.flows, &self.sockets, wake, send_cap);
     }
 
     fn now(&self) -> Instant {
