@@ -280,6 +280,9 @@ jobs:
               cargo nextest run --workspace --locked --test-threads=1 -E "test(=$test_name)" || exit 1
             done
           done
+          if [[ "${{ matrix.shard }}" == "4/4" ]]; then
+            cargo nextest run --workspace --locked --test-threads=1 -E "test(=conn::tests::probe_timeout_shutdown_race)" || exit 1
+          fi
       - name: test the traffic client
         if: matrix.shard == '' || matrix.shard == '1/4'
         shell: bash

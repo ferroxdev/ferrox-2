@@ -2143,7 +2143,9 @@ impl Connection {
             loop {
                 match stream.shutdown(how) {
                     Err(error)
-                        if error.kind() == io::ErrorKind::NotConnected && attempt < 8 =>
+                        if error.kind() == std::io::ErrorKind::NotConnected
+                            && matches!(how, Shutdown::Write)
+                            && attempt < 8 =>
                     {
                         crate::proxy::echo_trace(&format!(
                             "shutdown retry attempt={attempt} how={how:?}"
@@ -5555,6 +5557,65 @@ mod tests {
             .expect_err("transport 3 is neither stream nor datagram");
         writer.join().expect("writer");
         assert!(error.to_string().contains("transport"), "{error}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn probe_timeout_shutdown_race() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("addr");
+        let mut refused = 0usize;
+        let mut recovered = 0usize;
+        let mut unrecovered = 0usize;
+        for round in 0..4000usize {
+            let client = std::thread::spawn(move || std::net::TcpStream::connect(addr));
+            let (server, _) = listener.accept().expect("accepts");
+            let mut reader = server.try_clone().expect("clones");
+            reader
+                .set_read_timeout(Some(std::time::Duration::from_millis(1)))
+                .expect("timeout");
+            let (tx, rx) = std::sync::mpsc::channel();
+            let reading = std::thread::spawn(move || {
+                let mut byte = [0u8; 1];
+                let _ = tx.send(());
+                let mut reader = reader;
+                let _ = reader.read(&mut byte);
+            });
+            rx.recv().expect("armed");
+            let delay = 100 + (round % 200) * 10;
+            let until = std::time::Instant::now() + std::time::Duration::from_micros(delay as u64);
+            while std::time::Instant::now() < until {
+                std::hint::spin_loop();
+            }
+            if let Err(error) = server.shutdown(Shutdown::Write)
+                && error.kind() == std::io::ErrorKind::NotConnected
+            {
+                refused += 1;
+                let mut ok = false;
+                for attempt in 0..8 {
+                    crate::proxy::echo_trace(&format!(
+                        "probe raw refused round={round} delay={delay} attempt={attempt}"
+                    ));
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    if server.shutdown(Shutdown::Write).is_ok() {
+                        ok = true;
+                        break;
+                    }
+                }
+                if ok {
+                    recovered += 1;
+                } else {
+                    unrecovered += 1;
+                }
+            }
+            drop(server);
+            let _ = reading.join();
+            let _ = client.expect("joins").ok();
+        }
+        crate::proxy::echo_trace(&format!(
+            "probe done refused={refused} recovered={recovered} unrecovered={unrecovered}"
+        ));
+        assert_eq!(unrecovered, 0);
     }
 
     #[cfg(windows)]
