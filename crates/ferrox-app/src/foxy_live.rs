@@ -22,7 +22,7 @@ const TRACE_HOST: &str = "www.cloudflare.com";
 const TRACE_PATH: &str = "/cdn-cgi/trace";
 const READ: Duration = Duration::from_secs(20);
 /// One host, one small and one large payload: a charge fixed per flow and a charge per byte separate across the pair.
-const PAYLOAD_HOST: &str = "speedtest.tele2.net";
+const PAYLOAD_HOST: &str = "ipv4.download.thinkbroadband.com";
 const PAYLOAD_SMALL: (&str, usize) = ("/1MB.zip", 2 << 20);
 const PAYLOAD_LARGE: (&str, usize) = ("/10MB.zip", 12 << 20);
 /// The smallest answer worth measuring: a redirect page is not a payload.
