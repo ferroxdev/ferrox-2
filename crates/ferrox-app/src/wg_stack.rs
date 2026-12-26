@@ -3638,7 +3638,7 @@ impl ServerStack {
                 recvq += socket.recv_queue();
                 can_send += usize::from(socket.can_send());
                 can_recv += usize::from(socket.can_recv());
-                up_pending += usize::from(flow.pending_up());
+                up_pending += usize::from(flow.up_pending());
                 down_pending += usize::from(flow.down_pending());
             }
             eprintln!(
