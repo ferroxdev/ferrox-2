@@ -9,6 +9,8 @@
 # one. The bench reads this same list, so a filed deficit does not fail the cell.
 # A/B run 51894400322 read 0.953x against the filed 0.95x, so the V1 down-1 row stays filed.
 shadowtls-v1-tls-raw-down-1--srv-sing-box|mihomo|0.95|569
+# A/B run 51939261401 read 0.986x head and 0.977x base on AMD, so the V1 down-8 row stays filed.
+shadowtls-v1-tls-raw-down-8--srv-sing-box|mihomo|0.98|569|amd
 # AnyTLS, after an earlier change removed the per-byte queue: a CI run, standard, ubuntu-latest.
 # TUIC, after an earlier change turned the client lane's batched send on and stopped GRO coalescing reads its reader takes one at a time: a CI run, standard, ubuntu-latest.
 tuic-raw-up-1--srv-ferrox|sing-box|0.85|204
