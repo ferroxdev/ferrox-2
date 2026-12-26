@@ -405,10 +405,12 @@ impl TxToken for QueueTx<'_> {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut room = crate::proxy::uninit_room(self.headroom + len);
+        let mut room = crate::proxy::uninit_room(self.headroom + len + WG_TAG_SIZE);
         room[..self.headroom].fill(std::mem::MaybeUninit::new(0));
-        let answer = f(crate::proxy::room_as_mut_bytes(&mut room[self.headroom..]));
-        room.reserve(WG_TAG_SIZE);
+        let answer = f(crate::proxy::room_as_mut_bytes(
+            &mut room[self.headroom..self.headroom + len],
+        ));
+        room.truncate(self.headroom + len);
         self.tx
             .push_back(Buf::Vec(crate::proxy::assume_filled(room)));
         answer
