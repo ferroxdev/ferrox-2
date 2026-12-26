@@ -5610,7 +5610,7 @@ mod tests {
             }
             drop(server);
             let _ = reading.join();
-            let _ = client.expect("joins").ok();
+            let _ = client.join().expect("joins");
         }
         crate::proxy::echo_trace(&format!(
             "probe done refused={refused} recovered={recovered} unrecovered={unrecovered}"
