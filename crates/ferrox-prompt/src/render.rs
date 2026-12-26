@@ -7,10 +7,36 @@ use std::path::{Path, PathBuf};
 use crate::markdown::{Addon, Library, Prompt, is_placeholder_name};
 use crate::worktree::{Place, Worktree};
 
+/// Which local/CI split the rendered protocol and acceptance gates describe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RenderMode {
+    /// Local contributors run only `cargo fmt` and `cargo clippy`; every other gate is CI.
+    #[default]
+    LocalLint,
+    /// Preserve the library's protocol and gates verbatim.
+    Current,
+}
+
+impl RenderMode {
+    /// The CLI names, in help order.
+    pub const NAMES: &'static [&'static str] = &["local-lint", "current"];
+
+    /// Parse a CLI name, rejecting anything else rather than guessing a mode.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "local-lint" => Some(Self::LocalLint),
+            "current" => Some(Self::Current),
+            _ => None,
+        }
+    }
+}
+
 /// What to include beyond the prompt itself.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
+    /// How the shared protocol and acceptance gates are rendered.
+    pub render_mode: RenderMode,
     /// Print the acceptance gates: a prompt with no acceptance section is a request, not a slice.
     pub gates: bool,
     /// The header and footer describe the tool, not the work, so they frame the request only when asked.
@@ -32,6 +58,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            render_mode: RenderMode::default(),
             gates: true,
             provenance: false,
             allow_unfilled: false,
@@ -90,8 +117,9 @@ pub fn render(
             options.retry_no_ledger,
         ));
     }
-    if !library.shared_protocol.is_empty() {
-        parts.push(library.shared_protocol.clone());
+    let shared_protocol = shared_protocol(&library.shared_protocol, options.render_mode);
+    if !shared_protocol.is_empty() {
+        parts.push(shared_protocol);
     }
     if !prompt.protocol.is_empty() {
         parts.push(prompt.protocol.clone());
@@ -113,7 +141,7 @@ pub fn render(
     }
 
     if options.gates {
-        parts.push(acceptance_block(prompt));
+        parts.push(acceptance_block(prompt, options.render_mode));
     }
 
     let mut text = parts.join("\n\n---\n\n");
@@ -295,14 +323,60 @@ fn worktree_block(worktree: &Worktree) -> String {
     format!("## Worktree\n\n- {line}")
 }
 
-/// The gates, verbatim, under a heading that says what they are for.
-fn acceptance_block(prompt: &Prompt) -> String {
-    let mut block = String::from(
-        "## Acceptance\n\n\
-         Not done until every gate below is green. Run them; never report the result of \
-         a command you did not run.",
-    );
+/// The shared protocol paragraph that states the local/CI split, rewritten only in local-lint mode.
+const LOCAL_LINT_PROTOCOL: &str = "Local before every push: `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings` only. Never local: tests, counts, docs, policy checks, conformance, benchmarks, parity, upstream suites, Miri and anything connection-dependent — every contributor sits behind a VPN and a proxy, so a local dial measures a tunnel, not the reference. Run those gates in CI: `ci.yml` runs the workspace gates, and the other workflows run on dispatch or schedule. Where the counting userspace cannot be provisioned the count stays `UNBLESSED`, never a silently skipped gate, and no slice waits on `ops.yml` for it.";
+
+fn shared_protocol(text: &str, mode: RenderMode) -> String {
+    if mode == RenderMode::Current {
+        return text.to_owned();
+    }
+    text.split("\n\n")
+        .map(|paragraph| {
+            if paragraph
+                .trim_start()
+                .starts_with("Local before every push:")
+            {
+                LOCAL_LINT_PROTOCOL
+            } else {
+                paragraph
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// Whether a gate is one of the two lint commands that stay local in local-lint mode.
+fn local_lint_gate(gate: &str) -> bool {
+    let gate = gate.trim().trim_start_matches('`');
+    gate.starts_with("cargo fmt") || gate.starts_with("cargo clippy")
+}
+
+/// The gates, verbatim in current mode, under a heading that says what they are for.
+fn acceptance_block(prompt: &Prompt, mode: RenderMode) -> String {
+    let mut block = if mode == RenderMode::LocalLint {
+        String::from(
+            "## Acceptance\n\n\
+             Not done until every gate below is green. Locally, only `cargo fmt --all -- --check` \
+             and `cargo clippy --workspace --all-targets --locked -- -D warnings` run; every `CI:` \
+             gate runs in GitHub Actions. Never report the result of a command you did not run.",
+        )
+    } else {
+        String::from(
+            "## Acceptance\n\n\
+             Not done until every gate below is green. Run them; never report the result of \
+             a command you did not run.",
+        )
+    };
     for gate in &prompt.gates {
+        let gate = match mode {
+            RenderMode::Current => gate.clone(),
+            RenderMode::LocalLint
+                if gate.trim_start().starts_with("CI:") || local_lint_gate(gate) =>
+            {
+                gate.clone()
+            }
+            RenderMode::LocalLint => format!("CI: {}", gate.trim()),
+        };
         let _ = write!(block, "\n- {gate}");
     }
     block
@@ -1480,6 +1554,101 @@ body
         );
         assert!(!rendered.text.contains("## Acceptance"));
         assert!(rendered.text.contains("run with 40"));
+    }
+
+    #[test]
+    fn local_lint_moves_every_non_lint_gate_to_ci_and_rewrites_the_protocol() {
+        let library = Library::parse(
+            Path::new("prompts.md"),
+            "\
+## Shared protocol
+
+```text
+Local before every push: old local claim.
+```
+
+## P1 · One
+
+**When to use:** first
+**Status:** todo
+**Leverage:** 1
+**Effort:** small
+**Targets:** none
+**Gates:** `cargo fmt --all -- --check`; `cargo test --workspace`; `./scripts/check.sh`; CI: `bench.yml`; CI: §ops.yml
+
+```text
+body
+```
+",
+        );
+        let prompt = library.prompt(1).unwrap();
+        let values = BTreeMap::new();
+        let local = render(&library, prompt, &values, &[], None, &Options::default());
+        assert!(!local.text.contains("old local claim"), "{}", local.text);
+        assert!(
+            local.text.contains("Never local: tests, counts"),
+            "{}",
+            local.text
+        );
+        assert!(
+            local.text.contains("`cargo fmt --all -- --check`"),
+            "{}",
+            local.text
+        );
+        assert!(
+            local.text.contains("`cargo test --workspace`"),
+            "{}",
+            local.text
+        );
+        assert!(
+            local.text.contains("- CI: `cargo test --workspace`"),
+            "{}",
+            local.text
+        );
+        assert!(
+            local.text.contains("- CI: `./scripts/check.sh`"),
+            "{}",
+            local.text
+        );
+        assert!(local.text.contains("- CI: `bench.yml`"), "{}", local.text);
+        assert!(local.text.contains("- CI: §ops.yml"), "{}", local.text);
+        assert!(!local.text.contains("- CI: `cargo fmt"), "{}", local.text);
+
+        let current = render(
+            &library,
+            prompt,
+            &values,
+            &[],
+            None,
+            &Options {
+                render_mode: RenderMode::Current,
+                ..Options::default()
+            },
+        );
+        assert!(
+            current
+                .text
+                .contains("Local before every push: old local claim.")
+        );
+        assert!(current.text.contains("Run them; never report the result"));
+        assert!(
+            current.text.contains("- `cargo test --workspace`"),
+            "{}",
+            current.text
+        );
+        assert!(
+            !current.text.contains("- CI: `cargo test"),
+            "{}",
+            current.text
+        );
+    }
+
+    #[test]
+    fn render_modes_parse_only_their_names() {
+        assert_eq!(RenderMode::default(), RenderMode::LocalLint);
+        assert_eq!(RenderMode::parse("local-lint"), Some(RenderMode::LocalLint));
+        assert_eq!(RenderMode::parse("current"), Some(RenderMode::Current));
+        assert_eq!(RenderMode::parse("other"), None);
     }
 
     #[test]

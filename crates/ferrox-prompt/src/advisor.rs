@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::expand::ProjectState;
-use crate::markdown::{Effort, Library, Prompt, Status};
+use crate::markdown::{Effort, Library, Prompt, Status, Targets};
 use crate::state::MethodRow;
 
 /// Whether the advisor may offer a prompt, and if not, why.
@@ -257,15 +257,15 @@ pub fn missing_inputs(
 ) -> Vec<String> {
     let fills = retry_row(prompt, state, served, inputs.named, addons, inputs.supplied)
         .map(|row| crate::expand::fill(prompt, row, &state.pins));
-    let references = !state.references().is_empty();
+    let fixed_references = prompt.targets == Targets::None && !state.references().is_empty();
     prompt
         .required_inputs_for(addons)
         .filter(|name| !inputs.supplied.contains_key(*name))
-        .filter(|name| !(*name == "references" && references))
+        .filter(|name| !(*name == "references" && fixed_references))
         .filter(|name| {
             !fills
                 .as_ref()
-                .is_some_and(|values| *name != "references" && values.contains_key(*name))
+                .is_some_and(|values| values.contains_key(*name))
         })
         .map(str::to_owned)
         .collect()
