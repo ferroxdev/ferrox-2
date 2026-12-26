@@ -2109,6 +2109,9 @@ fn run_tunnel<S: Read + Write>(
                 shared,
                 stop,
             );
+            if pending.len() >= PENDING_PACKETS / 16 {
+                drain_packets(&mut pending, packets, wake);
+            }
             if stop.load(Ordering::Relaxed) {
                 return Ok(());
             }
