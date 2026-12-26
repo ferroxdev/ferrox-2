@@ -1390,6 +1390,7 @@ fn run_server_call<S: Read + Write + RecordAlignment>(
         }
         let full_batch = outbound.len() == 64;
         if !outbound.is_empty() && (!wake_enabled || full_batch) {
+            group_flows(&mut outbound);
             if let Err(error) = call.send_ips(outbound.iter().map(|packet| &packet[..])) {
                 eprintln!("sstp session: {error}");
                 return;
@@ -1463,6 +1464,49 @@ fn run_server_call<S: Read + Write + RecordAlignment>(
                 eprintln!("sstp session: {error}");
                 return;
             }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct FlowKey {
+    source: IpAddr,
+    source_port: u16,
+    destination: IpAddr,
+    destination_port: u16,
+}
+
+fn flow_key(packet: &[u8]) -> Option<FlowKey> {
+    if wg_stack::ipv4_fragment(packet) {
+        return None;
+    }
+    let (source, source_port, destination, destination_port, _) = wg_stack::tcp_flow(packet)?;
+    Some(FlowKey {
+        source,
+        source_port,
+        destination,
+        destination_port,
+    })
+}
+
+/// Reorder a batch so each flow's packets reach the peer together.
+fn group_flows(packets: &mut [Vec<u8>]) {
+    if !(2..=64).contains(&packets.len()) {
+        return;
+    }
+    let mut keys = [None; 64];
+    for (slot, packet) in packets.iter().enumerate() {
+        let Some(key) = flow_key(packet) else {
+            return;
+        };
+        keys[slot] = Some(key);
+    }
+    for at in 1..packets.len() {
+        let mut slot = at;
+        while slot > 0 && keys[slot - 1] > keys[slot] {
+            packets.swap(slot - 1, slot);
+            keys.swap(slot - 1, slot);
+            slot -= 1;
         }
     }
 }
@@ -2351,5 +2395,60 @@ fn prefixes_overlap(left: (IpAddr, u8), right: (IpAddr, u8)) -> bool {
         prefix_contains(left, right)
     } else {
         prefix_contains(right, left)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tcp_packet(
+        source: [u8; 4],
+        source_port: u16,
+        destination: [u8; 4],
+        destination_port: u16,
+        tag: u8,
+    ) -> Vec<u8> {
+        let mut packet = vec![0u8; 41];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&41u16.to_be_bytes());
+        packet[8] = 64;
+        packet[9] = 6;
+        packet[12..16].copy_from_slice(&source);
+        packet[16..20].copy_from_slice(&destination);
+        packet[20..22].copy_from_slice(&source_port.to_be_bytes());
+        packet[22..24].copy_from_slice(&destination_port.to_be_bytes());
+        packet[32] = 0x50;
+        packet[40] = tag;
+        packet
+    }
+
+    #[test]
+    fn groups_packets_by_tcp_flow_without_reordering_a_flow() {
+        let mut packets = vec![
+            tcp_packet([10, 0, 0, 2], 80, [10, 0, 0, 1], 1000, 1),
+            tcp_packet([10, 0, 0, 3], 443, [10, 0, 0, 1], 1001, 2),
+            tcp_packet([10, 0, 0, 2], 80, [10, 0, 0, 1], 1000, 3),
+            tcp_packet([10, 0, 0, 3], 443, [10, 0, 0, 1], 1001, 4),
+        ];
+        group_flows(&mut packets);
+        let tags: Vec<u8> = packets.iter().map(|packet| packet[40]).collect();
+        assert_eq!(tags, [1, 3, 2, 4]);
+    }
+
+    #[test]
+    fn leaves_mixed_or_fragmented_batches_in_order() {
+        let tcp = tcp_packet([10, 0, 0, 2], 80, [10, 0, 0, 1], 1000, 1);
+        let mut udp = tcp.clone();
+        udp[9] = 17;
+        let mut fragmented = tcp.clone();
+        fragmented[6] = 0x20;
+        let mut mixed = vec![tcp.clone(), udp, tcp.clone()];
+        group_flows(&mut mixed);
+        assert_eq!(mixed[1][9], 17);
+        let mut pieces = vec![fragmented.clone(), tcp.clone(), fragmented];
+        group_flows(&mut pieces);
+        assert_eq!(pieces[0][6], 0x20);
+        assert_eq!(pieces[1][40], 1);
     }
 }
