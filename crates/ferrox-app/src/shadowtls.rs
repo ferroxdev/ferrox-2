@@ -555,11 +555,11 @@ impl CodecStream {
             .peek(buf)
     }
 
-    /// Whether this codec is v3 over unmasked sockets, whose records a lane can decode and relay
-    /// without two live threads; a mask's encoded length keeps the blocking pair-thread copy.
+    /// Whether this codec is v2 or v3 over unmasked sockets, whose records a lane can decode and
+    /// relay without two live threads; a mask's encoded length keeps the blocking pair-thread copy.
     pub(crate) fn can_lane(&self) -> bool {
         let reader = self.reader.lock().unwrap_or_else(PoisonError::into_inner);
-        if reader.version != Version::V3 || reader.io.inner.has_mask() {
+        if reader.version == Version::V1 || reader.io.inner.has_mask() {
             return false;
         }
         drop(reader);
@@ -567,7 +567,7 @@ impl CodecStream {
         !writer.io.has_mask()
     }
 
-    /// One decode lane step: offer the next v3 record's plaintext straight to `to`.
+    /// One decode lane step: offer the next v2 or v3 record's plaintext straight to `to`.
     #[cfg(any(unix, windows))]
     pub(crate) fn pump_step(&self, to: &mut Connection) -> crate::proxy::lane_pool::Next {
         self.reader
@@ -816,6 +816,200 @@ impl Reader {
         }
     }
 
+    /// One v2 lane step: resuming any partial record left by a peek, read a socket block, offer
+    /// every complete record's payload straight to `to`, and keep the partial tail for next time.
+    #[cfg(any(unix, windows))]
+    #[allow(clippy::too_many_lines)]
+    fn pump_step_v2(&mut self, to: &mut Connection) -> crate::proxy::lane_pool::Next {
+        use crate::proxy::lane_pool::Next;
+        const READ_AHEAD: usize = 4 * (MAX_PLAIN + 5 + V2_TAG);
+        if self.at < self.pending_end || self.remaining > 0 || self.head_at > 0 {
+            return self.pump_step_v2_resuming(to);
+        }
+        let mut read_this_step = false;
+        loop {
+            if self.bulk.span_at < self.bulk.span_used {
+                let written = {
+                    let mut slices: [std::io::IoSlice<'_>; BULK_SPANS] =
+                        std::array::from_fn(|_| std::io::IoSlice::new(&[]));
+                    let mut count = 0;
+                    for index in self.bulk.span_at..self.bulk.span_used {
+                        let (start, end) = self.bulk.spans[index];
+                        slices[count] = std::io::IoSlice::new(&self.bulk.raw[start..end]);
+                        count += 1;
+                    }
+                    to.write_vectored(&slices[..count])
+                };
+                match written {
+                    Ok(0) => return Next::Idle,
+                    Ok(mut n) => {
+                        while n > 0 && self.bulk.span_at < self.bulk.span_used {
+                            let (start, end) = &mut self.bulk.spans[self.bulk.span_at];
+                            let len = *end - *start;
+                            if n >= len {
+                                n -= len;
+                                *start = *end;
+                                self.bulk.span_at += 1;
+                            } else {
+                                *start += n;
+                                n = 0;
+                            }
+                        }
+                        if self.bulk.span_at == self.bulk.span_used {
+                            self.bulk.span_at = 0;
+                            self.bulk.span_used = 0;
+                        } else {
+                            return Next::Retry;
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) if is_timeout(&error) => {
+                        #[cfg(unix)]
+                        crate::proxy::note_wait_fd_write(crate::proxy::wait_key(&*to));
+                        return Next::Idle;
+                    }
+                    Err(_) => return Next::Done,
+                }
+                continue;
+            }
+            while self.bulk.span_used < BULK_SPANS && self.bulk.end - self.bulk.at >= 5 {
+                let start = self.bulk.at;
+                if self.bulk.raw[start] != 23 {
+                    return Next::Done;
+                }
+                let total = 5 + usize::from(u16::from_be_bytes([
+                    self.bulk.raw[start + 3],
+                    self.bulk.raw[start + 4],
+                ]));
+                if self.bulk.end - start < total {
+                    break;
+                }
+                let end = start + total;
+                if total > 5 {
+                    self.bulk.spans[self.bulk.span_used] = (start + 5, end);
+                    self.bulk.span_used += 1;
+                }
+                self.bulk.at = end;
+            }
+            if self.bulk.span_used > 0 {
+                continue;
+            }
+            if read_this_step {
+                if self.bulk.at == self.bulk.end {
+                    self.bulk.at = 0;
+                    self.bulk.end = 0;
+                }
+                return Next::More;
+            }
+            if self.bulk.at > 0 {
+                let remaining = self.bulk.end - self.bulk.at;
+                if remaining > 0 {
+                    self.bulk.raw.copy_within(self.bulk.at..self.bulk.end, 0);
+                }
+                self.bulk.at = 0;
+                self.bulk.end = remaining;
+            }
+            if self.bulk.raw.is_empty() && self.io.at >= self.io.prefix.len() {
+                match self.io.inner.wait_readable(std::time::Duration::ZERO) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        note_wait(
+                            &self.io.inner,
+                            &io::Error::new(io::ErrorKind::TimedOut, "shadowtls lane idle"),
+                        );
+                        return Next::Idle;
+                    }
+                    Err(_) => return Next::Done,
+                }
+            }
+            let mut needed = READ_AHEAD;
+            if self.bulk.end >= 5 {
+                let total =
+                    5 + usize::from(u16::from_be_bytes([self.bulk.raw[3], self.bulk.raw[4]]));
+                needed = needed.max(total);
+            }
+            if self.bulk.raw.len() < needed {
+                self.bulk.raw.resize(needed, 0);
+            }
+            let end = self.bulk.end;
+            match self.io.read(&mut self.bulk.raw[end..]) {
+                Ok(0) => return Next::Done,
+                Ok(n) => {
+                    self.bulk.end += n;
+                    read_this_step = true;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if is_timeout(&error) => {
+                    note_wait(&self.io.inner, &error);
+                    return Next::Idle;
+                }
+                Err(_) => return Next::Done,
+            }
+        }
+    }
+
+    /// One resuming v2 lane step, for a reader a peek left mid-record; it finishes that record
+    /// from `frame`/its remaining bytes before the bulk path takes over.
+    #[cfg(any(unix, windows))]
+    fn pump_step_v2_resuming(&mut self, to: &mut Connection) -> crate::proxy::lane_pool::Next {
+        use crate::proxy::lane_pool::Next;
+        loop {
+            if self.at < self.pending_end {
+                let payload = &self.frame[self.at..self.pending_end];
+                match to.write(payload) {
+                    Ok(0) => return Next::Idle,
+                    Ok(n) => {
+                        self.at += n;
+                        if self.at < self.pending_end {
+                            return Next::Retry;
+                        }
+                        self.at = 0;
+                        self.pending_end = 0;
+                        return Next::More;
+                    }
+                    Err(error) if is_timeout(&error) => {
+                        #[cfg(unix)]
+                        crate::proxy::note_wait_fd_write(crate::proxy::wait_key(&*to));
+                        return Next::Idle;
+                    }
+                    Err(_) => return Next::Done,
+                }
+            }
+            if self.remaining == 0 {
+                match self.v2_fill_header() {
+                    Ok(()) => {}
+                    Err(error) if is_timeout(&error) => {
+                        note_wait(&self.io.inner, &error);
+                        return Next::Idle;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => return Next::Done,
+                }
+                if self.remaining == 0 {
+                    continue;
+                }
+            }
+            let take = self.remaining.min(MAX_PLAIN);
+            if self.frame.len() < take {
+                self.frame.resize(take, 0);
+            }
+            match self.io.read(&mut self.frame[..take]) {
+                Ok(0) => return Next::Done,
+                Ok(n) => {
+                    self.remaining -= n;
+                    self.at = 0;
+                    self.pending_end = n;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if is_timeout(&error) => {
+                    note_wait(&self.io.inner, &error);
+                    return Next::Idle;
+                }
+                Err(_) => return Next::Done,
+            }
+        }
+    }
+
     /// One decode lane step: read ahead a socket block, verify every record it holds, and offer
     /// those payloads straight from the read buffer to `to`, so one read and one vectored write
     /// carry several records.
@@ -824,6 +1018,9 @@ impl Reader {
     fn pump_step(&mut self, to: &mut Connection) -> crate::proxy::lane_pool::Next {
         use crate::proxy::lane_pool::Next;
         const READ_AHEAD: usize = 4 * (MAX_PLAIN + 5 + TAG);
+        if self.version == Version::V2 {
+            return self.pump_step_v2(to);
+        }
         let mut read_this_step = false;
         loop {
             if self.at < self.pending_end {
@@ -2293,6 +2490,7 @@ pub(crate) fn serve_inbound(
     let route = route.cloned();
     let config = Arc::new(config);
     let active = Arc::new(AtomicUsize::new(0));
+    let setup = proxy::lane_pool::SetupLanes::new(proxy::lane_pool::SETUP_LANES * 2);
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             if halted.load(Ordering::SeqCst) {
@@ -2306,24 +2504,25 @@ pub(crate) fn serve_inbound(
                 continue;
             }
             active.fetch_add(1, Ordering::SeqCst);
+            let accepted_at = Instant::now();
             let config = Arc::clone(&config);
             let halted = Arc::clone(&halted);
             let route = route.clone();
             let active = Arc::clone(&active);
             let detours = Arc::clone(&detours);
-            let spawned = std::thread::Builder::new()
-                .name("ferrox-shadowtls-in".to_owned())
-                .spawn(move || {
-                    let _guard = ActiveGuard(active);
+            setup.submit(move || {
+                let _guard = ActiveGuard(active);
+                let budget = crate::budgets::handshake();
+                let waited = accepted_at.elapsed();
+                if waited < budget {
+                    let _cap = crate::budgets::cap_handshake(budget.saturating_sub(waited));
                     if let Err(error) =
                         handle_client(client, &config, &halted, route.as_ref(), &detours)
                     {
                         eprintln!("shadowtls inbound: {error}");
                     }
-                });
-            if spawned.is_err() {
-                eprintln!("shadowtls inbound: cannot spawn a flow thread");
-            }
+                }
+            });
         }
     });
     true
@@ -3131,64 +3330,49 @@ fn serve_inner(
     let Some(detour) = dial_detour(&target, &client, upstream)? else {
         return Ok(());
     };
-    let duplicated = (detour.try_clone(), detour.try_clone(), client.try_clone());
-    let (Ok(detour_read), Ok(detour_write), Ok(client_read)) = duplicated else {
+    let (Ok(client_read), Ok(client_write)) = (client.try_clone(), client.try_clone()) else {
         eprintln!("shadowtls inbound: cannot duplicate a socket for the inner relay");
         let _ = client.shutdown(std::net::Shutdown::Both);
         let _ = detour.shutdown(std::net::Shutdown::Both);
         return Ok(());
     };
-    let client_write = client;
-    let spawned = std::thread::Builder::new()
-        .name("ferrox-shadowtls-inner-write".to_owned())
-        .spawn(move || {
-            let mut detour = detour_write;
-            if !first.is_empty() && detour.write_all(&first).is_err() {
-                return;
-            }
-            let mut reader = Reader {
-                io: Prefixed {
-                    inner: client_read,
-                    prefix: Vec::new(),
-                    at: 0,
-                },
-                version,
-                read: read_hash,
-                ignore,
-                frame: Vec::new(),
-                init: 0,
-                bulk: BulkRead::default(),
-                at: 0,
-                pending_end: 0,
-                remaining: 0,
-                head: [0u8; 5],
-                head_at: 0,
-                body_at: 0,
-                filling: false,
-            };
-            reader.pump_to(&mut detour);
-            let _ = detour.shutdown(std::net::Shutdown::Write);
-        });
-    let spawned_read = std::thread::Builder::new()
-        .name("ferrox-shadowtls-inner-read".to_owned())
-        .spawn(move || {
-            let mut source = detour_read;
-            let mut writer = Writer {
-                io: client_write,
-                version,
-                write: write_hash,
-                v2_sum: None,
-                batch: WriteBatch::default(),
-                scratch: Vec::new(),
-            };
-            pump(&mut source, &mut writer);
-            let _ = writer.flush();
-            let _ = writer.io.shutdown(std::net::Shutdown::Write);
-        });
-    if spawned.is_err() || spawned_read.is_err() {
-        eprintln!("shadowtls inbound: cannot spawn an inner relay thread");
-        let _ = detour.shutdown(std::net::Shutdown::Both);
-    }
+    let reader = Reader {
+        io: Prefixed {
+            inner: client_read,
+            prefix: first,
+            at: 0,
+        },
+        version,
+        read: read_hash,
+        ignore,
+        frame: Vec::new(),
+        init: 0,
+        bulk: BulkRead::default(),
+        at: 0,
+        pending_end: 0,
+        remaining: 0,
+        head: [0u8; 5],
+        head_at: 0,
+        body_at: 0,
+        filling: false,
+    };
+    let writer = Writer {
+        io: client_write,
+        version,
+        write: write_hash,
+        v2_sum: None,
+        batch: WriteBatch::default(),
+        scratch: Vec::new(),
+    };
+    let codec = Arc::new(CodecStream {
+        reader: Mutex::new(reader),
+        writer: Mutex::new(writer),
+    });
+    let stream = Connection::Codec {
+        inner: Box::new(client),
+        codec,
+    };
+    crate::proxy::relay_handoff(&stream, &detour);
     Ok(())
 }
 
@@ -3464,6 +3648,124 @@ mod tests {
         let mut rest = [0u8; 6];
         reader.read_exact(&mut rest).unwrap();
         assert_eq!(&rest, b" world");
+    }
+
+    #[test]
+    fn a_v2_codec_can_use_a_lane() {
+        let (_client, server) = tcp_pair();
+        let codec = v2_codec_for_test(server).expect("a fused v2 codec");
+        assert!(
+            codec.codec().expect("the v2 codec").can_lane(),
+            "a v2 codec stays on the blocking pair-thread copy"
+        );
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn a_v2_lane_step_reads_several_records_and_relays_them() {
+        let chunks: [&[u8]; 3] = [b"one", b"two", b"three"];
+        let mut wire = Vec::new();
+        for chunk in chunks {
+            wire.extend_from_slice(&record(23, [3, 3], chunk));
+        }
+        let (mut source, server) = tcp_pair();
+        source.write_all(&wire).unwrap();
+        source.flush().unwrap();
+        let (mut out, mut peer) = tcp_pair();
+        let mut reader = Reader {
+            io: Prefixed {
+                inner: server,
+                prefix: Vec::new(),
+                at: 0,
+            },
+            version: Version::V2,
+            read: None,
+            ignore: None,
+            frame: Vec::new(),
+            init: 0,
+            bulk: BulkRead::default(),
+            at: 0,
+            pending_end: 0,
+            remaining: 0,
+            head: [0u8; 5],
+            head_at: 0,
+            body_at: 0,
+            filling: false,
+        };
+        let mut outcome = reader.pump_step(&mut out);
+        for _ in 0..8 {
+            if !matches!(outcome, crate::proxy::lane_pool::Next::Retry) {
+                break;
+            }
+            outcome = reader.pump_step(&mut out);
+        }
+        assert!(
+            matches!(outcome, crate::proxy::lane_pool::Next::More),
+            "a v2 lane step did not offer every complete record"
+        );
+        assert_eq!(
+            reader.bulk.raw.len(),
+            4 * (MAX_PLAIN + 5 + V2_TAG),
+            "the v2 lane did not read ahead into one buffer"
+        );
+        drop(out);
+        let mut got = [0u8; 11];
+        peer.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"onetwothree");
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn a_v2_lane_step_resumes_a_peeked_record_without_losing_payload() {
+        let payload: Vec<u8> = (0..(MAX_PLAIN + 1234))
+            .map(|index| u8::try_from(index % 251).unwrap())
+            .collect();
+        let wire = record(23, [3, 3], &payload);
+        let (mut source, server) = tcp_pair();
+        source.write_all(&wire).unwrap();
+        source.flush().unwrap();
+        source.shutdown(std::net::Shutdown::Write).unwrap();
+        let (mut out, mut peer) = tcp_pair();
+        let mut reader = Reader {
+            io: Prefixed {
+                inner: server,
+                prefix: Vec::new(),
+                at: 0,
+            },
+            version: Version::V2,
+            read: None,
+            ignore: None,
+            frame: Vec::new(),
+            init: 0,
+            bulk: BulkRead::default(),
+            at: 0,
+            pending_end: 0,
+            remaining: 0,
+            head: [0u8; 5],
+            head_at: 0,
+            body_at: 0,
+            filling: false,
+        };
+        let mut peeked = [0u8; 32];
+        assert!(reader.peek(&mut peeked).unwrap() > 0);
+        assert_eq!(reader.remaining, payload.len());
+        let mut outcome = crate::proxy::lane_pool::Next::More;
+        let mut steps = 0;
+        while matches!(
+            outcome,
+            crate::proxy::lane_pool::Next::More | crate::proxy::lane_pool::Next::Retry
+        ) {
+            outcome = reader.pump_step(&mut out);
+            steps += 1;
+            assert!(steps < 32, "a peeked v2 record never finished");
+        }
+        assert!(
+            matches!(outcome, crate::proxy::lane_pool::Next::Done),
+            "a peeked v2 record did not end on EOF"
+        );
+        let mut got = vec![0u8; payload.len()];
+        peer.read_exact(&mut got).unwrap();
+        assert_eq!(got, payload);
     }
 
     #[test]

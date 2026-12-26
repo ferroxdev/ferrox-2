@@ -674,9 +674,6 @@ fn serve_root(label: &str, root: &Json, seed: Option<&crate::xray_pb::Seed>, tes
     // Sized before the first lane, so every flow from here reads the ceiling its role named.
     if dials_a_proxy(root) {
         lane_pool::mark_proxy_peer();
-        if !test {
-            poll_warm();
-        }
     }
     // Armed before the first inbound opens, so every flow from here reads the budget the operator named.
     crate::budgets::apply_config(
@@ -45097,7 +45094,7 @@ fn relay_handoff_with(
     let Ok(client_write) = client.try_clone() else {
         return;
     };
-    // A fused v3 codec decodes resumably on a lane; v1/v2 keep the blocking pair-thread copy.
+    // A fused v2 or v3 codec decodes resumably on a lane; v1 keeps the blocking pair-thread copy.
     if target_write.is_codec() || client_write.is_codec() {
         relay_codec(client_read, target_write, target_read, client_write, answer);
         return;
@@ -45416,19 +45413,6 @@ fn poll_available() -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn poll_warm() {
-    poll_relay::warm();
-}
-
-#[cfg(all(not(target_os = "linux"), not(windows)))]
-fn poll_warm() {
-    poll_copy::warm();
-}
-
-#[cfg(windows)]
-fn poll_warm() {}
-
-#[cfg(target_os = "linux")]
 fn poll_handoff(
     client_read: Connection,
     target_write: Connection,
@@ -45460,9 +45444,9 @@ fn poll_handoff(
     poll_copy::handoff(client_read, target_write, target_read, client_write)
 }
 
-/// A fused v3 codec splits into a decode lane (records to a plain socket) and an encode copy (plain
-/// bytes framed onto the codec); both park on their descriptors so an idle tunnel holds no thread
-/// per direction. v1/v2 and a host with no lane worker keep the blocking pair-thread copy.
+/// A fused v2 or v3 codec splits into a decode lane (records to a plain socket) and an encode copy
+/// (plain bytes framed onto the codec); both park on their descriptors so an idle tunnel holds no
+/// thread per direction. v1 and a masked or host-without-lane stream keep the blocking pair-thread copy.
 fn relay_codec(
     client_read: Connection,
     target_write: Connection,
@@ -45500,8 +45484,8 @@ fn relay_codec(
     join(&done);
 }
 
-/// Decode one v3 record and offer its plaintext to `dst` without waiting; the reader keeps a partial
-/// record across a parked step, so the lane resumes the same record rather than a torn one.
+/// Decode one v2 or v3 record and offer its plaintext to `dst` without waiting; the reader keeps a
+/// partial record across a parked step, so the lane resumes the same record rather than a torn one.
 #[cfg(any(unix, windows))]
 struct CodecPump {
     codec: Arc<crate::shadowtls::CodecStream>,
@@ -47118,6 +47102,7 @@ pub(crate) mod lane_pool {
 
     static POOL: OnceLock<std::sync::Arc<Pool>> = OnceLock::new();
     static SETUP_POOL: OnceLock<std::sync::Arc<Pool>> = OnceLock::new();
+    static BORROW_POOL: OnceLock<std::sync::Arc<Pool>> = OnceLock::new();
     static OVERFLOW_POOL: OnceLock<std::sync::Arc<Pool>> = OnceLock::new();
     static DEMUX_POOL: OnceLock<std::sync::Arc<Pool>> = OnceLock::new();
     static BORROWED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -47204,10 +47189,9 @@ pub(crate) mod lane_pool {
     /// overflow pool, so a burst is slower, not refused.
     const SETUP_PENDING: usize = 8;
 
-    /// Handshakes past the dedicated setup lanes may borrow a relay worker, so a burst keeps four
-    /// handshakes in flight without adding threads to the peak; two borrowed lanes leave four relay
-    /// workers for the flows behind them.
-    const SETUP_BORROW_LANES: usize = 2;
+    /// Handshakes past the dedicated setup lanes borrow one of two transient borrow workers, so a
+    /// burst keeps four handshakes in flight without growing the relay pool.
+    pub(crate) const SETUP_BORROW_LANES: usize = 2;
 
     /// A setup lane the fast pool refuses queues here and reuses these workers, so a burst's peak is
     /// the cap, not one thread per handshake. Past the queue, or with no worker, a thread carries it.
@@ -47215,7 +47199,7 @@ pub(crate) mod lane_pool {
 
     /// The overflow ceiling: twice the cores, floored at eight and capped at thirty-two, so a burst
     /// reuses a small fixed set of workers instead of one thread per handshake.
-    fn setup_burst_cap() -> usize {
+    pub(crate) fn setup_burst_cap() -> usize {
         match std::thread::available_parallelism() {
             Ok(count) => (count.get() * 2).clamp(8, 32),
             Err(_) => 8,
@@ -47259,6 +47243,12 @@ pub(crate) mod lane_pool {
     fn setup_pool() -> std::sync::Arc<Pool> {
         std::sync::Arc::clone(
             SETUP_POOL.get_or_init(|| spawn_pool_full(SETUP_LANES, Some(SETUP_PENDING), true)),
+        )
+    }
+
+    fn borrow_pool() -> std::sync::Arc<Pool> {
+        std::sync::Arc::clone(
+            BORROW_POOL.get_or_init(|| spawn_pool_full(SETUP_BORROW_LANES, None, true)),
         )
     }
 
@@ -48435,15 +48425,11 @@ pub(crate) mod lane_pool {
         submit_to(&pool(), step, complete);
     }
 
-    /// A codec lane's pool width: two workers per relay lane, capped at sixteen, so a wide
-    /// detour parks its extra lanes on the reaper instead of growing a worker per leg.
+    /// A codec lane's pool follows the cores the host presents, two workers per core floored at
+    /// the relay pool and capped at sixteen, so a wide detour parks its extra lanes on the reaper.
     fn codec_lanes() -> usize {
-        std::thread::available_parallelism().map_or(RELAY_LANES.saturating_mul(2), |cores| {
-            cores
-                .get()
-                .saturating_mul(4)
-                .clamp(RELAY_LANES, RELAY_LANES.saturating_mul(2))
-        })
+        std::thread::available_parallelism()
+            .map_or(CLIENT_LANES, |cores| lanes_for_cores(cores.get()))
     }
 
     fn codec_pool() -> std::sync::Arc<Pool> {
@@ -48538,13 +48524,38 @@ pub(crate) mod lane_pool {
                 BORROWED.fetch_sub(1, Relaxed);
                 complete();
             });
-            if let Err(lane) = submit_to_with(&pool(), step, complete, false) {
+            if let Err(lane) = submit_to_with(&borrow_pool(), step, complete, false) {
                 overflow_lane(lane);
             }
             return;
         }
         if let Err(lane) = submit_to_with(&setup, step, complete, false) {
             overflow_lane(lane);
+        }
+    }
+
+    /// A setup pool an inbound owns, so a handshake that dials another inbound in the same process
+    /// cannot wait on the worker that would answer it.
+    pub(crate) struct SetupLanes(std::sync::Arc<Pool>);
+
+    impl SetupLanes {
+        pub(crate) fn new(lanes: usize) -> Self {
+            Self(spawn_pool_full(lanes, Some(SETUP_OVERFLOW_QUEUE), true))
+        }
+
+        pub(crate) fn submit(&self, body: impl FnOnce() + Send + 'static) {
+            #[cfg(test)]
+            let body = crate::budgets::carrying(body);
+            let mut body = Some(body);
+            let step: Step = Box::new(move || {
+                if let Some(body) = body.take() {
+                    body();
+                }
+                Next::Done
+            });
+            if let Err(lane) = submit_to_with(&self.0, step, Box::new(|| {}), false) {
+                spawn_off_pool(lane);
+            }
         }
     }
 
@@ -48577,12 +48588,12 @@ pub(crate) mod lane_pool {
             return Err(lane);
         }
         let (queued, idle) = (ready.len(), pool.idle.load(Relaxed));
-        drop(ready);
         if queued >= idle {
             // Nobody is parked to take it: start a lane, or leave it to the cap's workers.
             let _ = grow(pool);
         }
         if pool.workers.load(Relaxed) == 0 {
+            drop(ready);
             if relay {
                 // A thread the process could not start still does the relay lane's work on the caller.
                 run_to_end(lane);
@@ -48591,27 +48602,7 @@ pub(crate) mod lane_pool {
             // A setup lane reads the body its caller demuxes, so the caller can never run it.
             return Err(lane);
         }
-        ready = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
-        if pool.pending.is_some_and(|pending| ready.len() >= pending) {
-            return Err(lane);
-        }
         ready.push_back(lane);
-        if pool.workers.load(Relaxed) == 0 {
-            // The last worker retired while this lock was held: no thread will take the queue.
-            let orphaned: Vec<Lane> = ready.drain(..).collect();
-            drop(ready);
-            if relay {
-                for lane in orphaned {
-                    run_to_end(lane);
-                }
-            } else {
-                // A setup lane reads the body its caller demuxes, so it leaves the caller's thread.
-                for lane in orphaned {
-                    overflow_lane(lane);
-                }
-            }
-            return Ok(());
-        }
         drop(ready);
         pool.notify.notify_one();
         Ok(())
@@ -48726,11 +48717,58 @@ pub(crate) mod lane_pool {
         }
 
         #[test]
-        fn the_codec_pool_holds_at_most_two_lanes_per_relay_worker() {
-            let lanes = codec_lanes();
+        fn the_codec_pool_follows_the_cores_it_runs_on() {
+            let cores = std::thread::available_parallelism()
+                .map_or(CLIENT_LANES, std::num::NonZeroUsize::get);
+            assert_eq!(codec_lanes(), lanes_for_cores(cores));
             assert!(
-                lanes <= RELAY_LANES * 2,
-                "the codec pool opens {lanes} workers for {RELAY_LANES} relay lanes"
+                codec_lanes() <= RELAY_LANES * 2,
+                "the codec pool opens {} workers for {RELAY_LANES} relay lanes",
+                codec_lanes()
+            );
+        }
+
+        #[test]
+        fn setup_lanes_run_apart_from_the_shared_setup_pool() {
+            let name = "proxy::lane_pool::tests::setup_lanes_run_apart_from_the_shared_setup_pool";
+            if !crate::conn::in_a_quiet_process(name) {
+                return;
+            }
+            let gate = Arc::new(Gate {
+                state: Mutex::new((0, false)),
+                wake: Condvar::new(),
+            });
+            let blockers = SETUP_LANES + SETUP_BORROW_LANES;
+            for _ in 0..blockers {
+                let gate = Arc::clone(&gate);
+                submit_setup(
+                    Box::new(move || {
+                        gate.arrive_and_wait();
+                        Next::Done
+                    }),
+                    Box::new(|| {}),
+                );
+            }
+            assert_eq!(
+                gate.wait_for(blockers, Duration::from_secs(5)),
+                blockers,
+                "the shared setup pools did not take every blocker"
+            );
+            let private = SetupLanes::new(1);
+            let ran = Arc::new(AtomicUsize::new(0));
+            let witness = Arc::clone(&ran);
+            private.submit(move || {
+                witness.fetch_add(1, Ordering::Relaxed);
+            });
+            let until = Instant::now() + Duration::from_secs(2);
+            while ran.load(Ordering::Relaxed) == 0 && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            gate.release();
+            assert_eq!(
+                ran.load(Ordering::Relaxed),
+                1,
+                "an inbound's setup lane waited behind the saturated shared pool"
             );
         }
 
@@ -62681,6 +62719,11 @@ mod tests {
             "{} carried handshakes grew the process by {grown} threads: a thread per handshake",
             clients.len()
         );
+        assert_eq!(
+            lane_pool::workers(),
+            0,
+            "carried handshakes grew the relay pool"
+        );
         stop.stop();
         wake_listener(&stop, &address);
         serving.join().expect("the accept loop stops");
@@ -62697,7 +62740,8 @@ mod tests {
             return;
         }
         // Four times the ceiling leaves no ambiguity between a bounded pool and a thread per lane.
-        let ceiling = 64usize;
+        let ceiling =
+            lane_pool::SETUP_LANES + lane_pool::SETUP_BORROW_LANES + lane_pool::setup_burst_cap();
         let burst = ceiling * 4;
         let open = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         let done = Arc::new(AtomicUsize::new(0));
@@ -103180,11 +103224,6 @@ mod poll_copy {
         }
     }
 
-    #[cfg(not(windows))]
-    pub(super) fn warm() {
-        let _ = workers();
-    }
-
     /// Windows keeps the lane pool: `WSAPoll` costs more per wake than a timed read, and the pool already runs both directions.
     pub(super) fn handoff(
         client_read: Connection,
@@ -103265,12 +103304,14 @@ mod poll_relay {
     use std::time::Duration;
 
     const SPLICE_F_NONBLOCK: libc::c_uint = 0x002;
-    /// Sixteen rounds per wake, the buffered pump's `MAX_COPY_ROUNDS`: the poll amortises over a
-    /// burst while the sibling direction and a worker's other flows still turn between wakes.
-    const MAX_SPLICE_ROUNDS: usize = 16;
+    /// Sixty-four rounds per wake: the poll amortises over a multi-megabyte burst while the
+    /// sibling direction and a worker's other flows still turn between wakes.
+    const MAX_SPLICE_ROUNDS: usize = 64;
     /// A copy direction reads and drains a window per step; the bound keeps one busy leg from
     /// holding the worker while its sibling and the other flows wait a turn.
     const MAX_COPY_ROUNDS: usize = 16;
+    /// The datagram pump keeps the bound the splice pump had before streams were lengthened.
+    const MAX_UDP_ROUNDS: usize = 16;
 
     fn retryable() -> bool {
         matches!(
@@ -103321,30 +103362,21 @@ mod poll_relay {
         worker_count()
     }
 
-    #[cfg(test)]
-    pub(crate) fn started_workers() -> usize {
-        workers()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
-    }
-
     #[cfg(not(test))]
     #[inline]
     fn note_spliced(_moved: usize) {}
 
     /// A blocking socket parks the worker inside a splice when a wake arrives for a
-    /// queue that has gone — `SPLICE_F_NONBLOCK` guards the pipe half only. `held` stops
-    /// the descriptor being recycled under a restore that writes back the flags it found.
+    /// queue that has gone — `SPLICE_F_NONBLOCK` guards the pipe half only. The flow keeps
+    /// the socket open until its guards restore the flags.
     struct SpliceGuard {
-        held: Connection,
+        fd: libc::c_int,
         saved: libc::c_int,
     }
 
     impl SpliceGuard {
         fn arm(socket: &Connection) -> std::io::Result<Option<Self>> {
-            let held = socket.try_clone()?;
-            let fd = held.as_raw_fd();
+            let fd = socket.as_raw_fd();
             let saved = unsafe { libc::fcntl(fd, libc::F_GETFL) };
             if saved < 0 {
                 return Err(std::io::Error::last_os_error());
@@ -103355,14 +103387,14 @@ mod poll_relay {
             if unsafe { libc::fcntl(fd, libc::F_SETFL, saved | libc::O_NONBLOCK) } < 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            Ok(Some(Self { held, saved }))
+            Ok(Some(Self { fd, saved }))
         }
     }
 
     impl Drop for SpliceGuard {
         fn drop(&mut self) {
             unsafe {
-                libc::fcntl(self.held.as_raw_fd(), libc::F_SETFL, self.saved);
+                libc::fcntl(self.fd, libc::F_SETFL, self.saved);
             }
         }
     }
@@ -103810,6 +103842,7 @@ mod poll_relay {
         Udp(usize, UdpRow),
     }
 
+    #[allow(clippy::large_enum_variant)]
     enum Job {
         Splice(Flow),
         Udp(UdpFlow),
@@ -103892,12 +103925,12 @@ mod poll_relay {
 
         fn advance(&mut self, row: UdpRow) {
             match row {
-                UdpRow::ClientRead => self.read_client(MAX_SPLICE_ROUNDS),
+                UdpRow::ClientRead => self.read_client(MAX_UDP_ROUNDS),
                 UdpRow::UdpWrite => {
                     let _ = self.try_send();
-                    self.read_client(MAX_SPLICE_ROUNDS);
+                    self.read_client(MAX_UDP_ROUNDS);
                 }
-                UdpRow::UdpRead => self.read_udp(MAX_SPLICE_ROUNDS),
+                UdpRow::UdpRead => self.read_udp(MAX_UDP_ROUNDS),
                 UdpRow::ClientWrite => self.write_client(),
             }
             self.settle();
@@ -104294,6 +104327,8 @@ mod poll_relay {
         WORKERS.get_or_init(|| Mutex::new(Vec::new()))
     }
 
+    static SPAWNING: AtomicUsize = AtomicUsize::new(0);
+
     fn next() -> Option<Arc<Worker>> {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let mut all = match workers().lock() {
@@ -104307,12 +104342,38 @@ mod poll_relay {
             worker.active.fetch_add(1, Ordering::Relaxed);
             return Some(Arc::clone(worker));
         }
-        if all.len() < worker_count()
-            && let Some(worker) = Worker::spawn()
-        {
+        if all.is_empty() {
+            let worker = Worker::spawn()?;
             worker.active.store(1, Ordering::Relaxed);
             all.push(Arc::clone(&worker));
             return Some(worker);
+        }
+        if all.len() + SPAWNING.load(Ordering::Relaxed) < worker_count() {
+            SPAWNING.fetch_add(1, Ordering::Relaxed);
+            drop(all);
+            let spawned = Worker::spawn();
+            if let Some(worker) = spawned {
+                worker.active.store(1, Ordering::Relaxed);
+                let mut all = match workers().lock() {
+                    Ok(all) => all,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                all.push(Arc::clone(&worker));
+                SPAWNING.fetch_sub(1, Ordering::Relaxed);
+                return Some(worker);
+            }
+            SPAWNING.fetch_sub(1, Ordering::Relaxed);
+            all = match workers().lock() {
+                Ok(all) => all,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some(worker) = all
+                .iter()
+                .find(|worker| worker.active.load(Ordering::Relaxed) == 0)
+            {
+                worker.active.fetch_add(1, Ordering::Relaxed);
+                return Some(Arc::clone(worker));
+            }
         }
         if all.is_empty() {
             return None;
@@ -104324,19 +104385,6 @@ mod poll_relay {
 
     pub(super) fn available() -> bool {
         worker_count() > 0
-    }
-
-    pub(super) fn warm() {
-        let mut all = match workers().lock() {
-            Ok(all) => all,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        while all.len() < worker_count() {
-            let Some(worker) = Worker::spawn() else {
-                break;
-            };
-            all.push(worker);
-        }
     }
 
     /// Arm both directions on a worker and return their ends. An answer the dial has not seen
@@ -104428,7 +104476,7 @@ mod poll_relay {
             reply_done: false,
             done: false,
         };
-        flow.read_client(MAX_SPLICE_ROUNDS);
+        flow.read_client(MAX_UDP_ROUNDS);
         worker.push(Job::Udp(flow));
         true
     }
@@ -105462,24 +105510,6 @@ mod relay_tests {
             width >= 8,
             "the splice pump pools {width} lanes for an eight-flow cell, so the eighth flow's \
              wake queues behind another flow's service"
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn warming_the_splice_pool_starts_every_lane_once() {
-        poll_relay::warm();
-        let width = poll_relay::pool_width();
-        assert_eq!(
-            poll_relay::started_workers(),
-            width,
-            "a warmed splice pool must have every lane already started"
-        );
-        poll_relay::warm();
-        assert_eq!(
-            poll_relay::started_workers(),
-            width,
-            "warming an already started splice pool must add no lane"
         );
     }
 
