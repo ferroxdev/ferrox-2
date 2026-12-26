@@ -20,6 +20,7 @@ pub mod foxy;
 pub mod hex;
 pub mod hysteria;
 pub mod hysteria_v1;
+pub mod juicity;
 pub mod kcp;
 pub(crate) mod keystream;
 pub mod mux;

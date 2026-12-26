@@ -500,3 +500,13 @@ default_branch = "master"
 test_enabled  = false
 ferrox_binary = ""
 note          = "Juicity's Rust client — the second implementation of the same wire; read beside the Go reference."
+
+[sources.v2raya]
+repo          = "https://github.com/v2rayA/v2rayA"
+rev           = "479c0850f71323d8267d2a9ee89b671a535d98bb"
+topics        = "juicity, quic, v2raya, xray, go"
+default_branch = "main"
+path          = "core/hint/proxy/juicity"
+test_enabled  = false
+ferrox_binary = ""
+note          = "v2rayA's merged v2raya-core: xray-core plus native Juicity, TUIC and AnyTLS outbounds through daeuniverse/outbound. The Juicity handler is client-only and always dials a TCP destination, so its UDP cells are skipped; scripts/run-v2raya.py translates the matrix outbound into its flat settings so the benchmark matrix measures its TCP cells beside the Go Juicity reference."

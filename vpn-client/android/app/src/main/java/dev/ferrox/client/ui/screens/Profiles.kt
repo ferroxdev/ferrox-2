@@ -654,7 +654,7 @@ private fun credentialLabel(t: (String) -> String, protocol: Protocol): String =
     Protocol.VLESS, Protocol.VMESS -> t("credential_uuid")
     Protocol.SHADOWSOCKS -> t("credential_method_password")
     Protocol.SHADOWSOCKS2022 -> t("credential_method_key")
-    Protocol.TUIC -> t("credential_uuid_password")
+    Protocol.TUIC, Protocol.JUICITY -> t("credential_uuid_password")
     Protocol.ANYTLS, Protocol.NAIVE -> t("credential_user_password")
     Protocol.SOCKS, Protocol.HTTP -> t("credential_user_password_optional")
     Protocol.SSH -> t("credential_user_password_optional")
@@ -733,6 +733,7 @@ private fun ProfileEditorDialog(
         Protocol.HYSTERIA,
         Protocol.HYSTERIA2,
         Protocol.TUIC,
+        Protocol.JUICITY,
         Protocol.ANYTLS,
         Protocol.SHADOWTLS,
         Protocol.SNELL,

@@ -128,6 +128,73 @@ class ImportTest {
     }
 
     @Test
+    fun parsesJuicityLinkAndImports() {
+        val result = importText(
+            "juicity://11111111-1111-1111-1111-111111111111:pw@example.com:443?peer=edge.example#J",
+        )
+        assertTrue(result is ImportResult.Profiles)
+        val profile = (result as ImportResult.Profiles).profiles.single()
+        assertEquals(Protocol.JUICITY, profile.protocol)
+        assertEquals("example.com", profile.address)
+        assertEquals(443, profile.port)
+        assertEquals("J", profile.name)
+        val portless = parseLink(
+            "juicity://11111111-1111-1111-1111-111111111111:pw@example.com#J",
+        )
+        assertEquals(443, portless?.port)
+    }
+
+    @Test
+    fun importsJuicityFromClashAndSingBox() {
+        val clash = """
+            proxies:
+              - name: j-clash
+                type: juicity
+                server: j.example
+                port: 443
+                uuid: 11111111-1111-1111-1111-111111111111
+                password: pw
+        """.trimIndent()
+        val clashProfile = (importText(clash) as ImportResult.Profiles).profiles.single()
+        assertEquals(Protocol.JUICITY, clashProfile.protocol)
+        assertEquals("j.example", clashProfile.address)
+
+        val singbox = """{"outbounds":[{"type":"juicity","tag":"j-sb","server":"s.example","server_port":8443,"uuid":"11111111-1111-1111-1111-111111111111","password":"pw"}]}"""
+        val sbProfile = (importText(singbox, ImportHint.SINGBOX) as ImportResult.Profiles)
+            .profiles.single()
+        assertEquals(Protocol.JUICITY, sbProfile.protocol)
+        assertEquals("s.example", sbProfile.address)
+        assertEquals(8443, sbProfile.port)
+    }
+
+    @Test
+    fun importsNewerXrayProtocolsWithFlatOrListedEndpoints() {
+        val body = """
+            {"outbounds":[
+              {"protocol":"juicity","tag":"J","settings":{"address":"j.example","port":443}},
+              {"protocol":"hysteria2","tag":"H","settings":{"servers":[{"address":"h.example","port":8443}]}},
+              {"protocol":"tuic","tag":"T","settings":{"address":"t.example","port":443}},
+              {"protocol":"anytls","tag":"A","settings":{"servers":[{"address":"a.example","port":443}]}},
+              {"protocol":"shadow-tls","tag":"S","settings":{"address":"s.example","port":443}},
+              {"protocol":"naive","tag":"N","settings":{"servers":[{"address":"n.example","port":443}]}}
+            ]}
+        """.trimIndent()
+        val profiles = (parseXrayConfig(body) as ImportResult.Profiles).profiles
+        assertEquals(
+            listOf(
+                Protocol.JUICITY to "j.example",
+                Protocol.HYSTERIA2 to "h.example",
+                Protocol.TUIC to "t.example",
+                Protocol.ANYTLS to "a.example",
+                Protocol.SHADOWTLS to "s.example",
+                Protocol.NAIVE to "n.example",
+            ),
+            profiles.map { it.protocol to it.address },
+        )
+        assertEquals(listOf(443, 8443, 443, 443, 443, 443), profiles.map { it.port })
+    }
+
+    @Test
     fun normalizesShadowsocksLink() {
         val userInfo = Base64.getEncoder().encodeToString("aes-256-gcm:secret".toByteArray())
         val result = importText("ss://$userInfo@example.com:8388#Node")

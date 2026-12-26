@@ -115,6 +115,8 @@ ENGINE_ORDER = [
     "mihomo",
     "concord",
     "corduit",
+    "juicity",
+    "v2raya",
 ]
 PALETTE = {
     "xray-core": "#4C78A8",
@@ -129,6 +131,8 @@ PALETTE = {
     "mihomo": "#8C564B",
     "concord": "#B6A2D9",
     "corduit": "#EECA3B",
+    "juicity": "#FF9DA6",
+    "v2raya": "#F2CF5B",
 }
 MISSING = "#BBBBBB"
 STATUS_TEXT = {"pass": "\u2713", "fail": "\u2717", "empty": "\u2014"}

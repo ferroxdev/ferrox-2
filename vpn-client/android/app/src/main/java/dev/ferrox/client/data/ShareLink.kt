@@ -42,6 +42,7 @@ private fun schemeOf(protocol: Protocol): String? = when (protocol) {
     Protocol.HYSTERIA -> "hysteria"
     Protocol.HYSTERIA2 -> "hysteria2"
     Protocol.TUIC -> "tuic"
+    Protocol.JUICITY -> "juicity"
     Protocol.ANYTLS -> "anytls"
     Protocol.SHADOWTLS -> "shadowtls"
     Protocol.SNELL -> "snell"
@@ -66,8 +67,9 @@ private fun protocolOf(scheme: String): Protocol? = when (scheme) {
     "hysteria", "hy" -> Protocol.HYSTERIA
     "hysteria2", "hy2" -> Protocol.HYSTERIA2
     "tuic" -> Protocol.TUIC
+    "juicity" -> Protocol.JUICITY
     "anytls" -> Protocol.ANYTLS
-    "shadowtls" -> Protocol.SHADOWTLS
+    "shadowtls", "shadow-tls" -> Protocol.SHADOWTLS
     "snell" -> Protocol.SNELL
     "naive", "naive+https", "naive+http" -> Protocol.NAIVE
     "wireguard", "wg" -> Protocol.WIREGUARD
