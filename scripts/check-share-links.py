@@ -135,6 +135,46 @@ CASES = [
         },
     },
     {
+        "name": "juicity link becomes a juicity outbound",
+        "args": [
+            "--link",
+            f"juicity://{ID}:pw@example.com:443?peer=edge.example"
+            "&congestion_control=cubic&heartbeat=15&underlay=1&skipVerify=1"
+            "&enable_0rtt=OFF&pinned_certchain_sha256=y6a_I2P07FuA8XjUdFWfxZFoPSVK4V63XiVdRX2LseA%3D",
+        ],
+        "want": {
+            "protocol": "juicity",
+            "settings.uuid": ID,
+            "settings.password": "pw",
+            "settings.congestion_control": "cubic",
+            "settings.keep_alive_interval": 15,
+            "settings.underlay": True,
+            "settings.enable_0rtt": False,
+            "settings.pinned_certchain_sha256": "y6a_I2P07FuA8XjUdFWfxZFoPSVK4V63XiVdRX2LseA=",
+            "streamSettings.security": "tls",
+            "streamSettings.tlsSettings.serverName": "edge.example",
+            "streamSettings.tlsSettings.allowInsecure": True,
+        },
+    },
+    {
+        "name": "ssh link becomes an ssh outbound",
+        "args": [
+            "--link",
+            "ssh://root:pw@example.com?host_key=ssh-ed25519%20AAAA"
+            "&host_key_algorithms=ssh-ed25519,rsa-sha2-256&client_version=SSH-2.0-Test",
+        ],
+        "want": {
+            "protocol": "ssh",
+            "settings.address": "example.com",
+            "settings.port": 22,
+            "settings.user": "root",
+            "settings.password": "pw",
+            "settings.client_version": "SSH-2.0-Test",
+            "settings.host_key.0": "ssh-ed25519 AAAA",
+            "settings.host_key_algorithms.1": "rsa-sha2-256",
+        },
+    },
+    {
         "name": "explicit snell port zero stays zero",
         "args": ["--link", "snell://the-psk@example.com:0#S"],
         "want": {
