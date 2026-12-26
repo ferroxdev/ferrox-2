@@ -1809,9 +1809,13 @@ fn client_turn(
     wake: Option<&crate::masque_h2::Wake>,
 ) -> bool {
     let mut closed = false;
+    let mut received = false;
     for _ in 0..RX_BURST {
         match packets.try_recv() {
-            Ok(packet) => receive_client(stack, packet),
+            Ok(packet) => {
+                received = true;
+                receive_client(stack, packet);
+            }
             Err(std::sync::mpsc::TryRecvError::Empty) => break,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 closed = true;
@@ -1823,7 +1827,7 @@ fn client_turn(
     if closed {
         return true;
     }
-    if progressed {
+    if progressed || received {
         return false;
     }
     #[cfg(unix)]
@@ -2079,9 +2083,13 @@ fn server_turn(
     wake: Option<&crate::masque_h2::Wake>,
 ) -> bool {
     let mut closed = false;
+    let mut received = false;
     for _ in 0..RX_BURST {
         match packets.try_recv() {
-            Ok(packet) => stack.receive(packet),
+            Ok(packet) => {
+                received = true;
+                stack.receive(packet);
+            }
             Err(std::sync::mpsc::TryRecvError::Empty) => break,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 closed = true;
@@ -2093,7 +2101,7 @@ fn server_turn(
     if closed {
         return true;
     }
-    if progressed {
+    if progressed || received {
         return false;
     }
     #[cfg(unix)]
