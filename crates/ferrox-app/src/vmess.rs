@@ -2125,6 +2125,11 @@ where
     R: Read + Send + 'static + crate::proxy::RelayPoll,
     W: Write + Send + 'static,
 {
+    crate::proxy::echo_trace(&format!(
+        "pump plain local={:?} peer={:?}",
+        plain.local_addr(),
+        plain.peer_addr()
+    ));
     let mut plain_read = plain.try_clone().ok()?;
     let mut plain_write = plain.try_clone().ok()?;
     // Both legs poll the plain socket, so a lane hands the wait back instead of parking on it.
@@ -2341,7 +2346,11 @@ fn backward_step<R: Read + crate::proxy::RelayPoll>(
             }
             // A marker or a clean carrier FIN ends this direction only.
             let shut = out.shutdown(Shutdown::Write);
-            crate::proxy::echo_trace(&format!("relay bwd shutdown {shut:?}"));
+            crate::proxy::echo_trace(&format!(
+                "relay bwd shutdown {shut:?} local={:?} peer={:?}",
+                out.local_addr(),
+                out.peer_addr()
+            ));
             if flow.ended() {
                 return Next::Done;
             }
