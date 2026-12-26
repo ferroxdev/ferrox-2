@@ -1389,7 +1389,7 @@ fn run_server_call<S: Read + Write + RecordAlignment>(
             }
         }
         let full_batch = outbound.len() == 64;
-        if !outbound.is_empty() {
+        if !outbound.is_empty() && (!wake_enabled || full_batch) {
             if let Err(error) = call.send_ips(outbound.iter().map(|packet| &packet[..])) {
                 eprintln!("sstp session: {error}");
                 return;
@@ -1405,7 +1405,10 @@ fn run_server_call<S: Read + Write + RecordAlignment>(
             return;
         }
         if wake_enabled {
-            wait_ms.store(tunnel_wait_ms(full_batch), Ordering::Relaxed);
+            wait_ms.store(
+                tunnel_wait_ms(full_batch || !outbound.is_empty()),
+                Ordering::Relaxed,
+            );
         } else {
             let wait = if now < active_until {
                 ACTIVE_POLL
@@ -1446,7 +1449,16 @@ fn run_server_call<S: Read + Write + RecordAlignment>(
                     }
                 }
             }
-            Ok(None) => {}
+            Ok(None) => {
+                if !outbound.is_empty() {
+                    if let Err(error) = call.send_ips(outbound.iter().map(|packet| &packet[..])) {
+                        eprintln!("sstp session: {error}");
+                        return;
+                    }
+                    outbound.clear();
+                    active_until = Instant::now() + ACTIVE_HOLD;
+                }
+            }
             Err(error) => {
                 eprintln!("sstp session: {error}");
                 return;
