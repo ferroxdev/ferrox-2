@@ -85,22 +85,7 @@ SCENARIOS = (
 
 PROVEN = set()
 
-
-SPEED_ONLY = {
-    "escape_json_control",
-    "escape_json_sparse",
-    "escape_json_into_ascii",
-    "escape_json_into_control",
-    "escape_json_control_long",
-    "escape_json_into_control_long",
-    "escape_json_sparse_long",
-    "escape_json_sparse_short",
-    "qpack_fields_many",
-    "address_assign_many",
-    "route_advert_many",
-    "authority_port_443",
-    "quic_varint_single",
-}
+SPEED_ONLY = set()
 
 
 def load(path):
