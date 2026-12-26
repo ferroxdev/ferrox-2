@@ -19,7 +19,7 @@ use wire::{
 const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(60);
 const HELLO_INTERVAL: Duration = Duration::from_secs(60);
 const DISCONNECT_POLLS: usize = 100;
-const DATA_BATCH: usize = 64;
+const DATA_BATCH: usize = 128;
 
 #[derive(Debug)]
 pub enum Setup {

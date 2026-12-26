@@ -1373,7 +1373,7 @@ fn run_server_call<S: Read + Write + RecordAlignment>(
 ) {
     let mut read_wait = Some(IO_POLL);
     let mut active_until = Instant::now() + ACTIVE_HOLD;
-    let mut outbound = Vec::with_capacity(64);
+    let mut outbound = Vec::with_capacity(128);
     loop {
         if stop.load(Ordering::Relaxed) || halted.load(Ordering::Relaxed) {
             call.terminate();
@@ -1381,14 +1381,14 @@ fn run_server_call<S: Read + Write + RecordAlignment>(
             return;
         }
         let now = Instant::now();
-        while outbound.len() < 64 {
+        while outbound.len() < 128 {
             match from_tunnel.try_recv() {
                 Ok(packet) => outbound.push(packet),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
             }
         }
-        let full_batch = outbound.len() == 64;
+        let full_batch = outbound.len() == 128;
         if !outbound.is_empty() && (!wake_enabled || full_batch) {
             if let Err(error) = call.send_ips(outbound.iter().map(|packet| &packet[..])) {
                 eprintln!("sstp session: {error}");
