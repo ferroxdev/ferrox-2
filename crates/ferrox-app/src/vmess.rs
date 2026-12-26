@@ -2125,11 +2125,6 @@ where
     R: Read + Send + 'static + crate::proxy::RelayPoll,
     W: Write + Send + 'static,
 {
-    crate::proxy::echo_trace(&format!(
-        "pump plain local={:?} peer={:?}",
-        plain.local_addr(),
-        plain.peer_addr()
-    ));
     let mut plain_read = plain.try_clone().ok()?;
     let mut plain_write = plain.try_clone().ok()?;
     // Both legs poll the plain socket, so a lane hands the wait back instead of parking on it.
@@ -2226,7 +2221,6 @@ fn forward_step(
 ) -> (Next, bool) {
     match plain_read.read(buf) {
         Ok(0) => {
-            crate::proxy::echo_trace("relay fwd eof");
             // A clean end tells the peer this direction is done; the other direction keeps relaying.
             staging.clear();
             if let Some(prefix) = head.take() {
@@ -2333,11 +2327,6 @@ fn backward_step<R: Read + crate::proxy::RelayPoll>(
             }
         }
         Opened::End => {
-            crate::proxy::echo_trace(if reader.corrupt() {
-                "relay bwd corrupt"
-            } else {
-                "relay bwd end"
-            });
             if reader.corrupt() {
                 // A frame that will not open ends both directions.
                 close();
@@ -2345,12 +2334,7 @@ fn backward_step<R: Read + crate::proxy::RelayPoll>(
                 return Next::Done;
             }
             // A marker or a clean carrier FIN ends this direction only.
-            let shut = out.shutdown(Shutdown::Write);
-            crate::proxy::echo_trace(&format!(
-                "relay bwd shutdown {shut:?} local={:?} peer={:?}",
-                out.local_addr(),
-                out.peer_addr()
-            ));
+            let _ = out.shutdown(Shutdown::Write);
             if flow.ended() {
                 return Next::Done;
             }

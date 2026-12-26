@@ -1160,7 +1160,6 @@ impl Flow {
     }
 
     pub(crate) fn close(&self) {
-        crate::proxy::echo_trace("hysteria close");
         if let Ok(mut conn) = self.session.shared.lock() {
             let _ = conn.stream_send(self.stream, &[], true);
             crate::quic::flush_egress(&mut conn, &self.session.sock);
@@ -1312,9 +1311,6 @@ impl Flow {
                 }
                 match conn.stream_recv(self.stream, &mut buf[..cap]) {
                     Ok((n, fin)) => {
-                        if fin && !self.peer_fin {
-                            crate::proxy::echo_trace("hysteria stream fin");
-                        }
                         self.peer_fin |= fin;
                         crate::quic::flush_egress(&mut conn, &self.session.sock);
                         self.refund_paced(cap - n);

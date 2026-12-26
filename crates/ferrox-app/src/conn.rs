@@ -2135,34 +2135,6 @@ impl Connection {
         }
     }
 
-    /// Raw socket shutdown: on Windows a timed-out blocking read on a duplicate handle can leave a concurrent `shutdown` refused as not connected; the read returns within one quantum, so retrying the call delivers the FIN instead of dropping it.
-    fn shutdown_stream(stream: &TcpStream, how: Shutdown) -> io::Result<()> {
-        #[cfg(windows)]
-        {
-            let mut attempt = 0u32;
-            loop {
-                match stream.shutdown(how) {
-                    Err(error)
-                        if error.kind() == std::io::ErrorKind::NotConnected
-                            && matches!(how, Shutdown::Write)
-                            && attempt < 8 =>
-                    {
-                        crate::proxy::echo_trace(&format!(
-                            "shutdown retry attempt={attempt} how={how:?}"
-                        ));
-                        std::thread::sleep(std::time::Duration::from_millis(1));
-                        attempt += 1;
-                    }
-                    result => return result,
-                }
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            stream.shutdown(how)
-        }
-    }
-
     /// A second handle to the same socket, so a relay reads on one leg and writes on the other. A
     /// masked handle shares its chain rather than starting a fresh one, because the reference's
     /// wrapped conn counts writes once per connection, not once per handle.
@@ -2211,6 +2183,28 @@ impl Connection {
             #[cfg(any(unix, windows))]
             Connection::Unix(stream) => stream.try_clone().map(Connection::Unix),
         }
+    }
+
+    /// On Windows a half-close's `shutdown` is refused while a sibling leg's timed-out blocking read retires; the read ends within the timer quantum, so retry before dropping the FIN.
+    fn shutdown_stream(stream: &TcpStream, how: Shutdown) -> io::Result<()> {
+        #[cfg(windows)]
+        {
+            let refused = |error: &io::Error| {
+                matches!(how, Shutdown::Write) && error.kind() == io::ErrorKind::NotConnected
+            };
+            let mut retries = 0u32;
+            loop {
+                match stream.shutdown(how) {
+                    Err(error) if refused(&error) && retries < 32 => {
+                        std::thread::sleep(Duration::from_millis(1));
+                        retries += 1;
+                    }
+                    result => return result,
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        stream.shutdown(how)
     }
 
     /// Which direction of the full-duplex connection to tear down: the relay's half-close edge.
@@ -5557,65 +5551,6 @@ mod tests {
             .expect_err("transport 3 is neither stream nor datagram");
         writer.join().expect("writer");
         assert!(error.to_string().contains("transport"), "{error}");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn probe_timeout_shutdown_race() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
-        let addr = listener.local_addr().expect("addr");
-        let mut refused = 0usize;
-        let mut recovered = 0usize;
-        let mut unrecovered = 0usize;
-        for round in 0..4000usize {
-            let client = std::thread::spawn(move || std::net::TcpStream::connect(addr));
-            let (server, _) = listener.accept().expect("accepts");
-            let reader = server.try_clone().expect("clones");
-            reader
-                .set_read_timeout(Some(std::time::Duration::from_millis(1)))
-                .expect("timeout");
-            let (tx, rx) = std::sync::mpsc::channel();
-            let reading = std::thread::spawn(move || {
-                let mut byte = [0u8; 1];
-                let _ = tx.send(());
-                let mut reader = reader;
-                let _ = reader.read(&mut byte);
-            });
-            rx.recv().expect("armed");
-            let delay = 100 + (round % 200) * 10;
-            let until = std::time::Instant::now() + std::time::Duration::from_micros(delay as u64);
-            while std::time::Instant::now() < until {
-                std::hint::spin_loop();
-            }
-            if let Err(error) = server.shutdown(Shutdown::Write)
-                && error.kind() == std::io::ErrorKind::NotConnected
-            {
-                refused += 1;
-                let mut ok = false;
-                for attempt in 0..8 {
-                    crate::proxy::echo_trace(&format!(
-                        "probe raw refused round={round} delay={delay} attempt={attempt}"
-                    ));
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                    if server.shutdown(Shutdown::Write).is_ok() {
-                        ok = true;
-                        break;
-                    }
-                }
-                if ok {
-                    recovered += 1;
-                } else {
-                    unrecovered += 1;
-                }
-            }
-            drop(server);
-            let _ = reading.join();
-            let _ = client.join().expect("joins");
-        }
-        crate::proxy::echo_trace(&format!(
-            "probe done refused={refused} recovered={recovered} unrecovered={unrecovered}"
-        ));
-        assert_eq!(unrecovered, 0);
     }
 
     #[cfg(windows)]

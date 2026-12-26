@@ -1464,7 +1464,6 @@ impl Writer {
         if let Some(message) = self.sink.failure() {
             return Err(carrier_error(message));
         }
-        crate::proxy::echo_trace("xdrive writer end");
         self.sink
             .storage
             .put(&object_name(&self.sink.prefix, seq, END_SUFFIX), &[])
@@ -1696,7 +1695,6 @@ impl Rd {
                 let name = &listed[index].name;
                 if !name.ends_with(SEG_SUFFIX) {
                     if offset == 0 && name.ends_with(END_SUFFIX) {
-                        crate::proxy::echo_trace("xdrive reader end");
                         let full = format!("{}/{}", self.prefix, name);
                         self.discard(full);
                         done = true;
