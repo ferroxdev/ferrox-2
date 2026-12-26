@@ -1359,6 +1359,50 @@ fn serve_session(
     drop(packets_tx);
 }
 
+static B_FLUSH: AtomicU64 = AtomicU64::new(0);
+static B_PACKETS: AtomicU64 = AtomicU64::new(0);
+static B_BYTES: AtomicU64 = AtomicU64::new(0);
+static B_FULL: AtomicU64 = AtomicU64::new(0);
+static B_LE4: AtomicU64 = AtomicU64::new(0);
+static B_LE12: AtomicU64 = AtomicU64::new(0);
+static B_LE32: AtomicU64 = AtomicU64::new(0);
+static B_LE63: AtomicU64 = AtomicU64::new(0);
+
+fn diag_batch(batch: &[Buf], full: bool) {
+    let len = batch.len() as u64;
+    if len == 0 {
+        return;
+    }
+    let bytes: usize = batch.iter().map(|packet| packet.as_ref().len()).sum();
+    B_PACKETS.fetch_add(len, Ordering::Relaxed);
+    B_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
+    if full {
+        B_FULL.fetch_add(1, Ordering::Relaxed);
+    }
+    if len <= 4 {
+        B_LE4.fetch_add(1, Ordering::Relaxed);
+    } else if len <= 12 {
+        B_LE12.fetch_add(1, Ordering::Relaxed);
+    } else if len <= 32 {
+        B_LE32.fetch_add(1, Ordering::Relaxed);
+    } else if len < 64 {
+        B_LE63.fetch_add(1, Ordering::Relaxed);
+    }
+    let flushes = B_FLUSH.fetch_add(1, Ordering::Relaxed) + 1;
+    if flushes.is_power_of_two() {
+        eprintln!(
+            "diag batch flushes={flushes} packets={} bytes={} full={} le4={} le12={} le32={} le63={}",
+            B_PACKETS.load(Ordering::Relaxed),
+            B_BYTES.load(Ordering::Relaxed),
+            B_FULL.load(Ordering::Relaxed),
+            B_LE4.load(Ordering::Relaxed),
+            B_LE12.load(Ordering::Relaxed),
+            B_LE32.load(Ordering::Relaxed),
+            B_LE63.load(Ordering::Relaxed),
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_server_call<S: Read + Write + RecordAlignment>(
     call: &mut Call<S>,
@@ -1394,6 +1438,7 @@ fn run_server_call<S: Read + Write + RecordAlignment>(
                 eprintln!("sstp session: {error}");
                 return;
             }
+            diag_batch(&outbound, full_batch);
             outbound.clear();
             active_until = now + ACTIVE_HOLD;
         }
@@ -1455,6 +1500,7 @@ fn run_server_call<S: Read + Write + RecordAlignment>(
                         eprintln!("sstp session: {error}");
                         return;
                     }
+                    diag_batch(&outbound, false);
                     outbound.clear();
                     active_until = Instant::now() + ACTIVE_HOLD;
                 }
