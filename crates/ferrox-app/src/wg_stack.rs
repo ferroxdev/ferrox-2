@@ -5084,7 +5084,7 @@ mod tests {
             let mut ports = HashSet::new();
             for shard in 0..shards {
                 let (first, last) = client_port_range(shard, shards);
-                assert!(first >= 49_152 && last <= u16::MAX && first <= last);
+                assert!(first >= 49_152 && first <= last);
                 for port in first..=last {
                     assert_eq!(client_port_shard(port, shards), Some(shard));
                     assert!(ports.insert(port), "a port belonged to two shards");
