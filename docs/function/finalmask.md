@@ -93,7 +93,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `finalmask` (obfuscation, implemented): README row 78: fragment, filter, sudoku, header-custom and xmc under a TLS session, both roles; fragment re-frames a ClientHello or cuts anywhere, filter refuses a blocked source, sudoku runs the bidirectional grid codec, header-custom runs its configured sequence, and xmc runs a Minecraft login and CFB8 session.
+Ledger row `finalmask` (obfuscation, implemented): docs/matrix.md row 78: fragment, filter, sudoku, header-custom and xmc under a TLS session, both roles; fragment re-frames a ClientHello or cuts anywhere, filter refuses a blocked source, sudoku runs the bidirectional grid codec, header-custom runs its configured sequence, and xmc runs a Minecraft login and CFB8 session.
 
 ## Security, stability and explainability improvements
 
@@ -109,7 +109,7 @@ Crypto in play here: RSA. The handshake is TLS 1.3: X25519 key exchange and any 
 
 ## Are we faster than pinned projects?
 
-Zero-copy/zero-allocation on the hot path: `xmc-payload-copies-in-the-parse` = 0. CI-priced ratios on record: 4.74, 3.0, 2.2, 1.9 (see Time).
+Zero-copy/zero-allocation on the hot path: `xmc-payload-copies-in-the-parse` = 0. No duration is claimed here (see Time).
 
 ## What each reference gave
 
@@ -129,7 +129,7 @@ Zero-copy/zero-allocation on the hot path: `xmc-payload-copies-in-the-parse` = 0
 
 
 
-The XMC password compare folded one byte at a time; it now folds a 64-bit word, taking the warm 40-byte compare from **5528** to **3614** retired instructions (`ops.yml`, `ct_fast`).
+The XMC password compare folds a 64-bit word instead of one byte at a time; `ct_fast` checks the warm 40-byte compare, and `ops.yml` gates the per-method instruction count.
 
 - **The per-`Write` scratch buffer and the two copies per piece it costs.** The reference's `fragment/conn.go:Write` allocates `buff := make([]byte, 2048)` on every call, re-grows it when a piece is wider, and copies each piece into it twice (`copy(buff[:3], p)` for the unchanged head, `copy(buff[5:], data[from:to])` for the body) before writing. The delayed lane here gathers the five-byte header and the caller's own body slice into one `write_vectored` (`ferrox-core::finalmask::write_record`), so the body never lands in a buffer of its own: `a_delayed_piece_hands_the_body_over_where_it_lies` pins each piece's base inside the caller's hello (`pieces-restaged-per-hello` 0). The header is still this stage's own five bytes, because a re-headed record cannot be the caller's bytes.
 - **The sudoku decoder's packed-key search and its per-byte group decode.** The old table built a `HashMap` of packed keys and sorted it into a vector, so each hint tuple paid a binary search and each packed wire byte paid an `Option` decode before its six bits joined the bit buffer. This tree ranks the sorted tuple in constant time (`RANK_TERMS`), looks it up through a presence bitmap and a rank-select value array, and reads each packed byte's group from a 256-entry layout table. A clean four-hint group is now one table lookup per hint plus one rank, and its four values are ordered by a fixed five-comparison network instead of a slice sort. The compact arrays are far smaller than the 766,480-byte dense table the rank space would need. What got worse, named: the table build now fills the rank-select arrays, and a 4 KiB probe that constructs a fresh reader for each decode pays more than the old binary search; the 64 KiB stream, where the table is built once per reader, is the case that wins.
@@ -142,7 +142,7 @@ The XMC password compare folded one byte at a time; it now folds a 64-bit word, 
 
 ## Time
 
-**No row measures this lane.** `header-custom-handshake-time` is `UNBLESSED` by `not measured`. `fragment-time` is `UNBLESSED` for the same reason, with no `bench.yml` cell that cuts a hello: its configured delays are sleeps, so a duration would price the config's schedule. `bench.yml` and `parity.yml` both ran for this slice and were read: every row in them is a cipher or record-layer throughput lane, and neither has a masked-connection case, so there is no duration to quote for the mask here. `xmc-time` is `UNBLESSED` for the same reason: the startup padding's sleeps are the config's schedule, so timing the handshake would price the schedule and the tunnel, not the code. A `header-custom` handshake has no duration either: its `delay` and `rand` items are the config's schedule and entropy, so a measurement would price the config, not the code. What the slice is gated on instead is byte-identity — the record reassembly in `a_configured_fragment_chain_cuts_the_hello_on_the_wire` and the two pinned conformance rows. A masked hello's `delays` are sleeps the config asked for, so any timing on that lane measures the schedule, not the code, which is the other reason none is claimed here.
+**No row measures this lane.** `header-custom-handshake-time` is `UNBLESSED` by `not measured`. `fragment-time` is `UNBLESSED` for the same reason, with no `bench.yml` cell that cuts a hello: its configured delays are sleeps, so a duration would price the config's schedule. `bench.yml` and `parity.yml` carry no masked-connection case — their rows are cipher or record-layer throughput lanes — and [`docs/benchmarks/matrix.md`](../benchmarks/matrix.md) has no masked-lane cell, so there is no duration to quote here. `xmc-time` is `UNBLESSED` for the same reason: the startup padding's sleeps are the config's schedule, so timing the handshake would price the schedule and the tunnel, not the code. A `header-custom` handshake has no duration either: its `delay` and `rand` items are the config's schedule and entropy, so a measurement would price the config, not the code. What the lane is gated on instead is byte-identity — the record reassembly in `a_configured_fragment_chain_cuts_the_hello_on_the_wire` and the two pinned conformance rows. A masked hello's `delays` are sleeps the config asked for, so any timing on that lane measures the schedule, not the code, which is the other reason none is claimed here.
 
 <!-- scope:begin -->
 - paths: crates/ferrox-core/src/finalmask.rs, crates/ferrox-core/src/finalmask/, crates/ferrox-core/src/finalmask/sudoku.rs, crates/ferrox-core/src/finalmask/go_rand.rs, scripts/sudoku-oracle/

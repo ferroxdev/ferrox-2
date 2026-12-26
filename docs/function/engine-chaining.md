@@ -55,14 +55,9 @@ Not yet priced against a pinned comparator in CI; the counts above are the gate,
 
 
 
-`next_hop_tag` reads `dialerProxy` and `detour`. They are the same edge, so a config that names both
-with different tags is refused; either name is accepted alone. `parse_outbound_sockopt` turns a
-top-level `detour` into the same socket options `dialerProxy` already used, so the TCP dial seam and
-every UDP carrier see it without a second path. `dialer_proxy` protobuf field 9 still decodes into
-the same key.
+`next_hop_tag` reads `dialerProxy` and `detour`. They are the same edge, so a config that names both with different tags is refused; either name is accepted alone. `parse_outbound_sockopt` turns a top-level `detour` into the same socket options `dialerProxy` already used, so the TCP dial seam and every UDP carrier see it without a second path. `dialer_proxy` protobuf field 9 still decodes into the same key.
 
-A missing hop, a self-reference, and a walk that returns to an earlier tag are startup refusals.
-The refusal runs before any lane is built, so the process stops rather than a flow recursing.
+A missing hop, a self-reference, and a walk that returns to an earlier tag are startup refusals. The refusal runs before any lane is built, so the process stops rather than a flow recursing.
 
 
 ## The ordered chain
@@ -80,44 +75,26 @@ An LxBox chain names `outbounds` in client-to-exit order:
 
 
 
-The TCP arm is the existing local-front recursion: the exit's `dial` sees its hop tag, calls
-`dial_through_proxy`, and the spawned lane enters that hop's own source, socket options, target
-strategy and `OutboundTag` before serving the next CONNECT. Repeating the synthetic tags walks the
-list in order.
+The TCP arm is the existing local-front recursion: the exit's `dial` sees its hop tag, calls `dial_through_proxy`, and the spawned lane enters that hop's own source, socket options, target strategy and `OutboundTag` before serving the next CONNECT. Repeating the synthetic tags walks the list in order.
 
-The datagram arm is the same recursion over `dial_udp_through_proxy`: the terminal freedom or carrier
-lifts each destination into the named hop's UDP lane, and the hop's own options name the next hop.
-A hop without a datagram lane refuses the datagram instead of falling back to the machine's route.
+The datagram arm is the same recursion over `dial_udp_through_proxy`: the terminal freedom or carrier lifts each destination into the named hop's UDP lane, and the hop's own options name the next hop. A hop without a datagram lane refuses the datagram instead of falling back to the machine's route.
 
 
 ## What was removed
 
 
 
-- **Against Xray-core: an unbounded recursive `dialerProxy` walk.** Xray resolves the hop by
-  recursively dialing the named outbound with no visited set, so a cycle is a runtime recursion.
-  Here the same edge is flattened and cycle-checked once, before any lane exists.
-- **Against sing-box: a single-resolution `detour`.** Sing-box reads one `DetourDialer` and resolves
-  it once, which cannot spell an ordered list and leaves the second hop uninspected. The `detour`
-  key now normalises into the same edge as `dialerProxy`, and the ordered list is the route.
-- **Against Zray-Core/LxBox: a per-flow chain walk and out-of-place nesting.** The ordered list is
-  flattened and built once at startup, each earlier hop gets a private registry tag, and a nested
-  chain outside the first position, a missing, self, duplicate or cyclic hop is refused before the
-  route table is built.
-- **Against this tree's previous behaviour: a `detour` that started the process and was ignored.**
-  It now reaches the existing TCP and UDP seams through the same socket options.
+- **Against Xray-core: an unbounded recursive `dialerProxy` walk.** Xray resolves the hop by recursively dialing the named outbound with no visited set, so a cycle is a runtime recursion. Here the same edge is flattened and cycle-checked once, before any lane exists.
+- **Against sing-box: a single-resolution `detour`.** Sing-box reads one `DetourDialer` and resolves it once, which cannot spell an ordered list and leaves the second hop uninspected. The `detour` key normalises into the same edge as `dialerProxy`, and the ordered list is the route.
+- **Against Zray-Core/LxBox: a per-flow chain walk and out-of-place nesting.** The ordered list is flattened and built once at startup, each earlier hop gets a private registry tag, and a nested chain outside the first position, a missing, self, duplicate or cyclic hop is refused before the route table is built.
+- **Against this tree's previous behaviour: a `detour` that started the process and was ignored.** It reaches the existing TCP and UDP seams through the same socket options.
 
-What is **not** removed: each hop still pays the local-front loopback pipe on TCP and the shim's
-threads and SOCKS5 framing on UDP; the chain is not a pooled carrier; and a chain whose intermediate
-hop has no UDP lane refuses datagrams rather than synthesising one.
+What is **not** removed: each hop still pays the local-front loopback pipe on TCP and the shim's threads and SOCKS5 framing on UDP; the chain is not a pooled carrier; and a chain whose intermediate hop has no UDP lane refuses datagrams rather than synthesising one.
 
 
 ## Time
 
-Nothing here is timed by a local run. `bench.yml` and `parity.yml` have no detour-chain cell, so
-this page carries no duration and quotes none. The ordered TCP and UDP walks are gated by local
-tests; the instruction, syscall and copy counts are `UNBLESSED` until an `ops.yml` artefact measures
-this method, and `scripts/count-ops.sh` is CI-only on macOS/aarch64.
+Nothing here is timed by a local run. `bench.yml` and `parity.yml` have no detour-chain cell, so this page carries no duration and quotes none; the matrix's pinned comparisons live in [`docs/benchmarks/matrix.md`](../benchmarks/matrix.md). The ordered TCP and UDP walks are gated by local tests; the instruction, syscall and copy counts are `UNBLESSED` until an `ops.yml` artefact measures this method, and `scripts/count-ops.sh` is CI-only on macOS/aarch64.
 
 <!-- scope:begin -->
 - paths: -

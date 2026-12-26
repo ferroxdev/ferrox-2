@@ -67,7 +67,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `engine-router` (engine, partial): field rules with AND selectors and first match, tags, blackhole, per-inbound tags and `default-outbound` fallback lanes, strategies, server-inbound direct proof, per-destination UDP lanes, and balancers with prefix selectors and random/roundRobin/leastPing/leastLoad/fallbackTag, from JSON or protobuf; scripts/rule sets row 142; urltest/selector row 143.
+Ledger row `engine-router` (engine, implemented): field rules with AND selectors and first match, tags, blackhole, per-inbound tags and `default-outbound` fallback lanes, strategies, server-inbound direct proof, per-destination UDP lanes, and balancers with prefix selectors and random/roundRobin/leastPing/leastLoad/fallbackTag, from JSON or protobuf; inline, local, binary `.srs` and remote rule sets; Lua scripts run first with `xray.router`, `xray.dns` and `xray.geodata`; `webhook` action and geodata refresh carried; urltest/selector row 143.
 
 ## Security, stability and explainability improvements
 
@@ -81,7 +81,7 @@ No public-key handshake of its own; it inherits the carrier/TLS layer's assumpti
 
 ## Are we faster than pinned projects?
 
-Zero-copy/zero-allocation on the hot path: `flow-decision-allocations` = 0, `geosite-shared-entry-copies` = 0, `geosite-unwanted-code-allocations` = 0, `geoip-unwanted-code-allocations` = 0. CI-priced ratios on record: 3.30 (see Time).
+Zero-copy/zero-allocation on the hot path: `flow-decision-allocations` = 0, `geosite-shared-entry-copies` = 0, `geosite-unwanted-code-allocations` = 0, `geoip-unwanted-code-allocations` = 0.
 
 ## What a flow carries
 

@@ -123,7 +123,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `warp` (protocol, implemented): protocol: warp outbound and warp-register with per-kind identities; read-back refresh, re-provisioning, --api-address; WireGuard and MASQUE halves on rows 60/58; mode: auto races a DNS probe; gool/gool-classic/mim compose rows 113/108/109; edge discovery row 166 open.
+Ledger row `warp` (protocol, partial): protocol: warp outbound and warp-register with per-kind identities; read-back refresh, re-provisioning, --api-address; WireGuard and MASQUE halves on rows 60/58; mode: auto races a DNS probe; gool/gool-classic/mim compose rows 113/108/109; edge discovery row 166 carried; Aether's h2 inner form is not carried; no tunnel or handshake check runs before a saved identity is written.
 
 ## Security, stability and explainability improvements
 

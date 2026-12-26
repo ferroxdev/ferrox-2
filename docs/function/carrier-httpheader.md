@@ -56,21 +56,21 @@ Zero-copy/zero-allocation on the hot path: `head-tail-allocations` = 0, `chunked
 
 
 
-The camouflage request now carries the configured `header.request.headers` after its `Host` line. `tcp_http_request` resolves the request block from `rawSettings` first and `tcpSettings` second, and only when `header.type` is `http`, so a raw carrier's request is read the way the reference builds it. The configured lines reach the gathered write unchanged, and `httpheader::tests::a_configured_header_reaches_the_camouflage_request` reads a configured `X-Custom` off the wire. This carrier does not add the browser default set: the reference's tcp-http writer emits the request's own header list, and that is what this builder does.
+The camouflage request carries the configured `header.request.headers` after its `Host` line. `tcp_http_request` resolves the request block from `rawSettings` first and `tcpSettings` second, and only when `header.type` is `http`, so a raw carrier's request is read the way the reference builds it. The configured lines reach the gathered write unchanged, and `httpheader::tests::a_configured_header_reaches_the_camouflage_request` reads a configured `X-Custom` off the wire. This carrier does not add the browser default set: the reference's tcp-http writer emits the request's own header list, and that is what this builder does.
 
 
 ## What we removed
 
 
 
-The dial's own request. It was formatted into a `String` — one allocation per handshake, and every octet of it copied there before the socket read it again — and it is now five runs handed to the carrier's coalescing write, so the path and host octets reach the socket where they lie. `request-staging-copies-per-dial` and `request-buffer-allocations-per-dial` are both `0`, witnessed by `the_request_reaches_the_write_as_the_runs_it_is_made_of`, which asserts the segment pointers *are* the caller's `path` and `host` — what a staged buffer cannot imitate — and that the bytes it concatenates are the ones the removed formatter wrote. One write call per dial either way, which the same gate counts as `write-calls-per-dial 1`: a `writev` of five segments on a socket, one coalesced record on a TLS session. The serve side had nothing to lose: its `200` is one static octet string already, and it stays one `write`.
+The dial's own request. It was formatted into a `String` — one allocation per handshake, and every octet of it copied there before the socket read it again — and it is five runs handed to the carrier's coalescing write, so the path and host octets reach the socket where they lie. `request-staging-copies-per-dial` and `request-buffer-allocations-per-dial` are both `0`, witnessed by `the_request_reaches_the_write_as_the_runs_it_is_made_of`, which asserts the segment pointers *are* the caller's `path` and `host` — what a staged buffer cannot imitate — and that the bytes it concatenates are the ones the removed formatter wrote. One write call per dial either way, which the same gate counts as `write-calls-per-dial 1`: a `writev` of five segments on a socket, one coalesced record on a TLS session. The serve side had nothing to lose: its `200` is one static octet string already, and it stays one `write`.
 
 The Rust reference still stages it: `render_request` renders into `String::with_capacity(256)` and returns `into_bytes()` (`xray-transport/src/headers/http.rs:201-225`), so a dial there pays a 256-byte heap buffer and a copy of every octet into it; this carrier pays neither.
 
 
 ## Time
 
-**Not measured yet.** The HTTP camouflage scenarios run in `benchmark-matrix.yml` and `parity.yml`; no CI artefact has been read.
+**Not measured yet.** The HTTP camouflage scenarios run in `benchmark-matrix.yml` and `parity.yml`; no CI artefact has been read. Comparisons live in the [benchmark matrix](../benchmarks/matrix.md).
 
 <!-- scope:begin -->
 - paths: crates/ferrox-app/src/httpheader.rs

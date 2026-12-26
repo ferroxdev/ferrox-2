@@ -48,11 +48,11 @@ Ferrox is a superset: any well-formed config xray-core accepts must run here, in
 
 The bar is the best implementation, not a working one. References are the pins in `upstream/pins.toml`: learn how each does the thing, find where it copies, branches, refills, or allocates needlessly, and write the smaller, faster, leaner thing that is bit-identical. Rewrite, do not copy — no upstream line or test enters this tree.
 
-Trust neither this tree nor a reference to have found the floor: hunt the wins, try ideas no template names, keep only what a count proves, and revert a measured regression with its arithmetic on the page. One fewer proven operation is a win worth landing. Faster, safer, leaner, or it does not land; counts prove, durations suggest.
+Trust neither this tree nor a reference to have found the floor: hunt the wins, try ideas no template names, keep only what a count proves, and revert a measured regression with its arithmetic on the page. One fewer proven operation is a win worth shipping. Faster, safer, leaner, or it does not land; counts prove, durations suggest.
 
 A claim is either checked by something that runs or it is not made — name its checker, or say in the same sentence that no such check exists. A count nobody has measured stays `UNBLESSED`, never quoted as a figure, and a number enters `scripts/expected-ops.txt` only after reading the diff that moved it. A copy or allocation is proved by pointer identity, not by reading the code: the returned slice's base lies inside the caller's buffer, that buffer's pointer does not move, its capacity does not grow. A byte-level test cannot see a copy — the bytes are identical either way.
 
-Before landing a rewrite, ask what the worst input does: the length that is not a multiple of the vector width, the window already full, the cursor this change moves. The arithmetic finds the regression a green suite hides.
+Before shipping a rewrite, ask what the worst input does: the length that is not a multiple of the vector width, the window already full, the cursor this change moves. The arithmetic finds the regression a green suite hides.
 
 Local before every push: `./scripts/check.sh` runs fmt, clippy, doc, the policy checks, exact operation counts, and the workspace tests. Never local: anything connection-dependent — benchmarks, parity, upstream suites, Miri — because every contributor sits behind a VPN and a proxy, so a local dial measures a tunnel, not the reference. Where the counting userspace cannot be provisioned the count stays `UNBLESSED`, never a silently skipped gate, and no slice waits on `ops.yml` for it.
 
@@ -81,10 +81,10 @@ Implement {method} — matrix row {index} of table {section}, currently "{state}
 **Add-on — row-143-official-comparators:** Row 27's OpenVPN lane must compare ferrox against the official OpenVPN C server and the official OpenVPN 3 client in `openvpn-tcp-*`; an official-only cell is a comparator, never a replacement for ferrox.
 **Add-on — refused-by-name:** A config naming an unimplemented surface refuses with a reason for now; that refusal is a temporary gate, and this slice removes it. Never treat a refusal as scope or as the end state.
 **Add-on — connect-ip-terminate:** When the row is MASQUE CONNECT-IP (matrix row 25) the client and the two-way codec are already shipped — the Foxy `h3` lane dials over HTTP/2 and quiche HTTP/3, and `crates/ferrox-core/src/foxy/connectip.rs` writes and reads every capsule (`address_assign_encode`, `route_advert_encode`), proven inverse to their readers byte-for-byte. The two open roles are each their own slice: (a) a proxy that *terminates* a tunnel — read `upstream/xray-core/transport/internet/masque/connectip/` and `upstream/mqvpn` — whose open work is the address pool and IP/ICMP forwarding to a privileged `tun`, which no share-link row reaches; (b) a standalone `Carrier::Masque` VLESS outbound off the account. Land the client row, then route each of those as a separate `next`; never fold a privileged device write into a codec slice.
-**Add-on — pattng-tls-shaping:** For PattNG `unsafe-*`/`cipherSuites`, read `upstream/pattng/V2rayNG/app/src/main/java/com/v2ray/ang/core/TlsSettingsCheck.kt`: unsafe is the stock stdlib hello honoring the list, not uTLS. Rows 76/77/75 landed the parse and flags; the open rung is alpn-as-written on every TLS outbound. Gate `cipher_suites` per field, not the whole hello.
+**Add-on — pattng-tls-shaping:** For PattNG `unsafe-*`/`cipherSuites`, read `upstream/pattng/V2rayNG/app/src/main/java/com/v2ray/ang/core/TlsSettingsCheck.kt`: unsafe is the stock stdlib hello honoring the list, not uTLS. Rows 76/77/75 carry the parse and flags; the open rung is alpn-as-written on every TLS outbound. Gate `cipher_suites` per field, not the whole hello.
 **Add-on — pattng-tls12-advertise:** Row 76's TLS 1.2 half is on two lanes: rustls (TLS 1.3 trio + six ring AEAD ids) and BoringSSL for CBC/static-RSA/`000a` when the list names a suite ring lacks. Ceilings: mixed 1.3+1.2 lists match only the 1.2 ids, ECH keeps rustls, the legacy lane has no session cache, and RC4/3DES/`003c` reach neither.
-**Add-on — tun-native-device:** Row 98's consume path landed: `tun.rs` reads whole packets off `FERROX_TUN_FD`, stream demux dials through `serve_connect`, datagram demux rides one SOCKS UDP association, and `scripts/tun-oracle` diffs dial sets. Open slices: ICMPv6 echo, neighbour/multicast discovery, ICMP errors for relayed flows, over-MTU/empty datagrams, and the privileged open (compile-checked only, no `CAP_NET_ADMIN` runner).
-**Add-on — finalmask-refused-types:** Row 78 ships `fragment` and refuses `header-custom`, `sudoku` and `xmc`; each is its own slice with a scripted byte differential against the pinned Go writer (no pinned interop row covers them). Order: `sudoku`, `header-custom` (do not fork `carrier-httpheader`), `xmc`. UDP mask families are a second row.
+**Add-on — tun-native-device:** Row 98's consume path is carried: `tun.rs` reads whole packets off `FERROX_TUN_FD`, stream demux dials through `serve_connect`, datagram demux rides one SOCKS UDP association, and `scripts/tun-oracle` diffs dial sets. Open slices: ICMPv6 echo, neighbour/multicast discovery, ICMP errors for relayed flows, over-MTU/empty datagrams, and the privileged open (compile-checked only, no `CAP_NET_ADMIN` runner).
+**Add-on — finalmask-refused-types:** Row 78 ships `fragment`, `filter`, the bidirectional `sudoku` codec, `header-custom` and `xmc` on TCP, with `sudoku` fixtures in `scripts/sudoku-oracle/`; unknown types refuse by name at startup, never dialling unmasked. `salamander` rides hysteria, `mkcp-legacy` and `xdns` ride KCP, `noise` ships both roles on KCP and masque, `xicmp` ships both roles on KCP, client-only `udphop` rides KCP and masque, and `realm` rides hysteria's rendezvous; the UDP `sudoku` spelling and MASQUE's `finalmask` seams remain open.
 **Add-on — hysteria-obfs-masquerade:** Rows 12/14 reach the UDP lane, salamander/gecko, port-hop and masquerade. Ceilings: port-hop + gecko is refused at `connect`; `brutal`/`up_mbps`/`down_mbps`/`bbr_profile` are accepted-and-ignored (no wire byte, no brutal sender in quiche); sing-box-only `realm`/STUN discovery is its own slice.
 
 ## P2 · Make a shipped method faster and leaner
@@ -362,7 +362,7 @@ Prove the win or discard it: the exact count from `scripts/count-ops.sh` where t
 **Add-on — floor-proof:** If the hunt finds nothing above noise, prove the floor: record the ideas tried, each one's count, and what a reader should try next — an argued floor beats a quiet stop.
 **Add-on — many-rounds:** Land one proven win per commit and keep hunting; a single diff that "optimized the method" is the end of one round, not the end of the slice.
 
-**Add-on — httpupgrade-handshake-floor:** Row 53's landed rounds removed the payload round trip, a write syscall and TLS record per dial, request-buffer slack/growth, 22 bytes off the status compare, the Shadowsocks dial's extra round trip, and the `peek` re-read (`read_http_head_kept` keeps the tail; `UpReader` walks it by cursor). Remaining: the xHTTP accept loop still owns a tail buffer; `peek_head_rounds` stays for the `http` CONNECT front and Shadowsocks. The five-piece gather was refused because rustls `coalesce` heap-allocates past four `IoSlice`s.
+**Add-on — httpupgrade-handshake-floor:** Row 53 removed the payload round trip, a write syscall and TLS record per dial, request-buffer slack/growth, 22 bytes off the status compare, the Shadowsocks dial's extra round trip, and the `peek` re-read (`read_http_head_kept` keeps the tail; `UpReader` walks it by cursor). Remaining: the xHTTP accept loop still owns a tail buffer; `peek_head_rounds` stays for the `http` CONNECT front and Shadowsocks. The five-piece gather was refused because rustls `coalesce` heap-allocates past four `IoSlice`s.
 
 ## P18 · Hunt and fix the concurrency, timing and flakiness bugs
 
@@ -435,7 +435,7 @@ Report the per-wait cost the census adds where it is reachable, or state that th
 
 **Add-on — sys-attribution:** `ferrox-bench`'s kernel tally cannot price a Rust relay's sys time: `/proc/<pid>/io` counts the `read`/`write` paths, and std's socket legs — `send`/`recv` — never appear there, which the `ps` witnesses show against a child that writes a file. Attribute the residual per thread instead: sample `/proc/<pid>/task/*/stat` for who holds the `stime`, then name the asks from the census' waits, and report a `0` per-GiB row as the instrument's gap rather than as a crossing that cost nothing.
 
-**Add-on — rest-of-the-table:** Eight of the ten named budgets still have no census entry — `dial`, `handshake`, `headArrival`, `relayQuantum`, `udpIdle`, `payloadGrace`, `goawayGrace`, `carrierProbe` — nor do the constants that pace a loop. Most arm sites hold the deadline and then do the blocking call in the same scope, so a row there costs one registration around that call rather than one inside the funnel; a leg through the shared relay half first needs its descriptor named, because a `dyn Read` reaches the wait with no fd to report.
+**Add-on — rest-of-the-table:** Nine of the eleven named budgets still have no census entry — `dial`, `handshake`, `headArrival`, `relayQuantum`, `udpIdle`, `payloadGrace`, `goawayGrace`, `sinkGrace`, `carrierProbe` — nor do the constants that pace a loop. Most arm sites hold the deadline and then do the blocking call in the same scope, so a row there costs one registration around that call rather than one inside the funnel; a leg through the shared relay half first needs its descriptor named, because a `dyn Read` reaches the wait with no fd to report.
 
 ## P21 · Scale the parameter surface without growing the app file
 
@@ -455,7 +455,7 @@ Prove the surface, not the struct: a config-named test per knob that asserts the
 
 ## P22 · Fix and land a P0/P1 regression issue
 
-**When to use:** A P0 or P1 regression issue is open and must be fixed end to end — reproduced, fixed, proven, landed on `main` and closed — before any feature slice continues.
+**When to use:** A P0 or P1 regression issue is open and must be fixed end to end — reproduced, fixed, proven and closed — before any feature slice continues.
 **Status:** todo
 **Leverage:** 5
 **Effort:** medium
@@ -464,7 +464,7 @@ Prove the surface, not the struct: a config-named test per knob that asserts the
 **Random weight:** 0
 
 ```text
-Phase 1 — Fix and land issue #{issue}, a {priority=P0 or P1} regression. Read the issue and reproduce the failure before editing; work only in a worktree made by `./scripts/new-worktree.sh bugfix-{issue}`. The fix is complete when the defect cannot recur: add a test that is red on the unfixed tree and green after the fix, run it with the gate in `./scripts/check.sh`, then rebase onto `main`, land the fix there, and close the issue with the integration that proves it. Do not leave a smaller defect behind to finish the issue.
+Phase 1 — Fix and land issue #{issue}, a {priority=P0 or P1} regression. Read the issue and reproduce the failure before editing; work only in a worktree made by `./scripts/new-worktree.sh bugfix-{issue}`. The fix is complete when the defect cannot recur: add a test that is red on the unfixed tree and green after the fix, run it with the gate in `./scripts/check.sh`, then integrate the fix and close the issue with the integration that proves it. Do not leave a smaller defect behind to finish the issue.
 
 Phase 2 — Study upstream. Read the relevant pinned implementations in {references} and find how each handles this path. Name which one is best, and why, with the evidence that decides it.
 

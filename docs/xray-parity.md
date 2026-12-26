@@ -1,6 +1,6 @@
 # Ferrox vs Xray-core feature map
 
-Pinned reference: `upstream/xray-core` @ `c456141` (`upstream/pins.toml`). This tree: `crates/ferrox-core`, `crates/ferrox-app`, `docs/function/`.
+Pinned reference: `upstream/xray-core` (`upstream/pins.toml`). This tree: `crates/ferrox-core`, `crates/ferrox-app`, `docs/function/`.
 
 What runs against what: `xray-rust` interop (24 tests, seam `XRAY_VLESS_FULL_BINARY`), `zray-core` `xray_oracle` (9 tests, seam `ZRAY_XRAY_BINARY`), and `xray-core`'s `testing/scenarios` built at run time and spawned with `-config=stdin: -format=pb` via `go -overlay` (`scripts/xray-scenarios.sh`), which `ferrox-app` reads in `crates/ferrox-app/src/xray_pb.rs`. At this pin the gate names all 74, across every family; `conformance.yml` gates all 74, including `TestMetrics` and both reverse tests. All 74 run into the scenario map. `xray-core`'s own unit tests are in-process with no seam and stay in `xray-baseline.yml`.
 
@@ -9,7 +9,7 @@ What runs against what: `xray-rust` interop (24 tests, seam `XRAY_VLESS_FULL_BIN
 | area | ferrox | xray-core |
 | --- | --- | --- |
 | Foxy / FoxyVPN lane | `ferrox-core/src/foxy/` — FxA login + 2FA, Hawk-signed exchange, bot challenge, Guardian token, Remote Settings catalog, country pin, SPKI pins, split tunnel, upstream proxy chain, auto = QUIC → H2 → H1 | none (it is a separate product) |
-| TUN as a tun2socks engine | roadmap goal 3; hev-socks5-tunnel is the default comparator | `proxy/tun` exists, on xray's own lightweight `netstack.go` (gVisor left the source at #7156), and it exposes no tun2socks-style policy split |
+| TUN as a tun2socks engine | roadmap goal 3; hev-socks5-tunnel is the default comparator | `proxy/tun` exists, on xray's own lightweight `netstack.go` rather than gVisor, and it exposes no tun2socks-style policy split |
 | Record layer, four widths, one source | `record.rs` + `Lanes` trait: portable/NEON/SSE2/AVX2 execute the same source | per-arch crypto with divergent implementations |
 | Count-gated claims | exact ops/syscall/copy counts per method, `scripts/method-counts.txt` ⇔ pages | no equivalent gate |
 | KCP bit-exact oracle | `kcp::oracle` vs pinned Go KCP | KCP implementation, no cross-implementation oracle in-tree |
@@ -73,4 +73,4 @@ What runs against what: `xray-rust` interop (24 tests, seam `XRAY_VLESS_FULL_BIN
 
 ## What to build next
 
-Every planned or absent row above is a `README.md` matrix row the `crates/ferrox-prompt/prompts.md` templates draw their target from. `cargo run -p ferrox-prompt -- next` hands over the next outstanding row, ordered by leverage and nearness-to-done.
+Every planned or absent row above is a `docs/matrix.md` row the `crates/ferrox-prompt/prompts.md` templates draw their target from. `cargo run -p ferrox-prompt -- next` hands over the next outstanding row, ordered by leverage and nearness-to-done.

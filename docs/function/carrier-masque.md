@@ -52,7 +52,7 @@ graph TD
     AB -- no --> AC["drop"]
 ```
 
-The row 91 noise hook is the HTTP/3 client's: `masqueSettings.noize` is read into `ClientSpec`, and `attempt` sends that profile's junk and `i1`/`i2` before `quiche::connect`, so the QUIC ClientHello follows them.
+The noise hook is the HTTP/3 client's: `masqueSettings.noize` is read into `ClientSpec`, and `attempt` sends that profile's junk and `i1`/`i2` before `quiche::connect`, so the QUIC ClientHello follows them.
 
 ## Counts
 
@@ -134,7 +134,7 @@ The handshake is TLS 1.3: X25519 key exchange and any RSA/ECDSA certificates fal
 
 ## Are we faster than pinned projects?
 
-Zero-copy/zero-allocation on the hot path: `h3-datagram-send-allocations` = 0, `h3-forward-buffer-reallocations` = 0, `h3-deliver-buffer-reallocations` = 0, `h2-frame-body-allocations` = 0. CI-priced ratios on record: 0.15, 0.02, 0.13 (see Time).
+Zero-copy/zero-allocation on the hot path: `h3-datagram-send-allocations` = 0, `h3-forward-buffer-reallocations` = 0, `h3-deliver-buffer-reallocations` = 0, `h2-frame-body-allocations` = 0. Benchmark comparisons live in the [benchmark matrix](../benchmarks/matrix.md).
 
 ## What we removed
 
@@ -149,7 +149,7 @@ Zero-copy/zero-allocation on the hot path: `h3-datagram-send-allocations` = 0, `
 
 No duration is quoted here. The matrix's `masque-down-8` h3 cell, the `masque-h2` cell, the ferrox-only `masque-h1`/`masque-h2c` cells, and the `TestMasque*` conformance runs are CI-only; a local number would measure this machine's tunnel, so the page carries `UNBLESSED` for the retired-instruction count until the `ops.yml` artefact is read.
 
-The server leg's 0.15x ack clock points at the inner congestion window: the peer coalesces acknowledgements, and a window that grows by one segment per acknowledgement turns slow start into a linear ramp. Removing that window collapsed the server leg on its first `masque-down-8` run; bounding it at 64 KiB lifted the ferrox client to 176.67 MiB/s but left the xray-core client at 0.02x (a CI run), so the accepted socket keeps Cubic. The rerun after the worker-wakeup fix measured 9.56 against 70.94 MiB/s (0.13x, a CI run), still below the 0.15x floor. What the counts above witness is shape, not speed: one TCP echo per family, one UDP datagram, the 401 and 407 challenges, the pool's containment rule, five assignment outcomes, the Packet Too Big at both families, the echo answers and refusals, one h2 tunnel's assignment and echoed datagram, the h2 dialer's assignment and TCP echo, the eight ALPN choices, the h1 and h2c TCP echoes, the reference's flat and nested outbound spellings, and the ICMP shapes.
+The server leg's ack clock points at the inner congestion window: the peer coalesces acknowledgements, and a window that grows by one segment per acknowledgement turns slow start into a linear ramp. Removing that window collapsed the server leg on its first `masque-down-8` run; bounding it at 64 KiB did not close the xray-core client gap, so the accepted socket keeps Cubic. The worker-wakeup fix left the server leg below its floor. What the counts above witness is shape, not speed: one TCP echo per family, one UDP datagram, the 401 and 407 challenges, the pool's containment rule, five assignment outcomes, the Packet Too Big at both families, the echo answers and refusals, one h2 tunnel's assignment and echoed datagram, the h2 dialer's assignment and TCP echo, the eight ALPN choices, the h1 and h2c TCP echoes, the reference's flat and nested outbound spellings, and the ICMP shapes.
 
 <!-- scope:begin -->
 - paths: crates/ferrox-app/src/masque.rs, crates/ferrox-app/src/masque_h1.rs, crates/ferrox-app/src/masque_h2.rs

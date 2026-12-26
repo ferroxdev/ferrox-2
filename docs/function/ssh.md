@@ -46,20 +46,20 @@ Crypto in play here: ChaCha20-Poly1305. The handshake is X25519-based (Noise/SSH
 
 ## Are we faster than pinned projects?
 
-Zero-copy/zero-allocation on the hot path: `payload-copies-per-channel-record` = 0. CI-priced ratios on record: 0.99, 1.97, 1.31, 1.09 (see Time).
+Zero-copy/zero-allocation on the hot path: `payload-copies-per-channel-record` = 0. CI's `benchmark-matrix.yml` prices the `ssh-raw-*` cells against the reference (see Time).
 
 ## What was removed
 
 
 
-The packet MAC compare folded one byte at a time; it now calls the relay's word-folded `constant_time_eq`, taking the warm 40-byte compare from **5528** to **3614** retired instructions (`ops.yml`, `eq_fast`).
+The packet MAC compare calls the relay's word-folded `constant_time_eq` instead of folding one byte at a time; `ferrox-app-ssh::math_order14_eq_cost::eq_fast` gates the warm 40-byte compare at 3614 retired instructions (`packet-mac-compare-instructions`).
 
 SSH is new here, so there is no earlier SSH path to remove. Against sing-box's `protocol/ssh/` this is a rewrite, not a port: one transport type owns the packet reader, writer, sequence counters and channel map; the channel state machine and the relay's lane traits are the only seam between the session and a flow; and the cache is a single slot with a lazy idle check instead of the reference's `sync.Mutex`-guarded `*ssh.Client` and stream counter. The TLS library, the standard SSH package and its agent forwarding are not carried: this tree speaks the wire directly with `ring`, `aes`, `ctr`, `hmac`, `aes-gcm` and `curve25519-dalek`, and one AES-CTR/HMAC path plus one AES-GCM path serve the negotiated ciphers and MACs. The download lane adopts each queued `CHANNEL_DATA` record — the reader's own allocation, not a copy — and offers a batch of up to sixteen to the client in one vectored write, so the download path has neither a queue-to-relay copy nor a write per record. A drained lane waits on the channel's condition and adopts the next record rather than reading it through a copy. The session cache is one reused client per outbound, not a pool.
 
 
 ## Time
 
-No CI benchmark has scaled an SSH channel record to a per-record duration, so `nanoseconds-per-channel-record` is `UNBLESSED` and no local duration is quoted. `scripts/lib-matrix.sh` carries `ssh-raw-down-1`, `ssh-raw-down-8`, `ssh-raw-up-1` and `ssh-raw-duplex-8`: the server leg is the host's loopback `sshd` (generated host key, public-key auth to the runner user) and the clients are ferrox and sing-box, skipped where no `sshd` exists and on Windows. The cell measures the client against the reference client the matrix pins; a contributor machine may still dial nothing, so the numbers come from `benchmark-matrix.yml` only. The standard tier on linux x86_64 (run `49124099872`, three repeats) measured ferrox at **0.99x** on `ssh-raw-down-1` (982 vs 987 MiB/s), **1.97x** on `ssh-raw-down-8` (1058 vs 537), **1.31x** on `ssh-raw-duplex-8` (1178 vs 901) and **1.09x** on `ssh-raw-up-1` (1093 vs 1001); the first and last are within the harness's noise band. The upload cell is the leg that still copies, and the per-record duration stays unmeasured.
+No CI benchmark has scaled an SSH channel record to a per-record duration, so `nanoseconds-per-channel-record` is `UNBLESSED` and no local duration is quoted. `scripts/lib-matrix.sh` carries `ssh-raw-down-1`, `ssh-raw-down-8`, `ssh-raw-up-1` and `ssh-raw-duplex-8`: the server leg is the host's loopback `sshd` (generated host key, public-key auth to the runner user) and the clients are ferrox and sing-box, skipped where no `sshd` exists and on Windows. The cell measures the client against the reference client the matrix pins; a contributor machine may still dial nothing, so the numbers come from `benchmark-matrix.yml` only and current cells are in [`docs/benchmarks/matrix.md`](../benchmarks/matrix.md). The upload cell is the leg that still copies, and the per-record duration stays unmeasured.
 
 <!-- scope:begin -->
 - paths: crates/ferrox-app/src/ssh/

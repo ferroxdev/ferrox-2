@@ -50,7 +50,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `engine-api` (engine, implemented): README row 146: every commander service, including AddRule/RemoveRule over the live table; gRPC services, HTTP management and the v2ray API surface.
+Ledger row `engine-api` (engine, implemented): docs/matrix.md row 146: every commander service, including AddRule/RemoveRule over the live table; gRPC services, HTTP management and the v2ray API surface.
 
 ## Security, stability and explainability improvements
 
@@ -62,7 +62,7 @@ No public-key handshake of its own; it inherits the carrier/TLS layer's assumpti
 
 ## Are we faster than pinned projects?
 
-CI-priced ratios on record: 4.3, 3.12, 2.42, 1.85 (see Time).
+No CI timing cell isolates an API call (see Time); the counts above gate the hot path, and [`docs/benchmarks/matrix.md`](../benchmarks/matrix.md) records the cells the matrix carries.
 
 ## What is not removed
 

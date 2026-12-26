@@ -49,7 +49,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `carrier-xdrive` (carrier, implemented): local, template, google-drive and s3, both roles; template hrefPath/hrefMethod; REALITY and TLS/ECH/h3 store lanes; one HTTP/1.1 lane per store otherwise; Drive slotStore ring; XMUX limits; h3 quicParams; pinned quiche leaves keepalive and ClientHello shaping out.
+Ledger row `carrier-xdrive` (carrier, partial): local, template, google-drive and s3, both roles; template hrefPath/hrefMethod; REALITY and TLS/ECH/h3 store lanes; one HTTP/1.1 lane per store otherwise; Drive slotStore ring; XMUX limits; h3 quicParams; the protobuf `xdrive` transport and h3 keepalive/stateless-reset/ChromeParrot and QUIC fingerprint shaping remain unexposed by pinned quiche.
 
 ## Security, stability and explainability improvements
 
@@ -66,7 +66,7 @@ The handshake is TLS 1.3: X25519 key exchange and any RSA/ECDSA certificates fal
 
 ## Are we faster than pinned projects?
 
-Zero-copy/zero-allocation on the hot path: `segment-buffer-reallocations-per-upload-cycle` = 0, `lane-buffer-reallocations-per-answer` = 0, `head-header-allocations-per-reply` = 0. CI-priced ratios on record: 6.3, 3.16, 1.26 (see Time).
+Zero-copy/zero-allocation on the hot path: `segment-buffer-reallocations-per-upload-cycle` = 0, `lane-buffer-reallocations-per-answer` = 0, `head-header-allocations-per-reply` = 0. No CI timing cell prices this carrier yet (see Time); the pinned comparisons and any cells the matrix carries live in [`docs/benchmarks/matrix.md`](../benchmarks/matrix.md).
 
 ## What we removed
 
@@ -91,7 +91,7 @@ Being honest about the row, and about what a `planned` cell cannot claim:
 - **`Yandex` is a template, not a service.** The pinned `yandex_live_test.go` is direct WebDAV (`PUT`, `GET`, `DELETE`, `PROPFIND`) and sets neither `hrefPath` nor `hrefMethod`; the two-step leg is `template.go`'s REST contract, and Ferrox calls the URL the first answer names, with the payload and without the service's auth. An unknown `service` is still refused by name, not served as something else.
 - **Fronting, and no `carrier` inside a carrier.** `config.proto` has fourteen fields and none of them is a host: the reference dials whatever the url says. The `front` this carrier takes is the outbound's own `server`/`port`, held into the store's identity so a store lane can be spoken to a masquerade address the way every other carrier's dial is; that is an addition, and the address is part of the share key because a lane to a front speaks for the origin. An xdrive outbound nested under kcp/quic/hysteria is refused by `refused_carriers!()` like every other carrier arm.
 - **The token cache is the reference's shape, not a removal.** `template.go:189-194` holds one token per store and re-asks when its expiry passes; `drive.go` invalidates on a `401`. `token-asks-per-two-oauth2-uploads 1` is the same rule read back as bytes — the refused try still carried the old token and the retry the new one — and it is a bound on the asks, not a saving against the reference.
-- **Two bugs this slice found in itself, and only because the gates were written first.** A recycled segment buffer kept the previous segment's tail (`Sink::reclaim` now clears it before pooling), `Writer::close` reported the store's latched failure *after* it had written `.end` — so a peer read a clean end over a truncated session — and `Vars::sub` could not substitute a placeholder inside a JSON body template, because a nested `}` in `{"raw":"{data}"}` ended the scan at the wrong brace. The third is pinned directly (`a template name substitutes only what it holds` asserts `{"at":"{folder}"}` → `{"at":"inbox"}`) and by the exact 18-byte body in `a_templated_body_carries_the_data_and_the_credential`.
+- **Two bugs the gates caught in this rewrite, and only because they were written first.** A recycled segment buffer kept the previous segment's tail (`Sink::reclaim` clears it before pooling), `Writer::close` reported the store's latched failure *after* it had written `.end` — so a peer read a clean end over a truncated session — and `Vars::sub` could not substitute a placeholder inside a JSON body template, because a nested `}` in `{"raw":"{data}"}` ended the scan at the wrong brace. The third is pinned directly (`a template name substitutes only what it holds` asserts `{"at":"{folder}"}` → `{"at":"inbox"}`) and by the exact 18-byte body in `a_templated_body_carries_the_data_and_the_credential`.
 
 
 ## Time

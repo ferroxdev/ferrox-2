@@ -105,7 +105,7 @@ No public-key handshake and no certificates: authentication and confidentiality 
 
 ## Are we faster than pinned projects?
 
-Zero-copy/zero-allocation on the hot path: `datagram-payload-copies-per-forwarded-datagram` = 0, `datagram-frame-allocations-per-frame` = 0, `client-datagram-payload-copies` = 0, `device-datagram-payload-copies` = 0. CI-priced ratios on record: 1.39, 1.47 (see Time).
+Zero-copy/zero-allocation on the hot path: `datagram-payload-copies-per-forwarded-datagram` = 0, `datagram-frame-allocations-per-frame` = 0, `client-datagram-payload-copies` = 0, `device-datagram-payload-copies` = 0. CI's `benchmark-matrix.yml` prices `socks-raw-down-8` against the reference (see Time).
 
 ## Byte-identity
 
@@ -136,9 +136,9 @@ The client speaks SOCKS4 when the config names `version: "4"`; a name rides SOCK
 
 
 
-- **Two matches per address write and a per-byte initialization loop.** `Target::encode_into` and `Bound::encode_into` matched the variant three times; one match now writes the type byte, the address and the port, and one `copy_nonoverlapping` per field replaces the `MaybeUninit::write` loop. The request fell from **929** on main to **758**, and the datagram's three frames from **762** to **701** (a CI run); main's name-length guards then add six, so the current row is 895. The copy is one block per field, not removed; every byte is still initialized before the length is raised. The bytes are the oracle's.
+- **Two matches per address write and a per-byte initialization loop.** `Target::encode_into` and `Bound::encode_into` match the variant once; one match writes the type byte, the address and the port, and one `copy_nonoverlapping` per field replaces the `MaybeUninit::write` loop. `ops-retired-instructions` = 895 is gated by `scripts/count-ops.sh`. The copy is one block per field, not removed; every byte is still initialized before the length is raised. The bytes are the oracle's.
 
-- **The datagram writer's staging scratch and zero pass.** `datagram` built the address into a zeroed 260-byte stack buffer and copied it into the caller's vector. It writes into the vector's own room now, so the scratch and the copy are gone; the header room is initialized by that write, so the zero pass went too. The write goes through spare capacity as `MaybeUninit` bytes, so no reference is formed over uninitialized memory; a CI run reports **701** against **1006** on main. The frame is the oracle's.
+- **The datagram writer's staging scratch and zero pass.** `datagram` built the address into a zeroed 260-byte stack buffer and copied it into the caller's vector. It writes into the vector's own room, so the scratch and the copy are gone; the header room is initialized by that write, so the zero pass went too. The write goes through spare capacity as `MaybeUninit` bytes, so no reference is formed over uninitialized memory. The frame is the oracle's.
 
 
 ## What was not removed
@@ -154,14 +154,14 @@ The client speaks SOCKS4 when the config names `version: "4"`; a name rides SOCK
 
 
 
-`conformance.yml`'s scenario-map job runs every test in pinned `xray-core`'s `testing/scenarios` against `ferrox-app`, and the pin's gate names the ones that must be green. `TestSocksBridgeTCP` — a credentialed socks inbound, a socks outbound offering one, and a `dokodemo` front rewriting every flow to an echo server — runs unmodified through `scripts/xray-scenarios.sh`; the bridge carries `xray.proxy.socks.ServerConfig` (auth type, account map, address and datagram flag read and dropped) and `ClientConfig` (one endpoint, credential when named). A user level is refused by name. `TestSocksBridageUDP` and `TestSocksBridageUDPWithRouting` pass with the `dokodemo-door` datagram and the router's tag and port selectors; `TestSocksConformanceMod` dials the front with `socks4.Dial`; `TestSocksWithHttpRequest` exercises the CONNECT fallback and the `xray.proxy.http.ClientConfig` outbound. The map at this pin is 44 of 73 green and the socks family 5 of 5; the run is informational.
+`conformance.yml`'s scenario-map job runs every test in pinned `xray-core`'s `testing/scenarios` against `ferrox-app`, and the pin's gate names the ones that must be green. `TestSocksBridgeTCP` — a credentialed socks inbound, a socks outbound offering one, and a `dokodemo` front rewriting every flow to an echo server — runs unmodified through `scripts/xray-scenarios.sh`; the bridge carries `xray.proxy.socks.ServerConfig` (auth type, account map, address and datagram flag read and dropped) and `ClientConfig` (one endpoint, credential when named). A user level is refused by name. `TestSocksBridageUDP` and `TestSocksBridageUDPWithRouting` pass with the `dokodemo-door` datagram and the router's tag and port selectors; `TestSocksConformanceMod` dials the front with `socks4.Dial`; `TestSocksWithHttpRequest` exercises the CONNECT fallback and the `xray.proxy.http.ClientConfig` outbound. The map has 44 of 73 green and the socks family 5 of 5; the run is informational.
 
 
 ## Time
 
-The matrix's `socks-raw-down-8` cell is 8 concurrent 256 MiB downloads through one SOCKS server with 64 KiB reads; it prices bulk throughput, not a single dial. On a `benchmark-matrix.yml` CI run (tier `standard`, 3 repeats, commit `8a714d3`, AMD EPYC 7763, load 2.08) this tree moved **2658 MiB/s** through the pinned `xray-core` server and **2808 MiB/s** as the server under the pinned client, against **1913** and **1913**: **1.39x** client and **1.47x** server. `sing-box` led the cell at **2933** and **3321**. This tree's CPU cost is **160 ms/GiB** against `xray-core`'s **880**. Absolute medians follow the runner (4442/4446 MiB/s on a CI run's Xeon 6973P), so the ratio is the gated number; the handshake is amortised, so these bound a relay regression, not per-dial latency.
+The matrix's `socks-raw-down-8` cell is 8 concurrent 256 MiB downloads through one SOCKS server with 64 KiB reads; it prices bulk throughput, not a single dial. `benchmark-matrix.yml` gates the ratio against the pinned `xray-core` reference; current cells and ratios are in [`docs/benchmarks/matrix.md`](../benchmarks/matrix.md). Absolute medians follow the runner, so the ratio is the gated number; the handshake is amortised, so these bound a relay regression, not per-dial latency.
 
-The reply head's bench cell times the removed one-buffer shape against the shipped head-in-a-22-byte-room shape, with the two heads compared byte for byte first. A `bench.yml` CI run read linux x86_64 **28.1 → 2.3 ns/reply**, linux aarch64 **51.9 → 4.3**, macos aarch64 **43.2 → 2.9**, windows x86_64 **60.8 → 4.3** (12x to 15x). The old shape paid the 1200-byte payload copy and the buffer's allocation and free; the cell does not separate the two, so the ratio is attributed to both.
+The reply head's bench cell times the removed one-buffer shape against the shipped head-in-a-22-byte-room shape, with the two heads compared byte for byte first; current durations are in the `bench.yml` workflow's report. The old shape paid the 1200-byte payload copy and the buffer's allocation and free; the cell does not separate the two, so the ratio is attributed to both.
 
 <!-- scope:begin -->
 - paths: crates/ferrox-core/src/socks.rs, crates/ferrox-app/src/socks.rs
