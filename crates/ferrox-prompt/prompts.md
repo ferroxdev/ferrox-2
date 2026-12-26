@@ -27,7 +27,7 @@ A body is the single fenced `text` block in the section — a second fenced bloc
 | `{state}` | its verdict cell, verbatim |
 | `{page}` | its method page, or the page its slug suggests |
 | `{target}` | its key — `{section}{index}` |
-| `{references}` | the pins relevant to that row: the `always` set plus any whose `name` or `topics` keywords appear in the row's line |
+| `{references}` | the row's pinned sources from the superset ledger, or the pins named exactly in its `supported today by` cell |
 
 `next` picks the first eligible row of the template's target class the library's own ledger (`.ferrox/slices.log` for the ordinary default library, `.ferrox/slices-<tag>.log` for any other) has not served to *this* template, renders the body, delivers it, and then records the row unless `--no-ledger` is set; a missing-input refusal or a failed handout write records nothing. A row is eligible when it fills every required matrix input and selected add-on the caller has not supplied, so an empty cell can make it skip to a later row. Calling `next` again moves on; the default memory suppresses a template it just handed out, `--memory 0` forgets that window so the next call may continue the same template's rows, and `--rotate` draws by weight rather than rank. For `open` templates the candidates are ordered by gap rank, then high priority, then whether the row already links a method page; automatic selection skips `not-scheduled` rows, though `--row` still names one. `implemented` and `all` templates are offered in plain matrix order.
 
@@ -35,7 +35,7 @@ A row can also be named by hand — `--row A13` for its key, `--row 49` for its 
 
 A row's verdict is read from its state cell alone: `implemented`, `in tree`, or `both roles` with no `planned`/`not carried`/`not parsed`/`refused` negation beside it. Everything else is open, including a half-role. Neighbouring columns never flip a verdict.
 
-Add-ons are one line each: `**Add-on — <slug>:** <extra instruction>`. Paths under `upstream/<name>/` are pinned reading copies fetched by `scripts/fetch-upstream.sh`; they never appear in `**Touches:**` and are never committed. `{references}` is drawn per row from that pin file — every `always` pin, plus every pin the row's own line names or hits one of its `topics` keywords, so a QUIC row asks for quiche and an unrelated row does not, with the whole list as the fallback when nothing matches — which keeps "compare against the best implementation" reading the pins rather than a hand-kept sentence.
+Add-ons are one line each: `**Add-on — <slug>:** <extra instruction>`. Paths under `upstream/<name>/` are pinned reading copies fetched by `scripts/fetch-upstream.sh`; they never appear in `**Touches:**` and are never committed. `{references}` is drawn per row from that pin file — the superset ledger's sources for the row's method page, else pins named exactly in its `supported today by` cell, never the `always` set or a topic guess — so a QUIC row asks for quiche and a row with nothing named gets no invented references, which keeps "compare against the best implementation" reading the pins rather than a hand-kept sentence.
 
 Every handout carries the shared protocol, so a template says only what it adds: `check` refuses a `**Prompt protocol:**`, body or add-on that runs five content words with the protocol, and warns when two templates echo each other for six. Code spans, `{blanks}` and function words are not counted as evidence.
 
@@ -74,7 +74,7 @@ Do not widen the slice. If it exposes a larger problem, tighten an existing prom
 **Random weight:** 8
 
 ```text
-Implement {method} — matrix row {index} of table {section}, currently "{state}". Finish the whole row, both roles where it has two, or the client surface it names. Take the best idea from each of {references}. Prove byte-identity where bytes move before any speed claim, and where a reference ships a suite with a seam to inject `ferrox-app`, run it unmodified in `conformance.yml`.
+Implement {method} — matrix row {index} of table {section}, currently "{state}". Finish the whole row, both roles where it has two, or the client surface it names. Take the best idea from each of {references}. Prove byte-identity where bytes move before any speed claim, and where a reference ships a suite with a seam to inject `ferrox-app`, run it unmodified in `conformance.yml`. Fail fast and loudly; fix root causes, never swallow failures.
 ```
 
 **Add-on — both-roles:** If the state cell concedes one role only, the missing role is the whole slice.
@@ -98,7 +98,7 @@ Implement {method} — matrix row {index} of table {section}, currently "{state}
 **Random weight:** 9
 
 ```text
-Move {method} — matrix row {index} of table {section}, state "{state}" — towards the best known implementation among {references}. Where bytes move, throughput and leanness at bit-identical output: fewer retired instructions, fewer copies, fewer branches. Think in eliminated work, not added code: factor the math, fuse passes that touch the buffer twice, hoist per-record dispatch, narrow a parse that re-checks what a caller already checked. Re-measure the exact count with `scripts/count-ops.sh`.
+Move {method} — matrix row {index} of table {section}, state "{state}" — towards the best known implementation among {references}. Where bytes move, throughput and leanness at bit-identical output: fewer retired instructions, fewer copies, fewer branches. Think in eliminated work, not added code: factor the math, fuse passes that touch the buffer twice, hoist per-record dispatch, narrow a parse that re-checks what a caller already checked. Re-measure the exact count with `scripts/count-ops.sh`. Never hide or suppress errors: fail fast and fix their root cause.
 ```
 
 **Add-on — shared-codec-scope:** When the row's codec lives in a `ferrox-core` module no page owns because a second method calls it too (`early_encode_into` is also `proxy.rs::b64url`'s encoder for a REALITY x25519 key), do not add that module to the page's `paths` or `symbols` to narrow the run: a claim narrows the plan to one carrier and hides the other caller. Leave it shared, take the wide plan, and name the second caller in the page's `CI scope` prose so the next reader knows why the run is wide rather than assuming it is sloppy.

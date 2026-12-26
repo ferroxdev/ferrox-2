@@ -7,7 +7,7 @@ use ferrox_prompt::advisor;
 use ferrox_prompt::check;
 use ferrox_prompt::expand::{self, ProjectState};
 use ferrox_prompt::markdown::{Severity, Status, Targets};
-use ferrox_prompt::render::{self, Options};
+use ferrox_prompt::render::{self, Options, RenderMode};
 use ferrox_prompt::{load_library, manifest_root};
 
 fn library() -> ferrox_prompt::Library {
@@ -111,9 +111,25 @@ fn every_prompt_renders_end_to_end_and_renders_the_same_twice() {
             "P{} renders differently each time",
             prompt.id
         );
+        let current = render::render(
+            &library,
+            prompt,
+            &values,
+            &[],
+            None,
+            &Options {
+                render_mode: RenderMode::Current,
+                ..Options::default()
+            },
+        );
         assert!(
-            rendered.text.contains(&library.shared_protocol),
-            "P{} does not carry the shared protocol",
+            current.text.contains(&library.shared_protocol),
+            "P{} does not carry the shared protocol in current mode",
+            prompt.id
+        );
+        assert!(
+            rendered.text.contains("cargo fmt") && rendered.text.contains("cargo clippy"),
+            "P{} does not state the local-lint gates",
             prompt.id
         );
         // The header is opt-in, so slice identity is checked where it is printed, not in the default handover.
@@ -490,22 +506,28 @@ fn a_row_is_picked_by_key_by_number_or_by_name_and_fills_the_template() {
         assert_eq!(picked.method, row.method);
     }
 
-    // A whole method name names one row, and a part of one names what it can.
-    let open = state
-        .methods
-        .iter()
-        .find(|row| !row.implemented)
-        .expect("the matrix has an open row");
-    let by_name = expand::select_row(&state, &open.method)
-        .unwrap_or_else(|reason| panic!("row {} is not reachable by name: {reason}", open.key()));
-    assert_eq!(by_name.key(), open.key());
-
-    // A template that draws the row's class renders it with every blank filled from that row.
+    // A whole method name names one row; the open template renders the first open row it can fill.
     let template = library
         .prompts
         .iter()
         .find(|prompt| prompt.targets == Targets::Open)
         .expect("a template draws open rows");
+    let open = state
+        .methods
+        .iter()
+        .find(|row| {
+            !row.implemented && {
+                let values = expand::fill(template, row, &state.pins);
+                template
+                    .required_inputs()
+                    .all(|name| values.contains_key(name))
+            }
+        })
+        .expect("the matrix has a fillable open row");
+    let by_name = expand::select_row(&state, &open.method)
+        .unwrap_or_else(|reason| panic!("row {} is not reachable by name: {reason}", open.key()));
+    assert_eq!(by_name.key(), open.key());
+
     let values = expand::fill(template, open, &state.pins);
     let rendered = render::render(&library, template, &values, &[], None, &Options::default());
     assert!(rendered.missing.is_empty(), "P{} left a hole", template.id);
