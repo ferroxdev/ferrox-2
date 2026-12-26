@@ -39,6 +39,7 @@ const CLIENT_WINDOWS: wg_stack::ClientWindows = wg_stack::ClientWindows {
 };
 const SMALL_PACKET_MAX: usize = 128;
 const SMALL_BATCH: usize = 32;
+const INBOUND_WAKE_BATCH: usize = 64;
 const READ_PREFETCH: usize = 64 * 1024;
 const DEFAULT_ALPN: &[u8] = b"http/1.1";
 const DEFAULT_DNS: [IpAddr; 2] = [
@@ -335,6 +336,16 @@ fn tunnel_wait_ms(full_batch: bool) -> u64 {
     }
 }
 
+fn wake_stack(wake: Option<&Wake>, pending: &mut usize, buffered: bool) {
+    if *pending == 0 || (buffered && *pending < INBOUND_WAKE_BATCH) {
+        return;
+    }
+    if let Some(wake) = wake {
+        wake.post();
+    }
+    *pending = 0;
+}
+
 struct WokenIo {
     io: Connection,
     wake: Option<Arc<Wake>>,
@@ -487,6 +498,7 @@ fn run_client(
     let mut read_wait = Some(IO_POLL);
     let mut active_until = Instant::now() + ACTIVE_HOLD;
     let mut outbound = Vec::with_capacity(64);
+    let mut pending_wake = 0usize;
     let mut packets_rx = Some(packets_rx);
     let mut flows = Some(flows);
     let mut tunnel: Option<Arc<Tunnel>> = None;
@@ -635,9 +647,7 @@ fn run_client(
                                 }
                                 return Ok(());
                             }
-                            if let Some(wake) = &stack_wake {
-                                wake.post();
-                            }
+                            pending_wake += 1;
                         }
                     }
                     Err(error) => {
@@ -648,8 +658,14 @@ fn run_client(
                         return Err(error);
                     }
                 }
+                wake_stack(
+                    stack_wake.as_deref(),
+                    &mut pending_wake,
+                    call.has_buffered_packet(),
+                );
             }
             Ok(None) => {
+                wake_stack(stack_wake.as_deref(), &mut pending_wake, false);
                 if !outbound.is_empty() {
                     if let Err(error) = call.send_ips(outbound.iter().map(Vec::as_slice)) {
                         return Err(format!("cannot send a tunnel packet: {error}"));
@@ -1374,6 +1390,7 @@ fn run_server_call<S: Read + Write + RecordAlignment>(
     let mut read_wait = Some(IO_POLL);
     let mut active_until = Instant::now() + ACTIVE_HOLD;
     let mut outbound = Vec::with_capacity(64);
+    let mut pending_wake = 0usize;
     loop {
         if stop.load(Ordering::Relaxed) || halted.load(Ordering::Relaxed) {
             call.terminate();
@@ -1435,9 +1452,7 @@ fn run_server_call<S: Read + Write + RecordAlignment>(
                         {
                             return;
                         }
-                        if let Some(wake) = stack_wake {
-                            wake.post();
-                        }
+                        pending_wake += 1;
                     }
                     Ok(None) => {}
                     Err(error) => {
@@ -1448,8 +1463,10 @@ fn run_server_call<S: Read + Write + RecordAlignment>(
                         return;
                     }
                 }
+                wake_stack(stack_wake, &mut pending_wake, call.has_buffered_packet());
             }
             Ok(None) => {
+                wake_stack(stack_wake, &mut pending_wake, false);
                 if !outbound.is_empty() {
                     if let Err(error) = call.send_ips(outbound.iter().map(|packet| &packet[..])) {
                         eprintln!("sstp session: {error}");
