@@ -7,6 +7,8 @@
 # cell.json and vendor is intel, amd or apple. A row without a vendor governs
 # every host; a vendor row governs only that class and wins over the classless
 # one. The bench reads this same list, so a filed deficit does not fail the cell.
+# A/B run 51894400322 read 0.953x against the filed 0.95x, so the V1 down-1 row stays filed.
+shadowtls-v1-tls-raw-down-1--srv-sing-box|mihomo|0.95|569
 # AnyTLS, after an earlier change removed the per-byte queue: a CI run, standard, ubuntu-latest.
 # TUIC, after an earlier change turned the client lane's batched send on and stopped GRO coalescing reads its reader takes one at a time: a CI run, standard, ubuntu-latest.
 tuic-raw-up-1--srv-ferrox|sing-box|0.85|204
