@@ -1565,7 +1565,7 @@ fn verify_admission_url(verify: &VerifyUrl, body: &str) -> Result<bool, String> 
         };
         let (stream, _) = crate::proxy::dial_from_stopping(
             &address,
-            source,
+            source.map(|ip| SocketAddr::new(ip, 0)),
             verify.sockopts.as_ref(),
             verify.fast,
             verify.connect_timeout,
