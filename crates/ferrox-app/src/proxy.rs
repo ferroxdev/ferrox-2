@@ -5065,13 +5065,9 @@ impl Outbound {
                 }
             }
             Self::Foxy(foxy) => {
-                for address in foxy
-                    .account_edges
-                    .iter()
-                    .chain(foxy.resolved.iter().map(|(_, address)| address))
-                {
-                    if !edges.contains(address) {
-                        edges.push(*address);
+                for address in foxy.pinned_edges() {
+                    if !edges.contains(&address) {
+                        edges.push(address);
                     }
                 }
             }
@@ -6398,13 +6394,9 @@ impl RoutePlan {
                 }
             }
             Outbound::Foxy(foxy) => {
-                for address in foxy
-                    .account_edges
-                    .iter()
-                    .chain(foxy.resolved.iter().map(|(_, address)| address))
-                {
-                    if !edges.contains(address) {
-                        edges.push(*address);
+                for address in foxy.pinned_edges() {
+                    if !edges.contains(&address) {
+                        edges.push(address);
                     }
                 }
             }
@@ -8387,6 +8379,10 @@ fn portal_domain(shared: &RouteShared, tag: &str) -> Option<String> {
 #[derive(Debug, Clone)]
 pub(crate) struct FoxyOut {
     account: Option<std::sync::Arc<crate::foxy_account::Account>>,
+    /// A sign-in deferred past listener setup: the first flow that needs a pass resolves it once.
+    sign_in: Option<std::sync::Arc<FoxySignIn>>,
+    /// A catalogue deferred past listener setup: a lane chained through its own loopback hop fetches after that hop listens.
+    catalog: Option<std::sync::Arc<FoxyCatalogue>>,
     country: String,
     carrier: crate::foxy::Carrier,
     /// The configured upstream; dialing past it leaks, so a value that does not parse refuses the outbound.
@@ -8435,14 +8431,51 @@ fn carrier_slots() -> std::sync::Arc<std::sync::Mutex<[u8; 3]>> {
 }
 
 impl FoxyOut {
+    /// The ladder to walk: eager for a named or configured edge, fetched once for a catalogue lane.
+    fn ladder(&self) -> &[ferrox_core::foxy::Candidate] {
+        self.catalog
+            .as_ref()
+            .map_or(self.ladder.as_slice(), |catalog| catalog.ladder())
+    }
+
+    /// The pass to dial with: a deferred account resolves once on first use; a failed resolve carries no pass.
+    fn current_pass(&self) -> Option<ferrox_core::foxy::Pass> {
+        if let Some(account) = &self.account {
+            return Some(account.current());
+        }
+        if let Some(sign_in) = &self.sign_in {
+            return sign_in.resolve().map(|account| account.current());
+        }
+        Some(self.pass.clone())
+    }
+
+    /// Every edge pinned before the capture plus any a deferred catalogue resolved after it.
+    fn pinned_edges(&self) -> impl Iterator<Item = SocketAddr> + '_ {
+        self.account_edges
+            .iter()
+            .copied()
+            .chain(self.resolved.iter().map(|(_, address)| *address))
+            .chain(
+                self.catalog
+                    .iter()
+                    .flat_map(|catalog| catalog.resolved_edges()),
+            )
+    }
+
     /// The address this edge is dialled at: the configured pin, else the one taken before the capture.
     fn dial_address(&self, edge: &ferrox_core::foxy::Candidate) -> Option<SocketAddr> {
-        self.edge_address.or_else(|| {
-            self.resolved
-                .iter()
-                .find(|(host, _)| host.as_ref() == edge.host.as_ref())
-                .map(|(_, address)| *address)
-        })
+        self.edge_address
+            .or_else(|| {
+                self.resolved
+                    .iter()
+                    .find(|(host, _)| host.as_ref() == edge.host.as_ref())
+                    .map(|(_, address)| *address)
+            })
+            .or_else(|| {
+                self.catalog
+                    .as_ref()
+                    .and_then(|catalog| catalog.address(edge))
+            })
     }
 
     /// Whether this edge is already known not to answer this carrier, inside the window.
@@ -39968,10 +40001,7 @@ fn probe_edge_exit(
     edge: &ferrox_core::foxy::Candidate,
     authority: &str,
 ) -> Option<String> {
-    let pass = foxy
-        .account
-        .as_ref()
-        .map_or_else(|| foxy.pass.clone(), |account| account.current());
+    let pass = foxy.current_pass()?;
     // A pinned edge is only trusted on a carrier that checks the pins; QUIC has no pin check, so a pinned probe takes H1, which does and owns its socket instead of sharing a pooled session's timeout.
     if !foxy.pins.is_empty() {
         let dial = crate::foxy::FoxyDial {
@@ -40038,8 +40068,9 @@ fn verify_exit(foxy: &FoxyOut) {
         return;
     };
     let authority = format!("{host}:80");
+    let ladder = foxy.ladder();
     let edges = ferrox_core::foxy::dial_order(
-        &foxy.ladder,
+        ladder,
         &foxy.country,
         foxy.stored.as_deref(),
         MAX_FOXY_ALTERNATES,
@@ -40122,20 +40153,23 @@ fn foxy_open(foxy: &FoxyOut, asked: &Destination) -> FoxyOpen {
     // The target is spelled once, into a buffer the flow owns: a flow that joined the name and the port into a fresh string per carrier paid a heap buffer for every carrier it tried.
     let mut target = String::new();
     asked.authority_into(&mut target);
+    if foxy.current_pass().is_none() || foxy.ladder().is_empty() {
+        return FoxyOpen::Refused(0x01);
+    }
     schedule_exit_probe(foxy);
     let preferred = foxy.preferred_edge();
     let mut last = None;
+    let ladder = foxy.ladder();
     let order = ferrox_core::foxy::dial_order(
-        &foxy.ladder,
+        ladder,
         &foxy.country,
         preferred.as_deref(),
         MAX_FOXY_ALTERNATES,
     );
     for edge in foxy.live_dials(&order) {
-        let pass = foxy
-            .account
-            .as_ref()
-            .map_or_else(|| foxy.pass.clone(), |account| account.current());
+        let Some(pass) = foxy.current_pass() else {
+            return FoxyOpen::Refused(0x01);
+        };
         for carrier in foxy.carrier.order() {
             // As on UDP: a silent carrier is left alone for the window, not probed per flow.
             if foxy.carrier_unanswered(edge, carrier)
@@ -43602,16 +43636,19 @@ fn open_foxy_ip_tunnel(foxy: &FoxyOut, tunnel: &mut Option<crate::foxy::Ip>) -> 
     if edge_limited(&foxy.limited_until, now_secs()) {
         return false;
     }
+    if foxy.current_pass().is_none() || foxy.ladder().is_empty() {
+        return false;
+    }
+    let ladder = foxy.ladder();
     for edge in ferrox_core::foxy::dial_order(
-        &foxy.ladder,
+        ladder,
         &foxy.country,
         foxy.stored.as_deref(),
         MAX_FOXY_ALTERNATES,
     ) {
-        let pass = foxy
-            .account
-            .as_ref()
-            .map_or_else(|| foxy.pass.clone(), |account| account.current());
+        let Some(pass) = foxy.current_pass() else {
+            return false;
+        };
         for carrier in crate::foxy::Carrier::ip_order() {
             // As on TCP and CONNECT-UDP: a silent carrier is left alone for the window, not probed per packet.
             if foxy.carrier_unanswered(edge, carrier)
@@ -43685,16 +43722,19 @@ fn foxy_udp_dial(foxy: &FoxyOut, dest: &SocketAddr) -> Option<crate::foxy::Datag
     if edge_limited(&foxy.limited_until, now_secs()) {
         return None;
     }
+    if foxy.current_pass().is_none() || foxy.ladder().is_empty() {
+        return None;
+    }
+    let ladder = foxy.ladder();
     for edge in ferrox_core::foxy::dial_order(
-        &foxy.ladder,
+        ladder,
         &foxy.country,
         foxy.stored.as_deref(),
         MAX_FOXY_ALTERNATES,
     ) {
-        let pass = foxy
-            .account
-            .as_ref()
-            .map_or_else(|| foxy.pass.clone(), |account| account.current());
+        let Some(pass) = foxy.current_pass() else {
+            return None;
+        };
         for carrier in crate::foxy::Carrier::udp_order() {
             // As on TCP: a silent carrier is left alone for the window, not probed per datagram.
             if foxy.carrier_unanswered(edge, carrier) {
@@ -54375,8 +54415,8 @@ fn outbound_refusal(outbound: &Json, protocol: &str) -> Option<String> {
             None
         }
         // The chain's refusals carry their one line already; groups resolve before this.
-        "foxy" | "veepn" | "psiphon" | "masque" | "shadowtls" | "snell" | "ssh" | "selector"
-        | "urltest" | "dnstt" | "slipstream" => None,
+        "foxy" | "warp" | "veepn" | "psiphon" | "masque" | "shadowtls" | "snell" | "ssh"
+        | "selector" | "urltest" | "dnstt" | "slipstream" => None,
         // A lane without an outbound this binary builds: the name is xray's, not a typo to diagnose.
         "hysteria" => hysteria_outbound_refusal(outbound),
         "juicity" => {
@@ -56267,30 +56307,24 @@ fn loopback_carrier_of(
     }
 }
 
-/// Carrier defaults to `auto`: QUIC, HTTP/2, HTTP/1.1. A named edge is dialed whatever the catalogue publishes.
-fn foxy_candidates(
+/// Named and configured edges are dialed whatever the catalogue publishes; no configured edge defers the catalogue.
+fn foxy_configured_candidates(
     outbound: &Json,
     link: &ferrox_core::foxy::link::FoxyLink,
     country: &str,
     city: &str,
-    roots: ferrox_core::tls::Anchors,
-    upstream: Option<&crate::foxy::UpstreamProxy>,
-) -> Vec<ferrox_core::foxy::Candidate> {
+) -> Option<Vec<ferrox_core::foxy::Candidate>> {
     let named = link.host();
-    let named_edge = (!named.is_empty()).then(|| ferrox_core::foxy::Candidate {
-        host: std::sync::Arc::from(named),
-        port: link.port(),
-        country: country.into(),
-        city: city.into(),
-    });
+    if !named.is_empty() {
+        return Some(vec![ferrox_core::foxy::Candidate {
+            host: std::sync::Arc::from(named),
+            port: link.port(),
+            country: country.into(),
+            city: city.into(),
+        }]);
+    }
     let configured_edges = foxy_edges(outbound, country, city);
-    if let Some(edge) = named_edge {
-        return vec![edge];
-    }
-    if !configured_edges.is_empty() {
-        return configured_edges;
-    }
-    crate::foxy_catalog::edges_via(roots, upstream)
+    (!configured_edges.is_empty()).then_some(configured_edges)
 }
 
 /// A configured edge address, resolved once for every dial; otherwise catalogue names resolve per dial.
@@ -56612,13 +56646,10 @@ fn retry_plane(
     }
 }
 
-/// A `foxy` outbound's account, sign-in or pasted pass, as one `Account` whose pass the renewal thread owns.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn foxy_account(
+/// The pinned endpoints and pass container, built before a TUN capture and before any network sign-in.
+#[allow(clippy::too_many_arguments)]
+fn foxy_account_prepare(
     email: &str,
-    password: &str,
-    session_token: &str,
-    code: &str,
     pasted: &ferrox_core::foxy::Pass,
     guardian: &str,
     token_file: &str,
@@ -56631,9 +56662,6 @@ fn foxy_account(
         return None;
     }
     let tokens = crate::foxy_account::TokenFile::new(token_file, email);
-    let session = tokens
-        .as_ref()
-        .and_then(crate::foxy_account::TokenFile::load);
     let mut fxa = crate::foxy_account::Endpoint::parse(
         ferrox_core::foxy::account::FXA_SERVER,
         std::sync::Arc::clone(roots),
@@ -56649,7 +56677,7 @@ fn foxy_account(
         fxa.relay = Some(std::sync::Arc::clone(relay));
         guardian.relay = Some(std::sync::Arc::clone(relay));
     }
-    let account = std::sync::Arc::new(crate::foxy_account::Account {
+    Some(std::sync::Arc::new(crate::foxy_account::Account {
         fxa,
         guardian,
         jar: std::sync::Arc::new(std::sync::Mutex::new(crate::foxy_challenge::Jar::default())),
@@ -56660,79 +56688,220 @@ fn foxy_account(
             refresh_token: String::new(),
             expires_at: 0,
         })),
-        pass: std::sync::Arc::new(std::sync::Mutex::new(pass.clone())),
+        pass: std::sync::Arc::new(std::sync::Mutex::new(pass)),
         tokens,
-    });
-    if pass.token.is_empty() {
-        // A stored grant answers the launch: no sign-in, so no new-sign-in mail, and a password only when the grant is dead.
-        let mut resumed = false;
-        if let Some(session) = session {
-            match retry_plane("stored session", || account.resume(session.clone())) {
-                Ok(()) => resumed = true,
-                Err(denied) if denied.is_final() => {
-                    eprintln!("foxy: the stored session was refused ({denied}), signing in again");
-                    if !account.forget() {
-                        eprintln!("foxy: the refused session could not be cleared from disk");
-                    }
-                }
-                Err(denied) => {
-                    eprintln!("foxy: the stored session did not resume: {denied}");
-                    return None;
-                }
-            }
-        }
-        if !resumed {
-            let mut session_signed_in = false;
-            if !session_token.is_empty() {
-                match retry_plane("session token", || account.sign_in_session(session_token)) {
-                    Ok(()) => session_signed_in = true,
-                    Err(denied) if password.is_empty() => {
-                        eprintln!("foxy: the session token did not sign in: {denied}");
-                        return None;
-                    }
-                    Err(denied) => {
-                        eprintln!(
-                            "foxy: the session token did not sign in: {denied}, trying settings.password"
-                        );
-                    }
+    }))
+}
+
+/// Sign in, resume a stored grant, or confirm a two-factor code; true when the pass is ready to dial.
+fn foxy_account_open(
+    account: &std::sync::Arc<crate::foxy_account::Account>,
+    email: &str,
+    password: &str,
+    session_token: &str,
+    code: &str,
+) -> bool {
+    if !account.current().token.is_empty() {
+        return true;
+    }
+    let session = account
+        .tokens
+        .as_ref()
+        .and_then(crate::foxy_account::TokenFile::load);
+    // A stored grant answers the launch: no sign-in, so no new-sign-in mail, and a password only when the grant is dead.
+    let mut resumed = false;
+    if let Some(session) = session {
+        match retry_plane("stored session", || account.resume(session.clone())) {
+            Ok(()) => resumed = true,
+            Err(denied) if denied.is_final() => {
+                eprintln!("foxy: the stored session was refused ({denied}), signing in again");
+                if !account.forget() {
+                    eprintln!("foxy: the refused session could not be cleared from disk");
                 }
             }
-            if !session_signed_in {
-                if password.is_empty() {
-                    eprintln!(
-                        "foxy: no stored session and no settings.password: the sign-in needs one"
-                    );
-                    return None;
-                }
-                let mut signed_in = false;
-                let sign_in = || {
-                    // A retry resumes the grant the first attempt stored before minting: one sign-in, however many attempts the plane's mood costs.
-                    if signed_in
-                        && let Some(session) = account
-                            .tokens
-                            .as_ref()
-                            .and_then(crate::foxy_account::TokenFile::load)
-                    {
-                        return account.resume(session);
-                    }
-                    signed_in = true;
-                    account.sign_in(email, password)
-                };
-                if let Err(denied) = retry_plane("sign-in", sign_in) {
-                    eprintln!("foxy: the account did not sign in: {denied}");
-                    return None;
-                }
+            Err(denied) => {
+                eprintln!("foxy: the stored session did not resume: {denied}");
+                return false;
             }
-        }
-        if account.needs_code() {
-            let Err(denied) = account.verify_code(code) else {
-                return Some(account);
-            };
-            eprintln!("foxy: the account wants a two-factor code in settings.code: {denied}");
-            return None;
         }
     }
-    Some(account)
+    if !resumed {
+        let mut session_signed_in = false;
+        if !session_token.is_empty() {
+            match retry_plane("session token", || account.sign_in_session(session_token)) {
+                Ok(()) => session_signed_in = true,
+                Err(denied) if password.is_empty() => {
+                    eprintln!("foxy: the session token did not sign in: {denied}");
+                    return false;
+                }
+                Err(denied) => {
+                    eprintln!(
+                        "foxy: the session token did not sign in: {denied}, trying settings.password"
+                    );
+                }
+            }
+        }
+        if !session_signed_in {
+            if password.is_empty() {
+                eprintln!(
+                    "foxy: no stored session and no settings.password: the sign-in needs one"
+                );
+                return false;
+            }
+            let mut signed_in = false;
+            let sign_in = || {
+                // A retry resumes the grant the first attempt stored before minting: one sign-in, however many attempts the plane's mood costs.
+                if signed_in
+                    && let Some(session) = account
+                        .tokens
+                        .as_ref()
+                        .and_then(crate::foxy_account::TokenFile::load)
+                {
+                    return account.resume(session);
+                }
+                signed_in = true;
+                account.sign_in(email, password)
+            };
+            if let Err(denied) = retry_plane("sign-in", sign_in) {
+                eprintln!("foxy: the account did not sign in: {denied}");
+                return false;
+            }
+        }
+    }
+    if account.needs_code() {
+        let Err(denied) = account.verify_code(code) else {
+            return true;
+        };
+        eprintln!("foxy: the account wants a two-factor code in settings.code: {denied}");
+        return false;
+    }
+    true
+}
+
+/// A sign-in lane whose account plane calls wait until the first flow, after every loopback front listens.
+#[derive(Debug, Clone)]
+struct FoxySignIn {
+    account: std::sync::Arc<crate::foxy_account::Account>,
+    email: String,
+    password: String,
+    session_token: String,
+    code: String,
+    resolved:
+        std::sync::Arc<std::sync::OnceLock<Option<std::sync::Arc<crate::foxy_account::Account>>>>,
+}
+
+impl FoxySignIn {
+    fn resolve(&self) -> Option<std::sync::Arc<crate::foxy_account::Account>> {
+        self.resolved
+            .get_or_init(|| {
+                if !foxy_account_open(
+                    &self.account,
+                    &self.email,
+                    &self.password,
+                    &self.session_token,
+                    &self.code,
+                ) {
+                    return None;
+                }
+                let pass = self.account.current();
+                if let Some(reason) = foxy_pass_guard(Some(&self.account), &pass) {
+                    eprintln!("foxy: {reason}: serves nothing");
+                    return None;
+                }
+                Some(std::sync::Arc::clone(&self.account))
+            })
+            .clone()
+    }
+}
+
+/// Catalogue edges and their post-capture addresses, fetched once when a flow first walks the ladder.
+#[derive(Debug, Clone)]
+struct CatalogueState {
+    ladder: Vec<ferrox_core::foxy::Candidate>,
+    resolved: Vec<(std::sync::Arc<str>, SocketAddr)>,
+}
+
+/// A lane with neither a named nor a configured edge: the published list waits for the first flow so a loopback hop can listen first.
+#[derive(Debug, Clone)]
+struct FoxyCatalogue {
+    country: String,
+    city: String,
+    roots: ferrox_core::tls::Anchors,
+    upstream: Option<crate::foxy::UpstreamProxy>,
+    relay: Option<std::sync::Arc<crate::foxy_relay::Relay>>,
+    state: std::sync::Arc<std::sync::OnceLock<CatalogueState>>,
+}
+
+impl FoxyCatalogue {
+    fn state(&self) -> &CatalogueState {
+        self.state.get_or_init(|| {
+            let candidates = crate::foxy_catalog::edges_via(
+                self.roots.clone(),
+                self.upstream.as_ref(),
+                self.relay.as_deref(),
+            );
+            let ladder = ferrox_core::foxy::catalog::tier(
+                &candidates,
+                &self.country,
+                &self.city,
+                MAX_FOXY_ALTERNATES,
+            );
+            if ladder.is_empty() {
+                eprintln!(
+                    "foxy: the ladder is empty for country {:?} city {:?} ({} candidates, relay {})",
+                    self.country,
+                    self.city,
+                    candidates.len(),
+                    if self.relay.is_some() { "configured" } else { "none" }
+                );
+            }
+            let resolved: Vec<(std::sync::Arc<str>, SocketAddr)> = ladder
+                .iter()
+                .filter_map(|edge| {
+                    resolve_edge_addrs(&edge.host, edge.port)
+                        .and_then(|addrs| {
+                            addrs
+                                .iter()
+                                .find(|addr| addr.is_ipv4())
+                                .or_else(|| addrs.first())
+                                .copied()
+                        })
+                        .map(|address| (std::sync::Arc::clone(&edge.host), address))
+                })
+                .collect();
+            if resolved.is_empty() && !ladder.is_empty() {
+                let failed: Vec<&str> = ladder
+                    .iter()
+                    .take(3)
+                    .map(|edge| edge.host.as_ref())
+                    .collect();
+                eprintln!(
+                    "foxy: the ladder resolved none of its {} edges ({failed:?})",
+                    ladder.len()
+                );
+            }
+            CatalogueState { ladder, resolved }
+        })
+    }
+
+    fn ladder(&self) -> &[ferrox_core::foxy::Candidate] {
+        &self.state().ladder
+    }
+
+    fn resolved_edges(&self) -> impl Iterator<Item = SocketAddr> + '_ {
+        self.state
+            .get()
+            .into_iter()
+            .flat_map(|state| state.resolved.iter().map(|(_, address)| *address))
+    }
+
+    fn address(&self, edge: &ferrox_core::foxy::Candidate) -> Option<SocketAddr> {
+        self.state()
+            .resolved
+            .iter()
+            .find(|(host, _)| host.as_ref() == edge.host.as_ref())
+            .map(|(_, address)| *address)
+    }
 }
 
 /// Whether this lane can keep a pass: refuse one it cannot dial or cannot replace, and put the renewal clock on the account that can.
@@ -56950,15 +57119,13 @@ fn find_foxy_outbound(root: &Json) -> Option<FoxyOut> {
             );
             continue;
         };
+        let mut relay = crate::foxy_relay::Relay::parse(settings, &link, &roots);
+        if let Some(relay) = relay.as_mut() {
+            relay.pin_before_capture();
+        }
+        let relay = relay.map(std::sync::Arc::new);
         let edge_address = foxy_edge_address(settings);
-        let candidates = foxy_candidates(
-            outbound,
-            &link,
-            &country,
-            &city,
-            roots.clone(),
-            upstream.as_ref(),
-        );
+        let configured_candidates = foxy_configured_candidates(outbound, &link, &country, &city);
         let carrier = foxy_carrier(settings, &link);
         let fragment = match foxy_tls_fragment(&link, settings) {
             Ok(fragment) => fragment,
@@ -56975,17 +57142,9 @@ fn find_foxy_outbound(root: &Json) -> Option<FoxyOut> {
             continue;
         }
         apply_fxa_user_agent(settings);
-        let mut relay = crate::foxy_relay::Relay::parse(settings, &link, &roots);
-        if let Some(relay) = relay.as_mut() {
-            relay.pin_before_capture();
-        }
-        let relay = relay.map(std::sync::Arc::new);
         let pasted = foxy_pasted_pass(&configured);
-        let account = foxy_account(
+        let prepared = foxy_account_prepare(
             &email,
-            &password,
-            &session_token,
-            &code,
             &pasted,
             link.guardian(),
             &token_file,
@@ -56993,17 +57152,85 @@ fn find_foxy_outbound(root: &Json) -> Option<FoxyOut> {
             upstream.as_ref(),
             relay.as_ref(),
         );
-        let pass = account
-            .as_ref()
-            .map_or_else(|| pasted.clone(), |account| account.current());
-        if let Some(reason) = foxy_pass_guard(account.as_ref(), &pass) {
-            eprintln!("foxy: {reason}: serves nothing");
-            continue;
+        let mut account_edges: Vec<SocketAddr> =
+            prepared.as_ref().map_or_else(Vec::new, |account| {
+                [account.fxa.address, account.guardian.address]
+                    .into_iter()
+                    .flatten()
+                    .collect()
+            });
+        if let Some(relay) = &relay {
+            account_edges.extend(relay.addresses());
         }
+        let (account, sign_in, pass) = if configured.is_empty() {
+            let Some(account) = prepared else {
+                eprintln!("foxy: the account plane endpoints are not dialable: serves nothing");
+                continue;
+            };
+            let sign_in = std::sync::Arc::new(FoxySignIn {
+                account,
+                email,
+                password,
+                session_token,
+                code,
+                resolved: std::sync::Arc::new(std::sync::OnceLock::new()),
+            });
+            (
+                None,
+                Some(sign_in),
+                ferrox_core::foxy::Pass {
+                    token: std::sync::Arc::from(""),
+                    expires_at: None,
+                    quota_remaining: None,
+                    quota_reset: None,
+                    quota_limit: None,
+                },
+            )
+        } else {
+            let pass = prepared
+                .as_ref()
+                .map_or_else(|| pasted.clone(), |account| account.current());
+            if let Some(reason) = foxy_pass_guard(prepared.as_ref(), &pass) {
+                eprintln!("foxy: {reason}: serves nothing");
+                continue;
+            }
+            (prepared, None, pass)
+        };
         eprintln!("foxy: carrier {}", carrier.name());
         // The ladder is tiered once: the country's edges in tier order never change, and a flow that rebuilt them copied four strings per edge to walk a list it had already.
-        let ladder =
-            ferrox_core::foxy::catalog::tier(&candidates, &country, &city, MAX_FOXY_ALTERNATES);
+        let (ladder, catalog) = match configured_candidates {
+            Some(candidates) => {
+                let ladder = ferrox_core::foxy::catalog::tier(
+                    &candidates,
+                    &country,
+                    &city,
+                    MAX_FOXY_ALTERNATES,
+                );
+                if ladder.is_empty() {
+                    eprintln!(
+                        "foxy: the ladder is empty for country {country:?} city {city:?} ({} candidates, relay {})",
+                        candidates.len(),
+                        if relay.is_some() {
+                            "configured"
+                        } else {
+                            "none"
+                        }
+                    );
+                }
+                (ladder, None)
+            }
+            None => (
+                Vec::new(),
+                Some(std::sync::Arc::new(FoxyCatalogue {
+                    country: country.clone(),
+                    city: city.clone(),
+                    roots: roots.clone(),
+                    upstream: upstream.clone(),
+                    relay: relay.clone(),
+                    state: std::sync::Arc::new(std::sync::OnceLock::new()),
+                })),
+            ),
+        };
         // Take each edge's address before the TUN capture, so a dial after it needs no resolver.
         let resolved: Vec<(std::sync::Arc<str>, SocketAddr)> = ladder
             .iter()
@@ -57030,18 +57257,10 @@ fn find_foxy_outbound(root: &Json) -> Option<FoxyOut> {
                 ladder.len()
             );
         }
-        let mut account_edges: Vec<SocketAddr> =
-            account.as_ref().map_or_else(Vec::new, |account| {
-                [account.fxa.address, account.guardian.address]
-                    .into_iter()
-                    .flatten()
-                    .collect()
-            });
-        if let Some(relay) = &relay {
-            account_edges.extend(relay.addresses());
-        }
         return Some(FoxyOut {
             account,
+            sign_in,
+            catalog,
             ladder,
             stored: None,
             unauthenticated: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -57085,8 +57304,7 @@ pub(crate) fn mint_foxy_pass(config: &str, out: &str) -> ! {
     let Some(foxy) = find_foxy_outbound(&root) else {
         exit("no foxy outbound with an email or a pass in {config}");
     };
-    let token = foxy.account.as_ref().map(|account| account.current());
-    let Some(pass) = token else {
+    let Some(pass) = foxy.current_pass() else {
         exit("the account did not sign in, so there is no pass to store");
     };
     if pass.token.is_empty() {
@@ -60071,6 +60289,11 @@ mod tests {
             [
                 "outbound `<untagged>` (openconnect) cannot be built: openconnect outbound: openconnect: no `server`"
             ]
+        );
+        assert_eq!(
+            diagnose(r#"{"outbounds":[{"tag":"warp","protocol":"warp","settings":{}}]}"#),
+            [] as [String; 0],
+            "a tagged WARP hop is a valid chain leg, not an unknown protocol"
         );
         assert_eq!(diagnose(r#"{"outbounds":[]}"#), [] as [String; 0]);
     }
@@ -80015,6 +80238,8 @@ mod tests {
     fn foxy_without_edges() -> FoxyOut {
         FoxyOut {
             account: None,
+            sign_in: None,
+            catalog: None,
             country: "US".to_owned(),
             carrier: crate::foxy::Carrier::H2,
             upstream: None,
@@ -97158,6 +97383,72 @@ mod tests {
         );
     }
 
+    /// A deferred sign-in lane holds its account without signing in at boot; the first flow resolves it once through the ready loopback.
+    #[test]
+    fn a_deferred_sign_in_waits_for_the_first_flow() {
+        let _turn = crate::foxy_account::loopback::EDGE
+            .lock()
+            .expect("one loopback lane at a time");
+        let (address, roots) = crate::foxy_account::loopback::edge();
+        let account = crate::foxy_account::loopback::account(address, roots);
+        assert!(
+            account.current().token.is_empty(),
+            "the account starts without a pass"
+        );
+        let sign_in = std::sync::Arc::new(FoxySignIn {
+            account,
+            email: "person@example.com".to_owned(),
+            password: "hunter2".to_owned(),
+            session_token: String::new(),
+            code: String::new(),
+            resolved: std::sync::Arc::new(std::sync::OnceLock::new()),
+        });
+        let mut foxy = foxy_without_edges();
+        foxy.sign_in = Some(std::sync::Arc::clone(&sign_in));
+        assert!(
+            sign_in.resolved.get().is_none(),
+            "building the lane must not touch the account plane"
+        );
+        let pass = foxy.current_pass().expect("the first flow signs in");
+        assert!(
+            !pass.token.is_empty(),
+            "the first flow has a pass to dial with"
+        );
+        assert!(
+            sign_in.resolved.get().is_some(),
+            "the resolved account is kept for every later flow"
+        );
+    }
+
+    /// A catalogue lane pins the account endpoints at boot but fetches neither the list nor its DNS until a flow walks the ladder.
+    #[test]
+    fn a_catalogue_lane_defers_its_fetch_until_a_flow_walks_it() {
+        let catalogue = FoxyCatalogue {
+            country: "US".to_owned(),
+            city: String::new(),
+            roots: Vec::new().into(),
+            upstream: None,
+            relay: None,
+            state: std::sync::Arc::new(std::sync::OnceLock::new()),
+        };
+        let mut foxy = foxy_without_edges();
+        foxy.catalog = Some(std::sync::Arc::new(catalogue));
+        let catalog = foxy.catalog.as_ref().expect("a catalogue lane");
+        assert!(
+            catalog.state.get().is_none(),
+            "the published list is not fetched at boot"
+        );
+        assert_eq!(
+            foxy.pinned_edges().count(),
+            0,
+            "pre-capture edge enumeration reads no unfetched list"
+        );
+        assert!(
+            catalog.state.get().is_none(),
+            "enumeration must not trigger the fetch either"
+        );
+    }
+
     /// The `veepn` outbound starts on the rotation the code ships with when the config names none, and a configured origin that is not an https one is a refusal at boot rather than a rotation that dials nothing.
     #[test]
     fn a_veepn_outbound_starts_on_the_rotation_it_names_or_ships() {
@@ -97840,6 +98131,8 @@ mod tests {
         let edge_carrier = crate::foxy::Carrier::H1;
         let foxy = FoxyOut {
             account: None,
+            sign_in: None,
+            catalog: None,
             country: "US".to_owned(),
             carrier: edge_carrier,
             upstream: None,
@@ -97943,6 +98236,8 @@ mod tests {
         let edge_carrier = crate::foxy::Carrier::H2;
         let foxy = FoxyOut {
             account: None,
+            sign_in: None,
+            catalog: None,
             country: "US".to_owned(),
             carrier: crate::foxy::Carrier::Auto,
             upstream: None,

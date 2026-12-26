@@ -12,7 +12,7 @@ pub(crate) const CATALOG_URL: &str = "https://firefox.settings.services.mozilla.
 
 /// The protocol entry the tunnel dials; a server with no `connect` entry is unreachable on this lane.
 /// Upper bound for the on-disk catalogue cache.
-const CATALOG_FILE_CAP: usize = 8 * 1024 * 1024;
+pub(crate) const CATALOG_FILE_CAP: usize = 8 * 1024 * 1024;
 
 const CONNECT: &str = "connect";
 
@@ -55,13 +55,14 @@ fn settled(
 
 /// Every dialable edge: a fresh list, a fetched one, or the last one known — no edges is a refusal with a reason, never a guess.
 pub(crate) fn edges(roots: ferrox_core::tls::Anchors) -> Vec<Candidate> {
-    edges_via(roots, None)
+    edges_via(roots, None, None)
 }
 
-/// The same list with the fetch chained through the lane's hop, so a region that blocks the catalogue still lists its edges.
+/// The same list with the fetch chained through the lane's hop and relays, so a region that blocks the catalogue still lists its edges.
 pub(crate) fn edges_via(
     roots: ferrox_core::tls::Anchors,
     upstream: Option<&crate::foxy::UpstreamProxy>,
+    relay: Option<&crate::foxy_relay::Relay>,
 ) -> Vec<Candidate> {
     let now = epoch();
     let cached = CACHE.lock().map_or((0, Vec::new()), |cache| cache.clone());
@@ -75,7 +76,7 @@ pub(crate) fn edges_via(
         remember(&known);
         return known.1;
     }
-    let (stamp, listed, fetched) = settled(known, now, fetch(roots, upstream));
+    let (stamp, listed, fetched) = settled(known, now, fetch(roots, upstream, relay));
     remember(&(stamp, listed.clone()));
     if fetched && let Some(path) = &path {
         write_at(path, &listed);
@@ -213,24 +214,54 @@ fn write_at(path: &std::path::Path, listed: &[Candidate]) {
 fn fetch(
     roots: ferrox_core::tls::Anchors,
     upstream: Option<&crate::foxy::UpstreamProxy>,
+    relay: Option<&crate::foxy_relay::Relay>,
 ) -> Option<Vec<Candidate>> {
-    let mut endpoint = Endpoint::parse(CATALOG_URL, roots)?;
+    let Some(mut endpoint) = Endpoint::parse(CATALOG_URL, roots) else {
+        eprintln!("foxy: the catalogue URL is not dialable: {CATALOG_URL}");
+        return None;
+    };
     endpoint.upstream = upstream.cloned();
-    let reply = crate::foxy_account::send(
-        &endpoint,
+    endpoint.relay = relay.cloned().map(std::sync::Arc::new);
+    fetch_endpoint(&endpoint)
+}
+
+/// Fetch the list through an endpoint whose relay and route are already attached, bounded by the cache cap rather than a page.
+fn fetch_endpoint(endpoint: &Endpoint) -> Option<Vec<Candidate>> {
+    let reply = match crate::foxy_account::send_limited(
+        endpoint,
         &Mutex::new(Jar::default()),
         Agent::Api,
         "GET",
         "",
         &[],
         b"",
-    )
-    .ok()?;
+        CATALOG_FILE_CAP,
+    ) {
+        Ok(reply) => reply,
+        Err(why) => {
+            eprintln!("foxy: the catalogue fetch failed: {why}");
+            return None;
+        }
+    };
     if reply.status / 100 != 2 {
+        eprintln!("foxy: the catalogue answered {}", reply.status);
         return None;
     }
-    let body = json::parse(&String::from_utf8_lossy(&reply.body)).ok()?;
-    Some(edges_of(&body))
+    let body = match json::parse(&String::from_utf8_lossy(&reply.body)) {
+        Ok(body) => body,
+        Err(why) => {
+            eprintln!("foxy: the catalogue is not JSON: {why}");
+            return None;
+        }
+    };
+    let listed = edges_of(&body);
+    if listed.is_empty() {
+        eprintln!(
+            "foxy: the catalogue listed no dialable edge in {} bytes",
+            reply.body.len()
+        );
+    }
+    Some(listed)
 }
 
 /// A record is dropped, not dialled, when it has no code or cities, is the anycast placeholder, or is quarantined.
@@ -474,6 +505,136 @@ mod tests {
         assert!(
             read_at(&path).1.is_empty(),
             "no file is no list, and never a guess"
+        );
+    }
+
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::sync::Arc;
+
+    struct Catalogue {
+        address: std::net::SocketAddr,
+        roots: ferrox_core::tls::Anchors,
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    fn serve_catalogue(body: String) -> Catalogue {
+        let minted = rcgen::generate_simple_self_signed(vec![
+            "firefox.settings.services.mozilla.com".to_owned(),
+            "relay.example".to_owned(),
+        ])
+        .expect("mints");
+        let roots = crate::quic::parse_ca_pem(minted.cert.pem().as_bytes());
+        let key_pem = crate::quic::der_to_pem(&minted.signing_key.serialize_der(), "PRIVATE KEY");
+        let identity = ferrox_core::tls::parse_pem_identity(minted.cert.pem().as_bytes(), &key_pem)
+            .expect("identity");
+        let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let address = listener.local_addr().expect("addr");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                let Ok(mut tls) = ferrox_core::tls::accept(&identity, stream) else {
+                    continue;
+                };
+                let mut reader = BufReader::new(&mut tls);
+                let mut request = String::new();
+                if reader.read_line(&mut request).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let target = request.split(' ').nth(1).unwrap_or("").to_owned();
+                loop {
+                    let mut head = String::new();
+                    if reader.read_line(&mut head).unwrap_or(0) == 0
+                        || head == "\r\n"
+                        || head == "\n"
+                    {
+                        break;
+                    }
+                }
+                drop(reader);
+                if let Ok(mut seen) = log.lock() {
+                    seen.push(target.clone());
+                }
+                let payload = if target.starts_with("/?url=") {
+                    body.clone()
+                } else {
+                    String::new()
+                };
+                let status = if target.starts_with("/?url=") {
+                    "200 OK"
+                } else {
+                    "406 Challenge"
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = tls.write_all(response.as_bytes());
+                let _ = tls.write_all(payload.as_bytes());
+                let _ = tls.flush();
+            }
+        });
+        Catalogue {
+            address,
+            roots: roots.into(),
+            seen,
+        }
+    }
+
+    fn endpoint_at(
+        url: &str,
+        address: std::net::SocketAddr,
+        roots: &ferrox_core::tls::Anchors,
+    ) -> Endpoint {
+        let mut endpoint = Endpoint::parse(url, roots.clone()).expect("parses");
+        endpoint.address = Some(address);
+        endpoint
+    }
+
+    #[test]
+    fn a_megabyte_catalogue_rides_the_catalogue_relay_and_parses() {
+        let mut body = BODY.to_owned();
+        body.push_str(&" ".repeat(1024 * 1024 + 4096));
+        let server = serve_catalogue(body);
+        let mut endpoint = endpoint_at(CATALOG_URL, server.address, &server.roots);
+        let relay_endpoint = endpoint_at("https://relay.example/", server.address, &server.roots);
+        endpoint.relay = Some(Arc::new(crate::foxy_relay::Relay {
+            candidates: vec![relay_endpoint],
+            routes: crate::foxy_relay::ALL_ROUTES,
+            failover: vec![406, 451],
+        }));
+        let edges = fetch_endpoint(&endpoint).expect("the relayed catalogue is read");
+        assert_eq!(edges.len(), 4);
+        let seen = server.seen.lock().expect("seen").clone();
+        assert_eq!(seen.len(), 2, "direct then relay: {seen:?}");
+        assert_eq!(
+            seen[0],
+            "/v1/buckets/main/collections/vpn-serverlist/records"
+        );
+        assert!(seen[1].starts_with("/?url="), "{seen:?}");
+        assert!(
+            seen[1].contains("firefox.settings.services.mozilla.com"),
+            "{seen:?}"
+        );
+    }
+
+    #[test]
+    fn a_relay_without_the_catalogue_route_does_not_carry_it() {
+        let server = serve_catalogue(BODY.to_owned());
+        let mut endpoint = endpoint_at(CATALOG_URL, server.address, &server.roots);
+        let relay_endpoint = endpoint_at("https://relay.example/", server.address, &server.roots);
+        endpoint.relay = Some(Arc::new(crate::foxy_relay::Relay {
+            candidates: vec![relay_endpoint],
+            routes: 1,
+            failover: vec![406, 451],
+        }));
+        assert!(fetch_endpoint(&endpoint).is_none());
+        let seen = server.seen.lock().expect("seen").clone();
+        assert_eq!(
+            seen,
+            ["/v1/buckets/main/collections/vpn-serverlist/records"],
+            "the masked route never reaches the hop"
         );
     }
 }
