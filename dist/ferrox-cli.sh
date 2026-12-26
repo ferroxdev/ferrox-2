@@ -382,7 +382,8 @@ outbound (choose one)
   --trojan HOST:PORT --password PW
   --ss HOST:PORT --method METHOD --password PW
   --link URL             any share link: vless, vmess, trojan, ss/ss2022, hysteria/2,
-                         tuic, anytls, shadowtls, snell, naive, wireguard, socks or http
+                         tuic, juicity, anytls, shadowtls, snell, ssh, naive,
+                         wireguard, socks or http
   --config FILE          any JSON config this binary serves, used verbatim
 
 foxy options (email + password is the whole setup; there is no server to name)
@@ -1899,7 +1900,7 @@ def truthy(value):
     return (value or "").strip().lower() in ("1", "true", "yes", "on")
 
 if "://" not in link:
-    fail("--link wants a share link: vless://, vmess://, trojan://, ss://, tuic://, anytls://, shadowtls://, snell://, hysteria2://, naive+https://, wireguard:// or socks://")
+    fail("--link wants a share link: vless://, vmess://, trojan://, ss://, tuic://, juicity://, anytls://, shadowtls://, snell://, ssh://, hysteria2://, naive+https://, wireguard:// or socks://")
 
 scheme = link.split("://", 1)[0].lower()
 
@@ -1932,7 +1933,7 @@ def split_share():
             host, port = hostport, ""
     if not port.isdigit():
         port = str({"ss": 8388, "ss2022": 8388, "shadowsocks": 8388,
-                    "snell": 8388, "wg": 51820, "wireguard": 51820,
+                    "snell": 8388, "ssh": 22, "wg": 51820, "wireguard": 51820,
                     "socks": 1080, "socks5": 1080, "socks5h": 1080,
                     "http": 80}.get(scheme, 443))
     params = {}
@@ -2188,6 +2189,65 @@ def snell(share):
         settings["mode"] = get(share, "mode")
     return {"protocol": "snell", "settings": settings}
 
+def juicity(share):
+    uuid, password = userinfo(share)
+    settings = {"address": share["host"], "port": share["port"],
+                "uuid": uuid, "password": password}
+    if get(share, "congestion_control", "congestion"):
+        settings["congestion_control"] = get(share, "congestion_control", "congestion")
+    rtt = get(share, "enable_0rtt", "zero-rtt")
+    if rtt:
+        settings["enable_0rtt"] = rtt.strip().lower() not in (
+            "0", "f", "false", "no", "off")
+    interval = get(share, "keep_alive_interval", "heartbeat")
+    if interval.isdigit():
+        settings["keep_alive_interval"] = int(interval)
+    pin = get(share, "pinned_certchain_sha256", "pinnedcertchainsha256")
+    if pin:
+        settings["pinned_certchain_sha256"] = pin
+    if truthy(get(share, "underlay")):
+        settings["underlay"] = True
+    sni = get(share, "sni", "peer") or share["host"]
+    tls = {"serverName": sni, "alpn": ["h3"]}
+    if truthy(get(share, "allow_insecure", "allowinsecure", "insecure", "skipverify")):
+        tls["allowInsecure"] = True
+    if get(share, "ech"):
+        tls["echConfigList"] = get(share, "ech")
+    if get(share, "pinnedpeercertsha256", "pcs"):
+        tls["pinnedPeerCertSha256"] = get(share, "pinnedpeercertsha256", "pcs")
+    if get(share, "vcn"):
+        tls["verifyPeerCertByName"] = get(share, "vcn")
+    return {"protocol": "juicity", "settings": settings,
+            "streamSettings": {"security": "tls", "tlsSettings": tls}}
+
+def ssh(share):
+    user, password = userinfo(share)
+    if not user:
+        fail("an ssh link needs a user; nothing was started.")
+    if not share["host"]:
+        fail("an ssh link needs a host; nothing was started.")
+    settings = {"address": share["host"], "port": share["port"], "user": user}
+    if password:
+        settings["password"] = password
+    for name in ("private_key", "private_key_path", "private_key_passphrase"):
+        if get(share, name):
+            settings[name] = get(share, name)
+    host_key = get(share, "host_key")
+    if host_key:
+        settings["host_key"] = [item.strip() for item in host_key.split(",")
+                                if item.strip()]
+    else:
+        print("warning: ssh link carries no host_key pin; the SSH host is "
+              "unauthenticated encryption only", file=sys.stderr)
+    if get(share, "host_key_algorithms"):
+        settings["host_key_algorithms"] = [
+            item.strip() for item in get(share, "host_key_algorithms").split(",")
+            if item.strip()]
+    for name in ("client_version", "cipher", "mac", "kex_algorithm"):
+        if get(share, name):
+            settings[name] = get(share, name)
+    return {"protocol": "ssh", "settings": settings}
+
 def naive(share):
     username, password = userinfo(share)
     return {"protocol": "naive", "settings": {"servers": [{
@@ -2244,12 +2304,16 @@ else:
         document = hysteria(share, 2)
     elif scheme == "tuic":
         document = tuic(share)
+    elif scheme == "juicity":
+        document = juicity(share)
     elif scheme == "anytls":
         document = anytls(share)
     elif scheme == "shadowtls":
         document = shadowtls(share)
     elif scheme == "snell":
         document = snell(share)
+    elif scheme == "ssh":
+        document = ssh(share)
     elif scheme in ("naive", "naive+https", "naive+http"):
         document = naive(share)
     elif scheme in ("wireguard", "wg"):
@@ -2259,7 +2323,7 @@ else:
     elif scheme in ("http", "https"):
         document = server("http", share)
     else:
-        fail("`%s://` is not a scheme --link converts (vless, vmess, trojan, ss, ss2022, hysteria, hysteria2, tuic, anytls, shadowtls, snell, naive, wireguard, socks, http); nothing was started." % scheme)
+        fail("`%s://` is not a scheme --link converts (vless, vmess, trojan, ss, ss2022, hysteria, hysteria2, tuic, juicity, anytls, shadowtls, snell, ssh, naive, wireguard, socks, http); nothing was started." % scheme)
 
 print(json.dumps(document))
 PY
