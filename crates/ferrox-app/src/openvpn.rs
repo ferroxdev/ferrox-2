@@ -1155,15 +1155,23 @@ impl ControlStream {
             let Some(queue) = self.outbound_deferred.get(port) else {
                 continue;
             };
-            for item in queue {
-                if self
-                    .flow_credits
-                    .get(&item.2)
-                    .map_or(initial, |credit| credit.available)
-                    >= self.flow_charge(item.2, item.3, item.1)
-                {
-                    return true;
-                }
+            let Some(front) = queue.front() else {
+                continue;
+            };
+            if self
+                .flow_credits
+                .get(&front.2)
+                .map_or(initial, |credit| credit.available)
+                >= self.flow_charge(front.2, front.3, front.1)
+            {
+                return true;
+            }
+            if queue
+                .iter()
+                .skip(1)
+                .any(|item| self.flow_charge(item.2, item.3, item.1) == 0)
+            {
+                return true;
             }
         }
         false
