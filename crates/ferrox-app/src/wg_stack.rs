@@ -409,7 +409,8 @@ impl TxToken for QueueTx<'_> {
         room[..self.headroom].fill(std::mem::MaybeUninit::new(0));
         let answer = f(crate::proxy::room_as_mut_bytes(&mut room[self.headroom..]));
         room.reserve(WG_TAG_SIZE);
-        self.tx.push_back(Buf::Vec(crate::proxy::assume_filled(room)));
+        self.tx
+            .push_back(Buf::Vec(crate::proxy::assume_filled(room)));
         answer
     }
 }
