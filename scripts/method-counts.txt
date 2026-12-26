@@ -49,6 +49,15 @@ tuic sweep-dedupe-ns-per-session 15.6 .github/workflows/bench.yml
 tuic sink-lookup-ns-per-datagram 4.7 .github/workflows/bench.yml
 tuic address-families 3 ferrox-core-tuic::tests::the_three_address_families_match_the_wire
 tuic outbound-spellings-parsed 1 ferrox-app-tuic::tests::a_tuic_outbound_reads_the_reference_spellings
+# --- Juicity (QUIC) ---------------------------------------------------------
+juicity ops-retired-instructions UNBLESSED scripts/count-ops.sh
+juicity syscalls-per-connect UNBLESSED scripts/count-ops.sh
+juicity udp-frame-payload-copies-per-frame 0 ferrox-core-juicity::tests::a_udp_frame_payload_is_a_slice_of_the_read_buffer
+juicity nanoseconds-per-frame UNBLESSED .github/workflows/bench.yml
+juicity address-families 3 ferrox-core-juicity::tests::trojanc_addresses_use_the_reference_tags
+juicity outbound-spellings-parsed 1 ferrox-app-juicity::tests::a_juicity_outbound_reads_the_reference_spellings
+juicity users-shapes-read 3 ferrox-app-juicity::tests::juicity_users_are_read_from_each_reference_shape
+
 anytls ops-retired-instructions UNBLESSED scripts/count-ops.sh
 anytls frame-header-instructions 61825 ferrox-app-anytls::tests::frame_header_new
 anytls settings-bytes-instructions 1254557 ferrox-app-anytls::tests::settings_bytes_new
@@ -1557,3 +1566,7 @@ carrier-grpc-lite ops-retired-instructions UNBLESSED scripts/count-ops.sh
 carrier-grpc-lite syscalls-per-relayed-byte UNBLESSED scripts/count-ops.sh
 carrier-grpc-lite memory-copies-per-relayed-byte UNBLESSED no copy checker yet
 carrier-grpc-lite nanoseconds-per-relayed-byte UNBLESSED .github/workflows/benchmark-matrix.yml
+shadowquic ops-retired-instructions UNBLESSED scripts/count-ops.sh
+shadowquic syscalls-per-connect UNBLESSED scripts/count-ops.sh
+shadowquic udp-control-allocations 0 ferrox-core-shadowquic::tests::udp_control_frame_lands_in_the_callers_buffer
+shadowquic nanoseconds-per-control-frame 10.5 .github/workflows/bench.yml

@@ -342,8 +342,7 @@ fn ctr_ghash8(
     let done = groups.len() * 8;
     for g in groups.iter_mut() {
         let mut ks = ctr8v_p(template, ctr);
-        <uint8x16_t as Lanes>::encrypt4(rk, &mut ks[0]);
-        <uint8x16_t as Lanes>::encrypt4(rk, &mut ks[1]);
+        encrypt8(rk, &mut ks);
         let mut ct = load_pairs(g);
         for (i, pair) in ct.iter_mut().enumerate() {
             pair.lo = <uint8x16_t as Lanes>::xor(ks[i / 2][i % 2 * 2], pair.lo);
@@ -398,8 +397,7 @@ fn ctr_ghash8_from(
     let done = dgroups.len() * 8;
     for (sg, dg) in sgroups.iter().zip(dgroups.iter_mut()) {
         let mut ks = ctr8v_p(template, ctr);
-        <uint8x16_t as Lanes>::encrypt4(rk, &mut ks[0]);
-        <uint8x16_t as Lanes>::encrypt4(rk, &mut ks[1]);
+        encrypt8(rk, &mut ks);
         let mut ct = load_pairs(sg);
         for (i, pair) in ct.iter_mut().enumerate() {
             pair.lo = <uint8x16_t as Lanes>::xor(ks[i / 2][i % 2 * 2], pair.lo);
@@ -453,14 +451,67 @@ fn ghash8(
 }
 
 #[inline(always)]
+fn aes_round8(key: uint8x16_t, s: &mut [[uint8x16_t; 4]; 2]) {
+    unsafe {
+        for group in s.iter_mut() {
+            for lane in group.iter_mut() {
+                *lane = vaesmcq_u8(vaeseq_u8(*lane, key));
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn aes_final8(last: uint8x16_t, key: uint8x16_t, s: &mut [[uint8x16_t; 4]; 2]) {
+    unsafe {
+        for group in s.iter_mut() {
+            for lane in group.iter_mut() {
+                *lane = veorq_u8(vaeseq_u8(*lane, last), key);
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn encrypt8(rk: &[uint8x16_t; 11], s: &mut [[uint8x16_t; 4]; 2]) {
+    aes_round8(rk[0], s);
+    aes_round8(rk[1], s);
+    aes_round8(rk[2], s);
+    aes_round8(rk[3], s);
+    aes_round8(rk[4], s);
+    aes_round8(rk[5], s);
+    aes_round8(rk[6], s);
+    aes_round8(rk[7], s);
+    aes_round8(rk[8], s);
+    aes_final8(rk[9], rk[10], s);
+}
+
+#[inline(always)]
+fn encrypt8_256(rk: &[uint8x16_t; 15], s: &mut [[uint8x16_t; 4]; 2]) {
+    aes_round8(rk[0], s);
+    aes_round8(rk[1], s);
+    aes_round8(rk[2], s);
+    aes_round8(rk[3], s);
+    aes_round8(rk[4], s);
+    aes_round8(rk[5], s);
+    aes_round8(rk[6], s);
+    aes_round8(rk[7], s);
+    aes_round8(rk[8], s);
+    aes_round8(rk[9], s);
+    aes_round8(rk[10], s);
+    aes_round8(rk[11], s);
+    aes_round8(rk[12], s);
+    aes_final8(rk[13], rk[14], s);
+}
+
+#[inline(always)]
 fn ctr_only8(rk: &[uint8x16_t; 11], template: uint8x16_t, buf: &mut [u8], mut ctr: u32) {
     let (blocks, _tail_bytes) = buf.as_chunks_mut::<16>();
     let (groups, _rest_blocks) = blocks.as_chunks_mut::<8>();
     let done = groups.len() * 8;
     for g in groups.iter_mut() {
         let mut ks = ctr8v_p(template, ctr);
-        <uint8x16_t as Lanes>::encrypt4(rk, &mut ks[0]);
-        <uint8x16_t as Lanes>::encrypt4(rk, &mut ks[1]);
+        encrypt8(rk, &mut ks);
         let mut ct = load_pairs(g);
         for (i, pair) in ct.iter_mut().enumerate() {
             pair.lo = <uint8x16_t as Lanes>::xor(pair.lo, ks[i / 2][i % 2 * 2]);
@@ -506,8 +557,7 @@ fn ctr_ghash8_256(
     let done = groups.len() * 8;
     for g in groups.iter_mut() {
         let mut ks = ctr8v_p(template, ctr);
-        <uint8x16_t as Lanes>::encrypt4_256(rk, &mut ks[0]);
-        <uint8x16_t as Lanes>::encrypt4_256(rk, &mut ks[1]);
+        encrypt8_256(rk, &mut ks);
         let mut ct = load_pairs(g);
         for (i, pair) in ct.iter_mut().enumerate() {
             pair.lo = <uint8x16_t as Lanes>::xor(ks[i / 2][i % 2 * 2], pair.lo);
@@ -564,8 +614,7 @@ fn ctr_ghash8_from_256(
     let done = sgroups.len() * 8;
     for (sg, dg) in sgroups.iter().zip(dgroups.iter_mut()) {
         let mut ks = ctr8v_p(template, ctr);
-        <uint8x16_t as Lanes>::encrypt4_256(rk, &mut ks[0]);
-        <uint8x16_t as Lanes>::encrypt4_256(rk, &mut ks[1]);
+        encrypt8_256(rk, &mut ks);
         let mut ct = load_pairs(sg);
         for (i, pair) in ct.iter_mut().enumerate() {
             pair.lo = <uint8x16_t as Lanes>::xor(ks[i / 2][i % 2 * 2], pair.lo);
@@ -620,8 +669,7 @@ unsafe fn ctr_ghash8_from_256_uninit(
     let done = sgroups.len() * 8;
     for (group, sg) in sgroups.iter().enumerate() {
         let mut ks = ctr8v_p(template, ctr);
-        <uint8x16_t as Lanes>::encrypt4_256(rk, &mut ks[0]);
-        <uint8x16_t as Lanes>::encrypt4_256(rk, &mut ks[1]);
+        encrypt8_256(rk, &mut ks);
         let mut ct = load_pairs(sg);
         for (i, pair) in ct.iter_mut().enumerate() {
             pair.lo = <uint8x16_t as Lanes>::xor(ks[i / 2][i % 2 * 2], pair.lo);
@@ -686,8 +734,7 @@ unsafe fn ctr_ghash8_from_uninit(
     let done = sgroups.len() * 8;
     for (group, sg) in sgroups.iter().enumerate() {
         let mut ks = ctr8v_p(template, ctr);
-        <uint8x16_t as Lanes>::encrypt4(rk, &mut ks[0]);
-        <uint8x16_t as Lanes>::encrypt4(rk, &mut ks[1]);
+        encrypt8(rk, &mut ks);
         let mut ct = load_pairs(sg);
         for (i, pair) in ct.iter_mut().enumerate() {
             pair.lo = <uint8x16_t as Lanes>::xor(ks[i / 2][i % 2 * 2], pair.lo);
@@ -736,8 +783,7 @@ fn ctr_only8_256(rk: &[uint8x16_t; 15], template: uint8x16_t, buf: &mut [u8], mu
     let done = groups.len() * 8;
     for g in groups.iter_mut() {
         let mut ks = ctr8v_p(template, ctr);
-        <uint8x16_t as Lanes>::encrypt4_256(rk, &mut ks[0]);
-        <uint8x16_t as Lanes>::encrypt4_256(rk, &mut ks[1]);
+        encrypt8_256(rk, &mut ks);
         let mut ct = load_pairs(g);
         for (i, pair) in ct.iter_mut().enumerate() {
             pair.lo = <uint8x16_t as Lanes>::xor(pair.lo, ks[i / 2][i % 2 * 2]);

@@ -810,7 +810,7 @@ fn combo(options: &[&str], active: usize) -> ComboBoxText {
     combo
 }
 
-const PROTOCOLS: [Protocol; 20] = [
+const PROTOCOLS: [Protocol; 21] = [
     Protocol::Vless,
     Protocol::Vmess,
     Protocol::Trojan,
@@ -831,6 +831,7 @@ const PROTOCOLS: [Protocol; 20] = [
     Protocol::OpenConnect,
     Protocol::Sstp,
     Protocol::Slipstream,
+    Protocol::Juicity,
 ];
 
 fn protocol_index(protocol: Protocol) -> u32 {

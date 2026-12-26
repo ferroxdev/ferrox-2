@@ -94,7 +94,7 @@ pub fn fills_required(
     prompt
         .required_inputs_for(addons)
         .filter(|name| !supplied.contains_key(*name))
-        .filter(|name| *name != "references" && FILLABLE.contains(name))
+        .filter(|name| FILLABLE.contains(name))
         .all(|name| values.contains_key(name))
 }
 
@@ -119,7 +119,7 @@ pub fn next_target<'a>(
     let required: Vec<&str> = prompt
         .required_inputs_for(addons)
         .filter(|name| !supplied.contains_key(*name))
-        .filter(|name| *name != "references" && FILLABLE.contains(name))
+        .filter(|name| FILLABLE.contains(name))
         .collect();
     let mut chosen = None;
     for row in candidates.iter().copied() {
@@ -406,8 +406,8 @@ update the pins, nothing per-method here
         let prompt = library.prompt(1).unwrap();
         let wg = state().methods[2].clone();
         let values = fill(prompt, &wg, &state().pins);
-        // The WireGuard row names amneziawg-go, not quiche.
-        assert_eq!(values["references"], "xray-core, sing-box, amneziawg-go");
+        // The WireGuard row's ledger page names the core pins, not quiche or amneziawg-go.
+        assert_eq!(values["references"], "xray-core, sing-box");
         // A template with no row gets the core set.
         assert_eq!(state().references(), "xray-core, sing-box");
     }
@@ -459,7 +459,8 @@ update the pins, nothing per-method here
             high_priority: true,
             page: "docs/function/half.md".to_owned(),
             real_page: true,
-            text: "| 1 | A high-priority half-wired row | partial — high priority |".to_owned(),
+            text: "| 1 | A high-priority half-wired row | partial — high priority | xray-core |"
+                .to_owned(),
         });
         made.methods.push(MethodRow {
             section: 'D',

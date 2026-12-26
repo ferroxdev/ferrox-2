@@ -419,7 +419,7 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: target/parity-engines
-          key: matrix-engines-v3-${{ inputs.runner }}-${{ hashFiles('upstream/pins.toml', 'scripts/lib-engines.sh', 'scripts/patch-sing-box.py', 'scripts/patch-xray-rs.py', 'scripts/run-aether.py', 'scripts/run-openvpn.py') }}
+          key: matrix-engines-v3-${{ inputs.runner }}-${{ hashFiles('upstream/pins.toml', 'scripts/lib-engines.sh', 'scripts/patch-sing-box.py', 'scripts/patch-xray-rs.py', 'scripts/run-aether.py', 'scripts/run-openvpn.py', 'scripts/run-juicity.py', 'scripts/run-v2raya.py') }}
       - name: add the inner hop's loopback address
         if: runner.os == 'macOS'
         shell: bash

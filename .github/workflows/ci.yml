@@ -520,6 +520,51 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
+  shadowquic-proof:
+    name: ShadowQUIC proof
+    needs: plan
+    if: contains(needs.plan.outputs.methods, 'shadowquic') || needs.plan.outputs.wide == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: ci-proof
+          cache-on-failure: true
+      - name: build the pinned upstream ShadowQUIC binary
+        shell: bash
+        env:
+          RUSTFLAGS: ""
+        run: |
+          ./scripts/fetch-upstream.sh --only shadowquic
+          cargo build --locked --release --manifest-path upstream/shadowquic/Cargo.toml \
+            -p shadowquic --no-default-features --features shadowquic-quinn,ring \
+            --target-dir "$GITHUB_WORKSPACE/target/shadowquic-proof-upstream"
+      - name: build ferrox-app
+        shell: bash
+        run: cargo build --locked --release -p ferrox-app
+      - name: run the live ShadowQUIC interop proof
+        shell: bash
+        run: |
+          python3 scripts/shadowquic-proof.py run \
+            --ferrox target/release/ferrox-app \
+            --upstream target/shadowquic-proof-upstream/release/shadowquic \
+            --out target/shadowquic-proof/results.jsonl | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: publish the ShadowQUIC proof rows
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: shadowquic-proof
+          path: target/shadowquic-proof/results.jsonl
+          retention-days: 14
+          if-no-files-found: ignore
+
   foxy-proof:
     name: Foxy proof
     needs: plan
@@ -750,7 +795,7 @@ jobs:
 
   result:
     name: result
-    needs: [plan, gates, lint, test, links, openvpn-proof, hysteria-proof, foxy-proof, dns-proof, cloudflared-proof]
+    needs: [plan, gates, lint, test, links, openvpn-proof, hysteria-proof, shadowquic-proof, foxy-proof, dns-proof, cloudflared-proof]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

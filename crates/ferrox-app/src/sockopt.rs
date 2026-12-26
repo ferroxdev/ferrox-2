@@ -162,6 +162,7 @@ pub(crate) struct SocketOptions {
     mptcp: bool,
     custom: Vec<CustomSockopt>,
     dialer_proxy: Option<Arc<str>>,
+    protect_path: Option<Arc<str>>,
     route: RouteLink,
 }
 
@@ -474,6 +475,7 @@ fn parse_with(node: Option<&Json>, dialer: &str) -> Result<Option<SocketOptions>
         mptcp,
         custom,
         dialer_proxy,
+        protect_path: None,
         route: RouteLink::default(),
     }))
 }
@@ -806,6 +808,30 @@ impl SocketOptions {
         self.dialer_proxy.as_deref()
     }
 
+    /// The same options without the device bind, for a loopback peer the reference leaves unbound.
+    pub(crate) fn without_interface(&self) -> Self {
+        let mut options = self.clone();
+        options.interface = None;
+        options
+    }
+
+    /// Whether this socket config carries only a `dialerProxy`, as a route whose hop owns the rest of the dial settings does.
+    pub(crate) fn only_dialer_proxy(&self) -> bool {
+        let plain = Self {
+            dialer_proxy: self.dialer_proxy.clone(),
+            keep_alive: self.keep_alive,
+            ..Self::default()
+        };
+        let default_keep_alive = matches!(
+            self.keep_alive,
+            None | Some(KeepAlive::Enabled {
+                idle: None,
+                interval: None,
+            })
+        );
+        default_keep_alive && !self.keep_alive_set && *self == plain
+    }
+
     /// The happy-eyeballs race this socket config asks for, or `None` for one address.
     pub(crate) fn happy_eyeballs(&self) -> Option<HappyEyeballs> {
         self.happy_eyeballs
@@ -854,6 +880,39 @@ impl SocketOptions {
             return v4;
         }
         Vec::new()
+    }
+
+    /// Set the mark this socket carries unless an explicit option already names one.
+    pub(crate) fn with_fallback_mark(mut self, mark: Option<i32>) -> Self {
+        if self.mark.is_none() {
+            self.mark = mark;
+        }
+        self
+    }
+
+    /// Set the mark this socket carries, replacing any earlier value.
+    pub(crate) fn with_mark(mut self, mark: i32) -> Self {
+        self.mark = Some(mark);
+        self
+    }
+
+    /// Hand dial sockets to a Unix-socket protector before they bind and connect.
+    pub(crate) fn with_protect_path(mut self, path: Option<Arc<str>>) -> Self {
+        self.protect_path = path;
+        self
+    }
+
+    /// The Unix-socket protector this config names, if any.
+    pub(crate) fn protect_path(&self) -> Option<Arc<str>> {
+        self.protect_path.clone()
+    }
+
+    /// Carry an outer protector into a hop unless the hop names its own.
+    pub(crate) fn with_fallback_protect_path(mut self, path: Option<Arc<str>>) -> Self {
+        if self.protect_path.is_none() {
+            self.protect_path = path;
+        }
+        self
     }
 
     /// Replace the hop this outbound dials through, or clear it for a direct dial.
@@ -1094,6 +1153,9 @@ impl SocketOptions {
                 }
                 None => socket.set_keepalive(false)?,
             }
+        }
+        if !listen && let Some(path) = self.protect_path.as_deref() {
+            protect_socket(socket, path)?;
         }
         platform::apply(self, socket, addr, tcp, listen)?;
         self.apply_custom(socket, network(tcp, addr))
@@ -1349,6 +1411,46 @@ pub(crate) fn datagram_at(
         .set_read_timeout(Some(timeout))
         .map_err(|e| format!("ech: udp timeout: {e}"))?;
     Ok(UdpSocket::from(socket))
+}
+
+/// The IPv6 scope index a literal's `%zone` names: a numeric index passes through, a name uses the platform interface lookup.
+pub(crate) fn scope_index(zone: &str) -> io::Result<u32> {
+    let zone = zone.trim();
+    if zone.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "an empty IPv6 zone",
+        ));
+    }
+    if let Ok(index) = zone.parse::<u32>() {
+        return Ok(index);
+    }
+    #[cfg(unix)]
+    {
+        let name = std::ffi::CString::new(zone)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "interface name"))?;
+        // SAFETY: the name is a live NUL-terminated string.
+        let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+        if index == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("interface `{zone}`"),
+            ));
+        }
+        Ok(index)
+    }
+    #[cfg(windows)]
+    {
+        platform::interface_index(zone)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = zone;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "IPv6 zones are not supported on this platform",
+        ))
+    }
 }
 
 /// Resolve a config bind address inside the dial budget: a literal is itself, a name goes through the bounded resolver (installed first), never an unbounded startup `getaddrinfo`.
@@ -1668,6 +1770,127 @@ fn domain_of(addr: SocketAddr) -> Domain {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn protect_socket(socket: &Socket, path: &str) -> io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+
+    let c_path = std::ffi::CString::new(path)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "protect_path has a NUL byte"))?;
+    let bytes = c_path.as_bytes_with_nul();
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.len() > addr.sun_path.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "protect_path is longer than a Unix socket address",
+        ));
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (slot, byte) in addr.sun_path.iter_mut().zip(bytes) {
+        *slot = libc::c_char::from_ne_bytes([*byte]);
+    }
+    let fd = socket.as_raw_fd();
+    // SAFETY: the descriptor is owned by this call and closed below.
+    let unix = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if unix < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let result = protect_over_unix(unix, &addr, fd);
+    // SAFETY: `unix` was opened above and is no longer used.
+    unsafe { libc::close(unix) };
+    result.map_err(|error| io::Error::new(error.kind(), format!("protect_path `{path}`: {error}")))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn protect_over_unix(
+    unix: libc::c_int,
+    addr: &libc::sockaddr_un,
+    fd: libc::c_int,
+) -> io::Result<()> {
+    #[repr(align(8))]
+    struct Control([u8; 64]);
+
+    let timeout = libc::timeval {
+        tv_sec: 3,
+        tv_usec: 0,
+    };
+    for option in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
+        // SAFETY: `timeout` outlives the call and `unix` is a live socket.
+        let rc = unsafe {
+            libc::setsockopt(
+                unix,
+                libc::SOL_SOCKET,
+                option,
+                std::ptr::addr_of!(timeout).cast(),
+                std::mem::size_of_val(&timeout) as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    // SAFETY: `addr` is initialized with a family and NUL-terminated path.
+    let rc = unsafe {
+        libc::connect(
+            unix,
+            std::ptr::addr_of!(*addr).cast(),
+            std::mem::size_of_val(addr) as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let data_len = std::mem::size_of::<libc::c_int>() as libc::c_uint;
+    let control_len = unsafe { libc::CMSG_SPACE(data_len) } as usize;
+    let mut control = Control([0u8; 64]);
+    if control_len > control.0.len() {
+        return Err(io::Error::other("SCM_RIGHTS control buffer too small"));
+    }
+    let mut iov = libc::iovec {
+        iov_base: std::ptr::null_mut(),
+        iov_len: 0,
+    };
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &raw mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.0.as_mut_ptr().cast();
+    msg.msg_controllen = control_len;
+    // SAFETY: `msg` owns `control` for the duration of the call.
+    let cmsg = unsafe { libc::CMSG_FIRSTHDR(&raw const msg) };
+    if cmsg.is_null() {
+        return Err(io::Error::other("SCM_RIGHTS control message unavailable"));
+    }
+    // SAFETY: `cmsg` points inside `control`, which is large enough for one descriptor.
+    unsafe {
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(data_len) as libc::size_t;
+        std::ptr::write_unaligned(libc::CMSG_DATA(cmsg).cast::<libc::c_int>(), fd);
+    }
+    // SAFETY: `msg` references live `iov` and `control` buffers.
+    let sent = unsafe { libc::sendmsg(unix, &raw const msg, 0) };
+    if sent < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut reply = 0u8;
+    // SAFETY: `reply` is one writable byte and `unix` is connected.
+    let read = unsafe { libc::read(unix, std::ptr::addr_of_mut!(reply).cast(), 1) };
+    if read == 1 {
+        Ok(())
+    } else if read < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "protect_path closed without acknowledgement",
+        ))
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn protect_socket(_socket: &Socket, _path: &str) -> io::Result<()> {
+    Ok(())
+}
+
 #[cfg(unix)]
 mod platform {
     use super::SocketOptions;
@@ -1943,7 +2166,7 @@ mod platform {
         Ok(())
     }
 
-    fn interface_index(interface: &str) -> io::Result<u32> {
+    pub(super) fn interface_index(interface: &str) -> io::Result<u32> {
         let name = std::ffi::CString::new(interface)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "interface name"))?;
         // SAFETY: `name` is a live NUL-terminated ANSI string.
@@ -2601,6 +2824,14 @@ mod tests {
             get_int(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVLOWAT),
             512
         );
+    }
+
+    #[test]
+    fn a_fallback_mark_yields_to_an_explicit_mark() {
+        let explicit = parsed(r#"{"mark":3}"#).with_fallback_mark(Some(7));
+        assert_eq!(explicit.effective_mark("tcp"), Some(3));
+        let unset = SocketOptions::default().with_fallback_mark(Some(7));
+        assert_eq!(unset.effective_mark("tcp"), Some(7));
     }
 
     #[cfg(target_os = "linux")]

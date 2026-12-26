@@ -124,7 +124,7 @@ fn split(link: &str) -> Result<Share, String> {
     }
     if matches!(
         scheme.to_ascii_lowercase().as_str(),
-        "vless" | "trojan" | "tuic" | "anytls" | "shadowtls" | "naive"
+        "vless" | "trojan" | "tuic" | "juicity" | "anytls" | "shadowtls" | "naive"
     ) && userinfo.is_empty()
     {
         return Err(
@@ -190,6 +190,7 @@ pub fn outbound(link: &str) -> Result<Value, String> {
         "hysteria" | "hy" => hysteria_outbound(&share, 1),
         "hysteria2" | "hy2" => hysteria_outbound(&share, 2),
         "tuic" => tuic_outbound(&share),
+        "juicity" => juicity_outbound(&share),
         "anytls" => anytls_outbound(&share),
         "shadowtls" => shadowtls_outbound(&share),
         "snell" => snell_outbound(&share),
@@ -200,7 +201,7 @@ pub fn outbound(link: &str) -> Result<Value, String> {
         "http" | "https" => server_outbound("http", &share),
         other => {
             return Err(format!(
-                "`{other}://` is not a scheme --link converts (vless, vmess, trojan, ss, ss2022, hysteria, hysteria2, tuic, anytls, shadowtls, snell, ssh, naive, wireguard, socks, http); nothing was started."
+                "`{other}://` is not a scheme --link converts (vless, vmess, trojan, ss, ss2022, hysteria, hysteria2, tuic, juicity, anytls, shadowtls, snell, ssh, naive, wireguard, socks, http); nothing was started."
             ));
         }
     };
@@ -661,6 +662,65 @@ fn tuic_outbound(share: &Share) -> Value {
     })
 }
 
+fn juicity_outbound(share: &Share) -> Value {
+    let (uuid, password) = userinfo(share);
+    let mut settings = json!({
+        "address": &share.host,
+        "port": share.port,
+        "uuid": uuid,
+        "password": password.unwrap_or("")
+    });
+    if let Some(congestion) = get(share, "congestion_control").or_else(|| get(share, "congestion"))
+    {
+        settings["congestion_control"] = Value::String(congestion.to_owned());
+    }
+    if let Some(rtt) = get(share, "enable_0rtt").or_else(|| get(share, "zero-rtt")) {
+        let rtt = rtt.trim().to_ascii_lowercase();
+        settings["enable_0rtt"] =
+            Value::Bool(!matches!(rtt.as_str(), "0" | "f" | "false" | "no" | "off"));
+    }
+    if let Some(interval) = get(share, "keep_alive_interval")
+        .or_else(|| get(share, "heartbeat"))
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        settings["keep_alive_interval"] = Value::from(interval);
+    }
+    if let Some(pin) =
+        get(share, "pinned_certchain_sha256").or_else(|| get(share, "pinnedcertchainsha256"))
+    {
+        settings["pinned_certchain_sha256"] = Value::String(pin.to_owned());
+    }
+    if truthy(get(share, "underlay")) {
+        settings["underlay"] = Value::Bool(true);
+    }
+    let sni = get(share, "sni")
+        .or_else(|| get(share, "peer"))
+        .unwrap_or(share.host.as_str());
+    let mut tls = json!({"serverName": sni, "alpn": ["h3"]});
+    if truthy(
+        get(share, "allow_insecure")
+            .or_else(|| get(share, "allowinsecure"))
+            .or_else(|| get(share, "insecure"))
+            .or_else(|| get(share, "skipverify")),
+    ) {
+        tls["allowInsecure"] = Value::Bool(true);
+    }
+    if let Some(ech) = get(share, "ech") {
+        tls["echConfigList"] = Value::String(ech.to_owned());
+    }
+    if let Some(pin) = get(share, "pinnedpeercertsha256").or_else(|| get(share, "pcs")) {
+        tls["pinnedPeerCertSha256"] = Value::String(pin.to_owned());
+    }
+    if let Some(vcn) = get(share, "vcn") {
+        tls["verifyPeerCertByName"] = Value::String(vcn.to_owned());
+    }
+    json!({
+        "protocol": "juicity",
+        "settings": settings,
+        "streamSettings": {"security": "tls", "tlsSettings": tls}
+    })
+}
+
 fn anytls_outbound(share: &Share) -> Value {
     let (user, rest) = userinfo(share);
     let password = rest.unwrap_or(user);
@@ -989,6 +1049,36 @@ mod tests {
         assert_eq!(
             value["streamSettings"]["tlsSettings"]["serverName"],
             "edge.example"
+        );
+    }
+
+    #[test]
+    fn a_juicity_link_becomes_a_juicity_outbound() {
+        let value = outbound("juicity://11111111-1111-1111-1111-111111111111:pw@example.com:443?peer=edge.example&congestion_control=cubic&heartbeat=15&underlay=1&skipVerify=1&pinned_certchain_sha256=y6a_I2P07FuA8XjUdFWfxZFoPSVK4V63XiVdRX2LseA%3D")
+            .expect("parses");
+        assert_eq!(protocol(&value), "juicity");
+        assert_eq!(
+            value["settings"]["uuid"],
+            "11111111-1111-1111-1111-111111111111"
+        );
+        assert_eq!(value["settings"]["password"], "pw");
+        assert_eq!(value["settings"]["congestion_control"], "cubic");
+        assert_eq!(value["settings"]["keep_alive_interval"], 15);
+        assert_eq!(
+            value["settings"]["pinned_certchain_sha256"],
+            "y6a_I2P07FuA8XjUdFWfxZFoPSVK4V63XiVdRX2LseA="
+        );
+        assert_eq!(value["settings"]["underlay"], true);
+        let off = outbound("juicity://u:p@h:1?enable_0rtt=OFF").expect("parses");
+        assert_eq!(off["settings"]["enable_0rtt"], false);
+        assert_eq!(value["streamSettings"]["security"], "tls");
+        assert_eq!(
+            value["streamSettings"]["tlsSettings"]["serverName"],
+            "edge.example"
+        );
+        assert_eq!(
+            value["streamSettings"]["tlsSettings"]["allowInsecure"],
+            true
         );
     }
 

@@ -377,7 +377,7 @@ private fun buildRaw(
     val value = runCatching { json.parseToJsonElement(raw) }.getOrNull() as? JsonObject
         ?: throw ConfigException("raw outbound is not JSON")
     if (value.containsKey("inbounds") || value.containsKey("outbounds")) {
-        val document = value.toMutableMap()
+        val document = normalizedXrayDocument(value).toMutableMap()
         prepareDocument(document, settings, socksPort, tunFd, metricsPort, chosenOutbound)
         return EngineConfig(
             EngineKind.FERROX,
@@ -386,7 +386,13 @@ private fun buildRaw(
         )
     }
     if (value.containsKey("protocol")) {
-        val document = xrayDocument(value, settings, socksPort, tunFd, metricsPort)
+        val document = xrayDocument(
+            normalizedXrayOutbound(value),
+            settings,
+            socksPort,
+            tunFd,
+            metricsPort,
+        )
         return EngineConfig(EngineKind.FERROX, prettyJson.encodeToString(JsonElement.serializer(), document), protocol)
     }
     if (value.containsKey("type")) {
@@ -440,14 +446,30 @@ private fun shareFromSingBox(value: JsonObject): Pair<Protocol, Share>? {
         } else {
             params["security"] = "tls"
         }
-        tls.str("server_name")?.let { params["sni"] = it }
-        if (tls.bool("insecure") == true) params["allowinsecure"] = "1"
+        (tls.str("server_name") ?: tls.str("peer"))?.let { params["sni"] = it }
+        if (tls.bool("insecure") == true || tls.bool("allow_insecure") == true ||
+            tls.bool("skip_verify") == true
+        ) {
+            params["allowinsecure"] = "1"
+        }
         tls.arr("alpn")?.let { alpn ->
             params["alpn"] = alpn.mapNotNull { it.stringOrNull() }.joinToString(",")
         }
         tls.obj("utls")?.str("fingerprint")?.let { params["fp"] = it }
-        val pins = tls.strings("certificate_sha256")
-        if (pins.isNotEmpty()) params["pinnedPeerCertSha256"] = pins.joinToString(",")
+        val pinned = tls.str("pinnedPeerCertSha256") ?: tls.str("pinned_peer_cert_sha256")
+            ?: tls.str("pcs")
+        if (pinned != null) {
+            params["pinnedPeerCertSha256"] = pinned
+        } else {
+            val pins = tls.strings("certificate_sha256")
+            if (pins.isNotEmpty()) params["pinnedPeerCertSha256"] = pins.joinToString(",")
+        }
+        (tls.str("ech") ?: tls.str("echConfigList")
+            ?: tls.obj("ech")?.takeIf { it.bool("enabled") != false }?.str("config"))?.let {
+            params["ech"] = it
+        }
+        (tls.str("vcn") ?: tls.str("verifyPeerCertByName")
+            ?: tls.str("verify_peer_cert_by_name"))?.let { params["vcn"] = it }
     }
 
     val transport = value.obj("transport")
@@ -468,14 +490,15 @@ private fun shareFromSingBox(value: JsonObject): Pair<Protocol, Share>? {
         } else {
             Protocol.SHADOWSOCKS
         }
-        "hysteria" -> Protocol.HYSTERIA
+        "hysteria", "hy" -> Protocol.HYSTERIA
         "hysteria2", "hy2" -> Protocol.HYSTERIA2
         "tuic" -> Protocol.TUIC
+        "juicity" -> Protocol.JUICITY
         "anytls" -> Protocol.ANYTLS
         "shadowtls", "shadow-tls" -> Protocol.SHADOWTLS
-        "naive" -> Protocol.NAIVE
+        "naive", "naive+https", "naive+http" -> Protocol.NAIVE
         "snell" -> Protocol.SNELL
-        "wireguard" -> Protocol.WIREGUARD
+        "wireguard", "wg" -> Protocol.WIREGUARD
         "ssh" -> Protocol.SSH
         "socks" -> Protocol.SOCKS
         "http" -> Protocol.HTTP
@@ -502,6 +525,7 @@ private fun shareFromSingBox(value: JsonObject): Pair<Protocol, Share>? {
         Protocol.HYSTERIA, Protocol.HYSTERIA2 ->
             value.str("auth_str") ?: value.str("password") ?: ""
         Protocol.TUIC -> "${value.str("uuid") ?: ""}:${value.str("password") ?: ""}"
+        Protocol.JUICITY -> "${value.str("uuid") ?: return null}:${value.str("password") ?: ""}"
         Protocol.ANYTLS, Protocol.SHADOWTLS -> value.str("password") ?: return null
         Protocol.NAIVE -> "${value.str("username") ?: ""}:${value.str("password") ?: ""}"
         Protocol.SNELL -> value.str("psk") ?: value.str("password") ?: return null
@@ -534,6 +558,24 @@ private fun shareFromSingBox(value: JsonObject): Pair<Protocol, Share>? {
             value.str("congestion_control")?.let { params["congestion"] = it }
             value.str("udp_relay_mode")?.let { params["udp_relay_mode"] = it }
             if (value.bool("zero_rtt_handshake") == true) params["zero_rtt_handshake"] = "1"
+        }
+        Protocol.JUICITY -> {
+            (value.str("congestion_control") ?: value.str("congestion"))?.let {
+                params["congestion_control"] = it
+            }
+            (value.str("enable_0rtt") ?: value.str("zero-rtt")
+                ?: value.str("zero_rtt_handshake"))?.let { params["enable_0rtt"] = it }
+            (value.str("keep_alive_interval") ?: value.str("heartbeat"))?.let {
+                params["keep_alive_interval"] = it
+            }
+            (value.str("pinned_certchain_sha256") ?: value.str("pinnedCertChainSha256")
+                ?: value.str("pinnedcertchainsha256"))?.let {
+                params["pinned_certchain_sha256"] = it
+            }
+            value.str("underlay")?.let { params["underlay"] = it }
+            (value.str("vcn") ?: value.str("verify_peer_cert_by_name"))?.let {
+                params["vcn"] = it
+            }
         }
         Protocol.SNELL -> {
             value.int("version")?.let { params["version"] = it.toString() }
@@ -602,16 +644,17 @@ private fun shareFromClash(value: JsonObject): Pair<Protocol, Share>? {
             Protocol.SHADOWSOCKS
         }
         "ss2022" -> Protocol.SHADOWSOCKS2022
-        "hysteria" -> Protocol.HYSTERIA
+        "hysteria", "hy" -> Protocol.HYSTERIA
         "hysteria2", "hy2" -> Protocol.HYSTERIA2
         "tuic" -> Protocol.TUIC
+        "juicity" -> Protocol.JUICITY
         "anytls" -> Protocol.ANYTLS
         "shadowtls", "shadow-tls" -> Protocol.SHADOWTLS
-        "naive" -> Protocol.NAIVE
+        "naive", "naive+https", "naive+http" -> Protocol.NAIVE
         "snell" -> Protocol.SNELL
-        "wireguard" -> Protocol.WIREGUARD
+        "wireguard", "wg" -> Protocol.WIREGUARD
         "ssh" -> Protocol.SSH
-        "socks", "socks5" -> Protocol.SOCKS
+        "socks", "socks5", "socks5h" -> Protocol.SOCKS
         "http" -> Protocol.HTTP
         else -> return null
     }
@@ -635,6 +678,7 @@ private fun shareFromClash(value: JsonObject): Pair<Protocol, Share>? {
         Protocol.HYSTERIA, Protocol.HYSTERIA2 ->
             value.str("auth-str") ?: value.str("auth") ?: value.str("password") ?: ""
         Protocol.TUIC -> "${value.str("uuid") ?: ""}:${value.str("password") ?: ""}"
+        Protocol.JUICITY -> "${value.str("uuid") ?: return null}:${value.str("password") ?: ""}"
         Protocol.ANYTLS, Protocol.SHADOWTLS -> value.str("password") ?: return null
         Protocol.NAIVE -> "${value.str("username") ?: ""}:${value.str("password") ?: ""}"
         Protocol.SNELL -> value.str("psk") ?: value.str("password") ?: return null
@@ -678,6 +722,37 @@ private fun shareFromClash(value: JsonObject): Pair<Protocol, Share>? {
             if (value.bool("skip-cert-verify") == true) params["insecure"] = "1"
             if (value.bool("zero-rtt") == true || value.bool("zero_rtt_handshake") == true) {
                 params["zero_rtt_handshake"] = "1"
+            }
+        }
+        Protocol.JUICITY -> {
+            (value.str("congestion-controller") ?: value.str("congestion_control")
+                ?: value.str("congestion"))?.let { params["congestion_control"] = it }
+            (value.str("enable-0rtt") ?: value.str("enable_0rtt") ?: value.str("zero-rtt")
+                ?: value.str("zero_rtt_handshake"))?.let { params["enable_0rtt"] = it }
+            (value.str("keep-alive-interval") ?: value.str("keep_alive_interval")
+                ?: value.str("heartbeat"))?.let { params["keep_alive_interval"] = it }
+            (value.str("pinned-certchain-sha256") ?: value.str("pinned_certchain_sha256")
+                ?: value.str("pinnedCertChainSha256"))?.let {
+                params["pinned_certchain_sha256"] = it
+            }
+            value.str("underlay")?.let { params["underlay"] = it }
+            if (value.bool("skip-cert-verify") == true || value.bool("allow_insecure") == true ||
+                value.bool("insecure") == true
+            ) {
+                params["insecure"] = "1"
+            }
+            (value.str("pinnedPeerCertSha256") ?: value.str("pinned_peer_cert_sha256")
+                ?: value.str("pcs") ?: value.str("certificate_sha256"))?.let {
+                params["pinnedPeerCertSha256"] = it
+            }
+            (value.str("ech") ?: value.str("echConfigList")
+                ?: value.obj("ech")?.takeIf { it.bool("enabled") != false }?.str("config"))?.let {
+                params["ech"] = it
+            }
+            (value.str("vcn") ?: value.str("verifyPeerCertByName")
+                ?: value.str("verify_peer_cert_by_name"))?.let { params["vcn"] = it }
+            (value.str("peer") ?: value.str("sni") ?: value.str("servername"))?.let {
+                params["sni"] = it
             }
         }
         Protocol.SNELL -> {
@@ -812,7 +887,8 @@ private fun get(share: Share, key: String): String? =
     (share.params[key] ?: share.params.entries.firstOrNull { it.key.equals(key, true) }?.value)
         ?.takeIf { it.isNotEmpty() }
 
-private fun truthy(value: String?): Boolean = value == "1" || value == "true" || value == "yes"
+private fun truthy(value: String?): Boolean =
+    value == "1" || value == "true" || value == "yes" || value == "on"
 
 private fun userinfo(share: Share): Pair<String, String?> {
     val colon = share.userinfo.indexOf(':')
@@ -839,6 +915,7 @@ private fun outboundFromShare(share: Share, protocol: Protocol): JsonObject = wh
     Protocol.HTTP -> serverOutbound("http", share)
     Protocol.HYSTERIA, Protocol.HYSTERIA2 -> hysteriaOutbound(share, protocol)
     Protocol.TUIC -> tuicOutbound(share)
+    Protocol.JUICITY -> juicityOutbound(share)
     Protocol.ANYTLS -> anytlsOutbound(share)
     Protocol.SHADOWTLS -> shadowtlsOutbound(share)
     Protocol.NAIVE -> naiveOutbound(share)
@@ -1127,6 +1204,51 @@ private fun tuicOutbound(share: Share): JsonObject {
     }
     return buildJsonObject {
         put("protocol", "tuic")
+        put("settings", settings)
+        put("streamSettings", buildJsonObject {
+            put("security", "tls")
+            put("tlsSettings", tls)
+        })
+    }
+}
+
+private fun juicityOutbound(share: Share): JsonObject {
+    val (uuid, password) = userinfo(share)
+    val settings = buildJsonObject {
+        put("address", share.host)
+        put("port", share.port)
+        put("uuid", uuid)
+        put("password", password ?: "")
+        (get(share, "congestion_control") ?: get(share, "congestion"))?.let {
+            put("congestion_control", it)
+        }
+        (get(share, "enable_0rtt") ?: get(share, "zero-rtt"))?.let { raw ->
+            val rtt = raw.trim().lowercase()
+            put("enable_0rtt", rtt !in setOf("0", "f", "false", "no", "off"))
+        }
+        (get(share, "keep_alive_interval") ?: get(share, "heartbeat"))
+            ?.toLongOrNull()?.takeIf { it >= 0 }?.let { put("keep_alive_interval", it) }
+        (get(share, "pinned_certchain_sha256") ?: get(share, "pinnedcertchainsha256"))?.let {
+            put("pinned_certchain_sha256", it)
+        }
+        if (truthy(get(share, "underlay"))) put("underlay", true)
+    }
+    val sni = get(share, "sni") ?: get(share, "peer") ?: share.host
+    val tls = buildJsonObject {
+        put("serverName", sni)
+        put("alpn", buildJsonArray { add("h3") })
+        if (truthy(
+                get(share, "allow_insecure") ?: get(share, "allowinsecure")
+                    ?: get(share, "insecure") ?: get(share, "skipverify"),
+            )
+        ) {
+            put("allowInsecure", true)
+        }
+        for ((key, value) in pinEntries(share)) put(key, value)
+        get(share, "vcn")?.let { put("verifyPeerCertByName", it) }
+    }
+    return buildJsonObject {
+        put("protocol", "juicity")
         put("settings", settings)
         put("streamSettings", buildJsonObject {
             put("security", "tls")

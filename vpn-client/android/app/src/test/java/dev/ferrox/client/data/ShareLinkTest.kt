@@ -30,6 +30,7 @@ class ShareLinkTest {
             Protocol.HYSTERIA to "the-auth",
             Protocol.HYSTERIA2 to "the-auth",
             Protocol.TUIC to "uuid:the-password",
+            Protocol.JUICITY to "uuid:the-password",
             Protocol.ANYTLS to "user:the-password",
             Protocol.SHADOWTLS to "the-password",
             Protocol.SNELL to "the-psk",

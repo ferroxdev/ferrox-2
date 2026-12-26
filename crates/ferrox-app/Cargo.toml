@@ -27,6 +27,7 @@ ferrox-core = { workspace = true }
 getrandom = "0.4"
 hkdf = "0.13"
 quiche = { version = "0.30", features = ["internal"] }
+quinn-proto-jls = { version = "0.4.1", default-features = false, features = ["rustls", "rustls-ring"] }
 rustls = { workspace = true, features = ["ring"] }
 chacha20 = "0.10"
 libc = "0.2"

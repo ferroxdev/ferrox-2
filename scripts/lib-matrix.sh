@@ -9,6 +9,7 @@ HYSTERIA_V1_OBFS="matrix-hysteria-v1-xplus"
 ANYTLS_PASSWORD="matrix-anytls-password"
 SNELL_PSK="matrix-snell-psk-0123456789"
 TUIC_PASSWORD="matrix-tuic-password"
+JUICITY_PASSWORD="matrix-juicity-password"
 SHADOWTLS_PASSWORD="matrix-shadowtls-password"
 SSTP_USERNAME="matrix-sstp-user"
 SSTP_PASSWORD="matrix-sstp-password"
@@ -64,7 +65,7 @@ matrix_tcp_udp_srvport() {
 matrix_udp_carrier() {
   case "$1" in
     masque-h1-*|masque-h2-*|masque-h2c-*) return 1 ;;
-    *-http-h3-*|*-kcp-*|*-hysteria-*|*-quic-*|hysteria-*|tuic-*|masque-*|warp-*|wireguard-*|slipstream-*) return 0 ;;
+    *-http-h3-*|*-kcp-*|*-hysteria-*|*-quic-*|hysteria-*|tuic-*|juicity-*|masque-*|warp-*|wireguard-*|slipstream-*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -109,6 +110,7 @@ matrix_reference_engine() {
   case "$1" in
     sstp-* | hysteria-v1-* | anytls-* | tuic-* | shadowtls-* | snell-* | ssh-*) printf '%s\n' sing-box ;;
     slipstream-*) printf '%s\n' ferrox ;;
+    juicity-*) printf '%s\n' juicity ;;
     openvpn-*) printf '%s\n' openvpn3 ;;
     warp-*) printf '%s\n' aether ;;
     *) printf '%s\n' xray-core ;;
@@ -191,6 +193,9 @@ matrix_server_serves() {
   case "$1:$2" in
     sshd:ssh-*) return 0 ;;
     sshd:*) return 1 ;;
+    ferrox:juicity-*) return 0 ;;
+    juicity:juicity-*) return 0 ;;
+    juicity:*) return 1 ;;
     ferrox:ssh-*) return 1 ;;
     ferrox:slipstream-*) return 0 ;;
     ferrox:*-http-h3-*) return 0 ;;
@@ -199,6 +204,7 @@ matrix_server_serves() {
     slipstream-rust:slipstream-*) return 1 ;;
     slipstream-anonvector:slipstream-*) return 1 ;;
     xray-core:*-http-h3-*) return 1 ;;
+    xray-core:juicity-*) return 1 ;;
     sing-box:*-http-h3-*) return 1 ;;
     xray-core:sstp-*) return 1 ;;
     xray-core:hysteria-v1-*) return 1 ;;
@@ -218,6 +224,7 @@ matrix_server_serves() {
     sing-box:trojan-tls-http-*) return 0 ;;
     openvpn:openvpn-*) return 0 ;;
     openvpn:*) return 1 ;;
+    sing-box:juicity-*) return 1 ;;
     ferrox:openvpn-*) return 1 ;;
     xray-core:openvpn-*) return 1 ;;
     sing-box:openvpn-*) return 1 ;;
@@ -233,6 +240,23 @@ matrix_server_serves() {
 # skipped list, so a reader sees which side is behind instead of a zero.
 matrix_engine_skip_reason() {
   local engine="$1" id="$2" role="${3:-client}" server="${4:-}"
+  if [[ "$id" == juicity-* ]]; then
+    if [[ "$role" == server ]]; then
+      if [[ "$engine" != ferrox && "$engine" != juicity ]]; then
+        printf '%s\n' "$engine cannot serve Juicity at this pin"
+        return 0
+      fi
+    elif [[ "$engine" != ferrox && "$engine" != juicity && "$engine" != zray-core && "$engine" != v2raya ]]; then
+      printf '%s\n' "$engine has no Juicity client at this pin"
+      return 0
+    elif [[ "$engine" == v2raya ]]; then
+      case "$id" in
+        juicity-*-udp-*|juicity-*-mixed-*)
+          printf '%s\n' "v2rayA at this pin dials every Juicity destination as TCP, so its client has no UDP lane"
+          return 0 ;;
+      esac
+    fi
+  fi
   if [[ "$id" == openvpn-* ]]; then
     if [[ "$role" == server ]]; then
       if [[ "$engine" != openvpn ]]; then
@@ -314,6 +338,14 @@ matrix_engine_skip_reason() {
         return 0
         ;;
     esac
+  fi
+  if [[ "$engine" == juicity && "$id" != juicity-* ]]; then
+    printf '%s\n' "the Juicity reference carries only the Juicity cells"
+    return 0
+  fi
+  if [[ "$engine" == v2raya && "$id" != juicity-* ]]; then
+    printf '%s\n' "v2rayA carries only the Juicity cells"
+    return 0
   fi
   if [[ "$id" == shadowtls-* ]]; then
     if [[ "$engine" != ferrox && "$engine" != sing-box && "$engine" != mihomo ]]; then
@@ -1998,6 +2030,13 @@ EOF
 }
 tuic_server() { echo "\"protocol\": \"tuic\", \"settings\": {\"users\": [{\"uuid\": \"$UUID\", \"password\": \"$TUIC_PASSWORD\"}]}"; }
 tuic_client() { echo "\"tag\": \"proxy\", \"protocol\": \"tuic\", \"settings\": {\"servers\": [{\"address\": \"127.0.0.1\", \"port\": $1, \"uuid\": \"$UUID\", \"password\": \"$TUIC_PASSWORD\"}]}"; }
+juicity_server() { echo "\"protocol\": \"juicity\", \"settings\": {\"users\": [{\"uuid\": \"$UUID\", \"password\": \"$JUICITY_PASSWORD\"}]}"; }
+juicity_client() {
+  local dir pin
+  dir="$(matrix_tls_dir)" || return 1
+  pin="$(matrix_tls_pin "$dir/cert.pem")" || return 1
+  echo "\"tag\": \"proxy\", \"protocol\": \"juicity\", \"settings\": {\"servers\": [{\"address\": \"127.0.0.1\", \"port\": $1, \"uuid\": \"$UUID\", \"password\": \"$JUICITY_PASSWORD\", \"pinned_certchain_sha256\": \"$pin\"}]}"
+}
 trojan_server() { echo "\"protocol\": \"trojan\", \"settings\": {\"clients\": [{\"password\": \"$PASSWORD\"}]}"; }
 trojan_client() { echo "\"tag\": \"proxy\", \"protocol\": \"trojan\", \"settings\": {\"servers\": [{\"address\": \"127.0.0.1\", \"port\": $1, \"password\": \"$PASSWORD\"}]}"; }
 shadowsocks_server() { echo "\"protocol\": \"shadowsocks\", \"settings\": {\"method\": \"aes-256-gcm\", \"password\": \"$SS_PASSWORD\", \"network\": \"tcp,udp\"}"; }
@@ -2071,6 +2110,7 @@ scenario_config() {
     snell-obfs-http-raw-*) server_config "$(snell_server 5 http)" "$(snell_client 4 "$port" http)" "$port" ;;
     snell-raw-*) server_config "$(snell_server 5)" "$(snell_client 4 "$port")" "$port" ;;
     tuic-raw-*) server_config "$(tuic_server), $(tuic_tls_server_settings)" "$(tuic_client "$port"), $(tuic_tls_client_settings)" "$port" ;;
+    juicity-raw-*) server_config "$(juicity_server), $(tuic_tls_server_settings)" "$(juicity_client "$port"), $(tuic_tls_client_settings)" "$port" ;;
     vless-raw-routed-*) routed_server_config "$(vless_server ', "streamSettings": {"network": "tcp"}')" "$(vless_client ', "streamSettings": {"network": "tcp"}' "$port")" "$port" ;;
     vless-raw-mux-*) protocol_scenario vless raw "$port" "$cover" mux ;;
     vmess-raw-mux-*) protocol_scenario vmess raw "$port" "$cover" mux ;;
@@ -2274,6 +2314,10 @@ standard_scenarios() {
   echo "tuic-raw-up-1 upload 1 2048 65536"
   echo "tuic-raw-duplex-8 full-duplex 8 128 65536"
   echo "tuic-raw-udp-8 udp 8 64 1200 0"
+  echo "juicity-raw-down-8 download 8 256 65536"
+  echo "juicity-raw-up-1 upload 1 2048 65536"
+  echo "juicity-raw-duplex-8 full-duplex 8 128 65536"
+  echo "juicity-raw-udp-8 udp 8 64 1200 0"
   echo "ssh-raw-down-1 download 1 2048 65536"
   echo "ssh-raw-down-8 download 8 256 65536"
   echo "ssh-raw-up-1 upload 1 2048 65536"

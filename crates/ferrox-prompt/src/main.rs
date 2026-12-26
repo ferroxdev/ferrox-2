@@ -14,7 +14,7 @@ use ferrox_prompt::markdown::{
     Addon, Diagnostic, Effort, Library, Prompt, Severity, Status, Targets, Touch, closes_fence,
     opens_fence,
 };
-use ferrox_prompt::render::{self, Options, Rendered};
+use ferrox_prompt::render::{self, Options, RenderMode, Rendered};
 use ferrox_prompt::state::{Gap, MethodRow};
 use ferrox_prompt::worktree::Worktree;
 use ferrox_prompt::{
@@ -52,6 +52,7 @@ OPTIONS
     --seed <n>             make that draw reproducible
     --memory <n>           how many recent slices to keep out of the draw (default 3)
     --no-ledger            do not record the handout in .ferrox/slices.log
+    --render-mode <mode>   local-lint (default: fmt/clippy local, rest CI) or current
     --allow-unfilled       render even when a required input has no value
     --strict               `check` treats warnings as errors
     --version, --help
@@ -158,6 +159,8 @@ struct Args {
     draw: Draw,
     /// Whether a handout is recorded in the ledger.
     record: bool,
+    /// Which local/CI split the rendered protocol and gates describe.
+    render_mode: RenderMode,
     /// Whether a prompt with unfilled inputs may be rendered anyway.
     allow_unfilled: bool,
     /// Whether `check` counts warnings as errors.
@@ -186,6 +189,7 @@ impl Default for Args {
             output: Output::Copy,
             draw: Draw::Ranked,
             record: true,
+            render_mode: RenderMode::default(),
             allow_unfilled: false,
             strict: false,
             status: None,
@@ -315,6 +319,15 @@ fn parse(arguments: &[String]) -> Result<Args, String> {
             "--json" => parsed.output = Output::Json,
             "--rotate" => parsed.draw = Draw::Rotate,
             "--no-ledger" => parsed.record = false,
+            "--render-mode" => {
+                let mode = text(&mut index)?;
+                parsed.render_mode = RenderMode::parse(&mode).ok_or_else(|| {
+                    format!(
+                        "`{mode}` is not a render mode: {}",
+                        RenderMode::NAMES.join(", ")
+                    )
+                })?;
+            }
             "--allow-unfilled" => parsed.allow_unfilled = true,
             "--strict" => parsed.strict = true,
             "--seed" => {
@@ -802,7 +815,7 @@ fn choose_offer<'p>(offers: &[Offer<'p>], rotate: bool, seed: u64) -> Result<Off
     Ok((*candidate, target.clone()))
 }
 
-/// Fold `--set` over the state-filled row; `{references}` falls back to the core pins even for a `none` class.
+/// Fold `--set` over the state-filled row; only a fixed, rowless prompt falls back to the core pins.
 fn merge_values(
     requested: &Values,
     target: Option<&(&MethodRow, Values)>,
@@ -814,7 +827,7 @@ fn merge_values(
             values.entry(name.clone()).or_insert_with(|| value.clone());
         }
     }
-    if !values.contains_key("references") {
+    if target.is_none() && !values.contains_key("references") {
         let references = state.references();
         if !references.is_empty() {
             values.insert("references".to_owned(), references);
@@ -1031,6 +1044,7 @@ fn run_next(args: &Args, library: &Library, root: &Path) -> ExitCode {
     let worktree = slice_worktree(prompt, target.as_ref(), &values, root);
     let target_key = target.as_ref().map(|(row, _)| row.key());
     let options = Options {
+        render_mode: args.render_mode,
         allow_unfilled: args.allow_unfilled,
         retry_library: retry_library_path(args, library),
         retry_row: target_key.clone(),
@@ -1339,6 +1353,7 @@ fn run_render(args: &Args, library: &Library, root: &Path) -> ExitCode {
     let worktree = slice_worktree(prompt, target.as_ref(), &values, root);
     let target_key = target.as_ref().map(|(row, _)| row.key());
     let options = Options {
+        render_mode: args.render_mode,
         allow_unfilled: args.allow_unfilled,
         retry_library: retry_library_path(args, library),
         retry_row: target_key.clone(),
@@ -1488,6 +1503,7 @@ fn run_show(args: &Args, library: &Library, root: &Path) -> ExitCode {
         &addons,
         Some(&worktree),
         &Options {
+            render_mode: args.render_mode,
             allow_unfilled: true,
             retry_library: retry_library_path(args, library),
             retry_row: target_key.clone(),
@@ -3590,6 +3606,15 @@ ship {method}
         let equals = parse_args(&["render", "P2", "--set", "len=40", "--seed=7"]);
         assert_eq!(spaced.values, equals.values);
         assert_eq!(spaced.seed, equals.seed);
+        assert_eq!(parse_args(&["next"]).render_mode, RenderMode::LocalLint);
+        assert_eq!(
+            parse_args(&["next", "--render-mode", "current"]).render_mode,
+            RenderMode::Current
+        );
+        assert_eq!(
+            parse_args(&["next", "--render-mode=current"]).render_mode,
+            RenderMode::Current
+        );
     }
 
     #[test]
@@ -3645,6 +3670,7 @@ ship {method}
         assert!(parse(&owned(&["render", "2", "3"])).is_err());
         assert!(parse(&owned(&["render", "2", "--prompt", "3"])).is_err());
         assert!(parse(&owned(&["list", "--memory"])).is_err());
+        assert!(parse(&owned(&["next", "--render-mode", "other"])).is_err());
     }
 
     #[test]

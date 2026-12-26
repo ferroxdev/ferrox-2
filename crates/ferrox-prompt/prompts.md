@@ -1,6 +1,6 @@
 # Ferrox prompt library
 
-Twenty-one reusable templates. `ferrox-prompt` fills each one from the live matrix in `docs/matrix.md` and the pins in `upstream/pins.toml`, so `next` names the concrete row to work on rather than a hand-transcribed idea; `issue <number>` fills the one template that takes a regression issue. If the tool and these files disagree, the files are right — that is why `ferrox-prompt check` is a CI step and `tests/contract.rs` locks the properties below.
+Twenty-three reusable templates. `ferrox-prompt` fills each one from the live matrix in `docs/matrix.md` and the pins in `upstream/pins.toml`, so `next` names the concrete row to work on rather than a hand-transcribed idea; `issue <number>` fills the one template that takes a regression issue. If the tool and these files disagree, the files are right — that is why `ferrox-prompt check` is a CI step and `tests/contract.rs` locks the properties below.
 
 ## Grammar
 
@@ -27,7 +27,7 @@ A body is the single fenced `text` block in the section — a second fenced bloc
 | `{state}` | its verdict cell, verbatim |
 | `{page}` | its method page, or the page its slug suggests |
 | `{target}` | its key — `{section}{index}` |
-| `{references}` | the pins relevant to that row: the `always` set plus any whose `name` or `topics` keywords appear in the row's line |
+| `{references}` | the row's pinned sources from the superset ledger, or the pins named exactly in its `supported today by` cell |
 
 `next` picks the first eligible row of the template's target class the library's own ledger (`.ferrox/slices.log` for the ordinary default library, `.ferrox/slices-<tag>.log` for any other) has not served to *this* template, renders the body, delivers it, and then records the row unless `--no-ledger` is set; a missing-input refusal or a failed handout write records nothing. A row is eligible when it fills every required matrix input and selected add-on the caller has not supplied, so an empty cell can make it skip to a later row. Calling `next` again moves on; the default memory suppresses a template it just handed out, `--memory 0` forgets that window so the next call may continue the same template's rows, and `--rotate` draws by weight rather than rank. For `open` templates the candidates are ordered by gap rank, then high priority, then whether the row already links a method page; automatic selection skips `not-scheduled` rows, though `--row` still names one. `implemented` and `all` templates are offered in plain matrix order.
 
@@ -35,7 +35,7 @@ A row can also be named by hand — `--row A13` for its key, `--row 49` for its 
 
 A row's verdict is read from its state cell alone: `implemented`, `in tree`, or `both roles` with no `planned`/`not carried`/`not parsed`/`refused` negation beside it. Everything else is open, including a half-role. Neighbouring columns never flip a verdict.
 
-Add-ons are one line each: `**Add-on — <slug>:** <extra instruction>`. Paths under `upstream/<name>/` are pinned reading copies fetched by `scripts/fetch-upstream.sh`; they never appear in `**Touches:**` and are never committed. `{references}` is drawn per row from that pin file — every `always` pin, plus every pin the row's own line names or hits one of its `topics` keywords, so a QUIC row asks for quiche and an unrelated row does not, with the whole list as the fallback when nothing matches — which keeps "compare against the best implementation" reading the pins rather than a hand-kept sentence.
+Add-ons are one line each: `**Add-on — <slug>:** <extra instruction>`. Paths under `upstream/<name>/` are pinned reading copies fetched by `scripts/fetch-upstream.sh`; they never appear in `**Touches:**` and are never committed. `{references}` is drawn per row from that pin file — the superset ledger's sources for the row's method page, else pins named exactly in its `supported today by` cell, never the `always` set or a topic guess — so a QUIC row asks for quiche and a row with nothing named gets no invented references, which keeps "compare against the best implementation" reading the pins rather than a hand-kept sentence.
 
 Every handout carries the shared protocol, so a template says only what it adds: `check` refuses a `**Prompt protocol:**`, body or add-on that runs five content words with the protocol, and warns when two templates echo each other for six. Code spans, `{blanks}` and function words are not counted as evidence.
 
@@ -74,7 +74,7 @@ Do not widen the slice. If it exposes a larger problem, tighten an existing prom
 **Random weight:** 8
 
 ```text
-Implement {method} — matrix row {index} of table {section}, currently "{state}". Finish the whole row, both roles where it has two, or the client surface it names. Take the best idea from each of {references}. Prove byte-identity where bytes move before any speed claim, and where a reference ships a suite with a seam to inject `ferrox-app`, run it unmodified in `conformance.yml`.
+Implement {method} — matrix row {index} of table {section}, currently "{state}". Finish the whole row, both roles where it has two, or the client surface it names. Take the best idea from each of {references}. Prove byte-identity where bytes move before any speed claim, and where a reference ships a suite with a seam to inject `ferrox-app`, run it unmodified in `conformance.yml`. Fail fast and loudly; fix root causes, never swallow failures.
 ```
 
 **Add-on — both-roles:** If the state cell concedes one role only, the missing role is the whole slice.
@@ -98,7 +98,7 @@ Implement {method} — matrix row {index} of table {section}, currently "{state}
 **Random weight:** 9
 
 ```text
-Move {method} — matrix row {index} of table {section}, state "{state}" — towards the best known implementation among {references}. Where bytes move, throughput and leanness at bit-identical output: fewer retired instructions, fewer copies, fewer branches. Think in eliminated work, not added code: factor the math, fuse passes that touch the buffer twice, hoist per-record dispatch, narrow a parse that re-checks what a caller already checked. Re-measure the exact count with `scripts/count-ops.sh`.
+Move {method} — matrix row {index} of table {section}, state "{state}" — towards the best known implementation among {references}. Audit parse, init, allocations, I/O, serialization and hot loops for eliminated work, not added code: fewer retired instructions, copies, branches; fuse passes, factor the math, hoist dispatch, narrow re-checked parses; try SIMD, bit tricks, cache layout, branchless, zero-copy, batched syscalls, faster hash/sort, pre-sizing, inline/cold; cut clones/format!/O(n²)/bounds checks, locks across I/O, async blocking; prefer O(n)→O(1) or O(n log n), many proven wins per slice. Prove bit-identical by differential/golden/hash with CI before/after time, RSS, CPU and throughput per change; revert RSS/CPU regressions, fix root-cause bugs/flakes with repro tests. Re-measure the exact count with `scripts/count-ops.sh`. Never hide or suppress errors: fail fast and fix their root cause. Throughput matters most.
 ```
 
 **Add-on — shared-codec-scope:** When the row's codec lives in a `ferrox-core` module no page owns because a second method calls it too (`early_encode_into` is also `proxy.rs::b64url`'s encoder for a REALITY x25519 key), do not add that module to the page's `paths` or `symbols` to narrow the run: a claim narrows the plan to one carrier and hides the other caller. Leave it shared, take the wide plan, and name the second caller in the page's `CI scope` prose so the next reader knows why the run is wide rather than assuming it is sloppy.
@@ -106,7 +106,27 @@ Move {method} — matrix row {index} of table {section}, state "{state}" — tow
 **Add-on — carrier-stage-drop:** A `BufReader` around a carrier is a stage: downlink bytes cross user space twice and the carrier's record caps the socket read, so the stage's capacity is invisible. Audit the gate before the code; the counter must sit between carrier and codec to see the ask.
 **Add-on — head-buffer-round:** `proxy::kept_head_rounds` is shared by ws/xhttp/httpupgrade/httpheader: `HEAD_ROUND=512`, doubling rounds, so a normal head reallocates. Two separate slices: pre-size the first round (allocation count held steady), or pool the head `Vec` (single-thread ownership; the per-reader drop-to-`Vec::new()` is already safe).
 
-## P3 · Take a shipped method's memory footprint down
+## P3 · Migrate a shipped path to Rust 1.101 and land twenty proven wins
+
+**When to use:** A shipped row still pays per-connection setup, periodic idle wakeups, scalar kernels, or oversized state, and one coordinated migration onto Rust 1.100/1.101's stable surface with Bun 1.5's performance playbook can land many proven, bit-identical wins together.
+**Status:** todo
+**Leverage:** 5
+**Effort:** large
+**Targets:** implemented
+**Gates:** `./scripts/check.sh`; CI: `bench.yml`; CI: `ops.yml`; CI: `parity.yml`; CI: `safety.yml`
+**Random weight:** 9
+
+```text
+Refactor {method} — matrix row {index} of table {section} — as one coordinated migration onto Rust 1.101.0 (with 1.100.1's inference fix) and Bun 1.5/1.4.x's performance playbook against {references}: profile CPU self-time, idle wakeups, syscalls and heap, list at least 25 candidates, and land at least 20 separately committed wins (or stop at the measured floor with rejected ideas and arithmetic). Cut idle and steady-state CPU first, then widen SIMD and micro-optimization. Prove each win in Linux CI with before/after time, idle CPU, RSS, throughput and `scripts/count-ops.sh` where provisioned.
+
+Use useful 1.100/1.101 additions, not just a version bump: `#[optimize(size|speed|none)]` (closures inherit; ignored at opt-level 0), `#[inline]` on async poll, `#[inline(always)]` + `#[target_feature]` on SIMD rungs, `-Cprofile-sample-use` PGO, `-Cembed-metadata`, in-place `Vec::into_boxed_slice` when `len() == capacity()`, slice `split_once`/`rsplit_once`, `str`/`[T]`/`Path::trim_prefix`/`trim_suffix`, `funnel_shl`/`funnel_shr` (+ unchecked), `try_cast_aligned`/`cast_slice`, `DropGuard` (`let_underscore_drop_guard`), `Vec::from_fn`, `String::into_chars`, `Vec::try_remove`, `bool::toggle`, `Box::take`/`map`, `Rc::map`, `Arc::map`, `UnsafeCell::{replace,as_ref_unchecked,as_mut_unchecked}`, `PartialEq<Cow<[U]>>`, NonZero `From`/`TryFrom` conversions, `CStr::display`, `NumBuffer::default`, `Once` default, `Infallible = !`/never type, `SyncView`, const collection `len`/`is_empty`; `Allocator`/`Global`/`System` and `new_in`/`with_capacity_in`/`from_raw_parts_in`/`into_parts_with_allocator` only where a measured arena/pool wins, `conjure_zst` only for proven ZST markers. In Cargo use `trim-paths`, `build.profile`/`install.profile`, `[lints.cargo]`/`cargo::unused_dependencies`, `min-publish-age` and the new build-dir layout; move setup into const/static/once-only work.
+
+Apply Bun's measured lenses where they fit: `#![forbid(unsafe_code)]` parsers/codecs with isolated SIMD kernels, runtime ISA dispatch (AVX-512/AVX2/SSE2/NEON/SVE) and scalar tails; DFA/SWAR/64-byte unrolled prologues, bulk CSI/OSC/whitespace skipping, SIMD case-insensitive and array `includes`/`indexOf` paths; length/cache skips (too-short regex, rope `startsWith`/`endsWith`, lazy flat buffer + memcpy, cached formatter, reused homogeneous-JSON schema); unboxed direct Buffer reads/writes; compact layout (packed enums/options, SoA, segmented arrays over linked lists, quantized state, `size_of` assertions); async frame locals together, no per-await/AsyncLocalStorage allocation, inline generator locals; fuse passes, hoist per-record dispatch, bitwise fast paths, radix sort large arrays, pre-size/avoid JSON scaffolding, reuse TLS contexts, coalesce requests, bounded channels; batch I/O (one write/`send()` per tick/batch, `writev`/`sendmsg`/`sendfile`/`splice`, stream to disk/decoder with incremental hash, `pause()`/`resume()` backpressure, one `drain` after bytes leave); idle discipline (no periodic wake, one earliest deadline, exponential timer/GC backoff, coalesced timers, idle JIT/code deletion, pool trimming, scavenger/page return, partial clear + lazy zero, fewer futex wakeups, event-driven/I/O-completion readiness); profile-ordered code/bytecode, lazy setup, compact tables, LTO/inlining, parallel compile/link, release double/invalid-free checks, differential fuzz decks, old-CVE replay and compiled-loop bounds proofs.
+
+Keep the wire bit-identical every commit: rerun the byte differential with all four tallies (blocks, bytes, counters, panic thresholds) plus forged-input immutability, prove SIMD bounds/tails on each architecture row, and check Bun's named regressions: small-flush compressed streams, non-AVX2/AVX-512 decompression, immediate-write IPC bursts, sequential localhost reads, changed compressed hashes. Turn bugs/flakes into red-then-green root-cause tests; never swallow an error or hide a regression. Name what was not removed and where to visit next. Throughput matters most.
+```
+
+## P4 · Take a shipped method's memory footprint down
 
 **When to use:** A row is implemented and its steady-state allocations, buffers, or per-record copies still scale with traffic rather than with the connection.
 **Status:** todo
@@ -125,7 +145,7 @@ For {method} — matrix row {index} of table {section} — remove work that is g
 **Add-on — per-datagram-aes-schedule:** Every AES-GCM datagram carries a fresh salt, so `Cipher::from_master_key` runs HKDF-SHA1 and boxes a whole new `Aes128Gcm`/`Aes256Gcm` engine — key schedule and GHASH table — per datagram. A per-thread cipher is impossible (the key *is* the salt) but a rekey in place on the engine already in hand is not, and it would remove the per-datagram `Box` and the schedule build. It is not one UDP method row's hunt: the seam is a rekey surface in `crates/ferrox-core/src/aesgcm`, whose scope covers the record layer, so it lands as its own slice gated on an allocation count in `ferrox-core`'s counting binary held steady over a datagram stream, never on a wall clock.
 **Add-on — arena-header-gap:** KCP's arena reserves an 18-byte header gap that `write_data_header` overwrites before read — a zero-fill-before-overwrite. Removing it needs `Vec<MaybeUninit<u8>>`, rippling through `emit_slice`, `trim`/`drain` and the pointer witness; gate on `SendingWindow::push` retired instructions (Linux CI) plus Miri, never a wall clock. Stays in row 50 until then.
 
-## P4 · Prove a shipped row bit-identical to the references
+## P5 · Prove a shipped row bit-identical to the references
 
 **When to use:** A row is implemented but its byte-identity is argued from the source rather than swept against the pinned copy — the check that must run before any speed claim on that row.
 **Status:** todo
@@ -142,7 +162,7 @@ For {method} — matrix row {index} of table {section} — replace the argument 
 **Add-on — forged-input:** A malformed or wrong-tag input must leave the buffer exactly as it found it; a sweep that only feeds valid input proves the happy path.
 **Add-on — query-rewrite-spelling:** When the reference strips a query parameter and re-encodes what remains through Go's `url.Values.Encode()` — which sorts by key and re-escapes — the rewrite's *spelling* is part of the wire, and a rewrite that keeps the original order keeps different bytes. No checker in this tree sees it while every server compares `URL.Path` without the query (`request_path` strips it here too), so the divergence only surfaces behind a proxy that routes on the full URI. Prove it or name it: a differential over unsorted multi-parameter paths against the pinned `url.Values` encode, or an explicit sentence on the page saying which spelling ships and why no reference peer can tell.
 
-## P5 · Rewrite one parser or framer to the best form
+## P6 · Rewrite one parser or framer to the best form
 
 **When to use:** The bytes of a method are right but the code that produces or reads them is not the smallest, cheapest thing the references imply.
 **Status:** todo
@@ -158,7 +178,7 @@ Read the parsing and framing for {method} — matrix row {index} of table {secti
 
 **Add-on — seed-fuzz:** Feed untrusted bytes through every entry point on a seeded corpus and assert no panic.
 
-## P6 · Bring a method page up to the four-number standard
+## P7 · Bring a method page up to the four-number standard
 
 **When to use:** A row's data path is real but its page under `docs/function` is missing, or states counts with no checker named.
 **Status:** todo
@@ -172,7 +192,7 @@ Read the parsing and framing for {method} — matrix row {index} of table {secti
 Write or bring up to standard {page} for {method} — matrix row {index} of table {section}, state "{state}". Every connection-method page carries the same four numbers — ops, syscalls, memory copies, time — each with the name of the thing that produces it, a `graph TD` of the data path, and what was removed against {references}. The numbers live in exactly one place, `scripts/method-counts.txt`; the page cites the manifest row and does not keep a second copy. Name what was not removed as openly as the wins. Carry the scope block with the page: `paths` for the files it owns, `symbols` for every item of a shared file that is its own — a rung in `proxy.rs`, a resolver in `config.rs` — because a method whose code lives in the relay is recognised by nothing else, then `scenarios`, `oracle` and `go`, and `engines` only where its own cell already showed a comparator serving it nothing.
 ```
 
-## P7 · Wire a conformance seam for a shipped row
+## P8 · Wire a conformance seam for a shipped row
 
 **When to use:** A method is implemented here and a pinned reference ships a suite for it, but nothing runs that suite against `ferrox-app`.
 **Status:** todo
@@ -190,7 +210,7 @@ Give matrix row {index} of table {section} — the implemented method {method} �
 
 **Add-on — seamless-byte-row:** When the reference tests are in-package Go with no binary seam (row 57), name the absent seam and gate byte-identity in-tree with recorded request bytes over a loopback fake. The next seam is the reference's `local` store over a shared directory: no network, no token.
 
-## P8 · Find the work the tree does and discards
+## P9 · Find the work the tree does and discards
 
 **When to use:** The standing RAM/CPU hunt on a shipped row — where something is computed, filled, or locked and then thrown away or re-done before the value is ever used.
 **Status:** todo
@@ -206,7 +226,7 @@ Audit the hot path of {method} — matrix row {index} of table {section} — for
 
 **Add-on — write-all-slices:** Fix `RecordAlignment::write_all_slices` at the provider layer to use `write_vectored`, override it at every wrapper in the caller's path, and hand the framer's head/body/trailer as three slices. Per-part `write_all` is right on a raw stream and wrong under TLS.
 
-## P9 · Prove a vector rung on the ISA it compiles for
+## P10 · Prove a vector rung on the ISA it compiles for
 
 **When to use:** A SIMD or width-generic rung is in the tree and a CI runner whose architecture is named has not yet run the differential on it.
 **Status:** todo
@@ -222,7 +242,7 @@ For {method} — matrix row {index} of table {section} — confirm each width ba
 
 **Add-on — miri-boundary:** Miri interprets the safe-Rust ladder but not `core::arch` intrinsics; say which rungs Miri covered and which the differential covers instead.
 
-## P10 · Prove the engine does less at a length nobody measured
+## P11 · Prove the engine does less at a length nobody measured
 
 **When to use:** A rung's counts are argued rather than blessed, or a length boundary has never been swept — turning an `UNBLESSED` claim into a number a runner reproduces.
 **Status:** todo
@@ -236,7 +256,7 @@ For {method} — matrix row {index} of table {section} — confirm each width ba
 For {method} — matrix row {index} of table {section} — measure the operation count of its hot symbol with `scripts/count-ops.sh` across every length and boundary the method reaches; read `scripts/method-ops.txt` for the CI number before deciding anything. A connection-dependent count belongs to `ops.yml`, not to a laptop run. If the runner cannot provision the counting userspace the count stays `UNBLESSED`: never quote a figure, never wait on `ops.yml` for it.
 ```
 
-## P11 · Make a test that loses to the runner fail on a defect
+## P12 · Make a test that loses to the runner fail on a defect
 
 **When to use:** A test for a shipped row goes red one run in several and green otherwise — it is asserting a quantity the scheduler or the runner moves, not a property of the code.
 **Status:** todo
@@ -256,7 +276,7 @@ Take the flaky test on {method} — matrix row {index} of table {section} — an
 
 **Add-on — cpu-split-tick:** `check_split` drops a run when `cpu_user + cpu_sys` differs from `cpu_millis` by >1 ms; Windows cannot agree because each half rounds its own tick pair, so a run can lose up to 2 ms and a cell under two pairs reports `UNPROVEN`. Budget the rounding in the split check rather than dropping pairs.
 
-## P12 · Collapse a duplicated walk, ladder, or dispatch to one copy
+## P13 · Collapse a duplicated walk, ladder, or dispatch to one copy
 
 **When to use:** The same config walk, header parse, ladder fork, or relay dispatch is written out in more than one file, and a change to one silently diverges from the others.
 **Status:** todo
@@ -272,7 +292,7 @@ Find where the bytes or dispatch of {method} — matrix row {index} of table {se
 
 **Add-on — retire-dead:** A knob or code path with no consumer gets a caller in a test or is deleted — do not leave it named-but-unreachable.
 
-## P13 · Bound a loop or handshake the socket currently ignores
+## P14 · Bound a loop or handshake the socket currently ignores
 
 **When to use:** A handshake, relay, or server drive can spin or block on a peer that goes silent — the hang is reachable in principle and no deadline stops it.
 **Status:** todo
@@ -290,7 +310,7 @@ Give {method} — matrix row {index} of table {section} — every wait a deadlin
 
 **Add-on — flow-wait-with-no-bound:** In `poll_relay`, `drive` waits on both directions with no bound and `Worker::push` drops the flow when the queue lock is poisoned, so a worker parked inside `copy_all_memcpy` starves every flow queued behind it and their waits print nothing; bound the flow the way `RELAY_JOIN` bounds a leg, and prove it by parking one worker and asserting the flows behind it still end.
 
-## P14 · Put a layer where the references put it
+## P15 · Put a layer where the references put it
 
 **When to use:** A method's bytes are right but the security layer, framing, or session lives at a different depth than every pinned reference puts it, so the next row that reuses it cannot.
 **Status:** todo
@@ -304,7 +324,7 @@ Give {method} — matrix row {index} of table {section} — every wait a deadlin
 Compare where {references} place the layer for {method} — matrix row {index} of table {section} — against where this tree places it, and move it to match if the references agree and this tree does not: the security layer outside the carrier, the session above the transport, the framer below the record. Prove the move by the byte-differential still passing and the seam a later row needs now existing; a move that shifts a byte or a count is a method change, not a move.
 ```
 
-## P15 · Give a non-matrix surface a working seam
+## P16 · Give a non-matrix surface a working seam
 
 **When to use:** Engine-adjacent capability the matrix does not carry a row for — the account plane, an upstream-proxy chain, TUN/VPN modes — that parses or is described but is not reachable from a config or a test.
 **Status:** todo
@@ -320,7 +340,7 @@ Take one engine-adjacent surface {references} carry that this tree names but can
 
 **Add-on — server-engine-surface:** The pinned Zray-Core tree carries server surfaces this tree cannot drive — reverse bridge/portal (`zero-runtime/src/reverse.rs`), PROXY-protocol parsing on an accept (`zero-protocol/src/proxy_protocol.rs`), the WireGuard inbound (`wg_server.rs`), transparent `SO_ORIGINAL_DST`/TPROXY dials (`zero-net/src/transparent.rs`). the engine rows in `docs/matrix.md` section F and `docs/method-superset.md` name each with its reference paths; take them one row per slice, seam first.
 
-## P16 · Deep-optimization hunt: beat every reference, or prove the floor
+## P17 · Deep-optimization hunt: beat every reference, or prove the floor
 
 **When to use:** The open-ended, high-effort pass on a shipped method — not the one clean win, but the hunt for an order-of-magnitude one, assuming the current implementation and every reference still leave the breakthrough undiscovered.
 **Status:** todo
@@ -344,7 +364,7 @@ Prove the win or discard it: the exact count from `scripts/count-ops.sh` where t
 
 **Add-on — httpupgrade-handshake-floor:** Row 53's landed rounds removed the payload round trip, a write syscall and TLS record per dial, request-buffer slack/growth, 22 bytes off the status compare, the Shadowsocks dial's extra round trip, and the `peek` re-read (`read_http_head_kept` keeps the tail; `UpReader` walks it by cursor). Remaining: the xHTTP accept loop still owns a tail buffer; `peek_head_rounds` stays for the `http` CONNECT front and Shadowsocks. The five-piece gather was refused because rustls `coalesce` heap-allocates past four `IoSlice`s.
 
-## P17 · Hunt and fix the concurrency, timing and flakiness bugs
+## P18 · Hunt and fix the concurrency, timing and flakiness bugs
 
 **When to use:** The engine has races, stalls and flaky tests — half-closed races, duplex deadlocks, timeouts that never fire, buffer-ownership races, tests that lose to the scheduler — and each one is a defect to find, prove, and fix one at a time.
 **Status:** todo
@@ -372,7 +392,7 @@ Prove the fix under the tools that see these bugs: Miri for the memory and alias
 **Add-on — transient-ref-loss:** A loaded runner can lose the reference's runs to `ENOBUFS`/`EPIPE`, leaving too few pairs and a false regression. Never report a short transfer; add a bounded retry with fresh output per attempt, and witness it with a stream that drops the reference's first attempts.
 **Add-on — own-baseline:** A row comparing two in-tree paths claims a difference that can sit under runner noise. Count the work each shape does at that length first: the fused and split seal generate the same blocks once a pass fills, so the row measures a call, while under a pass the headed shape wins. Gate only lengths a code change can move; never move a threshold to go green.
 
-## P18 · Give a decision the engine already implies its owner
+## P19 · Give a decision the engine already implies its owner
 
 **When to use:** The engine classifies failures, negotiates capabilities or probes alternatives somewhere, but no component acts on that knowledge — the recovery ladder, the climb or the probe is implied by the design and unwritten in the code.
 **Status:** todo
@@ -391,7 +411,7 @@ Prove the decision, not the intent: a test that drives each failure kind and ass
 **Add-on — bounded-cost:** Name the worst case of the probe or retry — rounds, bytes, latency — and cap it, so recovery cannot become a stall.
 **Add-on — one-owner:** One component decides and one acts; a policy consulted in two places diverges, so fold the second into the first.
 
-## P19 · Make a stall name itself from inside the engine
+## P20 · Make a stall name itself from inside the engine
 
 **When to use:** A hang is only visible from outside — `watch-test.sh` reads procfs wchan on Linux runners and nothing elsewhere, and a thread parked in the engine carries no name of its own — so a stall in the field, on macOS, or on Windows reports a pid, not a wait.
 **Status:** doing
@@ -404,7 +424,7 @@ Prove the decision, not the intent: a test that drives each failure kind and ass
 ```text
 {method} — matrix row {index} of table {section} — parks a thread in waits the engine knows about by name but the running process cannot say: every cadence lives in `crates/ferrox-app/src/budgets.rs`, yet nothing at runtime reports which named wait holds which thread on which fd for how long. Give the engine its own wchan: a census next to `budgets.rs` where a wait registers its name, the fd it blocks on and the deadline it armed, deregisters on return, and dumps as per-thread lines on demand — from a test, a signal, or the CI harness.
 
-Gate the census on a build shape with no production traffic, the way `count-ops.sh` gates its binary: the hot relay path must not pay for a map a stall hunt reads once. Prove the census by parking a wait on an in-memory stream that answers nothing and asserting the dump names that wait, its fd and a waited-for duration — a test that only compiles the dump sees the API, not the thing it claims. The engine's waits are the table; a row of that table with no census entry is the finding, and the census earns its keep the first time a P17 or P13 slice is written from a dump line naming the wait rather than from a post-mortem.
+Gate the census on a build shape with no production traffic, the way `count-ops.sh` gates its binary: the hot relay path must not pay for a map a stall hunt reads once. Prove the census by parking a wait on an in-memory stream that answers nothing and asserting the dump names that wait, its fd and a waited-for duration — a test that only compiles the dump sees the API, not the thing it claims. The engine's waits are the table; a row of that table with no census entry is the finding, and the census earns its keep the first time a P18 or P14 slice is written from a dump line naming the wait rather than from a post-mortem.
 
 Report the per-wait cost the census adds where it is reachable, or state that the gated shape makes it zero and name the gate that proves it.
 ```
@@ -417,7 +437,7 @@ Report the per-wait cost the census adds where it is reachable, or state that th
 
 **Add-on — rest-of-the-table:** Eight of the ten named budgets still have no census entry — `dial`, `handshake`, `headArrival`, `relayQuantum`, `udpIdle`, `payloadGrace`, `goawayGrace`, `carrierProbe` — nor do the constants that pace a loop. Most arm sites hold the deadline and then do the blocking call in the same scope, so a row there costs one registration around that call rather than one inside the funnel; a leg through the shared relay half first needs its descriptor named, because a `dyn Read` reaches the wait with no fd to report.
 
-## P20 · Scale the parameter surface without growing the app file
+## P21 · Scale the parameter surface without growing the app file
 
 **When to use:** A knob a reference ships is either unreachable from this tree's config or is plumbed ad-hoc through the app monolith, so adding the next one costs more of the same accretion rather than a section; the superset rows in `docs/matrix.md` section F all land through this shape.
 **Status:** todo
@@ -430,10 +450,10 @@ Report the per-wait cost the census adds where it is reachable, or state that th
 ```text
 {method} — matrix row {index} of table {section} — gains its user-settable parameters by carving, not by accretion: move the knob group named in its superset row into the section-owned config type that `crates/ferrox-app/src/config.rs` already shapes per plane, give the app one reader of it, and keep the defaults byte-for-byte what the constants in `budgets.rs` say today, so every blessed count holds across the move and `scripts/count-ops.sh` is the witness that the carve moved no work. A runtime-settable cadence is a count change: the page states the new worst case of a wait the peer can tune, and a knob whose default differs from the constant is refused until the matrix and pages say so.
 
-Prove the surface, not the struct: a config-named test per knob that asserts the engine acts on the value it names — a bound that stops a parked wait, a header that appears on the wire, a byte rate the gauge enforces — beside the parse round-trip. A parsed field no component reads is the defect P18 exists to own; check the knob has its actor before calling the row shipped, and record in the superset matrix the row that moved from planned to implemented only when the actor exists.
+Prove the surface, not the struct: a config-named test per knob that asserts the engine acts on the value it names — a bound that stops a parked wait, a header that appears on the wire, a byte rate the gauge enforces — beside the parse round-trip. A parsed field no component reads is the defect P19 exists to own; check the knob has its actor before calling the row shipped, and record in the superset matrix the row that moved from planned to implemented only when the actor exists.
 ```
 
-## P21 · Fix and land a P0/P1 regression issue
+## P22 · Fix and land a P0/P1 regression issue
 
 **When to use:** A P0 or P1 regression issue is open and must be fixed end to end — reproduced, fixed, proven, landed on `main` and closed — before any feature slice continues.
 **Status:** todo
@@ -451,4 +471,18 @@ Phase 2 — Study upstream. Read the relevant pinned implementations in {referen
 Phase 3 — Performance passes. First, the focused pass: move the thing the issue touched towards the best upstream form without changing a wire byte: fewer retired instructions, copies, branches, locks and allocations. Re-measure the exact count with `scripts/count-ops.sh` where the runner can provision it; land only the changes that count proves (`UNBLESSED` otherwise), and write down the arithmetic for any regression you revert. Then the open-ended pass: make it faster, leaner and more capable than every reference in {references} together. Carry each winner as far as it goes rather than stopping after one; change the basis or the order, factor, recast and prove equivalence. Mine hot loops and algebraic structure, every SIMD width the ladder runs, cache locality and branch prediction, batched or vectored I/O and lock-free handoffs, and remove ops, copies, allocations, syscalls, atomics, zeroing and checks nothing reads. Sweep the bytes both ways after the change: the block, byte, counter and panic-threshold totals must stay put, not merely agree at one length. Where the wire shape is fixed, say so.
 
 Phase 4 — Before every push, run the shared local gate. Nothing connection-dependent is local evidence; the CI jobs are where a dial, a benchmark and Miri count.
+```
+
+## P23 · Take the short fast-and-lean pass
+
+**When to use:** A shipped row is implemented and the goal is one focused pass on its throughput and CPU without the wider audit or migration: the compact original speedup template.
+**Status:** todo
+**Leverage:** 5
+**Effort:** medium
+**Targets:** implemented
+**Gates:** `./scripts/check.sh`; CI: `bench.yml`; CI: §ops.yml
+**Random weight:** 9
+
+```text
+Speed up {method} — matrix row {index} of table {section}, state "{state}" — until it matches the best implementation among {references}. Where bytes move, throughput and leanness at bit-identical output: fewer retired instructions, fewer copies, fewer branches. Think in eliminated work, not added code: factor the math, fuse passes that touch the buffer twice, hoist per-record dispatch, narrow a parse that re-checks what a caller already checked. Re-measure the exact count with `scripts/count-ops.sh`. Fail fast on errors and repair their cause; never swallow one. Throughput matters most.
 ```

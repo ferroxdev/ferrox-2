@@ -1557,10 +1557,25 @@ fn hex_slice(text: &str, out: &mut [u8]) -> Result<(), u8> {
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
 pub(crate) fn outbound_tls(
     outbound: &Json,
     address: &str,
+) -> Result<Arc<ferrox_core::tls::TlsConfig>, String> {
+    outbound_tls_with(outbound, address, false)
+}
+
+pub(crate) fn outbound_tls_chain_pinned(
+    outbound: &Json,
+    address: &str,
+) -> Result<Arc<ferrox_core::tls::TlsConfig>, String> {
+    outbound_tls_with(outbound, address, true)
+}
+
+#[allow(clippy::too_many_lines)]
+fn outbound_tls_with(
+    outbound: &Json,
+    address: &str,
+    chain_pinned: bool,
 ) -> Result<Arc<ferrox_core::tls::TlsConfig>, String> {
     let settings = outbound
         .get("streamSettings")
@@ -1622,14 +1637,18 @@ pub(crate) fn outbound_tls(
         tls.and_then(|s| s.get("disableSystemRoot")),
         Some(Json::Bool(true))
     );
-    let named = tls_named_anchors(tls)?;
-    let system = (!insecure && system_only && cert_pins.is_empty())
+    let named = if chain_pinned {
+        Vec::new()
+    } else {
+        tls_named_anchors(tls)?
+    };
+    let system = (!insecure && system_only && cert_pins.is_empty() && !chain_pinned)
         .then(crate::quic::system_roots)
         .filter(|roots| !roots.is_empty())
         .unwrap_or_default();
     let roots = tls_client_roots(named, system);
     // The skip verifier reads no anchor, so an insecure dial needs none and loads none; a pin verifier answers from its own pins before any chain question, so it needs none either.
-    if roots.is_empty() && !insecure && cert_pins.is_empty() {
+    if roots.is_empty() && !insecure && cert_pins.is_empty() && !chain_pinned {
         return Err(
             "no certificate authorities: no caCertFile or certificates, and the system roots are empty"
                 .to_owned(),

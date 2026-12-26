@@ -5181,7 +5181,7 @@ fn route_kind_from_index(index: isize) -> RouteKind {
     }
 }
 
-const PROTOCOLS: [Protocol; 20] = [
+const PROTOCOLS: [Protocol; 21] = [
     Protocol::Vless,
     Protocol::Vmess,
     Protocol::Trojan,
@@ -5202,6 +5202,7 @@ const PROTOCOLS: [Protocol; 20] = [
     Protocol::OpenConnect,
     Protocol::Sstp,
     Protocol::Slipstream,
+    Protocol::Juicity,
 ];
 
 fn protocol_index(protocol: Protocol) -> isize {

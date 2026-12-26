@@ -190,16 +190,17 @@ fun parseLink(rawLink: String): Profile? {
     val protocol = when (scheme) {
         "vless" -> Protocol.VLESS
         "trojan" -> Protocol.TROJAN
-        "hysteria" -> Protocol.HYSTERIA
+        "hysteria", "hy" -> Protocol.HYSTERIA
         "hysteria2", "hy2" -> Protocol.HYSTERIA2
         "tuic" -> Protocol.TUIC
+        "juicity" -> Protocol.JUICITY
         "anytls" -> Protocol.ANYTLS
-        "shadowtls" -> Protocol.SHADOWTLS
+        "shadowtls", "shadow-tls" -> Protocol.SHADOWTLS
         "naive+https", "naive+http", "naive" -> Protocol.NAIVE
         "snell" -> Protocol.SNELL
         "wireguard", "wg" -> Protocol.WIREGUARD
         "ssh" -> Protocol.SSH
-        "socks", "socks5" -> Protocol.SOCKS
+        "socks", "socks5", "socks5h" -> Protocol.SOCKS
         "http", "https" -> Protocol.HTTP
         "ss", "ss2022", "shadowsocks" -> Protocol.SHADOWSOCKS
         else -> null
@@ -501,14 +502,15 @@ private fun clashProtocol(type: String, cipher: String?): Protocol? = when (type
     "trojan" -> Protocol.TROJAN
     "ss", "shadowsocks" -> if (cipher?.startsWith("2022-") == true) Protocol.SHADOWSOCKS2022 else Protocol.SHADOWSOCKS
     "ss2022" -> Protocol.SHADOWSOCKS2022
-    "hysteria" -> Protocol.HYSTERIA
+    "hysteria", "hy" -> Protocol.HYSTERIA
     "hysteria2", "hy2" -> Protocol.HYSTERIA2
     "tuic" -> Protocol.TUIC
+    "juicity" -> Protocol.JUICITY
     "anytls" -> Protocol.ANYTLS
-    "shadowtls" -> Protocol.SHADOWTLS
-    "naive" -> Protocol.NAIVE
+    "shadowtls", "shadow-tls" -> Protocol.SHADOWTLS
+    "naive", "naive+https", "naive+http" -> Protocol.NAIVE
     "snell" -> Protocol.SNELL
-    "wireguard" -> Protocol.WIREGUARD
+    "wireguard", "wg" -> Protocol.WIREGUARD
     "ssh" -> Protocol.SSH
     "socks", "socks5" -> Protocol.SOCKS
     "http" -> Protocol.HTTP
@@ -560,7 +562,7 @@ fun parseXrayConfig(text: String): ImportResult {
             protocol = protocol,
             address = endpoint.first,
             port = endpoint.second,
-            raw = obj.toString(),
+            raw = normalizedXrayOutbound(obj).toString(),
         )
     }
     if (profiles.isEmpty()) return ImportResult.Error("No usable xray outbounds")
@@ -578,11 +580,9 @@ private fun xrayEndpoint(protocol: Protocol, settings: JsonObject?): Pair<String
     if (protocol == Protocol.SSTP || protocol == Protocol.OPENVPN || protocol == Protocol.OPENCONNECT) {
         return tunnelEndpoint(settings, protocol)
     }
-    if (protocol == Protocol.VLESS || protocol == Protocol.VMESS || protocol == Protocol.SNELL) {
-        // A flat `address` on settings is authoritative: without a valid flat port there is no usable endpoint, never a silent fall-through to vnext (identity and dial would disagree).
-        if (settings.string("address")?.isNotBlank() == true) {
-            return endpointOf(settings)
-        }
+    // A flat `address` on settings is authoritative: without a valid flat port there is no usable endpoint, never a silent fall-through to vnext (identity and dial would disagree).
+    if (settings.string("address")?.isNotBlank() == true) {
+        return endpointOf(settings)
     }
     val key = if (protocol == Protocol.VLESS || protocol == Protocol.VMESS) "vnext" else "servers"
     val first = (settings[key] as? JsonArray)?.firstOrNull() as? JsonObject ?: return null
@@ -647,13 +647,44 @@ private fun endpointOf(entry: JsonObject): Pair<String, Int>? {
     return address to port
 }
 
+internal fun normalizedXrayOutbound(value: JsonObject): JsonObject {
+    val name = value.string("protocol")?.lowercase() ?: return value
+    val canonical = when (name) {
+        "ss", "ss2022" -> "shadowsocks"
+        "hy", "hysteria2", "hy2" -> "hysteria"
+        "shadow-tls" -> "shadowtls"
+        "naive+https", "naive+http" -> "naive"
+        "wg" -> "wireguard"
+        else -> return value
+    }
+    return JsonObject(value.toMutableMap().apply { put("protocol", JsonPrimitive(canonical)) })
+}
+
+internal fun normalizedXrayDocument(root: JsonObject): JsonObject {
+    val outbounds = root["outbounds"] as? JsonArray ?: return normalizedXrayOutbound(root)
+    val normalized = buildJsonArray {
+        for (item in outbounds) {
+            add((item as? JsonObject)?.let { normalizedXrayOutbound(it) } ?: item)
+        }
+    }
+    return JsonObject(root.toMutableMap().apply { put("outbounds", normalized) })
+}
+
 private fun xrayProtocol(name: String): Protocol? = when (name) {
     "vless" -> Protocol.VLESS
     "vmess" -> Protocol.VMESS
     "trojan" -> Protocol.TROJAN
-    "shadowsocks" -> Protocol.SHADOWSOCKS
+    "shadowsocks", "ss" -> Protocol.SHADOWSOCKS
+    "ss2022" -> Protocol.SHADOWSOCKS2022
+    "hysteria", "hy" -> Protocol.HYSTERIA
+    "hysteria2", "hy2" -> Protocol.HYSTERIA2
+    "tuic" -> Protocol.TUIC
+    "juicity" -> Protocol.JUICITY
+    "anytls" -> Protocol.ANYTLS
+    "shadowtls", "shadow-tls" -> Protocol.SHADOWTLS
     "snell" -> Protocol.SNELL
-    "wireguard" -> Protocol.WIREGUARD
+    "naive", "naive+https", "naive+http" -> Protocol.NAIVE
+    "wireguard", "wg" -> Protocol.WIREGUARD
     "ssh" -> Protocol.SSH
     "socks" -> Protocol.SOCKS
     "http" -> Protocol.HTTP
@@ -682,7 +713,7 @@ private fun wholeConfigProfile(root: JsonObject, outbounds: JsonArray): Profile?
             protocol = protocol,
             address = endpoint.first,
             port = endpoint.second,
-            raw = root.toString(),
+            raw = normalizedXrayDocument(root).toString(),
             chosenOutbound = index,
         )
     }
@@ -768,14 +799,15 @@ private fun singBoxProtocol(type: String, method: String?): Protocol? = when (ty
     } else {
         Protocol.SHADOWSOCKS
     }
-    "hysteria" -> Protocol.HYSTERIA
+    "hysteria", "hy" -> Protocol.HYSTERIA
     "hysteria2", "hy2" -> Protocol.HYSTERIA2
     "tuic" -> Protocol.TUIC
+    "juicity" -> Protocol.JUICITY
     "anytls" -> Protocol.ANYTLS
-    "shadowtls" -> Protocol.SHADOWTLS
-    "naive" -> Protocol.NAIVE
+    "shadowtls", "shadow-tls" -> Protocol.SHADOWTLS
+    "naive", "naive+https", "naive+http" -> Protocol.NAIVE
     "snell" -> Protocol.SNELL
-    "wireguard" -> Protocol.WIREGUARD
+    "wireguard", "wg" -> Protocol.WIREGUARD
     "ssh" -> Protocol.SSH
     "socks" -> Protocol.SOCKS
     "http" -> Protocol.HTTP

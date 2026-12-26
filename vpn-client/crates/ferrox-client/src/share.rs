@@ -71,6 +71,7 @@ pub fn default_port(protocol: Protocol) -> u16 {
         | Protocol::Hysteria
         | Protocol::Hysteria2
         | Protocol::Tuic
+        | Protocol::Juicity
         | Protocol::AnyTls
         | Protocol::ShadowTls
         | Protocol::Naive
@@ -89,6 +90,7 @@ fn scheme(protocol: Protocol) -> Result<&'static str, String> {
         Protocol::Hysteria => Ok("hysteria"),
         Protocol::Hysteria2 => Ok("hysteria2"),
         Protocol::Tuic => Ok("tuic"),
+        Protocol::Juicity => Ok("juicity"),
         Protocol::AnyTls => Ok("anytls"),
         Protocol::ShadowTls => Ok("shadowtls"),
         Protocol::Snell => Ok("snell"),
@@ -115,8 +117,9 @@ fn protocol_from_scheme(text: &str) -> Option<Protocol> {
         "hysteria" | "hy" => Protocol::Hysteria,
         "hysteria2" | "hy2" => Protocol::Hysteria2,
         "tuic" => Protocol::Tuic,
+        "juicity" => Protocol::Juicity,
         "anytls" => Protocol::AnyTls,
-        "shadowtls" => Protocol::ShadowTls,
+        "shadowtls" | "shadow-tls" => Protocol::ShadowTls,
         "snell" => Protocol::Snell,
         "naive" | "naive+https" | "naive+http" => Protocol::Naive,
         "wireguard" | "wg" => Protocol::Wireguard,
@@ -168,9 +171,12 @@ pub fn compose(fields: &LinkFields) -> Result<String, String> {
             | Protocol::Shadowsocks
             | Protocol::Shadowsocks2022
             | Protocol::Tuic
+            | Protocol::Juicity
             | Protocol::Hysteria
             | Protocol::Hysteria2
             | Protocol::AnyTls
+            | Protocol::ShadowTls
+            | Protocol::Naive
             | Protocol::Snell
             | Protocol::Wireguard
     );
@@ -600,6 +606,7 @@ mod tests {
         round_trip(&fields(Protocol::Hysteria, "the-auth"));
         round_trip(&fields(Protocol::Hysteria2, "the-auth"));
         round_trip(&fields(Protocol::Tuic, "uuid:the-password"));
+        round_trip(&fields(Protocol::Juicity, "uuid:the-password"));
         round_trip(&fields(Protocol::AnyTls, "user:the-password"));
         round_trip(&fields(Protocol::ShadowTls, "the-password"));
         round_trip(&fields(Protocol::Snell, "the-psk"));

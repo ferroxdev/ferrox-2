@@ -124,6 +124,8 @@ ENGINE_ORDER = [
     "ours",
     "aerion",
     "shar-core",
+    "juicity",
+    "v2raya",
 ]
 PALETTE = {
     "xray-core": "#4C78A8",
@@ -138,7 +140,7 @@ PALETTE = {
     "mihomo": "#8C564B",
     "concord": "#B6A2D9",
     "corduit": "#EECA3B",
-    "openvpn": "#FF9DA6",
+    "openvpn": "#A0CBE8",
     "openvpn3": "#9D755D",
     "slipstream-rust": "#59A14F",
     "slipstream-anonvector": "#76B7B2",
@@ -147,6 +149,8 @@ PALETTE = {
     "ours": "#2E7D32",
     "aerion": "#6B4C9A",
     "shar-core": "#7F6000",
+    "juicity": "#FF9DA6",
+    "v2raya": "#F2CF5B",
 }
 
 

@@ -402,6 +402,81 @@ class ConfigTest {
     }
 
     @Test
+    fun buildsJuicityOutboundFromLink() {
+        val profile = Profile(
+            name = "juicity",
+            protocol = Protocol.JUICITY,
+            link = "juicity://11111111-1111-1111-1111-111111111111:pw@example.com:443" +
+                "?peer=edge.example&congestion_control=cubic&enable_0rtt=OFF&heartbeat=15" +
+                "&underlay=1&skipVerify=1&pinned_certchain_sha256=chain-pin" +
+                "&pinnedPeerCertSha256=AB12&ech=abc&vcn=front.example#J",
+        )
+        val root = parser.parseToJsonElement(build(profile, Settings(), 1080, null).json).jsonObject
+        val outbound = root["outbounds"]!!.jsonArray[0].jsonObject
+        assertEquals("juicity", outbound["protocol"]!!.jsonPrimitive.content)
+        val settings = outbound["settings"]!!.jsonObject
+        assertEquals("example.com", settings["address"]!!.jsonPrimitive.content)
+        assertEquals("443", settings["port"]!!.jsonPrimitive.content)
+        assertEquals("11111111-1111-1111-1111-111111111111", settings["uuid"]!!.jsonPrimitive.content)
+        assertEquals("pw", settings["password"]!!.jsonPrimitive.content)
+        assertEquals("cubic", settings["congestion_control"]!!.jsonPrimitive.content)
+        assertEquals("false", settings["enable_0rtt"]!!.jsonPrimitive.content)
+        assertEquals("15", settings["keep_alive_interval"]!!.jsonPrimitive.content)
+        assertEquals("chain-pin", settings["pinned_certchain_sha256"]!!.jsonPrimitive.content)
+        assertEquals("true", settings["underlay"]!!.jsonPrimitive.content)
+        val stream = outbound["streamSettings"]!!.jsonObject
+        assertEquals("tls", stream["security"]!!.jsonPrimitive.content)
+        val tls = stream["tlsSettings"]!!.jsonObject
+        assertEquals("edge.example", tls["serverName"]!!.jsonPrimitive.content)
+        assertEquals(listOf("h3"), tls["alpn"]!!.jsonArray.map { it.jsonPrimitive.content })
+        assertEquals("true", tls["allowInsecure"]!!.jsonPrimitive.content)
+        assertEquals("AB12", tls["pinnedPeerCertSha256"]!!.jsonPrimitive.content)
+        assertEquals("abc", tls["echConfigList"]!!.jsonPrimitive.content)
+        assertEquals("front.example", tls["verifyPeerCertByName"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun acceptsJuicityFromSingBoxAndClash() {
+        val sb = """{"type":"juicity","tag":"j","server":"example.com","server_port":443,"uuid":"11111111-1111-1111-1111-111111111111","password":"pw","congestion_control":"bbr","enable_0rtt":false,"keep_alive_interval":15,"pinned_certchain_sha256":"chain-pin","underlay":true,"tls":{"enabled":true,"server_name":"edge.example","insecure":true,"pinnedPeerCertSha256":"AB12","ech":"abc","vcn":"front.example"}}"""
+        val sbRoot = parser.parseToJsonElement(
+            build(Profile(name = "j", protocol = Protocol.JUICITY, raw = sb), Settings(), 1080, null).json,
+        ).jsonObject
+        val sbOut = sbRoot["outbounds"]!!.jsonArray[0].jsonObject
+        assertEquals("juicity", sbOut["protocol"]!!.jsonPrimitive.content)
+        val sbSettings = sbOut["settings"]!!.jsonObject
+        assertEquals("bbr", sbSettings["congestion_control"]!!.jsonPrimitive.content)
+        assertEquals("false", sbSettings["enable_0rtt"]!!.jsonPrimitive.content)
+        assertEquals("15", sbSettings["keep_alive_interval"]!!.jsonPrimitive.content)
+        assertEquals("chain-pin", sbSettings["pinned_certchain_sha256"]!!.jsonPrimitive.content)
+        assertEquals("true", sbSettings["underlay"]!!.jsonPrimitive.content)
+        assertEquals("pw", sbSettings["password"]!!.jsonPrimitive.content)
+        val sbTls = sbOut["streamSettings"]!!.jsonObject["tlsSettings"]!!.jsonObject
+        assertEquals("edge.example", sbTls["serverName"]!!.jsonPrimitive.content)
+        assertEquals("true", sbTls["allowInsecure"]!!.jsonPrimitive.content)
+        assertEquals("AB12", sbTls["pinnedPeerCertSha256"]!!.jsonPrimitive.content)
+        assertEquals("abc", sbTls["echConfigList"]!!.jsonPrimitive.content)
+        assertEquals("front.example", sbTls["verifyPeerCertByName"]!!.jsonPrimitive.content)
+
+        val clash = """{"type":"juicity","name":"jc","server":"example.com","port":443,"uuid":"11111111-1111-1111-1111-111111111111","password":"pw","congestion":"bbr","enable-0rtt":false,"heartbeat":15,"pinned-certchain-sha256":"chain-pin","underlay":true,"skip-cert-verify":true,"sni":"edge.example","pinnedPeerCertSha256":"AB12","ech":"abc","vcn":"front.example"}"""
+        val clashRoot = parser.parseToJsonElement(
+            build(Profile(name = "jc", protocol = Protocol.JUICITY, raw = clash), Settings(), 1080, null).json,
+        ).jsonObject
+        val clashOut = clashRoot["outbounds"]!!.jsonArray[0].jsonObject
+        val clashSettings = clashOut["settings"]!!.jsonObject
+        assertEquals("bbr", clashSettings["congestion_control"]!!.jsonPrimitive.content)
+        assertEquals("false", clashSettings["enable_0rtt"]!!.jsonPrimitive.content)
+        assertEquals("15", clashSettings["keep_alive_interval"]!!.jsonPrimitive.content)
+        assertEquals("chain-pin", clashSettings["pinned_certchain_sha256"]!!.jsonPrimitive.content)
+        assertEquals("true", clashSettings["underlay"]!!.jsonPrimitive.content)
+        val clashTls = clashOut["streamSettings"]!!.jsonObject["tlsSettings"]!!.jsonObject
+        assertEquals("edge.example", clashTls["serverName"]!!.jsonPrimitive.content)
+        assertEquals("true", clashTls["allowInsecure"]!!.jsonPrimitive.content)
+        assertEquals("AB12", clashTls["pinnedPeerCertSha256"]!!.jsonPrimitive.content)
+        assertEquals("abc", clashTls["echConfigList"]!!.jsonPrimitive.content)
+        assertEquals("front.example", clashTls["verifyPeerCertByName"]!!.jsonPrimitive.content)
+    }
+
+    @Test
     fun defaultsAnHttpsLinkPortTo443() {
         val profile = Profile(
             name = "https",

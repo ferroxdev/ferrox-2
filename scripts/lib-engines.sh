@@ -120,7 +120,9 @@ build() {
     { [[ "$name" != shar-core ]] || built "$engine_dir/$(shar_core_lib_name)" >/dev/null; } &&
     { [[ "$name" != slipstream-rust && "$name" != slipstream-anonvector ]] || built "$engine_dir/$name-bin" >/dev/null; } &&
     { [[ "$name" != openvpn ]] || built "$engine_dir/openvpn-bin" >/dev/null; } &&
-    { [[ "$name" != openvpn3 ]] || built "$engine_dir/openvpn3-bin" >/dev/null; }; then
+    { [[ "$name" != openvpn3 ]] || built "$engine_dir/openvpn3-bin" >/dev/null; } &&
+    { [[ "$name" != juicity ]] || { built "$engine_dir/juicity-client-bin" >/dev/null && built "$engine_dir/juicity-server-bin" >/dev/null; }; } &&
+    { [[ "$name" != v2raya ]] || built "$engine_dir/v2raya-bin" >/dev/null; }; then
     if [[ "$(cat "$binary.rev" 2>/dev/null)" == "$rev" ]]; then
       # A cache hit carries another lane's adapter beside its runtime: the one
       # script this tree edits is copied over it, or the cell runs the stale one.
@@ -134,6 +136,8 @@ build() {
       [[ "$name" != shar-core ]] || cp scripts/run-shar-core.py "$binary" || return 1
       [[ "$name" != slipstream-rust && "$name" != slipstream-anonvector ]] || cp scripts/run-slipstream-rust.py "$binary" || return 1
       [[ "$name" != openvpn && "$name" != openvpn3 ]] || cp scripts/run-openvpn.py "$binary" || return 1
+      [[ "$name" != juicity ]] || cp scripts/run-juicity.py "$binary" || return 1
+      [[ "$name" != v2raya ]] || cp scripts/run-v2raya.py "$binary" || return 1
       echo "$cached"
       return 0
     fi
@@ -161,6 +165,22 @@ build() {
       (cd "upstream/$name" && python3 "$OLDPWD/scripts/patch-sing-box.py" . &&
         GOENV=off GOWORK=off CGO_ENABLED=0 \
         go build -tags "with_utls,with_quic,with_wireguard,with_sstp" -o "$OLDPWD/$binary" ./cmd/sing-box) || return 1
+      ;;
+    juicity)
+      note "building the pinned Juicity at $rev"
+      (cd "upstream/$name" && GOENV=off GOWORK=off CGO_ENABLED=0 \
+        go build -o "$OLDPWD/$engine_dir/juicity-client-bin$(exe_suffix)" ./cmd/client &&
+        GOENV=off GOWORK=off CGO_ENABLED=0 \
+        go build -o "$OLDPWD/$engine_dir/juicity-server-bin$(exe_suffix)" ./cmd/server) || return 1
+      cp scripts/run-juicity.py "$binary" || return 1
+      chmod +x "$binary"
+      ;;
+    v2raya)
+      note "building the pinned v2rayA core at $rev"
+      (cd "upstream/$name/core" && GOENV=off GOWORK=off CGO_ENABLED=0 \
+        go build -o "$OLDPWD/$engine_dir/v2raya-bin$(exe_suffix)" ./main) || return 1
+      cp scripts/run-v2raya.py "$binary" || return 1
+      chmod +x "$binary"
       ;;
     zray-core)
       note "building the pinned Zray-Core at $rev"
@@ -400,6 +420,7 @@ config_arg_for() {
     xray-rs | rxray) echo short ;;
     ours) echo short ;;
     concord) echo short ;;
+    juicity | v2raya) echo short ;;
     *) echo long ;;
   esac
 }

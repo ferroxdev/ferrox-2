@@ -1571,6 +1571,7 @@ const SCENARIO_PROTOCOLS: &[&str] = &[
     "warp",
     "anytls",
     "tuic",
+    "juicity",
     "shadowtls",
     "snell",
     "ssh",

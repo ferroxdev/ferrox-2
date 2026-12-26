@@ -2059,7 +2059,7 @@ fn parse_id(value: &str) -> Option<u64> {
     value.parse().ok()
 }
 
-const PROTOCOLS: [Protocol; 20] = [
+const PROTOCOLS: [Protocol; 21] = [
     Protocol::Vless,
     Protocol::Vmess,
     Protocol::Trojan,
@@ -2080,6 +2080,7 @@ const PROTOCOLS: [Protocol; 20] = [
     Protocol::OpenConnect,
     Protocol::Sstp,
     Protocol::Slipstream,
+    Protocol::Juicity,
 ];
 
 fn protocol_at(index: i32) -> Protocol {

@@ -63,6 +63,8 @@ THROUGHPUT_ENGINES = [
     "ours",
     "aerion",
     "shar-core",
+    "juicity",
+    "v2raya",
 ]
 MEDIAN_METRICS = (
     "throughput_mib_s",
