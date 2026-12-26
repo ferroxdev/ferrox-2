@@ -1259,7 +1259,9 @@ impl ControlStream {
                         self.outbound_control.push_back(item);
                     } else {
                         let port = item.2;
+                        let sequence = item.3;
                         if let Some(queue) = self.outbound_deferred.get_mut(&port) {
+                            queue.retain(|(_, _, _, old)| *old != sequence);
                             queue.push_back(item);
                         } else {
                             self.outbound_deferred.insert(port, VecDeque::from([item]));
