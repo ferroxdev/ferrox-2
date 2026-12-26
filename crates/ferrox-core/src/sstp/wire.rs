@@ -365,6 +365,14 @@ impl<S: Read + Write> Conn<S> {
         self.read_packet_raw()
     }
 
+    pub fn has_buffered_packet(&self) -> bool {
+        if self.buf.len() < HEADER_SIZE {
+            return false;
+        }
+        let length = usize::from(u16::from_be_bytes([self.buf[2], self.buf[3]])) & MAX_PACKET_SIZE;
+        length >= HEADER_SIZE && self.buf.len() >= length
+    }
+
     pub fn poll_packet(&mut self) -> Result<Option<(u16, Bytes)>> {
         match self.read_packet_raw() {
             Err(Error::Timeout) => Ok(None),
