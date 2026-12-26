@@ -103260,8 +103260,8 @@ mod poll_relay {
     use std::time::Duration;
 
     const SPLICE_F_NONBLOCK: libc::c_uint = 0x002;
-    /// Sixty-four rounds per wake: the poll amortises over a multi-megabyte burst while the
-    /// sibling direction and a worker's other flows still turn between wakes.
+    /// Sixty-four rounds per wake shared across a worker's flows: the poll amortises over a
+    /// multi-megabyte burst while the sibling direction and every other flow still turn.
     const MAX_SPLICE_ROUNDS: usize = 64;
     /// A copy direction reads and drains a window per step; the bound keeps one busy leg from
     /// holding the worker while its sibling and the other flows wait a turn.
@@ -103604,7 +103604,7 @@ mod poll_relay {
             }
         }
 
-        fn advance(&mut self) {
+        fn advance(&mut self, rounds: usize) {
             if self.ended {
                 return;
             }
@@ -103616,7 +103616,7 @@ mod poll_relay {
             let capacity = pipe.capacity;
             let pipe_read = pipe.fds[0];
             let pipe_write = pipe.fds[1];
-            for _ in 0..MAX_SPLICE_ROUNDS {
+            for _ in 0..rounds {
                 let mut progressed = false;
                 if self.can_ingest() {
                     let moved = unsafe {
@@ -104246,6 +104246,7 @@ mod poll_relay {
                     flow.give_up();
                 }
             }
+            let splice_rounds = (MAX_SPLICE_ROUNDS / jobs.len().max(1)).max(8);
             for (index, entry) in pfds.iter().enumerate() {
                 if entry.revents == 0 {
                     continue;
@@ -104256,7 +104257,7 @@ mod poll_relay {
                         if let Some(Job::Splice(flow)) = jobs.get_mut(job)
                             && let Some(direction) = flow.directions.get_mut(direction)
                         {
-                            direction.advance();
+                            direction.advance(splice_rounds);
                         }
                     }
                     Owner::Udp(job, row) => {
