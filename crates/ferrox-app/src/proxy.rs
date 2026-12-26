@@ -3983,7 +3983,8 @@ pub(crate) fn echo_trace(stage: &str) {
             .elapsed()
             .as_millis();
         let line = format!(
-            "echo-trace: t={at} tid={:?} {stage}\n",
+            "echo-trace: t={at} pid={} tid={:?} {stage}\n",
+            std::process::id(),
             std::thread::current().id()
         );
         print!("{line}");
@@ -75458,6 +75459,7 @@ mod tests {
     /// A target that answers only after the upload ends still reaches the app: the response wait is a relay budget, not the store's poll linger.
     #[test]
     fn an_xdrive_relay_reads_a_response_after_the_upload_ends() {
+        echo_trace("TEST xdrive-half-close start");
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
@@ -75514,6 +75516,7 @@ mod tests {
         drop(sock);
         join_thread_within(relay, Duration::from_secs(30), "the delayed response");
         let _ = std::fs::remove_dir_all(&dir);
+        echo_trace("TEST xdrive-half-close end");
     }
 
     /// A store peer that goes quiet without publishing an end cannot pin the relay: once our own source is done the report stops after the store's own round trip of silence.
@@ -90177,6 +90180,7 @@ mod tests {
 
     #[test]
     fn hysteria_carries_a_markerless_vmess_half_close() {
+        echo_trace("TEST hysteria-half-close start");
         let _serial = quic_serial();
         let echo = crate::conn::test_bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
@@ -90227,6 +90231,7 @@ mod tests {
         assert_eq!(&back, b"seen");
         let mut eof = [0u8; 1];
         assert_eq!(client.read(&mut eof).expect("the target's FIN arrives"), 0);
+        echo_trace("TEST hysteria-half-close end");
     }
 
     #[test]
