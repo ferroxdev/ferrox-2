@@ -50054,27 +50054,6 @@ struct SplicePipe {
     capacity: libc::size_t,
 }
 
-#[cfg(target_os = "linux")]
-const SPLICE_SOCKET_BYTES: libc::c_int = 1024 * 1024;
-
-/// Size both socket halves to the ring so one splice can carry a ring without waiting on a small
-/// kernel buffer; a refused option keeps the system default.
-#[cfg(target_os = "linux")]
-fn widen_splice_socket(socket: &Connection, option: libc::c_int) {
-    use std::os::fd::AsRawFd;
-    let bytes = SPLICE_SOCKET_BYTES;
-    // SAFETY: `bytes` outlives the call and the length is its own.
-    unsafe {
-        libc::setsockopt(
-            socket.as_raw_fd(),
-            libc::SOL_SOCKET,
-            option,
-            std::ptr::addr_of!(bytes).cast(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
-    }
-}
-
 /// Pipes allocated on this host, counted under `cfg(test)` so a test can tell the descriptor
 /// pump from the buffered copy without reading the flow.
 #[cfg(all(target_os = "linux", test))]
@@ -104377,10 +104356,6 @@ mod poll_relay {
             && let Some(guards) = arm_flow(&client_read, &target_write, &target_read, &client_write)
             && let Some(worker) = next()
         {
-            super::widen_splice_socket(&client_read, libc::SO_RCVBUF);
-            super::widen_splice_socket(&target_read, libc::SO_RCVBUF);
-            super::widen_splice_socket(&target_write, libc::SO_SNDBUF);
-            super::widen_splice_socket(&client_write, libc::SO_SNDBUF);
             let (first_tx, first_rx) = mpsc::channel::<Result<(), ()>>();
             let (second_tx, second_rx) = mpsc::channel::<Result<(), ()>>();
             let forward_stall = client_read
