@@ -383,16 +383,55 @@ pub(crate) fn write_string_content(text: &str, out: &mut String) {
     out.push_str(&text[copy..]);
 }
 
+#[cfg(target_arch = "aarch64")]
+fn match_mask(matches: core::arch::aarch64::uint8x16_t) -> u32 {
+    use core::arch::aarch64::{vaddv_u8, vandq_u8, vget_high_u8, vget_low_u8, vld1q_u8};
+    const BITS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+    // SAFETY: NEON is mandatory on aarch64, and `BITS` holds one bit weight per lane.
+    unsafe {
+        let weighted = vandq_u8(matches, vld1q_u8(BITS.as_ptr()));
+        u32::from(vaddv_u8(vget_low_u8(weighted)))
+            | (u32::from(vaddv_u8(vget_high_u8(weighted))) << 8)
+    }
+}
+
 /// The first byte a JSON string must escape: a quote, a backslash, or a control byte.
 /// AVX2 walks 32 bytes per turn when the CPU has it; the SWAR tail keeps the same
 /// unsigned-control test. Bytes at or above `0x80` are not special.
 fn next_json_special(bytes: &[u8]) -> Option<(usize, u8)> {
+    #[cfg(target_arch = "aarch64")]
+    if bytes.len() >= 16 {
+        return next_json_special_neon(bytes);
+    }
     #[cfg(target_arch = "x86_64")]
     if bytes.len() >= 32 && std::is_x86_feature_detected!("avx2") {
         // SAFETY: the runtime feature test above proves AVX2 is available.
         return unsafe { next_json_special_avx2(bytes) };
     }
     next_json_special_swar(bytes)
+}
+
+#[cfg(target_arch = "aarch64")]
+fn next_json_special_neon(bytes: &[u8]) -> Option<(usize, u8)> {
+    use core::arch::aarch64::{vceqq_u8, vcleq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vorrq_u8};
+    let mut at = 0usize;
+    while at + 16 <= bytes.len() {
+        // SAFETY: `at + 16` is inside `bytes`, and NEON is mandatory on aarch64.
+        let matched = unsafe {
+            let block = vld1q_u8(bytes.as_ptr().add(at));
+            let quote = vceqq_u8(block, vdupq_n_u8(b'"'));
+            let slash = vceqq_u8(block, vdupq_n_u8(b'\\'));
+            let control = vcleq_u8(block, vdupq_n_u8(0x1f));
+            vorrq_u8(vorrq_u8(quote, slash), control)
+        };
+        if unsafe { vmaxvq_u8(matched) } != 0 {
+            let marked = match_mask(matched);
+            let found = at + marked.trailing_zeros() as usize;
+            return Some((found, bytes[found]));
+        }
+        at += 16;
+    }
+    next_json_special_swar(&bytes[at..]).map(|(found, byte)| (at + found, byte))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -489,16 +528,44 @@ fn next_json_special_swar(bytes: &[u8]) -> Option<(usize, u8)> {
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
 /// The first byte of `needles` at or after the front: AVX2 walks 32 bytes per turn when the CPU
-/// has it, and the SWAR tail takes two eight-byte words per turn, marking each lane whose byte
-/// equals a needle once; the earliest mark is always a real lane.
+/// has it, NEON walks 16 on aarch64, and the SWAR tail takes two eight-byte words per turn,
+/// marking each lane whose byte equals a needle once; the earliest mark is always a real lane.
 #[inline]
 fn next_in(bytes: &[u8], needles: &[u8]) -> Option<(usize, u8)> {
+    #[cfg(target_arch = "aarch64")]
+    if bytes.len() >= 16 {
+        return next_in_neon(bytes, needles);
+    }
     #[cfg(target_arch = "x86_64")]
     if bytes.len() >= 32 && std::is_x86_feature_detected!("avx2") {
         // SAFETY: the runtime feature test above proves AVX2 is available.
         return unsafe { next_in_avx2(bytes, needles) };
     }
     next_in_swar(bytes, needles)
+}
+
+#[cfg(target_arch = "aarch64")]
+fn next_in_neon(bytes: &[u8], needles: &[u8]) -> Option<(usize, u8)> {
+    use core::arch::aarch64::{vceqq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vorrq_u8};
+    let mut at = 0usize;
+    while at + 16 <= bytes.len() {
+        // SAFETY: `at + 16` is inside `bytes`, and NEON is mandatory on aarch64.
+        let found = unsafe {
+            let block = vld1q_u8(bytes.as_ptr().add(at));
+            let mut found = vdupq_n_u8(0);
+            for &needle in needles {
+                found = vorrq_u8(found, vceqq_u8(block, vdupq_n_u8(needle)));
+            }
+            found
+        };
+        if unsafe { vmaxvq_u8(found) } != 0 {
+            let marked = match_mask(found);
+            let found = at + marked.trailing_zeros() as usize;
+            return Some((found, bytes[found]));
+        }
+        at += 16;
+    }
+    next_in_swar(&bytes[at..], needles).map(|(found, byte)| (at + found, byte))
 }
 
 #[cfg(target_arch = "x86_64")]
