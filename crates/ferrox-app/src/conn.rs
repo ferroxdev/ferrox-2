@@ -2135,6 +2135,32 @@ impl Connection {
         }
     }
 
+    /// Raw socket shutdown: on Windows a timed-out blocking read on a duplicate handle can leave a concurrent `shutdown` refused as not connected; the read returns within one quantum, so retrying the call delivers the FIN instead of dropping it.
+    fn shutdown_stream(stream: &TcpStream, how: Shutdown) -> io::Result<()> {
+        #[cfg(windows)]
+        {
+            let mut attempt = 0u32;
+            loop {
+                match stream.shutdown(how) {
+                    Err(error)
+                        if error.kind() == io::ErrorKind::NotConnected && attempt < 8 =>
+                    {
+                        crate::proxy::echo_trace(&format!(
+                            "shutdown retry attempt={attempt} how={how:?}"
+                        ));
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        attempt += 1;
+                    }
+                    result => return result,
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            stream.shutdown(how)
+        }
+    }
+
     /// A second handle to the same socket, so a relay reads on one leg and writes on the other. A
     /// masked handle shares its chain rather than starting a fresh one, because the reference's
     /// wrapped conn counts writes once per connection, not once per handle.
@@ -2188,7 +2214,7 @@ impl Connection {
     /// Which direction of the full-duplex connection to tear down: the relay's half-close edge.
     pub(crate) fn shutdown(&self, how: Shutdown) -> io::Result<()> {
         match self {
-            Connection::Tcp(stream) => stream.shutdown(how),
+            Connection::Tcp(stream) => Self::shutdown_stream(stream, how),
             Connection::Masked(masked) => {
                 if let Some(state) = &masked.xmc
                     && let Some(Ok(session)) = state.session.get()
@@ -2199,7 +2225,7 @@ impl Connection {
                 if matches!(how, Shutdown::Write | Shutdown::Both) {
                     let _ = masked.flush_chain();
                 }
-                masked.stream.shutdown(how)
+                Self::shutdown_stream(&masked.stream, how)
             }
             Connection::Metered(metered) => metered.inner.shutdown(how),
             Connection::Codec { inner, codec } => {

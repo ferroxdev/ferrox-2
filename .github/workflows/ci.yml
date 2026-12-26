@@ -274,9 +274,11 @@ jobs:
           else
             test_name=proxy::tests::hysteria_carries_a_markerless_vmess_half_close
           fi
-          for i in $(seq 1 150); do
-            echo "stress $i: $test_name"
-            cargo nextest run --workspace --locked --test-threads=1 -E "test(=$test_name)" || exit 1
+          for test_name in "$test_name" proxy::tests::quic_carries_a_markerless_vmess_half_close; do
+            for i in $(seq 1 200); do
+              echo "stress $i: $test_name"
+              cargo nextest run --workspace --locked --test-threads=1 -E "test(=$test_name)" || exit 1
+            done
           done
       - name: test the traffic client
         if: matrix.shard == '' || matrix.shard == '1/4'
