@@ -3578,7 +3578,7 @@ mod renewal {
 }
 
 #[cfg(test)]
-mod loopback {
+pub(crate) mod loopback {
     use super::*;
     use crate::conn::Listener;
     use std::sync::mpsc;

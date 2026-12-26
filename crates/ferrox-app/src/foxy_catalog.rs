@@ -508,7 +508,7 @@ mod tests {
         );
     }
 
-    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::io::{BufRead as _, BufReader};
     use std::sync::Arc;
 
     struct Catalogue {

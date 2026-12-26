@@ -43732,9 +43732,7 @@ fn foxy_udp_dial(foxy: &FoxyOut, dest: &SocketAddr) -> Option<crate::foxy::Datag
         foxy.stored.as_deref(),
         MAX_FOXY_ALTERNATES,
     ) {
-        let Some(pass) = foxy.current_pass() else {
-            return None;
-        };
+        let pass = foxy.current_pass()?;
         for carrier in crate::foxy::Carrier::udp_order() {
             // As on TCP: a silent carrier is left alone for the window, not probed per datagram.
             if foxy.carrier_unanswered(edge, carrier) {
@@ -97390,7 +97388,7 @@ mod tests {
             .lock()
             .expect("one loopback lane at a time");
         let (address, roots) = crate::foxy_account::loopback::edge();
-        let account = crate::foxy_account::loopback::account(address, roots);
+        let account = std::sync::Arc::new(crate::foxy_account::loopback::account(address, roots));
         assert!(
             account.current().token.is_empty(),
             "the account starts without a pass"
