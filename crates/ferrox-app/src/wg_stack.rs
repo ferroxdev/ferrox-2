@@ -691,45 +691,27 @@ impl Flow {
     }
 }
 
-const BATCH_WAKE_PACKETS: usize = 16;
-const BATCH_WAKE_DELAY: Duration = Duration::from_micros(200);
-
 #[derive(Debug)]
 pub(crate) struct BatchWake {
     wake: Arc<crate::masque_h2::Wake>,
-    sent: AtomicUsize,
-    last_post: Mutex<StdInstant>,
+    pending: AtomicBool,
 }
 
 impl BatchWake {
     fn new(wake: Arc<crate::masque_h2::Wake>) -> Self {
         Self {
             wake,
-            sent: AtomicUsize::new(0),
-            last_post: Mutex::new(StdInstant::now()),
+            pending: AtomicBool::new(false),
         }
     }
 
     fn note(&self) {
-        self.sent.fetch_add(1, Ordering::Relaxed);
+        self.pending.store(true, Ordering::Relaxed);
     }
 
     fn flush(&self) {
-        let sent = self.sent.swap(0, Ordering::Relaxed);
-        if sent == 0 {
-            return;
-        }
-        let now = StdInstant::now();
-        let mut last = self
-            .last_post
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if sent >= BATCH_WAKE_PACKETS || now.duration_since(*last) >= BATCH_WAKE_DELAY {
-            *last = now;
-            drop(last);
+        if self.pending.swap(false, Ordering::Relaxed) {
             self.wake.post();
-        } else {
-            self.sent.fetch_add(sent, Ordering::Relaxed);
         }
     }
 }
