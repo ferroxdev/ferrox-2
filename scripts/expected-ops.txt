@@ -31,6 +31,13 @@
 # multi_payload_probe (+49152, 12 per cap) and merged_hello_probe (+24575,
 # ~96 per hello); both probe bodies are unchanged.
 
+# Re-blessed by the 1.101.0 migration (the CI ops run): the measured probe
+# bodies are unchanged; the moves are the compiler's codegen and thin-LTO
+# layout in the ferrox-app and ferrox-core test binaries that the vector
+# additions share. The largest are the decide probe (-16390) and
+# Outgoing::encode_header_into (-16384); the wire and differential tests pass
+# on Linux, macOS and Windows.
+
 # Re-blessed 2653 by opt-ss3: the downlink window and its bulk-read gate join
 # the same ferrox-app bin, putting back the 13 Ir the H2 landing took out;
 # quic.rs untouched.
@@ -234,7 +241,7 @@ append_pem 562
 # Re-blessed 53457308 by math-order12: read_wire_name's exact capacity removes 20 Ir from this probe; the CI ops run measured it.
 # Re-blessed 53457328 on the math-order13 merge: dns.rs and this decide path are untouched; the added probes move the shared test binary's thin-LTO frame 20 Ir, and method-counts.txt already carried 53457328. ops.yml run 49136426621 measured it.
 # Re-blessed 53416348 by cloudflared-origin-reader: #541 and #526 changed dns.rs after the last bless (read_wire_name's zero-label fast path and reachable_owners' owner index); dns.rs is untouched in this slice. ops.yml run 50949681272 measured it.
-ferrox_core::dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else 53416348 dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else
+ferrox_core::dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else 53399958 dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else
 # Re-blessed 16896 by the Vision walk's local state: the parser probe (512
 # empty frames) read and wrote every Walk field through self each turn and
 # loaded the five header bytes one at a time. It now keeps the cursor and the
@@ -302,7 +309,7 @@ grpc::tests::multi_payload_probe 196613 grpc::tests::the_multi_payload_fixed_poi
 # The wireguard routing test runs both lookups over 512 peers: the peer-by-peer
 # scan and the prefix table for the same destination. Both rows come from one
 # test and one binary, so their difference is the lookup and not the build.
-ferrox_app::wg::tests::route_scan_once 68609 wg::tests::a_prefix_table_picks_the_peer_the_scan_picks
+ferrox_app::wg::tests::route_scan_once 66563 wg::tests::a_prefix_table_picks_the_peer_the_scan_picks
 ferrox_app::wg::tests::route_table_once 585 wg::tests::a_prefix_table_picks_the_peer_the_scan_picks
 # The same eight-octet QUIC varint decoded 4096 times: the one-load read reports
 # 131079 and the byte walk 360460, so the load takes 229381 (63.6%) out. The
@@ -376,7 +383,7 @@ ferrox_app::psiphon_quic::tests::word_varint_probe 131079 psiphon_quic::tests::t
 # tail, so the Shadowsocks ChaCha seal inside this probe costs 372736 fewer
 # instructions; the bytes are unchanged and the differential tests still pass.
 # Re-blessed 49444184 by soar: the Soar packet, frame and DNS layout moves this probe 44 instructions; psiphon_shadowsocks.rs is untouched. The CI ops run.
-ferrox_app::psiphon_shadowsocks::tests::flattened_write_probe 49444184 psiphon_shadowsocks::tests::the_flattened_write_costs_the_copy
+ferrox_app::psiphon_shadowsocks::tests::flattened_write_probe 49444194 psiphon_shadowsocks::tests::the_flattened_write_costs_the_copy
 # The fused size-line walk: 256 turns over a twelve-byte line, the first digit
 # changed each turn so the call is not hoisted. The hex run is parsed in place
 # and only a non-closing terminator pays a second, CRLF-only pass; the line is
@@ -456,7 +463,7 @@ ferrox_core::socks::request 895 socks::tests::the_client_writes_the_bytes_the_pi
 # same ferrox-core test binary and moves its thin-LTO layout by thirteen
 # instructions; vless_encryption.rs is untouched and the seal still copies only
 # the two crossing records. The CI ops run.
-ferrox_core::vless_encryption::tests::sealed_write_probe 50932612 vless_encryption::tests::the_sealed_write_costs_the_seal_and_the_copy
+ferrox_core::vless_encryption::tests::sealed_write_probe 50928526 vless_encryption::tests::the_sealed_write_costs_the_seal_and_the_copy
 # The mux decode probe: 4096 decodes of one fixed New/domain frame, so the row
 # prices the frame walk and nothing else. The probe branch built from origin/main
 # read 634880 (155 a call); splitting the frame once and fusing the status with
@@ -474,7 +481,7 @@ ferrox_core::mux::decode 651264 mux::tests::the_decode_probe_costs_the_frame_wal
 # initialization (feb11e7) made `encode_header_into` a frame: the probe reads
 # 507904 (124 a call), the zero fill the safe form added, in the CI ops run.
 ferrox_core::mux::Outgoing::encode_into 876544 mux::tests::the_frame_probe_costs_the_metadata_and_payload_write_and_nothing_else
-ferrox_core::mux::Outgoing::encode_header_into 507904 mux::tests::the_header_probe_costs_the_metadata_write_and_nothing_else
+ferrox_core::mux::Outgoing::encode_header_into 491520 mux::tests::the_header_probe_costs_the_metadata_write_and_nothing_else
 # The tun render had no blessed row: this is the first, 691 for the v4 and v6
 # gso renders in the CI ops run that named the number as UNBLESSED.
 # Not a before/after pair -- the pseudo-header scratch buffer and the vector
@@ -485,16 +492,16 @@ ferrox_app::tun::render_tcp_headers_ip 691 tun::tests::a_gso_frame_carries_the_f
 # reply frames. The borrow and the two-part reply are counted beside them so the
 # pair differs by the byte pass alone (ops.yml artefact method-ops).
 ferrox_core::kcp::noise::tests::the_empty_mask_copy_costs_the_copy_and_nothing_else 395819 kcp::noise::tests::the_empty_mask_copy_costs_the_copy_and_nothing_else
-ferrox_core::kcp::noise::tests::the_empty_mask_borrow_costs_the_pass_and_nothing_else 378279 kcp::noise::tests::the_empty_mask_borrow_costs_the_pass_and_nothing_else
+ferrox_core::kcp::noise::tests::the_empty_mask_borrow_costs_the_pass_and_nothing_else 378278 kcp::noise::tests::the_empty_mask_borrow_costs_the_pass_and_nothing_else
 ferrox_app::proxy::tests::the_udp_frame_build_costs_the_copy_and_nothing_else 525465 proxy::tests::the_udp_frame_build_costs_the_copy_and_nothing_else
 ferrox_app::proxy::tests::the_udp_parts_build_costs_the_head_and_nothing_else 512027 proxy::tests::the_udp_parts_build_costs_the_head_and_nothing_else
 ferrox_app::masque_h1::tests::the_staged_read_costs_the_staging_copy_and_nothing_else 9200701 masque_h1::tests::the_staged_read_costs_the_staging_copy_and_nothing_else
-ferrox_app::masque_h1::tests::the_tail_read_costs_the_read_and_nothing_else 8159464 masque_h1::tests::the_tail_read_costs_the_read_and_nothing_else
+ferrox_app::masque_h1::tests::the_tail_read_costs_the_read_and_nothing_else 8159400 masque_h1::tests::the_tail_read_costs_the_read_and_nothing_else
 # The origin line-scan probe: 64 passes over one 6000-byte header block. The
 # byte loop read 9364022 Ir and the buffered slice scan 4627905 Ir in ops.yml
 # run 50962288042, a 4736117 Ir drop with the same bytes; the byte loop stays
 # as the comparison witness.
-ferrox_app::cloudflared::tests::read_line_bytewise 9364022 cloudflared::tests::the_buffered_line_scan_costs_less_than_the_byte_loop
+ferrox_app::cloudflared::tests::read_line_bytewise 9363958 cloudflared::tests::the_buffered_line_scan_costs_less_than_the_byte_loop
 ferrox_app::cloudflared::OriginReader::read_line 4627905 cloudflared::tests::the_buffered_line_scan_costs_less_than_the_byte_loop
 # The queued-datagram drain probe: 64 rounds of three slices through the copied scratch buffer and the moved Bytes queue. ops.yml run 51114335203 measured 4272950 Ir for the copy and 24488 Ir for the move, a 4248462 Ir drop.
 ferrox_app::cloudflared::tests::datagram_drain_copy_probe 4272950 cloudflared::tests::the_datagram_queue_drain_moves_bytes_instead_of_copying_them
