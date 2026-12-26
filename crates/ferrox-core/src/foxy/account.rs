@@ -727,7 +727,7 @@ fn escape_scan(value: &str) -> (EscapeKind, Option<usize>) {
             _ => (EscapeKind::Dense, None),
         };
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
         let count = first_escape_count(bytes);
         if count >= 4 {
@@ -741,7 +741,7 @@ fn escape_scan(value: &str) -> (EscapeKind, Option<usize>) {
             None => (EscapeKind::None, None),
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let mut escapes = 0u32;
         let mut first = None;
@@ -763,7 +763,7 @@ fn escape_scan(value: &str) -> (EscapeKind, Option<usize>) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline]
 fn first_escape_count(bytes: &[u8]) -> u32 {
     let mut count = 0u32;
@@ -968,7 +968,36 @@ fn next_escape(bytes: &[u8], mut at: usize) -> Option<usize> {
         .map(|offset| at + offset)
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+fn next_escape(bytes: &[u8], mut at: usize) -> Option<usize> {
+    use core::arch::aarch64::{vceqq_u8, vcleq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vorrq_u8};
+    let (quote, slash, control) =
+        unsafe { (vdupq_n_u8(b'"'), vdupq_n_u8(b'\\'), vdupq_n_u8(0x1f)) };
+    while at + 16 <= bytes.len() {
+        // SAFETY: NEON is mandatory on aarch64, and every load stays inside `bytes`.
+        let matched = unsafe {
+            let block = vld1q_u8(bytes.as_ptr().add(at));
+            vorrq_u8(
+                vorrq_u8(vceqq_u8(block, quote), vceqq_u8(block, slash)),
+                vcleq_u8(block, control),
+            )
+        };
+        if unsafe { vmaxvq_u8(matched) } != 0 {
+            return bytes[at..at + 16]
+                .iter()
+                .position(|&byte| byte < 0x20 || byte == b'"' || byte == b'\\')
+                .map(|offset| at + offset);
+        }
+        at += 16;
+    }
+    bytes[at..]
+        .iter()
+        .position(|&byte| byte < 0x20 || byte == b'"' || byte == b'\\')
+        .map(|offset| at + offset)
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn next_escape(bytes: &[u8], at: usize) -> Option<usize> {
     bytes[at..]
         .iter()
