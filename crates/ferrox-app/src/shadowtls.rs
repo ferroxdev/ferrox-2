@@ -3651,6 +3651,124 @@ mod tests {
     }
 
     #[test]
+    fn a_v2_codec_can_use_a_lane() {
+        let (_client, server) = tcp_pair();
+        let codec = v2_codec_for_test(server).expect("a fused v2 codec");
+        assert!(
+            codec.codec().expect("the v2 codec").can_lane(),
+            "a v2 codec stays on the blocking pair-thread copy"
+        );
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn a_v2_lane_step_reads_several_records_and_relays_them() {
+        let chunks: [&[u8]; 3] = [b"one", b"two", b"three"];
+        let mut wire = Vec::new();
+        for chunk in chunks {
+            wire.extend_from_slice(&record(23, [3, 3], chunk));
+        }
+        let (mut source, server) = tcp_pair();
+        source.write_all(&wire).unwrap();
+        source.flush().unwrap();
+        let (mut out, mut peer) = tcp_pair();
+        let mut reader = Reader {
+            io: Prefixed {
+                inner: server,
+                prefix: Vec::new(),
+                at: 0,
+            },
+            version: Version::V2,
+            read: None,
+            ignore: None,
+            frame: Vec::new(),
+            init: 0,
+            bulk: BulkRead::default(),
+            at: 0,
+            pending_end: 0,
+            remaining: 0,
+            head: [0u8; 5],
+            head_at: 0,
+            body_at: 0,
+            filling: false,
+        };
+        let mut outcome = reader.pump_step(&mut out);
+        for _ in 0..8 {
+            if !matches!(outcome, crate::proxy::lane_pool::Next::Retry) {
+                break;
+            }
+            outcome = reader.pump_step(&mut out);
+        }
+        assert!(
+            matches!(outcome, crate::proxy::lane_pool::Next::More),
+            "a v2 lane step did not offer every complete record"
+        );
+        assert_eq!(
+            reader.bulk.raw.len(),
+            4 * (MAX_PLAIN + 5 + V2_TAG),
+            "the v2 lane did not read ahead into one buffer"
+        );
+        drop(out);
+        let mut got = [0u8; 11];
+        peer.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"onetwothree");
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn a_v2_lane_step_resumes_a_peeked_record_without_losing_payload() {
+        let payload: Vec<u8> = (0..(MAX_PLAIN + 1234))
+            .map(|index| u8::try_from(index % 251).unwrap())
+            .collect();
+        let wire = record(23, [3, 3], &payload);
+        let (mut source, server) = tcp_pair();
+        source.write_all(&wire).unwrap();
+        source.flush().unwrap();
+        source.shutdown(std::net::Shutdown::Write).unwrap();
+        let (mut out, mut peer) = tcp_pair();
+        let mut reader = Reader {
+            io: Prefixed {
+                inner: server,
+                prefix: Vec::new(),
+                at: 0,
+            },
+            version: Version::V2,
+            read: None,
+            ignore: None,
+            frame: Vec::new(),
+            init: 0,
+            bulk: BulkRead::default(),
+            at: 0,
+            pending_end: 0,
+            remaining: 0,
+            head: [0u8; 5],
+            head_at: 0,
+            body_at: 0,
+            filling: false,
+        };
+        let mut peeked = [0u8; 32];
+        assert!(reader.peek(&mut peeked).unwrap() > 0);
+        assert_eq!(reader.remaining, payload.len());
+        let mut outcome = crate::proxy::lane_pool::Next::More;
+        let mut steps = 0;
+        while matches!(
+            outcome,
+            crate::proxy::lane_pool::Next::More | crate::proxy::lane_pool::Next::Retry
+        ) {
+            outcome = reader.pump_step(&mut out);
+            steps += 1;
+            assert!(steps < 32, "a peeked v2 record never finished");
+        }
+        assert!(
+            matches!(outcome, crate::proxy::lane_pool::Next::Done),
+            "a peeked v2 record did not end on EOF"
+        );
+        let mut got = vec![0u8; payload.len()];
+        peer.read_exact(&mut got).unwrap();
+        assert_eq!(got, payload);
+    }
+
+    #[test]
     fn v3_reader_serves_a_record_larger_than_the_caller_buffer() {
         let password = "secret";
         let random = [7u8; 32];

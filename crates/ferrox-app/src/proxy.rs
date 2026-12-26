@@ -48728,6 +48728,50 @@ pub(crate) mod lane_pool {
             );
         }
 
+        #[test]
+        fn setup_lanes_run_apart_from_the_shared_setup_pool() {
+            let name = "proxy::lane_pool::tests::setup_lanes_run_apart_from_the_shared_setup_pool";
+            if !crate::conn::in_a_quiet_process(name) {
+                return;
+            }
+            let gate = Arc::new(Gate {
+                state: Mutex::new((0, false)),
+                wake: Condvar::new(),
+            });
+            let blockers = SETUP_LANES + SETUP_BORROW_LANES;
+            for _ in 0..blockers {
+                let gate = Arc::clone(&gate);
+                submit_setup(
+                    Box::new(move || {
+                        gate.arrive_and_wait();
+                        Next::Done
+                    }),
+                    Box::new(|| {}),
+                );
+            }
+            assert_eq!(
+                gate.wait_for(blockers, Duration::from_secs(5)),
+                blockers,
+                "the shared setup pools did not take every blocker"
+            );
+            let private = SetupLanes::new(1);
+            let ran = Arc::new(AtomicUsize::new(0));
+            let witness = Arc::clone(&ran);
+            private.submit(move || {
+                witness.fetch_add(1, Ordering::Relaxed);
+            });
+            let until = Instant::now() + Duration::from_secs(2);
+            while ran.load(Ordering::Relaxed) == 0 && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            gate.release();
+            assert_eq!(
+                ran.load(Ordering::Relaxed),
+                1,
+                "an inbound's setup lane waited behind the saturated shared pool"
+            );
+        }
+
         /// A client pumps both legs of a flow at once, so its ceiling follows the cores that run
         /// them: two workers per core, floored at a server's set and capped at the widest cell's
         /// sixteen legs. A server keeps its thread peak.
