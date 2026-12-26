@@ -46,6 +46,13 @@ use crate::wireguard::{DeviceConfig, PeerConfig};
 const IO_TICK: Duration = Duration::from_millis(1);
 const STACK_DEPTH: usize = 2048;
 const TUNNEL_DEPTH: usize = 1024;
+const CLIENT_SHARDS_MAX: usize = 4;
+
+/// Leave a core for the tunnel reader and the inbound side while giving the client stack more than one poller on larger machines.
+fn client_shards() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, |cpus| cpus.get().div_ceil(2).clamp(1, CLIENT_SHARDS_MAX))
+}
 /// The kernel queue one socket keeps for a fast link, as the reference's bind
 /// asks for: a default queue holds a few milliseconds of a gigabit stream and
 /// a single scheduling gap drops the datagrams a TCP flow then retransmits.
@@ -257,12 +264,178 @@ impl Drop for DnsRouteGuard {
 
 type InboundKey = ([u8; 32], IpAddr, u16, IpAddr, u16);
 
+const FRAGMENT_ROUTE_TTL: Duration = Duration::from_secs(30);
+const FRAGMENT_ROUTE_KEYS: usize = 1024;
+const FRAGMENT_ROUTE_PENDING: usize = 256;
+
+#[derive(Default)]
+struct ClientRouting {
+    fragments: HashMap<wg_stack::FragmentKey, (usize, Instant)>,
+    pending: HashMap<wg_stack::FragmentKey, (Vec<Packet>, Instant)>,
+    pending_packets: usize,
+}
+
+impl ClientRouting {
+    fn prune(&mut self, now: Instant) {
+        self.fragments
+            .retain(|_, (_, seen)| now.saturating_duration_since(*seen) < FRAGMENT_ROUTE_TTL);
+        let mut dropped = 0;
+        self.pending.retain(|_, (packets, seen)| {
+            if now.saturating_duration_since(*seen) < FRAGMENT_ROUTE_TTL {
+                true
+            } else {
+                dropped += packets.len();
+                false
+            }
+        });
+        self.pending_packets = self.pending_packets.saturating_sub(dropped);
+        while self.fragments.len() + self.pending.len() > FRAGMENT_ROUTE_KEYS {
+            let fragment = self
+                .fragments
+                .iter()
+                .min_by_key(|(_, (_, seen))| *seen)
+                .map(|(key, (_, seen))| (*key, *seen));
+            let pending = self
+                .pending
+                .iter()
+                .min_by_key(|(_, (_, seen))| *seen)
+                .map(|(key, (packets, seen))| (*key, *seen, packets.len()));
+            let drop_fragment = match (fragment, pending) {
+                (Some((_, fragment_seen)), Some((_, pending_seen, _))) => {
+                    fragment_seen <= pending_seen
+                }
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if drop_fragment {
+                if let Some((key, _)) = fragment {
+                    self.fragments.remove(&key);
+                }
+            } else if let Some((key, _, len)) = pending {
+                self.pending.remove(&key);
+                self.pending_packets = self.pending_packets.saturating_sub(len);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+struct ClientPackets {
+    senders: Vec<SyncSender<Packet>>,
+    routing: Mutex<ClientRouting>,
+}
+
+impl ClientPackets {
+    fn new(senders: Vec<SyncSender<Packet>>) -> Self {
+        debug_assert!(!senders.is_empty());
+        Self {
+            senders,
+            routing: Mutex::new(ClientRouting::default()),
+        }
+    }
+
+    fn send_to(&self, shard: usize, packet: Packet, lossless: bool) {
+        let Some(sender) = self.senders.get(shard).or_else(|| self.senders.first()) else {
+            return;
+        };
+        if lossless {
+            let _ = sender.send(packet);
+        } else {
+            let _ = sender.try_send(packet);
+        }
+    }
+
+    fn shard_for(&self, packet: &Packet) -> usize {
+        let shards = self.senders.len().max(1);
+        wg_stack::tcp_flow(&packet.bytes[packet.at..])
+            .and_then(|(_, _, _, destination_port, _)| {
+                wg_stack::client_port_shard(destination_port, shards)
+            })
+            .unwrap_or(0)
+    }
+
+    fn deliver(&self, packet: Packet, lossless: bool) {
+        if self.senders.len() <= 1 {
+            self.send_to(0, packet, lossless);
+            return;
+        }
+        let at = packet.at;
+        if let Some((key, offset)) = wg_stack::fragment_route(packet.peer, &packet.bytes[at..]) {
+            self.deliver_fragment(key, offset, packet, lossless);
+            return;
+        }
+        let shard = self.shard_for(&packet);
+        self.send_to(shard, packet, lossless);
+    }
+
+    fn deliver_fragment(
+        &self,
+        key: wg_stack::FragmentKey,
+        offset: usize,
+        packet: Packet,
+        lossless: bool,
+    ) {
+        let now = Instant::now();
+        if offset == 0 {
+            let shard = self.shard_for(&packet);
+            let pending = {
+                let mut routing = self
+                    .routing
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                routing.fragments.insert(key, (shard, now));
+                let pending = routing.pending.remove(&key).map(|(packets, _)| packets);
+                if let Some(packets) = &pending {
+                    routing.pending_packets = routing.pending_packets.saturating_sub(packets.len());
+                }
+                if routing.fragments.len() + routing.pending.len() > FRAGMENT_ROUTE_KEYS {
+                    routing.prune(now);
+                }
+                pending
+            };
+            if let Some(packets) = pending {
+                for held in packets {
+                    self.send_to(shard, held, lossless);
+                }
+            }
+            self.send_to(shard, packet, lossless);
+            return;
+        }
+        let mut routing = self
+            .routing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((shard, _)) = routing.fragments.get(&key) {
+            let shard = *shard;
+            drop(routing);
+            self.send_to(shard, packet, lossless);
+            return;
+        }
+        if routing.pending_packets >= FRAGMENT_ROUTE_PENDING {
+            return;
+        }
+        {
+            let entry = routing
+                .pending
+                .entry(key)
+                .or_insert_with(|| (Vec::new(), now));
+            entry.0.push(packet);
+            entry.1 = now;
+        }
+        routing.pending_packets += 1;
+        if routing.fragments.len() + routing.pending.len() > FRAGMENT_ROUTE_KEYS {
+            routing.prune(now);
+        }
+    }
+}
+
 /// Split decrypted inner packets between the client stack's outbound TCP replies
 /// and the server stack that terminates inbound tailnet flows.
 #[allow(clippy::needless_pass_by_value)]
 fn dispatch_inbound(
     packets: Receiver<Packet>,
-    client: SyncSender<Packet>,
+    client: ClientPackets,
     server: Option<SyncSender<Packet>>,
     raw: Option<Arc<dyn RawPacketTap>>,
     stop: Arc<AtomicBool>,
@@ -325,7 +498,7 @@ fn dispatch_inbound(
         };
         if let Some(client_side) = side {
             if client_side {
-                let _ = client.try_send(packet);
+                client.deliver(packet, false);
             } else if let Some(server) = &server {
                 let _ = server.try_send(packet);
             } else if raw_wanted {
@@ -333,7 +506,7 @@ fn dispatch_inbound(
                     tap.deliver(inner.to_vec());
                 }
             } else {
-                let _ = client.try_send(packet);
+                client.deliver(packet, false);
             }
         } else if raw_wanted {
             if let Some(tap) = &raw {
@@ -342,7 +515,7 @@ fn dispatch_inbound(
         } else if let Some(server) = &server {
             let _ = server.try_send(packet);
         } else {
-            let _ = client.try_send(packet);
+            client.deliver(packet, false);
         }
         if flows.len() > FLOWS_MAX {
             flows.retain(|_, (_, seen)| now.saturating_duration_since(*seen) < FLOW_TTL);
@@ -603,13 +776,58 @@ impl WireGuardOut {
         peer_updates: Option<Receiver<PeerConfig>>,
     ) -> Self {
         // Bounded both ways: a flooding carrier stalls its own IO thread (kernel drops) instead of growing RSS without limit while the stack drains in bursts.
-        let (stack_tx, packets_rx) = mpsc::sync_channel(STACK_DEPTH);
+        let shards = if transport.relay().is_some() {
+            client_shards()
+        } else {
+            1
+        };
+        let depth = STACK_DEPTH.div_ceil(shards).max(1);
+        let mut stack_senders = Vec::with_capacity(shards);
+        let mut stack_receivers = Vec::with_capacity(shards);
+        for _ in 0..shards {
+            let (sender, receiver) = mpsc::sync_channel(depth);
+            stack_senders.push(sender);
+            stack_receivers.push(receiver);
+        }
         let (to_tunnel, from_tunnel) = mpsc::sync_channel(TUNNEL_DEPTH);
         let (recycle, recycled) = mpsc::channel();
         let io_recycle = recycle.clone();
         let (flows, flow_rx) = mpsc::channel();
-        let routes: UdpRoutes = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
+        let mut flow_receivers = Vec::with_capacity(shards);
+        if shards == 1 {
+            flow_receivers.push(flow_rx);
+        } else {
+            let mut flow_senders = Vec::with_capacity(shards);
+            for _ in 0..shards {
+                let (sender, receiver) = mpsc::channel();
+                flow_senders.push(sender);
+                flow_receivers.push(receiver);
+            }
+            if std::thread::Builder::new()
+                .name("ferrox-wg-flows".to_owned())
+                .spawn(move || {
+                    let mut next = 0usize;
+                    while let Ok(mut flow) = flow_rx.recv() {
+                        for offset in 0..shards {
+                            let at = (next + offset) % shards;
+                            match flow_senders[at].send(flow) {
+                                Ok(()) => {
+                                    next = (at + 1) % shards;
+                                    break;
+                                }
+                                Err(error) => flow = error.0,
+                            }
+                        }
+                    }
+                })
+                .is_err()
+            {
+                stop.store(true, Ordering::Relaxed);
+                eprintln!("wireguard: cannot start the flow dispatcher; the device stays inert");
+            }
+        }
+        let routes: UdpRoutes = Arc::default();
         let inbound_enabled = inbound.is_some();
         let observe_raw = raw_tap.clone();
         let active = transport.active();
@@ -617,7 +835,7 @@ impl WireGuardOut {
         let io_packets = if inbound.is_some() || raw_tap.is_some() {
             let (dispatch_tx, dispatch_rx) = mpsc::sync_channel(STACK_DEPTH);
             let (server_tx, server_rx) = mpsc::sync_channel(STACK_DEPTH);
-            let dispatch_client = stack_tx.clone();
+            let dispatch_client = ClientPackets::new(stack_senders);
             let dispatch_server = inbound.is_some().then_some(server_tx);
             let dispatch_raw = raw_tap;
             let dispatch_stop = Arc::clone(&stop);
@@ -671,8 +889,11 @@ impl WireGuardOut {
                 }
             }
             dispatch_tx
+        } else if shards == 1 {
+            let sender = stack_senders.pop().expect("one client stack sender");
+            StackInput::Single(sender)
         } else {
-            stack_tx.clone()
+            StackInput::Sharded(ClientPackets::new(stack_senders))
         };
         let io_config = config.clone();
         let io_routes = Arc::clone(&routes);
@@ -698,32 +919,45 @@ impl WireGuardOut {
             stop.store(true, Ordering::Relaxed);
             eprintln!("wireguard: cannot start the io thread; the device stays inert");
         }
-        let stack_config = config.clone();
         let stack_fragment = config.mtu;
-        let stack_tunnel = to_tunnel.clone();
-        let stack_routes = Arc::clone(&routes);
-        if std::thread::Builder::new()
-            .name("ferrox-wg-stack".to_owned())
-            .spawn(move || {
-                wg_stack::client_with_nat64(
-                    stack_config,
-                    stack_tunnel,
-                    packets_rx,
-                    flow_rx,
-                    WG_HEADER_SIZE,
-                    stack_fragment,
-                    stack_routes,
-                    Some(recycle),
-                    None,
-                    windows,
-                    nat64,
-                    active,
-                );
-            })
-            .is_err()
+        for (shard, (packets_rx, flow_rx)) in
+            stack_receivers.into_iter().zip(flow_receivers).enumerate()
         {
-            stop.store(true, Ordering::Relaxed);
-            eprintln!("wireguard: cannot start the stack thread; the device stays inert");
+            let stack_config = config.clone();
+            let stack_tunnel = to_tunnel.clone();
+            let stack_routes = Arc::clone(&routes);
+            let stack_recycle = recycle.clone();
+            let stack_active = active.clone();
+            let name = if shards == 1 {
+                "ferrox-wg-stack".to_owned()
+            } else {
+                format!("ferrox-wg-stack-{shard}")
+            };
+            if std::thread::Builder::new()
+                .name(name)
+                .spawn(move || {
+                    wg_stack::client_with_nat64(
+                        stack_config,
+                        stack_tunnel,
+                        packets_rx,
+                        flow_rx,
+                        WG_HEADER_SIZE,
+                        stack_fragment,
+                        stack_routes,
+                        Some(stack_recycle),
+                        None,
+                        windows,
+                        nat64,
+                        stack_active,
+                        shard,
+                        shards,
+                    );
+                })
+                .is_err()
+            {
+                stop.store(true, Ordering::Relaxed);
+                eprintln!("wireguard: cannot start the stack thread; the device stays inert");
+            }
         }
         Self {
             config: Arc::new(config),
@@ -1914,7 +2148,7 @@ pub(crate) fn serve_inbound(
                 io_config,
                 transport,
                 from_tunnel,
-                io_packets,
+                StackInput::Single(io_packets),
                 None,
                 io_stop,
                 io_recycle,
@@ -2510,7 +2744,7 @@ fn io(
     config: DeviceConfig,
     transport: Transport,
     from_tunnel: Receiver<Vec<u8>>,
-    to_stack_sender: SyncSender<Packet>,
+    to_stack_input: StackInput,
     routes: Option<UdpRoutes>,
     stop: Option<Arc<AtomicBool>>,
     recycle: Sender<Vec<u8>>,
@@ -2520,9 +2754,9 @@ fn io(
 ) {
     transport.set_read_timeout(IO_TICK);
     transport.widen();
-    let to_stack = ToStack {
-        sender: &to_stack_sender,
-        lossless: transport.relay().is_some(),
+    let to_stack = match &to_stack_input {
+        StackInput::Single(sender) => ToStack::single(sender, transport.relay().is_some()),
+        StackInput::Sharded(shards) => ToStack::sharded(shards, transport.relay().is_some()),
     };
     let ipv6_socket = transport.ipv6();
     let epoch = tai64n_now();
@@ -2992,18 +3226,48 @@ fn io(
     }
 }
 
+/// The client packet sink the tunnel writes: one stack, or the sharded group that owns the flow's port.
+enum StackInput {
+    Single(SyncSender<Packet>),
+    Sharded(ClientPackets),
+}
+
+enum ToStackSender<'a> {
+    Single(&'a SyncSender<Packet>),
+    Sharded(&'a ClientPackets),
+}
+
 /// A stack input that drops when full unless its receiver never blocks toward the tunnel.
 struct ToStack<'a> {
-    sender: &'a SyncSender<Packet>,
+    sender: ToStackSender<'a>,
     lossless: bool,
 }
 
-impl ToStack<'_> {
+impl<'a> ToStack<'a> {
+    fn single(sender: &'a SyncSender<Packet>, lossless: bool) -> Self {
+        Self {
+            sender: ToStackSender::Single(sender),
+            lossless,
+        }
+    }
+
+    fn sharded(shards: &'a ClientPackets, lossless: bool) -> Self {
+        Self {
+            sender: ToStackSender::Sharded(shards),
+            lossless,
+        }
+    }
+
     fn deliver(&self, packet: Packet) {
-        if self.lossless {
-            let _ = self.sender.send(packet);
-        } else {
-            let _ = self.sender.try_send(packet);
+        match self.sender {
+            ToStackSender::Single(sender) => {
+                if self.lossless {
+                    let _ = sender.send(packet);
+                } else {
+                    let _ = sender.try_send(packet);
+                }
+            }
+            ToStackSender::Sharded(shards) => shards.deliver(packet, self.lossless),
         }
     }
 }
@@ -4452,10 +4716,7 @@ mod tests {
         let peers = peers(&config, [0; 12], crate::noize::WireGuardNoize::off());
         let socket = UdpSocket::bind("127.0.0.1:0").expect("socket");
         let (to_stack, packets) = mpsc::sync_channel(256);
-        let to_stack = ToStack {
-            sender: &to_stack,
-            lossless: false,
-        };
+        let to_stack = ToStack::single(&to_stack, false);
         let mut packet = vec![0u8; 20];
         packet[0] = 0x45;
         packet[12..16].copy_from_slice(&[10, 0, 0, 2]);
@@ -4689,10 +4950,7 @@ mod tests {
             .expect("timeout");
         let source = client.local_addr().expect("the client's address");
         let (to_stack, _keep) = mpsc::sync_channel(256);
-        let to_stack = ToStack {
-            sender: &to_stack,
-            lossless: false,
-        };
+        let to_stack = ToStack::single(&to_stack, false);
         let mut cookies = CookieGuard::default();
         let mut initiator = Tunnel::new(
             client_private,
@@ -4748,10 +5006,7 @@ mod tests {
             return;
         };
         let (to_stack, _stack) = mpsc::sync_channel(256);
-        let to_stack = ToStack {
-            sender: &to_stack,
-            lossless: false,
-        };
+        let to_stack = ToStack::single(&to_stack, false);
         let mut peers = Peers::new(Vec::new());
         let mut cookies = CookieGuard::default();
         let mut incoming = Vec::new();
@@ -5509,10 +5764,7 @@ mod tests {
             .local_addr()
             .expect("address");
         let (to_stack, _packets) = mpsc::sync_channel(256);
-        let to_stack = ToStack {
-            sender: &to_stack,
-            lossless: false,
-        };
+        let to_stack = ToStack::single(&to_stack, false);
         let mut sends = Vec::new();
         let mut capacity = 0;
         for _ in 0..2 {
@@ -5881,10 +6133,7 @@ mod tests {
 
         let mut peer = peers(&config, [0; 12], crate::noize::WireGuardNoize::off());
         let (to_stack, _) = mpsc::sync_channel(256);
-        let to_stack = ToStack {
-            sender: &to_stack,
-            lossless: false,
-        };
+        let to_stack = ToStack::single(&to_stack, false);
         let mut guard = CookieGuard::default();
         let mut initiator = Tunnel::new(
             client_private,
@@ -5982,10 +6231,7 @@ mod tests {
             .expect("timeout");
         let mut peer = peers(&config, [0; 12], crate::noize::WireGuardNoize::off());
         let (to_stack, _) = mpsc::sync_channel(256);
-        let to_stack = ToStack {
-            sender: &to_stack,
-            lossless: false,
-        };
+        let to_stack = ToStack::single(&to_stack, false);
         let mut guard = CookieGuard::default();
         let mut junk = [0u8; INITIATION_SIZE];
         junk[0] = 1;
@@ -6034,14 +6280,8 @@ mod tests {
     #[test]
     fn a_lossless_stack_input_waits_while_a_dropping_one_discards() {
         let (to_stack, packets) = mpsc::sync_channel(1);
-        let lossless = ToStack {
-            sender: &to_stack,
-            lossless: true,
-        };
-        let dropping = ToStack {
-            sender: &to_stack,
-            lossless: false,
-        };
+        let lossless = ToStack::single(&to_stack, true);
+        let dropping = ToStack::single(&to_stack, false);
         let packet = || Packet {
             peer: [0; 32],
             bytes: wg_stack::Buf::from(vec![0u8; 1]),
@@ -6058,6 +6298,48 @@ mod tests {
             assert!(packets.recv_timeout(Duration::from_secs(1)).is_ok());
             blocked.join().expect("the sender completes");
         });
+    }
+
+    #[test]
+    fn a_sharded_client_routes_replies_and_fragments_by_their_port() {
+        let (shard0, packets0) = mpsc::sync_channel(4);
+        let (shard1, packets1) = mpsc::sync_channel(4);
+        let client = ClientPackets::new(vec![shard0, shard1]);
+        let mut first = vec![0u8; 44];
+        first[0] = 0x45;
+        first[2..4].copy_from_slice(&44u16.to_be_bytes());
+        first[4..6].copy_from_slice(&0x1234u16.to_be_bytes());
+        first[6..8].copy_from_slice(&0x2000u16.to_be_bytes());
+        first[8] = 64;
+        first[9] = 6;
+        first[12..16].copy_from_slice(&[10, 0, 0, 2]);
+        first[16..20].copy_from_slice(&[192, 0, 2, 1]);
+        first[20..22].copy_from_slice(&55_555u16.to_be_bytes());
+        first[22..24].copy_from_slice(&60_000u16.to_be_bytes());
+        let mut fragment = vec![0u8; 28];
+        fragment[..20].copy_from_slice(&first[..20]);
+        fragment[2..4].copy_from_slice(&28u16.to_be_bytes());
+        fragment[6..8].copy_from_slice(&3u16.to_be_bytes());
+        let packet = |bytes: Vec<u8>| Packet {
+            peer: [0; 32],
+            bytes: wg_stack::Buf::from(bytes),
+            at: 0,
+        };
+        client.deliver(packet(fragment.clone()), false);
+        assert!(packets0.try_recv().is_err() && packets1.try_recv().is_err());
+        client.deliver(packet(first), false);
+        assert!(packets0.try_recv().is_err());
+        assert!(packets1.recv_timeout(Duration::from_secs(1)).is_ok());
+        assert!(packets1.recv_timeout(Duration::from_secs(1)).is_ok());
+        let mut other = vec![0u8; 40];
+        other[0] = 0x45;
+        other[9] = 6;
+        other[12..16].copy_from_slice(&[10, 0, 0, 2]);
+        other[16..20].copy_from_slice(&[192, 0, 2, 1]);
+        other[22..24].copy_from_slice(&50_000u16.to_be_bytes());
+        client.deliver(packet(other), false);
+        assert!(packets0.recv_timeout(Duration::from_secs(1)).is_ok());
+        assert!(packets1.try_recv().is_err());
     }
 
     /// A routed datagram reaches its lane in the buffer the tunnel read, not a copy of it, and the
@@ -6084,10 +6366,7 @@ mod tests {
         };
         let peers = peers(&config, [0; 12], crate::noize::WireGuardNoize::off());
         let (to_stack, _stack) = mpsc::sync_channel(256);
-        let to_stack = ToStack {
-            sender: &to_stack,
-            lossless: false,
-        };
+        let to_stack = ToStack::single(&to_stack, false);
         let routes: UdpRoutes = Arc::default();
         let (lane, received) = mpsc::channel();
         routes.lock().expect("routes").insert(9, Arc::new(lane));

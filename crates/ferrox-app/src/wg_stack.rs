@@ -824,7 +824,7 @@ impl Drop for UdpForwarder {
 }
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
-enum FragmentKey {
+pub(crate) enum FragmentKey {
     V4 {
         peer: [u8; 32],
         source: [u8; 4],
@@ -1203,6 +1203,12 @@ impl Reassembly {
             .map(|part| part.started + REASSEMBLY_TIMEOUT)
             .min();
     }
+}
+
+/// The key and payload offset of an IPv4 or IPv6 fragment, for routing the pieces to the stack that owns the flow.
+pub(crate) fn fragment_route(peer: [u8; 32], packet: &[u8]) -> Option<(FragmentKey, usize)> {
+    let parts = fragment(peer, packet)?;
+    Some((parts.0, parts.2))
 }
 
 /// The key, header length, fragment offset, payload start, declared payload end,
@@ -1727,8 +1733,35 @@ pub(crate) fn client(
 ) {
     client_with_nat64(
         config, to_tunnel, packets, flows, headroom, fragment, routes, recycle, wake, windows,
-        false, None,
+        false, None, 0, 1,
     );
+}
+
+fn client_port_range(shard: usize, shards: usize) -> (u16, u16) {
+    const FIRST: usize = 49_152;
+    const SPAN: usize = usize::from(u16::MAX) - FIRST + 1;
+    let shards = shards.max(1);
+    let shard = shard.min(shards - 1);
+    let size = SPAN.div_ceil(shards).max(1);
+    let first = FIRST + shard.saturating_mul(size).min(SPAN - 1);
+    let last = (first + size - 1).min(usize::from(u16::MAX));
+    (
+        u16::try_from(first).unwrap_or(49_152),
+        u16::try_from(last).unwrap_or(u16::MAX),
+    )
+}
+
+/// Which client stack owns an ephemeral destination port in a sharded client.
+pub(crate) fn client_port_shard(port: u16, shards: usize) -> Option<usize> {
+    const FIRST: usize = 49_152;
+    const SPAN: usize = usize::from(u16::MAX) - FIRST + 1;
+    let shards = shards.max(1);
+    if shards == 1 {
+        return Some(0);
+    }
+    let size = SPAN.div_ceil(shards).max(1);
+    let offset = usize::from(port).checked_sub(FIRST)?;
+    Some((offset / size).min(shards - 1))
 }
 
 #[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
@@ -1745,8 +1778,13 @@ pub(crate) fn client_with_nat64(
     windows: Option<ClientWindows>,
     nat64: bool,
     active_uploaders: Option<Arc<AtomicUsize>>,
+    shard: usize,
+    shards: usize,
 ) {
     let mut stack = ClientStack::new_with_nat64(&config, to_tunnel, headroom, fragment, nat64);
+    let (port_first, port_last) = client_port_range(shard, shards);
+    stack.next_port = port_first;
+    stack.port_last = port_last;
     stack.routes = routes;
     stack.device.recycle = recycle;
     stack.windows = windows;
@@ -2181,8 +2219,10 @@ struct ClientStack {
     routes: UdpRoutes,
     windows: Option<ClientWindows>,
     active_uploaders: Option<Arc<AtomicUsize>>,
+    active_local: usize,
     started: StdInstant,
     nat64: bool,
+    port_last: u16,
 }
 
 impl ClientStack {
@@ -2237,8 +2277,10 @@ impl ClientStack {
             routes: Arc::default(),
             windows: None,
             active_uploaders: None,
+            active_local: 0,
             started: StdInstant::now(),
             nat64,
+            port_last: u16::MAX,
         }
     }
 
@@ -2428,10 +2470,12 @@ impl ClientStack {
 
     /// Find the next unused local port for a datagram lane.
     fn free_port(&mut self) -> Option<u16> {
-        let span = usize::from(u16::MAX) - 49_152 + 1;
+        let first = self.next_port.max(49_152);
+        let last = self.port_last.max(first);
+        let span = usize::from(last) - usize::from(first) + 1;
         for _ in 0..span {
-            let port = self.next_port.max(49_152);
-            self.next_port = if port == u16::MAX { 49_152 } else { port + 1 };
+            let port = self.next_port.clamp(first, last);
+            self.next_port = if port >= last { first } else { port + 1 };
             if !self.ports.contains(&port) {
                 return Some(port);
             }
@@ -2439,16 +2483,26 @@ impl ClientStack {
         None
     }
 
-    fn send_cap(&self) -> Option<usize> {
-        let uploaders = self
+    fn send_cap(&mut self) -> Option<usize> {
+        let local = self
             .flows
             .iter()
             .filter(|flow| !flow.pending && !flow.done && !flow.up_eof)
-            .count()
-            .max(1);
+            .count();
         if let Some(active) = &self.active_uploaders {
-            active.store(uploaders, Ordering::Relaxed);
+            let previous = self.active_local;
+            if local >= previous {
+                active.fetch_add(local - previous, Ordering::Relaxed);
+            } else {
+                active.fetch_sub(previous - local, Ordering::Relaxed);
+            }
+            self.active_local = local;
         }
+        let uploaders = self
+            .active_uploaders
+            .as_ref()
+            .map_or(local, |active| active.load(Ordering::Relaxed))
+            .max(1);
         self.windows.map(|windows| {
             let total = if uploaders == 1 {
                 windows.send
@@ -2561,12 +2615,20 @@ impl ClientStack {
     }
 
     #[cfg(unix)]
-    fn wait_activity(&self, wake: &crate::masque_h2::Wake) {
+    fn wait_activity(&mut self, wake: &crate::masque_h2::Wake) {
         wait_flows_activity(&self.flows, &self.sockets, wake, self.send_cap());
     }
 
     fn now(&self) -> Instant {
         Instant::from_millis(self.started.elapsed().as_millis() as i64)
+    }
+}
+
+impl Drop for ClientStack {
+    fn drop(&mut self) {
+        if let Some(active) = &self.active_uploaders {
+            active.fetch_sub(self.active_local, Ordering::Relaxed);
+        }
     }
 }
 
@@ -5014,6 +5076,22 @@ fn icmp_mtu(packet: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_port_ranges_cover_the_ephemeral_space_without_overlap() {
+        for shards in 1..=4 {
+            let mut ports = HashSet::new();
+            for shard in 0..shards {
+                let (first, last) = client_port_range(shard, shards);
+                assert!(first >= 49_152 && last <= u16::MAX && first <= last);
+                for port in first..=last {
+                    assert_eq!(client_port_shard(port, shards), Some(shard));
+                    assert!(ports.insert(port), "a port belonged to two shards");
+                }
+            }
+            assert_eq!(ports.len(), usize::from(u16::MAX) - 49_152 + 1);
+        }
+    }
 
     /// A drop cannot wait on an idle relay: closing each flow's local end ends the copy that has no bound.
     #[cfg(unix)]
