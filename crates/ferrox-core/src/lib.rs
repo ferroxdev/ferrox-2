@@ -31,6 +31,7 @@ pub mod psiphon;
 pub mod read;
 pub mod realm;
 pub mod record;
+pub mod shadowquic;
 pub mod shadowsocks;
 pub mod shadowsocks2022;
 pub mod socks;

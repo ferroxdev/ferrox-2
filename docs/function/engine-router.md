@@ -1,6 +1,6 @@
 # Routing rules and the geosite/geoip assets
 
-A rule is a set of selectors that must all hold, and one outbound tag the first match decides. A rule may instead name a `balancerTag`: the balancer draws a candidate from the outbound tags its selector prefixes match, ordered by tag as the reference handler manager sorts them, with `random` when no strategy is given and an atomic counter for `roundRobin`.
+A rule is a set of selectors that must all hold, and one outbound tag the first match decides. An inbound may name a `default-outbound`: the plan uses it as the fallback lane when no rule matches, falls back to the global default when it is unknown or removed, and a direct-only server inbound proves that lane instead of the global default. A rule may instead name a `balancerTag`: the balancer draws a candidate from the outbound tags its selector prefixes match, ordered by tag as the reference handler manager sorts them, with `random` when no strategy is given and an atomic counter for `roundRobin`.
 
 ## Data path
 
@@ -13,7 +13,7 @@ graph TD
     P --> E["RuleSet: inline, local or remote; source JSON or .srs, one matcher tree"]
     E -- "type: remote" --> RF["direct HTTP(S) fetch, optional cache path"]
     A --> R["registry: default = first outbound, every rule tag built once"]
-    R --> I["per-inbound RoutePlan: tag, source/local availability, UDP association"]
+    R --> I["per-inbound RoutePlan: tag, preferred default-outbound, source/local availability, UDP association"]
     F["one flow: name or address, port, source, local, network, inbound tag, HTTP head, process owner"] --> H{"routing.script?"}
     H -- yes --> L["HandleRoute: 6s hook, tag or nil; error closes"]
     H -- no --> S{"domainStrategy"}
@@ -25,7 +25,7 @@ graph TD
     M -- "first rule whose selectors all hold" --> T["rule's outbound tag"]
     T -- "the rule names a webhook" --> WH["POST the event on its own thread, 5 s budget"]
     E -- "ruleSet selector: any tag in the list" --> M
-    M -- "no match, first pass" --> D["default outbound"]
+    M -- "no match, first pass" --> D["inbound default-outbound, then global default"]
     S -- "no match, second pass after a name lookup" --> M
     T --> O["tagged Outbound: freedom, blackhole, or a protocol lane"]
     D --> O
@@ -67,7 +67,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `engine-router` (engine, partial): field rules with AND selectors and first match, tags, blackhole, per-inbound tags, strategies, server-inbound direct proof, per-destination UDP lanes, and balancers with prefix selectors and random/roundRobin/leastPing/leastLoad/fallbackTag, from JSON or protobuf; scripts/rule sets row 142; urltest/selector row 143.
+Ledger row `engine-router` (engine, partial): field rules with AND selectors and first match, tags, blackhole, per-inbound tags and `default-outbound` fallback lanes, strategies, server-inbound direct proof, per-destination UDP lanes, and balancers with prefix selectors and random/roundRobin/leastPing/leastLoad/fallbackTag, from JSON or protobuf; scripts/rule sets row 142; urltest/selector row 143.
 
 ## Security, stability and explainability improvements
 

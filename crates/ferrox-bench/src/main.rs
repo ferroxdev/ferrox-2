@@ -4,6 +4,7 @@
 )]
 mod aesgcm;
 mod b64bench;
+mod brutalbench;
 mod ciphers;
 mod compare;
 mod compare_process;
@@ -17,6 +18,7 @@ mod methods;
 mod muxframe;
 mod parity;
 mod ps;
+mod shadowquicbench;
 mod stats;
 mod tuicbench;
 
@@ -1048,6 +1050,8 @@ fn main() {
     let (frames, seals, muxed, early, aes_gcm_rows, b64_rows) = if codec {
         let frames = gate_four(&mut report);
         report.push_str(&tuicbench::report());
+        report.push_str(&shadowquicbench::report());
+        report.push_str(&brutalbench::report());
         let seals = gate_seven(&key, &nonce, &mut report);
         let muxed = gate_six(&mut report);
         let early = gate_eight(&mut report);

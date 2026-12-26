@@ -12,17 +12,6 @@ mod x86v;
 
 use aes_gcm::aead::AeadInOut as _;
 
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-const SHORT_MIN: usize = 256;
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-const SHORT_MAX: usize = 512;
-
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-#[inline(always)]
-fn in_short_band(len: usize) -> bool {
-    (SHORT_MIN..=SHORT_MAX).contains(&len)
-}
-
 pub(crate) trait Lanes: Copy {
     fn load(b: &[u8; 16]) -> Self;
     fn store(self, b: &mut [u8; 16]);
@@ -673,19 +662,13 @@ pub struct Aes128Gcm {
     inner: Inner,
 }
 
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-struct ArmState {
-    engine: arm::Engine,
-    short: aes_gcm::Aes128Gcm,
-}
-
 enum Inner {
     #[cfg(target_arch = "x86_64")]
     X86V(Box<x86v::Engine>),
     #[cfg(target_arch = "x86_64")]
     X86(Box<x86::Engine>),
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    Arm(Box<ArmState>),
+    Arm(Box<arm::Engine>),
     Crate(Box<aes_gcm::Aes128Gcm>),
 }
 
@@ -742,11 +725,9 @@ impl Aes128Gcm {
         }
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         if has_hardware_support() {
-            let engine = unsafe { arm::Engine::new(key) };
-            let short =
-                aes_gcm::KeyInit::new_from_slice(key).expect("a 16-byte key is valid AES-128");
+            let engine = unsafe { Box::new(arm::Engine::new(key)) };
             return Self {
-                inner: Inner::Arm(Box::new(ArmState { engine, short })),
+                inner: Inner::Arm(engine),
             };
         }
         Self {
@@ -764,11 +745,7 @@ impl Aes128Gcm {
             #[cfg(target_arch = "x86_64")]
             Inner::X86(e) => unsafe { e.rekey(key) },
             #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-            Inner::Arm(e) => {
-                unsafe { e.engine.rekey(key) };
-                e.short =
-                    aes_gcm::KeyInit::new_from_slice(key).expect("a 16-byte key is valid AES-128");
-            }
+            Inner::Arm(e) => unsafe { e.rekey(key) },
             Inner::Crate(c) => {
                 **c =
                     aes_gcm::KeyInit::new_from_slice(key).expect("a 16-byte key is valid AES-128");
@@ -784,7 +761,7 @@ impl Aes128Gcm {
             #[cfg(target_arch = "x86_64")]
             Inner::X86(_) => "aes-ni + pclmulqdq, fused 4-block, deferred reduction",
             #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-            Inner::Arm(..) => "armv8 aes + pmull, fused outside the 256..=512 B band, crate in it",
+            Inner::Arm(..) => "armv8 aes + pmull, fused outside the 512 B short path",
             Inner::Crate(_) => "aes-gcm 0.11 (crate fallback)",
         }
     }
@@ -806,20 +783,7 @@ impl Aes128Gcm {
             #[cfg(target_arch = "x86_64")]
             Inner::X86(e) => unsafe { e.seal(nonce, aad, buf) },
             #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-            Inner::Arm(e) => {
-                if in_short_band(buf.len()) {
-                    e.short
-                        .encrypt_inout_detached(
-                            &aes_gcm::Nonce::try_from(&nonce[..]).expect("length"),
-                            aad,
-                            (&mut buf[..]).into(),
-                        )
-                        .expect("the length limits above are the crate's own refusal conditions")
-                        .into()
-                } else {
-                    unsafe { e.engine.seal(nonce, aad, buf) }
-                }
-            }
+            Inner::Arm(e) => unsafe { e.seal(nonce, aad, buf) },
             Inner::Crate(c) => c
                 .encrypt_inout_detached(
                     &aes_gcm::Nonce::try_from(&nonce[..]).expect("length"),
@@ -849,21 +813,7 @@ impl Aes128Gcm {
             #[cfg(target_arch = "x86_64")]
             Inner::X86(e) => unsafe { e.seal_from(nonce, aad, src, dst) },
             #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-            Inner::Arm(e) => {
-                if in_short_band(src.len()) {
-                    e.short
-                        .encrypt_inout_detached(
-                            &aes_gcm::Nonce::try_from(&nonce[..]).expect("length"),
-                            aad,
-                            aes_gcm::aead::inout::InOutBuf::new(src, dst)
-                                .expect("one ciphertext for one plaintext"),
-                        )
-                        .expect("the length limits above are the crate's own refusal conditions")
-                        .into()
-                } else {
-                    unsafe { e.engine.seal_from(nonce, aad, src, dst) }
-                }
-            }
+            Inner::Arm(e) => unsafe { e.seal_from(nonce, aad, src, dst) },
             Inner::Crate(c) => c
                 .encrypt_inout_detached(
                     &aes_gcm::Nonce::try_from(&nonce[..]).expect("length"),
@@ -906,8 +856,7 @@ impl Aes128Gcm {
             },
             #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
             Inner::Arm(e) => unsafe {
-                e.engine
-                    .seal_from_uninit(nonce, aad, src, dst.as_mut_ptr().cast())
+                e.seal_from_uninit(nonce, aad, src, dst.as_mut_ptr().cast())
             },
             Inner::Crate(_) => {
                 for (d, s) in dst.iter_mut().zip(src) {
@@ -945,21 +894,7 @@ impl Aes128Gcm {
             #[cfg(target_arch = "x86_64")]
             Inner::X86(e) => unsafe { e.open(nonce, aad, buf, tag) },
             #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-            Inner::Arm(e) => {
-                if in_short_band(buf.len()) {
-                    e.short
-                        .decrypt_inout_detached(
-                            &aes_gcm::Nonce::try_from(&nonce[..]).expect("length"),
-                            aad,
-                            (&mut buf[..]).into(),
-                            &aes_gcm::Tag::try_from(&tag[..]).expect("length"),
-                        )
-                        .ok()?;
-                    Some(buf.len())
-                } else {
-                    unsafe { e.engine.open(nonce, aad, buf, tag) }
-                }
-            }
+            Inner::Arm(e) => unsafe { e.open(nonce, aad, buf, tag) },
             Inner::Crate(c) => {
                 c.decrypt_inout_detached(
                     &aes_gcm::Nonce::try_from(&nonce[..]).expect("length"),
@@ -1426,19 +1361,13 @@ pub struct Aes256Gcm {
     inner: Inner256,
 }
 
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-struct ArmState256 {
-    engine: arm::Engine256,
-    short: aes_gcm::Aes256Gcm,
-}
-
 enum Inner256 {
     #[cfg(target_arch = "x86_64")]
     X86V(Box<x86v::Engine256>),
     #[cfg(target_arch = "x86_64")]
     X86(Box<x86::Engine256>),
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    Arm(Box<ArmState256>),
+    Arm(Box<arm::Engine256>),
     Crate(Box<aes_gcm::Aes256Gcm>),
 }
 
@@ -1481,11 +1410,9 @@ impl Aes256Gcm {
             && std::arch::is_aarch64_feature_detected!("pmull")
             && std::arch::is_aarch64_feature_detected!("neon")
         {
-            let engine = unsafe { arm::Engine256::new(key) };
-            let short =
-                aes_gcm::KeyInit::new_from_slice(key).expect("a 32-byte key is valid AES-256");
+            let engine = unsafe { Box::new(arm::Engine256::new(key)) };
             return Self {
-                inner: Inner256::Arm(Box::new(ArmState256 { engine, short })),
+                inner: Inner256::Arm(engine),
             };
         }
         Self {
@@ -1503,11 +1430,7 @@ impl Aes256Gcm {
             #[cfg(target_arch = "x86_64")]
             Inner256::X86(e) => unsafe { e.rekey(key) },
             #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-            Inner256::Arm(e) => {
-                unsafe { e.engine.rekey(key) };
-                e.short =
-                    aes_gcm::KeyInit::new_from_slice(key).expect("a 32-byte key is valid AES-256");
-            }
+            Inner256::Arm(e) => unsafe { e.rekey(key) },
             Inner256::Crate(c) => {
                 **c =
                     aes_gcm::KeyInit::new_from_slice(key).expect("a 32-byte key is valid AES-256");
@@ -1523,9 +1446,7 @@ impl Aes256Gcm {
             #[cfg(target_arch = "x86_64")]
             Inner256::X86(_) => "aes-ni + pclmulqdq, fused 4-block, deferred reduction",
             #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-            Inner256::Arm(..) => {
-                "armv8 aes + pmull, fused outside the 256..=512 B band, crate in it"
-            }
+            Inner256::Arm(..) => "armv8 aes + pmull, fused outside the 512 B short path",
             Inner256::Crate(_) => "aes-gcm 0.11 (crate fallback)",
         }
     }
@@ -1547,20 +1468,7 @@ impl Aes256Gcm {
             #[cfg(target_arch = "x86_64")]
             Inner256::X86(e) => unsafe { e.seal(nonce, aad, buf) },
             #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-            Inner256::Arm(e) => {
-                if in_short_band(buf.len()) {
-                    e.short
-                        .encrypt_inout_detached(
-                            &aes_gcm::Nonce::try_from(&nonce[..]).expect("length"),
-                            aad,
-                            (&mut buf[..]).into(),
-                        )
-                        .expect("the length limits above are the crate's own refusal conditions")
-                        .into()
-                } else {
-                    unsafe { e.engine.seal(nonce, aad, buf) }
-                }
-            }
+            Inner256::Arm(e) => unsafe { e.seal(nonce, aad, buf) },
             Inner256::Crate(c) => c
                 .encrypt_inout_detached(
                     &aes_gcm::Nonce::try_from(&nonce[..]).expect("length"),
@@ -1590,21 +1498,7 @@ impl Aes256Gcm {
             #[cfg(target_arch = "x86_64")]
             Inner256::X86(e) => unsafe { e.seal_from(nonce, aad, src, dst) },
             #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-            Inner256::Arm(e) => {
-                if in_short_band(src.len()) {
-                    e.short
-                        .encrypt_inout_detached(
-                            &aes_gcm::Nonce::try_from(&nonce[..]).expect("length"),
-                            aad,
-                            aes_gcm::aead::inout::InOutBuf::new(src, dst)
-                                .expect("one ciphertext for one plaintext"),
-                        )
-                        .expect("the length limits above are the crate's own refusal conditions")
-                        .into()
-                } else {
-                    unsafe { e.engine.seal_from(nonce, aad, src, dst) }
-                }
-            }
+            Inner256::Arm(e) => unsafe { e.seal_from(nonce, aad, src, dst) },
             Inner256::Crate(c) => c
                 .encrypt_inout_detached(
                     &aes_gcm::Nonce::try_from(&nonce[..]).expect("length"),
@@ -1645,30 +1539,9 @@ impl Aes256Gcm {
                 e.seal_from_uninit(nonce, aad, src, dst.as_mut_ptr().cast())
             },
             #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-            Inner256::Arm(e) => {
-                if in_short_band(src.len()) {
-                    for (d, s) in dst.iter_mut().zip(src) {
-                        d.write(*s);
-                    }
-                    // SAFETY: every byte was initialized by writing the plaintext above.
-                    let dst = unsafe {
-                        std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), dst.len())
-                    };
-                    e.short
-                        .encrypt_inout_detached(
-                            &aes_gcm::Nonce::try_from(&nonce[..]).expect("length"),
-                            aad,
-                            (&mut dst[..]).into(),
-                        )
-                        .expect("the length limits above are the crate's own refusal conditions")
-                        .into()
-                } else {
-                    unsafe {
-                        e.engine
-                            .seal_from_uninit(nonce, aad, src, dst.as_mut_ptr().cast())
-                    }
-                }
-            }
+            Inner256::Arm(e) => unsafe {
+                e.seal_from_uninit(nonce, aad, src, dst.as_mut_ptr().cast())
+            },
             Inner256::Crate(_) => {
                 for (d, s) in dst.iter_mut().zip(src) {
                     d.write(*s);
@@ -1705,21 +1578,7 @@ impl Aes256Gcm {
             #[cfg(target_arch = "x86_64")]
             Inner256::X86(e) => unsafe { e.open(nonce, aad, buf, tag) },
             #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-            Inner256::Arm(e) => {
-                if in_short_band(buf.len()) {
-                    e.short
-                        .decrypt_inout_detached(
-                            &aes_gcm::Nonce::try_from(&nonce[..]).expect("length"),
-                            aad,
-                            (&mut buf[..]).into(),
-                            &aes_gcm::Tag::try_from(&tag[..]).expect("length"),
-                        )
-                        .ok()?;
-                    Some(buf.len())
-                } else {
-                    unsafe { e.engine.open(nonce, aad, buf, tag) }
-                }
-            }
+            Inner256::Arm(e) => unsafe { e.open(nonce, aad, buf, tag) },
             Inner256::Crate(c) => {
                 c.decrypt_inout_detached(
                     &aes_gcm::Nonce::try_from(&nonce[..]).expect("length"),

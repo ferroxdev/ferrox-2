@@ -1557,3 +1557,7 @@ carrier-grpc-lite ops-retired-instructions UNBLESSED scripts/count-ops.sh
 carrier-grpc-lite syscalls-per-relayed-byte UNBLESSED scripts/count-ops.sh
 carrier-grpc-lite memory-copies-per-relayed-byte UNBLESSED no copy checker yet
 carrier-grpc-lite nanoseconds-per-relayed-byte UNBLESSED .github/workflows/benchmark-matrix.yml
+shadowquic ops-retired-instructions UNBLESSED scripts/count-ops.sh
+shadowquic syscalls-per-connect UNBLESSED scripts/count-ops.sh
+shadowquic udp-control-allocations 0 ferrox-core-shadowquic::tests::udp_control_frame_lands_in_the_callers_buffer
+shadowquic nanoseconds-per-control-frame 10.5 .github/workflows/bench.yml
