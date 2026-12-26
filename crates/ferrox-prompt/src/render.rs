@@ -1,4 +1,4 @@
-//! Assembly order is fixed: shared protocol, prompt protocol, body, add-ons, worktree, gates verbatim; an unfilled required input goes at the top loudly or is not rendered.
+//! Assembly order is fixed: shared protocol, prompt protocol, body, add-ons, worktree, gates per mode; an unfilled required input goes at the top loudly or is not rendered.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
