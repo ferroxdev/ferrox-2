@@ -2761,14 +2761,11 @@ impl SendStream<'_> {
         if buf.is_empty() {
             return Ok(0);
         }
-        let buffered: u64 = self
+        let send_room = self
             .conn
-            .streams
-            .values()
-            .filter_map(|state| state.tx.as_ref())
-            .map(|tx| tx.buffer.len() as u64)
-            .sum();
-        let send_room = self.conn.transport.send_window.saturating_sub(buffered);
+            .transport
+            .send_window
+            .saturating_sub(self.conn.conn_tx_reserved);
         let Some(state) = self.conn.streams.get_mut(&self.id) else {
             return Err(WriteError::ClosedStream);
         };
