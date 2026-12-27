@@ -432,6 +432,159 @@ impl StreamState {
         self.wake.notify_all();
         Some(AdoptedFrame { bytes, recycled })
     }
+
+    /// A pull-driven session reads its frames on the waiting lane instead of a reader thread, so the wait pumps the wire itself.
+    fn wait_whole_pull(&self, turn: Duration, shared: &Shared) -> proxy::FrameWait<AdoptedFrame> {
+        let deadline = Instant::now() + turn;
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if !inner.queue.is_empty() {
+                if inner.head != 0 {
+                    return proxy::FrameWait::Unsupported;
+                }
+                let (bytes, recycled) = inner
+                    .queue
+                    .pop_front()
+                    .expect("a nonempty queue has a front");
+                inner.queued -= bytes.len();
+                drop(inner);
+                self.budget.release(bytes.len());
+                self.wake.notify_all();
+                return proxy::FrameWait::Frame(AdoptedFrame { bytes, recycled });
+            }
+            if let Some(terminal) = &inner.terminal {
+                return match terminal {
+                    Terminal::Eof => proxy::FrameWait::Eof,
+                    Terminal::Failed(_) => proxy::FrameWait::Lost,
+                };
+            }
+            if !shared.alive() {
+                return proxy::FrameWait::Lost;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                drop(inner);
+                shared.note_wait();
+                return proxy::FrameWait::Idle;
+            }
+            drop(inner);
+            let step = shared.pull_once();
+            inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            match step {
+                PullStep::Progress | PullStep::Closed => {}
+                PullStep::Idle => {
+                    drop(inner);
+                    shared.note_wait();
+                    return proxy::FrameWait::Idle;
+                }
+                PullStep::Busy => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        drop(inner);
+                        shared.note_wait();
+                        return proxy::FrameWait::Idle;
+                    }
+                    let wait = (deadline - now).min(crate::budgets::RELAY_POLL);
+                    let (guard, _) = self
+                        .wake
+                        .wait_timeout(inner, wait)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    inner = guard;
+                }
+            }
+        }
+    }
+
+    fn read_pull(
+        &self,
+        buf: &mut [u8],
+        timeout: Option<Duration>,
+        shared: &Shared,
+    ) -> std::io::Result<usize> {
+        let deadline = timeout.map(|timeout| Instant::now() + timeout);
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if !inner.queue.is_empty() {
+                let state = &mut *inner;
+                let mut filled = 0;
+                while filled < buf.len() {
+                    let Some(front) = state.queue.front() else {
+                        break;
+                    };
+                    let take = (front.0.len() - state.head).min(buf.len() - filled);
+                    buf[filled..filled + take]
+                        .copy_from_slice(&front.0[state.head..state.head + take]);
+                    filled += take;
+                    state.head += take;
+                    if state.head == front.0.len() {
+                        state.head = 0;
+                        if let Some((done, recycled)) = state.queue.pop_front() {
+                            recycle_frame(recycled, done);
+                        }
+                    }
+                }
+                state.queued -= filled;
+                drop(inner);
+                self.budget.release(filled);
+                self.wake.notify_all();
+                return Ok(filled);
+            }
+            if let Some(terminal) = &inner.terminal {
+                return match terminal {
+                    Terminal::Eof => Ok(0),
+                    Terminal::Failed(why) => Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        why.clone(),
+                    )),
+                };
+            }
+            if !shared.alive() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "anytls session closed",
+                ));
+            }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                drop(inner);
+                shared.note_wait();
+                return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+            }
+            drop(inner);
+            let step = shared.pull_once();
+            inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            match step {
+                PullStep::Progress | PullStep::Closed => {}
+                PullStep::Idle => {
+                    if let Some(deadline) = deadline
+                        && Instant::now() >= deadline
+                    {
+                        drop(inner);
+                        shared.note_wait();
+                        return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+                    }
+                }
+                PullStep::Busy => {
+                    let wait = deadline.map_or(crate::budgets::RELAY_POLL, |deadline| {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            return Duration::ZERO;
+                        }
+                        (deadline - now).min(crate::budgets::RELAY_POLL)
+                    });
+                    if wait.is_zero() {
+                        drop(inner);
+                        shared.note_wait();
+                        return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+                    }
+                    let (guard, _) = self
+                        .wake
+                        .wait_timeout(inner, wait)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    inner = guard;
+                }
+            }
+        }
+    }
 }
 
 /// A whole queued frame the relay adopts: the payload keeps the session's buffer, and that buffer returns to the shared pool once the socket has taken the last byte.
@@ -496,9 +649,11 @@ struct Shared {
     queue_budget: Arc<QueueBudget>,
     stream_slots: Arc<AtomicUsize>,
     shutdown: Option<Connection>,
+    pull: Option<Mutex<PullReader>>,
 }
 
 impl Shared {
+    #[cfg(test)]
     fn new(writer: Writer, padding: Padding, server: bool) -> Self {
         Self::with_shutdown(writer, padding, server, None)
     }
@@ -526,6 +681,140 @@ impl Shared {
             queue_budget: Arc::new(QueueBudget::new(SESSION_QUEUE_LIMIT)),
             stream_slots: Arc::new(AtomicUsize::new(0)),
             shutdown,
+            pull: None,
+        }
+    }
+
+    fn with_pull_reader(
+        writer: Writer,
+        padding: Padding,
+        shutdown: Option<Connection>,
+        reader: Reader,
+    ) -> Self {
+        let mut shared = Self::with_shutdown(writer, padding, false, shutdown);
+        shared.pull = Some(Mutex::new(PullReader::new(reader)));
+        shared
+    }
+
+    fn pulling(&self) -> bool {
+        self.pull.is_some()
+    }
+
+    fn wait_fd(&self) -> Option<proxy::WaitFd> {
+        self.shutdown.as_ref().map(proxy::wait_key)
+    }
+
+    fn note_wait(&self) {
+        if let Some(fd) = self.wait_fd() {
+            proxy::note_wait_fd(fd);
+        }
+    }
+
+    fn pull_once(&self) -> PullStep {
+        let Some(pull) = self.pull.as_ref() else {
+            return PullStep::Idle;
+        };
+        if !self.alive() {
+            return PullStep::Closed;
+        }
+        let Ok(mut reader) = pull.try_lock() else {
+            return PullStep::Busy;
+        };
+        let mut progress = false;
+        let mut staged = 0usize;
+        loop {
+            if !self.alive() {
+                return if progress {
+                    PullStep::Progress
+                } else {
+                    PullStep::Closed
+                };
+            }
+            if let Some((command, length)) = reader.next_frame() {
+                let payload = if command == PSH { length } else { 0 };
+                if progress && staged.saturating_add(payload) > STREAM_QUEUE_LIMIT {
+                    return PullStep::Progress;
+                }
+                staged = staged.saturating_add(payload);
+                let frame = reader
+                    .take_buffered()
+                    .expect("a complete frame is in the window");
+                self.dispatch_client(frame);
+                progress = true;
+                continue;
+            }
+            if progress {
+                return PullStep::Progress;
+            }
+            match reader.pull(&self.alive) {
+                OpenFrame::Frame(frame) => {
+                    if frame.command == PSH {
+                        staged = staged.saturating_add(frame.payload.len());
+                    }
+                    self.dispatch_client(frame);
+                    progress = true;
+                }
+                OpenFrame::Idle => return PullStep::Idle,
+                OpenFrame::Closed => {
+                    self.shutdown("anytls session ended");
+                    return PullStep::Closed;
+                }
+            }
+        }
+    }
+
+    fn dispatch_client(&self, mut frame: Frame) {
+        match frame.command {
+            PSH => {
+                let state = self
+                    .streams
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(&frame.stream)
+                    .cloned();
+                if let Some(state) = state {
+                    state.push(std::mem::take(&mut frame.payload), true, &self.alive);
+                }
+            }
+            FIN => {
+                let state = self
+                    .streams
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&frame.stream);
+                if let Some(state) = state {
+                    state.end(Terminal::Eof);
+                }
+            }
+            SYNACK => {
+                if frame.payload.is_empty() {
+                    return;
+                }
+                let why = String::from_utf8_lossy(&frame.payload).into_owned();
+                let state = self
+                    .streams
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&frame.stream);
+                if let Some(state) = state {
+                    state.end(Terminal::Failed(why));
+                }
+            }
+            UPDATE_PADDING => {
+                if let Some(padding) = Padding::new(&frame.payload) {
+                    *self.padding.lock().unwrap_or_else(PoisonError::into_inner) =
+                        Arc::new(padding);
+                    self.padding_updated.store(true, Ordering::Relaxed);
+                }
+            }
+            ALERT => {
+                let why = String::from_utf8_lossy(&frame.payload).into_owned();
+                self.shutdown(&why);
+            }
+            HEART_REQUEST => {
+                let _ = self.write_frame(HEART_RESPONSE, frame.stream, &[]);
+            }
+            _ => {}
         }
     }
 
@@ -953,10 +1242,13 @@ impl AnyTlsStream {
             if left.is_zero() {
                 return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
             }
-            match self
-                .state
-                .read(buf, Some(left.min(POLL)), &self.session.shared.alive)
-            {
+            let timeout = Some(left.min(POLL));
+            let result = if self.session.shared.pulling() {
+                self.state.read_pull(buf, timeout, &self.session.shared)
+            } else {
+                self.state.read(buf, timeout, &self.session.shared.alive)
+            };
+            match result {
                 Err(error) if !is_wait(&error) => return Err(error),
                 Err(_) => {}
                 Ok(n) => return Ok(n),
@@ -989,7 +1281,11 @@ impl AnyTlsStream {
     }
 
     pub(crate) fn wait_frame(&self, turn: Duration) -> proxy::FrameWait<AdoptedFrame> {
-        self.state.wait_whole(turn, &self.session.shared.alive)
+        if self.session.shared.pulling() {
+            self.state.wait_whole_pull(turn, &self.session.shared)
+        } else {
+            self.state.wait_whole(turn, &self.session.shared.alive)
+        }
     }
 }
 
@@ -1004,7 +1300,11 @@ impl Read for AnyTlsStream {
             .armed
             .load(Ordering::Relaxed)
             .then_some(crate::budgets::RELAY_POLL);
-        self.state.read(buf, timeout, &self.session.shared.alive)
+        if self.session.shared.pulling() {
+            self.state.read_pull(buf, timeout, &self.session.shared)
+        } else {
+            self.state.read(buf, timeout, &self.session.shared.alive)
+        }
     }
 }
 
@@ -1524,7 +1824,8 @@ impl AnyTlsOut {
     fn connect(self: &Arc<Self>) -> Option<Arc<Session>> {
         let server = proxy::resolve_outbound(&self.address, self.port)?;
         let session = proxy::anytls_dial_session(&server, &self.tls)?;
-        let (mut reader, mut writer) = proxy::tls_client_halves(session)?;
+        let shutdown = session.get_ref().try_clone().ok();
+        let (reader, mut writer) = proxy::tls_client_halves(session)?;
         let padding = self.padding();
         let padding_len = padding.handshake_padding().min(u16::MAX as usize);
         let mut prologue = Vec::with_capacity(PASSWORD_LEN + 2 + padding_len);
@@ -1532,7 +1833,12 @@ impl AnyTlsOut {
         prologue.extend_from_slice(&(padding_len as u16).to_be_bytes());
         prologue.resize(prologue.len() + padding_len, 0);
         write_all_retry(&mut *writer, &prologue).ok()?;
-        let shared = Arc::new(Shared::new(writer, padding.clone(), false));
+        let shared = Arc::new(Shared::with_pull_reader(
+            writer,
+            padding.clone(),
+            shutdown,
+            reader,
+        ));
         let settings = settings_bytes(VERSION, Some(&self.client), Some(&padding.md5));
         if settings.len() > MAX_FRAME {
             return None;
@@ -1542,8 +1848,6 @@ impl AnyTlsOut {
             shared: Arc::clone(&shared),
             owner: Some(Arc::downgrade(self)),
         });
-        let read_shared = Arc::clone(&shared);
-        std::thread::spawn(move || read_loop(&mut *reader, &read_shared));
         self.start_sweeper();
         Some(session)
     }
@@ -2107,68 +2411,126 @@ fn serve_stream(stream: AnyTlsStream, context: &ServerContext) {
     proxy::relay_anytls_stream(&upstream, stream, None);
 }
 
-fn read_loop(reader: &mut dyn Read, shared: &Arc<Shared>) {
-    while shared.alive() {
-        let Ok(Some(mut frame)) = read_frame(reader, &shared.alive, true) else {
-            break;
-        };
-        match frame.command {
-            PSH => {
-                let state = shared
-                    .streams
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get(&frame.stream)
-                    .cloned();
-                if let Some(state) = state {
-                    state.push(std::mem::take(&mut frame.payload), true, &shared.alive);
-                }
-            }
-            FIN => {
-                let state = shared
-                    .streams
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&frame.stream);
-                if let Some(state) = state {
-                    state.end(Terminal::Eof);
-                }
-            }
-            SYNACK => {
-                if frame.payload.is_empty() {
-                    continue;
-                }
-                let why = String::from_utf8_lossy(&frame.payload).into_owned();
-                let state = shared
-                    .streams
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&frame.stream);
-                if let Some(state) = state {
-                    state.end(Terminal::Failed(why));
-                }
-            }
-            UPDATE_PADDING => {
-                if let Some(padding) = Padding::new(&frame.payload) {
-                    *shared
-                        .padding
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner) = Arc::new(padding);
-                    shared.padding_updated.store(true, Ordering::Relaxed);
-                }
-            }
-            ALERT => {
-                let why = String::from_utf8_lossy(&frame.payload).into_owned();
-                shared.shutdown(&why);
-                return;
-            }
-            HEART_REQUEST => {
-                let _ = shared.write_frame(HEART_RESPONSE, frame.stream, &[]);
-            }
-            _ => {}
+enum OpenFrame {
+    Frame(Frame),
+    Idle,
+    Closed,
+}
+
+/// One plaintext window a pull-driven session decrypts at a time: it holds the largest frame the wire can leave incomplete beside one whole read of ciphertext, so every read lands directly in the session's output buffer.
+const PULL_PLAIN: usize = 2 * (MAX_FRAME + HEADER) + 1024;
+
+/// A relay lane drives the session's read half directly: the wire is decrypted into this half's buffer and the frames are dispatched on the lane that asked for them, so no reader thread waits between frames.
+struct PullReader {
+    reader: Reader,
+    plain: Vec<u8>,
+    at: usize,
+    end: usize,
+}
+
+impl PullReader {
+    fn new(reader: Reader) -> Self {
+        Self {
+            reader,
+            plain: vec![0u8; PULL_PLAIN],
+            at: 0,
+            end: 0,
         }
     }
-    shared.shutdown("anytls session ended");
+
+    fn discard(&mut self) {
+        self.at = 0;
+        self.end = 0;
+    }
+
+    fn next_frame(&self) -> Option<(u8, usize)> {
+        let rest = self.end - self.at;
+        if rest < HEADER {
+            return None;
+        }
+        let at = self.at;
+        let length = usize::from(u16::from_be_bytes([self.plain[at + 5], self.plain[at + 6]]));
+        (rest >= HEADER + length).then(|| (self.plain[at], length))
+    }
+
+    fn take_buffered(&mut self) -> Option<Frame> {
+        let (command, length) = self.next_frame()?;
+        let at = self.at;
+        let stream = u32::from_be_bytes([
+            self.plain[at + 1],
+            self.plain[at + 2],
+            self.plain[at + 3],
+            self.plain[at + 4],
+        ]);
+        let body = &self.plain[at + HEADER..at + HEADER + length];
+        let recycled = length > 0;
+        let payload = if recycled {
+            take_frame_copy(body)
+        } else {
+            Vec::new()
+        };
+        self.at += HEADER + length;
+        if self.at == self.end {
+            self.at = 0;
+            self.end = 0;
+        }
+        Some(Frame {
+            command,
+            stream,
+            payload,
+            recycled,
+        })
+    }
+
+    /// One complete frame, the wire's next bytes, or a wait tick; partial reads stay parked in the buffer so a retry resumes them.
+    fn pull(&mut self, alive: &AtomicBool) -> OpenFrame {
+        loop {
+            if !alive.load(Ordering::Relaxed) {
+                self.discard();
+                return OpenFrame::Closed;
+            }
+            if let Some(frame) = self.take_buffered() {
+                return OpenFrame::Frame(frame);
+            }
+            if self.at > 0 {
+                let rest = self.end - self.at;
+                self.plain.copy_within(self.at..self.end, 0);
+                self.at = 0;
+                self.end = rest;
+            }
+            let end = self.end;
+            match self.reader.read(&mut self.plain[end..]) {
+                Ok(0) => {
+                    self.discard();
+                    return OpenFrame::Closed;
+                }
+                Ok(read) => {
+                    self.end += read;
+                }
+                Err(error) if is_wait(&error) => {
+                    if retry_wait(&error) {
+                        continue;
+                    }
+                    return OpenFrame::Idle;
+                }
+                Err(_) => {
+                    self.discard();
+                    return OpenFrame::Closed;
+                }
+            }
+        }
+    }
+}
+
+fn retry_wait(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::Interrupted || proxy::is_driven_yield(error)
+}
+
+enum PullStep {
+    Progress,
+    Idle,
+    Closed,
+    Busy,
 }
 
 struct Frame {
@@ -2283,6 +2645,18 @@ fn take_frame_room_from(pool: &Mutex<Vec<(Vec<u8>, usize)>>, length: usize) -> V
         .unwrap_or_default();
     // SAFETY: `init` names this buffer's initialised bytes; the helper only zeroes the rest.
     unsafe { ferrox_core::read::init_room(&mut buf, &mut init, length) };
+    buf
+}
+
+/// Takes a frame allocation that is about to be overwritten whole from a plaintext window, so the copy skips a zero pass over bytes it never reads.
+fn take_frame_copy(src: &[u8]) -> Vec<u8> {
+    let mut buf = FRAME_POOL
+        .lock()
+        .ok()
+        .and_then(|mut pool| pool.pop())
+        .map_or_else(Vec::new, |(buf, _)| buf);
+    buf.clear();
+    buf.extend_from_slice(src);
     buf
 }
 
@@ -2740,6 +3114,120 @@ mod tests {
             state.take_whole().is_none(),
             "an emptied queue adopts nothing"
         );
+    }
+
+    struct Chunks {
+        bytes: Vec<u8>,
+        at: usize,
+        step: usize,
+    }
+
+    impl Read for Chunks {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.at == self.bytes.len() {
+                return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+            }
+            let take = (self.bytes.len() - self.at).min(buf.len()).min(self.step);
+            buf[..take].copy_from_slice(&self.bytes[self.at..self.at + take]);
+            self.at += take;
+            Ok(take)
+        }
+    }
+
+    /// A lane that waits on a pull-driven session reads and dispatches the frame itself, even when the wire splits a frame across reads.
+    #[test]
+    fn a_pull_waited_frame_survives_split_reads_and_ends_on_fin() {
+        let mut wire = frame_bytes(PSH, 1, b"hello");
+        wire.extend_from_slice(&frame_bytes(FIN, 1, &[]));
+        let shared = Arc::new(Shared::with_pull_reader(
+            Box::new(Sink(Arc::new(Mutex::new(Vec::new())))),
+            Padding::new(b"stop=0\n").expect("parses"),
+            None,
+            Box::new(Chunks {
+                bytes: wire,
+                at: 0,
+                step: 3,
+            }),
+        ));
+        let state = Arc::new(shared.stream_state());
+        shared.insert_stream(1, &state);
+        let proxy::FrameWait::Frame(frame) =
+            state.wait_whole_pull(Duration::from_millis(50), &shared)
+        else {
+            panic!("the split frame is adopted");
+        };
+        assert_eq!(frame.bytes(), b"hello");
+        assert!(matches!(
+            state.wait_whole_pull(Duration::from_millis(50), &shared),
+            proxy::FrameWait::Eof
+        ));
+    }
+
+    /// A pull-driven read returns the queued frame bytes and an idle wire hands the lane its turn back.
+    #[test]
+    fn a_pull_read_returns_bytes_and_an_idle_wire_waits() {
+        let shared = Arc::new(Shared::with_pull_reader(
+            Box::new(Sink(Arc::new(Mutex::new(Vec::new())))),
+            Padding::new(b"stop=0\n").expect("parses"),
+            None,
+            Box::new(Chunks {
+                bytes: frame_bytes(PSH, 1, b"world"),
+                at: 0,
+                step: 2,
+            }),
+        ));
+        let state = Arc::new(shared.stream_state());
+        shared.insert_stream(1, &state);
+        let mut got = [0u8; 16];
+        assert_eq!(
+            state
+                .read_pull(&mut got, Some(Duration::from_millis(50)), &shared)
+                .expect("reads"),
+            5
+        );
+        assert_eq!(&got[..5], b"world");
+        assert!(matches!(
+            state.wait_whole_pull(Duration::from_millis(1), &shared),
+            proxy::FrameWait::Idle
+        ));
+    }
+
+    /// A pull stops dispatching past one stream queue, leaving the next frame in the plaintext window for the lane that drains it.
+    #[test]
+    fn a_pull_stops_dispatching_at_the_stream_queue_limit() {
+        let body = vec![b'x'; 30_000];
+        let mut wire = Vec::new();
+        for _ in 0..3 {
+            wire.extend_from_slice(&frame_bytes(PSH, 1, &body));
+        }
+        let shared = Arc::new(Shared::with_pull_reader(
+            Box::new(Sink(Arc::new(Mutex::new(Vec::new())))),
+            Padding::new(b"stop=0\n").expect("parses"),
+            None,
+            Box::new(Chunks {
+                bytes: wire,
+                at: 0,
+                step: usize::MAX,
+            }),
+        ));
+        let state = Arc::new(shared.stream_state());
+        shared.insert_stream(1, &state);
+        let first = state.wait_whole_pull(Duration::from_millis(50), &shared);
+        assert!(matches!(first, proxy::FrameWait::Frame(_)));
+        let second = state.take_whole().expect("the second frame fits the queue");
+        assert_eq!(second.bytes().len(), 30_000);
+        assert!(
+            state.take_whole().is_none(),
+            "the third waits in the plaintext window past the queue limit"
+        );
+        drop(first);
+        drop(second);
+        let proxy::FrameWait::Frame(third) =
+            state.wait_whole_pull(Duration::from_millis(50), &shared)
+        else {
+            panic!("the buffered frame resumes without a wire read");
+        };
+        assert_eq!(third.bytes().len(), 30_000);
     }
 
     struct Sink(Arc<Mutex<Vec<u8>>>);

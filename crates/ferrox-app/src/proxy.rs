@@ -32730,7 +32730,7 @@ impl<S, R> TlsHalf<S, R> {
     }
 }
 // The ciphertext one transport read carries: a whole relay window's records with their headers, tags and inner content types.
-const DRIVEN_CIPHERTEXT: usize = RELAY_BUFFER + (RELAY_BUFFER / SESSION_WINDOW) * (5 + 16 + 1);
+const DRIVEN_CIPHERTEXT: usize = RELAY_BUFFER + (RELAY_BUFFER / SESSION_WINDOW + 2) * (5 + 16 + 1);
 /// Record opens that may take ciphertext without yielding plaintext before a read hands the lane
 /// back: a peer that drips cannot hold the worker, and the state resumes on the next read.
 const DRIVEN_DRY_OPENS: usize = 32;
@@ -32752,7 +32752,7 @@ fn driven_yield() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::WouldBlock, DrivenYield)
 }
 
-fn is_driven_yield(error: &std::io::Error) -> bool {
+pub(crate) fn is_driven_yield(error: &std::io::Error) -> bool {
     match error.get_ref() {
         Some(inner) => inner.is::<DrivenYield>(),
         None => false,
@@ -50933,9 +50933,8 @@ impl<S: ferrox_core::tls::TlsProvider + ferrox_core::tls::RecordAlignment + Send
         let Ok(mut out) = self.out.lock() else {
             return false;
         };
-        let session = Arc::clone(&self.session);
         let sealed = write_windows(parts, |window| {
-            let sealed = match session.lock() {
+            let sealed = match self.session.lock() {
                 Ok(mut session) => session.seal_slices_into(window, &mut out.bytes).is_ok(),
                 Err(_) => false,
             };
@@ -50979,8 +50978,18 @@ impl<S: ferrox_core::tls::TlsProvider + ferrox_core::tls::RecordAlignment + Send
             return Accepted::Lost;
         };
         if !out.paced {
-            drop(out);
-            return if <Self as FrameWrite>::write_slices(self, parts) {
+            let sealed = write_windows(parts, |window| {
+                let sealed = match self.session.lock() {
+                    Ok(mut session) => session.seal_slices_into(window, &mut out.bytes).is_ok(),
+                    Err(_) => false,
+                };
+                sealed && (out.bytes.len() < SESSION_BATCH || out.send().is_ok())
+            });
+            if !sealed {
+                out.bytes.clear();
+                return Accepted::Lost;
+            }
+            return if out.send().is_ok() {
                 Accepted::All
             } else {
                 Accepted::Lost
@@ -50995,8 +51004,7 @@ impl<S: ferrox_core::tls::TlsProvider + ferrox_core::tls::RecordAlignment + Send
             }
         }
         let start = out.bytes.len();
-        let session = Arc::clone(&self.session);
-        let sealed = write_windows(parts, |window| match session.lock() {
+        let sealed = write_windows(parts, |window| match self.session.lock() {
             Ok(mut session) => session.seal_slices_into(window, &mut out.bytes).is_ok(),
             Err(_) => false,
         });
@@ -85690,6 +85698,56 @@ mod tests {
         want.extend_from_slice(&body);
         want.extend_from_slice(&tail);
         assert_eq!(seam.out, want, "the same bytes, in the same order");
+    }
+
+    /// An unpaced offered frame seals straight from the caller's slices in one record and leaves in one send, with the caller's buffer untouched.
+    #[test]
+    fn an_offered_frame_reaches_the_tls_session_without_staging() {
+        let seam = Arc::new(Mutex::new(Seam::default()));
+        let transport = CountedTransport::default();
+        let mut writer: TlsHalf<CountedSession, Connection> = TlsHalf {
+            session: Arc::new(Mutex::new(CountedSession {
+                seam: Arc::clone(&seam),
+            })),
+            out: Arc::new(Mutex::new(Sealed::new(transport.clone()))),
+            driven: None,
+            sleep_on_timeout: false,
+        };
+        let body: Vec<u8> = (0..1400).map(|i| (i as u8) ^ 0x3C).collect();
+        let base = body.as_ptr() as usize;
+        let capacity = body.capacity();
+        let head = crate::h2::frame_head(body.len(), crate::h2::T_DATA, 0, 9);
+
+        assert!(matches!(
+            writer.offer_slices(&[&head, &body[..]]),
+            Accepted::All
+        ));
+
+        assert_eq!(
+            body.as_ptr() as usize,
+            base,
+            "the caller's base is unchanged"
+        );
+        assert_eq!(
+            body.capacity(),
+            capacity,
+            "the caller's capacity is unchanged"
+        );
+        {
+            let seam = seam.lock().expect("records");
+            assert_eq!(seam.writes, 0, "the record is not written part by part");
+            assert_eq!(seam.calls.len(), 1, "one seal carries head and body");
+            assert_eq!(seam.calls[0].0, 2, "head and body");
+            assert_eq!(seam.calls[0].1[1], base, "the body is the caller's buffer");
+        }
+        let mut want = Vec::new();
+        want.extend_from_slice(&head);
+        want.extend_from_slice(&body);
+        assert_eq!(
+            *transport.bytes.lock().expect("bytes"),
+            want,
+            "the same bytes, in the same order"
+        );
     }
 
     /// The VLESS answer rides the first downlink slice: the reference buffers it, so one record
