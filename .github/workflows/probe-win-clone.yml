@@ -1,0 +1,30 @@
+name: probe-win-clone
+
+on:
+  push:
+    branches: [probe-win-clone]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@stable
+      - name: build probe
+        shell: pwsh
+        run: rustc --edition 2024 -O probe/main.rs -o probe.exe
+      - name: run probe modes
+        shell: pwsh
+        run: |
+          ./probe.exe std 3000
+          ./probe.exe dup 3000
+          ./probe.exe settle_peer 3000
+          ./probe.exe settle_err 3000
+          ./probe.exe settle_nb 3000
+          ./probe.exe sleep1 3000
+          ./probe.exe retry 3000
+          ./probe.exe reclone 3000
