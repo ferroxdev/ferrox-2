@@ -318,32 +318,41 @@ fn encode_packet(
             }
         }
     }
-    let mut header = Vec::with_capacity(fixed + 8 + PN_LEN);
+    let payload_len = payload.len();
+    let length_len = if long {
+        VarInt((PN_LEN + payload_len + TAG_LEN) as u64).size()
+    } else {
+        0
+    };
+    let mut packet = Vec::with_capacity(fixed + length_len + PN_LEN + payload_len + TAG_LEN);
     if long {
         let packet_type = wire::long_packet_type(space);
-        header.push(0xc0 | (packet_type << 4) | ((PN_LEN - 1) as u8));
-        header.extend_from_slice(&version.to_be_bytes());
-        header.push(dcid.len() as u8);
-        header.extend_from_slice(dcid);
-        header.push(scid.len() as u8);
-        header.extend_from_slice(scid);
+        packet.push(0xc0 | (packet_type << 4) | ((PN_LEN - 1) as u8));
+        packet.extend_from_slice(&version.to_be_bytes());
+        packet.push(dcid.len() as u8);
+        packet.extend_from_slice(dcid);
+        packet.push(scid.len() as u8);
+        packet.extend_from_slice(scid);
         if space == Space::Initial {
-            VarInt(token.len() as u64).encode(&mut header);
-            header.extend_from_slice(token);
+            VarInt(token.len() as u64).encode(&mut packet);
+            packet.extend_from_slice(token);
         }
-        VarInt((PN_LEN + payload.len() + TAG_LEN) as u64).encode(&mut header);
+        VarInt((PN_LEN + payload_len + TAG_LEN) as u64).encode(&mut packet);
     } else {
-        header.push(0x40 | ((PN_LEN - 1) as u8) | if key_phase { 0x04 } else { 0 });
-        header.extend_from_slice(dcid);
+        packet.push(0x40 | ((PN_LEN - 1) as u8) | if key_phase { 0x04 } else { 0 });
+        packet.extend_from_slice(dcid);
     }
-    let pn_offset = header.len();
-    header.extend_from_slice(&pn_bytes);
-    let tag = keys
-        .packet
-        .encrypt_in_place(pn, &header, &mut payload)
-        .map_err(|_| unreachable_crypto())?;
-    let mut packet = header;
+    let pn_offset = packet.len();
+    packet.extend_from_slice(&pn_bytes);
+    let payload_start = packet.len();
     packet.extend_from_slice(&payload);
+    let tag = {
+        let (head, tail) = packet.split_at_mut(payload_start);
+        keys.packet
+            .encrypt_in_place(pn, head, &mut tail[..payload_len])
+            .map_err(|_| unreachable_crypto())?
+    };
+    packet.truncate(payload_start + payload_len);
     packet.extend_from_slice(tag.as_ref());
     let sample_start = pn_offset + 4;
     let sample_len = keys.header.sample_len();
