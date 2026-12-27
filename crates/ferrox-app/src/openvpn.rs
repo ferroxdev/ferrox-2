@@ -45,9 +45,8 @@ const UDP_CREDIT: usize = 344 * 1024;
 const UDP_CREDIT_REFERENCE_INITIAL: usize = 128 * 1024;
 const UDP_CREDIT_REFERENCE_MAX: usize = UDP_CREDIT;
 const UDP_CREDIT_DUPLEX_FAST: usize = 448 * 1024;
-const UDP_CREDIT_DUPLEX_SLOW: usize = 768 * 1024;
+const UDP_CREDIT_DUPLEX_SLOW: usize = 640 * 1024;
 const UDP_CREDIT_DUPLEX_THRESHOLD: u128 = 48 * 1024 * 1024;
-const UDP_REORDER_WINDOW: usize = 48;
 const UDP_CREDIT_REFERENCE_SAMPLE: usize = 512 * 1024;
 const UDP_CREDIT_MAX: usize = 1024 * 1024;
 const UDP_ACK_BATCH_RATE: u128 = 12_000;
@@ -416,15 +415,8 @@ impl Wire {
         }
         match self {
             Self::Udp { socket, ipv6, .. } => {
-                if packets.windows(2).all(|pair| pair[0].len() == pair[1].len()) {
-                    for chunk in packets.chunks(crate::wg::SEND_BATCH) {
-                        crate::wg::send_batch(socket, *ipv6, None, chunk, true)?;
-                    }
-                } else {
-                    for chunk in packets.chunks_mut(UDP_REORDER_WINDOW) {
-                        chunk.sort_unstable_by_key(Vec::len);
-                        crate::wg::send_batch(socket, *ipv6, None, chunk, true)?;
-                    }
+                for chunk in packets.chunks(crate::wg::SEND_BATCH) {
+                    crate::wg::send_batch(socket, *ipv6, None, chunk, true)?;
                 }
                 Ok(())
             }
@@ -1173,6 +1165,10 @@ impl ControlStream {
                     .is_none_or(|at| at.elapsed() >= UDP_ACK_BATCH_SAMPLE)
                 && acknowledge
                 && matches!(&self.wire, Wire::Udp { .. })
+                && !self
+                    .acked
+                    .as_ref()
+                    .is_some_and(|acked| acked.ferrox_credit.load(Ordering::Relaxed))
             {
                 if let Some(wake) = &self.wake {
                     wake.take();
