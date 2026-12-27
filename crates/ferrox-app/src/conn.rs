@@ -4710,7 +4710,7 @@ pub(crate) fn connect_bounded_stopping(
                     "the dial's caller stopped",
                 ));
             }
-            Ok(())
+            settle_connected(socket)
         }
         Err(error) => Err(if cfg!(unix) && error.kind() == io::ErrorKind::Other {
             io::Error::new(
