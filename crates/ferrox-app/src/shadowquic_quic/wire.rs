@@ -179,6 +179,68 @@ impl Frame {
         )
     }
 
+    pub fn encoded_len(&self) -> usize {
+        let v = |value: u64| VarInt(value).size();
+        match self {
+            Self::Padding | Self::Ping | Self::HandshakeDone => 1,
+            Self::NewConnectionId | Self::RetireConnectionId | Self::NewToken => 0,
+            Self::Ack {
+                largest,
+                delay,
+                first_range,
+                ranges,
+                ecn,
+            } => {
+                1 + v(*largest)
+                    + v(*delay)
+                    + v(ranges.len() as u64)
+                    + v(*first_range)
+                    + ranges
+                        .iter()
+                        .map(|(gap, range)| v(*gap) + v(*range))
+                        .sum::<usize>()
+                    + ecn.map_or(0, |(ect0, ect1, ce)| v(ect0) + v(ect1) + v(ce))
+            }
+            Self::Crypto { offset, data } => 1 + v(*offset) + v(data.len() as u64) + data.len(),
+            Self::Stream {
+                id, offset, data, ..
+            } => {
+                1 + v(id.0)
+                    + if *offset > 0 { v(*offset) } else { 0 }
+                    + v(data.len() as u64)
+                    + data.len()
+            }
+            Self::ResetStream {
+                id,
+                error_code,
+                final_size,
+            } => 1 + v(id.0) + v(*error_code) + v(*final_size),
+            Self::StopSending { id, error_code } => 1 + v(id.0) + v(*error_code),
+            Self::MaxData(max) | Self::DataBlocked(max) => 1 + v(*max),
+            Self::MaxStreamData { id, maximum } => 1 + v(id.0) + v(*maximum),
+            Self::MaxStreams { maximum, .. } => 1 + v(*maximum),
+            Self::StreamDataBlocked { id, limit } => 1 + v(id.0) + v(*limit),
+            Self::StreamsBlocked { limit, .. } => 1 + v(*limit),
+            Self::PathChallenge(_) | Self::PathResponse(_) => 9,
+            Self::ConnectionClose {
+                transport,
+                error_code,
+                frame_type,
+                reason,
+            } => {
+                1 + v(*error_code)
+                    + if *transport {
+                        v(frame_type.unwrap_or(0))
+                    } else {
+                        0
+                    }
+                    + v(reason.len() as u64)
+                    + reason.len()
+            }
+            Self::Datagram(data) => 1 + v(data.len() as u64) + data.len(),
+        }
+    }
+
     pub fn encode(&self, out: &mut Vec<u8>) {
         match self {
             Self::Padding => out.push(0),
@@ -516,4 +578,101 @@ pub fn encode_frames(frames: &[Frame]) -> Vec<u8> {
         frame.encode(&mut out);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frames() -> Vec<Frame> {
+        vec![
+            Frame::Padding,
+            Frame::Ping,
+            Frame::HandshakeDone,
+            Frame::NewConnectionId,
+            Frame::RetireConnectionId,
+            Frame::NewToken,
+            Frame::Ack {
+                largest: 300,
+                delay: 5,
+                first_range: 0,
+                ranges: vec![(2, 0), (16384, 70000)],
+                ecn: Some((1, 2, 3)),
+            },
+            Frame::Ack {
+                largest: 0,
+                delay: 0,
+                first_range: 0,
+                ranges: Vec::new(),
+                ecn: None,
+            },
+            Frame::Crypto {
+                offset: 0,
+                data: Bytes::from_static(b"crypto"),
+            },
+            Frame::Stream {
+                id: StreamId(4),
+                offset: 0,
+                data: Bytes::from_static(b"stream"),
+                fin: false,
+            },
+            Frame::Stream {
+                id: StreamId(400),
+                offset: 16384,
+                data: Bytes::from_static(b"later"),
+                fin: true,
+            },
+            Frame::ResetStream {
+                id: StreamId(8),
+                error_code: 7,
+                final_size: 40000,
+            },
+            Frame::StopSending {
+                id: StreamId(12),
+                error_code: 0,
+            },
+            Frame::MaxData(1 << 20),
+            Frame::DataBlocked(1 << 30),
+            Frame::MaxStreamData {
+                id: StreamId(16),
+                maximum: 1 << 20,
+            },
+            Frame::StreamDataBlocked {
+                id: StreamId(20),
+                limit: 300,
+            },
+            Frame::MaxStreams {
+                bidi: true,
+                maximum: 100,
+            },
+            Frame::StreamsBlocked {
+                bidi: false,
+                limit: 100,
+            },
+            Frame::PathChallenge([7; 8]),
+            Frame::PathResponse([9; 8]),
+            Frame::ConnectionClose {
+                transport: true,
+                error_code: 2,
+                frame_type: Some(0x1c),
+                reason: "closed".to_owned(),
+            },
+            Frame::ConnectionClose {
+                transport: false,
+                error_code: 0,
+                frame_type: None,
+                reason: String::new(),
+            },
+            Frame::Datagram(Bytes::from_static(b"datagram")),
+        ]
+    }
+
+    #[test]
+    fn encoded_len_matches_encode() {
+        for frame in frames() {
+            let mut encoded = Vec::new();
+            frame.encode(&mut encoded);
+            assert_eq!(frame.encoded_len(), encoded.len(), "{frame:?}");
+        }
+    }
 }
