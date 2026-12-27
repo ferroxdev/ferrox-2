@@ -1804,7 +1804,7 @@ private fun ensureTunDns(document: MutableMap<String, JsonElement>) {
     }
     if (!usable) {
         val default = defaultTunDns()
-        servers += (default["servers"] as JsonArray)
+        servers.addAll(default["servers"] as JsonArray)
         block["servers"] = JsonArray(servers)
         if (block["queryStrategy"] == null || block["queryStrategy"] is JsonNull) {
             block["queryStrategy"] = default["queryStrategy"]!!

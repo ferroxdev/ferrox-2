@@ -1355,7 +1355,9 @@ fn prepare_document(
                 .entry("routing".to_owned())
                 .or_insert_with(|| json!({"rules": []}));
             if let Some(fields) = routing.as_object_mut() {
-                let rules = fields.entry("rules".to_owned()).or_insert_with(|| json!([]));
+                let rules = fields
+                    .entry("rules".to_owned())
+                    .or_insert_with(|| json!([]));
                 if !rules.is_array() {
                     *rules = json!([]);
                 }
@@ -1416,11 +1418,10 @@ fn server_usable(server: &Value) -> bool {
 }
 
 fn rule_covers_tun(rule: &Value, tun_tags: &[&str]) -> bool {
-    let scope: Vec<&str> = rule
-        .get("inboundTag")
-        .and_then(Value::as_array)
-        .map(|items| items.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
+    let mut scope: Vec<&str> = Vec::new();
+    if let Some(items) = rule.get("inboundTag").and_then(Value::as_array) {
+        scope.extend(items.iter().filter_map(Value::as_str));
+    }
     scope.is_empty() || scope.iter().any(|tag| tun_tags.contains(tag))
 }
 
