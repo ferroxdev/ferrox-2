@@ -30,7 +30,8 @@ const MAX_UDP_SOCKETS: usize = 2048;
 const MAX_LANES: usize = 64;
 const LANES_PER_KEY: usize = 8;
 const UDP_BUFFER: usize = 65_535;
-const MAX_FRAME: usize = 2 + wire::MAX_ADDRESS + 2 + 2 + u16::MAX as usize;
+const UDP_FRAME_HEADER_MAX: usize = 2 + wire::MAX_ADDRESS + 2 + 2;
+const MAX_FRAME: usize = UDP_FRAME_HEADER_MAX + u16::MAX as usize;
 const MAX_UDP_DOMAIN_ENTRIES: usize = 256;
 const UNDERLAY_MAX_SESSIONS: usize = 4096;
 const UNDERLAY_MAX_ADOPTING: usize = 128;
@@ -2229,8 +2230,8 @@ impl JuicityOut {
         });
         clock.activity.touch();
         let done = Arc::new(AtomicBool::new(false));
-        let mut buf = proxy::udp_buffer();
-        let mut frame = Vec::new();
+        let mut buf = vec![0u8; UDP_FRAME_HEADER_MAX + UDP_BUFFER];
+        let mut head = Vec::new();
         let mut out = Vec::new();
         let mut sealed = Vec::new();
         let mut stream: Option<Arc<Mutex<QuicStream>>> = None;
@@ -2247,15 +2248,18 @@ impl JuicityOut {
             {
                 break;
             }
-            match relay.recv_from(&mut buf) {
+            match relay.recv_from(&mut buf[UDP_FRAME_HEADER_MAX..]) {
                 Ok((n, client)) => {
                     if !proxy::source_ip_ok(peer, client) {
                         continue;
                     }
-                    let Some((destination, payload)) = proxy::parse_socks_udp_dest(&buf[..n])
-                    else {
+                    let Some((destination, payload)) = proxy::parse_socks_udp_dest(
+                        &buf[UDP_FRAME_HEADER_MAX..UDP_FRAME_HEADER_MAX + n],
+                    ) else {
                         continue;
                     };
+                    let payload_at = payload.as_ptr() as usize - buf.as_ptr() as usize;
+                    let payload_len = payload.len();
                     match clock.source.get() {
                         None => {
                             let _ = clock.source.set(client);
@@ -2302,15 +2306,21 @@ impl JuicityOut {
                         continue;
                     };
                     if let Some(stream) = stream.as_ref() {
-                        frame.clear();
-                        if wire::encode_udp_frame_at(address, port, payload, &mut frame).is_err() {
-                            continue;
-                        }
                         let Ok(mut writer) = stream.lock() else {
                             break;
                         };
-                        if writer.write_all(&frame).is_err() {
-                            break;
+                        match write_udp_frame(
+                            &mut *writer,
+                            &mut buf,
+                            payload_at,
+                            address,
+                            port,
+                            payload_len,
+                            &mut head,
+                        ) {
+                            Ok(()) => {}
+                            Err(UdpWriteError::Frame) => continue,
+                            Err(UdpWriteError::Io) => break,
                         }
                     } else {
                         let single = lane.leases.load(Ordering::Acquire) <= 1;
@@ -2320,7 +2330,13 @@ impl JuicityOut {
                         let mut opened = opened.with_deferred_read_flush();
                         out.clear();
                         if encode_stream_header(wire::NETWORK_UDP, &destination, &mut out).is_err()
-                            || wire::encode_udp_frame_at(address, port, payload, &mut out).is_err()
+                            || wire::encode_udp_frame_at(
+                                address,
+                                port,
+                                &buf[payload_at..payload_at + payload_len],
+                                &mut out,
+                            )
+                            .is_err()
                         {
                             opened.close();
                             break;
@@ -2463,9 +2479,10 @@ fn serve_udp_replies(
     done: &AtomicBool,
     stop: &AtomicBool,
 ) {
-    let mut pending = Vec::new();
+    let mut frames = UdpFrames::new();
     let mut chunk = [0u8; 4096];
     let mut head = Vec::with_capacity(22);
+    let mut fresh = 0usize;
     loop {
         if done.load(Ordering::Relaxed)
             || stop.load(Ordering::Relaxed)
@@ -2473,45 +2490,33 @@ fn serve_udp_replies(
         {
             break;
         }
-        let mut at = 0usize;
-        loop {
-            match wire::parse_udp_frame(&pending[at..]) {
-                Ok((frame, used)) => {
-                    let destination = destination_of(frame.address, frame.port);
-                    let target = match destination {
-                        Destination::Address(target) => Some(target),
-                        Destination::Name(host, port) => {
-                            proxy::resolve_outbound_with(None, &host, port)
-                        }
-                    };
-                    if let Some(target) = target
-                        && let Some(source) = clock.source.get().copied()
-                    {
-                        let (head, payload) =
-                            proxy::socks_udp_parts(&mut head, &target, frame.payload);
-                        if proxy::send_to_two(reply, head, payload, source).is_ok() {
-                            clock.activity.touch();
-                        }
-                    }
-                    at += used;
-                }
-                Err(wire::FrameError::Short) => break,
-                Err(_) => {
-                    done.store(true, Ordering::Relaxed);
-                    return;
+        let parsed = frames.parse(&chunk[..fresh], |frame| {
+            let destination = destination_of(frame.address, frame.port);
+            let target = match destination {
+                Destination::Address(target) => Some(target),
+                Destination::Name(host, port) => proxy::resolve_outbound_with(None, &host, port),
+            };
+            if let Some(target) = target
+                && let Some(source) = clock.source.get().copied()
+            {
+                let (head, payload) = proxy::socks_udp_parts(&mut head, &target, frame.payload);
+                if proxy::send_to_two(reply, head, payload, source).is_ok() {
+                    clock.activity.touch();
                 }
             }
+        });
+        fresh = 0;
+        if parsed.is_err() {
+            done.store(true, Ordering::Relaxed);
+            return;
         }
-        if at > 0 {
-            pending.drain(..at);
-        }
-        if pending.len() > MAX_FRAME {
+        if frames.pending.len() > MAX_FRAME {
             done.store(true, Ordering::Relaxed);
             break;
         }
         match stream.read(&mut chunk) {
             Ok(0) => break,
-            Ok(n) => pending.extend_from_slice(&chunk[..n]),
+            Ok(n) => fresh = n,
             Err(error) if is_wait(&error) => {}
             Err(_) => break,
         }
@@ -2756,6 +2761,88 @@ fn encode_stream_header(
 ) -> Result<(), wire::FrameError> {
     let (address, port) = destination_wire(target).ok_or(wire::FrameError::EmptyName)?;
     wire::encode_proxy_header_at(network, address, port, out)
+}
+
+fn encode_udp_header(
+    address: wire::Address<'_>,
+    port: u16,
+    payload_len: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), wire::FrameError> {
+    let len = u16::try_from(payload_len).map_err(|_| wire::FrameError::PayloadTooLong)?;
+    out.clear();
+    address.encode_metadata(port, out)?;
+    out.extend_from_slice(&len.to_be_bytes());
+    Ok(())
+}
+
+#[derive(Debug)]
+enum UdpWriteError {
+    Frame,
+    Io,
+}
+
+fn write_udp_frame(
+    out: &mut dyn Write,
+    buf: &mut [u8],
+    payload_at: usize,
+    address: wire::Address<'_>,
+    port: u16,
+    payload_len: usize,
+    head: &mut Vec<u8>,
+) -> Result<(), UdpWriteError> {
+    encode_udp_header(address, port, payload_len, head).map_err(|_| UdpWriteError::Frame)?;
+    let end = payload_at
+        .checked_add(payload_len)
+        .ok_or(UdpWriteError::Frame)?;
+    let payload = buf.get(payload_at..end).ok_or(UdpWriteError::Frame)?;
+    head.extend_from_slice(payload);
+    out.write_all(head.as_slice())
+        .map_err(|_| UdpWriteError::Io)
+}
+
+struct UdpFrames {
+    pending: Vec<u8>,
+}
+
+impl UdpFrames {
+    fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+        }
+    }
+
+    fn parse(
+        &mut self,
+        fresh: &[u8],
+        each: impl FnMut(&wire::UdpFrame<'_>),
+    ) -> Result<(), wire::FrameError> {
+        self.pending.extend_from_slice(fresh);
+        let used = parse_udp_frames(&self.pending, each)?;
+        if used == self.pending.len() {
+            self.pending.clear();
+        } else if used > 0 {
+            self.pending.drain(..used);
+        }
+        Ok(())
+    }
+}
+
+fn parse_udp_frames(
+    data: &[u8],
+    mut each: impl FnMut(&wire::UdpFrame<'_>),
+) -> Result<usize, wire::FrameError> {
+    let mut at = 0;
+    loop {
+        match wire::parse_udp_frame(&data[at..]) {
+            Ok((frame, used)) => {
+                each(&frame);
+                at += used;
+            }
+            Err(wire::FrameError::Short) => return Ok(at),
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn chain_pin_value(value: &Json) -> Result<[u8; 32], String> {
@@ -4907,8 +4994,8 @@ fn serve_udp_proxied_replies(
     done: &AtomicBool,
     activity: &Activity,
 ) {
-    let mut buf = vec![0u8; UDP_BUFFER];
-    let mut frame = Vec::new();
+    let mut buf = vec![0u8; UDP_FRAME_HEADER_MAX + UDP_BUFFER];
+    let mut head = Vec::new();
     let address = match target.ip() {
         IpAddr::V4(ip) => wire::Address::V4(ip.octets()),
         IpAddr::V6(ip) => {
@@ -4920,22 +5007,28 @@ fn serve_udp_proxied_replies(
         }
     };
     while !done.load(Ordering::Relaxed) {
-        match sock.recv(&mut buf) {
+        match sock.recv(&mut buf[UDP_FRAME_HEADER_MAX..]) {
             Ok(n) => {
-                frame.clear();
-                if wire::encode_udp_frame_at(address, target.port(), &buf[..n], &mut frame).is_err()
-                {
-                    continue;
-                }
                 let Ok(mut stream) = writer.lock() else {
                     done.store(true, Ordering::Relaxed);
                     break;
                 };
-                if stream.write_all(&frame).is_err() {
-                    done.store(true, Ordering::Relaxed);
-                    break;
+                match write_udp_frame(
+                    &mut *stream,
+                    &mut buf,
+                    UDP_FRAME_HEADER_MAX,
+                    address,
+                    target.port(),
+                    n,
+                    &mut head,
+                ) {
+                    Ok(()) => activity.touch(),
+                    Err(UdpWriteError::Frame) => {}
+                    Err(UdpWriteError::Io) => {
+                        done.store(true, Ordering::Relaxed);
+                        break;
+                    }
                 }
-                activity.touch();
             }
             Err(error) if is_wait(&error) => {}
             Err(_) => {
@@ -4952,10 +5045,10 @@ fn serve_udp_stream_replies(
     done: &AtomicBool,
     activity: &Activity,
 ) {
-    let mut buf = vec![0u8; UDP_BUFFER];
-    let mut frame = Vec::new();
+    let mut buf = vec![0u8; UDP_FRAME_HEADER_MAX + UDP_BUFFER];
+    let mut head = Vec::new();
     while !done.load(Ordering::Relaxed) {
-        match sock.recv_from(&mut buf) {
+        match sock.recv_from(&mut buf[UDP_FRAME_HEADER_MAX..]) {
             Ok((n, from)) => {
                 let address = match from.ip() {
                     IpAddr::V4(ip) => wire::Address::V4(ip.octets()),
@@ -4967,19 +5060,26 @@ fn serve_udp_stream_replies(
                         }
                     }
                 };
-                frame.clear();
-                if wire::encode_udp_frame_at(address, from.port(), &buf[..n], &mut frame).is_err() {
-                    continue;
-                }
                 let Ok(mut stream) = writer.lock() else {
                     done.store(true, Ordering::Relaxed);
                     break;
                 };
-                if stream.write_all(&frame).is_err() {
-                    done.store(true, Ordering::Relaxed);
-                    break;
+                match write_udp_frame(
+                    &mut *stream,
+                    &mut buf,
+                    UDP_FRAME_HEADER_MAX,
+                    address,
+                    from.port(),
+                    n,
+                    &mut head,
+                ) {
+                    Ok(()) => activity.touch(),
+                    Err(UdpWriteError::Frame) => {}
+                    Err(UdpWriteError::Io) => {
+                        done.store(true, Ordering::Relaxed);
+                        break;
+                    }
                 }
-                activity.touch();
             }
             Err(error) if is_wait(&error) => {}
             Err(_) => {
@@ -5002,8 +5102,9 @@ fn serve_udp_stream(
     let done = Arc::new(AtomicBool::new(false));
     let writer = Arc::new(Mutex::new(stream.clone().with_blocking_send()));
     let mut sockets = UdpStreamSockets::new(udp_sockets);
-    let mut pending = Vec::new();
+    let mut frames = UdpFrames::new();
     let mut chunk = [0u8; 4096];
+    let mut fresh = 0usize;
     let mut broken = false;
     let mut read_done = false;
     let mut drain_until = None;
@@ -5011,27 +5112,18 @@ fn serve_udp_stream(
         if done.load(Ordering::Relaxed) {
             break;
         }
-        let mut at = 0usize;
-        loop {
-            match wire::parse_udp_frame(&pending[at..]) {
-                Ok((frame, used)) => {
-                    handle_udp_frame(&frame, &mut sockets, &writer, &done, &activity, plan);
-                    at += used;
-                }
-                Err(wire::FrameError::Short) => break,
-                Err(_) => {
-                    broken = true;
-                    break 'read;
-                }
-            }
-        }
-        if at > 0 {
-            pending.drain(..at);
+        let parsed = frames.parse(&chunk[..fresh], |frame| {
+            handle_udp_frame(frame, &mut sockets, &writer, &done, &activity, plan);
+        });
+        fresh = 0;
+        if parsed.is_err() {
+            broken = true;
+            break 'read;
         }
         if activity.age() >= udp_timeout {
             break;
         }
-        if pending.len() > MAX_FRAME {
+        if frames.pending.len() > MAX_FRAME {
             broken = true;
             break;
         }
@@ -5047,7 +5139,7 @@ fn serve_udp_stream(
                 read_done = true;
                 drain_until = Some(Instant::now() + UDP_DRAIN_TIMEOUT);
             }
-            Ok(n) => pending.extend_from_slice(&chunk[..n]),
+            Ok(n) => fresh = n,
             Err(error) if is_wait(&error) => {
                 if activity.age() >= udp_timeout {
                     break;
@@ -5421,6 +5513,367 @@ mod tests {
             SHORT_LOOKUPS.with(std::cell::Cell::get),
             1,
             "one run of packets for one DCID costs one session lookup"
+        );
+    }
+
+    struct ProbeWriter {
+        bytes: Vec<u8>,
+        slices: Vec<(usize, usize)>,
+    }
+
+    impl std::io::Write for ProbeWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.write_vectored(&[std::io::IoSlice::new(buf)])
+        }
+
+        fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+            let mut total = 0;
+            for buf in bufs {
+                if buf.is_empty() {
+                    continue;
+                }
+                self.slices.push((buf.as_ptr() as usize, buf.len()));
+                self.bytes.extend_from_slice(buf);
+                total += buf.len();
+            }
+            Ok(total)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn check_udp_frame_write(
+        buf: &mut Vec<u8>,
+        payload_at: usize,
+        payload: &[u8],
+        address: wire::Address<'_>,
+        port: u16,
+        head: &mut Vec<u8>,
+    ) {
+        let buf_base = buf.as_ptr() as usize;
+        let buf_len = buf.len();
+        let buf_capacity = buf.capacity();
+        let payload_ptr = buf[payload_at..].as_ptr() as usize;
+        let mut reference = Vec::new();
+        wire::encode_udp_frame_at(address, port, payload, &mut reference).unwrap();
+        let header_len = reference.len() - payload.len();
+        let mut writer = ProbeWriter {
+            bytes: Vec::new(),
+            slices: Vec::new(),
+        };
+        write_udp_frame(
+            &mut writer,
+            buf.as_mut_slice(),
+            payload_at,
+            address,
+            port,
+            payload.len(),
+            head,
+        )
+        .unwrap();
+        assert_eq!(writer.bytes, reference, "the wire bytes are identical");
+        assert_eq!(
+            writer.slices.len(),
+            1,
+            "the header and payload leave in one contiguous write"
+        );
+        let (start, len) = writer.slices[0];
+        assert_eq!(start, payload_ptr - header_len);
+        assert!(
+            start >= buf_base && start + len == payload_ptr + payload.len(),
+            "the written frame starts before the payload inside the caller's buffer"
+        );
+        assert_eq!(len, reference.len());
+        let head_ptr = head.as_ptr();
+        let head_capacity = head.capacity();
+        assert_eq!(head.len(), header_len);
+        if !payload.is_empty() {
+            assert!(
+                head.capacity() < payload.len(),
+                "the reused header buffer holds only the header"
+            );
+        }
+        assert_eq!(
+            buf.as_ptr() as usize,
+            buf_base,
+            "the frame buffer does not move"
+        );
+        assert_eq!(
+            buf.capacity(),
+            buf_capacity,
+            "the frame buffer keeps its capacity"
+        );
+        assert_eq!(buf.len(), buf_len);
+        assert_eq!(
+            &buf[payload_at..payload_at + payload.len()],
+            payload,
+            "the received payload stays where it is"
+        );
+        for _ in 0..2 {
+            writer.bytes.clear();
+            writer.slices.clear();
+            write_udp_frame(
+                &mut writer,
+                buf.as_mut_slice(),
+                payload_at,
+                address,
+                port,
+                payload.len(),
+                head,
+            )
+            .unwrap();
+            assert_eq!(writer.bytes, reference, "the wire bytes are identical");
+            assert_eq!(writer.slices, vec![(start, len)]);
+            assert_eq!(head.as_ptr(), head_ptr, "the header buffer does not move");
+            assert_eq!(
+                head.capacity(),
+                head_capacity,
+                "the reused header buffer keeps its capacity"
+            );
+            assert_eq!(head.len(), header_len);
+            assert_eq!(&buf[payload_at..payload_at + payload.len()], payload);
+        }
+    }
+
+    #[test]
+    fn a_udp_frame_writes_header_and_payload_by_pointer() {
+        let long_name = vec![b'a'; wire::MAX_ADDRESS];
+        let addresses = [
+            (wire::Address::V4([127, 0, 0, 1]), 53u16),
+            (
+                wire::Address::V6([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+                443,
+            ),
+            (wire::Address::Name(b"example.com"), 8443),
+            (wire::Address::Name(&long_name), 9),
+        ];
+        let mut payload = vec![0u8; 1200];
+        for (index, byte) in payload.iter_mut().enumerate() {
+            *byte = (index % 251) as u8;
+        }
+        let payload_at = UDP_FRAME_HEADER_MAX;
+        let mut buf = vec![0u8; payload_at + payload.len()];
+        buf[payload_at..].copy_from_slice(&payload);
+        let mut head = Vec::new();
+        for (address, port) in addresses {
+            check_udp_frame_write(&mut buf, payload_at, &payload, address, port, &mut head);
+        }
+        check_udp_frame_write(
+            &mut buf,
+            payload_at,
+            &[],
+            wire::Address::V4([127, 0, 0, 1]),
+            53,
+            &mut head,
+        );
+        let mut sink = ProbeWriter {
+            bytes: Vec::new(),
+            slices: Vec::new(),
+        };
+        assert!(matches!(
+            write_udp_frame(
+                &mut sink,
+                &mut buf,
+                payload_at,
+                wire::Address::V4([127, 0, 0, 1]),
+                53,
+                usize::from(u16::MAX) + 1,
+                &mut head,
+            ),
+            Err(UdpWriteError::Frame)
+        ));
+        assert!(sink.slices.is_empty(), "a refused frame writes nothing");
+        assert!(matches!(
+            write_udp_frame(
+                &mut sink,
+                &mut buf,
+                payload_at,
+                wire::Address::Name(b""),
+                53,
+                payload.len(),
+                &mut head,
+            ),
+            Err(UdpWriteError::Frame)
+        ));
+        assert!(sink.slices.is_empty(), "a refused frame writes nothing");
+        let overlong = vec![b'b'; wire::MAX_ADDRESS + 1];
+        assert!(matches!(
+            write_udp_frame(
+                &mut sink,
+                &mut buf,
+                payload_at,
+                wire::Address::Name(&overlong),
+                53,
+                payload.len(),
+                &mut head,
+            ),
+            Err(UdpWriteError::Frame)
+        ));
+        assert!(sink.slices.is_empty(), "a refused frame writes nothing");
+        let mut tight = vec![0xA5u8; UDP_FRAME_HEADER_MAX - 1];
+        let tight_at = tight.len();
+        let tight_before = tight.clone();
+        assert!(matches!(
+            write_udp_frame(
+                &mut sink,
+                &mut tight,
+                tight_at,
+                wire::Address::Name(&long_name),
+                9,
+                0,
+                &mut head,
+            ),
+            Err(UdpWriteError::Frame)
+        ));
+        assert!(sink.slices.is_empty(), "a refused frame writes nothing");
+        assert_eq!(
+            tight, tight_before,
+            "a frame without header room is untouched"
+        );
+        assert_eq!(&buf[payload_at..], &payload[..]);
+    }
+
+    #[test]
+    fn a_udp_frame_fits_the_maximum_header_and_payload_exactly() {
+        let long_name = vec![b'a'; wire::MAX_ADDRESS];
+        let payload = vec![0x5Au8; usize::from(u16::MAX)];
+        let payload_at = UDP_FRAME_HEADER_MAX;
+        let mut buf = vec![0u8; payload_at + payload.len()];
+        buf[payload_at..].copy_from_slice(&payload);
+        let mut head = Vec::new();
+        check_udp_frame_write(
+            &mut buf,
+            payload_at,
+            &payload,
+            wire::Address::Name(&long_name),
+            9,
+            &mut head,
+        );
+        let mut sink = ProbeWriter {
+            bytes: Vec::new(),
+            slices: Vec::new(),
+        };
+        assert!(matches!(
+            write_udp_frame(
+                &mut sink,
+                &mut buf,
+                payload_at,
+                wire::Address::Name(&long_name),
+                9,
+                payload.len() + 1,
+                &mut head,
+            ),
+            Err(UdpWriteError::Frame)
+        ));
+        assert!(sink.slices.is_empty(), "a refused frame writes nothing");
+    }
+
+    #[test]
+    fn complete_udp_frames_stay_in_the_read_buffer_without_copying() {
+        let mut encoded = Vec::new();
+        wire::encode_udp_frame("192.0.2.7", 53, b"first", &mut encoded).unwrap();
+        wire::encode_udp_frame("example.com", 443, b"second", &mut encoded).unwrap();
+        let fresh = encoded;
+        let fresh_base = fresh.as_ptr() as usize;
+        let fresh_end = fresh_base + fresh.len();
+        let fresh_capacity = fresh.capacity();
+        let mut frames = UdpFrames::new();
+        let mut seen = Vec::new();
+        frames
+            .parse(&fresh, |frame| {
+                let start = frame.payload.as_ptr() as usize;
+                assert!(
+                    start >= fresh_base && start + frame.payload.len() <= fresh_end,
+                    "the payload slice lies inside the read buffer"
+                );
+                seen.push((frame.port, frame.payload.to_vec()));
+            })
+            .unwrap();
+        assert_eq!(
+            seen,
+            vec![(53, b"first".to_vec()), (443, b"second".to_vec())]
+        );
+        assert_eq!(fresh.as_ptr() as usize, fresh_base);
+        assert_eq!(fresh.capacity(), fresh_capacity);
+        assert_eq!(frames.pending, [] as [u8; 0]);
+        assert_eq!(
+            frames.pending.capacity(),
+            0,
+            "complete frames spill nothing into pending"
+        );
+        let mut split = Vec::new();
+        let mut second = Vec::new();
+        wire::encode_udp_frame("198.51.100.9", 53, b"third", &mut split).unwrap();
+        wire::encode_udp_frame("example.com", 443, b"fourth", &mut second).unwrap();
+        let cut = second.len() / 2;
+        split.extend_from_slice(&second[..cut]);
+        let split_base = split.as_ptr() as usize;
+        let split_end = split_base + split.len();
+        let mut mixed = Vec::new();
+        frames
+            .parse(&split, |frame| {
+                let start = frame.payload.as_ptr() as usize;
+                assert!(
+                    start >= split_base && start + frame.payload.len() <= split_end,
+                    "a complete frame before a partial tail stays in the read buffer"
+                );
+                mixed.push(frame.payload.to_vec());
+            })
+            .unwrap();
+        assert_eq!(mixed, vec![b"third".to_vec()]);
+        assert_eq!(
+            frames.pending,
+            second[..cut],
+            "only the partial tail is kept"
+        );
+        frames
+            .parse(&second[cut..], |frame| mixed.push(frame.payload.to_vec()))
+            .unwrap();
+        assert_eq!(mixed, vec![b"third".to_vec(), b"fourth".to_vec()]);
+        assert_eq!(frames.pending, [] as [u8; 0]);
+    }
+
+    #[test]
+    fn a_split_udp_frame_assembles_once_and_reuses_pending() {
+        let mut encoded = Vec::new();
+        wire::encode_udp_frame_at(
+            wire::Address::V4([127, 0, 0, 1]),
+            53,
+            b"split-payload",
+            &mut encoded,
+        )
+        .unwrap();
+        let split = encoded.len() - 5;
+        let mut frames = UdpFrames::new();
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            frames
+                .parse(&encoded[..split], |_| {
+                    panic!("an incomplete frame delivers nothing")
+                })
+                .unwrap();
+            frames
+                .parse(&encoded[split..], |frame| seen.push(frame.payload.to_vec()))
+                .unwrap();
+            assert_eq!(frames.pending, [] as [u8; 0]);
+        }
+        assert_eq!(
+            seen,
+            vec![b"split-payload".to_vec(), b"split-payload".to_vec()]
+        );
+        let capacity = frames.pending.capacity();
+        let ptr = frames.pending.as_ptr();
+        frames.parse(&encoded[..split], |_| {}).unwrap();
+        assert_eq!(frames.pending.capacity(), capacity);
+        assert_eq!(frames.pending.as_ptr(), ptr);
+        frames.parse(&encoded[split..], |_| {}).unwrap();
+        assert_eq!(frames.pending.capacity(), capacity);
+        assert_eq!(frames.pending.as_ptr(), ptr);
+        assert_eq!(
+            frames.parse(&[9, 0], |_| {}),
+            Err(wire::FrameError::BadAddress(9))
         );
     }
 
