@@ -25,7 +25,6 @@ pub struct LongHeader {
     pub version: u32,
     pub dcid: ConnectionId,
     pub scid: ConnectionId,
-    pub token: Vec<u8>,
     pub packet_type: u8,
     pub pn_offset: usize,
     pub packet_end: usize,
@@ -57,13 +56,13 @@ pub fn parse_long_header(datagram: &[u8]) -> Option<LongHeader> {
     let scid_bytes = datagram.get(cursor..cursor.checked_add(scid_len)?)?;
     let scid = ConnectionId::new(scid_bytes);
     cursor += scid_len;
-    let mut token = Vec::new();
     if packet_type == 0 {
         let token_len =
             usize::try_from(VarInt::decode(datagram, &mut cursor)?.into_inner()).ok()?;
-        let end = cursor.checked_add(token_len)?;
-        token = datagram.get(cursor..end)?.to_vec();
-        cursor = end;
+        cursor = cursor.checked_add(token_len)?;
+        if cursor > datagram.len() {
+            return None;
+        }
     }
     if packet_type == 3 || version == 0 {
         return Some(LongHeader {
@@ -71,7 +70,6 @@ pub fn parse_long_header(datagram: &[u8]) -> Option<LongHeader> {
             version,
             dcid,
             scid,
-            token,
             packet_type,
             pn_offset: cursor,
             packet_end: datagram.len(),
@@ -87,7 +85,6 @@ pub fn parse_long_header(datagram: &[u8]) -> Option<LongHeader> {
         version,
         dcid,
         scid,
-        token,
         packet_type,
         pn_offset: cursor,
         packet_end,
