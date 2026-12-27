@@ -4313,11 +4313,15 @@ pub(crate) mod loopback {
             .expect("a TOTP session signs in");
         assert!(account.needs_code(), "the authenticator code is required");
         let before = seen(&rx);
+        assert_eq!(before.len(), 1, "the login reached the plane: {before:?}");
         for code in ["", "   ", "12 34a6", "\u{200B}\u{FEFF}", "１２３４５６"] {
             assert_eq!(account.verify_code(code), Err(Denied::Token), "{code:?}");
             assert!(account.needs_code(), "an invalid code keeps the wait");
         }
-        assert_eq!(seen(&rx), before, "no invalid code is sent: {before:?}");
+        assert!(
+            seen(&rx).is_empty(),
+            "no invalid code is sent after {before:?}"
+        );
         assert_eq!(
             account.verify_code("000000"),
             Err(Denied::Token),

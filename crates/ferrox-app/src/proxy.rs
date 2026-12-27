@@ -8066,7 +8066,7 @@ impl RouteShared {
                     .is_some_and(|table| table.added.contains_key(tag))
             };
             let live = |tag: &str| !removed(tag) && !added(tag);
-            if self.default_tag.as_deref().is_none_or(|tag| live(tag)) {
+            if self.default_tag.as_deref().is_none_or(&live) {
                 roots.push(PickedRoot::Static(&self.default));
             }
             for (tag, outbound) in &self.tagged {
@@ -57098,7 +57098,7 @@ impl FoxyCatalogue {
             );
             return None;
         }
-        let resolved = self.resolve_ladder(&ladder);
+        let resolved = Self::resolve_ladder(&ladder);
         if resolved.is_empty() {
             let failed: Vec<&str> = ladder
                 .iter()
@@ -57115,7 +57115,6 @@ impl FoxyCatalogue {
     }
 
     fn resolve_ladder(
-        &self,
         ladder: &[ferrox_core::foxy::Candidate],
     ) -> Vec<(std::sync::Arc<str>, SocketAddr)> {
         ladder
