@@ -40,7 +40,6 @@ const CLIENT_WINDOWS: wg_stack::ClientWindows = wg_stack::ClientWindows {
 const SMALL_PACKET_MAX: usize = 128;
 const SMALL_BATCH: usize = 32;
 const SERVER_DATA_BATCH: usize = 256;
-const INBOUND_BATCH: usize = 64;
 const READ_PREFETCH: usize = 64 * 1024;
 const DEFAULT_ALPN: &[u8] = b"http/1.1";
 const DEFAULT_DNS: [IpAddr; 2] = [
@@ -616,55 +615,38 @@ fn run_client(
         }
         match call.poll_packet() {
             Ok(Some((message, packet))) => {
-                let mut batch = Some((message, packet));
-                for _ in 0..INBOUND_BATCH {
-                    let (message, packet) = match batch.take() {
-                        Some(pair) => pair,
-                        None => {
-                            if !has_wake {
-                                break;
-                            }
-                            wait_ms.store(0, Ordering::Relaxed);
-                            match call.poll_packet() {
-                                Ok(Some(pair)) => pair,
-                                Ok(None) => break,
-                                Err(error) => return Err(format!("tunnel: {error}")),
-                            }
-                        }
-                    };
-                    active_until = Instant::now() + ACTIVE_HOLD;
-                    match call.handle_packet(message, packet, now) {
-                        Ok(inner) => {
-                            if let Some((payload, at)) = inner
-                                && let Some(tunnel) = &tunnel
+                active_until = Instant::now() + ACTIVE_HOLD;
+                match call.handle_packet(message, packet, now) {
+                    Ok(inner) => {
+                        if let Some((payload, at)) = inner
+                            && let Some(tunnel) = &tunnel
+                        {
+                            if tunnel
+                                .packets
+                                .send(Packet {
+                                    peer: [0; 32],
+                                    bytes: Buf::Bytes(payload),
+                                    at,
+                                })
+                                .is_err()
                             {
-                                if tunnel
-                                    .packets
-                                    .send(Packet {
-                                        peer: [0; 32],
-                                        bytes: Buf::Bytes(payload),
-                                        at,
-                                    })
-                                    .is_err()
-                                {
-                                    if stop.load(Ordering::Relaxed) {
-                                        call.terminate();
-                                        call.disconnect();
-                                    }
-                                    return Ok(());
+                                if stop.load(Ordering::Relaxed) {
+                                    call.terminate();
+                                    call.disconnect();
                                 }
-                                if let Some(wake) = &stack_wake {
-                                    wake.post();
-                                }
+                                return Ok(());
+                            }
+                            if let Some(wake) = &stack_wake {
+                                wake.post();
                             }
                         }
-                        Err(error) => {
-                            let error = format!("call packet: {error}");
-                            if should_disconnect(&error) {
-                                call.disconnect();
-                            }
-                            return Err(error);
+                    }
+                    Err(error) => {
+                        let error = format!("call packet: {error}");
+                        if should_disconnect(&error) {
+                            call.disconnect();
                         }
+                        return Err(error);
                     }
                 }
             }
