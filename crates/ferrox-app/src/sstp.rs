@@ -34,7 +34,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_TCP_SESSIONS: usize = 256;
 const CLIENT_WINDOWS: wg_stack::ClientWindows = wg_stack::ClientWindows {
     send: 640 * 1024,
-    shared_send: 384 * 1024,
+    shared_send: 768 * 1024,
     recv: 88 * 1024,
 };
 const SMALL_PACKET_MAX: usize = 128;
