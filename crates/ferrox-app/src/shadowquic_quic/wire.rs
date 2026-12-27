@@ -577,15 +577,16 @@ pub fn decode_frames(payload: Bytes) -> Result<Vec<Frame>, TransportError> {
             }
             0x1e => frames.push(Frame::HandshakeDone),
             0x30 => {
-                let data = Bytes::copy_from_slice(&raw[pos..]);
+                let data = payload.slice(pos..);
                 pos = raw.len();
                 frames.push(Frame::Datagram(data));
             }
             0x31 => {
                 let len = usize::try_from(read_varint(raw, &mut pos)?)
                     .map_err(|_| malformed("datagram length"))?;
-                let data = Bytes::copy_from_slice(take(raw, &mut pos, len)?);
-                frames.push(Frame::Datagram(data));
+                let start = pos;
+                take(raw, &mut pos, len)?;
+                frames.push(Frame::Datagram(payload.slice(start..pos)));
             }
             _ => {
                 return Err(TransportError::new(
