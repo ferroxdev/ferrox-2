@@ -2980,10 +2980,12 @@ mod tests {
                                 .insert(start as u64, data.slice(start..start + CHUNK));
                         }
                         assemble_rx(&mut rx);
+                        let mut ptr = 0usize;
                         for chunk in &rx.buffered {
                             total += chunk.len();
-                            black_box(chunk.as_ptr());
+                            ptr ^= chunk.as_ptr() as usize;
                         }
+                        black_box(ptr);
                     } else {
                         let mut rx: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
                         for index in 0..CHUNKS {
@@ -2991,8 +2993,22 @@ mod tests {
                             rx.insert(start as u64, data[start..start + CHUNK].to_vec());
                         }
                         let mut buffered: VecDeque<u8> = VecDeque::new();
-                        for chunk in rx.values() {
-                            buffered.extend(chunk.iter().copied());
+                        let mut buffered_end = 0u64;
+                        while let Some((&start, _)) = rx.first_key_value() {
+                            if start > buffered_end {
+                                break;
+                            }
+                            let Some(chunk) = rx.remove(&start) else {
+                                break;
+                            };
+                            let end = start + chunk.len() as u64;
+                            if end > buffered_end {
+                                let skip = (buffered_end - start) as usize;
+                                if skip < chunk.len() {
+                                    buffered.extend(chunk[skip..].iter().copied());
+                                    buffered_end = end;
+                                }
+                            }
                         }
                         total += buffered.len();
                         black_box(buffered.make_contiguous().as_ptr());
