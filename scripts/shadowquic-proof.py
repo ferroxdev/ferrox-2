@@ -751,7 +751,6 @@ def run_all(args):
             print(f"unknown scenario(s): {', '.join(unknown)}", file=sys.stderr)
             return 2
         selected = [row for row in ROWS if row["id"] in wanted]
-    selected = [row for row in ROWS if row["id"] == "upstream-client-datagram-tcp-domain"] * 60
     output = Path(args.out)
     output.parent.mkdir(parents=True, exist_ok=True)
     lines = [
