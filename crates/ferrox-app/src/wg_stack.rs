@@ -537,11 +537,12 @@ impl Readiness {
         };
         self.fds.clear();
         for local in locals {
-            self.fds.push(windows_sys::Win32::Networking::WinSock::WSAPOLLFD {
-                fd: local.as_raw_socket() as SOCKET,
-                events: POLLIN | POLLRDNORM,
-                revents: 0,
-            });
+            self.fds
+                .push(windows_sys::Win32::Networking::WinSock::WSAPOLLFD {
+                    fd: local.as_raw_socket() as SOCKET,
+                    events: POLLIN | POLLRDNORM,
+                    revents: 0,
+                });
         }
         let count = u32::try_from(self.fds.len()).unwrap_or(u32::MAX);
         // SAFETY: every row names a live socket of a stack flow, and WSAPoll writes only `revents`.
@@ -555,8 +556,7 @@ impl Readiness {
             self.ready.push(
                 answered < 0
                     || (answered > 0
-                        && entry.revents
-                            & (POLLIN | POLLRDNORM | POLLHUP | POLLERR | POLLNVAL)
+                        && entry.revents & (POLLIN | POLLRDNORM | POLLHUP | POLLERR | POLLNVAL)
                             != 0),
             );
         }
