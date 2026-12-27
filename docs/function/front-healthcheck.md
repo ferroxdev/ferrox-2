@@ -61,7 +61,7 @@ The reader keeps one growing head buffer and one 8192-byte read buffer. It stops
 
 
 
-- **A head re-walked for every window.** The reader compared four bytes at every offset after every read, so a 16-window 8 KiB head paid 69 632 comparisons. `read_hc_head` asks the one `\r\n\r\n` scan about new octets from three before the seam, so one pass however split. `an_hc_head_is_found_at_every_split_of_its_arrival` drives every arrival width; the two scan tests are priced under **Measured**.
+- **A head re-walked for every window.** The reader compared four bytes at every offset after every read, so a 16-window 8 KiB head paid 69 632 comparisons. `read_hc_head` asks the one `\r\n\r\n` scan about new octets from three before the seam, so one pass however split. `an_hc_head_is_found_at_every_split_of_its_arrival` drives every arrival width; the two scan tests hold that path.
 - **The per-request answer allocation.** The reference formats on every successful probe; this tree formats once at build and writes that buffer, so an answer allocates nothing.
 - **A body buffer beyond the signature.** The reference allocates a fresh `Vec` per remaining-body read; this tree reuses one 8192-byte stack buffer and appends into the body it has. The head grows only as far as the request sends; a 64 KiB cap ends a peer that never terminates.
 - **A per-connection copy of configured strings.** Path, request and prebuilt answer live once in `HcHandler`; each accepted stream takes one `Arc` instead of cloning three `String`s and reparsing settings.

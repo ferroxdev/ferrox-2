@@ -65,7 +65,7 @@ Against the references: Xray-core and Zray-Core expose no kTLS setting, so there
 
 ## Time
 
-No matrix cell isolates a kTLS session: the bench cells time relays whose transport is selected by config, and there is no kTLS cell in `README.md`. No duration is quoted here.
+No matrix cell isolates a kTLS session: the bench cells time relays whose transport is selected by config, and there is no kTLS cell in `docs/matrix.md`. No duration is quoted here.
 
 <!-- scope:begin -->
 - paths: crates/ferrox-core/src/tls/ktls.rs

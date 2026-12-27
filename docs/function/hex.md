@@ -42,11 +42,11 @@ No public-key handshake and no certificates: authentication and confidentiality 
 
 ## Are we faster than pinned projects?
 
-CI-priced ratios on record: 2.68, 4.78, 5.78 (see Time).
+The `ops.yml` artefact gates the three probe instruction counts; no wall-clock duration is claimed here (see Time).
 
 ## Time
 
-The `ops.yml` artefact prices the three probe pairs this page reads. `hex::tests::the_vector_block_costs_one_lane_a_pair` holds the 16-octet table encode at 1 865 Ir against 5 001 for the scalar pair loop (2.68x); `hex::tests::the_decode_kernel_costs_the_nibble_table` holds the SSSE3 block at 3 438 Ir against 16 448 for the scalar pair loop (4.78x); `hex::tests::the_wide_hex_kernel_costs_the_table` holds the AVX2 block at 918 Ir against 5 310 for the scalar table loop (5.78x). The behavioural gate is `hex::tests::the_tables_agree_with_the_range_match_at_every_octet`, which walks every octet for encode and every two-octet pair for decode.
+The `ops.yml` artefact prices the three probe pairs this page reads. `hex::tests::the_vector_block_costs_one_lane_a_pair` holds the 16-octet table encode against the scalar pair loop; `hex::tests::the_decode_kernel_costs_the_nibble_table` holds the SSSE3 block against the scalar pair loop; `hex::tests::the_wide_hex_kernel_costs_the_table` holds the AVX2 block against the scalar table loop. The behavioural gate is `hex::tests::the_tables_agree_with_the_range_match_at_every_octet`, which walks every octet for encode and every two-octet pair for decode.
 
 <!-- scope:begin -->
 - paths: crates/ferrox-core/src/hex.rs

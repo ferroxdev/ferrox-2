@@ -2,7 +2,7 @@
 
 FERROX — Fast Efficient Relay Router Overlay X. *ferro*, iron, for Rust; *X*, for Xray.
 
-A from-scratch proxy core, **targeting bit-identical output to the implementations it replaces** and a **measured-parity target of never slower than any of them**; the cells where that target is not met yet are named in [the benchmark matrix](docs/benchmarks/matrix.md). Coverage is partial; planned rows are marked in the tables below.
+A from-scratch proxy core, **targeting bit-identical output to the implementations it replaces** and a **measured-parity target of never slower than any of them**; the cells where that target is not met yet are named in [the benchmark matrix](docs/benchmarks/matrix.md). Coverage is tracked in the live matrix in [docs/matrix.md](docs/matrix.md): every row is `implemented`, `partial`, `planned` or `not-scheduled`.
 
 ## Goals
 
@@ -22,7 +22,7 @@ A from-scratch proxy core, **targeting bit-identical output to the implementatio
 - **Counts prove, durations suggest.** Instruction, allocation, copy and syscall counts are gated exact; each method page names the checker for every number. An unmeasured count is `UNBLESSED`, not a figure.
 - **One algorithm, four widths; one TLS stack.** The record layer is one generic function over portable/NEON/SSE2/AVX2 backends (portable path safe Rust, Miri-interpretable); `TlsProvider` is rustls behind a `Read + Write` interface. quiche is the default QUIC — any other backend must name the rung, the library and the measurement that won.
 - **Local gates, CI measurements.** `./scripts/check.sh` runs before every push; benchmarks, parity, upstream suites and Miri are CI-only, and `ci` is the only workflow a change normally starts.
-- **Concurrency shape.** Raw TCP flows hand descriptors to `min(cores, 8)` readiness workers; carrier legs park per-flow threads — see [concurrency](docs/concurrency.md).
+- **Concurrency shape.** Raw TCP flows hand descriptors to a fixed readiness pool, one lane per flow of the widest cell; carrier legs share a fixed relay lane pool — see [concurrency](docs/concurrency.md).
 
 ## What is checked
 
@@ -53,7 +53,7 @@ Not claimed: that this is the fastest implementation. What is built is the machi
 
 ## Method pages
 
-Every implemented method has a page under [`docs/function/`](docs/function) with ops/syscalls/copies/time counts and its checker; the table lives in [docs/matrix.md](docs/matrix.md) (appendix), and [`scripts/method-counts.txt`](scripts/method-counts.txt) is the machine-readable manifest gated by `scripts/check-method-docs.sh`.
+Every connection method has a page under [`docs/function/`](docs/function) with ops/syscalls/copies/time counts and its checker; the live matrix lives in [docs/matrix.md](docs/matrix.md), and [`scripts/method-counts.txt`](scripts/method-counts.txt) is the machine-readable manifest gated by `scripts/check-method-docs.sh`.
 
 ## Connection methods
 
@@ -79,7 +79,7 @@ The roadmap is `crates/ferrox-prompt/prompts.md`: reusable templates, each fille
 
 ```bash
 cargo run -p ferrox-prompt -- next        # the slice, the reason, prompt → clipboard
-cargo run -p ferrox-prompt -- issue 661 # a P0/P1 regression prompt, filled and copied
+cargo run -p ferrox-prompt -- issue <n> # a P0/P1 regression prompt, filled and copied
 cargo run -p ferrox-prompt -- list        # roadmap progress and what is ready now
 cargo run -p ferrox-prompt -- check       # is the library still coherent?
 cargo run -p ferrox-prompt -- rows        # the matrix rows a slice can be about

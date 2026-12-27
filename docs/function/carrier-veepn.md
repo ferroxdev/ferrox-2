@@ -65,15 +65,15 @@ The handshake is TLS 1.3: X25519 key exchange and any RSA/ECDSA certificates fal
 
 ## Are we faster than pinned projects?
 
-Zero-copy/zero-allocation on the hot path: `credential-window-allocations-per-pair` = 0, `launch-body-window-allocations-per-ask` = 0, `connect-request-allocations-per-open` = 0, `region-list-copies-per-flow` = 0. CI-priced ratios on record: 4.8, 5.1, 9.8, 10.0 (see Time).
+Zero-copy/zero-allocation on the hot path: `credential-window-allocations-per-pair` = 0, `launch-body-window-allocations-per-ask` = 0, `connect-request-allocations-per-open` = 0, `region-list-copies-per-flow` = 0. Benchmark comparisons live in the [benchmark matrix](../benchmarks/matrix.md).
 
 ## What we removed
 
 
 
-**The pair that was built to be encoded.** Both references reach the credential through a `String` they then throw away: `base64.b64encode(f"{username}:{password}".encode())` allocates the concatenation, copies it, encodes it, and copies the answer into the header. `encode_parts_into` reads the username, the colon and the password as one stream through a cursor and writes six output octets per input octet nowhere but the caller's window, so the concatenation never exists. Priced above against that route: 4.8x to 17.9x, three pair shapes, spread named.
+**The pair that was built to be encoded.** Both references reach the credential through a `String` they then throw away: `base64.b64encode(f"{username}:{password}".encode())` allocates the concatenation, copies it, encodes it, and copies the answer into the header. `encode_parts_into` reads the username, the colon and the password as one stream through a cursor and writes six output octets per input octet nowhere but the caller's window, so the concatenation never exists.
 
-**Twelve cursor asks per pair.** The gathered coder asked the byte path three times for every group, and every ask re-read the part table, tested the cursor against that part's own length and carried an `Option` back: fifteen asks to move a fifteen-byte pair's fifteen bytes. A group the run under the cursor already holds is one slice read at that cursor now, so the pair's four whole groups pay four reads where they paid twelve asks. What is **not** removed: the group that straddles the colon still walks its three bytes, the 1..=2 leftover bytes still take the byte path, and every output octet is still an alphabet load — the fast read returns the same three octets the three asks did, which is what `the_window_coder_matches_the_alphabet_at_every_length` and the every-split sweep in `the_gathered_coder_puts_the_concatenation_in_the_callers_buffer` hold byte for byte. Its price is the `the_pair_coder_costs_the_coder_and_nothing_else` delta named in Ops above.
+**Twelve cursor asks per pair.** The gathered coder asked the byte path three times for every group, and every ask re-read the part table, tested the cursor against that part's own length and carried an `Option` back: fifteen asks to move a fifteen-byte pair's fifteen bytes. A group the run under the cursor already holds is one slice read at that cursor now, so the pair's four whole groups pay four reads where they paid twelve asks. What is **not** removed: the group that straddles the colon still walks its three bytes, the 1..=2 leftover bytes still take the byte path, and every output octet is still an alphabet load — the fast read returns the same three octets the three asks did, which is what `the_window_coder_matches_the_alphabet_at_every_length` and the every-split sweep in `the_gathered_coder_puts_the_concatenation_in_the_callers_buffer` hold byte for byte. Its price is the `the_pair_coder_costs_the_coder_and_nothing_else` delta.
 
 
 ## References
@@ -96,15 +96,7 @@ Zero-copy/zero-allocation on the hot path: `credential-window-allocations-per-pa
 
 ## Time
 
-**No bench cell, and no conformance suite.** `bench.yml` has no `veepn` cell and `conformance.yml` has no upstream suite for it, and no local run can stand in: every developer sits behind a VPN and a proxy, so a local dial measures a tunnel, not this code. The live byte check is CI's [`veepn-relay.yml`](../../.github/workflows/veepn-relay.yml), named under CI scope; it asserts bytes, not a duration. What was measured is the coder alone — 2 000 000 pairs per cell, no socket in sight, the reference's own route (`base64.b64encode(f"{u}:{p}".encode())`: build the `String`, then code it with this tree's `b64::encode`) against the gathered write into the caller's window, three quiet runs on one machine:
-
-| pair | concatenated, then coded | gathered |
-| --- | --- | --- |
-| 11 + 6 bytes | 307.4 – 329.6 ms | 31.0 – 33.7 ms |
-| 1 + 1 bytes | 155.2 – 177.6 ms | 9.9 – 10.6 ms |
-| 32 + 24 bytes | 428.2 – 458.6 ms | 88.7 – 90.2 ms |
-
-That is 4.8x–5.1x at the long pair, 9.8x–10.0x at the ordinary one and 15.2x–17.9x at the smallest. A third shape was measured and lost: stage the pair in a stack buffer and code the whole of it one group at a time costs 1.06x to 1.28x *more* than the gather at the same three cells — the wider load never pays for the concatenation it has to keep — so that route is not in the tree and the gather ships as the only window coder. Durations, not counts: the same cells read up to 2.9x higher in absolute time while a `cargo` build shared the cores — the ratios moved far less than the durations — nothing here reproduces either, and no `bench.yml` cell blesses them, so they suggest and prove nothing.
+**No bench cell, and no conformance suite.** `bench.yml` has no `veepn` cell and `conformance.yml` has no upstream suite for it, and no local run can stand in: every developer sits behind a VPN and a proxy, so a local dial measures a tunnel, not this code. The live byte check is CI's [`veepn-relay.yml`](../../.github/workflows/veepn-relay.yml), named under CI scope; it asserts bytes, not a duration. The gathered coder exists as the only window coder: a route that stages the pair in a stack buffer and codes the whole of it one group at a time costs *more* than the gather at the measured pair shapes — the wider load never pays for the concatenation it has to keep — so it is not in the tree. No `bench.yml` cell blesses the coder's durations; they suggest and prove nothing. Comparisons live in the [benchmark matrix](../benchmarks/matrix.md).
 
 <!-- scope:begin -->
 - paths: crates/ferrox-core/src/veepn.rs, crates/ferrox-app/src/veepn.rs

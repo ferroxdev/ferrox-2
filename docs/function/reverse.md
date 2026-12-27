@@ -55,9 +55,9 @@ Zero-copy/zero-allocation on the hot path: `fixed-bridge-route-allocations-per-d
 
 
 
-**The downlink's second copy of a whole frame.** `read_loop` parses in place; only a straddling frame is carried. 80,066 Ir vs 109,108 (-29,042, -26.6%); the 16 KiB echo and 5-byte flow hold the bytes.
+**The downlink's second copy of a whole frame.** `read_loop` parses in place; only a straddling frame is carried. The 16 KiB echo and 5-byte flow hold the bytes (`a_portal_flow_reaches_the_bridge_and_comes_back`), and `scripts/count-ops.sh` gates the retired instruction count.
 
-**The reference's separate dispatcher and mux client.** The portal registers one `Outbound::ReversePortal` in the config's route registry; the session is a mux client used by nothing else; the bridge serves portal flows through the same `serve_mux_wire` as a VLESS mux inbound. The three command-4 checks (header, user, flow) live in one `reverse_ask`. sing-box has no VLESS reverse at this pin.
+**The reference's separate dispatcher and mux client.** The portal registers one `Outbound::ReversePortal` in the config's route registry; the session is a mux client used by nothing else; the bridge serves portal flows through the same `serve_mux_wire` as a VLESS mux inbound. The three command-4 checks (header, user, flow) live in one `reverse_ask`. sing-box has no VLESS reverse.
 
 
 ## What was not removed

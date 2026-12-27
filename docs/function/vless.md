@@ -64,7 +64,7 @@ The handshake is X25519-based (Noise/SSH/REALITY shapes): ephemeral and static E
 
 ## Are we faster than pinned projects?
 
-Zero-copy/zero-allocation on the hot path: `request-header-allocations` = 0, `dial-header-reallocations` = 0, `dial-header-allocations` = 0, `request-parse-allocations` = 0. CI-priced ratios on record: 2.80, 2.51, 2.86, 4.59 (see Time).
+Zero-copy/zero-allocation on the hot path: `request-header-allocations` = 0, `dial-header-reallocations` = 0, `dial-header-allocations` = 0, `request-parse-allocations` = 0. The [benchmark matrix](../benchmarks/matrix.md) carries the priced cells.
 
 ## Fallbacks
 
@@ -81,7 +81,7 @@ Both directions ride the relay lanes, and one direction ending does not end the 
 
 - **Three heap allocations per request.** The server's request header used to build a `String` for the flow the add-ons named, a `Vec` for a domain target and a second `String` for that domain's bytes — three mallocs and three copies before the request could be answered. The parse now lives beside the encoder in `ferrox-core::vless` and allocates nothing: the flow is a decision (`None`, `Vision`, `Other`) read out of the add-on protobuf without building a string, and a domain is *borrowed* from the buffer the header was read into, so the name that comes back is the name that arrived. `the_request_parse_allocates_nothing_and_borrows_the_name` is the gate: the counting allocator in this crate's own test binary holds the parse at zero allocations, zero allocated bytes and zero zero-fills, and the name's base pointer lies inside the caller's buffer while the buffer's own pointer does not move. The bytes on the wire are the same four reads in the same order — `the_vless_request_header_costs_four_reads_not_six` still counts four, and the loopback decodes that dial every reader still read the same header.
 
-- **A map walk per header.** The header encoder asked the query map for the flow every time it wrote one — a `BTreeMap` descent with string compares, per header, to learn a fact the link was parsed with. The link now decides its flow once, when it is parsed, and the encoder reads the decision. The measurement is gate 4's framing row, which times the tree's encode against the bench's own reference build of the same bytes in one interleaved run, so each run's ratio to its own reference is the figure and the nanoseconds are not: `compare.yml` on `main` reads 2.80x, 2.51x and 2.86x at an IPv4 target, an IPv6 one and a domain, and the same workflow on this branch reads 4.59x, 3.19x and 5.56x. The two runs sat on different runners — the reference build itself read 46.0 ns in one and 102.9 ns in the other — so only the ratios are comparable, not the times. The bytes are unchanged: the same header, the same add-ons, the same target, and the row asserts that byte equality before it times anything. The single-loop `encode_into` line `compare.yml` also prints cannot resolve a change of this size: it read 16.1 ns on `main` and 20.6 ns on this branch, on a runner where everything was 2.2x slower, so it moved with the machine and not with the code.
+- **A map walk per header.** The header encoder asked the query map for the flow every time it wrote one — a `BTreeMap` descent with string compares, per header, to learn a fact the link was parsed with. The link decides its flow once, when it is parsed, and the encoder reads the decision. The measurement is gate 4's framing row, which times the tree's encode against the bench's own reference build of the same bytes in one interleaved run, so each run's ratio to its own reference is the figure and the nanoseconds are not; per-run ratios live in the [benchmark matrix](../benchmarks/matrix.md). The bytes are unchanged: the same header, the same add-ons, the same target, and the row asserts that byte equality before it times anything. The single-loop `encode_into` line `compare.yml` also prints cannot resolve a change of this size: it moves with the runner rather than the code.
 
 
 ## Client relay mode
@@ -102,15 +102,7 @@ An encrypted `http-header` row never falls back to the raw rung: a failed sealed
 
 ## Time
 
-Durations come from CI only: `.github/workflows/parity.yml` and `.github/workflows/benchmark-matrix.yml` run the `vless-raw` scenario across the pinned engines. Ratios are `ferrox` against `xray-core`, full tier, ubuntu `x86_64`, five repeats, all seven cells gate-green with zero engine failures; no ratio is taken across two cells. `.github/workflows/compare.yml` times the header encode against the bench's own reference build of the same bytes, and its report is uploaded as an artefact so the figures below name a runner and a download.
-
-| cell | throughput | cpu per GiB | peak RSS |
-| --- | --- | --- | --- |
-| `vless-raw-up-1` | 2.374× [2.288, 2.455] | 3.085× [3.017, 3.134] | 5.651× [5.604, 5.700] |
-| `vless-raw-down-8` | 2.115× [2.092, 2.150] | — | — |
-| `vless-raw-duplex-8` | 1.892× median | — | — |
-
-An upload *throughput* row is only evidence about the engines once the benchmark sink stops comparing bytes one at a time; with the old sink every engine landed `within-noise` at ~14% of the cell's own one-hop ceiling — the sink, not the cipher, was the floor. The CPU and RSS ratios were always engine comparisons and are unaffected by that change. On `ubuntu-24.04-arm` the throughput row reads 2.834× median [2.413, 3.497] with `ferrox` cpu at ~204 ms/GiB against `xray-core`'s 635. On `macos-15` the workload is not priceable: every engine fails with `No buffer space available (os error 55)`, a runner-buffer fault rather than a comparison.
+Durations come from CI only: `.github/workflows/parity.yml` and `.github/workflows/benchmark-matrix.yml` run the `vless-raw` scenario across the pinned engines, and `.github/workflows/compare.yml` times the header encode against the bench's own reference build of the same bytes and uploads its report as an artefact. Per-run ratios and topologies live in the [benchmark matrix](../benchmarks/matrix.md); no ratio is taken across two cells.
 
 <!-- scope:begin -->
 - paths: crates/ferrox-core/src/vless.rs, crates/ferrox-core/src/vless_encryption.rs, crates/ferrox-core/tests/vless_zero_rtt.rs

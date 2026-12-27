@@ -68,24 +68,20 @@ The handshake is TLS 1.3: X25519 key exchange and any RSA/ECDSA certificates fal
 
 ## Are we faster than pinned projects?
 
-Zero-copy/zero-allocation on the hot path: `single-fragment-payload-copies-per-packet` = 0, `ordered-reassembly-handover-allocations` = 0, `uni-read-copies-per-packet` = 0, `uni-read-first-frame-tail-allocations` = 0. CI-priced ratios on record: 0.29, 0.96 (see Time).
+Zero-copy/zero-allocation on the hot path: `single-fragment-payload-copies-per-packet` = 0, `ordered-reassembly-handover-allocations` = 0, `uni-read-copies-per-packet` = 0, `uni-read-first-frame-tail-allocations` = 0. The [benchmark matrix](../benchmarks/matrix.md) carries the priced cells.
 
 ## What was removed
 
 
 
-The UUID compare folded one byte at a time; it now calls the relay's word-folded `constant_time_eq`, taking the warm 24-byte compare from **5398** to **2844** retired instructions (`ops.yml`, `eq_fast`).
+The UUID compare calls the relay's word-folded `constant_time_eq` rather than folding one byte at a time (`eq_fast`, `ops.yml`).
 
 Against sing-box and Zray-Core this is a rewrite, not a port: no upstream line or test enters this tree. One wire codec and one association table serve both roles, where the references keep separate inbound and outbound framing. Against Xray-core no removal is claimed: the pinned tree carries no TUIC transport to compare with.
 
 
 ## Time
 
-CI's `bench.yml` run (`23ef3f4`) measured the PACKET parse at **13.8 ns** on linux x86_64, **18.5 ns** on linux aarch64, **9.5 ns** on macos aarch64 and **24.0 ns** on windows x86_64. The same run's stream section prices the removed second pass: one parse against two read **4.1** against **14.7 ns** on linux x86_64, **6.1** against **19.4** on linux aarch64, **4.0** against **10.5** on macos aarch64 and **7.7** against **27.8** on windows, so the one-parse path saves **10.6**, **13.3**, **6.5** and **20.1 ns** per packet. These are the codec's dispatch costs, not the QUIC/TLS relay; no local duration is quoted.
-
-CI's `bench.yml` run prices the removed per-frame tail shift on a 512-frame, 1220-byte burst: the drain shape read **5179.7 ns/frame** against **9.7** for the offset walk on linux x86_64, **6992.3** against **6.4** on linux aarch64, **6487.1** against **11.9** on macos aarch64 and **2377.1** against **4.5** on windows x86_64. The offset row is the codec walk alone; the difference is the tail the old shape moved once per frame.
-
-CI's `bench.yml` run sweeps a worker's 1024 sessions, the cap the map holds: scanning the touched list costs **98.6 ns** per session against **15.6** marking the identity set on linux x86_64, **90.2** against **13.7** on linux aarch64 and **85.8** against **12.5** on windows x86_64. The set's per-session cost is fixed overhead spread over the sweep, so the row reads the cap rather than a session count the map cannot reach; the visits and their order are the same in both shapes. That run's macos cell was cancelled by the runner, not by a failure.
+`bench.yml` times the PACKET parse and the stream parse's one-pass path, the removed per-frame tail shift on a 512-frame, 1220-byte burst, and the worker sweep over the 1024-session cap the map holds; per-run figures live in the [benchmark matrix](../benchmarks/matrix.md). The offset row is the codec walk alone, and the sweep's visits and their order are the same in both shapes. These are the codec's dispatch costs, not the QUIC/TLS relay; no local duration is quoted.
 
 <!-- scope:begin -->
 - paths: crates/ferrox-app/src/tuic.rs, crates/ferrox-core/src/tuic.rs

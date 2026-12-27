@@ -31,7 +31,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `openconnect` (protocol, partial): AnyConnect client carried (docs/function/openconnect.md): XML auth, OATH/OIDC tokens, CSTP, userspace-stack flows; gp/fortinet/f5/pulse/nc flavours parsed; server role open; README row 27.
+Ledger row `openconnect` (protocol, partial): AnyConnect client carried (docs/function/openconnect.md): XML auth, OATH/OIDC tokens, CSTP, userspace-stack flows; gp/fortinet/f5/pulse/nc flavours parsed; server role open; docs/matrix.md row 27.
 
 ## Security, stability and explainability improvements
 
@@ -49,26 +49,14 @@ Not yet priced against a pinned comparator in CI; the counts above are the gate,
 
 
 
-OpenConnect is new here, so there is no earlier OpenConnect path to remove. The
-client is a rewrite against `sing-openconnect`, not a port: one HTTP reader
-serves the head and the body, one `AuthForm` owns the action, fields and opaque
-blob, one `CstpReader` owns the header and payload cursor, and the tunnel reuses
-the tree's `wg_stack` rather than adding a second IP stack.
+OpenConnect is new here, so there is no earlier OpenConnect path to remove. The client is a rewrite against `sing-openconnect`, not a port: one HTTP reader serves the head and the body, one `AuthForm` owns the action, fields and opaque blob, one `CstpReader` owns the header and payload cursor, and the tunnel reuses the tree's `wg_stack` rather than adding a second IP stack.
 
-What was not removed, and is open: the GlobalProtect, Fortinet, F5, Pulse and
-Network Connect wire exchanges, RSA SecurID `stoken` code generation, DTLS,
-compression, split routes beyond the pushed address, the server role, and
-post-handshake reauthentication. Those configurations are accepted at load
-rather than refused. No operation, syscall, copy or duration has been blessed;
-the four rows above stay `UNBLESSED` until `scripts/count-ops.sh` or
-`bench.yml` has a matrix cell to measure.
+What was not removed, and is open: the GlobalProtect, Fortinet, F5, Pulse and Network Connect wire exchanges, RSA SecurID `stoken` code generation, DTLS, compression, split routes beyond the pushed address, the server role, and post-handshake reauthentication. Those configurations are accepted at load rather than refused. No operation, syscall, copy or duration has been blessed; the four rows above stay `UNBLESSED` until `scripts/count-ops.sh` or `bench.yml` has a matrix cell to measure.
 
 
 ## Time
 
-No CI benchmark has measured an OpenConnect data record, so
-`nanoseconds-per-data-record` is `UNBLESSED` and no local duration is quoted.
-There is no `lib-matrix.sh` cell for an OpenConnect lane yet.
+No CI benchmark has measured an OpenConnect data record, so `nanoseconds-per-data-record` is `UNBLESSED` and no local duration is quoted. There is no `lib-matrix.sh` cell for an OpenConnect lane yet.
 
 <!-- scope:begin -->
 - paths: crates/ferrox-app/src/openconnect.rs

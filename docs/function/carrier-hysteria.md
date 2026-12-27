@@ -160,7 +160,7 @@ The handshake is TLS 1.3: X25519 key exchange and any RSA/ECDSA certificates fal
 
 ## Are we faster than pinned projects?
 
-Zero-copy/zero-allocation on the hot path: `request-parse-reallocations` = 0, `udp-datagram-decode-copies` = 0, `udp-fragment-list-allocations-per-datagram` = 0, `udp-datagram-reassembly-allocations-per-whole-packet` = 0. CI-priced ratios on record: 3.94, 3.7, 3.54, 3.68 (see Time).
+Zero-copy/zero-allocation on the hot path: `request-parse-reallocations` = 0, `udp-datagram-decode-copies` = 0, `udp-fragment-list-allocations-per-datagram` = 0, `udp-datagram-reassembly-allocations-per-whole-packet` = 0. Benchmark comparisons live in the [benchmark matrix](../benchmarks/matrix.md).
 
 ## What we removed
 
@@ -168,23 +168,17 @@ Zero-copy/zero-allocation on the hot path: `request-parse-reallocations` = 0, `u
 
 - **The QPACK field list on Hysteria v2 auth reads, browser requests and informational origin responses.** The auth readers and `parse_h3_request` now walk plain-literal QPACK through `visit_plain_qpack`, handing each name and value straight to the caller; the request parser validates and fills `H3Draft` from the slices in one pass, checking an ASCII value and copying its text in that same pass instead of building `qpack_fields` and walking a second list. `parse_origin_response` detects an informational `1xx` status (except `101`) and skips the header-count scan and header `String` materialization while still validating `Transfer-Encoding` and `Content-Length`; `101` and final responses keep the full path. Static-table and Huffman-coded blocks fall back to `qpack_fields` and allocate that list; final origin response headers still become `String`s; invalid UTF-8 in a retained field is replaced lossily as before. The twenty earlier proof rows and the twenty new rows above gate those plain-literal paths, and each row's byte checksum is unchanged.
 
-- **The v1 control headers and the XPlus prefix.** `encode_client_hello`, `encode_server_hello` and `encode_server_response` built each fixed header from separate writes; each now fills one stack array. `XPlus` keeps the SHA-256 prefix of the password and clones that midstate per salt instead of hashing the password every datagram. `Defrag` records whether the pieces arrived in packet order instead of walking the slot table again. A CI run reads client hello **259262 → 168589**, server hello **263363 → 172692**, server response **225902 → 164537**, the XPlus keystream **480424896 → 29589504** and the ordered walk **16424 → 12299**; `the_xplus_prefix_is_hashed_once`, `a_client_hello_header_is_one_write`, `a_server_hello_header_is_one_write`, `a_server_response_header_is_one_write` and `the_ordered_walk_is_a_flag` hold the old and new bytes or state equal. The UDP and client-request header arrays were tried and reverted: **197259 → 216810** and **299831 → 459633**.
+- **The v1 control headers and the XPlus prefix.** `encode_client_hello`, `encode_server_hello` and `encode_server_response` built each fixed header from separate writes; each now fills one stack array. `XPlus` keeps the SHA-256 prefix of the password and clones that midstate per salt instead of hashing the password every datagram. `Defrag` records whether the pieces arrived in packet order instead of walking the slot table again; `the_xplus_prefix_is_hashed_once`, `a_client_hello_header_is_one_write`, `a_server_hello_header_is_one_write`, `a_server_response_header_is_one_write` and `the_ordered_walk_is_a_flag` hold the old and new bytes or state equal. The UDP and client-request header arrays were tried and reverted because their instruction count regressed.
 - **A second certificate reader and its temp file.** Both versions now share `tls_identity_from_settings`, so inline `certificate`/`key` and the whole `certificates` list work as on `security: tls`. `a_carrier_that_owns_tls_reads_the_same_certificate_list`, `hysteria_serves_the_certificate_the_sni_names` and `hysteria_v1_serves_the_certificate_the_sni_names` gate the parse and both serves. The file staging, its PEM pass and the second config reader are gone; BoringSSL still parses each DER entry.
 
 
 ## Time
 
-The matrix's `vless-hysteria` cells on `ubuntu-latest`, full tier. Down-8 and duplex-8 are three repeats on a CI run at `1814b98a4`; up-1 is five repeats on a CI run at `59e1879`. The client leg is ferrox's median against xray-core's as clients of the xray-core server; the server leg is the same xray-core client on the ferrox server against the xray-core server, each divided by its own cell's harness ceiling.
+The matrix's `vless-hysteria` cells on `ubuntu-latest`, full tier: `vless-hysteria-down-8`, `vless-hysteria-duplex-8` and `vless-hysteria-up-1`. The client leg is ferrox's median against xray-core's as clients of the xray-core server; the server leg is the same xray-core client on the ferrox server against the xray-core server, each divided by its own cell's harness ceiling. Comparisons live in the [benchmark matrix](../benchmarks/matrix.md).
 
-| cell | client leg | server leg (ceiling-normalized) |
-| --- | --- | --- |
-| `vless-hysteria-down-8` | 2.77× | 1.04× |
-| `vless-hysteria-duplex-8` | 1.25× | 1.14× |
-| `vless-hysteria-up-1` | 1.24× | 1.03× |
+Up-1 clears both legs. Duplex-8's client figure rests on `split` `srv-ferrox` cells in a subset of runs, so the stable claim is narrow. Remaining filed legs: down-8's server threads and duplex-8's server CPU and server threads, the relay's per-connection thread cost.
 
-Up-1 clears both legs: 455 against 368 MiB/s behind the xray server and 694 against 380 MiB/s behind the ferrox server, at 2.16 against 3.92 s/GiB and 19.0 against 37.5 MiB RSS. Its client leg read 0.80× to 1.09× across five earlier full-tier runs, now gone from `scripts/leg-gaps.txt`. Duplex-8's client figure rests on `split` `srv-ferrox` cells in two of five runs, so the stable claim is the three tight runs' 1.22–1.28× (worst CV 10.9%). The earlier runs hold the ferrox server's thread peak at 15 against 11 and 13, and CPU at 1.11× and 1.13× on two runs against 0.58× on another, filed in `scripts/leg-gaps.txt` as a cross-host reading. The down-8 server leg is at parity, so the older `0.04` entry is gone. Remaining filed legs: down-8's 1.50× server threads and duplex-8's 1.11× server CPU and 1.15× server threads, the relay's per-connection thread cost.
-
-`hysteria::serve_loop` retires 2 749 401 → 2 684 380 instructions on the earlier run (`ops.yml` base `3e00131c` against branch a CI run); `drive_once` read 169 974 → 172 708 there. On an earlier CI ops run (``ops.yml`, x86_64 Linux, rustc 1.99.1) `serve_loop`, `serve_stream` and `read_request` are `inlined-not-a-frame`, `drive_once` 491 127 (scheduler-dependent), `auth_exchange` 29 119 and `open_pooled` 3 649 824.
+The `ops.yml` artefact prices `serve_loop`, `serve_stream`, `read_request`, `drive_once`, `auth_exchange` and `open_pooled`: `serve_loop`, `serve_stream` and `read_request` are `inlined-not-a-frame`, and `drive_once` is scheduler-dependent.
 
 <!-- scope:begin -->
 - paths: crates/ferrox-core/src/hysteria.rs, crates/ferrox-app/src/hysteria.rs, crates/ferrox-core/src/hysteria_v1.rs, crates/ferrox-app/src/hysteria_v1.rs, crates/ferrox-app/src/hysteria_realm.rs

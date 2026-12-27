@@ -38,7 +38,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `openvpn` (protocol, partial): TLS client endpoint carried (docs/function/openvpn.md): control-channel TLS, key-method 2, tls_auth/tls_crypt wraps, AEAD/AES-CBC/AES-CFB/OFB data channels, PUSH_REPLY/PUSH_UPDATE application on the userspace stack; open: server role, wrapped-key generation, non-AES legacy ciphers; README row 27.
+Ledger row `openvpn` (protocol, partial): TLS client endpoint carried (docs/function/openvpn.md): control-channel TLS, key-method 2, tls_auth/tls_crypt wraps, AEAD/AES-CBC/AES-CFB/OFB data channels, PUSH_REPLY/PUSH_UPDATE application on the userspace stack; open: server role, wrapped-key generation, non-AES legacy ciphers; docs/matrix.md row 27.
 
 ## Security, stability and explainability improvements
 
@@ -50,41 +50,20 @@ Crypto in play here: ChaCha20-Poly1305, HMAC-SHA256. The handshake is TLS 1.3: X
 
 ## Are we faster than pinned projects?
 
-CI-priced ratios on record: 1.01, 1.07, 1.00, 1.08 (see Time).
+CI-priced ratios are recorded in the [benchmark matrix](../benchmarks/matrix.md).
 
 ## What was removed
 
 
 
-OpenVPN is new here, so there is no earlier OpenVPN path to remove. The wire
-half is a rewrite against `sing-openvpn`, not a port: one packet codec, one
-replay window and one HMAC family serve both control wrappers and both data
-channels, one `ControlChannel` owns the reliable send/receive pair, the
-session ids and either static-key wrapper, one `DataChannel` owns the
-`P_DATA_V1`/`P_DATA_V2` prefix, the data packet id and the replay window, and
-one client exchange owns key-method 2 and the pushed reply, and the two static-key slots are derived once and read by slot index
-rather than through the reference's per-codec key material views. AES-GCM and
-ChaCha20-Poly1305 ride the tree's own AES-GCM backend and Poly1305 rather than a
-third cipher library; AES-CBC rides the same `aes` block cipher.
+OpenVPN is new here, so there is no earlier OpenVPN path to remove. The wire half is a rewrite against `sing-openvpn`, not a port: one packet codec, one replay window and one HMAC family serve both control wrappers and both data channels, one `ControlChannel` owns the reliable send/receive pair, the session ids and either static-key wrapper, one `DataChannel` owns the `P_DATA_V1`/`P_DATA_V2` prefix, the data packet id and the replay window, and one client exchange owns key-method 2 and the pushed reply, and the two static-key slots are derived once and read by slot index rather than through the reference's per-codec key material views. AES-GCM and ChaCha20-Poly1305 ride the tree's own AES-GCM backend and Poly1305 rather than a third cipher library; AES-CBC rides the same `aes` block cipher.
 
-The current slice keeps borrowed option fields in a stack buffer and
-lowercases only uppercase names, joins common multi-parameter values without
-a temporary vector, reads and writes the control-channel reliable sequences
-through the ordered prefix, serializes ready retransmits from the index mask,
-and reuses the client handshake's stack reads and key-source slice. What was
-not removed: the option strings and parsed values themselves, the reliable
-queue, and the TLS/client key material copies the handshake necessarily owns.
+The current slice keeps borrowed option fields in a stack buffer and lowercases only uppercase names, joins common multi-parameter values without a temporary vector, reads and writes the control-channel reliable sequences through the ordered prefix, serializes ready retransmits from the index mask, and reuses the client handshake's stack reads and key-source slice. What was not removed: the option strings and parsed values themselves, the reliable queue, and the TLS/client key material copies the handshake necessarily owns.
 
 
 ## Time
 
-No CI benchmark has measured an OpenVPN data record, so
-`nanoseconds-per-data-record` is `UNBLESSED` and no local duration is quoted.
-The matrix carries `openvpn-tcp-down-8`, `openvpn-tcp-up-1`,
-`openvpn-tcp-duplex-8` and `openvpn-tcp-latency-1`: the official OpenVPN C
-server serves them, and ferrox is measured beside the official OpenVPN C and
-OpenVPN 3 clients. The lane is Linux-only because all comparators need a real
-TUN device, so other runners report it skipped rather than green.
+No CI benchmark has measured an OpenVPN data record, so `nanoseconds-per-data-record` is `UNBLESSED` and no local duration is quoted. The [benchmark matrix](../benchmarks/matrix.md) carries `openvpn-tcp-down-8`, `openvpn-tcp-up-1`, `openvpn-tcp-duplex-8` and `openvpn-tcp-latency-1`: the official OpenVPN C server serves them, and ferrox is measured beside the official OpenVPN C and OpenVPN 3 clients. The lane is Linux-only because all comparators need a real TUN device, so other runners report it skipped rather than green.
 
 <!-- scope:begin -->
 - paths: crates/ferrox-app/src/openvpn.rs

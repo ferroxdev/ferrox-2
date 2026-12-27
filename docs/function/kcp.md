@@ -1,6 +1,6 @@
 # KCP / mKCP
 
-The core rung is real, bit-identical and proved against the pinned Go, and the carrier is now wired: VLESS, VMess, Trojan and Shadowsocks all serve and dial over plaintext KCP, and all four carry TLS over it both roles, the session above the connection as it is upstream; REALITY is carried both roles by VLESS and Trojan, and the finalmask stack — the `mkcp-legacy` families, the `salamander` wrapper and the `noise` wrapper, both roles, plus the client-only `udphop` rotation.
+The core rung is real, bit-identical and proved against the pinned Go, and the carrier is wired: VLESS, VMess, Trojan and Shadowsocks all serve and dial over plaintext KCP, and all four carry TLS over it both roles, the session above the connection as it is upstream; REALITY is carried both roles by VLESS and Trojan, and the finalmask stack — the `mkcp-legacy` families, the `salamander` wrapper and the `noise` wrapper, both roles, plus the client-only `udphop` rotation.
 
 ## Data path
 
@@ -107,7 +107,7 @@ No public-key handshake and no certificates: authentication and confidentiality 
 
 ## Are we faster than pinned projects?
 
-Zero-copy/zero-allocation on the hot path: `send-payload-reallocations-per-window` = 0, `send-payload-staging-copies-per-segment` = 0, `receive-payload-reallocations-per-window` = 0, `receive-window-reallocations-per-window` = 0. CI-priced ratios on record: 2.14, 2.24, 2.20, 1.34 (see Time).
+Zero-copy/zero-allocation on the hot path: `send-payload-reallocations-per-window` = 0, `send-payload-staging-copies-per-segment` = 0, `receive-payload-reallocations-per-window` = 0, `receive-window-reallocations-per-window` = 0. The CI-priced ratios are recorded in the [benchmark matrix](../benchmarks/matrix.md).
 
 ## Masks
 
@@ -130,7 +130,7 @@ The stack this replaces is `upstream/xray-core/transport/internet/finalmask/mkcp
 
 - **The two 64 KiB zeroings per connection.** The receive rooms are opened with `vec![0u8; DATAGRAM_MAX]`, so a connection pays the two zero passes once, then reuses both rooms for every receive. Handing `recv_from` a slice over spare capacity instead was undefined behaviour, so the fill is back; the counting allocator's `zeroed` counter is the witness: `the_datagram_room_is_zeroed_once` holds one room at 65536 zeroed bytes. What did not move: the room's length, the datagrams that come out of it, and the shape of the receive. Read against the pinned Go implementation, which is the reference here because it is the one this rung replaces:
 
-- **A `Vec<Segment>` allocated and freed per received datagram.** `Connection::input` took `Vec<Segment>` by value, so the socket thread's `parse_segments` had to build a fresh one — `Vec::new()` then a `push` per segment — and it was dropped the moment the datagram was consumed. At the default MTU that is one `malloc`/`free` pair per 1 332 received bytes. `input` now takes `&mut Vec<Segment>` and `drain`s it, which hands every `Segment` over by value while leaving the caller's capacity intact: the same vector serves every datagram the socket ever receives. `a_datagram_leaves_the_callers_segment_buffer_ready_for_the_next` is the gate, and it is the same capacity-identity idiom as `frames_reuse_the_callers_buffers`. Go's `kcp-go` has no equivalent object to drop here — it decodes into a slice header and a fixed `seg` array — so this is a place where the Go reference is structurally cheaper and this tree now matches it.
+- **A `Vec<Segment>` allocated and freed per received datagram.** `Connection::input` took `Vec<Segment>` by value, so the socket thread's `parse_segments` had to build a fresh one — `Vec::new()` then a `push` per segment — and it was dropped the moment the datagram was consumed. At the default MTU that is one `malloc`/`free` pair per 1 332 received bytes. `input` takes `&mut Vec<Segment>` and `drain`s it, which hands every `Segment` over by value while leaving the caller's capacity intact: the same vector serves every datagram the socket ever receives. `a_datagram_leaves_the_callers_segment_buffer_ready_for_the_next` is the gate, and it is the same capacity-identity idiom as `frames_reuse_the_callers_buffers`. Go's `kcp-go` has no equivalent object to drop here — it decodes into a slice header and a fixed `seg` array — so this is a place where the Go reference is structurally cheaper and this tree matches it.
 - **A `Vec<Vec<u8>>` allocated and freed per `read`.** `read_multi_buffer` drained the receiving window into a fresh outer `Vec` only for `read` to move it straight into a `VecDeque`, one entry per segment, and then walk two layers of indirection to reach the payload. The outer `Vec` is gone: `drain_window` pushes straight into `left_over`, which keeps its capacity, so a read that finds the window non-empty allocates nothing.
 
 
@@ -138,8 +138,8 @@ The stack this replaces is `upstream/xray-core/transport/internet/finalmask/mkcp
 
 
 
-- **A fresh 8 KiB buffer per received segment** is gone too: the payload buffer is reused across a segment's lifetime and the ACK path reuses one staging buffer, which is what the `app-rows-serving-over-kcp` row above is measuring the consequence of — four proxy rows now reach a target over KCP that had no KCP carrier at all.
-- **Noise keeps a server reset map and counter per stage, and the script state is shared by every dial of a config.** That is the reference shape: it wraps the listening socket once and caches one script engine per `Config`, so every accepted session shares the server's burst key and header counters. A client dial forks the whole chain, so it gets a fresh reset map, `<c>` counter and header encoders; a server stage is one owner. Burst packets and their payload now pass the same inner encoders, so the header counters no longer restart between a burst and its payload. Script calls to one shared state are serialized; the reference pools several states, so independent sessions may run scripts in parallel. A server script that carries mutable globals sees every session's calls in order.
+- **A fresh 8 KiB buffer per received segment** is gone too: the payload buffer is reused across a segment's lifetime and the ACK path reuses one staging buffer, which is what the `app-rows-serving-over-kcp` row above is measuring the consequence of — four proxy rows reach a target over KCP that had no KCP carrier at all.
+- **Noise keeps a server reset map and counter per stage, and the script state is shared by every dial of a config.** That is the reference shape: it wraps the listening socket once and caches one script engine per `Config`, so every accepted session shares the server's burst key and header counters. A client dial forks the whole chain, so it gets a fresh reset map, `<c>` counter and header encoders; a server stage is one owner. Burst packets and their payload pass the same inner encoders, so the header counters do not restart between a burst and its payload. Script calls to one shared state are serialized; the reference pools several states, so independent sessions may run scripts in parallel. A server script that carries mutable globals sees every session's calls in order.
 
 - **Mux does not change the carrier below it.** A mux flow over KCP still pays one KCP segment and one socket send per segment when its frames arrive separately; the mux layer batches frames above that, not datagrams below it, so batching only coalesces segments already due in one flush. What is carried is real: VLESS, VMess, Trojan and Shadowsocks all open mux over KCP (`vless_mux_kcp`, `open_vmess_mux_kcp`, `trojan_mux_kcp`, `open_ss_mux_kcp`, `open_ss_mux_2022_kcp`), TCP and XUDP alike.
 
@@ -155,7 +155,7 @@ The stack this replaces is `upstream/xray-core/transport/internet/finalmask/mkcp
 
 ## Time
 
-**No dedicated KCP benchmark yet.** `ferrox-core/examples/kcp_bench.rs` exists and is not wired to a workflow that runs it on a named runner, so no method-level throughput figure is quoted. The end-to-end `vless-kcp-down-8` matrix cells below quote carrier throughput; they do not isolate the KCP core. A KCP number measured over a VPN is a measurement of the VPN.
+**No dedicated KCP benchmark yet.** `ferrox-core/examples/kcp_bench.rs` exists and is not wired to a workflow that runs it on a named runner, so no method-level throughput figure is quoted. The end-to-end `vless-kcp-down-8` cells in the [benchmark matrix](../benchmarks/matrix.md) quote carrier throughput; they do not isolate the KCP core. A KCP number measured over a VPN is a measurement of the VPN.
 
 <!-- scope:begin -->
 - paths: crates/ferrox-core/src/kcp/*

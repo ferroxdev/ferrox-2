@@ -49,7 +49,7 @@ The handshake is TLS 1.3: X25519 key exchange and any RSA/ECDSA certificates fal
 
 ## Are we faster than pinned projects?
 
-Yes in CI's own cells: `.github/workflows/slipstream.yml` compares the pinned reference, `slipstream-turbo` and `slipstream-rust` against Ferrox on the same runner, and on run `50931295056` every gate passed against all three. Against the C reference, ratios were 1.16x cold start, 1.18x warm 4 KiB, 20.84x warm 1 MiB, 1.65x CPU after preflight, 1.08x resident memory and 1.24x queries per KiB. Against `slipstream-turbo` they were 1.20x cold start, 1.30x warm 4 KiB, 1.36x warm 1 MiB, 1.43x CPU, 2.34x memory and 1.09x queries. Against `slipstream-rust` they were 1.05x cold start, 1.20x warm 4 KiB, 1.70x warm 1 MiB, 1.72x CPU, 1.58x memory and 1.23x queries. Parity passed every ordered pairing against the received bytes, including 1 MiB fetches from the Ferrox server to the C, turbo and rust clients.
+`.github/workflows/slipstream.yml` compares the pinned reference, `slipstream-turbo` and `slipstream-rust` against Ferrox on the same runner across cold start, warm 4 KiB and 1 MiB fetches, CPU after preflight, resident memory and queries per KiB, and gates parity on received bytes, including 1 MiB fetches from the Ferrox server to the C, turbo and rust clients. Current ratios are in that workflow's run report and the benchmark matrix at [`docs/benchmarks/matrix.md`](../benchmarks/matrix.md).
 
 ## What was removed
 
@@ -60,7 +60,7 @@ What was not removed: DNS query and response payloads are copied into wire buffe
 
 ## Time
 
-`slipstream.yml` exercises the tunnel against the pinned reference, `slipstream-turbo` and `slipstream-rust`; run `50931295056` (five trials over 4 KiB and 1 MiB fetches) measured a 0.67 ms warm 4 KiB fetch (the `nanoseconds-per-record` row, 674000 ns) against 0.79 ms for the reference, 0.88 ms for turbo and 0.81 ms for rust, and CPU after preflight was 138.41 ms for Ferrox against 228.36 ms, 198.39 ms and 237.98 ms. The measurement is the whole client/server fetch, not one DNS packet; no local duration is quoted.
+`slipstream.yml` exercises the tunnel against the pinned reference, `slipstream-turbo` and `slipstream-rust` over 4 KiB and 1 MiB fetches; the `nanoseconds-per-record` row records one warm 4 KiB fetch and the workflow's run report carries the current times and CPU-after-preflight figures. The measurement is the whole client/server fetch, not one DNS packet; no local duration is quoted.
 
 <!-- scope:begin -->
 - paths: crates/ferrox-app/src/slipstream/*.rs

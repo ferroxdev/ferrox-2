@@ -39,7 +39,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `foxy-relay` (engine, implemented): row 209: the account plane tries the origin first and walks an ordered list of HTTPS relays (relayers, relayerProvider/relayProvider, customRelayerUrl, relayerRoutes/relayedEndpoints, failoverCodes) when the direct answer is 406/451 or the dial fails; a hop is skipped on X-Relay-Error, a configured failover status or 502/503/504, and the direct reply is returned when every hop fails so the 406 solver and a body-carrying 451 survive.
+Ledger row `foxy-relay` (engine, partial): row 209: the account plane tries the origin first and walks an ordered list of HTTPS relays (relayers, relayerProvider/relayProvider, customRelayerUrl, relayerRoutes/relayedEndpoints, failoverCodes) when the direct answer is 406/451 or the dial fails; a hop is skipped on X-Relay-Error, a configured failover status or 502/503/504, and the direct reply is returned when every hop fails so the 406 solver and a body-carrying 451 survive. The catalogue and live check stay direct, the remote-config document is row 210, the reference's one-shot-body skip and 5 s direct timeout are not reproduced, and the worker's ALLOWED_HOSTS/base64 form are not enforced client-side.
 
 ## Security, stability and explainability improvements
 

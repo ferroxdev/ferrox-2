@@ -45,7 +45,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `engine-selector` (engine, implemented): selector default/first selection and urltest with per-leaf history, tolerance hysteresis, nested members, idle probing and startup cycle/member refusals; no cache file, Clash API setter or connection interruption.
+Ledger row `engine-selector` (engine, partial): selector default/first selection and urltest with per-leaf history, tolerance hysteresis, nested members, idle probing and startup cycle/member refusals; no cache file, Clash API setter or connection interruption.
 
 ## Security, stability and explainability improvements
 

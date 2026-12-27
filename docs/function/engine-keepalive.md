@@ -36,7 +36,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `engine-keepalive` (engine, implemented): row 205: the Foxy h2 lane sends a 17-byte idle PING after 15 s and retires the session when the answer misses 25 s, with the clock read only on a read timeout and a peer ACK (or any later frame) clearing the outstanding probe; unsolicited PINGs are still echoed.
+Ledger row `engine-keepalive` (engine, partial): row 205: the Foxy h2 lane sends a 17-byte idle PING after 15 s and retires the session when the answer misses 25 s, with the clock read only on a read timeout and a peer ACK (or any later frame) clearing the outstanding probe; unsolicited PINGs are still echoed. No config knob exists for the fixed 15 s/25 s, the Android half is CI-built only, and a TCP session cannot migrate.
 
 ## Security, stability and explainability improvements
 
@@ -54,7 +54,7 @@ Not yet priced against a pinned comparator in CI; the counts above are the gate,
 
 
 
-`Keepalive` keeps `last_rx`, an optional `ping_at`, a `saw_frame` bool and two durations: `KEEPALIVE_IDLE` (15 s, FoxyVPN's `keep_alive_period`) and `KEEPALIVE_TIMEOUT` (25 s, chosen above the probe period and below the 30 s `FoxyVPN` lets a lane idle). The clock is not read per frame: a successful `read_frame` only sets `saw_frame`, and `keepalive_tick` samples `Instant::now()` on a read timeout, folds the frames that arrived since the last sample into `last_rx`, and then decides. A PING already answered clears itself: the edge's ACK lands in `with_frame_locked` and clears `ping_at`, and any frame that arrived after the PING also proves the peer alive without waiting for the ACK. An unanswered PING past the timeout calls `fail(Terminal::Keepalive)`, which maps to `ConnectionAborted` so the relay treats it as a dead flow rather than an idle retry and `pool_find` no longer lends the session. A write or flush failure while sending the probe retires the session the same way.
+`Keepalive` keeps `last_rx`, an optional `ping_at`, a `saw_frame` bool and two durations: `KEEPALIVE_IDLE` (15 s, FoxyVPN's `keep_alive_period`) and `KEEPALIVE_TIMEOUT` (25 s, chosen above the probe period and below the 30 s `FoxyVPN` lets a lane idle). The clock is not read per frame: a successful `read_frame` only sets `saw_frame`, and `keepalive_tick` samples `Instant::now()` on a read timeout, folds the frames that arrived since the last sample into `last_rx`, and then decides. A PING already answered clears itself: the edge's ACK lands in `with_frame_locked` and clears `ping_at`, and any frame that arrived after the PING also proves the peer alive without waiting for the ACK. An unanswered PING past the timeout calls `fail(Terminal::Keepalive)`, which maps to `ConnectionAborted` so the relay treats it as a dead flow rather than an idle retry and `pool_find` does not lend the session. A write or flush failure while sending the probe retires the session the same way.
 
 The probe is one 17-byte PING frame (nine header bytes and eight zero payload bytes) written through the session's own `write_scratch`, so it allocates no buffer and the lane's scratch stays where it was. `h2_frame` and the `PING` constant are the same pair the peer-PING echo already uses.
 

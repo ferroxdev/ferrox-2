@@ -94,7 +94,7 @@ No public-key handshake and no certificates: authentication and confidentiality 
 
 ## Are we faster than pinned projects?
 
-CI-priced ratios on record: 1.64, 1.77, 1.70, 1.83 (see Time).
+CI-priced ratios are recorded in the [benchmark matrix](../benchmarks/matrix.md).
 
 ## What each reference gave
 
