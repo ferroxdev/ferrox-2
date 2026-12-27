@@ -46,11 +46,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f2b8006a0c83f52b62ba44a97b58bf76fe2f70a329e588f67f89691d93d498f"
 dependencies = [
  "aead 0.6.1",
- "aes 0.9.4",
+ "aes",
  "cipher 0.5.2",
- "ctr 0.10.1",
+ "ctr",
  "ctutils",
- "ghash 0.6.0",
+ "ghash",
 ]
 
 [[package]]
@@ -321,7 +321,7 @@ checksum = "0be9b34d99d395af800e996c5784f810f8400ccd64202f91859dc677825b5378"
 dependencies = [
  "aead 0.6.1",
  "cipher 0.5.2",
- "ctr 0.10.1",
+ "ctr",
  "ctutils",
 ]
 
@@ -742,7 +742,7 @@ version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b2c7b707106416bb46237cf25b702975015079fc5fa8791232b639bc4619c2de"
 dependencies = [
- "aes 0.9.4",
+ "aes",
  "arrayvec",
  "aws-lc-rs",
  "ccm",
@@ -875,8 +875,8 @@ dependencies = [
 name = "ferrox-app"
 version = "0.0.1"
 dependencies = [
- "aes 0.9.4",
- "aes-gcm 0.11.1",
+ "aes",
+ "aes-gcm",
  "aho-corasick",
  "base64",
  "blake3",
@@ -887,7 +887,7 @@ dependencies = [
  "chacha20poly1305",
  "crc32fast",
  "crypto_secretbox",
- "ctr 0.10.1",
+ "ctr",
  "curve25519-dalek",
  "ferrox-core",
  "flate2",
@@ -931,7 +931,7 @@ dependencies = [
 name = "ferrox-bench"
 version = "0.0.1"
 dependencies = [
- "aes-gcm 0.11.1",
+ "aes-gcm",
  "chacha20",
  "ferrox-core",
  "libc",
@@ -958,15 +958,15 @@ dependencies = [
 name = "ferrox-core"
 version = "0.0.1"
 dependencies = [
- "aes 0.9.4",
- "aes-gcm 0.11.1",
+ "aes",
+ "aes-gcm",
  "base64",
  "blake2",
  "blake3",
  "boring",
  "chacha20",
  "chacha20poly1305",
- "ctr 0.10.1",
+ "ctr",
  "des",
  "getrandom 0.4.3",
  "hkdf",
@@ -1194,7 +1194,7 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2eecf2d5dc9b66b732b97707a0210906b1d30523eb773193ab777c0c84b3e8d5"
 dependencies = [
- "polyval 0.7.3",
+ "polyval",
 ]
 
 [[package]]
@@ -2572,7 +2572,7 @@ version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9cdc2f454d9ede9afabf52b058a4b871c856df58efb1ffa8ea1e67e32c40c42f"
 dependencies = [
- "aes-gcm 0.11.1",
+ "aes-gcm",
  "blake2",
  "blake3",
  "chacha20poly1305",
