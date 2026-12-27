@@ -2760,7 +2760,7 @@ fn deliver_datagram(shared: &Arc<ConnShared>, data: &[u8]) {
 }
 
 fn udp_reply_frame(destination: &SocksAddr, payload: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(payload.len() + 3 + 1 + 1 + 255 + 2);
+    let mut out = Vec::with_capacity(payload.len() + 3 + destination.encoded_len());
     out.extend_from_slice(&[0, 0, 0]);
     destination.encode(&mut out).ok()?;
     out.extend_from_slice(payload);

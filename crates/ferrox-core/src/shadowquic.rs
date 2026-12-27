@@ -72,6 +72,15 @@ impl Address {
             Self::Domain(name) => String::from_utf8(name.clone()).ok(),
         }
     }
+
+    #[must_use]
+    pub fn encoded_len(&self) -> usize {
+        match self {
+            Self::V4(_) => 1 + 4,
+            Self::V6(_) => 1 + 16,
+            Self::Domain(name) => 1 + 1 + name.len(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -81,6 +90,11 @@ pub struct SocksAddr {
 }
 
 impl SocksAddr {
+    #[must_use]
+    pub fn encoded_len(&self) -> usize {
+        self.address.encoded_len() + 2
+    }
+
     pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), FrameError> {
         match &self.address {
             Address::V4(octets) => {
