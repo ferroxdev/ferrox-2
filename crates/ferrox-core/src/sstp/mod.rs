@@ -827,7 +827,9 @@ pub fn search_domain_expiry_refreshes_configuration(now: Instant) -> bool {
         echo_pending: false,
     };
     call.update_configuration();
-    call.configuration().search_domains.as_slice() == ["corp.example"]
-        && call.tick(now + Duration::from_secs(11)).is_ok()
+    if call.configuration().search_domains.as_slice() != ["corp.example"] {
+        return false;
+    }
+    call.tick(now + Duration::from_secs(11)).is_ok()
         && call.configuration().search_domains.is_empty()
 }
