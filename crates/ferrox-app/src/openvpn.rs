@@ -43,7 +43,7 @@ const OPENVPN_RECV_BUFFER: usize = 2048 * 1024;
 const UDP_BUFFER: usize = 65_535;
 const UDP_CREDIT: usize = 344 * 1024;
 const UDP_CREDIT_REFERENCE_INITIAL: usize = 128 * 1024;
-const UDP_CREDIT_REFERENCE_MAX: usize = 512 * 1024;
+const UDP_CREDIT_REFERENCE_MAX: usize = UDP_CREDIT;
 const UDP_CREDIT_REFERENCE_SAMPLE: usize = 512 * 1024;
 const UDP_CREDIT_MAX: usize = 1024 * 1024;
 const UDP_ACK_BATCH_RATE: u128 = 12_000;
@@ -1182,9 +1182,13 @@ impl ControlStream {
                     let Some(raw) = self.wire.receive(wait, self.wake.as_deref())? else {
                         break;
                     };
+                    let small = raw.len() <= UDP_ACK_BATCH_RAW_MAX;
                     self.process_packet_with(raw, acknowledge)?;
                     while let Some(raw) = self.wire.try_receive() {
                         self.process_packet_with(raw, acknowledge)?;
+                    }
+                    if small {
+                        break;
                     }
                 }
             }
@@ -1689,11 +1693,7 @@ fn run_client(
                 OPENVPN_RECV_BUFFER,
                 !tcp,
                 true,
-                if acked.ferrox_credit.load(Ordering::Relaxed) {
-                    None
-                } else {
-                    Some(Duration::from_micros(100))
-                },
+                None,
                 Some(acked),
             );
         })
