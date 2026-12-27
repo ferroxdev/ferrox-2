@@ -9053,19 +9053,17 @@ mod readiness_tests {
     fn shared_tunnel_send_wakes_the_writer() {
         let (socket, _peer) = UnixStream::pair().expect("pair");
         let (sender, receiver) = mpsc::sync_channel::<Buf>(1);
-        let wake = Wake::new().expect("wake");
+        let wake = crate::masque_h2::Wake::new().expect("wake");
         let tunnel = ToTunnel::shared_woken(sender, Arc::clone(&wake));
         let ready = wake
             .wait_socket(crate::proxy::wait_key(&socket), Duration::ZERO)
             .expect("wait");
-        assert_eq!(ready, Readiness::Timeout);
-        tunnel
-            .try_send_buf(Buf::Vec(vec![1]))
-            .expect("offered");
+        assert_eq!(ready, crate::masque_h2::Readiness::Timeout);
+        tunnel.try_send_buf(Buf::Vec(vec![1])).expect("offered");
         let ready = wake
             .wait_socket(crate::proxy::wait_key(&socket), Duration::ZERO)
             .expect("wait");
-        assert_eq!(ready, Readiness::Wake);
+        assert_eq!(ready, crate::masque_h2::Readiness::Wake);
         assert!(receiver.try_recv().is_ok());
     }
 }
