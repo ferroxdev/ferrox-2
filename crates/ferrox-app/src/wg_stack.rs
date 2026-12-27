@@ -98,18 +98,6 @@ const TICK: Duration = Duration::from_millis(1);
 /// core instead of yielding it.
 #[cfg(not(unix))]
 const TUN_TICK: Duration = Duration::from_millis(1);
-
-/// Raise the Windows timer resolution for a live tunnel.
-#[cfg(windows)]
-pub(crate) fn boost_timer() {
-    static RESOLVED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    RESOLVED.get_or_init(|| unsafe {
-        let _ = windows_sys::Win32::Media::timeBeginPeriod(1);
-    });
-}
-
-#[cfg(not(windows))]
-pub(crate) fn boost_timer() {}
 /// Datagram lanes are idle most of their life; a ten millisecond wake is a
 /// poll of their own, not a bound on a request.
 const LANE_TICK: Duration = Duration::from_millis(10);
@@ -1828,7 +1816,6 @@ pub(crate) fn client(
     windows: Option<ClientWindows>,
     updates: Option<Receiver<DeviceConfig>>,
 ) {
-    boost_timer();
     let mut stack = ClientStack::new(&config, to_tunnel, headroom, fragment);
     stack.routes = routes;
     stack.device.recycle = recycle;
@@ -1962,7 +1949,6 @@ pub(crate) fn server_with_tap(
     server_send_buffer: Option<usize>,
     wake: Option<Arc<crate::masque_h2::Wake>>,
 ) {
-    boost_timer();
     let mut stack = ServerStack::with_mtu(&config, to_tunnel, out, headroom, INNER_MTU, fragment)
         .with_loopback_rewrites(loopback_rewrites)
         .with_udp_idle(udp_idle)
