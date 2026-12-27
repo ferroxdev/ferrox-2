@@ -1207,7 +1207,7 @@ impl Connection {
             return;
         };
         pos += 1 + usize::from(scid_len);
-        let mut supported = Vec::new();
+        let mut supported = false;
         while pos + 4 <= packet.len() {
             let version = u32::from_be_bytes([
                 packet[pos],
@@ -1215,10 +1215,13 @@ impl Connection {
                 packet[pos + 2],
                 packet[pos + 3],
             ]);
-            supported.push(version);
+            if version == self.version {
+                supported = true;
+                break;
+            }
             pos += 4;
         }
-        if !supported.contains(&self.version) {
+        if !supported {
             self.fail(now, ConnectionError::VersionMismatch, false);
         }
     }
