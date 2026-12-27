@@ -2853,7 +2853,7 @@ fn discard_udp_pending(shared: &ConnShared, id: u16) {
 struct AssocSender {
     shared: Arc<ConnShared>,
     control: Arc<ShadowStream>,
-    ids: Mutex<HashMap<Vec<u8>, u16>>,
+    ids: Mutex<HashMap<SocksAddr, u16>>,
     uni: Mutex<HashMap<u16, Arc<ShadowStream>>>,
     send_lock: Mutex<()>,
     over_stream: bool,
@@ -2876,26 +2876,20 @@ impl AssocSender {
     }
 
     fn id_for(&self, addr: &SocksAddr) -> Option<(u16, bool)> {
-        let mut key = Vec::new();
-        addr.encode(&mut key).ok()?;
         let mut ids = lock(&self.ids);
-        if let Some(id) = ids.get(&key) {
+        if let Some(id) = ids.get(addr) {
             return Some((*id, false));
         }
         if ids.len() >= MAX_UDP_TARGETS {
             return None;
         }
         let id = lock(&self.shared.out_ids).allocate()?;
-        ids.insert(key, id);
+        ids.insert(addr.clone(), id);
         Some((id, true))
     }
 
     fn unmap(&self, addr: &SocksAddr) {
-        let mut key = Vec::new();
-        if addr.encode(&mut key).is_err() {
-            return;
-        }
-        let id = lock(&self.ids).remove(&key);
+        let id = lock(&self.ids).remove(addr);
         if let Some(id) = id {
             lock(&self.shared.out_ids).release(id);
         }

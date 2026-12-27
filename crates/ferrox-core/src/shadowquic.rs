@@ -44,7 +44,7 @@ pub enum FrameError {
     DomainTooLong,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Address {
     V4([u8; 4]),
     V6([u8; 16]),
@@ -74,7 +74,7 @@ impl Address {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SocksAddr {
     pub address: Address,
     pub port: u16,
