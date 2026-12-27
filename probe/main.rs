@@ -222,7 +222,7 @@ fn round(listener: &TcpListener, address: SocketAddr, base: &str) -> io::Result<
         other => panic!("unknown mode {other}"),
     };
     let _ = client.set_nodelay(true);
-    let mut clone = client.try_clone()?;
+    let clone = client.try_clone()?;
     if base == "std_clone_err" {
         settle = settle_code(clone.take_error());
     } else if base == "std_clone_peer" {
@@ -232,7 +232,6 @@ fn round(listener: &TcpListener, address: SocketAddr, base: &str) -> io::Result<
         let first = code(clone.shutdown(how));
         let (mut peer, _) = listener.accept()?;
         peer.set_read_timeout(Some(Duration::from_millis(250)))?;
-        let _ = &mut clone;
         let peer_code = if first == 0 {
             let mut one = [0u8; 1];
             match peer.read(&mut one) {
