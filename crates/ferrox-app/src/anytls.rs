@@ -1798,9 +1798,19 @@ impl Drop for AnyTlsStream {
     }
 }
 
+/// Streams one live session may carry before a new connection is opened.
+const CLIENT_SESSION_STREAMS: usize = 64;
+
 struct Pooled {
     session: Arc<Session>,
+    active: usize,
     idle: Instant,
+}
+
+#[derive(Default)]
+struct Pool {
+    sessions: Vec<Pooled>,
+    connecting: bool,
 }
 
 pub(crate) struct AnyTlsOut {
@@ -1810,7 +1820,8 @@ pub(crate) struct AnyTlsOut {
     client: String,
     tls: Arc<TlsConfig>,
     padding: Mutex<Padding>,
-    pool: Mutex<Vec<Pooled>>,
+    pool: Mutex<Pool>,
+    pool_wake: Condvar,
     sweeper: AtomicBool,
 }
 
@@ -1854,36 +1865,53 @@ impl AnyTlsOut {
             if let Some(stream) = session.open_stream(target) {
                 return Some(stream);
             }
-            session.shared.shutdown("session could not open the stream");
+            let dead = !session.alive();
+            self.release(session);
+            if !dead {
+                return None;
+            }
         }
         None
     }
 
     fn session(self: &Arc<Self>) -> Option<Arc<Session>> {
-        let now = Instant::now();
-        let mut expired = Vec::new();
-        let mut found = None;
-        let mut keep = Vec::new();
-        {
-            let mut pool = self.pool.lock().ok()?;
-            while let Some(pooled) = pool.pop() {
-                if now.duration_since(pooled.idle) >= IDLE_SESSION_TIMEOUT {
-                    expired.push(pooled.session);
-                } else if pooled.session.alive() {
-                    if found.is_none() {
-                        found = Some(pooled.session);
-                    } else {
-                        keep.push(pooled);
-                    }
-                }
+        let mut pool = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            pool.sessions.retain(|entry| entry.session.alive());
+            let now = Instant::now();
+            if let Some(entry) = pool.sessions.iter_mut().find(|entry| {
+                entry.active < CLIENT_SESSION_STREAMS
+                    && (entry.active > 0 || now.duration_since(entry.idle) < IDLE_SESSION_TIMEOUT)
+            }) {
+                entry.active += 1;
+                return Some(Arc::clone(&entry.session));
             }
-            keep.reverse();
-            *pool = keep;
+            if pool.connecting {
+                pool = self
+                    .pool_wake
+                    .wait(pool)
+                    .unwrap_or_else(PoisonError::into_inner);
+                continue;
+            }
+            pool.connecting = true;
+            drop(pool);
+            let connected = self.connect();
+            let mut pool = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
+            pool.connecting = false;
+            if let Some(session) = connected {
+                pool.sessions.push(Pooled {
+                    session: Arc::clone(&session),
+                    active: 1,
+                    idle: Instant::now(),
+                });
+                drop(pool);
+                self.pool_wake.notify_all();
+                return Some(session);
+            }
+            drop(pool);
+            self.pool_wake.notify_all();
+            return None;
         }
-        for session in expired {
-            session.shared.shutdown("idle session expired");
-        }
-        found.or_else(|| self.connect())
     }
 
     fn padding(&self) -> Padding {
@@ -1929,14 +1957,21 @@ impl AnyTlsOut {
     }
 
     fn release(&self, session: Arc<Session>) {
-        if session.alive()
-            && let Ok(mut pool) = self.pool.lock()
-            && pool.len() < 8
+        let Ok(mut pool) = self.pool.lock() else {
+            return;
+        };
+        let alive = session.alive();
+        if let Some(index) = pool
+            .sessions
+            .iter()
+            .position(|entry| Arc::ptr_eq(&entry.session, &session))
         {
-            pool.push(Pooled {
-                session,
-                idle: Instant::now(),
-            });
+            let entry = &mut pool.sessions[index];
+            entry.active = entry.active.saturating_sub(1);
+            entry.idle = Instant::now();
+            if !alive && entry.active == 0 {
+                pool.sessions.swap_remove(index);
+            }
         }
     }
 
@@ -1962,16 +1997,17 @@ impl AnyTlsOut {
             let Ok(mut pool) = self.pool.lock() else {
                 return;
             };
-            let mut keep = Vec::with_capacity(pool.len());
             let mut expired = Vec::new();
-            for pooled in pool.drain(..) {
-                if now.duration_since(pooled.idle) >= IDLE_SESSION_TIMEOUT {
-                    expired.push(pooled.session);
-                } else {
-                    keep.push(pooled);
+            pool.sessions.retain(|entry| {
+                if !entry.session.alive() {
+                    return false;
                 }
-            }
-            *pool = keep;
+                if entry.active == 0 && now.duration_since(entry.idle) >= IDLE_SESSION_TIMEOUT {
+                    expired.push(Arc::clone(&entry.session));
+                    return false;
+                }
+                true
+            });
             expired
         };
         for session in expired {
@@ -2031,7 +2067,8 @@ pub(crate) fn outbound(root: &Json) -> Result<Option<AnyTlsOut>, String> {
         client,
         tls,
         padding: Mutex::new(padding),
-        pool: Mutex::new(Vec::new()),
+        pool: Mutex::new(Pool::default()),
+        pool_wake: Condvar::new(),
         sweeper: AtomicBool::new(false),
     }))
 }
@@ -3929,6 +3966,75 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_streams_reuse_one_live_session_and_release_it_once() {
+        let out = Arc::new(AnyTlsOut {
+            address: "127.0.0.1".to_owned(),
+            port: 443,
+            password: [0u8; PASSWORD_LEN],
+            client: String::new(),
+            tls: Arc::new(TlsConfig::default()),
+            padding: Mutex::new(Padding::new(b"stop=0\n").expect("parses")),
+            pool: Mutex::new(Pool::default()),
+            pool_wake: Condvar::new(),
+            sweeper: AtomicBool::new(false),
+        });
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let shared = Arc::new(Shared::new(
+            Box::new(Sink(Arc::clone(&written))),
+            out.padding(),
+            false,
+        ));
+        let session = Arc::new(Session {
+            shared,
+            owner: Some(Arc::downgrade(&out)),
+        });
+        out.pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .sessions
+            .push(Pooled {
+                session: Arc::clone(&session),
+                active: 0,
+                idle: Instant::now(),
+            });
+        let destination = Destination::Name("example.com".to_owned(), 443);
+        let first = out.open(&destination).expect("first stream opens");
+        let second = out.open(&destination).expect("second stream opens");
+        assert!(Arc::ptr_eq(&first.session, &second.session));
+        assert!(Arc::ptr_eq(&first.session, &session));
+        assert_eq!(
+            out.pool
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .sessions[0]
+                .active,
+            2
+        );
+        first.close();
+        let held = out.pool.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(
+            held.sessions.len(),
+            1,
+            "closing one stream keeps the session"
+        );
+        assert_eq!(held.sessions[0].active, 1);
+        drop(held);
+        second.close();
+        let held = out.pool.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(
+            held.sessions.len(),
+            1,
+            "an idle live session stays reusable"
+        );
+        assert_eq!(held.sessions[0].active, 0);
+        drop(held);
+        let third = out.open(&destination).expect("third stream reuses it");
+        assert!(Arc::ptr_eq(&third.session, &session));
+        third.close();
+        assert!(written.lock().unwrap_or_else(PoisonError::into_inner).len() >= 12);
+    }
+
+    #[test]
     fn a_closed_session_keeps_the_servers_padding_update() {
         let original = Padding::new(b"stop=0\n").expect("parses");
         let updated = Padding::new(b"stop=1\n1=2-2\n").expect("parses");
@@ -3939,7 +4045,8 @@ mod tests {
             client: String::new(),
             tls: Arc::new(TlsConfig::default()),
             padding: Mutex::new(original),
-            pool: Mutex::new(Vec::new()),
+            pool: Mutex::new(Pool::default()),
+            pool_wake: Condvar::new(),
             sweeper: AtomicBool::new(false),
         });
         let shared = Arc::new(Shared::new(
