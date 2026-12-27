@@ -79,6 +79,7 @@ if [[ $fast == 0 ]]; then
   python3 scripts/validate-benchmark-matrix.py --selftest
   python3 scripts/check-comparator-rows.py --selftest
   python3 scripts/check-matrix-legs.py --selftest
+  python3 scripts/foxy-proof.py --selftest
   ./scripts/check-fixture-safety.sh --selftest
   ./scripts/run-benchmark-matrix.sh --selftest
   ./scripts/release-plan.sh --selftest

@@ -127,6 +127,7 @@ jobs:
           python3 scripts/check-matrix-legs.py --selftest
           python3 scripts/workflow-result.py --selftest
           python3 scripts/validate-benchmark-matrix.py --selftest
+          python3 scripts/foxy-proof.py --selftest
           python3 scripts/rewrite-depinfo.py --selftest
           ./scripts/run-benchmark-matrix.sh --selftest
           ./scripts/release-plan.sh --selftest

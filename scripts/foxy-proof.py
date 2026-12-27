@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """List or compare the Foxy proof harness rows against the base build."""
 
+import contextlib
+import io
 import json
+import os
 import statistics
 import sys
+import tempfile
 
 SCENARIOS = (
     "escape_json_control",
@@ -86,21 +90,7 @@ SCENARIOS = (
 PROVEN = set()
 
 
-SPEED_ONLY = {
-    "escape_json_control",
-    "escape_json_sparse",
-    "escape_json_into_ascii",
-    "escape_json_into_control",
-    "escape_json_control_long",
-    "escape_json_into_control_long",
-    "escape_json_sparse_long",
-    "escape_json_sparse_short",
-    "qpack_fields_many",
-    "address_assign_many",
-    "route_advert_many",
-    "authority_port_443",
-    "quic_varint_single",
-}
+SPEED_ONLY = set()
 
 
 def load(path):
@@ -199,13 +189,80 @@ def compare(base_path, head_path):
     return 0
 
 
+def row(scenario, **overrides):
+    values = {
+        "scenario": scenario,
+        "checksum": 1,
+        "allocs": 4,
+        "alloc_bytes": 64,
+        "time_ns": 1_000_000,
+        "cpu_ticks": 10,
+        "ops_per_sec": 1000.0,
+        "rss_kib": 2048,
+        "hwm_kib": 4096,
+    }
+    values.update(overrides)
+    return values
+
+
+def selftest():
+    base = [row(scenario) for scenario in SCENARIOS]
+    with tempfile.TemporaryDirectory() as tmp:
+        def run(head_rows):
+            base_path = os.path.join(tmp, "base.jsonl")
+            head_path = os.path.join(tmp, "head.jsonl")
+            for path, rows in ((base_path, base), (head_path, head_rows)):
+                with open(path, "w", encoding="utf-8") as handle:
+                    for item in rows:
+                        handle.write(json.dumps(item) + "\n")
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = compare(base_path, head_path)
+            return code, err.getvalue()
+
+        checks = []
+
+        def check(label, head_rows, want_code, want_error=None):
+            code, err = run(head_rows)
+            ok = code == want_code and (want_error is None or want_error in err)
+            checks.append((label, ok, err))
+
+        check("identical rows pass", [dict(item) for item in base], 0)
+
+        changed = [dict(item) for item in base]
+        changed[-1]["checksum"] += 1
+        check("checksum mismatch fails", changed, 1, "checksum differs")
+
+        changed = [dict(item) for item in base]
+        changed[-1]["allocs"] = base[-1]["allocs"] + 1
+        check("allocation increase fails", changed, 1, "allocs increased")
+
+        changed = [dict(item) for item in base]
+        changed[-1]["alloc_bytes"] = base[-1]["alloc_bytes"] + 1
+        check("allocation byte increase fails", changed, 1, "alloc bytes increased")
+
+        changed = [dict(item) for item in base]
+        changed[-1]["time_ns"] = base[-1]["time_ns"] * 2
+        check("slower row is not a speed gate", changed, 0)
+
+    failed = 0
+    for label, ok, err in checks:
+        failed += not ok
+        print(f"selftest: {'ok  ' if ok else 'FAIL'} {label}")
+        if not ok and err:
+            print(err, file=sys.stderr)
+    return 1 if failed else 0
+
+
 def main():
+    if len(sys.argv) == 2 and sys.argv[1] == "--selftest":
+        return selftest()
     if len(sys.argv) == 2 and sys.argv[1] == "list":
         print("\n".join(SCENARIOS))
         return 0
     if len(sys.argv) == 4 and sys.argv[1] == "compare":
         return compare(sys.argv[2], sys.argv[3])
-    print("usage: foxy-proof.py list | compare <base.jsonl> <head.jsonl>", file=sys.stderr)
+    print("usage: foxy-proof.py --selftest | list | compare <base.jsonl> <head.jsonl>", file=sys.stderr)
     return 2
 
 
