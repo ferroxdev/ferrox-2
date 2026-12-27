@@ -1354,6 +1354,9 @@ fn prepare_document(
             let routing = object
                 .entry("routing".to_owned())
                 .or_insert_with(|| json!({"rules": []}));
+            if !routing.is_object() {
+                *routing = json!({"rules": []});
+            }
             if let Some(fields) = routing.as_object_mut() {
                 let rules = fields
                     .entry("rules".to_owned())
@@ -4098,6 +4101,36 @@ mod tests {
         assert_eq!(rule["port"], 53);
         assert_eq!(rule["outboundTag"], DNS_OUT_TAG);
         assert_eq!(rule["inboundTag"], json!(["tun"]));
+    }
+
+    #[test]
+    fn a_raw_tun_document_with_non_object_routing_gets_the_tun_dns_route() {
+        for raw in [
+            r#"{"inbounds":[{"tag":"tun","protocol":"tun","settings":{}}],"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[]}}],"routing":null}"#,
+            r#"{"inbounds":[{"tag":"tun","protocol":"tun","settings":{}}],"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[]}}],"routing":[]}"#,
+        ] {
+            let mut settings = settings();
+            settings.tun = true;
+            let profile = Profile {
+                raw: Some(raw.to_owned()),
+                protocol: Protocol::Vless,
+                ..Profile::default()
+            };
+            let config = build(&profile, &settings, 9999).expect("config");
+            let value: Value = serde_json::from_str(&config.json).expect("json");
+            let rule = &value["routing"]["rules"][0];
+            assert_eq!(rule["port"], 53, "{raw}");
+            assert_eq!(rule["outboundTag"], DNS_OUT_TAG, "{raw}");
+            assert_eq!(rule["inboundTag"], json!(["tun"]), "{raw}");
+            assert!(
+                value["outbounds"]
+                    .as_array()
+                    .expect("outbounds")
+                    .iter()
+                    .any(|outbound| outbound["tag"] == DNS_OUT_TAG),
+                "{raw}"
+            );
+        }
     }
 
     #[test]
