@@ -1303,7 +1303,7 @@ impl AnyTlsStream {
         self.finish_write();
         self.session.shared.remove_stream(self.id);
         if let Some(owner) = self.session.owner.as_ref().and_then(Weak::upgrade) {
-            owner.release(Arc::clone(&self.session));
+            owner.release(&self.session);
         }
     }
 
@@ -1867,7 +1867,7 @@ impl AnyTlsOut {
                 return Some(stream);
             }
             let dead = !session.alive();
-            self.release(session);
+            self.release(&session);
             if !dead {
                 return None;
             }
@@ -1957,7 +1957,7 @@ impl AnyTlsOut {
         Some(session)
     }
 
-    fn release(&self, session: Arc<Session>) {
+    fn release(&self, session: &Arc<Session>) {
         let Ok(mut pool) = self.pool.lock() else {
             return;
         };
