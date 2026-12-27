@@ -818,6 +818,7 @@ private fun splitShare(link: String): Share {
         "socks", "socks5", "socks5h" -> 1080
         "ss", "ss2022", "shadowsocks", "snell" -> 8388
         "wireguard", "wg" -> 51820
+        "ssh" -> 22
         else -> 443
     }
     val rest = link.substring(schemeEnd + 3)

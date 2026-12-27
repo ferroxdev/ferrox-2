@@ -927,6 +927,23 @@ class ConfigTest {
     }
 
     @Test
+    fun anSshLinkWithoutAPortUsesTheSshDefault() {
+        val profile = Profile(
+            name = "ssh",
+            protocol = Protocol.SSH,
+            link = "ssh://root:pw@example.com?host_key=ssh-ed25519%20AAAA#ssh",
+        )
+        val outbound = parser.parseToJsonElement(build(profile, Settings(), 1080, null).json)
+            .jsonObject["outbounds"]!!.jsonArray[0].jsonObject
+        assertEquals("ssh", outbound["protocol"]!!.jsonPrimitive.content)
+        val server = outbound["settings"]!!.jsonObject["servers"]!!.jsonArray[0].jsonObject
+        assertEquals("example.com", server["address"]!!.jsonPrimitive.content)
+        assertEquals("22", server["port"]!!.jsonPrimitive.content)
+        assertEquals("root", server["user"]!!.jsonPrimitive.content)
+        assertEquals("ssh-ed25519 AAAA", server["host_key"]!!.jsonPrimitive.content)
+    }
+
+    @Test
     fun aSingBoxSnellOutboundKeepsItsObfuscation() {
         val profile = Profile(
             name = "snell",
