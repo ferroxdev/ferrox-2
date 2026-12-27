@@ -97546,7 +97546,7 @@ mod tests {
             host: std::sync::Arc::from("127.0.0.1"),
             port: 443,
             country: "US".into(),
-            city: String::new(),
+            city: "".into(),
         };
         let catalogue = FoxyCatalogue {
             country: "US".to_owned(),
