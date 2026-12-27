@@ -2951,11 +2951,13 @@ mod tests {
         let data = Bytes::from(vec![0x3c; CHUNKS * CHUNK]);
         let mut best = [f64::MAX; 2];
         for round in 0..7 {
-            let mut times = [0.0; 2];
-            for (slot, shared) in [false, true].into_iter().enumerate() {
-                if slot == 0 && round % 2 == 0 {
-                    continue;
-                }
+            let order = if round % 2 == 0 {
+                [false, true]
+            } else {
+                [true, false]
+            };
+            for shared in order {
+                let slot = usize::from(shared);
                 let start = Instant::now();
                 for _ in 0..ITERS {
                     let mut total = 0usize;
@@ -2983,20 +2985,22 @@ mod tests {
                             black_box(chunk.as_ptr());
                         }
                     } else {
-                        let mut copied = Vec::with_capacity(data.len());
+                        let mut rx: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
                         for index in 0..CHUNKS {
                             let start = index * CHUNK;
-                            copied.extend_from_slice(&data[start..start + CHUNK]);
+                            rx.insert(start as u64, data[start..start + CHUNK].to_vec());
                         }
-                        total += copied.len();
-                        black_box(copied.as_ptr());
+                        let mut buffered: VecDeque<u8> = VecDeque::new();
+                        for chunk in rx.values() {
+                            buffered.extend(chunk.iter().copied());
+                        }
+                        total += buffered.len();
+                        black_box(buffered.make_contiguous().as_ptr());
+                        black_box(buffered.len());
                     }
                     black_box(total);
                 }
-                times[slot] = start.elapsed().as_nanos() as f64 / ITERS as f64;
-            }
-            for slot in 0..2 {
-                best[slot] = best[slot].min(times[slot]);
+                best[slot] = best[slot].min(start.elapsed().as_nanos() as f64 / ITERS as f64);
             }
         }
         println!(

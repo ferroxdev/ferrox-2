@@ -90,7 +90,7 @@ jobs:
                   rows.append((name, old, new, old / max(new, 1e-9)))
           out = ["", "\n## ShadowQUIC transport benchmark\n", "| path | before ns | after ns | speedup |", "|---|---:|---:|---:|"]
           for name, old, new, speedup in rows:
-              out.append(f"| {name} | {old:.1} | {new:.1} | {speedup:.2}x |")
+              out.append(f"| {name} | {old:.1f} | {new:.1f} | {speedup:.2f}x |")
           with open("target/bench-report.md", "a") as f:
               f.write("\n".join(out) + "\n")
           PY
