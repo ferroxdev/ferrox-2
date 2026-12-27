@@ -525,6 +525,10 @@ fn run_client(
                 if let Err(error) = call.send_ips(outbound.iter().map(Vec::as_slice)) {
                     return Err(format!("cannot send a tunnel packet: {error}"));
                 }
+                if full_batch {
+                    #[cfg(unix)]
+                    std::thread::sleep(Duration::from_micros(400));
+                }
                 outbound.clear();
                 if let Some(wake) = &stack_wake {
                     wake.post();
