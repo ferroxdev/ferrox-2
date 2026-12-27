@@ -2536,7 +2536,7 @@ fn run_server_wire(
                 false,
                 None,
                 !tcp,
-                !tcp,
+                false,
                 false,
                 None,
                 stack_turn_wake,
