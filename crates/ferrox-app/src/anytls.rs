@@ -291,7 +291,7 @@ impl Payload {
         }
     }
 
-    fn extend_with(&mut self, more: Payload) {
+    fn extend_with(&mut self, more: &Payload) {
         if more.is_empty() {
             return;
         }
@@ -358,6 +358,7 @@ impl StreamState {
         }
     }
 
+    #[cfg(test)]
     fn push(&self, data: Vec<u8>, recycled: bool, alive: &AtomicBool) {
         self.push_payload(Payload::owned(data, recycled), alive);
     }
@@ -392,7 +393,7 @@ impl StreamState {
         if state.queue.len() < QUEUE_CHUNKS {
             state.queue.push_back(data);
         } else if let Some(tail) = state.queue.back_mut() {
-            tail.extend_with(data);
+            tail.extend_with(&data);
         }
         drop(inner);
         self.wake.notify_all();
