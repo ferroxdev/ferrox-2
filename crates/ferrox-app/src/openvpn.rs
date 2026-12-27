@@ -48,8 +48,8 @@ const UDP_CREDIT_REFERENCE_SAMPLE: usize = 512 * 1024;
 const UDP_CREDIT_MAX: usize = 1024 * 1024;
 const UDP_ACK_BATCH_RATE: u128 = 12_000;
 const UDP_ACK_BATCH_SAMPLE: Duration = Duration::from_millis(50);
-const UDP_ACK_BATCH_WINDOW: Duration = Duration::from_micros(100);
-const UDP_ACK_BATCH_IDLE: Duration = Duration::from_micros(20);
+const UDP_ACK_BATCH_WINDOW: Duration = Duration::from_micros(20);
+const UDP_ACK_BATCH_IDLE: Duration = Duration::from_micros(10);
 const UDP_ACK_BATCH_RAW_MAX: usize = 256;
 const UDP_DATA_BATCH_WINDOW: Duration = Duration::from_micros(500);
 const CONTROL_PAYLOAD: usize = 1024;
@@ -1164,6 +1164,9 @@ impl ControlStream {
                     .is_some_and(|at| at.elapsed() < UDP_ACK_BATCH_SAMPLE)
                 && acknowledge
                 && matches!(&self.wire, Wire::Udp { .. })
+                && self
+                    .last_payload_out
+                    .is_none_or(|at| at.elapsed() >= UDP_ACK_BATCH_SAMPLE)
                 && !self
                     .acked
                     .as_ref()
