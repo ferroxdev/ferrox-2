@@ -11,20 +11,80 @@ jobs:
   probe:
     runs-on: windows-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        include:
+          - mode: std
+            n: 1200
+            threads: 1
+          - mode: std_both
+            n: 1200
+            threads: 1
+          - mode: sock_timeout
+            n: 1200
+            threads: 1
+          - mode: sock_timeout_err
+            n: 1200
+            threads: 1
+          - mode: sock_timeout_peer
+            n: 1200
+            threads: 1
+          - mode: std_err
+            n: 1200
+            threads: 1
+          - mode: std_peer
+            n: 1200
+            threads: 1
+          - mode: std_late_err
+            n: 1200
+            threads: 1
+          - mode: std_late_peer
+            n: 1200
+            threads: 1
+          - mode: std_clone_err
+            n: 1200
+            threads: 1
+          - mode: std_clone_peer
+            n: 1200
+            threads: 1
+          - mode: cancel_while_nb
+            n: 1200
+            threads: 1
+          - mode: cancel_after_block
+            n: 1200
+            threads: 1
+          - mode: accept
+            n: 1200
+            threads: 1
+          - mode: blocking
+            n: 1200
+            threads: 1
+          - mode: multi_std
+            n: 300
+            threads: 4
+          - mode: multi_sock_timeout
+            n: 300
+            threads: 4
+          - mode: multi_sock_timeout_err
+            n: 300
+            threads: 4
+          - mode: multi_std_err
+            n: 300
+            threads: 4
+          - mode: multi_std_late_err
+            n: 300
+            threads: 4
+          - mode: multi_cancel
+            n: 300
+            threads: 4
+          - mode: multi_accept
+            n: 300
+            threads: 4
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: dtolnay/rust-toolchain@stable
-      - name: build probe
+      - name: run ${{ matrix.mode }}
         shell: pwsh
-        run: rustc --edition 2024 -O probe/main.rs -o probe.exe
-      - name: run probe modes
-        shell: pwsh
-        run: |
-          ./probe.exe std 3000
-          ./probe.exe dup 3000
-          ./probe.exe settle_peer 3000
-          ./probe.exe settle_err 3000
-          ./probe.exe settle_nb 3000
-          ./probe.exe sleep1 3000
-          ./probe.exe retry 3000
-          ./probe.exe reclone 3000
+        run: cargo run --release --manifest-path probe/Cargo.toml -- ${{ matrix.mode }} ${{ matrix.n }} ${{ matrix.threads }}
