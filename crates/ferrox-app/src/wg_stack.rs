@@ -1808,12 +1808,12 @@ fn client_turn(
     if progressed {
         return false;
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if let Some(wake) = wake {
         stack.wait_activity(wake);
         return false;
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let _ = wake;
     match packets.recv_timeout(TICK) {
         Ok(packet) => receive_client(stack, packet),
@@ -2084,6 +2084,57 @@ fn wait_flows_activity(
     }
 }
 
+/// Poll each active local stream and the wake descriptor for the next turn.
+#[cfg(windows)]
+fn wait_flows_activity(
+    flows: &[Flow],
+    sockets: &SocketSet<'_>,
+    wake: &crate::masque_h2::Wake,
+    send_cap: Option<usize>,
+) {
+    use std::os::windows::io::AsRawSocket as _;
+    use windows_sys::Win32::Networking::WinSock::{
+        POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, POLLRDNORM, SOCKET, WSAPOLLFD, WSAPoll,
+    };
+    let mut rows = Vec::with_capacity(flows.len() + 1);
+    for flow in flows {
+        let mut events = 0;
+        if !flow.pending && !flow.done && !flow.up_eof {
+            let socket = sockets.get::<TcpSocket>(flow.handle);
+            if socket.can_send() && send_cap.is_none_or(|cap| socket.send_queue() < cap) {
+                events |= POLLIN | POLLRDNORM;
+            }
+        }
+        if flow.down_pending() {
+            events |= POLLOUT;
+        }
+        if events != 0 {
+            rows.push(WSAPOLLFD {
+                fd: flow.local.as_raw_socket() as SOCKET,
+                events,
+                revents: 0,
+            });
+        }
+    }
+    rows.push(WSAPOLLFD {
+        fd: wake.key() as SOCKET,
+        events: POLLIN | POLLRDNORM,
+        revents: 0,
+    });
+    let millis = i32::try_from(TICK.as_micros().div_ceil(1000).max(1)).unwrap_or(i32::MAX);
+    let count = u32::try_from(rows.len()).unwrap_or(u32::MAX);
+    // SAFETY: every row names a live socket this stack holds, and WSAPoll writes only `revents`.
+    let ready = unsafe { WSAPoll(rows.as_mut_ptr(), count, millis) };
+    let readable = POLLIN | POLLRDNORM | POLLHUP | POLLERR | POLLNVAL;
+    if ready > 0
+        && rows
+            .last()
+            .is_some_and(|row| row.revents & readable != 0)
+    {
+        wake.take();
+    }
+}
+
 /// One server turn, or true once the inbound is closed.
 fn server_turn(
     stack: &mut ServerStack,
@@ -2110,12 +2161,12 @@ fn server_turn(
         return false;
     }
     if let Some(wake) = wake {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             stack.wait_activity(wake);
             return false;
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = wake.wait(tick);
             return false;
@@ -2130,7 +2181,7 @@ fn server_turn(
 }
 
 impl ServerStack {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn wait_activity(&self, wake: &crate::masque_h2::Wake) {
         wait_flows_activity(&self.flows, &self.sockets, wake, None);
     }
@@ -2541,7 +2592,7 @@ impl ClientStack {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn wait_activity(&self, wake: &crate::masque_h2::Wake) {
         wait_flows_activity(&self.flows, &self.sockets, wake, self.send_cap());
     }
