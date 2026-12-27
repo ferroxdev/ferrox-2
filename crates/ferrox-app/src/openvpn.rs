@@ -2618,7 +2618,7 @@ fn run_server_wire(
                 !tcp,
                 !tcp,
                 false,
-                Some(16 * 1024),
+                None,
                 stack_turn_wake,
             );
         })
