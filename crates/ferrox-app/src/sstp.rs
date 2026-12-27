@@ -436,6 +436,7 @@ fn run_client(
     ready: &Ready,
     wake: Option<&Arc<Wake>>,
 ) -> Result<(), String> {
+    wg_stack::boost_timer();
     let address = resolve_endpoint(&config.server_host, config.server_port).ok_or_else(|| {
         format!(
             "cannot resolve `{}:{}`",
