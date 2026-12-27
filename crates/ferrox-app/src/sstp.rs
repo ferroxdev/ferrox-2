@@ -527,7 +527,7 @@ fn run_client(
                 }
                 if full_batch {
                     #[cfg(unix)]
-                    std::thread::sleep(Duration::from_micros(400));
+                    std::thread::sleep(Duration::from_micros(120));
                 }
                 outbound.clear();
                 if let Some(wake) = &stack_wake {
