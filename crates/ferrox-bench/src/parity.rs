@@ -1804,7 +1804,7 @@ fn wait_for_listener(child: &mut Child, addr: SocketAddr, stderr: &Path) -> Resu
                 ),
             });
         }
-        if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
+        if ferrox_core::tcp::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -2123,7 +2123,8 @@ fn run_flow(plan: &FlowPlan) -> FlowResult {
     let mut result = FlowResult::empty();
 
     let t0 = Instant::now();
-    let Ok(mut stream) = TcpStream::connect_timeout(&plan.engine, Duration::from_secs(10)) else {
+    let Ok(mut stream) = ferrox_core::tcp::connect_timeout(&plan.engine, Duration::from_secs(10))
+    else {
         result.stopped = Some(format!(
             "could not connect to the engine at {}",
             plan.engine
@@ -2252,7 +2253,7 @@ fn read_connect_reply(stream: &mut TcpStream, target: SocketAddr) -> Result<(), 
 /// result reports. The caller owns the payload.
 fn socks_tunnel(engine: SocketAddr, target: SocketAddr) -> Result<(TcpStream, Setup), String> {
     let t0 = Instant::now();
-    let mut stream = TcpStream::connect_timeout(&engine, Duration::from_secs(10))
+    let mut stream = ferrox_core::tcp::connect_timeout(&engine, Duration::from_secs(10))
         .map_err(|e| format!("could not connect to the engine at {engine}: {e}"))?;
     let _ = stream.set_nodelay(true);
     apply_flow_timeouts(&stream);
@@ -2412,7 +2413,7 @@ fn run_latency_flow(plan: &LatencyPlan) -> FlowResult {
 #[allow(clippy::too_many_lines)]
 fn socks_udp_associate(engine: SocketAddr) -> Result<(TcpStream, SocketAddr, Setup), String> {
     let t0 = Instant::now();
-    let mut control = TcpStream::connect_timeout(&engine, Duration::from_secs(10))
+    let mut control = ferrox_core::tcp::connect_timeout(&engine, Duration::from_secs(10))
         .map_err(|e| format!("could not connect to the engine at {engine}: {e}"))?;
     let _ = control.set_nodelay(true);
     apply_flow_timeouts(&control);
@@ -3182,7 +3183,7 @@ fn warmup(socks: SocketAddr, pattern: &[u8]) -> Result<(), Error> {
             Ok(())
         }
     };
-    let mut stream = TcpStream::connect_timeout(&socks, Duration::from_secs(10))
+    let mut stream = ferrox_core::tcp::connect_timeout(&socks, Duration::from_secs(10))
         .map_err(io("warmup connect"))?;
     let _ = stream.set_nodelay(true);
     stream
@@ -3590,7 +3591,7 @@ fn ceiling_flow(
     flows: usize,
     bytes: u64,
 ) -> (u64, f64, Option<String>) {
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(10)) else {
+    let Ok(mut stream) = ferrox_core::tcp::connect_timeout(&addr, Duration::from_secs(10)) else {
         return (0, 0.0, Some("could not connect to the sink".to_owned()));
     };
     let _ = stream.set_nodelay(true);

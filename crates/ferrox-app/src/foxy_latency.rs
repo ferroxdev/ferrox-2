@@ -1,7 +1,7 @@
 //! One TCP handshake per edge, measured in parallel: a location is only as near as the edge that answers it.
 
 use ferrox_core::foxy::Candidate;
-use std::net::{TcpStream, ToSocketAddrs as _};
+use std::net::ToSocketAddrs as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -82,7 +82,7 @@ fn probe(host: &str, port: u16, budget: Duration) -> Option<u64> {
             return None;
         }
         let started = Instant::now();
-        if TcpStream::connect_timeout(&address, left).is_ok() {
+        if ferrox_core::tcp::connect_timeout(&address, left).is_ok() {
             return Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
         }
     }

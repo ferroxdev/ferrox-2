@@ -649,7 +649,7 @@ fn the_quic_lane_reaches_the_edge_over_udp_or_says_why_not() {
             }
         });
     let tcp = peer
-        .and_then(|peer| std::net::TcpStream::connect_timeout(&peer, Duration::from_secs(10)).ok());
+        .and_then(|peer| ferrox_core::tcp::connect_timeout(&peer, Duration::from_secs(10)).ok());
     println!(
         "tcp to {}: {}",
         edge.authority(),

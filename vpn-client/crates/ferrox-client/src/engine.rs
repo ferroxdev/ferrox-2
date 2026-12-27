@@ -429,7 +429,7 @@ pub fn start_cancellable(
         tun_seen |=
             needs_tun_line && (tun_ready_flag.load(Ordering::Relaxed) || tun_ready(&recent));
         let probe = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, socks_port));
-        if std::net::TcpStream::connect_timeout(&probe, Duration::from_millis(120)).is_ok()
+        if ferrox_core::tcp::connect_timeout(&probe, Duration::from_millis(120)).is_ok()
             && (!needs_tun_line || tun_seen)
         {
             // A squatter bound to the port ahead of the child satisfies this probe while the child dies on bind: only trust the answer while the child is still alive.
@@ -898,7 +898,7 @@ fn start_elevated_windows(
         tun_seen |=
             needs_tun_line && (tun_ready_flag.load(Ordering::Relaxed) || tun_ready(&recent));
         let probe = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, socks_port));
-        if std::net::TcpStream::connect_timeout(&probe, Duration::from_millis(120)).is_ok()
+        if ferrox_core::tcp::connect_timeout(&probe, Duration::from_millis(120)).is_ok()
             && (!needs_tun_line || tun_seen)
         {
             if let Ok(Some(status)) = child.try_wait() {

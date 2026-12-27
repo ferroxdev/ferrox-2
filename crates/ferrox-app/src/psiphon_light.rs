@@ -816,7 +816,7 @@ fn loopback<T: Read + Write + Queued + HalfClose + Send + 'static>(
     let address = listener
         .local_addr()
         .map_err(|error| format!("psiphon light loopback address: {error}"))?;
-    let local = TcpStream::connect_timeout(&address, timeout)
+    let local = ferrox_core::tcp::connect_timeout(&address, timeout)
         .map_err(|error| format!("psiphon light loopback connect: {error}"))?;
     let _ = local.set_nodelay(true);
     let _ = local.set_read_timeout(None);

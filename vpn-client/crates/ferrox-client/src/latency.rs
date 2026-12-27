@@ -8,7 +8,7 @@
 
 use crate::model::{Profile, Settings};
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 const TCP_TIMEOUT: Duration = Duration::from_secs(4);
@@ -47,7 +47,7 @@ fn connect_any(addresses: &[SocketAddr], timeout: Duration) -> Option<u32> {
         let tx = tx.clone();
         std::thread::spawn(move || {
             let started = Instant::now();
-            let elapsed = TcpStream::connect_timeout(&address, timeout)
+            let elapsed = ferrox_core::tcp::connect_timeout(&address, timeout)
                 .ok()
                 .map(|_| millis(started.elapsed()));
             let _ = tx.send(elapsed);
@@ -71,7 +71,7 @@ fn connect_any(addresses: &[SocketAddr], timeout: Duration) -> Option<u32> {
 pub fn http_delay(proxy_port: u16, url: &str, timeout: Duration) -> Option<u32> {
     let (host, port, path) = parse_http(url)?;
     let started = Instant::now();
-    let mut stream = TcpStream::connect_timeout(
+    let mut stream = ferrox_core::tcp::connect_timeout(
         &SocketAddr::from((Ipv4Addr::LOCALHOST, proxy_port)),
         timeout,
     )

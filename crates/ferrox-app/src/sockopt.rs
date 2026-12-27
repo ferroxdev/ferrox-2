@@ -1103,6 +1103,7 @@ impl SocketOptions {
             let socket = tcp_socket(domain_of(addr), mptcp)?;
             self.apply_to(&socket, addr)?;
             socket.connect_timeout(&SockAddr::from(addr), budget)?;
+            crate::conn::settle_connected(&socket)?;
             Ok(TcpStream::from(socket))
         };
         match connect_once(self.mptcp, timeout) {
@@ -1332,6 +1333,7 @@ pub(crate) fn connect(
     socket
         .connect_timeout(&SockAddr::from(addr), remaining)
         .map_err(|e| format!("ech: connect {addr}: {e}"))?;
+    crate::conn::settle_connected(&socket).map_err(|e| format!("ech: connect {addr}: {e}"))?;
     Ok(TcpStream::from(socket))
 }
 

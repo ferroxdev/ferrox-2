@@ -396,7 +396,7 @@ impl SoarClient {
     }
 
     fn use_tcp(&mut self) {
-        let Ok(tcp) = TcpStream::connect_timeout(&self.resolver, self.timeout(false)) else {
+        let Ok(tcp) = ferrox_core::tcp::connect_timeout(&self.resolver, self.timeout(false)) else {
             return;
         };
         let _ = tcp.set_nonblocking(true);

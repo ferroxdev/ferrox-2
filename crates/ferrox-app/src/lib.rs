@@ -378,7 +378,7 @@ fn cmd_run(link_str: &str, opt_in: UnsafeOptIn) {
             })
     };
     let t0 = std::time::Instant::now();
-    match std::net::TcpStream::connect_timeout(&sock, Duration::from_secs(8)) {
+    match ferrox_core::tcp::connect_timeout(&sock, Duration::from_secs(8)) {
         Ok(stream) => {
             let dt = t0.elapsed();
             println!("tcp reachable in {dt:?} (no bytes sent; session handshake is the next rung)");
@@ -1750,7 +1750,7 @@ fn tcp_stream_addresses(
         if left.is_zero() {
             break;
         }
-        match std::net::TcpStream::connect_timeout(address, left) {
+        match ferrox_core::tcp::connect_timeout(address, left) {
             Ok(stream) => return Ok(stream),
             Err(error) => last = Some(error),
         }

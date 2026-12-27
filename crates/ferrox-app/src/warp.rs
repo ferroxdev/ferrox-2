@@ -2615,7 +2615,8 @@ fn http_check(
     let Ok(address) = listener.local_addr() else {
         return false;
     };
-    let Ok(mut client) = TcpStream::connect_timeout(&address, left.min(HTTP_PROBE_TIMEOUT)) else {
+    let Ok(mut client) = ferrox_core::tcp::connect_timeout(&address, left.min(HTTP_PROBE_TIMEOUT))
+    else {
         return false;
     };
     let Ok((tunnel, _)) = listener.accept() else {
@@ -7583,8 +7584,10 @@ mod tests {
         }
         let listener = TcpListener::bind("127.0.0.1:0").expect("pair");
         listener.set_nonblocking(true).expect("nonblocking pair");
-        let tun =
-            TcpStream::connect_timeout(&listener.local_addr().expect("pair address"), remaining)?;
+        let tun = ferrox_core::tcp::connect_timeout(
+            &listener.local_addr().expect("pair address"),
+            remaining,
+        )?;
         let (mut app, _) = loop {
             match listener.accept() {
                 Ok(pair) => break pair,

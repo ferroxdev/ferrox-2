@@ -2185,32 +2185,10 @@ impl Connection {
         }
     }
 
-    /// On Windows a half-close's `shutdown` is refused while a sibling leg's timed-out blocking read retires; the read ends within the timer quantum, so retry before dropping the FIN.
-    fn shutdown_stream(stream: &TcpStream, how: Shutdown) -> io::Result<()> {
-        #[cfg(windows)]
-        {
-            let refused = |error: &io::Error| {
-                matches!(how, Shutdown::Write) && error.kind() == io::ErrorKind::NotConnected
-            };
-            let mut retries = 0u32;
-            loop {
-                match stream.shutdown(how) {
-                    Err(error) if refused(&error) && retries < 32 => {
-                        std::thread::sleep(Duration::from_millis(1));
-                        retries += 1;
-                    }
-                    result => return result,
-                }
-            }
-        }
-        #[cfg(not(windows))]
-        stream.shutdown(how)
-    }
-
     /// Which direction of the full-duplex connection to tear down: the relay's half-close edge.
     pub(crate) fn shutdown(&self, how: Shutdown) -> io::Result<()> {
         match self {
-            Connection::Tcp(stream) => Self::shutdown_stream(stream, how),
+            Connection::Tcp(stream) => stream.shutdown(how),
             Connection::Masked(masked) => {
                 if let Some(state) = &masked.xmc
                     && let Some(Ok(session)) = state.session.get()
@@ -2221,7 +2199,7 @@ impl Connection {
                 if matches!(how, Shutdown::Write | Shutdown::Both) {
                     let _ = masked.flush_chain();
                 }
-                Self::shutdown_stream(&masked.stream, how)
+                masked.stream.shutdown(how)
             }
             Connection::Metered(metered) => metered.inner.shutdown(how),
             Connection::Codec { inner, codec } => {
@@ -3649,7 +3627,7 @@ pub(crate) fn shutdown_listener(listener: &std::net::TcpListener) {
         } else {
             bound
         };
-        let _ = std::net::TcpStream::connect_timeout(&wake, std::time::Duration::from_millis(100));
+        let _ = ferrox_core::tcp::connect_timeout(&wake, std::time::Duration::from_millis(100));
     }
 }
 
@@ -4723,26 +4701,37 @@ pub(crate) fn connect_bounded_stopping(
     timeout: Duration,
     stop: Option<&AtomicBool>,
 ) -> io::Result<()> {
-    let bounded = connect_cancellable(socket, address, timeout, stop);
-    if bounded.is_err() && socket.peer_addr().is_ok() {
-        if stopped(stop) {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "the dial's caller stopped",
-            ));
+    match connect_cancellable(socket, address, timeout, stop) {
+        Ok(()) => settle_connected(socket),
+        Err(_) if socket.peer_addr().is_ok() => {
+            if stopped(stop) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "the dial's caller stopped",
+                ));
+            }
+            Ok(())
         }
-        return Ok(());
-    }
-    bounded.map_err(|error| {
-        if cfg!(unix) && error.kind() == io::ErrorKind::Other {
+        Err(error) => Err(if cfg!(unix) && error.kind() == io::ErrorKind::Other {
             io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "the socket's queue did not take the connection",
             )
         } else {
             error
-        }
-    })
+        }),
+    }
+}
+
+/// On Windows a bounded connect can report success before its completion lands, and a clone's `shutdown` then fails with `WSAENOTCONN`; draining the completion settles the original before any clone exists.
+pub(crate) fn settle_connected(socket: &socket2::Socket) -> io::Result<()> {
+    #[cfg(windows)]
+    if let Some(error) = socket.take_error()? {
+        return Err(error);
+    }
+    #[cfg(not(windows))]
+    let _ = socket;
+    Ok(())
 }
 
 fn stopped(stop: Option<&AtomicBool>) -> bool {
@@ -5614,7 +5603,8 @@ mod tests {
                         failures.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
-                    peer.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+                    peer.set_read_timeout(Some(Duration::from_secs(2)))
+                        .expect("timeout");
                     let mut byte = [0u8; 1];
                     if !matches!(peer.read(&mut byte), Ok(0)) {
                         failures.fetch_add(1, Ordering::Relaxed);

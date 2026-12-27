@@ -2247,7 +2247,7 @@ fn direct_stream_with_proxy(
         let left = fetch_budget(deadline)?
             .min(IDLE)
             .max(Duration::from_millis(1));
-        match std::net::TcpStream::connect_timeout(&address, left) {
+        match ferrox_core::tcp::connect_timeout(&address, left) {
             Ok(stream) => {
                 arm_timeout(stream.set_read_timeout(Some(left)))
                     .map_err(|error| error.to_string())?;
