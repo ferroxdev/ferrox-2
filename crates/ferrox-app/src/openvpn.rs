@@ -1165,6 +1165,10 @@ impl ControlStream {
                     .is_none_or(|at| at.elapsed() >= UDP_ACK_BATCH_SAMPLE)
                 && acknowledge
                 && matches!(&self.wire, Wire::Udp { .. })
+                && !self
+                    .acked
+                    .as_ref()
+                    .is_some_and(|acked| acked.ferrox_credit.load(Ordering::Relaxed))
             {
                 if let Some(wake) = &self.wake {
                     wake.take();
