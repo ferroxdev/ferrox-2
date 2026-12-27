@@ -149,7 +149,7 @@ impl Wake {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn key(&self) -> crate::proxy::WaitFd {
         self.pipe.key()
     }

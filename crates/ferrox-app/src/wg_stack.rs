@@ -2126,11 +2126,7 @@ fn wait_flows_activity(
     // SAFETY: every row names a live socket this stack holds, and WSAPoll writes only `revents`.
     let ready = unsafe { WSAPoll(rows.as_mut_ptr(), count, millis) };
     let readable = POLLIN | POLLRDNORM | POLLHUP | POLLERR | POLLNVAL;
-    if ready > 0
-        && rows
-            .last()
-            .is_some_and(|row| row.revents & readable != 0)
-    {
+    if ready > 0 && rows.last().is_some_and(|row| row.revents & readable != 0) {
         wake.take();
     }
 }
