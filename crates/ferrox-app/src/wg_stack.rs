@@ -555,7 +555,9 @@ impl Readiness {
             self.ready.push(
                 answered < 0
                     || (answered > 0
-                        && entry.revents & (POLLIN | POLLRDNORM | POLLHUP | POLLERR | POLLNVAL) != 0),
+                        && entry.revents
+                            & (POLLIN | POLLRDNORM | POLLHUP | POLLERR | POLLNVAL)
+                            != 0),
             );
         }
         &self.ready
