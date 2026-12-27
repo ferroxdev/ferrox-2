@@ -109,6 +109,23 @@ class LaneTest {
     }
 
     @Test
+    fun chainedLaneKeepsHiddenHopAheadOfUdpRule() {
+        val lane = LaneSettings(kind = LaneKind.VEEPN, chainWarp = true, udpVia = "direct")
+        val config = buildLane(lane, Settings(), 1080, null, dir, null)
+        val root = parser.parseToJsonElement(config.json).jsonObject
+        val rules = root["routing"]!!.jsonObject["rules"]!!.jsonArray.map { it.jsonObject }
+        val hidden = rules.indexOfFirst {
+            it["inboundTag"]?.jsonArray?.any { tag -> tag.jsonPrimitive.content == "ferrox-warp-hop" } == true
+        }
+        val udp = rules.indexOfFirst { it["network"]?.jsonPrimitive?.content == "udp" }
+        assertTrue("hidden hop rule exists", hidden >= 0)
+        assertTrue("udp rule exists", udp >= 0)
+        assertTrue("hidden hop precedes udp rule", hidden < udp)
+        assertEquals("warp", rules[hidden]["outboundTag"]!!.jsonPrimitive.content)
+        assertEquals("udp-direct", rules[udp]["outboundTag"]!!.jsonPrimitive.content)
+    }
+
+    @Test
     fun routesTunDnsOnALaneToTheDnsOutbound() {
         val lane = LaneSettings(kind = LaneKind.VEEPN)
         val config = buildLane(lane, Settings(tun = true), 1080, 42, dir, null)

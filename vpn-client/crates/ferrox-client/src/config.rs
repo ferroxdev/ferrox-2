@@ -3967,6 +3967,171 @@ mod tests {
     }
 
     #[test]
+    fn a_chained_lane_keeps_the_hidden_hop_ahead_of_the_udp_rule() {
+        let lane = LaneSettings {
+            kind: LaneKind::Veepn,
+            chain_warp: true,
+            udp_via: "direct".to_owned(),
+            ..LaneSettings::default()
+        };
+        let config = build_lane(&lane, &settings(), 1000).expect("lane config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let rules = value["routing"]["rules"].as_array().expect("rules");
+        let hidden = rules
+            .iter()
+            .position(|rule| rule["inboundTag"] == json!([WARP_HOP_TAG]))
+            .expect("hidden hop rule");
+        let udp = rules
+            .iter()
+            .position(|rule| rule["network"] == "udp")
+            .expect("udp rule");
+        assert!(hidden < udp, "hidden hop must precede the udp rule");
+        assert_eq!(rules[hidden]["outboundTag"], "warp");
+        assert_eq!(rules[udp]["outboundTag"], "udp-direct");
+    }
+
+    #[test]
+    fn a_raw_tun_document_with_null_dns_gets_the_default_resolver_and_route() {
+        let mut settings = settings();
+        settings.tun = true;
+        let profile = Profile {
+            raw: Some(
+                r#"{"inbounds":[{"tag":"tun","protocol":"tun","settings":{}}],"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[]}}],"dns":null}"#
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings, 9999).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(
+            value["dns"]["servers"][0]["address"],
+            "https://cloudflare-dns.com/dns-query"
+        );
+        assert!(
+            value["outbounds"]
+                .as_array()
+                .expect("outbounds")
+                .iter()
+                .any(|outbound| outbound["tag"] == DNS_OUT_TAG)
+        );
+        let rule = &value["routing"]["rules"][0];
+        assert_eq!(rule["port"], 53);
+        assert_eq!(rule["outboundTag"], DNS_OUT_TAG);
+        assert_eq!(rule["inboundTag"], json!(["tun"]));
+    }
+
+    #[test]
+    fn a_raw_tun_document_with_empty_dns_gets_the_default_resolver() {
+        let mut settings = settings();
+        settings.tun = true;
+        let profile = Profile {
+            raw: Some(
+                r#"{"inbounds":[{"tag":"tun","protocol":"tun","settings":{}}],"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[]}}],"dns":{}}"#
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings, 9999).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(
+            value["dns"]["servers"][0]["address"],
+            "https://cloudflare-dns.com/dns-query"
+        );
+    }
+
+    #[test]
+    fn a_raw_tun_document_with_dns_out_rule_alone_still_gets_the_default_resolver() {
+        let mut settings = settings();
+        settings.tun = true;
+        let profile = Profile {
+            raw: Some(
+                r#"{"inbounds":[{"tag":"tun","protocol":"tun","settings":{}}],"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[]}},{"tag":"dns-out","protocol":"dns","settings":{}}],"routing":{"rules":[{"type":"field","inboundTag":["tun"],"port":53,"outboundTag":"dns-out"}]}}"#
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings, 9999).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(
+            value["dns"]["servers"][0]["address"],
+            "https://cloudflare-dns.com/dns-query"
+        );
+        assert_eq!(
+            value["outbounds"]
+                .as_array()
+                .expect("outbounds")
+                .iter()
+                .filter(|outbound| outbound["tag"] == DNS_OUT_TAG)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_raw_tun_document_with_dns_out_rule_for_another_inbound_gets_the_tun_route() {
+        let mut settings = settings();
+        settings.tun = true;
+        let profile = Profile {
+            raw: Some(
+                r#"{"inbounds":[{"tag":"tun","protocol":"tun","settings":{}}],"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[]}},{"tag":"dns-out","protocol":"dns","settings":{}}],"routing":{"rules":[{"type":"field","inboundTag":["other-in"],"port":53,"outboundTag":"dns-out"}]}}"#
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings, 9999).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(
+            value["dns"]["servers"][0]["address"],
+            "https://cloudflare-dns.com/dns-query"
+        );
+        let rules = value["routing"]["rules"].as_array().expect("rules");
+        assert!(rules.iter().any(|rule| {
+            rule["outboundTag"] == DNS_OUT_TAG && rule["inboundTag"] == json!(["tun"])
+        }));
+        assert_eq!(
+            value["outbounds"]
+                .as_array()
+                .expect("outbounds")
+                .iter()
+                .filter(|outbound| outbound["tag"] == DNS_OUT_TAG)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_raw_tun_document_with_a_port_53_rule_still_gets_the_default_resolver() {
+        let mut settings = settings();
+        settings.tun = true;
+        let profile = Profile {
+            raw: Some(
+                r#"{"inbounds":[{"tag":"tun","protocol":"tun","settings":{}}],"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[]}},{"tag":"block","protocol":"blackhole"}],"routing":{"rules":[{"type":"field","port":53,"outboundTag":"block"}]}}"#
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings, 9999).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(
+            value["dns"]["servers"][0]["address"],
+            "https://cloudflare-dns.com/dns-query"
+        );
+        assert!(
+            value["outbounds"]
+                .as_array()
+                .expect("outbounds")
+                .iter()
+                .all(|outbound| outbound["tag"] != DNS_OUT_TAG)
+        );
+        assert_eq!(value["routing"]["rules"][0]["outboundTag"], "block");
+    }
+
+    #[test]
     fn a_raw_document_drops_the_device_in_proxy_mode() {
         let profile = Profile {
             raw: Some(
