@@ -654,7 +654,7 @@ pub(crate) fn connect(
     let address = listener
         .local_addr()
         .map_err(|error| format!("psiphon meek listener: {error}"))?;
-    let local = TcpStream::connect_timeout(&address, timeout)
+    let local = ferrox_core::tcp::connect_timeout(&address, timeout)
         .map_err(|error| format!("psiphon meek loopback: {error}"))?;
     local
         .set_nodelay(true)
@@ -890,7 +890,7 @@ fn start_relay(
     let address = listener
         .local_addr()
         .map_err(|error| format!("psiphon meek listener: {error}"))?;
-    let local = TcpStream::connect_timeout(&address, timeout)
+    let local = ferrox_core::tcp::connect_timeout(&address, timeout)
         .map_err(|error| format!("psiphon meek loopback: {error}"))?;
     local
         .set_nodelay(true)

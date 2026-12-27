@@ -37,6 +37,7 @@ pub mod shadowsocks;
 pub mod shadowsocks2022;
 pub mod socks;
 pub mod stun;
+pub mod tcp;
 pub mod tls;
 pub mod transport;
 pub mod trojan;

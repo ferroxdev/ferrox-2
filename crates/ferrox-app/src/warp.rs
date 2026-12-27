@@ -11,7 +11,7 @@ use base64::Engine as _;
 use ferrox_core::wireguard::transport::{HEADER_SIZE as WG_HEADER_SIZE, TAG_SIZE as WG_TAG_SIZE};
 use std::collections::HashSet;
 use std::io::{Read as _, Write as _};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -2615,7 +2615,8 @@ fn http_check(
     let Ok(address) = listener.local_addr() else {
         return false;
     };
-    let Ok(mut client) = TcpStream::connect_timeout(&address, left.min(HTTP_PROBE_TIMEOUT)) else {
+    let Ok(mut client) = ferrox_core::tcp::connect_timeout(&address, left.min(HTTP_PROBE_TIMEOUT))
+    else {
         return false;
     };
     let Ok((tunnel, _)) = listener.accept() else {
@@ -5055,6 +5056,7 @@ pub(crate) fn register_command(args: &mut impl Iterator<Item = String>, usage: f
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpStream;
 
     fn sample_spec() -> WarpSpec {
         WarpSpec {
@@ -7418,7 +7420,7 @@ mod tests {
         use ferrox_core::foxy::account::hex_encode;
         use ferrox_core::wireguard::device::public_key;
         use std::io::{Read as _, Write as _};
-        use std::net::{TcpListener, TcpStream};
+        use std::net::TcpListener;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -7583,8 +7585,10 @@ mod tests {
         }
         let listener = TcpListener::bind("127.0.0.1:0").expect("pair");
         listener.set_nonblocking(true).expect("nonblocking pair");
-        let tun =
-            TcpStream::connect_timeout(&listener.local_addr().expect("pair address"), remaining)?;
+        let tun = ferrox_core::tcp::connect_timeout(
+            &listener.local_addr().expect("pair address"),
+            remaining,
+        )?;
         let (mut app, _) = loop {
             match listener.accept() {
                 Ok(pair) => break pair,

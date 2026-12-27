@@ -71,10 +71,10 @@ class EngineLogTest {
     }
 
     @Test
-    fun ephemeral_retry_regenerates_ports_once_and_fixed_ports_never_retry() {
+    fun ephemeral_retry_regenerates_ports_once_and_a_second_failure_propagates() {
         val picks = mutableListOf(1111 to 2222, 3333 to 4444)
         var attempts = 0
-        val result = retryEphemeralOnce(false, { picks.removeAt(0) }) { ports ->
+        val result = retryEphemeralOnce({ picks.removeAt(0) }) { ports ->
             attempts++
             if (attempts == 1) throw EngineException("bind raced", retryEphemeral = true)
             ports
@@ -84,7 +84,7 @@ class EngineLogTest {
 
         var nonRaceAttempts = 0
         val nonRace = runCatching {
-            retryEphemeralOnce(false, { 1111 to 2222 }) { _ ->
+            retryEphemeralOnce({ 1111 to 2222 }) { _ ->
                 nonRaceAttempts++
                 throw EngineException("config refused")
             }
@@ -92,15 +92,15 @@ class EngineLogTest {
         assertEquals(1, nonRaceAttempts)
         assertEquals("config refused", nonRace?.message)
 
-        var fixedAttempts = 0
-        val fixedError = runCatching {
-            retryEphemeralOnce(true, { 1111 to 2222 }) { _ ->
-                fixedAttempts++
-                throw IllegalStateException("nope")
+        var secondAttempts = 0
+        val second = runCatching {
+            retryEphemeralOnce({ 1111 to 2222 }) { _ ->
+                secondAttempts++
+                throw EngineException("bind raced again", retryEphemeral = true)
             }
         }.exceptionOrNull()
-        assertEquals(1, fixedAttempts)
-        assertEquals("nope", fixedError?.message)
+        assertEquals(2, secondAttempts)
+        assertEquals("bind raced again", second?.message)
         assertTrue(bindRaceLine("cannot listen on 127.0.0.1:1080: Address already in use (os error 98)"))
         assertTrue(bindRaceLine("bad config default: cannot listen for metrics on `127.0.0.1:9999`: Address already in use"))
         assertFalse(bindRaceLine("tun inbound: failed: address already in use in route"))
@@ -230,5 +230,59 @@ class EngineLogTest {
         val lines = mutableListOf<String>()
         forEachBoundedLine(StringReader("one\ntwo")) { lines.add(it) }
         assertEquals(listOf("one", "two"), lines)
+    }
+
+    @Test
+    fun traffic_counts_custom_inbound_tags_in_proxy_mode() {
+        val response = "HTTP/1.0 200 OK\r\n\r\n" +
+            """{"stats":{"inbound":{"imported-in":{"uplink":120,"downlink":480}},"outbound":{}}}"""
+        assertEquals(EngineTraffic(120, 480), parseEngineTraffic(response))
+    }
+
+    @Test
+    fun traffic_skips_the_chained_hidden_hop_in_proxy_mode() {
+        val response = "HTTP/1.0 200 OK\r\n\r\n" +
+            """{"stats":{"inbound":{"ferrox-client-in":{"uplink":100,"downlink":200},"ferrox-warp-hop":{"uplink":110,"downlink":210},"imported-in":{"uplink":5,"downlink":6}},"outbound":{"warp":{"uplink":999,"downlink":999}}}}"""
+        assertEquals(EngineTraffic(105, 206), parseEngineTraffic(response, tun = false))
+    }
+
+    @Test
+    fun traffic_counts_every_tun_outbound_lane() {
+        val response = "HTTP/1.0 200 OK\r\n\r\n" +
+            """{"stats":{"inbound":{"ferrox-warp-hop":{"uplink":900,"downlink":900}},"outbound":{"custom-proxy":{"uplink":100,"downlink":200},"direct":{"uplink":10,"downlink":20},"udp-direct":{"uplink":1,"downlink":2},"udp-psiphon":{"uplink":3,"downlink":4},"warp":{"uplink":50,"downlink":60}}}}"""
+        assertEquals(
+            EngineTraffic(114, 226),
+            parseEngineTraffic(response, tun = true, excludedOutbound = setOf("warp")),
+        )
+    }
+
+    @Test
+    fun traffic_returns_null_for_a_body_without_stats() {
+        assertEquals(null, parseEngineTraffic("HTTP/1.0 200 OK\r\n\r\n{}"))
+        assertEquals(null, parseEngineTraffic("not json"))
+    }
+
+    @Test
+    fun a_fixed_engine_port_still_retries_an_ephemeral_port_race() {
+        val picks = mutableListOf<Pair<Int, Int>>()
+        var attempts = 0
+        val result = runCatching {
+            retryEphemeralOnce({
+                val pick = 1080 to (41000 + picks.size)
+                picks += pick
+                pick
+            }) { ports ->
+                attempts++
+                if (attempts == 1) throw EngineException("metrics bind raced", retryEphemeral = true)
+                ports
+            }
+        }
+        assertTrue(
+            "a fixed engine port must not disable ephemeral retry: ${result.exceptionOrNull()}",
+            result.isSuccess,
+        )
+        assertEquals(2, attempts)
+        assertEquals(listOf(1080 to 41000, 1080 to 41001), picks)
+        assertEquals(1080 to 41001, result.getOrNull())
     }
 }

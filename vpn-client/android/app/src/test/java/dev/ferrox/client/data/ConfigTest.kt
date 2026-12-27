@@ -622,7 +622,29 @@ class ConfigTest {
         val system = root["policy"]!!.jsonObject["system"]!!.jsonObject
         assertEquals("true", system["statsInboundUplink"]!!.jsonPrimitive.content)
         assertEquals("true", system["statsInboundDownlink"]!!.jsonPrimitive.content)
+        assertEquals("true", system["statsOutboundUplink"]!!.jsonPrimitive.content)
+        assertEquals("true", system["statsOutboundDownlink"]!!.jsonPrimitive.content)
         assertTrue(root["stats"]!!.jsonObject.isEmpty())
+    }
+
+    @Test
+    fun wireGuardLinksKeepReservedAbovePeersAndAllowedIpsOnThePeer() {
+        val profile = Profile(
+            name = "wg",
+            protocol = Protocol.WIREGUARD,
+            link = "wg://priv@example.com:51820?publickey=pub&reserved=1,2,3&allowedIPs=10.0.0.0/24,10.1.0.0/16#wg",
+        )
+        val root = parser.parseToJsonElement(build(profile, Settings(), 1080, null).json).jsonObject
+        val settings = root["outbounds"]!!.jsonArray[0].jsonObject["settings"]!!.jsonObject
+        assertEquals(
+            listOf("1", "2", "3"),
+            settings["reserved"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
+        val peer = settings["peers"]!!.jsonArray[0].jsonObject
+        assertEquals(
+            listOf("10.0.0.0/24", "10.1.0.0/16"),
+            peer["allowedIPs"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
     }
 
     @Test
@@ -740,6 +762,87 @@ class ConfigTest {
     }
 
     @Test
+    fun rawTunNullDnsGetsDefaultResolverAndRoute() {
+        val raw = """{"inbounds":[{"tag":"tun","protocol":"tun","settings":{}}],"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[]}}],"dns":null}"""
+        val profile = Profile(name = "raw-dns", protocol = Protocol.VLESS, raw = raw)
+        val root = parser.parseToJsonElement(build(profile, Settings(tun = true), 1080, 42).json).jsonObject
+        assertEquals(
+            DEFAULT_TUN_DNS,
+            root["dns"]!!.jsonObject["servers"]!!.jsonArray[0].jsonObject["address"]!!.jsonPrimitive.content,
+        )
+        assertTrue(root["outbounds"]!!.jsonArray.any { it.jsonObject["tag"]?.jsonPrimitive?.content == "dns-out" })
+        val rule = root["routing"]!!.jsonObject["rules"]!!.jsonArray[0].jsonObject
+        assertEquals("53", rule["port"]!!.jsonPrimitive.content)
+        assertEquals("dns-out", rule["outboundTag"]!!.jsonPrimitive.content)
+        assertEquals("tun", rule["inboundTag"]!!.jsonArray[0].jsonPrimitive.content)
+    }
+
+    @Test
+    fun rawTunEmptyDnsObjectGetsDefaultResolver() {
+        val raw = """{"inbounds":[{"tag":"tun","protocol":"tun","settings":{}}],"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[]}}],"dns":{}}"""
+        val profile = Profile(name = "raw-dns", protocol = Protocol.VLESS, raw = raw)
+        val root = parser.parseToJsonElement(build(profile, Settings(tun = true), 1080, 42).json).jsonObject
+        assertEquals(
+            DEFAULT_TUN_DNS,
+            root["dns"]!!.jsonObject["servers"]!!.jsonArray[0].jsonObject["address"]!!.jsonPrimitive.content,
+        )
+    }
+
+    @Test
+    fun rawTunWithDnsOutRuleAloneStillGetsDefaultResolver() {
+        val raw = """{"inbounds":[{"tag":"tun","protocol":"tun","settings":{}}],"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[]}},{"tag":"dns-out","protocol":"dns","settings":{}}],"routing":{"rules":[{"type":"field","inboundTag":["tun"],"port":53,"outboundTag":"dns-out"}]}}"""
+        val profile = Profile(name = "raw-dns", protocol = Protocol.VLESS, raw = raw)
+        val root = parser.parseToJsonElement(build(profile, Settings(tun = true), 1080, 42).json).jsonObject
+        assertEquals(
+            DEFAULT_TUN_DNS,
+            root["dns"]!!.jsonObject["servers"]!!.jsonArray[0].jsonObject["address"]!!.jsonPrimitive.content,
+        )
+        assertEquals(1, root["outbounds"]!!.jsonArray.count { it.jsonObject["tag"]?.jsonPrimitive?.content == "dns-out" })
+    }
+
+    @Test
+    fun rawTunWithDnsOutRuleForOtherInboundGetsTunRoute() {
+        val raw = """{"inbounds":[{"tag":"tun","protocol":"tun","settings":{}}],"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[]}},{"tag":"dns-out","protocol":"dns","settings":{}}],"routing":{"rules":[{"type":"field","inboundTag":["other-in"],"port":53,"outboundTag":"dns-out"}]}}"""
+        val profile = Profile(name = "raw-dns", protocol = Protocol.VLESS, raw = raw)
+        val root = parser.parseToJsonElement(build(profile, Settings(tun = true), 1080, 42).json).jsonObject
+        assertEquals(
+            DEFAULT_TUN_DNS,
+            root["dns"]!!.jsonObject["servers"]!!.jsonArray[0].jsonObject["address"]!!.jsonPrimitive.content,
+        )
+        val rules = root["routing"]!!.jsonObject["rules"]!!.jsonArray.map { it.jsonObject }
+        val tunRule = rules.firstOrNull {
+            it["outboundTag"]?.jsonPrimitive?.content == "dns-out" &&
+                it["inboundTag"]?.jsonArray?.any { tag -> tag.jsonPrimitive.content == "tun" } == true
+        }
+        assertTrue("tun-scoped dns-out rule exists", tunRule != null)
+        assertEquals(1, root["outbounds"]!!.jsonArray.count { it.jsonObject["tag"]?.jsonPrimitive?.content == "dns-out" })
+    }
+
+    @Test
+    fun rawTunWithPort53RuleStillGetsDefaultResolver() {
+        val raw = """{"inbounds":[{"tag":"tun","protocol":"tun","settings":{}}],"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[]}},{"tag":"block","protocol":"blackhole"}],"routing":{"rules":[{"type":"field","port":53,"outboundTag":"block"}]}}"""
+        val profile = Profile(name = "raw-dns", protocol = Protocol.VLESS, raw = raw)
+        val root = parser.parseToJsonElement(build(profile, Settings(tun = true), 1080, 42).json).jsonObject
+        assertEquals(
+            DEFAULT_TUN_DNS,
+            root["dns"]!!.jsonObject["servers"]!!.jsonArray[0].jsonObject["address"]!!.jsonPrimitive.content,
+        )
+        assertFalse(root["outbounds"]!!.jsonArray.any { it.jsonObject["tag"]?.jsonPrimitive?.content == "dns-out" })
+        assertEquals("block", root["routing"]!!.jsonObject["rules"]!!.jsonArray[0].jsonObject["outboundTag"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun prepareForValidationUsesConfiguredEnginePort() {
+        val raw = """{"inbounds":[{"tag":"imported","protocol":"mixed","port":12345}],"outbounds":[{"protocol":"freedom"}]}"""
+        val settings = Settings(engineSocksPort = 12345)
+        val root = parser.parseToJsonElement(prepareForValidation(raw, settings)).jsonObject
+        val inbounds = root["inbounds"]!!.jsonArray.map { it.jsonObject }
+        val front = inbounds.first { it["tag"]?.jsonPrimitive?.content == "ferrox-client-in" }
+        assertEquals("12345", front["port"]!!.jsonPrimitive.content)
+        assertTrue(inbounds.none { it["tag"]?.jsonPrimitive?.content == "imported" })
+    }
+
+    @Test
     fun rawConfigWithoutAFdDropsTheDevice() {
         val raw = """{"inbounds":[{"tag":"tun","protocol":"tun","settings":{}},{"tag":"mixed-in","protocol":"mixed","port":10820}],"outbounds":[{"protocol":"freedom"}]}"""
         val profile = Profile(name = "raw", protocol = Protocol.VLESS, raw = raw)
@@ -821,6 +924,23 @@ class ConfigTest {
             "8388",
             outbound["settings"]!!.jsonObject["server_port"]!!.jsonPrimitive.content,
         )
+    }
+
+    @Test
+    fun anSshLinkWithoutAPortUsesTheSshDefault() {
+        val profile = Profile(
+            name = "ssh",
+            protocol = Protocol.SSH,
+            link = "ssh://root:pw@example.com?host_key=ssh-ed25519%20AAAA#ssh",
+        )
+        val outbound = parser.parseToJsonElement(build(profile, Settings(), 1080, null).json)
+            .jsonObject["outbounds"]!!.jsonArray[0].jsonObject
+        assertEquals("ssh", outbound["protocol"]!!.jsonPrimitive.content)
+        val server = outbound["settings"]!!.jsonObject["servers"]!!.jsonArray[0].jsonObject
+        assertEquals("example.com", server["address"]!!.jsonPrimitive.content)
+        assertEquals("22", server["port"]!!.jsonPrimitive.content)
+        assertEquals("root", server["user"]!!.jsonPrimitive.content)
+        assertEquals("ssh-ed25519 AAAA", server["host_key"]!!.jsonPrimitive.content)
     }
 
     @Test

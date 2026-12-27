@@ -183,7 +183,7 @@ fun psiphonRegionConfig(laneDir: File): String {
     return prettyJson.encodeToString(JsonElement.serializer(), document)
 }
 
-private const val WARP_HOP_TAG = "ferrox-warp-hop"
+internal const val WARP_HOP_TAG = "ferrox-warp-hop"
 
 private fun laneOutbound(
     lane: LaneSettings,
@@ -325,7 +325,7 @@ private fun applyUdpVia(
         }
         else -> throw ConfigException("unknown UDP lane `${lane.udpVia}`")
     }
-    rules.add(0, rule)
+    rules.add(rule)
 }
 
 private fun stableUdid(laneDir: File): String {
@@ -343,22 +343,26 @@ private fun stableUdid(laneDir: File): String {
 private fun ephemeralPort(): Int =
     ServerSocket(0, 0, InetAddress.getByName("127.0.0.1")).use { it.localPort }
 
+private fun validationPort(settings: Settings): Int =
+    settings.engineSocksPort.takeIf { it in 1..65535 } ?: 1080
+
 fun prepareForValidation(text: String, settings: Settings): String {
     val value = runCatching { json.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: return text
+    val port = validationPort(settings)
     return when {
         value.containsKey("inbounds") || value.containsKey("outbounds") -> {
             val document = value.toMutableMap()
-            prepareDocument(document, settings, 1080, null, null)
+            prepareDocument(document, settings, port, null, null)
             prettyJson.encodeToString(JsonElement.serializer(), JsonObject(document))
         }
         value.containsKey("protocol") -> {
-            val document = xrayDocument(value, settings, 1080, null, null)
+            val document = xrayDocument(value, settings, port, null, null)
             prettyJson.encodeToString(JsonElement.serializer(), document)
         }
         value.containsKey("type") -> {
             val outbound = translateOutbound(value)
                 ?: throw ConfigException("the sing-box or Clash outbound cannot be translated")
-            val document = xrayDocument(outbound, settings, 1080, null, null)
+            val document = xrayDocument(outbound, settings, port, null, null)
             prettyJson.encodeToString(JsonElement.serializer(), document)
         }
         else -> text
@@ -599,6 +603,13 @@ private fun shareFromSingBox(value: JsonObject): Pair<Protocol, Share>? {
             value.str("pre_shared_key")?.let { params["presharedkey"] = it }
             val reserved = value.strings("reserved")
             if (reserved.isNotEmpty()) params["reserved"] = reserved.joinToString(",")
+            val allowed = (
+                peer?.strings("allowedIPs").orEmpty() +
+                    peer?.strings("allowed_ips").orEmpty() +
+                    value.strings("allowedIPs") +
+                    value.strings("allowed_ips")
+                ).map { it.trim() }.filter { it.isNotEmpty() }
+            if (allowed.isNotEmpty()) params["allowedIPs"] = allowed.joinToString(",")
         }
         else -> Unit
     }
@@ -774,6 +785,12 @@ private fun shareFromClash(value: JsonObject): Pair<Protocol, Share>? {
             }
             val reserved = value.strings("reserved")
             if (reserved.isNotEmpty()) params["reserved"] = reserved.joinToString(",")
+            val allowed = (
+                value.strings("allowed-ips") +
+                    value.strings("allowed_ips") +
+                    value.strings("allowedIPs")
+                ).map { it.trim() }.filter { it.isNotEmpty() }
+            if (allowed.isNotEmpty()) params["allowedIPs"] = allowed.joinToString(",")
             params["endpoint"] = if (server.contains(':')) "[$server]:$port" else "$server:$port"
         }
         else -> Unit
@@ -801,6 +818,7 @@ private fun splitShare(link: String): Share {
         "socks", "socks5", "socks5h" -> 1080
         "ss", "ss2022", "shadowsocks", "snell" -> 8388
         "wireguard", "wg" -> 51820
+        "ssh" -> 22
         else -> 443
     }
     val rest = link.substring(schemeEnd + 3)
@@ -1407,6 +1425,14 @@ private fun wireguardOutbound(share: Share): JsonObject {
         (get(share, "presharedkey") ?: get(share, "pre-shared-key"))?.let {
             put("preSharedKey", it)
         }
+        val allowed = (get(share, "allowedIPs") ?: get(share, "allowed_ips"))
+            ?.split(',')
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            .orEmpty()
+        if (allowed.isNotEmpty()) {
+            put("allowedIPs", buildJsonArray { allowed.forEach { add(it) } })
+        }
     }
     val settings = buildJsonObject {
         put("secretKey", secret)
@@ -1750,19 +1776,45 @@ private fun prepareDocument(
             if (((inbound["protocol"] as? JsonPrimitive)?.contentOrNull) !in TUN_PROTOCOLS) return@mapNotNull null
             (inbound["tag"] as? JsonPrimitive)?.contentOrNull
         }
-        // No `dns` section of its own leaves the device's queries on a lane that may refuse UDP; `dns-out` answers them directly, unless the document already decides port 53 itself.
-        val needsDnsRoute = rules.none {
-            ((it as? JsonObject)?.get("outboundTag") as? JsonPrimitive)?.contentOrNull == DNS_OUT_TAG
-        } && !touchesPort53(rules, tunTags)
-        if (tunTags.isNotEmpty() && needsDnsRoute) {
-            if (document["dns"] == null) document["dns"] = defaultTunDns()
-            val outbounds = (current ?: JsonArray(emptyList())).toMutableList()
-            routeDns(outbounds, rules, tunTags)
-            document["outbounds"] = JsonArray(outbounds)
-            routing["rules"] = JsonArray(rules)
-            document["routing"] = JsonObject(routing)
+        if (tunTags.isNotEmpty()) {
+            // No `dns` section of its own leaves the device's queries on a lane that may refuse UDP; `dns-out` answers them directly, unless the document already decides port 53 itself.
+            ensureTunDns(document)
+            val needsDnsRoute = !hasDnsOutRoute(rules, tunTags) && !touchesPort53(rules, tunTags)
+            if (needsDnsRoute) {
+                val outbounds = (current ?: JsonArray(emptyList())).toMutableList()
+                routeDns(outbounds, rules, tunTags)
+                document["outbounds"] = JsonArray(outbounds)
+                routing["rules"] = JsonArray(rules)
+                document["routing"] = JsonObject(routing)
+            }
         }
     }
+}
+
+private fun ensureTunDns(document: MutableMap<String, JsonElement>) {
+    val existing = document["dns"] as? JsonObject
+    val block = existing?.toMutableMap() ?: mutableMapOf()
+    val servers = (block["servers"] as? JsonArray)?.toMutableList() ?: mutableListOf()
+    val usable = servers.any { server ->
+        val address = when (server) {
+            is JsonObject -> (server["address"] as? JsonPrimitive)?.contentOrNull
+            is JsonPrimitive -> server.contentOrNull
+            else -> null
+        }
+        !address.isNullOrBlank() && address != "localhost"
+    }
+    if (!usable) {
+        val default = defaultTunDns()
+        servers.addAll(default["servers"] as JsonArray)
+        block["servers"] = JsonArray(servers)
+        if (block["queryStrategy"] == null || block["queryStrategy"] is JsonNull) {
+            block["queryStrategy"] = default["queryStrategy"]!!
+        }
+        if (block["disableCache"] == null || block["disableCache"] is JsonNull) {
+            block["disableCache"] = default["disableCache"]!!
+        }
+    }
+    if (!usable || existing == null) document["dns"] = JsonObject(block)
 }
 
 private val TUN_PROTOCOLS = setOf("tun", "utun", "wintun", "tun2socks")
@@ -1833,6 +1885,8 @@ private fun addMetrics(
     val system = (policy["system"] as? JsonObject)?.toMutableMap() ?: mutableMapOf()
     system["statsInboundUplink"] = JsonPrimitive(true)
     system["statsInboundDownlink"] = JsonPrimitive(true)
+    system["statsOutboundUplink"] = JsonPrimitive(true)
+    system["statsOutboundDownlink"] = JsonPrimitive(true)
     policy["system"] = JsonObject(system)
     document["policy"] = JsonObject(policy)
 }
@@ -2034,6 +2088,17 @@ private fun routeDns(outbounds: MutableList<JsonElement>, rules: MutableList<Jso
         },
     )
 }
+
+// Whether a document already routes a TUN port-53 query to `dns-out`: a rule scoped to another inbound never sees a TUN query.
+private fun hasDnsOutRoute(rules: List<JsonElement>, inboundTags: List<String>): Boolean =
+    rules.any { rule ->
+        val obj = rule as? JsonObject ?: return@any false
+        if (((obj["outboundTag"] as? JsonPrimitive)?.contentOrNull) != DNS_OUT_TAG) return@any false
+        val scope = (obj["inboundTag"] as? JsonArray)
+            ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+            .orEmpty()
+        scope.isEmpty() || scope.any { it in inboundTags }
+    }
 
 // Whether a document already decides port-53 flows itself from the tunnel: a `dns-out` rule ahead of those would overrule the document's own choice, while a rule scoped to another inbound never sees a TUN query.
 private fun touchesPort53(rules: List<JsonElement>, inboundTags: List<String>): Boolean =

@@ -1780,7 +1780,7 @@ fn http_exchange(
     // UPnP control hosts are link-local literals: a name here arrived via SSDP and is refused before any resolve or dial.
     let ip: std::net::IpAddr = host.parse().ok()?;
     let address = SocketAddr::new(ip, port);
-    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(3)).ok()?;
+    let mut stream = ferrox_core::tcp::connect_timeout(&address, Duration::from_secs(3)).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
     let request = build_request(
