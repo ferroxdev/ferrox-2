@@ -2288,154 +2288,134 @@ impl Connection {
             if available == 0 {
                 break;
             }
-            let frame_and_sent = {
-                let Some(tx) = self
-                    .streams
-                    .get_mut(&id)
-                    .and_then(|state| state.tx.as_mut())
-                else {
-                    break;
-                };
-                if tx.reset.is_some() {
-                    break;
-                }
-                if let Some(retransmit) = tx.retransmit.pop_front() {
-                    let mut offset = retransmit.offset;
-                    if offset < tx.send_base {
-                        let skip = tx.send_base - offset;
-                        if skip >= retransmit.len as u64 {
-                            if retransmit.fin && !tx.fin_acked {
-                                tx.retransmit.push_back(Retransmit {
-                                    offset: tx.send_base,
-                                    len: 0,
-                                    fin: true,
-                                });
-                            }
-                            continue;
-                        }
-                        offset = tx.send_base;
-                    }
-                    let max_len = (retransmit.len as u64 - (offset - retransmit.offset))
-                        .min(available as u64) as usize;
-                    let buffer_offset = (offset - tx.send_base) as usize;
-                    let take = max_len.min(tx.buffer.len().saturating_sub(buffer_offset));
-                    if take == 0 && max_len > 0 {
-                        tx.retransmit.push_front(Retransmit {
-                            offset,
-                            len: max_len,
-                            fin: retransmit.fin,
-                        });
-                        break;
-                    }
-                    if take == 0 && !retransmit.fin {
-                        continue;
-                    }
-                    let data = if take == 0 {
-                        Bytes::new()
-                    } else {
-                        let buf = tx.buffer.make_contiguous();
-                        Bytes::copy_from_slice(&buf[buffer_offset..buffer_offset + take])
-                    };
-                    let fin = retransmit.fin && take == max_len;
-                    if take < max_len || (retransmit.fin && !fin) {
-                        tx.retransmit.push_front(Retransmit {
-                            offset: offset + take as u64,
-                            len: max_len - take,
-                            fin: retransmit.fin,
-                        });
-                    }
-                    let frame = Frame::Stream {
-                        id,
-                        offset,
-                        data,
-                        fin,
-                    };
-                    let sent = SentFrame::Stream {
-                        id,
-                        offset,
-                        len: take as u64,
-                        fin,
-                    };
-                    (frame, sent)
-                } else if tx.sent_offset < tx.next_offset {
-                    let buffer_offset = (tx.sent_offset - tx.send_base) as usize;
-                    let remaining = tx.buffer.len().saturating_sub(buffer_offset);
-                    let take = remaining
-                        .min(available)
-                        .min((tx.next_offset - tx.sent_offset) as usize);
-                    if take == 0 {
-                        break;
-                    }
-                    let offset = tx.sent_offset;
-                    let data = {
-                        let buf = tx.buffer.make_contiguous();
-                        Bytes::copy_from_slice(&buf[buffer_offset..buffer_offset + take])
-                    };
-                    tx.sent_offset += take as u64;
-                    let fin = tx.fin_requested && !tx.fin_sent && tx.sent_offset == tx.next_offset;
-                    if fin {
-                        tx.fin_sent = true;
-                    }
-                    let frame = Frame::Stream {
-                        id,
-                        offset,
-                        data,
-                        fin,
-                    };
-                    let sent = SentFrame::Stream {
-                        id,
-                        offset,
-                        len: take as u64,
-                        fin,
-                    };
-                    (frame, sent)
-                } else if tx.fin_requested && !tx.fin_sent {
-                    tx.fin_sent = true;
-                    let offset = tx.next_offset;
-                    (
-                        Frame::Stream {
-                            id,
-                            offset,
-                            data: Bytes::new(),
-                            fin: true,
-                        },
-                        SentFrame::Stream {
-                            id,
-                            offset,
-                            len: 0,
-                            fin: true,
-                        },
-                    )
-                } else {
-                    continue;
-                }
+            let Some(tx) = self
+                .streams
+                .get_mut(&id)
+                .and_then(|state| state.tx.as_mut())
+            else {
+                break;
             };
-            let (frame, sent) = frame_and_sent;
-            let encoded = wire::encode_frames(std::slice::from_ref(&frame));
-            if payload.len() + encoded.len() > capacity {
-                if let Frame::Stream {
-                    id,
-                    offset,
-                    data,
-                    fin,
-                } = frame
-                {
-                    if !data.is_empty() {
-                        if let Some(tx) = self.streams.get_mut(&id).and_then(|s| s.tx.as_mut()) {
-                            let len = data.len();
-                            tx.retransmit.push_front(Retransmit { offset, len, fin });
-                        }
-                    } else if fin
-                        && let Some(tx) = self.streams.get_mut(&id).and_then(|s| s.tx.as_mut())
-                    {
-                        tx.fin_sent = false;
-                    }
-                }
+            if tx.reset.is_some() {
                 break;
             }
-            payload.extend_from_slice(&encoded);
-            sent_frames.push(Some(sent));
-            *ack_eliciting = true;
+            if let Some(retransmit) = tx.retransmit.pop_front() {
+                let mut offset = retransmit.offset;
+                if offset < tx.send_base {
+                    let skip = tx.send_base - offset;
+                    if skip >= retransmit.len as u64 {
+                        if retransmit.fin && !tx.fin_acked {
+                            tx.retransmit.push_back(Retransmit {
+                                offset: tx.send_base,
+                                len: 0,
+                                fin: true,
+                            });
+                        }
+                        continue;
+                    }
+                    offset = tx.send_base;
+                }
+                let max_len = (retransmit.len as u64 - (offset - retransmit.offset))
+                    .min(available as u64) as usize;
+                let buffer_offset = (offset - tx.send_base) as usize;
+                let take = max_len.min(tx.buffer.len().saturating_sub(buffer_offset));
+                if take == 0 && max_len > 0 {
+                    tx.retransmit.push_front(Retransmit {
+                        offset,
+                        len: max_len,
+                        fin: retransmit.fin,
+                    });
+                    break;
+                }
+                if take == 0 && !retransmit.fin {
+                    continue;
+                }
+                let fin = retransmit.fin && take == max_len;
+                if take < max_len || (retransmit.fin && !fin) {
+                    tx.retransmit.push_front(Retransmit {
+                        offset: offset + take as u64,
+                        len: max_len - take,
+                        fin: retransmit.fin,
+                    });
+                }
+                if payload.len() + wire::stream_frame_len(id, offset, take) > capacity {
+                    if take > 0 {
+                        tx.retransmit.push_front(Retransmit {
+                            offset,
+                            len: take,
+                            fin,
+                        });
+                    } else if fin {
+                        tx.fin_sent = false;
+                    }
+                    break;
+                }
+                let data = if take == 0 {
+                    &[][..]
+                } else {
+                    let buf = tx.buffer.make_contiguous();
+                    &buf[buffer_offset..buffer_offset + take]
+                };
+                wire::encode_stream_frame(payload, id, offset, data, fin);
+                sent_frames.push(Some(SentFrame::Stream {
+                    id,
+                    offset,
+                    len: take as u64,
+                    fin,
+                }));
+                *ack_eliciting = true;
+            } else if tx.sent_offset < tx.next_offset {
+                let buffer_offset = (tx.sent_offset - tx.send_base) as usize;
+                let remaining = tx.buffer.len().saturating_sub(buffer_offset);
+                let take = remaining
+                    .min(available)
+                    .min((tx.next_offset - tx.sent_offset) as usize);
+                if take == 0 {
+                    break;
+                }
+                let offset = tx.sent_offset;
+                tx.sent_offset += take as u64;
+                let fin = tx.fin_requested && !tx.fin_sent && tx.sent_offset == tx.next_offset;
+                if fin {
+                    tx.fin_sent = true;
+                }
+                if payload.len() + wire::stream_frame_len(id, offset, take) > capacity {
+                    tx.retransmit.push_front(Retransmit {
+                        offset,
+                        len: take,
+                        fin,
+                    });
+                    break;
+                }
+                let data = {
+                    let buf = tx.buffer.make_contiguous();
+                    &buf[buffer_offset..buffer_offset + take]
+                };
+                wire::encode_stream_frame(payload, id, offset, data, fin);
+                sent_frames.push(Some(SentFrame::Stream {
+                    id,
+                    offset,
+                    len: take as u64,
+                    fin,
+                }));
+                *ack_eliciting = true;
+            } else if tx.fin_requested && !tx.fin_sent {
+                tx.fin_sent = true;
+                let offset = tx.next_offset;
+                if payload.len() + wire::stream_frame_len(id, offset, 0) > capacity {
+                    tx.fin_sent = false;
+                    break;
+                }
+                wire::encode_stream_frame(payload, id, offset, &[], true);
+                sent_frames.push(Some(SentFrame::Stream {
+                    id,
+                    offset,
+                    len: 0,
+                    fin: true,
+                }));
+                *ack_eliciting = true;
+            } else {
+                continue;
+            }
             if payload.len() + 32 > capacity {
                 break;
             }
