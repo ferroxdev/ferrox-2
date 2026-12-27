@@ -2034,9 +2034,8 @@ impl Connection {
             let mut ack_eliciting = false;
             if has_ack {
                 if let Some(ack) = self.spaces[index].build_ack() {
-                    let encoded = wire::encode_frames(&[ack]);
-                    if payload.len() + encoded.len() <= capacity {
-                        payload.extend_from_slice(&encoded);
+                    if payload.len() + ack.encoded_len() <= capacity {
+                        ack.encode(&mut payload);
                         sent_frames.push(None);
                         self.spaces[index].ack_pending = false;
                     }
@@ -2044,11 +2043,10 @@ impl Connection {
             }
             if !blocked {
                 loop {
-                    let Some(frame) = self.spaces[index].control.front().cloned() else {
+                    let Some(frame) = self.spaces[index].control.front() else {
                         break;
                     };
-                    let encoded = wire::encode_frames(std::slice::from_ref(&frame));
-                    if payload.len() + encoded.len() > capacity {
+                    if payload.len() + frame.encoded_len() > capacity {
                         break;
                     }
                     let frame = self.spaces[index]
@@ -2058,7 +2056,7 @@ impl Connection {
                     if frame.is_ack_eliciting() {
                         ack_eliciting = true;
                     }
-                    payload.extend_from_slice(&encoded);
+                    frame.encode(&mut payload);
                     if matches!(frame, Frame::Ping) {
                         sent_frames.push(None);
                     } else {
@@ -2076,55 +2074,52 @@ impl Connection {
                     if available == 0 {
                         break;
                     }
-                    let crypt = &mut self.spaces[index].crypto;
-                    let (offset, take) = if let Some((offset, len)) = crypt.retransmit.pop_front() {
-                        let take = usize::try_from(len)
-                            .unwrap_or(0)
-                            .min(available)
-                            .min(crypt.send_buf.len().saturating_sub(offset as usize));
-                        if take == 0 {
-                            continue;
+                    let (offset, take) = {
+                        let crypt = &mut self.spaces[index].crypto;
+                        if let Some((offset, len)) = crypt.retransmit.pop_front() {
+                            let take = usize::try_from(len)
+                                .unwrap_or(0)
+                                .min(available)
+                                .min(crypt.send_buf.len().saturating_sub(offset as usize));
+                            if take == 0 {
+                                continue;
+                            }
+                            if take < usize::try_from(len).unwrap_or(0) {
+                                crypt
+                                    .retransmit
+                                    .push_front((offset + take as u64, len - take as u64));
+                            }
+                            (offset, take)
+                        } else {
+                            let remaining = crypt
+                                .send_buf
+                                .len()
+                                .saturating_sub(crypt.send_offset as usize);
+                            let take = remaining.min(available);
+                            if take == 0 {
+                                break;
+                            }
+                            let offset = crypt.send_offset;
+                            crypt.send_offset += take as u64;
+                            (offset, take)
                         }
-                        if take < usize::try_from(len).unwrap_or(0) {
-                            crypt
-                                .retransmit
-                                .push_front((offset + take as u64, len - take as u64));
-                        }
-                        (offset, take)
-                    } else {
-                        let remaining = crypt
-                            .send_buf
-                            .len()
-                            .saturating_sub(crypt.send_offset as usize);
-                        let take = remaining.min(available);
-                        if take == 0 {
-                            break;
-                        }
-                        let offset = crypt.send_offset;
-                        crypt.send_offset += take as u64;
-                        (offset, take)
                     };
-                    let data = Bytes::copy_from_slice(
-                        &crypt.send_buf[offset as usize..offset as usize + take],
-                    );
-                    let frame = Frame::Crypto { offset, data };
-                    let encoded = wire::encode_frames(&[frame]);
-                    if payload.len() + encoded.len() > capacity {
+                    let encoded_len = wire::crypto_frame_len(offset, take);
+                    if payload.len() + encoded_len > capacity {
                         if take > 1 {
-                            let shrink = payload.len() + encoded.len() - capacity;
+                            let shrink = payload.len() + encoded_len - capacity;
                             let new_take = take.saturating_sub(shrink);
                             if new_take > 0 {
                                 self.spaces[index].crypto.retransmit.push_front((
                                     offset + new_take as u64,
                                     (take - new_take) as u64,
                                 ));
-                                let data = Bytes::copy_from_slice(
+                                wire::encode_crypto_frame(
+                                    &mut payload,
+                                    offset,
                                     &self.spaces[index].crypto.send_buf
                                         [offset as usize..offset as usize + new_take],
                                 );
-                                let frame = Frame::Crypto { offset, data };
-                                let encoded = wire::encode_frames(&[frame]);
-                                payload.extend_from_slice(&encoded);
                                 sent_frames.push(Some(SentFrame::Crypto {
                                     offset,
                                     len: new_take as u64,
@@ -2139,7 +2134,12 @@ impl Connection {
                         }
                         break;
                     }
-                    payload.extend_from_slice(&encoded);
+                    wire::encode_crypto_frame(
+                        &mut payload,
+                        offset,
+                        &self.spaces[index].crypto.send_buf
+                            [offset as usize..offset as usize + take],
+                    );
                     sent_frames.push(Some(SentFrame::Crypto {
                         offset,
                         len: take as u64,
@@ -2149,23 +2149,22 @@ impl Connection {
             }
             if space == Space::Data && !blocked {
                 loop {
-                    let Some(front) = self.datagrams_send.front().cloned() else {
+                    let Some(front) = self.datagrams_send.front() else {
                         break;
                     };
-                    let frame = Frame::Datagram(front.clone());
-                    let encoded = wire::encode_frames(&[frame]);
-                    if payload.len() + encoded.len() > capacity {
+                    let front_len = front.len();
+                    if payload.len() + wire::datagram_frame_len(front_len) > capacity {
                         if payload.is_empty() {
                             self.datagrams_send.pop_front();
                             self.datagrams_send_len =
-                                self.datagrams_send_len.saturating_sub(front.len());
+                                self.datagrams_send_len.saturating_sub(front_len);
                             continue;
                         }
                         break;
                     }
                     let data = self.datagrams_send.pop_front().unwrap_or_default();
                     self.datagrams_send_len = self.datagrams_send_len.saturating_sub(data.len());
-                    payload.extend_from_slice(&encoded);
+                    wire::encode_datagram_frame(&mut payload, &data);
                     sent_frames.push(None);
                     ack_eliciting = true;
                 }

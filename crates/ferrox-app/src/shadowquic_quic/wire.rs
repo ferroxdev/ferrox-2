@@ -108,6 +108,52 @@ pub fn space_from_type(packet_type: u8) -> Option<Space> {
     }
 }
 
+pub fn crypto_frame_len(offset: u64, len: usize) -> usize {
+    1 + VarInt(offset).size() + VarInt(len as u64).size() + len
+}
+
+pub fn encode_crypto_frame(out: &mut Vec<u8>, offset: u64, data: &[u8]) {
+    out.push(0x06);
+    VarInt(offset).encode(out);
+    VarInt(data.len() as u64).encode(out);
+    out.extend_from_slice(data);
+}
+
+pub fn stream_frame_len(id: StreamId, offset: u64, len: usize) -> usize {
+    1 + VarInt(id.0).size()
+        + if offset > 0 { VarInt(offset).size() } else { 0 }
+        + VarInt(len as u64).size()
+        + len
+}
+
+pub fn encode_stream_frame(out: &mut Vec<u8>, id: StreamId, offset: u64, data: &[u8], fin: bool) {
+    let mut frame_type = 0x08u8;
+    if offset > 0 {
+        frame_type |= 0x04;
+    }
+    frame_type |= 0x02;
+    if fin {
+        frame_type |= 0x01;
+    }
+    out.push(frame_type);
+    VarInt(id.0).encode(out);
+    if offset > 0 {
+        VarInt(offset).encode(out);
+    }
+    VarInt(data.len() as u64).encode(out);
+    out.extend_from_slice(data);
+}
+
+pub fn datagram_frame_len(len: usize) -> usize {
+    1 + VarInt(len as u64).size() + len
+}
+
+pub fn encode_datagram_frame(out: &mut Vec<u8>, data: &[u8]) {
+    out.push(0x31);
+    VarInt(data.len() as u64).encode(out);
+    out.extend_from_slice(data);
+}
+
 #[derive(Clone, Debug)]
 pub enum Frame {
     Ack {
@@ -237,7 +283,7 @@ impl Frame {
                     + v(reason.len() as u64)
                     + reason.len()
             }
-            Self::Datagram(data) => 1 + v(data.len() as u64) + data.len(),
+            Self::Datagram(data) => datagram_frame_len(data.len()),
         }
     }
 
@@ -267,34 +313,13 @@ impl Frame {
                     VarInt(*ce).encode(out);
                 }
             }
-            Self::Crypto { offset, data } => {
-                out.push(0x06);
-                VarInt(*offset).encode(out);
-                VarInt(data.len() as u64).encode(out);
-                out.extend_from_slice(data);
-            }
+            Self::Crypto { offset, data } => encode_crypto_frame(out, *offset, data),
             Self::Stream {
                 id,
                 offset,
                 data,
                 fin,
-            } => {
-                let mut frame_type = 0x08u8;
-                if *offset > 0 {
-                    frame_type |= 0x04;
-                }
-                frame_type |= 0x02;
-                if *fin {
-                    frame_type |= 0x01;
-                }
-                out.push(frame_type);
-                VarInt(id.0).encode(out);
-                if *offset > 0 {
-                    VarInt(*offset).encode(out);
-                }
-                VarInt(data.len() as u64).encode(out);
-                out.extend_from_slice(data);
-            }
+            } => encode_stream_frame(out, *id, *offset, data, *fin),
             Self::ResetStream {
                 id,
                 error_code,
@@ -347,11 +372,7 @@ impl Frame {
                 out.extend_from_slice(reason.as_bytes());
             }
             Self::HandshakeDone => out.push(0x1e),
-            Self::Datagram(data) => {
-                out.push(0x31);
-                VarInt(data.len() as u64).encode(out);
-                out.extend_from_slice(data);
-            }
+            Self::Datagram(data) => encode_datagram_frame(out, data),
             Self::DataBlocked(limit) => {
                 out.push(0x14);
                 VarInt(*limit).encode(out);
