@@ -85,6 +85,7 @@ pub struct Connection {
     stats_sent_packets: u64,
     stats_congestion_events: u64,
     app_limited: bool,
+    generation: u64,
 }
 
 struct KeyState {
@@ -106,7 +107,7 @@ struct CloseState {
 
 struct CryptoRecv {
     next: u64,
-    out_of_order: BTreeMap<u64, Vec<u8>>,
+    out_of_order: BTreeMap<u64, Bytes>,
     ready: Vec<u8>,
 }
 
@@ -179,43 +180,45 @@ impl SpaceState {
 
     fn build_ack(&self) -> Option<Frame> {
         let largest = self.largest_recv_pn?;
-        let mut blocks: Vec<(u64, u64)> = Vec::new();
         let mut iter = self.received.iter().rev();
         let &top = iter.next()?;
+        let first_high = top;
         let mut block_high = top;
         let mut block_low = top;
+        let mut first_low = None;
+        let mut prev_low = 0;
+        let mut completed = 0usize;
+        let mut ranges = Vec::new();
         for &pn in iter {
             if pn + 1 == block_low {
                 block_low = pn;
-            } else {
-                blocks.push((block_high, block_low));
-                if blocks.len() >= 32 {
-                    break;
-                }
-                block_high = pn;
-                block_low = pn;
-            }
-        }
-        if blocks.len() < 32 {
-            blocks.push((block_high, block_low));
-        }
-        let (first_high, first_low) = blocks[0];
-        let first_range = first_high - first_low;
-        let mut ranges = Vec::new();
-        let mut prev_low = first_low;
-        let mut first = true;
-        for (high, low) in blocks {
-            if first {
-                first = false;
                 continue;
             }
-            ranges.push((prev_low - high - 2, high - low));
-            prev_low = low;
+            if first_low.is_none() {
+                first_low = Some(block_low);
+            } else {
+                ranges.push((prev_low - block_high - 2, block_high - block_low));
+            }
+            prev_low = block_low;
+            completed += 1;
+            if completed >= 32 {
+                break;
+            }
+            block_high = pn;
+            block_low = pn;
         }
+        if completed < 32 {
+            if first_low.is_none() {
+                first_low = Some(block_low);
+            } else {
+                ranges.push((prev_low - block_high - 2, block_high - block_low));
+            }
+        }
+        let first_low = first_low?;
         Some(Frame::Ack {
             largest: largest.max(first_high),
             delay: 0,
-            first_range,
+            first_range: first_high - first_low,
             ranges,
             ecn: None,
         })
@@ -243,11 +246,11 @@ struct StreamTx {
 }
 
 struct StreamRx {
-    buffered: VecDeque<u8>,
+    buffered: VecDeque<Bytes>,
     read_offset: u64,
     buffered_end: u64,
     highest: u64,
-    out_of_order: BTreeMap<u64, Vec<u8>>,
+    out_of_order: BTreeMap<u64, Bytes>,
     final_size: Option<u64>,
     reset: Option<u64>,
     stopped: Option<u64>,
@@ -258,11 +261,6 @@ struct StreamRx {
 struct StreamState {
     tx: Option<StreamTx>,
     rx: Option<StreamRx>,
-}
-
-struct Decrypted {
-    pn: u64,
-    plaintext: Vec<u8>,
 }
 
 fn random_bytes(len: usize) -> Vec<u8> {
@@ -323,32 +321,41 @@ fn encode_packet(
             }
         }
     }
-    let mut header = Vec::with_capacity(fixed + 8 + PN_LEN);
+    let payload_len = payload.len();
+    let length_len = if long {
+        VarInt((PN_LEN + payload_len + TAG_LEN) as u64).size()
+    } else {
+        0
+    };
+    let mut packet = Vec::with_capacity(fixed + length_len + PN_LEN + payload_len + TAG_LEN);
     if long {
         let packet_type = wire::long_packet_type(space);
-        header.push(0xc0 | (packet_type << 4) | ((PN_LEN - 1) as u8));
-        header.extend_from_slice(&version.to_be_bytes());
-        header.push(dcid.len() as u8);
-        header.extend_from_slice(dcid);
-        header.push(scid.len() as u8);
-        header.extend_from_slice(scid);
+        packet.push(0xc0 | (packet_type << 4) | ((PN_LEN - 1) as u8));
+        packet.extend_from_slice(&version.to_be_bytes());
+        packet.push(dcid.len() as u8);
+        packet.extend_from_slice(dcid);
+        packet.push(scid.len() as u8);
+        packet.extend_from_slice(scid);
         if space == Space::Initial {
-            VarInt(token.len() as u64).encode(&mut header);
-            header.extend_from_slice(token);
+            VarInt(token.len() as u64).encode(&mut packet);
+            packet.extend_from_slice(token);
         }
-        VarInt((PN_LEN + payload.len() + TAG_LEN) as u64).encode(&mut header);
+        VarInt((PN_LEN + payload_len + TAG_LEN) as u64).encode(&mut packet);
     } else {
-        header.push(0x40 | ((PN_LEN - 1) as u8) | if key_phase { 0x04 } else { 0 });
-        header.extend_from_slice(dcid);
+        packet.push(0x40 | ((PN_LEN - 1) as u8) | if key_phase { 0x04 } else { 0 });
+        packet.extend_from_slice(dcid);
     }
-    let pn_offset = header.len();
-    header.extend_from_slice(&pn_bytes);
-    let tag = keys
-        .packet
-        .encrypt_in_place(pn, &header, &mut payload)
-        .map_err(|_| unreachable_crypto())?;
-    let mut packet = header;
+    let pn_offset = packet.len();
+    packet.extend_from_slice(&pn_bytes);
+    let payload_start = packet.len();
     packet.extend_from_slice(&payload);
+    let tag = {
+        let (head, tail) = packet.split_at_mut(payload_start);
+        keys.packet
+            .encrypt_in_place(pn, head, &mut tail[..payload_len])
+            .map_err(|_| unreachable_crypto())?
+    };
+    packet.truncate(payload_start + payload_len);
     packet.extend_from_slice(tag.as_ref());
     let sample_start = pn_offset + 4;
     let sample_len = keys.header.sample_len();
@@ -442,11 +449,66 @@ fn unprotect_packet(
     })
 }
 
-fn open_packet(key: &dyn PacketKey, pn: u64, header: &[u8], payload: &[u8]) -> Option<Vec<u8>> {
-    let mut payload = payload.to_vec();
-    let plain_len = key.decrypt_in_place(pn, header, &mut payload).ok()?.len();
-    payload.truncate(plain_len);
-    Some(payload)
+fn open_packet(key: &dyn PacketKey, pn: u64, header: &[u8], payload: &mut Vec<u8>) -> bool {
+    let Ok(plain) = key.decrypt_in_place(pn, header, payload) else {
+        return false;
+    };
+    let len = plain.len();
+    payload.truncate(len);
+    true
+}
+
+fn receive_crypto(recv: &mut CryptoRecv, offset: u64, data: Bytes) {
+    let Some(end) = offset.checked_add(data.len() as u64) else {
+        return;
+    };
+    if end <= recv.next {
+        return;
+    }
+    let mut start = offset;
+    let mut slice = data;
+    if start < recv.next {
+        let skip = usize::try_from(recv.next - start).unwrap_or(usize::MAX);
+        if skip >= slice.len() {
+            return;
+        }
+        slice = slice.slice(skip..);
+        start = recv.next;
+    }
+    if start == recv.next {
+        recv.ready.extend_from_slice(&slice);
+        recv.next = end;
+        while let Some((&ooo_offset, _)) = recv.out_of_order.first_key_value() {
+            if ooo_offset > recv.next {
+                break;
+            }
+            let Some(ooo_data) = recv.out_of_order.remove(&ooo_offset) else {
+                break;
+            };
+            let ooo_end = ooo_offset + ooo_data.len() as u64;
+            if ooo_end > recv.next {
+                let skip = usize::try_from(recv.next - ooo_offset).unwrap_or(usize::MAX);
+                recv.ready.extend_from_slice(&ooo_data[skip..]);
+                recv.next = ooo_end;
+            }
+        }
+    } else {
+        recv.out_of_order.insert(start, slice);
+    }
+}
+
+fn remove_acked(
+    sent: &mut BTreeMap<u64, SentPacket>,
+    high: u64,
+    low: u64,
+    acked: &mut Vec<(u64, SentPacket)>,
+) {
+    while let Some((&pn, _)) = sent.range(low..=high).next() {
+        let Some(packet) = sent.remove(&pn) else {
+            break;
+        };
+        acked.push((pn, packet));
+    }
 }
 
 impl Connection {
@@ -677,6 +739,7 @@ impl Connection {
             stats_sent_packets: 0,
             stats_congestion_events: 0,
             app_limited: false,
+            generation: 0,
         })
     }
 
@@ -711,6 +774,10 @@ impl Connection {
 
     pub fn is_closed(&self) -> bool {
         self.closed || self.close.is_some()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn crypto_session(&self) -> &dyn Session {
@@ -770,6 +837,7 @@ impl Connection {
         if self.close.is_some() || self.closed {
             return;
         }
+        self.generation = self.generation.wrapping_add(1);
         self.close = Some(CloseState {
             transport: false,
             error_code: error_code.into_inner(),
@@ -787,6 +855,7 @@ impl Connection {
     }
 
     fn fail(&mut self, now: Instant, error: ConnectionError, send_close: bool) {
+        self.generation = self.generation.wrapping_add(1);
         if send_close && self.close.is_none() {
             let (transport, code, frame_type, reason) = match &error {
                 ConnectionError::TransportError(error) => {
@@ -941,50 +1010,8 @@ impl Connection {
         Ok(())
     }
 
-    fn receive_crypto(&mut self, space_index: usize, offset: u64, data: &[u8]) {
-        let end = match offset.checked_add(data.len() as u64) {
-            Some(end) => end,
-            None => return,
-        };
-        let recv = &mut self.spaces[space_index].crypto.recv;
-        if end <= recv.next {
-            return;
-        }
-        let mut start = offset;
-        let mut slice = data;
-        if start < recv.next {
-            let skip = usize::try_from(recv.next - start).unwrap_or(usize::MAX);
-            if skip >= slice.len() {
-                return;
-            }
-            slice = &slice[skip..];
-            start = recv.next;
-        }
-        if start == recv.next {
-            recv.ready.extend_from_slice(slice);
-            recv.next = end;
-            loop {
-                let first = recv
-                    .out_of_order
-                    .first_key_value()
-                    .map(|(offset, data)| (*offset, data.clone()));
-                let Some((ooo_offset, ooo_data)) = first else {
-                    break;
-                };
-                if ooo_offset > recv.next {
-                    break;
-                }
-                recv.out_of_order.remove(&ooo_offset);
-                let ooo_end = ooo_offset + ooo_data.len() as u64;
-                if ooo_end > recv.next {
-                    let skip = usize::try_from(recv.next - ooo_offset).unwrap_or(usize::MAX);
-                    recv.ready.extend_from_slice(&ooo_data[skip..]);
-                    recv.next = ooo_end;
-                }
-            }
-        } else {
-            recv.out_of_order.insert(start, slice.to_vec());
-        }
+    fn receive_crypto(&mut self, space_index: usize, offset: u64, data: Bytes) {
+        receive_crypto(&mut self.spaces[space_index].crypto.recv, offset, data);
     }
 
     fn handle_datagram(
@@ -997,7 +1024,7 @@ impl Connection {
         if self.closed && self.close.is_none() {
             return;
         }
-        let data = datagram.to_vec();
+        let data = datagram.freeze();
         if data.is_empty() {
             return;
         }
@@ -1046,8 +1073,7 @@ impl Connection {
                 }
                 offset += next;
             } else {
-                let local_cid = self.local_cid.clone();
-                let pn_offset = 1 + local_cid.len();
+                let pn_offset = 1 + self.local_cid.len();
                 if pn_offset > slice.len() {
                     break;
                 }
@@ -1095,39 +1121,33 @@ impl Connection {
         }) else {
             return false;
         };
+        let UnprotectedPacket {
+            header,
+            mut payload,
+            pn,
+            key_phase,
+        } = unprotected;
         let mut rotate = false;
-        let plaintext = if space == Space::Data {
-            if unprotected.key_phase == self.keys.data_phase {
+        let opened = if space == Space::Data {
+            if key_phase == self.keys.data_phase {
                 let Some(keys) = self.keys.data.as_ref() else {
                     return false;
                 };
-                open_packet(
-                    keys.remote.packet.as_ref(),
-                    unprotected.pn,
-                    &unprotected.header,
-                    &unprotected.payload,
-                )
+                open_packet(keys.remote.packet.as_ref(), pn, &header, &mut payload)
             } else {
-                let next = self.keys.data_next.as_ref().and_then(|next| {
-                    open_packet(
-                        next.remote.as_ref(),
-                        unprotected.pn,
-                        &unprotected.header,
-                        &unprotected.payload,
-                    )
+                let mut next_payload = payload.clone();
+                let next = self.keys.data_next.as_ref().is_some_and(|next| {
+                    open_packet(next.remote.as_ref(), pn, &header, &mut next_payload)
                 });
-                if next.is_some() {
+                if next {
                     rotate = true;
-                    next
+                    payload = next_payload;
+                    true
                 } else {
-                    self.keys.data_prev.as_ref().and_then(|prev| {
-                        open_packet(
-                            prev.as_ref(),
-                            unprotected.pn,
-                            &unprotected.header,
-                            &unprotected.payload,
-                        )
-                    })
+                    self.keys
+                        .data_prev
+                        .as_ref()
+                        .is_some_and(|prev| open_packet(prev.as_ref(), pn, &header, &mut payload))
                 }
             }
         } else {
@@ -1136,26 +1156,19 @@ impl Connection {
                 Space::Handshake => self.keys.handshake.as_ref(),
                 Space::Data => None,
             };
-            keys.and_then(|keys| {
-                open_packet(
-                    keys.remote.packet.as_ref(),
-                    unprotected.pn,
-                    &unprotected.header,
-                    &unprotected.payload,
-                )
+            keys.is_some_and(|keys| {
+                open_packet(keys.remote.packet.as_ref(), pn, &header, &mut payload)
             })
         };
-        let Some(plaintext) = plaintext else {
+        if !opened {
             return false;
-        };
-        if rotate {
-            self.rotate_data_keys(unprotected.key_phase);
         }
-        let decrypted = Decrypted {
-            pn: unprotected.pn,
-            plaintext,
-        };
-        let frames = match wire::decode_frames(&decrypted.plaintext) {
+        self.generation = self.generation.wrapping_add(1);
+        if rotate {
+            self.rotate_data_keys(key_phase);
+        }
+        let plaintext = Bytes::from(payload);
+        let frames = match wire::decode_frames(plaintext) {
             Ok(frames) => frames,
             Err(error) => {
                 self.fail(now, ConnectionError::TransportError(error), true);
@@ -1163,20 +1176,20 @@ impl Connection {
             }
         };
         self.last_activity = now;
-        if self.spaces[index].received.contains(&decrypted.pn) {
+        if self.spaces[index].received.contains(&pn) {
             self.spaces[index].ack_pending = true;
             return true;
         }
-        self.spaces[index].received.insert(decrypted.pn);
+        self.spaces[index].received.insert(pn);
         if self.spaces[index].received.len() > 4096 {
             if let Some(first) = self.spaces[index].received.iter().next().copied() {
                 self.spaces[index].received.remove(&first);
             }
         }
         match self.spaces[index].largest_recv_pn {
-            Some(largest) if largest >= decrypted.pn => {}
+            Some(largest) if largest >= pn => {}
             _ => {
-                self.spaces[index].largest_recv_pn = Some(decrypted.pn);
+                self.spaces[index].largest_recv_pn = Some(pn);
             }
         }
         let mut ack_eliciting = false;
@@ -1216,7 +1229,7 @@ impl Connection {
             return;
         };
         pos += 1 + usize::from(scid_len);
-        let mut supported = Vec::new();
+        let mut supported = false;
         while pos + 4 <= packet.len() {
             let version = u32::from_be_bytes([
                 packet[pos],
@@ -1224,10 +1237,13 @@ impl Connection {
                 packet[pos + 2],
                 packet[pos + 3],
             ]);
-            supported.push(version);
+            if version == self.version {
+                supported = true;
+                break;
+            }
             pos += 4;
         }
-        if !supported.contains(&self.version) {
+        if !supported {
             self.fail(now, ConnectionError::VersionMismatch, false);
         }
     }
@@ -1250,7 +1266,7 @@ impl Connection {
                 self.on_ack(now, space_index, largest, delay, first_range, &ranges);
             }
             Frame::Crypto { offset, data } => {
-                self.receive_crypto(space_index, offset, &data);
+                self.receive_crypto(space_index, offset, data);
             }
             Frame::Stream {
                 id,
@@ -1261,7 +1277,7 @@ impl Connection {
                 if space_index != 2 {
                     return Err(protocol_violation("STREAM in handshake space"));
                 }
-                self.on_stream_frame(id, offset, &data, fin)?;
+                self.on_stream_frame(id, offset, data, fin)?;
             }
             Frame::ResetStream {
                 id,
@@ -1397,9 +1413,14 @@ impl Connection {
         if first_range > largest {
             return;
         }
-        let mut blocks = Vec::with_capacity(ranges.len() + 1);
+        let mut acked: Vec<(u64, SentPacket)> = Vec::new();
         let first_low = largest - first_range;
-        blocks.push((largest, first_low));
+        remove_acked(
+            &mut self.spaces[space_index].sent,
+            largest,
+            first_low,
+            &mut acked,
+        );
         let mut prev_low = first_low;
         for &(gap, range) in ranges {
             let Some(high) = prev_low.checked_sub(gap + 2) else {
@@ -1409,21 +1430,8 @@ impl Connection {
                 break;
             }
             let low = high - range;
-            blocks.push((high, low));
+            remove_acked(&mut self.spaces[space_index].sent, high, low, &mut acked);
             prev_low = low;
-        }
-        let mut acked: Vec<(u64, SentPacket)> = Vec::new();
-        for (high, low) in blocks {
-            let pns: Vec<u64> = self.spaces[space_index]
-                .sent
-                .range(low..=high)
-                .map(|(&pn, _)| pn)
-                .collect();
-            for pn in pns {
-                if let Some(packet) = self.spaces[space_index].sent.remove(&pn) {
-                    acked.push((pn, packet));
-                }
-            }
         }
         if acked.is_empty() {
             return;
@@ -1516,7 +1524,6 @@ impl Connection {
         }
         let mut total_lost_bytes = 0u64;
         let mut latest_sent = now;
-        let mut frames_to_requeue: Vec<SentFrame> = Vec::new();
         for pn in lost_pns {
             let Some(packet) = self.spaces[space_index].sent.remove(&pn) else {
                 continue;
@@ -1529,7 +1536,7 @@ impl Connection {
             }
             for frame in packet.frames {
                 if !matches!(frame, SentFrame::Control(Frame::Ping)) {
-                    frames_to_requeue.push(frame);
+                    let _ = self.requeue(space_index, frame);
                 }
             }
         }
@@ -1537,9 +1544,6 @@ impl Connection {
             self.stats_congestion_events += 1;
             self.congestion
                 .on_congestion_event(now, latest_sent, false, false, total_lost_bytes);
-        }
-        for frame in frames_to_requeue {
-            let _ = self.requeue(space_index, frame);
         }
     }
 
@@ -1674,7 +1678,7 @@ impl Connection {
         &mut self,
         id: StreamId,
         offset: u64,
-        data: &[u8],
+        data: Bytes,
         fin: bool,
     ) -> Result<(), TransportError> {
         let side = self.side;
@@ -1737,7 +1741,7 @@ impl Connection {
             rx.final_size = Some(end);
         }
         if !data.is_empty() {
-            rx.out_of_order.insert(offset, data.to_vec());
+            rx.out_of_order.insert(offset, data);
             assemble_rx(rx);
         }
         Ok(())
@@ -2043,21 +2047,15 @@ impl Connection {
             let mut ack_eliciting = false;
             if has_ack {
                 if let Some(ack) = self.spaces[index].build_ack() {
-                    let encoded = wire::encode_frames(&[ack]);
-                    if payload.len() + encoded.len() <= capacity {
-                        payload.extend_from_slice(&encoded);
-                        sent_frames.push(None);
+                    if payload.len() + ack.encoded_len() <= capacity {
+                        ack.encode(&mut payload);
                         self.spaces[index].ack_pending = false;
                     }
                 }
             }
             if !blocked {
-                loop {
-                    let Some(frame) = self.spaces[index].control.front().cloned() else {
-                        break;
-                    };
-                    let encoded = wire::encode_frames(std::slice::from_ref(&frame));
-                    if payload.len() + encoded.len() > capacity {
+                while let Some(frame) = self.spaces[index].control.front() {
+                    if payload.len() + frame.encoded_len() > capacity {
                         break;
                     }
                     let frame = self.spaces[index]
@@ -2067,11 +2065,9 @@ impl Connection {
                     if frame.is_ack_eliciting() {
                         ack_eliciting = true;
                     }
-                    payload.extend_from_slice(&encoded);
-                    if matches!(frame, Frame::Ping) {
-                        sent_frames.push(None);
-                    } else {
-                        sent_frames.push(Some(SentFrame::Control(frame)));
+                    frame.encode(&mut payload);
+                    if !matches!(frame, Frame::Ping) {
+                        sent_frames.push(SentFrame::Control(frame));
                     }
                 }
             }
@@ -2085,59 +2081,56 @@ impl Connection {
                     if available == 0 {
                         break;
                     }
-                    let crypt = &mut self.spaces[index].crypto;
-                    let (offset, take) = if let Some((offset, len)) = crypt.retransmit.pop_front() {
-                        let take = usize::try_from(len)
-                            .unwrap_or(0)
-                            .min(available)
-                            .min(crypt.send_buf.len().saturating_sub(offset as usize));
-                        if take == 0 {
-                            continue;
+                    let (offset, take) = {
+                        let crypt = &mut self.spaces[index].crypto;
+                        if let Some((offset, len)) = crypt.retransmit.pop_front() {
+                            let take = usize::try_from(len)
+                                .unwrap_or(0)
+                                .min(available)
+                                .min(crypt.send_buf.len().saturating_sub(offset as usize));
+                            if take == 0 {
+                                continue;
+                            }
+                            if take < usize::try_from(len).unwrap_or(0) {
+                                crypt
+                                    .retransmit
+                                    .push_front((offset + take as u64, len - take as u64));
+                            }
+                            (offset, take)
+                        } else {
+                            let remaining = crypt
+                                .send_buf
+                                .len()
+                                .saturating_sub(crypt.send_offset as usize);
+                            let take = remaining.min(available);
+                            if take == 0 {
+                                break;
+                            }
+                            let offset = crypt.send_offset;
+                            crypt.send_offset += take as u64;
+                            (offset, take)
                         }
-                        if take < usize::try_from(len).unwrap_or(0) {
-                            crypt
-                                .retransmit
-                                .push_front((offset + take as u64, len - take as u64));
-                        }
-                        (offset, take)
-                    } else {
-                        let remaining = crypt
-                            .send_buf
-                            .len()
-                            .saturating_sub(crypt.send_offset as usize);
-                        let take = remaining.min(available);
-                        if take == 0 {
-                            break;
-                        }
-                        let offset = crypt.send_offset;
-                        crypt.send_offset += take as u64;
-                        (offset, take)
                     };
-                    let data = Bytes::copy_from_slice(
-                        &crypt.send_buf[offset as usize..offset as usize + take],
-                    );
-                    let frame = Frame::Crypto { offset, data };
-                    let encoded = wire::encode_frames(&[frame]);
-                    if payload.len() + encoded.len() > capacity {
+                    let encoded_len = wire::crypto_frame_len(offset, take);
+                    if payload.len() + encoded_len > capacity {
                         if take > 1 {
-                            let shrink = payload.len() + encoded.len() - capacity;
+                            let shrink = payload.len() + encoded_len - capacity;
                             let new_take = take.saturating_sub(shrink);
                             if new_take > 0 {
                                 self.spaces[index].crypto.retransmit.push_front((
                                     offset + new_take as u64,
                                     (take - new_take) as u64,
                                 ));
-                                let data = Bytes::copy_from_slice(
+                                wire::encode_crypto_frame(
+                                    &mut payload,
+                                    offset,
                                     &self.spaces[index].crypto.send_buf
                                         [offset as usize..offset as usize + new_take],
                                 );
-                                let frame = Frame::Crypto { offset, data };
-                                let encoded = wire::encode_frames(&[frame]);
-                                payload.extend_from_slice(&encoded);
-                                sent_frames.push(Some(SentFrame::Crypto {
+                                sent_frames.push(SentFrame::Crypto {
                                     offset,
                                     len: new_take as u64,
-                                }));
+                                });
                                 ack_eliciting = true;
                             } else {
                                 self.spaces[index]
@@ -2148,34 +2141,34 @@ impl Connection {
                         }
                         break;
                     }
-                    payload.extend_from_slice(&encoded);
-                    sent_frames.push(Some(SentFrame::Crypto {
+                    wire::encode_crypto_frame(
+                        &mut payload,
+                        offset,
+                        &self.spaces[index].crypto.send_buf
+                            [offset as usize..offset as usize + take],
+                    );
+                    sent_frames.push(SentFrame::Crypto {
                         offset,
                         len: take as u64,
-                    }));
+                    });
                     ack_eliciting = true;
                 }
             }
             if space == Space::Data && !blocked {
-                loop {
-                    let Some(front) = self.datagrams_send.front().cloned() else {
-                        break;
-                    };
-                    let frame = Frame::Datagram(front.clone());
-                    let encoded = wire::encode_frames(&[frame]);
-                    if payload.len() + encoded.len() > capacity {
+                while let Some(front) = self.datagrams_send.front() {
+                    let front_len = front.len();
+                    if payload.len() + wire::datagram_frame_len(front_len) > capacity {
                         if payload.is_empty() {
                             self.datagrams_send.pop_front();
                             self.datagrams_send_len =
-                                self.datagrams_send_len.saturating_sub(front.len());
+                                self.datagrams_send_len.saturating_sub(front_len);
                             continue;
                         }
                         break;
                     }
                     let data = self.datagrams_send.pop_front().unwrap_or_default();
                     self.datagrams_send_len = self.datagrams_send_len.saturating_sub(data.len());
-                    payload.extend_from_slice(&encoded);
-                    sent_frames.push(None);
+                    wire::encode_datagram_frame(&mut payload, &data);
                     ack_eliciting = true;
                 }
                 self.fill_stream_frames(
@@ -2227,7 +2220,7 @@ impl Connection {
                     size: size as u64,
                     ack_eliciting,
                     in_flight,
-                    frames: sent_frames.into_iter().flatten().collect(),
+                    frames: sent_frames,
                 },
             );
             self.stats_sent_packets += 1;
@@ -2283,7 +2276,7 @@ impl Connection {
     fn fill_stream_frames(
         &mut self,
         payload: &mut Vec<u8>,
-        sent_frames: &mut Vec<Option<SentFrame>>,
+        sent_frames: &mut Vec<SentFrame>,
         ack_eliciting: &mut bool,
         capacity: usize,
     ) {
@@ -2298,154 +2291,134 @@ impl Connection {
             if available == 0 {
                 break;
             }
-            let frame_and_sent = {
-                let Some(tx) = self
-                    .streams
-                    .get_mut(&id)
-                    .and_then(|state| state.tx.as_mut())
-                else {
-                    break;
-                };
-                if tx.reset.is_some() {
-                    break;
-                }
-                if let Some(retransmit) = tx.retransmit.pop_front() {
-                    let mut offset = retransmit.offset;
-                    if offset < tx.send_base {
-                        let skip = tx.send_base - offset;
-                        if skip >= retransmit.len as u64 {
-                            if retransmit.fin && !tx.fin_acked {
-                                tx.retransmit.push_back(Retransmit {
-                                    offset: tx.send_base,
-                                    len: 0,
-                                    fin: true,
-                                });
-                            }
-                            continue;
-                        }
-                        offset = tx.send_base;
-                    }
-                    let max_len = (retransmit.len as u64 - (offset - retransmit.offset))
-                        .min(available as u64) as usize;
-                    let buffer_offset = (offset - tx.send_base) as usize;
-                    let take = max_len.min(tx.buffer.len().saturating_sub(buffer_offset));
-                    if take == 0 && max_len > 0 {
-                        tx.retransmit.push_front(Retransmit {
-                            offset,
-                            len: max_len,
-                            fin: retransmit.fin,
-                        });
-                        break;
-                    }
-                    if take == 0 && !retransmit.fin {
-                        continue;
-                    }
-                    let data = if take == 0 {
-                        Bytes::new()
-                    } else {
-                        let buf = tx.buffer.make_contiguous();
-                        Bytes::copy_from_slice(&buf[buffer_offset..buffer_offset + take])
-                    };
-                    let fin = retransmit.fin && take == max_len;
-                    if take < max_len || (retransmit.fin && !fin) {
-                        tx.retransmit.push_front(Retransmit {
-                            offset: offset + take as u64,
-                            len: max_len - take,
-                            fin: retransmit.fin,
-                        });
-                    }
-                    let frame = Frame::Stream {
-                        id,
-                        offset,
-                        data,
-                        fin,
-                    };
-                    let sent = SentFrame::Stream {
-                        id,
-                        offset,
-                        len: take as u64,
-                        fin,
-                    };
-                    (frame, sent)
-                } else if tx.sent_offset < tx.next_offset {
-                    let buffer_offset = (tx.sent_offset - tx.send_base) as usize;
-                    let remaining = tx.buffer.len().saturating_sub(buffer_offset);
-                    let take = remaining
-                        .min(available)
-                        .min((tx.next_offset - tx.sent_offset) as usize);
-                    if take == 0 {
-                        break;
-                    }
-                    let offset = tx.sent_offset;
-                    let data = {
-                        let buf = tx.buffer.make_contiguous();
-                        Bytes::copy_from_slice(&buf[buffer_offset..buffer_offset + take])
-                    };
-                    tx.sent_offset += take as u64;
-                    let fin = tx.fin_requested && !tx.fin_sent && tx.sent_offset == tx.next_offset;
-                    if fin {
-                        tx.fin_sent = true;
-                    }
-                    let frame = Frame::Stream {
-                        id,
-                        offset,
-                        data,
-                        fin,
-                    };
-                    let sent = SentFrame::Stream {
-                        id,
-                        offset,
-                        len: take as u64,
-                        fin,
-                    };
-                    (frame, sent)
-                } else if tx.fin_requested && !tx.fin_sent {
-                    tx.fin_sent = true;
-                    let offset = tx.next_offset;
-                    (
-                        Frame::Stream {
-                            id,
-                            offset,
-                            data: Bytes::new(),
-                            fin: true,
-                        },
-                        SentFrame::Stream {
-                            id,
-                            offset,
-                            len: 0,
-                            fin: true,
-                        },
-                    )
-                } else {
-                    continue;
-                }
+            let Some(tx) = self
+                .streams
+                .get_mut(&id)
+                .and_then(|state| state.tx.as_mut())
+            else {
+                break;
             };
-            let (frame, sent) = frame_and_sent;
-            let encoded = wire::encode_frames(std::slice::from_ref(&frame));
-            if payload.len() + encoded.len() > capacity {
-                if let Frame::Stream {
-                    id,
-                    offset,
-                    data,
-                    fin,
-                } = frame
-                {
-                    if !data.is_empty() {
-                        if let Some(tx) = self.streams.get_mut(&id).and_then(|s| s.tx.as_mut()) {
-                            let len = data.len();
-                            tx.retransmit.push_front(Retransmit { offset, len, fin });
-                        }
-                    } else if fin
-                        && let Some(tx) = self.streams.get_mut(&id).and_then(|s| s.tx.as_mut())
-                    {
-                        tx.fin_sent = false;
-                    }
-                }
+            if tx.reset.is_some() {
                 break;
             }
-            payload.extend_from_slice(&encoded);
-            sent_frames.push(Some(sent));
-            *ack_eliciting = true;
+            if let Some(retransmit) = tx.retransmit.pop_front() {
+                let mut offset = retransmit.offset;
+                if offset < tx.send_base {
+                    let skip = tx.send_base - offset;
+                    if skip >= retransmit.len as u64 {
+                        if retransmit.fin && !tx.fin_acked {
+                            tx.retransmit.push_back(Retransmit {
+                                offset: tx.send_base,
+                                len: 0,
+                                fin: true,
+                            });
+                        }
+                        continue;
+                    }
+                    offset = tx.send_base;
+                }
+                let max_len = (retransmit.len as u64 - (offset - retransmit.offset))
+                    .min(available as u64) as usize;
+                let buffer_offset = (offset - tx.send_base) as usize;
+                let take = max_len.min(tx.buffer.len().saturating_sub(buffer_offset));
+                if take == 0 && max_len > 0 {
+                    tx.retransmit.push_front(Retransmit {
+                        offset,
+                        len: max_len,
+                        fin: retransmit.fin,
+                    });
+                    break;
+                }
+                if take == 0 && !retransmit.fin {
+                    continue;
+                }
+                let fin = retransmit.fin && take == max_len;
+                if take < max_len || (retransmit.fin && !fin) {
+                    tx.retransmit.push_front(Retransmit {
+                        offset: offset + take as u64,
+                        len: max_len - take,
+                        fin: retransmit.fin,
+                    });
+                }
+                if payload.len() + wire::stream_frame_len(id, offset, take) > capacity {
+                    if take > 0 {
+                        tx.retransmit.push_front(Retransmit {
+                            offset,
+                            len: take,
+                            fin,
+                        });
+                    } else if fin {
+                        tx.fin_sent = false;
+                    }
+                    break;
+                }
+                let data = if take == 0 {
+                    &[][..]
+                } else {
+                    let buf = tx.buffer.make_contiguous();
+                    &buf[buffer_offset..buffer_offset + take]
+                };
+                wire::encode_stream_frame(payload, id, offset, data, fin);
+                sent_frames.push(SentFrame::Stream {
+                    id,
+                    offset,
+                    len: take as u64,
+                    fin,
+                });
+                *ack_eliciting = true;
+            } else if tx.sent_offset < tx.next_offset {
+                let buffer_offset = (tx.sent_offset - tx.send_base) as usize;
+                let remaining = tx.buffer.len().saturating_sub(buffer_offset);
+                let take = remaining
+                    .min(available)
+                    .min((tx.next_offset - tx.sent_offset) as usize);
+                if take == 0 {
+                    break;
+                }
+                let offset = tx.sent_offset;
+                tx.sent_offset += take as u64;
+                let fin = tx.fin_requested && !tx.fin_sent && tx.sent_offset == tx.next_offset;
+                if fin {
+                    tx.fin_sent = true;
+                }
+                if payload.len() + wire::stream_frame_len(id, offset, take) > capacity {
+                    tx.retransmit.push_front(Retransmit {
+                        offset,
+                        len: take,
+                        fin,
+                    });
+                    break;
+                }
+                let data = {
+                    let buf = tx.buffer.make_contiguous();
+                    &buf[buffer_offset..buffer_offset + take]
+                };
+                wire::encode_stream_frame(payload, id, offset, data, fin);
+                sent_frames.push(SentFrame::Stream {
+                    id,
+                    offset,
+                    len: take as u64,
+                    fin,
+                });
+                *ack_eliciting = true;
+            } else if tx.fin_requested && !tx.fin_sent {
+                tx.fin_sent = true;
+                let offset = tx.next_offset;
+                if payload.len() + wire::stream_frame_len(id, offset, 0) > capacity {
+                    tx.fin_sent = false;
+                    break;
+                }
+                wire::encode_stream_frame(payload, id, offset, &[], true);
+                sent_frames.push(SentFrame::Stream {
+                    id,
+                    offset,
+                    len: 0,
+                    fin: true,
+                });
+                *ack_eliciting = true;
+            } else {
+                continue;
+            }
             if payload.len() + 32 > capacity {
                 break;
             }
@@ -2555,7 +2528,7 @@ fn assemble_rx(rx: &mut StreamRx) {
         if end > rx.buffered_end {
             let skip = usize::try_from(rx.buffered_end - start).unwrap_or(usize::MAX);
             if skip < data.len() {
-                rx.buffered.extend(data[skip..].iter().copied());
+                rx.buffered.push_back(data.slice(skip..));
                 rx.buffered_end = end;
             }
         }
@@ -2718,17 +2691,20 @@ impl Chunks<'_> {
         if rx.stopped.is_some() {
             return Ok(None);
         }
-        if rx.buffered.is_empty() {
+        let Some(front) = rx.buffered.front() else {
             if rx.final_size == Some(rx.read_offset) {
                 return Ok(None);
             }
             return Err(ReadError::Blocked);
-        }
-        let take = max_len.min(rx.buffered.len());
+        };
+        let take = max_len.min(front.len());
         if take == 0 {
             return Err(ReadError::Blocked);
         }
-        let bytes: Vec<u8> = rx.buffered.drain(..take).collect();
+        let mut bytes = rx.buffered.pop_front().unwrap_or_default();
+        if take < bytes.len() {
+            rx.buffered.push_front(bytes.split_off(take));
+        }
         rx.read_offset += take as u64;
         let new_max = rx.read_offset.saturating_add(rx.window);
         let threshold = (rx.window / 2).max(1);
@@ -2770,9 +2746,7 @@ impl Chunks<'_> {
                 .control
                 .push_back(Frame::MaxStreamData { id, maximum: limit });
         }
-        Ok(Some(Chunk {
-            bytes: Bytes::from(bytes),
-        }))
+        Ok(Some(Chunk { bytes }))
     }
 
     pub fn finalize(&mut self) -> Result<(), ClosedStream> {
@@ -2794,14 +2768,11 @@ impl SendStream<'_> {
         if buf.is_empty() {
             return Ok(0);
         }
-        let buffered: u64 = self
+        let send_room = self
             .conn
-            .streams
-            .values()
-            .filter_map(|state| state.tx.as_ref())
-            .map(|tx| tx.buffer.len() as u64)
-            .sum();
-        let send_room = self.conn.transport.send_window.saturating_sub(buffered);
+            .transport
+            .send_window
+            .saturating_sub(self.conn.conn_tx_reserved);
         let Some(state) = self.conn.streams.get_mut(&self.id) else {
             return Err(WriteError::ClosedStream);
         };
@@ -2909,5 +2880,148 @@ impl Datagrams<'_> {
         let data = self.conn.datagrams_recv.pop_front()?;
         self.conn.datagrams_recv_len = self.conn.datagrams_recv_len.saturating_sub(data.len());
         Some(data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crypto_receive_shares_out_of_order_payload() {
+        let mut recv = CryptoRecv {
+            next: 0,
+            out_of_order: BTreeMap::new(),
+            ready: Vec::new(),
+        };
+        let data = Bytes::copy_from_slice(b"abcdefgh");
+        let base = data.as_ptr() as usize;
+        receive_crypto(&mut recv, 4, data.slice(4..8));
+        let stored = recv.out_of_order.get(&4).expect("buffered crypto");
+        assert_eq!(stored.as_ptr() as usize, base + 4);
+        receive_crypto(&mut recv, 0, data.slice(0..4));
+        assert_eq!(recv.ready, b"abcdefgh");
+        assert_eq!(recv.next, 8);
+        assert!(recv.out_of_order.is_empty());
+    }
+
+    #[test]
+    fn stream_assembly_shares_payload() {
+        let mut rx = StreamRx {
+            buffered: VecDeque::new(),
+            read_offset: 0,
+            buffered_end: 0,
+            highest: 0,
+            out_of_order: BTreeMap::new(),
+            final_size: None,
+            reset: None,
+            stopped: None,
+            max_data: 0,
+            window: 0,
+        };
+        let data = Bytes::copy_from_slice(b"0123456789");
+        let base = data.as_ptr() as usize;
+        rx.out_of_order.insert(0, data.slice(0..4));
+        assemble_rx(&mut rx);
+        let first = rx.buffered.front().expect("assembled bytes");
+        assert_eq!(first.as_ptr() as usize, base);
+        assert_eq!(first.as_ref(), b"0123");
+        rx.out_of_order.insert(4, data.slice(4..8));
+        assemble_rx(&mut rx);
+        assert_eq!(rx.buffered_end, 8);
+        let second = rx.buffered.back().expect("shared contiguous bytes");
+        assert_eq!(second.as_ptr() as usize, base + 4);
+        assert_eq!(second.as_ref(), b"4567");
+        rx.out_of_order.insert(6, data.slice(6..10));
+        assemble_rx(&mut rx);
+        assert_eq!(rx.buffered_end, 10);
+        let tail = rx.buffered.back().expect("overlapping tail");
+        assert_eq!(tail.as_ptr() as usize, base + 8);
+        assert_eq!(tail.as_ref(), b"89");
+    }
+
+    #[test]
+    #[ignore = "shadowquic benchmark"]
+    fn shadowquic_bench_stream_assembly() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const CHUNKS: usize = 64;
+        const CHUNK: usize = 1_200;
+        const ITERS: usize = 2_048;
+        let data = Bytes::from(vec![0x3c; CHUNKS * CHUNK]);
+        let mut best = [f64::MAX; 2];
+        for round in 0..7 {
+            let order = if round % 2 == 0 {
+                [false, true]
+            } else {
+                [true, false]
+            };
+            for shared in order {
+                let slot = usize::from(shared);
+                let start = Instant::now();
+                for _ in 0..ITERS {
+                    let mut total = 0usize;
+                    if shared {
+                        let mut rx = StreamRx {
+                            buffered: VecDeque::new(),
+                            read_offset: 0,
+                            buffered_end: 0,
+                            highest: 0,
+                            out_of_order: BTreeMap::new(),
+                            final_size: None,
+                            reset: None,
+                            stopped: None,
+                            max_data: 0,
+                            window: 0,
+                        };
+                        for index in 0..CHUNKS {
+                            let start = index * CHUNK;
+                            rx.out_of_order
+                                .insert(start as u64, data.slice(start..start + CHUNK));
+                        }
+                        assemble_rx(&mut rx);
+                        let mut ptr = 0usize;
+                        for chunk in &rx.buffered {
+                            total += chunk.len();
+                            ptr ^= chunk.as_ptr() as usize;
+                        }
+                        black_box(ptr);
+                    } else {
+                        let mut rx: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+                        for index in 0..CHUNKS {
+                            let start = index * CHUNK;
+                            rx.insert(start as u64, data[start..start + CHUNK].to_vec());
+                        }
+                        let mut buffered: VecDeque<u8> = VecDeque::new();
+                        let mut buffered_end = 0u64;
+                        while let Some((&start, _)) = rx.first_key_value() {
+                            if start > buffered_end {
+                                break;
+                            }
+                            let Some(chunk) = rx.remove(&start) else {
+                                break;
+                            };
+                            let end = start + chunk.len() as u64;
+                            if end > buffered_end {
+                                let skip = (buffered_end - start) as usize;
+                                if skip < chunk.len() {
+                                    buffered.extend(chunk[skip..].iter().copied());
+                                    buffered_end = end;
+                                }
+                            }
+                        }
+                        total += buffered.len();
+                        black_box(buffered.make_contiguous().as_ptr());
+                        black_box(buffered.len());
+                    }
+                    black_box(total);
+                }
+                best[slot] = best[slot].min(start.elapsed().as_nanos() as f64 / ITERS as f64);
+            }
+        }
+        println!(
+            "BENCH shadowquic-stream-assembly-shared {:.1} {:.1}",
+            best[0], best[1]
+        );
     }
 }

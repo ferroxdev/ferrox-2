@@ -73,6 +73,27 @@ jobs:
       - name: the record layer's aead against ring
         if: always()
         run: cargo run --locked --release -p ferrox-bench --bin record-aead
+      - name: shadowquic transport timings
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked --release -p ferrox-app shadowquic_bench -- --ignored --nocapture --test-threads=1 | tee target/shadowquic-bench.log
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          rows = []
+          for line in Path("target/shadowquic-bench.log").read_text().splitlines():
+              m = re.search(r"BENCH (\S+) ([0-9.]+) ([0-9.]+)", line)
+              if m:
+                  name, old, new = m.group(1), float(m.group(2)), float(m.group(3))
+                  rows.append((name, old, new, old / max(new, 1e-9)))
+          out = ["", "\n## ShadowQUIC transport benchmark\n", "| path | before ns | after ns | speedup |", "|---|---:|---:|---:|"]
+          for name, old, new, speedup in rows:
+              out.append(f"| {name} | {old:.1f} | {new:.1f} | {speedup:.2f}x |")
+          with open("target/bench-report.md", "a") as f:
+              f.write("\n".join(out) + "\n")
+          PY
       - name: publish the table
         if: always()
         shell: bash

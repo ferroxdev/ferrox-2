@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::hint::black_box;
 use std::time::Instant;
@@ -76,6 +77,64 @@ pub(crate) fn report() -> String {
         out,
         "| speedup | {:.2}x |",
         staged_best / direct_best.max(f64::MIN_POSITIVE)
+    );
+    let entries: Vec<(SocksAddr, u16)> = (0..64)
+        .map(|index| {
+            (
+                SocksAddr {
+                    address: Address::Domain(format!("host{index}.example.com").into_bytes()),
+                    port: 443,
+                },
+                u16::try_from(index).expect("fits"),
+            )
+        })
+        .collect();
+    let map: HashMap<SocksAddr, u16> = entries.iter().cloned().collect();
+    let mut hash_best = f64::MAX;
+    let mut scan_best = f64::MAX;
+    for round in 0..ROUNDS {
+        let lookup = SocksAddr {
+            address: Address::Domain(b"host63.example.com".to_vec()),
+            port: 443,
+        };
+        let hash = || {
+            let start = Instant::now();
+            let mut id = 0;
+            for _ in 0..PACKETS {
+                id ^= *black_box(&map).get(black_box(&lookup)).expect("present");
+            }
+            let _ = black_box(id);
+            start.elapsed().as_nanos() as f64 / PACKETS as f64
+        };
+        let scan = || {
+            let start = Instant::now();
+            let mut id = 0;
+            for _ in 0..PACKETS {
+                id ^= entries
+                    .iter()
+                    .find(|(address, _)| address == black_box(&lookup))
+                    .map_or(0, |(_, id)| *id);
+            }
+            let _ = black_box(id);
+            start.elapsed().as_nanos() as f64 / PACKETS as f64
+        };
+        if round % 2 == 0 {
+            hash_best = hash_best.min(hash());
+            scan_best = scan_best.min(scan());
+        } else {
+            scan_best = scan_best.min(scan());
+            hash_best = hash_best.min(hash());
+        }
+    }
+    let _ = writeln!(out, "\n## ShadowQUIC UDP association lookup (64 peers)\n");
+    let _ = writeln!(out, "| path | ns/lookup |");
+    let _ = writeln!(out, "|---|---:|");
+    let _ = writeln!(out, "| address map | {hash_best:.1} |");
+    let _ = writeln!(out, "| linear association list | {scan_best:.1} |");
+    let _ = writeln!(
+        out,
+        "| speedup | {:.2}x |",
+        scan_best / hash_best.max(f64::MIN_POSITIVE)
     );
     out
 }
