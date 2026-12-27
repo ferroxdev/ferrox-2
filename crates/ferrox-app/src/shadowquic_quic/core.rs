@@ -179,43 +179,45 @@ impl SpaceState {
 
     fn build_ack(&self) -> Option<Frame> {
         let largest = self.largest_recv_pn?;
-        let mut blocks: Vec<(u64, u64)> = Vec::new();
         let mut iter = self.received.iter().rev();
         let &top = iter.next()?;
+        let first_high = top;
         let mut block_high = top;
         let mut block_low = top;
+        let mut first_low = None;
+        let mut prev_low = 0;
+        let mut completed = 0usize;
+        let mut ranges = Vec::new();
         for &pn in iter {
             if pn + 1 == block_low {
                 block_low = pn;
-            } else {
-                blocks.push((block_high, block_low));
-                if blocks.len() >= 32 {
-                    break;
-                }
-                block_high = pn;
-                block_low = pn;
-            }
-        }
-        if blocks.len() < 32 {
-            blocks.push((block_high, block_low));
-        }
-        let (first_high, first_low) = blocks[0];
-        let first_range = first_high - first_low;
-        let mut ranges = Vec::new();
-        let mut prev_low = first_low;
-        let mut first = true;
-        for (high, low) in blocks {
-            if first {
-                first = false;
                 continue;
             }
-            ranges.push((prev_low - high - 2, high - low));
-            prev_low = low;
+            if first_low.is_none() {
+                first_low = Some(block_low);
+            } else {
+                ranges.push((prev_low - block_high - 2, block_high - block_low));
+            }
+            prev_low = block_low;
+            completed += 1;
+            if completed >= 32 {
+                break;
+            }
+            block_high = pn;
+            block_low = pn;
         }
+        if completed < 32 {
+            if first_low.is_none() {
+                first_low = Some(block_low);
+            } else {
+                ranges.push((prev_low - block_high - 2, block_high - block_low));
+            }
+        }
+        let first_low = first_low?;
         Some(Frame::Ack {
             largest: largest.max(first_high),
             delay: 0,
-            first_range,
+            first_range: first_high - first_low,
             ranges,
             ecn: None,
         })
