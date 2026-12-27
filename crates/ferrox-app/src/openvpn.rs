@@ -48,8 +48,8 @@ const UDP_CREDIT_REFERENCE_SAMPLE: usize = 512 * 1024;
 const UDP_CREDIT_MAX: usize = 1024 * 1024;
 const UDP_ACK_BATCH_RATE: u128 = 12_000;
 const UDP_ACK_BATCH_SAMPLE: Duration = Duration::from_millis(50);
-const UDP_ACK_BATCH_WINDOW: Duration = Duration::from_micros(500);
-const UDP_ACK_BATCH_IDLE: Duration = Duration::from_micros(100);
+const UDP_ACK_BATCH_WINDOW: Duration = Duration::from_micros(100);
+const UDP_ACK_BATCH_IDLE: Duration = Duration::from_micros(20);
 const UDP_ACK_BATCH_RAW_MAX: usize = 256;
 const UDP_DATA_BATCH_WINDOW: Duration = Duration::from_micros(500);
 const CONTROL_PAYLOAD: usize = 1024;
@@ -1173,7 +1173,12 @@ impl ControlStream {
                     wake.take();
                 }
                 let deadline = Instant::now() + UDP_DATA_BATCH_WINDOW;
-                while self.inbound_batch.len() < TUNNEL_BATCH {
+                while self.inbound_batch.len() < TUNNEL_BATCH
+                    && !self
+                        .inbound_batch
+                        .iter()
+                        .any(|packet| packet.len() <= UDP_ACK_BATCH_RAW_MAX)
+                {
                     let now = Instant::now();
                     if now >= deadline {
                         break;
@@ -1182,9 +1187,12 @@ impl ControlStream {
                     let Some(raw) = self.wire.receive(wait, self.wake.as_deref())? else {
                         break;
                     };
-                    let small = raw.len() <= UDP_ACK_BATCH_RAW_MAX;
+                    let mut small = raw.len() <= UDP_ACK_BATCH_RAW_MAX;
                     self.process_packet_with(raw, acknowledge)?;
                     while let Some(raw) = self.wire.try_receive() {
+                        if raw.len() <= UDP_ACK_BATCH_RAW_MAX {
+                            small = true;
+                        }
                         self.process_packet_with(raw, acknowledge)?;
                     }
                     if small {
