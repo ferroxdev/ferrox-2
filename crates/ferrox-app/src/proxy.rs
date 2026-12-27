@@ -5037,64 +5037,7 @@ impl Outbound {
     /// Every edge a dial from this host can reach first: the static outbound's own server, or every tag a route plan could pick, hostnames resolved now. A destination the tree dials directly has no edge and is named by the caller.
     pub(crate) fn edges(&self) -> Vec<SocketAddr> {
         let mut edges = Vec::new();
-        match self {
-            Self::Route(plan) => plan.edges(&mut edges),
-            Self::WireGuard(wireguard) => {
-                for edge in wireguard.edges() {
-                    if !edges.contains(&edge) {
-                        edges.push(edge);
-                    }
-                }
-            }
-            Self::Warp(warp) => {
-                for edge in warp.edges() {
-                    if !edges.contains(&edge) {
-                        edges.push(edge);
-                    }
-                }
-            }
-            Self::Psiphon(lane) => lane.edges(&mut edges),
-            Self::Veepn(veepn) => {
-                for edge in veepn.edges() {
-                    if !edges.contains(&edge) {
-                        edges.push(edge);
-                    }
-                }
-            }
-            Self::Foxy(foxy) => {
-                for address in foxy.pinned_edges() {
-                    if !edges.contains(&address) {
-                        edges.push(address);
-                    }
-                }
-            }
-            Self::Soar(soar) => {
-                for edge in soar.link.edges() {
-                    if !edges.contains(&edge) {
-                        edges.push(edge);
-                    }
-                }
-            }
-            Self::Dnstt(dnstt) => {
-                for edge in dnstt.link.edges() {
-                    if !edges.contains(&edge) {
-                        edges.push(edge);
-                    }
-                }
-            }
-            Self::Slipstream(slipstream) => {
-                for edge in slipstream.link.edges() {
-                    if !edges.contains(&edge) {
-                        edges.push(edge);
-                    }
-                }
-            }
-            other => {
-                if let Some(edge) = other.edge() {
-                    edges.push(edge);
-                }
-            }
-        }
+        collect_outbound_edges(None, self, &mut edges, &mut HashSet::new());
         edges
     }
 
@@ -5104,6 +5047,9 @@ impl Outbound {
         match self {
             Self::Freedom(_) => true,
             Self::Route(plan) => plan.dials_directly(),
+            Self::Group(group) => group.route_handle().is_some_and(|shared| {
+                outbound_dials_directly(self, shared.as_ref(), &mut HashSet::new())
+            }),
             _ => false,
         }
     }
@@ -5113,6 +5059,9 @@ impl Outbound {
         match self {
             Self::Foxy(foxy) => foxy.defers_edges(),
             Self::Route(plan) => plan.defers_edges(),
+            Self::Group(group) => group.route_handle().is_some_and(|shared| {
+                outbound_defers_edges(self, shared.as_ref(), &mut HashSet::new())
+            }),
             _ => false,
         }
     }
@@ -6343,131 +6292,25 @@ impl RoutePlan {
 
     /// Every edge a plan can pick, deduplicated: the default, the tagged table and anything the management API added.
     fn edges(&self, edges: &mut Vec<SocketAddr>) {
-        enum Snapshot<'a> {
-            Static(&'a Outbound),
-            Dynamic(Arc<Outbound>),
-        }
-        let mut picked = Vec::new();
-        {
-            let dynamic = self.shared.changed.load(Ordering::Relaxed).then(|| {
-                self.shared
-                    .dynamic
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-            });
-            let removed = |tag: &str| {
-                dynamic
-                    .as_ref()
-                    .is_some_and(|table| table.removed.contains(tag))
-            };
-            let added = |tag: &str| dynamic.as_ref().and_then(|table| table.added.get(tag));
-            let live = |tag: &str| !removed(tag) && added(tag).is_none();
-            if self.shared.default_tag.as_deref().is_none_or(live) {
-                picked.push(Snapshot::Static(&self.shared.default));
-            }
-            for (tag, outbound) in &self.shared.tagged {
-                if live(tag) {
-                    picked.push(Snapshot::Static(outbound));
-                }
-            }
-            if let Some(dynamic) = &dynamic {
-                for outbound in dynamic.added.values() {
-                    picked.push(Snapshot::Dynamic(Arc::clone(&outbound.out)));
-                }
-            }
-        }
-        let mut push = |outbound: &Outbound| match outbound {
-            Outbound::WireGuard(wireguard) => {
-                for edge in wireguard.edges() {
-                    if !edges.contains(&edge) {
-                        edges.push(edge);
-                    }
-                }
-            }
-            Outbound::Warp(warp) => {
-                for edge in warp.edges() {
-                    if !edges.contains(&edge) {
-                        edges.push(edge);
-                    }
-                }
-            }
-            Outbound::Psiphon(lane) => lane.edges(edges),
-            Outbound::Veepn(veepn) => {
-                for edge in veepn.edges() {
-                    if !edges.contains(&edge) {
-                        edges.push(edge);
-                    }
-                }
-            }
-            Outbound::Foxy(foxy) => {
-                for address in foxy.pinned_edges() {
-                    if !edges.contains(&address) {
-                        edges.push(address);
-                    }
-                }
-            }
-            other => {
-                if let Some(edge) = other.edge()
-                    && !edges.contains(&edge)
-                {
-                    edges.push(edge);
-                }
-            }
-        };
-        for outbound in picked {
-            match outbound {
-                Snapshot::Static(outbound) => push(outbound),
-                Snapshot::Dynamic(outbound) => push(&outbound),
-            }
+        let mut groups = HashSet::new();
+        for root in self.shared.live_roots() {
+            collect_outbound_edges(
+                Some(self.shared.as_ref()),
+                root.outbound(),
+                edges,
+                &mut groups,
+            );
         }
     }
 
     /// Whether the plan can pick a lane that dials the destination itself, with no server edge to pin.
     fn dials_directly(&self) -> bool {
-        if matches!(self.shared.default, Outbound::Freedom(_))
-            || self
-                .shared
-                .tagged
-                .values()
-                .any(|outbound| matches!(outbound, Outbound::Freedom(_)))
-        {
-            return true;
-        }
-        if self.shared.changed.load(Ordering::Relaxed) {
-            let dynamic = self
-                .shared
-                .dynamic
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if dynamic
-                .added
-                .values()
-                .any(|outbound| matches!(&*outbound.out, Outbound::Freedom(_)))
-            {
-                return true;
-            }
-        }
-        false
+        self.shared.has_freedom()
     }
 
     /// Whether the plan can pick a lane whose edge pins arrive with its first flow.
     fn defers_edges(&self) -> bool {
-        if self.shared.default.defers_edges()
-            || self.shared.tagged.values().any(Outbound::defers_edges)
-        {
-            return true;
-        }
-        if self.shared.changed.load(Ordering::Relaxed) {
-            let dynamic = self
-                .shared
-                .dynamic
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if dynamic.added.values().any(|entry| entry.out.defers_edges()) {
-                return true;
-            }
-        }
-        false
+        self.shared.defers_edges()
     }
 
     /// The fallback lane, resolved through the same dynamic table so removing the default tag
@@ -8187,20 +8030,195 @@ fn server_proof_for_candidate<'a>(
 
 impl RouteShared {
     fn has_freedom(&self) -> bool {
-        if matches!(&self.default, Outbound::Freedom(_))
-            || self
-                .tagged
-                .values()
-                .any(|out| matches!(out, Outbound::Freedom(_)))
+        self.any_lane(&|out| matches!(out, Outbound::Freedom(_)))
+    }
+
+    /// Whether any lane in the plan defers its edge pins to its first flow.
+    fn defers_edges(&self) -> bool {
+        self.any_lane(&|out| matches!(out, Outbound::Foxy(foxy) if foxy.defers_edges()))
+    }
+
+    fn any_lane(&self, predicate: &impl Fn(&Outbound) -> bool) -> bool {
+        let mut seen = HashSet::new();
+        self.live_roots()
+            .into_iter()
+            .any(|root| outbound_reaches(Some(self), root.outbound(), &mut seen, predicate))
+    }
+
+    /// Every outbound the live table can pick: the default, the tagged entries and dynamic
+    /// additions, skipping a tag the management API removed or replaced.
+    fn live_roots(&self) -> Vec<PickedRoot<'_>> {
+        let mut roots = Vec::new();
+        {
+            let dynamic = self.changed.load(Ordering::Relaxed).then(|| {
+                self.dynamic
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            });
+            let removed = |tag: &str| {
+                dynamic
+                    .as_ref()
+                    .is_some_and(|table| table.removed.contains(tag))
+            };
+            let added = |tag: &str| {
+                dynamic
+                    .as_ref()
+                    .is_some_and(|table| table.added.contains_key(tag))
+            };
+            let live = |tag: &str| !removed(tag) && !added(tag);
+            if self.default_tag.as_deref().is_none_or(|tag| live(tag)) {
+                roots.push(PickedRoot::Static(&self.default));
+            }
+            for (tag, outbound) in &self.tagged {
+                if live(tag) {
+                    roots.push(PickedRoot::Static(outbound));
+                }
+            }
+            if let Some(dynamic) = &dynamic {
+                for entry in dynamic.added.values() {
+                    roots.push(PickedRoot::Dynamic(Arc::clone(&entry.out)));
+                }
+            }
+        }
+        roots
+    }
+}
+
+/// One outbound the live table can pick: borrowed from startup or held from a dynamic add.
+enum PickedRoot<'a> {
+    Static(&'a Outbound),
+    Dynamic(Arc<Outbound>),
+}
+
+impl PickedRoot<'_> {
+    fn outbound(&self) -> &Outbound {
+        match self {
+            Self::Static(outbound) => outbound,
+            Self::Dynamic(outbound) => outbound.as_ref(),
+        }
+    }
+}
+
+/// Whether `out` — or any member a nested group can pick — satisfies `predicate`.
+fn outbound_reaches(
+    route: Option<&RouteShared>,
+    out: &Outbound,
+    seen: &mut HashSet<usize>,
+    predicate: &impl Fn(&Outbound) -> bool,
+) -> bool {
+    let Outbound::Group(group) = out else {
+        return predicate(out);
+    };
+    let owned = if route.is_none() {
+        group.route_handle()
+    } else {
+        None
+    };
+    let Some(route) = route.or(owned.as_deref()) else {
+        return false;
+    };
+    if !seen.insert(Arc::as_ptr(group) as usize) {
+        return false;
+    }
+    for member in group.members() {
+        if let Some(out) = route.member(member)
+            && outbound_reaches(Some(route), &out, seen, predicate)
         {
             return true;
         }
-        self.dynamic
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .added
-            .values()
-            .any(|entry| matches!(entry.out.as_ref(), Outbound::Freedom(_)))
+    }
+    false
+}
+
+fn outbound_dials_directly(out: &Outbound, route: &RouteShared, seen: &mut HashSet<usize>) -> bool {
+    outbound_reaches(Some(route), out, seen, &|lane| {
+        matches!(lane, Outbound::Freedom(_))
+    })
+}
+
+fn outbound_defers_edges(out: &Outbound, route: &RouteShared, seen: &mut HashSet<usize>) -> bool {
+    outbound_reaches(
+        Some(route),
+        out,
+        seen,
+        &|lane| matches!(lane, Outbound::Foxy(foxy) if foxy.defers_edges()),
+    )
+}
+
+/// Add every edge an outbound — or any member a nested group can pick — can dial first.
+fn collect_outbound_edges(
+    route: Option<&RouteShared>,
+    out: &Outbound,
+    edges: &mut Vec<SocketAddr>,
+    groups: &mut HashSet<usize>,
+) {
+    match out {
+        Outbound::Group(group) => {
+            let owned = if route.is_none() {
+                group.route_handle()
+            } else {
+                None
+            };
+            let Some(route) = route.or(owned.as_deref()) else {
+                return;
+            };
+            if !groups.insert(Arc::as_ptr(group) as usize) {
+                return;
+            }
+            for member in group.members() {
+                if let Some(member) = route.member(member) {
+                    collect_outbound_edges(Some(route), &member, edges, groups);
+                }
+            }
+        }
+        Outbound::Route(plan) => plan.edges(edges),
+        Outbound::WireGuard(wireguard) => {
+            for edge in wireguard.edges() {
+                push_unique_edge(edges, edge);
+            }
+        }
+        Outbound::Warp(warp) => {
+            for edge in warp.edges() {
+                push_unique_edge(edges, edge);
+            }
+        }
+        Outbound::Psiphon(lane) => lane.edges(edges),
+        Outbound::Veepn(veepn) => {
+            for edge in veepn.edges() {
+                push_unique_edge(edges, edge);
+            }
+        }
+        Outbound::Foxy(foxy) => {
+            for edge in foxy.pinned_edges() {
+                push_unique_edge(edges, edge);
+            }
+        }
+        Outbound::Soar(soar) => {
+            for edge in soar.link.edges() {
+                push_unique_edge(edges, edge);
+            }
+        }
+        Outbound::Dnstt(dnstt) => {
+            for edge in dnstt.link.edges() {
+                push_unique_edge(edges, edge);
+            }
+        }
+        Outbound::Slipstream(slipstream) => {
+            for edge in slipstream.link.edges() {
+                push_unique_edge(edges, edge);
+            }
+        }
+        other => {
+            if let Some(edge) = other.edge() {
+                push_unique_edge(edges, edge);
+            }
+        }
+    }
+}
+
+fn push_unique_edge(edges: &mut Vec<SocketAddr>, edge: SocketAddr) {
+    if !edges.contains(&edge) {
+        edges.push(edge);
     }
 }
 
@@ -56770,26 +56788,45 @@ fn foxy_account_prepare(
     }))
 }
 
-/// Sign in, resume a stored grant, or confirm a two-factor code; true when the pass is ready to dial.
+/// Sign in, resume a stored grant, or confirm a two-factor code; the refusal is handed back so a retryable one can be paced and a terminal one remembered.
 fn foxy_account_open(
     account: &std::sync::Arc<crate::foxy_account::Account>,
     email: &str,
     password: &str,
     session_token: &str,
     code: &str,
-) -> bool {
+) -> Result<(), crate::foxy_account::Denied> {
     if !account.current().token.is_empty() {
-        return true;
+        return Ok(());
     }
+    // A sign-in already parked at two-factor only needs its code: asking for the password again would post a second login.
+    if !account.needs_code() {
+        foxy_account_sign_in(account, email, password, session_token)?;
+    }
+    if account.needs_code() {
+        account.verify_code(code).map_err(|denied| {
+            eprintln!("foxy: the account wants a two-factor code in settings.code: {denied}");
+            denied
+        })?;
+    }
+    Ok(())
+}
+
+/// The password and session half of opening an account, before any pending two-factor code is confirmed.
+fn foxy_account_sign_in(
+    account: &std::sync::Arc<crate::foxy_account::Account>,
+    email: &str,
+    password: &str,
+    session_token: &str,
+) -> Result<(), crate::foxy_account::Denied> {
     let session = account
         .tokens
         .as_ref()
         .and_then(crate::foxy_account::TokenFile::load);
     // A stored grant answers the launch: no sign-in, so no new-sign-in mail, and a password only when the grant is dead.
-    let mut resumed = false;
     if let Some(session) = session {
         match retry_plane("stored session", || account.resume(session.clone())) {
-            Ok(()) => resumed = true,
+            Ok(()) => return Ok(()),
             Err(denied) if denied.is_final() => {
                 eprintln!("foxy: the stored session was refused ({denied}), signing in again");
                 if !account.forget() {
@@ -56798,61 +56835,86 @@ fn foxy_account_open(
             }
             Err(denied) => {
                 eprintln!("foxy: the stored session did not resume: {denied}");
-                return false;
+                return Err(denied);
             }
         }
     }
-    if !resumed {
-        let mut session_signed_in = false;
-        if !session_token.is_empty() {
-            match retry_plane("session token", || account.sign_in_session(session_token)) {
-                Ok(()) => session_signed_in = true,
-                Err(denied) if password.is_empty() => {
-                    eprintln!("foxy: the session token did not sign in: {denied}");
-                    return false;
-                }
-                Err(denied) => {
-                    eprintln!(
-                        "foxy: the session token did not sign in: {denied}, trying settings.password"
-                    );
-                }
+    if !session_token.is_empty() {
+        match retry_plane("session token", || account.sign_in_session(session_token)) {
+            Ok(()) => return Ok(()),
+            Err(denied) if password.is_empty() => {
+                eprintln!("foxy: the session token did not sign in: {denied}");
+                return Err(denied);
             }
-        }
-        if !session_signed_in {
-            if password.is_empty() {
+            Err(denied) => {
                 eprintln!(
-                    "foxy: no stored session and no settings.password: the sign-in needs one"
+                    "foxy: the session token did not sign in: {denied}, trying settings.password"
                 );
-                return false;
-            }
-            let mut signed_in = false;
-            let sign_in = || {
-                // A retry resumes the grant the first attempt stored before minting: one sign-in, however many attempts the plane's mood costs.
-                if signed_in
-                    && let Some(session) = account
-                        .tokens
-                        .as_ref()
-                        .and_then(crate::foxy_account::TokenFile::load)
-                {
-                    return account.resume(session);
-                }
-                signed_in = true;
-                account.sign_in(email, password)
-            };
-            if let Err(denied) = retry_plane("sign-in", sign_in) {
-                eprintln!("foxy: the account did not sign in: {denied}");
-                return false;
             }
         }
     }
-    if account.needs_code() {
-        let Err(denied) = account.verify_code(code) else {
-            return true;
-        };
-        eprintln!("foxy: the account wants a two-factor code in settings.code: {denied}");
-        return false;
+    if password.is_empty() {
+        eprintln!("foxy: no stored session and no settings.password: the sign-in needs one");
+        return Err(crate::foxy_account::Denied::Token);
     }
-    true
+    let mut signed_in = false;
+    let sign_in = || {
+        // A retry resumes the grant the first attempt stored before minting: one sign-in, however many attempts the plane's mood costs.
+        if signed_in
+            && let Some(session) = account
+                .tokens
+                .as_ref()
+                .and_then(crate::foxy_account::TokenFile::load)
+        {
+            return account.resume(session);
+        }
+        signed_in = true;
+        account.sign_in(email, password)
+    };
+    retry_plane("sign-in", sign_in).map_err(|denied| {
+        eprintln!("foxy: the account did not sign in: {denied}");
+        denied
+    })
+}
+
+/// The last refusal a deferred sign-in got, with its retry count and the earliest moment another attempt is allowed.
+#[derive(Debug, Clone)]
+struct SignInRefusal {
+    denied: crate::foxy_account::Denied,
+    until: u64,
+    failures: u32,
+}
+
+/// Serializes one deferred sign-in and remembers its refusal, so a terminal refusal is never asked twice and a retryable one waits its growing gap.
+#[derive(Debug, Default)]
+struct SignInGate {
+    refusal: Option<SignInRefusal>,
+}
+
+impl SignInGate {
+    fn blocked(&self, now: u64) -> bool {
+        self.refusal
+            .as_ref()
+            .is_some_and(|refusal| !refusal.denied.is_retryable() || now < refusal.until)
+    }
+
+    fn refuse(&mut self, denied: crate::foxy_account::Denied, now: u64) {
+        let failures = self.refusal.as_ref().map_or(0, |refusal| refusal.failures);
+        if denied.is_retryable() {
+            let gap = crate::foxy_account::renewal_gap(&denied, failures, None);
+            self.refusal = Some(SignInRefusal {
+                denied,
+                until: now.saturating_add(gap.as_secs()),
+                failures: failures.saturating_add(1),
+            });
+        } else {
+            self.refusal = Some(SignInRefusal {
+                denied,
+                until: u64::MAX,
+                failures,
+            });
+        }
+    }
 }
 
 /// A sign-in lane whose account plane calls wait until the first flow, after every loopback front listens.
@@ -56864,38 +56926,52 @@ struct FoxySignIn {
     session_token: String,
     code: String,
     resolved: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<crate::foxy_account::Account>>>,
-    turn: std::sync::Arc<std::sync::Mutex<()>>,
+    turn: std::sync::Arc<std::sync::Mutex<SignInGate>>,
 }
 
 impl FoxySignIn {
-    /// Sign in on the first flow that needs a pass, keeping only success so a later flow retries a transient refusal.
     fn resolve(&self) -> Option<std::sync::Arc<crate::foxy_account::Account>> {
+        self.resolve_at(crate::foxy_account::epoch())
+    }
+
+    /// Sign in on the first flow that needs a pass: a usable account is kept, a retryable refusal waits its gap, and a terminal refusal is final.
+    fn resolve_at(&self, now: u64) -> Option<std::sync::Arc<crate::foxy_account::Account>> {
         if let Some(account) = self.resolved.get() {
             return Some(std::sync::Arc::clone(account));
         }
-        let _turn = self
+        let mut gate = self
             .turn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(account) = self.resolved.get() {
             return Some(std::sync::Arc::clone(account));
         }
-        if !foxy_account_open(
+        if gate.blocked(now) {
+            return None;
+        }
+        match foxy_account_open(
             &self.account,
             &self.email,
             &self.password,
             &self.session_token,
             &self.code,
         ) {
-            return None;
+            Ok(()) => {
+                let pass = self.account.current();
+                if let Some(reason) = foxy_pass_guard(Some(&self.account), &pass) {
+                    eprintln!("foxy: {reason}: serves nothing");
+                    gate.refuse(crate::foxy_account::Denied::Pass, now);
+                    return None;
+                }
+                gate.refusal = None;
+                let _ = self.resolved.set(std::sync::Arc::clone(&self.account));
+                Some(std::sync::Arc::clone(&self.account))
+            }
+            Err(denied) => {
+                gate.refuse(denied, now);
+                None
+            }
         }
-        let pass = self.account.current();
-        if let Some(reason) = foxy_pass_guard(Some(&self.account), &pass) {
-            eprintln!("foxy: {reason}: serves nothing");
-            return None;
-        }
-        let _ = self.resolved.set(std::sync::Arc::clone(&self.account));
-        Some(std::sync::Arc::clone(&self.account))
     }
 }
 
@@ -56912,6 +56988,30 @@ static EMPTY_CATALOGUE: CatalogueState = CatalogueState {
     resolved: Vec::new(),
 };
 
+/// A failed catalogue attempt's pace: each consecutive failure doubles the wait up to the cap, so flows do not fetch on every walk.
+#[derive(Debug, Default)]
+struct CatalogueGate {
+    failures: u32,
+    until: u64,
+}
+
+impl CatalogueGate {
+    fn blocked(&self, now: u64) -> bool {
+        self.failures > 0 && now < self.until
+    }
+
+    fn fail(&mut self, now: u64) {
+        self.failures = self.failures.saturating_add(1);
+        let wait = ferrox_core::foxy::refusal_backoff(self.failures);
+        self.until = now.saturating_add(wait.as_secs());
+    }
+
+    fn clear(&mut self) {
+        self.failures = 0;
+        self.until = 0;
+    }
+}
+
 /// A lane with neither a named nor a configured edge: the published list waits for the first flow so a loopback hop can listen first.
 #[derive(Debug, Clone)]
 struct FoxyCatalogue {
@@ -56921,7 +57021,7 @@ struct FoxyCatalogue {
     upstream: Option<crate::foxy::UpstreamProxy>,
     relay: Option<std::sync::Arc<crate::foxy_relay::Relay>>,
     state: std::sync::Arc<std::sync::OnceLock<CatalogueState>>,
-    turn: std::sync::Arc<std::sync::Mutex<()>>,
+    gate: std::sync::Arc<std::sync::Mutex<CatalogueGate>>,
     #[cfg(test)]
     script: Option<
         std::sync::Arc<
@@ -56947,18 +57047,36 @@ impl FoxyCatalogue {
         )
     }
 
-    /// Fetch and resolve the ladder on the first flow that walks it, caching only a usable answer so a later flow retries a failed fetch or lookup.
     fn state(&self) -> &CatalogueState {
+        self.state_at(crate::foxy_account::epoch())
+    }
+
+    /// Fetch and resolve the ladder on the first flow that walks it; a failed attempt waits out its backoff instead of fetching per flow.
+    fn state_at(&self, now: u64) -> &CatalogueState {
         if let Some(state) = self.state.get() {
             return state;
         }
-        let _turn = self
-            .turn
+        let mut gate = self
+            .gate
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(state) = self.state.get() {
             return state;
         }
+        if gate.blocked(now) {
+            return &EMPTY_CATALOGUE;
+        }
+        let Some(loaded) = self.load() else {
+            gate.fail(now);
+            return &EMPTY_CATALOGUE;
+        };
+        gate.clear();
+        let _ = self.state.set(loaded);
+        self.state.get().unwrap_or(&EMPTY_CATALOGUE)
+    }
+
+    /// Fetch the catalogue list and resolve its ladder; none is a failure that is not cached.
+    fn load(&self) -> Option<CatalogueState> {
         let candidates = self.candidates();
         let ladder = ferrox_core::foxy::catalog::tier(
             &candidates,
@@ -56978,9 +57096,29 @@ impl FoxyCatalogue {
                     "none"
                 }
             );
-            return &EMPTY_CATALOGUE;
+            return None;
         }
-        let resolved: Vec<(std::sync::Arc<str>, SocketAddr)> = ladder
+        let resolved = self.resolve_ladder(&ladder);
+        if resolved.is_empty() {
+            let failed: Vec<&str> = ladder
+                .iter()
+                .take(3)
+                .map(|edge| edge.host.as_ref())
+                .collect();
+            eprintln!(
+                "foxy: the ladder resolved none of its {} edges ({failed:?})",
+                ladder.len()
+            );
+            return None;
+        }
+        Some(CatalogueState { ladder, resolved })
+    }
+
+    fn resolve_ladder(
+        &self,
+        ladder: &[ferrox_core::foxy::Candidate],
+    ) -> Vec<(std::sync::Arc<str>, SocketAddr)> {
+        ladder
             .iter()
             .filter_map(|edge| {
                 resolve_edge_addrs(&edge.host, edge.port)
@@ -56993,21 +57131,7 @@ impl FoxyCatalogue {
                     })
                     .map(|address| (std::sync::Arc::clone(&edge.host), address))
             })
-            .collect();
-        if resolved.is_empty() {
-            let failed: Vec<&str> = ladder
-                .iter()
-                .take(3)
-                .map(|edge| edge.host.as_ref())
-                .collect();
-            eprintln!(
-                "foxy: the ladder resolved none of its {} edges ({failed:?})",
-                ladder.len()
-            );
-            return &EMPTY_CATALOGUE;
-        }
-        let _ = self.state.set(CatalogueState { ladder, resolved });
-        self.state.get().unwrap_or(&EMPTY_CATALOGUE)
+            .collect()
     }
 
     /// Whether the catalogue list has not loaded yet, so its pin arrives with the first flow rather than before the capture.
@@ -57305,7 +57429,7 @@ fn find_foxy_outbound(root: &Json) -> Option<FoxyOut> {
                 session_token,
                 code,
                 resolved: std::sync::Arc::new(std::sync::OnceLock::new()),
-                turn: std::sync::Arc::new(std::sync::Mutex::new(())),
+                turn: std::sync::Arc::new(std::sync::Mutex::new(SignInGate::default())),
             });
             (
                 None,
@@ -57360,7 +57484,7 @@ fn find_foxy_outbound(root: &Json) -> Option<FoxyOut> {
                     upstream: upstream.clone(),
                     relay: relay.clone(),
                     state: std::sync::Arc::new(std::sync::OnceLock::new()),
-                    turn: std::sync::Arc::new(std::sync::Mutex::new(())),
+                    gate: std::sync::Arc::new(std::sync::Mutex::new(CatalogueGate::default())),
                     #[cfg(test)]
                     script: None,
                 })),
@@ -97546,7 +97670,7 @@ mod tests {
             session_token: String::new(),
             code: String::new(),
             resolved: std::sync::Arc::new(std::sync::OnceLock::new()),
-            turn: std::sync::Arc::new(std::sync::Mutex::new(())),
+            turn: std::sync::Arc::new(std::sync::Mutex::new(SignInGate::default())),
         });
         let mut foxy = foxy_without_edges();
         foxy.sign_in = Some(std::sync::Arc::clone(&sign_in));
@@ -97565,16 +97689,16 @@ mod tests {
         );
     }
 
-    /// A refused deferred sign-in is not cached: the next flow asks the account plane again.
+    /// A terminal refused deferred sign-in is not cached or asked again: the lane stays out of the plane.
     #[test]
-    fn a_deferred_sign_in_retries_after_a_refusal() {
+    fn a_terminal_deferred_sign_in_refusal_is_not_retried() {
         let _turn = crate::foxy_account::loopback::EDGE
             .lock()
             .expect("one loopback lane at a time");
         crate::foxy_account::loopback::ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
         crate::foxy_account::loopback::TWO_FACTOR
             .store(false, std::sync::atomic::Ordering::Relaxed);
-        let (address, roots) = crate::foxy_account::loopback::edge();
+        let (address, roots, rx) = crate::foxy_account::loopback::edge_with_log();
         let account = std::sync::Arc::new(crate::foxy_account::loopback::account(address, roots));
         let sign_in = std::sync::Arc::new(FoxySignIn {
             account,
@@ -97583,7 +97707,7 @@ mod tests {
             session_token: String::new(),
             code: String::new(),
             resolved: std::sync::Arc::new(std::sync::OnceLock::new()),
-            turn: std::sync::Arc::new(std::sync::Mutex::new(())),
+            turn: std::sync::Arc::new(std::sync::Mutex::new(SignInGate::default())),
         });
         let mut foxy = foxy_without_edges();
         foxy.sign_in = Some(std::sync::Arc::clone(&sign_in));
@@ -97596,14 +97720,174 @@ mod tests {
             sign_in.resolved.get().is_none(),
             "a refused sign-in is not cached"
         );
-        let pass = foxy.current_pass().expect("the next flow retries");
-        assert!(!pass.token.is_empty());
-        assert!(sign_in.resolved.get().is_some());
+        let log = crate::foxy_account::loopback::seen(&rx);
+        assert_eq!(
+            log.iter()
+                .filter(|line| line.as_str() == "POST /v1/account/login")
+                .count(),
+            1,
+            "the terminal refusal asks the plane once: {log:?}"
+        );
+        assert!(
+            sign_in
+                .resolve_at(crate::foxy_account::epoch() + 86_400)
+                .is_none(),
+            "the next flow does not retry a terminal refusal"
+        );
+        assert!(
+            crate::foxy_account::loopback::seen(&rx).is_empty(),
+            "the refused plane is not asked again"
+        );
     }
 
-    /// A failed catalogue fetch is not cached: the next flow fetches again and pins the edges it resolves.
+    /// A retryable verify refusal waits its growing gap, then resumes the pending session without a second password sign-in.
     #[test]
-    fn a_failed_catalogue_fetch_is_retried_on_the_next_flow() {
+    fn a_retryable_deferred_verify_waits_then_resumes_the_pending_session() {
+        let _turn = crate::foxy_account::loopback::EDGE
+            .lock()
+            .expect("one loopback lane at a time");
+        crate::foxy_account::loopback::ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+        crate::foxy_account::loopback::TWO_FACTOR
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let (address, roots, rx) = crate::foxy_account::loopback::edge_with_log();
+        let account = std::sync::Arc::new(crate::foxy_account::loopback::account(address, roots));
+        let sign_in = std::sync::Arc::new(FoxySignIn {
+            account: std::sync::Arc::clone(&account),
+            email: "totp@example.com".to_owned(),
+            password: "hunter2".to_owned(),
+            session_token: String::new(),
+            code: "424242".to_owned(),
+            resolved: std::sync::Arc::new(std::sync::OnceLock::new()),
+            turn: std::sync::Arc::new(std::sync::Mutex::new(SignInGate::default())),
+        });
+        {
+            let _refusal = crate::foxy_account::loopback::FailVerify::arm();
+            assert!(
+                sign_in.resolve_at(1_000).is_none(),
+                "the 503 verify carries no pass"
+            );
+        }
+        assert!(
+            account.needs_code(),
+            "the pending session waits for its code"
+        );
+        let failed = crate::foxy_account::loopback::seen(&rx);
+        assert_eq!(
+            failed
+                .iter()
+                .filter(|line| line.as_str() == "POST /v1/account/login")
+                .count(),
+            1,
+            "one sign-in before the refusal: {failed:?}"
+        );
+        assert!(
+            failed
+                .iter()
+                .any(|line| line == "POST /v1/session/verify/totp"),
+            "the authenticator route was asked: {failed:?}"
+        );
+        assert!(
+            sign_in.resolve_at(1_004).is_none(),
+            "inside the five-second gap nothing is asked"
+        );
+        assert!(
+            crate::foxy_account::loopback::seen(&rx).is_empty(),
+            "no request inside the gap"
+        );
+        let resolved = sign_in
+            .resolve_at(1_005)
+            .expect("after the gap the pending code verifies");
+        assert!(resolved.current().token.starts_with("eyJ"), "and mints");
+        assert!(!account.needs_code(), "the pending code is consumed");
+        let after = crate::foxy_account::loopback::seen(&rx);
+        assert!(
+            !after
+                .iter()
+                .any(|line| line.as_str() == "POST /v1/account/login"),
+            "the retry resumes the pending session, never a second login: {after:?}"
+        );
+        assert!(
+            sign_in.resolved.get().is_some(),
+            "the resolved account is kept for later flows"
+        );
+    }
+
+    /// A refused authenticator code is terminal for the lane: one login and one verify, no retry on the next flow.
+    #[test]
+    fn a_terminal_pending_code_refusal_keeps_one_login_and_one_verify() {
+        let _turn = crate::foxy_account::loopback::EDGE
+            .lock()
+            .expect("one loopback lane at a time");
+        crate::foxy_account::loopback::ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+        crate::foxy_account::loopback::TWO_FACTOR
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let (address, roots, rx) = crate::foxy_account::loopback::edge_with_log();
+        let account = std::sync::Arc::new(crate::foxy_account::loopback::account(address, roots));
+        let sign_in = std::sync::Arc::new(FoxySignIn {
+            account: std::sync::Arc::clone(&account),
+            email: "totp@example.com".to_owned(),
+            password: "hunter2".to_owned(),
+            session_token: String::new(),
+            code: "000000".to_owned(),
+            resolved: std::sync::Arc::new(std::sync::OnceLock::new()),
+            turn: std::sync::Arc::new(std::sync::Mutex::new(SignInGate::default())),
+        });
+        let mut foxy = foxy_without_edges();
+        foxy.sign_in = Some(std::sync::Arc::clone(&sign_in));
+        assert!(
+            foxy.current_pass().is_none(),
+            "the refused code carries no pass"
+        );
+        assert!(
+            account.needs_code(),
+            "the pending session stays for a corrected code"
+        );
+        let log = crate::foxy_account::loopback::seen(&rx);
+        assert_eq!(
+            log.iter()
+                .filter(|line| line.as_str() == "POST /v1/account/login")
+                .count(),
+            1,
+            "one login: {log:?}"
+        );
+        assert_eq!(
+            log.iter()
+                .filter(|line| line.as_str() == "POST /v1/session/verify/totp")
+                .count(),
+            1,
+            "one verify: {log:?}"
+        );
+        assert!(
+            sign_in
+                .resolve_at(crate::foxy_account::epoch() + 86_400)
+                .is_none(),
+            "a terminal code refusal is not retried"
+        );
+        assert!(
+            crate::foxy_account::loopback::seen(&rx).is_empty(),
+            "the next flow asks neither the login nor the verify route"
+        );
+    }
+
+    /// The sign-in gate paces retryable refusals, remembers terminal ones, and never retries a refused pass.
+    #[test]
+    fn a_sign_in_gate_paces_retryable_refusals_and_holds_terminal_ones() {
+        let mut gate = SignInGate::default();
+        assert!(!gate.blocked(1_000));
+        gate.refuse(crate::foxy_account::Denied::Other(503), 1_000);
+        assert!(gate.blocked(1_004), "the first gap is five seconds");
+        assert!(!gate.blocked(1_005));
+        gate.refuse(crate::foxy_account::Denied::Other(503), 1_005);
+        assert!(gate.blocked(1_014), "the second gap doubles");
+        assert!(!gate.blocked(1_015));
+        let mut refused = SignInGate::default();
+        refused.refuse(crate::foxy_account::Denied::Pass, 1_000);
+        assert!(refused.blocked(u64::MAX / 2), "a refused pass is final");
+    }
+
+    /// A failed catalogue fetch waits its capped backoff before retrying and pins the edges it resolves.
+    #[test]
+    fn a_failed_catalogue_fetch_waits_its_backoff_then_retries() {
         let candidate = ferrox_core::foxy::Candidate {
             host: std::sync::Arc::from("127.0.0.1"),
             port: 443,
@@ -97617,27 +97901,48 @@ mod tests {
             upstream: None,
             relay: None,
             state: std::sync::Arc::new(std::sync::OnceLock::new()),
-            turn: std::sync::Arc::new(std::sync::Mutex::new(())),
+            gate: std::sync::Arc::new(std::sync::Mutex::new(CatalogueGate::default())),
             script: Some(std::sync::Arc::new(std::sync::Mutex::new(
-                std::collections::VecDeque::from([Vec::new(), vec![candidate]]),
+                std::collections::VecDeque::from([Vec::new(), Vec::new(), vec![candidate]]),
             ))),
         };
+        assert!(catalogue.deferred(), "the catalogue starts deferred");
         assert!(
-            catalogue.ladder().is_empty(),
+            catalogue.state_at(1_000).ladder.is_empty(),
             "the empty fetch yields no ladder"
         );
         assert!(
             catalogue.state.get().is_none(),
             "an empty ladder is not cached"
         );
+        assert!(
+            catalogue.state_at(1_029).ladder.is_empty(),
+            "inside the 30s backoff nothing is fetched"
+        );
+        assert!(
+            catalogue.state.get().is_none(),
+            "the blocked flow caches nothing"
+        );
+        assert!(
+            catalogue.state_at(1_030).ladder.is_empty(),
+            "the next allowed fetch is still empty"
+        );
+        assert!(
+            catalogue.state_at(1_089).ladder.is_empty(),
+            "the second failure waits 60s"
+        );
         assert_eq!(
-            catalogue.ladder().len(),
+            catalogue.state_at(1_090).ladder.len(),
             1,
-            "the next flow retries the fetch"
+            "after the backoff the fetch retries and succeeds"
         );
         assert!(
             catalogue.state.get().is_some(),
             "the fetched ladder is cached"
+        );
+        assert!(
+            !catalogue.deferred(),
+            "a usable ladder ends the deferred pin"
         );
         assert_eq!(
             catalogue.resolved_edges().collect::<Vec<_>>(),
@@ -97655,7 +97960,7 @@ mod tests {
             upstream: None,
             relay: None,
             state: std::sync::Arc::new(std::sync::OnceLock::new()),
-            turn: std::sync::Arc::new(std::sync::Mutex::new(())),
+            gate: std::sync::Arc::new(std::sync::Mutex::new(CatalogueGate::default())),
             script: None,
         };
         let mut foxy = foxy_without_edges();
@@ -97683,7 +97988,7 @@ mod tests {
             upstream: None,
             relay: None,
             state: std::sync::Arc::new(std::sync::OnceLock::new()),
-            turn: std::sync::Arc::new(std::sync::Mutex::new(())),
+            gate: std::sync::Arc::new(std::sync::Mutex::new(CatalogueGate::default())),
             script: None,
         };
         let mut foxy = foxy_without_edges();
@@ -102577,6 +102882,183 @@ end
             .expect("picks the live member");
         assert_eq!(leaf, "b");
         assert!(matches!(out, Outbound::Freedom(_)));
+    }
+
+    /// A group outbound manages every member it can pick, not only the leaf selected now.
+    #[test]
+    fn a_group_outbound_names_every_member_and_nested_edge() {
+        let config = r#"{"outbounds":[
+            {"tag":"a","protocol":"socks","settings":{"servers":[{"address":"192.0.2.10","port":1080}]}},
+            {"tag":"b","protocol":"socks","settings":{"servers":[{"address":"192.0.2.11","port":1081}]}},
+            {"tag":"c","protocol":"socks","settings":{"servers":[{"address":"192.0.2.12","port":1082}]}},
+            {"tag":"inner","type":"selector","outbounds":["a","b"],"default":"a"},
+            {"tag":"pick","type":"selector","outbounds":["inner","c"],"default":"inner"}
+        ],"routing":{}}"#;
+        let shared = group_route(config);
+        let group = Outbound::Group(group_of(&shared, "pick"));
+        let mut edges = group.edges();
+        edges.sort_unstable();
+        let expected = vec![
+            "192.0.2.10:1080".parse().expect("address"),
+            "192.0.2.11:1081".parse().expect("address"),
+            "192.0.2.12:1082".parse().expect("address"),
+        ];
+        assert_eq!(edges, expected, "every member and nested member is named");
+        let mut planned = route_outbound(config, Some("in"), true).edges();
+        planned.sort_unstable();
+        assert_eq!(planned, expected, "the route plan agrees with the group");
+    }
+
+    /// A group edge walk reads live members, so a replacement adds its edge and the old one goes.
+    #[test]
+    fn a_group_edge_walk_follows_live_member_replacement() {
+        let shared = group_route(
+            r#"{"outbounds":[
+                {"tag":"a","protocol":"socks","settings":{"servers":[{"address":"192.0.2.10","port":1080}]}},
+                {"tag":"b","protocol":"socks","settings":{"servers":[{"address":"192.0.2.11","port":1081}]}},
+                {"tag":"pick","type":"selector","outbounds":["a","b"],"default":"a"}
+            ],"routing":{}}"#,
+        );
+        let group = Outbound::Group(group_of(&shared, "pick"));
+        let mut edges = group.edges();
+        edges.sort_unstable();
+        assert_eq!(
+            edges,
+            vec![
+                "192.0.2.10:1080".parse().expect("address"),
+                "192.0.2.11:1081".parse().expect("address"),
+            ]
+        );
+        shared.remove_outbound("a");
+        shared
+            .add_outbound(
+                "a",
+                Outbound::Socks(SocksOut::new(
+                    "192.0.2.12",
+                    1082,
+                    "",
+                    "",
+                    crate::socks::Version::V5,
+                )),
+            )
+            .expect("replaces the member");
+        let mut edges = group.edges();
+        edges.sort_unstable();
+        assert_eq!(
+            edges,
+            vec![
+                "192.0.2.11:1081".parse().expect("address"),
+                "192.0.2.12:1082".parse().expect("address"),
+            ],
+            "the replaced member edge replaces the old one"
+        );
+    }
+
+    /// A direct lane nested in a group still warns the capture, and removing it clears the warning.
+    #[test]
+    fn a_group_reaches_a_nested_direct_lane_and_loses_it_when_removed() {
+        let shared = group_route(
+            r#"{"outbounds":[
+                {"tag":"relay","protocol":"socks","settings":{"servers":[{"address":"192.0.2.10","port":1080}]}},
+                {"tag":"direct","protocol":"freedom"},
+                {"tag":"inner","type":"selector","outbounds":["direct","relay"],"default":"relay"},
+                {"tag":"pick","type":"selector","outbounds":["inner"],"default":"inner"}
+            ],"routing":{}}"#,
+        );
+        let group = Outbound::Group(group_of(&shared, "pick"));
+        assert!(group.dials_directly(), "the nested freedom dials directly");
+        assert!(
+            tun_direct_dial_warning(&group, &group.edges()),
+            "the nested freedom warns even with the relay edge named"
+        );
+        let plan = Outbound::Route(Arc::new(RoutePlan::new(
+            Arc::clone(&shared),
+            Some("in".to_owned()),
+            None,
+            true,
+        )));
+        assert!(plan.dials_directly(), "the plan sees the nested freedom");
+        shared.remove_outbound("direct");
+        assert!(!group.dials_directly(), "a removed direct member is gone");
+        assert!(!plan.dials_directly(), "the plan stops seeing it too");
+        shared
+            .add_outbound(
+                "direct",
+                Outbound::Socks(SocksOut::new(
+                    "192.0.2.12",
+                    1082,
+                    "",
+                    "",
+                    crate::socks::Version::V5,
+                )),
+            )
+            .expect("replaces the direct member");
+        assert!(
+            !group.dials_directly(),
+            "a relay replacing the direct member does not warn"
+        );
+        shared.remove_outbound("direct");
+    }
+
+    /// A deferred catalogue lane nested in a group defers its pins and is not a direct dial.
+    #[test]
+    fn a_group_sees_a_deferred_catalogue_member_after_replacement() {
+        let shared = group_route(
+            r#"{"outbounds":[
+                {"tag":"lane","protocol":"socks","settings":{"servers":[{"address":"192.0.2.10","port":1080}]}},
+                {"tag":"pick","type":"selector","outbounds":["lane"]}
+            ],"routing":{}}"#,
+        );
+        let group = Outbound::Group(group_of(&shared, "pick"));
+        assert!(!group.defers_edges());
+        let catalogue = FoxyCatalogue {
+            country: "US".to_owned(),
+            city: String::new(),
+            roots: Vec::new().into(),
+            upstream: None,
+            relay: None,
+            state: std::sync::Arc::new(std::sync::OnceLock::new()),
+            gate: std::sync::Arc::new(std::sync::Mutex::new(CatalogueGate::default())),
+            script: None,
+        };
+        let mut foxy = foxy_without_edges();
+        foxy.catalog = Some(std::sync::Arc::new(catalogue));
+        shared.remove_outbound("lane");
+        shared
+            .add_outbound("lane", Outbound::Foxy(Box::new(foxy)))
+            .expect("replaces the member");
+        assert!(group.defers_edges(), "the replacement defers its pins");
+        let edges = group.edges();
+        assert!(edges.is_empty(), "a deferred catalogue has no boot edges");
+        assert!(
+            !tun_direct_dial_warning(&group, &edges),
+            "deferred pins are not a direct dial"
+        );
+    }
+
+    /// A cyclic member graph created by the management API still walks each edge once and stops.
+    #[test]
+    fn a_cyclic_group_walk_terminates() {
+        let shared = group_route(
+            r#"{"outbounds":[
+                {"tag":"a","protocol":"socks","settings":{"servers":[{"address":"192.0.2.10","port":1080}]}},
+                {"tag":"b","type":"selector","outbounds":["a"]},
+                {"tag":"pick","type":"selector","outbounds":["b","a"],"default":"a"}
+            ],"routing":{}}"#,
+        );
+        let pick = group_of(&shared, "pick");
+        shared.remove_outbound("b");
+        shared
+            .add_outbound("b", Outbound::Group(Arc::clone(&pick)))
+            .expect("a cyclic member is added");
+        let group = Outbound::Group(pick);
+        assert_eq!(
+            group.edges(),
+            vec!["192.0.2.10:1080".parse::<SocketAddr>().expect("address")],
+            "the cycle is cut and the reachable edge is kept"
+        );
+        assert!(!group.dials_directly());
+        assert!(!group.defers_edges());
     }
 
     /// A group naming an unknown member, a selector default outside its list, or a cycle is a

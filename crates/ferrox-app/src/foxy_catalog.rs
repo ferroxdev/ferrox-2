@@ -86,6 +86,13 @@ pub(crate) fn edges_via(
 
 fn remember(listed: &(u64, Vec<Candidate>)) {
     if let Ok(mut cache) = CACHE.lock() {
+        remember_into(&mut cache, listed);
+    }
+}
+
+/// Keep a non-empty list; an empty failure never replaces what was known.
+fn remember_into(cache: &mut (u64, Vec<Candidate>), listed: &(u64, Vec<Candidate>)) {
+    if !listed.1.is_empty() {
         *cache = listed.clone();
     }
 }
@@ -445,6 +452,19 @@ mod tests {
         assert_eq!(fresh, listed);
         assert_eq!(stamp, past, "a fetched list is aged from now");
         assert!(wrote, "and it is the list the next process should find");
+    }
+
+    #[test]
+    fn an_empty_failure_is_not_remembered() {
+        let mut cache = (0, Vec::new());
+        remember_into(&mut cache, &(100, Vec::new()));
+        assert!(
+            cache.1.is_empty() && cache.0 == 0,
+            "an empty failure is not cached"
+        );
+        let listed = edges_of(&parsed());
+        remember_into(&mut cache, &(200, listed.clone()));
+        assert_eq!(cache, (200, listed), "a non-empty list is kept");
     }
 
     #[test]

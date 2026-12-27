@@ -3322,6 +3322,9 @@ impl Account {
             .ok_or(Denied::Token)?;
         // The code arrives from the same autofill that pads the identity; strip its padding, keep its case, before it is sent.
         let code = sanitize_code(code);
+        if code.is_empty() || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(Denied::Token);
+        }
         let body = account::code_body(&code);
         let method = self
             .pending_method
@@ -3612,6 +3615,25 @@ pub(crate) mod loopback {
     /// Whether the next login request is refused once, so a test can fail one flow and retry the next.
     pub(crate) static FAIL_NEXT_LOGIN: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
+    /// Whether the two-factor verification routes answer 503, so a retryable refusal can be tested on loopback.
+    pub(crate) static FAIL_VERIFY: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    /// Arms a retryable verification refusal and clears it even when a test panics.
+    pub(crate) struct FailVerify;
+
+    impl FailVerify {
+        pub(crate) fn arm() -> Self {
+            FAIL_VERIFY.store(true, std::sync::atomic::Ordering::Relaxed);
+            Self
+        }
+    }
+
+    impl Drop for FailVerify {
+        fn drop(&mut self) {
+            FAIL_VERIFY.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 
     /// Arms a one-shot login refusal and clears it even when a test panics.
     pub(crate) struct FailNextLogin;
@@ -3871,6 +3893,15 @@ pub(crate) mod loopback {
     }
 
     fn login_refusal(seen: &Seen) -> Option<u16> {
+        if FAIL_VERIFY.load(std::sync::atomic::Ordering::Relaxed)
+            && seen.method == "POST"
+            && matches!(
+                seen.path.as_str(),
+                "/v1/session/verify_code" | "/v1/session/verify/totp"
+            )
+        {
+            return Some(503);
+        }
         if missing_login_route(seen) {
             Some(404)
         } else if next_login_refused(seen) {
@@ -4023,7 +4054,7 @@ pub(crate) mod loopback {
     }
 
     /// The same edge with its request log, for the turns that prove what was not asked.
-    fn edge_with_log() -> (
+    pub(crate) fn edge_with_log() -> (
         std::net::SocketAddr,
         ferrox_core::tls::Anchors,
         mpsc::Receiver<Seen>,
@@ -4267,6 +4298,45 @@ pub(crate) mod loopback {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// An invalid two-factor code is refused before the plane: nothing is posted, the pending session stays, and a later valid code still verifies.
+    #[test]
+    fn an_invalid_two_factor_code_never_reaches_the_plane() {
+        let _turn = EDGE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        TWO_FACTOR.store(false, std::sync::atomic::Ordering::Relaxed);
+        ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (address, roots, rx) = edge_with_log();
+        let account = account(address, roots);
+        account
+            .sign_in("totp@example.com", "hunter2")
+            .expect("a TOTP session signs in");
+        assert!(account.needs_code(), "the authenticator code is required");
+        let before = seen(&rx);
+        for code in ["", "   ", "12 34a6", "\u{200B}\u{FEFF}", "１２３４５６"] {
+            assert_eq!(account.verify_code(code), Err(Denied::Token), "{code:?}");
+            assert!(account.needs_code(), "an invalid code keeps the wait");
+        }
+        assert_eq!(seen(&rx), before, "no invalid code is sent: {before:?}");
+        assert_eq!(
+            account.verify_code("000000"),
+            Err(Denied::Token),
+            "the authenticator refuses zeroes"
+        );
+        assert!(account.needs_code(), "the refused code keeps the wait");
+        account.verify_code("424242").expect("verifies");
+        assert!(!account.needs_code(), "the code clears the wait");
+        assert!(account.current().token.starts_with("eyJ"), "and mints");
+        let log = seen(&rx);
+        assert_eq!(
+            log.iter()
+                .filter(|line| line.as_str() == "POST /v1/session/verify/totp")
+                .count(),
+            2,
+            "only the two real attempts reached the authenticator route: {log:?}"
+        );
+    }
+
     /// A browser's session token is already a credential: exchange it without asking `FxA` for a password.
     #[test]
     fn a_session_token_mints_a_pass_without_a_sign_in() {
@@ -4309,7 +4379,7 @@ pub(crate) mod loopback {
         ))
     }
 
-    fn seen(rx: &mpsc::Receiver<Seen>) -> Vec<String> {
+    pub(crate) fn seen(rx: &mpsc::Receiver<Seen>) -> Vec<String> {
         rx.try_iter()
             .map(|s| format!("{} {}", s.method, s.path))
             .collect()
