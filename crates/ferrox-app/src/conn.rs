@@ -5592,6 +5592,46 @@ mod tests {
         peer.join().expect("peer");
     }
 
+    /// A clone half-closes with FIN at once after a bounded Windows connect settles, while the original keeps its read side open.
+    #[cfg(windows)]
+    #[test]
+    fn a_bounded_tcp_dial_settles_before_a_clone_shuts_down() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let failures = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            let failures = std::sync::Arc::clone(&failures);
+            workers.push(std::thread::spawn(move || {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+                let address = listener.local_addr().expect("addr");
+                for _ in 0..300 {
+                    let client = dial_tcp_stream(&address, Duration::from_secs(2)).expect("dials");
+                    let clone = client.try_clone().expect("clones");
+                    let shutdown = clone.shutdown(Shutdown::Write);
+                    let (mut peer, _) = listener.accept().expect("accepts");
+                    if shutdown.is_err() {
+                        failures.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    peer.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+                    let mut byte = [0u8; 1];
+                    if !matches!(peer.read(&mut byte), Ok(0)) {
+                        failures.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }));
+        }
+        for worker in workers {
+            worker.join().expect("worker finishes");
+        }
+        assert_eq!(
+            failures.load(Ordering::Relaxed),
+            0,
+            "every bounded dial half-closed its clone to a peer EOF"
+        );
+    }
+
     #[test]
     fn an_http_url_keeps_the_authority_and_makes_the_path() {
         let url = HttpUrl::parse("https://example.test:8443/check?q=1#frag").expect("parses");
