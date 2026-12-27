@@ -96,6 +96,8 @@ mod router;
 mod router_script;
 mod shadowquic;
 mod shadowquic_crypto;
+mod shadowquic_jls;
+mod shadowquic_quic;
 mod shadowsocks;
 mod shadowsocks2022;
 mod shadowtls;

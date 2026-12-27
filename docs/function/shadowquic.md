@@ -7,7 +7,7 @@ The outbound reads `protocol: "shadowquic"` with `address`, `port`, `username`, 
 ```mermaid
 graph TD
     A[client TCP or UDP lane] --> B[ShadowOut::dial / serve_udp]
-    B --> C[quinn-proto-jls connection and JLS handshake]
+    B --> C[in-tree shadowquic_quic connection and JLS handshake]
     C --> D[REQ_CONNECT or REQ_ASSOCIATE_* plus SocksAddr]
     D --> E[server dispatch_loop and handler]
     E --> F[direct_destination or connected UDP target]
@@ -28,7 +28,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `shadowquic` (protocol, implemented): both roles, TCP CONNECT, UDP associate as QUIC datagrams or uni-stream frames, QUIC v1 and v2, mandatory JLS with optional failed-auth forwarding to `jls_upstream` through the chosen outbound, rate-limited forwarding, mihomo brutal-negotiation request handling, live controller switching with preserved brutal parameters, profile-aware BBRv2-style congestion control, the user-management extension with YAML persistence and per-user statistics, `REQ_BIND`, half-close relay grace, cipher-suite preference, port hopping and reference JSON spellings. The pinned upstream ships both a client and a server binary: the `shadowquic-proof` job (`.github/workflows/ci.yml`, `scripts/shadowquic-proof.py`) proves 20 live rows against it — 16 interop rows with Ferrox as client or server over CONNECT datagram/stream and UDP associate datagram/stream, IPv4 and domain targets, QUIC v1; two QUIC v2-to-v1 fallback rows; and one wrong-password rejection in each direction. The proof gates exact echoed bytes, not duration. The proof does not exercise the tree's extra `REQ_BIND` server, JLS failed-auth forwarding target, brutal negotiation or user-management rows.
+Ledger row `shadowquic` (protocol, implemented): both roles, TCP CONNECT, UDP associate as QUIC datagrams or uni-stream frames, QUIC v1 and v2, mandatory JLS with optional failed-auth forwarding to `jls_upstream` through the chosen outbound, rate-limited forwarding, mihomo brutal-negotiation request handling, live controller switching with preserved brutal parameters, profile-aware BBRv2-style congestion control, the user-management extension with YAML persistence and per-user statistics, `REQ_BIND`, half-close relay grace, cipher-suite preference, port hopping and reference JSON spellings, over the in-tree `shadowquic_quic` transport replacing the `quinn-proto-jls` dependency. The pinned upstream ships both a client and a server binary: the `shadowquic-proof` job (`.github/workflows/ci.yml`, `scripts/shadowquic-proof.py`) proves 20 live rows against it — 16 interop rows with Ferrox as client or server over CONNECT datagram/stream and UDP associate datagram/stream, IPv4 and domain targets, QUIC v1; two QUIC v2-to-v1 fallback rows; and one wrong-password rejection in each direction. The proof gates exact echoed bytes, not duration. The proof does not exercise the tree's extra `REQ_BIND` server, JLS failed-auth forwarding target, brutal negotiation or user-management rows.
 
 ## Security, stability and explainability improvements
 
@@ -36,7 +36,7 @@ Ledger row `shadowquic` (protocol, implemented): both roles, TCP CONNECT, UDP as
 - JLS authentication is mandatory on both roles: non-JLS handshakes and a missing exporter key fail closed, and an inbound with `jls_upstream` forwards a failed authentication to that upstream rather than accepting it.
 - Framing bounds every address, UDP header and brutal-extension field before allocation, and per-stream / per-UDP control state is torn down with the stop flag.
 - Stream reads consume at most the caller's slice and keep buffered bytes, a failed stream open resets the stream, and replacing a JLS forward stops the previous forward.
-- Local adaptations where `quinn-proto-jls` has no surface: QUIC v2 packet-type normalization, v2 retry integrity and version information live in `shadowquic_crypto.rs`; live client/server controller swaps use a synchronizing controller factory; and separate datagram receive-buffer and advertised-frame-size controls are applied locally above the dependency.
+- In-tree transport and JLS: `shadowquic_quic/` owns packet protection, ACK/loss recovery, key updates, congestion, flow control and streams; `shadowquic_jls.rs` owns the JLS handshake pump; and `shadowquic_crypto.rs` owns QUIC v2 packet-type normalization, v2 retry integrity, version information and 1-RTT key-change derivation over `rustls`'s TLS 1.3/QUIC key schedule. Live client/server controller swaps use a synchronizing controller factory, and separate datagram receive-buffer and advertised-frame-size controls sit above the transport.
 
 ## Post-quantum (and when RSA is solved)
 
@@ -48,13 +48,13 @@ The handshake is TLS 1.3 inside QUIC: X25519 key exchange and any RSA/ECDSA cert
 
 ## What was removed
 
-This is a rewrite against the pinned `shadowquic`/`jls-quic-go`/`jls-tls` and mihomo sources, not a port: one request/address codec serves both roles, the server listener and outbound lane share the `ShadowOut`/wire types, and the UDP control encode path appends into the caller's buffer and CI measures that shape against the staging allocation it replaced. What was not removed: QUIC crypto, loss recovery and JLS pumps stay in `quinn-proto-jls`/`rustls-jls` plus the local v2 wrapper, brutal pacing stays in the owned `BrutalCore` controller in `ferrox-core` (the `brutal-core` dependency was removed), `bbr-profile` selects a local BBRv2-style controller (startup, drain and probe phases, min-RTT/max-bandwidth filters, ECN/loss inflight caps, profile gains and loss multipliers) over quinn's `Controller` interface, and UDP payloads are still framed (the datagram payload frame adds a 2-byte association id; the uni-stream adds a length prefix). No instruction or syscall reduction is claimed until `scripts/count-ops.sh` blesses them in CI.
+This is a rewrite against the pinned `shadowquic`/`jls-quic-go`/`jls-tls` and mihomo sources, not a port: one request/address codec serves both roles, the server listener and outbound lane share the `ShadowOut`/wire types, and the UDP control encode path appends into the caller's buffer and CI measures that shape against the staging allocation it replaced. The direct `quinn-proto-jls` dependency and its transitive `rustls-jls` stack were removed: `shadowquic_quic/` is the in-tree QUIC transport (packets, loss recovery, key updates, congestion, flow control, streams) and `shadowquic_jls.rs` is the JLS handshake pump. What was not removed: TLS 1.3/QUIC key scheduling stays in `rustls` with `ring`, brutal pacing stays in the owned `BrutalCore` controller in `ferrox-core` (the `brutal-core` dependency was removed), `bbr-profile` selects a local BBRv2-style controller (startup, drain and probe phases, min-RTT/max-bandwidth filters, ECN/loss inflight caps, profile gains and loss multipliers) over the in-tree congestion-controller interface, and UDP payloads are still framed (the datagram payload frame adds a 2-byte association id; the uni-stream adds a length prefix). No instruction or syscall reduction is claimed until `scripts/count-ops.sh` blesses them in CI.
 
 ## Time
 
 CI's `bench.yml` times the UDP control frame in the caller's buffer against the staging allocation on linux x86_64, linux aarch64, macos aarch64 and windows x86_64; the current durations are in the workflow's benchmark report and [`docs/benchmarks/matrix.md`](../benchmarks/matrix.md). These are the codec's dispatch and allocation costs, not a live QUIC tunnel, and no local duration is quoted.
 
 <!-- scope:begin -->
-- paths: crates/ferrox-app/src/shadowquic.rs, crates/ferrox-app/src/shadowquic_crypto.rs, crates/ferrox-core/src/shadowquic.rs, scripts/shadowquic-proof.py
+- paths: crates/ferrox-app/src/shadowquic.rs, crates/ferrox-app/src/shadowquic_crypto.rs, crates/ferrox-app/src/shadowquic_jls.rs, crates/ferrox-app/src/shadowquic_quic/*.rs, crates/ferrox-core/src/shadowquic.rs, scripts/shadowquic-proof.py
 - symbols: shadowquic
 <!-- scope:end -->

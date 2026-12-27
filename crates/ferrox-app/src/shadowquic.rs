@@ -10,27 +10,27 @@ use std::time::{Duration, Instant};
 use bytes::{Bytes, BytesMut};
 use ferrox_core::shadowquic as wire;
 use ferrox_core::shadowquic::{Address, BrutalConfigCore, BrutalCore, SocksAddr};
-use quinn_proto_jls::congestion::{Controller, ControllerFactory, CubicConfig, NewRenoConfig};
-use quinn_proto_jls::crypto::HmacKey;
-use quinn_proto_jls::rustls::client::danger::{
-    HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
-};
-use quinn_proto_jls::rustls::crypto::ring::{cipher_suite, default_provider};
-use quinn_proto_jls::rustls::jls::{JlsClientConfig, JlsServerConfig, JlsUser};
-use quinn_proto_jls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use quinn_proto_jls::rustls::{DigitallySignedStruct, Error as TlsError, SignatureScheme};
-use quinn_proto_jls::{
-    ClientConfig, Connection as QuicConnection, ConnectionError, ConnectionHandle, DatagramEvent,
-    Dir, Endpoint, EndpointConfig, Event, IdleTimeout, MtuDiscoveryConfig, ReadError,
-    ReadableError, RttEstimator, ServerConfig, StreamEvent, StreamId, Transmit, TransportConfig,
-    VarInt, WriteError,
-};
 use ring::{digest, hmac};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::ring::{cipher_suite, default_provider};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::{DigitallySignedStruct, Error as TlsError, SignatureScheme};
 
 use crate::conn::Connection;
 use crate::json::Json;
 use crate::proxy::{self, Destination, Duplicate, HalfShut, LaneWrite, Push, Settle};
 use crate::shadowquic_crypto::{self, QUIC_VERSION_1};
+use crate::shadowquic_jls::{JlsClientConfig, JlsServerConfig, JlsUser};
+use crate::shadowquic_quic::congestion::{
+    Controller, ControllerFactory, ControllerMetrics, CubicConfig, NewRenoConfig,
+};
+use crate::shadowquic_quic::crypto::{CryptoError, HmacKey};
+use crate::shadowquic_quic::{
+    ClientConfig, Connection as QuicConnection, ConnectionError, ConnectionHandle, DatagramEvent,
+    Dir, Endpoint, EndpointConfig, Event, IdleTimeout, MtuDiscoveryConfig, ReadError,
+    ReadableError, RttEstimator, ServerConfig, StreamEvent, StreamId, Transmit, TransportConfig,
+    VarInt, WriteError,
+};
 
 const POLL: Duration = Duration::from_millis(20);
 const IO_WAIT: Duration = Duration::from_millis(20);
@@ -131,12 +131,8 @@ impl HmacKey for ResetKey {
         32
     }
 
-    fn verify(
-        &self,
-        data: &[u8],
-        signature: &[u8],
-    ) -> Result<(), quinn_proto_jls::crypto::CryptoError> {
-        hmac::verify(&self.0, data, signature).map_err(|_| quinn_proto_jls::crypto::CryptoError)
+    fn verify(&self, data: &[u8], signature: &[u8]) -> Result<(), CryptoError> {
+        hmac::verify(&self.0, data, signature).map_err(|_| CryptoError)
     }
 }
 
@@ -155,9 +151,9 @@ impl ServerCertVerifier for JlsVerifier {
         &self,
         _end_entity: &CertificateDer<'_>,
         _intermediates: &[CertificateDer<'_>],
-        _server_name: &quinn_proto_jls::rustls::pki_types::ServerName<'_>,
+        _server_name: &rustls::pki_types::ServerName<'_>,
         _ocsp_response: &[u8],
-        _now: quinn_proto_jls::rustls::pki_types::UnixTime,
+        _now: rustls::pki_types::UnixTime,
     ) -> Result<ServerCertVerified, TlsError> {
         Ok(ServerCertVerified::assertion())
     }
@@ -373,7 +369,7 @@ impl CipherPreference {
         }
     }
 
-    fn suite(self) -> quinn_proto_jls::rustls::SupportedCipherSuite {
+    fn suite(self) -> rustls::SupportedCipherSuite {
         match self {
             Self::Aes128Gcm => cipher_suite::TLS13_AES_128_GCM_SHA256,
             Self::Chacha20Poly1305 => cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
@@ -887,8 +883,8 @@ impl Controller for ProfileBbr {
     }
 
     #[allow(clippy::field_reassign_with_default)]
-    fn metrics(&self) -> quinn_proto_jls::congestion::ControllerMetrics {
-        let mut metrics = quinn_proto_jls::congestion::ControllerMetrics::default();
+    fn metrics(&self) -> ControllerMetrics {
+        let mut metrics = ControllerMetrics::default();
         metrics.congestion_window = self.cwnd;
         metrics.ssthresh = self.inflight_hi;
         metrics.pacing_rate = Some((self.max_bandwidth as f64 * self.pacing_gain()) as u64 * 8);
@@ -950,8 +946,8 @@ fn build_controller(
             );
             Arc::new(BrutalFactory { config }).build(now, mtu)
         }
-        MODE_CUBIC => Arc::new(CubicConfig::default()).build(now, mtu),
-        MODE_NEWRENO => Arc::new(NewRenoConfig::default()).build(now, mtu),
+        MODE_CUBIC => Arc::new(CubicConfig).build(now, mtu),
+        MODE_NEWRENO => Arc::new(NewRenoConfig).build(now, mtu),
         _ => Box::new(ProfileBbr::new(profile, cwnd, mtu, mtu)),
     }
 }
@@ -1147,7 +1143,7 @@ impl Controller for Switchable {
         self.inner.on_mtu_update(new_mtu);
     }
 
-    fn metrics(&self) -> quinn_proto_jls::congestion::ControllerMetrics {
+    fn metrics(&self) -> ControllerMetrics {
         self.inner.metrics()
     }
 
@@ -1238,6 +1234,7 @@ fn transport_config(
             .unwrap_or(usize::MAX)
             .min(u16::MAX as usize);
         t.datagram_receive_buffer_size(Some(capped.max(MAX_DATAGRAM_WINDOW as usize)));
+        t.max_datagram_frame_size(Some(size));
     }
     if server {
         t.datagram_send_buffer_size(MAX_DATAGRAM_WINDOW as usize);
@@ -1273,10 +1270,10 @@ fn transport_config(
     } else {
         match cc {
             "cubic" => {
-                t.congestion_controller_factory(Arc::new(CubicConfig::default()));
+                t.congestion_controller_factory(Arc::new(CubicConfig));
             }
             "new_reno" | "new-reno" | "reno" => {
-                t.congestion_controller_factory(Arc::new(NewRenoConfig::default()));
+                t.congestion_controller_factory(Arc::new(NewRenoConfig));
             }
             _ => {
                 t.congestion_controller_factory(Arc::new(BbrProfileFactory {
@@ -1303,26 +1300,27 @@ fn jls_client_config(
     max_datagram_frame_size: u64,
 ) -> Result<ClientConfig, String> {
     let provider = if cipher_preference.is_empty() {
-        Arc::new(default_provider())
+        Arc::new(crate::shadowquic_jls::provider())
     } else {
-        let mut provider = default_provider();
+        let mut provider = crate::shadowquic_jls::provider();
         provider.cipher_suites = cipher_preference.iter().map(|p| p.suite()).collect();
         Arc::new(provider)
     };
-    let mut tls = quinn_proto_jls::rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&quinn_proto_jls::rustls::version::TLS13])
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| format!("shadowquic client tls: {e}"))?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(JlsVerifier))
         .with_no_client_auth();
     tls.alpn_protocols = alpn.to_vec();
     tls.enable_early_data = zero_rtt;
-    tls.jls_config = JlsClientConfig {
+    let jls = JlsClientConfig {
         enable: true,
         user: JlsUser::new(password, username),
     };
     let crypto = shadowquic_crypto::ShadowClientCrypto::from_config(
         Arc::new(tls),
+        jls,
         versions.to_vec(),
         Some(max_datagram_frame_size),
     )?;
@@ -1333,21 +1331,14 @@ fn jls_client_config(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn jls_server_tls(
-    users: &[(String, String)],
-    server_name: Option<&str>,
-    jls_upstream: Option<&str>,
-    jls_rate_limit: Option<u64>,
-    alpn: &[Vec<u8>],
-    zero_rtt: bool,
-) -> Result<quinn_proto_jls::rustls::ServerConfig, String> {
+fn jls_server_tls(alpn: &[Vec<u8>], zero_rtt: bool) -> Result<rustls::ServerConfig, String> {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
         .map_err(|e| format!("shadowquic cert: {e}"))?;
     let cert_der = CertificateDer::from(cert.cert);
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
-    let provider = Arc::new(default_provider());
-    let mut tls = quinn_proto_jls::rustls::ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&quinn_proto_jls::rustls::version::TLS13])
+    let provider = Arc::new(crate::shadowquic_jls::provider());
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| format!("shadowquic server tls: {e}"))?
         .with_no_client_auth()
         .with_single_cert(vec![cert_der], key)
@@ -1355,12 +1346,6 @@ fn jls_server_tls(
     tls.alpn_protocols = alpn.to_vec();
     tls.max_early_data_size = if zero_rtt { u32::MAX } else { 0 };
     tls.send_half_rtt_data = zero_rtt;
-    tls.jls_config = Arc::new(jls_server_jls_config(
-        users,
-        server_name,
-        jls_upstream,
-        jls_rate_limit,
-    ));
     Ok(tls)
 }
 
@@ -1392,7 +1377,7 @@ fn jls_server_jls_config(
 
 #[allow(clippy::too_many_arguments)]
 fn server_config_from_tls(
-    tls: &quinn_proto_jls::rustls::ServerConfig,
+    tls: &rustls::ServerConfig,
     users: &[(String, String)],
     server_name: Option<&str>,
     jls_upstream: Option<&str>,
@@ -1401,15 +1386,10 @@ fn server_config_from_tls(
     versions: &[u32],
     max_datagram_frame_size: u64,
 ) -> Result<ServerConfig, String> {
-    let mut tls = tls.clone();
-    tls.jls_config = Arc::new(jls_server_jls_config(
-        users,
-        server_name,
-        jls_upstream,
-        jls_rate_limit,
-    ));
+    let jls = jls_server_jls_config(users, server_name, jls_upstream, jls_rate_limit);
     let crypto = shadowquic_crypto::ShadowServerCrypto::from_config(
-        Arc::new(tls),
+        Arc::new(tls.clone()),
+        jls,
         versions.to_vec(),
         Some(max_datagram_frame_size),
     )?;
@@ -1627,7 +1607,7 @@ struct ServerCtx {
     max_datagram_frame_size_u64: u64,
     half_close: Duration,
     endpoint: Arc<Mutex<Endpoint>>,
-    tls: quinn_proto_jls::rustls::ServerConfig,
+    tls: rustls::ServerConfig,
     transport: Arc<TransportConfig>,
     versions: Vec<u32>,
     server_name: Option<String>,
@@ -2105,7 +2085,6 @@ fn handle_conn_event(
             }
             pushed
         }
-        _ => false,
     }
 }
 
@@ -3838,7 +3817,7 @@ impl ShadowStream {
     fn reset(&self, code: VarInt) {
         self.conn.with_conn(|conn| {
             let mut send = conn.send_stream(self.id);
-            send.reset(code).ok();
+            let _ = send.reset(code);
         });
     }
 
@@ -5148,14 +5127,7 @@ pub(crate) fn serve_inbound(
         profile,
         Some(SwitchSetup::Server(Arc::clone(&switch))),
     );
-    let tls = match jls_server_tls(
-        &users,
-        server_name.as_deref(),
-        jls_addr.as_deref(),
-        jls_rate_limit,
-        &alpn,
-        zero_rtt,
-    ) {
+    let tls = match jls_server_tls(&alpn, zero_rtt) {
         Ok(tls) => tls,
         Err(error) => {
             eprintln!("shadowquic inbound `{label}`: {error}");

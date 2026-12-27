@@ -1,0 +1,522 @@
+use bytes::Bytes;
+
+use super::types::{ConnectionId, StreamId, TransportError, TransportErrorCode, VarInt};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Space {
+    Initial,
+    Handshake,
+    Data,
+}
+
+impl Space {
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Initial => 0,
+            Self::Handshake => 1,
+            Self::Data => 2,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LongHeader {
+    pub first: u8,
+    pub version: u32,
+    pub dcid: ConnectionId,
+    pub scid: ConnectionId,
+    pub token: Vec<u8>,
+    pub packet_type: u8,
+    pub pn_offset: usize,
+    pub packet_end: usize,
+}
+
+pub fn parse_long_header(datagram: &[u8]) -> Option<LongHeader> {
+    let first = *datagram.first()?;
+    if first & 0x80 == 0 {
+        return None;
+    }
+    if datagram.len() < 7 {
+        return None;
+    }
+    let version = u32::from_be_bytes([datagram[1], datagram[2], datagram[3], datagram[4]]);
+    let packet_type = if version == 0 { 3 } else { (first >> 4) & 0x03 };
+    let dcid_len = usize::from(*datagram.get(5)?);
+    if dcid_len > 20 {
+        return None;
+    }
+    let mut cursor: usize = 6;
+    let dcid_bytes = datagram.get(cursor..cursor.checked_add(dcid_len)?)?;
+    let dcid = ConnectionId::new(dcid_bytes);
+    cursor += dcid_len;
+    let scid_len = usize::from(*datagram.get(cursor)?);
+    cursor += 1;
+    if scid_len > 20 {
+        return None;
+    }
+    let scid_bytes = datagram.get(cursor..cursor.checked_add(scid_len)?)?;
+    let scid = ConnectionId::new(scid_bytes);
+    cursor += scid_len;
+    let mut token = Vec::new();
+    if packet_type == 0 {
+        let token_len =
+            usize::try_from(VarInt::decode(datagram, &mut cursor)?.into_inner()).ok()?;
+        let end = cursor.checked_add(token_len)?;
+        token = datagram.get(cursor..end)?.to_vec();
+        cursor = end;
+    }
+    if packet_type == 3 || version == 0 {
+        return Some(LongHeader {
+            first,
+            version,
+            dcid,
+            scid,
+            token,
+            packet_type,
+            pn_offset: cursor,
+            packet_end: datagram.len(),
+        });
+    }
+    let length = usize::try_from(VarInt::decode(datagram, &mut cursor)?.into_inner()).ok()?;
+    let packet_end = cursor.checked_add(length)?;
+    if packet_end > datagram.len() || length < 1 {
+        return None;
+    }
+    Some(LongHeader {
+        first,
+        version,
+        dcid,
+        scid,
+        token,
+        packet_type,
+        pn_offset: cursor,
+        packet_end,
+    })
+}
+
+pub fn long_packet_type(space: Space) -> u8 {
+    match space {
+        Space::Initial => 0,
+        Space::Handshake => 2,
+        Space::Data => 1,
+    }
+}
+
+pub fn space_from_type(packet_type: u8) -> Option<Space> {
+    match packet_type {
+        0 => Some(Space::Initial),
+        1 => Some(Space::Data),
+        2 => Some(Space::Handshake),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Frame {
+    Ack {
+        largest: u64,
+        delay: u64,
+        first_range: u64,
+        ranges: Vec<(u64, u64)>,
+        ecn: Option<(u64, u64, u64)>,
+    },
+    Crypto {
+        offset: u64,
+        data: Bytes,
+    },
+    Stream {
+        id: StreamId,
+        offset: u64,
+        data: Bytes,
+        fin: bool,
+    },
+    ResetStream {
+        id: StreamId,
+        error_code: u64,
+        final_size: u64,
+    },
+    StopSending {
+        id: StreamId,
+        error_code: u64,
+    },
+    MaxData(u64),
+    MaxStreamData {
+        id: StreamId,
+        maximum: u64,
+    },
+    MaxStreams {
+        bidi: bool,
+        maximum: u64,
+    },
+    NewConnectionId,
+    RetireConnectionId,
+    PathChallenge([u8; 8]),
+    PathResponse([u8; 8]),
+    ConnectionClose {
+        transport: bool,
+        error_code: u64,
+        frame_type: Option<u64>,
+        reason: String,
+    },
+    HandshakeDone,
+    Datagram(Bytes),
+    Ping,
+    Padding,
+    NewToken,
+    DataBlocked(u64),
+    StreamDataBlocked {
+        id: StreamId,
+        limit: u64,
+    },
+    StreamsBlocked {
+        bidi: bool,
+        limit: u64,
+    },
+}
+
+impl Frame {
+    pub fn is_ack_eliciting(&self) -> bool {
+        !matches!(
+            self,
+            Self::Ack { .. } | Self::Padding | Self::ConnectionClose { .. }
+        )
+    }
+
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Padding => out.push(0),
+            Self::Ping => out.push(0x01),
+            Self::Ack {
+                largest,
+                delay,
+                first_range,
+                ranges,
+                ecn,
+            } => {
+                out.push(if ecn.is_some() { 0x03 } else { 0x02 });
+                VarInt(*largest).encode(out);
+                VarInt(*delay).encode(out);
+                VarInt(ranges.len() as u64).encode(out);
+                VarInt(*first_range).encode(out);
+                for (gap, range) in ranges {
+                    VarInt(*gap).encode(out);
+                    VarInt(*range).encode(out);
+                }
+                if let Some((ect0, ect1, ce)) = ecn {
+                    VarInt(*ect0).encode(out);
+                    VarInt(*ect1).encode(out);
+                    VarInt(*ce).encode(out);
+                }
+            }
+            Self::Crypto { offset, data } => {
+                out.push(0x06);
+                VarInt(*offset).encode(out);
+                VarInt(data.len() as u64).encode(out);
+                out.extend_from_slice(data);
+            }
+            Self::Stream {
+                id,
+                offset,
+                data,
+                fin,
+            } => {
+                let mut frame_type = 0x08u8;
+                if *offset > 0 {
+                    frame_type |= 0x04;
+                }
+                frame_type |= 0x02;
+                if *fin {
+                    frame_type |= 0x01;
+                }
+                out.push(frame_type);
+                VarInt(id.0).encode(out);
+                if *offset > 0 {
+                    VarInt(*offset).encode(out);
+                }
+                VarInt(data.len() as u64).encode(out);
+                out.extend_from_slice(data);
+            }
+            Self::ResetStream {
+                id,
+                error_code,
+                final_size,
+            } => {
+                out.push(0x04);
+                VarInt(id.0).encode(out);
+                VarInt(*error_code).encode(out);
+                VarInt(*final_size).encode(out);
+            }
+            Self::StopSending { id, error_code } => {
+                out.push(0x05);
+                VarInt(id.0).encode(out);
+                VarInt(*error_code).encode(out);
+            }
+            Self::MaxData(max) => {
+                out.push(0x10);
+                VarInt(*max).encode(out);
+            }
+            Self::MaxStreamData { id, maximum } => {
+                out.push(0x11);
+                VarInt(id.0).encode(out);
+                VarInt(*maximum).encode(out);
+            }
+            Self::MaxStreams { bidi, maximum } => {
+                out.push(if *bidi { 0x12 } else { 0x13 });
+                VarInt(*maximum).encode(out);
+            }
+            Self::NewConnectionId | Self::RetireConnectionId | Self::NewToken => {}
+            Self::PathChallenge(data) => {
+                out.push(0x1a);
+                out.extend_from_slice(data);
+            }
+            Self::PathResponse(data) => {
+                out.push(0x1b);
+                out.extend_from_slice(data);
+            }
+            Self::ConnectionClose {
+                transport,
+                error_code,
+                frame_type,
+                reason,
+            } => {
+                out.push(if *transport { 0x1c } else { 0x1d });
+                VarInt(*error_code).encode(out);
+                if *transport {
+                    VarInt(frame_type.unwrap_or(0)).encode(out);
+                }
+                VarInt(reason.len() as u64).encode(out);
+                out.extend_from_slice(reason.as_bytes());
+            }
+            Self::HandshakeDone => out.push(0x1e),
+            Self::Datagram(data) => {
+                out.push(0x31);
+                VarInt(data.len() as u64).encode(out);
+                out.extend_from_slice(data);
+            }
+            Self::DataBlocked(limit) => {
+                out.push(0x14);
+                VarInt(*limit).encode(out);
+            }
+            Self::StreamDataBlocked { id, limit } => {
+                out.push(0x15);
+                VarInt(id.0).encode(out);
+                VarInt(*limit).encode(out);
+            }
+            Self::StreamsBlocked { bidi, limit } => {
+                out.push(if *bidi { 0x16 } else { 0x17 });
+                VarInt(*limit).encode(out);
+            }
+        }
+    }
+}
+
+fn malformed(reason: &str) -> TransportError {
+    TransportError::new(TransportErrorCode::FRAME_ENCODING_ERROR, reason.to_owned())
+}
+
+fn read_varint(data: &[u8], pos: &mut usize) -> Result<u64, TransportError> {
+    VarInt::decode(data, pos)
+        .map(VarInt::into_inner)
+        .ok_or_else(|| malformed("truncated varint"))
+}
+
+fn take<'a>(data: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8], TransportError> {
+    let end = pos
+        .checked_add(len)
+        .ok_or_else(|| malformed("length overflow"))?;
+    let slice = data
+        .get(*pos..end)
+        .ok_or_else(|| malformed("truncated frame"))?;
+    *pos = end;
+    Ok(slice)
+}
+
+pub fn decode_frames(payload: &[u8]) -> Result<Vec<Frame>, TransportError> {
+    let mut frames = Vec::new();
+    let mut pos = 0usize;
+    while pos < payload.len() {
+        let frame_type = read_varint(payload, &mut pos)?;
+        match frame_type {
+            0x00 => {
+                while payload.get(pos) == Some(&0) {
+                    pos += 1;
+                }
+                frames.push(Frame::Padding);
+            }
+            0x01 => frames.push(Frame::Ping),
+            0x02 | 0x03 => {
+                let largest = read_varint(payload, &mut pos)?;
+                let delay = read_varint(payload, &mut pos)?;
+                let count = usize::try_from(read_varint(payload, &mut pos)?)
+                    .map_err(|_| malformed("ack range count"))?;
+                let first_range = read_varint(payload, &mut pos)?;
+                if count > 1024 || first_range > largest {
+                    return Err(malformed("invalid ack range"));
+                }
+                let mut ranges = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let gap = read_varint(payload, &mut pos)?;
+                    let range = read_varint(payload, &mut pos)?;
+                    ranges.push((gap, range));
+                }
+                let ecn = if frame_type == 0x03 {
+                    Some((
+                        read_varint(payload, &mut pos)?,
+                        read_varint(payload, &mut pos)?,
+                        read_varint(payload, &mut pos)?,
+                    ))
+                } else {
+                    None
+                };
+                frames.push(Frame::Ack {
+                    largest,
+                    delay,
+                    first_range,
+                    ranges,
+                    ecn,
+                });
+            }
+            0x04 => {
+                let id = StreamId(read_varint(payload, &mut pos)?);
+                let error_code = read_varint(payload, &mut pos)?;
+                let final_size = read_varint(payload, &mut pos)?;
+                frames.push(Frame::ResetStream {
+                    id,
+                    error_code,
+                    final_size,
+                });
+            }
+            0x05 => {
+                let id = StreamId(read_varint(payload, &mut pos)?);
+                let error_code = read_varint(payload, &mut pos)?;
+                frames.push(Frame::StopSending { id, error_code });
+            }
+            0x06 => {
+                let offset = read_varint(payload, &mut pos)?;
+                let len = usize::try_from(read_varint(payload, &mut pos)?)
+                    .map_err(|_| malformed("crypto length"))?;
+                let data = Bytes::copy_from_slice(take(payload, &mut pos, len)?);
+                frames.push(Frame::Crypto { offset, data });
+            }
+            0x07 => {
+                let len = usize::try_from(read_varint(payload, &mut pos)?)
+                    .map_err(|_| malformed("token length"))?;
+                let _ = take(payload, &mut pos, len)?;
+                frames.push(Frame::NewToken);
+            }
+            0x08..=0x0f => {
+                let id = StreamId(read_varint(payload, &mut pos)?);
+                let offset = if frame_type & 0x04 != 0 {
+                    read_varint(payload, &mut pos)?
+                } else {
+                    0
+                };
+                let len = if frame_type & 0x02 != 0 {
+                    usize::try_from(read_varint(payload, &mut pos)?)
+                        .map_err(|_| malformed("stream length"))?
+                } else {
+                    payload.len().saturating_sub(pos)
+                };
+                let data = Bytes::copy_from_slice(take(payload, &mut pos, len)?);
+                frames.push(Frame::Stream {
+                    id,
+                    offset,
+                    data,
+                    fin: frame_type & 0x01 != 0,
+                });
+            }
+            0x10 => frames.push(Frame::MaxData(read_varint(payload, &mut pos)?)),
+            0x11 => {
+                let id = StreamId(read_varint(payload, &mut pos)?);
+                let maximum = read_varint(payload, &mut pos)?;
+                frames.push(Frame::MaxStreamData { id, maximum });
+            }
+            0x12 | 0x13 => frames.push(Frame::MaxStreams {
+                bidi: frame_type == 0x12,
+                maximum: read_varint(payload, &mut pos)?,
+            }),
+            0x14 => frames.push(Frame::DataBlocked(read_varint(payload, &mut pos)?)),
+            0x15 => {
+                let id = StreamId(read_varint(payload, &mut pos)?);
+                let limit = read_varint(payload, &mut pos)?;
+                frames.push(Frame::StreamDataBlocked { id, limit });
+            }
+            0x16 | 0x17 => frames.push(Frame::StreamsBlocked {
+                bidi: frame_type == 0x16,
+                limit: read_varint(payload, &mut pos)?,
+            }),
+            0x18 => {
+                let _sequence = read_varint(payload, &mut pos)?;
+                let _retire_prior = read_varint(payload, &mut pos)?;
+                let len = usize::from(*take(payload, &mut pos, 1)?.first().unwrap_or(&0));
+                if len == 0 || len > 20 {
+                    return Err(malformed("connection id length"));
+                }
+                let _ = take(payload, &mut pos, len)?;
+                let _ = take(payload, &mut pos, 16)?;
+                frames.push(Frame::NewConnectionId);
+            }
+            0x19 => {
+                let _sequence = read_varint(payload, &mut pos)?;
+                frames.push(Frame::RetireConnectionId);
+            }
+            0x1a => {
+                let bytes = take(payload, &mut pos, 8)?;
+                let mut data = [0u8; 8];
+                data.copy_from_slice(bytes);
+                frames.push(Frame::PathChallenge(data));
+            }
+            0x1b => {
+                let bytes = take(payload, &mut pos, 8)?;
+                let mut data = [0u8; 8];
+                data.copy_from_slice(bytes);
+                frames.push(Frame::PathResponse(data));
+            }
+            0x1c | 0x1d => {
+                let transport = frame_type == 0x1c;
+                let error_code = read_varint(payload, &mut pos)?;
+                let frame_type = if transport {
+                    Some(read_varint(payload, &mut pos)?)
+                } else {
+                    None
+                };
+                let len = usize::try_from(read_varint(payload, &mut pos)?)
+                    .map_err(|_| malformed("close reason length"))?;
+                let reason = String::from_utf8_lossy(take(payload, &mut pos, len)?).into_owned();
+                frames.push(Frame::ConnectionClose {
+                    transport,
+                    error_code,
+                    frame_type,
+                    reason,
+                });
+            }
+            0x1e => frames.push(Frame::HandshakeDone),
+            0x30 => {
+                let data = Bytes::copy_from_slice(&payload[pos..]);
+                pos = payload.len();
+                frames.push(Frame::Datagram(data));
+            }
+            0x31 => {
+                let len = usize::try_from(read_varint(payload, &mut pos)?)
+                    .map_err(|_| malformed("datagram length"))?;
+                let data = Bytes::copy_from_slice(take(payload, &mut pos, len)?);
+                frames.push(Frame::Datagram(data));
+            }
+            _ => {
+                return Err(TransportError::new(
+                    TransportErrorCode::FRAME_ENCODING_ERROR,
+                    format!("unknown frame type {frame_type:#x}"),
+                ));
+            }
+        }
+    }
+    Ok(frames)
+}
+
+pub fn encode_frames(frames: &[Frame]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for frame in frames {
+        frame.encode(&mut out);
+    }
+    out
+}
