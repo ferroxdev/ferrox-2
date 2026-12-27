@@ -748,47 +748,6 @@ impl Connection {
         self.keys.data_next = self.crypto.next_1rtt_keys();
     }
 
-    pub(crate) fn debug_state(&self) -> String {
-        let now = Instant::now();
-        let timeout = self
-            .poll_timeout()
-            .map(|at| at.saturating_duration_since(now));
-        let streams: Vec<String> = self
-            .streams
-            .iter()
-            .filter_map(|(id, state)| {
-                state.tx.as_ref().map(|tx| {
-                    format!(
-                        "{id:?}:next={} sent={} base={} buf={} acked={} rtx={} fin={}/{}",
-                        tx.next_offset,
-                        tx.sent_offset,
-                        tx.send_base,
-                        tx.buffer.len(),
-                        tx.acked.len(),
-                        tx.retransmit.len(),
-                        tx.fin_requested,
-                        tx.fin_sent
-                    )
-                })
-            })
-            .collect();
-        format!(
-            "closed={} cwnd={} inflight={} reserved={} peer_max={} pto={} probe={} timeout={timeout:?} data_next={} data_acked={:?} rx_window={}/{} tx_window={} streams={streams:?}",
-            self.closed,
-            self.congestion.window(),
-            self.bytes_in_flight,
-            self.conn_tx_reserved,
-            self.peer_max_data,
-            self.pto_count,
-            self.pto_probe,
-            self.spaces[2].next_pn,
-            self.spaces[2].largest_acked,
-            self.conn_rx_received,
-            self.conn_window,
-            self.transport.send_window,
-        )
-    }
-
     pub fn stats(&self) -> ConnectionStats {
         let metrics = self.congestion.metrics();
         ConnectionStats {
@@ -1139,11 +1098,6 @@ impl Connection {
                 largest,
             )
         }) else {
-            eprintln!(
-                "[dbg-core] unprotect failed side={:?} space={space:?} len={} pn_offset={pn_offset}",
-                self.side,
-                packet_end.saturating_sub(pn_offset)
-            );
             return false;
         };
         let mut rotate = false;
@@ -1313,10 +1267,6 @@ impl Connection {
                 ranges,
                 ..
             } => {
-                eprintln!(
-                    "[dbg-core] ack side={:?} space={space_index} largest={largest} delay={delay} first={first_range} ranges={ranges:?}",
-                    self.side
-                );
                 self.on_ack(now, space_index, largest, delay, first_range, &ranges);
             }
             Frame::Crypto { offset, data } => {
@@ -2001,10 +1951,6 @@ impl Connection {
             }
             self.pto_probe = true;
             self.pto_count = self.pto_count.saturating_add(1);
-            eprintln!(
-                "[dbg-core] pto side={:?} space={index} count={} requeued={requeued}",
-                self.side, self.pto_count
-            );
             break;
         }
     }

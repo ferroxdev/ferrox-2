@@ -1927,7 +1927,7 @@ fn send_packet(sock: &UdpSocket, data: &[u8], tx: &Transmit) {
         .segment_size
         .filter(|size| *size > 0 && *size < data.len())
     else {
-        send_logged(sock, data, tx.destination);
+        let _ = sock.send_to(data, tx.destination);
         return;
     };
     #[cfg(target_os = "linux")]
@@ -1935,25 +1935,7 @@ fn send_packet(sock: &UdpSocket, data: &[u8], tx: &Transmit) {
         return;
     }
     for chunk in data.chunks(segment) {
-        send_logged(sock, chunk, tx.destination);
-    }
-}
-
-fn send_logged(sock: &UdpSocket, data: &[u8], destination: SocketAddr) {
-    let log = data.len() >= 512;
-    let started = Instant::now();
-    if log {
-        eprintln!("[dbg-send] begin len={} dest={destination}", data.len());
-    }
-    if let Err(error) = sock.send_to(data, destination) {
-        eprintln!("[dbg-send] error len={} error={error:?}", data.len());
-    }
-    if log {
-        eprintln!(
-            "[dbg-send] end len={} took={:?}",
-            data.len(),
-            started.elapsed()
-        );
+        let _ = sock.send_to(chunk, tx.destination);
     }
 }
 
@@ -5391,34 +5373,10 @@ fn run_server(
     let mut forwards: HashMap<SocketAddr, Arc<Forward>> = HashMap::new();
     let mut buf = vec![0u8; 65535];
     let mut out = Vec::new();
-    let dbg_start = Instant::now();
-    let mut dbg_last = Instant::now();
     while stop.is_none_or(|s| !s.load(Ordering::Relaxed)) {
-        if dbg_last.elapsed() >= Duration::from_millis(500) {
-            dbg_last = Instant::now();
-            let states: Vec<String> = conns
-                .values()
-                .map(
-                    |shared| match (shared.endpoint.try_lock(), shared.conn.try_lock()) {
-                        (Ok(_), Ok(conn)) => conn.debug_state(),
-                        (Ok(_), Err(_)) => "conn-locked".to_owned(),
-                        (Err(_), _) => "endpoint-locked".to_owned(),
-                    },
-                )
-                .collect();
-            eprintln!(
-                "[dbg-srv] alive elapsed={:?} conns={} states={states:?}",
-                dbg_start.elapsed(),
-                conns.len()
-            );
-        }
         let deadline = Instant::now() + POLL;
         match sock.recv_from(&mut buf) {
             Ok((n, from)) => {
-                eprintln!(
-                    "[dbg-srv] recv n={n} from={from} elapsed={:?}",
-                    dbg_start.elapsed()
-                );
                 if let Some(forward) = forwards.get(&from) {
                     forward.last.store(now_secs(), Ordering::Relaxed);
                     if forward.allow_up(n) {
@@ -5560,12 +5518,7 @@ fn run_server(
                             }
                         }
                     }
-                    None => {
-                        eprintln!(
-                            "[dbg-srv] event none n={n} from={from} elapsed={:?}",
-                            dbg_start.elapsed()
-                        );
-                    }
+                    None => {}
                 }
             }
             Err(error)
