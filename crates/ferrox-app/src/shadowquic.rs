@@ -1769,6 +1769,7 @@ struct ConnShared {
     error: Mutex<Option<String>>,
     udp: Mutex<UdpState>,
     out_ids: Mutex<UdpIds>,
+    send_scratch: Mutex<Vec<u8>>,
     switch: Option<Arc<SwitchState>>,
     max_datagram_frame_size: usize,
     user: Mutex<Option<String>>,
@@ -1805,6 +1806,7 @@ impl ConnShared {
             error: Mutex::new(None),
             udp: Mutex::new(UdpState::default()),
             out_ids: Mutex::new(UdpIds::new()),
+            send_scratch: Mutex::new(Vec::new()),
             switch,
             max_datagram_frame_size,
             user: Mutex::new(None),
@@ -2021,13 +2023,14 @@ fn flush_locked(shared: &ConnShared, ep: &mut Endpoint, conn: &mut QuicConnectio
         break;
     }
     let sock = shared.socket();
-    let mut out = Vec::new();
+    let mut scratch = lock(&shared.send_scratch);
+    let out = &mut *scratch;
     loop {
         out.clear();
-        let Some(tx) = conn.poll_transmit(now, 1, &mut out) else {
+        let Some(tx) = conn.poll_transmit(now, 1, out) else {
             break;
         };
-        send_transmit(&sock, &mut out, &tx);
+        send_transmit(&sock, out, &tx);
     }
     shared.cv.notify_all();
     if delivered {
