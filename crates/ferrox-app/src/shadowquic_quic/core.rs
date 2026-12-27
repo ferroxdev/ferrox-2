@@ -742,6 +742,10 @@ impl Connection {
     }
 
     fn fail(&mut self, now: Instant, error: ConnectionError, send_close: bool) {
+        eprintln!(
+            "[dbg-core] fail side={:?} error={error:?} send_close={send_close}",
+            self.side
+        );
         if send_close && self.close.is_none() {
             let (transport, code, frame_type, reason) = match &error {
                 ConnectionError::TransportError(error) => {
@@ -823,6 +827,7 @@ impl Connection {
                 }
             }
             if self.params_applied && !self.connected && !self.crypto.is_handshaking() {
+                eprintln!("[dbg-core] handshake connected side={:?}", self.side);
                 self.connected = true;
                 self.events.push_back(Event::Connected);
                 if self.side == Side::Server && !self.handshake_done_sent {
@@ -1044,10 +1049,21 @@ impl Connection {
         let frames = match wire::decode_frames(&decrypted.plaintext) {
             Ok(frames) => frames,
             Err(error) => {
+                eprintln!(
+                    "[dbg-core] rx decode failed space={space:?} pn={} error={error:?}",
+                    decrypted.pn
+                );
                 self.fail(now, ConnectionError::TransportError(error), true);
                 return true;
             }
         };
+        eprintln!(
+            "[dbg-core] rx side={:?} space={space:?} pn={} plain_len={} frames={}",
+            self.side,
+            decrypted.pn,
+            decrypted.plaintext.len(),
+            frames.len()
+        );
         self.last_activity = now;
         if self.spaces[index].received.contains(&decrypted.pn) {
             self.spaces[index].ack_pending = true;
@@ -1584,6 +1600,10 @@ impl Connection {
         }
         let local_max_data = self.local_max_data;
         let conn_rx_received = &mut self.conn_rx_received;
+        eprintln!(
+            "[dbg-core] stream frame id={id:?} offset={offset} len={} fin={fin}",
+            data.len()
+        );
         let state = self
             .streams
             .get_mut(&id)
@@ -2124,6 +2144,12 @@ impl Connection {
             }
             self.last_send = now;
             self.last_activity = now;
+            eprintln!(
+                "[dbg-core] tx side={:?} space={space:?} pn={} size={}",
+                self.side,
+                pn,
+                packet.len()
+            );
             out.extend_from_slice(&packet);
             return Some(Transmit {
                 destination: self.remote,

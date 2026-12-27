@@ -2043,6 +2043,7 @@ fn handle_conn_event(
 ) -> bool {
     match event {
         Event::Connected => {
+            eprintln!("[dbg] connection event Connected");
             if conn.crypto_session().is_jls() != Some(true) {
                 *lock(&shared.error) = Some("shadowquic jls authentication failed".to_owned());
                 shared.closed.store(true, Ordering::Release);
@@ -2060,6 +2061,7 @@ fn handle_conn_event(
             false
         }
         Event::ConnectionLost { reason } => {
+            eprintln!("[dbg] connection event ConnectionLost reason={reason:?}");
             if matches!(&reason, ConnectionError::VersionMismatch) {
                 shared.version_mismatch.store(true, Ordering::Release);
             }
@@ -2068,6 +2070,7 @@ fn handle_conn_event(
             true
         }
         Event::Stream(StreamEvent::Opened { dir }) => {
+            eprintln!("[dbg] connection event StreamOpened dir={dir:?}");
             let mut pushed = false;
             while let Some(id) = conn.streams().accept(dir) {
                 shared.push_inbox(Inbox::Opened(id));
@@ -5405,6 +5408,12 @@ fn run_server(
                         }
                     }
                     Some(DatagramEvent::NewConnection(incoming)) => {
+                        eprintln!(
+                            "[dbg] new connection remote={} datagram_len={} version={:#x}",
+                            incoming.remote,
+                            incoming.datagram.len(),
+                            incoming.version
+                        );
                         let _ = ctx.switch.take_last();
                         let accepted = {
                             let mut ep = lock(endpoint);
