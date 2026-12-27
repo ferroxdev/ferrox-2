@@ -39,6 +39,7 @@ const CLIENT_WINDOWS: wg_stack::ClientWindows = wg_stack::ClientWindows {
 };
 const SMALL_PACKET_MAX: usize = 128;
 const SMALL_BATCH: usize = 32;
+const CLIENT_DATA_BATCH: usize = 16;
 const SERVER_DATA_BATCH: usize = 256;
 const READ_PREFETCH: usize = 64 * 1024;
 const DEFAULT_ALPN: &[u8] = b"http/1.1";
@@ -503,7 +504,7 @@ fn run_client(
         let mut full_batch = false;
         let mut held = false;
         if tunnel.is_some() {
-            while outbound.len() < 64 {
+            while outbound.len() < CLIENT_DATA_BATCH {
                 match from_tunnel.try_recv() {
                     Ok(packet) => outbound.push(packet),
                     Err(TryRecvError::Empty) => break,
@@ -521,13 +522,9 @@ fn run_client(
                 .any(|packet| packet.len() > SMALL_PACKET_MAX);
             let flush = has_data || outbound.len() >= SMALL_BATCH || !has_wake;
             if !outbound.is_empty() && flush {
-                full_batch = outbound.len() == 64;
+                full_batch = outbound.len() == CLIENT_DATA_BATCH;
                 if let Err(error) = call.send_ips(outbound.iter().map(Vec::as_slice)) {
                     return Err(format!("cannot send a tunnel packet: {error}"));
-                }
-                if full_batch {
-                    #[cfg(unix)]
-                    std::thread::sleep(Duration::from_micros(120));
                 }
                 outbound.clear();
                 if let Some(wake) = &stack_wake {
