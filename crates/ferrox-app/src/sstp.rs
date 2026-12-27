@@ -2407,9 +2407,7 @@ mod tests {
 
     #[test]
     fn refreshes_discovery_configuration_on_search_domain_expiry() {
-        assert!(
-            ferrox_core::sstp::search_domain_expiry_refreshes_configuration(Instant::now())
-        );
+        assert!(ferrox_core::sstp::search_domain_expiry_refreshes_configuration(Instant::now()));
     }
 
     fn tcp_packet(
