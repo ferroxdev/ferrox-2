@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
-use rustls::quic::{DirectionalKeys, HeaderProtectionKey, Keys, PacketKey};
+use rustls::quic::{DirectionalKeys, HeaderProtectionKey, Keys, PacketKey, PacketKeySet};
 
 use super::congestion::Controller;
 use super::crypto::{self, Session};
@@ -91,6 +91,9 @@ struct KeyState {
     initial: Option<Keys>,
     handshake: Option<Keys>,
     data: Option<Keys>,
+    data_phase: bool,
+    data_next: Option<PacketKeySet>,
+    data_prev: Option<Box<dyn PacketKey>>,
 }
 
 struct CloseState {
@@ -284,6 +287,7 @@ fn encode_packet(
     scid: &[u8],
     token: &[u8],
     pn: u64,
+    key_phase: bool,
     mut payload: Vec<u8>,
     target_size: Option<usize>,
 ) -> Result<Vec<u8>, TransportError> {
@@ -334,7 +338,7 @@ fn encode_packet(
         }
         VarInt((PN_LEN + payload.len() + TAG_LEN) as u64).encode(&mut header);
     } else {
-        header.push(0x40 | ((PN_LEN - 1) as u8));
+        header.push(0x40 | ((PN_LEN - 1) as u8) | if key_phase { 0x04 } else { 0 });
         header.extend_from_slice(dcid);
     }
     let pn_offset = header.len();
@@ -381,17 +385,24 @@ fn reconstruct_pn(truncated: u64, pn_len: usize, largest: Option<u64>) -> u64 {
     }
 }
 
-fn decrypt_packet(
-    keys: &Keys,
+struct UnprotectedPacket {
+    header: Vec<u8>,
+    payload: Vec<u8>,
+    pn: u64,
+    key_phase: bool,
+}
+
+fn unprotect_packet(
+    header_key: &dyn HeaderProtectionKey,
+    space: Space,
     packet: &[u8],
     pn_offset: usize,
     packet_end: usize,
     largest_recv: Option<u64>,
-) -> Option<Decrypted> {
+) -> Option<UnprotectedPacket> {
     if packet_end > packet.len() || pn_offset + 4 > packet_end {
         return None;
     }
-    let header_key = &keys.remote.header;
     let sample_len = header_key.sample_len();
     let sample_start = pn_offset + 4;
     if sample_start + sample_len > packet_end {
@@ -422,20 +433,20 @@ fn decrypt_packet(
     header.push(first);
     header.extend_from_slice(&packet[1..pn_offset]);
     header.extend_from_slice(&pn_buf[..pn_len]);
-    let mut payload = packet[payload_start..packet_end].to_vec();
-    let plain_len = {
-        let plain = keys
-            .remote
-            .packet
-            .decrypt_in_place(pn, &header, &mut payload)
-            .ok()?;
-        plain.len()
-    };
-    payload.truncate(plain_len);
-    Some(Decrypted {
+    let payload = packet[payload_start..packet_end].to_vec();
+    Some(UnprotectedPacket {
+        header,
+        payload,
         pn,
-        plaintext: payload,
+        key_phase: space == Space::Data && (first & 0x04) != 0,
     })
+}
+
+fn open_packet(key: &dyn PacketKey, pn: u64, header: &[u8], payload: &[u8]) -> Option<Vec<u8>> {
+    let mut payload = payload.to_vec();
+    let plain_len = key.decrypt_in_place(pn, header, &mut payload).ok()?.len();
+    payload.truncate(plain_len);
+    Some(payload)
 }
 
 impl Connection {
@@ -609,6 +620,9 @@ impl Connection {
                 initial: None,
                 handshake: None,
                 data: None,
+                data_phase: false,
+                data_next: None,
+                data_prev: None,
             },
             highest_space: Space::Initial,
             spaces: [SpaceState::new(), SpaceState::new(), SpaceState::new()],
@@ -701,6 +715,37 @@ impl Connection {
 
     pub fn crypto_session(&self) -> &dyn Session {
         &*self.crypto
+    }
+
+    fn rotate_data_keys(&mut self, phase: bool) {
+        let Some(next) = self.keys.data_next.take() else {
+            return;
+        };
+        let Some(old) = self.keys.data.take() else {
+            return;
+        };
+        let Keys { local, remote } = old;
+        let DirectionalKeys {
+            header: local_header,
+            packet: _,
+        } = local;
+        let DirectionalKeys {
+            header: remote_header,
+            packet: remote_packet,
+        } = remote;
+        self.keys.data_prev = Some(remote_packet);
+        self.keys.data = Some(Keys {
+            local: DirectionalKeys {
+                header: local_header,
+                packet: next.local,
+            },
+            remote: DirectionalKeys {
+                header: remote_header,
+                packet: next.remote,
+            },
+        });
+        self.keys.data_phase = phase;
+        self.keys.data_next = self.crypto.next_1rtt_keys();
     }
 
     pub(crate) fn debug_state(&self) -> String {
@@ -850,6 +895,9 @@ impl Connection {
                         }
                         Space::Handshake => {
                             self.keys.data = Some(keys);
+                            self.keys.data_phase = false;
+                            self.keys.data_prev = None;
+                            self.keys.data_next = self.crypto.next_1rtt_keys();
                             self.highest_space = Space::Data;
                         }
                         Space::Data => {}
@@ -1073,7 +1121,7 @@ impl Connection {
             return false;
         }
         let largest = self.spaces[index].largest_recv_pn;
-        let decrypted = {
+        let Some(unprotected) = ({
             let keys = match space {
                 Space::Initial => self.keys.initial.as_ref(),
                 Space::Handshake => self.keys.handshake.as_ref(),
@@ -1082,15 +1130,85 @@ impl Connection {
             let Some(keys) = keys else {
                 return false;
             };
-            decrypt_packet(keys, packet, pn_offset, packet_end, largest)
-        };
-        let Some(decrypted) = decrypted else {
+            unprotect_packet(
+                keys.remote.header.as_ref(),
+                space,
+                packet,
+                pn_offset,
+                packet_end,
+                largest,
+            )
+        }) else {
             eprintln!(
-                "[dbg-core] decrypt failed side={:?} space={space:?} len={} pn_offset={pn_offset} largest={largest:?}",
+                "[dbg-core] unprotect failed side={:?} space={space:?} len={} pn_offset={pn_offset}",
                 self.side,
                 packet_end.saturating_sub(pn_offset)
             );
             return false;
+        };
+        let mut rotate = false;
+        let plaintext = if space == Space::Data {
+            if unprotected.key_phase == self.keys.data_phase {
+                let Some(keys) = self.keys.data.as_ref() else {
+                    return false;
+                };
+                open_packet(
+                    keys.remote.packet.as_ref(),
+                    unprotected.pn,
+                    &unprotected.header,
+                    &unprotected.payload,
+                )
+            } else {
+                let next = self.keys.data_next.as_ref().and_then(|next| {
+                    open_packet(
+                        next.remote.as_ref(),
+                        unprotected.pn,
+                        &unprotected.header,
+                        &unprotected.payload,
+                    )
+                });
+                if next.is_some() {
+                    rotate = true;
+                    next
+                } else {
+                    self.keys.data_prev.as_ref().and_then(|prev| {
+                        open_packet(
+                            prev.as_ref(),
+                            unprotected.pn,
+                            &unprotected.header,
+                            &unprotected.payload,
+                        )
+                    })
+                }
+            }
+        } else {
+            let keys = match space {
+                Space::Initial => self.keys.initial.as_ref(),
+                Space::Handshake => self.keys.handshake.as_ref(),
+                Space::Data => None,
+            };
+            keys.and_then(|keys| {
+                open_packet(
+                    keys.remote.packet.as_ref(),
+                    unprotected.pn,
+                    &unprotected.header,
+                    &unprotected.payload,
+                )
+            })
+        };
+        let Some(plaintext) = plaintext else {
+            eprintln!(
+                "[dbg-core] decrypt failed side={:?} space={space:?} pn={} phase={} current_phase={} largest={largest:?}",
+                self.side, unprotected.pn, unprotected.key_phase, self.keys.data_phase
+            );
+            return false;
+        };
+        if rotate {
+            self.rotate_data_keys(unprotected.key_phase);
+        }
+        let decrypted = Decrypted {
+            pn: unprotected.pn,
+            plaintext,
         };
         let frames = match wire::decode_frames(&decrypted.plaintext) {
             Ok(frames) => frames,
@@ -1938,6 +2056,7 @@ impl Connection {
                     &self.local_cid,
                     &[],
                     self.spaces[space.index()].next_pn,
+                    space == Space::Data && self.keys.data_phase,
                     payload,
                     (space == Space::Initial).then_some(usize::from(self.current_mtu).max(1200)),
                 ) {
@@ -2169,6 +2288,7 @@ impl Connection {
                 &self.local_cid,
                 &[],
                 pn,
+                space == Space::Data && self.keys.data_phase,
                 payload,
                 target,
             ) {
