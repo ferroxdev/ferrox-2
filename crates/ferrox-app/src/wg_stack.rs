@@ -2044,22 +2044,26 @@ fn wait_flows_activity(
     wake: &crate::masque_h2::Wake,
     send_cap: Option<usize>,
 ) {
-    let mut fds: Vec<libc::pollfd> = flows
-        .iter()
-        .filter(|flow| {
+    let mut fds = Vec::with_capacity(flows.len() + 1);
+    for flow in flows {
+        let mut events = 0;
+        if !flow.pending && !flow.done && !flow.up_eof {
             let socket = sockets.get::<TcpSocket>(flow.handle);
-            !flow.pending
-                && !flow.done
-                && !flow.up_eof
-                && socket.can_send()
-                && send_cap.is_none_or(|cap| socket.send_queue() < cap)
-        })
-        .map(|flow| libc::pollfd {
-            fd: flow.local.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        })
-        .collect();
+            if socket.can_send() && send_cap.is_none_or(|cap| socket.send_queue() < cap) {
+                events |= libc::POLLIN;
+            }
+        }
+        if flow.down_pending() {
+            events |= libc::POLLOUT;
+        }
+        if events != 0 {
+            fds.push(libc::pollfd {
+                fd: flow.local.as_raw_fd(),
+                events,
+                revents: 0,
+            });
+        }
+    }
     fds.push(libc::pollfd {
         fd: wake.key(),
         events: libc::POLLIN,
