@@ -43,7 +43,7 @@ const OPENVPN_RECV_BUFFER: usize = 2048 * 1024;
 const UDP_BUFFER: usize = 65_535;
 const UDP_CREDIT: usize = 344 * 1024;
 const UDP_CREDIT_REFERENCE_INITIAL: usize = 128 * 1024;
-const UDP_CREDIT_REFERENCE_MAX: usize = 400 * 1024;
+const UDP_CREDIT_REFERENCE_MAX: usize = UDP_CREDIT;
 const UDP_CREDIT_REFERENCE_SAMPLE: usize = 512 * 1024;
 const UDP_CREDIT_MAX: usize = 1024 * 1024;
 const UDP_ACK_BATCH_RATE: u128 = 12_000;
@@ -52,6 +52,7 @@ const UDP_ACK_BATCH_WINDOW: Duration = Duration::from_micros(20);
 const UDP_ACK_BATCH_IDLE: Duration = Duration::from_micros(10);
 const UDP_ACK_BATCH_RAW_MAX: usize = 256;
 const UDP_DATA_BATCH_WINDOW: Duration = Duration::from_micros(500);
+const UDP_DATA_UPLOAD_BATCH_WINDOW: Duration = Duration::from_micros(50);
 const CONTROL_PAYLOAD: usize = 1024;
 const DEFAULT_PORT: u16 = 1194;
 const DEFAULT_DNS: [IpAddr; 2] = [
@@ -1172,13 +1173,22 @@ impl ControlStream {
                 if let Some(wake) = &self.wake {
                     wake.take();
                 }
-                let deadline = Instant::now() + UDP_DATA_BATCH_WINDOW;
+                let uploading = self
+                    .last_payload_out
+                    .is_some_and(|at| at.elapsed() < UDP_ACK_BATCH_SAMPLE);
+                let window = if uploading {
+                    UDP_DATA_UPLOAD_BATCH_WINDOW
+                } else {
+                    UDP_DATA_BATCH_WINDOW
+                };
+                let deadline = Instant::now() + window;
                 while self.inbound_batch.len() < TUNNEL_BATCH
                     && !self
                         .inbound_batch
                         .iter()
                         .any(|packet| packet.len() <= UDP_ACK_BATCH_RAW_MAX)
                 {
+                    self.flush_raw()?;
                     let now = Instant::now();
                     if now >= deadline {
                         break;

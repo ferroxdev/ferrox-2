@@ -2463,7 +2463,7 @@ impl ClientStack {
             let cap = counter.credit_cap.load(Ordering::Relaxed);
             if cap > 0 {
                 let total = if uploaders > 1 && !counter.ferrox_credit.load(Ordering::Relaxed) {
-                    cap.saturating_mul(8) / 5
+                    cap.max(640 * 1024)
                 } else {
                     cap
                 };
