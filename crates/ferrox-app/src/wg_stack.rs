@@ -511,12 +511,63 @@ impl Readiness {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+struct Readiness {
+    fds: Vec<windows_sys::Win32::Networking::WinSock::WSAPOLLFD>,
+    ready: Vec<bool>,
+}
+
+#[cfg(windows)]
+impl Readiness {
+    fn new() -> Self {
+        Self {
+            fds: Vec::new(),
+            ready: Vec::new(),
+        }
+    }
+
+    fn sync(&mut self, flows: &[Flow]) -> &[bool] {
+        self.sync_locals(flows.iter().map(|flow| &flow.local))
+    }
+
+    fn sync_locals<'a>(&mut self, locals: impl Iterator<Item = &'a Connection>) -> &[bool] {
+        use std::os::windows::io::AsRawSocket as _;
+        use windows_sys::Win32::Networking::WinSock::{
+            POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLRDNORM, SOCKET, WSAPoll,
+        };
+        self.fds.clear();
+        for local in locals {
+            self.fds.push(windows_sys::Win32::Networking::WinSock::WSAPOLLFD {
+                fd: local.as_raw_socket() as SOCKET,
+                events: POLLIN | POLLRDNORM,
+                revents: 0,
+            });
+        }
+        let count = u32::try_from(self.fds.len()).unwrap_or(u32::MAX);
+        // SAFETY: every row names a live socket of a stack flow, and WSAPoll writes only `revents`.
+        let answered = if self.fds.is_empty() {
+            0
+        } else {
+            unsafe { WSAPoll(self.fds.as_mut_ptr(), count, 0) }
+        };
+        self.ready.clear();
+        for entry in &self.fds {
+            self.ready.push(
+                answered < 0
+                    || (answered > 0
+                        && entry.revents & (POLLIN | POLLRDNORM | POLLHUP | POLLERR | POLLNVAL) != 0),
+            );
+        }
+        &self.ready
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 struct Readiness {
     ready: Vec<bool>,
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 impl Readiness {
     fn new() -> Self {
         Self { ready: Vec::new() }
