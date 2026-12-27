@@ -994,7 +994,7 @@ impl Connection {
         if self.closed && self.close.is_none() {
             return;
         }
-        let data = datagram.to_vec();
+        let data = datagram.freeze();
         if data.is_empty() {
             return;
         }
@@ -1043,8 +1043,7 @@ impl Connection {
                 }
                 offset += next;
             } else {
-                let local_cid = self.local_cid.clone();
-                let pn_offset = 1 + local_cid.len();
+                let pn_offset = 1 + self.local_cid.len();
                 if pn_offset > slice.len() {
                     break;
                 }
