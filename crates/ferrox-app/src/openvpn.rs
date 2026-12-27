@@ -1906,7 +1906,6 @@ fn finish_inbound(
             bytes: Buf::Vec(buffer),
             at: offset,
         });
-    } else {
     }
 }
 
