@@ -1457,7 +1457,7 @@ impl UdpIds {
 
 enum Inbox {
     Opened(StreamId),
-    Datagram(Vec<u8>),
+    Datagram(Bytes),
 }
 
 #[derive(Clone)]
@@ -2079,7 +2079,7 @@ fn handle_conn_event(
             let mut pushed = false;
             while let Some(data) = conn.datagrams().recv() {
                 if data.len() <= shared.max_datagram_frame_size {
-                    shared.push_inbox(Inbox::Datagram(data.to_vec()));
+                    shared.push_inbox(Inbox::Datagram(data));
                     pushed = true;
                 }
             }
