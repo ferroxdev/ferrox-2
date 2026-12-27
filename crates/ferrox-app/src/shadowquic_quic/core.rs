@@ -2036,7 +2036,6 @@ impl Connection {
                 if let Some(ack) = self.spaces[index].build_ack() {
                     if payload.len() + ack.encoded_len() <= capacity {
                         ack.encode(&mut payload);
-                        sent_frames.push(None);
                         self.spaces[index].ack_pending = false;
                     }
                 }
@@ -2057,10 +2056,8 @@ impl Connection {
                         ack_eliciting = true;
                     }
                     frame.encode(&mut payload);
-                    if matches!(frame, Frame::Ping) {
-                        sent_frames.push(None);
-                    } else {
-                        sent_frames.push(Some(SentFrame::Control(frame)));
+                    if !matches!(frame, Frame::Ping) {
+                        sent_frames.push(SentFrame::Control(frame));
                     }
                 }
             }
@@ -2120,10 +2117,10 @@ impl Connection {
                                     &self.spaces[index].crypto.send_buf
                                         [offset as usize..offset as usize + new_take],
                                 );
-                                sent_frames.push(Some(SentFrame::Crypto {
+                                sent_frames.push(SentFrame::Crypto {
                                     offset,
                                     len: new_take as u64,
-                                }));
+                                });
                                 ack_eliciting = true;
                             } else {
                                 self.spaces[index]
@@ -2140,10 +2137,10 @@ impl Connection {
                         &self.spaces[index].crypto.send_buf
                             [offset as usize..offset as usize + take],
                     );
-                    sent_frames.push(Some(SentFrame::Crypto {
+                    sent_frames.push(SentFrame::Crypto {
                         offset,
                         len: take as u64,
-                    }));
+                    });
                     ack_eliciting = true;
                 }
             }
@@ -2165,7 +2162,6 @@ impl Connection {
                     let data = self.datagrams_send.pop_front().unwrap_or_default();
                     self.datagrams_send_len = self.datagrams_send_len.saturating_sub(data.len());
                     wire::encode_datagram_frame(&mut payload, &data);
-                    sent_frames.push(None);
                     ack_eliciting = true;
                 }
                 self.fill_stream_frames(
@@ -2217,7 +2213,7 @@ impl Connection {
                     size: size as u64,
                     ack_eliciting,
                     in_flight,
-                    frames: sent_frames.into_iter().flatten().collect(),
+                    frames: sent_frames,
                 },
             );
             self.stats_sent_packets += 1;
@@ -2273,7 +2269,7 @@ impl Connection {
     fn fill_stream_frames(
         &mut self,
         payload: &mut Vec<u8>,
-        sent_frames: &mut Vec<Option<SentFrame>>,
+        sent_frames: &mut Vec<SentFrame>,
         ack_eliciting: &mut bool,
         capacity: usize,
     ) {
@@ -2356,12 +2352,12 @@ impl Connection {
                     &buf[buffer_offset..buffer_offset + take]
                 };
                 wire::encode_stream_frame(payload, id, offset, data, fin);
-                sent_frames.push(Some(SentFrame::Stream {
+                sent_frames.push(SentFrame::Stream {
                     id,
                     offset,
                     len: take as u64,
                     fin,
-                }));
+                });
                 *ack_eliciting = true;
             } else if tx.sent_offset < tx.next_offset {
                 let buffer_offset = (tx.sent_offset - tx.send_base) as usize;
@@ -2391,12 +2387,12 @@ impl Connection {
                     &buf[buffer_offset..buffer_offset + take]
                 };
                 wire::encode_stream_frame(payload, id, offset, data, fin);
-                sent_frames.push(Some(SentFrame::Stream {
+                sent_frames.push(SentFrame::Stream {
                     id,
                     offset,
                     len: take as u64,
                     fin,
-                }));
+                });
                 *ack_eliciting = true;
             } else if tx.fin_requested && !tx.fin_sent {
                 tx.fin_sent = true;
@@ -2406,12 +2402,12 @@ impl Connection {
                     break;
                 }
                 wire::encode_stream_frame(payload, id, offset, &[], true);
-                sent_frames.push(Some(SentFrame::Stream {
+                sent_frames.push(SentFrame::Stream {
                     id,
                     offset,
                     len: 0,
                     fin: true,
-                }));
+                });
                 *ack_eliciting = true;
             } else {
                 continue;
