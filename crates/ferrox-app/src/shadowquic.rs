@@ -2438,6 +2438,7 @@ fn read_uni_frames(shared: &Arc<ConnShared>, id: StreamId, stop: &Shared) {
     }
     let peer_id = u16::from_be_bytes(head);
     let mut len_buf = [0u8; 2];
+    let mut payload = Vec::new();
     while !stop.load(Ordering::Relaxed) && !shared.is_closed() {
         if read_exact_shadow(
             &stream,
@@ -2452,7 +2453,8 @@ fn read_uni_frames(shared: &Arc<ConnShared>, id: StreamId, stop: &Shared) {
         if len > MAX_UDP_FRAME {
             break;
         }
-        let mut payload = vec![0u8; len];
+        payload.clear();
+        payload.resize(len, 0);
         if read_exact_shadow(
             &stream,
             &mut payload,
