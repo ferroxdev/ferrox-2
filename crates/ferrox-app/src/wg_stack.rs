@@ -2490,6 +2490,7 @@ impl ClientStack {
         let send_cap = self.send_cap();
         let ready = self.readiness.sync(&self.flows);
         let mut retiring = std::mem::take(&mut self.retiring);
+        let concurrent = self.flows.iter().filter(|flow| !flow.done).count() > 1;
         let mut moved = false;
         for (flow, &up_ready) in self.flows.iter_mut().zip(ready) {
             if flow
@@ -2512,7 +2513,7 @@ impl ClientStack {
             let idle = flow.established
                 && !flow.up_pending()
                 && self.sockets.get::<TcpSocket>(flow.handle).send_queue() == 0;
-            let delay = if idle || self.flows.len() == 1 {
+            let delay = if idle || !concurrent {
                 None
             } else {
                 self.ack_delay.map(|delay| {
