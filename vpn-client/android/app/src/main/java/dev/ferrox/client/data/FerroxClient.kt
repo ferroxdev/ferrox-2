@@ -1374,7 +1374,8 @@ class FerroxClient(context: Context) {
                 mutateStore { store ->
                     Unit to store.copy(settings = store.settings.copy(lane = lane))
                 }
-                if (wantsTun(snapshot.settings)) {
+                val target = laneConnectSteps(lane, wantsTun(snapshot.settings)) { fetchLaneRegions(it) }
+                if (target == LaneConnectTarget.TUN) {
                     if (VpnService.prepare(appContext) != null) {
                         toast(ToastLevel.WARNING, "Grant VPN permission before using TUN mode")
                         return@withLock
@@ -1389,7 +1390,6 @@ class FerroxClient(context: Context) {
                     }
                     return@withLock
                 }
-                if (lane.kind.needsRegion) fetchLaneRegions(lane.kind)
                 setUserDisconnected(false)
                 startProxyService()
                 val generation = connectionGeneration.incrementAndGet()
@@ -2569,4 +2569,16 @@ class FerroxClient(context: Context) {
             return client
         }
     }
+}
+
+internal enum class LaneConnectTarget { TUN, PROXY }
+
+internal fun laneConnectSteps(
+    lane: LaneSettings,
+    tun: Boolean,
+    fetchRegions: (LaneKind) -> Unit,
+): LaneConnectTarget {
+    if (tun) return LaneConnectTarget.TUN
+    if (lane.kind.needsRegion) fetchRegions(lane.kind)
+    return LaneConnectTarget.PROXY
 }

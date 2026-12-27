@@ -622,7 +622,29 @@ class ConfigTest {
         val system = root["policy"]!!.jsonObject["system"]!!.jsonObject
         assertEquals("true", system["statsInboundUplink"]!!.jsonPrimitive.content)
         assertEquals("true", system["statsInboundDownlink"]!!.jsonPrimitive.content)
+        assertEquals("true", system["statsOutboundUplink"]!!.jsonPrimitive.content)
+        assertEquals("true", system["statsOutboundDownlink"]!!.jsonPrimitive.content)
         assertTrue(root["stats"]!!.jsonObject.isEmpty())
+    }
+
+    @Test
+    fun wireGuardLinksKeepReservedAbovePeersAndAllowedIpsOnThePeer() {
+        val profile = Profile(
+            name = "wg",
+            protocol = Protocol.WIREGUARD,
+            link = "wg://priv@example.com:51820?publickey=pub&reserved=1,2,3&allowedIPs=10.0.0.0/24,10.1.0.0/16#wg",
+        )
+        val root = parser.parseToJsonElement(build(profile, Settings(), 1080, null).json).jsonObject
+        val settings = root["outbounds"]!!.jsonArray[0].jsonObject["settings"]!!.jsonObject
+        assertEquals(
+            listOf("1", "2", "3"),
+            settings["reserved"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
+        val peer = settings["peers"]!!.jsonArray[0].jsonObject
+        assertEquals(
+            listOf("10.0.0.0/24", "10.1.0.0/16"),
+            peer["allowedIPs"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
     }
 
     @Test

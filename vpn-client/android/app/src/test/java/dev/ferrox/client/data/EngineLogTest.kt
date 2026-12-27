@@ -231,4 +231,58 @@ class EngineLogTest {
         forEachBoundedLine(StringReader("one\ntwo")) { lines.add(it) }
         assertEquals(listOf("one", "two"), lines)
     }
+
+    @Test
+    fun traffic_counts_custom_inbound_tags_in_proxy_mode() {
+        val response = "HTTP/1.0 200 OK\r\n\r\n" +
+            """{"stats":{"inbound":{"imported-in":{"uplink":120,"downlink":480}},"outbound":{}}}"""
+        assertEquals(EngineTraffic(120, 480), parseEngineTraffic(response))
+    }
+
+    @Test
+    fun traffic_skips_the_chained_hidden_hop_in_proxy_mode() {
+        val response = "HTTP/1.0 200 OK\r\n\r\n" +
+            """{"stats":{"inbound":{"ferrox-client-in":{"uplink":100,"downlink":200},"ferrox-warp-hop":{"uplink":110,"downlink":210},"imported-in":{"uplink":5,"downlink":6}},"outbound":{"warp":{"uplink":999,"downlink":999}}}}"""
+        assertEquals(EngineTraffic(105, 206), parseEngineTraffic(response, tun = false))
+    }
+
+    @Test
+    fun traffic_counts_every_tun_outbound_lane() {
+        val response = "HTTP/1.0 200 OK\r\n\r\n" +
+            """{"stats":{"inbound":{"ferrox-warp-hop":{"uplink":900,"downlink":900}},"outbound":{"custom-proxy":{"uplink":100,"downlink":200},"direct":{"uplink":10,"downlink":20},"udp-direct":{"uplink":1,"downlink":2},"udp-psiphon":{"uplink":3,"downlink":4},"warp":{"uplink":50,"downlink":60}}}}"""
+        assertEquals(
+            EngineTraffic(114, 226),
+            parseEngineTraffic(response, tun = true, excludedOutbound = setOf("warp")),
+        )
+    }
+
+    @Test
+    fun traffic_returns_null_for_a_body_without_stats() {
+        assertEquals(null, parseEngineTraffic("HTTP/1.0 200 OK\r\n\r\n{}"))
+        assertEquals(null, parseEngineTraffic("not json"))
+    }
+
+    @Test
+    fun a_fixed_engine_port_still_retries_an_ephemeral_port_race() {
+        val picks = mutableListOf<Pair<Int, Int>>()
+        var attempts = 0
+        val result = runCatching {
+            retryEphemeralOnce(true, {
+                val pick = 1080 to (41000 + picks.size)
+                picks += pick
+                pick
+            }) { ports ->
+                attempts++
+                if (attempts == 1) throw EngineException("metrics bind raced", retryEphemeral = true)
+                ports
+            }
+        }
+        assertTrue(
+            "a fixed engine port must not disable ephemeral retry: ${result.exceptionOrNull()}",
+            result.isSuccess,
+        )
+        assertEquals(2, attempts)
+        assertEquals(listOf(1080 to 41000, 1080 to 41001), picks)
+        assertEquals(1080 to 41001, result.getOrNull())
+    }
 }

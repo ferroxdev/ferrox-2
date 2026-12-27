@@ -4628,6 +4628,27 @@ mod tests {
     }
 
     #[test]
+    fn a_wireguard_link_keeps_reserved_above_peers_and_allowed_ips_on_the_peer() {
+        let profile = Profile {
+            link: Some(
+                "wg://priv@example.com:51820?publickey=PK&reserved=1,2,3&allowedIPs=10.0.0.0/24,10.1.0.0/16#W"
+                    .to_owned(),
+            ),
+            protocol: Protocol::Wireguard,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings(), 1000).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let settings = &value["outbounds"][0]["settings"];
+        assert_eq!(settings["reserved"], json!([1, 2, 3]));
+        assert!(settings["peers"][0].get("reserved").is_none());
+        assert_eq!(
+            settings["peers"][0]["allowedIPs"],
+            json!(["10.0.0.0/24", "10.1.0.0/16"])
+        );
+    }
+
+    #[test]
     fn camel_case_share_parameters_are_honored() {
         let profile = Profile {
             link: Some(

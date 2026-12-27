@@ -1233,7 +1233,8 @@ mod tests {
         let peer = &value["settings"]["peers"][0];
         assert_eq!(peer["endpoint"], "[::1]:51820");
         assert_eq!(peer["preSharedKey"], "PSK");
-        assert_eq!(peer["reserved"], json!([1, 2, 3]));
+        assert!(peer.get("reserved").is_none());
+        assert_eq!(value["settings"]["reserved"], json!([1, 2, 3]));
         assert_eq!(peer["allowedIPs"], json!(["10.0.0.0/24"]));
     }
 

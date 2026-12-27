@@ -147,4 +147,39 @@ class LaneTest {
             buildLane(LaneSettings(), Settings(), 1080, null, dir, null)
         }
     }
+
+    @Test
+    fun tunConnectStillFetchesNeededRegionList() {
+        val fetched = mutableListOf<LaneKind>()
+        val target = laneConnectSteps(
+            LaneSettings(kind = LaneKind.FOXY),
+            tun = true,
+            fetchRegions = { fetched += it },
+        )
+        assertEquals(LaneConnectTarget.TUN, target)
+        assertEquals(listOf(LaneKind.FOXY), fetched)
+    }
+
+    @Test
+    fun proxyConnectFetchesRegionsOnlyForNeededLanes() {
+        val fetched = mutableListOf<LaneKind>()
+        assertEquals(
+            LaneConnectTarget.PROXY,
+            laneConnectSteps(
+                LaneSettings(kind = LaneKind.VEEPN),
+                tun = false,
+                fetchRegions = { fetched += it },
+            ),
+        )
+        assertEquals(listOf(LaneKind.VEEPN), fetched)
+        assertEquals(
+            LaneConnectTarget.PROXY,
+            laneConnectSteps(
+                LaneSettings(kind = LaneKind.WARP),
+                tun = false,
+                fetchRegions = { fetched += it },
+            ),
+        )
+        assertEquals(listOf(LaneKind.VEEPN), fetched)
+    }
 }
