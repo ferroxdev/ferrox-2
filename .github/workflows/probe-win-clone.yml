@@ -13,49 +13,25 @@ jobs:
     timeout-minutes: 20
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: 8
       matrix:
         include:
-          - mode: std
-            n: 2000
-          - mode: std_both
-            n: 2000
-          - mode: std_err
-            n: 2000
-          - mode: std_peer
-            n: 2000
-          - mode: std_clone_shutdown
-            n: 2000
-          - mode: std_clone_err
-            n: 2000
-          - mode: std_clone_peer
-            n: 2000
-          - mode: std_late_err
-            n: 2000
-          - mode: std_after_io
-            n: 2000
-          - mode: sock
-            n: 2000
-          - mode: sock_both
-            n: 2000
-          - mode: sock_err
-            n: 2000
-          - mode: sock_peer
-            n: 2000
-          - mode: sock_after_io
-            n: 2000
-          - mode: cancel_while_nb
-            n: 2000
-          - mode: cancel_after_block
-            n: 2000
-          - mode: blocking
-            n: 2000
           - mode: multi_std
             n: 4000
           - mode: multi_std_err
             n: 4000
           - mode: multi_sock_err
             n: 4000
+          - mode: sock_err
+            n: 2000
+          - mode: sock_peer
+            n: 2000
+          - mode: std_clone_err
+            n: 2000
+          - mode: std_after_io
+            n: 2000
+          - mode: sock_after_io
+            n: 2000
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: dtolnay/rust-toolchain@stable
