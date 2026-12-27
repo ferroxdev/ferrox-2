@@ -19,7 +19,7 @@ graph TD
     C --> T["TCP: proxy header, then relay both ways"]
     S --> Q{"underlay UDP enabled?"}
     Q -- no --> U["UDP association: one stream per socket"]
-    U --> F["write header, then frames: metadata, u16 length, payload"]
+    U --> F["write frames in place: metadata, u16 length, payload"]
     F --> P["server per-stream socket"]
     Q -- yes --> K["auth stream: salt, key, destination record"]
     K --> L["direct UDP: salt, ChaCha20-Poly1305 payload"]
@@ -71,7 +71,7 @@ CI's `.github/workflows/benchmark-matrix.yml` carries the `juicity-raw-up-1` cel
 
 ## What was removed
 
-The Juicity server caches its read timeout instead of re-arming the socket on every batch, relayed streams leave the per-stream wake registry, and their parked reads wait for the connection driver's drained wake instead of socket readability, so an incoming datagram no longer wakes a lane before the driver has fed it to QUIC. Against the pinned Juicity implementations this is a rewrite, not a port: no upstream line or test enters this tree. One `ferrox-core::juicity` codec serves both roles, the stream framing and the underlay record/AEAD path, where the references carry separate protocol definitions, and the client shares the QUIC datagram worker and buffered factory with the other carried QUIC lanes. Against Xray-core no removal is claimed: the pinned tree carries no Juicity transport to compare with. No copy-count removal is claimed for underlay; its codec is new and its CI pricing is still `UNBLESSED`.
+The Juicity server caches its read timeout instead of re-arming the socket on every batch, relayed streams leave the per-stream wake registry, and their parked reads wait for the connection driver's drained wake instead of socket readability, so an incoming datagram no longer wakes a lane before the driver has fed it to QUIC. UDP datagrams on an open association and server UDP replies place the frame header directly before the datagram in the receive buffer and send it in one contiguous write instead of staging a full payload copy, falling back to staging only when a narrower SOCKS header leaves no room for the frame header, and complete frames are parsed in place from the read buffer. Against the pinned Juicity implementations this is a rewrite, not a port: no upstream line or test enters this tree. One `ferrox-core::juicity` codec serves both roles, the stream framing and the underlay record/AEAD path, where the references carry separate protocol definitions, and the client shares the QUIC datagram worker and buffered factory with the other carried QUIC lanes. Against Xray-core no removal is claimed: the pinned tree carries no Juicity transport to compare with. No copy-count removal is claimed for underlay; its codec is new and its CI pricing is still `UNBLESSED`.
 
 ## Time
 
