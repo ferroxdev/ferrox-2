@@ -2330,6 +2330,7 @@ fn port_hopper(
 
 fn drive_client(shared: &Arc<ConnShared>, stop: &Shared) {
     let mut buf = vec![0u8; 65535];
+    let mut out = Vec::new();
     while !stop.load(Ordering::Acquire) && !shared.is_closed() {
         {
             let mut ep = lock(&shared.endpoint);
@@ -2341,7 +2342,7 @@ fn drive_client(shared: &Arc<ConnShared>, stop: &Shared) {
             Ok((n, from)) => {
                 let mut data = BytesMut::from(&buf[..n]);
                 shadowquic_crypto::normalize_incoming(&mut data[..]);
-                let mut out = Vec::new();
+                out.clear();
                 let event = {
                     let mut ep = lock(&shared.endpoint);
                     ep.handle(Instant::now(), from, None, None, data, &mut out)
