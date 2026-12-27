@@ -1758,7 +1758,7 @@ struct ConnShared {
     conn: Mutex<QuicConnection>,
     sock: Mutex<Arc<UdpSocket>>,
     stop: Option<Shared>,
-    wait_mutex: Mutex<()>,
+    io_seq: Mutex<u64>,
     cv: Condvar,
     inbox_cv: Condvar,
     inbox: Mutex<Vec<Inbox>>,
@@ -1795,7 +1795,7 @@ impl ConnShared {
             conn: Mutex::new(conn),
             sock: Mutex::new(sock),
             stop,
-            wait_mutex: Mutex::new(()),
+            io_seq: Mutex::new(0),
             cv: Condvar::new(),
             inbox_cv: Condvar::new(),
             inbox: Mutex::new(Vec::new()),
@@ -1844,18 +1844,39 @@ impl ConnShared {
     fn with_conn<R>(&self, f: impl FnOnce(&mut QuicConnection) -> R) -> R {
         let mut ep = lock(&self.endpoint);
         let mut conn = lock(&self.conn);
+        let generation = conn.generation();
+        let was_closed = conn.is_closed();
         let result = f(&mut conn);
-        flush_locked(self, &mut ep, &mut conn);
+        flush_locked_from(self, &mut ep, &mut conn, generation, was_closed);
         result
     }
 
-    fn wait_io(&self, limit: Duration) {
-        let guard = lock(&self.wait_mutex);
+    fn io_generation(&self) -> u64 {
+        *lock(&self.io_seq)
+    }
+
+    fn notify_io(&self) {
+        let mut seq = lock(&self.io_seq);
+        let next = seq.wrapping_add(1);
+        *seq = next;
+        drop(seq);
+        self.cv.notify_all();
+    }
+
+    fn wait_io(&self, since: u64, limit: Duration) {
+        if limit.is_zero() {
+            return;
+        }
+        let guard = lock(&self.io_seq);
+        if *guard != since {
+            return;
+        }
         let _ = self.cv.wait_timeout(guard, limit);
     }
 
     fn wait_connected(&self, deadline: Instant) -> Result<(), String> {
         loop {
+            let since = self.io_generation();
             if self.connected.load(Ordering::Acquire) {
                 if let Some(err) = lock(&self.error).clone() {
                     return Err(err);
@@ -1871,22 +1892,17 @@ impl ConnShared {
                 return Err("shadowquic handshake timed out".to_owned());
             }
             let left = deadline.saturating_duration_since(Instant::now());
-            self.wait_io(left.min(Duration::from_millis(10)));
+            self.wait_io(since, left);
         }
     }
 
-    fn take_inbox(&self, deadline: Instant) -> Vec<Inbox> {
+    fn take_inbox(&self) -> Vec<Inbox> {
         let mut guard = lock(&self.inbox);
-        while guard.is_empty() {
-            if self.is_closed() || Instant::now() >= deadline {
-                break;
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            let (next, _) = self
+        while guard.is_empty() && !self.is_closed() {
+            guard = self
                 .inbox_cv
-                .wait_timeout(guard, left.min(Duration::from_millis(50)))
+                .wait(guard)
                 .unwrap_or_else(PoisonError::into_inner);
-            guard = next;
         }
         std::mem::take(&mut *guard)
     }
@@ -1908,6 +1924,7 @@ impl ConnShared {
 
 fn open_stream_on(shared: &Arc<ConnShared>, dir: Dir, deadline: Instant) -> Option<ShadowStream> {
     loop {
+        let since = shared.io_generation();
         let opened = shared.with_conn(|conn| {
             if conn.is_closed() {
                 return None;
@@ -1920,7 +1937,8 @@ fn open_stream_on(shared: &Arc<ConnShared>, dir: Dir, deadline: Instant) -> Opti
         if shared.is_closed() || Instant::now() >= deadline {
             return None;
         }
-        shared.wait_io(Duration::from_millis(5));
+        let left = deadline.saturating_duration_since(Instant::now());
+        shared.wait_io(since, left);
     }
 }
 
@@ -2000,6 +2018,18 @@ fn send_transmit(sock: &UdpSocket, out: &mut [u8], tx: &Transmit) {
 }
 
 fn flush_locked(shared: &ConnShared, ep: &mut Endpoint, conn: &mut QuicConnection) {
+    let generation = conn.generation();
+    let was_closed = conn.is_closed();
+    flush_locked_from(shared, ep, conn, generation, was_closed);
+}
+
+fn flush_locked_from(
+    shared: &ConnShared,
+    ep: &mut Endpoint,
+    conn: &mut QuicConnection,
+    generation: u64,
+    was_closed: bool,
+) {
     let now = Instant::now();
     let mut delivered = false;
     loop {
@@ -2032,8 +2062,11 @@ fn flush_locked(shared: &ConnShared, ep: &mut Endpoint, conn: &mut QuicConnectio
         };
         send_transmit(&sock, out, &tx);
     }
-    shared.cv.notify_all();
-    if delivered {
+    let closed_changed = conn.is_closed() != was_closed;
+    if conn.generation() != generation || closed_changed || delivered {
+        shared.notify_io();
+    }
+    if closed_changed || delivered {
         shared.inbox_cv.notify_all();
     }
 }
@@ -2368,7 +2401,7 @@ fn drive_client(shared: &Arc<ConnShared>, stop: &Shared) {
         }
     }
     shared.closed.store(true, Ordering::Release);
-    shared.cv.notify_all();
+    shared.notify_io();
     shared.inbox_cv.notify_all();
 }
 
@@ -2396,7 +2429,7 @@ fn dispatch_loop(shared: &Arc<ConnShared>, role: &Dispatch, stop: &Shared) {
         if stop.load(Ordering::Acquire) || shared.is_closed() {
             break;
         }
-        let items = shared.take_inbox(Instant::now() + Duration::from_millis(100));
+        let items = shared.take_inbox();
         for item in items {
             match item {
                 Inbox::Opened(id) => match role {
@@ -2421,7 +2454,7 @@ fn dispatch_loop(shared: &Arc<ConnShared>, role: &Dispatch, stop: &Shared) {
         }
     }
     shared.closed.store(true, Ordering::Release);
-    shared.cv.notify_all();
+    shared.notify_io();
 }
 
 fn spawn_unidirectional(shared: Arc<ConnShared>, id: StreamId, stop: &Shared) {
@@ -3642,6 +3675,7 @@ impl ShadowStream {
         let relayed = crate::proxy::relay_step_owns_poll();
         let deadline = Instant::now() + IO_WAIT;
         loop {
+            let since = self.conn.io_generation();
             match self.try_read(buf) {
                 Ok(Some(n)) => return Ok(n),
                 Ok(None) => return Ok(0),
@@ -3649,7 +3683,8 @@ impl ShadowStream {
                     if relayed || Instant::now() >= deadline || self.conn.is_closed() {
                         return Err(error);
                     }
-                    self.conn.wait_io(Duration::from_millis(2));
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    self.conn.wait_io(since, left);
                 }
                 Err(error) => return Err(error),
             }
@@ -3766,13 +3801,15 @@ impl ShadowStream {
         }
         let deadline = Instant::now() + IO_WAIT;
         loop {
+            let since = self.conn.io_generation();
             match self.try_write(buf) {
                 Ok(n) => return Ok(n),
                 Err(WriteOutcome::Blocked) => {
                     if Instant::now() >= deadline || self.conn.is_closed() {
                         return Err(io::Error::from(io::ErrorKind::WouldBlock));
                     }
-                    self.conn.wait_io(Duration::from_millis(2));
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    self.conn.wait_io(since, left);
                 }
                 Err(WriteOutcome::Closed) => {
                     return Err(io::Error::new(
@@ -3788,13 +3825,15 @@ impl ShadowStream {
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut at = 0usize;
         while at < buf.len() {
+            let since = self.conn.io_generation();
             match self.try_write(&buf[at..]) {
                 Ok(n) => at += n,
                 Err(WriteOutcome::Blocked) => {
                     if Instant::now() >= deadline {
                         return Err(io::Error::from(io::ErrorKind::TimedOut));
                     }
-                    self.conn.wait_io(Duration::from_millis(2));
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    self.conn.wait_io(since, left);
                 }
                 Err(WriteOutcome::Closed) => {
                     return Err(io::Error::new(
@@ -3883,6 +3922,7 @@ impl HalfShut for ShadowStream {
 fn read_exact_shadow(stream: &ShadowStream, buf: &mut [u8], deadline: Instant) -> io::Result<()> {
     let mut at = 0usize;
     while at < buf.len() {
+        let since = stream.conn.io_generation();
         match stream.try_read(&mut buf[at..]) {
             Ok(Some(0)) => {
                 return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
@@ -3893,7 +3933,8 @@ fn read_exact_shadow(stream: &ShadowStream, buf: &mut [u8], deadline: Instant) -
                 if Instant::now() >= deadline || stream.conn.is_closed() {
                     return Err(io::Error::from(io::ErrorKind::TimedOut));
                 }
-                stream.conn.wait_io(Duration::from_millis(2));
+                let left = deadline.saturating_duration_since(Instant::now());
+                stream.conn.wait_io(since, left);
             }
             Err(error) => return Err(error),
         }
@@ -5389,7 +5430,7 @@ fn run_server(
                                     start_server_dispatch(Arc::clone(&shared), ctx, stop)
                                 else {
                                     shared.closed.store(true, Ordering::Release);
-                                    shared.cv.notify_all();
+                                    shared.notify_io();
                                     shared.inbox_cv.notify_all();
                                     continue;
                                 };
@@ -5502,7 +5543,7 @@ fn run_server(
         }
         for handle in dead {
             if let Some(shared) = conns.remove(&handle) {
-                shared.cv.notify_all();
+                shared.notify_io();
                 shared.inbox_cv.notify_all();
             }
             if let Some(dispatcher) = dispatchers.remove(&handle) {
@@ -5516,7 +5557,7 @@ fn run_server(
     }
     for shared in conns.values() {
         shared.closed.store(true, Ordering::Release);
-        shared.cv.notify_all();
+        shared.notify_io();
         shared.inbox_cv.notify_all();
     }
     for dispatcher in dispatchers.into_values() {

@@ -478,10 +478,7 @@ fn receive_crypto(recv: &mut CryptoRecv, offset: u64, data: Bytes) {
     if start == recv.next {
         recv.ready.extend_from_slice(&slice);
         recv.next = end;
-        loop {
-            let Some((&ooo_offset, _)) = recv.out_of_order.first_key_value() else {
-                break;
-            };
+        while let Some((&ooo_offset, _)) = recv.out_of_order.first_key_value() {
             if ooo_offset > recv.next {
                 break;
             }
@@ -506,10 +503,7 @@ fn remove_acked(
     low: u64,
     acked: &mut Vec<(u64, SentPacket)>,
 ) {
-    loop {
-        let Some((&pn, _)) = sent.range(low..=high).next() else {
-            break;
-        };
+    while let Some((&pn, _)) = sent.range(low..=high).next() {
         let Some(packet) = sent.remove(&pn) else {
             break;
         };
@@ -2060,10 +2054,7 @@ impl Connection {
                 }
             }
             if !blocked {
-                loop {
-                    let Some(frame) = self.spaces[index].control.front() else {
-                        break;
-                    };
+                while let Some(frame) = self.spaces[index].control.front() {
                     if payload.len() + frame.encoded_len() > capacity {
                         break;
                     }
@@ -2164,10 +2155,7 @@ impl Connection {
                 }
             }
             if space == Space::Data && !blocked {
-                loop {
-                    let Some(front) = self.datagrams_send.front() else {
-                        break;
-                    };
+                while let Some(front) = self.datagrams_send.front() {
                     let front_len = front.len();
                     if payload.len() + wire::datagram_frame_len(front_len) > capacity {
                         if payload.is_empty() {
