@@ -243,8 +243,94 @@ impl QueueBudget {
     }
 }
 
+enum Payload {
+    Owned {
+        bytes: Vec<u8>,
+        recycled: bool,
+    },
+    Window {
+        window: Arc<PlainWindow>,
+        at: usize,
+        end: usize,
+    },
+}
+
+impl Default for Payload {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl Payload {
+    fn empty() -> Self {
+        Self::Owned {
+            bytes: Vec::new(),
+            recycled: false,
+        }
+    }
+
+    fn owned(bytes: Vec<u8>, recycled: bool) -> Self {
+        Self::Owned { bytes, recycled }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Owned { bytes, .. } => bytes.len(),
+            Self::Window { at, end, .. } => end - at,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned { bytes, .. } => bytes,
+            Self::Window { window, at, end } => &window.data[*at..*end],
+        }
+    }
+
+    fn extend_with(&mut self, more: Payload) {
+        if more.is_empty() {
+            return;
+        }
+        if let Self::Owned { bytes, .. } = self {
+            bytes.extend_from_slice(more.as_slice());
+            return;
+        }
+        let mut joined = Vec::with_capacity(self.len() + more.len());
+        joined.extend_from_slice(self.as_slice());
+        joined.extend_from_slice(more.as_slice());
+        *self = Self::Owned {
+            bytes: joined,
+            recycled: false,
+        };
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        match self {
+            Self::Owned { bytes, .. } => bytes.capacity(),
+            Self::Window { .. } => 0,
+        }
+    }
+}
+
+impl Drop for Payload {
+    fn drop(&mut self) {
+        if let Self::Owned {
+            bytes,
+            recycled: true,
+        } = self
+        {
+            give_frame_room(std::mem::take(bytes));
+        }
+    }
+}
+
 struct StreamInner {
-    queue: VecDeque<(Vec<u8>, bool)>,
+    queue: VecDeque<Payload>,
     head: usize,
     queued: usize,
     terminal: Option<Terminal>,
@@ -273,17 +359,20 @@ impl StreamState {
     }
 
     fn push(&self, data: Vec<u8>, recycled: bool, alive: &AtomicBool) {
+        self.push_payload(Payload::owned(data, recycled), alive);
+    }
+
+    fn push_payload(&self, data: Payload, alive: &AtomicBool) {
         if data.is_empty() {
-            recycle_frame(recycled, data);
             return;
         }
-        if !self.budget.reserve(data.len(), alive) {
-            recycle_frame(recycled, data);
+        let len = data.len();
+        if !self.budget.reserve(len, alive) {
             return;
         }
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         while inner.terminal.is_none()
-            && inner.queued.saturating_add(data.len()) > STREAM_QUEUE_LIMIT
+            && inner.queued.saturating_add(len) > STREAM_QUEUE_LIMIT
             && alive.load(Ordering::Relaxed)
         {
             inner = self
@@ -294,18 +383,16 @@ impl StreamState {
         }
         if inner.terminal.is_some() || !alive.load(Ordering::Relaxed) {
             drop(inner);
-            self.budget.release(data.len());
-            recycle_frame(recycled, data);
+            self.budget.release(len);
             return;
         }
         let state = &mut *inner;
-        state.queued += data.len();
+        state.queued += len;
         // A frame keeps its own buffer until the stream holds QUEUE_CHUNKS of them; past that a small frame rides the tail, so a one-byte-frame peer cannot buy one allocation per byte.
         if state.queue.len() < QUEUE_CHUNKS {
-            state.queue.push_back((data, recycled));
+            state.queue.push_back(data);
         } else if let Some(tail) = state.queue.back_mut() {
-            tail.0.extend_from_slice(&data);
-            recycle_frame(recycled, data);
+            tail.extend_with(data);
         }
         drop(inner);
         self.wake.notify_all();
@@ -335,17 +422,16 @@ impl StreamState {
                     let Some(front) = state.queue.front() else {
                         break;
                     };
-                    let take = (front.0.len() - state.head).min(buf.len() - filled);
+                    let bytes = front.as_slice();
+                    let take = (bytes.len() - state.head).min(buf.len() - filled);
                     buf[filled..filled + take]
-                        .copy_from_slice(&front.0[state.head..state.head + take]);
+                        .copy_from_slice(&bytes[state.head..state.head + take]);
                     filled += take;
                     state.head += take;
-                    let drained = state.head == front.0.len();
+                    let drained = state.head == bytes.len();
                     if drained {
                         state.head = 0;
-                        if let Some((done, recycled)) = state.queue.pop_front() {
-                            recycle_frame(recycled, done);
-                        }
+                        let _ = state.queue.pop_front();
                     }
                 }
                 state.queued -= filled;
@@ -389,15 +475,15 @@ impl StreamState {
                 if inner.head != 0 {
                     return proxy::FrameWait::Unsupported;
                 }
-                let (bytes, recycled) = inner
+                let payload = inner
                     .queue
                     .pop_front()
                     .expect("a nonempty queue has a front");
-                inner.queued -= bytes.len();
+                inner.queued -= payload.len();
                 drop(inner);
-                self.budget.release(bytes.len());
+                self.budget.release(payload.len());
                 self.wake.notify_all();
-                return proxy::FrameWait::Frame(AdoptedFrame { bytes, recycled });
+                return proxy::FrameWait::Frame(AdoptedFrame { payload });
             }
             if let Some(terminal) = &inner.terminal {
                 return match terminal {
@@ -425,12 +511,12 @@ impl StreamState {
         if inner.queue.is_empty() || inner.head != 0 {
             return None;
         }
-        let (bytes, recycled) = inner.queue.pop_front()?;
-        inner.queued -= bytes.len();
+        let payload = inner.queue.pop_front()?;
+        inner.queued -= payload.len();
         drop(inner);
-        self.budget.release(bytes.len());
+        self.budget.release(payload.len());
         self.wake.notify_all();
-        Some(AdoptedFrame { bytes, recycled })
+        Some(AdoptedFrame { payload })
     }
 
     /// A pull-driven session reads its frames on the waiting lane instead of a reader thread, so the wait pumps the wire itself.
@@ -442,15 +528,15 @@ impl StreamState {
                 if inner.head != 0 {
                     return proxy::FrameWait::Unsupported;
                 }
-                let (bytes, recycled) = inner
+                let payload = inner
                     .queue
                     .pop_front()
                     .expect("a nonempty queue has a front");
-                inner.queued -= bytes.len();
+                inner.queued -= payload.len();
                 drop(inner);
-                self.budget.release(bytes.len());
+                self.budget.release(payload.len());
                 self.wake.notify_all();
-                return proxy::FrameWait::Frame(AdoptedFrame { bytes, recycled });
+                return proxy::FrameWait::Frame(AdoptedFrame { payload });
             }
             if let Some(terminal) = &inner.terminal {
                 return match terminal {
@@ -511,16 +597,15 @@ impl StreamState {
                     let Some(front) = state.queue.front() else {
                         break;
                     };
-                    let take = (front.0.len() - state.head).min(buf.len() - filled);
+                    let bytes = front.as_slice();
+                    let take = (bytes.len() - state.head).min(buf.len() - filled);
                     buf[filled..filled + take]
-                        .copy_from_slice(&front.0[state.head..state.head + take]);
+                        .copy_from_slice(&bytes[state.head..state.head + take]);
                     filled += take;
                     state.head += take;
-                    if state.head == front.0.len() {
+                    if state.head == bytes.len() {
                         state.head = 0;
-                        if let Some((done, recycled)) = state.queue.pop_front() {
-                            recycle_frame(recycled, done);
-                        }
+                        let _ = state.queue.pop_front();
                     }
                 }
                 state.queued -= filled;
@@ -589,28 +674,19 @@ impl StreamState {
 
 /// A whole queued frame the relay adopts: the payload keeps the session's buffer, and that buffer returns to the shared pool once the socket has taken the last byte.
 pub(crate) struct AdoptedFrame {
-    bytes: Vec<u8>,
-    recycled: bool,
+    payload: Payload,
 }
 
 impl AdoptedFrame {
     #[cfg(test)]
     fn capacity(&self) -> usize {
-        self.bytes.capacity()
+        self.payload.capacity()
     }
 }
 
 impl crate::proxy::Adopted for AdoptedFrame {
     fn bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-}
-
-impl Drop for AdoptedFrame {
-    fn drop(&mut self) {
-        if self.recycled {
-            give_frame_room(std::mem::take(&mut self.bytes));
-        }
+        self.payload.as_slice()
     }
 }
 
@@ -773,7 +849,7 @@ impl Shared {
                     .get(&frame.stream)
                     .cloned();
                 if let Some(state) = state {
-                    state.push(std::mem::take(&mut frame.payload), true, &self.alive);
+                    state.push_payload(std::mem::take(&mut frame.payload), &self.alive);
                 }
             }
             FIN => {
@@ -790,7 +866,7 @@ impl Shared {
                 if frame.payload.is_empty() {
                     return;
                 }
-                let why = String::from_utf8_lossy(&frame.payload).into_owned();
+                let why = String::from_utf8_lossy(frame.payload.as_slice()).into_owned();
                 let state = self
                     .streams
                     .lock()
@@ -801,14 +877,14 @@ impl Shared {
                 }
             }
             UPDATE_PADDING => {
-                if let Some(padding) = Padding::new(&frame.payload) {
+                if let Some(padding) = Padding::new(frame.payload.as_slice()) {
                     *self.padding.lock().unwrap_or_else(PoisonError::into_inner) =
                         Arc::new(padding);
                     self.padding_updated.store(true, Ordering::Relaxed);
                 }
             }
             ALERT => {
-                let why = String::from_utf8_lossy(&frame.payload).into_owned();
+                let why = String::from_utf8_lossy(frame.payload.as_slice()).into_owned();
                 self.shutdown(&why);
             }
             HEART_REQUEST => {
@@ -2235,7 +2311,7 @@ fn read_server(
                     .get(&frame.stream)
                     .cloned();
                 if let Some(state) = state {
-                    state.push(std::mem::take(&mut frame.payload), true, &shared.alive);
+                    state.push_payload(std::mem::take(&mut frame.payload), &shared.alive);
                 }
             }
             SYN => {
@@ -2251,7 +2327,7 @@ fn read_server(
                 if frame.payload.is_empty() {
                     continue;
                 }
-                let settings = parse_settings(&frame.payload);
+                let settings = parse_settings(frame.payload.as_slice());
                 shared.settings_received.store(true, Ordering::Relaxed);
                 let peer_md5 = settings.get("padding-md5").map_or("", String::as_str);
                 let peer_version = settings
@@ -2420,19 +2496,68 @@ enum OpenFrame {
 /// One plaintext window a pull-driven session decrypts at a time: it holds the largest frame the wire can leave incomplete beside one whole read of ciphertext, so every read lands directly in the session's output buffer.
 const PULL_PLAIN: usize = 2 * (MAX_FRAME + HEADER) + 1024;
 
-/// A relay lane drives the session's read half directly: the wire is decrypted into this half's buffer and the frames are dispatched on the lane that asked for them, so no reader thread waits between frames.
+struct PlainPool {
+    buffers: Mutex<Vec<Vec<u8>>>,
+}
+
+impl PlainPool {
+    fn new() -> Self {
+        Self {
+            buffers: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take(&self) -> Vec<u8> {
+        let mut held = self.buffers.lock().unwrap_or_else(PoisonError::into_inner);
+        match held.pop() {
+            Some(data) if data.len() == PULL_PLAIN => data,
+            _ => vec![0u8; PULL_PLAIN],
+        }
+    }
+
+    fn give(&self, buf: Vec<u8>) {
+        if buf.len() != PULL_PLAIN || buf.capacity() > PULL_PLAIN * 2 {
+            return;
+        }
+        if let Ok(mut held) = self.buffers.lock()
+            && held.len() < 2
+        {
+            held.push(buf);
+        }
+    }
+}
+
+struct PlainWindow {
+    data: Vec<u8>,
+    pool: Arc<PlainPool>,
+}
+
+impl Drop for PlainWindow {
+    fn drop(&mut self) {
+        self.pool.give(std::mem::take(&mut self.data));
+    }
+}
+
+/// A relay lane drives the session's read half directly: the wire is decrypted into this half's buffer and the frames borrow the plaintext window, so no copy or reader thread stands between decryption and the relay.
 struct PullReader {
     reader: Reader,
-    plain: Vec<u8>,
+    window: Arc<PlainWindow>,
+    pool: Arc<PlainPool>,
     at: usize,
     end: usize,
 }
 
 impl PullReader {
     fn new(reader: Reader) -> Self {
+        let pool = Arc::new(PlainPool::new());
+        let window = Arc::new(PlainWindow {
+            data: pool.take(),
+            pool: Arc::clone(&pool),
+        });
         Self {
             reader,
-            plain: vec![0u8; PULL_PLAIN],
+            window,
+            pool,
             at: 0,
             end: 0,
         }
@@ -2449,25 +2574,24 @@ impl PullReader {
             return None;
         }
         let at = self.at;
-        let length = usize::from(u16::from_be_bytes([self.plain[at + 5], self.plain[at + 6]]));
-        (rest >= HEADER + length).then(|| (self.plain[at], length))
+        let data = &self.window.data;
+        let length = usize::from(u16::from_be_bytes([data[at + 5], data[at + 6]]));
+        (rest >= HEADER + length).then(|| (data[at], length))
     }
 
     fn take_buffered(&mut self) -> Option<Frame> {
         let (command, length) = self.next_frame()?;
         let at = self.at;
-        let stream = u32::from_be_bytes([
-            self.plain[at + 1],
-            self.plain[at + 2],
-            self.plain[at + 3],
-            self.plain[at + 4],
-        ]);
-        let body = &self.plain[at + HEADER..at + HEADER + length];
-        let recycled = length > 0;
-        let payload = if recycled {
-            take_frame_copy(body)
+        let data = &self.window.data;
+        let stream = u32::from_be_bytes([data[at + 1], data[at + 2], data[at + 3], data[at + 4]]);
+        let payload = if length == 0 {
+            Payload::empty()
         } else {
-            Vec::new()
+            Payload::Window {
+                window: Arc::clone(&self.window),
+                at: at + HEADER,
+                end: at + HEADER + length,
+            }
         };
         self.at += HEADER + length;
         if self.at == self.end {
@@ -2478,8 +2602,25 @@ impl PullReader {
             command,
             stream,
             payload,
-            recycled,
         })
+    }
+
+    /// Reclaims the window once every frame that borrowed it is gone; a frame still held elsewhere keeps its bytes alive while the rest moves to a fresh window.
+    fn writable(&mut self) {
+        if Arc::get_mut(&mut self.window).is_some() {
+            return;
+        }
+        let rest = self.end - self.at;
+        let mut data = self.pool.take();
+        if rest > 0 {
+            data[..rest].copy_from_slice(&self.window.data[self.at..self.end]);
+        }
+        self.window = Arc::new(PlainWindow {
+            data,
+            pool: Arc::clone(&self.pool),
+        });
+        self.at = 0;
+        self.end = rest;
     }
 
     /// One complete frame, the wire's next bytes, or a wait tick; partial reads stay parked in the buffer so a retry resumes them.
@@ -2492,14 +2633,20 @@ impl PullReader {
             if let Some(frame) = self.take_buffered() {
                 return OpenFrame::Frame(frame);
             }
+            self.writable();
             if self.at > 0 {
+                let window = Arc::get_mut(&mut self.window).expect("the window is unique");
                 let rest = self.end - self.at;
-                self.plain.copy_within(self.at..self.end, 0);
+                window.data.copy_within(self.at..self.end, 0);
                 self.at = 0;
                 self.end = rest;
             }
             let end = self.end;
-            match self.reader.read(&mut self.plain[end..]) {
+            let read = {
+                let window = Arc::get_mut(&mut self.window).expect("the window is unique");
+                self.reader.read(&mut window.data[end..])
+            };
+            match read {
                 Ok(0) => {
                     self.discard();
                     return OpenFrame::Closed;
@@ -2536,16 +2683,7 @@ enum PullStep {
 struct Frame {
     command: u8,
     stream: u32,
-    payload: Vec<u8>,
-    recycled: bool,
-}
-
-impl Drop for Frame {
-    fn drop(&mut self) {
-        if self.recycled {
-            give_frame_room(std::mem::take(&mut self.payload));
-        }
-    }
+    payload: Payload,
 }
 
 fn frame_bytes(command: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
@@ -2645,18 +2783,6 @@ fn take_frame_room_from(pool: &Mutex<Vec<(Vec<u8>, usize)>>, length: usize) -> V
         .unwrap_or_default();
     // SAFETY: `init` names this buffer's initialised bytes; the helper only zeroes the rest.
     unsafe { ferrox_core::read::init_room(&mut buf, &mut init, length) };
-    buf
-}
-
-/// Takes a frame allocation that is about to be overwritten whole from a plaintext window, so the copy skips a zero pass over bytes it never reads.
-fn take_frame_copy(src: &[u8]) -> Vec<u8> {
-    let mut buf = FRAME_POOL
-        .lock()
-        .ok()
-        .and_then(|mut pool| pool.pop())
-        .map_or_else(Vec::new, |(buf, _)| buf);
-    buf.clear();
-    buf.extend_from_slice(src);
     buf
 }
 
@@ -2789,8 +2915,7 @@ fn read_frame(
     Ok(Some(Frame {
         command,
         stream,
-        payload,
-        recycled: recycle,
+        payload: Payload::owned(payload, recycle),
     }))
 }
 
@@ -3190,6 +3315,133 @@ mod tests {
             state.wait_whole_pull(Duration::from_millis(1), &shared),
             proxy::FrameWait::Idle
         ));
+    }
+
+    /// A pulled frame borrows the session's plaintext window instead of copying it into a pooled room.
+    #[test]
+    fn a_pull_frame_borrows_the_plaintext_window_without_a_copy() {
+        let shared = Arc::new(Shared::with_pull_reader(
+            Box::new(Sink(Arc::new(Mutex::new(Vec::new())))),
+            Padding::new(b"stop=0\n").expect("parses"),
+            None,
+            Box::new(Chunks {
+                bytes: frame_bytes(PSH, 1, b"window"),
+                at: 0,
+                step: usize::MAX,
+            }),
+        ));
+        let state = Arc::new(shared.stream_state());
+        shared.insert_stream(1, &state);
+        let (base, capacity) = {
+            let pull = shared
+                .pull
+                .as_ref()
+                .expect("pull reader")
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            (
+                pull.window.data.as_ptr() as usize,
+                pull.window.data.capacity(),
+            )
+        };
+        let proxy::FrameWait::Frame(frame) =
+            state.wait_whole_pull(Duration::from_millis(50), &shared)
+        else {
+            panic!("the frame is adopted");
+        };
+        let pointer = frame.bytes().as_ptr() as usize;
+        assert!(
+            pointer >= base && pointer < base + capacity,
+            "the adopted frame points inside the plaintext window"
+        );
+        assert_eq!(
+            pointer - base,
+            HEADER,
+            "at the payload offset in that window"
+        );
+        assert_eq!(frame.bytes(), b"window");
+        let (now_base, now_capacity) = {
+            let pull = shared
+                .pull
+                .as_ref()
+                .expect("pull reader")
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            (
+                pull.window.data.as_ptr() as usize,
+                pull.window.data.capacity(),
+            )
+        };
+        assert_eq!(now_base, base, "the window did not move");
+        assert_eq!(now_capacity, capacity, "nor reallocate");
+    }
+
+    /// A borrowed window moves its unread tail to a fresh allocation without disturbing the bytes a frame still holds.
+    #[test]
+    fn a_borrowed_window_rotates_around_its_unread_tail() {
+        let first = frame_bytes(PSH, 1, b"first-window");
+        let second = frame_bytes(PSH, 2, b"second-window");
+        let step = first.len() + 5;
+        let mut bytes = first;
+        bytes.extend_from_slice(&second);
+        let shared = Arc::new(Shared::with_pull_reader(
+            Box::new(Sink(Arc::new(Mutex::new(Vec::new())))),
+            Padding::new(b"stop=0\n").expect("parses"),
+            None,
+            Box::new(Chunks { bytes, at: 0, step }),
+        ));
+        let one = Arc::new(shared.stream_state());
+        let two = Arc::new(shared.stream_state());
+        shared.insert_stream(1, &one);
+        shared.insert_stream(2, &two);
+        let (old_window, old_base, old_capacity) = {
+            let pull = shared
+                .pull
+                .as_ref()
+                .expect("pull reader")
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            (
+                Arc::clone(&pull.window),
+                pull.window.data.as_ptr() as usize,
+                pull.window.data.capacity(),
+            )
+        };
+        let proxy::FrameWait::Frame(held) = one.wait_whole_pull(Duration::from_millis(50), &shared)
+        else {
+            panic!("the first frame is adopted");
+        };
+        assert_eq!(held.bytes(), b"first-window");
+        assert_eq!(held.bytes().as_ptr() as usize - old_base, HEADER);
+        let proxy::FrameWait::Frame(moved) =
+            two.wait_whole_pull(Duration::from_millis(50), &shared)
+        else {
+            panic!("the second frame crosses the rotation");
+        };
+        assert_eq!(moved.bytes(), b"second-window");
+        let (new_base, new_capacity) = {
+            let pull = shared
+                .pull
+                .as_ref()
+                .expect("pull reader")
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            (
+                pull.window.data.as_ptr() as usize,
+                pull.window.data.capacity(),
+            )
+        };
+        assert_ne!(new_base, old_base, "the tail moved to a fresh window");
+        assert_eq!(new_capacity, old_capacity);
+        assert_eq!(moved.bytes().as_ptr() as usize - new_base, HEADER);
+        assert_eq!(
+            old_window.data.as_ptr() as usize,
+            old_base,
+            "the borrowed window kept its allocation"
+        );
+        assert_eq!(old_window.data.capacity(), old_capacity);
+        assert_eq!(held.bytes(), b"first-window");
+        assert_eq!(held.bytes().as_ptr() as usize - old_base, HEADER);
     }
 
     /// A pull stops dispatching past one stream queue, leaving the next frame in the plaintext window for the lane that drains it.
@@ -4500,8 +4752,8 @@ mod tests {
                 .inner
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let queued = &inner.queue.back().expect("a queued chunk").0;
-            assert_eq!(queued.as_ptr(), base);
+            let queued = inner.queue.back().expect("a queued chunk");
+            assert_eq!(queued.as_slice().as_ptr(), base);
             assert_eq!(queued.capacity(), room);
             drop(inner);
             let mut buf = vec![0u8; size];
@@ -5036,19 +5288,18 @@ mod math_order11_server_frame_cost {
         let alive = AtomicBool::new(true);
         let mut reader = Cursor::new(&data[..]);
         for _ in 0..3 {
-            let mut frame = read_frame(&mut reader, &alive, true)
+            let frame = read_frame(&mut reader, &alive, true)
                 .expect("frame")
                 .expect("some");
             assert_eq!(frame.command, PSH);
-            let payload = std::mem::take(&mut frame.payload);
-            give_frame_room(payload);
+            drop(frame);
         }
         let probe = wire(&[(PSH, 7, 1500)]);
         let ((), counts) = ferrox_core::alloc_count::measure(|| {
-            let mut frame = read_frame(&mut Cursor::new(&probe[..]), &alive, true)
+            let frame = read_frame(&mut Cursor::new(&probe[..]), &alive, true)
                 .expect("frame")
                 .expect("some");
-            give_frame_room(std::mem::take(&mut frame.payload));
+            drop(frame);
         });
         assert_eq!(counts.allocs, 0, "the upload read takes the pooled room");
         let mut fast = Cursor::new(&data[..]);
@@ -5059,11 +5310,19 @@ mod math_order11_server_frame_cost {
             let frame = read_frame(&mut fast, &alive, true)
                 .expect("frame")
                 .expect("some");
-            fast_frames.push((frame.command, frame.stream, frame.payload.clone()));
+            fast_frames.push((
+                frame.command,
+                frame.stream,
+                frame.payload.as_slice().to_vec(),
+            ));
             let frame = read_frame(&mut old, &alive, false)
                 .expect("frame")
                 .expect("some");
-            old_frames.push((frame.command, frame.stream, frame.payload.clone()));
+            old_frames.push((
+                frame.command,
+                frame.stream,
+                frame.payload.as_slice().to_vec(),
+            ));
         }
         assert_eq!(fast_frames, old_frames);
         assert_eq!(fast_probe(&data, 3, 64), old_probe(&data, 3, 64));
