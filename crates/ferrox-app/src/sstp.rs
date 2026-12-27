@@ -1486,8 +1486,10 @@ fn flow_tag(packet: &[u8]) -> Option<u64> {
         (IpAddr::V6(a), IpAddr::V6(b)) => {
             let a = a.octets();
             let b = b.octets();
-            for chunk in a.as_chunks::<8>().0.iter().chain(b.as_chunks::<8>().0.iter()) {
-                tag = tag.rotate_left(11) ^ u64::from_ne_bytes(*chunk);
+            for bytes in [a, b] {
+                for chunk in bytes.as_chunks::<8>().0 {
+                    tag = tag.rotate_left(11) ^ u64::from_ne_bytes(*chunk);
+                }
             }
         }
         _ => return None,
