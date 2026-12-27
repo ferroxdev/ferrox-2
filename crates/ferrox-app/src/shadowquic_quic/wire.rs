@@ -784,10 +784,7 @@ mod tests {
                     fin,
                 }
                 .encode(&mut frame);
-                assert_eq!(
-                    stream_frame_len(id, offset, payload.len(), fin),
-                    frame.len()
-                );
+                assert_eq!(stream_frame_len(id, offset, payload.len()), frame.len());
                 direct.clear();
                 encode_stream_frame(&mut direct, id, offset, &payload, fin);
                 assert_eq!(direct, frame);
