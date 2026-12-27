@@ -1965,7 +1965,7 @@ impl AnyTlsOut {
         if let Some(index) = pool
             .sessions
             .iter()
-            .position(|entry| Arc::ptr_eq(&entry.session, &session))
+            .position(|entry| Arc::ptr_eq(&entry.session, session))
         {
             let entry = &mut pool.sessions[index];
             entry.active = entry.active.saturating_sub(1);
