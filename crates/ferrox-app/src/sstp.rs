@@ -1375,6 +1375,7 @@ fn run_server_call<S: Read + Write + RecordAlignment>(
     let mut read_wait = Some(IO_POLL);
     let mut active_until = Instant::now() + ACTIVE_HOLD;
     let mut outbound = Vec::with_capacity(SERVER_DATA_BATCH);
+    let mut grouped = Vec::with_capacity(SERVER_DATA_BATCH);
     loop {
         if stop.load(Ordering::Relaxed) || halted.load(Ordering::Relaxed) {
             call.terminate();
@@ -1391,7 +1392,7 @@ fn run_server_call<S: Read + Write + RecordAlignment>(
         }
         let full_batch = outbound.len() == SERVER_DATA_BATCH;
         if !outbound.is_empty() && (!wake_enabled || full_batch) {
-            group_flows(&mut outbound);
+            group_flows(&mut outbound, &mut grouped);
             if let Err(error) = call.send_ips(outbound.iter().map(|packet| &packet[..])) {
                 eprintln!("sstp session: {error}");
                 return;
@@ -1453,7 +1454,7 @@ fn run_server_call<S: Read + Write + RecordAlignment>(
             }
             Ok(None) => {
                 if !outbound.is_empty() {
-                    group_flows(&mut outbound);
+                    group_flows(&mut outbound, &mut grouped);
                     if let Err(error) = call.send_ips(outbound.iter().map(|packet| &packet[..])) {
                         eprintln!("sstp session: {error}");
                         return;
@@ -1470,48 +1471,74 @@ fn run_server_call<S: Read + Write + RecordAlignment>(
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct FlowKey {
-    source: IpAddr,
-    source_port: u16,
-    destination: IpAddr,
-    destination_port: u16,
-}
-
-fn flow_key(packet: &[u8]) -> Option<FlowKey> {
+fn flow_tag(packet: &[u8]) -> Option<u64> {
     if wg_stack::ipv4_fragment(packet) {
         return None;
     }
     let (source, source_port, destination, destination_port, _) = wg_stack::tcp_flow(packet)?;
-    Some(FlowKey {
-        source,
-        source_port,
-        destination,
-        destination_port,
-    })
+    let mut tag = (u64::from(source_port) << 48) | (u64::from(destination_port) << 32);
+    match (source, destination) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => {
+            let addresses = (u64::from(u32::from_ne_bytes(a.octets())) << 32)
+                | u64::from(u32::from_ne_bytes(b.octets()));
+            tag ^= addresses.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        (IpAddr::V6(a), IpAddr::V6(b)) => {
+            let a = a.octets();
+            let b = b.octets();
+            for chunk in a.chunks_exact(8).chain(b.chunks_exact(8)) {
+                let bytes: [u8; 8] = chunk.try_into().ok()?;
+                tag = tag.rotate_left(11) ^ u64::from_ne_bytes(bytes);
+            }
+        }
+        _ => return None,
+    }
+    Some(tag)
 }
 
 /// Reorder a batch so each flow's packets reach the peer together.
-fn group_flows<T: AsRef<[u8]>>(packets: &mut [T]) {
-    if !(2..=SERVER_DATA_BATCH).contains(&packets.len()) {
+fn group_flows<T: AsRef<[u8]> + Default>(packets: &mut Vec<T>, scratch: &mut Vec<T>) {
+    let len = packets.len();
+    if !(2..=SERVER_DATA_BATCH).contains(&len) {
         return;
     }
-    let mut keys = [None; SERVER_DATA_BATCH];
+    let mut keys = [0u64; SERVER_DATA_BATCH];
+    let mut ids = [0u16; SERVER_DATA_BATCH];
+    let mut counts = [0u16; SERVER_DATA_BATCH];
+    let mut flows = 0usize;
     for (slot, packet) in packets.iter().enumerate() {
-        let bytes: &[u8] = packet.as_ref();
-        let Some(key) = flow_key(bytes) else {
+        let Some(tag) = flow_tag(packet.as_ref()) else {
             return;
         };
-        keys[slot] = Some(key);
-    }
-    for at in 1..packets.len() {
-        let mut slot = at;
-        while slot > 0 && keys[slot - 1] > keys[slot] {
-            packets.swap(slot - 1, slot);
-            keys.swap(slot - 1, slot);
-            slot -= 1;
+        let mut id = 0usize;
+        while id < flows && keys[id] != tag {
+            id += 1;
         }
+        if id == flows {
+            keys[id] = tag;
+            flows += 1;
+        }
+        let Ok(id) = u16::try_from(id) else {
+            return;
+        };
+        ids[slot] = id;
+        counts[usize::from(id)] += 1;
     }
+    let mut offsets = [0u16; SERVER_DATA_BATCH];
+    let mut next = 0u16;
+    for (offset, &count) in offsets.iter_mut().zip(counts.iter()).take(flows) {
+        *offset = next;
+        next += count;
+    }
+    scratch.clear();
+    scratch.extend((0..len).map(|_| T::default()));
+    for (slot, &id) in ids[..len].iter().enumerate() {
+        let id = usize::from(id);
+        let at = usize::from(offsets[id]);
+        offsets[id] += 1;
+        scratch[at] = std::mem::take(&mut packets[slot]);
+    }
+    std::mem::swap(packets, scratch);
 }
 
 fn first_field<'a>(settings: Option<&'a Json>, root: &'a Json, keys: &[&str]) -> Option<&'a Json> {
@@ -2439,7 +2466,7 @@ mod tests {
             tcp_packet([10, 0, 0, 2], 80, [10, 0, 0, 1], 1000, 3),
             tcp_packet([10, 0, 0, 3], 443, [10, 0, 0, 1], 1001, 4),
         ];
-        group_flows(&mut packets);
+        group_flows(&mut packets, &mut Vec::new());
         let tags: Vec<u8> = packets.iter().map(|packet| packet[40]).collect();
         assert_eq!(tags, [1, 3, 2, 4]);
     }
@@ -2458,7 +2485,7 @@ mod tests {
                 ));
             }
         }
-        group_flows(&mut packets);
+        group_flows(&mut packets, &mut Vec::new());
         for flow in 0..8u8 {
             for (round, packet) in packets[usize::from(flow) * 32..(usize::from(flow) + 1) * 32]
                 .iter()
@@ -2477,10 +2504,10 @@ mod tests {
         let mut fragmented = tcp.clone();
         fragmented[6] = 0x20;
         let mut mixed = vec![tcp.clone(), udp, tcp.clone()];
-        group_flows(&mut mixed);
+        group_flows(&mut mixed, &mut Vec::new());
         assert_eq!(mixed[1][9], 17);
         let mut pieces = vec![fragmented.clone(), tcp.clone(), fragmented];
-        group_flows(&mut pieces);
+        group_flows(&mut pieces, &mut Vec::new());
         assert_eq!(pieces[0][6], 0x20);
         assert_eq!(pieces[1][40], 1);
     }
