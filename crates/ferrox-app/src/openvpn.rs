@@ -411,13 +411,13 @@ impl Wire {
         match self {
             Self::Udp { socket, ipv6, .. } => {
                 for chunk in packets.chunks(crate::wg::SEND_BATCH) {
-                    crate::wg::send_batch(socket, *ipv6, None, chunk, true)?;
+                    crate::wg::send_batch(socket, *ipv6, None, chunk, false)?;
                 }
                 Ok(())
             }
             Self::UdpServer { socket, remote, .. } => {
                 for chunk in packets.chunks(crate::wg::SEND_BATCH) {
-                    crate::wg::send_batch(socket, remote.is_ipv6(), Some(*remote), chunk, true)?;
+                    crate::wg::send_batch(socket, remote.is_ipv6(), Some(*remote), chunk, false)?;
                 }
                 Ok(())
             }
@@ -2536,7 +2536,7 @@ fn run_server_wire(
                 false,
                 None,
                 !tcp,
-                false,
+                !tcp,
                 false,
                 None,
                 stack_turn_wake,
