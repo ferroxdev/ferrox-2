@@ -499,6 +499,23 @@ fn receive_crypto(recv: &mut CryptoRecv, offset: u64, data: Bytes) {
     }
 }
 
+fn remove_acked(
+    sent: &mut BTreeMap<u64, SentPacket>,
+    high: u64,
+    low: u64,
+    acked: &mut Vec<(u64, SentPacket)>,
+) {
+    loop {
+        let Some((&pn, _)) = sent.range(low..=high).next() else {
+            break;
+        };
+        let Some(packet) = sent.remove(&pn) else {
+            break;
+        };
+        acked.push((pn, packet));
+    }
+}
+
 impl Connection {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_client(
@@ -1393,9 +1410,14 @@ impl Connection {
         if first_range > largest {
             return;
         }
-        let mut blocks = Vec::with_capacity(ranges.len() + 1);
+        let mut acked: Vec<(u64, SentPacket)> = Vec::new();
         let first_low = largest - first_range;
-        blocks.push((largest, first_low));
+        remove_acked(
+            &mut self.spaces[space_index].sent,
+            largest,
+            first_low,
+            &mut acked,
+        );
         let mut prev_low = first_low;
         for &(gap, range) in ranges {
             let Some(high) = prev_low.checked_sub(gap + 2) else {
@@ -1405,21 +1427,8 @@ impl Connection {
                 break;
             }
             let low = high - range;
-            blocks.push((high, low));
+            remove_acked(&mut self.spaces[space_index].sent, high, low, &mut acked);
             prev_low = low;
-        }
-        let mut acked: Vec<(u64, SentPacket)> = Vec::new();
-        for (high, low) in blocks {
-            let pns: Vec<u64> = self.spaces[space_index]
-                .sent
-                .range(low..=high)
-                .map(|(&pn, _)| pn)
-                .collect();
-            for pn in pns {
-                if let Some(packet) = self.spaces[space_index].sent.remove(&pn) {
-                    acked.push((pn, packet));
-                }
-            }
         }
         if acked.is_empty() {
             return;
