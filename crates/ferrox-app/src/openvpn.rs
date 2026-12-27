@@ -44,6 +44,9 @@ const UDP_BUFFER: usize = 65_535;
 const UDP_CREDIT: usize = 344 * 1024;
 const UDP_CREDIT_REFERENCE_INITIAL: usize = 128 * 1024;
 const UDP_CREDIT_REFERENCE_MAX: usize = UDP_CREDIT;
+const UDP_CREDIT_DUPLEX_FAST: usize = 448 * 1024;
+const UDP_CREDIT_DUPLEX_SLOW: usize = 640 * 1024;
+const UDP_CREDIT_DUPLEX_THRESHOLD: u128 = 48 * 1024 * 1024;
 const UDP_CREDIT_REFERENCE_SAMPLE: usize = 512 * 1024;
 const UDP_CREDIT_MAX: usize = 1024 * 1024;
 const UDP_ACK_BATCH_RATE: u128 = 12_000;
@@ -821,6 +824,9 @@ struct ControlStream {
     udp_credit_cap: usize,
     reference_cap: usize,
     reference_acked: usize,
+    reference_rate_at: Instant,
+    reference_rate_bytes: usize,
+    reference_slow: bool,
     credit_hint: Arc<AtomicUsize>,
     control_idle: Option<Arc<AtomicBool>>,
 }
@@ -877,6 +883,9 @@ impl ControlStream {
             udp_credit_cap: UDP_CREDIT,
             reference_cap: UDP_CREDIT_REFERENCE_INITIAL,
             reference_acked: 0,
+            reference_rate_at: started,
+            reference_rate_bytes: 0,
+            reference_slow: false,
             credit_hint,
             control_idle: None,
         }
@@ -939,14 +948,32 @@ impl ControlStream {
             *seen = total;
             acknowledged = acknowledged.saturating_add(delta);
         }
-        if !ferrox && acknowledged > 0 {
+        if !ferrox {
             self.reference_acked = self.reference_acked.saturating_add(acknowledged);
+            self.reference_rate_bytes = self.reference_rate_bytes.saturating_add(acknowledged);
             if self.reference_acked >= UDP_CREDIT_REFERENCE_SAMPLE
                 && self.reference_cap < UDP_CREDIT_REFERENCE_MAX
             {
                 self.reference_cap = (self.reference_cap * 2).min(UDP_CREDIT_REFERENCE_MAX);
                 self.reference_acked = 0;
             }
+            let elapsed = self.reference_rate_at.elapsed();
+            if elapsed >= Duration::from_millis(100) {
+                let rate = u128::from(self.reference_rate_bytes as u64)
+                    .saturating_mul(1_000_000_000)
+                    / elapsed.as_nanos().max(1);
+                self.reference_slow = rate < UDP_CREDIT_DUPLEX_THRESHOLD;
+                self.reference_rate_bytes = 0;
+                self.reference_rate_at = Instant::now();
+            }
+            acked.duplex_credit.store(
+                if self.reference_slow {
+                    UDP_CREDIT_DUPLEX_SLOW
+                } else {
+                    UDP_CREDIT_DUPLEX_FAST
+                },
+                Ordering::Relaxed,
+            );
         }
         let cap = self.credit_cap();
         if matches!(&self.wire, Wire::Udp { .. } | Wire::UdpServer { .. }) {
@@ -1138,6 +1165,10 @@ impl ControlStream {
                     .is_none_or(|at| at.elapsed() >= UDP_ACK_BATCH_SAMPLE)
                 && acknowledge
                 && matches!(&self.wire, Wire::Udp { .. })
+                && !self
+                    .acked
+                    .as_ref()
+                    .is_some_and(|acked| acked.ferrox_credit.load(Ordering::Relaxed))
             {
                 if let Some(wake) = &self.wake {
                     wake.take();
@@ -1581,6 +1612,7 @@ fn run_client(
         ferrox_credit: AtomicBool::new(false),
         credit_wait: AtomicBool::new(false),
         credit_cap: AtomicUsize::new(0),
+        duplex_credit: AtomicUsize::new(UDP_CREDIT_DUPLEX_FAST),
     });
     let credit_hint = Arc::new(AtomicUsize::new(UDP_CREDIT));
     let mut stream = ControlStream::new(
@@ -1711,7 +1743,7 @@ fn run_client(
                 OPENVPN_RECV_BUFFER,
                 !tcp,
                 true,
-                None,
+                Some(Duration::from_micros(100)),
                 Some(acked),
             );
         })

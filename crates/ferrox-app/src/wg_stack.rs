@@ -278,6 +278,7 @@ pub(crate) struct FlowAckedCounters {
     pub ferrox_credit: AtomicBool,
     pub credit_wait: AtomicBool,
     pub credit_cap: AtomicUsize,
+    pub duplex_credit: AtomicUsize,
 }
 
 pub(crate) type FlowAcked = Arc<FlowAckedCounters>;
@@ -2462,8 +2463,8 @@ impl ClientStack {
         if let Some(counter) = &self.acked {
             let cap = counter.credit_cap.load(Ordering::Relaxed);
             if cap > 0 {
-                let total = if uploaders > 1 && !counter.ferrox_credit.load(Ordering::Relaxed) {
-                    cap.max(640 * 1024)
+                let total = if uploaders >= 4 && !counter.ferrox_credit.load(Ordering::Relaxed) {
+                    cap.max(counter.duplex_credit.load(Ordering::Relaxed))
                 } else {
                     cap
                 };
