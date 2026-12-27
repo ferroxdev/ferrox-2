@@ -1521,7 +1521,6 @@ impl Connection {
         }
         let mut total_lost_bytes = 0u64;
         let mut latest_sent = now;
-        let mut frames_to_requeue: Vec<SentFrame> = Vec::new();
         for pn in lost_pns {
             let Some(packet) = self.spaces[space_index].sent.remove(&pn) else {
                 continue;
@@ -1534,7 +1533,7 @@ impl Connection {
             }
             for frame in packet.frames {
                 if !matches!(frame, SentFrame::Control(Frame::Ping)) {
-                    frames_to_requeue.push(frame);
+                    let _ = self.requeue(space_index, frame);
                 }
             }
         }
@@ -1542,9 +1541,6 @@ impl Connection {
             self.stats_congestion_events += 1;
             self.congestion
                 .on_congestion_event(now, latest_sent, false, false, total_lost_bytes);
-        }
-        for frame in frames_to_requeue {
-            let _ = self.requeue(space_index, frame);
         }
     }
 
