@@ -39,7 +39,6 @@ const CLIENT_WINDOWS: wg_stack::ClientWindows = wg_stack::ClientWindows {
 };
 const SMALL_PACKET_MAX: usize = 128;
 const SMALL_BATCH: usize = 32;
-const CLIENT_DATA_BATCH: usize = 16;
 const SERVER_DATA_BATCH: usize = 256;
 const READ_PREFETCH: usize = 64 * 1024;
 const DEFAULT_ALPN: &[u8] = b"http/1.1";
@@ -337,39 +336,6 @@ fn tunnel_wait_ms(full_batch: bool) -> u64 {
     }
 }
 
-const PACE_BYTES_PER_SEC: u64 = 256 * 1024 * 1024;
-const PACE_BURST: usize = 24 * 1024;
-
-struct Pacer {
-    at: Instant,
-    credit: usize,
-}
-
-impl Pacer {
-    fn new() -> Self {
-        Self {
-            at: Instant::now(),
-            credit: PACE_BURST,
-        }
-    }
-
-    fn pace(&mut self, bytes: usize) {
-        let bytes = bytes.min(PACE_BURST);
-        loop {
-            let now = Instant::now();
-            let elapsed = now.duration_since(self.at).as_nanos();
-            self.at = now;
-            let added = (elapsed * u128::from(PACE_BYTES_PER_SEC) / 1_000_000_000) as usize;
-            self.credit = self.credit.saturating_add(added).min(PACE_BURST);
-            if self.credit >= bytes {
-                self.credit -= bytes;
-                return;
-            }
-            std::hint::spin_loop();
-        }
-    }
-}
-
 struct WokenIo {
     io: Connection,
     wake: Option<Arc<Wake>>,
@@ -521,8 +487,6 @@ fn run_client(
     let stack_wake = Wake::new();
     let mut read_wait = Some(IO_POLL);
     let mut active_until = Instant::now() + ACTIVE_HOLD;
-    let mut pacer = Pacer::new();
-    let mut last_inbound: Option<Instant> = None;
     let mut outbound = Vec::with_capacity(64);
     let mut packets_rx = Some(packets_rx);
     let mut flows = Some(flows);
@@ -539,7 +503,7 @@ fn run_client(
         let mut full_batch = false;
         let mut held = false;
         if tunnel.is_some() {
-            while outbound.len() < CLIENT_DATA_BATCH {
+            while outbound.len() < 64 {
                 match from_tunnel.try_recv() {
                     Ok(packet) => outbound.push(packet),
                     Err(TryRecvError::Empty) => break,
@@ -557,11 +521,7 @@ fn run_client(
                 .any(|packet| packet.len() > SMALL_PACKET_MAX);
             let flush = has_data || outbound.len() >= SMALL_BATCH || !has_wake;
             if !outbound.is_empty() && flush {
-                full_batch = outbound.len() == CLIENT_DATA_BATCH;
-                let bytes: usize = outbound.iter().map(|packet| packet.len() + 12).sum();
-                if last_inbound.is_some_and(|at| at.elapsed() < Duration::from_millis(2)) {
-                    pacer.pace(bytes);
-                }
+                full_batch = outbound.len() == 64;
                 if let Err(error) = call.send_ips(outbound.iter().map(Vec::as_slice)) {
                     return Err(format!("cannot send a tunnel packet: {error}"));
                 }
@@ -661,9 +621,6 @@ fn run_client(
                         if let Some((payload, at)) = inner
                             && let Some(tunnel) = &tunnel
                         {
-                            if payload.len() > SMALL_PACKET_MAX {
-                                last_inbound = Some(Instant::now());
-                            }
                             if tunnel
                                 .packets
                                 .send(Packet {
@@ -695,10 +652,6 @@ fn run_client(
             }
             Ok(None) => {
                 if !outbound.is_empty() {
-                    let bytes: usize = outbound.iter().map(|packet| packet.len() + 12).sum();
-                    if last_inbound.is_some_and(|at| at.elapsed() < Duration::from_millis(2)) {
-                        pacer.pace(bytes);
-                    }
                     if let Err(error) = call.send_ips(outbound.iter().map(Vec::as_slice)) {
                         return Err(format!("cannot send a tunnel packet: {error}"));
                     }
