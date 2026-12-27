@@ -68,7 +68,7 @@ const SERVER_CLIENT_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 8, 0, 2);
 const SERVER_NETMASK: Ipv4Addr = Ipv4Addr::new(255, 255, 255, 0);
 
 type UdpPeers = Arc<Mutex<HashMap<SocketAddr, (u64, Sender<Vec<u8>>, Option<Arc<Wake>>)>>>;
-type OutboundPacket = (Vec<u8>, usize, u16, u32);
+type OutboundPacket = (Vec<u8>, usize, u16, u32, bool);
 
 fn receive_server(
     inbound: &mpsc::Receiver<Vec<u8>>,
@@ -186,7 +186,7 @@ fn check_frame(packet: &[u8]) -> io::Result<()> {
         .map_err(|_| io::Error::other("openvpn TCP frame is longer than 65535 bytes"))
 }
 
-fn tcp_data(packet: &[u8]) -> Option<(u16, u32, usize)> {
+fn tcp_data(packet: &[u8]) -> Option<(u16, u32, usize, bool)> {
     let (header, protocol, total) = match packet.first().map(|first| first >> 4) {
         Some(4) if packet.len() >= 20 => {
             let header = usize::from(packet[0] & 0x0f) * 4;
@@ -210,18 +210,20 @@ fn tcp_data(packet: &[u8]) -> Option<(u16, u32, usize)> {
         .get(4..8)
         .map(|bytes| u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))?;
     let offset = segment.get(12).map(|byte| usize::from(byte >> 4) * 4)?;
-    Some((port, sequence, segment.len().saturating_sub(offset.max(20))))
+    let weight = segment.len().saturating_sub(offset.max(20));
+    let flags = segment.get(13).copied().unwrap_or(0);
+    Some((port, sequence, weight, weight == 0 && flags & 0x10 != 0 && flags & 0x07 == 0))
 }
 
-fn tunnel_flow(packet: &[u8], headroom: usize, identity: bool) -> (usize, u16, u32) {
+fn tunnel_flow(packet: &[u8], headroom: usize, identity: bool) -> (usize, u16, u32, bool) {
     if !identity {
-        return (0, 0, 0);
+        return (0, 0, 0, false);
     }
     packet
         .get(headroom..)
         .and_then(tcp_data)
-        .map_or((0, 0, 0), |(port, sequence, weight)| {
-            (weight, port, sequence)
+        .map_or((0, 0, 0, false), |(port, sequence, weight, pure_ack)| {
+            (weight, port, sequence, pure_ack)
         })
 }
 
@@ -416,15 +418,8 @@ impl Wire {
         }
         match self {
             Self::Udp { socket, ipv6, .. } => {
-                if packets.windows(2).all(|pair| pair[0].len() == pair[1].len()) {
-                    for chunk in packets.chunks(crate::wg::SEND_BATCH) {
-                        crate::wg::send_batch(socket, *ipv6, None, chunk, true)?;
-                    }
-                } else {
-                    for chunk in packets.chunks_mut(UDP_REORDER_WINDOW) {
-                        chunk.sort_unstable_by_key(Vec::len);
-                        crate::wg::send_batch(socket, *ipv6, None, chunk, true)?;
-                    }
+                for chunk in packets.chunks(crate::wg::SEND_BATCH) {
+                    crate::wg::send_batch(socket, *ipv6, None, chunk, true)?;
                 }
                 Ok(())
             }
@@ -819,6 +814,7 @@ struct ControlStream {
     handshaking: Arc<AtomicBool>,
     protection_overhead: usize,
     outbound_batch: Vec<Vec<u8>>,
+    outbound_entries: Vec<(Vec<u8>, bool)>,
     inbound_batch: Vec<Vec<u8>>,
     last_payload_out: Option<Instant>,
     last_large_inbound: Option<Instant>,
@@ -878,6 +874,7 @@ impl ControlStream {
             handshaking,
             protection_overhead,
             outbound_batch: Vec::new(),
+            outbound_entries: Vec::new(),
             inbound_batch: Vec::new(),
             last_payload_out: None,
             last_large_inbound: None,
@@ -1068,6 +1065,7 @@ impl ControlStream {
         let udp = matches!(&self.wire, Wire::Udp { .. } | Wire::UdpServer { .. });
         let limit = if udp { UDP_BATCH } else { usize::MAX };
         let mut payload = false;
+        self.outbound_entries.clear();
         {
             let mut shared = self
                 .shared
@@ -1075,10 +1073,10 @@ impl ControlStream {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut taken = 0usize;
             while taken < limit {
-                let Some((packet, weight, _, _)) = shared.outbound.pop_front() else {
+                let Some((packet, weight, _, _, pure_ack)) = shared.outbound.pop_front() else {
                     break;
                 };
-                self.outbound_batch.push(packet);
+                self.outbound_entries.push((packet, pure_ack));
                 if weight != 0 {
                     payload = true;
                 }
@@ -1088,9 +1086,21 @@ impl ControlStream {
         if payload {
             self.last_payload_out = Some(Instant::now());
         }
-        if self.outbound_batch.is_empty() {
+        if self.outbound_entries.is_empty() {
             return Ok(());
         }
+        if self.outbound_entries.iter().any(|entry| entry.1)
+            && self.outbound_entries.iter().any(|entry| !entry.1)
+        {
+            for chunk in self.outbound_entries.chunks_mut(UDP_REORDER_WINDOW) {
+                if chunk.iter().any(|entry| entry.1) && chunk.iter().any(|entry| !entry.1) {
+                    chunk.sort_by_key(|entry| !entry.1);
+                }
+            }
+        }
+        self.outbound_batch.clear();
+        self.outbound_batch
+            .extend(self.outbound_entries.drain(..).map(|entry| entry.0));
         let result = self.wire.send_batch(&mut self.outbound_batch);
         self.outbound_batch.clear();
         self.wire.flush_pending()?;
@@ -1825,7 +1835,7 @@ fn run_tunnel<S: Read + Write>(
             match from_tunnel.try_recv() {
                 Ok(packet) => {
                     received = true;
-                    let (weight, flow, sequence) =
+                    let (weight, flow, sequence, pure_ack) =
                         tunnel_flow(&packet, headroom, identity_compression);
                     let encoded = if identity_compression {
                         data.encode_owned(packet)
@@ -1834,7 +1844,7 @@ fn run_tunnel<S: Read + Write>(
                         data.encode(&framed)
                     };
                     if let Some(encoded) = encoded {
-                        outbound.push((encoded, weight, flow, sequence));
+                        outbound.push((encoded, weight, flow, sequence, pure_ack));
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
@@ -1846,7 +1856,7 @@ fn run_tunnel<S: Read + Write>(
         }
         if ping_interval.is_some_and(|interval| last_ping.elapsed() >= interval) {
             if let Some(encoded) = data.encode(&DATA_CHANNEL_PING) {
-                outbound.push((encoded, 0, 0, 0));
+                outbound.push((encoded, 0, 0, 0, false));
             }
             last_ping = Instant::now();
         }
@@ -1977,7 +1987,7 @@ fn finish_inbound(
                     let mut queues = shared
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    queues.outbound.push_back((encoded, 0, 0, 0));
+                    queues.outbound.push_back((encoded, 0, 0, 0, false));
                 }
             }
             OCC_EXIT => stop.store(true, Ordering::Relaxed),
