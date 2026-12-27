@@ -1444,7 +1444,7 @@ impl proxy::LaneWrite for AnyTlsStream {
         }
         if self.pending.is_empty() && self.pending_input == 0 {
             if self.session.shared.pending_len() > 0 {
-                let (push, _) = self.flush_pending();
+                let (push, _) = self.flush_pending(false);
                 if matches!(push, proxy::Push::Lost) {
                     return proxy::Push::Lost;
                 }
@@ -1460,14 +1460,17 @@ impl proxy::LaneWrite for AnyTlsStream {
             self.pending_input = data.len();
             self.pending_done.store(false, Ordering::SeqCst);
         }
-        self.flush_pending().0
+        self.flush_pending(false).0
     }
 
     fn settle(&mut self) -> proxy::Settle {
-        let (push, moved) = self.flush_pending();
+        if self.pending_input > 0 && self.pending_done.load(Ordering::SeqCst) {
+            return proxy::Settle::Clear;
+        }
+        let (push, moved) = self.flush_pending(true);
         match push {
             proxy::Push::Lost => return proxy::Settle::Lost,
-            proxy::Push::Took(_) => return proxy::Settle::Advanced,
+            proxy::Push::Took(_) => return proxy::Settle::Clear,
             proxy::Push::Parked => {}
         }
         if moved {
@@ -1608,7 +1611,7 @@ impl AnyTlsStream {
                     self.pending_input = data.len() - offset - consumed;
                     self.pending_done.store(false, Ordering::SeqCst);
                     drop(guard);
-                    return Some(self.flush_pending().0);
+                    return Some(self.flush_pending(false).0);
                 }
                 Some(Err(error)) if crate::proxy::is_timeout(&error) => {
                     if offset == 0 {
@@ -1618,7 +1621,7 @@ impl AnyTlsStream {
                     self.pending_input = data.len() - offset;
                     self.pending_done.store(false, Ordering::SeqCst);
                     drop(guard);
-                    return Some(self.flush_pending().0);
+                    return Some(self.flush_pending(false).0);
                 }
                 Some(Err(_)) => {
                     drop(guard);
@@ -1633,7 +1636,7 @@ impl AnyTlsStream {
                     self.pending_input = data.len() - offset;
                     self.pending_done.store(false, Ordering::SeqCst);
                     drop(guard);
-                    return Some(self.flush_pending().0);
+                    return Some(self.flush_pending(false).0);
                 }
             }
         }
@@ -1676,7 +1679,7 @@ impl AnyTlsStream {
         packet
     }
 
-    fn flush_pending(&mut self) -> (proxy::Push, bool) {
+    fn flush_pending(&mut self, keep_input: bool) -> (proxy::Push, bool) {
         let Ok(mut guard) = self.session.shared.writer.try_lock() else {
             return (proxy::Push::Parked, false);
         };
@@ -1684,7 +1687,11 @@ impl AnyTlsStream {
             return (proxy::Push::Lost, false);
         };
         let mut moved = false;
-        if self.pending_input > 0 && self.pending_done.swap(false, Ordering::SeqCst) {
+        if keep_input {
+            if self.pending_input > 0 && self.pending_done.load(Ordering::SeqCst) {
+                return (proxy::Push::Took(self.pending_input), false);
+            }
+        } else if self.pending_input > 0 && self.pending_done.swap(false, Ordering::SeqCst) {
             return (
                 proxy::Push::Took(std::mem::take(&mut self.pending_input)),
                 false,
@@ -1712,6 +1719,10 @@ impl AnyTlsStream {
             if self.pending_input == 0 {
                 return (proxy::Push::Parked, moved);
             }
+            if keep_input {
+                self.pending_done.store(true, Ordering::SeqCst);
+                return (proxy::Push::Took(self.pending_input), moved);
+            }
             self.pending_done.store(false, Ordering::SeqCst);
             return (
                 proxy::Push::Took(std::mem::take(&mut self.pending_input)),
@@ -1730,6 +1741,10 @@ impl AnyTlsStream {
         if complete {
             if self.pending_input == 0 {
                 return (proxy::Push::Parked, moved);
+            }
+            if keep_input {
+                self.pending_done.store(true, Ordering::SeqCst);
+                return (proxy::Push::Took(self.pending_input), moved);
             }
             self.pending_done.store(false, Ordering::SeqCst);
             return (
@@ -3673,6 +3688,39 @@ mod tests {
             crate::proxy::LaneWrite::settle(&mut stream),
             crate::proxy::Settle::Advanced
         ));
+    }
+
+    #[test]
+    fn a_settled_parked_push_is_sent_once() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let padding = Padding::new(b"stop=0\n").expect("parses");
+        let shared = Arc::new(Shared::new(
+            Box::new(Sink(Arc::clone(&written))),
+            padding,
+            false,
+        ));
+        let mut stream = test_stream(&shared, 1);
+        let held = shared.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        let payload = [0x5au8; 16_384];
+        assert!(matches!(
+            crate::proxy::LaneWrite::push(&mut stream, &payload),
+            crate::proxy::Push::Parked
+        ));
+        drop(held);
+        let _ = crate::proxy::LaneWrite::settle(&mut stream);
+        let _ = crate::proxy::LaneWrite::settle(&mut stream);
+        assert!(matches!(
+            crate::proxy::LaneWrite::push(&mut stream, &payload),
+            crate::proxy::Push::Took(n) if n == payload.len()
+        ));
+        let written = written.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(
+            written.len(),
+            HEADER + payload.len(),
+            "the parked window leaves once"
+        );
+        assert_eq!(written[0], PSH);
+        assert_eq!(&written[HEADER..], &payload[..]);
     }
 
     struct AllTaken {
@@ -5684,7 +5732,7 @@ mod math_order19_pending_cost {
         }
         if stream.pending.is_empty() && stream.pending_input == 0 {
             if old_pending_len(&stream.session.shared) > 0 {
-                let (push, _) = stream.flush_pending();
+                let (push, _) = stream.flush_pending(false);
                 if matches!(push, Push::Lost) {
                     return Push::Lost;
                 }
@@ -5697,7 +5745,7 @@ mod math_order19_pending_cost {
             }
             return Push::Lost;
         }
-        stream.flush_pending().0
+        stream.flush_pending(false).0
     }
 
     #[inline(never)]
