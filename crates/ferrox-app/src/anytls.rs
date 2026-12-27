@@ -3432,7 +3432,7 @@ mod tests {
         let two = Arc::new(shared.stream_state());
         shared.insert_stream(1, &one);
         shared.insert_stream(2, &two);
-        let (old_window, old_base, old_capacity) = {
+        let (old_base, old_capacity) = {
             let pull = shared
                 .pull
                 .as_ref()
@@ -3440,7 +3440,6 @@ mod tests {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             (
-                Arc::clone(&pull.window),
                 pull.window.data.as_ptr() as usize,
                 pull.window.data.capacity(),
             )
@@ -3451,6 +3450,16 @@ mod tests {
         };
         assert_eq!(held.bytes(), b"first-window");
         assert_eq!(held.bytes().as_ptr() as usize - old_base, HEADER);
+        let old_window = {
+            let pull = shared
+                .pull
+                .as_ref()
+                .expect("pull reader")
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(&pull.window)
+        };
+        assert_eq!(old_window.data.as_ptr() as usize, old_base);
         let proxy::FrameWait::Frame(moved) =
             two.wait_whole_pull(Duration::from_millis(50), &shared)
         else {
