@@ -337,6 +337,39 @@ fn tunnel_wait_ms(full_batch: bool) -> u64 {
     }
 }
 
+const PACE_BYTES_PER_SEC: u64 = 144 * 1024 * 1024;
+const PACE_BURST: usize = 24 * 1024;
+
+struct Pacer {
+    at: Instant,
+    credit: usize,
+}
+
+impl Pacer {
+    fn new() -> Self {
+        Self {
+            at: Instant::now(),
+            credit: PACE_BURST,
+        }
+    }
+
+    fn pace(&mut self, bytes: usize) {
+        let bytes = bytes.min(PACE_BURST);
+        loop {
+            let now = Instant::now();
+            let elapsed = now.duration_since(self.at).as_nanos();
+            self.at = now;
+            let added = (elapsed * u128::from(PACE_BYTES_PER_SEC) / 1_000_000_000) as usize;
+            self.credit = self.credit.saturating_add(added).min(PACE_BURST);
+            if self.credit >= bytes {
+                self.credit -= bytes;
+                return;
+            }
+            std::hint::spin_loop();
+        }
+    }
+}
+
 struct WokenIo {
     io: Connection,
     wake: Option<Arc<Wake>>,
@@ -488,6 +521,7 @@ fn run_client(
     let stack_wake = Wake::new();
     let mut read_wait = Some(IO_POLL);
     let mut active_until = Instant::now() + ACTIVE_HOLD;
+    let mut pacer = Pacer::new();
     let mut outbound = Vec::with_capacity(64);
     let mut packets_rx = Some(packets_rx);
     let mut flows = Some(flows);
@@ -523,6 +557,8 @@ fn run_client(
             let flush = has_data || outbound.len() >= SMALL_BATCH || !has_wake;
             if !outbound.is_empty() && flush {
                 full_batch = outbound.len() == CLIENT_DATA_BATCH;
+                let bytes: usize = outbound.iter().map(|packet| packet.len() + 12).sum();
+                pacer.pace(bytes);
                 if let Err(error) = call.send_ips(outbound.iter().map(Vec::as_slice)) {
                     return Err(format!("cannot send a tunnel packet: {error}"));
                 }
@@ -653,6 +689,8 @@ fn run_client(
             }
             Ok(None) => {
                 if !outbound.is_empty() {
+                    let bytes: usize = outbound.iter().map(|packet| packet.len() + 12).sum();
+                    pacer.pace(bytes);
                     if let Err(error) = call.send_ips(outbound.iter().map(Vec::as_slice)) {
                         return Err(format!("cannot send a tunnel packet: {error}"));
                     }
