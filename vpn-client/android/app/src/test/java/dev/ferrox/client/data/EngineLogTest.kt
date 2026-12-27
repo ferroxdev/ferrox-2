@@ -71,10 +71,10 @@ class EngineLogTest {
     }
 
     @Test
-    fun ephemeral_retry_regenerates_ports_once_and_fixed_ports_never_retry() {
+    fun ephemeral_retry_regenerates_ports_once_and_a_second_failure_propagates() {
         val picks = mutableListOf(1111 to 2222, 3333 to 4444)
         var attempts = 0
-        val result = retryEphemeralOnce(false, { picks.removeAt(0) }) { ports ->
+        val result = retryEphemeralOnce({ picks.removeAt(0) }) { ports ->
             attempts++
             if (attempts == 1) throw EngineException("bind raced", retryEphemeral = true)
             ports
@@ -84,7 +84,7 @@ class EngineLogTest {
 
         var nonRaceAttempts = 0
         val nonRace = runCatching {
-            retryEphemeralOnce(false, { 1111 to 2222 }) { _ ->
+            retryEphemeralOnce({ 1111 to 2222 }) { _ ->
                 nonRaceAttempts++
                 throw EngineException("config refused")
             }
@@ -92,15 +92,15 @@ class EngineLogTest {
         assertEquals(1, nonRaceAttempts)
         assertEquals("config refused", nonRace?.message)
 
-        var fixedAttempts = 0
-        val fixedError = runCatching {
-            retryEphemeralOnce(true, { 1111 to 2222 }) { _ ->
-                fixedAttempts++
-                throw IllegalStateException("nope")
+        var secondAttempts = 0
+        val second = runCatching {
+            retryEphemeralOnce({ 1111 to 2222 }) { _ ->
+                secondAttempts++
+                throw EngineException("bind raced again", retryEphemeral = true)
             }
         }.exceptionOrNull()
-        assertEquals(1, fixedAttempts)
-        assertEquals("nope", fixedError?.message)
+        assertEquals(2, secondAttempts)
+        assertEquals("bind raced again", second?.message)
         assertTrue(bindRaceLine("cannot listen on 127.0.0.1:1080: Address already in use (os error 98)"))
         assertTrue(bindRaceLine("bad config default: cannot listen for metrics on `127.0.0.1:9999`: Address already in use"))
         assertFalse(bindRaceLine("tun inbound: failed: address already in use in route"))
@@ -267,7 +267,7 @@ class EngineLogTest {
         val picks = mutableListOf<Pair<Int, Int>>()
         var attempts = 0
         val result = runCatching {
-            retryEphemeralOnce(true, {
+            retryEphemeralOnce({
                 val pick = 1080 to (41000 + picks.size)
                 picks += pick
                 pick

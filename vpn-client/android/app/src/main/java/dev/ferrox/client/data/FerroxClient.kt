@@ -2578,7 +2578,6 @@ internal fun laneConnectSteps(
     tun: Boolean,
     fetchRegions: (LaneKind) -> Unit,
 ): LaneConnectTarget {
-    if (tun) return LaneConnectTarget.TUN
     if (lane.kind.needsRegion) fetchRegions(lane.kind)
-    return LaneConnectTarget.PROXY
+    return if (tun) LaneConnectTarget.TUN else LaneConnectTarget.PROXY
 }

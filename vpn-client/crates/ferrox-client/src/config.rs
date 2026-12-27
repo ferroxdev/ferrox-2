@@ -3483,7 +3483,7 @@ fn wireguard_outbound(share: &Share) -> Result<Value, String> {
             }
             bytes.push(byte);
         }
-        settings["peers"][0]["reserved"] = json!(bytes);
+        settings["reserved"] = json!(bytes);
     }
     if let Some(allowed) = get(share, "allowedIPs") {
         settings["peers"][0]["allowedIPs"] =

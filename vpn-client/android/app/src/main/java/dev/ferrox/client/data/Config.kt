@@ -183,7 +183,7 @@ fun psiphonRegionConfig(laneDir: File): String {
     return prettyJson.encodeToString(JsonElement.serializer(), document)
 }
 
-private const val WARP_HOP_TAG = "ferrox-warp-hop"
+internal const val WARP_HOP_TAG = "ferrox-warp-hop"
 
 private fun laneOutbound(
     lane: LaneSettings,
@@ -603,6 +603,13 @@ private fun shareFromSingBox(value: JsonObject): Pair<Protocol, Share>? {
             value.str("pre_shared_key")?.let { params["presharedkey"] = it }
             val reserved = value.strings("reserved")
             if (reserved.isNotEmpty()) params["reserved"] = reserved.joinToString(",")
+            val allowed = (
+                peer?.strings("allowedIPs").orEmpty() +
+                    peer?.strings("allowed_ips").orEmpty() +
+                    value.strings("allowedIPs") +
+                    value.strings("allowed_ips")
+                ).map { it.trim() }.filter { it.isNotEmpty() }
+            if (allowed.isNotEmpty()) params["allowedIPs"] = allowed.joinToString(",")
         }
         else -> Unit
     }
@@ -778,6 +785,12 @@ private fun shareFromClash(value: JsonObject): Pair<Protocol, Share>? {
             }
             val reserved = value.strings("reserved")
             if (reserved.isNotEmpty()) params["reserved"] = reserved.joinToString(",")
+            val allowed = (
+                value.strings("allowed-ips") +
+                    value.strings("allowed_ips") +
+                    value.strings("allowedIPs")
+                ).map { it.trim() }.filter { it.isNotEmpty() }
+            if (allowed.isNotEmpty()) params["allowedIPs"] = allowed.joinToString(",")
             params["endpoint"] = if (server.contains(':')) "[$server]:$port" else "$server:$port"
         }
         else -> Unit
@@ -1411,6 +1424,14 @@ private fun wireguardOutbound(share: Share): JsonObject {
         (get(share, "presharedkey") ?: get(share, "pre-shared-key"))?.let {
             put("preSharedKey", it)
         }
+        val allowed = (get(share, "allowedIPs") ?: get(share, "allowed_ips"))
+            ?.split(',')
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            .orEmpty()
+        if (allowed.isNotEmpty()) {
+            put("allowedIPs", buildJsonArray { allowed.forEach { add(it) } })
+        }
     }
     val settings = buildJsonObject {
         put("secretKey", secret)
@@ -1863,6 +1884,8 @@ private fun addMetrics(
     val system = (policy["system"] as? JsonObject)?.toMutableMap() ?: mutableMapOf()
     system["statsInboundUplink"] = JsonPrimitive(true)
     system["statsInboundDownlink"] = JsonPrimitive(true)
+    system["statsOutboundUplink"] = JsonPrimitive(true)
+    system["statsOutboundDownlink"] = JsonPrimitive(true)
     policy["system"] = JsonObject(system)
     document["policy"] = JsonObject(policy)
 }

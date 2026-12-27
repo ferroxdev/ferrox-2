@@ -5,6 +5,7 @@ import android.os.ParcelFileDescriptor
 import android.system.Os
 import android.system.OsConstants
 import dev.ferrox.client.model.FoxyAccount
+import dev.ferrox.client.model.LaneKind
 import dev.ferrox.client.model.LaneSettings
 import dev.ferrox.client.model.Profile
 import dev.ferrox.client.model.Settings
@@ -76,14 +77,12 @@ internal fun tunLineTerminal(line: String): Boolean =
         line.contains("system tun stack is Linux-only") ||
         (line.startsWith("bad config") && line.contains("tun inbound"))
 
-/// One retry with regenerated ports when an ephemeral engine port loses the probe-then-bind race: a fixed operator port is never re-rolled (ensureFree already waited it out), and a second failure propagates.
+/// One retry with regenerated ephemeral ports when a bind loses the probe-then-bind race: a fixed operator port stays fixed because `ports()` returns it again while metrics and hidden-hop ports are redrawn, and a second failure propagates.
 internal fun <T> retryEphemeralOnce(
-    fixed: Boolean,
     ports: () -> Pair<Int, Int>,
     attempt: (Pair<Int, Int>) -> T,
 ): T {
     val first = ports()
-    if (fixed) return attempt(first)
     return try {
         attempt(first)
     } catch (error: EngineException) {
@@ -94,29 +93,40 @@ internal fun <T> retryEphemeralOnce(
 
 internal fun parseEngineTraffic(
     response: String,
-    @Suppress("UNUSED_PARAMETER") tun: Boolean = false,
-    @Suppress("UNUSED_PARAMETER") excludedOutbound: Set<String> = emptySet(),
+    tun: Boolean = false,
+    excludedOutbound: Set<String> = emptySet(),
 ): EngineTraffic? {
     val body = response.substringAfter("\r\n\r\n", response)
     val root = runCatching { Json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return null
     val stats = root["stats"] as? JsonObject ?: return null
+    if (tun) {
+        var up = 0L
+        var down = 0L
+        val outbound = stats["outbound"] as? JsonObject ?: return EngineTraffic(0, 0)
+        for ((tag, value) in outbound) {
+            if (tag in excludedOutbound) continue
+            val row = value as? JsonObject ?: continue
+            up += metricCounter(row["uplink"])
+            down += metricCounter(row["downlink"])
+        }
+        return EngineTraffic(up, down)
+    }
     var up = 0L
     var down = 0L
     val inbound = stats["inbound"] as? JsonObject
     if (inbound != null) {
         for ((tag, value) in inbound) {
-            if (tag != "ferrox-client-in" && tag != "tun-in") continue
+            if (tag == WARP_HOP_TAG) continue
             val row = value as? JsonObject ?: continue
             up += metricCounter(row["uplink"])
             down += metricCounter(row["downlink"])
         }
     }
-    // A TUN inbound registers no row of its own, so the lane's outbound counters are the tunnel's traffic.
     if (up == 0L && down == 0L) {
         val outbound = stats["outbound"] as? JsonObject
         if (outbound != null) {
             for ((tag, value) in outbound) {
-                if (tag != "proxy" && tag != "direct") continue
+                if (tag == WARP_HOP_TAG || tag in excludedOutbound) continue
                 val row = value as? JsonObject ?: continue
                 up += metricCounter(row["uplink"])
                 down += metricCounter(row["downlink"])
@@ -231,6 +241,12 @@ class Engine(
     @Volatile
     private var current: EngineLaunch? = null
 
+    @Volatile
+    private var tunMetered: Boolean = false
+
+    @Volatile
+    private var excludedOutbound: Set<String> = emptySet()
+
     // Keeps the native spawn parent alive: PDEATHSIG terminates the engine when its spawning thread exits.
     private val spawnThread = SpawnThread()
 
@@ -321,8 +337,9 @@ class Engine(
 
     fun start(profile: Profile, settings: Settings, tun: ParcelFileDescriptor?): EngineLaunch {
         stop()
+        tunMetered = tun != null
+        excludedOutbound = emptySet()
         return retryEphemeralOnce(
-            settings.engineSocksPort in 1..65535,
             {
                 val socksPort = enginePort(settings)
                 ensureFree(socksPort, settings)
@@ -346,8 +363,13 @@ class Engine(
         foxy: FoxyAccount?,
     ): EngineLaunch {
         stop()
+        tunMetered = tun != null
+        excludedOutbound = if (lane.chainWarp && lane.kind != LaneKind.WARP) {
+            setOf("warp")
+        } else {
+            emptySet()
+        }
         return retryEphemeralOnce(
-            settings.engineSocksPort in 1..65535,
             {
                 val socksPort = enginePort(settings)
                 ensureFree(socksPort, settings)
@@ -653,7 +675,7 @@ class Engine(
     fun traffic(): EngineTraffic? {
         val port = current?.metricsPort ?: return null
         val response = runCatching { readMetrics(port) }.getOrNull() ?: return null
-        return parseEngineTraffic(response)
+        return parseEngineTraffic(response, tunMetered, excludedOutbound)
     }
 
     private fun readMetrics(port: Int): String {
