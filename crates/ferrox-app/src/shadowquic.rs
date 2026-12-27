@@ -2483,16 +2483,13 @@ fn sunny_auth_hash(username: &str, password: &str) -> [u8; 64] {
 }
 
 fn handle_server_bidi(shared: &Arc<ConnShared>, id: StreamId, ctx: &Arc<ServerCtx>) {
-    eprintln!("[dbg] bidi enter id={id:?}");
     let stream = Arc::new(ShadowStream::new(Arc::clone(shared), id));
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut tag = [0u8; 1];
-    if let Err(error) = read_exact_shadow(&stream, &mut tag, deadline) {
-        eprintln!("[dbg] tag read failed: {error:?}");
+    if read_exact_shadow(&stream, &mut tag, deadline).is_err() {
         stream.reset(VarInt::from_u32(1));
         return;
     }
-    eprintln!("[dbg] tag={}", tag[0]);
     match tag[0] {
         wire::REQ_CONNECT => serve_connect(shared, stream, ctx),
         wire::REQ_BIND => {
@@ -2657,15 +2654,12 @@ fn serve_bind(stream: Arc<ShadowStream>, ctx: &ServerCtx, expected: &SocksAddr) 
 
 fn serve_connect(shared: &Arc<ConnShared>, stream: Arc<ShadowStream>, ctx: &ServerCtx) {
     let Some(addr) = read_socks_addr(&stream, Instant::now() + Duration::from_secs(10)) else {
-        eprintln!("[dbg] addr read failed");
         stream.reset(VarInt::from_u32(1));
         return;
     };
-    eprintln!("[dbg] addr={addr:?}");
     shared.has_request.store(true, Ordering::Release);
     stream.mark_tcp();
     if !ctx.direct_live() {
-        eprintln!("[dbg] not direct live");
         stream.reset(VarInt::from_u32(1));
         return;
     }
@@ -2675,25 +2669,20 @@ fn serve_connect(shared: &Arc<ConnShared>, stream: Arc<ShadowStream>, ctx: &Serv
         .as_ref()
         .is_some_and(|plan| plan.tier2_blocked(&asked, crate::router::Network::Tcp))
     {
-        eprintln!("[dbg] tier2 blocked");
         stream.reset(VarInt::from_u32(1));
         return;
     }
     let Some(target) = proxy::direct_destination(&asked)
         .filter(|address| !proxy::direct_blocked(crate::router::Network::Tcp, *address))
     else {
-        eprintln!("[dbg] destination failed {asked:?}");
         stream.reset(VarInt::from_u32(1));
         return;
     };
-    eprintln!("[dbg] dialing {target:?}");
     crate::tun_route::bind_dial(target.ip());
     let Some(upstream) = proxy::dial_or_report(&target) else {
-        eprintln!("[dbg] dial failed {target:?}");
         stream.reset(VarInt::from_u32(1));
         return;
     };
-    eprintln!("[dbg] dialed {target:?}");
     let slot = stream.conn.stat_slot().cloned();
     if let Some(slot) = &slot {
         slot.tcp_conns.fetch_add(1, Ordering::Relaxed);
@@ -3040,56 +3029,29 @@ fn socks_addr_of(addr: &Destination) -> SocksAddr {
 
 fn read_socks_addr(stream: &Arc<ShadowStream>, deadline: Instant) -> Option<SocksAddr> {
     let mut kind = [0u8; 1];
-    if let Err(error) = read_exact_shadow(stream, &mut kind, deadline) {
-        eprintln!("[dbg] kind read failed: {error:?}");
-        return None;
-    }
-    eprintln!("[dbg] kind={}", kind[0]);
+    read_exact_shadow(stream, &mut kind, deadline).ok()?;
     let addr = match kind[0] {
         1 => {
             let mut ip = [0u8; 4];
-            if let Err(error) = read_exact_shadow(stream, &mut ip, deadline) {
-                eprintln!("[dbg] v4 read failed: {error:?}");
-                return None;
-            }
-            eprintln!("[dbg] v4={ip:?}");
+            read_exact_shadow(stream, &mut ip, deadline).ok()?;
             Address::V4(ip)
         }
         4 => {
             let mut ip = [0u8; 16];
-            if let Err(error) = read_exact_shadow(stream, &mut ip, deadline) {
-                eprintln!("[dbg] v6 read failed: {error:?}");
-                return None;
-            }
-            eprintln!("[dbg] v6={ip:?}");
+            read_exact_shadow(stream, &mut ip, deadline).ok()?;
             Address::V6(ip)
         }
         3 => {
             let mut len = [0u8; 1];
-            if let Err(error) = read_exact_shadow(stream, &mut len, deadline) {
-                eprintln!("[dbg] domain len read failed: {error:?}");
-                return None;
-            }
-            eprintln!("[dbg] domain len={}", len[0]);
+            read_exact_shadow(stream, &mut len, deadline).ok()?;
             let mut host = vec![0u8; usize::from(len[0])];
-            if let Err(error) = read_exact_shadow(stream, &mut host, deadline) {
-                eprintln!("[dbg] domain host read failed: {error:?}");
-                return None;
-            }
-            eprintln!("[dbg] domain={host:?}");
+            read_exact_shadow(stream, &mut host, deadline).ok()?;
             Address::Domain(host)
         }
-        _ => {
-            eprintln!("[dbg] bad kind");
-            return None;
-        }
+        _ => return None,
     };
     let mut port = [0u8; 2];
-    if let Err(error) = read_exact_shadow(stream, &mut port, deadline) {
-        eprintln!("[dbg] port read failed: {error:?}");
-        return None;
-    }
-    eprintln!("[dbg] port={}", u16::from_be_bytes(port));
+    read_exact_shadow(stream, &mut port, deadline).ok()?;
     Some(SocksAddr {
         address: addr,
         port: u16::from_be_bytes(port),
