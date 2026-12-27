@@ -42,15 +42,16 @@ const OPENVPN_SEND_BUFFER: usize = 1536 * 1024;
 const OPENVPN_RECV_BUFFER: usize = 2048 * 1024;
 const UDP_BUFFER: usize = 65_535;
 const UDP_CREDIT: usize = 344 * 1024;
-const UDP_CREDIT_REFERENCE_INITIAL: usize = 64 * 1024;
+const UDP_CREDIT_REFERENCE_INITIAL: usize = 128 * 1024;
 const UDP_CREDIT_REFERENCE_MAX: usize = UDP_CREDIT;
-const UDP_CREDIT_REFERENCE_SAMPLE: usize = 2 * 1024 * 1024;
+const UDP_CREDIT_REFERENCE_SAMPLE: usize = 512 * 1024;
 const UDP_CREDIT_MAX: usize = 1024 * 1024;
 const UDP_ACK_BATCH_RATE: u128 = 12_000;
 const UDP_ACK_BATCH_SAMPLE: Duration = Duration::from_millis(50);
 const UDP_ACK_BATCH_WINDOW: Duration = Duration::from_micros(500);
 const UDP_ACK_BATCH_IDLE: Duration = Duration::from_micros(100);
 const UDP_ACK_BATCH_RAW_MAX: usize = 256;
+const UDP_DATA_BATCH_WINDOW: Duration = Duration::from_micros(500);
 const CONTROL_PAYLOAD: usize = 1024;
 const DEFAULT_PORT: u16 = 1194;
 const DEFAULT_DNS: [IpAddr; 2] = [
@@ -1156,6 +1157,32 @@ impl ControlStream {
                         break;
                     }
                 }
+            } else if self.inbound_batch.len() == 1
+                && (self.inbound_rapid || self.inbound_count > 1)
+                && self
+                    .last_large_inbound
+                    .is_some_and(|at| at.elapsed() < UDP_ACK_BATCH_SAMPLE)
+                && acknowledge
+                && matches!(&self.wire, Wire::Udp { .. })
+            {
+                if let Some(wake) = &self.wake {
+                    wake.take();
+                }
+                let deadline = Instant::now() + UDP_DATA_BATCH_WINDOW;
+                while self.inbound_batch.len() < TUNNEL_BATCH {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let wait = deadline - now;
+                    let Some(raw) = self.wire.receive(wait, self.wake.as_deref())? else {
+                        break;
+                    };
+                    self.process_packet_with(raw, acknowledge)?;
+                    while let Some(raw) = self.wire.try_receive() {
+                        self.process_packet_with(raw, acknowledge)?;
+                    }
+                }
             }
             for _ in 1..TUNNEL_BATCH {
                 let Some(raw) = self.wire.receive(Duration::ZERO, self.wake.as_deref())? else {
@@ -1658,11 +1685,7 @@ fn run_client(
                 OPENVPN_RECV_BUFFER,
                 !tcp,
                 true,
-                if acked.ferrox_credit.load(Ordering::Relaxed) {
-                    None
-                } else {
-                    Some(Duration::from_micros(100))
-                },
+                None,
                 Some(acked),
             );
         })
