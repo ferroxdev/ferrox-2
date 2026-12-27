@@ -337,7 +337,7 @@ fn tunnel_wait_ms(full_batch: bool) -> u64 {
     }
 }
 
-const PACE_BYTES_PER_SEC: u64 = 144 * 1024 * 1024;
+const PACE_BYTES_PER_SEC: u64 = 256 * 1024 * 1024;
 const PACE_BURST: usize = 24 * 1024;
 
 struct Pacer {
@@ -522,6 +522,7 @@ fn run_client(
     let mut read_wait = Some(IO_POLL);
     let mut active_until = Instant::now() + ACTIVE_HOLD;
     let mut pacer = Pacer::new();
+    let mut last_inbound: Option<Instant> = None;
     let mut outbound = Vec::with_capacity(64);
     let mut packets_rx = Some(packets_rx);
     let mut flows = Some(flows);
@@ -558,7 +559,9 @@ fn run_client(
             if !outbound.is_empty() && flush {
                 full_batch = outbound.len() == CLIENT_DATA_BATCH;
                 let bytes: usize = outbound.iter().map(|packet| packet.len() + 12).sum();
-                pacer.pace(bytes);
+                if last_inbound.is_some_and(|at| at.elapsed() < Duration::from_millis(2)) {
+                    pacer.pace(bytes);
+                }
                 if let Err(error) = call.send_ips(outbound.iter().map(Vec::as_slice)) {
                     return Err(format!("cannot send a tunnel packet: {error}"));
                 }
@@ -658,6 +661,9 @@ fn run_client(
                         if let Some((payload, at)) = inner
                             && let Some(tunnel) = &tunnel
                         {
+                            if payload.len() > SMALL_PACKET_MAX {
+                                last_inbound = Some(Instant::now());
+                            }
                             if tunnel
                                 .packets
                                 .send(Packet {
@@ -690,7 +696,9 @@ fn run_client(
             Ok(None) => {
                 if !outbound.is_empty() {
                     let bytes: usize = outbound.iter().map(|packet| packet.len() + 12).sum();
-                    pacer.pace(bytes);
+                    if last_inbound.is_some_and(|at| at.elapsed() < Duration::from_millis(2)) {
+                        pacer.pace(bytes);
+                    }
                     if let Err(error) = call.send_ips(outbound.iter().map(Vec::as_slice)) {
                         return Err(format!("cannot send a tunnel packet: {error}"));
                     }
