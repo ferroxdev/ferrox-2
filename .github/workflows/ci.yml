@@ -52,6 +52,7 @@ jobs:
       rust: ${{ steps.scope.outputs.rust }}
       links: ${{ steps.scope.outputs.links }}
       methods: ${{ steps.scope.outputs.methods }}
+      wide: ${{ steps.scope.outputs.wide }}
       reason: ${{ steps.scope.outputs.reason }}
       hosts: ${{ steps.hosts.outputs.matrix }}
     steps:
