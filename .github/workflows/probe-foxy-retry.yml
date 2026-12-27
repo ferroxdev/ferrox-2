@@ -1,0 +1,41 @@
+name: probe-foxy-retry
+
+on:
+  push:
+    branches: [probe-foxy-retry]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          prefix-key: v1-workspace
+          shared-key: ci
+          cache-on-failure: true
+          cache-workspace-crates: true
+      - name: red run
+        shell: bash
+        env:
+          FERROX_ECHO_TRACE: 1
+        run: |
+          status=0
+          for name in a_deferred_sign_in_retries_after_a_refusal a_failed_catalogue_fetch_is_retried_on_the_next_flow a_deferred_catalogue_lane_is_not_a_direct_dial; do
+            echo "::group::$name"
+            cargo test --locked -p ferrox-app --lib -- "$name" --nocapture
+            rc=$?
+            echo "result[$name]=$rc"
+            echo "::endgroup::"
+            if [ "$rc" -ne 0 ]; then status=1; fi
+          done
+          exit "$status"

@@ -3609,6 +3609,25 @@ pub(crate) mod loopback {
     /// Whether the origin the account tries first answers the login route as missing.
     pub(crate) static MISSING_LOGIN_ROUTE: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
+    /// Whether the next login request is refused once, so a test can fail one flow and retry the next.
+    pub(crate) static FAIL_NEXT_LOGIN: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    /// Arms a one-shot login refusal and clears it even when a test panics.
+    pub(crate) struct FailNextLogin;
+
+    impl FailNextLogin {
+        pub(crate) fn arm() -> Self {
+            FAIL_NEXT_LOGIN.store(true, std::sync::atomic::Ordering::Relaxed);
+            Self
+        }
+    }
+
+    impl Drop for FailNextLogin {
+        fn drop(&mut self) {
+            FAIL_NEXT_LOGIN.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 
     /// Arms the missing-login refusal and clears it even when a test panics.
     pub(crate) struct MissingLoginRoute;
@@ -3849,6 +3868,12 @@ pub(crate) mod loopback {
         let _ = tx.send(seen.clone());
         if missing_login_route(seen) {
             return reply(404, &[], "{}");
+        }
+        if seen.method == "POST"
+            && seen.path == "/v1/account/login"
+            && FAIL_NEXT_LOGIN.swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            return reply(401, &[], "{}");
         }
         let refused_agent = (REFUSE_FIREFOX_AGENT.load(std::sync::atomic::Ordering::Relaxed)
             && seen.agent == firefox_agent())
