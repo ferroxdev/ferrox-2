@@ -616,7 +616,7 @@ fn encode_target(target: &Target, out: &mut Vec<u8>) {
 }
 
 fn socks_connect(upstream_port: u16, target: &Target) -> io::Result<TcpStream> {
-    let mut stream = TcpStream::connect_timeout(
+    let mut stream = ferrox_core::tcp::connect_timeout(
         &SocketAddr::from((Ipv4Addr::LOCALHOST, upstream_port)),
         Duration::from_secs(4),
     )?;
@@ -674,7 +674,7 @@ enum Bound {
 }
 
 fn socks_udp_associate(upstream_port: u16) -> io::Result<(TcpStream, SocketAddr)> {
-    let mut stream = TcpStream::connect_timeout(
+    let mut stream = ferrox_core::tcp::connect_timeout(
         &SocketAddr::from((Ipv4Addr::LOCALHOST, upstream_port)),
         Duration::from_secs(4),
     )?;

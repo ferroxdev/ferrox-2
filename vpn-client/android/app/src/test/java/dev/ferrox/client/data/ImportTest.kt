@@ -346,6 +346,7 @@ class ImportTest {
             PresharedKey = shared-key
             Endpoint = [2001:db8::1]:51820
             PersistentKeepalive = 25
+            AllowedIPs = 10.0.0.0/24, 10.1.0.0/16
         """.trimIndent()
         val result = importText(body)
         assertTrue(result is ImportResult.Profiles)
@@ -360,6 +361,10 @@ class ImportTest {
         val peer = outbound["settings"]!!.jsonObject["peers"]!!.jsonArray[0].jsonObject
         assertEquals("[2001:db8::1]:51820", peer["endpoint"]!!.jsonPrimitive.content)
         assertEquals("shared-key", peer["preSharedKey"]!!.jsonPrimitive.content)
+        assertEquals(
+            listOf("10.0.0.0/24", "10.1.0.0/16"),
+            peer["allowedIPs"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
     }
 
     @Test

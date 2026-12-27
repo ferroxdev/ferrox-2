@@ -1014,7 +1014,7 @@ fn connect_edge(
                     "masque edge route pin refused",
                 ))
             } else {
-                TcpStream::connect_timeout(&edge, HANDSHAKE)
+                ferrox_core::tcp::connect_timeout(&edge, HANDSHAKE)
             }
         }
     })

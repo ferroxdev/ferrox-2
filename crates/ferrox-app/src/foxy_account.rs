@@ -1390,6 +1390,7 @@ impl H2Connection {
         path: &str,
         headers: &[(&str, &str)],
         body: &[u8],
+        max_body: usize,
     ) -> Result<Reply, String> {
         use crate::h2::{F_END, F_END_HEADERS, T_DATA, T_HEADERS, block_encode, frame_head};
         let authority = endpoint.host_header();
@@ -1446,6 +1447,7 @@ impl H2Connection {
             stream,
             &endpoint.host,
             path,
+            max_body,
         )
     }
 }
@@ -1458,6 +1460,7 @@ fn read_h2_reply<R: std::io::Read + std::io::Write>(
     stream: u32,
     host: &str,
     path: &str,
+    max_body: usize,
 ) -> Result<Reply, String> {
     use crate::h2::{
         F_ACK, F_END, F_END_HEADERS, F_PADDED, F_PRIORITY, T_CONT, T_DATA, T_GOAWAY, T_HEADERS,
@@ -1475,9 +1478,9 @@ fn read_h2_reply<R: std::io::Read + std::io::Write>(
     while !ended {
         let (len, kind, flags, id) = read_head_bounded(&mut *tls)
             .ok_or_else(|| format!("reading {host} {path}: frame head"))?;
-        if len > MAX_BODY {
+        if len > max_body {
             return Err(format!(
-                "reading {host} {path}: frame above {MAX_BODY} bytes"
+                "reading {host} {path}: frame above {max_body} bytes"
             ));
         }
         let mut frame = vec![0u8; len];
@@ -1572,9 +1575,9 @@ fn read_h2_reply<R: std::io::Read + std::io::Write>(
                     return Err(format!("reading {host} {path}: invalid frame padding"));
                 }
                 let add = end.saturating_sub(at);
-                if reply.body.len().saturating_add(add) > MAX_BODY {
+                if reply.body.len().saturating_add(add) > max_body {
                     return Err(format!(
-                        "reading {host} {path}: body above {MAX_BODY} bytes"
+                        "reading {host} {path}: body above {max_body} bytes"
                     ));
                 }
                 reply
@@ -1618,6 +1621,17 @@ pub(crate) fn h2_ask(
     h2_ask_started(endpoint, method, path, headers, body).map_err(|(why, _)| why)
 }
 
+fn h2_ask_limited(
+    endpoint: &Endpoint,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    max_body: usize,
+) -> Result<Reply, String> {
+    h2_ask_started_limited(endpoint, method, path, headers, body, max_body).map_err(|(why, _)| why)
+}
+
 /// The same exchange with whether the request reached the peer: a caller that must not replay a
 /// POST can tell a failed dial from a lost answer.
 pub(crate) fn h2_ask_started(
@@ -1627,9 +1641,20 @@ pub(crate) fn h2_ask_started(
     headers: &[(&str, &str)],
     body: &[u8],
 ) -> Result<Reply, (String, bool)> {
+    h2_ask_started_limited(endpoint, method, path, headers, body, MAX_BODY)
+}
+
+fn h2_ask_started_limited(
+    endpoint: &Endpoint,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    max_body: usize,
+) -> Result<Reply, (String, bool)> {
     // One call, one connection: the exchange the reference makes, and nothing kept for the next call to trust. A request that reached the peer is never replayed, because a POST cannot be sent twice safely.
     let mut conn = H2Connection::connect(endpoint).map_err(|why| (why, false))?;
-    conn.request(endpoint, method, path, headers, body)
+    conn.request(endpoint, method, path, headers, body, max_body)
         .map_err(|why| (why, conn.started))
 }
 
@@ -1833,6 +1858,21 @@ pub(crate) fn send(
     extra: &[(&str, &str)],
     body: &[u8],
 ) -> Result<Reply, Denied> {
+    send_limited(endpoint, jar, agent, method, path, extra, body, MAX_BODY)
+}
+
+/// The same exchange with an absolute body bound, so a caller fetching a document larger than a page sets its own cap.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn send_limited(
+    endpoint: &Endpoint,
+    jar: &Mutex<Jar>,
+    agent: crate::foxy_challenge::Agent,
+    method: &str,
+    path: &str,
+    extra: &[(&str, &str)],
+    body: &[u8],
+    max_body: usize,
+) -> Result<Reply, Denied> {
     // The API is served under the origin's prefix; the challenge at its root, so only the API takes it.
     let url = match agent {
         crate::foxy_challenge::Agent::Api | crate::foxy_challenge::Agent::Fxa => endpoint.url(path),
@@ -1852,12 +1892,14 @@ pub(crate) fn send(
         Some(relay) => {
             let host = endpoint.host_header();
             if relay.route_matches(&host, &url) {
-                relayed(endpoint, relay, agent, method, &url, &headers, body)
+                relayed(
+                    endpoint, relay, agent, method, &url, &headers, body, max_body,
+                )
             } else {
-                exchange(endpoint, agent, method, &url, &headers, body)
+                exchange(endpoint, agent, method, &url, &headers, body, max_body)
             }
         }
-        None => exchange(endpoint, agent, method, &url, &headers, body),
+        None => exchange(endpoint, agent, method, &url, &headers, body, max_body),
     }
     .map_err(Denied::Unreachable)?;
     if let Ok(mut jar) = jar.lock() {
@@ -1874,16 +1916,18 @@ fn exchange(
     url: &str,
     headers: &[(&str, &str)],
     body: &[u8],
+    max_body: usize,
 ) -> Result<Reply, String> {
     // The account API answers the same bytes over HTTP/1.1; only the browser challenge needs h2.
     if wants_h2(endpoint, agent) {
-        h2_ask(endpoint, method, url, headers, body)
+        h2_ask_limited(endpoint, method, url, headers, body, max_body)
     } else {
-        ask(endpoint, method, url, headers, body)
+        ask_limited(endpoint, method, url, headers, body, max_body, ASK_TIMEOUT)
     }
 }
 
 /// The plane first; a failover answer, a refused dial or a dead hop hands the call to the relays, and the direct answer is what remains when every route fails.
+#[allow(clippy::too_many_arguments)]
 fn relayed(
     endpoint: &Endpoint,
     relay: &crate::foxy_relay::Relay,
@@ -1892,9 +1936,10 @@ fn relayed(
     url: &str,
     headers: &[(&str, &str)],
     body: &[u8],
+    max_body: usize,
 ) -> Result<Reply, String> {
     let absolute = format!("https://{}{url}", endpoint.host_header());
-    let direct = exchange(endpoint, agent, method, url, headers, body);
+    let direct = exchange(endpoint, agent, method, url, headers, body, max_body);
     if let Ok(reply) = &direct
         && (reply.status / 100 == 2 || !relay.failover(reply.status))
     {
@@ -1903,7 +1948,15 @@ fn relayed(
     for candidate in &relay.candidates {
         let path = crate::foxy_relay::request_path(candidate, &absolute);
         // A relay is plain HTTP/1.1 even when the direct challenge would have ridden h2.
-        match ask(candidate, method, &path, headers, body) {
+        match ask_limited(
+            candidate,
+            method,
+            &path,
+            headers,
+            body,
+            max_body,
+            ASK_TIMEOUT,
+        ) {
             Ok(reply) => {
                 if let Some(error) = reply.header("X-Relay-Error") {
                     eprintln!("foxy: relay {} refused the call: {error}", candidate.host);
@@ -2294,8 +2347,15 @@ mod tests {
         wire.extend_from_slice(&frame_head(block.len(), T_CONT, F_END_HEADERS, 1));
         wire.extend_from_slice(&block);
         let mut frames = Frames::new(wire);
-        let reply = read_h2_reply(&mut frames, &mut Decoder::default(), 1, "example.test", "/")
-            .expect("the continuation completes the head");
+        let reply = read_h2_reply(
+            &mut frames,
+            &mut Decoder::default(),
+            1,
+            "example.test",
+            "/",
+            MAX_BODY,
+        )
+        .expect("the continuation completes the head");
         assert_eq!(reply.status, 200);
     }
 
@@ -2310,8 +2370,15 @@ mod tests {
             wire.extend_from_slice(&chunk);
         }
         let mut frames = Frames::new(wire);
-        let error = read_h2_reply(&mut frames, &mut Decoder::default(), 1, "example.test", "/")
-            .expect_err("the cumulative block is too large");
+        let error = read_h2_reply(
+            &mut frames,
+            &mut Decoder::default(),
+            1,
+            "example.test",
+            "/",
+            MAX_BODY,
+        )
+        .expect_err("the cumulative block is too large");
         assert!(error.contains("header block above 262144"), "{error}");
     }
 
@@ -2319,8 +2386,15 @@ mod tests {
     fn a_frame_head_claiming_a_huge_body_is_refused_before_its_allocation() {
         use crate::h2::Decoder;
         let mut frames = std::io::Cursor::new(vec![0xff, 0xff, 0xff, 0x01, 0x00, 0, 0, 0, 1]);
-        let error = read_h2_reply(&mut frames, &mut Decoder::default(), 1, "example.test", "/")
-            .expect_err("a frame past the body cap is refused");
+        let error = read_h2_reply(
+            &mut frames,
+            &mut Decoder::default(),
+            1,
+            "example.test",
+            "/",
+            MAX_BODY,
+        )
+        .expect_err("a frame past the body cap is refused");
         assert!(error.contains("frame above"), "{error}");
         assert_eq!(
             frames.position(),
@@ -2336,8 +2410,15 @@ mod tests {
         wire.extend_from_slice(&frame_head(1, T_DATA, 0, 1));
         wire.push(b'x');
         let mut frames = Frames::new(wire);
-        let error = read_h2_reply(&mut frames, &mut Decoder::default(), 1, "example.test", "/")
-            .expect_err("data before headers has no status");
+        let error = read_h2_reply(
+            &mut frames,
+            &mut Decoder::default(),
+            1,
+            "example.test",
+            "/",
+            MAX_BODY,
+        )
+        .expect_err("data before headers has no status");
         assert!(error.contains("data before headers"), "{error}");
     }
 
@@ -3241,6 +3322,9 @@ impl Account {
             .ok_or(Denied::Token)?;
         // The code arrives from the same autofill that pads the identity; strip its padding, keep its case, before it is sent.
         let code = sanitize_code(code);
+        if code.is_empty() || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(Denied::Token);
+        }
         let body = account::code_body(&code);
         let method = self
             .pending_method
@@ -3497,7 +3581,7 @@ mod renewal {
 }
 
 #[cfg(test)]
-mod loopback {
+pub(crate) mod loopback {
     use super::*;
     use crate::conn::Listener;
     use std::sync::mpsc;
@@ -3528,6 +3612,44 @@ mod loopback {
     /// Whether the origin the account tries first answers the login route as missing.
     pub(crate) static MISSING_LOGIN_ROUTE: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
+    /// Whether the next login request is refused once, so a test can fail one flow and retry the next.
+    pub(crate) static FAIL_NEXT_LOGIN: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    /// Whether the two-factor verification routes answer 503, so a retryable refusal can be tested on loopback.
+    pub(crate) static FAIL_VERIFY: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    /// Arms a retryable verification refusal and clears it even when a test panics.
+    pub(crate) struct FailVerify;
+
+    impl FailVerify {
+        pub(crate) fn arm() -> Self {
+            FAIL_VERIFY.store(true, std::sync::atomic::Ordering::Relaxed);
+            Self
+        }
+    }
+
+    impl Drop for FailVerify {
+        fn drop(&mut self) {
+            FAIL_VERIFY.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Arms a one-shot login refusal and clears it even when a test panics.
+    pub(crate) struct FailNextLogin;
+
+    impl FailNextLogin {
+        pub(crate) fn arm() -> Self {
+            FAIL_NEXT_LOGIN.store(true, std::sync::atomic::Ordering::Relaxed);
+            Self
+        }
+    }
+
+    impl Drop for FailNextLogin {
+        fn drop(&mut self) {
+            FAIL_NEXT_LOGIN.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 
     /// Arms the missing-login refusal and clears it even when a test panics.
     pub(crate) struct MissingLoginRoute;
@@ -3764,10 +3886,35 @@ mod loopback {
             && seen.path == "/v1/account/login"
     }
 
+    fn next_login_refused(seen: &Seen) -> bool {
+        seen.method == "POST"
+            && seen.path == "/v1/account/login"
+            && FAIL_NEXT_LOGIN.swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn login_refusal(seen: &Seen) -> Option<u16> {
+        if FAIL_VERIFY.load(std::sync::atomic::Ordering::Relaxed)
+            && seen.method == "POST"
+            && matches!(
+                seen.path.as_str(),
+                "/v1/session/verify_code" | "/v1/session/verify/totp"
+            )
+        {
+            return Some(503);
+        }
+        if missing_login_route(seen) {
+            Some(404)
+        } else if next_login_refused(seen) {
+            Some(401)
+        } else {
+            None
+        }
+    }
+
     fn answer(seen: &Seen, tx: &mpsc::Sender<Seen>) -> Vec<u8> {
         let _ = tx.send(seen.clone());
-        if missing_login_route(seen) {
-            return reply(404, &[], "{}");
+        if let Some(status) = login_refusal(seen) {
+            return reply(status, &[], "{}");
         }
         let refused_agent = (REFUSE_FIREFOX_AGENT.load(std::sync::atomic::Ordering::Relaxed)
             && seen.agent == firefox_agent())
@@ -3907,7 +4054,7 @@ mod loopback {
     }
 
     /// The same edge with its request log, for the turns that prove what was not asked.
-    fn edge_with_log() -> (
+    pub(crate) fn edge_with_log() -> (
         std::net::SocketAddr,
         ferrox_core::tls::Anchors,
         mpsc::Receiver<Seen>,
@@ -4151,6 +4298,49 @@ mod loopback {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// An invalid two-factor code is refused before the plane: nothing is posted, the pending session stays, and a later valid code still verifies.
+    #[test]
+    fn an_invalid_two_factor_code_never_reaches_the_plane() {
+        let _turn = EDGE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        TWO_FACTOR.store(false, std::sync::atomic::Ordering::Relaxed);
+        ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (address, roots, rx) = edge_with_log();
+        let account = account(address, roots);
+        account
+            .sign_in("totp@example.com", "hunter2")
+            .expect("a TOTP session signs in");
+        assert!(account.needs_code(), "the authenticator code is required");
+        let before = seen(&rx);
+        assert_eq!(before.len(), 1, "the login reached the plane: {before:?}");
+        for code in ["", "   ", "12 34a6", "\u{200B}\u{FEFF}", "１２３４５６"] {
+            assert_eq!(account.verify_code(code), Err(Denied::Token), "{code:?}");
+            assert!(account.needs_code(), "an invalid code keeps the wait");
+        }
+        assert!(
+            seen(&rx).is_empty(),
+            "no invalid code is sent after {before:?}"
+        );
+        assert_eq!(
+            account.verify_code("000000"),
+            Err(Denied::Token),
+            "the authenticator refuses zeroes"
+        );
+        assert!(account.needs_code(), "the refused code keeps the wait");
+        account.verify_code("424242").expect("verifies");
+        assert!(!account.needs_code(), "the code clears the wait");
+        assert!(account.current().token.starts_with("eyJ"), "and mints");
+        let log = seen(&rx);
+        assert_eq!(
+            log.iter()
+                .filter(|line| line.as_str() == "POST /v1/session/verify/totp")
+                .count(),
+            2,
+            "only the two real attempts reached the authenticator route: {log:?}"
+        );
+    }
+
     /// A browser's session token is already a credential: exchange it without asking `FxA` for a password.
     #[test]
     fn a_session_token_mints_a_pass_without_a_sign_in() {
@@ -4193,7 +4383,7 @@ mod loopback {
         ))
     }
 
-    fn seen(rx: &mpsc::Receiver<Seen>) -> Vec<String> {
+    pub(crate) fn seen(rx: &mpsc::Receiver<Seen>) -> Vec<String> {
         rx.try_iter()
             .map(|s| format!("{} {}", s.method, s.path))
             .collect()

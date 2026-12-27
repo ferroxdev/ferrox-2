@@ -9,7 +9,7 @@ use crate::cli_util::fail;
 use base64::Engine as _;
 use sha2::{Digest as _, Sha256};
 use std::io::Write as _;
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 
 const ECH_VERSION: u16 = 0xfe0d;
@@ -720,7 +720,7 @@ fn handshake_bounded(
     };
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let deadline = std::time::Instant::now() + timeout;
-    let mut stream = TcpStream::connect_timeout(&SocketAddr::new(ip, port), timeout)
+    let mut stream = ferrox_core::tcp::connect_timeout(&SocketAddr::new(ip, port), timeout)
         .map_err(|error| HandshakeError::Dial(error.to_string()))?;
     let mut connection = rustls::ClientConnection::new(Arc::new(config), server_name)
         .map_err(|error| HandshakeError::Handshake(error.to_string()))?;

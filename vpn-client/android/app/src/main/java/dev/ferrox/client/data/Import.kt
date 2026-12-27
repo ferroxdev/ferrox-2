@@ -256,6 +256,10 @@ private fun parseWireGuard(text: String): ImportResult {
         .split(',', ' ')
         .map { it.trim() }
         .filter { it.isNotEmpty() }
+    val allowedIps = (peer["allowedips"] ?: "")
+        .split(',', ' ')
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
     val name = "WireGuard ${parsed.first}"
     val raw = buildJsonObject {
         put("type", "wireguard")
@@ -266,6 +270,9 @@ private fun parseWireGuard(text: String): ImportResult {
         put("peer_public_key", publicKey)
         if (addresses.isNotEmpty()) {
             put("local_address", buildJsonArray { addresses.forEach { add(it) } })
+        }
+        if (allowedIps.isNotEmpty()) {
+            put("allowed_ips", buildJsonArray { allowedIps.forEach { add(it) } })
         }
         iface["mtu"]?.toIntOrNull()?.let { put("mtu", it) }
         peer["presharedkey"]?.let { put("pre_shared_key", it) }

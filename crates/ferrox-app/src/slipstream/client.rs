@@ -1,7 +1,7 @@
 //! The DNS side of the client: the QUIC engine rides queries to a resolver and answers in TXT.
 
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -718,7 +718,7 @@ fn io_string(error: std::io::Error) -> String {
 
 fn tcp_exchange(address: SocketAddr, wire: &[u8]) -> Res<Vec<u8>> {
     let timeout = Duration::from_secs(5);
-    let mut stream = TcpStream::connect_timeout(&address, timeout).map_err(io_string)?;
+    let mut stream = ferrox_core::tcp::connect_timeout(&address, timeout).map_err(io_string)?;
     let _ = stream.set_nodelay(true);
     stream.set_read_timeout(Some(timeout)).map_err(io_string)?;
     stream.set_write_timeout(Some(timeout)).map_err(io_string)?;
@@ -741,7 +741,8 @@ fn tls_exchange(
     dot: bool,
 ) -> Res<Vec<u8>> {
     let timeout = Duration::from_secs(5);
-    let stream = TcpStream::connect_timeout(&endpoint.address, timeout).map_err(io_string)?;
+    let stream =
+        ferrox_core::tcp::connect_timeout(&endpoint.address, timeout).map_err(io_string)?;
     let _ = stream.set_nodelay(true);
     stream.set_read_timeout(Some(timeout)).map_err(io_string)?;
     stream.set_write_timeout(Some(timeout)).map_err(io_string)?;

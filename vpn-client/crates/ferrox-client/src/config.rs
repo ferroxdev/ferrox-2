@@ -294,28 +294,19 @@ fn apply_udp_via(
         "" | "foxy" => Ok(()),
         "direct" => {
             outbounds.push(json!({"tag": "udp-direct", "protocol": "freedom"}));
-            rules.insert(
-                0,
-                json!({"type": "field", "network": "udp", "outboundTag": "udp-direct"}),
-            );
+            rules.push(json!({"type": "field", "network": "udp", "outboundTag": "udp-direct"}));
             Ok(())
         }
         "block" => {
             outbounds.push(json!({"tag": "udp-block", "protocol": "blackhole"}));
-            rules.insert(
-                0,
-                json!({"type": "field", "network": "udp", "outboundTag": "udp-block"}),
-            );
+            rules.push(json!({"type": "field", "network": "udp", "outboundTag": "udp-block"}));
             Ok(())
         }
         "warp" => {
             if !outbounds.iter().any(|outbound| outbound["tag"] == "warp") {
                 outbounds.push(tagged(warp_outbound(lane)?, "warp"));
             }
-            rules.insert(
-                0,
-                json!({"type": "field", "network": "udp", "outboundTag": "warp"}),
-            );
+            rules.push(json!({"type": "field", "network": "udp", "outboundTag": "warp"}));
             Ok(())
         }
         "psiphon" | "psiphon-cdn" => {
@@ -327,10 +318,7 @@ fn apply_udp_via(
             };
             let tag = format!("udp-{}", lane.udp_via);
             outbounds.push(tagged(psiphon_lane(&udp_lane, None, true)?, &tag));
-            rules.insert(
-                0,
-                json!({"type": "field", "network": "udp", "outboundTag": tag}),
-            );
+            rules.push(json!({"type": "field", "network": "udp", "outboundTag": tag}));
             Ok(())
         }
         other => Err(format!("unknown UDP lane `{other}`")),
@@ -1335,33 +1323,127 @@ fn prepare_document(
             }
         }
     }
-    if settings.tun && matches!(object.get("dns"), Some(dns) if !dns.is_null()) {
-        let has_dns_out = object
-            .get("outbounds")
+    if settings.tun && !tun_tags.is_empty() {
+        ensure_tun_dns(object);
+        let tun_tags: Vec<&str> = tun_tags.iter().map(String::as_str).collect();
+        let needs_route = object
+            .get("routing")
+            .and_then(|routing| routing.get("rules"))
             .and_then(Value::as_array)
-            .is_some_and(|outbounds| {
-                outbounds
-                    .iter()
-                    .any(|outbound| outbound["protocol"] == "dns")
+            .is_none_or(|rules| {
+                !rules.iter().any(|rule| {
+                    rule_covers_tun(rule, &tun_tags)
+                        && (rule["outboundTag"] == DNS_OUT_TAG
+                            || port_matches(rule.get("port"), 53))
+                })
             });
-        if !has_dns_out {
-            if let Some(outbounds) = object.get_mut("outbounds").and_then(Value::as_array_mut) {
+        if needs_route {
+            let has_dns_out = object
+                .get("outbounds")
+                .and_then(Value::as_array)
+                .is_some_and(|outbounds| {
+                    outbounds
+                        .iter()
+                        .any(|outbound| outbound["tag"] == DNS_OUT_TAG)
+                });
+            if !has_dns_out
+                && let Some(outbounds) = object.get_mut("outbounds").and_then(Value::as_array_mut)
+            {
                 outbounds.push(json!({"tag": DNS_OUT_TAG, "protocol": "dns", "settings": {}}));
             }
             let routing = object
                 .entry("routing".to_owned())
                 .or_insert_with(|| json!({"rules": []}));
-            if let Some(rules) = routing
-                .as_object_mut()
-                .and_then(|fields| fields.get_mut("rules"))
-                .and_then(Value::as_array_mut)
-            {
-                let tun_tags: Vec<&str> = tun_tags.iter().map(String::as_str).collect();
-                rules.insert(0, dns_rule(&tun_tags));
+            if !routing.is_object() {
+                *routing = json!({"rules": []});
+            }
+            if let Some(fields) = routing.as_object_mut() {
+                let rules = fields
+                    .entry("rules".to_owned())
+                    .or_insert_with(|| json!([]));
+                if !rules.is_array() {
+                    *rules = json!([]);
+                }
+                if let Some(rules) = rules.as_array_mut() {
+                    rules.insert(0, dns_rule(&tun_tags));
+                }
             }
         }
     }
     Ok(())
+}
+
+/// An imported TUN keeps its own DNS block only when it has a resolver; missing, null, empty or split-localhost-only blocks get the encrypted default so port 53 never falls back to the LAN stub.
+fn ensure_tun_dns(object: &mut Map<String, Value>) {
+    let default = json!({
+        "servers": [{"address": "https://cloudflare-dns.com/dns-query"}],
+        "queryStrategy": "UseIP",
+        "disableCache": true
+    });
+    if !object.get("dns").is_some_and(Value::is_object) {
+        object.insert("dns".to_owned(), default);
+        return;
+    }
+    let Some(block) = object.get_mut("dns").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let servers = block
+        .entry("servers".to_owned())
+        .or_insert_with(|| json!([]));
+    if !servers.is_array() {
+        *servers = json!([]);
+    }
+    let usable = servers
+        .as_array()
+        .is_some_and(|list| list.iter().any(server_usable));
+    if !usable {
+        if let Some(list) = servers.as_array_mut()
+            && let Some(defaults) = default["servers"].as_array()
+        {
+            list.extend(defaults.iter().cloned());
+        }
+        if block.get("queryStrategy").is_none_or(Value::is_null) {
+            block.insert("queryStrategy".to_owned(), default["queryStrategy"].clone());
+        }
+        if block.get("disableCache").is_none_or(Value::is_null) {
+            block.insert("disableCache".to_owned(), default["disableCache"].clone());
+        }
+    }
+}
+
+fn server_usable(server: &Value) -> bool {
+    let address = match server {
+        Value::String(address) => Some(address.as_str()),
+        Value::Object(fields) => fields.get("address").and_then(Value::as_str),
+        _ => None,
+    };
+    address.is_some_and(|address| !address.trim().is_empty() && address != "localhost")
+}
+
+fn rule_covers_tun(rule: &Value, tun_tags: &[&str]) -> bool {
+    let mut scope: Vec<&str> = Vec::new();
+    if let Some(items) = rule.get("inboundTag").and_then(Value::as_array) {
+        scope.extend(items.iter().filter_map(Value::as_str));
+    }
+    scope.is_empty() || scope.iter().any(|tag| tun_tags.contains(tag))
+}
+
+fn port_matches(value: Option<&Value>, target: u64) -> bool {
+    match value {
+        Some(Value::Number(number)) => number.as_u64() == Some(target),
+        Some(Value::String(text)) => text.split(',').any(|part| {
+            let part = part.trim();
+            if let Some((lo, hi)) = part.split_once('-') {
+                match (lo.trim().parse::<u64>(), hi.trim().parse::<u64>()) {
+                    (Ok(lo), Ok(hi)) => lo <= target && target <= hi,
+                    _ => false,
+                }
+            } else {
+                part.parse::<u64>() == Ok(target)
+            }
+        }),
+        _ => false,
+    }
 }
 
 fn is_tun_inbound(inbound: &Value) -> bool {
@@ -3405,7 +3487,7 @@ fn wireguard_outbound(share: &Share) -> Result<Value, String> {
             }
             bytes.push(byte);
         }
-        settings["peers"][0]["reserved"] = json!(bytes);
+        settings["reserved"] = json!(bytes);
     }
     if let Some(allowed) = get(share, "allowedIPs") {
         settings["peers"][0]["allowedIPs"] =
@@ -3967,6 +4049,201 @@ mod tests {
     }
 
     #[test]
+    fn a_chained_lane_keeps_the_hidden_hop_ahead_of_the_udp_rule() {
+        let lane = LaneSettings {
+            kind: LaneKind::Veepn,
+            chain_warp: true,
+            udp_via: "direct".to_owned(),
+            ..LaneSettings::default()
+        };
+        let config = build_lane(&lane, &settings(), 1000).expect("lane config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let rules = value["routing"]["rules"].as_array().expect("rules");
+        let hidden = rules
+            .iter()
+            .position(|rule| rule["inboundTag"] == json!([WARP_HOP_TAG]))
+            .expect("hidden hop rule");
+        let udp = rules
+            .iter()
+            .position(|rule| rule["network"] == "udp")
+            .expect("udp rule");
+        assert!(hidden < udp, "hidden hop must precede the udp rule");
+        assert_eq!(rules[hidden]["outboundTag"], "warp");
+        assert_eq!(rules[udp]["outboundTag"], "udp-direct");
+    }
+
+    #[test]
+    fn a_raw_tun_document_with_null_dns_gets_the_default_resolver_and_route() {
+        let mut settings = settings();
+        settings.tun = true;
+        let profile = Profile {
+            raw: Some(
+                r#"{"inbounds":[{"tag":"tun","protocol":"tun","settings":{}}],"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[]}}],"dns":null}"#
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings, 9999).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(
+            value["dns"]["servers"][0]["address"],
+            "https://cloudflare-dns.com/dns-query"
+        );
+        assert!(
+            value["outbounds"]
+                .as_array()
+                .expect("outbounds")
+                .iter()
+                .any(|outbound| outbound["tag"] == DNS_OUT_TAG)
+        );
+        let rule = &value["routing"]["rules"][0];
+        assert_eq!(rule["port"], 53);
+        assert_eq!(rule["outboundTag"], DNS_OUT_TAG);
+        assert_eq!(rule["inboundTag"], json!(["tun"]));
+    }
+
+    #[test]
+    fn a_raw_tun_document_with_non_object_routing_gets_the_tun_dns_route() {
+        for raw in [
+            r#"{"inbounds":[{"tag":"tun","protocol":"tun","settings":{}}],"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[]}}],"routing":null}"#,
+            r#"{"inbounds":[{"tag":"tun","protocol":"tun","settings":{}}],"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[]}}],"routing":[]}"#,
+        ] {
+            let mut settings = settings();
+            settings.tun = true;
+            let profile = Profile {
+                raw: Some(raw.to_owned()),
+                protocol: Protocol::Vless,
+                ..Profile::default()
+            };
+            let config = build(&profile, &settings, 9999).expect("config");
+            let value: Value = serde_json::from_str(&config.json).expect("json");
+            let rule = &value["routing"]["rules"][0];
+            assert_eq!(rule["port"], 53, "{raw}");
+            assert_eq!(rule["outboundTag"], DNS_OUT_TAG, "{raw}");
+            assert_eq!(rule["inboundTag"], json!(["tun"]), "{raw}");
+            assert!(
+                value["outbounds"]
+                    .as_array()
+                    .expect("outbounds")
+                    .iter()
+                    .any(|outbound| outbound["tag"] == DNS_OUT_TAG),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_raw_tun_document_with_empty_dns_gets_the_default_resolver() {
+        let mut settings = settings();
+        settings.tun = true;
+        let profile = Profile {
+            raw: Some(
+                r#"{"inbounds":[{"tag":"tun","protocol":"tun","settings":{}}],"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[]}}],"dns":{}}"#
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings, 9999).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(
+            value["dns"]["servers"][0]["address"],
+            "https://cloudflare-dns.com/dns-query"
+        );
+    }
+
+    #[test]
+    fn a_raw_tun_document_with_dns_out_rule_alone_still_gets_the_default_resolver() {
+        let mut settings = settings();
+        settings.tun = true;
+        let profile = Profile {
+            raw: Some(
+                r#"{"inbounds":[{"tag":"tun","protocol":"tun","settings":{}}],"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[]}},{"tag":"dns-out","protocol":"dns","settings":{}}],"routing":{"rules":[{"type":"field","inboundTag":["tun"],"port":53,"outboundTag":"dns-out"}]}}"#
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings, 9999).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(
+            value["dns"]["servers"][0]["address"],
+            "https://cloudflare-dns.com/dns-query"
+        );
+        assert_eq!(
+            value["outbounds"]
+                .as_array()
+                .expect("outbounds")
+                .iter()
+                .filter(|outbound| outbound["tag"] == DNS_OUT_TAG)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_raw_tun_document_with_dns_out_rule_for_another_inbound_gets_the_tun_route() {
+        let mut settings = settings();
+        settings.tun = true;
+        let profile = Profile {
+            raw: Some(
+                r#"{"inbounds":[{"tag":"tun","protocol":"tun","settings":{}}],"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[]}},{"tag":"dns-out","protocol":"dns","settings":{}}],"routing":{"rules":[{"type":"field","inboundTag":["other-in"],"port":53,"outboundTag":"dns-out"}]}}"#
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings, 9999).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(
+            value["dns"]["servers"][0]["address"],
+            "https://cloudflare-dns.com/dns-query"
+        );
+        let rules = value["routing"]["rules"].as_array().expect("rules");
+        assert!(rules.iter().any(|rule| {
+            rule["outboundTag"] == DNS_OUT_TAG && rule["inboundTag"] == json!(["tun"])
+        }));
+        assert_eq!(
+            value["outbounds"]
+                .as_array()
+                .expect("outbounds")
+                .iter()
+                .filter(|outbound| outbound["tag"] == DNS_OUT_TAG)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_raw_tun_document_with_a_port_53_rule_still_gets_the_default_resolver() {
+        let mut settings = settings();
+        settings.tun = true;
+        let profile = Profile {
+            raw: Some(
+                r#"{"inbounds":[{"tag":"tun","protocol":"tun","settings":{}}],"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[]}},{"tag":"block","protocol":"blackhole"}],"routing":{"rules":[{"type":"field","port":53,"outboundTag":"block"}]}}"#
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings, 9999).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(
+            value["dns"]["servers"][0]["address"],
+            "https://cloudflare-dns.com/dns-query"
+        );
+        assert!(
+            value["outbounds"]
+                .as_array()
+                .expect("outbounds")
+                .iter()
+                .all(|outbound| outbound["tag"] != DNS_OUT_TAG)
+        );
+        assert_eq!(value["routing"]["rules"][0]["outboundTag"], "block");
+    }
+
+    #[test]
     fn a_raw_document_drops_the_device_in_proxy_mode() {
         let profile = Profile {
             raw: Some(
@@ -4382,6 +4659,27 @@ mod tests {
             ..Profile::default()
         };
         assert!(build(&profile, &settings(), 1000).is_err());
+    }
+
+    #[test]
+    fn a_wireguard_link_keeps_reserved_above_peers_and_allowed_ips_on_the_peer() {
+        let profile = Profile {
+            link: Some(
+                "wg://priv@example.com:51820?publickey=PK&reserved=1,2,3&allowedIPs=10.0.0.0/24,10.1.0.0/16#W"
+                    .to_owned(),
+            ),
+            protocol: Protocol::Wireguard,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings(), 1000).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let settings = &value["outbounds"][0]["settings"];
+        assert_eq!(settings["reserved"], json!([1, 2, 3]));
+        assert!(settings["peers"][0].get("reserved").is_none());
+        assert_eq!(
+            settings["peers"][0]["allowedIPs"],
+            json!(["10.0.0.0/24", "10.1.0.0/16"])
+        );
     }
 
     #[test]

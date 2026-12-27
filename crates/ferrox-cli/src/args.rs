@@ -1403,8 +1403,8 @@ outbound (choose one)
   --password-file FILE   the password from FILE, or - for standard input
   --ss HOST:PORT --method METHOD --password PW
   --link URL             any share link: vless, vmess, trojan, ss/ss2022,
-                         hysteria/2, tuic, juicity, anytls, shadowtls, snell, naive,
-                         wireguard, socks or http
+                         hysteria/2, tuic, juicity, anytls, shadowtls, snell, ssh,
+                         naive, wireguard, socks or http
   --config FILE          any JSON config this binary serves, used verbatim
 
 foxy options

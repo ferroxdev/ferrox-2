@@ -49,6 +49,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      base: ${{ steps.base.outputs.sha }}
+      wide: ${{ steps.scope.outputs.wide }}
       rust: ${{ steps.scope.outputs.rust }}
       links: ${{ steps.scope.outputs.links }}
       methods: ${{ steps.scope.outputs.methods }}
@@ -60,11 +62,23 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: resolve the base commit
+        id: base
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [[ "$EVENT" == pull_request ]]; then
+            sha="$(git rev-parse HEAD^1)"
+          else
+            sha="$(git rev-parse HEAD)"
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - name: plan the scope
         id: scope
         shell: bash
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
+          BASE: ${{ steps.base.outputs.sha }}
           EVENT: ${{ github.event_name }}
         run: |
           if [[ "$EVENT" == pull_request ]]; then
@@ -128,6 +142,9 @@ jobs:
           python3 scripts/check-matrix-legs.py --selftest
           python3 scripts/workflow-result.py --selftest
           python3 scripts/validate-benchmark-matrix.py --selftest
+          python3 scripts/foxy-proof.py --selftest
+          python3 scripts/dns-proof.py --selftest
+          python3 scripts/cloudflared-proof.py --selftest
           python3 scripts/rewrite-depinfo.py --selftest
           ./scripts/run-benchmark-matrix.sh --selftest
           ./scripts/release-plan.sh --selftest
@@ -342,14 +359,14 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event.pull_request.base.sha || 'main' }}
+          ref: ${{ needs.plan.outputs.base }}
           path: base
           persist-credentials: false
       - name: check what the OpenVPN proof measures
         id: scope
         shell: bash
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
+          BASE: ${{ needs.plan.outputs.base }}
           EVENT: ${{ github.event_name }}
         run: |
           if [[ "$EVENT" != pull_request ]]; then
@@ -437,14 +454,14 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event.pull_request.base.sha || 'main' }}
+          ref: ${{ needs.plan.outputs.base }}
           path: base
           persist-credentials: false
       - name: check what the Hysteria proof measures
         id: scope
         shell: bash
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
+          BASE: ${{ needs.plan.outputs.base }}
           EVENT: ${{ github.event_name }}
         run: |
           if [[ "$EVENT" != pull_request ]]; then
@@ -579,7 +596,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event.pull_request.base.sha || 'main' }}
+          ref: ${{ needs.plan.outputs.base }}
           path: base
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -647,7 +664,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event.pull_request.base.sha || 'main' }}
+          ref: ${{ needs.plan.outputs.base }}
           path: base
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -715,7 +732,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event.pull_request.base.sha || 'main' }}
+          ref: ${{ needs.plan.outputs.base }}
           path: base
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable

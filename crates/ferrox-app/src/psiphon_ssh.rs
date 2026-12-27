@@ -4400,7 +4400,7 @@ fn tls_tunnel(
     if loopback_timeout.is_zero() {
         return Err("psiphon tls: establishment deadline expired".to_owned());
     }
-    let local = TcpStream::connect_timeout(&address, loopback_timeout)
+    let local = ferrox_core::tcp::connect_timeout(&address, loopback_timeout)
         .map_err(|error| format!("psiphon tls loopback: {error}"))?;
     local
         .set_nodelay(true)
