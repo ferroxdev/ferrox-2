@@ -11,9 +11,42 @@ jobs:
   probe:
     runs-on: windows-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        mode:
+          - std
+          - std_both
+          - std_err
+          - std_peer
+          - std_clone_shutdown
+          - std_clone_err
+          - std_clone_peer
+          - std_late_err
+          - std_after_io
+          - sock
+          - sock_both
+          - sock_err
+          - sock_peer
+          - sock_after_io
+          - cancel_while_nb
+          - cancel_after_block
+          - blocking
+          - multi_std
+          - multi_std_err
+          - multi_sock_err
+        include:
+          - mode: multi_std
+            n: 4000
+          - mode: multi_std_err
+            n: 4000
+          - mode: multi_sock_err
+            n: 4000
+        n: 2000
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: dtolnay/rust-toolchain@stable
-      - name: run all modes
+      - name: run probe
         shell: pwsh
-        run: cargo run --release --manifest-path probe/Cargo.toml -- 300
+        run: cargo run --release --manifest-path probe/Cargo.toml -- ${{ matrix.mode }} ${{ matrix.n }}

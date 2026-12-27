@@ -36,7 +36,7 @@ fn settle_code(result: io::Result<Option<io::Error>>) -> i32 {
     }
 }
 
-fn peer_code(result: io::Result<SocketAddr>) -> i32 {
+fn peer_code<T>(result: io::Result<T>) -> i32 {
     match result {
         Ok(_) => 0,
         Err(error) => error.raw_os_error().unwrap_or(-1),
@@ -163,6 +163,23 @@ fn round(listener: &TcpListener, address: SocketAddr, base: &str) -> io::Result<
         return finish(client, clone, peer, how, settle);
     }
 
+    if base == "std_after_io" || base == "sock_after_io" {
+        let mut client = if base == "std_after_io" {
+            TcpStream::connect_timeout(&address, TIMEOUT)?
+        } else {
+            let socket = new_socket(address)?;
+            socket.connect_timeout(&SockAddr::from(address), TIMEOUT)?;
+            TcpStream::from(socket)
+        };
+        let _ = client.set_nodelay(true);
+        let (mut peer, _) = listener.accept()?;
+        let mut payload = [0u8; 200];
+        client.write_all(&[b'x'; 200])?;
+        peer.read_exact(&mut payload)?;
+        let clone = client.try_clone()?;
+        return finish(client, clone, peer, how, settle);
+    }
+
     let client = match base {
         "blocking" | "blocking_both" => TcpStream::connect(address)?,
         "std" | "std_both" => TcpStream::connect_timeout(&address, TIMEOUT)?,
@@ -176,7 +193,9 @@ fn round(listener: &TcpListener, address: SocketAddr, base: &str) -> io::Result<
             settle = peer_code(stream.peer_addr());
             stream
         }
-        "std_clone_err" | "std_clone_peer" => TcpStream::connect_timeout(&address, TIMEOUT)?,
+        "std_clone_shutdown" | "std_clone_err" | "std_clone_peer" => {
+            TcpStream::connect_timeout(&address, TIMEOUT)?
+        }
         "sock" | "sock_both" => {
             let socket = new_socket(address)?;
             socket.connect_timeout(&SockAddr::from(address), TIMEOUT)?;
@@ -185,25 +204,47 @@ fn round(listener: &TcpListener, address: SocketAddr, base: &str) -> io::Result<
         "sock_err" => {
             let socket = new_socket(address)?;
             socket.connect_timeout(&SockAddr::from(address), TIMEOUT)?;
-            settle = settle_code(socket.take_error());
-            TcpStream::from(socket)
+            let stream = TcpStream::from(socket);
+            let _ = stream.set_nodelay(true);
+            settle = settle_code(stream.take_error());
+            stream
         }
         "sock_peer" => {
             let socket = new_socket(address)?;
             socket.connect_timeout(&SockAddr::from(address), TIMEOUT)?;
-            settle = peer_code(socket.peer_addr());
-            TcpStream::from(socket)
+            let stream = TcpStream::from(socket);
+            let _ = stream.set_nodelay(true);
+            settle = peer_code(stream.peer_addr());
+            stream
         }
         "cancel_while_nb" => connect_cancellable(address, false)?,
         "cancel_after_block" => connect_cancellable(address, true)?,
         other => panic!("unknown mode {other}"),
     };
     let _ = client.set_nodelay(true);
-    let clone = client.try_clone()?;
+    let mut clone = client.try_clone()?;
     if base == "std_clone_err" {
         settle = settle_code(clone.take_error());
     } else if base == "std_clone_peer" {
         settle = peer_code(clone.peer_addr());
+    }
+    if base == "std_clone_shutdown" || base == "std_clone_err" || base == "std_clone_peer" {
+        let first = code(clone.shutdown(how));
+        let (mut peer, _) = listener.accept()?;
+        peer.set_read_timeout(Some(Duration::from_millis(250)))?;
+        let _ = &mut clone;
+        let peer_code = if first == 0 {
+            let mut one = [0u8; 1];
+            match peer.read(&mut one) {
+                Ok(0) => 0,
+                Ok(_) => 1,
+                Err(error) => error.raw_os_error().unwrap_or(-1),
+            }
+        } else {
+            999
+        };
+        let _ = client.shutdown(Shutdown::Both);
+        return Ok((first, peer_code, settle));
     }
     let (mut peer, _) = listener.accept()?;
     peer.set_read_timeout(Some(Duration::from_millis(250)))?;
@@ -264,19 +305,11 @@ fn main() {
             let settlements = counts
                 .iter()
                 .filter(|((_, _, settle), _)| *settle != 0)
-                .map(|(( _, _, settle), count)| (*settle, *count))
+                .map(|((_, _, settle), count)| (*settle, *count))
                 .collect();
             (counts, settlements)
         }
     };
-    let failed: usize = counts
-        .iter()
-        .filter(|((first, _), _)| {
-            let _ = first;
-            false
-        })
-        .map(|(_, count)| *count)
-        .sum();
     let failures: usize = counts
         .iter()
         .filter(|((first, _, _), _)| *first != 0)
@@ -287,7 +320,6 @@ fn main() {
         .filter(|((first, peer, _), _)| *first == 0 && *peer != 0)
         .map(|(_, count)| *count)
         .sum();
-    let _ = failed;
     println!(
         "{mode} n={total} elapsed={:?} counts={counts:?} settlements={settles:?} failed={failures} peer_bad={peer_bad}",
         started.elapsed()
