@@ -11,7 +11,7 @@ use base64::Engine as _;
 use ferrox_core::wireguard::transport::{HEADER_SIZE as WG_HEADER_SIZE, TAG_SIZE as WG_TAG_SIZE};
 use std::collections::HashSet;
 use std::io::{Read as _, Write as _};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -7419,7 +7419,7 @@ mod tests {
         use ferrox_core::foxy::account::hex_encode;
         use ferrox_core::wireguard::device::public_key;
         use std::io::{Read as _, Write as _};
-        use std::net::{TcpListener, TcpStream};
+        use std::net::TcpListener;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 

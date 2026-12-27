@@ -4724,6 +4724,7 @@ pub(crate) fn connect_bounded_stopping(
 }
 
 /// On Windows a bounded connect can report success before its completion lands, and a clone's `shutdown` then fails with `WSAENOTCONN`; draining the completion settles the original before any clone exists.
+#[cfg_attr(not(windows), allow(clippy::unnecessary_wraps))]
 pub(crate) fn settle_connected(socket: &socket2::Socket) -> io::Result<()> {
     #[cfg(windows)]
     if let Some(error) = socket.take_error()? {
