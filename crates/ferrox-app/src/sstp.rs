@@ -1336,7 +1336,7 @@ fn serve_session(
                 Some(stack_stop),
                 false,
                 None,
-                true,
+                false,
                 None,
                 stack_wake_for_thread,
             );
