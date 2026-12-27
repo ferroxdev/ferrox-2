@@ -129,7 +129,7 @@ impl SstpOut {
     pub(crate) fn new(outbound: &Json) -> Result<Self, String> {
         let config = ClientConfig::parse(outbound)?;
         let (flows, flow_rx) = mpsc::channel();
-        let (to_tunnel, from_tunnel) = mpsc::sync_channel::<Vec<u8>>(256);
+        let (to_tunnel, from_tunnel) = mpsc::sync_channel::<Vec<u8>>(1024);
         let (packets_tx, packets_rx) = mpsc::sync_channel::<Packet>(1024);
         let routes: UdpRoutes = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
