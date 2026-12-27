@@ -2405,6 +2405,13 @@ fn prefixes_overlap(left: (IpAddr, u8), right: (IpAddr, u8)) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn refreshes_discovery_configuration_on_search_domain_expiry() {
+        assert!(
+            ferrox_core::sstp::search_domain_expiry_refreshes_configuration(Instant::now())
+        );
+    }
+
     fn tcp_packet(
         source: [u8; 4],
         source_port: u16,

@@ -216,7 +216,7 @@ impl<S> fmt::Debug for Conn<S> {
 }
 
 impl<S> Conn<S> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn test(io: S) -> Self {
         Self {
             io,

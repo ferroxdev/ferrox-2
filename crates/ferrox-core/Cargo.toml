@@ -11,6 +11,7 @@ workspace = true
 
 [features]
 bench-reference = []
+test-hooks = []
 
 [dependencies]
 aes = "0.9"

@@ -1184,7 +1184,7 @@ impl Host {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn expiring_search_domain(now: Instant) -> Self {
         let mut host = Self::new(1500);
         host.v6.local = Some(Ipv6Addr::LOCALHOST);

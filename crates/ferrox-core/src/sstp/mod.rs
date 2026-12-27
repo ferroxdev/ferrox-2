@@ -801,37 +801,33 @@ fn connect_server<S: Read + Write>(conn: &mut wire::Conn<S>) -> Result<(), Strin
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Cursor;
+#[cfg(any(test, feature = "test-hooks"))]
+impl RecordAlignment for std::io::Cursor<Vec<u8>> {}
 
-    #[test]
-    fn tick_refreshes_configuration_after_search_domain_expiry() {
-        let now = Instant::now();
-        let mut call = Call {
-            conn: wire::Conn::test(Cursor::new(Vec::new())),
-            link: ppp::Link::new(auth::AuthConfig::default(), 1500, now),
-            setup: Setup::Client { mppe: false },
-            server: false,
-            mtu: 1500,
-            certificate: Vec::new(),
-            network_started: true,
-            connected: true,
-            username: String::new(),
-            lease: None,
-            discovery: Some(Discovery::Host(Box::new(
-                ip::Host::expiring_search_domain(now),
-            ))),
-            link_mtu: 1500,
-            configuration: ip::DiscoveryConfig::default(),
-            deadline: now + Duration::from_secs(120),
-            echo_pending: false,
-        };
-        call.update_configuration();
-        assert_eq!(call.configuration().search_domains.len(), 1);
-        assert_eq!(call.configuration().search_domains[0], "corp.example");
-        call.tick(now + Duration::from_secs(11)).unwrap();
-        assert!(call.configuration().search_domains.is_empty());
-    }
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn search_domain_expiry_refreshes_configuration(now: Instant) -> bool {
+    let mut call = Call {
+        conn: wire::Conn::test(std::io::Cursor::new(Vec::new())),
+        link: ppp::Link::new(auth::AuthConfig::default(), 1500, now),
+        setup: Setup::Client { mppe: false },
+        server: false,
+        mtu: 1500,
+        certificate: Vec::new(),
+        network_started: true,
+        connected: true,
+        username: String::new(),
+        lease: None,
+        discovery: Some(Discovery::Host(Box::new(ip::Host::expiring_search_domain(
+            now,
+        )))),
+        link_mtu: 1500,
+        configuration: ip::DiscoveryConfig::default(),
+        deadline: now + Duration::from_secs(120),
+        echo_pending: false,
+    };
+    call.update_configuration();
+    call.configuration().search_domains.as_slice() == ["corp.example"]
+        && call.tick(now + Duration::from_secs(11)).is_ok()
+        && call.configuration().search_domains.is_empty()
 }
