@@ -725,7 +725,8 @@ impl ToTunnel {
                 .send(packet.into_vec())
                 .map_err(|error| mpsc::SendError(Buf::Vec(error.0)))
                 .inspect(|()| wake.post()),
-            Self::Shared(sender) | Self::SharedWoken(sender, _) => sender.send(packet),
+            Self::Shared(sender) => sender.send(packet),
+            Self::SharedWoken(sender, wake) => sender.send(packet).inspect(|()| wake.post()),
         }
     }
 
@@ -771,7 +772,8 @@ impl ToTunnel {
                     }
                 })
                 .inspect(|()| wake.post()),
-            Self::Shared(sender) | Self::SharedWoken(sender, _) => sender.try_send(packet),
+            Self::Shared(sender) => sender.try_send(packet),
+            Self::SharedWoken(sender, wake) => sender.try_send(packet).inspect(|()| wake.post()),
         }
     }
 
