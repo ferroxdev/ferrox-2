@@ -2635,6 +2635,9 @@ impl ClientStack {
         });
         self.retiring = retiring;
         if self.windows.is_some() {
+            if moved {
+                std::thread::yield_now();
+            }
             moved
         } else {
             moved || !self.device.tx.is_empty()
