@@ -294,28 +294,19 @@ fn apply_udp_via(
         "" | "foxy" => Ok(()),
         "direct" => {
             outbounds.push(json!({"tag": "udp-direct", "protocol": "freedom"}));
-            rules.insert(
-                0,
-                json!({"type": "field", "network": "udp", "outboundTag": "udp-direct"}),
-            );
+            rules.push(json!({"type": "field", "network": "udp", "outboundTag": "udp-direct"}));
             Ok(())
         }
         "block" => {
             outbounds.push(json!({"tag": "udp-block", "protocol": "blackhole"}));
-            rules.insert(
-                0,
-                json!({"type": "field", "network": "udp", "outboundTag": "udp-block"}),
-            );
+            rules.push(json!({"type": "field", "network": "udp", "outboundTag": "udp-block"}));
             Ok(())
         }
         "warp" => {
             if !outbounds.iter().any(|outbound| outbound["tag"] == "warp") {
                 outbounds.push(tagged(warp_outbound(lane)?, "warp"));
             }
-            rules.insert(
-                0,
-                json!({"type": "field", "network": "udp", "outboundTag": "warp"}),
-            );
+            rules.push(json!({"type": "field", "network": "udp", "outboundTag": "warp"}));
             Ok(())
         }
         "psiphon" | "psiphon-cdn" => {
@@ -327,10 +318,7 @@ fn apply_udp_via(
             };
             let tag = format!("udp-{}", lane.udp_via);
             outbounds.push(tagged(psiphon_lane(&udp_lane, None, true)?, &tag));
-            rules.insert(
-                0,
-                json!({"type": "field", "network": "udp", "outboundTag": tag}),
-            );
+            rules.push(json!({"type": "field", "network": "udp", "outboundTag": tag}));
             Ok(())
         }
         other => Err(format!("unknown UDP lane `{other}`")),
@@ -1335,33 +1323,123 @@ fn prepare_document(
             }
         }
     }
-    if settings.tun && matches!(object.get("dns"), Some(dns) if !dns.is_null()) {
-        let has_dns_out = object
-            .get("outbounds")
+    if settings.tun && !tun_tags.is_empty() {
+        ensure_tun_dns(object);
+        let tun_tags: Vec<&str> = tun_tags.iter().map(String::as_str).collect();
+        let needs_route = object
+            .get("routing")
+            .and_then(|routing| routing.get("rules"))
             .and_then(Value::as_array)
-            .is_some_and(|outbounds| {
-                outbounds
-                    .iter()
-                    .any(|outbound| outbound["protocol"] == "dns")
+            .is_none_or(|rules| {
+                !rules.iter().any(|rule| {
+                    rule_covers_tun(rule, &tun_tags)
+                        && (rule["outboundTag"] == DNS_OUT_TAG
+                            || port_matches(rule.get("port"), 53))
+                })
             });
-        if !has_dns_out {
-            if let Some(outbounds) = object.get_mut("outbounds").and_then(Value::as_array_mut) {
+        if needs_route {
+            let has_dns_out = object
+                .get("outbounds")
+                .and_then(Value::as_array)
+                .is_some_and(|outbounds| {
+                    outbounds
+                        .iter()
+                        .any(|outbound| outbound["tag"] == DNS_OUT_TAG)
+                });
+            if !has_dns_out
+                && let Some(outbounds) = object.get_mut("outbounds").and_then(Value::as_array_mut)
+            {
                 outbounds.push(json!({"tag": DNS_OUT_TAG, "protocol": "dns", "settings": {}}));
             }
             let routing = object
                 .entry("routing".to_owned())
                 .or_insert_with(|| json!({"rules": []}));
-            if let Some(rules) = routing
-                .as_object_mut()
-                .and_then(|fields| fields.get_mut("rules"))
-                .and_then(Value::as_array_mut)
-            {
-                let tun_tags: Vec<&str> = tun_tags.iter().map(String::as_str).collect();
-                rules.insert(0, dns_rule(&tun_tags));
+            if let Some(fields) = routing.as_object_mut() {
+                let rules = fields.entry("rules".to_owned()).or_insert_with(|| json!([]));
+                if !rules.is_array() {
+                    *rules = json!([]);
+                }
+                if let Some(rules) = rules.as_array_mut() {
+                    rules.insert(0, dns_rule(&tun_tags));
+                }
             }
         }
     }
     Ok(())
+}
+
+/// An imported TUN keeps its own DNS block only when it has a resolver; missing, null, empty or split-localhost-only blocks get the encrypted default so port 53 never falls back to the LAN stub.
+fn ensure_tun_dns(object: &mut Map<String, Value>) {
+    let default = json!({
+        "servers": [{"address": "https://cloudflare-dns.com/dns-query"}],
+        "queryStrategy": "UseIP",
+        "disableCache": true
+    });
+    if !object.get("dns").is_some_and(Value::is_object) {
+        object.insert("dns".to_owned(), default);
+        return;
+    }
+    let Some(block) = object.get_mut("dns").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let servers = block
+        .entry("servers".to_owned())
+        .or_insert_with(|| json!([]));
+    if !servers.is_array() {
+        *servers = json!([]);
+    }
+    let usable = servers
+        .as_array()
+        .is_some_and(|list| list.iter().any(server_usable));
+    if !usable {
+        if let Some(list) = servers.as_array_mut()
+            && let Some(defaults) = default["servers"].as_array()
+        {
+            list.extend(defaults.iter().cloned());
+        }
+        if block.get("queryStrategy").is_none_or(Value::is_null) {
+            block.insert("queryStrategy".to_owned(), default["queryStrategy"].clone());
+        }
+        if block.get("disableCache").is_none_or(Value::is_null) {
+            block.insert("disableCache".to_owned(), default["disableCache"].clone());
+        }
+    }
+}
+
+fn server_usable(server: &Value) -> bool {
+    let address = match server {
+        Value::String(address) => Some(address.as_str()),
+        Value::Object(fields) => fields.get("address").and_then(Value::as_str),
+        _ => None,
+    };
+    address.is_some_and(|address| !address.trim().is_empty() && address != "localhost")
+}
+
+fn rule_covers_tun(rule: &Value, tun_tags: &[&str]) -> bool {
+    let scope: Vec<&str> = rule
+        .get("inboundTag")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    scope.is_empty() || scope.iter().any(|tag| tun_tags.contains(tag))
+}
+
+fn port_matches(value: Option<&Value>, target: u64) -> bool {
+    match value {
+        Some(Value::Number(number)) => number.as_u64() == Some(target),
+        Some(Value::String(text)) => text.split(',').any(|part| {
+            let part = part.trim();
+            if let Some((lo, hi)) = part.split_once('-') {
+                match (lo.trim().parse::<u64>(), hi.trim().parse::<u64>()) {
+                    (Ok(lo), Ok(hi)) => lo <= target && target <= hi,
+                    _ => false,
+                }
+            } else {
+                part.parse::<u64>() == Ok(target)
+            }
+        }),
+        _ => false,
+    }
 }
 
 fn is_tun_inbound(inbound: &Value) -> bool {
