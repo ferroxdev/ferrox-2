@@ -8066,7 +8066,7 @@ impl RouteShared {
                     .is_some_and(|table| table.added.contains_key(tag))
             };
             let live = |tag: &str| !removed(tag) && !added(tag);
-            if self.default_tag.as_deref().is_none_or(&live) {
+            if self.default_tag.as_deref().is_none_or(live) {
                 roots.push(PickedRoot::Static(&self.default));
             }
             for (tag, outbound) in &self.tagged {
