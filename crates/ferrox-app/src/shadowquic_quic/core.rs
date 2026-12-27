@@ -85,6 +85,7 @@ pub struct Connection {
     stats_sent_packets: u64,
     stats_congestion_events: u64,
     app_limited: bool,
+    generation: u64,
 }
 
 struct KeyState {
@@ -744,6 +745,7 @@ impl Connection {
             stats_sent_packets: 0,
             stats_congestion_events: 0,
             app_limited: false,
+            generation: 0,
         })
     }
 
@@ -778,6 +780,10 @@ impl Connection {
 
     pub fn is_closed(&self) -> bool {
         self.closed || self.close.is_some()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn crypto_session(&self) -> &dyn Session {
@@ -837,6 +843,7 @@ impl Connection {
         if self.close.is_some() || self.closed {
             return;
         }
+        self.generation = self.generation.wrapping_add(1);
         self.close = Some(CloseState {
             transport: false,
             error_code: error_code.into_inner(),
@@ -854,6 +861,7 @@ impl Connection {
     }
 
     fn fail(&mut self, now: Instant, error: ConnectionError, send_close: bool) {
+        self.generation = self.generation.wrapping_add(1);
         if send_close && self.close.is_none() {
             let (transport, code, frame_type, reason) = match &error {
                 ConnectionError::TransportError(error) => {
@@ -1161,6 +1169,7 @@ impl Connection {
         if !opened {
             return false;
         }
+        self.generation = self.generation.wrapping_add(1);
         if rotate {
             self.rotate_data_keys(key_phase);
         }
