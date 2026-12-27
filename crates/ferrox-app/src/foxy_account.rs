@@ -3864,16 +3864,26 @@ pub(crate) mod loopback {
             && seen.path == "/v1/account/login"
     }
 
-    fn answer(seen: &Seen, tx: &mpsc::Sender<Seen>) -> Vec<u8> {
-        let _ = tx.send(seen.clone());
-        if missing_login_route(seen) {
-            return reply(404, &[], "{}");
-        }
-        if seen.method == "POST"
+    fn next_login_refused(seen: &Seen) -> bool {
+        seen.method == "POST"
             && seen.path == "/v1/account/login"
             && FAIL_NEXT_LOGIN.swap(false, std::sync::atomic::Ordering::Relaxed)
-        {
-            return reply(401, &[], "{}");
+    }
+
+    fn login_refusal(seen: &Seen) -> Option<u16> {
+        if missing_login_route(seen) {
+            Some(404)
+        } else if next_login_refused(seen) {
+            Some(401)
+        } else {
+            None
+        }
+    }
+
+    fn answer(seen: &Seen, tx: &mpsc::Sender<Seen>) -> Vec<u8> {
+        let _ = tx.send(seen.clone());
+        if let Some(status) = login_refusal(seen) {
+            return reply(status, &[], "{}");
         }
         let refused_agent = (REFUSE_FIREFOX_AGENT.load(std::sync::atomic::Ordering::Relaxed)
             && seen.agent == firefox_agent())
