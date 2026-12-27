@@ -9048,6 +9048,26 @@ mod readiness_tests {
         first_peer.write_all(b"x").expect("write");
         assert_eq!(readiness.sync_locals(locals.iter()), &[true, false]);
     }
+
+    #[test]
+    fn shared_tunnel_send_wakes_the_writer() {
+        let (socket, _peer) = UnixStream::pair().expect("pair");
+        let (sender, receiver) = mpsc::sync_channel::<Buf>(1);
+        let wake = Wake::new().expect("wake");
+        let tunnel = ToTunnel::shared_woken(sender, Arc::clone(&wake));
+        let ready = wake
+            .wait_socket(crate::proxy::wait_key(&socket), Duration::ZERO)
+            .expect("wait");
+        assert_eq!(ready, Readiness::Timeout);
+        tunnel
+            .try_send_buf(Buf::Vec(vec![1]))
+            .expect("offered");
+        let ready = wake
+            .wait_socket(crate::proxy::wait_key(&socket), Duration::ZERO)
+            .expect("wait");
+        assert_eq!(ready, Readiness::Wake);
+        assert!(receiver.try_recv().is_ok());
+    }
 }
 
 #[cfg(test)]
