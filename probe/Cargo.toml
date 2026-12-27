@@ -5,5 +5,9 @@ edition = "2024"
 
 [workspace]
 
+[[bin]]
+name = "winclone-probe"
+path = "main.rs"
+
 [dependencies]
 socket2 = "=0.6.5"
