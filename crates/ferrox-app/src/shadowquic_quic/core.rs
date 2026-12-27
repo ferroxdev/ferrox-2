@@ -262,7 +262,7 @@ struct StreamState {
 
 struct Decrypted {
     pn: u64,
-    plaintext: Vec<u8>,
+    plaintext: Bytes,
 }
 
 fn random_bytes(len: usize) -> Vec<u8> {
@@ -442,11 +442,11 @@ fn unprotect_packet(
     })
 }
 
-fn open_packet(key: &dyn PacketKey, pn: u64, header: &[u8], payload: &[u8]) -> Option<Vec<u8>> {
+fn open_packet(key: &dyn PacketKey, pn: u64, header: &[u8], payload: &[u8]) -> Option<Bytes> {
     let mut payload = payload.to_vec();
     let plain_len = key.decrypt_in_place(pn, header, &mut payload).ok()?.len();
     payload.truncate(plain_len);
-    Some(payload)
+    Some(Bytes::from(payload))
 }
 
 impl Connection {
@@ -1155,7 +1155,8 @@ impl Connection {
             pn: unprotected.pn,
             plaintext,
         };
-        let frames = match wire::decode_frames(&decrypted.plaintext) {
+        let pn = decrypted.pn;
+        let frames = match wire::decode_frames(decrypted.plaintext) {
             Ok(frames) => frames,
             Err(error) => {
                 self.fail(now, ConnectionError::TransportError(error), true);
@@ -1163,20 +1164,20 @@ impl Connection {
             }
         };
         self.last_activity = now;
-        if self.spaces[index].received.contains(&decrypted.pn) {
+        if self.spaces[index].received.contains(&pn) {
             self.spaces[index].ack_pending = true;
             return true;
         }
-        self.spaces[index].received.insert(decrypted.pn);
+        self.spaces[index].received.insert(pn);
         if self.spaces[index].received.len() > 4096 {
             if let Some(first) = self.spaces[index].received.iter().next().copied() {
                 self.spaces[index].received.remove(&first);
             }
         }
         match self.spaces[index].largest_recv_pn {
-            Some(largest) if largest >= decrypted.pn => {}
+            Some(largest) if largest >= pn => {}
             _ => {
-                self.spaces[index].largest_recv_pn = Some(decrypted.pn);
+                self.spaces[index].largest_recv_pn = Some(pn);
             }
         }
         let mut ack_eliciting = false;

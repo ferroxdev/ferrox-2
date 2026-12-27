@@ -390,39 +390,40 @@ fn take<'a>(data: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8], Tra
     Ok(slice)
 }
 
-pub fn decode_frames(payload: &[u8]) -> Result<Vec<Frame>, TransportError> {
+pub fn decode_frames(payload: Bytes) -> Result<Vec<Frame>, TransportError> {
+    let raw = payload.as_ref();
     let mut frames = Vec::new();
     let mut pos = 0usize;
-    while pos < payload.len() {
-        let frame_type = read_varint(payload, &mut pos)?;
+    while pos < raw.len() {
+        let frame_type = read_varint(raw, &mut pos)?;
         match frame_type {
             0x00 => {
-                while payload.get(pos) == Some(&0) {
+                while raw.get(pos) == Some(&0) {
                     pos += 1;
                 }
                 frames.push(Frame::Padding);
             }
             0x01 => frames.push(Frame::Ping),
             0x02 | 0x03 => {
-                let largest = read_varint(payload, &mut pos)?;
-                let delay = read_varint(payload, &mut pos)?;
-                let count = usize::try_from(read_varint(payload, &mut pos)?)
+                let largest = read_varint(raw, &mut pos)?;
+                let delay = read_varint(raw, &mut pos)?;
+                let count = usize::try_from(read_varint(raw, &mut pos)?)
                     .map_err(|_| malformed("ack range count"))?;
-                let first_range = read_varint(payload, &mut pos)?;
+                let first_range = read_varint(raw, &mut pos)?;
                 if count > 1024 || first_range > largest {
                     return Err(malformed("invalid ack range"));
                 }
                 let mut ranges = Vec::with_capacity(count);
                 for _ in 0..count {
-                    let gap = read_varint(payload, &mut pos)?;
-                    let range = read_varint(payload, &mut pos)?;
+                    let gap = read_varint(raw, &mut pos)?;
+                    let range = read_varint(raw, &mut pos)?;
                     ranges.push((gap, range));
                 }
                 let ecn = if frame_type == 0x03 {
                     Some((
-                        read_varint(payload, &mut pos)?,
-                        read_varint(payload, &mut pos)?,
-                        read_varint(payload, &mut pos)?,
+                        read_varint(raw, &mut pos)?,
+                        read_varint(raw, &mut pos)?,
+                        read_varint(raw, &mut pos)?,
                     ))
                 } else {
                     None
@@ -436,9 +437,9 @@ pub fn decode_frames(payload: &[u8]) -> Result<Vec<Frame>, TransportError> {
                 });
             }
             0x04 => {
-                let id = StreamId(read_varint(payload, &mut pos)?);
-                let error_code = read_varint(payload, &mut pos)?;
-                let final_size = read_varint(payload, &mut pos)?;
+                let id = StreamId(read_varint(raw, &mut pos)?);
+                let error_code = read_varint(raw, &mut pos)?;
+                let final_size = read_varint(raw, &mut pos)?;
                 frames.push(Frame::ResetStream {
                     id,
                     error_code,
@@ -446,37 +447,41 @@ pub fn decode_frames(payload: &[u8]) -> Result<Vec<Frame>, TransportError> {
                 });
             }
             0x05 => {
-                let id = StreamId(read_varint(payload, &mut pos)?);
-                let error_code = read_varint(payload, &mut pos)?;
+                let id = StreamId(read_varint(raw, &mut pos)?);
+                let error_code = read_varint(raw, &mut pos)?;
                 frames.push(Frame::StopSending { id, error_code });
             }
             0x06 => {
-                let offset = read_varint(payload, &mut pos)?;
-                let len = usize::try_from(read_varint(payload, &mut pos)?)
+                let offset = read_varint(raw, &mut pos)?;
+                let len = usize::try_from(read_varint(raw, &mut pos)?)
                     .map_err(|_| malformed("crypto length"))?;
-                let data = Bytes::copy_from_slice(take(payload, &mut pos, len)?);
+                let start = pos;
+                take(raw, &mut pos, len)?;
+                let data = payload.slice(start..pos);
                 frames.push(Frame::Crypto { offset, data });
             }
             0x07 => {
-                let len = usize::try_from(read_varint(payload, &mut pos)?)
+                let len = usize::try_from(read_varint(raw, &mut pos)?)
                     .map_err(|_| malformed("token length"))?;
-                let _ = take(payload, &mut pos, len)?;
+                let _ = take(raw, &mut pos, len)?;
                 frames.push(Frame::NewToken);
             }
             0x08..=0x0f => {
-                let id = StreamId(read_varint(payload, &mut pos)?);
+                let id = StreamId(read_varint(raw, &mut pos)?);
                 let offset = if frame_type & 0x04 != 0 {
-                    read_varint(payload, &mut pos)?
+                    read_varint(raw, &mut pos)?
                 } else {
                     0
                 };
                 let len = if frame_type & 0x02 != 0 {
-                    usize::try_from(read_varint(payload, &mut pos)?)
+                    usize::try_from(read_varint(raw, &mut pos)?)
                         .map_err(|_| malformed("stream length"))?
                 } else {
-                    payload.len().saturating_sub(pos)
+                    raw.len().saturating_sub(pos)
                 };
-                let data = Bytes::copy_from_slice(take(payload, &mut pos, len)?);
+                let start = pos;
+                take(raw, &mut pos, len)?;
+                let data = payload.slice(start..pos);
                 frames.push(Frame::Stream {
                     id,
                     offset,
@@ -484,64 +489,64 @@ pub fn decode_frames(payload: &[u8]) -> Result<Vec<Frame>, TransportError> {
                     fin: frame_type & 0x01 != 0,
                 });
             }
-            0x10 => frames.push(Frame::MaxData(read_varint(payload, &mut pos)?)),
+            0x10 => frames.push(Frame::MaxData(read_varint(raw, &mut pos)?)),
             0x11 => {
-                let id = StreamId(read_varint(payload, &mut pos)?);
-                let maximum = read_varint(payload, &mut pos)?;
+                let id = StreamId(read_varint(raw, &mut pos)?);
+                let maximum = read_varint(raw, &mut pos)?;
                 frames.push(Frame::MaxStreamData { id, maximum });
             }
             0x12 | 0x13 => frames.push(Frame::MaxStreams {
                 bidi: frame_type == 0x12,
-                maximum: read_varint(payload, &mut pos)?,
+                maximum: read_varint(raw, &mut pos)?,
             }),
-            0x14 => frames.push(Frame::DataBlocked(read_varint(payload, &mut pos)?)),
+            0x14 => frames.push(Frame::DataBlocked(read_varint(raw, &mut pos)?)),
             0x15 => {
-                let id = StreamId(read_varint(payload, &mut pos)?);
-                let limit = read_varint(payload, &mut pos)?;
+                let id = StreamId(read_varint(raw, &mut pos)?);
+                let limit = read_varint(raw, &mut pos)?;
                 frames.push(Frame::StreamDataBlocked { id, limit });
             }
             0x16 | 0x17 => frames.push(Frame::StreamsBlocked {
                 bidi: frame_type == 0x16,
-                limit: read_varint(payload, &mut pos)?,
+                limit: read_varint(raw, &mut pos)?,
             }),
             0x18 => {
-                let _sequence = read_varint(payload, &mut pos)?;
-                let _retire_prior = read_varint(payload, &mut pos)?;
-                let len = usize::from(*take(payload, &mut pos, 1)?.first().unwrap_or(&0));
+                let _sequence = read_varint(raw, &mut pos)?;
+                let _retire_prior = read_varint(raw, &mut pos)?;
+                let len = usize::from(*take(raw, &mut pos, 1)?.first().unwrap_or(&0));
                 if len == 0 || len > 20 {
                     return Err(malformed("connection id length"));
                 }
-                let _ = take(payload, &mut pos, len)?;
-                let _ = take(payload, &mut pos, 16)?;
+                let _ = take(raw, &mut pos, len)?;
+                let _ = take(raw, &mut pos, 16)?;
                 frames.push(Frame::NewConnectionId);
             }
             0x19 => {
-                let _sequence = read_varint(payload, &mut pos)?;
+                let _sequence = read_varint(raw, &mut pos)?;
                 frames.push(Frame::RetireConnectionId);
             }
             0x1a => {
-                let bytes = take(payload, &mut pos, 8)?;
+                let bytes = take(raw, &mut pos, 8)?;
                 let mut data = [0u8; 8];
                 data.copy_from_slice(bytes);
                 frames.push(Frame::PathChallenge(data));
             }
             0x1b => {
-                let bytes = take(payload, &mut pos, 8)?;
+                let bytes = take(raw, &mut pos, 8)?;
                 let mut data = [0u8; 8];
                 data.copy_from_slice(bytes);
                 frames.push(Frame::PathResponse(data));
             }
             0x1c | 0x1d => {
                 let transport = frame_type == 0x1c;
-                let error_code = read_varint(payload, &mut pos)?;
+                let error_code = read_varint(raw, &mut pos)?;
                 let frame_type = if transport {
-                    Some(read_varint(payload, &mut pos)?)
+                    Some(read_varint(raw, &mut pos)?)
                 } else {
                     None
                 };
-                let len = usize::try_from(read_varint(payload, &mut pos)?)
+                let len = usize::try_from(read_varint(raw, &mut pos)?)
                     .map_err(|_| malformed("close reason length"))?;
-                let reason = String::from_utf8_lossy(take(payload, &mut pos, len)?).into_owned();
+                let reason = String::from_utf8_lossy(take(raw, &mut pos, len)?).into_owned();
                 frames.push(Frame::ConnectionClose {
                     transport,
                     error_code,
@@ -551,14 +556,14 @@ pub fn decode_frames(payload: &[u8]) -> Result<Vec<Frame>, TransportError> {
             }
             0x1e => frames.push(Frame::HandshakeDone),
             0x30 => {
-                let data = Bytes::copy_from_slice(&payload[pos..]);
-                pos = payload.len();
+                let data = Bytes::copy_from_slice(&raw[pos..]);
+                pos = raw.len();
                 frames.push(Frame::Datagram(data));
             }
             0x31 => {
-                let len = usize::try_from(read_varint(payload, &mut pos)?)
+                let len = usize::try_from(read_varint(raw, &mut pos)?)
                     .map_err(|_| malformed("datagram length"))?;
-                let data = Bytes::copy_from_slice(take(payload, &mut pos, len)?);
+                let data = Bytes::copy_from_slice(take(raw, &mut pos, len)?);
                 frames.push(Frame::Datagram(data));
             }
             _ => {
@@ -665,6 +670,44 @@ mod tests {
             },
             Frame::Datagram(Bytes::from_static(b"datagram")),
         ]
+    }
+
+    #[test]
+    fn frame_payloads_borrow_the_decoded_buffer() {
+        for frame in [
+            Frame::Crypto {
+                offset: 3,
+                data: Bytes::from_static(b"crypto-data"),
+            },
+            Frame::Stream {
+                id: StreamId(4),
+                offset: 3,
+                data: Bytes::from_static(b"stream-data"),
+                fin: true,
+            },
+            Frame::Datagram(Bytes::from_static(b"datagram-data")),
+        ] {
+            let payload_len = match &frame {
+                Frame::Crypto { data, .. } | Frame::Stream { data, .. } | Frame::Datagram(data) => {
+                    data.len()
+                }
+                _ => 0,
+            };
+            let mut raw = Vec::new();
+            frame.encode(&mut raw);
+            let start = raw.len() - payload_len;
+            let bytes = Bytes::from(raw);
+            let base = bytes.as_ptr() as usize;
+            let mut decoded = decode_frames(bytes.clone()).expect("decoded");
+            assert_eq!(decoded.len(), 1);
+            let data = match decoded.pop() {
+                Some(Frame::Crypto { data, .. })
+                | Some(Frame::Stream { data, .. })
+                | Some(Frame::Datagram(data)) => data,
+                other => panic!("unexpected frame {other:?}"),
+            };
+            assert_eq!(data.as_ptr() as usize, base + start);
+        }
     }
 
     #[test]
