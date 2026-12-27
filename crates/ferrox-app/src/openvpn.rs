@@ -43,7 +43,7 @@ const OPENVPN_RECV_BUFFER: usize = 2048 * 1024;
 const UDP_BUFFER: usize = 65_535;
 const UDP_CREDIT: usize = 344 * 1024;
 const UDP_CREDIT_REFERENCE_INITIAL: usize = 128 * 1024;
-const UDP_CREDIT_REFERENCE_MAX: usize = UDP_CREDIT;
+const UDP_CREDIT_REFERENCE_MAX: usize = 512 * 1024;
 const UDP_CREDIT_REFERENCE_SAMPLE: usize = 512 * 1024;
 const UDP_CREDIT_MAX: usize = 1024 * 1024;
 const UDP_ACK_BATCH_RATE: u128 = 12_000;
@@ -1164,9 +1164,6 @@ impl ControlStream {
                     .is_some_and(|at| at.elapsed() < UDP_ACK_BATCH_SAMPLE)
                 && acknowledge
                 && matches!(&self.wire, Wire::Udp { .. })
-                && self
-                    .last_payload_out
-                    .is_none_or(|at| at.elapsed() >= UDP_ACK_BATCH_SAMPLE)
                 && !self
                     .acked
                     .as_ref()

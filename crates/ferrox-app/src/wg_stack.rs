@@ -2462,7 +2462,12 @@ impl ClientStack {
         if let Some(counter) = &self.acked {
             let cap = counter.credit_cap.load(Ordering::Relaxed);
             if cap > 0 {
-                return Some((cap / uploaders).max(1));
+                let total = if uploaders > 1 {
+                    cap.saturating_mul(3).min(1024 * 1024)
+                } else {
+                    cap
+                };
+                return Some((total / uploaders).max(1));
             }
         }
         self.windows.map(|windows| {
