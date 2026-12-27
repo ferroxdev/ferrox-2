@@ -260,11 +260,6 @@ struct StreamState {
     rx: Option<StreamRx>,
 }
 
-struct Decrypted {
-    pn: u64,
-    plaintext: Bytes,
-}
-
 fn random_bytes(len: usize) -> Vec<u8> {
     let rng = ring::rand::SystemRandom::new();
     let mut out = vec![0u8; len];
@@ -442,11 +437,13 @@ fn unprotect_packet(
     })
 }
 
-fn open_packet(key: &dyn PacketKey, pn: u64, header: &[u8], payload: &[u8]) -> Option<Bytes> {
-    let mut payload = payload.to_vec();
-    let plain_len = key.decrypt_in_place(pn, header, &mut payload).ok()?.len();
-    payload.truncate(plain_len);
-    Some(Bytes::from(payload))
+fn open_packet(key: &dyn PacketKey, pn: u64, header: &[u8], payload: &mut Vec<u8>) -> bool {
+    let Ok(plain) = key.decrypt_in_place(pn, header, payload) else {
+        return false;
+    };
+    let len = plain.len();
+    payload.truncate(len);
+    true
 }
 
 impl Connection {
@@ -1095,39 +1092,33 @@ impl Connection {
         }) else {
             return false;
         };
+        let UnprotectedPacket {
+            header,
+            mut payload,
+            pn,
+            key_phase,
+        } = unprotected;
         let mut rotate = false;
-        let plaintext = if space == Space::Data {
-            if unprotected.key_phase == self.keys.data_phase {
+        let opened = if space == Space::Data {
+            if key_phase == self.keys.data_phase {
                 let Some(keys) = self.keys.data.as_ref() else {
                     return false;
                 };
-                open_packet(
-                    keys.remote.packet.as_ref(),
-                    unprotected.pn,
-                    &unprotected.header,
-                    &unprotected.payload,
-                )
+                open_packet(keys.remote.packet.as_ref(), pn, &header, &mut payload)
             } else {
-                let next = self.keys.data_next.as_ref().and_then(|next| {
-                    open_packet(
-                        next.remote.as_ref(),
-                        unprotected.pn,
-                        &unprotected.header,
-                        &unprotected.payload,
-                    )
+                let mut next_payload = payload.clone();
+                let next = self.keys.data_next.as_ref().is_some_and(|next| {
+                    open_packet(next.remote.as_ref(), pn, &header, &mut next_payload)
                 });
-                if next.is_some() {
+                if next {
                     rotate = true;
-                    next
+                    payload = next_payload;
+                    true
                 } else {
-                    self.keys.data_prev.as_ref().and_then(|prev| {
-                        open_packet(
-                            prev.as_ref(),
-                            unprotected.pn,
-                            &unprotected.header,
-                            &unprotected.payload,
-                        )
-                    })
+                    self.keys
+                        .data_prev
+                        .as_ref()
+                        .is_some_and(|prev| open_packet(prev.as_ref(), pn, &header, &mut payload))
                 }
             }
         } else {
@@ -1136,27 +1127,18 @@ impl Connection {
                 Space::Handshake => self.keys.handshake.as_ref(),
                 Space::Data => None,
             };
-            keys.and_then(|keys| {
-                open_packet(
-                    keys.remote.packet.as_ref(),
-                    unprotected.pn,
-                    &unprotected.header,
-                    &unprotected.payload,
-                )
+            keys.is_some_and(|keys| {
+                open_packet(keys.remote.packet.as_ref(), pn, &header, &mut payload)
             })
         };
-        let Some(plaintext) = plaintext else {
+        if !opened {
             return false;
-        };
-        if rotate {
-            self.rotate_data_keys(unprotected.key_phase);
         }
-        let decrypted = Decrypted {
-            pn: unprotected.pn,
-            plaintext,
-        };
-        let pn = decrypted.pn;
-        let frames = match wire::decode_frames(decrypted.plaintext) {
+        if rotate {
+            self.rotate_data_keys(key_phase);
+        }
+        let plaintext = Bytes::from(payload);
+        let frames = match wire::decode_frames(plaintext) {
             Ok(frames) => frames,
             Err(error) => {
                 self.fail(now, ConnectionError::TransportError(error), true);
