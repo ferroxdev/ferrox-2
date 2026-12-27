@@ -32,9 +32,13 @@ const ACTIVE_POLL: Duration = Duration::from_millis(1);
 const ACTIVE_HOLD: Duration = Duration::from_millis(100);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_TCP_SESSIONS: usize = 256;
+#[cfg(windows)]
+const CLIENT_SHARED_SEND: usize = 6 * 1024 * 1024;
+#[cfg(not(windows))]
+const CLIENT_SHARED_SEND: usize = 768 * 1024;
 const CLIENT_WINDOWS: wg_stack::ClientWindows = wg_stack::ClientWindows {
     send: 640 * 1024,
-    shared_send: 768 * 1024,
+    shared_send: CLIENT_SHARED_SEND,
     recv: 88 * 1024,
 };
 const SMALL_PACKET_MAX: usize = 128;
