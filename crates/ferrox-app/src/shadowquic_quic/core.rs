@@ -2939,4 +2939,69 @@ mod tests {
         assert_eq!(tail.as_ptr() as usize, base + 8);
         assert_eq!(tail.as_ref(), b"89");
     }
+
+    #[test]
+    #[ignore = "shadowquic benchmark"]
+    fn shadowquic_bench_stream_assembly() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const CHUNKS: usize = 64;
+        const CHUNK: usize = 256;
+        const ITERS: usize = 2_048;
+        let data = Bytes::from(vec![0x3c; CHUNKS * CHUNK]);
+        let mut best = [f64::MAX; 2];
+        for round in 0..7 {
+            let mut times = [0.0; 2];
+            for (slot, shared) in [false, true].into_iter().enumerate() {
+                if slot == 0 && round % 2 == 0 {
+                    continue;
+                }
+                let start = Instant::now();
+                for _ in 0..ITERS {
+                    let mut total = 0usize;
+                    if shared {
+                        let mut rx = StreamRx {
+                            buffered: VecDeque::new(),
+                            read_offset: 0,
+                            buffered_end: 0,
+                            highest: 0,
+                            out_of_order: BTreeMap::new(),
+                            final_size: None,
+                            reset: None,
+                            stopped: None,
+                            max_data: 0,
+                            window: 0,
+                        };
+                        for index in 0..CHUNKS {
+                            let start = index * CHUNK;
+                            rx.out_of_order
+                                .insert(start as u64, data.slice(start..start + CHUNK));
+                        }
+                        assemble_rx(&mut rx);
+                        for chunk in &rx.buffered {
+                            total += chunk.len();
+                            black_box(chunk.as_ptr());
+                        }
+                    } else {
+                        let mut copied = Vec::with_capacity(data.len());
+                        for index in 0..CHUNKS {
+                            let start = index * CHUNK;
+                            copied.extend_from_slice(&data[start..start + CHUNK]);
+                        }
+                        total += copied.len();
+                        black_box(copied.as_ptr());
+                    }
+                    black_box(total);
+                }
+                times[slot] = start.elapsed().as_nanos() as f64 / ITERS as f64;
+            }
+            for slot in 0..2 {
+                best[slot] = best[slot].min(times[slot]);
+            }
+        }
+        println!(
+            "BENCH shadowquic-stream-assembly-shared {:.1} {:.1}",
+            best[0], best[1]
+        );
+    }
 }

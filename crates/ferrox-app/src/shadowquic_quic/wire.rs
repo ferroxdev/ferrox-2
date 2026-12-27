@@ -730,6 +730,24 @@ mod tests {
             };
             assert_eq!(data.as_ptr() as usize, base + start);
         }
+        let mut raw = vec![0x30];
+        raw.extend_from_slice(b"open-datagram");
+        let bytes = Bytes::from(raw);
+        let base = bytes.as_ptr() as usize;
+        let decoded = decode_frames(bytes).expect("unnumbered datagram");
+        let Some(Frame::Datagram(data)) = decoded.first() else {
+            panic!("expected datagram");
+        };
+        assert_eq!(data.as_ptr() as usize, base + 1);
+        let mut raw = vec![0x08, 0x04];
+        raw.extend_from_slice(b"rest-of-stream");
+        let bytes = Bytes::from(raw);
+        let base = bytes.as_ptr() as usize;
+        let decoded = decode_frames(bytes).expect("lengthless stream");
+        let Some(Frame::Stream { data, .. }) = decoded.first() else {
+            panic!("expected stream");
+        };
+        assert_eq!(data.as_ptr() as usize, base + 2);
     }
 
     #[test]
@@ -739,5 +757,144 @@ mod tests {
             frame.encode(&mut encoded);
             assert_eq!(frame.encoded_len(), encoded.len(), "{frame:?}");
         }
+    }
+
+    #[test]
+    fn direct_frame_helpers_match_frame_encode() {
+        let payload = Bytes::from(vec![0x5a; 300]);
+        let id = StreamId(0x1234);
+        for offset in [0, 63, 64, 16_383, 16_384] {
+            let mut frame = Vec::new();
+            Frame::Crypto {
+                offset,
+                data: payload.clone(),
+            }
+            .encode(&mut frame);
+            assert_eq!(crypto_frame_len(offset, payload.len()), frame.len());
+            let mut direct = Vec::new();
+            encode_crypto_frame(&mut direct, offset, &payload);
+            assert_eq!(direct, frame);
+
+            for fin in [false, true] {
+                frame.clear();
+                Frame::Stream {
+                    id,
+                    offset,
+                    data: payload.clone(),
+                    fin,
+                }
+                .encode(&mut frame);
+                assert_eq!(
+                    stream_frame_len(id, offset, payload.len(), fin),
+                    frame.len()
+                );
+                direct.clear();
+                encode_stream_frame(&mut direct, id, offset, &payload, fin);
+                assert_eq!(direct, frame);
+            }
+        }
+        let mut frame = Vec::new();
+        Frame::Datagram(payload.clone()).encode(&mut frame);
+        assert_eq!(datagram_frame_len(payload.len()), frame.len());
+        let mut direct = Vec::new();
+        encode_datagram_frame(&mut direct, &payload);
+        assert_eq!(direct, frame);
+    }
+
+    fn best_of(rounds: usize, mut f: impl FnMut() -> f64) -> f64 {
+        let mut best = f64::MAX;
+        for _ in 0..rounds {
+            best = best.min(f());
+        }
+        best
+    }
+
+    #[test]
+    #[ignore = "shadowquic benchmark"]
+    fn shadowquic_bench_frame_encode() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const ITERS: usize = 8_192;
+        let payload = vec![0x5a; 1_200];
+        let id = StreamId(4);
+        let mut out = Vec::with_capacity(2_048);
+        let new = best_of(7, || {
+            let start = Instant::now();
+            for _ in 0..ITERS {
+                out.clear();
+                let len = stream_frame_len(id, 0, payload.len());
+                encode_stream_frame(&mut out, id, 0, &payload, false);
+                assert_eq!(len, out.len());
+                black_box(out.len());
+            }
+            start.elapsed().as_nanos() as f64 / ITERS as f64
+        });
+        let old = best_of(5, || {
+            let start = Instant::now();
+            for _ in 0..ITERS {
+                out.clear();
+                let frame = Frame::Stream {
+                    id,
+                    offset: 0,
+                    data: Bytes::copy_from_slice(&payload),
+                    fin: false,
+                };
+                frame.encode(&mut out);
+                black_box(out.len());
+            }
+            start.elapsed().as_nanos() as f64 / ITERS as f64
+        });
+        println!("BENCH shadowquic-frame-encode-direct {old:.1} {new:.1}");
+    }
+
+    #[test]
+    #[ignore = "shadowquic benchmark"]
+    fn shadowquic_bench_frame_decode() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const ITERS: usize = 8_192;
+        let payload = vec![0x5a; 512];
+        let mut raw = Vec::new();
+        encode_crypto_frame(&mut raw, 0, &payload);
+        encode_stream_frame(&mut raw, StreamId(4), 0, &payload, false);
+        encode_datagram_frame(&mut raw, &payload);
+        let new = best_of(7, || {
+            let start = Instant::now();
+            for _ in 0..ITERS {
+                let frames = decode_frames(Bytes::from(raw.clone())).expect("decodes");
+                let mut total = 0usize;
+                for frame in frames {
+                    if let Frame::Crypto { data, .. }
+                    | Frame::Stream { data, .. }
+                    | Frame::Datagram(data) = frame
+                    {
+                        total += data.len();
+                        black_box(data.as_ptr());
+                    }
+                }
+                black_box(total);
+            }
+            start.elapsed().as_nanos() as f64 / ITERS as f64
+        });
+        let old = best_of(5, || {
+            let start = Instant::now();
+            for _ in 0..ITERS {
+                let frames = decode_frames(Bytes::from(raw.clone())).expect("decodes");
+                let mut total = 0usize;
+                for frame in frames {
+                    if let Frame::Crypto { data, .. }
+                    | Frame::Stream { data, .. }
+                    | Frame::Datagram(data) = frame
+                    {
+                        let copied = Bytes::copy_from_slice(&data);
+                        total += copied.len();
+                        black_box(copied.as_ptr());
+                    }
+                }
+                black_box(total);
+            }
+            start.elapsed().as_nanos() as f64 / ITERS as f64
+        });
+        println!("BENCH shadowquic-frame-decode-shared {old:.1} {new:.1}");
     }
 }
