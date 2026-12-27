@@ -178,9 +178,7 @@ impl SpaceState {
         let largest = self.largest_recv_pn?;
         let mut blocks: Vec<(u64, u64)> = Vec::new();
         let mut iter = self.received.iter().rev();
-        let Some(&top) = iter.next() else {
-            return None;
-        };
+        let &top = iter.next()?;
         let mut block_high = top;
         let mut block_low = top;
         for &pn in iter {
@@ -965,7 +963,7 @@ impl Connection {
                 };
                 if header.version == 0 {
                     if self.side == Side::Client {
-                        self.handle_version_negotiation(now, &slice[..]);
+                        self.handle_version_negotiation(now, slice);
                     }
                     break;
                 }
@@ -1943,7 +1941,7 @@ impl Connection {
                     let Some(frame) = self.spaces[index].control.front().cloned() else {
                         break;
                     };
-                    let encoded = wire::encode_frames(&[frame.clone()]);
+                    let encoded = wire::encode_frames(std::slice::from_ref(&frame));
                     if payload.len() + encoded.len() > capacity {
                         break;
                     }
@@ -2307,7 +2305,7 @@ impl Connection {
                 }
             };
             let (frame, sent) = frame_and_sent;
-            let encoded = wire::encode_frames(&[frame.clone()]);
+            let encoded = wire::encode_frames(std::slice::from_ref(&frame));
             if payload.len() + encoded.len() > capacity {
                 if let Frame::Stream {
                     id,
@@ -2383,10 +2381,7 @@ fn mark_stream_acked(tx: &mut StreamTx, offset: u64, len: u64, fin: bool) -> usi
         tx.fin_acked = true;
     }
     let mut drained = 0usize;
-    loop {
-        let Some((&start, &end)) = tx.acked.first_key_value() else {
-            break;
-        };
+    while let Some((&start, &end)) = tx.acked.first_key_value() {
         if start > tx.send_base {
             break;
         }
@@ -2433,10 +2428,7 @@ fn merge_acked(map: &mut BTreeMap<u64, u64>, start: u64, end: u64) {
 }
 
 fn assemble_rx(rx: &mut StreamRx) {
-    loop {
-        let Some((&start, _)) = rx.out_of_order.first_key_value() else {
-            break;
-        };
+    while let Some((&start, _)) = rx.out_of_order.first_key_value() {
         if start > rx.buffered_end {
             break;
         }
@@ -2553,8 +2545,8 @@ pub struct RecvStream<'a> {
     id: StreamId,
 }
 
-impl<'a> RecvStream<'a> {
-    pub fn read<'b>(&'b mut self, _ordered: bool) -> Result<Chunks<'b>, ReadableError> {
+impl RecvStream<'_> {
+    pub fn read(&mut self, _ordered: bool) -> Result<Chunks<'_>, ReadableError> {
         let Some(state) = self.conn.streams.get(&self.id) else {
             return Err(ReadableError::ClosedStream);
         };

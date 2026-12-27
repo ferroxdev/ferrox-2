@@ -759,7 +759,7 @@ impl Default for TransportConfig {
             datagram_receive_buffer_size: Some(1_250_000),
             datagram_send_buffer_size: 1024 * 1024,
             max_datagram_frame_size: None,
-            congestion_controller_factory: Arc::new(super::congestion::CubicConfig::default()),
+            congestion_controller_factory: Arc::new(super::congestion::CubicConfig),
             enable_segmentation_offload: true,
         }
     }

@@ -946,8 +946,8 @@ fn build_controller(
             );
             Arc::new(BrutalFactory { config }).build(now, mtu)
         }
-        MODE_CUBIC => Arc::new(CubicConfig::default()).build(now, mtu),
-        MODE_NEWRENO => Arc::new(NewRenoConfig::default()).build(now, mtu),
+        MODE_CUBIC => Arc::new(CubicConfig).build(now, mtu),
+        MODE_NEWRENO => Arc::new(NewRenoConfig).build(now, mtu),
         _ => Box::new(ProfileBbr::new(profile, cwnd, mtu, mtu)),
     }
 }
@@ -1270,10 +1270,10 @@ fn transport_config(
     } else {
         match cc {
             "cubic" => {
-                t.congestion_controller_factory(Arc::new(CubicConfig::default()));
+                t.congestion_controller_factory(Arc::new(CubicConfig));
             }
             "new_reno" | "new-reno" | "reno" => {
-                t.congestion_controller_factory(Arc::new(NewRenoConfig::default()));
+                t.congestion_controller_factory(Arc::new(NewRenoConfig));
             }
             _ => {
                 t.congestion_controller_factory(Arc::new(BbrProfileFactory {

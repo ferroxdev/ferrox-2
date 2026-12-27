@@ -583,14 +583,10 @@ impl crypto::Session for ShadowSession {
     }
 
     fn peer_identity(&self) -> Option<Box<dyn Any>> {
-        self.inner.as_ref()?.peer_certificates().map(|certs| {
-            Box::new(
-                certs
-                    .iter()
-                    .cloned()
-                    .collect::<Vec<CertificateDer<'static>>>(),
-            ) as Box<dyn Any>
-        })
+        self.inner
+            .as_ref()?
+            .peer_certificates()
+            .map(|certs| Box::new(certs.to_vec()) as Box<dyn Any>)
     }
 
     fn early_crypto(&self) -> Option<(Box<dyn HeaderProtectionKey>, Box<dyn PacketKey>)> {

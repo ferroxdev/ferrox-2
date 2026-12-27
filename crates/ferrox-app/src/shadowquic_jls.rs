@@ -127,19 +127,10 @@ impl JlsUser {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct JlsClientConfig {
     pub enable: bool,
     pub user: JlsUser,
-}
-
-impl Default for JlsClientConfig {
-    fn default() -> Self {
-        Self {
-            enable: false,
-            user: JlsUser::default(),
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -705,13 +696,13 @@ trait WriteHs {
 
 impl WriteHs for ClientConnection {
     fn write_hs(&mut self, out: &mut Vec<u8>) -> Option<KeyChange> {
-        (&mut **self).write_hs(out)
+        (**self).write_hs(out)
     }
 }
 
 impl WriteHs for ServerConnection {
     fn write_hs(&mut self, out: &mut Vec<u8>) -> Option<KeyChange> {
-        (&mut **self).write_hs(out)
+        (**self).write_hs(out)
     }
 }
 
