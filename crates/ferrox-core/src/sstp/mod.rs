@@ -56,10 +56,10 @@ impl Discovery {
         }
     }
 
-    fn tick(&mut self, now: Instant) -> Option<Vec<u8>> {
+    fn tick(&mut self, now: Instant) -> (Option<Vec<u8>>, bool) {
         match self {
             Self::Host(host) => host.tick(now),
-            Self::Router(router) => router.tick(now),
+            Self::Router(router) => (router.tick(now), false),
         }
     }
 
@@ -422,15 +422,15 @@ impl<S: Read + Write + RecordAlignment> Call<S> {
             return Ok(Vec::new());
         }
         let pending_before = self.discovery.as_ref().is_some_and(Discovery::pending);
-        let reply = if self.connected {
+        let (reply, changed) = if self.connected {
             self.discovery
                 .as_mut()
-                .and_then(|discovery| discovery.tick(now))
+                .map_or((None, false), |discovery| discovery.tick(now))
         } else {
-            None
+            (None, false)
         };
         let pending_after = self.discovery.as_ref().is_some_and(Discovery::pending);
-        let changed = reply.is_some() || pending_before != pending_after;
+        let changed = changed || reply.is_some() || pending_before != pending_after;
         if let Some(reply) = reply {
             self.send_ip(&reply)?;
         }
@@ -798,5 +798,40 @@ fn connect_server<S: Read + Write>(conn: &mut wire::Conn<S>) -> Result<(), Strin
                 return Err(format!("unexpected SSTP connect message: {message}"));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn tick_refreshes_configuration_after_search_domain_expiry() {
+        let now = Instant::now();
+        let mut call = Call {
+            conn: wire::Conn::test(Cursor::new(Vec::new())),
+            link: ppp::Link::new(auth::AuthConfig::default(), 1500, now),
+            setup: Setup::Client { mppe: false },
+            server: false,
+            mtu: 1500,
+            certificate: Vec::new(),
+            network_started: true,
+            connected: true,
+            username: String::new(),
+            lease: None,
+            discovery: Some(Discovery::Host(Box::new(
+                ip::Host::expiring_search_domain(now),
+            ))),
+            link_mtu: 1500,
+            configuration: ip::DiscoveryConfig::default(),
+            deadline: now + Duration::from_secs(120),
+            echo_pending: false,
+        };
+        call.update_configuration();
+        assert_eq!(call.configuration().search_domains.len(), 1);
+        assert_eq!(call.configuration().search_domains[0], "corp.example");
+        call.tick(now + Duration::from_secs(11)).unwrap();
+        assert!(call.configuration().search_domains.is_empty());
     }
 }

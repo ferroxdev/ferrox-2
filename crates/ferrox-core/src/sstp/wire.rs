@@ -216,6 +216,18 @@ impl<S> fmt::Debug for Conn<S> {
 }
 
 impl<S> Conn<S> {
+    #[cfg(test)]
+    pub(crate) fn test(io: S) -> Self {
+        Self {
+            io,
+            buf: Bytes::new(),
+            scratch: vec![0u8; READ_BUFFER],
+            out: Vec::new(),
+            nonce: [0; 32],
+            hash_protocol: 0,
+        }
+    }
+
     fn from_reader(reader: BufReader<S>) -> Self {
         let buf = Bytes::copy_from_slice(reader.buffer());
         let io = reader.into_inner();
