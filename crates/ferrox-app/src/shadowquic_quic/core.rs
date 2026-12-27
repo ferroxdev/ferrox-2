@@ -1146,10 +1146,6 @@ impl Connection {
             })
         };
         let Some(plaintext) = plaintext else {
-            eprintln!(
-                "[dbg-core] decrypt failed side={:?} space={space:?} pn={} phase={} current_phase={} largest={largest:?}",
-                self.side, unprotected.pn, unprotected.key_phase, self.keys.data_phase
-            );
             return false;
         };
         if rotate {
