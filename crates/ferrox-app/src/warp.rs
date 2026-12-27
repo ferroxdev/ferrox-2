@@ -5056,6 +5056,7 @@ pub(crate) fn register_command(args: &mut impl Iterator<Item = String>, usage: f
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpStream;
 
     fn sample_spec() -> WarpSpec {
         WarpSpec {
