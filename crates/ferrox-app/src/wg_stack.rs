@@ -2512,7 +2512,7 @@ impl ClientStack {
             let idle = flow.established
                 && !flow.up_pending()
                 && self.sockets.get::<TcpSocket>(flow.handle).send_queue() == 0;
-            let delay = if idle {
+            let delay = if idle || self.flows.len() == 1 {
                 None
             } else {
                 self.ack_delay.map(|delay| {

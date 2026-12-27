@@ -48,7 +48,7 @@ const UDP_CREDIT_DUPLEX_FAST: usize = 448 * 1024;
 const UDP_CREDIT_DUPLEX_SLOW: usize = 640 * 1024;
 const UDP_CREDIT_DUPLEX_THRESHOLD: u128 = 48 * 1024 * 1024;
 const UDP_CREDIT_REFERENCE_SAMPLE: usize = 512 * 1024;
-const UDP_CREDIT_MAX: usize = 2048 * 1024;
+const UDP_CREDIT_MAX: usize = 1024 * 1024;
 const UDP_ACK_BATCH_RATE: u128 = 12_000;
 const UDP_ACK_BATCH_SAMPLE: Duration = Duration::from_millis(50);
 const UDP_ACK_BATCH_WINDOW: Duration = Duration::from_micros(20);
@@ -1165,10 +1165,6 @@ impl ControlStream {
                     .is_none_or(|at| at.elapsed() >= UDP_ACK_BATCH_SAMPLE)
                 && acknowledge
                 && matches!(&self.wire, Wire::Udp { .. })
-                && !self
-                    .acked
-                    .as_ref()
-                    .is_some_and(|acked| acked.ferrox_credit.load(Ordering::Relaxed))
             {
                 if let Some(wake) = &self.wake {
                     wake.take();
