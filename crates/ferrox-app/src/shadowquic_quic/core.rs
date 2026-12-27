@@ -2946,7 +2946,7 @@ mod tests {
         use std::hint::black_box;
         use std::time::Instant;
         const CHUNKS: usize = 64;
-        const CHUNK: usize = 256;
+        const CHUNK: usize = 1_200;
         const ITERS: usize = 2_048;
         let data = Bytes::from(vec![0x3c; CHUNKS * CHUNK]);
         let mut best = [f64::MAX; 2];
