@@ -106,7 +106,7 @@ struct CloseState {
 
 struct CryptoRecv {
     next: u64,
-    out_of_order: BTreeMap<u64, Vec<u8>>,
+    out_of_order: BTreeMap<u64, Bytes>,
     ready: Vec<u8>,
 }
 
@@ -243,11 +243,11 @@ struct StreamTx {
 }
 
 struct StreamRx {
-    buffered: VecDeque<u8>,
+    buffered: VecDeque<Bytes>,
     read_offset: u64,
     buffered_end: u64,
     highest: u64,
-    out_of_order: BTreeMap<u64, Vec<u8>>,
+    out_of_order: BTreeMap<u64, Bytes>,
     final_size: Option<u64>,
     reset: Option<u64>,
     stopped: Option<u64>,
@@ -444,6 +444,48 @@ fn open_packet(key: &dyn PacketKey, pn: u64, header: &[u8], payload: &mut Vec<u8
     let len = plain.len();
     payload.truncate(len);
     true
+}
+
+fn receive_crypto(recv: &mut CryptoRecv, offset: u64, data: Bytes) {
+    let Some(end) = offset.checked_add(data.len() as u64) else {
+        return;
+    };
+    if end <= recv.next {
+        return;
+    }
+    let mut start = offset;
+    let mut slice = data;
+    if start < recv.next {
+        let skip = usize::try_from(recv.next - start).unwrap_or(usize::MAX);
+        if skip >= slice.len() {
+            return;
+        }
+        slice = slice.slice(skip..);
+        start = recv.next;
+    }
+    if start == recv.next {
+        recv.ready.extend_from_slice(&slice);
+        recv.next = end;
+        loop {
+            let Some((&ooo_offset, _)) = recv.out_of_order.first_key_value() else {
+                break;
+            };
+            if ooo_offset > recv.next {
+                break;
+            }
+            let Some(ooo_data) = recv.out_of_order.remove(&ooo_offset) else {
+                break;
+            };
+            let ooo_end = ooo_offset + ooo_data.len() as u64;
+            if ooo_end > recv.next {
+                let skip = usize::try_from(recv.next - ooo_offset).unwrap_or(usize::MAX);
+                recv.ready.extend_from_slice(&ooo_data[skip..]);
+                recv.next = ooo_end;
+            }
+        }
+    } else {
+        recv.out_of_order.insert(start, slice);
+    }
 }
 
 impl Connection {
@@ -938,50 +980,8 @@ impl Connection {
         Ok(())
     }
 
-    fn receive_crypto(&mut self, space_index: usize, offset: u64, data: &[u8]) {
-        let end = match offset.checked_add(data.len() as u64) {
-            Some(end) => end,
-            None => return,
-        };
-        let recv = &mut self.spaces[space_index].crypto.recv;
-        if end <= recv.next {
-            return;
-        }
-        let mut start = offset;
-        let mut slice = data;
-        if start < recv.next {
-            let skip = usize::try_from(recv.next - start).unwrap_or(usize::MAX);
-            if skip >= slice.len() {
-                return;
-            }
-            slice = &slice[skip..];
-            start = recv.next;
-        }
-        if start == recv.next {
-            recv.ready.extend_from_slice(slice);
-            recv.next = end;
-            loop {
-                let first = recv
-                    .out_of_order
-                    .first_key_value()
-                    .map(|(offset, data)| (*offset, data.clone()));
-                let Some((ooo_offset, ooo_data)) = first else {
-                    break;
-                };
-                if ooo_offset > recv.next {
-                    break;
-                }
-                recv.out_of_order.remove(&ooo_offset);
-                let ooo_end = ooo_offset + ooo_data.len() as u64;
-                if ooo_end > recv.next {
-                    let skip = usize::try_from(recv.next - ooo_offset).unwrap_or(usize::MAX);
-                    recv.ready.extend_from_slice(&ooo_data[skip..]);
-                    recv.next = ooo_end;
-                }
-            }
-        } else {
-            recv.out_of_order.insert(start, slice.to_vec());
-        }
+    fn receive_crypto(&mut self, space_index: usize, offset: u64, data: Bytes) {
+        receive_crypto(&mut self.spaces[space_index].crypto.recv, offset, data);
     }
 
     fn handle_datagram(
@@ -1232,7 +1232,7 @@ impl Connection {
                 self.on_ack(now, space_index, largest, delay, first_range, &ranges);
             }
             Frame::Crypto { offset, data } => {
-                self.receive_crypto(space_index, offset, &data);
+                self.receive_crypto(space_index, offset, data);
             }
             Frame::Stream {
                 id,
@@ -1243,7 +1243,7 @@ impl Connection {
                 if space_index != 2 {
                     return Err(protocol_violation("STREAM in handshake space"));
                 }
-                self.on_stream_frame(id, offset, &data, fin)?;
+                self.on_stream_frame(id, offset, data, fin)?;
             }
             Frame::ResetStream {
                 id,
@@ -1656,7 +1656,7 @@ impl Connection {
         &mut self,
         id: StreamId,
         offset: u64,
-        data: &[u8],
+        data: Bytes,
         fin: bool,
     ) -> Result<(), TransportError> {
         let side = self.side;
@@ -1719,7 +1719,7 @@ impl Connection {
             rx.final_size = Some(end);
         }
         if !data.is_empty() {
-            rx.out_of_order.insert(offset, data.to_vec());
+            rx.out_of_order.insert(offset, data);
             assemble_rx(rx);
         }
         Ok(())
@@ -2537,7 +2537,7 @@ fn assemble_rx(rx: &mut StreamRx) {
         if end > rx.buffered_end {
             let skip = usize::try_from(rx.buffered_end - start).unwrap_or(usize::MAX);
             if skip < data.len() {
-                rx.buffered.extend(data[skip..].iter().copied());
+                rx.buffered.push_back(data.slice(skip..));
                 rx.buffered_end = end;
             }
         }
@@ -2700,17 +2700,20 @@ impl Chunks<'_> {
         if rx.stopped.is_some() {
             return Ok(None);
         }
-        if rx.buffered.is_empty() {
+        let Some(front) = rx.buffered.front() else {
             if rx.final_size == Some(rx.read_offset) {
                 return Ok(None);
             }
             return Err(ReadError::Blocked);
-        }
-        let take = max_len.min(rx.buffered.len());
+        };
+        let take = max_len.min(front.len());
         if take == 0 {
             return Err(ReadError::Blocked);
         }
-        let bytes: Vec<u8> = rx.buffered.drain(..take).collect();
+        let mut bytes = rx.buffered.pop_front().unwrap_or_default();
+        if take < bytes.len() {
+            rx.buffered.push_front(bytes.split_off(take));
+        }
         rx.read_offset += take as u64;
         let new_max = rx.read_offset.saturating_add(rx.window);
         let threshold = (rx.window / 2).max(1);
@@ -2752,9 +2755,7 @@ impl Chunks<'_> {
                 .control
                 .push_back(Frame::MaxStreamData { id, maximum: limit });
         }
-        Ok(Some(Chunk {
-            bytes: Bytes::from(bytes),
-        }))
+        Ok(Some(Chunk { bytes }))
     }
 
     pub fn finalize(&mut self) -> Result<(), ClosedStream> {
@@ -2891,5 +2892,58 @@ impl Datagrams<'_> {
         let data = self.conn.datagrams_recv.pop_front()?;
         self.conn.datagrams_recv_len = self.conn.datagrams_recv_len.saturating_sub(data.len());
         Some(data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crypto_receive_shares_out_of_order_payload() {
+        let mut recv = CryptoRecv {
+            next: 0,
+            out_of_order: BTreeMap::new(),
+            ready: Vec::new(),
+        };
+        let data = Bytes::copy_from_slice(b"abcdefgh");
+        let base = data.as_ptr() as usize;
+        receive_crypto(&mut recv, 4, data.slice(4..8));
+        let stored = recv.out_of_order.get(&4).expect("buffered crypto");
+        assert_eq!(stored.as_ptr() as usize, base + 4);
+        receive_crypto(&mut recv, 0, data.slice(0..4));
+        assert_eq!(recv.ready, b"abcdefgh");
+        assert_eq!(recv.next, 8);
+        assert!(recv.out_of_order.is_empty());
+    }
+
+    #[test]
+    fn stream_assembly_shares_payload() {
+        let mut rx = StreamRx {
+            buffered: VecDeque::new(),
+            read_offset: 0,
+            buffered_end: 0,
+            highest: 0,
+            out_of_order: BTreeMap::new(),
+            final_size: None,
+            reset: None,
+            stopped: None,
+            max_data: 0,
+            window: 0,
+        };
+        let data = Bytes::copy_from_slice(b"0123456789");
+        let base = data.as_ptr() as usize;
+        rx.out_of_order.insert(4, data.slice(4..8));
+        assemble_rx(&mut rx);
+        assert_eq!(rx.buffered_end, 8);
+        let first = rx.buffered.front().expect("assembled bytes");
+        assert_eq!(first.as_ptr() as usize, base + 4);
+        assert_eq!(first.as_ref(), b"4567");
+        rx.out_of_order.insert(6, data.slice(6..10));
+        assemble_rx(&mut rx);
+        assert_eq!(rx.buffered_end, 10);
+        let tail = rx.buffered.back().expect("overlapping tail");
+        assert_eq!(tail.as_ptr() as usize, base + 8);
+        assert_eq!(tail.as_ref(), b"89");
     }
 }
