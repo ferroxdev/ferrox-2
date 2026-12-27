@@ -53,7 +53,7 @@ pub mod transport_parameters;
 pub(crate) mod types;
 mod wire;
 
-pub use core::{Chunk, Chunks, Connection, Datagrams, RecvStream, SendStream, Streams};
+pub use core::Connection;
 pub use types::*;
 
 use std::collections::HashMap;

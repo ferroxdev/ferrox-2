@@ -1793,7 +1793,7 @@ impl Connection {
                 .sent
                 .iter()
                 .filter(|(_, packet)| packet.ack_eliciting)
-                .max_by_key(|(&pn, _)| pn)
+                .max_by_key(|&(&pn, _)| pn)
                 .map(|(&pn, packet)| (pn, packet.clone()));
             let Some((_, packet)) = last else {
                 continue;
@@ -2714,7 +2714,7 @@ impl SendStream<'_> {
         if allowed == 0 {
             return Err(WriteError::Blocked);
         }
-        tx.buffer.extend_from_slice(&buf[..allowed]);
+        tx.buffer.extend(buf[..allowed].iter().copied());
         tx.next_offset += allowed as u64;
         self.conn.conn_tx_reserved += allowed as u64;
         Ok(allowed)

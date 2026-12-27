@@ -45,7 +45,7 @@ pub fn parse_long_header(datagram: &[u8]) -> Option<LongHeader> {
     if dcid_len > 20 {
         return None;
     }
-    let mut cursor = 6;
+    let mut cursor: usize = 6;
     let dcid_bytes = datagram.get(cursor..cursor.checked_add(dcid_len)?)?;
     let dcid = ConnectionId::new(dcid_bytes);
     cursor += dcid_len;

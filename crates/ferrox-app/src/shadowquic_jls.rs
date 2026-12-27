@@ -434,7 +434,7 @@ fn zero_psk_binders(message: &mut [u8]) -> Option<()> {
     if kind != 1 {
         return None;
     }
-    let mut position = 4;
+    let mut position: usize = 4;
     position = position.checked_add(2 + 32)?;
     let session_len = usize::from(*message.get(position)?);
     position += 1;
@@ -515,7 +515,7 @@ fn client_hello_server_name(message: &[u8]) -> Option<String> {
     if kind != 1 {
         return None;
     }
-    let mut position = 4;
+    let mut position: usize = 4;
     position = position.checked_add(2 + 32)?;
     let session_len = usize::from(*message.get(position)?);
     position += 1;
@@ -691,12 +691,10 @@ fn drain_write<C: WriteHs>(connection: &mut C) -> TlsWrites {
         let before = scratch.len();
         let change = connection.write_hs(&mut scratch);
         let bytes = scratch.split_off(before);
-        if !bytes.is_empty() || change.is_some() {
-            writes.push((bytes, change));
-        }
         if bytes.is_empty() && change.is_none() {
             break;
         }
+        writes.push((bytes, change));
     }
     writes
 }
