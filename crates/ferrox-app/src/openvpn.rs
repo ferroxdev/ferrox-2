@@ -411,7 +411,7 @@ impl Wire {
         match self {
             Self::Udp { socket, ipv6, .. } => {
                 for chunk in packets.chunks(crate::wg::SEND_BATCH) {
-                    crate::wg::send_batch(socket, *ipv6, None, chunk, false)?;
+                    crate::wg::send_batch(socket, *ipv6, None, chunk, true)?;
                 }
                 Ok(())
             }
@@ -2537,7 +2537,7 @@ fn run_server_wire(
                 !tcp,
                 !tcp,
                 false,
-                None,
+                Some(16 * 1024),
                 stack_turn_wake,
             );
         })
