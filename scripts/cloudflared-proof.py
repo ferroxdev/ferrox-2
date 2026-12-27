@@ -26,7 +26,6 @@ SCENARIOS = (
 )
 
 PROVEN = set(SCENARIOS)
-SPEED_ONLY = set()
 
 
 def load(path):
@@ -84,13 +83,10 @@ def compare(base_path, head_path):
         if head_bytes > base_bytes:
             reasons.append("alloc bytes increased")
         allocation_saving = scenario in PROVEN
-        speed_only = scenario in SPEED_ONLY
         if allocation_saving and not (head_allocs < base_allocs or head_bytes < base_bytes):
             reasons.append("no allocation saving")
         base_time = median(base_rows, "time_ns")
         head_time = median(head_rows, "time_ns")
-        if speed_only and head_time * 1.02 >= base_time:
-            reasons.append("time gain below 1.02x")
         base_cpu = median(base_rows, "cpu_ticks")
         head_cpu = median(head_rows, "cpu_ticks")
         base_ops = median(base_rows, "ops_per_sec")
@@ -103,7 +99,7 @@ def compare(base_path, head_path):
         if reasons:
             verdict = "; ".join(reasons)
             failures.append(f"{scenario}: {verdict}")
-        elif allocation_saving or speed_only:
+        elif allocation_saving:
             verdict = "proven"
         else:
             verdict = "checked"
@@ -119,7 +115,6 @@ def compare(base_path, head_path):
         return 1
     print(
         f"\n{len(PROVEN)}/{len(SCENARIOS)} Cloudflared proof rows are gated for an allocation saving; "
-        f"{len(SPEED_ONLY)}/{len(SCENARIOS)} for a speedup; "
         f"all {len(SCENARIOS)} rows match bytes and never allocate more."
     )
     return 0
