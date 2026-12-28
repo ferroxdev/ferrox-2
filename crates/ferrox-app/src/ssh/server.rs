@@ -1862,7 +1862,11 @@ fn configure_unix_process(process: &mut Command, user: &LocalUser, pty: bool) {
             if libc::setsid() < 0 {
                 return Err(io::Error::last_os_error());
             }
-            if pty && libc::ioctl(0, libc::TIOCSCTTY.into(), 0) < 0 {
+            #[cfg(target_vendor = "apple")]
+            let tiocsctty = libc::c_ulong::from(libc::TIOCSCTTY);
+            #[cfg(not(target_vendor = "apple"))]
+            let tiocsctty = libc::TIOCSCTTY;
+            if pty && libc::ioctl(0, tiocsctty, 0) < 0 {
                 return Err(io::Error::last_os_error());
             }
             if switch {
