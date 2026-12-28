@@ -473,26 +473,45 @@ fn wait_uot_readable(_sockets: &[Option<&UdpSocket>], timeout: std::time::Durati
     false
 }
 
+fn send_uot_udp_retry(
+    socket: &UdpSocket,
+    payload: &[u8],
+    target: SocketAddr,
+    connected: bool,
+) -> bool {
+    let sent = if connected {
+        socket.send(payload)
+    } else {
+        socket.send_to(payload, target)
+    };
+    match sent {
+        Ok(_) => false,
+        Err(error) => matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock
+                | std::io::ErrorKind::Interrupted
+                | std::io::ErrorKind::PermissionDenied
+        ),
+    }
+}
+
 fn send_uot_udp(socket: &UdpSocket, payload: &[u8], target: SocketAddr, connected: bool) {
     for _ in 0..8 {
-        let sent = if connected {
-            socket.send(payload)
-        } else {
-            socket.send_to(payload, target)
-        };
-        let retry = match sent {
-            Ok(_) => return,
-            Err(error) => matches!(
-                error.kind(),
-                std::io::ErrorKind::WouldBlock
-                    | std::io::ErrorKind::Interrupted
-                    | std::io::ErrorKind::PermissionDenied
-            ),
-        };
-        if !retry {
+        if !send_uot_udp_retry(socket, payload, target, connected) {
             return;
         }
         std::thread::sleep(crate::budgets::RELAY_POLL);
+    }
+}
+
+fn send_uot_udp_lane(socket: &UdpSocket, payload: &[u8], target: SocketAddr, connected: bool) {
+    for attempt in 0..8 {
+        if !send_uot_udp_retry(socket, payload, target, connected) {
+            return;
+        }
+        if attempt < 7 {
+            std::thread::yield_now();
+        }
     }
 }
 
@@ -526,19 +545,25 @@ pub(crate) trait UotStream: Read + Write + Clone + Send + 'static {
     fn finish(&self);
 }
 
-/// One `UoT` stream from a client: read its datagrams, carry each to a fresh UDP socket, and frame
-/// every reply back on the same stream. A name is resolved here, as the reference's `UoT` router does.
-#[allow(clippy::too_many_lines)]
-pub(crate) fn serve_server<S: UotStream>(
+struct UotServerSockets {
+    connect: bool,
+    fixed: Option<Destination>,
+    udp4: Option<UdpSocket>,
+    udp6: Option<UdpSocket>,
+    send4: Option<UdpSocket>,
+    send6: Option<UdpSocket>,
+    connected: Option<SocketAddr>,
+}
+
+fn uot_server_setup<S: UotStream>(
     stream: &S,
     version: u8,
-    plan: Option<Arc<proxy::RoutePlan>>,
-) {
+    plan: Option<&proxy::RoutePlan>,
+) -> Option<UotServerSockets> {
     let (connect, fixed) = if version == 2 {
         let mut request = stream.clone();
         let Ok(request) = read_uot_request(&mut request) else {
-            stream.abort();
-            return;
+            return None;
         };
         request
     } else {
@@ -547,12 +572,10 @@ pub(crate) fn serve_server<S: UotStream>(
     let fixed = (version == 2).then_some(fixed);
     if connect
         && fixed.as_ref().is_some_and(|target| {
-            plan.as_ref()
-                .is_some_and(|plan| plan.tier2_blocked(target, crate::router::Network::Udp))
+            plan.is_some_and(|plan| plan.tier2_blocked(target, crate::router::Network::Udp))
         })
     {
-        stream.abort();
-        return;
+        return None;
     }
     let connected = if connect {
         fixed.as_ref().and_then(|target| {
@@ -563,14 +586,12 @@ pub(crate) fn serve_server<S: UotStream>(
         None
     };
     if connect && connected.is_none() {
-        stream.abort();
-        return;
+        return None;
     }
     let udp4 = uot_bind(false);
     let udp6 = uot_bind(true);
     if udp4.is_none() && udp6.is_none() {
-        stream.abort();
-        return;
+        return None;
     }
     if let Some(peer) = connected {
         let socket = if peer.is_ipv4() {
@@ -579,53 +600,62 @@ pub(crate) fn serve_server<S: UotStream>(
             udp6.as_ref()
         };
         if socket.is_none_or(|socket| socket.connect(peer).is_err()) {
-            stream.abort();
-            return;
+            return None;
         }
     }
+    let (send4, send6) = match connected {
+        Some(peer) if peer.is_ipv4() => (Some(udp4.as_ref()?.try_clone().ok()?), None),
+        Some(_) => (None, Some(udp6.as_ref()?.try_clone().ok()?)),
+        None => {
+            let send4 = match udp4.as_ref() {
+                Some(socket) => Some(socket.try_clone().ok()?),
+                None => None,
+            };
+            let send6 = match udp6.as_ref() {
+                Some(socket) => Some(socket.try_clone().ok()?),
+                None => None,
+            };
+            (send4, send6)
+        }
+    };
+    Some(UotServerSockets {
+        connect,
+        fixed,
+        udp4,
+        udp6,
+        send4,
+        send6,
+        connected,
+    })
+}
+
+/// One `UoT` stream from a client: read its datagrams, carry each to a fresh UDP socket, and frame
+/// every reply back on the same stream. A name is resolved here, as the reference's `UoT` router does.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn serve_server<S: UotStream>(
+    stream: &S,
+    version: u8,
+    plan: Option<Arc<proxy::RoutePlan>>,
+) {
+    let Some(UotServerSockets {
+        connect,
+        fixed,
+        udp4,
+        udp6,
+        send4,
+        send6,
+        connected,
+    }) = uot_server_setup(stream, version, plan.as_deref())
+    else {
+        stream.abort();
+        return;
+    };
     let done = Arc::new(AtomicBool::new(false));
     let failed = Arc::new(AtomicBool::new(false));
     let reader_done = Arc::clone(&done);
     let reader_failed = Arc::clone(&failed);
     let mut reader = stream.clone();
     let mut replies = stream.clone();
-    let (send4, send6) = match connected {
-        Some(peer) if peer.is_ipv4() => {
-            let Some(send) = udp4.as_ref().and_then(|socket| socket.try_clone().ok()) else {
-                stream.abort();
-                return;
-            };
-            (Some(send), None)
-        }
-        Some(_) => {
-            let Some(send) = udp6.as_ref().and_then(|socket| socket.try_clone().ok()) else {
-                stream.abort();
-                return;
-            };
-            (None, Some(send))
-        }
-        None => {
-            let send4 = if let Some(socket) = udp4.as_ref() {
-                let Some(send) = socket.try_clone().ok() else {
-                    stream.abort();
-                    return;
-                };
-                Some(send)
-            } else {
-                None
-            };
-            let send6 = if let Some(socket) = udp6.as_ref() {
-                let Some(send) = socket.try_clone().ok() else {
-                    stream.abort();
-                    return;
-                };
-                Some(send)
-            } else {
-                None
-            };
-            (send4, send6)
-        }
-    };
     let send_connected = connected.is_some();
     let fixed_peer = connected;
     let spawned = std::thread::Builder::new()
@@ -728,6 +758,176 @@ pub(crate) fn serve_server<S: UotStream>(
     } else {
         stream.finish();
     }
+}
+
+/// The pooled form of `serve_server`: the reader and reply legs run as two lanes on the caller's
+/// pool, and the finish hook runs once after both have ended or on any early refusal.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn serve_server_lanes<S>(
+    stream: &S,
+    version: u8,
+    plan: Option<Arc<proxy::RoutePlan>>,
+    submit: fn(proxy::lane_pool::Step, proxy::lane_pool::Complete),
+    finish: Option<Box<dyn FnOnce() + Send>>,
+) where
+    S: UotStream + proxy::Duplicate,
+{
+    let Some(UotServerSockets {
+        connect,
+        fixed,
+        udp4,
+        udp6,
+        send4,
+        send6,
+        connected,
+    }) = uot_server_setup(stream, version, plan.as_deref())
+    else {
+        stream.abort();
+        if let Some(finish) = finish {
+            finish();
+        }
+        return;
+    };
+    stream.arm_read();
+    let failed = Arc::new(AtomicBool::new(false));
+    let reset = Arc::new(AtomicBool::new(false));
+    let stream_finish = stream.clone();
+    let cleanup_failed = Arc::clone(&failed);
+    let cleanup_reset = Arc::clone(&reset);
+    let cleanup: Box<dyn FnOnce() + Send> = Box::new(move || {
+        if cleanup_failed.load(Ordering::SeqCst) || cleanup_reset.load(Ordering::SeqCst) {
+            stream_finish.abort();
+        } else {
+            stream_finish.finish();
+        }
+        if let Some(finish) = finish {
+            finish();
+        }
+    });
+    let flow = proxy::RelayFinish::new(false, Arc::new(|| {}), Some(cleanup));
+    let reader_flow = Arc::clone(&flow);
+    let reader_failed = Arc::clone(&failed);
+    let mut reader = stream.clone();
+    let send_connected = connected.is_some();
+    let fixed_peer = connected;
+    let mut packets = UotPacketReader::default();
+    let reader_step: proxy::lane_pool::Step = Box::new(move || {
+        if reader_flow.ended() {
+            return proxy::lane_pool::Next::Done;
+        }
+        let mut moved = false;
+        loop {
+            if reader_flow.ended() {
+                return proxy::lane_pool::Next::Done;
+            }
+            let read =
+                packets.next_with(&mut reader, connect, fixed.as_ref(), |target, payload| {
+                    if plan
+                        .as_ref()
+                        .is_some_and(|plan| plan.tier2_blocked(target, crate::router::Network::Udp))
+                    {
+                        return;
+                    }
+                    let Some(target) = fixed_peer
+                        .or_else(|| match target {
+                            Destination::Address(address) => Some(*address),
+                            Destination::Name(host, port) => proxy::resolve_outbound(host, *port),
+                        })
+                        .filter(|address| {
+                            !proxy::direct_blocked(crate::router::Network::Udp, *address)
+                        })
+                    else {
+                        return;
+                    };
+                    let socket = if target.is_ipv4() {
+                        send4.as_ref()
+                    } else {
+                        send6.as_ref()
+                    };
+                    if let Some(socket) = socket {
+                        send_uot_udp_lane(socket, payload, target, send_connected);
+                    }
+                });
+            match read {
+                Ok(Some(_)) => moved = true,
+                Ok(None) => return proxy::lane_pool::Next::Done,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if moved {
+                        return proxy::lane_pool::Next::More;
+                    }
+                    proxy::note_wait_finish(&reader_flow);
+                    return proxy::lane_pool::Next::Idle;
+                }
+                Err(_) => {
+                    reader_failed.store(true, Ordering::SeqCst);
+                    return proxy::lane_pool::Next::Done;
+                }
+            }
+        }
+    });
+    let reply_flow = Arc::clone(&flow);
+    let reply_reset = Arc::clone(&reset);
+    let mut replies = stream.clone();
+    let mut buf = proxy::udp_buffer();
+    let reply_step: proxy::lane_pool::Step = Box::new(move || {
+        if reply_flow.ended() {
+            return proxy::lane_pool::Next::Done;
+        }
+        let connected_socket = connected.and_then(|peer| {
+            if peer.is_ipv4() {
+                udp4.as_ref()
+            } else {
+                udp6.as_ref()
+            }
+        });
+        let sockets: [Option<&UdpSocket>; 2] = if connected_socket.is_some() {
+            [connected_socket, None]
+        } else {
+            [udp4.as_ref(), udp6.as_ref()]
+        };
+        let mut moved = false;
+        for socket in sockets.into_iter().flatten() {
+            match socket.recv_from(&mut buf) {
+                Ok((n, source)) => {
+                    moved = true;
+                    if write_uot_packet(
+                        &mut replies,
+                        connect,
+                        &Destination::Address(source),
+                        &buf[..n],
+                    )
+                    .is_err()
+                    {
+                        reply_reset.store(true, Ordering::SeqCst);
+                        return proxy::lane_pool::Next::Done;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => {}
+            }
+        }
+        if moved {
+            return proxy::lane_pool::Next::More;
+        }
+        let families = sockets.iter().flatten().count();
+        let Some(socket) = sockets.into_iter().flatten().next() else {
+            return proxy::lane_pool::Next::Done;
+        };
+        // An unconnected flow may receive on either family; its descriptor wakes one, the short clock checks the other.
+        let idle = if families > 1 {
+            crate::budgets::RELAY_POLL.saturating_mul(16)
+        } else {
+            crate::budgets::RELAY_IDLE
+        };
+        proxy::note_wait_finish(&reply_flow);
+        proxy::note_wait_fd(proxy::wait_key(socket));
+        proxy::note_wait_idle(idle);
+        proxy::lane_pool::Next::Idle
+    });
+    let reader_done = proxy::stream_lane_done(&flow);
+    let reply_done = proxy::stream_lane_done(&flow);
+    submit(reader_step, Box::new(reader_done));
+    submit(reply_step, Box::new(reply_done));
 }
 
 struct UotCancel<S: UotStream> {
