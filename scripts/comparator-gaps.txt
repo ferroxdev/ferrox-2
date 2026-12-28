@@ -13,15 +13,11 @@ shadowtls-v1-tls-raw-down-1--srv-sing-box|mihomo|0.95|569
 shadowtls-v1-tls-raw-down-8--srv-sing-box|mihomo|0.98|569|amd
 # A/B run 52001025046 read 0.981x head and 0.964x base on AMD, so the V1 down-16 row stays filed.
 shadowtls-v1-tls-raw-down-16--srv-sing-box|mihomo|0.98|569|amd
-# AnyTLS, after an earlier change removed the per-byte queue: a CI run, standard, ubuntu-latest.
 # TUIC, after an earlier change turned the client lane's batched send on and stopped GRO coalescing reads its reader takes one at a time: a CI run, standard, ubuntu-latest.
 tuic-raw-up-1--srv-ferrox|sing-box|0.85|204
 tuic-raw-up-1--srv-sing-box|sing-box|0.95|204
 tuic-raw-down-8--srv-ferrox|sing-box|0.51|261
 tuic-raw-down-8--srv-sing-box|sing-box|0.27|261
-anytls-tls-raw-down-8--srv-ferrox|sing-box|0.84|249
-anytls-tls-raw-down-8--srv-sing-box|sing-box|0.91|249
-anytls-tls-raw-duplex-8--srv-sing-box|sing-box|0.87|197
 http-raw-down-8--srv-ferrox|sing-box|0.89|359
 http-raw-down-8--srv-xray-core|sing-box|0.86|359
 socks-raw-down-8--srv-ferrox|sing-box|0.89|359
