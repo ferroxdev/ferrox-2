@@ -1,6 +1,7 @@
 # Benchmark matrix
 
-Every cell measures one client engine against a fixed server engine on loopback. The grid runs `ferrox` and `xray-core` as servers for every scenario they admit, and `sing-box` as a third server in the standalone Hysteria v1 cell, where `xray-core` reads v2 only, in the AnyTLS, TUIC, Snell and IKEv2 cells, which `xray-core` does not carry at its pin, in the VLESS-over-QUIC cells, where `xray-core` has no QUIC transport, in the WireGuard cells, whose pinned endpoint carries both roles, and in the SSTP cells, which `xray-core` does not carry in either role. SlipStream runs only the ferrox server: the pinned raw comparators take a fixed target and cannot bridge the matrix's per-flow sinks, and `scripts/run-slipstream-rust.py` points their fixed target at the server's matrix-ready SOCKS inbound. Its rows measure ferrox and the two pinned raw comparator clients, `slipstream-rust` and `slipstream-anonvector`, which the standard and full tiers include by default. Every client the scenario's protocol and carrier admit is measured: both ferrox relay implementations (`ferrox`, the default copy client, and `ferrox-splice`, the explicit relay handoff), `xray-core`, `xray-core-rust`, `sing-box`, in the standard and full tiers `xray-rust`, `mihomo`, `concord`, `openvpn`, `openvpn3`, `slipstream-rust` and `slipstream-anonvector`, and — when the wildcard or `--all-clients` adds them or `--engines` names them — the optional clients `zray-core`, `xray-rs`, `rxray`, `ours`, `aerion`, `clash-rs`, `corduit` and `shar-core`. A standard or full run adds the top `--wildcard N` (default 1) of that set from `scripts/bench-wildcard.tsv`, a ranking `scripts/update-wildcard.py` regenerates from a real run's `cells/*/cell.json`; `--all-clients` measures the whole set so the ranking can be refreshed, and a smoke run adds none unless it is asked. `zray-core` gates its rows, while `xray-rs`, `rxray`, `ours`, `aerion`, `shar-core`, `slipstream-rust` and `slipstream-anonvector` (with `clash-rs` and `corduit`) publish only, so they cannot fail the gated engine. `scripts/run-ours.py` writes the YAML `ours` reads, `scripts/run-aerion.py` hands Aerion the Xray document with certificate checks relaxed, and `scripts/run-shar-core.py` drives the pinned `sc-ffi` library through its `runXray` invoke. `xray-core` is the reference wherever it participates; the standalone Hysteria v1, AnyTLS, TUIC, Snell, SSTP, IKEv2 and SlipStream cells have no `xray-core` control and are left to their ratio rows, with SlipStream running `ferrox` and the two pinned raw comparator clients. AnyTLS and TUIC run `ferrox`, `sing-box` and `xray-core-rust` as clients against both servers; the Snell and IKEv2 cells run `ferrox` and `sing-box`; the other engines name the missing protocol in the skipped list. `sing-box` is absent as a client from the `xhttp`, `kcp`, `quic`, Mux.Cool and `vless-hysteria` cells, the `vless-encryption-*` arms, and Shadowsocks cells with a transport: its pinned dialect has no such transport, no Mux.Cool carrier, and its VLESS has no `encryption` field. Those cells are skipped, not failed, and the raw Shadowsocks cells keep it. As a server it serves every scenario except the `xhttp` and `kcp` carriers, Mux.Cool, VLESS over `hysteria`, and the `vless-encryption-*` arms; among the QUIC cells the matrix registers it as a server for VLESS, AnyTLS and TUIC only. It serves VLESS, VMess and Trojan over the v2ray HTTP carriers; the full matrix does not generate Shadowsocks HTTP cells because no pinned reference serves Shadowsocks over `v2rayhttp`. Each remaining sing-box cell reads the same client outbound translated by `scripts/xray-to-singbox.py`; the Hysteria v1 and IKEv2 cells translate both the standalone client and the server, which sing-box carries at its pin. At its pin sing-box strips the X25519MLKEM768 key share from a REALITY handshake, which xray-core's REALITY server requires, so `scripts/patch-sing-box.py` restores it before the build and the cell measures the transport rather than a TLS refusal. The nightly standard run also builds and runs sing-box, so the translated client is exercised without a full dispatch. `openvpn` and `openvpn3` are built and run on Linux only; macOS and Windows skip them.
+Every cell measures one client engine against a fixed server engine on loopback. The grid runs `ferrox` and `xray-core` as servers for every scenario they admit, and `sing-box` as a third server in the standalone Hysteria v1 cell, where `xray-core` reads v2 only, in the AnyTLS, TUIC, Snell and IKEv2 cells, which `xray-core` does not carry at its pin, in the VLESS-over-QUIC cells, where `xray-core` has no QUIC transport, in the WireGuard cells, whose pinned endpoint carries both roles, and in the SSTP cells, which `xray-core` does not carry in either role. SlipStream runs only the ferrox server: the pinned raw comparators take a fixed target and cannot bridge the matrix's per-flow sinks, and `scripts/run-slipstream-rust.py` points their fixed target at the server's matrix-ready SOCKS inbound. Its rows measure ferrox and the two pinned raw comparator clients, `slipstream-rust` and `slipstream-anonvector`, which the standard and full tiers include by default. Every client the scenario's protocol and carrier admit is measured: both ferrox relay implementations (`ferrox`, the default copy client, and `ferrox-splice`, the explicit relay handoff), `xray-core`, `xray-core-rust`, `sing-box`, in the standard and full tiers `xray-rust`, `mihomo`, `concord`, `openvpn`, `openvpn3`, `slipstream-rust` and `slipstream-anonvector`, and — when the wildcard or `--all-clients` adds them or `--engines` names them — the optional clients `zray-core`, `xray-rs`, `rxray`, `ours`, `aerion`, `clash-rs`, `corduit` and `shar-core`. A standard or full run adds the top `--wildcard N` (default 1) of that set from `scripts/bench-wildcard.tsv`, a ranking `scripts/update-wildcard.py` regenerates from a real run's `cells/*/cell.json`; `--all-clients` measures the whole set so the ranking can be refreshed, and a smoke run adds none unless it is asked. `zray-core` gates its rows, while `xray-rs`, `rxray`, `ours`, `aerion`, `shar-core`, `slipstream-rust` and `slipstream-anonvector` (with `clash-rs` and `corduit`) publish only, so they cannot fail the gated engine. `scripts/run-ours.py` writes the YAML `ours` reads, `scripts/run-aerion.py` hands Aerion the Xray document with certificate checks relaxed, and `scripts/run-shar-core.py` drives the pinned `sc-ffi` library through its `runXray` invoke. `xray-core` is the reference wherever it participates; the standalone Hysteria v1, AnyTLS, TUIC, Snell, SSTP and IKEv2 cells have no `xray-core` control and are left to their ratio rows, with SlipStream running `ferrox` and the two pinned raw comparator clients. AnyTLS and TUIC run `ferrox`, `sing-box` and `xray-core-rust` as clients against both servers; the Snell and IKEv2 cells run `ferrox` and `sing-box`; the other engines name the missing protocol in the skipped list. `sing-box` is absent as a client from the `xhttp`, `kcp`, `quic`, Mux.Cool and `vless-hysteria` cells, the `vless-encryption-*` arms, and Shadowsocks cells with a transport: its pinned dialect has no such transport, no Mux.Cool carrier, and its VLESS has no `encryption` field. Those cells are skipped, not failed, and the raw Shadowsocks cells keep it. As a server it serves every scenario except the `xhttp` and `kcp` carriers, Mux.Cool, VLESS over `hysteria`, and the `vless-encryption-*` arms; among the QUIC cells the matrix registers it as a server for VLESS, AnyTLS and TUIC only. It serves VLESS, VMess and Trojan over the v2ray HTTP carriers; the full matrix does not generate Shadowsocks HTTP cells because no pinned reference serves Shadowsocks over `v2rayhttp`. Each remaining sing-box cell reads the same client outbound translated by `scripts/xray-to-singbox.py`; the Hysteria v1 and IKEv2 cells translate both the standalone client and the server, which sing-box carries at its pin. At its pin sing-box strips the X25519MLKEM768 key share from a REALITY handshake, which xray-core's REALITY server requires, so `scripts/patch-sing-box.py` restores it before the build and the cell measures the transport rather than a TLS refusal. The nightly standard run also builds and runs sing-box, so the translated client is exercised without a full dispatch. `openvpn`, `openvpn3` and the kernel WireGuard client are Linux-only and skipped elsewhere; `aether` is POSIX-only (`Linux`/`Darwin`), and `xray-core-rust` is built from its pinned release on Linux x86_64, macOS and Windows only, because the pin publishes no Linux aarch64 asset.
+>>>>>>> 94aaf7369 (fix(bench): unblock matrix tiers, platforms and gates)
 
 When a run adds `zray-core` (wildcard or `--engines`), it reads Mux.Cool on VLESS only, so the VMess, Trojan and Shadowsocks mux cells skip it. `xray-rust` joins every standard and full cell its pin admits, except VLESS over Hysteria: its Hysteria outbound speaks Hysteria's own proxy protocol, not a transport that carries VLESS. `matrix_rust_client_config` removes the CA file and verify certificate it rejects while keeping the certificate pin. `clash-rs` and `corduit` are opt-in client comparators, never servers and never in the default engine set; their per-peer rows are published but do not decide a cell, so an opt-in comparator cannot fail the gated engine. `mihomo` is a default client comparator in the standard and full tiers, never a server; unlike the opt-in class its per-peer rows do decide the gated engine. It is driven through the same `scripts/run-clash.py`, joins VLESS over the raw, TLS, WebSocket, TLS-WebSocket, TLS-gRPC and REALITY carriers, VMess over raw, TLS, WebSocket, TLS-WebSocket, TLS-gRPC and REALITY, Trojan over TLS raw, TLS-WebSocket, TLS-gRPC and REALITY, AnyTLS over TLS raw, legacy and 2022 Shadowsocks over raw, and ShadowTLS v1–v3 over raw, and names Mux.Cool, QUIC, Hysteria, KCP, HTTPUpgrade, xhttp, gRPC multi-mode, REALITY-gRPC, VLESS encryption, MASQUE, WARP, Snell, TUIC, SSH, WireGuard, the HTTP and SOCKS outbounds, plaintext Trojan WebSocket, cleartext gRPC, WebSocket early data, Shadowsocks stream layers, and its VLESS and Shadowsocks download and held-open rows, which cannot start because the request or target is written on the first client write and neither row writes, in the skipped list. Windows skips mihomo because the harness cannot execute the shared Python Clash adapter there yet. `concord` is the other default client comparator in the standard and full tiers, driven through the same `scripts/run-clash.py` and the same Clash profile translation, never a server; it joins the rows that adapter wires and names the same adapter limits in the skipped list. Its per-peer rows publish without deciding the gated engine, and Windows skips it with mihomo for the same Python-adapter reason. `clash-rs` joins the rows its pin dials — VLESS, VMess, Trojan, legacy and 2022 Shadowsocks and AnyTLS over the raw, TLS, WebSocket, TLS-WebSocket, TLS-gRPC, H2 and REALITY carriers the protocol admits, on the upload and full-duplex rows — and names Mux.Cool, QUIC, cleartext gRPC, gRPC multi-mode, REALITY-gRPC, KCP, HTTPUpgrade, xhttp, VLESS encryption, Hysteria, TUIC, WireGuard, MASQUE, WARP, plaintext Trojan WebSocket, WebSocket early data, the HTTP and SOCKS outbounds, the uTLS REALITY presets it cannot select, and its VLESS and Shadowsocks download and held-open rows, which it cannot start because each writes its first packet on the first client write and neither row writes, in the skipped list. `corduit` joins VLESS over raw TLS or REALITY, VMess over raw, TLS or WebSocket, Trojan over TLS raw, legacy Shadowsocks, and Snell v4/v5 over raw or the http and tls obfs, and names Mux.Cool, QUIC, AnyTLS, Snell v6, Shadowsocks 2022, gRPC, HTTPUpgrade, xhttp, KCP, Hysteria, TUIC, WireGuard, MASQUE, WARP, the Vision flow, Trojan WebSocket and REALITY, VMess REALITY, WebSocket early data and the HTTP and SOCKS outbounds as the shapes it does not carry. `scripts/run-clash.py` and `scripts/run-corduit.py` translate the Xray client document into each engine's own configuration.
 
@@ -28,7 +29,8 @@ The same-key WARP readings live in `.github/workflows/warp-parity.yml`, not in a
 
 ## Every standard configuration
 
-The standard tier measures these 319 configurations: one row per scenario and server. The standalone Hysteria v1 rows, the AnyTLS, TUIC, Snell, SSTP and IKEv2 rows, and the VLESS-over-QUIC rows run the ferrox and sing-box servers; the VMess and Trojan QUIC rows run the ferrox server only, because no pinned reference serves their QUIC inbound; the WireGuard rows run all three, and the WARP rows run the ferrox server only because no pinned reference serves a WARP inbound. SlipStream adds six ferrox-server rows (`slipstream-raw-down-8`, `slipstream-raw-up-1`, `slipstream-raw-duplex-8`, `slipstream-raw-tcp-latency-1`, `slipstream-raw-idle-100`, `slipstream-raw-reconnect-16`). The full tier adds the 16-flow cells (`vless-raw-down-16`, `vless-raw-duplex-16`, `vless-tls-raw-duplex-16`, `vless-ws-down-16`), the missing up/duplex lanes for every method that had only a down lane, plus `vmess-tls-raw`, the v1 up and duplex lanes, and the userspace and kernel WireGuard up and duplex lanes, the 64-flow lanes, the Mux.Cool up/duplex/udp lanes and QUIC up/duplex lanes, the IKEv2 up, duplex, UDP and TCP-latency lanes over UDP, UDP encapsulation and TCP encapsulation, and every protocol by carrier in the full grid: 411 scenarios and 757 configurations. The full tier is dispatched manually on `ubuntu-latest`, `ubuntu-24.04-arm` and `macos-latest`; `windows-latest` is available by `workflow_dispatch`, because 411 scenarios across four runners is more than one matrix job may hold. The nightly standard tier runs on `ubuntu-latest` only, because a ratio is read inside one cell and four runners were measuring the same ratio four times. The matrix never runs on a pull request.
+The standard tier measures these 324 configurations on a Linux host with the kernel WireGuard module (321 without the `wireguard-kernel` server rows): one row per scenario and server. The standalone Hysteria v1 rows, the AnyTLS, TUIC, Snell, SSTP and IKEv2 rows, and the VLESS-over-QUIC rows run the ferrox and sing-box servers; the VMess and Trojan QUIC rows run the ferrox server only, because no pinned reference serves their QUIC inbound; the WireGuard rows run all three, and the WARP rows run the ferrox server only because no pinned reference serves a WARP inbound. SlipStream adds six ferrox-server rows (`slipstream-raw-down-8`, `slipstream-raw-up-1`, `slipstream-raw-duplex-8`, `slipstream-raw-tcp-latency-1`, `slipstream-raw-idle-100`, `slipstream-raw-reconnect-16`). The full tier adds the 16-flow cells (`vless-raw-down-16`, `vless-raw-duplex-16`, `vless-tls-raw-duplex-16`, `vless-ws-down-16`), the missing up/duplex lanes for every method that had only a down lane, plus `vmess-tls-raw`, the v1 up and duplex lanes, and the userspace and kernel WireGuard up and duplex lanes, the 64-flow lanes, the Mux.Cool up/duplex/udp lanes and QUIC up/duplex lanes, the IKEv2 up, duplex, UDP and TCP-latency lanes over UDP, UDP encapsulation and TCP encapsulation, and every protocol by carrier in the full grid: 400 scenarios and 744 configurations with the kernel WireGuard module (735 without its server rows). The full tier is dispatched manually on `ubuntu-latest`, `ubuntu-24.04-arm`, `macos-latest` and `windows-latest`; cells are batched into jobs so the matrix stays under GitHub's job limit. The nightly standard tier runs on `ubuntu-latest` only, because a ratio is read inside one cell and four runners were measuring the same ratio four times. The matrix never runs on a pull request.
+>>>>>>> 94aaf7369 (fix(bench): unblock matrix tiers, platforms and gates)
 
 | scenario | server | measured |
 | --- | --- | --- |
@@ -36,6 +38,10 @@ The standard tier measures these 319 configurations: one row per scenario and se
 | `anytls-tls-raw-down-8` | sing-box | yes |
 | `anytls-tls-raw-duplex-8` | ferrox | yes |
 | `anytls-tls-raw-duplex-8` | sing-box | yes |
+| `anytls-tls-raw-mixed-8` | ferrox | yes |
+| `anytls-tls-raw-mixed-8` | sing-box | yes |
+| `anytls-tls-raw-udp-8` | ferrox | yes |
+| `anytls-tls-raw-udp-8` | sing-box | yes |
 | `anytls-tls-raw-up-1` | ferrox | yes |
 | `anytls-tls-raw-up-1` | sing-box | yes |
 | `http-raw-down-8` | ferrox | yes |
@@ -48,12 +54,25 @@ The standard tier measures these 319 configurations: one row per scenario and se
 | `ikev2-udp-down-8` | sing-box | yes |
 | `ikev2-udp-encap-down-8` | ferrox | yes |
 | `ikev2-udp-encap-down-8` | sing-box | yes |
+| `juicity-raw-down-8` | ferrox | yes |
+| `juicity-raw-down-8` | juicity | yes |
+| `juicity-raw-duplex-8` | ferrox | yes |
+| `juicity-raw-duplex-8` | juicity | yes |
+| `juicity-raw-udp-8` | ferrox | yes |
+| `juicity-raw-udp-8` | juicity | yes |
+| `juicity-raw-up-1` | ferrox | yes |
+| `juicity-raw-up-1` | juicity | yes |
+>>>>>>> 94aaf7369 (fix(bench): unblock matrix tiers, platforms and gates)
 | `masque-down-8` | ferrox | yes |
 | `masque-down-8` | xray-core | yes |
 | `masque-h1-down-8` | ferrox | yes |
 | `masque-h2-down-8` | ferrox | yes |
 | `masque-h2-down-8` | xray-core | yes |
 | `masque-h2c-down-8` | ferrox | yes |
+| `openvpn-tcp-down-8` | openvpn | yes |
+| `openvpn-tcp-duplex-8` | openvpn | yes |
+| `openvpn-tcp-latency-1` | openvpn | yes |
+| `openvpn-tcp-up-1` | openvpn | yes |
 | `shadowsocks-grpc-down-8` | ferrox | yes |
 | `shadowsocks-grpc-down-8` | xray-core | yes |
 | `shadowsocks-httpupgrade-down-8` | ferrox | yes |
@@ -80,6 +99,42 @@ The standard tier measures these 319 configurations: one row per scenario and se
 | `shadowsocks2022-tls-raw-down-8` | xray-core | yes |
 | `shadowsocks2022-ws-down-8` | ferrox | yes |
 | `shadowsocks2022-ws-down-8` | xray-core | yes |
+| `shadowtls-detour-tls-raw-down-8` | ferrox | yes |
+| `shadowtls-detour-tls-raw-down-8` | sing-box | yes |
+| `shadowtls-sni-tls-raw-down-8` | ferrox | yes |
+| `shadowtls-sni-tls-raw-down-8` | sing-box | yes |
+| `shadowtls-strict-tls-raw-down-8` | ferrox | yes |
+| `shadowtls-strict-tls-raw-down-8` | sing-box | yes |
+| `shadowtls-tls-raw-down-1` | ferrox | yes |
+| `shadowtls-tls-raw-down-1` | sing-box | yes |
+| `shadowtls-tls-raw-down-64` | ferrox | yes |
+| `shadowtls-tls-raw-down-64` | sing-box | yes |
+| `shadowtls-tls-raw-down-8` | ferrox | yes |
+| `shadowtls-tls-raw-down-8` | sing-box | yes |
+| `shadowtls-tls-raw-duplex-8` | ferrox | yes |
+| `shadowtls-tls-raw-duplex-8` | sing-box | yes |
+| `shadowtls-tls-raw-idle-100` | ferrox | yes |
+| `shadowtls-tls-raw-idle-100` | sing-box | yes |
+| `shadowtls-tls-raw-tcp-latency-1` | ferrox | yes |
+| `shadowtls-tls-raw-tcp-latency-1` | sing-box | yes |
+| `shadowtls-tls-raw-up-1` | ferrox | yes |
+| `shadowtls-tls-raw-up-1` | sing-box | yes |
+| `shadowtls-v1-tls-raw-down-1` | ferrox | yes |
+| `shadowtls-v1-tls-raw-down-1` | sing-box | yes |
+| `shadowtls-v1-tls-raw-down-8` | ferrox | yes |
+| `shadowtls-v1-tls-raw-down-8` | sing-box | yes |
+| `shadowtls-v1-tls-raw-duplex-8` | ferrox | yes |
+| `shadowtls-v1-tls-raw-duplex-8` | sing-box | yes |
+| `shadowtls-v1-tls-raw-up-1` | ferrox | yes |
+| `shadowtls-v1-tls-raw-up-1` | sing-box | yes |
+| `shadowtls-v2-tls-raw-down-1` | ferrox | yes |
+| `shadowtls-v2-tls-raw-down-1` | sing-box | yes |
+| `shadowtls-v2-tls-raw-down-8` | ferrox | yes |
+| `shadowtls-v2-tls-raw-down-8` | sing-box | yes |
+| `shadowtls-v2-tls-raw-duplex-8` | ferrox | yes |
+| `shadowtls-v2-tls-raw-duplex-8` | sing-box | yes |
+| `shadowtls-v2-tls-raw-up-1` | ferrox | yes |
+| `shadowtls-v2-tls-raw-up-1` | sing-box | yes |
 | `slipstream-raw-down-8` | ferrox | yes |
 | `slipstream-raw-duplex-8` | ferrox | yes |
 | `slipstream-raw-idle-100` | ferrox | yes |
@@ -98,6 +153,10 @@ The standard tier measures these 319 configurations: one row per scenario and se
 | `snell-v6-raw-down-8` | sing-box | yes |
 | `socks-raw-down-8` | ferrox | yes |
 | `socks-raw-down-8` | xray-core | yes |
+| `ssh-raw-down-1` | sshd | yes |
+| `ssh-raw-down-8` | sshd | yes |
+| `ssh-raw-duplex-8` | sshd | yes |
+| `ssh-raw-up-1` | sshd | yes |
 | `sstp-tls-raw-down-8` | ferrox | yes |
 | `sstp-tls-raw-down-8` | sing-box | yes |
 | `sstp-tls-raw-duplex-8` | ferrox | yes |
@@ -153,6 +212,8 @@ The standard tier measures these 319 configurations: one row per scenario and se
 | `vless-grpc-down-8` | xray-core | yes |
 | `vless-grpc-multi-down-8` | ferrox | yes |
 | `vless-grpc-multi-down-8` | xray-core | yes |
+| `vless-http-down-8` | ferrox | yes |
+| `vless-http-down-8` | sing-box | yes |
 | `vless-httpupgrade-down-8` | ferrox | yes |
 | `vless-httpupgrade-down-8` | xray-core | yes |
 | `vless-httpupgrade-ed-down-8` | ferrox | yes |
@@ -181,6 +242,8 @@ The standard tier measures these 319 configurations: one row per scenario and se
 | `vless-raw-mux-down-8` | xray-core | yes |
 | `vless-raw-mux-duplex-8` | ferrox | yes |
 | `vless-raw-mux-duplex-8` | xray-core | yes |
+| `vless-raw-mux-mixed-8` | ferrox | yes |
+| `vless-raw-mux-mixed-8` | xray-core | yes |
 | `vless-raw-mux-udp-8` | ferrox | yes |
 | `vless-raw-mux-udp-8` | xray-core | yes |
 | `vless-raw-mux-up-1` | ferrox | yes |
@@ -199,6 +262,8 @@ The standard tier measures these 319 configurations: one row per scenario and se
 | `vless-raw-up-1` | xray-core | yes |
 | `vless-reality-grpc-down-8` | ferrox | yes |
 | `vless-reality-grpc-down-8` | xray-core | yes |
+| `vless-reality-http-down-8` | ferrox | yes |
+| `vless-reality-http-down-8` | sing-box | yes |
 | `vless-reality-raw-down-8` | ferrox | yes |
 | `vless-reality-raw-down-8` | xray-core | yes |
 | `vless-reality-xhttp-down-8` | ferrox | yes |
@@ -207,6 +272,9 @@ The standard tier measures these 319 configurations: one row per scenario and se
 | `vless-tls-grpc-down-8` | xray-core | yes |
 | `vless-tls-grpc-multi-down-8` | ferrox | yes |
 | `vless-tls-grpc-multi-down-8` | xray-core | yes |
+| `vless-tls-http-down-8` | ferrox | yes |
+| `vless-tls-http-down-8` | sing-box | yes |
+| `vless-tls-http-h3-down-8` | ferrox | yes |
 | `vless-tls-httpupgrade-down-8` | ferrox | yes |
 | `vless-tls-httpupgrade-down-8` | xray-core | yes |
 | `vless-tls-httpupgrade-ed-down-8` | ferrox | yes |
@@ -234,15 +302,11 @@ The standard tier measures these 319 configurations: one row per scenario and se
 | `vless-vision-reality-bulk-down-1` | ferrox | yes |
 | `vless-vision-reality-bulk-down-1` | xray-core | yes |
 | `vless-vision-reality-edge-down-8` | ferrox | yes |
-| `vless-vision-reality-edge-down-8` | xray-core | yes |
 | `vless-vision-reality-firefox-down-8` | ferrox | yes |
 | `vless-vision-reality-firefox-down-8` | xray-core | yes |
 | `vless-vision-reality-ios-down-8` | ferrox | yes |
-| `vless-vision-reality-ios-down-8` | xray-core | yes |
 | `vless-vision-reality-random-down-8` | ferrox | yes |
-| `vless-vision-reality-random-down-8` | xray-core | yes |
 | `vless-vision-reality-randomized-down-8` | ferrox | yes |
-| `vless-vision-reality-randomized-down-8` | xray-core | yes |
 | `vless-vision-reality-raw-down-8` | ferrox | yes |
 | `vless-vision-reality-raw-down-8` | xray-core | yes |
 | `vless-vision-reality-safari-down-8` | ferrox | yes |

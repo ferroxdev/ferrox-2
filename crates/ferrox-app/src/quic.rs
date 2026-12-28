@@ -1545,21 +1545,21 @@ struct BatchData {
 
 #[cfg(target_os = "linux")]
 impl BatchData {
-    fn new() -> Self {
+    fn new(slots: usize) -> Self {
         Self {
-            slots: (0..RECV_SLOTS).map(|_| Unfilled::new()).collect(),
-            peers: (0..RECV_SLOTS)
+            slots: (0..slots).map(|_| Unfilled::new()).collect(),
+            peers: (0..slots)
                 .map(|_| std::mem::MaybeUninit::uninit())
                 .collect(),
-            names: (0..RECV_SLOTS)
+            names: (0..slots)
                 .map(|_| std::mem::MaybeUninit::uninit())
                 .collect(),
-            lens: (0..RECV_SLOTS)
+            lens: (0..slots)
                 .map(|_| std::mem::MaybeUninit::uninit())
                 .collect(),
-            controls: vec![ControlSlot([0u8; CONTROL_ROOM]); RECV_SLOTS],
-            segs: vec![0; RECV_SLOTS],
-            starts: vec![0; RECV_SLOTS + 1],
+            controls: vec![ControlSlot([0u8; CONTROL_ROOM]); slots],
+            segs: vec![0; slots],
+            starts: vec![0; slots + 1],
             used: 0,
             len: 0,
             coalesced: false,
@@ -1586,13 +1586,22 @@ const BATCH_POOL_MAX: usize = 2;
 /// to the slot and the segment inside it, so a coalesced burst reads exactly like the packets it carried.
 #[cfg(target_os = "linux")]
 pub(crate) struct Batch {
+    slots: usize,
     data: Option<Box<BatchData>>,
 }
 
 #[cfg(target_os = "linux")]
 impl Batch {
     pub(crate) fn new() -> Self {
-        Self { data: None }
+        Self::with_slots(RECV_SLOTS)
+    }
+
+    /// A batch with at most `slots` receive slots, for a lane whose thread count makes a full batch's memory add up.
+    pub(crate) fn with_slots(slots: usize) -> Self {
+        Self {
+            slots: slots.clamp(1, RECV_SLOTS),
+            data: None,
+        }
     }
 
     fn data(&self) -> Option<&BatchData> {
@@ -1602,11 +1611,16 @@ impl Batch {
     /// The slots this batch reads into, taken from the thread's pool on its first read.
     fn data_mut(&mut self) -> &mut BatchData {
         if self.data.is_none() {
+            let slots = self.slots;
             let data = BATCH_POOL
-                .try_with(|pool| pool.borrow_mut().pop())
+                .try_with(|pool| {
+                    let mut pool = pool.borrow_mut();
+                    let at = pool.iter().position(|data| data.slots.len() == slots)?;
+                    Some(pool.swap_remove(at))
+                })
                 .ok()
                 .flatten()
-                .unwrap_or_else(|| Box::new(BatchData::new()));
+                .unwrap_or_else(|| Box::new(BatchData::new(slots)));
             self.data = Some(data);
         }
         self.data.as_deref_mut().expect("a batch owns its slots")
@@ -1710,6 +1724,11 @@ impl Batch {
         Self
     }
 
+    /// A platform with no batched call has no slots to size, so the request is the same empty batch.
+    pub(crate) fn with_slots(_slots: usize) -> Self {
+        Self
+    }
+
     /// How many datagrams the last read filled: a platform with no batched call never fills one.
     #[allow(
         clippy::unused_self,
@@ -1741,7 +1760,7 @@ pub(crate) enum Drain {
     Unreadable,
 }
 
-/// Every datagram the socket has queued, in at most `RECV_SLOTS` per call, read straight into the batch's own slots.
+/// Every datagram the socket has queued, in at most the batch's slot count per call, read straight into its own slots.
 /// A lane that reads one datagram per syscall is paced by the syscall, not by the wire: a QUIC packet is 1350 bytes,
 /// and a fast link delivers one every ten microseconds, which a syscall per packet cannot keep up with. A GSO peer's
 /// burst lands as one large datagram and is cut back into packets here, so quiche still sees one packet per call.
@@ -1752,6 +1771,7 @@ pub(crate) fn recv_batch(sock: &Datagram, batch: &mut Batch) -> Drain {
         return Drain::Unbatchable;
     }
     let data = batch.data_mut();
+    let slot_count = data.slots.len();
     let mut parts: [libc::iovec; RECV_SLOTS] = std::array::from_fn(|_| libc::iovec {
         iov_base: std::ptr::null_mut(),
         iov_len: GRO_ROOM,
@@ -1759,7 +1779,7 @@ pub(crate) fn recv_batch(sock: &Datagram, batch: &mut Batch) -> Drain {
     let mut headers: [std::mem::MaybeUninit<libc::mmsghdr>; RECV_SLOTS] =
         std::array::from_fn(|_| std::mem::MaybeUninit::uninit());
     let room = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-    for at in 0..RECV_SLOTS {
+    for at in 0..slot_count {
         parts[at].iov_base = data.slots[at].as_mut().as_mut_ptr().cast();
         headers[at].write(libc::mmsghdr {
             msg_hdr: libc::msghdr {
@@ -1784,7 +1804,7 @@ pub(crate) fn recv_batch(sock: &Datagram, batch: &mut Batch) -> Drain {
             libc::recvmmsg(
                 sock.as_raw_fd(),
                 headers.as_mut_ptr().cast::<libc::mmsghdr>(),
-                RECV_SLOTS as libc::c_uint,
+                slot_count as libc::c_uint,
                 libc::MSG_WAITFORONE as _,
                 std::ptr::null_mut(),
             )
@@ -1813,7 +1833,7 @@ pub(crate) fn recv_batch(sock: &Datagram, batch: &mut Batch) -> Drain {
         return Drain::Empty;
     }
     // A read that ran dry after some datagrams is the count, not the error: the kernel answers with what it took.
-    let got = usize::try_from(got).unwrap_or(0).min(RECV_SLOTS);
+    let got = usize::try_from(got).unwrap_or(0).min(slot_count);
     data.starts[0] = 0;
     data.coalesced = false;
     for (at, header) in headers.iter().enumerate().take(got) {
@@ -7438,12 +7458,40 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn control_slots_are_aligned_for_cmsghdr() {
-        let batch = BatchData::new();
+        let batch = BatchData::new(RECV_SLOTS);
         assert!(
             std::mem::align_of_val(&batch.controls[0]) >= std::mem::align_of::<libc::cmsghdr>(),
             "the kernel writes a cmsghdr through this storage"
         );
         assert_eq!(std::mem::size_of_val(&batch.controls[0]), CONTROL_ROOM);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sized_batch_allocates_and_reuses_matching_slots() {
+        let _ = BATCH_POOL.try_with(|pool| pool.borrow_mut().clear());
+        assert_eq!(Batch::with_slots(0).slots, 1);
+        assert_eq!(Batch::with_slots(usize::MAX).slots, RECV_SLOTS);
+        let mut four = Batch::with_slots(4);
+        let ptr = {
+            let data = four.data_mut();
+            assert_eq!(data.slots.len(), 4);
+            data.slots.as_ptr()
+        };
+        drop(four);
+        let mut sixteen = Batch::with_slots(RECV_SLOTS);
+        let data = sixteen.data_mut();
+        assert_eq!(data.slots.len(), RECV_SLOTS);
+        assert_ne!(
+            data.slots.as_ptr(),
+            ptr,
+            "a full batch never reuses a four-slot allocation"
+        );
+        drop(sixteen);
+        let mut reused = Batch::with_slots(4);
+        assert_eq!(reused.data_mut().slots.as_ptr(), ptr);
+        drop(reused);
+        let _ = BATCH_POOL.try_with(|pool| pool.borrow_mut().clear());
     }
 
     #[test]

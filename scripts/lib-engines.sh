@@ -79,7 +79,13 @@ shar_core_lib_name() {
 engine_platform_supported() {
   case "$1" in
     ours | openvpn | openvpn3) [[ "$(uname -s)" == Linux ]] ;;
-    aerion | shar-core | slipstream-rust | slipstream-anonvector) case "$(uname -s)" in Linux | Darwin) return 0 ;; *) return 1 ;; esac ;;
+    aether | aerion | shar-core | slipstream-rust | slipstream-anonvector) case "$(uname -s)" in Linux | Darwin) return 0 ;; *) return 1 ;; esac ;;
+    xray-core-rust)
+      case "$(uname -s)/$(uname -m)" in
+        Linux/x86_64 | Darwin/arm64 | Darwin/aarch64 | Darwin/x86_64 | MINGW*/x86_64 | MSYS*/x86_64 | CYGWIN*/x86_64) return 0 ;;
+        *) return 1 ;;
+      esac
+      ;;
     mihomo | concord) case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) return 1 ;; *) return 0 ;; esac ;;
     *) return 0 ;;
   esac
@@ -209,7 +215,8 @@ build() {
       ;;
     xray-rust)
       note "building the pinned xray-rust at $rev (long: aws-lc-rs, quinn, prost)"
-      (cd "upstream/$name" && CARGO_TARGET_DIR="$engine_build_dir/xray-rust-target" \
+      (cd "upstream/$name" && python3 "$OLDPWD/scripts/patch-xray-rust.py" . &&
+        CARGO_TARGET_DIR="$engine_build_dir/xray-rust-target" \
         env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS cargo build --release -p xray-cli --bin xray-rust) || return 1
       local rust_cli
       rust_cli="$(built "$engine_build_dir/xray-rust-target/release/xray-rust")" || return 1
@@ -264,7 +271,8 @@ print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$part")" || 
           ;;
       esac
       note "building the pinned Aether at $rev (long: BoringSSL, quiche)"
-      (cd "upstream/$name/aether" && CARGO_TARGET_DIR="$engine_build_dir/aether-target" \
+      (cd "upstream/$name" && python3 "$OLDPWD/scripts/patch-aether.py" . && cd aether &&
+        CARGO_TARGET_DIR="$engine_build_dir/aether-target" \
         env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS cargo build --release --locked --bin aether) || return 1
       local aether_bin
       aether_bin="$(built "$engine_build_dir/aether-target/release/aether")" || return 1

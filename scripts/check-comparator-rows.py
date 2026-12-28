@@ -18,7 +18,7 @@ import tempfile
 from pathlib import Path
 
 TOLERANCE = 0.10
-# A comparator deficit only counts below the 90% floor.
+# A reference deficit only counts below the 90% floor; a peer deficit counts below parity.
 THRESHOLD = 0.90
 VENDORS = ("intel", "amd", "apple")
 FERRORX_IMPLEMENTATIONS = ("ferrox", "ferrox-splice")
@@ -54,6 +54,17 @@ def cpu_vendor(cells, override):
             if vendor in cpu:
                 return vendor
     return None
+
+
+def cell_vendor(path, override, fallback):
+    """The vendor of the host that ran this cell, from its sidecar when present."""
+    if override != "any":
+        return override
+    try:
+        value = (Path(path).parent / "cpu-vendor").read_text().strip().lower()
+    except OSError:
+        value = ""
+    return value if value in VENDORS else fallback
 
 
 def load_baseline(path):
@@ -130,16 +141,18 @@ def carried_evidence(cell):
     )
 
 
-def deficits(cells_dir):
+def deficits(cells_dir, override="any"):
     """Every gating throughput row under its comparator, plus the comparators observed."""
     found = []
     paired = set()
     observed = set()
+    fallback = cpu_vendor(cells_dir, override)
     for path in sorted(Path(cells_dir).glob("*/cell.json")):
         cell = load(path)
         if cell is None:
             raise SystemExit(f"::error::{path}: a cell the matrix renders cannot be checked")
         scenario = cell.get("scenario") or path.parent.name
+        vendor = cell_vendor(path, override, fallback)
         for row in cell.get("rows", []):
             label = str(row.get("label", ""))
             if not label.startswith("throughput"):
@@ -160,9 +173,9 @@ def deficits(cells_dir):
                 ratio = interval.get("mid")
                 high = interval.get("high")
                 deficit = isinstance(high, (int, float)) and high < THRESHOLD
-            observed.add((scenario, comparator))
+            observed.add((scenario, comparator, vendor))
             if peer:
-                paired.add((scenario, comparator))
+                paired.add((scenario, comparator, vendor))
             if row.get("gates") is False and not row.get("filed"):
                 continue
             if not deficit:
@@ -171,7 +184,7 @@ def deficits(cells_dir):
                 raise SystemExit(
                     f"::error::{scenario}: a deficit row has a non-finite ratio: {label!r}"
                 )
-            if isinstance(ratio, (int, float)) and ratio >= THRESHOLD:
+            if not peer and isinstance(ratio, (int, float)) and ratio >= THRESHOLD:
                 continue
             if not isinstance(ratio, (int, float)):
                 raise SystemExit(
@@ -187,6 +200,7 @@ def deficits(cells_dir):
                     "scenario": scenario,
                     "comparator": comparator,
                     "ratio": float(ratio),
+                    "vendor": vendor,
                     "text": f"{scenario} {label}: {ratio:.2f}x of {comparator}",
                 }
             )
@@ -198,30 +212,42 @@ def worse_than_filed(ratio, filed):
     return ratio < filed - TOLERANCE - 1e-9
 
 
-def report(found, observed, baseline, vendor, stream=sys.stderr):
+def report(found, observed, baseline, stream=sys.stderr):
     """Errors for new or worse deficits; warnings for filed, fixed and unpaired ones."""
     new, known, fixed, unpaired = [], [], [], []
     for hole in found:
         filed = filed_baseline(
-            baseline, hole["scenario"], hole["comparator"], vendor
+            baseline, hole["scenario"], hole["comparator"], hole.get("vendor")
         )
         if filed is None or worse_than_filed(hole["ratio"], filed[0]):
             new.append(hole)
         else:
             known.append((hole, filed[1]))
-    seen = {(hole["scenario"], hole["comparator"]) for hole in found}
+    seen = {
+        (hole["scenario"], hole["comparator"], hole.get("vendor")) for hole in found
+    }
+    seen_any = {(hole["scenario"], hole["comparator"]) for hole in found}
+    observed_any = {(scenario, comparator) for scenario, comparator, _vendor in observed}
+    present_vendors = {vendor for _scenario, _comparator, vendor in observed}
     for key, (ratio, issue) in sorted(
         baseline.items(), key=lambda item: (item[0][0], item[0][1], item[0][2] or "")
     ):
         scenario, comparator, row_vendor = key
-        if row_vendor is not None and row_vendor != vendor:
-            continue
-        if (scenario, comparator) in seen:
-            continue
-        if (scenario, comparator) in observed:
+        if row_vendor is not None:
+            if (scenario, comparator, row_vendor) not in observed:
+                if row_vendor in present_vendors:
+                    unpaired.append(((scenario, comparator), ratio, issue))
+                continue
+            if (scenario, comparator, row_vendor) in seen:
+                continue
             fixed.append(((scenario, comparator), ratio, issue))
-        else:
+            continue
+        if (scenario, comparator) not in observed_any:
             unpaired.append(((scenario, comparator), ratio, issue))
+            continue
+        if (scenario, comparator) in seen_any:
+            continue
+        fixed.append(((scenario, comparator), ratio, issue))
     for hole in new:
         print(f"::error::per-comparator deficit: {hole['text']}", file=stream)
     for hole, issue in known:
@@ -238,11 +264,22 @@ def report(found, observed, baseline, vendor, stream=sys.stderr):
             f"{issue}); remove its line from scripts/comparator-gaps.txt",
             file=stream,
         )
+    vendors = sorted(
+        {
+            value
+            for value in (
+                [hole.get("vendor") for hole in found]
+                + [vendor for _scenario, _comparator, vendor in observed]
+            )
+            if value
+        }
+    )
+    vendor_label = ",".join(vendors) if vendors else "any"
     print(
         f"per-comparator rows checked: {len(found)} "
         f"(new {len(new)}, known {len(known)}, fixed {len(fixed)}, "
-        f"unpaired {len(unpaired)}; vendor {vendor or 'any'}, "
-        f"floor {THRESHOLD:.2f}, tolerance {TOLERANCE:.2f})",
+        f"unpaired {len(unpaired)}; vendor {vendor_label}, "
+        f"reference floor {THRESHOLD:.2f}, peer floor 1.00, tolerance {TOLERANCE:.2f})",
         file=stream,
     )
     return 1 if new else 0
@@ -316,6 +353,10 @@ def selftest():
         )
         above = Path(temp) / "above"
         write_fixture(above, "vless-grpc-down-8--srv-ferrox", "aether", 0.91)
+        settled = Path(temp) / "settled"
+        write_fixture(
+            settled, "vless-grpc-down-8--srv-ferrox", "aether", 0.91, deficit=False
+        )
 
         baseline.write_text("# none\n")
         proc = run_self(cells, baseline)
@@ -325,8 +366,15 @@ def selftest():
             return f"the error does not name the cell: {proc.stderr}"
 
         proc = run_self(above, None)
+        if proc.returncode == 0:
+            return f"a peer deficit above the 0.90 reference floor passed: {proc.stderr}"
+        baseline.write_text("vless-grpc-down-8--srv-ferrox|aether|0.90|359\n")
+        proc = run_self(above, baseline)
         if proc.returncode != 0:
-            return f"a deficit above the 0.90 floor failed: {proc.stderr}"
+            return (
+                "a filed peer deficit above the 0.90 reference floor failed: "
+                f"{proc.stderr}"
+            )
 
         pinned = Path(temp) / "pinned"
         write_fixture(
@@ -412,12 +460,12 @@ def selftest():
             return f"the classless row stopped governing amd: {proc.stderr}"
 
         baseline.write_text("vless-grpc-down-8--srv-ferrox|aether|0.50|359|intel\n")
-        proc = run_self(above, baseline, cpu_class="intel")
+        proc = run_self(settled, baseline, cpu_class="intel")
         if proc.returncode != 0:
             return f"a fixed vendor row failed: {proc.stderr}"
         if "no longer gaps" not in proc.stderr:
             return f"a fixed vendor row was not reported: {proc.stderr}"
-        proc = run_self(above, baseline, cpu_class="amd")
+        proc = run_self(settled, baseline, cpu_class="amd")
         if proc.returncode != 0:
             return f"another vendor's fixed row failed: {proc.stderr}"
         if "no longer gaps" in proc.stderr:
@@ -523,6 +571,20 @@ def selftest():
         proc = run_self(empty, None, allow_empty=True)
         if proc.returncode != 0:
             return f"--allow-empty did not accept an empty cells directory: {proc.stderr}"
+
+        # Per-cell sidecars attribute each cell to the host that ran it, rather
+        # than to the first manifest copied into the bundle.
+        sidecar = Path(temp) / "sidecar"
+        write_fixture(sidecar, "vless-raw-down-8--srv-ferrox", "zray-core", 0.24)
+        (sidecar / "vless-raw-down-8--srv-ferrox" / "cpu-vendor").write_text("amd\n")
+        baseline.write_text("vless-raw-down-8--srv-ferrox|zray-core|0.20|359|amd\n")
+        proc = run_self(sidecar, baseline)
+        if proc.returncode != 0:
+            return f"a per-cell vendor sidecar did not govern its own class: {proc.stderr}"
+        (sidecar / "vless-raw-down-8--srv-ferrox" / "cpu-vendor").write_text("intel\n")
+        proc = run_self(sidecar, baseline)
+        if proc.returncode == 0:
+            return "an AMD baseline blessed an Intel cell with a sidecar"
     print("check-comparator-rows selftest: passed")
     return None
 
@@ -556,7 +618,7 @@ def main():
     if not Path(args.cells).is_dir():
         parser.error(f"{args.cells} is not a directory")
     baseline = {} if args.no_baseline else load_baseline(args.baseline)
-    found, paired, observed = deficits(args.cells)
+    found, paired, observed = deficits(args.cells, args.cpu_class)
     if not paired and not args.allow_empty:
         carried = False
         for path in Path(args.cells).glob("*/cell.json"):
@@ -575,7 +637,7 @@ def main():
             "names no peer, so this run gates no comparator",
             file=sys.stderr,
         )
-    return report(found, observed, baseline, cpu_vendor(args.cells, args.cpu_class))
+    return report(found, observed, baseline)
 
 
 if __name__ == "__main__":

@@ -955,6 +955,20 @@ impl<W: Write> MuxWriter<W> {
             pending: None,
         }
     }
+
+    /// Seal `take` staged bytes at `buf[SEAL_HEAD..]` as one 2022 chunk and hand it to the carrier.
+    fn seal_chunk(&mut self, take: usize) -> std::io::Result<()> {
+        match &mut self.outbound {
+            Outbound::Client(send) => seal_all(send, &mut self.buf, take, &mut self.writer),
+            Outbound::Server(response) => {
+                if response.first_owed {
+                    response.seal_first(&mut self.buf, take, &mut self.writer)
+                } else {
+                    seal_all(&mut response.send, &mut self.buf, take, &mut self.writer)
+                }
+            }
+        }
+    }
 }
 
 impl<W: Write> Write for MuxWriter<W> {
@@ -966,17 +980,7 @@ impl<W: Write> Write for MuxWriter<W> {
         while offset < buf.len() {
             let take = (buf.len() - offset).min(MAX_CHUNK);
             self.buf[SEAL_HEAD..SEAL_HEAD + take].copy_from_slice(&buf[offset..offset + take]);
-            let sealed = match &mut self.outbound {
-                Outbound::Client(send) => seal_all(send, &mut self.buf, take, &mut self.writer),
-                Outbound::Server(response) => {
-                    if response.first_owed {
-                        response.seal_first(&mut self.buf, take, &mut self.writer)
-                    } else {
-                        seal_all(&mut response.send, &mut self.buf, take, &mut self.writer)
-                    }
-                }
-            };
-            if let Err(error) = sealed {
+            if let Err(error) = self.seal_chunk(take) {
                 if offset == 0 {
                     return Err(error);
                 }
@@ -988,19 +992,52 @@ impl<W: Write> Write for MuxWriter<W> {
         Ok(buf.len())
     }
 
+    /// A vectored mux write packs its runs into full 2022 chunks before sealing, so a batch of
+    /// frame headers and payloads costs two carrier writes instead of one per segment.
     fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
-        let mut total = 0;
-        for buf in bufs {
-            if buf.is_empty() {
-                continue;
-            }
-            let n = self.write(buf)?;
-            total += n;
-            if n < buf.len() {
-                return Ok(total);
+        if let Some(error) = self.pending.take() {
+            return Err(error);
+        }
+        let total: usize = bufs.iter().map(|buf| buf.len()).sum();
+        if total == 0 {
+            return Ok(0);
+        }
+        let mut accepted = 0usize;
+        let mut filled = 0usize;
+        let mut failed = None;
+        'bufs: for buf in bufs {
+            let mut rest: &[u8] = buf;
+            while !rest.is_empty() {
+                let take = rest.len().min(MAX_CHUNK - filled);
+                self.buf[SEAL_HEAD + filled..SEAL_HEAD + filled + take]
+                    .copy_from_slice(&rest[..take]);
+                filled += take;
+                rest = &rest[take..];
+                if filled == MAX_CHUNK {
+                    if let Err(error) = self.seal_chunk(filled) {
+                        failed = Some(error);
+                        break 'bufs;
+                    }
+                    accepted += filled;
+                    filled = 0;
+                }
             }
         }
-        Ok(total)
+        if failed.is_none() && filled > 0 {
+            if let Err(error) = self.seal_chunk(filled) {
+                failed = Some(error);
+            } else {
+                accepted += filled;
+            }
+        }
+        match failed {
+            None => Ok(total),
+            Some(error) if accepted == 0 => Err(error),
+            Some(error) => {
+                self.pending = Some(error);
+                Ok(accepted)
+            }
+        }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -5690,6 +5727,66 @@ mod tests {
             writer.write(&[1]).is_err(),
             "the caller learns about the failed chunk on its next call"
         );
+    }
+
+    #[test]
+    fn a_mux_vectored_write_packs_segments_into_full_chunks() {
+        struct Recording {
+            chunks: usize,
+            wire: Vec<u8>,
+        }
+        impl Write for Recording {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.chunks += 1;
+                self.wire.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let method = Method::Aes256Gcm;
+        let psk = vec![7u8; 32];
+        let salt = vec![9u8; 32];
+        let send = Cipher::from_psk(method, &psk, &salt).expect("derives");
+        let mut writer = MuxWriter::client(
+            Recording {
+                chunks: 0,
+                wire: Vec::new(),
+            },
+            send,
+        );
+        let heads: Vec<Vec<u8>> = (0..8).map(|i| vec![0x40 + i as u8; 12]).collect();
+        let payloads: Vec<Vec<u8>> = (0..8).map(|i| vec![i as u8; 8192]).collect();
+        let mut slices: Vec<std::io::IoSlice<'_>> = Vec::new();
+        for (head, payload) in heads.iter().zip(&payloads) {
+            slices.push(std::io::IoSlice::new(head));
+            slices.push(std::io::IoSlice::new(payload));
+        }
+        let total: usize = slices.iter().map(|slice| slice.len()).sum();
+        assert_eq!(writer.write_vectored(&slices).expect("writes"), total);
+        let Recording { chunks, wire } = writer.writer;
+        assert_eq!(chunks, 2, "eight frame parts pack into two sealed chunks");
+        let expected: Vec<u8> = heads
+            .iter()
+            .zip(&payloads)
+            .flat_map(|(head, payload)| head.iter().chain(payload.iter()))
+            .copied()
+            .collect();
+        let recv = Cipher::from_psk(method, &psk, &salt).expect("derives");
+        let mut reader = MuxReader::new(std::io::Cursor::new(wire), Recv::Ready(recv));
+        let mut got = vec![0u8; expected.len() + 64];
+        let mut at = 0usize;
+        loop {
+            match reader.read(&mut got[at..]) {
+                Ok(0) => break,
+                Ok(n) => at += n,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("read failed: {error}"),
+            }
+        }
+        assert_eq!(&got[..at], &expected[..]);
     }
 }
 

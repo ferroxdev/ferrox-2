@@ -612,6 +612,7 @@ carrier-quic congestion-controllers 3 ferrox-core-hysteria::tests::congestion_sp
 carrier-quic bbr-profiles 3 ferrox-app-quic::tests::the_three_profiles_move_the_gains_and_nothing_else
 carrier-quic bbr-knobs-set-by-a-profile 8 ferrox-app-quic::tests::the_three_profiles_move_the_gains_and_nothing_else
 carrier-quic standard-profile-overrides 0 ferrox-app-quic::tests::the_three_profiles_move_the_gains_and_nothing_else
+carrier-quic receive-batch-slots-clamped-ceiling 16 ferrox-app-quic::tests::a_sized_batch_allocates_and_reuses_matching_slots
 
 reality-tls ops-retired-instructions 202 scripts/count-ops.sh
 reality-tls tls-providers 1 ferrox-core::active_backends
@@ -1559,6 +1560,8 @@ shadowsocks-2022 entropy-fills-per-85-client-datagrams 1 ferrox-app-shadowsocks2
 shadowsocks-2022 client-inplace-seal-instructions 72881 ferrox_app::shadowsocks2022::seal_cost::client_inplace_probe
 shadowsocks-2022 list-inplace-seal-instructions 106203 ferrox_app::shadowsocks2022::seal_cost::list_inplace_probe
 shadowsocks-2022 reply-inplace-seal-instructions 115118 ferrox_app::shadowsocks2022::seal_cost::reply_inplace_probe
+shadowsocks-2022 mux-vectored-write-carrier-chunks 2 ferrox-app-shadowsocks2022::tests::a_mux_vectored_write_packs_segments_into_full_chunks
+>>>>>>> 94aaf7369 (fix(bench): unblock matrix tiers, platforms and gates)
 naive basic-credential-compare-instructions 3227 ferrox-app-naive::math_order14_eq_cost::eq_fast
 tuic uuid-compare-instructions 2844 ferrox-app-tuic::math_order14_eq_cost::eq_fast
 ssh packet-mac-compare-instructions 3614 ferrox-app-ssh::math_order14_eq_cost::eq_fast
