@@ -2881,9 +2881,8 @@ const RETX_MIN_RTO: Duration = Duration::from_millis(2);
 const RETX_MAX_RTO: Duration = Duration::from_millis(250);
 const RETX_BURST_SEGMENTS: usize = 32;
 const RETX_CWND_INITIAL: usize = 128 * 1024;
-const RETX_CWND_MIN: usize = 16 * 1024;
+const RETX_CWND_MIN: usize = 64 * 1024;
 const RETX_CWND_MAX: usize = 2 * 1024 * 1024;
-const RETX_CWND_MSS: usize = 1280;
 const RETX_SEGMENTS: usize = 8192;
 const RETX_FLOWS: usize = 4096;
 const RETX_FLOW_TTL: Duration = Duration::from_secs(60);
@@ -2920,8 +2919,6 @@ struct RetxFlow {
     recovery_seq: u32,
     highest_sack: u32,
     cwnd: usize,
-    ssthresh: usize,
-    acked: usize,
 }
 
 impl RetxFlow {
@@ -2942,36 +2939,22 @@ impl RetxFlow {
             recovery_seq: 0,
             highest_sack: seq,
             cwnd: RETX_CWND_INITIAL,
-            ssthresh: RETX_CWND_MAX,
-            acked: 0,
         }
     }
 
     fn reduce_window(&mut self) {
-        self.ssthresh = (self.cwnd / 2).max(RETX_CWND_MIN);
-        self.cwnd = self.ssthresh;
-        self.acked = 0;
+        self.cwnd = (self.cwnd / 2).max(RETX_CWND_MIN);
     }
 
     fn timeout_window(&mut self) {
-        self.ssthresh = (self.cwnd / 2).max(RETX_CWND_MIN);
         self.cwnd = RETX_CWND_MIN;
-        self.acked = 0;
     }
 
     fn grow_window(&mut self, acked: usize) {
         if acked == 0 || self.cwnd >= RETX_CWND_MAX {
             return;
         }
-        if self.cwnd < self.ssthresh {
-            self.cwnd = self.cwnd.saturating_add(acked).min(RETX_CWND_MAX);
-            return;
-        }
-        self.acked = self.acked.saturating_add(acked);
-        while self.acked >= self.cwnd && self.cwnd < RETX_CWND_MAX {
-            self.acked -= self.cwnd;
-            self.cwnd = self.cwnd.saturating_add(RETX_CWND_MSS).min(RETX_CWND_MAX);
-        }
+        self.cwnd = self.cwnd.saturating_add(acked).min(RETX_CWND_MAX);
     }
 
     fn mark_sacked(&mut self, blocks: &[(u32, u32); 4], len: u8) {
@@ -9598,5 +9581,84 @@ mod retx_tests {
         let _ = retx.due(now + RETX_INITIAL_RTO + Duration::from_millis(4));
         assert_eq!(retx.send_window(40000), Some(RETX_CWND_MIN));
         assert_eq!(retx.send_window(40001), None);
+    }
+
+    fn sender_chunks(count: usize, len: usize) -> Vec<(Vec<u8>, u32)> {
+        let local = [10, 0, 0, 1];
+        let peer = [10, 0, 0, 2];
+        let mut seq = 1001u32;
+        let mut out = Vec::with_capacity(count);
+        for index in 0..count {
+            let payload = vec![u8::try_from(index % 251).unwrap_or(0); len];
+            out.push((
+                packet(local, peer, (40000, 80), seq, 1, 0x18, &payload),
+                seq,
+            ));
+            seq = seq.wrapping_add(u32::try_from(len).unwrap());
+        }
+        out
+    }
+
+    fn ack_sender_chunks(retx: &mut Retx, segments: &[(Vec<u8>, u32)], len: usize, at: StdInstant) {
+        let peer = [10, 0, 0, 2];
+        let local = [10, 0, 0, 1];
+        for (index, (_, seq)) in segments.iter().enumerate() {
+            let end = seq.wrapping_add(u32::try_from(len).unwrap());
+            retx.observe(
+                &ack(peer, local, (80, 40000), end),
+                at + Duration::from_millis(u64::try_from(index + 1).unwrap_or(u64::MAX)),
+            );
+        }
+    }
+
+    #[test]
+    fn acknowledged_bytes_restore_a_timed_out_window_to_full_size() {
+        let now = StdInstant::now();
+        let len = 60_000;
+        let segments = sender_chunks(48, len);
+        let mut retx = Retx::default();
+        for (packet, _) in &segments {
+            retx.record(parse_tcp(packet).unwrap(), packet.clone(), now);
+        }
+        let after_timeout = now + RETX_INITIAL_RTO + Duration::from_millis(1);
+        assert!(!retx.due(after_timeout).is_empty());
+        assert_eq!(retx.send_window(40000), Some(RETX_CWND_MIN));
+        ack_sender_chunks(&mut retx, &segments, len, after_timeout);
+        assert_eq!(
+            retx.send_window(40000),
+            Some(RETX_CWND_MAX),
+            "acknowledged bytes must slow-start a timed-out flow back to the full window"
+        );
+    }
+
+    #[test]
+    fn acknowledged_bytes_restore_a_loss_reduced_window_to_full_size() {
+        let now = StdInstant::now();
+        let len = 60_000;
+        let segments = sender_chunks(48, len);
+        let mut retx = Retx::default();
+        for (packet, _) in &segments {
+            retx.record(parse_tcp(packet).unwrap(), packet.clone(), now);
+        }
+        let (first_seq, last_seq) = (segments[0].1, segments[47].1);
+        let last_end = last_seq + u32::try_from(len).unwrap();
+        let loss_at = now + Duration::from_millis(1);
+        retx.observe(
+            &sack_ack(
+                [10, 0, 0, 2],
+                [10, 0, 0, 1],
+                (80, 40000),
+                first_seq,
+                (last_seq, last_end),
+            ),
+            loss_at,
+        );
+        assert_eq!(retx.send_window(40000), Some(RETX_CWND_INITIAL / 2));
+        ack_sender_chunks(&mut retx, &segments, len, loss_at);
+        assert_eq!(
+            retx.send_window(40000),
+            Some(RETX_CWND_MAX),
+            "acknowledged bytes must restore a loss-reduced flow to the full window"
+        );
     }
 }
