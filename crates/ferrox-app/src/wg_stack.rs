@@ -2103,6 +2103,7 @@ fn wait_for_tun(stack: &ServerStack, wake: &std::os::unix::net::UnixStream) -> b
 fn wait_flows_activity(
     flows: &[Flow],
     sockets: &SocketSet<'_>,
+    retx: &Retx,
     wake: &crate::masque_h2::Wake,
     send_cap: Option<usize>,
 ) {
@@ -2110,11 +2111,17 @@ fn wait_flows_activity(
         .iter()
         .filter(|flow| {
             let socket = sockets.get::<TcpSocket>(flow.handle);
+            let cap = send_cap.map(|cap| {
+                cap.min(
+                    retx.send_window(flow.local_port)
+                        .unwrap_or(RETX_CWND_INITIAL),
+                )
+            });
             !flow.pending
                 && !flow.done
                 && !flow.up_eof
                 && socket.can_send()
-                && send_cap.is_none_or(|cap| socket.send_queue() < cap)
+                && cap.is_none_or(|cap| socket.send_queue() < cap)
         })
         .map(|flow| libc::pollfd {
             fd: flow.local.as_raw_fd(),
@@ -2190,7 +2197,7 @@ fn server_turn(
 impl ServerStack {
     #[cfg(unix)]
     fn wait_activity(&self, wake: &crate::masque_h2::Wake) {
-        wait_flows_activity(&self.flows, &self.sockets, wake, None);
+        wait_flows_activity(&self.flows, &self.sockets, &self.retx, wake, None);
     }
 }
 
@@ -2549,7 +2556,14 @@ impl ClientStack {
                 &mut retiring,
                 &mut self.race_bytes,
             );
-            moved |= pump(flow, &mut self.sockets, up_ready, send_cap);
+            let cap = send_cap.map(|cap| {
+                cap.min(
+                    self.retx
+                        .send_window(flow.local_port)
+                        .unwrap_or(RETX_CWND_INITIAL),
+                )
+            });
+            moved |= pump(flow, &mut self.sockets, up_ready, cap);
         }
         self.iface.poll(now, &mut self.device, &mut self.sockets);
         let retx_at = StdInstant::now();
@@ -2660,7 +2674,7 @@ impl ClientStack {
     #[cfg(unix)]
     fn wait_activity(&mut self, wake: &crate::masque_h2::Wake) {
         let send_cap = self.send_cap();
-        wait_flows_activity(&self.flows, &self.sockets, wake, send_cap);
+        wait_flows_activity(&self.flows, &self.sockets, &self.retx, wake, send_cap);
     }
 
     fn now(&self) -> Instant {
@@ -2865,6 +2879,11 @@ fn parse_tcp(packet: &[u8]) -> Option<TcpSegment> {
 const RETX_INITIAL_RTO: Duration = Duration::from_millis(10);
 const RETX_MIN_RTO: Duration = Duration::from_millis(2);
 const RETX_MAX_RTO: Duration = Duration::from_millis(250);
+const RETX_BURST_SEGMENTS: usize = 32;
+const RETX_CWND_INITIAL: usize = 128 * 1024;
+const RETX_CWND_MIN: usize = 16 * 1024;
+const RETX_CWND_MAX: usize = 2 * 1024 * 1024;
+const RETX_CWND_MSS: usize = 1280;
 const RETX_SEGMENTS: usize = 8192;
 const RETX_FLOWS: usize = 4096;
 const RETX_FLOW_TTL: Duration = Duration::from_secs(60);
@@ -2888,6 +2907,7 @@ struct RetxSeg {
 struct RetxFlow {
     una: u32,
     max_seq: u32,
+    source_port: u16,
     segments: BTreeMap<u32, RetxSeg>,
     last_progress: StdInstant,
     last_retx: Option<StdInstant>,
@@ -2899,13 +2919,17 @@ struct RetxFlow {
     recovering: bool,
     recovery_seq: u32,
     highest_sack: u32,
+    cwnd: usize,
+    ssthresh: usize,
+    acked: usize,
 }
 
 impl RetxFlow {
-    fn new(now: StdInstant, seq: u32) -> Self {
+    fn new(now: StdInstant, seq: u32, source_port: u16) -> Self {
         Self {
             una: seq,
             max_seq: seq,
+            source_port,
             segments: BTreeMap::new(),
             last_progress: now,
             last_retx: None,
@@ -2917,6 +2941,36 @@ impl RetxFlow {
             recovering: false,
             recovery_seq: 0,
             highest_sack: seq,
+            cwnd: RETX_CWND_INITIAL,
+            ssthresh: RETX_CWND_MAX,
+            acked: 0,
+        }
+    }
+
+    fn reduce_window(&mut self) {
+        self.ssthresh = (self.cwnd / 2).max(RETX_CWND_MIN);
+        self.cwnd = self.ssthresh;
+        self.acked = 0;
+    }
+
+    fn timeout_window(&mut self) {
+        self.ssthresh = (self.cwnd / 2).max(RETX_CWND_MIN);
+        self.cwnd = RETX_CWND_MIN;
+        self.acked = 0;
+    }
+
+    fn grow_window(&mut self, acked: usize) {
+        if acked == 0 || self.cwnd >= RETX_CWND_MAX {
+            return;
+        }
+        if self.cwnd < self.ssthresh {
+            self.cwnd = self.cwnd.saturating_add(acked).min(RETX_CWND_MAX);
+            return;
+        }
+        self.acked = self.acked.saturating_add(acked);
+        while self.acked >= self.cwnd && self.cwnd < RETX_CWND_MAX {
+            self.acked -= self.cwnd;
+            self.cwnd = self.cwnd.saturating_add(RETX_CWND_MSS).min(RETX_CWND_MAX);
         }
     }
 
@@ -2992,6 +3046,7 @@ impl RetxFlow {
         }
         self.last_progress = now;
         self.dups = 0;
+        self.grow_window(delta as usize);
         if self.highest_sack.wrapping_sub(ack).cast_signed() < 0 {
             self.highest_sack = ack;
         }
@@ -3043,6 +3098,9 @@ impl Retx {
         if seg.payload == 0 && seg.ack == una && !flow.segments.is_empty() {
             flow.dups = flow.dups.saturating_add(1);
             if seg.sack_len > 0 || flow.dups >= RETX_DUP_ACKS {
+                if !flow.recovering {
+                    flow.reduce_window();
+                }
                 flow.need_retx = true;
                 flow.recovering = true;
                 flow.recovery_seq = flow.max_seq;
@@ -3050,6 +3108,13 @@ impl Retx {
         } else if seg.ack.wrapping_sub(flow.una).cast_signed() < 0 {
             flow.need_retx = false;
         }
+    }
+
+    fn send_window(&self, port: u16) -> Option<usize> {
+        self.flows
+            .values()
+            .find(|flow| flow.source_port == port)
+            .map(|flow| flow.cwnd)
     }
 
     fn record(&mut self, seg: TcpSegment, packet: Vec<u8>, now: StdInstant) {
@@ -3069,7 +3134,8 @@ impl Retx {
             if seg.payload == 0 || self.flows.len() >= RETX_FLOWS {
                 return;
             }
-            self.flows.insert(rk, RetxFlow::new(now, seg.seq));
+            self.flows
+                .insert(rk, RetxFlow::new(now, seg.seq, seg.src_port));
         }
         let Some(flow) = self.flows.get_mut(&rk) else {
             return;
@@ -3127,55 +3193,87 @@ impl Retx {
             if !dup_due && !time_due {
                 continue;
             }
-            let mut sent = false;
-            if time_due {
-                let una = flow.una;
-                for seg in flow.segments.values_mut() {
-                    seg.sacked = false;
-                    if seg.end.wrapping_sub(una).cast_signed() > 0 {
-                        out.push(seg.packet.clone());
-                        seg.retransmitted = true;
-                        sent = true;
-                    }
-                }
-                flow.highest_sack = una;
-                flow.rto = (flow.rto * 2).min(RETX_MAX_RTO);
-                flow.recovering = true;
-                flow.recovery_seq = flow.max_seq;
-            } else {
-                let una = flow.una;
-                let highest = flow.highest_sack;
-                for seg in flow.segments.values_mut() {
-                    if seg.sacked || seg.retransmitted {
-                        continue;
-                    }
-                    if seg.end.wrapping_sub(una).cast_signed() <= 0 {
-                        continue;
-                    }
-                    if highest.wrapping_sub(seg.end).cast_signed() >= 0 {
-                        out.push(seg.packet.clone());
-                        seg.retransmitted = true;
-                        sent = true;
-                    }
-                }
-                if !sent
-                    && highest == una
-                    && let Some(seg) = flow.segments.values_mut().find(|seg| {
-                        seg.end.wrapping_sub(una).cast_signed() > 0 && !seg.retransmitted
-                    })
-                {
-                    out.push(seg.packet.clone());
-                    seg.retransmitted = true;
-                    sent = true;
-                }
-            }
-            if sent {
+            if flow.retransmit(time_due, &mut out) {
                 flow.last_retx = Some(now);
             }
             flow.need_retx = false;
             flow.dups = 0;
         }
         out
+    }
+}
+
+impl RetxFlow {
+    fn retransmit(&mut self, time_due: bool, out: &mut Vec<Vec<u8>>) -> bool {
+        let una = self.una;
+        let mut sent = false;
+        if time_due {
+            self.timeout_window();
+            let unsacked = self
+                .segments
+                .values()
+                .any(|seg| !seg.sacked && seg.end.wrapping_sub(una).cast_signed() > 0);
+            if !unsacked {
+                for seg in self.segments.values_mut() {
+                    seg.sacked = false;
+                }
+                self.highest_sack = una;
+            }
+            let mut count = 0;
+            for seg in self.segments.values_mut() {
+                if count >= RETX_BURST_SEGMENTS {
+                    break;
+                }
+                if seg.sacked || seg.end.wrapping_sub(una).cast_signed() <= 0 {
+                    continue;
+                }
+                out.push(seg.packet.clone());
+                seg.retransmitted = true;
+                sent = true;
+                count += 1;
+            }
+            self.rto = (self.rto * 2).min(RETX_MAX_RTO);
+            self.recovering = true;
+            self.recovery_seq = self.max_seq;
+            return sent;
+        }
+        let highest = self.highest_sack;
+        let mut count = 0;
+        for seg in self.segments.values_mut() {
+            if count >= RETX_BURST_SEGMENTS {
+                break;
+            }
+            if seg.sacked || seg.retransmitted {
+                continue;
+            }
+            if seg.end.wrapping_sub(una).cast_signed() <= 0 {
+                continue;
+            }
+            if highest.wrapping_sub(seg.end).cast_signed() >= 0 {
+                out.push(seg.packet.clone());
+                seg.retransmitted = true;
+                sent = true;
+                count += 1;
+            }
+        }
+        if !sent && highest == una {
+            for seg in self.segments.values_mut() {
+                if count >= RETX_BURST_SEGMENTS {
+                    break;
+                }
+                if seg.sacked || seg.retransmitted {
+                    continue;
+                }
+                if seg.end.wrapping_sub(una).cast_signed() <= 0 {
+                    continue;
+                }
+                out.push(seg.packet.clone());
+                seg.retransmitted = true;
+                sent = true;
+                count += 1;
+            }
+        }
+        sent
     }
 }
 
@@ -9316,5 +9414,189 @@ mod retx_tests {
             Vec::<Vec<u8>>::new(),
             "an acknowledged segment is not retransmitted again while its sack stays valid"
         );
+    }
+
+    fn sack_ack(
+        src: [u8; 4],
+        dst: [u8; 4],
+        ports: (u16, u16),
+        ack: u32,
+        block: (u32, u32),
+    ) -> Vec<u8> {
+        let mut packet = packet(src, dst, ports, 1, ack, 0x10, &[0; 12]);
+        packet[32] = 8 << 4;
+        packet[40] = 5;
+        packet[41] = 10;
+        packet[42..46].copy_from_slice(&block.0.to_be_bytes());
+        packet[46..50].copy_from_slice(&block.1.to_be_bytes());
+        packet
+    }
+
+    fn data_segments(count: usize, len: usize) -> Vec<(Vec<u8>, u32)> {
+        let local = [10, 0, 0, 1];
+        let peer = [10, 0, 0, 2];
+        let mut seq = 1001u32;
+        let mut out = Vec::with_capacity(count);
+        for index in 0..count {
+            let payload = vec![u8::try_from(index).unwrap_or(0); len];
+            let packet = packet(local, peer, (80, 40000), seq, 1, 0x18, &payload);
+            out.push((packet, seq));
+            seq = seq.wrapping_add(u32::try_from(len).unwrap());
+        }
+        out
+    }
+
+    #[test]
+    fn timeout_keeps_sack_and_retransmits_only_the_unsacked_hole() {
+        let now = StdInstant::now();
+        let peer = [10, 0, 0, 2];
+        let local = [10, 0, 0, 1];
+        let mut retx = Retx::default();
+        let first = packet(local, peer, (80, 40000), 1001, 1, 0x18, &[1; 100]);
+        let second = packet(local, peer, (80, 40000), 1101, 1, 0x18, &[2; 100]);
+        retx.record(parse_tcp(&first).unwrap(), first.clone(), now);
+        retx.record(parse_tcp(&second).unwrap(), second.clone(), now);
+        retx.observe(
+            &sack_ack(peer, local, (40000, 80), 1001, (1101, 1201)),
+            now + Duration::from_millis(1),
+        );
+        assert_eq!(
+            retx.due(now + Duration::from_millis(2)),
+            vec![first.clone()]
+        );
+        assert_eq!(
+            retx.due(now + RETX_INITIAL_RTO + Duration::from_millis(3)),
+            vec![first],
+            "a retransmission timeout must not resend a segment the peer already sacked"
+        );
+    }
+
+    #[test]
+    fn fast_retransmit_sends_bounded_batches_without_repeating_segments() {
+        let now = StdInstant::now();
+        let peer = [10, 0, 0, 2];
+        let local = [10, 0, 0, 1];
+        let mut retx = Retx::default();
+        let segments = data_segments(RETX_BURST_SEGMENTS + 5, 100);
+        for (packet, _) in &segments {
+            retx.record(parse_tcp(packet).unwrap(), packet.clone(), now);
+        }
+        let (last, last_seq) = segments.last().expect("segments");
+        let last_end = last_seq + 100;
+        retx.observe(
+            &sack_ack(peer, local, (40000, 80), 1001, (*last_seq, last_end)),
+            now + Duration::from_millis(1),
+        );
+        let first = retx.due(now + Duration::from_millis(2));
+        assert_eq!(
+            first.len(),
+            RETX_BURST_SEGMENTS,
+            "one duplicate ack retransmits at most one bounded batch"
+        );
+        retx.observe(
+            &sack_ack(peer, local, (40000, 80), 1001, (*last_seq, last_end)),
+            now + Duration::from_millis(3),
+        );
+        let second = retx.due(now + Duration::from_millis(4));
+        assert_eq!(second.len(), 4);
+        let mut seen = std::collections::HashSet::new();
+        for packet in first.into_iter().chain(second) {
+            assert!(seen.insert(packet), "a segment was retransmitted twice");
+        }
+        assert!(!seen.contains(last));
+    }
+
+    #[test]
+    fn tail_loss_timeout_sends_one_batch_and_resumes_after_ack() {
+        let now = StdInstant::now();
+        let peer = [10, 0, 0, 2];
+        let local = [10, 0, 0, 1];
+        let mut retx = Retx::default();
+        let segments = data_segments(RETX_BURST_SEGMENTS + 5, 100);
+        for (packet, _) in &segments {
+            retx.record(parse_tcp(packet).unwrap(), packet.clone(), now);
+        }
+        let first = retx.due(now + RETX_INITIAL_RTO + Duration::from_millis(1));
+        assert_eq!(
+            first.len(),
+            RETX_BURST_SEGMENTS,
+            "a timeout retransmits one bounded batch, not the whole window"
+        );
+        let burst_bytes = u32::try_from(RETX_BURST_SEGMENTS * 100).unwrap();
+        retx.observe(
+            &ack(peer, local, (40000, 80), 1001 + burst_bytes),
+            now + RETX_INITIAL_RTO + Duration::from_millis(2),
+        );
+        let second = retx.due(now + RETX_INITIAL_RTO + Duration::from_millis(3));
+        assert_eq!(
+            second.len(),
+            5,
+            "acknowledging the first batch advances recovery to the remaining tail"
+        );
+    }
+
+    #[test]
+    fn timeout_with_every_segment_sacked_clears_reneged_sack_and_retransmits() {
+        let now = StdInstant::now();
+        let peer = [10, 0, 0, 2];
+        let local = [10, 0, 0, 1];
+        let mut retx = Retx::default();
+        let first = packet(local, peer, (80, 40000), 1001, 1, 0x18, &[1; 100]);
+        let second = packet(local, peer, (80, 40000), 1101, 1, 0x18, &[2; 100]);
+        retx.record(parse_tcp(&first).unwrap(), first.clone(), now);
+        retx.record(parse_tcp(&second).unwrap(), second.clone(), now);
+        retx.observe(
+            &sack_ack(peer, local, (40000, 80), 1001, (1001, 1201)),
+            now + Duration::from_millis(1),
+        );
+        assert_eq!(
+            retx.due(now + Duration::from_millis(2)),
+            Vec::<Vec<u8>>::new()
+        );
+        assert_eq!(
+            retx.due(now + RETX_INITIAL_RTO + Duration::from_millis(3)),
+            vec![first, second]
+        );
+    }
+
+    #[test]
+    fn send_window_grows_on_ack_halves_on_loss_and_resets_on_timeout() {
+        let now = StdInstant::now();
+        let peer = [10, 0, 0, 2];
+        let local = [10, 0, 0, 1];
+        let mut retx = Retx::default();
+        let first = packet(local, peer, (40000, 80), 1001, 1, 0x18, &[1; 1000]);
+        retx.record(parse_tcp(&first).unwrap(), first.clone(), now);
+        assert_eq!(retx.send_window(40000), Some(RETX_CWND_INITIAL));
+        retx.observe(
+            &ack(peer, local, (80, 40000), 2001),
+            now + Duration::from_millis(1),
+        );
+        let grown = RETX_CWND_INITIAL + 1000;
+        assert_eq!(retx.send_window(40000), Some(grown));
+        let second = packet(local, peer, (40000, 80), 2001, 1, 0x18, &[2; 1000]);
+        let third = packet(local, peer, (40000, 80), 3001, 1, 0x18, &[3; 1000]);
+        retx.record(
+            parse_tcp(&second).unwrap(),
+            second,
+            now + Duration::from_millis(1),
+        );
+        retx.record(
+            parse_tcp(&third).unwrap(),
+            third,
+            now + Duration::from_millis(1),
+        );
+        retx.observe(
+            &sack_ack(peer, local, (80, 40000), 2001, (3001, 4001)),
+            now + Duration::from_millis(2),
+        );
+        assert_eq!(
+            retx.send_window(40000),
+            Some((grown / 2).max(RETX_CWND_MIN))
+        );
+        let _ = retx.due(now + Duration::from_millis(3));
+        let _ = retx.due(now + RETX_INITIAL_RTO + Duration::from_millis(4));
+        assert_eq!(retx.send_window(40000), Some(RETX_CWND_MIN));
+        assert_eq!(retx.send_window(40001), None);
     }
 }

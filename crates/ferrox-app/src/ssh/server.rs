@@ -1862,7 +1862,7 @@ fn configure_unix_process(process: &mut Command, user: &LocalUser, pty: bool) {
             if libc::setsid() < 0 {
                 return Err(io::Error::last_os_error());
             }
-            if pty && libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+            if pty && libc::ioctl(0, libc::TIOCSCTTY.into(), 0) < 0 {
                 return Err(io::Error::last_os_error());
             }
             if switch {
