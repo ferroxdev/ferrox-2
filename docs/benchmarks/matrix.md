@@ -45,6 +45,9 @@ The standard tier measures these 327 configurations on a Linux host with the ker
 | `anytls-tls-raw-udp-8` | sing-box | yes |
 | `anytls-tls-raw-up-1` | ferrox | yes |
 | `anytls-tls-raw-up-1` | sing-box | yes |
+| `connect-udp-h1-udp-8` | ferrox | yes |
+| `connect-udp-h2-udp-8` | ferrox | yes |
+| `connect-udp-h3-udp-8` | ferrox | yes |
 | `http-raw-down-8` | ferrox | yes |
 | `http-raw-down-8` | xray-core | yes |
 | `hysteria-v1-down-8` | ferrox | yes |
