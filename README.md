@@ -57,7 +57,7 @@ Every connection method has a page under [`docs/function/`](docs/function) with 
 
 ## Connection methods
 
-The live matrix — 268 numbered rows grouped as protocols (A), transports (B), security (C), TUN/VPN (D), DNS (E), engine (F), lanes (G), circumvention engines (H), serverless (I) and quality of life (J) — lives in [docs/matrix.md](docs/matrix.md); the per-method ledger is [docs/method-superset.md](docs/method-superset.md). `planned` marks an upstream surface not yet carried, refused by name rather than silently misdialled.
+The live matrix — 316 numbered rows grouped as protocols (A), transports (B), security (C), TUN/VPN (D), DNS (E), engine (F), lanes (G), circumvention engines (H), serverless (I) and quality of life (J) — lives in [docs/matrix.md](docs/matrix.md); the per-method ledger is [docs/method-superset.md](docs/method-superset.md). `planned` marks an upstream surface not yet carried, refused by name rather than silently misdialled.
 
 Browse it with `cargo run -p ferrox-prompt -- rows` (see "Driving this with an agent" below).
 
