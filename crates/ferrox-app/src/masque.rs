@@ -4341,20 +4341,52 @@ struct Tunnel {
     capsule_at: usize,
     opened: bool,
     rejected: bool,
-    settings_sent: bool,
     pending: Option<Vec<u8>>,
     unsent: Option<Vec<u8>>,
     outgoing: Receiver<Vec<u8>>,
     queue: TunnelQueue,
     addrs: Vec<IpAddr>,
     granted: Option<Granted>,
-    registered: Vec<Vec<u8>>,
     udp: Option<UdpLane>,
     udp_target: Option<(String, u16)>,
     udp_frame: Vec<u8>,
     udp_at: usize,
     flow: Vec<u8>,
     flow_at: usize,
+}
+
+impl Tunnel {
+    fn new(stream: u64, wake: SyncSender<Arrival>) -> Self {
+        let (sender, outgoing) = mpsc::sync_channel(QUEUE);
+        Self {
+            stream: Some(stream),
+            buf: Vec::new(),
+            at: 0,
+            headers: false,
+            capsules: Vec::new(),
+            capsule_at: 0,
+            opened: false,
+            rejected: false,
+            pending: None,
+            unsent: None,
+            outgoing,
+            queue: TunnelQueue::new(sender, Some(wake)),
+            addrs: Vec::new(),
+            granted: None,
+            udp: None,
+            udp_target: None,
+            udp_frame: Vec::new(),
+            udp_at: 0,
+            flow: Vec::new(),
+            flow_at: 0,
+        }
+    }
+}
+
+struct H3Session {
+    streams: HashMap<u64, Tunnel>,
+    settings_sent: bool,
+    registered: Vec<Vec<u8>>,
 }
 
 fn sweep_due_timer(conn: &mut QuicheConnection) {
@@ -4379,31 +4411,11 @@ fn worker(
     routes: Routes,
     worker_id: u64,
 ) {
-    let (sender, outgoing) = mpsc::sync_channel(QUEUE);
     let mut pacer = Pacer::rate(spec.quic, false).map(Pacer::new);
-    let mut tunnel = Tunnel {
-        stream: None,
-        buf: Vec::new(),
-        at: 0,
-        headers: false,
-        capsules: Vec::new(),
-        capsule_at: 0,
-        opened: false,
-        rejected: false,
+    let mut connection = H3Session {
+        streams: HashMap::new(),
         settings_sent: false,
-        pending: None,
-        unsent: None,
-        outgoing,
-        queue: TunnelQueue::new(sender, Some(tx.clone())),
-        addrs: Vec::new(),
-        granted: None,
         registered: Vec::new(),
-        udp: None,
-        udp_target: None,
-        udp_frame: Vec::new(),
-        udp_at: 0,
-        flow: Vec::new(),
-        flow_at: 0,
     };
     let mut send_at: Option<Instant> = None;
     loop {
@@ -4454,52 +4466,71 @@ fn worker(
             return;
         }
         if conn.is_established() {
-            if !tunnel.settings_sent {
+            if !connection.settings_sent {
                 send_server_settings(&mut conn, 3, 7, 11, spec.warp).ok();
-                tunnel.settings_sent = true;
+                connection.settings_sent = true;
             }
-            service(&mut conn, &shared, &spec, &mut tunnel);
-            drain_udp(&mut conn, &mut tunnel);
-            if let Some(stream) = tunnel.stream {
-                flush_flow(&mut conn, &mut tunnel, stream);
+            service(&mut conn, &shared, &spec, &mut connection, &tx);
+            for tunnel in connection.streams.values_mut() {
+                drain_udp(&mut conn, tunnel);
+                if let Some(stream) = tunnel.stream {
+                    flush_flow(&mut conn, tunnel, stream);
+                }
             }
         }
-        tunnel.queue.pending.store(false, Ordering::Release);
-        'packets: while let Some(mut packet) = tunnel
-            .unsent
-            .take()
-            .or_else(|| tunnel.outgoing.try_recv().ok())
-        {
+        for tunnel in connection.streams.values() {
+            tunnel.queue.pending.store(false, Ordering::Release);
+        }
+        'packets: for tunnel in connection.streams.values_mut() {
             let Some(stream) = tunnel.stream else {
                 continue;
             };
             loop {
-                match send_owned_datagram(&mut conn, stream, packet, connectip::DATAGRAM_PREFIX_MAX)
-                {
-                    OwnedSend::Queued => break,
-                    OwnedSend::TooLarge(icmp) => {
-                        let _ = shared.packets.try_send(Packet {
-                            peer: [0u8; 32],
-                            bytes: bytes::Bytes::from(icmp).into(),
-                            at: 0,
-                        });
-                        break;
-                    }
-                    OwnedSend::Full(again) => {
-                        let queued = conn.dgram_send_queue_len();
-                        if send_at.is_none_or(|at| at <= Instant::now()) {
-                            send_at = quic::flush_paced(&mut conn, &sock);
+                let Some(mut packet) = tunnel
+                    .unsent
+                    .take()
+                    .or_else(|| tunnel.outgoing.try_recv().ok())
+                else {
+                    break;
+                };
+                loop {
+                    match send_owned_datagram(
+                        &mut conn,
+                        stream,
+                        packet,
+                        connectip::DATAGRAM_PREFIX_MAX,
+                    ) {
+                        OwnedSend::Queued => break,
+                        OwnedSend::TooLarge(icmp) => {
+                            let _ = shared.packets.try_send(Packet {
+                                peer: [0u8; 32],
+                                bytes: bytes::Bytes::from(icmp).into(),
+                                at: 0,
+                            });
+                            break;
                         }
-                        if conn.dgram_send_queue_len() >= queued {
-                            tunnel.unsent = Some(again);
-                            break 'packets;
+                        OwnedSend::Full(again) => {
+                            let queued = conn.dgram_send_queue_len();
+                            if send_at.is_none_or(|at| at <= Instant::now()) {
+                                send_at = quic::flush_paced(&mut conn, &sock);
+                            }
+                            if conn.dgram_send_queue_len() >= queued {
+                                tunnel.unsent = Some(again);
+                                break 'packets;
+                            }
+                            packet = again;
                         }
-                        packet = again;
                     }
                 }
             }
         }
-        register_sources(&mut conn, &routes, worker_id, &tx, &mut tunnel.registered);
+        register_sources(
+            &mut conn,
+            &routes,
+            worker_id,
+            &tx,
+            &mut connection.registered,
+        );
         if send_at.is_none_or(|at| at <= Instant::now()) {
             send_at = quic::flush_paced(&mut conn, &sock);
         }
@@ -4534,11 +4565,18 @@ fn register_sources(
     }
 }
 
+enum Serving {
+    Keep,
+    Drop,
+    Close,
+}
+
 fn service(
     conn: &mut QuicheConnection,
     shared: &Arc<Shared>,
     spec: &ServerSpec,
-    tunnel: &mut Tunnel,
+    connection: &mut H3Session,
+    wake: &SyncSender<Arrival>,
 ) {
     while let Some(id) = conn.stream_readable_next() {
         if id % 4 != 0 {
@@ -4550,72 +4588,88 @@ fn service(
             }
             continue;
         }
-        if tunnel.stream.is_some_and(|stream| stream != id) {
-            while let Ok((n, fin)) = conn.stream_discard(id, usize::MAX) {
-                if n == 0 || fin {
+        if !connection.streams.contains_key(&id) {
+            connection.streams.insert(id, Tunnel::new(id, wake.clone()));
+        }
+        let serving = match connection.streams.get_mut(&id) {
+            Some(tunnel) => service_stream(conn, shared, spec, id, tunnel),
+            None => Serving::Keep,
+        };
+        match serving {
+            Serving::Keep => {}
+            Serving::Drop => {
+                connection.streams.remove(&id);
+            }
+            Serving::Close => break,
+        }
+    }
+    read_datagrams(conn, shared, spec, connection);
+}
+
+fn service_stream(
+    conn: &mut QuicheConnection,
+    shared: &Arc<Shared>,
+    spec: &ServerSpec,
+    id: u64,
+    tunnel: &mut Tunnel,
+) -> Serving {
+    loop {
+        // One byte over the cap distinguishes "filled it exactly" from "there is more".
+        let room = CAPSULE_CAP - tunnel.buf.len() + 1;
+        match conn.stream_recv_buf(id, (&mut tunnel.buf).limit(room)) {
+            Ok((0, _)) | Err(quiche::Error::Done) => break,
+            Err(quiche::Error::StreamReset(_)) => {
+                cancel(conn, tunnel);
+                return Serving::Drop;
+            }
+            Ok((_, fin)) => {
+                if tunnel.buf.len() > CAPSULE_CAP {
+                    let _ = conn.close(false, 0, b"capsule bound");
+                    tunnel.rejected = true;
+                    return Serving::Close;
+                }
+                if fin && !tunnel.headers {
                     break;
                 }
             }
-            continue;
+            Err(_) => return Serving::Drop,
         }
-        tunnel.stream = Some(id);
-        loop {
-            // One byte over the cap distinguishes "filled it exactly" from "there is more".
-            let room = CAPSULE_CAP - tunnel.buf.len() + 1;
-            match conn.stream_recv_buf(id, (&mut tunnel.buf).limit(room)) {
-                Ok((0, _)) | Err(quiche::Error::Done) => break,
-                Err(quiche::Error::StreamReset(_)) => {
-                    cancel(conn, tunnel);
-                    return;
-                }
-                Ok((_, fin)) => {
-                    if tunnel.buf.len() > CAPSULE_CAP {
-                        let _ = conn.close(false, 0, b"capsule bound");
-                        tunnel.rejected = true;
-                        return;
-                    }
-                    if fin && !tunnel.headers {
-                        break;
-                    }
-                }
-                Err(_) => return,
-            }
+    }
+    if !tunnel.headers {
+        if !parse_head(tunnel, spec) {
+            return Serving::Keep;
         }
-        if !tunnel.headers {
-            if !parse_head(tunnel, spec) {
-                continue;
-            }
-            if tunnel.pending.is_none() {
-                accept(conn, shared, spec, tunnel);
-            }
-            if let Some(head) = tunnel.pending.take() {
-                if send_stream(conn, id, &head, true).is_err() {
-                    cancel(conn, tunnel);
-                } else {
-                    tunnel.rejected = true;
-                }
-            }
-        } else if !tunnel.rejected {
-            let probed = tunnel.stream.map(|stream| probed_mtu(conn, stream));
-            let capsules = tunnel.udp.is_some() && probed.is_some_and(|mtu| mtu < MIN_MTU);
-            let (mtu, refused) = match (spec.mtu_named, probed) {
-                (true, _) | (false, None) => (spec.mtu, false),
-                (false, Some(_)) if capsules => (spec.mtu, false),
-                (false, Some(mtu)) if mtu < DEFAULT_MTU => (mtu, true),
-                (false, Some(mtu)) => (mtu, false),
-            };
-            if refused {
-                let _ = conn.close(false, 0, b"mtu");
-                tunnel.rejected = true;
-            } else if !parse_capsules(conn, tunnel, mtu) {
-                let _ = conn.close(false, 0, b"capsule bound");
+        if tunnel.pending.is_none() {
+            accept(conn, shared, spec, tunnel);
+        }
+        if let Some(head) = tunnel.pending.take() {
+            if send_stream(conn, id, &head, true).is_err() {
+                cancel(conn, tunnel);
+            } else {
                 tunnel.rejected = true;
             }
         }
+    } else if !tunnel.rejected {
+        let probed = tunnel.stream.map(|stream| probed_mtu(conn, stream));
+        let capsules = tunnel.udp.is_some() && probed.is_some_and(|mtu| mtu < MIN_MTU);
+        let (mtu, refused) = match (spec.mtu_named, probed) {
+            (true, _) | (false, None) => (spec.mtu, false),
+            (false, Some(_)) if capsules => (spec.mtu, false),
+            (false, Some(mtu)) if mtu < DEFAULT_MTU => (mtu, true),
+            (false, Some(mtu)) => (mtu, false),
+        };
+        if refused {
+            let _ = conn.close(false, 0, b"mtu");
+            tunnel.rejected = true;
+            return Serving::Close;
+        }
+        if !parse_capsules(conn, tunnel, mtu) {
+            let _ = conn.close(false, 0, b"capsule bound");
+            tunnel.rejected = true;
+            return Serving::Close;
+        }
     }
-    if tunnel.opened && !tunnel.rejected {
-        read_datagrams(conn, shared, spec, tunnel);
-    }
+    Serving::Keep
 }
 
 /// Parses the request head once its HEADERS frame is whole, walking past the
@@ -5222,10 +5276,13 @@ fn read_datagrams(
     conn: &mut QuicheConnection,
     shared: &Arc<Shared>,
     spec: &ServerSpec,
-    tunnel: &mut Tunnel,
+    connection: &mut H3Session,
 ) {
     while let Ok(datagram) = conn.dgram_recv_buf() {
         let Some((stream, packet)) = connectip::datagram_split(&datagram) else {
+            continue;
+        };
+        let Some(tunnel) = connection.streams.get_mut(&stream) else {
             continue;
         };
         if tunnel.stream != Some(stream) {
@@ -6852,6 +6909,20 @@ mod tests {
         quic::drive_handshake_by(&mut conn, &sock, local, ESTABLISH_TIMEOUT)
             .ok_or("masque: the QUIC handshake did not finish")?;
         send_server_settings(&mut conn, 2, 6, 10, false)?;
+        let (stream, status) =
+            open_udp_h3_stream(&mut conn, &sock, local, 0, target, port, bearer)?;
+        Ok((conn, sock, local, stream, status))
+    }
+
+    fn open_udp_h3_stream(
+        conn: &mut QuicheConnection,
+        sock: &Datagram,
+        local: SocketAddr,
+        stream_id: u64,
+        target: &str,
+        port: u16,
+        bearer: &str,
+    ) -> Result<(Stream, u16), String> {
         let path = format!("/.well-known/masque/udp/{target}/{port}/");
         let mut block = Vec::new();
         connectip::connect_ip_qpack_named_protocol(
@@ -6865,11 +6936,81 @@ mod tests {
         frames::quic_varint(&mut head, frames::H3_HEADERS);
         frames::quic_varint(&mut head, block.len() as u64);
         head.extend_from_slice(&block);
-        send_stream(&mut conn, 0, &head, false)?;
+        send_stream(conn, stream_id, &head, false)?;
+        quic::flush_egress(conn, sock);
+        let mut stream = Stream {
+            id: stream_id,
+            ..Stream::default()
+        };
+        let status = stream.wait_head(conn, sock, local, HEAD_TIMEOUT)?;
+        Ok((stream, status))
+    }
+
+    #[test]
+    fn an_h3_connection_carries_two_connect_udp_streams_to_their_targets() {
+        let first_echo = UdpSocket::bind("127.0.0.1:0").expect("first echo");
+        let second_echo = UdpSocket::bind("127.0.0.1:0").expect("second echo");
+        let first_addr = first_echo.local_addr().expect("first address");
+        let second_addr = second_echo.local_addr().expect("second address");
+        for (socket, want) in [
+            (first_echo, b"first stream".as_slice()),
+            (second_echo, b"second stream".as_slice()),
+        ] {
+            let want = want.to_vec();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 2048];
+                if let Ok((n, from)) = socket.recv_from(&mut buf) {
+                    assert_eq!(&buf[..n], want.as_slice());
+                    let _ = socket.send_to(&buf[..n], from);
+                }
+            });
+        }
+        let (mut conn, sock, local, mut first, status) =
+            connect_udp_h3("127.0.0.1", first_addr.port(), "p").expect("first opens");
+        assert_eq!(status, 200);
+        let (mut second, status) = open_udp_h3_stream(
+            &mut conn,
+            &sock,
+            local,
+            4,
+            "127.0.0.1",
+            second_addr.port(),
+            "p",
+        )
+        .expect("second opens");
+        assert_eq!(status, 200);
+        for (stream_id, body) in [
+            (0, b"first stream".as_slice()),
+            (4, b"second stream".as_slice()),
+        ] {
+            let mut capsule = Vec::new();
+            connectip::packet_encode(body, &mut capsule);
+            send_data(&mut conn, stream_id, &capsule).expect("datagram");
+        }
         quic::flush_egress(&mut conn, &sock);
-        let mut stream = Stream::default();
-        let status = stream.wait_head(&mut conn, &sock, local, HEAD_TIMEOUT)?;
-        Ok((conn, sock, local, stream, status))
+        let mut first_reply = None;
+        let mut second_reply = None;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while first_reply.is_none() || second_reply.is_none() {
+            first.poll(&mut conn, &sock, local, TICK).expect("pump");
+            second.poll(&mut conn, &sock, local, TICK).expect("pump");
+            for owned in first.take_capsules() {
+                if let Owned::Datagram(payload) = owned {
+                    first_reply = Some(payload);
+                }
+            }
+            for owned in second.take_capsules() {
+                if let Owned::Datagram(payload) = owned {
+                    second_reply = Some(payload);
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "a stream ended before its echo: first={first_reply:?}, second={second_reply:?}"
+            );
+        }
+        assert_eq!(first_reply.as_deref(), Some(b"first stream".as_slice()));
+        assert_eq!(second_reply.as_deref(), Some(b"second stream".as_slice()));
     }
 
     #[test]
@@ -7803,14 +7944,12 @@ mod tests {
             capsule_at: 0,
             opened: false,
             rejected: false,
-            settings_sent: false,
             pending: None,
             unsent: None,
             outgoing,
             queue: TunnelQueue::new(sender, Some(tx)),
             addrs: Vec::new(),
             granted: None,
-            registered: Vec::new(),
             udp: None,
             udp_target: None,
             udp_frame: Vec::new(),
