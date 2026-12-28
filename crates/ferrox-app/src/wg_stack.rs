@@ -9528,7 +9528,7 @@ mod retx_tests {
             now + Duration::from_millis(3),
         );
         let second = retx.due(now + Duration::from_millis(4));
-        assert!(second.is_empty());
+        assert_eq!(second, Vec::<Vec<u8>>::new());
         let mut seen = std::collections::HashSet::new();
         for packet in first.into_iter().chain(second) {
             assert!(seen.insert(packet), "a segment was retransmitted twice");
@@ -9557,9 +9557,9 @@ mod retx_tests {
             &ack(peer, local, (40000, 80), 1001 + bytes),
             now + RETX_INITIAL_RTO + Duration::from_millis(2),
         );
-        assert!(
-            retx.due(now + RETX_INITIAL_RTO + Duration::from_millis(3))
-                .is_empty()
+        assert_eq!(
+            retx.due(now + RETX_INITIAL_RTO + Duration::from_millis(3)),
+            Vec::<Vec<u8>>::new()
         );
     }
 
