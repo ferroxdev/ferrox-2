@@ -162,6 +162,118 @@ pub fn connect_udp_h1(
     out.extend_from_slice(b"\r\n\r\n");
 }
 
+/// Outer HTTP whitespace an OWS-delimited field value carries, borrowed.
+fn trim_ows(mut bytes: &[u8]) -> &[u8] {
+    while let Some((first, rest)) = bytes.split_first() {
+        if *first == b' ' || *first == b'\t' {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((last, rest)) = bytes.split_last() {
+        if *last == b' ' || *last == b'\t' {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn field_name_ok(name: &[u8]) -> bool {
+    !name.is_empty()
+        && name.iter().all(|&byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn field_value_ok(value: &[u8]) -> bool {
+    value
+        .iter()
+        .all(|&byte| byte == b'\t' || (byte >= 0x20 && byte != 0x7f))
+}
+
+/// RFC 9298 §3.3 / RFC 9297 §3.2: HTTP/1.1 101, Connection offers Upgrade, one Upgrade field names `token`, no content fields; Capsule-Protocol is optional (RFC 9297 §3.4).
+#[must_use]
+pub fn switching_response(head: &[u8], token: &[u8]) -> bool {
+    let Some(end) = super::head_end(head) else {
+        return false;
+    };
+    let mut lines = head[..end + 4].split(|byte| *byte == b'\n');
+    let Some(raw_status) = lines.next() else {
+        return false;
+    };
+    let Some(status_line) = raw_status.strip_suffix(b"\r") else {
+        return false;
+    };
+    let mut parts = status_line.split(|byte| *byte == b' ');
+    if parts.next() != Some(b"HTTP/1.1") || parts.next() != Some(b"101") {
+        return false;
+    }
+    if !parts.all(field_value_ok) {
+        return false;
+    }
+    let mut connection = false;
+    let mut upgrade = false;
+    for raw in lines {
+        let Some(line) = raw.strip_suffix(b"\r") else {
+            return false;
+        };
+        if line.is_empty() {
+            break;
+        }
+        let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+            return false;
+        };
+        let name = &line[..colon];
+        if !field_name_ok(name) {
+            return false;
+        }
+        let value = &line[colon + 1..];
+        if !field_value_ok(value) {
+            return false;
+        }
+        if name.eq_ignore_ascii_case(b"content-length")
+            || name.eq_ignore_ascii_case(b"content-type")
+            || name.eq_ignore_ascii_case(b"transfer-encoding")
+        {
+            return false;
+        }
+        if name.eq_ignore_ascii_case(b"connection") {
+            if value
+                .split(|byte| *byte == b',')
+                .any(|part| trim_ows(part).eq_ignore_ascii_case(b"upgrade"))
+            {
+                connection = true;
+            }
+        } else if name.eq_ignore_ascii_case(b"upgrade") {
+            if upgrade || !trim_ows(value).eq_ignore_ascii_case(token) {
+                return false;
+            }
+            upgrade = true;
+        }
+    }
+    connection && upgrade
+}
+
 /// The same seven fields as a QPACK block for HTTP/3: literal field lines, two zero prefix bytes naming no dynamic state, and no Huffman to compute on either side.
 pub fn connect_udp_qpack(
     edge_authority: &str,
@@ -506,6 +618,54 @@ mod tests {
         let (used, back) = datagram_split(&buf).expect("skips to the datagram");
         assert_eq!((used, back.len()), (buf.len(), 2));
         assert_eq!(back, b"ok");
+    }
+
+    /// RFC 9298 §3.3 / RFC 9297 §3.2 switch validation, including optional Capsule-Protocol semantics (§3.4).
+    #[test]
+    fn a_switching_response_checks_the_switch_and_optional_capsule_protocol() {
+        for good in [
+            &b"HTTP/1.1 101 Switching Protocols\r\nConnection: keep-alive, Upgrade\r\nConnection: close\r\nUpgrade: Connect-UDP\r\nCapsule-Protocol: ?1; extension=1\r\n\r\n"[..],
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\nCapsule-Protocol: ?0\r\n\r\n",
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\n\r\n",
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: \tupgrade \r\nUpgrade: \tconnect-udp \r\nCapsule-Protocol: ?1\r\nCapsule-Protocol: ?1\r\n\r\n",
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\nCapsule-Protocol: true\r\n\r\n",
+            b"HTTP/1.1 101\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\n\r\n",
+        ] {
+            assert!(
+                switching_response(good, b"connect-udp"),
+                "rejected {}",
+                String::from_utf8_lossy(good)
+            );
+        }
+        let good = b"HTTP/1.1 101 Switching Protocols\r\nConnection: keep-alive, Upgrade\r\nConnection: close\r\nUpgrade: Connect-UDP\r\nCapsule-Protocol: ?1; extension=1\r\n\r\n";
+        assert!(!switching_response(good, b"connect-ip"));
+        let bare = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-ip\r\nCapsule-Protocol: ?1\r\n\r\n";
+        assert!(switching_response(bare, b"connect-ip"));
+        let bad: &[&[u8]] = &[
+            b"HTTP/1.0 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\n\r\n",
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: connect-udp\r\n\r\n",
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: close\r\nUpgrade: connect-udp\r\n\r\n",
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\r\n",
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-ip\r\n\r\n",
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-udp, connect-ip\r\n\r\n",
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\nUpgrade: connect-udp\r\n\r\n",
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\nContent-Type: text/plain\r\n\r\n",
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\nContent-Length : 0\r\n\r\n",
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\n folded: x\r\n\r\n",
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\nUpgrade: connect-udp\r\n\r\n",
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\n",
+            b"HTTP/1.1 101 Switching\x01\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\n\r\n",
+        ];
+        for reply in bad {
+            assert!(
+                !switching_response(reply, b"connect-udp"),
+                "accepted {}",
+                String::from_utf8_lossy(reply)
+            );
+        }
     }
 
     #[test]

@@ -1392,10 +1392,11 @@ fn head_within<S: Read>(
             if is_refused_target(head, status, refused_target) {
                 return Err(Failure::BlockedHost(status));
             }
+            verify(head, status)?;
             return Ok((status, window[end + 4..filled].to_vec()));
         }
         if filled == window.len() {
-            return long_head(io, &window, until, refused_target);
+            return long_head(io, &window, until, refused_target, &verify);
         }
     }
 }
@@ -1406,6 +1407,7 @@ fn long_head<S: Read>(
     walked: &[u8; HEAD_WINDOW],
     until: Instant,
     refused_target: Option<(&[u8], &[u8])>,
+    verify: &impl Fn(&[u8], u16) -> Result<(), Failure>,
 ) -> Result<(u16, Vec<u8>), Failure> {
     let mut head = Vec::with_capacity(walked.len() * 2);
     head.extend_from_slice(walked);
@@ -1418,6 +1420,7 @@ fn long_head<S: Read>(
             if is_refused_target(block, status, refused_target) {
                 return Err(Failure::BlockedHost(status));
             }
+            verify(block, status)?;
             return Ok((status, head[end + 4..].to_vec()));
         }
         if head.len() >= MAX_HEAD {
@@ -1608,10 +1611,16 @@ pub(crate) fn open_udp_h1(
         &mut request,
     );
     tls.write_all(&request).map_err(|_| Failure::Io)?;
-    let (status, carried) = head(&mut tls, None)?;
-    if status != 101 {
-        return Err(Failure::Rejected(status));
-    }
+    let (_, carried) = head_checked(&mut tls, None, |head, status| {
+        if status != 101 {
+            return Err(Failure::Rejected(status));
+        }
+        if masque::switching_response(head, b"connect-udp") {
+            Ok(())
+        } else {
+            Err(Failure::Frame)
+        }
+    })?;
     Ok(H1Datagram {
         tls: Tls1 {
             tls,
@@ -2012,14 +2021,19 @@ fn write_capsule(inner: &mut SessionInner, stream: u32, payload: &[u8]) -> std::
 }
 
 /// The status of a CONNECT, out of the header block the edge sent for that stream: a block that is not whole yet has no status.
-fn status_of(inner: &SessionInner, stream: u32) -> Result<Option<u16>, Failure> {
+fn status_of(inner: &SessionInner, stream: u32, class: PoolClass) -> Result<Option<u16>, Failure> {
     let Some(entry) = inner.streams.get(&stream) else {
         return Ok(None);
     };
     if !entry.head_end {
         return Ok(None);
     }
-    if let Some(status) = hpack::hpack_status(&entry.head) {
+    let status = if matches!(class, PoolClass::Udp | PoolClass::Ip) {
+        hpack::hpack_capsule_status(&entry.head)
+    } else {
+        hpack::hpack_status(&entry.head)
+    };
+    if let Some(status) = status {
         Ok(Some(status))
     } else {
         debug_block(&entry.head);
@@ -2028,11 +2042,15 @@ fn status_of(inner: &SessionInner, stream: u32) -> Result<Option<u16>, Failure> 
 }
 
 /// Takes the status one lane is waiting for and releases the block it was decoded from: a status is read once, and keeping the head alive after the open is memory no flow uses.
-fn take_status(inner: &mut SessionInner, stream: u32) -> Result<Option<u16>, Failure> {
+fn take_status(
+    inner: &mut SessionInner,
+    stream: u32,
+    class: PoolClass,
+) -> Result<Option<u16>, Failure> {
     if !inner.streams.contains_key(&stream) {
         return Err(Failure::Stream);
     }
-    let status = status_of(inner, stream)?;
+    let status = status_of(inner, stream, class)?;
     if status.is_some()
         && let Some(entry) = inner.streams.get_mut(&stream)
     {
@@ -2805,7 +2823,7 @@ impl Tls2 {
             }
             let mut inner = self.inner().map_err(|_| Failure::Io)?;
             // The check and the read are one lock: a status another lane stages after this check is already in `head` when the read decides, so this lane never waits for a frame it has.
-            if let Some(status) = take_status(&mut inner, own)? {
+            if let Some(status) = take_status(&mut inner, own, class)? {
                 return Ok(status);
             }
             // A reset or a session the edge took away ends the open before the read: no frame will arrive for it, and waiting under the session lock would hold every sibling lane for the whole head budget. `fin` is not the signal, because a HEADERS may carry `END_STREAM` before its CONTINUATION frames.
@@ -2828,7 +2846,7 @@ impl Tls2 {
                         } => {
                             // A DATA frame that arrives while the status is still out is payload the edge sent early: stage it like any other foreign frame, so its flow's window is returned only when that flow's reader takes the bytes.
                             stage_foreign(inner, class, stream, payload, end, wire)?;
-                            take_status(inner, own)
+                            take_status(inner, own, class)
                         }
                         frames::H2Routed::Window { stream, increment } => {
                             if stream == 0 {
@@ -2836,14 +2854,14 @@ impl Tls2 {
                             } else if let Some(entry) = inner.streams.get_mut(&stream) {
                                 entry.window.add(increment);
                             }
-                            take_status(inner, own)
+                            take_status(inner, own, class)
                         }
                         frames::H2Routed::Reset { stream, code } => {
                             end_stream(inner, stream, code);
                             if stream == own {
                                 Err(Failure::Stream)
                             } else {
-                                take_status(inner, own)
+                                take_status(inner, own, class)
                             }
                         }
                         frames::H2Routed::GoAway { .. } => {
@@ -2854,12 +2872,12 @@ impl Tls2 {
                             inner.fail(Terminal::Malformed);
                             Err(Failure::Stream)
                         }
-                        _ => take_status(inner, own),
+                        _ => take_status(inner, own, class),
                     }
                 });
             // A socket timeout is a quantum, not the open's answer: a session lent warm may still carry the poll its last flow armed, so a status slower than that poll is read again until the head budget itself expires.
             let status = match status {
-                Ok(status) => status.map_err(|_| Failure::Stream)?,
+                Ok(status) => status?,
                 Err(error)
                     if matches!(
                         error.kind(),
@@ -3669,7 +3687,7 @@ impl H3 {
             &mut block,
         );
         lane.send_headers(&block)?;
-        let status = lane.read_head()?;
+        let status = lane.read_head(true)?;
         opened(status)?;
         let mut request = [0u8; 32];
         // Both families in one capsule: the proxy replaces its allowed sources with each answer, so a second request would leave the first family unroutable.
@@ -3701,7 +3719,7 @@ impl H3 {
             &mut block,
         );
         self.send_headers(&block)?;
-        self.read_head()
+        self.read_head(true)
     }
 
     /// One turn of the request stream for the capsule reader: the header is peeked, a DATA frame's block lands at the capsule buffer's tail where the association reads its capsules, and a block this lane has no use for is consumed without being kept. Nothing of a frame's payload crosses the frame window, so a capsule byte reaches its reader through one lane buffer instead of a window and then a buffer.
@@ -4157,7 +4175,7 @@ impl H3 {
         let mut block = Vec::with_capacity(96 + bearer.len());
         hpack::qpack_connect(target, bearer, &mut block);
         self.send_headers(&block)?;
-        self.read_head()
+        self.read_head(false)
     }
 
     fn send_headers(&mut self, block: &[u8]) -> Result<(), Failure> {
@@ -4220,7 +4238,7 @@ impl H3 {
     }
 
     /// Pulls the request stream until the answer's HEADERS frame is whole and reads the status out of it: a header is peeked, the block it names lands in the buffer the lane keeps arrived bytes in, and any frame ahead of the answer is consumed rather than waited on. Nothing past the answer's own header is read here, so the tunnel's first DATA frame is still on the stream when this returns.
-    fn read_head(&mut self) -> Result<u16, Failure> {
+    fn read_head(&mut self, capsule: bool) -> Result<u16, Failure> {
         let started = Instant::now();
         self.deadline = started + self.head_wait;
         loop {
@@ -4252,7 +4270,12 @@ impl H3 {
                         continue;
                     }
                     let block = &self.capsule_buf[mark..];
-                    let status = hpack::qpack_status(block).ok_or_else(|| {
+                    let status = if capsule {
+                        hpack::qpack_capsule_status(block)
+                    } else {
+                        hpack::qpack_status(block)
+                    }
+                    .ok_or_else(|| {
                         debug_block(block);
                         Failure::Frame
                     })?;
@@ -7387,6 +7410,92 @@ pub(crate) mod loopback {
         })
     }
 
+    /// One h2 response header block, every field as a literal without indexing: the test's own answer, independent of the encoder.
+    fn hpack_response(fields: &[(&str, &str)]) -> Vec<u8> {
+        let mut block = Vec::new();
+        for (name, value) in fields {
+            block.push(0x00);
+            hpack::integer(&mut block, 7, 0x00, name.len());
+            block.extend_from_slice(name.as_bytes());
+            hpack::integer(&mut block, 7, 0x00, value.len());
+            block.extend_from_slice(value.as_bytes());
+        }
+        block
+    }
+
+    /// An h2 edge that answers the first CONNECT with the given header block and then lingers.
+    fn answer_h2_edge(
+        listener: Listener,
+        server: ferrox_core::tls::TlsServerConfig,
+        block: Vec<u8>,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accepts");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .expect("times out");
+            let mut tls =
+                ferrox_core::tls::RustlsServerProvider::accept(server, stream).expect("accepts");
+            tls.handshake().expect("handshakes");
+            let mut preface = vec![0u8; frames::PREFACE.len()];
+            if !read_exact_poll(&mut tls, &mut preface) {
+                return;
+            }
+            loop {
+                let mut header = [0u8; frames::H2_HEADER];
+                if !read_exact_poll(&mut tls, &mut header) {
+                    return;
+                }
+                let frame = frames::H2Frame::parse(&header).expect("parses");
+                let mut payload = vec![0u8; frame.length as usize];
+                if !read_exact_poll(&mut tls, &mut payload) {
+                    return;
+                }
+                if frame.kind != frames::HEADERS {
+                    continue;
+                }
+                let mut out = Vec::new();
+                h2_frame(frames::HEADERS, 0x4, frame.stream, &block, &mut out);
+                tls.write_all(&out).expect("answers");
+                tls.flush().expect("flushes");
+                std::thread::sleep(Duration::from_millis(250));
+                return;
+            }
+        })
+    }
+
+    /// RFC 9298 §3.5 / RFC 9297 §3.2: an h2 capsule response is a 2xx other than 204/205/206 with no content fields; Capsule-Protocol itself stays optional.
+    #[test]
+    fn a_capsule_response_refuses_forbidden_statuses_and_content_fields_over_h2() {
+        let (roots, server) = minted(b"h2");
+        let good = hpack_response(&[(":status", "200"), ("capsule-protocol", "?0")]);
+        let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let port = listener.local_addr().expect("addr").port();
+        let edge = answer_h2_edge(listener, server.clone(), good);
+        let dial = dial_for(roots.clone(), port, Carrier::H2, foxy::pin::Pins::default());
+        open_udp(&dial, "example.com", 443).expect("a 200 with an optional field opens");
+        edge.join().expect("joins");
+        for block in [
+            hpack_response(&[(":status", "204")]),
+            hpack_response(&[(":status", "205")]),
+            hpack_response(&[(":status", "206")]),
+            hpack_response(&[(":status", "200"), ("content-length", "0")]),
+            hpack_response(&[(":status", "200"), ("content-type", "text/plain")]),
+            hpack_response(&[(":status", "200"), ("transfer-encoding", "chunked")]),
+        ] {
+            let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+            let port = listener.local_addr().expect("addr").port();
+            let edge = answer_h2_edge(listener, server.clone(), block);
+            let dial = dial_for(roots.clone(), port, Carrier::H2, foxy::pin::Pins::default());
+            assert_eq!(
+                open_udp(&dial, "example.com", 443).err(),
+                Some(Failure::Frame),
+                "accepted a malformed h2 capsule response"
+            );
+            edge.join().expect("joins");
+        }
+    }
+
     /// An h2 edge that answers each CONNECT with the next indexed status in `statuses`, then stays open: a warm session's second answer is the script.
     fn statuses_h2_edge(
         listener: Listener,
@@ -9840,6 +9949,78 @@ pub(crate) mod loopback {
                 }
             }
         })
+    }
+
+    /// A minimal HTTP/1.1 edge that answers the upgrade with `reply` and closes.
+    fn masque_h1_edge_reply(
+        listener: Listener,
+        server: ferrox_core::tls::TlsServerConfig,
+        reply: &'static [u8],
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accepts");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .expect("times out");
+            let mut tls =
+                ferrox_core::tls::RustlsServerProvider::accept(server, stream).expect("accepts");
+            tls.handshake().expect("handshakes");
+            let _request = read_head(&mut tls);
+            tls.write_all(reply).expect("answers the upgrade");
+            tls.flush().expect("flushes the answer");
+        })
+    }
+
+    #[test]
+    fn the_h1_carrier_rejects_a_101_without_the_connect_udp_switch() {
+        let bad: &[&'static [u8]] = &[
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: connect-udp\r\n\r\n",
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\r\n",
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-ip\r\n\r\n",
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-udp, connect-ip\r\n\r\n",
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\nUpgrade: connect-udp\r\n\r\n",
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\nContent-Type: text/plain\r\n\r\n",
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\nTransfer-Encoding: chunked\r\n\r\n",
+        ];
+        let (roots, server) = minted(b"http/1.1");
+        for reply in bad {
+            let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+            let port = listener.local_addr().expect("addr").port();
+            let edge = masque_h1_edge_reply(listener, server.clone(), reply);
+            let dial = dial_for(roots.clone(), port, Carrier::H1, foxy::pin::Pins::default());
+            assert_eq!(
+                open_udp_h1(&dial, "example.com", 443).err(),
+                Some(Failure::Frame),
+                "accepted an invalid 101: {}",
+                String::from_utf8_lossy(reply)
+            );
+            edge.join().expect("joins");
+        }
+    }
+
+    #[test]
+    fn the_h1_carrier_accepts_rfc_connect_udp_101_variants() {
+        let good: &[&'static [u8]] = &[
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\n\r\n",
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\nCapsule-Protocol: ?1\r\n\r\n",
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: keep-alive, Upgrade\r\nUpgrade: Connect-UDP\r\nCapsule-Protocol: ?0\r\n\r\n",
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\nCapsule-Protocol: ?1\r\nCapsule-Protocol: ?1\r\n\r\n",
+        ];
+        let (roots, server) = minted(b"http/1.1");
+        for reply in good {
+            let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+            let port = listener.local_addr().expect("addr").port();
+            let edge = masque_h1_edge_reply(listener, server.clone(), reply);
+            let dial = dial_for(roots.clone(), port, Carrier::H1, foxy::pin::Pins::default());
+            assert_eq!(
+                open_udp_h1(&dial, "example.com", 443).err(),
+                None,
+                "rejected a valid 101: {}",
+                String::from_utf8_lossy(reply)
+            );
+            edge.join().expect("joins");
+        }
     }
 
     #[test]
@@ -13461,6 +13642,56 @@ pub(crate) mod loopback {
         frames::quic_varint(&mut reply, 3);
         reply.extend_from_slice(&[0x00, 0x00, 0xd9]);
         reply
+    }
+
+    /// One h3 HEADERS frame carrying the given QPACK field lines.
+    fn h3_response(fields: &[(&str, &str)]) -> Vec<u8> {
+        let mut block = Vec::new();
+        hpack::qpack_literal_many(fields, &mut block);
+        let mut reply = Vec::new();
+        frames::quic_varint(&mut reply, frames::H3_HEADERS);
+        frames::quic_varint(&mut reply, block.len() as u64);
+        reply.extend_from_slice(&block);
+        reply
+    }
+
+    /// RFC 9298 §3.5 / RFC 9297 §3.2: an h3 capsule response is a 2xx other than 204/205/206 with no content fields; Capsule-Protocol itself stays optional.
+    #[test]
+    fn a_capsule_response_refuses_forbidden_statuses_and_content_fields_over_h3() {
+        let (roots, server) = minted(b"h3");
+        let good = h3_response(&[(":status", "200"), ("capsule-protocol", "?0")]);
+        let sock =
+            crate::quic::Datagram::plain(crate::quic::bind_datagram("127.0.0.1:0").expect("binds"));
+        let port = sock.local_addr().expect("addr").port();
+        let edge = h3_scripted_edge(sock, server.clone(), vec![(good, Duration::ZERO)]);
+        let dial = dial_for(roots.clone(), port, Carrier::H3, foxy::pin::Pins::default());
+        let quic = crate::quic::direct_stream("localhost", "127.0.0.1", port, &dial.roots)
+            .expect("a connection");
+        H3::open_udp(&dial, "example.com", 443, quic).expect("a 200 with an optional field opens");
+        edge.join().expect("joins");
+        for block in [
+            h3_response(&[(":status", "204")]),
+            h3_response(&[(":status", "205")]),
+            h3_response(&[(":status", "206")]),
+            h3_response(&[(":status", "200"), ("content-length", "0")]),
+            h3_response(&[(":status", "200"), ("content-type", "text/plain")]),
+            h3_response(&[(":status", "200"), ("transfer-encoding", "chunked")]),
+        ] {
+            let sock = crate::quic::Datagram::plain(
+                crate::quic::bind_datagram("127.0.0.1:0").expect("binds"),
+            );
+            let port = sock.local_addr().expect("addr").port();
+            let edge = h3_scripted_edge(sock, server.clone(), vec![(block, Duration::ZERO)]);
+            let dial = dial_for(roots.clone(), port, Carrier::H3, foxy::pin::Pins::default());
+            let quic = crate::quic::direct_stream("localhost", "127.0.0.1", port, &dial.roots)
+                .expect("a connection");
+            assert_eq!(
+                H3::open_udp(&dial, "example.com", 443, quic).err(),
+                Some(Failure::Frame),
+                "accepted a malformed h3 capsule response"
+            );
+            edge.join().expect("joins");
+        }
     }
 
     /// A scripted edge that finishes its request stream: the pieces land as they are, and then the stream is closed, so the lane sees the peer's fin rather than a frame header it mistook for one.

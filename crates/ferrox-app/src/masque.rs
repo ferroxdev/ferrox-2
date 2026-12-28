@@ -4666,14 +4666,20 @@ fn parse_head(tunnel: &mut Tunnel, spec: &ServerSpec) -> bool {
         field(b":path")
             .is_some_and(|path| protocol.is_some_and(|protocol| spec.path_matches(path, protocol)))
     };
-    let capsules_ok = field(b"capsule-protocol")
-        .and_then(|value| value.strip_prefix(b"?"))
-        .is_some_and(|value| value.split(|byte| *byte == b';').next() == Some(b"1"));
+    let content_ok = !fields.iter().any(|(name, _)| {
+        [
+            b"content-length".as_slice(),
+            b"content-type",
+            b"transfer-encoding",
+        ]
+        .iter()
+        .any(|known| name.eq_ignore_ascii_case(known))
+    });
     tunnel.headers = true;
     if !path_ok {
         reject(tunnel, if udp { 400 } else { 404 });
         tunnel.rejected = true;
-    } else if !method_ok || !protocol_ok || !capsules_ok {
+    } else if !method_ok || !protocol_ok || !content_ok {
         reject(tunnel, 400);
         tunnel.rejected = true;
     } else if udp {
@@ -8015,6 +8021,88 @@ mod tests {
             answer_fields(&bad),
             vec![(":status".to_owned(), "400".to_owned())]
         );
+    }
+
+    /// RFC 9297 §3.4: the Capsule-Protocol field is optional and a non-Boolean, repeated or unknown-parameter value is ignored rather than refused.
+    #[test]
+    fn an_h3_connect_udp_head_does_not_require_capsule_protocol() {
+        let spec = ServerSpec::from(&inbound(
+            r#"{"users":[{"email":"u@example.com","pass":"p"}],"address":["10.14.0.1/24"]}"#,
+        ))
+        .expect("a spec");
+        for extra in [
+            None,
+            Some(("capsule-protocol", "?0")),
+            Some(("capsule-protocol", "?1")),
+            Some(("capsule-protocol", "true")),
+            Some(("capsule-protocol", "?1; extension=1")),
+        ] {
+            let mut fields = vec![
+                (":method", "CONNECT"),
+                (":protocol", "connect-udp"),
+                (":scheme", "https"),
+                (":authority", "localhost"),
+                (":path", "/.well-known/masque/udp/127.0.0.1/53/"),
+                ("proxy-authorization", "Bearer p"),
+            ];
+            if let Some(field) = extra {
+                fields.push(field);
+            }
+            let mut block = Vec::new();
+            hpack::qpack_literal_many(&fields, &mut block);
+            let mut buf = Vec::new();
+            frames::quic_varint(&mut buf, frames::H3_HEADERS);
+            frames::quic_varint(&mut buf, block.len() as u64);
+            buf.extend_from_slice(&block);
+            let mut tunnel = head_tunnel(buf);
+            assert!(parse_head(&mut tunnel, &spec), "parsed the head");
+            assert!(!tunnel.rejected, "rejected a valid upgrade with {extra:?}");
+            assert_eq!(
+                tunnel.udp_target,
+                Some(("127.0.0.1".to_owned(), 53)),
+                "the target was lost with {extra:?}"
+            );
+        }
+    }
+
+    /// RFC 9297 §3.2: a capsule stream carries no HTTP content, so Content-Length, Content-Type and Transfer-Encoding are malformed.
+    #[test]
+    fn an_h3_connect_udp_head_rejects_content_headers() {
+        let spec = ServerSpec::from(&inbound(
+            r#"{"users":[{"email":"u@example.com","pass":"p"}],"address":["10.14.0.1/24"]}"#,
+        ))
+        .expect("a spec");
+        for extra in [
+            ("content-length", "0"),
+            ("content-type", "text/plain"),
+            ("transfer-encoding", "chunked"),
+        ] {
+            let mut block = Vec::new();
+            hpack::qpack_literal_many(
+                &[
+                    (":method", "CONNECT"),
+                    (":protocol", "connect-udp"),
+                    (":scheme", "https"),
+                    (":authority", "localhost"),
+                    (":path", "/.well-known/masque/udp/127.0.0.1/53/"),
+                    ("proxy-authorization", "Bearer p"),
+                    ("capsule-protocol", "?1"),
+                    extra,
+                ],
+                &mut block,
+            );
+            let mut buf = Vec::new();
+            frames::quic_varint(&mut buf, frames::H3_HEADERS);
+            frames::quic_varint(&mut buf, block.len() as u64);
+            buf.extend_from_slice(&block);
+            let mut tunnel = head_tunnel(buf);
+            assert!(parse_head(&mut tunnel, &spec), "parsed the head");
+            assert!(tunnel.rejected, "a content header was accepted: {extra:?}");
+            assert_eq!(
+                answer_fields(&tunnel),
+                vec![(":status".to_owned(), "400".to_owned())]
+            );
+        }
     }
 
     #[test]
