@@ -334,9 +334,10 @@ here rather than a local wire tweak.
 
 ## Are we faster than pinned projects?
 
-No Tailscale matrix cell is present, so no CI-priced ratio is on record. The
-system TUN path adds a host device hop only when configured; no allocation,
-copy or duration removal is claimed without a checker, and
+The Tailscale/Tailcat matrix cells are wired in `scripts/lib-matrix.sh`, and
+their ratios are measured in CI; no local duration is quoted. The system TUN
+path adds a host device hop only when configured; no allocation, copy or
+duration removal is claimed without a checker, and
 `payload-copies-per-data-record` is `UNBLESSED`.
 
 ## What a flow carries
@@ -354,9 +355,10 @@ forwarded flow by the endpoint tag.
 
 ## Time
 
-No CI benchmark has measured a Tailscale data record, so
-`nanoseconds-per-data-record` is `UNBLESSED` and no local duration is quoted.
-There is no `lib-matrix.sh` cell for a Tailscale lane yet.
+The Tailscale/Tailcat cells are wired in `scripts/lib-matrix.sh`; no operation,
+syscall, copy or duration count has been blessed yet, so
+`nanoseconds-per-data-record` remains `UNBLESSED` and no local duration is
+quoted.
 
 <!-- scope:begin -->
 - paths: crates/ferrox-app/src/tailscale.rs, crates/ferrox-app/src/tailscale/
