@@ -33409,6 +33409,8 @@ where
 }
 
 // A session whose transport the relay reads: the ciphertext comes off the socket with no session lock held.
+type DrivenRead<R> = fn(&mut R, &mut [u8]) -> std::io::Result<usize>;
+
 struct DrivenHalf<S, R> {
     session: Arc<Mutex<S>>,
     reader: Arc<Mutex<R>>,
@@ -33432,7 +33434,7 @@ struct DrivenHalf<S, R> {
     write_prefix: Option<Vec<u8>>,
     /// A relay lane takes ciphertext with a nonblocking read and parks on the descriptor it notes,
     /// instead of holding a pooled worker in the socket's timeout wait.
-    driven_read: Option<fn(&mut R, &mut [u8]) -> std::io::Result<usize>>,
+    driven_read: Option<DrivenRead<R>>,
 }
 
 impl<S, R> Clone for DrivenHalf<S, R> {
@@ -33499,7 +33501,7 @@ impl<S> DrivenHalf<S, Connection> {
     /// A relay lane reads this transport without a socket timeout wait, parking on the descriptor
     /// the ready read names instead.
     fn relay_ready(&mut self) {
-        self.driven_read = Some(|reader, buf| reader.read_ready(buf));
+        self.driven_read = Some(Connection::read_ready);
     }
 }
 
