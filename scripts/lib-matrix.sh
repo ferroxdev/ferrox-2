@@ -17,6 +17,7 @@ IKEV2_PSK="matrix-ikev2-shared-key"
 IKEV2_SERVER_ID="server.test"
 IKEV2_CLIENT_ID="client.test"
 IKEV2_ADDRESS="10.9.0.1/24"
+CONNECT_UDP_PASS="a.eyJleHAiOjQwMDAwMDAwMDB9.b"
 VLESS_ENC_CLIENT="mlkem768x25519plus.native.1rtt.2KpP3KYKjxF9Rew2c-oAq0YdFawg9Lhc6yzMrSWfZcAzN8O2MrVQEHCAKfOVdCyDAvIEI-gcswjOvDCsZcTPiFITitJt1SGrYsjF4pc_7cua3CNgZ5qUBrZEKRGvcQkdpYswh2ozDxApJParJXa8s-h9YeEWRKG8aGhwQhBq5RVIepsFaAa2SDQA7YUn2rBWKFmJc9gngJQfDftticxhWPC0h9BMgBxx5tiU46tNu1ifyjaWOcVoIwtxfFCSv-p2btNHJJeBOAdQ61dC46qdO2CzujO4clRz0TrB2tliQBi0BKVG8mgYtxZFOGoDtre3sTYO6CS5xExmcOp9zUrHBeoFo5quBZFr5nZ84pQ0NrYBigwemDFE0htQM1YHCFESm1eY_sWSfRGkCLC2KqVXh0cClKjIF2Fazgaoy6qACttDccd0YVtVzFgyNAi1tKXKjNMhgZIyx5e_QmhjJcdDCOS0tzE-ecJRggZ31XzLlPVCeeiuliwJ_UzOWXHOJ0wYiwwtiZhQYIwF7GqHBmF6hrqbSLm0Pau5wLKSUdc3OgjGxWMs34okmnoIvTWoA1Am-IKxCISsCdy-iqFghasCdruLb7luKgMT7soJ95NY0LQOn4FSonEZPKIP_rBvmKJJWyOtl6qThFNzfYBQD2pTM4aXZKrOrYB7kbI_CPqM9dE740IM-suSyoEBCSi8NCB6feoMw5PNdTRDhnyuFPjKL3o_61gMjJwsW8Vq3CKMVByMJXq8QqCmQlyRXxhFVTcNdAYOeePA_JczfWIOGzCIc5wuuAHFxzfAfpWMtlEe3BMxYySXEBTG8meB7nYULth9XorFvYyM7giO4_h7YGqZEfe5hDxnAUpN00nLEwaWNfhaq9x4p7KkCEG6xIFzBhN__7OJUTgARjCagHAxBgSWDCY8qqHI4ZYpzxTI8qkPvTRZBylJZkOhGKdI_XCb9ulTy0cpeeAIF2Fw_UF7RKQ7IrnF1Ycza7MFQzd1i6wPE8fDgBFE1Jgfi_Fg8UsZtSS_q_xnV-pqOPAkDcK9MDt7obIejfHPaKTBZfa-_kp-67l_TRaudHCWoDQ4mtaZcTRo8kNX4BZ1ibUqytYU-IucCfnG32iOlVxCSzA_2CiQqvgiApu3KfiqekBM2YoaIoDEFzmwJVlsSvMDufCf3mo43YhkQFdEHxFLkpgS4WcGPCK59PuM8lNzlDXCvkeNY2lwN8yv7sI06YCz31Q38gqNjsmrBPRYTOQ550Ag8UoTE5dZUOUfhMMaomIYOnA2zUpU_tWy-Vq-F8AL8vVyjEtJRunGY-Q1D9qIaCI1YHmiKQLACiOwR6RDu-Ok0SmtCKeI9iNfqYgbnYyXP2VVIGcpw7uIwVeW_bVMnYqZIgzL4_kMQqGwmGImusoHKvNhRVc6wrkzCdhbXpmAK0nIhtSde4Q9JYqrTVmQBGRLLEc9tAK8-4ydcvJJ3PWCablnEASktKvInUh3g0xQ2teRoqC_fXCi--E0VySRQ7CGWmA8RxNJmvA2WakGplG5QhoK8hSNiIgXmXph_MQO6M34HQtfqyHVqeItfyOmgns747xGrPs"
 VLESS_ENC_SERVER="mlkem768x25519plus.native.600.7SIPAtLwXE0BAcgnUkP8ERcxxHc0NMa-7GE0fcqjc4b8ckDaZ2WEGg7FvAbJs_0ovWXWLWz4CYwjGoqT9TaiMw"
 
@@ -99,6 +100,8 @@ PY
 
 matrix_udp_carrier() {
   case "$1" in
+    connect-udp-h1-*|connect-udp-h2-*) return 1 ;;
+    connect-udp-h3-*) return 0 ;;
     masque-h1-*|masque-h2-*|masque-h2c-*) return 1 ;;
     ikev2-udp-*) return 0 ;;
     *-http-h3-*|*-kcp-*|*-hysteria-*|*-quic-*|hysteria-*|tuic-*|juicity-*|masque-*|warp-*|wireguard-*|slipstream-*) return 0 ;;
@@ -139,6 +142,9 @@ matrix_http_h3_carrier() {
 # The external engine a cell's ratio is read against; xray-core is the default reference, while the
 # standalone protocols and v2ray HTTP name the engine that carries them at this pin.
 matrix_reference_engine() {
+  case "$1" in
+    connect-udp-*) printf '%s\n' ferrox; return ;;
+  esac
   if matrix_http_carrier "$1"; then
     printf '%s\n' sing-box
     return
@@ -227,6 +233,8 @@ filed_gap_bases() {
 
 matrix_server_serves() {
   case "$1:$2" in
+    ferrox:connect-udp-*) return 0 ;;
+    *:connect-udp-*) return 1 ;;
     sshd:ssh-*) return 0 ;;
     sshd:*) return 1 ;;
     ferrox:juicity-*) return 0 ;;
@@ -280,6 +288,17 @@ matrix_server_serves() {
 # skipped list, so a reader sees which side is behind instead of a zero.
 matrix_engine_skip_reason() {
   local engine="$1" id="$2" role="${3:-client}" server="${4:-}"
+  if [[ "$id" == connect-udp-* ]]; then
+    if [[ "$engine" == ferrox ]]; then
+      return 1
+    fi
+    if [[ "$role" == server ]]; then
+      printf '%s\n' "$engine cannot serve CONNECT-UDP; ferrox is the only CONNECT-UDP server in this matrix"
+    else
+      printf '%s\n' "$engine has no CONNECT-UDP client; Foxy in ferrox is the only CONNECT-UDP client in this matrix"
+    fi
+    return 0
+  fi
   if [[ "$id" == juicity-* ]]; then
     if [[ "$role" == server ]]; then
       if [[ "$engine" != ferrox && "$engine" != juicity ]]; then
@@ -1186,6 +1205,15 @@ matrix_tls_spki() {
   python3 scripts/cert_spki.py "$1"
 }
 
+# Foxy pins base64 SHA-256 of the edge's SubjectPublicKeyInfo DER.
+matrix_tls_spki_digest() {
+  python3 -c 'import base64, hashlib, sys
+sys.path.insert(0, "scripts")
+import cert_spki
+spki = cert_spki.spki_of_certificate(cert_spki.pem_der(sys.argv[1]))
+print(base64.b64encode(hashlib.sha256(spki).digest()).decode("ascii"))' "$1"
+}
+
 matrix_reality_dir() {
   local dir="target/matrix-reality" root
   case "${OS:-}" in
@@ -1534,6 +1562,18 @@ masque_server_settings() {
   echo "\"protocol\": \"masque\", \"settings\": {\"warp\": true, \"largeSegments\": true, \"users\": [{\"email\": \"matrix@carrier.test\", \"pass\": \"$PASSWORD\"}], \"address\": [\"10.13.0.1/24\", \"fd13::1/64\"]}, \"streamSettings\": {$stream}"
 }
 
+# CONNECT-UDP pins one HTTP carrier per cell through the server ALPN and, for h1/h2, a Foxy pin that skips H3.
+connect_udp_server_settings() {
+  local mode="${1:-h3}" dir stream
+  dir="$(matrix_tls_dir)" || return 1
+  case "$mode" in
+    h1) stream="\"network\": \"masque\", \"security\": \"tls\", \"tlsSettings\": {\"alpn\": [\"http/1.1\"], \"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"keyFile\": \"$dir/key.pem\"}]}" ;;
+    h2) stream="\"network\": \"masque\", \"security\": \"tls\", \"tlsSettings\": {\"alpn\": [\"h2\"], \"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"keyFile\": \"$dir/key.pem\"}]}" ;;
+    *) stream="\"network\": \"masque\", \"security\": \"tls\", \"tlsSettings\": {\"alpn\": [\"h3\"], \"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"keyFile\": \"$dir/key.pem\"}]}" ;;
+  esac
+  echo "\"protocol\": \"masque\", \"settings\": {\"largeSegments\": true, \"users\": [{\"email\": \"matrix@carrier.test\", \"pass\": \"$CONNECT_UDP_PASS\"}], \"address\": [\"10.13.0.1/24\", \"fd13::1/64\"]}, \"streamSettings\": {$stream}"
+}
+
 masque_inner_server_settings() {
   local dir
   dir="$(matrix_tls_dir)" || return 1
@@ -1561,6 +1601,18 @@ masque_client_settings() {
     *) stream="\"network\": \"masque\", \"security\": \"tls\", \"masqueSettings\": {\"headers\": {\"Authorization\": \"Basic $auth\"}$xmux}, \"tlsSettings\": {\"serverName\": \"carrier.test\", \"alpn\": [\"h3\"], \"caCertFile\": \"$dir/cert.pem\", \"pinnedPeerCertSha256\": \"$pin\", \"certificates\": [{\"certificateFile\": \"$dir/cert.pem\", \"usage\": \"verify\"}]}" ;;
   esac
   echo "\"tag\": \"proxy\", \"protocol\": \"masque\", \"settings\": {\"address\": \"127.0.0.1\", \"port\": $port, \"largeSegments\": true}, \"streamSettings\": {$stream}"
+}
+
+# The Foxy CONNECT-UDP client: an auto carrier tries H3 first, and a leaf pin skips it so h2/h1 wins.
+foxy_connect_udp_client_settings() {
+  local port="$1" mode="${2:-h3}" dir pin pins=""
+  dir="$(matrix_tls_dir)" || return 1
+  case "$mode" in
+    h1|h2)
+      pin="$(matrix_tls_spki_digest "$dir/cert.pem")" || return 1
+      pins=", \"spkiPins\": [\"$pin\"]" ;;
+  esac
+  echo "\"tag\": \"proxy\", \"protocol\": \"foxy\", \"settings\": {\"pass\": \"$CONNECT_UDP_PASS\", \"carrier\": \"auto\", \"edgeAddress\": \"127.0.0.1:$port\", \"caCertFile\": \"$dir/cert.pem\"$pins, \"link\": \"foxy://?host=carrier.test&port=$port\"}"
 }
 
 # WARP's MASQUE half against this matrix's own server: the outbound is the warp
@@ -2271,6 +2323,9 @@ EOF
       ;;
     vmess-tls-ws-*) server_config "\"protocol\": \"vmess\", \"settings\": {\"clients\": [{\"id\": \"$UUID\"}]}, $(tls_ws_server_settings)" "\"tag\": \"proxy\", \"protocol\": \"vmess\", \"settings\": {\"vnext\": [{\"address\": \"127.0.0.1\", \"port\": $port, \"users\": [{\"id\": \"$UUID\", \"security\": \"auto\"}]}]}, $(tls_ws_client_settings)" "$port" ;;
     trojan-tls-ws-*) server_config "\"protocol\": \"trojan\", \"settings\": {\"clients\": [{\"password\": \"$PASSWORD\"}]}, $(tls_ws_server_settings)" "\"tag\": \"proxy\", \"protocol\": \"trojan\", \"settings\": {\"servers\": [{\"address\": \"127.0.0.1\", \"port\": $port, \"password\": \"$PASSWORD\"}]}, $(tls_ws_client_settings)" "$port" ;;
+    connect-udp-h1-*) server_config "$(connect_udp_server_settings h1)" "$(foxy_connect_udp_client_settings "$port" h1)" "$port" ;;
+    connect-udp-h2-*) server_config "$(connect_udp_server_settings h2)" "$(foxy_connect_udp_client_settings "$port" h2)" "$port" ;;
+    connect-udp-h3-*) server_config "$(connect_udp_server_settings h3)" "$(foxy_connect_udp_client_settings "$port" h3)" "$port" ;;
     masque-h1-*) server_config "$(masque_server_settings h1)" "$(masque_client_settings "$port" h1)" "$port" ;;
     masque-h2c-*) server_config "$(masque_server_settings h2c)" "$(masque_client_settings "$port" h2c)" "$port" ;;
     masque-h2-*) server_config "$(masque_server_settings h2)" "$(masque_client_settings "$port" h2)" "$port" ;;
@@ -2442,6 +2497,9 @@ standard_scenarios() {
   echo "masque-h1-down-8 download 8 256 65536"
   echo "masque-h2-down-8 download 8 256 65536"
   echo "masque-h2c-down-8 download 8 256 65536"
+  echo "connect-udp-h1-udp-8 udp 8 64 1200 0"
+  echo "connect-udp-h2-udp-8 udp 8 64 1200 0"
+  echo "connect-udp-h3-udp-8 udp 8 64 1200 0"
   echo "warp-masque-down-8 download 8 256 65536"
   echo "warp-gool-down-8 download 8 256 65536"
   echo "warp-gool-classic-down-8 download 8 256 65536"
