@@ -110,7 +110,7 @@ jobs:
           path: target/parity-engines
           key: matrix-engine-v2-${{ inputs.os }}-${{ matrix.engine }}-${{ hashFiles('upstream/pins.toml', 'scripts/lib-engines.sh', 'scripts/patch-*.py') }}
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        if: ${{ steps.engine-cache.outputs.cache-hit != 'true' && !contains(fromJSON('["xray-core","sing-box","mihomo","openvpn","openvpn3","xray-core-rust"]'), matrix.engine) }}
+        if: ${{ steps.engine-cache.outputs.cache-hit != 'true' && !contains(fromJSON('["xray-core","sing-box","mihomo","openvpn","openvpn3","corevpn","xray-core-rust"]'), matrix.engine) }}
         with:
           toolchain: stable
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
@@ -122,7 +122,7 @@ jobs:
         if: ${{ runner.os == 'Windows' && steps.engine-cache.outputs.cache-hit != 'true' }}
         run: choco install nasm -y --no-progress || echo "nasm already installed"
       - name: install protoc
-        if: ${{ steps.engine-cache.outputs.cache-hit != 'true' && !contains(fromJSON('["xray-core","sing-box","mihomo","openvpn","openvpn3","xray-core-rust"]'), matrix.engine) }}
+        if: ${{ steps.engine-cache.outputs.cache-hit != 'true' && !contains(fromJSON('["xray-core","sing-box","mihomo","openvpn","openvpn3","corevpn","xray-core-rust"]'), matrix.engine) }}
         shell: bash
         run: |
           case "$RUNNER_OS" in
@@ -137,7 +137,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq cmake ninja-build g++ pkg-config \
             libasio-dev libcap-dev liblz4-dev libjsoncpp-dev libssl-dev libxxhash-dev \
-            liblzo2-dev libnl-3-dev libnl-genl-3-dev libcap-ng-dev
+            liblzo2-dev libnl-3-dev libnl-genl-3-dev libcap-ng-dev libsqlite3-dev
       - name: build the engine without moving traffic
         shell: bash
         env:
@@ -232,7 +232,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq liblz4-dev libjsoncpp-dev libxxhash-dev \
-            libcap-dev liblzo2-dev libcap-ng-dev libnl-3-dev libnl-genl-3-dev
+            libcap-dev liblzo2-dev libcap-ng-dev libnl-3-dev libnl-genl-3-dev libsqlite3-dev
       - name: allow the kernel WireGuard client to open a link
         if: runner.os == 'Linux' && contains(matrix.cell, 'wireguard-kernel')
         shell: bash

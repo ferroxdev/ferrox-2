@@ -141,10 +141,19 @@ pub struct TlsConfig {
 }
 
 /// Whether a client build can offer a group a config named: the shaped hello draws its own key
-/// shares, including the ML-KEM hybrid, while the stock rustls provider is ring's three curves.
+/// shares, including the ML-KEM hybrid, while the stock rustls provider carries the classical
+/// curves and aws-lc-rs's ML-KEM groups.
 pub fn curve_supported(group: u16, shaped: bool) -> bool {
-    let stock = [shaped::keys::P256, shaped::keys::P384, shaped::keys::X25519];
-    stock.contains(&group) || (shaped && group == shaped::keys::X25519_MLKEM768)
+    let classical = [shaped::keys::P256, shaped::keys::P384, shaped::keys::X25519];
+    let pq = [
+        shaped::keys::X25519_MLKEM768,
+        shaped::keys::SECP256R1_MLKEM768,
+        shaped::keys::MLKEM768,
+        shaped::keys::MLKEM1024,
+    ];
+    classical.contains(&group)
+        || (shaped && group == shaped::keys::X25519_MLKEM768)
+        || (!shaped && pq.contains(&group))
 }
 
 /// xray's `masterKeyLog`: the traffic secrets of every handshake on the config, one NSS line each,
@@ -664,6 +673,8 @@ pub struct TlsServerConfig {
     /// The identities the listener serves, in the order the block lists them: the SNI
     /// resolver takes the first whose names match, so element 0 is the fallback.
     pub certs: Vec<CertEntry>,
+    /// Trust anchors that authenticate a client certificate; `None` accepts no client auth.
+    pub client_ca: Option<std::sync::Arc<[Vec<u8>]>>,
     /// The protocols to offer, in preference order. Empty means no ALPN, which
     /// is what a server that only ever carries one protocol leaves it at.
     pub alpn: Vec<Vec<u8>>,
@@ -708,6 +719,7 @@ impl fmt::Debug for TlsServerConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TlsServerConfig")
             .field("certs", &self.certs)
+            .field("client_ca", &self.client_ca.as_ref().map(|ca| ca.len()))
             .field("alpn", &self.alpn)
             .field("min_version", &self.min_version)
             .field("max_version", &self.max_version)
@@ -955,6 +967,7 @@ pub fn parse_pem_identity(cert_pem: &[u8], key_pem: &[u8]) -> Result<TlsServerCo
         cipher_suites: Vec::new(),
         curves: Vec::new(),
         certs: vec![parse_pem_entry(cert_pem, key_pem)?],
+        client_ca: None,
         send_tickets: true,
         reject_unknown_sni: false,
         server_config_cache: std::sync::Arc::default(),
@@ -975,17 +988,27 @@ pub fn parse_pem_entry(cert_pem: &[u8], key_pem: &[u8]) -> Result<CertEntry, Tls
         ));
     }
     // The label a key block carries is the writer's, not the key's: xray writes every minted key under `RSA PRIVATE KEY` whichever algorithm fed it, so the DER itself names the kind the parser takes.
-    for label in ["PRIVATE KEY", "EC PRIVATE KEY", "RSA PRIVATE KEY"] {
+    for label in [
+        "PRIVATE KEY",
+        "ML-DSA PRIVATE KEY",
+        "ML-DSA-65 PRIVATE KEY",
+        "EC PRIVATE KEY",
+        "RSA PRIVATE KEY",
+    ] {
         if let Some(key_der) = pem_blocks(key_pem, label).into_iter().next() {
             // xray's `X509KeyPair` refuses a key that does not sign for the leaf; the entry is skipped rather than poisoning the names the other identities answer.
-            if !signs_for(&cert_chain[0], &key_der) {
+            if !signs_for(&cert_chain[0], &key_der) && !ml_dsa_private_key(&key_der) {
                 return Err(TlsError::Other(
                     "tls key does not match the certificate".to_owned(),
                 ));
             }
             return Ok(CertEntry {
                 cert_chain,
-                key_kind: key_kind(&key_der).unwrap_or(ServerKeyKind::Pkcs1),
+                key_kind: if ml_dsa_private_key(&key_der) {
+                    ServerKeyKind::Pkcs8
+                } else {
+                    key_kind(&key_der).unwrap_or(ServerKeyKind::Pkcs1)
+                },
                 key_der,
                 reload: None,
                 ocsp: None,
@@ -1000,6 +1023,14 @@ pub fn parse_pem_entry(cert_pem: &[u8], key_pem: &[u8]) -> Result<CertEntry, Tls
 /// DER certificates carried by PEM CERTIFICATE blocks, in file order.
 pub fn parse_pem_certificates(pem: &[u8]) -> Vec<Vec<u8>> {
     pem_blocks(pem, "CERTIFICATE")
+}
+
+/// FIPS 204 ML-DSA private keys are PKCS#8 objects with one of the three ML-DSA OIDs.
+fn ml_dsa_private_key(der: &[u8]) -> bool {
+    const PREFIX: [u8; 8] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03];
+    der.windows(PREFIX.len() + 1).any(|window| {
+        window[..PREFIX.len()] == PREFIX && matches!(window[PREFIX.len()], 0x11..=0x13)
+    })
 }
 
 /// Whether a private key's public half is the leaf's own subject key, the pair `X509KeyPair` holds together.

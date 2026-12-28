@@ -26,7 +26,7 @@ rcgen = { version = "0.14", features = ["x509-parser"] }
 x509-parser = "0.18"
 time = "0.3"
 ring = "0.17"
-rustls = { workspace = true, features = ["std", "ring", "tls12"] }
+rustls = { workspace = true, features = ["std", "ring", "tls12", "aws_lc_rs", "prefer-post-quantum"] }
 sha2 = "0.11"
 sha1 = "0.11"
 sha3 = "0.12"

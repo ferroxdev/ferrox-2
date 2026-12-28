@@ -2005,6 +2005,47 @@ fn serve_inbounds_counted(
             }
         }
     }
+    if !fallible && let Some(settings) = root.get("openvpn_server") {
+        let tag = settings
+            .get("tag")
+            .and_then(Json::as_str)
+            .unwrap_or("openvpn-server");
+        let inbound = Json::Obj(vec![
+            ("tag".to_owned(), Json::Str(tag.to_owned())),
+            ("protocol".to_owned(), Json::Str("openvpn".to_owned())),
+        ]);
+        if prove && let Some(shared) = route {
+            prove_server_route(shared, &inbound, label);
+        }
+        if let Some(out) = routed(&inbound, false) {
+            match crate::openvpn::serve_server(settings, out, test) {
+                Ok(()) => {
+                    inbounds += 1;
+                    if !prove
+                        && let Some(shared) = route
+                        && let Some(networks) = server_networks(&inbound)
+                    {
+                        shared.record_server_inbound(
+                            Some(tag.to_owned()),
+                            &networks,
+                            false,
+                            false,
+                            true,
+                            inbound_default_outbound(&inbound),
+                            route_dial_inbound("openvpn"),
+                        );
+                    }
+                }
+                Err(reason) => {
+                    eprintln!("openvpn_server in {label}: {reason}");
+                    refused += 1;
+                }
+            }
+        } else {
+            eprintln!("openvpn_server in {label}: no outbound to carry it");
+            refused += 1;
+        }
+    }
     FALLIBLE_BIND.with(|fallible| fallible.set(false));
     (inbounds, refused)
 }
@@ -7731,7 +7772,7 @@ fn server_networks(inbound: &Json) -> Option<Vec<crate::router::Network>> {
             crate::router::Network::Tcp,
             crate::router::Network::Udp,
         ]),
-        "shadowtls" => Some(vec![crate::router::Network::Tcp]),
+        "shadowtls" | "openvpn" => Some(vec![crate::router::Network::Tcp]),
         _ => None,
     }
 }
@@ -8389,7 +8430,7 @@ fn route_dial_inbound(protocol: &str) -> bool {
 fn block_ok_inbound(protocol: &str) -> bool {
     matches!(
         canonical_protocol(protocol),
-        "naive" | "tuic" | "shadowquic" | "juicity" | "anytls" | "hysteria"
+        "naive" | "tuic" | "shadowquic" | "juicity" | "anytls" | "hysteria" | "openvpn"
     )
 }
 
@@ -47149,6 +47190,13 @@ pub(crate) mod lane_pool {
             }
         }
 
+        pub(crate) fn drain_one(&self) {
+            let mut byte = 0u8;
+            unsafe {
+                libc::read(self.read, std::ptr::from_mut(&mut byte).cast(), 1);
+            }
+        }
+
         pub(crate) fn key(&self) -> WaitFd {
             self.read
         }
@@ -47190,6 +47238,11 @@ pub(crate) mod lane_pool {
         pub(crate) fn drain(&self) {
             let mut byte = [0u8; 64];
             while matches!(self.read.recv(&mut byte), Ok(n) if n > 0) {}
+        }
+
+        pub(crate) fn drain_one(&self) {
+            let mut byte = [0u8; 1];
+            let _ = self.read.recv(&mut byte);
         }
 
         pub(crate) fn key(&self) -> WaitFd {
@@ -69184,6 +69237,7 @@ mod tests {
             curves: Vec::new(),
             send_tickets: true,
             reject_unknown_sni: false,
+            client_ca: None,
             server_config_cache: std::sync::Arc::default(),
             issuer: None,
             ech_server_keys: None,
@@ -90456,6 +90510,7 @@ mod tests {
             curves: Vec::new(),
             send_tickets: true,
             reject_unknown_sni: false,
+            client_ca: None,
             server_config_cache: std::sync::Arc::default(),
             issuer: None,
             ech_server_keys: None,
