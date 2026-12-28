@@ -4485,14 +4485,11 @@ fn worker(
             let Some(stream) = tunnel.stream else {
                 continue;
             };
-            loop {
-                let Some(mut packet) = tunnel
-                    .unsent
-                    .take()
-                    .or_else(|| tunnel.outgoing.try_recv().ok())
-                else {
-                    break;
-                };
+            while let Some(mut packet) = tunnel
+                .unsent
+                .take()
+                .or_else(|| tunnel.outgoing.try_recv().ok())
+            {
                 loop {
                     match send_owned_datagram(
                         &mut conn,
@@ -4588,9 +4585,10 @@ fn service(
             }
             continue;
         }
-        if !connection.streams.contains_key(&id) {
-            connection.streams.insert(id, Tunnel::new(id, wake.clone()));
-        }
+        connection
+            .streams
+            .entry(id)
+            .or_insert_with(|| Tunnel::new(id, wake.clone()));
         let serving = match connection.streams.get_mut(&id) {
             Some(tunnel) => service_stream(conn, shared, spec, id, tunnel),
             None => Serving::Keep,
