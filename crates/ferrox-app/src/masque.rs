@@ -3415,6 +3415,7 @@ pub(crate) fn serve_inbound(
             false,
             None,
             None,
+            None,
         );
     });
     let demux_config = Arc::new(Mutex::new(config));
@@ -3507,6 +3508,7 @@ fn serve_cleartext_inbound(
             false,
             None,
             false,
+            None,
             None,
             None,
         );

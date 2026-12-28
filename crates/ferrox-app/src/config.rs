@@ -737,6 +737,19 @@ pub(crate) fn inbound_tls_identity(
 pub(crate) fn tls_identity_from_settings(
     settings: &Json,
 ) -> Option<Arc<ferrox_core::tls::TlsServerConfig>> {
+    tls_identity_from_settings_with(settings, true)
+}
+
+pub(crate) fn tls_identity_from_settings_without_ticker(
+    settings: &Json,
+) -> Option<Arc<ferrox_core::tls::TlsServerConfig>> {
+    tls_identity_from_settings_with(settings, false)
+}
+
+fn tls_identity_from_settings_with(
+    settings: &Json,
+    ticker: bool,
+) -> Option<Arc<ferrox_core::tls::TlsServerConfig>> {
     let ech = match ech_server_keys(settings) {
         Ok(keys) => keys,
         Err(why) => {
@@ -826,7 +839,9 @@ pub(crate) fn tls_identity_from_settings(
         }
     }
     let identity = Arc::new(identity);
-    start_cert_ticker(&identity);
+    if ticker {
+        start_cert_ticker(&identity);
+    }
     Some(identity)
 }
 
