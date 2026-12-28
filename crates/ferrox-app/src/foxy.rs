@@ -4106,17 +4106,16 @@ impl H3 {
                 delivered += n;
                 continue;
             }
-            if self
-                .quantum
-                .is_some_and(|quantum| started.elapsed() >= quantum)
+            // A quantum yields only before a payload has begun: once bytes of this DATAGRAM are handed out the rest must follow, or the caller receives a truncated datagram and the tail as a second one.
+            if delivered == 0
+                && self
+                    .quantum
+                    .is_some_and(|quantum| started.elapsed() >= quantum)
             {
                 break;
             }
             if self.closed {
-                self.direct = left;
-                if delivered > 0 {
-                    return Ok(delivered);
-                }
+                self.direct = 0;
                 return Err(io(Failure::Stream));
             }
             let want = left.min(buf.len() - delivered);
@@ -4124,11 +4123,8 @@ impl H3 {
             match self.with_conn(|conn| conn.stream_recv(id, &mut buf[delivered..delivered + want]))
             {
                 Some(Ok((0, true))) => {
-                    self.direct = left;
+                    self.direct = 0;
                     self.closed = true;
-                    if delivered > 0 {
-                        return Ok(delivered);
-                    }
                     return Err(io(Failure::Stream));
                 }
                 Some(Ok((read, fin))) => {
@@ -4137,29 +4133,20 @@ impl H3 {
                     if fin {
                         self.closed = true;
                         if left > 0 {
-                            self.direct = left;
-                            if delivered > 0 {
-                                return Ok(delivered);
-                            }
+                            self.direct = 0;
                             return Err(io(Failure::Stream));
                         }
                     }
                 }
                 Some(Err(quiche::Error::Done)) => {
                     if Instant::now() >= self.deadline {
-                        self.direct = left;
-                        if delivered > 0 {
-                            return Ok(delivered);
-                        }
+                        self.direct = 0;
                         return Err(io(Failure::Stream));
                     }
                     self.pump(self.pump_wait());
                 }
                 _ => {
-                    self.direct = left;
-                    if delivered > 0 {
-                        return Ok(delivered);
-                    }
+                    self.direct = 0;
                     return Err(io(Failure::Io));
                 }
             }
@@ -13834,6 +13821,52 @@ pub(crate) mod loopback {
             "the payload crossed straight into the caller, not through the capsule buffer"
         );
         assert_eq!(lane.direct, 0, "the frame is spent");
+        edge.join().expect("joins");
+    }
+
+    /// A DATAGRAM that starts in the peek window and finishes in a later packet arrives as one payload: a quantum that expires between the two pieces must not hand the caller a prefix as a datagram.
+    #[test]
+    fn a_quic_datagram_that_outlives_its_quantum_is_never_truncated() {
+        const BODY: usize = 1_200;
+        let (roots, server) = minted(b"h3");
+        let sock =
+            crate::quic::Datagram::plain(crate::quic::bind_datagram("127.0.0.1:0").expect("binds"));
+        let port = sock.local_addr().expect("addr").port();
+        let wide: Vec<u8> = (0..BODY).map(|i| (i % 251) as u8).collect();
+        let mut capsule = Vec::new();
+        masque::datagram_encode(&wide, &mut capsule);
+        let frame = h3_data(&capsule);
+        // The QUIC header and capsule header plus the nine payload bytes the 16-byte peek holds leave the rest in the next packet.
+        let capsule_head = capsule.len() - wide.len();
+        let head = frame.len() - capsule.len();
+        let cut = head + capsule_head + (H3_PEEK - head - capsule_head);
+        let edge = h3_scripted_edge(
+            sock,
+            server,
+            vec![
+                (h3_answer(), Duration::ZERO),
+                (frame[..cut].to_vec(), Duration::from_millis(150)),
+                (frame[cut..].to_vec(), Duration::ZERO),
+            ],
+        );
+        let dial = dial_for(roots, port, Carrier::H3, foxy::pin::Pins::default());
+        let quic = crate::quic::direct_stream("localhost", "127.0.0.1", port, &dial.roots)
+            .expect("a connection");
+        let mut lane = H3::open_udp(&dial, "example.com", 443, quic).expect("opens");
+        lane.set_read_quantum(Duration::from_millis(20));
+        let mut got = [0u8; BODY];
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        let read = loop {
+            assert!(std::time::Instant::now() < until, "the payload arrives");
+            match lane.read_datagram(&mut got) {
+                Ok(0) => panic!("the payload ended early"),
+                Ok(read) => break read,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => panic!("the payload failed: {error}"),
+            }
+        };
+        assert_eq!(read, BODY, "a datagram arrives whole, never as its prefix");
+        assert_eq!(&got[..read], wide.as_slice());
         edge.join().expect("joins");
     }
 
