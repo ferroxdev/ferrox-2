@@ -11762,7 +11762,7 @@ impl<S: Read + Write + Send + 'static> SealedRelay<S> for SharedRelay {
 impl<S, R> SealedRelay<DrivenIo<S, R>> for SplitRelay
 where
     S: CipherOpen + Send + 'static,
-    R: Read + Send + 'static + DrivenTransport,
+    R: Read + Send + 'static,
 {
     fn relay(
         sealed: ferrox_core::vless_encryption::EncryptedStream<DrivenIo<S, R>>,
@@ -32766,7 +32766,7 @@ impl<S, R> Clone for TlsHalf<S, R> {
     }
 }
 
-impl<S: ferrox_core::tls::TlsProvider, R: Read + DrivenTransport> Read for TlsHalf<S, R> {
+impl<S: ferrox_core::tls::TlsProvider, R: Read> Read for TlsHalf<S, R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if let Some(driven) = self.driven.as_mut() {
             // The transport's wait holds no session lock; the grain it polls is the one the split armed.
@@ -33171,22 +33171,6 @@ impl<R: Read> Read for CipherReader<R> {
     }
 }
 
-/// A driven ciphertext transport: a relay lane asks it nonblockingly and names the descriptor a
-/// timeout parks on, so a read never waits out the kernel's timeout on a shared worker.
-trait DrivenTransport: Read {
-    fn read_driven(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.read(buf)
-    }
-}
-
-impl DrivenTransport for Connection {
-    fn read_driven(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        Connection::read_ready(self, buf)
-    }
-}
-
-impl<R: Read> DrivenTransport for CipherReader<R> {}
-
 impl<R: ferrox_core::tls::RecordAlignment> ferrox_core::tls::RecordAlignment for CipherReader<R> {
     fn engage_record_alignment(&mut self) {
         match self {
@@ -33369,7 +33353,7 @@ impl<S, R> Clone for DrivenIo<S, R> {
 impl<S, R> Read for DrivenIo<S, R>
 where
     S: CipherOpen,
-    R: Read + DrivenTransport,
+    R: Read,
 {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.reader.read(buf)
@@ -33448,7 +33432,7 @@ struct DrivenHalf<S, R> {
     write_prefix: Option<Vec<u8>>,
     /// A relay lane takes ciphertext with a nonblocking read and parks on the descriptor it notes,
     /// instead of holding a pooled worker in the socket's timeout wait.
-    relay_ready: bool,
+    driven_read: Option<fn(&mut R, &mut [u8]) -> std::io::Result<usize>>,
 }
 
 impl<S, R> Clone for DrivenHalf<S, R> {
@@ -33465,7 +33449,7 @@ impl<S, R> Clone for DrivenHalf<S, R> {
             answer: self.answer,
             refused: self.refused.clone(),
             write_prefix: self.write_prefix.clone(),
-            relay_ready: self.relay_ready,
+            driven_read: self.driven_read,
         }
     }
 }
@@ -33487,14 +33471,8 @@ impl<S, R> DrivenHalf<S, R> {
             answer: crate::vision::Answer::None,
             refused: None,
             write_prefix: None,
-            relay_ready: false,
+            driven_read: None,
         }
-    }
-
-    /// A relay lane reads this transport without a socket timeout wait, parking on the descriptor
-    /// the ready read names instead.
-    fn relay_ready(&mut self) {
-        self.relay_ready = true;
     }
 
     /// The answer this writer owes before its first payload, carried in the same sealed slice.
@@ -33517,7 +33495,15 @@ impl<S, R> DrivenHalf<S, R> {
     }
 }
 
-impl<S: CipherOpen, R: Read + DrivenTransport> DrivenHalf<S, R> {
+impl<S> DrivenHalf<S, Connection> {
+    /// A relay lane reads this transport without a socket timeout wait, parking on the descriptor
+    /// the ready read names instead.
+    fn relay_ready(&mut self) {
+        self.driven_read = Some(|reader, buf| reader.read_ready(buf));
+    }
+}
+
+impl<S: CipherOpen, R: Read> DrivenHalf<S, R> {
     fn read_unmetered(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.scratch.is_empty() {
             self.scratch = vec![0u8; DRIVEN_CIPHERTEXT];
@@ -33540,10 +33526,11 @@ impl<S: CipherOpen, R: Read + DrivenTransport> DrivenHalf<S, R> {
                         .reader
                         .lock()
                         .map_err(|_| std::io::Error::other("tls half poisoned"))?;
-                    if self.relay_ready && crate::proxy::relay_step_owns_poll() {
-                        reader.read_driven(&mut self.scratch)
-                    } else {
-                        reader.read(&mut self.scratch)
+                    match self.driven_read {
+                        Some(read_ready) if crate::proxy::relay_step_owns_poll() => {
+                            read_ready(&mut reader, &mut self.scratch)
+                        }
+                        _ => reader.read(&mut self.scratch),
                     }
                 };
                 match read {
@@ -33611,7 +33598,7 @@ impl<S: CipherOpen, R: Read + DrivenTransport> DrivenHalf<S, R> {
     }
 }
 
-impl<S: CipherOpen, R: Read + DrivenTransport> Read for DrivenHalf<S, R> {
+impl<S: CipherOpen, R: Read> Read for DrivenHalf<S, R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.answer.is_pending() {
             let mut answer = std::mem::replace(&mut self.answer, crate::vision::Answer::None);
