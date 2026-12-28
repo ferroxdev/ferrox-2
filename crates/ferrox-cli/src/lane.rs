@@ -151,7 +151,7 @@ pub fn running(paths: &Paths) -> bool {
             return false;
         }
         match process_exe(pid) {
-            Some(actual) => recognises(&actual, &recorded_bin(paths), env_bin().as_deref()),
+            Some(_) => is_ferrox(paths, pid),
             // An unreadable `/proc/<pid>/exe` is another uid: the lane's own pid file still names it.
             None => cfg!(any(target_os = "linux", target_os = "macos")),
         }
@@ -214,6 +214,81 @@ fn recorded_bin(paths: &Paths) -> PathBuf {
         )
 }
 
+fn meta_bin(meta: &Path) -> Option<PathBuf> {
+    read_trim(meta).and_then(|text| {
+        text.lines()
+            .find_map(|line| line.strip_prefix("bin="))
+            .map(str::trim)
+            .filter(|bin| !bin.is_empty())
+            .map(PathBuf::from)
+    })
+}
+
+fn recorded_bins(paths: &Paths) -> Vec<PathBuf> {
+    let mut bins = vec![recorded_bin(paths)];
+    let mut push = |bin: PathBuf| {
+        if !bins.contains(&bin) {
+            bins.push(bin);
+        }
+    };
+    if let Some(overridden) = env_bin() {
+        push(overridden);
+    }
+    let meta = paths.pid_file.with_extension("meta");
+    if let Some(bin) = meta_bin(&meta) {
+        push(bin);
+    }
+    bins
+}
+
+fn process_command(pid: u32) -> Option<String> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let output = Command::new("ps")
+            .args(["-p", &pid.to_string(), "-ww", "-o", "command="])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let command = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        (!command.is_empty()).then_some(command)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+fn command_names_config(command: &str, cfg: &Path) -> bool {
+    let raw = cfg.to_string_lossy();
+    if !raw.is_empty() && command.contains(raw.as_ref()) {
+        return true;
+    }
+    if let Ok(real) = std::fs::canonicalize(cfg) {
+        let real = real.to_string_lossy();
+        if real != raw && command.contains(real.as_ref()) {
+            return true;
+        }
+    }
+    raw.strip_prefix("/private/")
+        .is_some_and(|stripped| command.contains(stripped))
+}
+
+fn command_binary_matches(command: &str, bins: &[PathBuf]) -> bool {
+    command.split_whitespace().take(3).any(|token| {
+        let name = token.rsplit(['/', '\\']).next().unwrap_or(token);
+        if name == bin_name() {
+            return true;
+        }
+        bins.iter()
+            .any(|bin| token == bin.to_string_lossy() || same_exe(Path::new(token), bin))
+    })
+}
+
 fn canonical_exe(path: &Path) -> PathBuf {
     if let Ok(canonical) = std::fs::canonicalize(path) {
         return canonical;
@@ -241,19 +316,25 @@ fn same_exe(actual: &Path, expected: &Path) -> bool {
     }
 }
 
+#[cfg(test)]
 fn recognises(actual: &Path, recorded: &Path, overridden: Option<&Path>) -> bool {
     same_exe(actual, recorded) || overridden.is_some_and(|path| same_exe(actual, path))
 }
 
 fn is_ferrox(paths: &Paths, pid: u32) -> bool {
-    let Some(actual) = process_exe(pid) else {
-        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-        return true;
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        return false;
+    let bins = recorded_bins(paths);
+    let command_matches = || {
+        process_command(pid).is_some_and(|command| {
+            command_names_config(&command, &paths.cfg) && command_binary_matches(&command, &bins)
+        })
     };
-    let overridden = env_bin();
-    recognises(&actual, &recorded_bin(paths), overridden.as_deref())
+    if let Some(actual) = process_exe(pid) {
+        if bins.iter().any(|bin| same_exe(&actual, bin)) {
+            return true;
+        }
+        return command_matches();
+    }
+    !cfg!(any(target_os = "linux", target_os = "macos", windows)) || command_matches()
 }
 
 #[cfg(any(unix, windows))]
@@ -796,11 +877,7 @@ fn wait_pid_file(paths: &Paths, child: &mut std::process::Child) -> Result<u32, 
             }
             if alive(pid) {
                 match process_exe(pid) {
-                    Some(actual)
-                        if !recognises(&actual, &recorded_bin(paths), env_bin().as_deref()) =>
-                    {
-                        return Err(not_ferrox(paths, pid));
-                    }
+                    Some(_) if !is_ferrox(paths, pid) => return Err(not_ferrox(paths, pid)),
                     _ => return Ok(pid),
                 }
             }
@@ -892,8 +969,8 @@ fn privileged_exe(_pid: u32) -> Option<PathBuf> {
 
 #[cfg(unix)]
 fn privileged_is_ferrox(paths: &Paths, pid: u32) -> Option<bool> {
-    privileged_exe(pid)
-        .map(|actual| recognises(&actual, &recorded_bin(paths), env_bin().as_deref()))
+    let bins = recorded_bins(paths);
+    privileged_exe(pid).map(|actual| bins.iter().any(|bin| same_exe(&actual, bin)))
 }
 
 #[cfg(unix)]
@@ -1157,29 +1234,204 @@ pub fn foxy_configured(paths: &Paths) -> bool {
         .is_some_and(|text| text.contains("\"protocol\"") && text.contains("\"foxy\""))
 }
 
-pub fn other_lanes(paths: &Paths) -> Vec<(String, u32)> {
-    let mut lanes = Vec::new();
-    let Ok(entries) = std::fs::read_dir(&paths.conf_dir) else {
-        return lanes;
+fn session_lane_is_ferrox(dir: &Path, name: &str, pid: u32) -> bool {
+    let mut bins = Vec::new();
+    if let Some(bin) = meta_bin(&dir.join(format!("{name}.meta"))) {
+        bins.push(bin);
+    }
+    if let Some(bin) = env_bin() {
+        bins.push(bin);
+    }
+    if let Some(bin) = beside_bin() {
+        bins.push(bin);
+    }
+    bins.push(candidate_bin());
+    let cfg = dir.join(format!("{name}.json"));
+    let Some(command) = process_command(pid) else {
+        return false;
     };
+    if !command_names_config(&command, &cfg) {
+        return false;
+    }
+    command_binary_matches(&command, &bins)
+        || process_exe(pid).is_some_and(|actual| bins.iter().any(|bin| same_exe(&actual, bin)))
+}
+
+pub fn session_lanes(conf_dir: &Path) -> Vec<(String, u32)> {
+    let dir = conf_dir.join("lanes");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
     for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(rest) = name.strip_prefix("lane-") else {
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        let Some(name) = file_name.strip_suffix(".pid") else {
             continue;
         };
-        let Some(instance) = rest.strip_suffix(".pid") else {
+        if name.is_empty() || name.starts_with('.') {
+            continue;
+        }
+        let Some(pid) = read_trim(&entry.path())
+            .and_then(|text| text.parse::<u32>().ok())
+            .filter(|pid| *pid > 0)
+        else {
             continue;
         };
-        if let Some(pid) = read_trim(&entry.path()).and_then(|text| text.parse().ok()) {
-            let lane_paths = Paths::with_dirs(
-                paths.conf_dir.clone(),
-                paths.state_dir.clone(),
-                Some(instance),
-            );
-            if alive(pid) && is_ferrox(&lane_paths, pid) {
-                lanes.push((instance.to_owned(), pid));
+        if alive(pid) && session_lane_is_ferrox(&dir, name, pid) {
+            found.push((name.to_owned(), pid));
+        }
+    }
+    found.sort();
+    found
+}
+
+fn stop_session_pid(pid: u32, pid_file: &Path, dir: &Path, name: &str) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let process =
+            i32::try_from(pid).map_err(|_| "the pid does not fit a process id".to_owned())?;
+        if unsafe { libc::kill(process, libc::SIGTERM) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(format!("cannot stop session lane {name} ({pid}): {error}"));
+            }
+            return Ok(());
+        }
+        if wait_exit(pid, 50) {
+            return Ok(());
+        }
+        if !session_lane_is_ferrox(dir, name, pid) {
+            return Err(format!(
+                "process {pid} is no longer session lane {name}; it was not killed"
+            ));
+        }
+        if unsafe { libc::kill(process, libc::SIGKILL) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(format!("cannot kill session lane {name} ({pid}): {error}"));
+            }
+            return Ok(());
+        }
+        if wait_exit(pid, 20) {
+            return Ok(());
+        }
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_TERMINATE, TerminateProcess,
+        };
+        let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+        if handle.is_null() {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(87) {
+                return Ok(());
+            }
+            return Err(format!("cannot open session lane {name} ({pid}): {error}"));
+        }
+        let stopped = unsafe { TerminateProcess(handle, 1) };
+        unsafe { CloseHandle(handle) };
+        if stopped == 0 {
+            let error = std::io::Error::last_os_error();
+            if !wait_exit(pid, 5) {
+                return Err(format!("cannot stop session lane {name} ({pid}): {error}"));
             }
         }
+        if wait_exit(pid, 50) {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "session lane {name} ({pid}) did not stop; its files were kept ({})",
+        pid_file.display()
+    ))
+}
+
+fn stop_session_lane(dir: &Path, name: &str) -> Result<(), String> {
+    let pid_file = dir.join(format!("{name}.pid"));
+    let meta_file = dir.join(format!("{name}.meta"));
+    let cfg_file = dir.join(format!("{name}.json"));
+    if pid_file.exists() {
+        let text = read_trim_checked(&pid_file)
+            .map_err(|error| format!("cannot read {}: {error}", pid_file.display()))?;
+        let pid = match text.parse::<u32>() {
+            Ok(pid) if pid > 0 => pid,
+            _ => {
+                return Err(format!(
+                    "{} does not name a process; the session lane record is left in place",
+                    pid_file.display()
+                ));
+            }
+        };
+        if alive(pid) && session_lane_is_ferrox(dir, name, pid) {
+            stop_session_pid(pid, &pid_file, dir, name)?;
+        }
+    }
+    for path in [&pid_file, &meta_file, &cfg_file] {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("cannot remove {}: {error}", path.display())),
+        }
+    }
+    Ok(())
+}
+
+/// Stop and clean up the per-session lanes under `<conf_dir>/lanes`, leaving logs and tokens in place.
+pub fn stop_session_lanes(conf_dir: &Path) -> Result<(), String> {
+    let dir = conf_dir.join("lanes");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Ok(());
+    };
+    let mut names = std::collections::BTreeSet::new();
+    for entry in entries.flatten() {
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        for suffix in [".pid", ".meta"] {
+            if let Some(name) = file_name.strip_suffix(suffix)
+                && !name.is_empty()
+                && !name.starts_with('.')
+            {
+                names.insert(name.to_owned());
+            }
+        }
+    }
+    let mut first = None;
+    for name in names {
+        if let Err(error) = stop_session_lane(&dir, &name)
+            && first.is_none()
+        {
+            first = Some(error);
+        }
+    }
+    first.map_or(Ok(()), Err)
+}
+
+pub fn other_lanes(paths: &Paths) -> Vec<(String, u32)> {
+    let mut lanes = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&paths.conf_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(rest) = name.strip_prefix("lane-") else {
+                continue;
+            };
+            let Some(instance) = rest.strip_suffix(".pid") else {
+                continue;
+            };
+            if let Some(pid) = read_trim(&entry.path()).and_then(|text| text.parse().ok()) {
+                let lane_paths = Paths::with_dirs(
+                    paths.conf_dir.clone(),
+                    paths.state_dir.clone(),
+                    Some(instance),
+                );
+                if alive(pid) && is_ferrox(&lane_paths, pid) {
+                    lanes.push((instance.to_owned(), pid));
+                }
+            }
+        }
+    }
+    for (name, pid) in session_lanes(&paths.conf_dir) {
+        lanes.push((format!("lanes/{name}"), pid));
     }
     lanes
 }
@@ -1409,6 +1661,109 @@ mod tests {
             &recorded,
             Some(&overridden)
         ));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lane_is_recognised_from_the_binary_its_meta_records() {
+        let root = std::env::temp_dir().join(format!("ferrox-meta-bin-{}", std::process::id()));
+        let paths = Paths::with_dirs(root.join("conf"), root.join("state"), None);
+        std::fs::create_dir_all(&paths.conf_dir).unwrap();
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        let executable = process_exe(pid).expect("the child executable");
+        write_private(&paths.pid_file, &format!("{pid}\n")).unwrap();
+        write_private(
+            &paths.pid_file.with_extension("meta"),
+            &format!(
+                "config={}\nfronts=socks\ngenerated=1\nbin={}\n",
+                paths.cfg.display(),
+                executable.display()
+            ),
+        )
+        .unwrap();
+        let reaper = std::thread::spawn(move || child.wait());
+        assert!(
+            running(&paths),
+            "the meta's recorded binary identifies the lane"
+        );
+        stop(&paths).expect("the lane stops");
+        let _ = reaper.join().expect("reaper");
+        assert!(!alive(pid));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_lanes_are_discovered_and_stopped_while_reused_pids_are_left_alone() {
+        let root = std::env::temp_dir().join(format!("ferrox-session-lane-{}", std::process::id()));
+        let paths = Paths::with_dirs(root.join("conf"), root.join("state"), None);
+        let lanes = paths.conf_dir.join("lanes");
+        std::fs::create_dir_all(&lanes).unwrap();
+        std::fs::create_dir_all(&paths.state_dir).unwrap();
+        let cfg = lanes.join("live.json");
+        std::fs::write(&cfg, "{}").unwrap();
+        std::fs::write(lanes.join("live.log"), "foxy: allowance 50.0 GiB\n").unwrap();
+        std::fs::write(lanes.join("live-token.json"), "{}\n").unwrap();
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                "trap 'kill \"$child\" 2>/dev/null; exit 0' TERM; sleep 60 & child=$!; wait \"$child\"",
+                "ferrox-app",
+                "run",
+                "-c",
+            ])
+            .arg(&cfg)
+            .spawn()
+            .expect("spawn live session lane");
+        let pid = child.id();
+        let executable = process_exe(pid).expect("the child executable");
+        write_private(&lanes.join("live.pid"), &format!("{pid}\n")).unwrap();
+        write_private(
+            &lanes.join("live.meta"),
+            &format!("name=live\nbin={}\n", executable.display()),
+        )
+        .unwrap();
+        let reaper = std::thread::spawn(move || child.wait());
+        let mut stale = Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("spawn stale process");
+        let stale_pid = stale.id();
+        write_private(&lanes.join("stale.pid"), &format!("{stale_pid}\n")).unwrap();
+        write_private(&lanes.join("stale.meta"), "name=stale\n").unwrap();
+        std::fs::write(lanes.join("stale.json"), "{}").unwrap();
+
+        assert_eq!(
+            session_lanes(&paths.conf_dir),
+            vec![("live".to_owned(), pid)],
+            "only the live session lane is reported"
+        );
+        stop_session_lanes(&paths.conf_dir).expect("session lanes stop");
+        let _ = reaper.join().expect("reaper");
+        assert!(!alive(pid), "the live session lane exited");
+        assert!(alive(stale_pid), "a reused pid was not signalled");
+        for gone in [
+            "live.pid",
+            "live.meta",
+            "live.json",
+            "stale.pid",
+            "stale.meta",
+            "stale.json",
+        ] {
+            assert!(!lanes.join(gone).exists(), "{gone} was removed");
+        }
+        assert!(lanes.join("live.log").exists(), "the log is kept");
+        assert!(
+            lanes.join("live-token.json").exists(),
+            "the session token is kept"
+        );
+        let _ = stale.kill();
+        let _ = stale.wait();
         let _ = std::fs::remove_dir_all(root);
     }
 

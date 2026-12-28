@@ -39858,16 +39858,17 @@ const MAX_FOXY_ALTERNATES: usize = 3;
 
 /// The renewal thread: one per lane on the clock the pass names, stopping once the account itself is refused.
 fn start_renewal(account: std::sync::Arc<crate::foxy_account::Account>) {
+    if !account.claim_renewal() {
+        return;
+    }
     thread::spawn(move || {
         let mut attempt = 0u32;
         loop {
             thread::sleep(account.renews_in());
             let Err(denied) = account.renew() else {
                 attempt = 0;
-                // The plane re-states the allowance on every mint, so the line a status reads is the one the latest pass carries.
-                if let Some(line) = account.current().allowance_line() {
-                    eprintln!("foxy: allowance {line}");
-                }
+                // The plane re-states the allowance on every mint; print it only when the line changed.
+                account.announce_allowance(&account.current());
                 continue;
             };
             // A refused token is the only end: a rate limit, a challenge or an unreachable plane is asked again on the plane's own pause, since the pass it stands over keeps expiring meanwhile.
@@ -56785,6 +56786,8 @@ fn foxy_account_prepare(
         })),
         pass: std::sync::Arc::new(std::sync::Mutex::new(pass)),
         tokens,
+        announced_allowance: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        renewal_started: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     }))
 }
 
@@ -57179,11 +57182,11 @@ fn foxy_pass_guard(
             pass.expires_at
         ));
     }
-    if let Some(line) = pass.allowance_line() {
-        eprintln!("foxy: allowance {line}");
-    }
     if let Some(account) = renews {
+        account.announce_allowance(pass);
         start_renewal(std::sync::Arc::clone(account));
+    } else if let Some(line) = pass.allowance_line() {
+        eprintln!("foxy: allowance {line}");
     }
     None
 }

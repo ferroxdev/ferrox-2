@@ -143,6 +143,7 @@ LOCATION_FILE=""
 LOCATIONS_FILE=""
 PID_FILE="$CONF_DIR/lane.pid"
 META_FILE="$CONF_DIR/lane.meta"
+META_BIN=""
 LOG="$CONF_DIR/lane.log"
 STOP_FILE="$STATE_DIR/lane.stop"
 PROXY_PORTS="$STATE_DIR/system-proxy.ports"
@@ -1162,11 +1163,13 @@ write_lane_meta() {
   local tmp="$META_FILE.$$" rc=0
   case "$(resolve_real "$CFG")" in *$'\n'*|*$'\r'*) return 1 ;; esac
   case "$FRONTS" in *$'\n'*|*$'\r'*) return 1 ;; esac
+  case "$BIN" in *$'\n'*|*$'\r'*) return 1 ;; esac
   ( umask 077
     {
       printf 'config=%s\n' "$(resolve_real "$CFG")"
       printf 'fronts=%s\n' "$FRONTS"
       printf 'generated=%s\n' "$([ "$OUTBOUND" = config ] && echo 0 || echo 1)"
+      [ -n "$BIN" ] && printf 'bin=%s\n' "$BIN"
     } >"$tmp"
   ) || rc=$?
   if [ "$rc" -ne 0 ]; then rm -f "$tmp"; return "$rc"; fi
@@ -1174,6 +1177,7 @@ write_lane_meta() {
 }
 
 load_lane_meta() {
+  META_BIN=""
   [ -f "$META_FILE" ] || return 1
   local line filtered="" rest tok
   GENERATED=0
@@ -1182,6 +1186,7 @@ load_lane_meta() {
       config=*) CFG="${line#config=}" ;;
       fronts=*) FRONTS="${line#fronts=}"; FRONTS_SET=1 ;;
       generated=*) GENERATED="${line#generated=}" ;;
+      bin=*) META_BIN="${line#bin=}" ;;
     esac
   done <"$META_FILE"
   case "$GENERATED" in 0|1) ;; *) GENERATED=0 ;; esac
@@ -3133,20 +3138,78 @@ pid_exe_is() {
   return 1
 }
 
-lane_pid_runs() {
-  local pid="$1" cfg="$2" command
-  [ "${#cfg}" -ge 8 ] || return 1
-  pid_exe_is "$pid" "$BIN" || return 1
+meta_bin_field() {
+  local file="$1" line
+  [ -f "$file" ] || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      bin=*)
+        line="${line#bin=}"
+        case "$line" in ''|*$'\r'*) return 1 ;; esac
+        printf '%s\n' "$line"
+        return 0 ;;
+    esac
+  done <"$file"
+  return 1
+}
+
+# A process is the binary a lane recorded when its exe or argv names it, or a
+# ferrox-app binary under another path; the lane's config still has to match.
+pid_binary_matches() {
+  local pid="$1"; shift
+  local -a cands=("$@")
+  local cand command first second third token base
+  for cand in "${cands[@]}"; do
+    [ -n "$cand" ] || continue
+    pid_exe_is "$pid" "$cand" && return 0
+  done
   command="$(ps -p "$pid" -ww -o command= 2>/dev/null)" || return 1
-  case "$command" in
-    *"$cfg"*) return 0 ;;
+  set -- $command
+  first="${1:-}"; second="${2:-}"; third="${3:-}"
+  for token in "$first" "$second" "$third"; do
+    [ -n "$token" ] || continue
+    base="${token##*/}"
+    case "$base" in ferrox-app|ferrox-app.exe) return 0 ;; esac
+    for cand in "${cands[@]}"; do
+      [ -n "$cand" ] && [ "$token" = "$cand" ] && return 0
+    done
+  done
+  return 1
+}
+
+command_names_config() {
+  local command="$1" cfg="$2" real
+  case "$command" in *"$cfg"*) return 0 ;; esac
+  real="$(resolve_real "$cfg")"
+  case "$command" in *"$real"*) return 0 ;; esac
+  case "$real" in
+    /private/*) case "$command" in *"${real#/private}"*) return 0 ;; esac ;;
   esac
   return 1
 }
 
+lane_pid_runs() {
+  local pid="$1" cfg="$2" command
+  [ "${#cfg}" -ge 8 ] || return 1
+  command="$(ps -p "$pid" -ww -o command= 2>/dev/null)" || return 1
+  command_names_config "$command" "$cfg" || return 1
+  pid_binary_matches "$pid" "$META_BIN" "$BIN"
+}
+
 lane_pid_is_ferrox() {
-  [ -n "$BIN" ] || return 1
-  pid_exe_is "$1" "$BIN"
+  pid_binary_matches "$1" "$META_BIN" "$BIN"
+}
+
+# One ferrox-app instance per opencode session, beside its own config and log.
+session_lane_runs() {
+  local dir="$1" name="$2" pid="$3" cfg meta_bin command
+  pid_alive "$pid" || return 1
+  cfg="$dir/$name.json"
+  [ "${#cfg}" -ge 8 ] || return 1
+  command="$(ps -p "$pid" -ww -o command= 2>/dev/null)" || return 1
+  command_names_config "$command" "$cfg" || return 1
+  meta_bin="$(meta_bin_field "$dir/$name.meta" 2>/dev/null || true)"
+  pid_binary_matches "$pid" "$meta_bin" "$BIN"
 }
 
 # A root lane's signal needs sudo; an expired timestamp is not a refusal, so ask once on a terminal.
@@ -3230,6 +3293,7 @@ apply_instance() {
   CFG="$CONF_DIR/lane$suffix.json"
   PID_FILE="$CONF_DIR/lane$suffix.pid"
   META_FILE="$CONF_DIR/lane$suffix.meta"
+  META_BIN=""
   LOG="$CONF_DIR/lane$suffix.log"
   STOP_FILE="$STATE_DIR/lane$suffix.stop"
   PROXY_PORTS="$STATE_DIR/system-proxy$suffix.ports"
@@ -3786,6 +3850,60 @@ bump_stop_epoch() {
   mv -f "$tmp" "$STATE_DIR/stop-epoch"
 }
 
+stop_session_lane() {
+  local dir="$1" name="$2" pidfile="$1/$2.pid" metafile="$1/$2.meta" cfgfile="$1/$2.json" pid waited=0
+  if [ -f "$pidfile" ]; then
+    pid="$(cat "$pidfile" 2>/dev/null || true)"
+    case "$pid" in
+      ''|*[!0-9]*|0)
+        say "session lane $name has an unreadable pid record; it was not stopped." >&2
+        return 1 ;;
+    esac
+    if pid_alive "$pid" && session_lane_runs "$dir" "$name" "$pid"; then
+      kill "$pid" 2>/dev/null || true
+      while pid_alive "$pid" && [ "$waited" -lt 50 ]; do
+        sleep 0.1
+        waited=$((waited + 1))
+      done
+      if pid_alive "$pid"; then
+        kill -9 "$pid" 2>/dev/null || true
+        waited=0
+        while pid_alive "$pid" && [ "$waited" -lt 20 ]; do
+          sleep 0.1
+          waited=$((waited + 1))
+        done
+      fi
+      if pid_alive "$pid"; then
+        say "session lane $name (pid $pid) did not stop; its files were kept." >&2
+        return 1
+      fi
+    fi
+  fi
+  rm -f "$pidfile" "$metafile" "$cfgfile"
+  return 0
+}
+
+# Session lanes keep their files under <conf>/lanes; stopping drops the pid,
+# meta and config but leaves the log and session token for whoever reads them.
+stop_session_lanes_in() {
+  local conf="$1" dir="$1/lanes" pidfile name rc=0
+  [ -d "$dir" ] || return 0
+  for pidfile in "$dir"/*.pid; do
+    [ -f "$pidfile" ] || continue
+    name="${pidfile##*/}"; name="${name%.pid}"
+    case "$name" in ''|.*) continue ;; esac
+    stop_session_lane "$dir" "$name" || rc=1
+  done
+  for pidfile in "$dir"/*.meta; do
+    [ -f "$pidfile" ] || continue
+    name="${pidfile##*/}"; name="${name%.meta}"
+    case "$name" in ''|.*) continue ;; esac
+    [ -f "$dir/$name.pid" ] && continue
+    rm -f "$pidfile" "$dir/$name.json"
+  done
+  return "$rc"
+}
+
 # The account is shared, so signing out ends every lane; each owns its pid and config.
 # The registry makes a lane armed under a moved FERROX_CONF_DIR visible here.
 stop_all_lanes() {
@@ -3878,6 +3996,7 @@ stop_all_lanes() {
         apply_instance
         stop_lane 0 || rc=1
       done
+      stop_session_lanes_in "$dir" || rc=1
     done < "$LANES_FILE"
   fi
   CONF_DIR="$(resolve_real "$saved_conf")"
@@ -3890,6 +4009,7 @@ stop_all_lanes() {
     apply_instance
     stop_lane 0 || rc=1
   done
+  stop_session_lanes_in "$saved_conf" || rc=1
   INSTANCE=""
   apply_instance
   system_proxy_off 1 || rc=1
@@ -3910,13 +4030,21 @@ stop_all_lanes() {
 }
 
 other_lanes() {
-  local pidfile base pid
+  local pidfile base pid dir="$CONF_DIR/lanes"
   for pidfile in "$CONF_DIR"/lane-*.pid; do
     [ -f "$pidfile" ] || continue
     pid="$(cat "$pidfile" 2>/dev/null || true)"
     pid_alive "$pid" || continue
     base="${pidfile##*/}"; base="${base#lane-}"; base="${base%.pid}"
     printf '  %s (pid %s)\n' "$base" "$pid"
+  done
+  for pidfile in "$dir"/*.pid; do
+    [ -f "$pidfile" ] || continue
+    base="${pidfile##*/}"; base="${base%.pid}"
+    case "$base" in ''|.*) continue ;; esac
+    pid="$(cat "$pidfile" 2>/dev/null || true)"
+    session_lane_runs "$dir" "$base" "$pid" || continue
+    printf '  lanes/%s (pid %s)\n' "$base" "$pid"
   done
 }
 
@@ -4253,9 +4381,10 @@ action_status() {
     fi
     others="$(other_lanes)"
     if [ -n "$others" ]; then
-      say "instances running:"
+      say "other lanes running:"
       printf '%s\n' "$others"
-      say "read one with: ferrox-cli status --instance NAME"
+      say "read a named lane with: ferrox-cli status --instance NAME"
+      say "session lanes under lanes/ stop with: ferrox-cli down --all"
     fi
     [ -f "$TOKEN_FILE" ] && say "foxy session stored in $TOKEN_FILE: the next up --foxy resumes it without a sign-in mail."
     return 1
@@ -4268,7 +4397,7 @@ action_status() {
   [ -n "$uptime" ] && say "up for $uptime"
   chosen="$(sed -n 's/^foxy: carrier //p' "$LOG" 2>/dev/null | tail -n 1)"
   [ -n "$chosen" ] && say "carrier: $chosen"
-  quota="$(sed -n 's/^foxy: allowance //p' "$LOG" 2>/dev/null | tail -n 1)"
+  quota="$(grep -Eo 'foxy: allowance ([0-9]+ (B|KiB|MiB)|[0-9]+\.[0-9] GiB)( of ([0-9]+ (B|KiB|MiB)|[0-9]+\.[0-9] GiB))?(, resets in ([0-9]+h [0-9]+m|[0-9]+m|[0-9]+s))?' "$LOG" 2>/dev/null | tail -n 1 | sed -n 's/^foxy: allowance //p')"
   if [ -n "$quota" ]; then
     say "quota left: $quota"
   elif [ -n "$chosen" ]; then

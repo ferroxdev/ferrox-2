@@ -62,6 +62,8 @@ fn account() -> Option<Account> {
             quota_limit: None,
         })),
         tokens: None,
+        announced_allowance: std::sync::Arc::new(Mutex::new(None)),
+        renewal_started: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     })
 }
 
