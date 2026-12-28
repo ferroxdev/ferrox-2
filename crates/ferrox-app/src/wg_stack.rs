@@ -9621,7 +9621,7 @@ mod retx_tests {
             retx.record(parse_tcp(packet).unwrap(), packet.clone(), now);
         }
         let after_timeout = now + RETX_INITIAL_RTO + Duration::from_millis(1);
-        assert!(!retx.due(after_timeout).is_empty());
+        assert_eq!(retx.due(after_timeout).len(), RETX_BURST_SEGMENTS);
         assert_eq!(retx.send_window(40000), Some(RETX_CWND_MIN));
         ack_sender_chunks(&mut retx, &segments, len, after_timeout);
         assert_eq!(
