@@ -2868,7 +2868,6 @@ fn parse_tcp(packet: &[u8]) -> Option<TcpSegment> {
 const RETX_INITIAL_RTO: Duration = Duration::from_millis(10);
 const RETX_MIN_RTO: Duration = Duration::from_millis(2);
 const RETX_MAX_RTO: Duration = Duration::from_millis(250);
-const RETX_BURST_SEGMENTS: usize = 32;
 const RETX_SEGMENTS: usize = 8192;
 const RETX_FLOWS: usize = 4096;
 const RETX_FLOW_TTL: Duration = Duration::from_secs(60);
@@ -3156,18 +3155,13 @@ impl RetxFlow {
                 }
                 self.highest_sack = una;
             }
-            let mut count = 0;
             for seg in self.segments.values_mut() {
-                if count >= RETX_BURST_SEGMENTS {
-                    break;
-                }
                 if seg.sacked || seg.end.wrapping_sub(una).cast_signed() <= 0 {
                     continue;
                 }
                 out.push(seg.packet.clone());
                 seg.retransmitted = true;
                 sent = true;
-                count += 1;
             }
             self.rto = (self.rto * 2).min(RETX_MAX_RTO);
             self.recovering = true;
@@ -3175,11 +3169,7 @@ impl RetxFlow {
             return sent;
         }
         let highest = self.highest_sack;
-        let mut count = 0;
         for seg in self.segments.values_mut() {
-            if count >= RETX_BURST_SEGMENTS {
-                break;
-            }
             if seg.sacked || seg.retransmitted {
                 continue;
             }
@@ -3190,14 +3180,10 @@ impl RetxFlow {
                 out.push(seg.packet.clone());
                 seg.retransmitted = true;
                 sent = true;
-                count += 1;
             }
         }
         if !sent && highest == una {
             for seg in self.segments.values_mut() {
-                if count >= RETX_BURST_SEGMENTS {
-                    break;
-                }
                 if seg.sacked || seg.retransmitted {
                     continue;
                 }
@@ -3207,7 +3193,6 @@ impl RetxFlow {
                 out.push(seg.packet.clone());
                 seg.retransmitted = true;
                 sent = true;
-                count += 1;
             }
         }
         sent
@@ -9517,12 +9502,12 @@ mod retx_tests {
     }
 
     #[test]
-    fn fast_retransmit_sends_bounded_batches_without_repeating_segments() {
+    fn fast_retransmit_retransmits_every_unsacked_hole_once() {
         let now = StdInstant::now();
         let peer = [10, 0, 0, 2];
         let local = [10, 0, 0, 1];
         let mut retx = Retx::default();
-        let segments = data_segments(RETX_BURST_SEGMENTS + 5, 100);
+        let segments = data_segments(37, 100);
         for (packet, _) in &segments {
             retx.record(parse_tcp(packet).unwrap(), packet.clone(), now);
         }
@@ -9535,15 +9520,15 @@ mod retx_tests {
         let first = retx.due(now + Duration::from_millis(2));
         assert_eq!(
             first.len(),
-            RETX_BURST_SEGMENTS,
-            "one duplicate ack retransmits at most one bounded batch"
+            segments.len() - 1,
+            "one duplicate ack retransmits every unsacked segment"
         );
         retx.observe(
             &sack_ack(peer, local, (40000, 80), 1001, (*last_seq, last_end)),
             now + Duration::from_millis(3),
         );
         let second = retx.due(now + Duration::from_millis(4));
-        assert_eq!(second.len(), 4);
+        assert!(second.is_empty());
         let mut seen = std::collections::HashSet::new();
         for packet in first.into_iter().chain(second) {
             assert!(seen.insert(packet), "a segment was retransmitted twice");
@@ -9552,31 +9537,29 @@ mod retx_tests {
     }
 
     #[test]
-    fn tail_loss_timeout_sends_one_batch_and_resumes_after_ack() {
+    fn tail_loss_timeout_retransmits_the_whole_unsacked_window() {
         let now = StdInstant::now();
         let peer = [10, 0, 0, 2];
         let local = [10, 0, 0, 1];
         let mut retx = Retx::default();
-        let segments = data_segments(RETX_BURST_SEGMENTS + 5, 100);
+        let segments = data_segments(37, 100);
         for (packet, _) in &segments {
             retx.record(parse_tcp(packet).unwrap(), packet.clone(), now);
         }
         let first = retx.due(now + RETX_INITIAL_RTO + Duration::from_millis(1));
         assert_eq!(
             first.len(),
-            RETX_BURST_SEGMENTS,
-            "a timeout retransmits one bounded batch, not the whole window"
+            segments.len(),
+            "a timeout retransmits every unacknowledged segment"
         );
-        let burst_bytes = u32::try_from(RETX_BURST_SEGMENTS * 100).unwrap();
+        let bytes = u32::try_from(segments.len() * 100).unwrap();
         retx.observe(
-            &ack(peer, local, (40000, 80), 1001 + burst_bytes),
+            &ack(peer, local, (40000, 80), 1001 + bytes),
             now + RETX_INITIAL_RTO + Duration::from_millis(2),
         );
-        let second = retx.due(now + RETX_INITIAL_RTO + Duration::from_millis(3));
-        assert_eq!(
-            second.len(),
-            5,
-            "acknowledging the first batch advances recovery to the remaining tail"
+        assert!(
+            retx.due(now + RETX_INITIAL_RTO + Duration::from_millis(3))
+                .is_empty()
         );
     }
 
