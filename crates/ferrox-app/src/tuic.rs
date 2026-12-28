@@ -1873,6 +1873,18 @@ fn run(
     let mut buf = crate::proxy::udp_buffer();
     let mut last_tick = Instant::now();
     let mut batch = quic::Batch::new();
+    #[cfg(any(unix, windows))]
+    let mut readiness = Readiness::default();
+    #[cfg(any(unix, windows))]
+    let mut watches = Vec::new();
+    #[cfg(any(unix, windows))]
+    let mut watch_sessions = Vec::new();
+    #[cfg(any(unix, windows))]
+    let mut watch_ids = HashSet::new();
+    #[cfg(any(unix, windows))]
+    let mut ready_indices = Vec::new();
+    #[cfg(any(unix, windows))]
+    let mut ready_ids = HashSet::new();
     while !stop.load(Ordering::Relaxed) {
         let wait = server
             .next_timeout()
@@ -1880,23 +1892,49 @@ fn run(
                 at.saturating_duration_since(Instant::now()).min(POLL)
             })
             .max(Duration::from_millis(1));
-        let _ = server.sock.set_read_timeout(Some(wait));
-        match quic::recv_batch(&server.sock, &mut batch) {
-            quic::Drain::Read => {
-                server.route_batch(&mut batch);
-                quic::drained_lanes(&server.sock);
+        #[cfg(any(unix, windows))]
+        let client_ready = {
+            watch_associations(&server, &mut watches, &mut watch_sessions, &mut watch_ids);
+            let client_ready = match readiness.wait(
+                datagram_handle(&server.sock),
+                &watches,
+                wait,
+                &mut ready_indices,
+            ) {
+                Some(ready) => ready,
+                None => break,
+            };
+            ready_ids.clear();
+            for &watched in &ready_indices {
+                let session_index = watches[watched].session;
+                if ready_ids.insert(session_index) {
+                    server.turn(&watch_sessions[session_index]);
+                }
             }
-            quic::Drain::Empty => {}
-            quic::Drain::Unbatchable => match server.sock.recv_from(&mut buf) {
-                Ok((n, from)) => {
-                    server.route(&mut buf[..n], from);
+            client_ready
+        };
+        #[cfg(not(any(unix, windows)))]
+        let client_ready = true;
+        if client_ready {
+            let _ = server.sock.set_read_timeout(Some(wait));
+            match quic::recv_batch(&server.sock, &mut batch) {
+                quic::Drain::Read => {
+                    server.route_batch(&mut batch);
                     quic::drained_lanes(&server.sock);
                 }
-                Err(error)
-                    if is_wait(&error) || error.kind() == std::io::ErrorKind::ConnectionReset => {}
-                Err(_) => break,
-            },
-            quic::Drain::Unreadable => break,
+                quic::Drain::Empty => {}
+                quic::Drain::Unbatchable => match server.sock.recv_from(&mut buf) {
+                    Ok((n, from)) => {
+                        server.route(&mut buf[..n], from);
+                        quic::drained_lanes(&server.sock);
+                    }
+                    Err(error)
+                        if is_wait(&error)
+                            || error.kind() == std::io::ErrorKind::ConnectionReset => {}
+                    Err(_) => break,
+                },
+                quic::Drain::Unreadable => break,
+            }
         }
         let due = last_tick.elapsed() >= POLL
             || server.next_timeout().is_some_and(|at| at <= Instant::now());
@@ -1906,6 +1944,186 @@ fn run(
         }
     }
     server.close();
+}
+
+#[cfg(any(unix, windows))]
+type PollHandle = crate::proxy::WaitFd;
+
+#[cfg(any(unix, windows))]
+struct Watch {
+    fd: PollHandle,
+    session: usize,
+}
+
+#[cfg(any(unix, windows))]
+#[derive(Default)]
+struct Readiness {
+    #[cfg(unix)]
+    rows: Vec<libc::pollfd>,
+    #[cfg(windows)]
+    rows: Vec<windows_sys::Win32::Networking::WinSock::WSAPOLLFD>,
+}
+
+#[cfg(unix)]
+fn datagram_handle(sock: &Datagram) -> PollHandle {
+    use std::os::fd::AsRawFd as _;
+    sock.as_raw_fd()
+}
+
+#[cfg(windows)]
+fn datagram_handle(sock: &Datagram) -> PollHandle {
+    use std::os::windows::io::AsRawSocket as _;
+    sock.as_raw_socket()
+}
+
+#[cfg(unix)]
+fn socket_handle(sock: &UdpSocket) -> PollHandle {
+    use std::os::fd::AsRawFd as _;
+    sock.as_raw_fd()
+}
+
+#[cfg(windows)]
+fn socket_handle(sock: &UdpSocket) -> PollHandle {
+    use std::os::windows::io::AsRawSocket as _;
+    sock.as_raw_socket()
+}
+
+#[cfg(any(unix, windows))]
+impl Readiness {
+    #[cfg(unix)]
+    fn wait(
+        &mut self,
+        client: PollHandle,
+        watches: &[Watch],
+        timeout: Duration,
+        out: &mut Vec<usize>,
+    ) -> Option<bool> {
+        self.rows.clear();
+        self.rows.push(libc::pollfd {
+            fd: client,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        for watch in watches {
+            self.rows.push(libc::pollfd {
+                fd: watch.fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+        let count = libc::nfds_t::try_from(self.rows.len()).ok()?;
+        let ready = loop {
+            // SAFETY: every row names a socket live for the call, and poll writes only `revents`.
+            let ready = unsafe { libc::poll(self.rows.as_mut_ptr(), count, millis) };
+            if ready >= 0 {
+                break ready;
+            }
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                return None;
+            }
+        };
+        out.clear();
+        if ready == 0 {
+            return Some(false);
+        }
+        for (index, row) in self.rows.iter().enumerate().skip(1) {
+            if row.revents != 0 {
+                out.push(index - 1);
+            }
+        }
+        Some(self.rows[0].revents != 0)
+    }
+
+    #[cfg(windows)]
+    fn wait(
+        &mut self,
+        client: PollHandle,
+        watches: &[Watch],
+        timeout: Duration,
+        out: &mut Vec<usize>,
+    ) -> Option<bool> {
+        use windows_sys::Win32::Networking::WinSock::{
+            POLLIN, POLLRDNORM, SOCKET, WSAGetLastError, WSAPOLLFD, WSAPoll,
+        };
+        self.rows.clear();
+        self.rows.push(WSAPOLLFD {
+            fd: client as SOCKET,
+            events: POLLIN | POLLRDNORM,
+            revents: 0,
+        });
+        for watch in watches {
+            self.rows.push(WSAPOLLFD {
+                fd: watch.fd as SOCKET,
+                events: POLLIN | POLLRDNORM,
+                revents: 0,
+            });
+        }
+        let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+        let count = u32::try_from(self.rows.len()).ok()?;
+        let ready = loop {
+            let ready = unsafe { WSAPoll(self.rows.as_mut_ptr(), count, millis) };
+            if ready >= 0 {
+                break ready;
+            }
+            let error = std::io::Error::from_raw_os_error(unsafe { WSAGetLastError() });
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return None;
+            }
+        };
+        out.clear();
+        if ready == 0 {
+            return Some(false);
+        }
+        for (index, row) in self.rows.iter().enumerate().skip(1) {
+            if row.revents != 0 {
+                out.push(index - 1);
+            }
+        }
+        Some(self.rows[0].revents != 0)
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn watch_associations(
+    server: &Server,
+    watches: &mut Vec<Watch>,
+    sessions: &mut Vec<Arc<Session>>,
+    ids: &mut HashSet<usize>,
+) {
+    watches.clear();
+    sessions.clear();
+    ids.clear();
+    for session in server.conns.values() {
+        let key = Arc::as_ptr(session) as usize;
+        if !ids.insert(key) {
+            continue;
+        }
+        let open = session
+            .conn
+            .lock()
+            .is_ok_and(|conn| conn.is_established() && !conn.is_closed());
+        if !open {
+            continue;
+        }
+        let Ok(inner) = session.inner.lock() else {
+            continue;
+        };
+        let index = sessions.len();
+        let mut watched = false;
+        for assoc in inner.udp.values() {
+            for socket in [assoc.v4.as_ref(), assoc.v6.as_ref()].into_iter().flatten() {
+                watches.push(Watch {
+                    fd: socket_handle(socket),
+                    session: index,
+                });
+                watched = true;
+            }
+        }
+        if watched {
+            sessions.push(Arc::clone(session));
+        }
+    }
 }
 
 impl Server {

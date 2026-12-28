@@ -1561,7 +1561,7 @@ if [[ "$(uname -s)" != MINGW* && "$(uname -s)" != MSYS* && "$(uname -s)" != CYGW
   serve_ssh=1
 fi
 if [[ "$(uname -s)" == Linux ]] && engine_path openvpn >/dev/null \
-  && scenarios "$tier" | awk '{print $1}' | grep -q '^openvpn-'; then
+  && scenarios "$tier" | awk '$1 ~ /^openvpn-/ { found = 1 } END { exit !found }'; then
   case "$out" in
     /*) export MATRIX_OPENVPN_PKI="$out/openvpn-pki" ;;
     *) export MATRIX_OPENVPN_PKI="$PWD/$out/openvpn-pki" ;;
@@ -1914,6 +1914,7 @@ PY
     fi
     vendor="$cpu_class"
     [[ "$vendor" == "any" ]] && vendor="$(cpu_vendor)"
+    printf '%s\n' "$vendor" >"$celldir/cpu-vendor"
     single_engine_args=()
     if (( needs_reference == 0 )) \
       && matrix_cell_measures_alone "$id" "${cell_engines[@]}"; then

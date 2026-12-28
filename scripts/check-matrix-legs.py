@@ -60,6 +60,17 @@ def cpu_vendor(cells, override):
     return None
 
 
+def cell_vendor(path, override, fallback):
+    """The vendor of the host that ran this cell, from its sidecar when present."""
+    if override != "any":
+        return override
+    try:
+        value = (Path(path).parent / "cpu-vendor").read_text().strip().lower()
+    except OSError:
+        value = ""
+    return value if value in VENDORS else fallback
+
+
 def median_metric(cell, engine, metric):
     """The engine's median over its repeats, or None when it did not run."""
     for entry in cell.get("engines", []):
@@ -153,10 +164,11 @@ def server_cpu_is_priced(cell, client=REFERENCE):
     return span is not None and span * 0.05 >= resolution
 
 
-def cells_by_scenario(cells_dir):
+def cells_by_scenario(cells_dir, override="any"):
     """(base scenario, server) -> cell document, plus the paths that failed to load."""
     grouped = {}
     errors = []
+    fallback = cpu_vendor(cells_dir, override)
     for path in sorted(Path(cells_dir).glob("*/cell.json")):
         cell = load(path)
         if cell is None:
@@ -166,6 +178,7 @@ def cells_by_scenario(cells_dir):
         base, sep, server = scenario.rpartition("--srv-")
         if not sep:
             continue
+        cell["_cpu_vendor"] = cell_vendor(path, override, fallback)
         grouped[(base, server)] = cell
     return grouped, errors
 
@@ -333,11 +346,15 @@ def check_grouped(grouped, threshold, cpu_threshold, threads_threshold):
             )
         server_ratio = ceiling_ratio if ceiling_ratio is not None else raw_ratio
         best_name, best_mib_s = best_client(reference)
+        reference_vendor = reference.get("_cpu_vendor")
+        server_vendor = (
+            server_cell.get("_cpu_vendor") if server_cell is not None else None
+        ) or reference_vendor
         checked += 1
         if client_leg is not None:
-            measured.add((base, "client"))
+            measured.add((base, "client", reference_vendor))
         if server_ratio is not None:
-            measured.add((base, "server"))
+            measured.add((base, "server", server_vendor))
         if client_leg is None and attempted(reference, FERRORX):
             holes.append({
                 "base": base,
@@ -372,7 +389,7 @@ def check_grouped(grouped, threshold, cpu_threshold, threads_threshold):
                 continue
             if best_mib_s is None:
                 continue
-            measured.add((base, leg))
+            measured.add((base, leg, reference_vendor))
             if variant_leg < best_mib_s * threshold:
                 holes.append({
                     "base": base,
@@ -412,12 +429,12 @@ def check_grouped(grouped, threshold, cpu_threshold, threads_threshold):
                 and server_cpu_is_priced(reference, reference_name)
                 and server_cpu_is_priced(server_cell, reference_name)
             ):
-                measured.add((base, "server-cpu"))
+                measured.add((base, "server-cpu", server_vendor))
             if (
                 median_server_metric(reference, reference_name, "threads_peak") is not None
                 and median_server_metric(server_cell, reference_name, "threads_peak") is not None
             ):
-                measured.add((base, "server-threads"))
+                measured.add((base, "server-threads", server_vendor))
             holes.extend(server_cost_holes(
                 base,
                 reference_name,
@@ -426,6 +443,15 @@ def check_grouped(grouped, threshold, cpu_threshold, threads_threshold):
                 cpu_threshold,
                 threads_threshold,
             ))
+    for hole in holes:
+        base = hole["base"]
+        server_cell = grouped.get((base, FERRORX))
+        _reference_name, reference = select_reference(grouped, base)
+        reference_vendor = reference.get("_cpu_vendor") if reference is not None else None
+        if hole["leg"].startswith("server") and server_cell is not None:
+            hole["vendor"] = server_cell.get("_cpu_vendor") or reference_vendor
+        else:
+            hole["vendor"] = reference_vendor
     return holes, checked, measured
 
 
@@ -749,6 +775,27 @@ def selftest():
         if proc.returncode != 0:
             return f"a reconnect cell failed throughput leg attribution: {proc.stderr}"
 
+        # Per-cell sidecars attribute each cell to the host that ran it, rather
+        # than to the first manifest copied into the bundle.
+        for path in cells.glob("*/cell.json"):
+            path.unlink()
+        for server, throughput, comparator in (
+            ("xray-core", 1000.0, 1200.0),
+            ("ferrox", 1000.0, 1200.0),
+        ):
+            write_fixture(cells, server, 100.0, 8.0, throughput, comparator=comparator)
+        for path in cells.glob("*/cell.json"):
+            (path.parent / "cpu-vendor").write_text("amd\n")
+        baseline.write_text("selftest-vless-raw-down-8|best|0.80|1|raw|amd\n")
+        proc = run_self(cells, baseline)
+        if proc.returncode != 0:
+            return f"a per-cell vendor sidecar did not govern its own class: {proc.stderr}"
+        for path in cells.glob("*/cell.json"):
+            (path.parent / "cpu-vendor").write_text("intel\n")
+        proc = run_self(cells, baseline)
+        if proc.returncode == 0:
+            return "an AMD baseline blessed an Intel cell with a sidecar"
+
     for leg, ratio, filed, want in (
         ("client", 0.50, 0.56, True),
         ("client", 0.40, 0.56, False),
@@ -895,7 +942,7 @@ def main():
         print(f"::error::{exc}", file=sys.stderr)
         return 1
 
-    grouped, errors = cells_by_scenario(args.cells)
+    grouped, errors = cells_by_scenario(args.cells, args.cpu_class)
     if errors:
         print(
             f"::error::{len(errors)} cell(s) could not be read; the leg attribution "
@@ -924,25 +971,35 @@ def main():
             f"{len(bases)} scenario base(s): {', '.join(bases)}"
         )
 
-    vendor = cpu_vendor(args.cells, args.cpu_class)
     new, known, fixed = [], [], []
     for hole in holes:
-        filed = filed_baseline(baseline, hole["base"], hole["leg"], vendor)
+        filed = filed_baseline(
+            baseline, hole["base"], hole["leg"], hole.get("vendor")
+        )
         if filed is None or hole.get("unmeasured"):
             new.append(hole)
         elif within_baseline(hole["leg"], filed_basis_ratio(hole, filed[2]), filed[0]):
             known.append((hole, filed[1]))
         else:
             new.append(hole)
-    seen = {(hole["base"], hole["leg"]) for hole in holes}
+    seen = {(hole["base"], hole["leg"], hole.get("vendor")) for hole in holes}
+    seen_any = {(hole["base"], hole["leg"]) for hole in holes}
+    measured_any = {(base, leg) for base, leg, _vendor in measured}
     for key, (ratio, issue, _basis) in sorted(
         baseline.items(), key=lambda item: (item[0][0], item[0][1], item[0][2] or "")
     ):
         base, leg, row_vendor = key
-        if row_vendor is not None and row_vendor != vendor:
-            continue
-        if (base, leg) in measured and (base, leg) not in seen:
-            fixed.append(((base, leg), ratio, issue))
+        if row_vendor is not None:
+            if (base, leg, row_vendor) not in measured:
+                continue
+            if (base, leg, row_vendor) in seen:
+                continue
+        else:
+            if (base, leg) not in measured_any:
+                continue
+            if (base, leg) in seen_any:
+                continue
+        fixed.append(((base, leg), ratio, issue))
 
     for hole in new:
         print(f"::error::leg gap: {hole['text']}", file=sys.stderr)
@@ -950,10 +1007,21 @@ def main():
         print(f"::warning::known leg gap ({issue}): {hole['text']}", file=sys.stderr)
     for (base, leg), ratio, issue in fixed:
         print(f"::warning::{base} {leg} leg no longer gaps (baseline {ratio:.2f}x, {issue}); remove its line from scripts/leg-gaps.txt", file=sys.stderr)
+    vendors = sorted(
+        {
+            value
+            for value in (
+                [hole.get("vendor") for hole in holes]
+                + [cell.get("_cpu_vendor") for cell in grouped.values()]
+            )
+            if value
+        }
+    )
+    vendor_label = ",".join(vendors) if vendors else "any"
     print(
         f"legs checked: {checked}, holes: {len(holes)} "
         f"(new {len(new)}, known {len(known)}, fixed {len(fixed)}; "
-        f"vendor {vendor or 'any'}, threshold {args.threshold:.2f}, server CPU "
+        f"vendor {vendor_label}, threshold {args.threshold:.2f}, server CPU "
         f"{args.server_cpu_threshold:.2f}, server threads "
         f"{args.server_threads_threshold:.2f})",
         file=sys.stderr,
