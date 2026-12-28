@@ -2649,13 +2649,17 @@ impl PullReader {
             if let Some(frame) = self.take_buffered() {
                 return OpenFrame::Frame(frame);
             }
-            self.writable();
-            if self.at > 0 {
-                let window = Arc::get_mut(&mut self.window).expect("the window is unique");
-                let rest = self.end - self.at;
-                window.data.copy_within(self.at..self.end, 0);
-                self.at = 0;
-                self.end = rest;
+            if self.end == self.window.data.len() {
+                self.writable();
+                if self.at > 0 {
+                    let window = Arc::get_mut(&mut self.window).expect("the window is unique");
+                    let rest = self.end - self.at;
+                    window.data.copy_within(self.at..self.end, 0);
+                    self.at = 0;
+                    self.end = rest;
+                }
+            } else if Arc::get_mut(&mut self.window).is_none() {
+                self.writable();
             }
             let end = self.end;
             let read = {
@@ -3467,6 +3471,73 @@ mod tests {
         assert_eq!(old_window.data.capacity(), old_capacity);
         assert_eq!(held.bytes(), b"first-window");
         assert_eq!(held.bytes().as_ptr() as usize - old_base, HEADER);
+    }
+
+    /// A refill with room left appends past the unread tail instead of moving it to the window front.
+    #[test]
+    fn a_partial_tail_refills_without_moving_while_the_window_has_room() {
+        let first = frame_bytes(PSH, 1, b"first");
+        let second = frame_bytes(PSH, 2, b"tail-stays-put");
+        let cut = first.len() + 5;
+        let mut bytes = first.clone();
+        bytes.extend_from_slice(&second);
+        let shared = Arc::new(Shared::with_pull_reader(
+            Box::new(Sink(Arc::new(Mutex::new(Vec::new())))),
+            Padding::new(b"stop=0\n").expect("parses"),
+            None,
+            Box::new(Chunks {
+                bytes,
+                at: 0,
+                step: cut,
+            }),
+        ));
+        let one = Arc::new(shared.stream_state());
+        let two = Arc::new(shared.stream_state());
+        shared.insert_stream(1, &one);
+        shared.insert_stream(2, &two);
+        let (base, capacity) = {
+            let pull = shared
+                .pull
+                .as_ref()
+                .expect("pull reader")
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            (
+                pull.window.data.as_ptr() as usize,
+                pull.window.data.capacity(),
+            )
+        };
+        let proxy::FrameWait::Frame(held) = one.wait_whole_pull(Duration::from_millis(50), &shared)
+        else {
+            panic!("the first frame is adopted");
+        };
+        assert_eq!(held.bytes(), b"first");
+        drop(held);
+        let proxy::FrameWait::Frame(second) =
+            two.wait_whole_pull(Duration::from_millis(50), &shared)
+        else {
+            panic!("the second frame completes in the same window");
+        };
+        assert_eq!(second.bytes(), b"tail-stays-put");
+        assert_eq!(
+            second.bytes().as_ptr() as usize - base,
+            first.len() + HEADER,
+            "the tail kept its offset instead of being moved"
+        );
+        let (now_base, now_capacity) = {
+            let pull = shared
+                .pull
+                .as_ref()
+                .expect("pull reader")
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            (
+                pull.window.data.as_ptr() as usize,
+                pull.window.data.capacity(),
+            )
+        };
+        assert_eq!(now_base, base, "the window did not move");
+        assert_eq!(now_capacity, capacity, "nor reallocate");
     }
 
     /// A pull stops dispatching past one stream queue, leaving the next frame in the plaintext window for the lane that drains it.
