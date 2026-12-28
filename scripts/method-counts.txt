@@ -1525,6 +1525,7 @@ shadowsocks-2022 entropy-fills-per-85-datagrams 1 ferrox-app-shadowsocks2022::te
 carrier-websocket entropy-fills-per-1000-dials 8 ferrox-app-ws::tests::a_thousand_dials_cost_eight_entropy_fills
 shadowsocks-2022 entropy-fills-per-85-client-datagrams 1 ferrox-app-shadowsocks2022::tests::eighty_five_client_chacha_datagrams_cost_one_entropy_fill
 shadowsocks-2022 mux-vectored-write-carrier-chunks 2 ferrox-app-shadowsocks2022::tests::a_mux_vectored_write_packs_segments_into_full_chunks
+shadowsocks-2022 mux-server-vectored-write-carrier-chunks 8 ferrox-app-shadowsocks2022::tests::a_mux_server_vectored_write_keeps_each_frame_near_8k
 naive basic-credential-compare-instructions 2457 ferrox-app-naive::math_order14_eq_cost::eq_fast
 tuic uuid-compare-instructions 2844 ferrox-app-tuic::math_order14_eq_cost::eq_fast
 ssh packet-mac-compare-instructions 3614 ferrox-app-ssh::math_order14_eq_cost::eq_fast

@@ -899,6 +899,9 @@ impl Write for MuxSink<'_> {
     }
 }
 
+/// Server chunks stop at one 8 KiB frame plus its header: xray-core's mux reader stalls on 64 KiB chunks.
+const SERVER_FILL: usize = ferrox_core::mux::CHUNK_MAX + 16;
+
 pub(crate) struct MuxWriter<W> {
     outbound: Outbound,
     writer: W,
@@ -944,9 +947,13 @@ impl<W: Write> Write for MuxWriter<W> {
         if let Some(error) = self.pending.take() {
             return Err(error);
         }
+        let fill = match self.outbound {
+            Outbound::Client(_) => MAX_CHUNK,
+            Outbound::Server(_) => SERVER_FILL,
+        };
         let mut offset = 0;
         while offset < buf.len() {
-            let take = (buf.len() - offset).min(MAX_CHUNK);
+            let take = (buf.len() - offset).min(fill);
             self.buf[SEAL_HEAD..SEAL_HEAD + take].copy_from_slice(&buf[offset..offset + take]);
             if let Err(error) = self.seal_chunk(take) {
                 if offset == 0 {
@@ -960,8 +967,9 @@ impl<W: Write> Write for MuxWriter<W> {
         Ok(buf.len())
     }
 
-    /// A vectored mux write packs its runs into full 2022 chunks before sealing, so a batch of
-    /// frame headers and payloads costs two carrier writes instead of one per segment.
+    /// A vectored mux write packs its runs to the outbound's fill before sealing, so a client batch of
+    /// frame headers and payloads costs two carrier writes instead of one per segment and a server
+    /// batch keeps each carrier chunk near one 8 KiB frame.
     fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
         if let Some(error) = self.pending.take() {
             return Err(error);
@@ -970,18 +978,22 @@ impl<W: Write> Write for MuxWriter<W> {
         if total == 0 {
             return Ok(0);
         }
+        let fill = match self.outbound {
+            Outbound::Client(_) => MAX_CHUNK,
+            Outbound::Server(_) => SERVER_FILL,
+        };
         let mut accepted = 0usize;
         let mut filled = 0usize;
         let mut failed = None;
         'bufs: for buf in bufs {
             let mut rest: &[u8] = buf;
             while !rest.is_empty() {
-                let take = rest.len().min(MAX_CHUNK - filled);
+                let take = rest.len().min(fill - filled);
                 self.buf[SEAL_HEAD + filled..SEAL_HEAD + filled + take]
                     .copy_from_slice(&rest[..take]);
                 filled += take;
                 rest = &rest[take..];
-                if filled == MAX_CHUNK {
+                if filled == fill {
                     if let Err(error) = self.seal_chunk(filled) {
                         failed = Some(error);
                         break 'bufs;
@@ -5340,6 +5352,77 @@ mod tests {
         assert_eq!(writer.write_vectored(&slices).expect("writes"), total);
         let Recording { chunks, wire } = writer.writer;
         assert_eq!(chunks, 2, "eight frame parts pack into two sealed chunks");
+        let expected: Vec<u8> = heads
+            .iter()
+            .zip(&payloads)
+            .flat_map(|(head, payload)| head.iter().chain(payload.iter()))
+            .copied()
+            .collect();
+        let recv = Cipher::from_psk(method, &psk, &salt).expect("derives");
+        let mut reader = MuxReader::new(std::io::Cursor::new(wire), Recv::Ready(recv));
+        let mut got = vec![0u8; expected.len() + 64];
+        let mut at = 0usize;
+        loop {
+            match reader.read(&mut got[at..]) {
+                Ok(0) => break,
+                Ok(n) => at += n,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("read failed: {error}"),
+            }
+        }
+        assert_eq!(&got[..at], &expected[..]);
+    }
+
+    #[test]
+    fn a_mux_server_vectored_write_keeps_each_frame_near_8k() {
+        struct Recording {
+            chunks: Vec<usize>,
+            wire: Vec<u8>,
+        }
+        impl Write for Recording {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.chunks.push(buf.len());
+                self.wire.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let method = Method::Aes256Gcm;
+        let psk = vec![7u8; 32];
+        let salt = vec![9u8; 32];
+        let send = Cipher::from_psk(method, &psk, &salt).expect("derives");
+        let mut response = Response::new(send, salt.clone(), salt.clone());
+        response.first_owed = false;
+        let mut writer = MuxWriter::server(
+            Recording {
+                chunks: Vec::new(),
+                wire: Vec::new(),
+            },
+            response,
+        );
+        let heads: Vec<Vec<u8>> = (0..8).map(|i| vec![0x40 + i as u8; 8]).collect();
+        let payloads: Vec<Vec<u8>> = (0..8).map(|i| vec![i as u8; 8192]).collect();
+        let mut slices: Vec<std::io::IoSlice<'_>> = Vec::new();
+        for (head, payload) in heads.iter().zip(&payloads) {
+            slices.push(std::io::IoSlice::new(head));
+            slices.push(std::io::IoSlice::new(payload));
+        }
+        let total: usize = slices.iter().map(|slice| slice.len()).sum();
+        assert_eq!(writer.write_vectored(&slices).expect("writes"), total);
+        let Recording { chunks, wire } = writer.writer;
+        assert_eq!(
+            chunks.len(),
+            8,
+            "eight mux frames stay eight carrier chunks"
+        );
+        assert!(
+            chunks
+                .iter()
+                .all(|&len| len <= SEAL_HEAD + SERVER_FILL + TAG_LEN)
+        );
         let expected: Vec<u8> = heads
             .iter()
             .zip(&payloads)
