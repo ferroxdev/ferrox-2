@@ -913,9 +913,9 @@ pub(crate) fn serve_server_lanes<S>(
         let Some(socket) = sockets.into_iter().flatten().next() else {
             return proxy::lane_pool::Next::Done;
         };
-        // An unconnected flow may receive on either family; its descriptor wakes one, the short clock checks the other.
+        // An unconnected flow may receive on either family; its descriptor wakes one, the poll grain checks the other.
         let idle = if families > 1 {
-            crate::budgets::RELAY_POLL.saturating_mul(16)
+            crate::budgets::RELAY_POLL
         } else {
             crate::budgets::RELAY_IDLE
         };
