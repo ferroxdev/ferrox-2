@@ -1716,6 +1716,7 @@ pub(crate) struct ClientWindows {
     pub(crate) send: usize,
     pub(crate) shared_send: usize,
     pub(crate) recv: usize,
+    pub(crate) congestion: bool,
 }
 
 /// Run the client stack until the outbound is dropped.
@@ -2439,11 +2440,13 @@ impl ClientStack {
             );
             socket.set_nagle_enabled(false);
             socket.set_ack_delay(None);
-            socket.set_congestion_control(if self.windows.is_some() {
-                CongestionControl::None
-            } else {
-                CongestionControl::Cubic
-            });
+            socket.set_congestion_control(
+                if self.windows.is_some_and(|windows| !windows.congestion) {
+                    CongestionControl::None
+                } else {
+                    CongestionControl::Cubic
+                },
+            );
             if probe {
                 socket.set_timeout(Some(crate::budgets::dial().into()));
             }
@@ -5677,6 +5680,17 @@ mod tests {
         Connection,
         Vec<u8>,
     ) {
+        established_client_with_windows(None)
+    }
+
+    fn established_client_with_windows(
+        windows: Option<ClientWindows>,
+    ) -> (
+        ClientStack,
+        std::sync::mpsc::Receiver<Vec<u8>>,
+        Connection,
+        Vec<u8>,
+    ) {
         let (app, proxy) = loopback().expect("pair");
         let config = DeviceConfig {
             secret: [0u8; 32],
@@ -5691,6 +5705,7 @@ mod tests {
         };
         let (to_tunnel, packets) = std::sync::mpsc::channel();
         let mut stack = ClientStack::new(&config, to_tunnel, 0, TUNNEL_FRAGMENT);
+        stack.windows = windows;
         let (ready, _wait) = std::sync::mpsc::sync_channel(1);
         stack
             .connect(ClientFlow {
@@ -5965,6 +5980,71 @@ mod tests {
     }
 
     #[test]
+    fn a_windowed_client_does_not_blast_its_send_window_before_an_ack() {
+        let window = 512 * 1024;
+        let (mut stack, packets, mut app, syn) =
+            established_client_with_windows(Some(ClientWindows {
+                send: window,
+                shared_send: window,
+                recv: 512 * 1024,
+                congestion: true,
+            }));
+        let client_port = u16::from_be_bytes([syn[20], syn[21]]);
+        let client_sequence =
+            u32::from_be_bytes(syn[24..28].try_into().expect("the client's sequence"));
+        app.set_nonblocking(true).expect("a nonblocking local peer");
+        let chunk = vec![b'w'; 64 * 1024];
+        let mut written = 0usize;
+        let mut turns = 0;
+        while written < window && turns < 1024 {
+            match app.write(&chunk) {
+                Ok(0) => break,
+                Ok(n) => written += n,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => panic!("the local peer writes: {error}"),
+            }
+            stack.poll();
+            turns += 1;
+        }
+        let mut sent = 0usize;
+        while let Ok(packet) = packets.try_recv() {
+            sent += tcp_payload(&packet).len();
+        }
+        assert_eq!(
+            stack
+                .sockets
+                .get::<TcpSocket>(stack.flows[0].handle)
+                .send_queue(),
+            window,
+            "the local peer fills the configured send window"
+        );
+        assert!(sent > 0, "the client sends its first segment");
+        assert!(
+            sent < 8 * 1024,
+            "the client must not put its whole window in flight before an ack: sent {sent}"
+        );
+        let ack = tcp_segment(
+            [192, 0, 2, 1],
+            80,
+            [10, 0, 0, 2],
+            client_port,
+            0x1235,
+            client_sequence + 1 + u32::try_from(sent).expect("sent fits u32"),
+            0x10,
+        );
+        stack.device.push(Buf::from(ack), 0);
+        stack.poll();
+        let mut after_ack = 0usize;
+        while let Ok(packet) = packets.try_recv() {
+            after_ack += tcp_payload(&packet).len();
+        }
+        assert!(
+            after_ack > 0,
+            "an acknowledgement lets the client send more data"
+        );
+    }
+
+    #[test]
     fn the_configured_send_window_is_usable_before_any_acknowledgement() {
         let (mut stack, _packets, mut app) = established_client();
         let window = 512 * 1024;
@@ -5972,6 +6052,7 @@ mod tests {
             send: window,
             shared_send: window,
             recv: 512 * 1024,
+            congestion: true,
         });
         app.set_nonblocking(true).expect("a nonblocking local peer");
         let chunk = vec![b'w'; 64 * 1024];
