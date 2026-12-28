@@ -1563,6 +1563,9 @@ shadowsocks-2022 reply-inplace-seal-instructions 115118 ferrox_app::shadowsocks2
 shadowsocks-2022 mux-vectored-write-carrier-chunks 2 ferrox-app-shadowsocks2022::tests::a_mux_vectored_write_packs_segments_into_full_chunks
 >>>>>>> 94aaf7369 (fix(bench): unblock matrix tiers, platforms and gates)
 naive basic-credential-compare-instructions 3227 ferrox-app-naive::math_order14_eq_cost::eq_fast
+shadowsocks-2022 mux-server-vectored-write-carrier-chunks 8 ferrox-app-shadowsocks2022::tests::a_mux_server_vectored_write_keeps_each_frame_near_8k
+naive basic-credential-compare-instructions 2457 ferrox-app-naive::math_order14_eq_cost::eq_fast
+>>>>>>> 0fb7582e0 (fix(shadowsocks2022): keep server mux chunks near one 8 KiB frame)
 tuic uuid-compare-instructions 2844 ferrox-app-tuic::math_order14_eq_cost::eq_fast
 ssh packet-mac-compare-instructions 3614 ferrox-app-ssh::math_order14_eq_cost::eq_fast
 ssh remote-path-expand-instructions 9301 ferrox_app::ssh::wire::expand_env_cost::expand_fast
