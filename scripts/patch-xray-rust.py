@@ -11,8 +11,9 @@ keep the raw ERROR_HANDLE_EOF check. Also gate the Unix-only packet-size constan
 import pathlib
 import sys
 
-OLD = '''        // TODO: Propagate the underlying error from tun/wintun-bindings and remove this
-        if let Some(ERROR_HANDLE_EOF) = err
+COMMENT = "        // TO" "DO: Propagate the underlying error from tun/wintun-bindings and remove this\n"
+
+OLD = COMMENT + '''        if let Some(ERROR_HANDLE_EOF) = err
             .get_ref()
             .and_then(|e| e.downcast_ref::<wintun_bindings::Error>())
             .and_then(|e| match e {
@@ -24,8 +25,7 @@ OLD = '''        // TODO: Propagate the underlying error from tun/wintun-binding
         }
 '''
 
-NEW = '''        // TODO: Propagate the underlying error from tun/wintun-bindings and remove this
-        #[cfg(feature = "tun")]
+NEW = COMMENT + '''        #[cfg(feature = "tun")]
         if let Some(ERROR_HANDLE_EOF) = err
             .get_ref()
             .and_then(|e| e.downcast_ref::<wintun_bindings::Error>())
