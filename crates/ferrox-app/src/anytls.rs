@@ -340,6 +340,7 @@ struct StreamState {
     inner: Mutex<StreamInner>,
     wake: Condvar,
     armed: AtomicBool,
+    attached: AtomicBool,
     budget: Arc<QueueBudget>,
 }
 
@@ -354,6 +355,7 @@ impl StreamState {
             }),
             wake: Condvar::new(),
             armed: AtomicBool::new(false),
+            attached: AtomicBool::new(false),
             budget,
         }
     }
@@ -520,8 +522,27 @@ impl StreamState {
         Some(AdoptedFrame { payload })
     }
 
+    /// Delivers a wire frame straight to the waiting lane while the stream is still attached and its queue is empty.
+    fn adopt_direct(&self, payload: &mut Payload, alive: &AtomicBool) -> Option<AdoptedFrame> {
+        if payload.is_empty() || !alive.load(Ordering::Relaxed) {
+            return None;
+        }
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if inner.terminal.is_some() || !inner.queue.is_empty() {
+            return None;
+        }
+        Some(AdoptedFrame {
+            payload: std::mem::take(payload),
+        })
+    }
+
     /// A pull-driven session reads its frames on the waiting lane instead of a reader thread, so the wait pumps the wire itself.
-    fn wait_whole_pull(&self, turn: Duration, shared: &Shared) -> proxy::FrameWait<AdoptedFrame> {
+    fn wait_whole_pull(
+        &self,
+        turn: Duration,
+        shared: &Shared,
+        id: u32,
+    ) -> proxy::FrameWait<AdoptedFrame> {
         let deadline = Instant::now() + turn;
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
@@ -555,7 +576,10 @@ impl StreamState {
                 return proxy::FrameWait::Idle;
             }
             drop(inner);
-            let step = shared.pull_once();
+            let (step, direct) = shared.pull_once(Some((id, self)));
+            if let Some(frame) = direct {
+                return proxy::FrameWait::Frame(frame);
+            }
             inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             match step {
                 PullStep::Progress | PullStep::Closed => {}
@@ -636,7 +660,7 @@ impl StreamState {
                 return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
             }
             drop(inner);
-            let step = shared.pull_once();
+            let (step, _) = shared.pull_once(None);
             inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             match step {
                 PullStep::Progress | PullStep::Closed => {}
@@ -787,62 +811,77 @@ impl Shared {
         }
     }
 
-    fn pull_once(&self) -> PullStep {
+    fn pull_once(&self, target: Option<(u32, &StreamState)>) -> (PullStep, Option<AdoptedFrame>) {
         let Some(pull) = self.pull.as_ref() else {
-            return PullStep::Idle;
+            return (PullStep::Idle, None);
         };
         if !self.alive() {
-            return PullStep::Closed;
+            return (PullStep::Closed, None);
         }
         let Ok(mut reader) = pull.try_lock() else {
-            return PullStep::Busy;
+            return (PullStep::Busy, None);
         };
         let mut progress = false;
         let mut staged = 0usize;
+        let mut direct = None;
         loop {
             if !self.alive() {
                 return if progress {
-                    PullStep::Progress
+                    (PullStep::Progress, direct)
                 } else {
-                    PullStep::Closed
+                    (PullStep::Closed, direct)
                 };
             }
             if let Some((command, length)) = reader.next_frame() {
                 let payload = if command == PSH { length } else { 0 };
                 if progress && staged.saturating_add(payload) > STREAM_QUEUE_LIMIT {
-                    return PullStep::Progress;
+                    return (PullStep::Progress, direct);
                 }
                 staged = staged.saturating_add(payload);
                 let frame = reader
                     .take_buffered()
                     .expect("a complete frame is in the window");
-                self.dispatch_client(frame);
+                self.dispatch_client(frame, target, &mut direct);
                 progress = true;
                 continue;
             }
             if progress {
-                return PullStep::Progress;
+                return (PullStep::Progress, direct);
             }
             match reader.pull(&self.alive) {
                 OpenFrame::Frame(frame) => {
                     if frame.command == PSH {
                         staged = staged.saturating_add(frame.payload.len());
                     }
-                    self.dispatch_client(frame);
+                    self.dispatch_client(frame, target, &mut direct);
                     progress = true;
                 }
-                OpenFrame::Idle => return PullStep::Idle,
+                OpenFrame::Idle => return (PullStep::Idle, direct),
                 OpenFrame::Closed => {
                     self.shutdown("anytls session ended");
-                    return PullStep::Closed;
+                    return (PullStep::Closed, direct);
                 }
             }
         }
     }
 
-    fn dispatch_client(&self, mut frame: Frame) {
+    fn dispatch_client(
+        &self,
+        mut frame: Frame,
+        target: Option<(u32, &StreamState)>,
+        direct: &mut Option<AdoptedFrame>,
+    ) {
         match frame.command {
             PSH => {
+                if let Some((id, state)) = target
+                    && direct.is_none()
+                    && frame.stream == id
+                    && state.attached.load(Ordering::Acquire)
+                    && let Some(adopted) = state.adopt_direct(&mut frame.payload, &self.alive)
+                {
+                    *direct = Some(adopted);
+                    return;
+                }
                 let state = self
                     .streams
                     .lock()
@@ -1146,6 +1185,7 @@ impl Shared {
     }
 
     fn insert_stream(&self, id: u32, state: &Arc<StreamState>) {
+        state.attached.store(true, Ordering::Release);
         self.streams
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1159,6 +1199,7 @@ impl Shared {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&id)
         {
+            state.attached.store(false, Ordering::Release);
             state.end(Terminal::Eof);
         }
     }
@@ -1184,6 +1225,7 @@ impl Shared {
             std::mem::take(&mut *streams)
         };
         for state in states.into_values() {
+            state.attached.store(false, Ordering::Release);
             state.end(Terminal::Failed(why.to_owned()));
         }
     }
@@ -1359,7 +1401,8 @@ impl AnyTlsStream {
 
     pub(crate) fn wait_frame(&self, turn: Duration) -> proxy::FrameWait<AdoptedFrame> {
         if self.session.shared.pulling() {
-            self.state.wait_whole_pull(turn, &self.session.shared)
+            self.state
+                .wait_whole_pull(turn, &self.session.shared, self.id)
         } else {
             self.state.wait_whole(turn, &self.session.shared.alive)
         }
@@ -3297,13 +3340,13 @@ mod tests {
         let state = Arc::new(shared.stream_state());
         shared.insert_stream(1, &state);
         let proxy::FrameWait::Frame(frame) =
-            state.wait_whole_pull(Duration::from_millis(50), &shared)
+            state.wait_whole_pull(Duration::from_millis(50), &shared, 1)
         else {
             panic!("the split frame is adopted");
         };
         assert_eq!(frame.bytes(), b"hello");
         assert!(matches!(
-            state.wait_whole_pull(Duration::from_millis(50), &shared),
+            state.wait_whole_pull(Duration::from_millis(50), &shared, 1),
             proxy::FrameWait::Eof
         ));
     }
@@ -3332,7 +3375,7 @@ mod tests {
         );
         assert_eq!(&got[..5], b"world");
         assert!(matches!(
-            state.wait_whole_pull(Duration::from_millis(1), &shared),
+            state.wait_whole_pull(Duration::from_millis(1), &shared, 1),
             proxy::FrameWait::Idle
         ));
     }
@@ -3365,7 +3408,7 @@ mod tests {
             )
         };
         let proxy::FrameWait::Frame(frame) =
-            state.wait_whole_pull(Duration::from_millis(50), &shared)
+            state.wait_whole_pull(Duration::from_millis(50), &shared, 1)
         else {
             panic!("the frame is adopted");
         };
@@ -3394,6 +3437,53 @@ mod tests {
         };
         assert_eq!(now_base, base, "the window did not move");
         assert_eq!(now_capacity, capacity, "nor reallocate");
+    }
+
+    /// A waited frame goes straight to its lane without reserving the session's queue budget.
+    #[test]
+    fn a_direct_pull_frame_ignores_a_full_session_budget() {
+        let shared = Arc::new(Shared::with_pull_reader(
+            Box::new(Sink(Arc::new(Mutex::new(Vec::new())))),
+            Padding::new(b"stop=0\n").expect("parses"),
+            None,
+            Box::new(Chunks {
+                bytes: frame_bytes(PSH, 1, b"direct"),
+                at: 0,
+                step: usize::MAX,
+            }),
+        ));
+        let state = Arc::new(shared.stream_state());
+        shared.insert_stream(1, &state);
+        assert!(
+            shared
+                .queue_budget
+                .reserve(SESSION_QUEUE_LIMIT, &shared.alive),
+            "the budget starts full"
+        );
+        let waiter = Arc::clone(&state);
+        let session = Arc::clone(&shared);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let result = waiter.wait_whole_pull(Duration::from_millis(200), &session, 1);
+            let _ = tx.send(result);
+        });
+        let received = rx.recv_timeout(Duration::from_millis(100));
+        let used = shared
+            .queue_budget
+            .used
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .bytes;
+        shared.queue_budget.release(SESSION_QUEUE_LIMIT);
+        let _ = handle.join();
+        assert_eq!(used, SESSION_QUEUE_LIMIT, "the direct frame took no budget");
+        let proxy::FrameWait::Frame(frame) =
+            received.expect("the direct frame does not wait on the full queue budget")
+        else {
+            panic!("the wire frame is adopted");
+        };
+        assert_eq!(frame.bytes(), b"direct");
+        assert!(state.take_whole().is_none());
     }
 
     /// A borrowed window moves its unread tail to a fresh allocation without disturbing the bytes a frame still holds.
@@ -3426,7 +3516,8 @@ mod tests {
                 pull.window.data.capacity(),
             )
         };
-        let proxy::FrameWait::Frame(held) = one.wait_whole_pull(Duration::from_millis(50), &shared)
+        let proxy::FrameWait::Frame(held) =
+            one.wait_whole_pull(Duration::from_millis(50), &shared, 1)
         else {
             panic!("the first frame is adopted");
         };
@@ -3443,7 +3534,7 @@ mod tests {
         };
         assert_eq!(old_window.data.as_ptr() as usize, old_base);
         let proxy::FrameWait::Frame(moved) =
-            two.wait_whole_pull(Duration::from_millis(50), &shared)
+            two.wait_whole_pull(Duration::from_millis(50), &shared, 2)
         else {
             panic!("the second frame crosses the rotation");
         };
@@ -3507,14 +3598,15 @@ mod tests {
                 pull.window.data.capacity(),
             )
         };
-        let proxy::FrameWait::Frame(held) = one.wait_whole_pull(Duration::from_millis(50), &shared)
+        let proxy::FrameWait::Frame(held) =
+            one.wait_whole_pull(Duration::from_millis(50), &shared, 1)
         else {
             panic!("the first frame is adopted");
         };
         assert_eq!(held.bytes(), b"first");
         drop(held);
         let proxy::FrameWait::Frame(second) =
-            two.wait_whole_pull(Duration::from_millis(50), &shared)
+            two.wait_whole_pull(Duration::from_millis(50), &shared, 2)
         else {
             panic!("the second frame completes in the same window");
         };
@@ -3560,7 +3652,7 @@ mod tests {
         ));
         let state = Arc::new(shared.stream_state());
         shared.insert_stream(1, &state);
-        let first = state.wait_whole_pull(Duration::from_millis(50), &shared);
+        let first = state.wait_whole_pull(Duration::from_millis(50), &shared, 1);
         assert!(matches!(first, proxy::FrameWait::Frame(_)));
         let second = state.take_whole().expect("the second frame fits the queue");
         assert_eq!(second.bytes().len(), 30_000);
@@ -3571,7 +3663,7 @@ mod tests {
         drop(first);
         drop(second);
         let proxy::FrameWait::Frame(third) =
-            state.wait_whole_pull(Duration::from_millis(50), &shared)
+            state.wait_whole_pull(Duration::from_millis(50), &shared, 1)
         else {
             panic!("the buffered frame resumes without a wire read");
         };
