@@ -3123,6 +3123,10 @@ pub(crate) struct Account {
     pub(crate) pass: std::sync::Arc<std::sync::Mutex<Pass>>,
     /// Where the grant is kept between launches; none is a lane that signs in every time.
     pub(crate) tokens: Option<TokenFile>,
+    /// The last allowance line announced, so renewals repeat only when the pass's allowance changes.
+    pub(crate) announced_allowance: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// One renewal clock per account, however many callers arm it.
+    pub(crate) renewal_started: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub(crate) fn epoch() -> u64 {
@@ -3481,6 +3485,31 @@ impl Account {
             |pass| pass.clone(),
         )
     }
+
+    /// Announces the pass's allowance once and on a later renewal only when the line changes; the lock keeps one line whole.
+    pub(crate) fn announce_allowance(&self, pass: &Pass) -> bool {
+        let Some(line) = pass.allowance_line() else {
+            return false;
+        };
+        let mut announced = match self.announced_allowance.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if announced.as_deref() == Some(line.as_str()) {
+            return false;
+        }
+        let mut stderr = std::io::stderr().lock();
+        let _ = std::io::Write::write_fmt(&mut stderr, format_args!("foxy: allowance {line}\n"));
+        *announced = Some(line);
+        true
+    }
+
+    /// Claims the one renewal clock for this account.
+    pub(crate) fn claim_renewal(&self) -> bool {
+        !self
+            .renewal_started
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
 }
 
 /// A pass refused after `FxA` accepted the grant is an entitlement refusal, not a dead session: keeping the grant avoids a password and its mail.
@@ -3528,6 +3557,8 @@ mod renewal {
             })),
             pass: std::sync::Arc::new(std::sync::Mutex::new(pass)),
             tokens: None,
+            announced_allowance: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            renewal_started: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -3577,6 +3608,69 @@ mod renewal {
         });
         assert_eq!(account.renews_in(), std::time::Duration::from_secs(240));
         assert_eq!(account.current().token.as_ref(), "t");
+    }
+
+    fn pass_with_allowance(left: u64) -> Pass {
+        Pass {
+            token: std::sync::Arc::from("t"),
+            expires_at: Some(epoch() + 600),
+            quota_remaining: Some(left),
+            quota_reset: None,
+            quota_limit: Some(50 * (1 << 30)),
+        }
+    }
+
+    #[test]
+    fn the_allowance_is_announced_once_per_distinct_line() {
+        let account = account_with(pass_with_allowance(50 * (1 << 30)));
+        assert!(
+            account.announce_allowance(&account.current()),
+            "the first pass announces its allowance"
+        );
+        assert!(
+            !account.announce_allowance(&account.current()),
+            "an unchanged renewal must not repeat the line"
+        );
+        *account.pass.lock().expect("locks") = pass_with_allowance(49 * (1 << 30));
+        assert!(
+            account.announce_allowance(&account.current()),
+            "a changed allowance is announced again"
+        );
+        assert!(!account.announce_allowance(&account.current()));
+    }
+
+    #[test]
+    fn concurrent_renewal_callers_arm_only_one_clock() {
+        let account = account_with(pass_with_allowance(50 * (1 << 30)));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let clone = account.clone();
+            handles.push(std::thread::spawn(move || clone.claim_renewal()));
+        }
+        let claimed = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap_or(false))
+            .filter(|claimed| *claimed)
+            .count();
+        assert_eq!(claimed, 1, "one account starts at most one renewal thread");
+    }
+
+    #[test]
+    fn concurrent_announcements_print_once() {
+        let account = account_with(pass_with_allowance(50 * (1 << 30)));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let clone = account.clone();
+            handles.push(std::thread::spawn(move || {
+                clone.announce_allowance(&clone.current())
+            }));
+        }
+        let printed = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap_or(false))
+            .filter(|printed| *printed)
+            .count();
+        assert_eq!(printed, 1, "one unchanged allowance is printed once");
     }
 }
 
@@ -4044,6 +4138,8 @@ pub(crate) mod loopback {
                 quota_limit: None,
             })),
             tokens: None,
+            announced_allowance: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            renewal_started: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 

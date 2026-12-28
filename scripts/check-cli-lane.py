@@ -664,6 +664,15 @@ def check_status(state: pathlib.Path) -> int:
             (),
         ),
         (
+            "a torn or shared log still shows only the bounded allowance",
+            foxy,
+            "foxy: allowance 50.0 GiB"
+            + "foxy: allowanfoxy: allowance 50.0 GiB" * 20
+            + "\n",
+            ("quota left: 50.0 GiB",),
+            ("allowan",),
+        ),
+        (
             "a plane that named no allowance is reported as silence",
             foxy,
             "foxy: carrier h2\n",
@@ -3847,6 +3856,154 @@ def check_stale_warp_pid(state: pathlib.Path) -> int:
     return 0
 
 
+def lane_script(path: pathlib.Path) -> pathlib.Path:
+    path.write_text(
+        "#!/bin/sh\nsleep 60 &\nchild=$!\ntrap 'kill \"$child\" 2>/dev/null; exit 0' TERM INT\nwait \"$child\"\n",
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+    return path
+
+
+def check_session_lanes(state: pathlib.Path) -> int:
+    state_dir = state / "state"
+    state_dir.mkdir()
+    lanes = state / "lanes"
+    lanes.mkdir()
+
+    # A CLI lane whose meta predates bin= and a session lane whose bin is only
+    # recorded in its meta: both must stop with FERROX_BIN unset.
+    cli_bin = lane_script(state / "ferrox-app")
+    session_bin = lane_script(state / "fake-session-lane")
+    cli = live = stale = None
+    cli_cfg = state / "lane.json"
+    cli_cfg.write_text('{"inbounds": [], "outbounds": []}\n', encoding="utf-8")
+    live_cfg = lanes / "live.json"
+    live_cfg.write_text('{"inbounds": [], "outbounds": []}\n', encoding="utf-8")
+    live_log = lanes / "live.log"
+    live_log.write_text("foxy: allowance 50.0 GiB\n", encoding="utf-8")
+    live_token = lanes / "live-token.json"
+    live_token.write_text("{}\n", encoding="utf-8")
+    stale_cfg = lanes / "stale.json"
+    stale_cfg.write_text('{"inbounds": [], "outbounds": []}\n', encoding="utf-8")
+    env = env_for(state)
+    env.pop("FERROX_BIN", None)
+    env["FERROX_STATE_DIR"] = str(state_dir)
+    try:
+        cli = subprocess.Popen([str(cli_bin), "run", "-c", str(cli_cfg)])
+        (state / "lane.pid").write_text(f"{cli.pid}\n", encoding="utf-8")
+        (state / "lane.meta").write_text(
+            f"config={cli_cfg}\nfronts=socks\ngenerated=1\n", encoding="utf-8"
+        )
+        live = subprocess.Popen([str(session_bin), "run", "-c", str(live_cfg)])
+        (lanes / "live.pid").write_text(f"{live.pid}\n", encoding="utf-8")
+        (lanes / "live.meta").write_text(
+            f"name=live\nhttp_port=18080\nsocks_port=19080\ncountry=US\ncarrier=auto\nbin={session_bin}\n",
+            encoding="utf-8",
+        )
+        stale = subprocess.Popen(["sleep", "60"])
+        (lanes / "stale.pid").write_text(f"{stale.pid}\n", encoding="utf-8")
+        (lanes / "stale.meta").write_text("name=stale\n", encoding="utf-8")
+
+        down = subprocess.run(
+            [str(CLI), "down"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=WATCH,
+            env=env,
+        )
+        output = down.stdout + down.stderr
+        cli.wait(timeout=WATCH)
+        if down.returncode != 0 or (state / "lane.pid").exists():
+            print(
+                f"check-cli-lane: down without FERROX_BIN did not stop the lane:\n{output}",
+                file=sys.stderr,
+            )
+            return 1
+        if live.poll() is not None:
+            print(
+                "check-cli-lane: down without --all stopped a session lane it does not own",
+                file=sys.stderr,
+            )
+            return 1
+
+        status = subprocess.run(
+            [str(CLI), "status"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=WATCH,
+            env=env,
+        )
+        output = status.stdout + status.stderr
+        if f"lanes/live (pid {live.pid})" not in output or "lanes/stale" in output:
+            print(
+                "check-cli-lane: status did not list the live session lane or listed a reused pid:\n"
+                + output,
+                file=sys.stderr,
+            )
+            return 1
+
+        down_all = subprocess.run(
+            [str(CLI), "down", "--all"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=WATCH,
+            env=env,
+        )
+        output = down_all.stdout + down_all.stderr
+        live.wait(timeout=WATCH)
+        if down_all.returncode != 0:
+            print(
+                f"check-cli-lane: down --all exited {down_all.returncode}:\n{output}",
+                file=sys.stderr,
+            )
+            return 1
+        kept = [p for p in (live_log, live_token) if not p.exists()]
+        gone = [
+            p
+            for p in (
+                lanes / "live.pid",
+                lanes / "live.meta",
+                lanes / "live.json",
+                lanes / "stale.pid",
+                lanes / "stale.meta",
+                lanes / "stale.json",
+            )
+            if p.exists()
+        ]
+        if kept or gone:
+            print(
+                "check-cli-lane: down --all left the wrong session lane files behind:"
+                f" kept={kept} gone={gone}\n{output}",
+                file=sys.stderr,
+            )
+            return 1
+        if stale.poll() is not None:
+            print(
+                "check-cli-lane: down --all killed a process a stale session pid only named:"
+                f" stale={stale.pid}/{stale.returncode} live={live.pid}/{live.returncode}",
+                file=sys.stderr,
+            )
+            return 1
+    finally:
+        for proc in (cli, live, stale):
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+            if proc is not None:
+                try:
+                    proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    pass
+    print(
+        "check-cli-lane: down stops a lane without a resolver or sudo, and down --all"
+        " stops session lanes while leaving their logs and tokens"
+    )
+    return 0
+
+
 # The gates job allows ten minutes and check-cli-args runs first: stop a wedged
 # suite early enough that CI kills the job after the failure is already named.
 SUITE = 240
@@ -3875,6 +4032,7 @@ CHECKS = (
     ("hangup", check_vpn_hangup_clears_proxy),
     ("stale proxy", check_stale_proxy_reconciled),
     ("instance lifecycle", check_instance_lifecycle),
+    ("session lanes", check_session_lanes),
 )
 
 

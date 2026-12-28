@@ -1179,6 +1179,10 @@ fn stop_all_lanes(paths: &Paths) -> i32 {
                 rc = 1;
             }
         }
+        if let Err(error) = lane::stop_session_lanes(&dir) {
+            eprintln!("ferrox-cli: {error}");
+            rc = 1;
+        }
     }
     if rc == 0 {
         prune_lanes_locked(paths, &processed);
@@ -1216,6 +1220,116 @@ fn exit_command(options: &mut Options, paths: &mut Paths) -> i32 {
     }
 }
 
+/// The last bounded allowance line in a log, ignoring text torn onto it when two writers shared the file.
+fn allowance_from_log(log: &str) -> Option<&str> {
+    const MARKER: &str = "foxy: allowance ";
+    let mut found = None;
+    let mut rest = log;
+    while let Some(at) = rest.find(MARKER) {
+        let after = &rest[at + MARKER.len()..];
+        if let Some(length) = allowance_len(after) {
+            found = Some(&after[..length]);
+        }
+        rest = after;
+    }
+    found
+}
+
+fn allowance_len(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    if !take_allowance_bytes(bytes, &mut at) {
+        return None;
+    }
+    let mut end = at;
+    if bytes[at..].starts_with(b" of ") {
+        let mut after = at + 4;
+        if take_allowance_bytes(bytes, &mut after) {
+            at = after;
+            end = after;
+        } else {
+            return Some(end);
+        }
+    }
+    if bytes[at..].starts_with(b", resets in ") {
+        let mut after = at + ", resets in ".len();
+        if take_allowance_clock(bytes, &mut after) {
+            end = after;
+        }
+    }
+    Some(end)
+}
+
+fn take_digits(bytes: &[u8], at: &mut usize) -> bool {
+    let start = *at;
+    while *at < bytes.len() && bytes[*at].is_ascii_digit() {
+        *at += 1;
+    }
+    *at > start
+}
+
+fn take_allowance_bytes(bytes: &[u8], at: &mut usize) -> bool {
+    let mut p = *at;
+    if !take_digits(bytes, &mut p) {
+        return false;
+    }
+    if p < bytes.len() && bytes[p] == b'.' {
+        p += 1;
+        if p >= bytes.len() || !bytes[p].is_ascii_digit() {
+            return false;
+        }
+        p += 1;
+        if p < bytes.len() && bytes[p].is_ascii_digit() {
+            return false;
+        }
+        if !bytes[p..].starts_with(b" GiB") {
+            return false;
+        }
+        *at = p + 4;
+        return true;
+    }
+    if !bytes[p..].starts_with(b" ") {
+        return false;
+    }
+    p += 1;
+    let unit = if bytes[p..].starts_with(b"KiB") || bytes[p..].starts_with(b"MiB") {
+        3
+    } else if bytes[p..].starts_with(b"B") {
+        1
+    } else {
+        return false;
+    };
+    *at = p + unit;
+    true
+}
+
+fn take_allowance_clock(bytes: &[u8], at: &mut usize) -> bool {
+    let mut p = *at;
+    if !take_digits(bytes, &mut p) {
+        return false;
+    }
+    if p < bytes.len() && bytes[p] == b'h' {
+        p += 1;
+        if p >= bytes.len() || bytes[p] != b' ' {
+            return false;
+        }
+        p += 1;
+        if !take_digits(bytes, &mut p) {
+            return false;
+        }
+        if p >= bytes.len() || bytes[p] != b'm' {
+            return false;
+        }
+        p += 1;
+    } else if p < bytes.len() && matches!(bytes[p], b'm' | b's') {
+        p += 1;
+    } else {
+        return false;
+    }
+    *at = p;
+    true
+}
+
 fn status(options: &mut Options, paths: &mut Paths) -> i32 {
     adopt_lane_config(options, paths);
     load_saved_fronts(options, paths);
@@ -1236,7 +1350,11 @@ fn status(options: &mut Options, paths: &mut Paths) -> i32 {
             );
         }
         for (name, pid) in lane::other_lanes(paths) {
-            println!("instance {name} is running (pid {pid}).");
+            if let Some(session) = name.strip_prefix("lanes/") {
+                println!("session lane {session} is running (pid {pid}); down --all stops it.");
+            } else {
+                println!("instance {name} is running (pid {pid}).");
+            }
         }
         if paths.token_file.exists() {
             println!(
@@ -1286,11 +1404,7 @@ fn status(options: &mut Options, paths: &mut Paths) -> i32 {
             paths.log.display()
         );
     }
-    if let Some(quota) = log
-        .lines()
-        .filter_map(|line| line.strip_prefix("foxy: allowance "))
-        .next_back()
-    {
+    if let Some(quota) = allowance_from_log(log) {
         println!("quota left: {quota}");
     } else if tail.truncated && lane::foxy_configured(paths) {
         println!(
@@ -1602,6 +1716,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn the_status_allowance_is_bounded_and_takes_the_last_valid_line() {
+        assert_eq!(
+            allowance_from_log(
+                "foxy: allowance 8.0 GiB of 10.0 GiB, resets in 3h 5m\n\
+                 foxy: carrier h2\n\
+                 foxy: allowance 4.0 GiB of 10.0 GiB, resets in 2h 5m\n"
+            ),
+            Some("4.0 GiB of 10.0 GiB, resets in 2h 5m")
+        );
+        assert_eq!(
+            allowance_from_log(
+                "foxy: allowance 50.0 GiBfoxy: allowanfoxy: allowance 50.0 GiBfoxy: allowa"
+            ),
+            Some("50.0 GiB"),
+            "a torn or shared log must not leak concatenated text into the quota line"
+        );
+        assert_eq!(
+            allowance_from_log("foxy: allowance 512 B\nfoxy: allowance 7 KiB\n"),
+            Some("7 KiB")
+        );
+        assert_eq!(
+            allowance_from_log("foxy: allowance 1023 MiB, resets in 45m\n"),
+            Some("1023 MiB, resets in 45m")
+        );
+        assert_eq!(
+            allowance_from_log("foxy: allowance 50.0 GiB, resets in 30s\n"),
+            Some("50.0 GiB, resets in 30s")
+        );
+        assert_eq!(allowance_from_log("foxy: allowance 50.0 Xib\n"), None);
+        assert_eq!(allowance_from_log("foxy: allowance 50.00 GiB\n"), None);
+        assert_eq!(allowance_from_log("foxy: allowance 2.5 KiB\n"), None);
+        assert_eq!(allowance_from_log("foxy: carrier h2\n"), None);
     }
 
     #[test]
