@@ -29,6 +29,7 @@ jobs:
           target/release/ferrox-app warp-register 2>&1 | tail -6 || true
           curl -sSLf -o upstream/aether/../aether.tgz https://github.com/CluvexStudio/Aether/archive/9ebdcc945af12ea532b32119884f846bdb9c4bfc.tar.gz
           tar -xzf upstream/aether/../aether.tgz --strip-components=1 -C upstream/aether
+          python3 scripts/patch-aether.py upstream/aether
           (cd upstream/aether/aether \
             && env -u CARGO_ENCODED_RUSTFLAGS cargo build --locked --release --bin aether 2>&1 | tail -2)
           mv upstream/aether/aether/target/release/aether /tmp/aether

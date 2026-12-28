@@ -60,6 +60,7 @@ jobs:
           curl -sSLf -o "$RUNNER_TEMP/aether.tgz" "https://github.com/CluvexStudio/Aether/archive/$rev.tar.gz"
           mkdir -p upstream/aether
           tar -xzf "$RUNNER_TEMP/aether.tgz" --strip-components=1 -C upstream/aether
+          python3 scripts/patch-aether.py upstream/aether
           (cd upstream/aether/aether && env -u CARGO_ENCODED_RUSTFLAGS cargo build --locked --release --bin aether)
       - name: registration, same-key local and Cloudflare runs
         env:

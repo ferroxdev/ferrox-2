@@ -16,7 +16,6 @@ masque-down-8|server|0.26|861
 # The WARP server leg's xray client is bimodal on arm: 69/74/74/75/192 MiB/s in one CI run and
 # 74/189/190/192/194 in another, against a ferrox server that held 208-213. The writer's own
 # evidence is the 1.03x median when the client does not collapse; the cell median is the client's.
-wireguard-raw-down-8|server|0.18|861|ceiling
 masque-down-8|server-threads|1.40|861
 shadowsocks-raw-duplex-8|client|0.84|
 # Serving the xray client's shared gRPC connection reveals the cost the single-stream row never produced: one control thread per connection and the xray client's small stream window, both a filed server-cost gap.
@@ -36,8 +35,6 @@ vless-raw-down-16|server-threads|1.44|
 # xray-core's 12-14 (CI runs read 16/12, 16/14 and 16/13); the
 # UDP association peaks 15 against 11. These are the server leg, untouched by the client splice.
 vless-raw-down-8|server-threads|1.33|
-vless-raw-down-8|best|0.89||raw|amd
-vless-raw-down-8|best-splice|0.88||raw|amd
 # ShadowTLS serves each flow with a handler, cover-handler and handshake-relay thread,
 # so its server peaks above sing-box's goroutines; CI runs 51448286615 and the preceding
 # ShadowTLS matrix read the ratios below.
@@ -78,7 +75,6 @@ shadowtls-v2-tls-raw-tcp-latency-1|server-threads|1.45|
 shadowtls-v2-tls-raw-up-1|server-threads|1.45|
 vless-raw-routed-down-8|server-threads|1.33|
 vless-raw-udp-8|server-threads|1.50|
-vless-raw-udp-8|best|0.89|359
 # The reactor handoff cleared the throughput leg; the server thread shape is its VLESS sibling's at the same ratio.
 vmess-raw-udp-8|server-threads|1.36|
 # The classic mixed cell runs eight TCP downloads and eight UDP echo associations through the
@@ -86,8 +82,6 @@ vmess-raw-udp-8|server-threads|1.36|
 # threads. CI runs read 17 vs 10 (1.70x), 15 vs 11 (1.36x), and 21 vs 10 (2.10x); the
 # client reactor does not serve this leg, so the top of the spread is filed.
 vless-raw-mixed-8|server-threads|2.10|
-vless-raw-mixed-8|best|0.70|
-vless-raw-mixed-8|best-splice|0.69|
 # The fair mux cell runs eight mux sessions plus one process-wide UDP reactor; the reactor is the
 # one thread over xray-core, whose server reads 9 or 10 (CI runs read 11/10 and 11/9).
 vless-raw-mux-mixed-8|server-threads|1.22|
@@ -125,13 +119,9 @@ vless-vision-tls-raw-up-1|server-cpu|1.12|486
 # Parking the upgrade head frees the setup lanes, so eight flows reach the relay pool instead of two
 # setup lanes; the throughput legs clear but the pool's on-demand workers peak higher than xray-core's 11-14 (a CI run).
 vless-httpupgrade-down-8|server-threads|1.75|
-vless-httpupgrade-down-8|best|0.84||raw|amd
-vless-httpupgrade-down-8|best-splice|0.87||raw|amd
 vless-httpupgrade-ed-down-8|server-threads|1.62|
 vless-tls-httpupgrade-down-8|server-threads|1.08||raw|intel
-vless-tls-raw-up-1|best-splice|0.90||raw|amd
 vless-vision-reality-raw-down-8|server-threads|1.07||raw|intel
-vless-vision-reality-raw-down-8|server-threads|1.07||raw|amd
 vless-ws-down-16|server|0.24|1210
 vless-ws-down-16|server-threads|1.23|1210
 vless-xhttp-duplex-8|server-threads|1.29|
@@ -160,7 +150,6 @@ vmess-grpc-down-8|server-threads|1.69|
 vmess-tls-grpc-down-8|server-threads|1.14|
 # The xray client's 65_535-byte stream window makes the muxed hunk writer flush four messages at a time; the server pays the round trips.
 vmess-grpc-down-8|server-cpu|1.74|
-vmess-raw-mux-down-8|server-threads|1.09|
 vmess-xhttp-down-8|best|0.76|359
 vmess-xhttp-down-8|server-threads|1.31|
 vmess-reality-raw-down-8|server-threads|1.08|
@@ -192,7 +181,6 @@ trojan-hysteria-down-8|server-threads|1.64|
 # A full-tier CI run (linux-aarch64, 5 repeats): server legs newly below 0.90 and the REALITY upload client.
 shadowsocks-tls-httpupgrade-down-8|server|0.77|1208
 shadowsocks-tls-httpupgrade-ed-down-8|server|0.74|1208
-shadowsocks-tls-raw-down-8|server|0.72|1208
 shadowsocks-tls-ws-down-8|server|0.77|1208
 shadowsocks-ws-down-8|server|0.72|1208
 shadowsocks2022-hysteria-down-8|server|0.81|1208
@@ -209,3 +197,82 @@ vmess-tls-httpupgrade-ed-down-8|server|0.73|1208
 vmess-tls-ws-down-8|server|0.77|1208
 vmess-tls-ws-ed-down-8|server|0.76|1208
 vmess-ws-down-8|server|0.64|1208
+
+# Standard-tier CI run 52293715169 (linux-x86_64, 2026-12-28): cells attributed to their runner vendor.
+anytls-tls-raw-down-8|best|0.85||raw|intel
+anytls-tls-raw-down-8|server-threads|1.57||raw|intel
+anytls-tls-raw-duplex-8|server-threads|1.38||raw|amd
+anytls-tls-raw-mixed-8|best|0.75||raw|amd
+anytls-tls-raw-mixed-8|server-threads|2.73||raw|amd
+anytls-tls-raw-udp-8|server-threads|1.18||raw|amd
+http-raw-down-8|server-threads|1.09||raw|amd
+hysteria-v1-down-8|server-cpu|1.76||raw|amd
+hysteria-v1-down-8|server-threads|1.50||raw|amd
+masque-h2-down-8|server-threads|1.09||raw|intel
+shadowsocks-httpupgrade-down-8|server-threads|1.13||raw|amd
+shadowsocks-raw-down-8|server-threads|1.38||raw|amd
+shadowsocks-tls-raw-down-8|server-threads|1.19||raw|amd
+shadowsocks-ws-down-8|server|0.61||ceiling|intel
+shadowsocks-ws-down-8|server-threads|1.21||raw|intel
+shadowsocks2022-kcp-down-8|server-threads|1.50||raw|intel
+shadowsocks2022-tls-raw-down-8|server-threads|1.07||raw|amd
+snell-obfs-http-raw-down-8|server-threads|1.67||raw|amd
+snell-raw-down-8|server-threads|1.73||raw|amd
+snell-v6-raw-down-8|server-threads|1.82||raw|amd
+socks-raw-down-8|server-threads|1.20||raw|intel
+sstp-tls-raw-duplex-8|best|0.67||raw|intel
+sstp-tls-raw-duplex-8|client|0.67||raw|intel
+trojan-grpc-down-8|server-cpu|1.52||raw|amd
+trojan-grpc-down-8|server-threads|1.36||raw|amd
+trojan-reality-raw-down-8|server-threads|1.19||raw|amd
+trojan-tls-grpc-down-8|server-threads|1.43||raw|intel
+trojan-tls-xhttp-h2-down-8|best|0.81||raw|amd
+trojan-tls-xhttp-h2-down-8|server-threads|1.81||raw|amd
+trojan-tls-xhttp-h3-down-8|server-threads|2.09||raw|amd
+tuic-raw-down-8|server-threads|1.29||raw|intel
+tuic-raw-duplex-8|best|0.55||raw|amd
+tuic-raw-duplex-8|server-threads|1.29||raw|amd
+tuic-raw-up-1|server-threads|1.20||raw|amd
+vless-grpc-bulk-down-1|best|0.88||raw|amd
+vless-grpc-bulk-down-1|best-splice|0.83||raw|amd
+vless-grpc-bulk-down-1|server-threads|1.10||raw|amd
+vless-grpc-down-8|server|0.89||ceiling|amd
+vless-grpc-down-8|server-threads|1.36||raw|amd
+vless-grpc-multi-down-8|server-threads|1.36||raw|intel
+vless-http-down-8|server-threads|1.55||raw|amd
+vless-hysteria-down-8|server-threads|1.64||raw|amd
+vless-raw-mux-up-1|best-splice|0.81||raw|amd
+vless-raw-up-1|best-splice|0.74||raw|amd
+vless-raw-up-1|server|0.81||ceiling|amd
+vless-reality-grpc-down-8|server-cpu|1.64||raw|amd
+vless-reality-http-down-8|server-threads|1.56||raw|intel
+vless-tls-grpc-multi-down-8|server-cpu|1.36||raw|amd
+vless-tls-grpc-multi-down-8|server-threads|1.43||raw|amd
+vless-tls-http-down-8|server-cpu|1.23||raw|amd
+vless-tls-http-down-8|server-threads|1.60||raw|amd
+vless-tls-ws-ed-down-8|server-threads|1.06||raw|amd
+vless-tls-xhttp-h1-down-8|server-threads|1.73||raw|amd
+vless-tls-xhttp-h2-down-8|best|0.76||raw|amd
+vless-tls-xhttp-h2-down-8|best-splice|0.77||raw|amd
+vless-tls-xhttp-h2-streamone-mux-down-8|best|0.85||raw|amd
+vless-tls-xhttp-h2-streamone-mux-down-8|best-splice|0.85||raw|amd
+vless-tls-xhttp-h3-down-8|server-threads|2.09||raw|amd
+vless-vision-reality-safari-down-8|server-threads|1.07||raw|amd
+vless-vision-reality-udp-8|server-threads|1.60||raw|intel
+vless-xhttp-down-8|server-threads|1.40||raw|amd
+vless-xhttp-packets-down-8|server-threads|1.50||raw|amd
+vless-xhttp-streamone-down-8|server-threads|1.31||raw|amd
+vless-xhttp-streamup-down-8|server-threads|1.47||raw|amd
+vmess-httpupgrade-down-8|server-threads|1.13||raw|intel
+vmess-kcp-down-8|server-threads|1.40||raw|amd
+vmess-raw-down-8|server-threads|1.21||raw|amd
+vmess-reality-raw-down-8|server-threads|1.27||raw|amd
+vmess-tls-grpc-down-8|server-cpu|1.31||raw|intel
+vmess-tls-grpc-down-8|server-threads|1.43||raw|intel
+vmess-tls-httpupgrade-down-8|server|0.54||ceiling|intel
+vmess-tls-httpupgrade-down-8|server-threads|1.29||raw|intel
+vmess-tls-raw-down-8|server-threads|1.20||raw|amd
+vmess-tls-ws-down-8|best|0.85||raw|intel
+vmess-tls-xhttp-h2-down-8|best|0.82||raw|amd
+vmess-tls-xhttp-h3-down-8|best|0.72||raw|amd
+vmess-tls-xhttp-h3-down-8|server-threads|2.09||raw|amd

@@ -72,8 +72,7 @@ Zero-copy/zero-allocation on the hot path: `single-fragment-payload-copies-per-p
 
 ## What was removed
 
-
-
+- **A server-side UDP echo waiting for the housekeeping tick.** The server read loop only called `recv_batch` on its QUIC socket and serviced association sockets in `turn()` after a client datagram or on the 100 ms tick, so a target reply could sit until the next tick. On Unix and Windows the loop now polls the QUIC socket and every live association's IPv4/IPv6 sockets in one `poll`/`WSAPoll` set and turns only the sessions whose sockets reported readiness, bounded by the same next-timer or 100 ms timeout. The named cost: one poll call per loop iteration over the live association sockets; other platforms keep the timed sweep.
 The UUID compare calls the relay's word-folded `constant_time_eq` rather than folding one byte at a time (`eq_fast`, `ops.yml`).
 
 Against sing-box and Zray-Core this is a rewrite, not a port: no upstream line or test enters this tree. One wire codec and one association table serve both roles, where the references keep separate inbound and outbound framing. Against Xray-core no removal is claimed: the pinned tree carries no TUIC transport to compare with.
