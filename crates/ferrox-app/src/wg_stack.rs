@@ -1697,7 +1697,15 @@ fn receive_client(stack: &mut ClientStack, packet: Packet) {
         }
     };
     if inner_protocol(&bytes[at..]) == Some(PROTOCOL_TCP) {
-        stack.retx.observe(&bytes[at..], StdInstant::now());
+        if let Some(seg) = parse_tcp(&bytes[at..]) {
+            let duplicate = stack.windows.is_some_and(|windows| windows.congestion)
+                && stack.retx.duplicate_ack(&seg);
+            stack.retx.observe_segment(&seg, StdInstant::now());
+            if duplicate {
+                stack.device.recycle(bytes, at);
+                return;
+            }
+        }
         stack.device.push(bytes, at);
         return;
     }
@@ -2748,6 +2756,7 @@ struct TcpSegment {
     seq: u32,
     ack: u32,
     flags: u8,
+    window: u16,
     payload: usize,
     sack: [(u32, u32); 4],
     sack_len: u8,
@@ -2859,6 +2868,7 @@ fn parse_tcp(packet: &[u8]) -> Option<TcpSegment> {
             *segment.get(11)?,
         ]),
         flags: *segment.get(13)?,
+        window: u16::from_be_bytes([*segment.get(14)?, *segment.get(15)?]),
         payload: total.saturating_sub(ip_header + tcp_header),
         sack,
         sack_len,
@@ -2902,6 +2912,7 @@ struct RetxFlow {
     recovering: bool,
     recovery_seq: u32,
     highest_sack: u32,
+    acked: Option<(u32, u16)>,
 }
 
 impl RetxFlow {
@@ -2920,6 +2931,7 @@ impl RetxFlow {
             recovering: false,
             recovery_seq: 0,
             highest_sack: seq,
+            acked: None,
         }
     }
 
@@ -3026,6 +3038,10 @@ impl Retx {
         let Some(seg) = parse_tcp(packet) else {
             return;
         };
+        self.observe_segment(&seg, now);
+    }
+
+    fn observe_segment(&mut self, seg: &TcpSegment, now: StdInstant) {
         let (key, dir) = seg.key_dir();
         let rk = RetxKey { key, dir: 1 - dir };
         if seg.flags & 0x04 != 0 {
@@ -3053,6 +3069,24 @@ impl Retx {
         } else if seg.ack.wrapping_sub(flow.una).cast_signed() < 0 {
             flow.need_retx = false;
         }
+    }
+
+    /// A repeat ACK that changes neither the acknowledged sequence nor the window.
+    fn duplicate_ack(&mut self, seg: &TcpSegment) -> bool {
+        if seg.flags & 0x10 == 0 {
+            return false;
+        }
+        let (key, dir) = seg.key_dir();
+        let rk = RetxKey { key, dir: 1 - dir };
+        let Some(flow) = self.flows.get_mut(&rk) else {
+            return false;
+        };
+        let duplicate = seg.flags & 0x07 == 0
+            && seg.payload == 0
+            && seg.window != 0
+            && flow.acked == Some((seg.ack, seg.window));
+        flow.acked = Some((seg.ack, seg.window));
+        duplicate
     }
 
     fn record(&mut self, seg: TcpSegment, packet: Vec<u8>, now: StdInstant) {
@@ -6009,6 +6043,127 @@ mod tests {
         assert!(
             after_ack > 0,
             "an acknowledgement lets the client send more data"
+        );
+    }
+
+    #[test]
+    fn duplicate_acks_from_tunnel_retransmits_do_not_cut_the_client_window() {
+        fn deliver(stack: &mut ClientStack, packet: Vec<u8>) {
+            receive_client(
+                stack,
+                Packet {
+                    peer: [0u8; 32],
+                    bytes: Buf::from(packet),
+                    at: 0,
+                },
+            );
+        }
+        let window = 128 * 1024;
+        let (mut stack, packets, mut app, syn) =
+            established_client_with_windows(Some(ClientWindows {
+                send: window,
+                shared_send: window,
+                recv: 512 * 1024,
+                congestion: true,
+            }));
+        let client_port = u16::from_be_bytes([syn[20], syn[21]]);
+        let client_sequence =
+            u32::from_be_bytes(syn[24..28].try_into().expect("the client's sequence"));
+        app.set_nonblocking(true).expect("a nonblocking local peer");
+        let chunk = vec![b'w'; 64 * 1024];
+        let mut written = 0usize;
+        let mut turns = 0;
+        while written < window && turns < 1024 {
+            match app.write(&chunk) {
+                Ok(0) => break,
+                Ok(n) => written += n,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => panic!("the local peer writes: {error}"),
+            }
+            stack.poll();
+            turns += 1;
+        }
+        let mut first = 0usize;
+        while let Ok(packet) = packets.try_recv() {
+            first += tcp_payload(&packet).len();
+        }
+        assert!(first > 0, "the client sends its first segments");
+        let first_ack = client_sequence
+            .wrapping_add(1)
+            .wrapping_add(u32::try_from(first).expect("first fits u32"));
+        deliver(
+            &mut stack,
+            tcp_segment(
+                [192, 0, 2, 1],
+                80,
+                [10, 0, 0, 2],
+                client_port,
+                0x1235,
+                first_ack,
+                0x10,
+            ),
+        );
+        stack.poll();
+        let mut second = 0usize;
+        while let Ok(packet) = packets.try_recv() {
+            second += tcp_payload(&packet).len();
+        }
+        assert!(
+            second > 0,
+            "the first acknowledgement grows the send window"
+        );
+        for _ in 0..3 {
+            deliver(
+                &mut stack,
+                tcp_segment(
+                    [192, 0, 2, 1],
+                    80,
+                    [10, 0, 0, 2],
+                    client_port,
+                    0x1235,
+                    first_ack,
+                    0x10,
+                ),
+            );
+            stack.poll();
+        }
+        let mut retransmitted = false;
+        while let Ok(packet) = packets.try_recv() {
+            if !tcp_payload(&packet).is_empty() && tcp_sequence(&packet) == Some(first_ack) {
+                retransmitted = true;
+            }
+        }
+        assert!(
+            retransmitted,
+            "three duplicate acknowledgements still retransmit the missing segment"
+        );
+        let second_ack = first_ack.wrapping_add(u32::try_from(second).expect("second fits u32"));
+        deliver(
+            &mut stack,
+            tcp_segment(
+                [192, 0, 2, 1],
+                80,
+                [10, 0, 0, 2],
+                client_port,
+                0x1235,
+                second_ack,
+                0x10,
+            ),
+        );
+        stack.poll();
+        let mut after = 0usize;
+        while let Ok(packet) = packets.try_recv() {
+            let payload = tcp_payload(&packet);
+            let Some(sequence) = tcp_sequence(&packet) else {
+                continue;
+            };
+            if !payload.is_empty() && sequence.wrapping_sub(second_ack).cast_signed() >= 0 {
+                after += payload.len();
+            }
+        }
+        assert!(
+            after > second,
+            "duplicate acknowledgements cut the client congestion window: sent {after} after {second}"
         );
     }
 
@@ -9372,6 +9527,45 @@ mod retx_tests {
         assert_eq!(flow.una, 1101);
         assert_eq!(flow.segments.len(), 1);
         assert_eq!(flow.segments.values().next().unwrap().packet, second);
+    }
+
+    #[test]
+    fn duplicate_ack_screen_passes_progress_window_updates_and_zero_window_probes() {
+        let now = StdInstant::now();
+        let peer = [10, 0, 0, 2];
+        let local = [10, 0, 0, 1];
+        let mut retx = Retx::default();
+        let data = packet(local, peer, (80, 40000), 1001, 1, 0x18, &[7; 100]);
+        retx.record(parse_tcp(&data).unwrap(), data, now);
+        let first = ack(peer, local, (40000, 80), 1001);
+        assert!(!retx.duplicate_ack(&parse_tcp(&first).unwrap()));
+        assert!(
+            retx.duplicate_ack(&parse_tcp(&first).unwrap()),
+            "a repeat acknowledgement is screened"
+        );
+        let mut update = first.clone();
+        update[34..36].copy_from_slice(&4096u16.to_be_bytes());
+        assert!(
+            !retx.duplicate_ack(&parse_tcp(&update).unwrap()),
+            "a window update passes"
+        );
+        let progress = ack(peer, local, (40000, 80), 1101);
+        assert!(
+            !retx.duplicate_ack(&parse_tcp(&progress).unwrap()),
+            "acknowledging new data passes"
+        );
+        let payload = packet(peer, local, (40000, 80), 1, 1101, 0x18, &[8; 10]);
+        assert!(
+            !retx.duplicate_ack(&parse_tcp(&payload).unwrap()),
+            "a segment carrying data passes"
+        );
+        let mut closed = ack(peer, local, (40000, 80), 1101);
+        closed[34..36].copy_from_slice(&0u16.to_be_bytes());
+        assert!(!retx.duplicate_ack(&parse_tcp(&closed).unwrap()));
+        assert!(
+            !retx.duplicate_ack(&parse_tcp(&closed).unwrap()),
+            "zero-window probe replies pass"
+        );
     }
 
     #[test]
