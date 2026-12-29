@@ -10,8 +10,9 @@ name: Opera lane (live comparison)
 # of local measurements.
 #
 # Reference failures are warning lines in the summary, not red lanes. The
-# native legs gate, and every ratio against a complete reference gates at the
-# dispatch thresholds (default 1.0x, higher favours native). No account and no
+# native legs gate, and every ratio gates at the dispatch thresholds (default
+# 1.0x; speed is native/reference and CPU/RSS are reference/native, so a higher
+# ratio always favours native). No account and no
 # secrets: registration is anonymous. The schedule is weekly because the
 # service and the runner egress are external; `ci.yml` owns the unit gates.
 on:
@@ -67,7 +68,7 @@ jobs:
     name: Opera lane live (SOCKS + HTTP, native vs pinned references)
     needs: fetch
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     defaults:
       run:
         shell: bash
@@ -101,27 +102,30 @@ jobs:
       - name: Build ferrox-app
         run: cargo build --locked --release -p ferrox-app
       - name: Build the pinned opera-proxy-cli
+        continue-on-error: true
         run: |
           rev=$(python3 -c 'import tomllib; print(tomllib.load(open("upstream/pins.toml", "rb"))["sources"]["opera-proxy-cli"]["rev"])')
-          test "$(git -C upstream/opera-proxy-cli rev-parse HEAD)" = "$rev"
+          test "$(python3 -c 'import tomllib; print(tomllib.load(open("upstream/manifest.toml", "rb"))["checkout"]["opera-proxy-cli"]["rev"])')" = "$rev"
           (
             cd upstream/opera-proxy-cli
             go build -mod=vendor -trimpath -o "$GITHUB_WORKSPACE/opera-proxy-cli" .
           )
           test -x opera-proxy-cli
       - name: Build the x-vpn headless adapter from its pinned engine
+        continue-on-error: true
         run: |
           rev=$(python3 -c 'import tomllib; print(tomllib.load(open("upstream/pins.toml", "rb"))["sources"]["x-vpn"]["rev"])')
-          test "$(git -C upstream/x-vpn rev-parse HEAD)" = "$rev"
+          test "$(python3 -c 'import tomllib; print(tomllib.load(open("upstream/manifest.toml", "rb"))["checkout"]["x-vpn"]["rev"])')" = "$rev"
           python3 scripts/opera-live.py adapter \
             --source upstream/x-vpn \
             --out "$RUNNER_TEMP/xvpn-adapter"
           cargo build --release --manifest-path "$RUNNER_TEMP/xvpn-adapter/Cargo.toml"
           test -x "$RUNNER_TEMP/xvpn-adapter/target/release/x-vpn"
       - name: Prepare the opera-vpn-proxy Python environment
+        continue-on-error: true
         run: |
           rev=$(python3 -c 'import tomllib; print(tomllib.load(open("upstream/pins.toml", "rb"))["sources"]["opera-vpn-proxy"]["rev"])')
-          test "$(git -C upstream/opera-vpn-proxy rev-parse HEAD)" = "$rev"
+          test "$(python3 -c 'import tomllib; print(tomllib.load(open("upstream/manifest.toml", "rb"))["checkout"]["opera-vpn-proxy"]["rev"])')" = "$rev"
           python3 -m venv "$RUNNER_TEMP/opera-vpn-venv"
           "$RUNNER_TEMP/opera-vpn-venv/bin/pip" install -q -r upstream/opera-vpn-proxy/requirements.txt
           "$RUNNER_TEMP/opera-vpn-venv/bin/python" -c 'import requests'

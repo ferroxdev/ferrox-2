@@ -450,7 +450,14 @@ def run_lane(
 ) -> bool:
     log_path = work_dir / f"opera-{lane}.log"
     print(f"starting {lane}: {' '.join(command)}")
-    proc, handle = launch(command, cwd, log_path, env)
+    try:
+        proc, handle = launch(command, cwd, log_path, env)
+    except OSError as why:
+        print(
+            f"::{ 'error' if lane == 'native' else 'warning' }::{lane} could not start: {why}",
+            file=sys.stderr,
+        )
+        return False
     started = time.monotonic()
     ok = True
     try:
@@ -718,10 +725,11 @@ def build_report(
         "`opera-proxy-cli` runs with `-country eu -no-relay -no-feed` so its bootstrap API "
         "path matches the native default; `x-vpn` is a CI-generated headless adapter around "
         "the pinned engine and selects EU; `opera-vpn-proxy` serves HTTP only on its fixed "
-        f"loopback port {PYPROXY_PORT}. Ratio columns are reference over native (higher "
-        f"favours native) and gate at speed >= {min_speed:g}x, CPU >= {min_cpu:g}x and "
-        f"RSS >= {min_mem:g}x. Reference failures are warning lines, not gates; native legs "
-        "and ratios against complete references gate."
+        f"loopback port {PYPROXY_PORT}. Speed ratio is native over reference; CPU and RSS "
+        f"ratios are reference over native; every ratio is higher-is-better for native and "
+        f"gates at speed >= {min_speed:g}x, CPU >= {min_cpu:g}x and RSS >= {min_mem:g}x. "
+        "Reference failures are warning lines, not gates; native legs and ratios against "
+        "complete references gate."
     )
     lines.append("")
     lines.append(
@@ -786,7 +794,7 @@ def build_report(
                     "n/a (native) | n/a | native missing |"
                 )
                 continue
-            speed_ratio_text, speed_ratio = ratio_text(reference["speed"], native["speed"])
+            speed_ratio_text, speed_ratio = ratio_text(native["speed"], reference["speed"])
             cpu_ratio_text, cpu_ratio = ratio_text(reference["cpu"], native["cpu"])
             rss_ratio_text, rss_ratio = ratio_text(reference["rss"], native["rss"])
             gates = []
@@ -852,7 +860,7 @@ def report_selftest() -> int:
     expected = DEFAULT_BYTES * DEFAULT_ROUNDS
     rows: dict[tuple[str, str], dict[str, float | int]] = {}
 
-    def put(lane: str, front: str, speed_ratio: float = 1.0, cpu_ratio: float = 1.0, rss_ratio: float = 1.0) -> None:
+    def put(lane: str, front: str) -> None:
         rows[(lane, front)] = {
             "bytes": expected,
             "seconds": 10.0,
@@ -864,23 +872,32 @@ def report_selftest() -> int:
             "rounds": DEFAULT_ROUNDS,
         }
 
-    put("native", "socks")
-    put("native", "http")
+    for front in ("socks", "http"):
+        put("native", front)
+        rows[("native", front)]["speed"] = 120.0
+        rows[("native", front)]["cpu"] = 0.5
+        rows[("native", front)]["rss"] = 500
     put("opera-proxy-cli", "socks")
     put("opera-proxy-cli", "http")
     put("x-vpn", "socks")
-    rows[("opera-proxy-cli", "socks")]["speed"] = 50.0
-    rows[("x-vpn", "socks")]["speed"] = 130.0
-    rows[("x-vpn", "socks")]["cpu"] = 1.5
-    rows[("x-vpn", "socks")]["rss"] = 1500
-    report, failures = build_report(rows, {}, None, DEFAULT_BYTES, DEFAULT_ROUNDS, 1.0, 1.0, 1.0)
-    if "FAIL: speed" not in report or not failures:
-        print("selftest: a slower native leg was not gated", file=sys.stderr)
-        return 1
-    rows[("opera-proxy-cli", "socks")]["speed"] = 120.0
+    put("opera-vpn-proxy", "http")
     report, failures = build_report(rows, {}, None, DEFAULT_BYTES, DEFAULT_ROUNDS, 1.0, 1.0, 1.0)
     if failures or "FAIL" in report:
-        print("selftest: a faster native leg was gated", file=sys.stderr)
+        print("selftest: a faster and leaner native lane was gated", file=sys.stderr)
+        return 1
+    rows[("native", "socks")]["speed"] = 50.0
+    rows[("native", "socks")]["cpu"] = 2.0
+    rows[("native", "socks")]["rss"] = 2000
+    report, failures = build_report(rows, {}, None, DEFAULT_BYTES, DEFAULT_ROUNDS, 1.0, 1.0, 1.0)
+    if not all(
+        needle in report
+        for needle in (
+            "socks vs opera-proxy-cli: speed",
+            "socks vs opera-proxy-cli: CPU",
+            "socks vs opera-proxy-cli: RSS",
+        )
+    ):
+        print("selftest: a slower, heavier native leg was not gated", file=sys.stderr)
         return 1
     del rows[("x-vpn", "socks")]
     rows[("native", "http")]["code"] = 1

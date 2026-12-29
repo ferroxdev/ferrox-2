@@ -53,7 +53,7 @@ TLS 1.3 with X25519 key exchange protects the edge and API legs; recorded sessio
 
 ## Are we faster than pinned projects?
 
-Blocking Rust on fixed worker pools with a warm idle TLS pool, parallel probing and an in-process HTTP/SOCKS front removes the async runtime and per-flow handshake from the hot path. The live comparison is `.github/workflows/opera-live.yml` (weekly schedule and dispatch): `ferrox-app` and each pinned reference run one at a time on one runner over 3 × 10 MB per front, reporting throughput, CPU seconds and RSS as reference/native ratios that gate at 1.0x by default; reference failures are warning lines and native legs gate. No local benchmark or connection-dependent run is quoted; comparisons live in the [benchmark matrix](../benchmarks/matrix.md).
+Blocking Rust on fixed worker pools with a warm idle TLS pool, parallel probing and an in-process HTTP/SOCKS front removes the async runtime and per-flow handshake from the hot path. The live comparison is `.github/workflows/opera-live.yml` (weekly schedule and dispatch): `ferrox-app` and each pinned reference run one at a time on one runner over 3 × 10 MB per front, reporting throughput as native/reference and CPU seconds and RSS as reference/native ratios that gate at 1.0x by default; reference failures are warning lines and native legs gate. No local benchmark or connection-dependent run is quoted; comparisons live in the [benchmark matrix](../benchmarks/matrix.md).
 
 ## What we removed
 
@@ -75,7 +75,7 @@ Blocking Rust on fixed worker pools with a warm idle TLS pool, parallel probing 
 
 ## Time
 
-**Live comparison, no local numbers.** `.github/workflows/opera-live.yml` runs `ferrox-app`, pinned `opera-proxy-cli`, a CI-generated headless adapter around the pinned `x-vpn` engine, and pinned `opera-vpn-proxy` one at a time on the same runner and loopback ports with fresh state; each front carries 3 × 10 MB and the summary reports throughput, CPU seconds and RSS as reference/native ratios (default gate 1.0x, higher favours native). Native legs and ratios against complete references gate; reference failures are warning lines. No local dial or duration is quoted. The unit tests named in the counts table prove wire and state invariants; ops, syscalls, copies and per-connect nanoseconds stay `UNBLESSED` until CI's `ops.yml` and a bench cell price them. Comparisons live in the [benchmark matrix](../benchmarks/matrix.md).
+**Live comparison, no local numbers.** `.github/workflows/opera-live.yml` runs `ferrox-app`, pinned `opera-proxy-cli`, a CI-generated headless adapter around the pinned `x-vpn` engine, and pinned `opera-vpn-proxy` one at a time on the same runner and loopback ports with fresh state; each front carries 3 × 10 MB and the summary reports throughput as native/reference and CPU seconds and RSS as reference/native ratios (default gate 1.0x, higher favours native). Native legs and ratios against complete references gate; reference failures are warning lines. No local dial or duration is quoted. The unit tests named in the counts table prove wire and state invariants; ops, syscalls, copies and per-connect nanoseconds stay `UNBLESSED` until CI's `ops.yml` and a bench cell price them. Comparisons live in the [benchmark matrix](../benchmarks/matrix.md).
 
 <!-- scope:begin -->
 - paths: crates/ferrox-core/src/opera.rs, crates/ferrox-app/src/opera.rs, scripts/opera-live.py, .github/workflows/opera-live.yml
