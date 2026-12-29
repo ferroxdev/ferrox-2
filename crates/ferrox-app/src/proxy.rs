@@ -81050,13 +81050,15 @@ mod tests {
             .expect("timeout");
         let out = Outbound::Freedom(Arc::new(FreedomOut::default()));
         let serving_relay = std::sync::Arc::clone(&relay);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let serving_stop = std::sync::Arc::clone(&stop);
         let serving = thread::spawn(move || {
             serve_udp_lane(
                 &serving_relay,
                 &out,
                 Some(&associate),
                 Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
-                None,
+                Some(serving_stop.as_ref()),
             );
         });
         let mut head = Vec::new();
@@ -81071,9 +81073,7 @@ mod tests {
             echo.recv_from(&mut back).is_err(),
             "a datagram from another host was forwarded"
         );
-        relay
-            .set_read_timeout(Some(Duration::from_millis(50)))
-            .expect("timeout");
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
         join_thread_within(serving, Duration::from_secs(3), "the UDP lane");
     }
 
