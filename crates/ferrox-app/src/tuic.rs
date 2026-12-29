@@ -1827,7 +1827,7 @@ pub(crate) fn serve_inbound(
     true
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn run(
     sock: Arc<Datagram>,
     local: SocketAddr,
@@ -1895,14 +1895,13 @@ fn run(
         #[cfg(any(unix, windows))]
         let client_ready = {
             watch_associations(&server, &mut watches, &mut watch_sessions, &mut watch_ids);
-            let client_ready = match readiness.wait(
+            let Some(client_ready) = readiness.wait(
                 datagram_handle(&server.sock),
                 &watches,
                 wait,
                 &mut ready_indices,
-            ) {
-                Some(ready) => ready,
-                None => break,
+            ) else {
+                break;
             };
             ready_ids.clear();
             for &watched in &ready_indices {
@@ -2110,17 +2109,17 @@ fn watch_associations(
             continue;
         };
         let index = sessions.len();
-        let mut watched = false;
+        let mut armed = false;
         for assoc in inner.udp.values() {
             for socket in [assoc.v4.as_ref(), assoc.v6.as_ref()].into_iter().flatten() {
                 watches.push(Watch {
                     fd: socket_handle(socket),
                     session: index,
                 });
-                watched = true;
+                armed = true;
             }
         }
-        if watched {
+        if armed {
             sessions.push(Arc::clone(session));
         }
     }

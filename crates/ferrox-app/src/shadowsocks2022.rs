@@ -5861,7 +5861,7 @@ mod tests {
             16,
             "each frame header and payload leaves as its own carrier chunk"
         );
-        for pair in chunks.chunks_exact(2) {
+        for pair in chunks.as_chunks::<2>().0 {
             assert_eq!(pair[0], SEAL_HEAD + 8 + TAG_LEN);
             assert_eq!(pair[1], SEAL_HEAD + 8192 + TAG_LEN);
         }

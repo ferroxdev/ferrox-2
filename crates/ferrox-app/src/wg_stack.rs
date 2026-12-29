@@ -5105,6 +5105,7 @@ pub(crate) fn client_udp_with_idle<T: Clone + Into<ToTunnel>>(
 }
 
 /// A fixed-target client lane that carries another tunnel's datagrams verbatim.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn client_udp_forward<T: Clone + Into<ToTunnel>>(
     relay: &UdpSocket,
     config: &DeviceConfig,
