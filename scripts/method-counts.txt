@@ -59,9 +59,9 @@ juicity outbound-spellings-parsed 1 ferrox-app-juicity::tests::a_juicity_outboun
 juicity users-shapes-read 3 ferrox-app-juicity::tests::juicity_users_are_read_from_each_reference_shape
 
 anytls ops-retired-instructions UNBLESSED scripts/count-ops.sh
-anytls frame-header-instructions 61825 ferrox-app-anytls::tests::frame_header_new
+anytls frame-header-instructions 61808 ferrox-app-anytls::tests::frame_header_new
 anytls settings-bytes-instructions 1254557 ferrox-app-anytls::tests::settings_bytes_new
-anytls padded-packet-instructions 15503 ferrox-app-anytls::tests::padded_fast
+anytls padded-packet-instructions 15302 ferrox-app-anytls::tests::padded_fast
 anytls padded-write-instructions 14414 ferrox-app-anytls::tests::write_record_fast
 anytls padded-write-allocations 0 ferrox-app-anytls::tests::a_padded_write_does_not_stage_the_payload
 anytls pending-lock-instructions 12375 ferrox-app-anytls::math_order19_pending_cost::fast_probe

@@ -1318,6 +1318,7 @@ fn stop_session_pid(pid: u32, pid_file: &Path, dir: &Path, name: &str) -> Result
     }
     #[cfg(windows)]
     {
+        let _ = dir;
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Threading::{
             OpenProcess, PROCESS_TERMINATE, TerminateProcess,

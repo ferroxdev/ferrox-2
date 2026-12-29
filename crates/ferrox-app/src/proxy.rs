@@ -20359,7 +20359,16 @@ fn relay_anytls_handoff(
     stream: Half<crate::anytls::AnyTlsStream>,
     close: &Arc<dyn Fn() + Send + Sync>,
 ) -> Arc<RelayFinish> {
-    relay_adopted_handoff(client, stream, close, lane_pool::submit)
+    relay_anytls_handoff_with(client, stream, close, lane_pool::submit)
+}
+
+fn relay_anytls_handoff_with(
+    client: Half<Connection>,
+    stream: Half<crate::anytls::AnyTlsStream>,
+    close: &Arc<dyn Fn() + Send + Sync>,
+    submit: fn(lane_pool::Step, lane_pool::Complete),
+) -> Arc<RelayFinish> {
+    relay_adopted_handoff(client, stream, close, submit)
 }
 
 /// A download lane for an SSH session: whole `CHANNEL_DATA` records reach the client from the
@@ -20850,6 +20859,31 @@ pub(crate) fn forget_wait_fd() {
 }
 
 thread_local! {
+    /// The queue a timed-out relay step reads and the generation it observed empty: a push after that
+    /// generation wakes the parked lane directly, while a push already in flight makes the wait stale.
+    static WAIT_SOURCE: std::cell::RefCell<
+        Option<(std::sync::Arc<crate::proxy::lane_pool::Wake>, u64)>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+/// Names the queue a timed-out stream read belongs to, with the generation it saw empty.
+pub(crate) fn note_wait_source(wake: &std::sync::Arc<crate::proxy::lane_pool::Wake>, seen: u64) {
+    if relay_step_owns_poll() {
+        WAIT_SOURCE.with(|slot| {
+            *slot.borrow_mut() = Some((std::sync::Arc::clone(wake), seen));
+        });
+    }
+}
+
+fn take_wait_source() -> Option<(std::sync::Arc<crate::proxy::lane_pool::Wake>, u64)> {
+    WAIT_SOURCE.with(|slot| slot.borrow_mut().take())
+}
+
+fn forget_wait_source() {
+    WAIT_SOURCE.with(|slot| slot.borrow_mut().take());
+}
+
+thread_local! {
     /// The flow a timed-out relay step belongs to: its sibling's end wakes the lane instead of a clock.
     static WAIT_FINISH: std::cell::RefCell<Option<std::sync::Arc<RelayFinish>>> =
         const { std::cell::RefCell::new(None) };
@@ -20912,6 +20946,7 @@ impl RelayStep {
     pub(crate) fn enter() -> Self {
         // A step starts with no wait hint: the socket, flow and budget the pool parks on belong to this step's own read.
         forget_wait_fd();
+        forget_wait_source();
         forget_wait_finish();
         forget_wait_idle();
         Self(RELAY_STEP.with(|flag| flag.replace(true)))
@@ -31804,7 +31839,10 @@ pub(crate) type ServerHalves = (Box<dyn Read + Send>, Box<dyn FrameWrite + Send>
 
 pub(crate) fn tls_server_halves(session: AnyTlsServerSession) -> Option<(ServerHalves, bool)> {
     let raw = session.get_ref().get_ref().try_clone().ok()?;
-    let (reader, writer) = session_halves(session, raw);
+    let (mut reader, writer) = session_halves(session, raw);
+    if let Some(driven) = reader.driven.as_mut() {
+        driven.relay_ready();
+    }
     let driven = reader.driven.is_some();
     Some(((Box::new(reader), Box::new(writer)), driven))
 }
@@ -31813,6 +31851,37 @@ pub(crate) fn relay_anytls_stream(
     client: &Connection,
     stream: crate::anytls::AnyTlsStream,
     finish: Option<Box<dyn FnOnce() + Send>>,
+) {
+    relay_anytls_stream_on(client, stream, finish, relay_anytls_handoff);
+}
+
+/// An `AnyTLS` server stream's relay legs run on the protocol's own lane pool, so a cell of flows
+/// does not grow the shared relay workers and its session demux keeps a worker to feed them.
+pub(crate) fn relay_anytls_server_stream(
+    client: &Connection,
+    stream: crate::anytls::AnyTlsStream,
+    finish: Option<Box<dyn FnOnce() + Send>>,
+) {
+    if !lane_pool::start_anytls_server() {
+        relay_anytls_stream(client, stream, finish);
+        return;
+    }
+    relay_anytls_stream_on(client, stream, finish, |client, stream, close| {
+        relay_anytls_handoff_with(client, stream, close, lane_pool::submit_anytls_server)
+    });
+}
+
+type AnyTlsHandoff = fn(
+    Half<Connection>,
+    Half<crate::anytls::AnyTlsStream>,
+    &Arc<dyn Fn() + Send + Sync>,
+) -> Arc<RelayFinish>;
+
+fn relay_anytls_stream_on(
+    client: &Connection,
+    stream: crate::anytls::AnyTlsStream,
+    finish: Option<Box<dyn FnOnce() + Send>>,
+    handoff: AnyTlsHandoff,
 ) {
     let Some(upstream) = client.try_clone().ok() else {
         stream.close();
@@ -31825,7 +31894,7 @@ pub(crate) fn relay_anytls_stream(
     let _ = client.set_write_timeout(stall);
     let _ = upstream.set_write_timeout(stall);
     let close: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
-    let flow = relay_anytls_handoff(Half::socket(upstream), Half::socket(stream), &close);
+    let flow = handoff(Half::socket(upstream), Half::socket(stream), &close);
     flow.then(move || {
         if let Some(finish) = finish {
             finish();
@@ -32730,7 +32799,7 @@ impl<S, R> TlsHalf<S, R> {
     }
 }
 // The ciphertext one transport read carries: a whole relay window's records with their headers, tags and inner content types.
-const DRIVEN_CIPHERTEXT: usize = RELAY_BUFFER + (RELAY_BUFFER / SESSION_WINDOW) * (5 + 16 + 1);
+const DRIVEN_CIPHERTEXT: usize = RELAY_BUFFER + (RELAY_BUFFER / SESSION_WINDOW + 2) * (5 + 16 + 1);
 /// Record opens that may take ciphertext without yielding plaintext before a read hands the lane
 /// back: a peer that drips cannot hold the worker, and the state resumes on the next read.
 const DRIVEN_DRY_OPENS: usize = 32;
@@ -32752,7 +32821,7 @@ fn driven_yield() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::WouldBlock, DrivenYield)
 }
 
-fn is_driven_yield(error: &std::io::Error) -> bool {
+pub(crate) fn is_driven_yield(error: &std::io::Error) -> bool {
     match error.get_ref() {
         Some(inner) => inner.is::<DrivenYield>(),
         None => false,
@@ -33340,6 +33409,8 @@ where
 }
 
 // A session whose transport the relay reads: the ciphertext comes off the socket with no session lock held.
+type DrivenRead<R> = fn(&mut R, &mut [u8]) -> std::io::Result<usize>;
+
 struct DrivenHalf<S, R> {
     session: Arc<Mutex<S>>,
     reader: Arc<Mutex<R>>,
@@ -33361,6 +33432,9 @@ struct DrivenHalf<S, R> {
     /// The answer the writer owes before its first payload: the reference buffers it, so one
     /// record carries both and the reader's first `Read` never sees a two-byte record alone.
     write_prefix: Option<Vec<u8>>,
+    /// A relay lane takes ciphertext with a nonblocking read and parks on the descriptor it notes,
+    /// instead of holding a pooled worker in the socket's timeout wait.
+    driven_read: Option<DrivenRead<R>>,
 }
 
 impl<S, R> Clone for DrivenHalf<S, R> {
@@ -33377,6 +33451,7 @@ impl<S, R> Clone for DrivenHalf<S, R> {
             answer: self.answer,
             refused: self.refused.clone(),
             write_prefix: self.write_prefix.clone(),
+            driven_read: self.driven_read,
         }
     }
 }
@@ -33398,6 +33473,7 @@ impl<S, R> DrivenHalf<S, R> {
             answer: crate::vision::Answer::None,
             refused: None,
             write_prefix: None,
+            driven_read: None,
         }
     }
 
@@ -33418,6 +33494,14 @@ impl<S, R> DrivenHalf<S, R> {
         if let Some(refused) = self.refused.take() {
             refused();
         }
+    }
+}
+
+impl<S> DrivenHalf<S, Connection> {
+    /// A relay lane reads this transport without a socket timeout wait, parking on the descriptor
+    /// the ready read names instead.
+    fn relay_ready(&mut self) {
+        self.driven_read = Some(Connection::read_ready);
     }
 }
 
@@ -33444,7 +33528,12 @@ impl<S: CipherOpen, R: Read> DrivenHalf<S, R> {
                         .reader
                         .lock()
                         .map_err(|_| std::io::Error::other("tls half poisoned"))?;
-                    reader.read(&mut self.scratch)
+                    match self.driven_read {
+                        Some(read_ready) if crate::proxy::relay_step_owns_poll() => {
+                            read_ready(&mut reader, &mut self.scratch)
+                        }
+                        _ => reader.read(&mut self.scratch),
+                    }
                 };
                 match read {
                     Ok(0) => {
@@ -46959,6 +47048,7 @@ pub(crate) mod lane_pool {
         fn run(&mut self) -> Next {
             {
                 crate::proxy::forget_wait_fd();
+                crate::proxy::forget_wait_source();
                 crate::proxy::forget_wait_finish();
                 crate::proxy::forget_wait_idle();
             }
@@ -47051,6 +47141,7 @@ pub(crate) mod lane_pool {
         finish: Option<std::sync::Arc<crate::proxy::RelayFinish>>,
         lane: Mutex<Option<Lane>>,
         pool: std::sync::Weak<Pool>,
+        source: Option<std::sync::Weak<Wake>>,
     }
 
     impl ReadySlot {
@@ -47076,11 +47167,45 @@ pub(crate) mod lane_pool {
             *self.lane.lock().unwrap_or_else(PoisonError::into_inner) = Some(lane);
         }
 
-        /// The sibling ended: hand this lane back now, and wake the reaper so it drops the empty slot.
-        pub(crate) fn wake_ended(&self) {
+        fn unlink(self: &std::sync::Arc<Self>) {
+            if let Some(flow) = self.finish.as_ref() {
+                flow.unwatch_park(self);
+            }
+            if let Some(source) = self.source.as_ref().and_then(std::sync::Weak::upgrade) {
+                source.remove(self.id);
+            }
+        }
+
+        /// The source this lane reads queued work: hand the lane back and retire its reactor entry.
+        pub(crate) fn wake_waiting(self: &std::sync::Arc<Self>) {
             let Some(lane) = self.take_lane() else {
+                self.unlink();
                 return;
             };
+            self.unlink();
+            let Some(pool) = self.pool.upgrade() else {
+                return;
+            };
+            if let Ok(mut retired) = pool.retired.lock() {
+                retired.push(self.id);
+            }
+            {
+                let mut ready = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
+                ready.push_back(lane);
+            }
+            pool.notify.notify_all();
+            if let Some(wake) = pool.wake.as_ref() {
+                wake.post();
+            }
+        }
+
+        /// The sibling ended: hand this lane back now, and wake the reaper so it drops the empty slot.
+        pub(crate) fn wake_ended(self: &std::sync::Arc<Self>) {
+            let Some(lane) = self.take_lane() else {
+                self.unlink();
+                return;
+            };
+            self.unlink();
             let Some(pool) = self.pool.upgrade() else {
                 return;
             };
@@ -47098,6 +47223,69 @@ pub(crate) mod lane_pool {
             if let Some(wake) = pool.wake.as_ref() {
                 wake.post();
             }
+        }
+    }
+
+    /// Lanes parked on a stream queue, woken when the queue receives bytes or ends. The wake owns the
+    /// slots so a lane parked with no descriptor keeps its carrier until the push or the end takes it.
+    pub(crate) struct Wake {
+        state: Mutex<WakeState>,
+    }
+
+    struct WakeState {
+        slots: Vec<std::sync::Arc<ReadySlot>>,
+        generation: u64,
+    }
+
+    impl Wake {
+        pub(crate) fn new() -> Self {
+            Self {
+                state: Mutex::new(WakeState {
+                    slots: Vec::new(),
+                    generation: 0,
+                }),
+            }
+        }
+
+        /// The generation a reader saw while its queue was empty.
+        pub(crate) fn generation(&self) -> u64 {
+            self.state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .generation
+        }
+
+        /// Registers a slot only when no push or end happened since `seen`; false means the lane must
+        /// retake its turn at once instead of parking on a wake that already passed.
+        fn watch(&self, slot: std::sync::Arc<ReadySlot>, seen: u64) -> bool {
+            let mut held = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if held.generation != seen {
+                return false;
+            }
+            held.slots.push(slot);
+            true
+        }
+
+        pub(crate) fn wake(&self) {
+            let slots = {
+                let mut held = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                held.generation = held.generation.wrapping_add(1);
+                if held.slots.is_empty() {
+                    return;
+                }
+                std::mem::take(&mut held.slots)
+            };
+            for slot in slots {
+                slot.wake_waiting();
+            }
+        }
+
+        fn remove(&self, id: u64) {
+            self.state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .slots
+                .retain(|slot| slot.id != id);
         }
     }
 
@@ -47224,6 +47412,13 @@ pub(crate) mod lane_pool {
 
     static MUX_POOL: OnceLock<std::sync::Arc<Pool>> = OnceLock::new();
 
+    /// An `AnyTLS` server's session demux, stream relays and pooled `UoT` lanes share these few workers:
+    /// every lane parks on its own descriptor or stream queue, so four carry a full cell without a
+    /// worker per flow. Client `AnyTLS` and every other protocol keep the shared relay pool.
+    pub(crate) const ANYTLS_SERVER_LANES: usize = 4;
+
+    static ANYTLS_SERVER_POOL: OnceLock<std::sync::Arc<Pool>> = OnceLock::new();
+
     /// The codec legs run on their own pool: a v3 detour must keep as many flows in flight as the
     /// thread pair it replaced, and their decode/encode state must not queue behind a plain relay.
     static CODEC_POOL: OnceLock<std::sync::Arc<Pool>> = OnceLock::new();
@@ -47313,7 +47508,10 @@ pub(crate) mod lane_pool {
     /// The datagrams a pump just took are inside the connection, not on the socket: the lanes parked
     /// on that socket are handed back here, since their descriptor will never report the read.
     pub(crate) fn note_drained(key: WaitFd) {
-        for pool in [POOL.get(), DEMUX_POOL.get()].into_iter().flatten() {
+        for pool in [POOL.get(), DEMUX_POOL.get(), ANYTLS_SERVER_POOL.get()]
+            .into_iter()
+            .flatten()
+        {
             if pool.wake.is_none()
                 || stopping(pool)
                 || !pool.reaping.load(std::sync::atomic::Ordering::Relaxed)
@@ -47617,9 +47815,11 @@ pub(crate) mod lane_pool {
     /// Parks an idle lane on the descriptor its read timed out on, so the peer's write wakes it
     /// instead of the lane re-reading every poll quantum. The check falls due once per response-idle
     /// budget, which is what notices a sibling that ended while this direction stayed quiet.
+    #[allow(clippy::too_many_lines)]
     fn park_ready(pool: &std::sync::Arc<Pool>, lane: Lane) -> Result<(), Lane> {
         if !lane.relay || pool.mux.load(std::sync::atomic::Ordering::Relaxed) {
             crate::proxy::forget_wait_idle();
+            crate::proxy::forget_wait_source();
             crate::proxy::take_wait_fd();
             crate::proxy::take_wait_write();
             crate::proxy::take_wait_drained();
@@ -47627,13 +47827,83 @@ pub(crate) mod lane_pool {
         }
         let write = crate::proxy::write_wait_pending();
         let drained_only = crate::proxy::take_wait_drained();
-        let Some(fd) = crate::proxy::take_wait_fd() else {
-            crate::proxy::forget_wait_idle();
-            crate::proxy::take_wait_write();
-            return Err(lane);
-        };
+        let fd = crate::proxy::take_wait_fd();
+        let source = crate::proxy::take_wait_source();
         let _ = crate::proxy::take_wait_write();
+        if fd.is_none() {
+            let Some((source, seen)) = source else {
+                crate::proxy::forget_wait_idle();
+                crate::proxy::take_wait_finish();
+                return Err(lane);
+            };
+            if pool.wake.is_none() || stopping(pool) || !start_reaper(pool) {
+                crate::proxy::forget_wait_idle();
+                crate::proxy::take_wait_finish();
+                return Err(lane);
+            }
+            let noted = crate::proxy::take_wait_idle();
+            let idle = noted.unwrap_or(crate::budgets::RELAY_RESPONSE_IDLE);
+            let slot = std::sync::Arc::new(ReadySlot {
+                id: pool
+                    .next_slot
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                due: std::sync::OnceLock::new(),
+                fd: 0,
+                write: false,
+                drained_only: true,
+                finish: crate::proxy::take_wait_finish(),
+                lane: Mutex::new(None),
+                pool: std::sync::Arc::downgrade(pool),
+                source: Some(std::sync::Arc::downgrade(&source)),
+            });
+            slot.put_lane(lane);
+            if !source.watch(std::sync::Arc::clone(&slot), seen) {
+                slot.unlink();
+                if let Some(lane) = slot.take_lane() {
+                    let mut ready = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
+                    ready.push_back(lane);
+                    drop(ready);
+                    pool.notify.notify_all();
+                }
+                return Ok(());
+            }
+            let ended = slot.finish.as_ref().map(|flow| flow.watch_park(&slot));
+            if slot.is_empty() {
+                slot.unlink();
+                return Ok(());
+            }
+            let now = std::time::Instant::now();
+            let due = match ended {
+                None => Some(now + idle),
+                Some(None) => noted.map(|wait| now + wait),
+                Some(Some(at)) => Some(at + idle),
+            };
+            let _ = slot.due.set(due);
+            #[cfg(test)]
+            {
+                *pool
+                    .last_ready_due
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) =
+                    Some(due.map_or(ReadyClock::None, ReadyClock::At));
+            }
+            pool.waiting
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(slot);
+            if let Some(wake) = pool.wake.as_ref() {
+                wake.post();
+            }
+            #[cfg(test)]
+            pool.ready_parks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(());
+        }
+        let fd = fd.expect("checked above");
+        let _ = source;
         if pool.wake.is_none() || stopping(pool) || !start_reaper(pool) {
+            crate::proxy::forget_wait_idle();
+            crate::proxy::take_wait_finish();
             return Err(lane);
         }
         let noted = crate::proxy::take_wait_idle();
@@ -47649,6 +47919,7 @@ pub(crate) mod lane_pool {
             finish: crate::proxy::take_wait_finish(),
             lane: Mutex::new(None),
             pool: std::sync::Arc::downgrade(pool),
+            source: None,
         });
         slot.put_lane(lane);
         // Watch before reading the end, so a racing end either wakes this slot or leaves the grace it arms.
@@ -48167,7 +48438,11 @@ pub(crate) mod lane_pool {
             let fd = slot.fd;
             let id = slot.id;
             let drained_only = slot.drained_only;
+            let source = slot.source.is_some();
             self.slots.insert(id, slot);
+            if source {
+                return None;
+            }
             if drained_only {
                 self.drained.entry(fd).or_default().push(id);
                 return None;
@@ -48216,6 +48491,10 @@ pub(crate) mod lane_pool {
             let Some(slot) = self.slots.remove(&id) else {
                 return;
             };
+            if slot.source.is_some() {
+                slot.unlink();
+                return;
+            }
             if slot.drained_only {
                 self.remove_drained(slot.fd, id);
             } else {
@@ -48255,11 +48534,10 @@ pub(crate) mod lane_pool {
                     continue;
                 };
                 let Some(lane) = slot.take_lane() else {
+                    slot.unlink();
                     continue;
                 };
-                if let Some(flow) = slot.finish.as_ref() {
-                    flow.unwatch_park(&slot);
-                }
+                slot.unlink();
                 lanes.push(lane);
             }
             if remaining.is_empty() {
@@ -48279,11 +48557,10 @@ pub(crate) mod lane_pool {
                     continue;
                 };
                 let Some(lane) = slot.take_lane() else {
+                    slot.unlink();
                     continue;
                 };
-                if let Some(flow) = slot.finish.as_ref() {
-                    flow.unwatch_park(&slot);
-                }
+                slot.unlink();
                 lanes.push(lane);
             }
         }
@@ -48297,17 +48574,18 @@ pub(crate) mod lane_pool {
                 let Some(slot) = self.slots.remove(&id) else {
                     continue;
                 };
-                if slot.drained_only {
-                    self.remove_drained(slot.fd, id);
-                } else {
-                    self.settle_fd(slot.fd);
+                if slot.source.is_none() {
+                    if slot.drained_only {
+                        self.remove_drained(slot.fd, id);
+                    } else {
+                        self.settle_fd(slot.fd);
+                    }
                 }
                 let Some(lane) = slot.take_lane() else {
+                    slot.unlink();
                     continue;
                 };
-                if let Some(flow) = slot.finish.as_ref() {
-                    flow.unwatch_park(&slot);
-                }
+                slot.unlink();
                 ready.push(lane);
             }
         }
@@ -48381,11 +48659,10 @@ pub(crate) mod lane_pool {
                     continue;
                 };
                 let Some(lane) = slot.take_lane() else {
+                    slot.unlink();
                     continue;
                 };
-                if let Some(flow) = slot.finish.as_ref() {
-                    flow.unwatch_park(&slot);
-                }
+                slot.unlink();
                 ready.push(lane);
             }
             // After the fresh slots are in, so a datagram drained before its lane parked still names it.
@@ -48579,6 +48856,23 @@ pub(crate) mod lane_pool {
     pub(crate) fn submit_mux(step: Step, complete: Complete) {
         let pool = mux_pool();
         submit_to(&pool, step, complete);
+    }
+
+    fn anytls_server_pool() -> std::sync::Arc<Pool> {
+        std::sync::Arc::clone(
+            ANYTLS_SERVER_POOL.get_or_init(|| spawn_pool_with(ANYTLS_SERVER_LANES, None)),
+        )
+    }
+
+    /// Starts the `AnyTLS` server pool before a lane is submitted, so a relay pair never runs inline on
+    /// the session or setup worker that queued it.
+    pub(crate) fn start_anytls_server() -> bool {
+        start_in(&anytls_server_pool())
+    }
+
+    /// An `AnyTLS` server lane: signed session demultiplexing, a stream relay leg or a pooled `UoT` leg.
+    pub(crate) fn submit_anytls_server(step: Step, complete: Complete) {
+        submit_to(&anytls_server_pool(), step, complete);
     }
 
     /// The demux of a muxed carrier, kept off the relay workers it feeds.
@@ -49170,6 +49464,7 @@ pub(crate) mod lane_pool {
                 finish: None,
                 lane: Mutex::new(None),
                 pool: std::sync::Weak::new(),
+                source: None,
             });
             let _ = slot.due.set(None);
             slot.put_lane(Lane {
@@ -49205,6 +49500,7 @@ pub(crate) mod lane_pool {
                 finish: Some(std::sync::Arc::clone(&flow)),
                 lane: Mutex::new(None),
                 pool: std::sync::Weak::new(),
+                source: None,
             });
             let at_end = flow.watch_park(&slot).expect("the sibling ended");
             thread::sleep(Duration::from_millis(20));
@@ -49241,6 +49537,7 @@ pub(crate) mod lane_pool {
                     finish: None,
                     lane: Mutex::new(None),
                     pool: std::sync::Arc::downgrade(&pool),
+                    source: None,
                 });
                 slot.put_lane(Lane {
                     step: Box::new(|| Next::Done),
@@ -49323,6 +49620,7 @@ pub(crate) mod lane_pool {
                 finish: None,
                 lane: Mutex::new(None),
                 pool: std::sync::Arc::downgrade(&pool),
+                source: None,
             });
             slot.put_lane(Lane {
                 step: Box::new(|| Next::Done),
@@ -49369,6 +49667,7 @@ pub(crate) mod lane_pool {
                     finish: None,
                     lane: Mutex::new(None),
                     pool: std::sync::Arc::downgrade(&pool),
+                    source: None,
                 });
                 slot.put_lane(Lane {
                     step: Box::new(|| Next::Done),
@@ -50933,9 +51232,8 @@ impl<S: ferrox_core::tls::TlsProvider + ferrox_core::tls::RecordAlignment + Send
         let Ok(mut out) = self.out.lock() else {
             return false;
         };
-        let session = Arc::clone(&self.session);
         let sealed = write_windows(parts, |window| {
-            let sealed = match session.lock() {
+            let sealed = match self.session.lock() {
                 Ok(mut session) => session.seal_slices_into(window, &mut out.bytes).is_ok(),
                 Err(_) => false,
             };
@@ -50979,8 +51277,18 @@ impl<S: ferrox_core::tls::TlsProvider + ferrox_core::tls::RecordAlignment + Send
             return Accepted::Lost;
         };
         if !out.paced {
-            drop(out);
-            return if <Self as FrameWrite>::write_slices(self, parts) {
+            let sealed = write_windows(parts, |window| {
+                let sealed = match self.session.lock() {
+                    Ok(mut session) => session.seal_slices_into(window, &mut out.bytes).is_ok(),
+                    Err(_) => false,
+                };
+                sealed && (out.bytes.len() < SESSION_BATCH || out.send().is_ok())
+            });
+            if !sealed {
+                out.bytes.clear();
+                return Accepted::Lost;
+            }
+            return if out.send().is_ok() {
                 Accepted::All
             } else {
                 Accepted::Lost
@@ -50995,8 +51303,7 @@ impl<S: ferrox_core::tls::TlsProvider + ferrox_core::tls::RecordAlignment + Send
             }
         }
         let start = out.bytes.len();
-        let session = Arc::clone(&self.session);
-        let sealed = write_windows(parts, |window| match session.lock() {
+        let sealed = write_windows(parts, |window| match self.session.lock() {
             Ok(mut session) => session.seal_slices_into(window, &mut out.bytes).is_ok(),
             Err(_) => false,
         });
@@ -53339,7 +53646,7 @@ pub(crate) fn read_socks_named(stream: &mut dyn Read, atyp: u8) -> Option<Destin
 }
 
 /// What the client asked for: a name the edge resolves itself, or an address. A name stays a name down to the request bytes, because a client that looks the name up itself sends the edge an address for a destination it never kept, and the lookup itself is visible to whoever watches its resolver.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Destination {
     Name(String, u16),
     Address(SocketAddr),
@@ -85690,6 +85997,56 @@ mod tests {
         want.extend_from_slice(&body);
         want.extend_from_slice(&tail);
         assert_eq!(seam.out, want, "the same bytes, in the same order");
+    }
+
+    /// An unpaced offered frame seals straight from the caller's slices in one record and leaves in one send, with the caller's buffer untouched.
+    #[test]
+    fn an_offered_frame_reaches_the_tls_session_without_staging() {
+        let seam = Arc::new(Mutex::new(Seam::default()));
+        let transport = CountedTransport::default();
+        let mut writer: TlsHalf<CountedSession, Connection> = TlsHalf {
+            session: Arc::new(Mutex::new(CountedSession {
+                seam: Arc::clone(&seam),
+            })),
+            out: Arc::new(Mutex::new(Sealed::new(transport.clone()))),
+            driven: None,
+            sleep_on_timeout: false,
+        };
+        let body: Vec<u8> = (0..1400).map(|i| (i as u8) ^ 0x3C).collect();
+        let base = body.as_ptr() as usize;
+        let capacity = body.capacity();
+        let head = crate::h2::frame_head(body.len(), crate::h2::T_DATA, 0, 9);
+
+        assert!(matches!(
+            writer.offer_slices(&[&head, &body[..]]),
+            Accepted::All
+        ));
+
+        assert_eq!(
+            body.as_ptr() as usize,
+            base,
+            "the caller's base is unchanged"
+        );
+        assert_eq!(
+            body.capacity(),
+            capacity,
+            "the caller's capacity is unchanged"
+        );
+        {
+            let seam = seam.lock().expect("records");
+            assert_eq!(seam.writes, 0, "the record is not written part by part");
+            assert_eq!(seam.calls.len(), 1, "one seal carries head and body");
+            assert_eq!(seam.calls[0].0, 2, "head and body");
+            assert_eq!(seam.calls[0].1[1], base, "the body is the caller's buffer");
+        }
+        let mut want = Vec::new();
+        want.extend_from_slice(&head);
+        want.extend_from_slice(&body);
+        assert_eq!(
+            *transport.bytes.lock().expect("bytes"),
+            want,
+            "the same bytes, in the same order"
+        );
     }
 
     /// The VLESS answer rides the first downlink slice: the reference buffers it, so one record
