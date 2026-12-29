@@ -753,6 +753,11 @@ impl StreamState {
             match step {
                 PullStep::Progress | PullStep::Closed => {}
                 PullStep::Idle => {
+                    if proxy::relay_step_owns_poll() {
+                        drop(inner);
+                        shared.note_wait();
+                        return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+                    }
                     if let Some(deadline) = deadline
                         && Instant::now() >= deadline
                     {
