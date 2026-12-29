@@ -31831,10 +31831,7 @@ pub(crate) fn tls_client_halves(
     session: ferrox_core::tls::ClientSession<Connection>,
 ) -> Option<(Box<dyn Read + Send>, Box<dyn FrameWrite + Send>)> {
     let raw = session.get_ref().try_clone().ok()?;
-    let (mut reader, writer) = session_halves(session, raw);
-    if let Some(driven) = reader.driven.as_mut() {
-        driven.relay_ready();
-    }
+    let (reader, writer) = session_halves(session, raw);
     Some((Box::new(reader), Box::new(writer)))
 }
 
