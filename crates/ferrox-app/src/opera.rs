@@ -14,9 +14,9 @@ use std::collections::VecDeque;
 use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Default refresh period for the device credentials.
@@ -328,11 +328,22 @@ impl From<String> for OperaRefusal {
     }
 }
 
-/// A bounded fixed worker pool: jobs are plain closures run on a fixed number of threads.
+/// A bounded fixed worker pool: jobs are plain closures run on up to `workers` threads, spawned on demand and retired after an idle window so an unused pool holds no stack or arena.
 type PoolJob = Box<dyn FnOnce() + Send + 'static>;
 
+const WORKER_STACK_BYTES: usize = 512 * 1024;
+const WORKER_IDLE: Duration = Duration::from_secs(2);
+
+struct PoolState {
+    queue: Mutex<VecDeque<PoolJob>>,
+    ready: Condvar,
+    live: AtomicUsize,
+    next: AtomicUsize,
+    closed: AtomicBool,
+}
+
 struct JobPool {
-    jobs: Mutex<Option<mpsc::Sender<PoolJob>>>,
+    state: Arc<PoolState>,
     workers: usize,
 }
 
@@ -346,46 +357,92 @@ impl std::fmt::Debug for JobPool {
 
 impl JobPool {
     fn new(workers: usize) -> Self {
-        let (tx, rx) = mpsc::channel::<PoolJob>();
-        let rx = Arc::new(Mutex::new(rx));
-        for index in 0..workers.max(1) {
-            let rx = Arc::clone(&rx);
-            let _ = std::thread::Builder::new()
-                .name(format!("opera-worker-{index}"))
-                .spawn(move || {
-                    loop {
-                        let job = {
-                            let Ok(guard) = rx.lock() else { break };
-                            match guard.recv() {
-                                Ok(job) => job,
-                                Err(_) => break,
-                            }
-                        };
-                        job();
-                    }
-                });
-        }
         Self {
-            jobs: Mutex::new(Some(tx)),
+            state: Arc::new(PoolState {
+                queue: Mutex::new(VecDeque::new()),
+                ready: Condvar::new(),
+                live: AtomicUsize::new(0),
+                next: AtomicUsize::new(0),
+                closed: AtomicBool::new(false),
+            }),
             workers: workers.max(1),
         }
     }
 
     fn submit(&self, job: impl FnOnce() + Send + 'static) -> bool {
-        let Ok(guard) = self.jobs.lock() else {
-            return false;
+        let spawn = {
+            let Ok(mut queue) = self.state.queue.lock() else {
+                return false;
+            };
+            if self.state.closed.load(Ordering::Acquire) {
+                return false;
+            }
+            queue.push_back(Box::new(job));
+            self.state.live.load(Ordering::Acquire) < self.workers
         };
-        guard
-            .as_ref()
-            .is_some_and(|tx| tx.send(Box::new(job)).is_ok())
+        if spawn {
+            self.spawn();
+        }
+        self.state.ready.notify_one();
+        true
+    }
+
+    fn spawn(&self) {
+        let Ok(_) = self
+            .state
+            .live
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |live| {
+                (live < self.workers).then_some(live + 1)
+            })
+        else {
+            return;
+        };
+        let state = Arc::clone(&self.state);
+        let index = state.next.fetch_add(1, Ordering::Relaxed);
+        let spawned = std::thread::Builder::new()
+            .name(format!("opera-worker-{index}"))
+            .stack_size(WORKER_STACK_BYTES)
+            .spawn(move || {
+                loop {
+                    let job = {
+                        let Ok(mut queue) = state.queue.lock() else {
+                            break;
+                        };
+                        loop {
+                            if let Some(job) = queue.pop_front() {
+                                break Some(job);
+                            }
+                            if state.closed.load(Ordering::Acquire) {
+                                break None;
+                            }
+                            match state.ready.wait_timeout(queue, WORKER_IDLE) {
+                                Ok((guard, waited)) => {
+                                    queue = guard;
+                                    if waited.timed_out() && queue.is_empty() {
+                                        state.live.fetch_sub(1, Ordering::AcqRel);
+                                        break None;
+                                    }
+                                }
+                                Err(_) => break None,
+                            }
+                        }
+                    };
+                    match job {
+                        Some(job) => job(),
+                        None => break,
+                    }
+                }
+            });
+        if spawned.is_err() {
+            self.state.live.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
 impl Drop for JobPool {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.jobs.lock() {
-            guard.take();
-        }
+        self.state.closed.store(true, Ordering::Release);
+        self.state.ready.notify_all();
     }
 }
 
