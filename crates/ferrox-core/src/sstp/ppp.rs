@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use sha1::{Digest as _, Sha1};
 
 use super::auth::{AuthConfig, AuthResult, Exchange};
@@ -69,18 +70,33 @@ pub struct Framing {
 
 impl Framing {
     pub fn header(self, protocol: u16) -> Vec<u8> {
-        if protocol != LCP {
-            if self.pfc && protocol < 256 {
-                if self.acfc {
-                    return vec![protocol as u8];
-                }
-                return vec![0xff, 3, protocol as u8];
-            }
+        let (header, length) = self.header_bytes(protocol);
+        header[..length].to_vec()
+    }
+
+    pub(crate) fn header_bytes(self, protocol: u16) -> ([u8; 4], usize) {
+        let mut header = [0u8; 4];
+        let length = if protocol != LCP && self.pfc && protocol < 256 {
             if self.acfc {
-                return vec![(protocol >> 8) as u8, protocol as u8];
+                header[0] = protocol as u8;
+                1
+            } else {
+                header[..3].copy_from_slice(&[0xff, 3, protocol as u8]);
+                3
             }
-        }
-        vec![0xff, 3, (protocol >> 8) as u8, protocol as u8]
+        } else if protocol != LCP && self.acfc {
+            header[..2].copy_from_slice(&[(protocol >> 8) as u8, protocol as u8]);
+            2
+        } else {
+            header.copy_from_slice(&[0xff, 3, (protocol >> 8) as u8, protocol as u8]);
+            4
+        };
+        (header, length)
+    }
+
+    fn write_header(self, protocol: u16, out: &mut Vec<u8>) {
+        let (header, length) = self.header_bytes(protocol);
+        out.extend_from_slice(&header[..length]);
     }
 }
 
@@ -109,6 +125,15 @@ pub fn parse_frame(frame: &[u8]) -> (u16, &[u8]) {
         return (0, &[]);
     }
     (u16::from_be_bytes([frame[0], frame[1]]), &frame[2..])
+}
+
+fn split_frame(frame: Bytes) -> Option<(u16, Bytes, usize)> {
+    if !frame_valid(&frame) {
+        return None;
+    }
+    let (protocol, payload) = parse_frame(&frame);
+    let offset = frame.len() - payload.len();
+    Some((protocol, frame, offset))
 }
 
 #[derive(Clone)]
@@ -925,6 +950,14 @@ const IPV6CP_INDEX: usize = 2;
 const CCP_INDEX: usize = 3;
 
 impl Link {
+    pub(crate) fn sends_encrypted(&self) -> bool {
+        self.ccp.sender.is_some()
+    }
+
+    pub(crate) fn peer_framing(&self) -> Framing {
+        self.lcp_options.peer_framing
+    }
+
     pub fn new(authentication: AuthConfig, mtu: u32, now: Instant) -> Self {
         let lcp_options = LcpOptions::init(&authentication, mtu);
         let mut controls = [
@@ -1114,9 +1147,10 @@ impl Link {
                 self.lcp_options.transmit_mru()
             ));
         }
-        let header = self.lcp_options.peer_framing.header(protocol);
-        let mut frame = Vec::with_capacity(header.len() + payload.len());
-        frame.extend_from_slice(&header);
+        let mut frame = Vec::with_capacity(4 + payload.len());
+        self.lcp_options
+            .peer_framing
+            .write_header(protocol, &mut frame);
         frame.extend_from_slice(payload);
         self.outbox.push(frame);
         Ok(())
@@ -1131,16 +1165,43 @@ impl Link {
     }
 
     pub fn encode_packet(&mut self, protocol: u16, payload: &[u8]) -> Vec<u8> {
-        let (protocol, data) = if self.ccp.sender.is_some() {
-            (COMPRESSED, self.ccp.encrypt(protocol, payload))
-        } else {
-            (protocol, payload.to_vec())
-        };
-        let header = self.lcp_options.peer_framing.header(protocol);
-        let mut frame = Vec::with_capacity(header.len() + data.len());
-        frame.extend_from_slice(&header);
-        frame.extend_from_slice(&data);
+        let mut frame = Vec::with_capacity(4 + payload.len());
+        self.encode_packet_into(protocol, payload, &mut frame);
         frame
+    }
+
+    pub fn encode_packet_into(&mut self, protocol: u16, payload: &[u8], out: &mut Vec<u8>) {
+        if self.ccp.sender.is_some() {
+            let data = self.ccp.encrypt(protocol, payload);
+            self.lcp_options.peer_framing.write_header(COMPRESSED, out);
+            out.extend_from_slice(&data);
+        } else {
+            self.lcp_options.peer_framing.write_header(protocol, out);
+            out.extend_from_slice(payload);
+        }
+    }
+
+    pub fn send_state(&self) -> ([u8; 4], Option<[u8; 16]>, u32) {
+        let mut local4 = [0; 4];
+        let mut local6 = None;
+        if self.ccp.requested() && self.controls[CCP_INDEX].deadline.is_some() {
+            return (local4, local6, u32::from(self.lcp_options.mtu()));
+        }
+        let mut mtu = u32::from(self.lcp_options.mtu());
+        if self.ccp.sender.is_some() {
+            mtu = mtu.saturating_sub(MPPE_OVERHEAD);
+        }
+        if self.controls[IPCP_INDEX].opened()
+            && let Some(options) = &self.ipcp_options
+        {
+            local4 = options.local;
+        }
+        if self.controls[IPV6CP_INDEX].opened()
+            && let Some(options) = &self.ipv6cp_options
+        {
+            local6 = Some(link_local(options.local));
+        }
+        (local4, local6, mtu)
     }
 
     fn send_control(&mut self, protocol: u16, code: u8, id: u8, data: &[u8]) -> Result<(), String> {
@@ -1283,23 +1344,26 @@ impl Link {
     }
 
     pub fn decode(&mut self, frame: &[u8]) -> Result<(u16, Vec<u8>), String> {
-        Ok(self.decode_frame(frame)?.unwrap_or((0, Vec::new())))
+        let Some((protocol, frame, offset)) = self.decode_frame(Bytes::copy_from_slice(frame))?
+        else {
+            return Ok((0, Vec::new()));
+        };
+        Ok((protocol, frame[offset..].to_vec()))
     }
 
-    pub(super) fn decode_frame(&mut self, frame: &[u8]) -> Result<Option<(u16, Vec<u8>)>, String> {
-        if !frame_valid(frame) {
+    pub(super) fn decode_frame(
+        &mut self,
+        frame: Bytes,
+    ) -> Result<Option<(u16, Bytes, usize)>, String> {
+        let Some((protocol, frame, offset)) = split_frame(frame) else {
             return Ok(None);
-        }
-        let (protocol, payload) = parse_frame(frame);
+        };
         if protocol == COMPRESSED {
+            let (_, payload) = parse_frame(&frame);
             let decrypted = self.decrypt(payload)?;
-            if !frame_valid(&decrypted) {
-                return Ok(None);
-            }
-            let (protocol, payload) = parse_frame(&decrypted);
-            return Ok(Some((protocol, payload.to_vec())));
+            return Ok(split_frame(Bytes::from(decrypted)));
         }
-        Ok(Some((protocol, payload.to_vec())))
+        Ok(Some((protocol, frame, offset)))
     }
 
     fn reject_protocol(&mut self, protocol: u16, payload: &[u8]) -> Result<(), String> {
@@ -1712,4 +1776,20 @@ fn random_interface_id() -> [u8; 8] {
 
 pub fn local_ipv6_link_local(iid: [u8; 8]) -> [u8; 16] {
     link_local(iid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_frame_keeps_the_receive_allocation() {
+        let frame = Bytes::from(vec![0xff, 3, 0x00, 0x21, 0x45, 0, 0, 20]);
+        let base = frame.as_ptr();
+        let (protocol, decoded, offset) = split_frame(frame).unwrap();
+        assert_eq!(protocol, IPV4);
+        assert_eq!(offset, 4);
+        assert_eq!(decoded.as_ptr(), base);
+        assert_eq!(&decoded[offset..], &[0x45, 0, 0, 20]);
+    }
 }

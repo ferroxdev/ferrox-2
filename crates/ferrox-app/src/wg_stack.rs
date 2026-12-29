@@ -10,7 +10,8 @@
 //! datagram lane dials them, so this file builds and parses their packets
 //! directly and leaves their routing to the caller.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, UdpSocket};
 #[cfg(unix)]
@@ -102,7 +103,7 @@ const TUN_TICK: Duration = Duration::from_millis(1);
 const LANE_TICK: Duration = Duration::from_millis(10);
 /// The most inner packets the tunnel reader may queue before the stack drains
 /// them; past it the oldest is dropped, as a full device would drop.
-const RX_PACKETS: usize = 4096;
+pub(crate) const RX_PACKETS: usize = 4096;
 /// The most datagrams one stack turn consumes before it polls: a turn that
 /// drained a long ACK backlog would answer with a burst the peer's socket
 /// cannot hold, and a TCP retransmit costs more than the poll saves.
@@ -305,7 +306,7 @@ impl Drop for LanePacket {
 /// packet `smoltcp` emits is left in `tx` for the tunnel writer.
 struct QueueDevice {
     rx: VecDeque<(Buf, usize)>,
-    tx: VecDeque<Vec<u8>>,
+    tx: VecDeque<Buf>,
     mtu: usize,
     headroom: usize,
     recycle: Option<Sender<Vec<u8>>>,
@@ -393,7 +394,7 @@ impl Drop for QueueRx {
 
 /// The transmit token that prepends tunnel headroom and a tag to one segment.
 struct QueueTx<'a> {
-    tx: &'a mut VecDeque<Vec<u8>>,
+    tx: &'a mut VecDeque<Buf>,
     headroom: usize,
 }
 
@@ -407,7 +408,7 @@ impl TxToken for QueueTx<'_> {
         let mut buffer = Vec::with_capacity(self.headroom + len + WG_TAG_SIZE);
         buffer.resize(self.headroom + len, 0);
         let answer = f(&mut buffer[self.headroom..]);
-        self.tx.push_back(buffer);
+        self.tx.push_back(Buf::Vec(buffer));
         answer
     }
 }
@@ -510,12 +511,65 @@ impl Readiness {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+struct Readiness {
+    fds: Vec<windows_sys::Win32::Networking::WinSock::WSAPOLLFD>,
+    ready: Vec<bool>,
+}
+
+#[cfg(windows)]
+impl Readiness {
+    fn new() -> Self {
+        Self {
+            fds: Vec::new(),
+            ready: Vec::new(),
+        }
+    }
+
+    fn sync(&mut self, flows: &[Flow]) -> &[bool] {
+        self.sync_locals(flows.iter().map(|flow| &flow.local))
+    }
+
+    fn sync_locals<'a>(&mut self, locals: impl Iterator<Item = &'a Connection>) -> &[bool] {
+        use std::os::windows::io::AsRawSocket as _;
+        use windows_sys::Win32::Networking::WinSock::{
+            POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLRDNORM, SOCKET, WSAPoll,
+        };
+        self.fds.clear();
+        for local in locals {
+            self.fds
+                .push(windows_sys::Win32::Networking::WinSock::WSAPOLLFD {
+                    fd: local.as_raw_socket() as SOCKET,
+                    events: POLLIN | POLLRDNORM,
+                    revents: 0,
+                });
+        }
+        let count = u32::try_from(self.fds.len()).unwrap_or(u32::MAX);
+        // SAFETY: every row names a live socket of a stack flow, and WSAPoll writes only `revents`.
+        let answered = if self.fds.is_empty() {
+            0
+        } else {
+            unsafe { WSAPoll(self.fds.as_mut_ptr(), count, 0) }
+        };
+        self.ready.clear();
+        for entry in &self.fds {
+            self.ready.push(
+                answered < 0
+                    || (answered > 0
+                        && entry.revents & (POLLIN | POLLRDNORM | POLLHUP | POLLERR | POLLNVAL)
+                            != 0),
+            );
+        }
+        &self.ready
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 struct Readiness {
     ready: Vec<bool>,
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 impl Readiness {
     fn new() -> Self {
         Self { ready: Vec::new() }
@@ -675,6 +729,8 @@ pub(crate) enum ToTunnel {
     Unbounded(Sender<Vec<u8>>),
     Bounded(SyncSender<Vec<u8>>),
     Woken(SyncSender<Vec<u8>>, Arc<crate::masque_h2::Wake>),
+    Shared(SyncSender<Buf>),
+    SharedWoken(SyncSender<Buf>, Arc<crate::masque_h2::Wake>),
 }
 
 impl ToTunnel {
@@ -682,22 +738,95 @@ impl ToTunnel {
         Self::Woken(sender, wake)
     }
 
+    pub(crate) fn shared(sender: SyncSender<Buf>) -> Self {
+        Self::Shared(sender)
+    }
+
+    pub(crate) fn shared_woken(sender: SyncSender<Buf>, wake: Arc<crate::masque_h2::Wake>) -> Self {
+        Self::SharedWoken(sender, wake)
+    }
+
+    pub(crate) fn shares_buffers(&self) -> bool {
+        matches!(self, Self::Shared(_) | Self::SharedWoken(_, _))
+    }
+
+    pub(crate) fn notify(&self) {
+        if let Self::SharedWoken(_, wake) = self {
+            wake.post();
+        }
+    }
+
     pub(crate) fn send(&self, packet: Vec<u8>) -> Result<(), mpsc::SendError<Vec<u8>>> {
+        let sent = self
+            .send_buf(Buf::Vec(packet))
+            .map_err(|error| mpsc::SendError(error.0.into_vec()));
+        if sent.is_ok() {
+            self.notify();
+        }
+        sent
+    }
+
+    pub(crate) fn send_buf(&self, packet: Buf) -> Result<(), mpsc::SendError<Buf>> {
         match self {
-            Self::Unbounded(sender) => sender.send(packet),
-            Self::Bounded(sender) => sender.send(packet),
-            Self::Woken(sender, wake) => sender.send(packet).inspect(|()| wake.post()),
+            Self::Unbounded(sender) => sender
+                .send(packet.into_vec())
+                .map_err(|error| mpsc::SendError(Buf::Vec(error.0))),
+            Self::Bounded(sender) => sender
+                .send(packet.into_vec())
+                .map_err(|error| mpsc::SendError(Buf::Vec(error.0))),
+            Self::Woken(sender, wake) => sender
+                .send(packet.into_vec())
+                .map_err(|error| mpsc::SendError(Buf::Vec(error.0)))
+                .inspect(|()| wake.post()),
+            Self::Shared(sender) => sender.send(packet),
+            Self::SharedWoken(sender, wake) => sender.send(packet).inspect(|()| wake.post()),
         }
     }
 
     /// Offer a packet without waiting; the caller keeps it on `Full` so backpressure costs no segment.
-    fn try_send(&self, packet: Vec<u8>) -> Result<(), mpsc::TrySendError<Vec<u8>>> {
+    pub(crate) fn try_send(&self, packet: Vec<u8>) -> Result<(), mpsc::TrySendError<Vec<u8>>> {
+        let sent = self
+            .try_send_buf(Buf::Vec(packet))
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(packet) => mpsc::TrySendError::Full(packet.into_vec()),
+                mpsc::TrySendError::Disconnected(packet) => {
+                    mpsc::TrySendError::Disconnected(packet.into_vec())
+                }
+            });
+        if sent.is_ok() {
+            self.notify();
+        }
+        sent
+    }
+
+    pub(crate) fn try_send_buf(&self, packet: Buf) -> Result<(), mpsc::TrySendError<Buf>> {
         match self {
             Self::Unbounded(sender) => sender
-                .send(packet)
-                .map_err(|error| mpsc::TrySendError::Disconnected(error.0)),
-            Self::Bounded(sender) => sender.try_send(packet),
-            Self::Woken(sender, wake) => sender.try_send(packet).inspect(|()| wake.post()),
+                .send(packet.into_vec())
+                .map_err(|error| mpsc::TrySendError::Disconnected(Buf::Vec(error.0))),
+            Self::Bounded(sender) => {
+                sender
+                    .try_send(packet.into_vec())
+                    .map_err(|error| match error {
+                        mpsc::TrySendError::Full(packet) => {
+                            mpsc::TrySendError::Full(Buf::Vec(packet))
+                        }
+                        mpsc::TrySendError::Disconnected(packet) => {
+                            mpsc::TrySendError::Disconnected(Buf::Vec(packet))
+                        }
+                    })
+            }
+            Self::Woken(sender, wake) => sender
+                .try_send(packet.into_vec())
+                .map_err(|error| match error {
+                    mpsc::TrySendError::Full(packet) => mpsc::TrySendError::Full(Buf::Vec(packet)),
+                    mpsc::TrySendError::Disconnected(packet) => {
+                        mpsc::TrySendError::Disconnected(Buf::Vec(packet))
+                    }
+                })
+                .inspect(|()| wake.post()),
+            Self::Shared(sender) => sender.try_send(packet),
+            Self::SharedWoken(sender, wake) => sender.try_send(packet).inspect(|()| wake.post()),
         }
     }
 
@@ -707,29 +836,25 @@ impl ToTunnel {
         packet: Vec<u8>,
         deadline: StdInstant,
     ) -> Result<(), mpsc::SendError<Vec<u8>>> {
-        match self {
-            Self::Unbounded(sender) => sender.send(packet),
-            Self::Bounded(sender) | Self::Woken(sender, _) => {
-                let mut packet = packet;
-                loop {
-                    match sender.try_send(packet) {
-                        Ok(()) => {
-                            if let Self::Woken(_, wake) = self {
-                                wake.post();
-                            }
-                            return Ok(());
-                        }
-                        Err(mpsc::TrySendError::Full(returned)) => {
-                            packet = returned;
-                            if StdInstant::now() >= deadline {
-                                return Err(mpsc::SendError(packet));
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(1));
-                        }
-                        Err(mpsc::TrySendError::Disconnected(returned)) => {
-                            return Err(mpsc::SendError(returned));
-                        }
+        if let Self::Unbounded(sender) = self {
+            return sender.send(packet);
+        }
+        let mut packet = Buf::Vec(packet);
+        loop {
+            match self.try_send_buf(packet) {
+                Ok(()) => {
+                    self.notify();
+                    return Ok(());
+                }
+                Err(mpsc::TrySendError::Full(returned)) => {
+                    packet = returned;
+                    if StdInstant::now() >= deadline {
+                        return Err(mpsc::SendError(packet.into_vec()));
                     }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(mpsc::TrySendError::Disconnected(returned)) => {
+                    return Err(mpsc::SendError(returned.into_vec()));
                 }
             }
         }
@@ -738,31 +863,30 @@ impl ToTunnel {
     /// A bounded lane's reply reader must leave when its owner stops, even while the queue is full.
     fn send_or_stop(
         &self,
-        mut packet: Vec<u8>,
+        packet: Vec<u8>,
         stop: &AtomicBool,
     ) -> Result<(), mpsc::SendError<Vec<u8>>> {
-        match self {
-            Self::Unbounded(sender) => sender.send(packet),
-            Self::Bounded(sender) | Self::Woken(sender, _) => loop {
-                match sender.try_send(packet) {
-                    Ok(()) => {
-                        if let Self::Woken(_, wake) = self {
-                            wake.post();
-                        }
-                        return Ok(());
-                    }
-                    Err(mpsc::TrySendError::Full(again)) => {
-                        if stop.load(Ordering::Relaxed) {
-                            return Err(mpsc::SendError(again));
-                        }
-                        packet = again;
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                    Err(mpsc::TrySendError::Disconnected(again)) => {
-                        return Err(mpsc::SendError(again));
-                    }
+        if let Self::Unbounded(sender) = self {
+            return sender.send(packet);
+        }
+        let mut packet = Buf::Vec(packet);
+        loop {
+            match self.try_send_buf(packet) {
+                Ok(()) => {
+                    self.notify();
+                    return Ok(());
                 }
-            },
+                Err(mpsc::TrySendError::Full(again)) => {
+                    if stop.load(Ordering::Relaxed) {
+                        return Err(mpsc::SendError(again.into_vec()));
+                    }
+                    packet = again;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(mpsc::TrySendError::Disconnected(again)) => {
+                    return Err(mpsc::SendError(again.into_vec()));
+                }
+            }
         }
     }
 }
@@ -1405,15 +1529,6 @@ fn lower_syn_mss(packet: &mut [u8], at: usize, mtu: usize) {
 }
 
 /// Whether the segment is a TCP SYN, the only packet `lower_syn_mss` rewrites.
-fn is_syn(packet: &[u8]) -> bool {
-    let Some((ip_header, _, _)) = tcp_view(packet) else {
-        return false;
-    };
-    packet
-        .get(ip_header + 13)
-        .is_some_and(|flags| flags & 0x02 != 0)
-}
-
 fn lower_syn_ack_mss(packet: &mut [u8], at: usize, mtu: usize) {
     let Some((ip_header, _, _)) = tcp_view(&packet[at..]) else {
         return;
@@ -1428,36 +1543,36 @@ fn lower_syn_ack_mss(packet: &mut [u8], at: usize, mtu: usize) {
 }
 
 /// Send one inner packet, split to the tunnel's datagram size when it is wider.
-fn send_packet(to_tunnel: &ToTunnel, packet: Vec<u8>, headroom: usize, limit: usize) -> bool {
+fn send_packet(to_tunnel: &ToTunnel, packet: Buf, headroom: usize, limit: usize) -> bool {
     if packet.len().saturating_sub(headroom) <= limit {
-        return to_tunnel.send(packet).is_ok();
+        return to_tunnel.send_buf(packet).is_ok();
     }
-    match fragment_packet_owned(packet, headroom, limit) {
+    match fragment_packet_owned(packet.into_vec(), headroom, limit) {
         Ok(fragments) => fragments
             .into_iter()
-            .all(|fragment| to_tunnel.send(fragment).is_ok()),
-        Err(packet) => to_tunnel.send(packet).is_ok(),
+            .all(|fragment| to_tunnel.send_buf(Buf::Vec(fragment)).is_ok()),
+        Err(packet) => to_tunnel.send_buf(Buf::Vec(packet)).is_ok(),
     }
 }
 
 /// The outcome of offering one server packet to the tunnel writer.
 enum Flush {
     Sent,
-    Blocked(Vec<u8>),
+    Blocked(Buf),
     /// A fragmented run whose later fragments the full queue refused: the unsent tail, in order, for the stack to stash and finish before any newer packet.
     Partial(Vec<Vec<u8>>),
     Closed,
 }
 
-fn try_send_packet(to_tunnel: &ToTunnel, packet: Vec<u8>, headroom: usize, limit: usize) -> Flush {
+fn try_send_packet(to_tunnel: &ToTunnel, packet: Buf, headroom: usize, limit: usize) -> Flush {
     if packet.len().saturating_sub(headroom) <= limit {
-        return match to_tunnel.try_send(packet) {
+        return match to_tunnel.try_send_buf(packet) {
             Ok(()) => Flush::Sent,
             Err(mpsc::TrySendError::Full(packet)) => Flush::Blocked(packet),
             Err(mpsc::TrySendError::Disconnected(_)) => Flush::Closed,
         };
     }
-    match fragment_packet_owned(packet, headroom, limit) {
+    match fragment_packet_owned(packet.into_vec(), headroom, limit) {
         Ok(fragments) => {
             let mut fragments = fragments.into_iter();
             let mut unsent = Vec::new();
@@ -1478,7 +1593,7 @@ fn try_send_packet(to_tunnel: &ToTunnel, packet: Vec<u8>, headroom: usize, limit
                 Flush::Partial(unsent)
             }
         }
-        Err(packet) => match to_tunnel.try_send(packet) {
+        Err(packet) => match to_tunnel.try_send_buf(Buf::Vec(packet)) {
             Ok(()) => Flush::Sent,
             Err(mpsc::TrySendError::Full(packet)) => Flush::Blocked(packet),
             Err(mpsc::TrySendError::Disconnected(_)) => Flush::Closed,
@@ -1699,12 +1814,18 @@ pub(crate) fn client(
     recycle: Option<Sender<Vec<u8>>>,
     wake: Option<Arc<crate::masque_h2::Wake>>,
     windows: Option<ClientWindows>,
+    updates: Option<Receiver<DeviceConfig>>,
 ) {
     let mut stack = ClientStack::new(&config, to_tunnel, headroom, fragment);
     stack.routes = routes;
     stack.device.recycle = recycle;
     stack.windows = windows;
     loop {
+        if let Some(updates) = &updates {
+            while let Ok(config) = updates.try_recv() {
+                stack.reconfigure(&config);
+            }
+        }
         while let Ok(flow) = flows.try_recv() {
             if let Err(error) = stack.connect(flow) {
                 eprintln!("wireguard client: {error}");
@@ -1740,12 +1861,12 @@ fn client_turn(
     if progressed {
         return false;
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if let Some(wake) = wake {
         stack.wait_activity(wake);
         return false;
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let _ = wake;
     match packets.recv_timeout(TICK) {
         Ok(packet) => receive_client(stack, packet),
@@ -1976,22 +2097,26 @@ fn wait_flows_activity(
     wake: &crate::masque_h2::Wake,
     send_cap: Option<usize>,
 ) {
-    let mut fds: Vec<libc::pollfd> = flows
-        .iter()
-        .filter(|flow| {
+    let mut fds = Vec::with_capacity(flows.len() + 1);
+    for flow in flows {
+        let mut events = 0;
+        if !flow.pending && !flow.done && !flow.up_eof {
             let socket = sockets.get::<TcpSocket>(flow.handle);
-            !flow.pending
-                && !flow.done
-                && !flow.up_eof
-                && socket.can_send()
-                && send_cap.is_none_or(|cap| socket.send_queue() < cap)
-        })
-        .map(|flow| libc::pollfd {
-            fd: flow.local.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        })
-        .collect();
+            if socket.can_send() && send_cap.is_none_or(|cap| socket.send_queue() < cap) {
+                events |= libc::POLLIN;
+            }
+        }
+        if flow.down_pending() {
+            events |= libc::POLLOUT;
+        }
+        if events != 0 {
+            fds.push(libc::pollfd {
+                fd: flow.local.as_raw_fd(),
+                events,
+                revents: 0,
+            });
+        }
+    }
     fds.push(libc::pollfd {
         fd: wake.key(),
         events: libc::POLLIN,
@@ -2009,6 +2134,53 @@ fn wait_flows_activity(
         if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
             return;
         }
+    }
+}
+
+/// Poll each active local stream and the wake descriptor for the next turn.
+#[cfg(windows)]
+fn wait_flows_activity(
+    flows: &[Flow],
+    sockets: &SocketSet<'_>,
+    wake: &crate::masque_h2::Wake,
+    send_cap: Option<usize>,
+) {
+    use std::os::windows::io::AsRawSocket as _;
+    use windows_sys::Win32::Networking::WinSock::{
+        POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, POLLRDNORM, SOCKET, WSAPOLLFD, WSAPoll,
+    };
+    let mut rows = Vec::with_capacity(flows.len() + 1);
+    for flow in flows {
+        let mut events = 0;
+        if !flow.pending && !flow.done && !flow.up_eof {
+            let socket = sockets.get::<TcpSocket>(flow.handle);
+            if socket.can_send() && send_cap.is_none_or(|cap| socket.send_queue() < cap) {
+                events |= POLLIN | POLLRDNORM;
+            }
+        }
+        if flow.down_pending() {
+            events |= POLLOUT;
+        }
+        if events != 0 {
+            rows.push(WSAPOLLFD {
+                fd: flow.local.as_raw_socket() as SOCKET,
+                events,
+                revents: 0,
+            });
+        }
+    }
+    rows.push(WSAPOLLFD {
+        fd: wake.key() as SOCKET,
+        events: POLLIN | POLLRDNORM,
+        revents: 0,
+    });
+    let millis = i32::try_from(TICK.as_micros().div_ceil(1000).max(1)).unwrap_or(i32::MAX);
+    let count = u32::try_from(rows.len()).unwrap_or(u32::MAX);
+    // SAFETY: every row names a live socket this stack holds, and WSAPoll writes only `revents`.
+    let ready = unsafe { WSAPoll(rows.as_mut_ptr(), count, millis) };
+    let readable = POLLIN | POLLRDNORM | POLLHUP | POLLERR | POLLNVAL;
+    if ready > 0 && rows.last().is_some_and(|row| row.revents & readable != 0) {
+        wake.take();
     }
 }
 
@@ -2038,12 +2210,12 @@ fn server_turn(
         return false;
     }
     if let Some(wake) = wake {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             stack.wait_activity(wake);
             return false;
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = wake.wait(tick);
             return false;
@@ -2058,7 +2230,7 @@ fn server_turn(
 }
 
 impl ServerStack {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn wait_activity(&self, wake: &crate::masque_h2::Wake) {
         wait_flows_activity(&self.flows, &self.sockets, wake, None);
     }
@@ -2093,6 +2265,7 @@ struct ClientStack {
     peers: Vec<PeerConfig>,
     reassembly: Reassembly,
     fragment: usize,
+    configured_mtu: usize,
     routes: UdpRoutes,
     windows: Option<ClientWindows>,
     started: StdInstant,
@@ -2136,6 +2309,7 @@ impl ClientStack {
             peers: config.peers.clone(),
             reassembly: Reassembly::default(),
             fragment,
+            configured_mtu: mtu,
             routes: Arc::default(),
             windows: None,
             started: StdInstant::now(),
@@ -2221,6 +2395,31 @@ impl ClientStack {
         self.iface = Interface::new(iface_config(0x5eed_1234), &mut self.device, now);
         add_addresses(&mut self.iface, &self.addresses);
         add_default_routes(&mut self.iface, &self.addresses);
+    }
+
+    fn reconfigure(&mut self, config: &DeviceConfig) {
+        let mtu = if config.large_segments {
+            INNER_MTU
+        } else {
+            config.mtu
+        };
+        let capped = self.device.mtu < self.configured_mtu;
+        let mtu_changed = mtu != self.configured_mtu;
+        if mtu_changed {
+            self.configured_mtu = mtu;
+            self.device.mtu = if capped {
+                self.device.mtu.min(mtu)
+            } else {
+                mtu
+            };
+            self.fragment = if capped { self.fragment.min(mtu) } else { mtu };
+        }
+        if self.addresses != config.addresses {
+            self.addresses.clone_from(&config.addresses);
+            self.reset_iface();
+        } else if mtu_changed {
+            self.reset_iface();
+        }
     }
 
     /// Race a client flow's destinations and keep the first connected socket.
@@ -2442,7 +2641,7 @@ impl ClientStack {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn wait_activity(&self, wake: &crate::masque_h2::Wake) {
         wait_flows_activity(&self.flows, &self.sockets, wake, self.send_cap());
     }
@@ -2627,8 +2826,9 @@ struct RetxKey {
 }
 
 struct RetxSeg {
+    seq: u32,
     end: u32,
-    packet: Vec<u8>,
+    packet: Buf,
     sent_at: StdInstant,
     retransmitted: bool,
 }
@@ -2636,7 +2836,7 @@ struct RetxSeg {
 struct RetxFlow {
     una: u32,
     max_seq: u32,
-    segments: BTreeMap<u32, RetxSeg>,
+    segments: VecDeque<RetxSeg>,
     last_progress: StdInstant,
     last_retx: Option<StdInstant>,
     srtt: Option<Duration>,
@@ -2651,7 +2851,7 @@ impl RetxFlow {
         Self {
             una: seq,
             max_seq: seq,
-            segments: BTreeMap::new(),
+            segments: VecDeque::new(),
             last_progress: now,
             last_retx: None,
             srtt: None,
@@ -2675,17 +2875,17 @@ impl RetxFlow {
         }
         self.una = ack;
         let mut sample = None;
-        while let Some(&seq) = self.segments.keys().next() {
-            let Some(seg) = self.segments.get(&seq) else {
+        while self
+            .segments
+            .front()
+            .is_some_and(|seg| seg.end.wrapping_sub(ack).cast_signed() <= 0)
+        {
+            let Some(seg) = self.segments.pop_front() else {
                 break;
             };
-            if seg.end.wrapping_sub(ack).cast_signed() > 0 {
-                break;
-            }
             if !seg.retransmitted {
                 sample = Some(now.saturating_duration_since(seg.sent_at));
             }
-            self.segments.remove(&seq);
         }
         if let Some(sample) = sample {
             match self.srtt {
@@ -2725,10 +2925,15 @@ struct Retx {
 }
 
 impl Retx {
+    #[cfg(test)]
     fn observe(&mut self, packet: &[u8], now: StdInstant) {
         let Some(seg) = parse_tcp(packet) else {
             return;
         };
+        self.observe_segment(&seg, now);
+    }
+
+    fn observe_segment(&mut self, seg: &TcpSegment, now: StdInstant) {
         let (key, dir) = seg.key_dir();
         let rk = RetxKey { key, dir: 1 - dir };
         if seg.flags & 0x04 != 0 {
@@ -2755,7 +2960,8 @@ impl Retx {
         }
     }
 
-    fn record(&mut self, seg: TcpSegment, packet: Vec<u8>, now: StdInstant) {
+    fn record(&mut self, seg: TcpSegment, packet: impl Into<Buf>, now: StdInstant) {
+        let packet = packet.into();
         let (key, dir) = seg.key_dir();
         let rk = RetxKey { key, dir };
         if seg.flags & 0x04 != 0 {
@@ -2768,15 +2974,17 @@ impl Retx {
         } else {
             data_end
         };
-        if !self.flows.contains_key(&rk) {
-            if seg.payload == 0 || self.flows.len() >= RETX_FLOWS {
-                return;
+        let at_cap = self.flows.len() >= RETX_FLOWS;
+        let flow = match self.flows.entry(rk) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                if seg.payload == 0 || at_cap {
+                    return;
+                }
+                entry.insert(RetxFlow::new(now, seg.seq))
             }
-            self.flows.insert(rk, RetxFlow::new(now, seg.seq));
-        }
-        let Some(flow) = self.flows.get_mut(&rk) else {
-            return;
         };
+        let previous_max = flow.max_seq;
         if last_seq.wrapping_sub(flow.max_seq).cast_signed() > 0 {
             flow.max_seq = last_seq;
         }
@@ -2786,10 +2994,16 @@ impl Retx {
         if flow.segments.len() >= RETX_SEGMENTS {
             return;
         }
+        if seg.seq.wrapping_sub(previous_max).cast_signed() < 0
+            && flow.segments.iter().any(|held| held.seq == seg.seq)
+        {
+            return;
+        }
         if flow.segments.is_empty() {
             flow.last_progress = now;
         }
-        flow.segments.entry(seg.seq).or_insert(RetxSeg {
+        flow.segments.push_back(RetxSeg {
+            seq: seg.seq,
             end: data_end,
             packet,
             sent_at: now,
@@ -2797,20 +3011,20 @@ impl Retx {
         });
     }
 
-    fn due(&mut self, now: StdInstant) -> Vec<Vec<u8>> {
+    fn due(&mut self, now: StdInstant) -> Vec<Buf> {
         let mut out = Vec::new();
         self.flows.retain(|_, flow| {
             let age = now.saturating_duration_since(flow.last_progress);
             age < RETX_FLOW_TTL && (!flow.segments.is_empty() || age < RETX_EMPTY_TTL)
         });
         for flow in self.flows.values_mut() {
-            let Some((&seq, seg)) = flow.segments.iter().next() else {
+            let Some(head) = flow.segments.front() else {
                 continue;
             };
-            if seq.wrapping_sub(flow.una).cast_signed() > 0 {
+            if head.seq.wrapping_sub(flow.una).cast_signed() > 0 {
                 continue;
             }
-            if seg.end.wrapping_sub(flow.una).cast_signed() <= 0 {
+            if head.end.wrapping_sub(flow.una).cast_signed() <= 0 {
                 continue;
             }
             let waited = now.saturating_duration_since(flow.last_progress);
@@ -2831,7 +3045,7 @@ impl Retx {
             {
                 continue;
             }
-            let Some((_, seg)) = flow.segments.iter_mut().next() else {
+            let Some(seg) = flow.segments.front_mut() else {
                 continue;
             };
             out.push(seg.packet.clone());
@@ -2861,7 +3075,6 @@ struct ServerStack {
     flows: Vec<Flow>,
     readiness: Readiness,
     listeners: HashMap<u16, Vec<Listener>>,
-    syn_ports: Vec<u16>,
     udp: HashMap<([u8; 32], SocketAddr, SocketAddr), UdpLane>,
     to_tunnel: ToTunnel,
     /// Fragment tails a full tunnel queue refused mid-run, drained before any newer packet so a run is never interleaved or torn by later traffic.
@@ -2946,7 +3159,6 @@ impl ServerStack {
             flows: Vec::new(),
             readiness: Readiness::new(),
             listeners: HashMap::new(),
-            syn_ports: Vec::new(),
             udp: HashMap::new(),
             to_tunnel: to_tunnel.into(),
             pending_tx: std::collections::VecDeque::new(),
@@ -3064,12 +3276,17 @@ impl ServerStack {
         let protocol = inner_protocol(&bytes[at..]);
         match protocol {
             Some(PROTOCOL_TCP) => {
-                // `lower_syn_mss` rewrites only a SYN's MSS option, so only a SYN pays the copy that makes the incoming datagram mutable; a data segment is pushed where it lies.
-                self.retx.observe(&bytes[at..], StdInstant::now());
-                if is_syn(&bytes[at..]) {
-                    let mut owned = bytes.into_vec();
-                    lower_syn_mss(&mut owned, at, self.syn_mss_mtu);
-                    bytes = Buf::from(owned);
+                if let Some(seg) = parse_tcp(&bytes[at..]) {
+                    self.retx.observe_segment(&seg, StdInstant::now());
+                    if seg.flags & 0x02 != 0 {
+                        if seg.flags & 0x10 == 0 {
+                            self.listen(seg.dst_port);
+                        }
+                        // `lower_syn_mss` rewrites only a SYN's MSS option, so only a SYN pays the copy that makes the incoming datagram mutable; a data segment is pushed where it lies.
+                        let mut owned = bytes.into_vec();
+                        lower_syn_mss(&mut owned, at, self.syn_mss_mtu);
+                        bytes = Buf::from(owned);
+                    }
                 }
                 self.device.push(bytes, at);
             }
@@ -3091,7 +3308,11 @@ impl ServerStack {
 
     /// Answer an echo aimed at one of the server's own tunnel addresses.
     fn answer_echo(&self, packet: &[u8]) -> bool {
-        answer_echo(packet, &self.addresses, &self.to_tunnel, self.headroom)
+        let sent = answer_echo(packet, &self.addresses, &self.to_tunnel, self.headroom);
+        if sent {
+            self.to_tunnel.notify();
+        }
+        sent
     }
 
     /// Open or reuse the lane a client's inner datagram names.
@@ -3161,17 +3382,7 @@ impl ServerStack {
     #[allow(clippy::too_many_lines)]
     fn poll(&mut self) -> bool {
         self.reap_workers();
-        self.syn_ports.clear();
         self.reassembly.expire_due();
-        for (packet, at) in &self.device.rx {
-            if let Some(port) = tcp_syn_port(&packet[*at..]) {
-                self.syn_ports.push(port);
-            }
-        }
-        for i in 0..self.syn_ports.len() {
-            let port = self.syn_ports[i];
-            self.listen(port);
-        }
         let now = self.now();
         self.iface.poll(now, &mut self.device, &mut self.sockets);
         self.handoff();
@@ -3210,10 +3421,11 @@ impl ServerStack {
         for packet in self.retx.due(retx_at) {
             self.device.tx.push_front(packet);
         }
+        let mut sent = false;
         // Finish a stashed fragment tail before any newer packet, so its run stays whole and in order.
         while let Some(packet) = self.pending_tx.pop_front() {
             match self.to_tunnel.try_send(packet) {
-                Ok(()) => {}
+                Ok(()) => sent = true,
                 Err(mpsc::TrySendError::Full(packet)) => {
                     self.pending_tx.push_front(packet);
                     break;
@@ -3221,6 +3433,7 @@ impl ServerStack {
                 Err(mpsc::TrySendError::Disconnected(_)) => return moved,
             }
         }
+        let shares_buffers = self.to_tunnel.shares_buffers();
         for _ in 0..TX_BURST {
             if !self.pending_tx.is_empty() {
                 break;
@@ -3228,16 +3441,32 @@ impl ServerStack {
             let Some(mut packet) = self.device.tx.pop_front() else {
                 break;
             };
-            lower_syn_ack_mss(&mut packet, self.headroom, self.syn_mss_mtu);
             let seg = parse_tcp(&packet[self.headroom..]);
-            let copy = seg
-                .filter(|seg| seg.payload > 0 || seg.flags & 0x05 != 0)
-                .map(|seg| (seg, packet.clone()));
-            let sent_at = StdInstant::now();
+            if seg.is_some_and(|seg| seg.flags & 0x12 == 0x12)
+                && let Buf::Vec(buffer) = &mut packet
+            {
+                lower_syn_ack_mss(buffer, self.headroom, self.syn_mss_mtu);
+            }
+            let wants_record = seg.filter(|seg| seg.payload > 0 || seg.flags & 0x05 != 0);
+            let (packet, copy) = match (wants_record, shares_buffers) {
+                (Some(seg), true) => {
+                    let bytes = match packet {
+                        Buf::Bytes(bytes) => bytes,
+                        Buf::Vec(buffer) => bytes::Bytes::from(buffer),
+                    };
+                    (Buf::Bytes(bytes.clone()), Some((seg, Buf::Bytes(bytes))))
+                }
+                (Some(seg), false) => {
+                    let copy = Buf::Vec(packet.as_ref().to_vec());
+                    (packet, Some((seg, copy)))
+                }
+                (None, _) => (packet, None),
+            };
             match try_send_packet(&self.to_tunnel, packet, self.headroom, self.fragment) {
                 Flush::Sent => {
+                    sent = true;
                     if let Some((seg, copy)) = copy {
-                        self.retx.record(seg, copy, sent_at);
+                        self.retx.record(seg, copy, StdInstant::now());
                     }
                 }
                 Flush::Blocked(packet) => {
@@ -3245,8 +3474,9 @@ impl ServerStack {
                     break;
                 }
                 Flush::Partial(fragments) => {
+                    sent = true;
                     if let Some((seg, copy)) = copy {
-                        self.retx.record(seg, copy, sent_at);
+                        self.retx.record(seg, copy, StdInstant::now());
                     }
                     self.pending_tx.extend(fragments);
                     break;
@@ -3300,6 +3530,9 @@ impl ServerStack {
             if let Some(lane) = self.udp.remove(&key) {
                 lane.stop.store(true, Ordering::Relaxed);
             }
+        }
+        if sent {
+            self.to_tunnel.notify();
         }
         moved || !self.device.tx.is_empty() || !self.pending_tx.is_empty()
     }
@@ -3705,6 +3938,7 @@ fn add_default_routes(iface: &mut Interface, addresses: &[IpAddr]) {
 
 /// The destination port of an unfragmented TCP SYN, the packet that raises a
 /// listener on a server that owns none of the addresses it receives.
+#[cfg(test)]
 fn tcp_syn_port(packet: &[u8]) -> Option<u16> {
     let tcp = match packet.first()? >> 4 {
         4 => {
@@ -3895,7 +4129,8 @@ pub(crate) fn lane_send(
     } else {
         config.mtu
     };
-    udp_datagram(&datagram, &mut packet) && send_packet(to_tunnel, packet, headroom, limit)
+    udp_datagram(&datagram, &mut packet)
+        && send_packet(to_tunnel, Buf::Vec(packet), headroom, limit)
 }
 
 /// Resolve a name through the tunnel against the configured DNS servers: the
@@ -3925,6 +4160,78 @@ pub(crate) fn resolve_over_tunnel_within(
     if host.parse::<IpAddr>().is_ok() {
         return crate::proxy::resolve_endpoint(host, port);
     }
+    resolve_name_over_tunnel(
+        config, to_tunnel, routes, servers, host, port, timeout, None,
+    )
+}
+
+/// Resolve a single-label name through the listed search domains before the
+/// literal name, matching the tunnel discovery configuration's search list.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_over_tunnel_search(
+    config: &DeviceConfig,
+    to_tunnel: &ToTunnel,
+    routes: &UdpRoutes,
+    servers: &[IpAddr],
+    search_domains: &[String],
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Option<SocketAddr> {
+    if host.parse::<IpAddr>().is_ok() {
+        return crate::proxy::resolve_endpoint(host, port);
+    }
+    let label = host.strip_suffix('.').unwrap_or(host);
+    if search_domains.is_empty() || label.is_empty() || label.contains('.') {
+        return resolve_name_over_tunnel(
+            config, to_tunnel, routes, servers, host, port, timeout, None,
+        );
+    }
+    let deadline = StdInstant::now() + timeout.min(DNS_TIMEOUT);
+    for domain in search_domains {
+        let domain = domain.trim_end_matches('.');
+        if domain.is_empty() {
+            continue;
+        }
+        let remaining = deadline.checked_duration_since(StdInstant::now())?;
+        let candidate = format!("{label}.{domain}");
+        if let Some(address) = resolve_name_over_tunnel(
+            config,
+            to_tunnel,
+            routes,
+            servers,
+            &candidate,
+            port,
+            remaining,
+            Some(deadline),
+        ) {
+            return Some(address);
+        }
+    }
+    let remaining = deadline.checked_duration_since(StdInstant::now())?;
+    resolve_name_over_tunnel(
+        config,
+        to_tunnel,
+        routes,
+        servers,
+        host,
+        port,
+        remaining,
+        Some(deadline),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_name_over_tunnel(
+    config: &DeviceConfig,
+    to_tunnel: &ToTunnel,
+    routes: &UdpRoutes,
+    servers: &[IpAddr],
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    deadline: Option<StdInstant>,
+) -> Option<SocketAddr> {
     let mut name = Vec::with_capacity(host.len() + 1);
     name.extend_from_slice(host.as_bytes());
     if !host.ends_with('.') {
@@ -3948,8 +4255,11 @@ pub(crate) fn resolve_over_tunnel_within(
             {
                 continue;
             }
-            if let Some(ip) =
-                query_tunnel(to_tunnel, routes, source, *server, &name, qtype, timeout)
+            let left = match deadline {
+                Some(deadline) => deadline.checked_duration_since(StdInstant::now())?,
+                None => timeout,
+            };
+            if let Some(ip) = query_tunnel(to_tunnel, routes, source, *server, &name, qtype, left)
                 && family == ip.is_ipv4()
             {
                 return Some(SocketAddr::new(ip, port));
@@ -5014,6 +5324,78 @@ mod tests {
             routes.lock().expect("routes").is_empty(),
             "the query left its route behind"
         );
+    }
+
+    #[test]
+    fn a_single_label_name_uses_the_search_domains() {
+        let config = DeviceConfig {
+            secret: [0u8; 32],
+            addresses: vec!["10.0.0.2".parse().expect("an inner address")],
+            peers: Vec::new(),
+            mtu: 1420,
+            reserved: [0u8; 3],
+            is_client: Some(true),
+            no_kernel_tun: true,
+            large_segments: false,
+            dns: Vec::new(),
+        };
+        let (to_tunnel, queries): (Sender<Vec<u8>>, Receiver<Vec<u8>>) = std::sync::mpsc::channel();
+        let routes: UdpRoutes = Arc::default();
+        let responder_routes = Arc::clone(&routes);
+        let responder = std::thread::spawn(move || {
+            let query = queries.recv().expect("a query");
+            let datagram = udp_from_packet(&query).expect("an inner datagram");
+            let question = ferrox_core::dns::parse_query(datagram.payload).expect("a question");
+            assert_eq!(question.name(), b"printer.corp.example.");
+            let answer = ferrox_core::dns::ip_answer(&question, 0, 60, &[vec![192, 0, 2, 8]])
+                .expect("an answer");
+            let reply = UdpDatagram {
+                source: &[1, 1, 1, 1],
+                destination: &[10, 0, 0, 2],
+                source_port: 53,
+                destination_port: datagram.source_port,
+                payload: &answer,
+            };
+            let mut packet = Vec::new();
+            assert!(udp_datagram(&reply, &mut packet), "the reply is built");
+            responder_routes
+                .lock()
+                .expect("routes")
+                .get(&datagram.source_port)
+                .cloned()
+                .expect("the query's route")
+                .send(LanePacket {
+                    bytes: Buf::from(packet),
+                    at: 0,
+                    recycle: None,
+                })
+                .expect("the answer reaches the waiter");
+        });
+        let answer = resolve_over_tunnel_search(
+            &config,
+            &ToTunnel::from(to_tunnel),
+            &routes,
+            &["192.0.2.53".parse().expect("a resolver")],
+            &["corp.example".to_owned()],
+            "printer",
+            445,
+            DNS_TIMEOUT,
+        );
+        responder.join().expect("the responder");
+        assert_eq!(answer, Some("192.0.2.8:445".parse().expect("an answer")));
+    }
+
+    #[test]
+    fn a_client_reconfiguration_updates_the_mtu_and_addresses() {
+        let mut config = device(&["10.0.0.2"], true);
+        let (to_tunnel, _packets) = std::sync::mpsc::channel();
+        let mut stack = ClientStack::new(&config, to_tunnel, 0, config.mtu);
+        config.mtu = 1280;
+        config.addresses = vec!["10.0.0.3".parse().expect("a replacement address")];
+        stack.reconfigure(&config);
+        assert_eq!(stack.device.mtu, 1280);
+        assert_eq!(stack.fragment, 1280);
+        assert_eq!(stack.addresses, config.addresses);
     }
 
     #[test]
@@ -8770,6 +9152,24 @@ mod readiness_tests {
         first_peer.write_all(b"x").expect("write");
         assert_eq!(readiness.sync_locals(locals.iter()), &[true, false]);
     }
+
+    #[test]
+    fn shared_tunnel_send_wakes_the_writer() {
+        let (socket, _peer) = UnixStream::pair().expect("pair");
+        let (sender, receiver) = mpsc::sync_channel::<Buf>(1);
+        let wake = crate::masque_h2::Wake::new().expect("wake");
+        let tunnel = ToTunnel::shared_woken(sender, Arc::clone(&wake));
+        let ready = wake
+            .wait_socket(crate::proxy::wait_key(&socket), Duration::ZERO)
+            .expect("wait");
+        assert_eq!(ready, crate::masque_h2::Readiness::Timeout);
+        tunnel.try_send_buf(Buf::Vec(vec![1])).expect("offered");
+        let ready = wake
+            .wait_socket(crate::proxy::wait_key(&socket), Duration::ZERO)
+            .expect("wait");
+        assert_eq!(ready, crate::masque_h2::Readiness::Wake);
+        assert!(receiver.try_recv().is_ok());
+    }
 }
 
 #[cfg(test)]
@@ -8847,13 +9247,10 @@ mod retx_tests {
         let second = packet(local, peer, (80, 40000), 1101, 1, 0x18, &[2; 100]);
         retx.record(parse_tcp(&first).unwrap(), first.clone(), now);
         retx.record(parse_tcp(&second).unwrap(), second.clone(), now);
-        assert_eq!(
-            retx.due(now + Duration::from_millis(1)),
-            Vec::<Vec<u8>>::new()
-        );
+        assert_eq!(retx.due(now + Duration::from_millis(1)), Vec::<Buf>::new());
         assert_eq!(
             retx.due(now + Duration::from_millis(20)),
-            vec![first.clone()]
+            vec![Buf::Vec(first.clone())]
         );
         retx.observe(
             &ack(peer, local, (40000, 80), 1101),
@@ -8862,7 +9259,7 @@ mod retx_tests {
         let flow = retx.flows.values().next().expect("flow");
         assert_eq!(flow.una, 1101);
         assert_eq!(flow.segments.len(), 1);
-        assert_eq!(flow.segments.values().next().unwrap().packet, second);
+        assert_eq!(flow.segments.front().unwrap().packet, second);
     }
 
     #[test]
@@ -8907,5 +9304,29 @@ mod retx_tests {
             1,
             "sack retransmits without waiting for the rto"
         );
+    }
+
+    #[test]
+    fn shared_retransmit_keeps_the_sent_buffer() {
+        let now = StdInstant::now();
+        let peer = [10, 0, 0, 2];
+        let local = [10, 0, 0, 1];
+        let raw = packet(local, peer, (80, 40000), 1001, 1, 0x18, &[9; 100]);
+        let base = raw.as_ptr();
+        let shared = bytes::Bytes::from(raw);
+        assert_eq!(shared.as_ptr(), base);
+        let (sender, receiver) = mpsc::sync_channel::<Buf>(1);
+        let tunnel = ToTunnel::shared(sender);
+        tunnel
+            .try_send_buf(Buf::Bytes(shared.clone()))
+            .expect("offered");
+        let sent = receiver.recv().expect("packet");
+        assert_eq!(sent.as_ref().as_ptr(), base);
+        let seg = parse_tcp(&sent).unwrap();
+        let mut retx = Retx::default();
+        retx.record(seg, sent, now);
+        let due = retx.due(now + Duration::from_millis(20));
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].as_ref().as_ptr(), base);
     }
 }

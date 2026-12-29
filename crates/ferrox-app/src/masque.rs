@@ -1275,6 +1275,7 @@ fn assemble(
             None,
             None,
             None,
+            None,
         );
     });
     let io_routes = Arc::clone(&routes);

@@ -206,7 +206,7 @@ fn addresses(answer: &Answer, qtype: u16) -> Option<(Vec<IpAddr>, u32)> {
 pub(crate) struct WireGuardOut {
     config: Arc<DeviceConfig>,
     flows: Sender<ClientFlow>,
-    to_tunnel: SyncSender<Vec<u8>>,
+    to_tunnel: wg_stack::ToTunnel,
     routes: UdpRoutes,
     stop: Arc<AtomicBool>,
     dns_servers: Vec<IpAddr>,
@@ -491,8 +491,14 @@ impl WireGuardOut {
         tap: Option<Arc<dyn wg_stack::ServerTap>>,
     ) -> Self {
         // Bounded both ways: a flooding carrier stalls its own IO thread (kernel drops) instead of growing RSS without limit while the stack drains in bursts.
-        let (stack_tx, packets_rx) = mpsc::sync_channel(256);
-        let (to_tunnel, from_tunnel) = mpsc::sync_channel(256);
+        let (stack_tx, packets_rx) = mpsc::sync_channel(wg_stack::RX_PACKETS);
+        let (to_tunnel, from_tunnel) = mpsc::sync_channel(wg_stack::RX_PACKETS);
+        let wake = crate::masque_h2::Wake::new();
+        let stack_tunnel = match wake.as_ref() {
+            Some(wake) => wg_stack::ToTunnel::woken(to_tunnel.clone(), Arc::clone(wake)),
+            None => to_tunnel.clone().into(),
+        };
+        let out_tunnel = stack_tunnel.clone();
         let (recycle, recycled) = mpsc::channel();
         let io_recycle = recycle.clone();
         let (flows, flow_rx) = mpsc::channel();
@@ -500,8 +506,8 @@ impl WireGuardOut {
         let stop = Arc::new(AtomicBool::new(false));
         let inbound_enabled = inbound.is_some();
         let io_packets = if let Some(outbound) = inbound {
-            let (dispatch_tx, dispatch_rx) = mpsc::sync_channel(256);
-            let (server_tx, server_rx) = mpsc::sync_channel(256);
+            let (dispatch_tx, dispatch_rx) = mpsc::sync_channel(wg_stack::RX_PACKETS);
+            let (server_tx, server_rx) = mpsc::sync_channel(wg_stack::RX_PACKETS);
             let dispatch_client = stack_tx.clone();
             let dispatch_stop = Arc::clone(&stop);
             if std::thread::Builder::new()
@@ -515,7 +521,7 @@ impl WireGuardOut {
                 eprintln!("wireguard: cannot start the inbound dispatcher; the device stays inert");
             }
             let stack_config = config.clone();
-            let stack_tunnel = to_tunnel.clone();
+            let stack_tunnel = stack_tunnel.clone();
             let stack_recycle = recycle.clone();
             let stack_stop = Arc::clone(&stop);
             let fragment = stack_config.mtu;
@@ -551,6 +557,7 @@ impl WireGuardOut {
         let io_config = config.clone();
         let io_routes = Arc::clone(&routes);
         let io_stop = Arc::clone(&stop);
+        let io_wake = wake;
         if std::thread::Builder::new()
             .name("ferrox-wg-io".to_owned())
             .spawn(move || {
@@ -564,6 +571,7 @@ impl WireGuardOut {
                     io_recycle,
                     recycled,
                     noise,
+                    io_wake,
                 );
             })
             .is_err()
@@ -573,7 +581,6 @@ impl WireGuardOut {
         }
         let stack_config = config.clone();
         let stack_fragment = config.mtu;
-        let stack_tunnel = to_tunnel.clone();
         let stack_routes = Arc::clone(&routes);
         if std::thread::Builder::new()
             .name("ferrox-wg-stack".to_owned())
@@ -589,6 +596,7 @@ impl WireGuardOut {
                     Some(recycle),
                     None,
                     None,
+                    None,
                 );
             })
             .is_err()
@@ -599,7 +607,7 @@ impl WireGuardOut {
         Self {
             config: Arc::new(config),
             flows,
-            to_tunnel,
+            to_tunnel: out_tunnel,
             routes,
             stop,
             dns_servers,
@@ -627,7 +635,7 @@ impl WireGuardOut {
         Self {
             config: Arc::new(config),
             flows,
-            to_tunnel,
+            to_tunnel: to_tunnel.into(),
             routes: Arc::default(),
             stop: Arc::new(AtomicBool::new(false)),
             dns_servers,
@@ -1691,8 +1699,13 @@ pub(crate) fn serve_inbound(
         let _ = socket.set_read_timeout(Some(IO_TICK));
         (Transport::Socket(socket), port, None)
     };
-    let (packets_tx, packets_rx) = mpsc::sync_channel(256);
-    let (to_tunnel, from_tunnel) = mpsc::sync_channel(256);
+    let (packets_tx, packets_rx) = mpsc::sync_channel(wg_stack::RX_PACKETS);
+    let (to_tunnel, from_tunnel) = mpsc::sync_channel(wg_stack::RX_PACKETS);
+    let wake = crate::masque_h2::Wake::new();
+    let stack_tunnel = match wake.as_ref() {
+        Some(wake) => wg_stack::ToTunnel::woken(to_tunnel, Arc::clone(wake)),
+        None => to_tunnel.into(),
+    };
     let (recycle, recycled) = mpsc::channel();
     let io_recycle = recycle.clone();
     let io_config = config.clone();
@@ -1702,7 +1715,6 @@ pub(crate) fn serve_inbound(
     let io_closed = stop.cloned();
     let stack_config = config;
     let stack_fragment = stack_config.mtu;
-    let stack_tunnel = to_tunnel;
     let stack_out = out.clone();
     let stack = match std::thread::Builder::new()
         .name("ferrox-wg-server-stack".to_owned())
@@ -1751,6 +1763,7 @@ pub(crate) fn serve_inbound(
                 io_recycle,
                 recycled,
                 crate::noize::WireGuardNoize::off(),
+                wake,
             );
             // The stack can still start relay workers from queued packets; closure covers its end.
             let _ = stack.join();
@@ -2170,6 +2183,7 @@ fn io(
     recycle: Sender<Vec<u8>>,
     recycled: Receiver<Vec<u8>>,
     noise: crate::noize::WireGuardNoize,
+    wake: Option<Arc<crate::masque_h2::Wake>>,
 ) {
     transport.set_read_timeout(IO_TICK);
     transport.widen();
@@ -2196,9 +2210,13 @@ fn io(
         }
         let now = started.elapsed().as_millis() as u64;
         let mut pending = None;
+        let mut drained = 0;
         for _ in 0..TX_DRAIN {
             let packet = match from_tunnel.try_recv() {
-                Ok(packet) => packet,
+                Ok(packet) => {
+                    drained += 1;
+                    packet
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     if let Some(index) = pending {
@@ -2260,6 +2278,11 @@ fn io(
                 Some(&recycle),
             );
         }
+        if drained == TX_DRAIN
+            && let Some(wake) = &wake
+        {
+            wake.post();
+        }
         for index in 0..peers.len() {
             peers[index].tunnel.poll(now, &mut events);
             flush(
@@ -2280,12 +2303,14 @@ fn io(
                 let Some(socket) = transport.socket() else {
                     return;
                 };
+                let wait = wake.as_deref();
                 #[cfg(target_os = "linux")]
                 {
                     let mut first = true;
                     let mut received = 0;
+                    let mut waited = false;
                     loop {
-                        match receive_batch.recv(socket, first) {
+                        match receive_batch.recv(socket, first && wait.is_none()) {
                             Ok(0) => break,
                             Ok(got) => {
                                 first = false;
@@ -2345,6 +2370,19 @@ fn io(
                                         | std::io::ErrorKind::Interrupted
                                 ) || crate::proxy::is_udp_gone(&error) =>
                             {
+                                if let Some(wake) = wait
+                                    && !waited
+                                    && received == 0
+                                    && matches!(error.kind(), std::io::ErrorKind::WouldBlock)
+                                {
+                                    waited = true;
+                                    match wake.wait_socket(crate::proxy::wait_key(socket), IO_TICK)
+                                    {
+                                        Ok(crate::masque_h2::Readiness::Socket) => continue,
+                                        Ok(_) => {}
+                                        Err(_) => return,
+                                    }
+                                }
                                 break;
                             }
                             Err(_) => return,
@@ -2354,7 +2392,7 @@ fn io(
                 #[cfg(windows)]
                 {
                     let mut received = 0;
-                    match wait_readable(socket, IO_TICK) {
+                    match wait_socket(socket, wait, IO_TICK) {
                         Ok(true) => loop {
                             match socket.recv_from(&mut buf) {
                                 Ok((n, source)) => {
@@ -2405,59 +2443,65 @@ fn io(
                 }
                 #[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
                 {
-                    let mut received = 0;
-                    let mut nonblocking = false;
-                    loop {
-                        match socket.recv_from(&mut buf) {
-                            Ok((n, source)) if n >= 4 => {
-                                let source = recv_endpoint(source, ipv6_socket);
-                                receive_datagram(
-                                    &mut peers,
-                                    &mut cookies,
-                                    now,
-                                    source,
-                                    &mut buf[..n],
-                                    &transport,
-                                    &to_stack,
-                                    &mut incoming,
-                                    routes.as_ref(),
-                                    ipv6_socket,
-                                    &mut sends,
-                                );
-                                received += 1;
-                                if received >= RX_BURST {
-                                    break;
-                                }
-                                if !nonblocking {
-                                    if socket.set_nonblocking(true).is_err() {
+                    let ready = match wait_socket(socket, wait, IO_TICK) {
+                        Ok(ready) => ready,
+                        Err(_) => return,
+                    };
+                    if ready {
+                        let mut received = 0;
+                        let mut nonblocking = false;
+                        loop {
+                            match socket.recv_from(&mut buf) {
+                                Ok((n, source)) if n >= 4 => {
+                                    let source = recv_endpoint(source, ipv6_socket);
+                                    receive_datagram(
+                                        &mut peers,
+                                        &mut cookies,
+                                        now,
+                                        source,
+                                        &mut buf[..n],
+                                        &transport,
+                                        &to_stack,
+                                        &mut incoming,
+                                        routes.as_ref(),
+                                        ipv6_socket,
+                                        &mut sends,
+                                    );
+                                    received += 1;
+                                    if received >= RX_BURST {
                                         break;
                                     }
-                                    nonblocking = true;
+                                    if !nonblocking {
+                                        if socket.set_nonblocking(true).is_err() {
+                                            break;
+                                        }
+                                        nonblocking = true;
+                                    }
                                 }
-                            }
-                            Ok(_) => break,
-                            Err(error)
-                                if matches!(
-                                    error.kind(),
-                                    std::io::ErrorKind::WouldBlock
-                                        | std::io::ErrorKind::TimedOut
-                                        | std::io::ErrorKind::Interrupted
-                                ) || crate::proxy::is_udp_gone(&error) =>
-                            {
-                                break;
-                            }
-                            Err(_) => {
-                                if nonblocking {
-                                    let _ = socket.set_nonblocking(false);
+                                Ok(_) => break,
+                                Err(error)
+                                    if matches!(
+                                        error.kind(),
+                                        std::io::ErrorKind::WouldBlock
+                                            | std::io::ErrorKind::TimedOut
+                                            | std::io::ErrorKind::Interrupted
+                                    ) || crate::proxy::is_udp_gone(&error) =>
+                                {
+                                    break;
                                 }
-                                return;
+                                Err(_) => {
+                                    if nonblocking {
+                                        let _ = socket.set_nonblocking(false);
+                                    }
+                                    return;
+                                }
                             }
                         }
-                    }
-                    if nonblocking {
-                        let _ = socket.set_nonblocking(false);
-                        // A mode switch does not promise the read timeout survived it, and this loop waits on that bound.
-                        let _ = socket.set_read_timeout(Some(IO_TICK));
+                        if nonblocking {
+                            let _ = socket.set_nonblocking(false);
+                            // A mode switch does not promise the read timeout survived it, and this loop waits on that bound.
+                            let _ = socket.set_read_timeout(Some(IO_TICK));
+                        }
                     }
                 }
                 if let Some(relay) = transport.relay() {
@@ -3629,6 +3673,32 @@ fn bind_dual_stack_at(port: u16) -> Result<UdpSocket, String> {
     Ok(socket.into())
 }
 
+#[cfg(windows)]
+fn wait_socket(
+    socket: &UdpSocket,
+    wake: Option<&crate::masque_h2::Wake>,
+    timeout: Duration,
+) -> std::io::Result<bool> {
+    match wake {
+        Some(wake) => Ok(wake.wait_socket(crate::proxy::wait_key(socket), timeout)?
+            == crate::masque_h2::Readiness::Socket),
+        None => wait_readable(socket, timeout),
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn wait_socket(
+    socket: &UdpSocket,
+    wake: Option<&crate::masque_h2::Wake>,
+    timeout: Duration,
+) -> std::io::Result<bool> {
+    match wake {
+        Some(wake) => Ok(wake.wait_socket(crate::proxy::wait_key(socket), timeout)?
+            == crate::masque_h2::Readiness::Socket),
+        None => Ok(true),
+    }
+}
+
 /// Wait for a datagram without asking `recv_from` to do the waiting:
 /// `WSAPoll` reports readiness, and the blocking read runs only once a packet
 /// is queued, so a receive timeout never stands between a queued packet and
@@ -4737,7 +4807,7 @@ mod tests {
         let out = WireGuardOut {
             config: Arc::new(config),
             flows: mpsc::channel().0,
-            to_tunnel,
+            to_tunnel: to_tunnel.into(),
             routes: Arc::clone(&routes),
             stop: Arc::new(AtomicBool::new(false)),
             dns_servers: Vec::new(),

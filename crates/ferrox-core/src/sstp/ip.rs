@@ -18,7 +18,7 @@ const ROUTER_LIFETIME: u16 = 1800;
 const VALID_LIFETIME: u32 = 2_592_000;
 const PREFERRED_LIFETIME: u32 = 604_800;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiscoveryConfig {
     pub mtu: u32,
     pub addresses: Vec<(IpAddr, u8)>,
@@ -1066,10 +1066,14 @@ impl Ipv6Host {
         self.expires = record_deadline(&self.search_domains, next);
     }
 
-    fn tick(&mut self, now: Instant) -> Option<Vec<u8>> {
-        let local = self.local?;
+    fn tick(&mut self, now: Instant) -> (Option<Vec<u8>>, bool) {
+        let Some(local) = self.local else {
+            return (None, false);
+        };
+        let mut changed = false;
         if self.pending_until.is_some_and(|until| until <= now) {
             self.pending_until = None;
+            changed = true;
         }
         if self.expires.is_some_and(|expires| expires <= now) {
             let had_address = !self.addresses.is_empty();
@@ -1083,22 +1087,29 @@ impl Ipv6Host {
             records_expire(&mut self.routes, now);
             records_expire(&mut self.search_domains, now);
             self.update_expiry();
+            changed = true;
         }
         if self.dhcp.next.is_some_and(|next| next <= now) {
-            self.dns_pending = false;
-            return Some(self.dhcp.tick(local, now));
+            if self.dns_pending {
+                self.dns_pending = false;
+                changed = true;
+            }
+            return (Some(self.dhcp.tick(local, now)), changed);
         }
         if self.next.is_none_or(|next| next > now) {
-            return None;
+            return (None, changed);
         }
         if self.retry.is_zero() {
             self.retry = SOLICITATION_INTERVAL;
         } else {
-            self.dns_pending = false;
+            if self.dns_pending {
+                self.dns_pending = false;
+                changed = true;
+            }
             self.retry = (self.retry * 2).min(Duration::from_secs(3600));
         }
         self.next = Some(later(now, self.retry));
-        Some(ndp_router_solicit(local))
+        (Some(ndp_router_solicit(local)), changed)
     }
 
     fn configure(&self, config: &mut DiscoveryConfig) {
@@ -1173,6 +1184,19 @@ impl Host {
         }
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn expiring_search_domain(now: Instant) -> Self {
+        let mut host = Self::new(1500);
+        host.v6.local = Some(Ipv6Addr::LOCALHOST);
+        host.v6.search_domains.push(Record {
+            value: "corp.example".to_owned(),
+            valid: Some(now + Duration::from_secs(10)),
+            preferred: Some(now + Duration::from_secs(10)),
+        });
+        host.v6.update_expiry();
+        host
+    }
+
     pub fn update(
         &mut self,
         local4: Option<Ipv4Addr>,
@@ -1201,14 +1225,19 @@ impl Host {
         earlier_time(self.v4.next, self.v6.deadline())
     }
 
-    pub fn tick(&mut self, now: Instant) -> Option<Vec<u8>> {
+    pub fn tick(&mut self, now: Instant) -> (Option<Vec<u8>>, bool) {
         if self.v4.next.is_some_and(|next| next <= now) {
-            return self.v4.tick(now);
+            let pending = self.v4.next.is_some();
+            let dns = self.v4.request.is_some() && self.v4.attempts <= 1;
+            let reply = self.v4.tick(now);
+            let changed = pending != self.v4.next.is_some()
+                || dns != (self.v4.request.is_some() && self.v4.attempts <= 1);
+            return (reply, changed);
         }
         if self.v6.local.is_some() {
             return self.v6.tick(now);
         }
-        None
+        (None, false)
     }
 
     pub fn handle(&mut self, packet: &[u8], now: Instant) -> (Option<Vec<u8>>, bool) {

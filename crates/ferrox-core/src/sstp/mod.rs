@@ -3,11 +3,14 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
+
 pub mod auth;
 pub mod ip;
 pub mod ppp;
 pub mod wire;
 
+use crate::tls::RecordAlignment;
 use wire::{
     CALL_ABORT, CALL_CONNECT_ACK, CALL_CONNECT_NAK, CALL_CONNECT_REQUEST, CALL_CONNECTED,
     CALL_DISCONNECT, CALL_DISCONNECT_ACK, DATA, ECHO_REQUEST, ECHO_RESPONSE,
@@ -16,6 +19,7 @@ use wire::{
 const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(60);
 const HELLO_INTERVAL: Duration = Duration::from_secs(60);
 const DISCONNECT_POLLS: usize = 100;
+const DATA_BATCH: usize = 64;
 
 #[derive(Debug)]
 pub enum Setup {
@@ -52,10 +56,10 @@ impl Discovery {
         }
     }
 
-    fn tick(&mut self, now: Instant) -> Option<Vec<u8>> {
+    fn tick(&mut self, now: Instant) -> (Option<Vec<u8>>, bool) {
         match self {
             Self::Host(host) => host.tick(now),
-            Self::Router(router) => router.tick(now),
+            Self::Router(router) => (router.tick(now), false),
         }
     }
 
@@ -121,7 +125,7 @@ impl<S: Read + Write> std::fmt::Debug for Call<S> {
     }
 }
 
-impl<S: Read + Write> Call<S> {
+impl<S: Read + Write + RecordAlignment> Call<S> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         stream: S,
@@ -170,7 +174,7 @@ impl<S: Read + Write> Call<S> {
         self.conn.stream_mut()
     }
 
-    pub fn read_packet(&mut self) -> Result<(u16, Vec<u8>), String> {
+    pub fn read_packet(&mut self) -> Result<(u16, Bytes), String> {
         match self.conn.read_packet() {
             Ok(packet) => Ok(packet),
             Err(wire::Error::InvalidControl(message)) => {
@@ -183,7 +187,7 @@ impl<S: Read + Write> Call<S> {
         }
     }
 
-    pub fn poll_packet(&mut self) -> Result<Option<(u16, Vec<u8>)>, String> {
+    pub fn poll_packet(&mut self) -> Result<Option<(u16, Bytes)>, String> {
         match self.conn.poll_packet() {
             Ok(packet) => Ok(packet),
             Err(wire::Error::InvalidControl(message)) => {
@@ -252,11 +256,37 @@ impl<S: Read + Write> Call<S> {
         if !self.connected || self.discovery.is_none() {
             return Ok(());
         }
-        let (local4, local6, mtu) = {
-            let config = self.link.configuration();
-            (config.local4, config.local6, config.mtu)
-        };
-        let mut frames = Vec::new();
+        let encrypted = self.link.sends_encrypted();
+        let framing = self.link.peer_framing();
+        let (local4, local6, mtu) = self.link.send_state();
+        let Self { conn, link, .. } = self;
+        if encrypted {
+            conn.begin_data();
+            for packet in packets {
+                let Some(destination) = ip::packet_destination(packet) else {
+                    continue;
+                };
+                let allowed = match destination {
+                    IpAddr::V4(_) => local4 != [0; 4],
+                    IpAddr::V6(_) => local6.is_some(),
+                };
+                if !allowed || u32::try_from(packet.len()).is_ok_and(|length| length > mtu) {
+                    continue;
+                }
+                let protocol = if destination.is_ipv4() {
+                    ppp::IPV4
+                } else {
+                    ppp::IPV6
+                };
+                conn.push_data(|out| link.encode_packet_into(protocol, packet, out))?;
+            }
+            conn.flush_data()?;
+            return Ok(());
+        }
+        let mut headers = [[0u8; 8]; DATA_BATCH];
+        let mut header_lengths = [0usize; DATA_BATCH];
+        let mut payloads: [&[u8]; DATA_BATCH] = [&[]; DATA_BATCH];
+        let mut count = 0;
         for packet in packets {
             let Some(destination) = ip::packet_destination(packet) else {
                 continue;
@@ -273,11 +303,38 @@ impl<S: Read + Write> Call<S> {
             } else {
                 ppp::IPV6
             };
-            frames.push(self.link.encode_packet(protocol, packet));
+            let (ppp_header, ppp_length) = framing.header_bytes(protocol);
+            let total = wire::HEADER_SIZE + ppp_length + packet.len();
+            if total > wire::MAX_PACKET_SIZE {
+                return Err(format!("SSTP data packet exceeds maximum length: {total}"));
+            }
+            let header = &mut headers[count];
+            header[0] = wire::VERSION;
+            header[1] = 0;
+            header[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+            header[4..4 + ppp_length].copy_from_slice(&ppp_header[..ppp_length]);
+            header_lengths[count] = wire::HEADER_SIZE + ppp_length;
+            payloads[count] = packet;
+            count += 1;
+            if count == DATA_BATCH {
+                write_data_parts(
+                    conn.stream_mut(),
+                    &headers,
+                    &header_lengths,
+                    &payloads,
+                    count,
+                )?;
+                count = 0;
+            }
         }
-        if !frames.is_empty() {
-            self.conn
-                .write_data_batch(frames.iter().map(Vec::as_slice))?;
+        if count > 0 {
+            write_data_parts(
+                conn.stream_mut(),
+                &headers,
+                &header_lengths,
+                &payloads,
+                count,
+            )?;
         }
         Ok(())
     }
@@ -285,9 +342,9 @@ impl<S: Read + Write> Call<S> {
     pub fn handle_packet(
         &mut self,
         message: u16,
-        packet: &[u8],
+        packet: Bytes,
         now: Instant,
-    ) -> Result<Vec<Vec<u8>>, String> {
+    ) -> Result<Option<(Bytes, usize)>, String> {
         if self.connected {
             self.reset_echo(now);
         }
@@ -295,23 +352,23 @@ impl<S: Read + Write> Call<S> {
             DATA => self.receive_data(packet, now),
             CALL_ABORT => {
                 let _ = self.conn.write_control(CALL_ABORT);
-                Err(wire::status_error(packet).err().map_or_else(
+                Err(wire::status_error(&packet).err().map_or_else(
                     || "SSTP peer aborted the call".to_owned(),
                     |error| error.to_string(),
                 ))
             }
             CALL_DISCONNECT => {
                 let _ = self.conn.write_control(CALL_DISCONNECT_ACK);
-                if let Err(error) = wire::status_error(packet) {
+                if let Err(error) = wire::status_error(&packet) {
                     return Err(error.to_string());
                 }
                 Err("SSTP peer disconnected".to_owned())
             }
             ECHO_REQUEST => {
                 self.conn.write_control(ECHO_RESPONSE)?;
-                Ok(Vec::new())
+                Ok(None)
             }
-            ECHO_RESPONSE => Ok(Vec::new()),
+            ECHO_RESPONSE => Ok(None),
             CALL_CONNECTED if self.server && self.network_started && !self.connected => {
                 let Some(result) = self.link.authenticated() else {
                     let _ = self
@@ -321,7 +378,7 @@ impl<S: Read + Write> Call<S> {
                 };
                 if let Err(error) =
                     self.conn
-                        .verify_connected(packet, &self.certificate, &result.hlak)
+                        .verify_connected(&packet, &self.certificate, &result.hlak)
                 {
                     let _ = self.conn.write_status(
                         CALL_ABORT,
@@ -333,7 +390,7 @@ impl<S: Read + Write> Call<S> {
                 self.connected = true;
                 self.reset_echo(now);
                 self.update_network(now)?;
-                Ok(Vec::new())
+                Ok(None)
             }
             _ => {
                 let _ = self
@@ -364,18 +421,23 @@ impl<S: Read + Write> Call<S> {
             self.poll_output()?;
             return Ok(Vec::new());
         }
-        let reply = if self.connected {
+        let pending_before = self.discovery.as_ref().is_some_and(Discovery::pending);
+        let (reply, changed) = if self.connected {
             self.discovery
                 .as_mut()
-                .and_then(|discovery| discovery.tick(now))
+                .map_or((None, false), |discovery| discovery.tick(now))
         } else {
-            None
+            (None, false)
         };
+        let pending_after = self.discovery.as_ref().is_some_and(Discovery::pending);
+        let changed = changed || reply.is_some() || pending_before != pending_after;
         if let Some(reply) = reply {
             self.send_ip(&reply)?;
         }
         self.poll_output()?;
-        self.update_configuration();
+        if changed {
+            self.update_configuration();
+        }
         Ok(Vec::new())
     }
 
@@ -391,47 +453,52 @@ impl<S: Read + Write> Call<S> {
         Ok(())
     }
 
-    fn receive_data(&mut self, packet: &[u8], now: Instant) -> Result<Vec<Vec<u8>>, String> {
-        let Some((protocol, payload)) = self.link.decode_frame(packet)? else {
-            return Ok(Vec::new());
+    fn receive_data(
+        &mut self,
+        packet: Bytes,
+        now: Instant,
+    ) -> Result<Option<(Bytes, usize)>, String> {
+        let Some((protocol, frame, offset)) = self.link.decode_frame(packet)? else {
+            return Ok(None);
         };
+        let payload = &frame[offset..];
         if protocol == ppp::IPV4 || protocol == ppp::IPV6 {
             if !self.connected || self.discovery.is_none() {
-                return Ok(Vec::new());
+                return Ok(None);
             }
-            let link = self.link.configuration();
+            let (local4, local6, _) = self.link.send_state();
             let ready = if protocol == ppp::IPV4 {
-                link.local4 != [0; 4]
+                local4 != [0; 4]
             } else {
-                link.local6.is_some()
+                local6.is_some()
             };
-            let source = ip::packet_source(&payload);
+            let source = ip::packet_source(payload);
             let Some(source) = source else {
-                return Ok(Vec::new());
+                return Ok(None);
             };
             if !ready || source.is_ipv4() != (protocol == ppp::IPV4) {
-                return Ok(Vec::new());
+                return Ok(None);
             }
             let outcome = self
                 .discovery
                 .as_mut()
-                .map(|discovery| discovery.handle(&payload, now));
+                .map(|discovery| discovery.handle(payload, now));
             if let Some((reply, true)) = outcome {
                 if let Some(reply) = reply {
                     self.send_ip(&reply)?;
                 }
                 self.update_configuration();
-                return Ok(Vec::new());
+                return Ok(None);
             }
             if !self.accept_source(source) {
-                return Ok(Vec::new());
+                return Ok(None);
             }
-            return Ok(vec![payload]);
+            return Ok(Some((frame, offset)));
         }
-        self.link.handle(protocol, &payload, now)?;
+        self.link.handle(protocol, payload, now)?;
         self.poll_output()?;
         self.update_network(now)?;
-        Ok(Vec::new())
+        Ok(None)
     }
 
     fn accept_source(&mut self, source: IpAddr) -> bool {
@@ -623,7 +690,24 @@ impl<S: Read + Write> Drop for Call<S> {
     }
 }
 
-fn connect_packet<S: Read + Write>(conn: &mut wire::Conn<S>) -> Result<(u16, Vec<u8>), String> {
+fn write_data_parts<S: Write + RecordAlignment>(
+    stream: &mut S,
+    headers: &[[u8; 8]; DATA_BATCH],
+    header_lengths: &[usize; DATA_BATCH],
+    payloads: &[&[u8]; DATA_BATCH],
+    count: usize,
+) -> Result<(), String> {
+    let mut parts: [&[u8]; 2 * DATA_BATCH] = [&[]; 2 * DATA_BATCH];
+    for index in 0..count {
+        parts[2 * index] = &headers[index][..header_lengths[index]];
+        parts[2 * index + 1] = payloads[index];
+    }
+    stream
+        .write_all_slices(&parts[..2 * count])
+        .map_err(|error| error.to_string())
+}
+
+fn connect_packet<S: Read + Write>(conn: &mut wire::Conn<S>) -> Result<(u16, Bytes), String> {
     match conn.read_packet() {
         Ok(packet) => Ok(packet),
         Err(wire::Error::InvalidControl(message)) => {
@@ -715,4 +799,39 @@ fn connect_server<S: Read + Write>(conn: &mut wire::Conn<S>) -> Result<(), Strin
             }
         }
     }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl RecordAlignment for std::io::Cursor<Vec<u8>> {}
+
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn search_domain_expiry_refreshes_configuration(now: Instant) -> bool {
+    let mut call = Call {
+        conn: wire::Conn::test(std::io::Cursor::new(Vec::new())),
+        link: ppp::Link::new(auth::AuthConfig::default(), 1500, now),
+        setup: Setup::Client { mppe: false },
+        server: false,
+        mtu: 1500,
+        certificate: Vec::new(),
+        network_started: true,
+        connected: true,
+        username: String::new(),
+        lease: None,
+        discovery: Some(Discovery::Host(Box::new(ip::Host::expiring_search_domain(
+            now,
+        )))),
+        link_mtu: 1500,
+        configuration: ip::DiscoveryConfig::default(),
+        deadline: now + Duration::from_secs(120),
+        echo_pending: false,
+    };
+    call.update_configuration();
+    if call.configuration().search_domains.len() != 1
+        || call.configuration().search_domains[0] != "corp.example"
+    {
+        return false;
+    }
+    call.tick(now + Duration::from_secs(11)).is_ok()
+        && call.configuration().search_domains.is_empty()
 }

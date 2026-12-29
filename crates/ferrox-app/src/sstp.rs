@@ -3,15 +3,15 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use ferrox_core::sstp::auth::{AuthConfig, EapTlsConfig, User, certificate_identity};
-use ferrox_core::sstp::ip::Pool;
+use ferrox_core::sstp::ip::{DiscoveryConfig, Pool};
 use ferrox_core::sstp::{Call, Setup, should_disconnect};
 use ferrox_core::tls::{
-    Anchors, CertEntry, ClientAuthMode, Fingerprint, ServerClientAuth, TlsConfig, TlsError,
-    TlsProvider, TlsServerConfig,
+    Anchors, CertEntry, ClientAuthMode, Fingerprint, RecordAlignment, ServerClientAuth, TlsConfig,
+    TlsError, TlsProvider, TlsServerConfig,
 };
 
 use crate::conn::{Connection, dial_tcp};
@@ -34,12 +34,12 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_TCP_SESSIONS: usize = 256;
 const CLIENT_WINDOWS: wg_stack::ClientWindows = wg_stack::ClientWindows {
     send: 640 * 1024,
-    shared_send: 384 * 1024,
+    shared_send: 768 * 1024,
     recv: 88 * 1024,
 };
-const SERVER_SEND_BUFFER: usize = 64 * 1024;
 const SMALL_PACKET_MAX: usize = 128;
 const SMALL_BATCH: usize = 32;
+const SERVER_DATA_BATCH: usize = 256;
 const READ_PREFETCH: usize = 64 * 1024;
 const DEFAULT_ALPN: &[u8] = b"http/1.1";
 const DEFAULT_DNS: [IpAddr; 2] = [
@@ -76,20 +76,29 @@ struct ServerConfig {
 
 type Ready = Arc<(Mutex<Option<Result<Arc<Tunnel>, String>>>, Condvar)>;
 
+struct LiveConfig {
+    config: DeviceConfig,
+    dns_servers: Vec<IpAddr>,
+    search_domains: Vec<String>,
+}
+
 struct Tunnel {
-    config: Arc<DeviceConfig>,
+    live: Arc<RwLock<LiveConfig>>,
     tun: ToTunnel,
     routes: UdpRoutes,
     stop: Arc<AtomicBool>,
-    dns_servers: Vec<IpAddr>,
     packets: SyncSender<Packet>,
 }
 
 impl std::fmt::Debug for Tunnel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let live = self
+            .live
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         f.debug_struct("Tunnel")
-            .field("mtu", &self.config.mtu)
-            .field("dns_servers", &self.dns_servers)
+            .field("mtu", &live.config.mtu)
+            .field("dns_servers", &live.dns_servers)
             .finish_non_exhaustive()
     }
 }
@@ -121,7 +130,7 @@ impl SstpOut {
         let config = ClientConfig::parse(outbound)?;
         let (flows, flow_rx) = mpsc::channel();
         let (to_tunnel, from_tunnel) = mpsc::sync_channel::<Vec<u8>>(256);
-        let (packets_tx, packets_rx) = mpsc::sync_channel::<Packet>(256);
+        let (packets_tx, packets_rx) = mpsc::sync_channel::<Packet>(1024);
         let routes: UdpRoutes = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
         let ready = Arc::new((Mutex::new(None), Condvar::new()));
@@ -192,17 +201,31 @@ impl SstpOut {
     fn destinations(tunnel: &Tunnel, asked: &Destination) -> Vec<SocketAddr> {
         match asked {
             Destination::Address(address) => vec![*address],
-            Destination::Name(host, port) => wg_stack::resolve_over_tunnel_within(
-                &tunnel.config,
-                &tunnel.tun,
-                &tunnel.routes,
-                &tunnel.dns_servers,
-                host,
-                *port,
-                Duration::from_secs(5),
-            )
-            .into_iter()
-            .collect(),
+            Destination::Name(host, port) => {
+                let (config, dns_servers, search_domains) = {
+                    let live = tunnel
+                        .live
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    (
+                        live.config.clone(),
+                        live.dns_servers.clone(),
+                        live.search_domains.clone(),
+                    )
+                };
+                wg_stack::resolve_over_tunnel_search(
+                    &config,
+                    &tunnel.tun,
+                    &tunnel.routes,
+                    &dns_servers,
+                    &search_domains,
+                    host,
+                    *port,
+                    Duration::from_secs(5),
+                )
+                .into_iter()
+                .collect()
+            }
         }
     }
 
@@ -249,10 +272,15 @@ impl SstpOut {
         };
         let stop = Arc::clone(&tunnel.stop);
         let cancel = cancel.unwrap_or_else(|| stop.as_ref());
-        let config = Arc::clone(&tunnel.config);
+        let config = tunnel
+            .live
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .config
+            .clone();
+        let resolve_live = Arc::clone(&tunnel.live);
         let tun = tunnel.tun.clone();
         let routes = Arc::clone(&tunnel.routes);
-        let servers = tunnel.dns_servers.clone();
         let _ = wg_stack::client_udp(
             relay,
             &config,
@@ -261,11 +289,22 @@ impl SstpOut {
             associate,
             peer,
             &|host, port| {
-                wg_stack::resolve_over_tunnel_within(
+                let (config, dns_servers, search_domains) = {
+                    let live = resolve_live
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    (
+                        live.config.clone(),
+                        live.dns_servers.clone(),
+                        live.search_domains.clone(),
+                    )
+                };
+                wg_stack::resolve_over_tunnel_search(
                     &config,
                     &tun,
                     &routes,
-                    &servers,
+                    &dns_servers,
+                    &search_domains,
                     host,
                     port,
                     Duration::from_secs(5),
@@ -339,6 +378,9 @@ impl Read for WokenIo {
                 }
             }
         }
+        if buf.len() >= self.prefetch.len() {
+            return self.io.read(buf);
+        }
         let n = self.io.read(&mut self.prefetch)?;
         if n == 0 {
             return Ok(0);
@@ -355,6 +397,10 @@ impl Read for WokenIo {
 impl Write for WokenIo {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.io.write(buf)
+    }
+
+    fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        self.io.write_vectored(bufs)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -445,6 +491,8 @@ fn run_client(
     let mut packets_rx = Some(packets_rx);
     let mut flows = Some(flows);
     let mut tunnel: Option<Arc<Tunnel>> = None;
+    let mut last_configuration: Option<DiscoveryConfig> = None;
+    let mut stack_updates: Option<Sender<DeviceConfig>> = None;
     loop {
         if stop.load(Ordering::Relaxed) {
             call.terminate();
@@ -498,7 +546,13 @@ fn run_client(
             let pending = configuration.ipv4_pending || call.discovery_pending();
             if !configuration.addresses.is_empty() && !pending {
                 let device = client_device(config, &configuration)?;
-                let dns_servers = device.dns.clone();
+                let live = Arc::new(RwLock::new(LiveConfig {
+                    dns_servers: device.dns.clone(),
+                    search_domains: configuration.search_domains.clone(),
+                    config: device.clone(),
+                }));
+                let (updates_tx, updates_rx) = mpsc::channel::<DeviceConfig>();
+                stack_updates = Some(updates_tx);
                 let device = Arc::new(device);
                 let stack_config = Arc::clone(&device);
                 let stack_tunnel = to_tunnel.clone();
@@ -521,15 +575,15 @@ fn run_client(
                             None,
                             stack_wake_for_thread,
                             Some(CLIENT_WINDOWS),
+                            Some(updates_rx),
                         );
                     })
                     .map_err(|error| format!("cannot start the stack thread: {error}"))?;
                 let established = Arc::new(Tunnel {
-                    config: device,
+                    live,
                     tun: to_tunnel.clone(),
                     routes: Arc::clone(routes),
                     stop: Arc::clone(stop),
-                    dns_servers,
                     packets: packets_tx.clone(),
                 });
                 {
@@ -541,6 +595,7 @@ fn run_client(
                     condvar.notify_all();
                 }
                 tunnel = Some(established);
+                last_configuration = Some(configuration);
             }
         }
         if has_wake {
@@ -561,28 +616,28 @@ fn run_client(
         match call.poll_packet() {
             Ok(Some((message, packet))) => {
                 active_until = Instant::now() + ACTIVE_HOLD;
-                match call.handle_packet(message, &packet, now) {
+                match call.handle_packet(message, packet, now) {
                     Ok(inner) => {
-                        if let Some(tunnel) = &tunnel {
-                            for payload in inner {
-                                if tunnel
-                                    .packets
-                                    .send(Packet {
-                                        peer: [0; 32],
-                                        bytes: Buf::Vec(payload),
-                                        at: 0,
-                                    })
-                                    .is_err()
-                                {
-                                    if stop.load(Ordering::Relaxed) {
-                                        call.terminate();
-                                        call.disconnect();
-                                    }
-                                    return Ok(());
+                        if let Some((payload, at)) = inner
+                            && let Some(tunnel) = &tunnel
+                        {
+                            if tunnel
+                                .packets
+                                .send(Packet {
+                                    peer: [0; 32],
+                                    bytes: Buf::Bytes(payload),
+                                    at,
+                                })
+                                .is_err()
+                            {
+                                if stop.load(Ordering::Relaxed) {
+                                    call.terminate();
+                                    call.disconnect();
                                 }
-                                if let Some(wake) = &stack_wake {
-                                    wake.post();
-                                }
+                                return Ok(());
+                            }
+                            if let Some(wake) = &stack_wake {
+                                wake.post();
                             }
                         }
                     }
@@ -609,12 +664,50 @@ fn run_client(
             }
             Err(error) => return Err(format!("tunnel: {error}")),
         }
+        if let Some(established) = &tunnel
+            && last_configuration.as_ref() != Some(call.configuration())
+        {
+            let discovered = call.configuration().clone();
+            apply_live_config(
+                config,
+                &discovered,
+                established.live.as_ref(),
+                stack_updates.as_ref(),
+            )?;
+            last_configuration = Some(discovered);
+            if let Some(wake) = &stack_wake {
+                wake.post();
+            }
+        }
     }
+}
+
+fn apply_live_config(
+    config: &ClientConfig,
+    discovered: &DiscoveryConfig,
+    live: &RwLock<LiveConfig>,
+    updates: Option<&Sender<DeviceConfig>>,
+) -> Result<(), String> {
+    let device = client_device(config, discovered)?;
+    {
+        let mut current = live
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        current.dns_servers.clone_from(&device.dns);
+        current
+            .search_domains
+            .clone_from(&discovered.search_domains);
+        current.config = device.clone();
+    }
+    if let Some(updates) = updates {
+        let _ = updates.send(device);
+    }
+    Ok(())
 }
 
 fn client_device(
     config: &ClientConfig,
-    discovered: &ferrox_core::sstp::ip::DiscoveryConfig,
+    discovered: &DiscoveryConfig,
 ) -> Result<DeviceConfig, String> {
     let mtu = if discovered.mtu == 0 {
         config.mtu
@@ -1218,10 +1311,10 @@ fn serve_session(
     }
     let device = config.device();
     let fragment = device.mtu;
-    let (to_tunnel, from_tunnel) = mpsc::sync_channel::<Vec<u8>>(256);
+    let (to_tunnel, from_tunnel) = mpsc::sync_channel::<Buf>(SERVER_DATA_BATCH);
     let to_tunnel: ToTunnel = match &wake {
-        Some(wake) => ToTunnel::woken(to_tunnel, Arc::clone(wake)),
-        None => to_tunnel.into(),
+        Some(wake) => ToTunnel::shared_woken(to_tunnel, Arc::clone(wake)),
+        None => ToTunnel::shared(to_tunnel),
     };
     let (packets_tx, packets_rx) = mpsc::sync_channel::<Packet>(256);
     let session_stop = Arc::new(AtomicBool::new(false));
@@ -1243,8 +1336,8 @@ fn serve_session(
                 Some(stack_stop),
                 false,
                 None,
-                true,
-                Some(SERVER_SEND_BUFFER),
+                false,
+                None,
                 stack_wake_for_thread,
             );
         });
@@ -1268,10 +1361,10 @@ fn serve_session(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_server_call<S: Read + Write>(
+fn run_server_call<S: Read + Write + RecordAlignment>(
     call: &mut Call<S>,
     raw: &Connection,
-    from_tunnel: &Receiver<Vec<u8>>,
+    from_tunnel: &Receiver<Buf>,
     packets: &SyncSender<Packet>,
     stop: &AtomicBool,
     halted: &Arc<AtomicBool>,
@@ -1281,7 +1374,8 @@ fn run_server_call<S: Read + Write>(
 ) {
     let mut read_wait = Some(IO_POLL);
     let mut active_until = Instant::now() + ACTIVE_HOLD;
-    let mut outbound = Vec::with_capacity(64);
+    let mut outbound = Vec::with_capacity(SERVER_DATA_BATCH);
+    let mut grouped = Vec::with_capacity(SERVER_DATA_BATCH);
     loop {
         if stop.load(Ordering::Relaxed) || halted.load(Ordering::Relaxed) {
             call.terminate();
@@ -1289,16 +1383,17 @@ fn run_server_call<S: Read + Write>(
             return;
         }
         let now = Instant::now();
-        while outbound.len() < 64 {
+        while outbound.len() < SERVER_DATA_BATCH {
             match from_tunnel.try_recv() {
                 Ok(packet) => outbound.push(packet),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
             }
         }
-        let full_batch = outbound.len() == 64;
-        if !outbound.is_empty() {
-            if let Err(error) = call.send_ips(outbound.iter().map(Vec::as_slice)) {
+        let full_batch = outbound.len() == SERVER_DATA_BATCH;
+        if !outbound.is_empty() && (!wake_enabled || full_batch) {
+            group_flows(&mut outbound, &mut grouped);
+            if let Err(error) = call.send_ips(outbound.iter().map(|packet| &packet[..])) {
                 eprintln!("sstp session: {error}");
                 return;
             }
@@ -1313,7 +1408,10 @@ fn run_server_call<S: Read + Write>(
             return;
         }
         if wake_enabled {
-            wait_ms.store(tunnel_wait_ms(full_batch), Ordering::Relaxed);
+            wait_ms.store(
+                tunnel_wait_ms(full_batch || !outbound.is_empty()),
+                Ordering::Relaxed,
+            );
         } else {
             let wait = if now < active_until {
                 ACTIVE_POLL
@@ -1328,24 +1426,23 @@ fn run_server_call<S: Read + Write>(
         match call.poll_packet() {
             Ok(Some((message, packet))) => {
                 active_until = Instant::now() + ACTIVE_HOLD;
-                match call.handle_packet(message, &packet, now) {
-                    Ok(inner) => {
-                        for payload in inner {
-                            if packets
-                                .send(Packet {
-                                    peer: [0; 32],
-                                    bytes: Buf::Vec(payload),
-                                    at: 0,
-                                })
-                                .is_err()
-                            {
-                                return;
-                            }
-                            if let Some(wake) = stack_wake {
-                                wake.post();
-                            }
+                match call.handle_packet(message, packet, now) {
+                    Ok(Some((payload, at))) => {
+                        if packets
+                            .send(Packet {
+                                peer: [0; 32],
+                                bytes: Buf::Bytes(payload),
+                                at,
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                        if let Some(wake) = stack_wake {
+                            wake.post();
                         }
                     }
+                    Ok(None) => {}
                     Err(error) => {
                         if should_disconnect(&error) {
                             call.disconnect();
@@ -1355,13 +1452,94 @@ fn run_server_call<S: Read + Write>(
                     }
                 }
             }
-            Ok(None) => {}
+            Ok(None) => {
+                if !outbound.is_empty() {
+                    group_flows(&mut outbound, &mut grouped);
+                    if let Err(error) = call.send_ips(outbound.iter().map(|packet| &packet[..])) {
+                        eprintln!("sstp session: {error}");
+                        return;
+                    }
+                    outbound.clear();
+                    active_until = Instant::now() + ACTIVE_HOLD;
+                }
+            }
             Err(error) => {
                 eprintln!("sstp session: {error}");
                 return;
             }
         }
     }
+}
+
+fn flow_tag(packet: &[u8]) -> Option<u64> {
+    if wg_stack::ipv4_fragment(packet) {
+        return None;
+    }
+    let (source, source_port, destination, destination_port, _) = wg_stack::tcp_flow(packet)?;
+    let mut tag = (u64::from(source_port) << 48) | (u64::from(destination_port) << 32);
+    match (source, destination) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => {
+            let addresses = (u64::from(u32::from_ne_bytes(a.octets())) << 32)
+                | u64::from(u32::from_ne_bytes(b.octets()));
+            tag ^= addresses.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        (IpAddr::V6(a), IpAddr::V6(b)) => {
+            let a = a.octets();
+            let b = b.octets();
+            for bytes in [a, b] {
+                for chunk in bytes.as_chunks::<8>().0 {
+                    tag = tag.rotate_left(11) ^ u64::from_ne_bytes(*chunk);
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(tag)
+}
+
+/// Reorder a batch so each flow's packets reach the peer together.
+fn group_flows<T: AsRef<[u8]> + Default>(packets: &mut Vec<T>, scratch: &mut Vec<T>) {
+    let len = packets.len();
+    if !(2..=SERVER_DATA_BATCH).contains(&len) {
+        return;
+    }
+    let mut keys = [0u64; SERVER_DATA_BATCH];
+    let mut ids = [0u16; SERVER_DATA_BATCH];
+    let mut counts = [0u16; SERVER_DATA_BATCH];
+    let mut flows = 0usize;
+    for (slot, packet) in packets.iter().enumerate() {
+        let Some(tag) = flow_tag(packet.as_ref()) else {
+            return;
+        };
+        let mut id = 0usize;
+        while id < flows && keys[id] != tag {
+            id += 1;
+        }
+        if id == flows {
+            keys[id] = tag;
+            flows += 1;
+        }
+        let Ok(id) = u16::try_from(id) else {
+            return;
+        };
+        ids[slot] = id;
+        counts[usize::from(id)] += 1;
+    }
+    let mut offsets = [0u16; SERVER_DATA_BATCH];
+    let mut next = 0u16;
+    for (offset, &count) in offsets.iter_mut().zip(counts.iter()).take(flows) {
+        *offset = next;
+        next += count;
+    }
+    scratch.clear();
+    scratch.extend((0..len).map(|_| T::default()));
+    for (slot, &id) in ids[..len].iter().enumerate() {
+        let id = usize::from(id);
+        let at = usize::from(offsets[id]);
+        offsets[id] += 1;
+        scratch[at] = std::mem::take(&mut packets[slot]);
+    }
+    std::mem::swap(packets, scratch);
 }
 
 fn first_field<'a>(settings: Option<&'a Json>, root: &'a Json, keys: &[&str]) -> Option<&'a Json> {
@@ -2248,5 +2426,90 @@ fn prefixes_overlap(left: (IpAddr, u8), right: (IpAddr, u8)) -> bool {
         prefix_contains(left, right)
     } else {
         prefix_contains(right, left)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refreshes_discovery_configuration_on_search_domain_expiry() {
+        assert!(ferrox_core::sstp::search_domain_expiry_refreshes_configuration(Instant::now()));
+    }
+
+    fn tcp_packet(
+        source: [u8; 4],
+        source_port: u16,
+        destination: [u8; 4],
+        destination_port: u16,
+        tag: u8,
+    ) -> Vec<u8> {
+        let mut packet = vec![0u8; 41];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&41u16.to_be_bytes());
+        packet[8] = 64;
+        packet[9] = 6;
+        packet[12..16].copy_from_slice(&source);
+        packet[16..20].copy_from_slice(&destination);
+        packet[20..22].copy_from_slice(&source_port.to_be_bytes());
+        packet[22..24].copy_from_slice(&destination_port.to_be_bytes());
+        packet[32] = 0x50;
+        packet[40] = tag;
+        packet
+    }
+
+    #[test]
+    fn groups_packets_by_tcp_flow_without_reordering_a_flow() {
+        let mut packets = vec![
+            tcp_packet([10, 0, 0, 2], 80, [10, 0, 0, 1], 1000, 1),
+            tcp_packet([10, 0, 0, 3], 443, [10, 0, 0, 1], 1001, 2),
+            tcp_packet([10, 0, 0, 2], 80, [10, 0, 0, 1], 1000, 3),
+            tcp_packet([10, 0, 0, 3], 443, [10, 0, 0, 1], 1001, 4),
+        ];
+        group_flows(&mut packets, &mut Vec::new());
+        let tags: Vec<u8> = packets.iter().map(|packet| packet[40]).collect();
+        assert_eq!(tags, [1, 3, 2, 4]);
+    }
+
+    #[test]
+    fn groups_a_full_server_batch_by_tcp_flow() {
+        let mut packets = Vec::new();
+        for round in 0..32u8 {
+            for flow in 0..8u8 {
+                packets.push(tcp_packet(
+                    [10, 0, 0, 2],
+                    1000 + u16::from(flow),
+                    [10, 0, 0, 1],
+                    80,
+                    round * 8 + flow,
+                ));
+            }
+        }
+        group_flows(&mut packets, &mut Vec::new());
+        for flow in 0..8u8 {
+            for (round, packet) in packets[usize::from(flow) * 32..(usize::from(flow) + 1) * 32]
+                .iter()
+                .enumerate()
+            {
+                assert_eq!(packet[40], round as u8 * 8 + flow);
+            }
+        }
+    }
+
+    #[test]
+    fn leaves_mixed_or_fragmented_batches_in_order() {
+        let tcp = tcp_packet([10, 0, 0, 2], 80, [10, 0, 0, 1], 1000, 1);
+        let mut udp = tcp.clone();
+        udp[9] = 17;
+        let mut fragmented = tcp.clone();
+        fragmented[6] = 0x20;
+        let mut mixed = vec![tcp.clone(), udp, tcp.clone()];
+        group_flows(&mut mixed, &mut Vec::new());
+        assert_eq!(mixed[1][9], 17);
+        let mut pieces = vec![fragmented.clone(), tcp.clone(), fragmented];
+        group_flows(&mut pieces, &mut Vec::new());
+        assert_eq!(pieces[0][6], 0x20);
+        assert_eq!(pieces[1][40], 1);
     }
 }
