@@ -1,0 +1,285 @@
+name: Opera lane (live comparison)
+
+# Measures the `opera` lane against the pinned Opera implementations on the
+# same runner: `ferrox-app` and `opera-proxy-cli` carry 3 x 10 MB through a
+# SOCKS5 front and through an HTTP CONNECT front; `x-vpn` (a disposable headless
+# adapter generated from its pinned engine) carries the SOCKS5 legs; and
+# `opera-vpn-proxy` carries the HTTP legs from its fixed loopback listener.
+# Implementations run one at a time with fresh state and the same loopback
+# ports, so throughput, CPU seconds and RSS are compared on one runner instead
+# of local measurements.
+#
+# Reference failures are warning lines in the summary, not red lanes. The
+# native legs gate, and every ratio against a complete reference gates at the
+# dispatch thresholds (default 1.0x, higher favours native). No account and no
+# secrets: registration is anonymous. The schedule is weekly because the
+# service and the runner egress are external; `ci.yml` owns the unit gates.
+on:
+  schedule:
+    - cron: "41 5 * * 4"
+  workflow_dispatch:
+    inputs:
+      min_speed:
+        description: "fail when a complete reference's speed over the native lane falls below this (default 1.0)"
+        required: false
+        type: string
+      min_cpu_ratio:
+        description: "fail when a complete reference's CPU over the native lane falls below this (default 1.0)"
+        required: false
+        type: string
+      min_mem_ratio:
+        description: "fail when a complete reference's RSS over the native lane falls below this (default 1.0)"
+        required: false
+        type: string
+
+concurrency:
+  group: opera-live-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  NO_PROXY: 127.0.0.1,localhost
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  fetch:
+    name: check the pins and fetch the Opera references
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: ./scripts/check-upstream-pins.sh
+      - run: ./scripts/fetch-upstream.sh --only opera-proxy-cli,opera-vpn-proxy,x-vpn
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: opera-upstream
+          path: upstream/
+          retention-days: 1
+          include-hidden-files: true
+          if-no-files-found: error
+
+  opera-live:
+    name: Opera lane live (SOCKS + HTTP, native vs pinned references)
+    needs: fetch
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: opera-upstream
+          path: upstream
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          key: opera-live
+      - id: go
+        name: Read the pinned Go toolchain
+        run: echo "version=$(sed -n 's/^go //p' upstream/opera-proxy-cli/go.mod | head -n 1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: ${{ steps.go.outputs.version }}
+          cache: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: opera-go-${{ runner.os }}-${{ hashFiles('upstream/pins.toml') }}
+      - name: Build ferrox-app
+        run: cargo build --locked --release -p ferrox-app
+      - name: Build the pinned opera-proxy-cli
+        run: |
+          rev=$(python3 -c 'import tomllib; print(tomllib.load(open("upstream/pins.toml", "rb"))["sources"]["opera-proxy-cli"]["rev"])')
+          test "$(git -C upstream/opera-proxy-cli rev-parse HEAD)" = "$rev"
+          (
+            cd upstream/opera-proxy-cli
+            go build -mod=vendor -trimpath -o "$GITHUB_WORKSPACE/opera-proxy-cli" .
+          )
+          test -x opera-proxy-cli
+      - name: Build the x-vpn headless adapter from its pinned engine
+        run: |
+          rev=$(python3 -c 'import tomllib; print(tomllib.load(open("upstream/pins.toml", "rb"))["sources"]["x-vpn"]["rev"])')
+          test "$(git -C upstream/x-vpn rev-parse HEAD)" = "$rev"
+          python3 scripts/opera-live.py adapter \
+            --source upstream/x-vpn \
+            --out "$RUNNER_TEMP/xvpn-adapter"
+          cargo build --release --manifest-path "$RUNNER_TEMP/xvpn-adapter/Cargo.toml"
+          test -x "$RUNNER_TEMP/xvpn-adapter/target/release/x-vpn"
+      - name: Prepare the opera-vpn-proxy Python environment
+        run: |
+          rev=$(python3 -c 'import tomllib; print(tomllib.load(open("upstream/pins.toml", "rb"))["sources"]["opera-vpn-proxy"]["rev"])')
+          test "$(git -C upstream/opera-vpn-proxy rev-parse HEAD)" = "$rev"
+          python3 -m venv "$RUNNER_TEMP/opera-vpn-venv"
+          "$RUNNER_TEMP/opera-vpn-venv/bin/pip" install -q -r upstream/opera-vpn-proxy/requirements.txt
+          "$RUNNER_TEMP/opera-vpn-venv/bin/python" -c 'import requests'
+      - name: Record the machine
+        run: |
+          echo "### machine" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo '```'
+            uname -a
+            rustc -vV
+            go version
+            python3 --version
+            nproc 2>/dev/null || echo "logical CPUs: unavailable"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Check the comparison helper
+        run: python3 scripts/opera-live.py selftest
+      - name: Egress control - 10 MB with no lane
+        run: |
+          rm -f opera-control.tsv control.bin
+          code=0
+          timing=$(curl -sS --noproxy '*' --max-time 300 \
+            -w '%{size_download} %{time_total} %{speed_download}' \
+            'https://speed.cloudflare.com/__down?bytes=10000000' -o control.bin) || code=$?
+          IFS=' ' read -r size secs speed <<<"${timing:-0 0 0}"
+          got=$(wc -c < control.bin 2>/dev/null | tr -d ' ' || true)
+          printf 'no lane\t%s\t%s\t%s\t%s\n' "${got:-0}" "${secs:-0}" "${speed:-0}" "$code" > opera-control.tsv
+          echo "egress control: curl exit $code, ${got:-0} bytes of 10000000"
+          if test "$code" = 0 && test "${got:-0}" = 10000000; then
+            echo "egress control carried the whole ten megabytes"
+          else
+            echo "::warning::this runner cannot itself download 10 MB (curl exit $code, ${got:-0} bytes)"
+          fi
+      - name: Run the live comparison
+        run: |
+          BIN=target/release/ferrox-app
+          # Bind two distinct free loopback ports up front, avoiding the fixed
+          # opera-vpn-proxy listener port; both stay open until printed.
+          read -r P_SOCKS P_HTTP <<<"$(python3 -c 'import socket
+          held = []
+          ports = set()
+          while len(ports) < 2:
+              sock = socket.socket()
+              sock.bind(("127.0.0.1", 0))
+              held.append(sock)
+              port = sock.getsockname()[1]
+              if port != 18080:
+                  ports.add(port)
+          print(" ".join(str(p) for p in sorted(ports)))')"
+          export P_SOCKS P_HTTP
+          export OPERA_STATE_DIR="$RUNNER_TEMP/opera-live/native-state"
+          mkdir -p "$RUNNER_TEMP/opera-live/native-state"
+          python3 - <<'PY'
+          import json, os
+          document = {
+              "inbounds": [
+                  {"protocol": "socks", "listen": "127.0.0.1", "port": int(os.environ["P_SOCKS"])},
+                  {"protocol": "http", "listen": "127.0.0.1", "port": int(os.environ["P_HTTP"])},
+              ],
+              "outbounds": [{
+                  "protocol": "opera",
+                  "settings": {
+                      "country": "eu",
+                      "noRelay": True,
+                      "noFeed": True,
+                      "stateFile": os.path.join(os.environ["OPERA_STATE_DIR"], "opera-state"),
+                      "apiCacheFile": os.path.join(os.environ["OPERA_STATE_DIR"], "opera-api.txt"),
+                  },
+              }],
+          }
+          with open("opera-live.json", "w") as handle:
+              json.dump(document, handle)
+          PY
+          chmod 600 opera-live.json
+          "$BIN" -test -c opera-live.json
+          python3 scripts/opera-live.py run \
+            --ferrox "$BIN" \
+            --cli "$GITHUB_WORKSPACE/opera-proxy-cli" \
+            --xvpn "$RUNNER_TEMP/xvpn-adapter/target/release/x-vpn" \
+            --pyproxy-python "$RUNNER_TEMP/opera-vpn-venv/bin/python" \
+            --pyproxy-dir upstream/opera-vpn-proxy \
+            --native-config opera-live.json \
+            --socks-port "$P_SOCKS" \
+            --http-port "$P_HTTP" \
+            --runtime-dir "$RUNNER_TEMP/opera-live" \
+            --work-dir . \
+            --legs opera-live-legs.tsv \
+            --marks opera-live-marks.tsv \
+            --region EU \
+            --bytes 10000000 \
+            --rounds 3
+      - name: Summarise and gate the ratios
+        if: always()
+        env:
+          MIN_SPEED: ${{ inputs.min_speed }}
+          MIN_CPU: ${{ inputs.min_cpu_ratio }}
+          MIN_MEM: ${{ inputs.min_mem_ratio }}
+        run: |
+          set +e
+          python3 scripts/opera-live.py report \
+            --legs opera-live-legs.tsv \
+            --marks opera-live-marks.tsv \
+            --control opera-control.tsv \
+            --bytes 10000000 \
+            --rounds 3 \
+            --min-speed "$MIN_SPEED" \
+            --min-cpu "$MIN_CPU" \
+            --min-mem "$MIN_MEM" \
+            --out opera-live-summary.md > opera-live-report.txt 2>&1
+          rc=$?
+          cat opera-live-report.txt
+          if [ -s opera-live-summary.md ]; then
+            cat opera-live-summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$rc"
+      - name: Stop the lanes and show their logs
+        if: always()
+        run: |
+          pkill -TERM -f 'ferrox-app run -c opera-live.json' 2>/dev/null || true
+          pkill -TERM -f 'opera-proxy-cli -country eu' 2>/dev/null || true
+          pkill -TERM -f 'xvpn-adapter/target/release/x-vpn' 2>/dev/null || true
+          pkill -TERM -f 'opera-vpn-venv/bin/python proxy.py' 2>/dev/null || true
+          for log in opera-native.log opera-opera-proxy-cli.log opera-x-vpn.log opera-opera-vpn-proxy.log; do
+            if [ -f "$log" ]; then
+              echo "== $log tail =="
+              tail -n 60 "$log" || true
+            fi
+          done
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: opera-live-log
+          path: |
+            opera-live-legs.tsv
+            opera-live-marks.tsv
+            opera-control.tsv
+            opera-live-report.txt
+            opera-live-summary.md
+            opera-native.log
+            opera-opera-proxy-cli.log
+            opera-x-vpn.log
+            opera-opera-vpn-proxy.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  result:
+    name: result
+    needs: [fetch, opera-live]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/result
+        with:
+          title: opera-live
+          needs: ${{ toJSON(needs) }}
+          artifacts: opera-live-log
