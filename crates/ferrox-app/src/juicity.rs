@@ -61,19 +61,6 @@ fn lanes_for_burst() -> usize {
     (cores / 2).clamp(1, LANES_PER_KEY)
 }
 
-fn juicity_bbr_params() -> quiche::BbrParams {
-    quiche::BbrParams {
-        startup_cwnd_gain: Some(8.0),
-        startup_pacing_gain: Some(3.0),
-        startup_full_bw_rounds: Some(8),
-        drain_cwnd_gain: Some(8.0),
-        drain_pacing_gain: Some(1.0 / 3.0),
-        probe_bw_cwnd_gain: Some(8.0),
-        probe_bw_up_cwnd_gain: Some(8.0),
-        ..Default::default()
-    }
-}
-
 fn quiche_cc(name: &str) -> &'static str {
     match name.trim().to_ascii_lowercase().as_str() {
         "cubic" => "cubic",
@@ -2149,9 +2136,6 @@ impl JuicityOut {
         config.set_application_protos(&[wire::ALPN]).ok()?;
         if let Some(name) = self.cc.as_deref() {
             config.set_cc_algorithm_name(name).ok()?;
-        }
-        if self.cc.as_deref() == Some("bbr") {
-            config.set_custom_bbr_params(juicity_bbr_params());
         }
         if let Some(rtt) = self.initial_rtt {
             config.set_initial_rtt(rtt);
