@@ -2386,6 +2386,7 @@ const TAILSCALE_CLIENT_WINDOWS: wg_stack::ClientWindows = wg_stack::ClientWindow
     shared_send: 8 * 1024 * 1024,
     recv: 512 * 1024,
     congestion: true,
+    delayed_ack: true,
 };
 
 struct TailscalePacer {

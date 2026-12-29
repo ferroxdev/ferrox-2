@@ -1725,6 +1725,7 @@ pub(crate) struct ClientWindows {
     pub(crate) shared_send: usize,
     pub(crate) recv: usize,
     pub(crate) congestion: bool,
+    pub(crate) delayed_ack: bool,
 }
 
 /// Run the client stack until the outbound is dropped.
@@ -2447,7 +2448,11 @@ impl ClientStack {
                 SocketBuffer::new(vec![0u8; send_buffer]),
             );
             socket.set_nagle_enabled(false);
-            socket.set_ack_delay(None);
+            socket.set_ack_delay(
+                self.windows
+                    .is_some_and(|windows| windows.delayed_ack)
+                    .then(|| smoltcp::time::Duration::from_millis(1)),
+            );
             socket.set_congestion_control(
                 if self.windows.is_some_and(|windows| !windows.congestion) {
                     CongestionControl::None
@@ -5990,6 +5995,7 @@ mod tests {
                 shared_send: window,
                 recv: 512 * 1024,
                 congestion: true,
+                delayed_ack: true,
             }));
         let client_port = u16::from_be_bytes([syn[20], syn[21]]);
         let client_sequence =
@@ -6065,6 +6071,7 @@ mod tests {
                 shared_send: window,
                 recv: 512 * 1024,
                 congestion: true,
+                delayed_ack: true,
             }));
         let client_port = u16::from_be_bytes([syn[20], syn[21]]);
         let client_sequence =
@@ -6168,6 +6175,106 @@ mod tests {
     }
 
     #[test]
+    fn a_windowed_client_coalesces_and_piggybacks_acknowledgements() {
+        fn deliver(stack: &mut ClientStack, packet: Vec<u8>) {
+            receive_client(
+                stack,
+                Packet {
+                    peer: [0u8; 32],
+                    bytes: Buf::from(packet),
+                    at: 0,
+                },
+            );
+        }
+        let (mut stack, packets, mut app, syn) =
+            established_client_with_windows(Some(ClientWindows {
+                send: 512 * 1024,
+                shared_send: 512 * 1024,
+                recv: 512 * 1024,
+                congestion: true,
+                delayed_ack: true,
+            }));
+        let client_port = u16::from_be_bytes([syn[20], syn[21]]);
+        let client_sequence =
+            u32::from_be_bytes(syn[24..28].try_into().expect("the client's sequence"));
+        let acknowledgement = client_sequence + 1;
+        deliver(
+            &mut stack,
+            tcp_segment_data(
+                [192, 0, 2, 1],
+                80,
+                [10, 0, 0, 2],
+                client_port,
+                0x1235,
+                acknowledgement,
+                &[b'd'; 300],
+            ),
+        );
+        stack.poll();
+        assert!(
+            packets.try_recv().is_err(),
+            "one segment waits for a second or reverse data"
+        );
+        deliver(
+            &mut stack,
+            tcp_segment_data(
+                [192, 0, 2, 1],
+                80,
+                [10, 0, 0, 2],
+                client_port,
+                0x1235 + 300,
+                acknowledgement,
+                &[b'd'; 300],
+            ),
+        );
+        stack.poll();
+        let first = packets
+            .try_recv()
+            .expect("two segments release one acknowledgement");
+        assert_eq!(
+            u32::from_be_bytes(first[28..32].try_into().unwrap()),
+            0x1235 + 600
+        );
+        assert!(tcp_payload(&first).is_empty());
+        assert!(
+            packets.try_recv().is_err(),
+            "one acknowledgement covers both segments"
+        );
+        app.set_nonblocking(true).expect("a nonblocking local peer");
+        deliver(
+            &mut stack,
+            tcp_segment_data(
+                [192, 0, 2, 1],
+                80,
+                [10, 0, 0, 2],
+                client_port,
+                0x1235 + 600,
+                acknowledgement,
+                &[b'd'; 300],
+            ),
+        );
+        stack.poll();
+        assert!(
+            packets.try_recv().is_err(),
+            "a lone segment waits for reverse data"
+        );
+        assert_eq!(app.write(b"reply").expect("a local write"), 5);
+        stack.poll();
+        let data = packets
+            .try_recv()
+            .expect("the upload carries the acknowledgement");
+        assert_eq!(tcp_payload(&data), b"reply");
+        assert_eq!(
+            u32::from_be_bytes(data[28..32].try_into().unwrap()),
+            0x1235 + 900
+        );
+        assert!(
+            packets.try_recv().is_err(),
+            "no separate acknowledgement precedes the upload"
+        );
+    }
+
+    #[test]
     fn the_configured_send_window_is_usable_before_any_acknowledgement() {
         let (mut stack, _packets, mut app) = established_client();
         let window = 512 * 1024;
@@ -6176,6 +6283,7 @@ mod tests {
             shared_send: window,
             recv: 512 * 1024,
             congestion: true,
+            delayed_ack: true,
         });
         app.set_nonblocking(true).expect("a nonblocking local peer");
         let chunk = vec![b'w'; 64 * 1024];
