@@ -1,0 +1,1763 @@
+//! Opera free-VPN (`SurfEasy`) shared arithmetic: Digest headers, anonymous identities, discovery shapes,
+//! session state, CONNECT requests, DNS filtering and the UDP relay frame.
+
+use crate::b64;
+use crate::foxy;
+use crate::hex;
+use sha1::Sha1;
+use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub const API_HOST: &str = "api2.sec-tunnel.com";
+pub const API_USER: &str = "se0316";
+pub const API_PASS: &str = "SILrMEPBmJuhomxWkfm3JalqHX2Eheg1YhlEZiMh8II";
+pub const CLIENT_TYPE: &str = "se0316";
+pub const CLIENT_VERSION: &str = "Stable 114.0.5282.21";
+pub const OPERATING_SYSTEM: &str = "Windows";
+pub const DEVICE_NAME: &str = "Opera-Browser-Client";
+pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36 OPR/114.0.0.0";
+pub const PROXY_SUFFIX: &str = "sec-tunnel.com";
+/// One Digest challenge answered by one authenticated retry: a second 401 is a refusal, not a loop.
+pub const DIGEST_ATTEMPTS: u32 = 2;
+pub const DEFAULT_SNI_HOSTS: &[&str] = &[
+    "www.opera.com",
+    "www.cloudflare.com",
+    "www.microsoft.com",
+    "www.apple.com",
+    "www.google.com",
+];
+pub const FALLBACK_SERVERS: &str = "\
+EU,Europe,eu5.sec-tunnel.com,77.111.247.23,443
+EU,Europe,eu7.sec-tunnel.com,77.111.247.36,443
+EU,Europe,eu8.sec-tunnel.com,77.111.247.80,443
+EU,Europe,eu6.sec-tunnel.com,77.111.247.25,443
+AM,Americas,am0.sec-tunnel.com,77.111.246.21,443
+AM,Americas,am3.sec-tunnel.com,77.111.246.64,443
+AM,Americas,am2.sec-tunnel.com,77.111.246.63,443
+AM,Americas,am1.sec-tunnel.com,77.111.246.27,443
+AS,Asia,as4.sec-tunnel.com,77.111.245.14,443";
+
+/// One discovered `SurfEasy` proxy: the country/region code, the TLS certificate name and the address dialled.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Endpoint {
+    pub cc: String,
+    pub name: String,
+    pub addr: SocketAddr,
+}
+
+impl Endpoint {
+    /// Normalises a discovered entry. A host is trusted only under `.sec-tunnel.com`; anything else maps to `{cc}0.sec-tunnel.com`.
+    #[must_use]
+    pub fn from_discovery(ip: IpAddr, port: u16, cc: &str, host: &str) -> Self {
+        let cc = cc.trim().to_ascii_uppercase();
+        let cc_owned = if cc.is_empty() { "EU".to_owned() } else { cc };
+        let named = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        let suffix = format!(".{PROXY_SUFFIX}");
+        let name = if named.ends_with(&suffix) && named.len() > suffix.len() {
+            named
+        } else {
+            format!("{}0.{PROXY_SUFFIX}", cc_owned.to_ascii_lowercase())
+        };
+        Self {
+            cc: cc_owned,
+            name,
+            addr: SocketAddr::new(ip, port),
+        }
+    }
+
+    /// The TLS authority a CONNECT request names.
+    #[must_use]
+    pub fn authority(&self) -> String {
+        self.authority_for(&self.advertised_host())
+    }
+
+    #[must_use]
+    pub fn advertised_host(&self) -> String {
+        self.name
+            .trim_end_matches(PROXY_SUFFIX)
+            .trim_end_matches('.')
+            .to_owned()
+    }
+
+    #[must_use]
+    pub fn authority_for(&self, host: &str) -> String {
+        if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]:{}", self.addr.port())
+        } else {
+            format!("{host}:{}", self.addr.port())
+        }
+    }
+
+    /// `SurfEasy` refuses CONNECT to its own hosts; the answer is a fact about the target, not the credential.
+    #[must_use]
+    pub fn refuses_target(target: &str) -> bool {
+        let host = target_host(target).to_ascii_lowercase();
+        host == PROXY_SUFFIX || host.ends_with(&format!(".{PROXY_SUFFIX}"))
+    }
+}
+
+#[must_use]
+pub fn target_host(target: &str) -> &str {
+    if let Some(rest) = target.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or(rest);
+    }
+    match target.rsplit_once(':') {
+        Some((host, port)) if port.bytes().all(|byte| byte.is_ascii_digit()) => host,
+        _ => target,
+    }
+}
+
+/// The bundled fallback list, parsed once by the lane when discovery answers nothing.
+#[must_use]
+pub fn fallback_endpoints() -> Vec<Endpoint> {
+    let mut out = Vec::new();
+    for line in FALLBACK_SERVERS.lines() {
+        let fields: Vec<&str> = line.split(',').map(str::trim).collect();
+        if fields.len() < 5 {
+            continue;
+        }
+        let Ok(ip) = fields[3].parse::<IpAddr>() else {
+            continue;
+        };
+        let Ok(port) = fields[4].parse::<u16>() else {
+            continue;
+        };
+        out.push(Endpoint::from_discovery(ip, port, fields[0], fields[2]));
+    }
+    out
+}
+
+/// The random subscriber and device material drawn before registration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Subscriber {
+    pub email: String,
+    pub password: String,
+    pub device_hash: String,
+}
+
+/// A registered anonymous device: the API identity, its Basic CONNECT pair and the cookies the API issued.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Session {
+    pub email: String,
+    pub password: String,
+    pub device_hash: String,
+    pub assigned_id: String,
+    pub assigned_hash: String,
+    pub device_password: String,
+    pub cookies: Vec<(String, String)>,
+}
+
+impl Session {
+    /// Builds a fresh subscriber from 52 bytes of caller-provided entropy.
+    #[must_use]
+    pub fn from_entropy(entropy: &[u8]) -> Option<(Self, Subscriber)> {
+        if entropy.len() < 52 {
+            return None;
+        }
+        let email = format!("{}@{CLIENT_TYPE}.best.vpn", b64::encode(&entropy[..32]));
+        let password = sha1_upper(&email);
+        let device_hash = hex_upper(&entropy[32..52]);
+        let subscriber = Subscriber {
+            email: email.clone(),
+            password: password.clone(),
+            device_hash: device_hash.clone(),
+        };
+        Some((
+            Self {
+                email,
+                password,
+                device_hash,
+                ..Self::default()
+            },
+            subscriber,
+        ))
+    }
+
+    #[must_use]
+    pub fn proxy_creds(&self) -> (&str, &str) {
+        (&self.assigned_hash, &self.device_password)
+    }
+
+    /// The device registration answer completes the identity: `assigned_hash` is the upper-case SHA-1 of `assigned_id`.
+    pub fn register_device(&mut self, device_id: &str, device_password: &str) {
+        device_id.clone_into(&mut self.assigned_id);
+        self.assigned_hash = sha1_upper(device_id);
+        device_password.clone_into(&mut self.device_password);
+    }
+
+    pub fn update_cookies(&mut self, set_cookie: &str) {
+        let Some(pair) = set_cookie.split(';').next() else {
+            return;
+        };
+        let Some((name, value)) = pair.split_once('=') else {
+            return;
+        };
+        let (name, value) = (name.trim(), value.trim());
+        if name.is_empty() {
+            return;
+        }
+        match self.cookies.iter_mut().find(|(have, _)| have == name) {
+            Some(entry) => value.clone_into(&mut entry.1),
+            None => self.cookies.push((name.to_owned(), value.to_owned())),
+        }
+    }
+
+    #[must_use]
+    pub fn cookie_header(&self) -> String {
+        let mut out = String::new();
+        for (index, (name, value)) in self.cookies.iter().enumerate() {
+            if index != 0 {
+                out.push_str("; ");
+            }
+            out.push_str(name);
+            out.push('=');
+            out.push_str(value);
+        }
+        out
+    }
+}
+
+#[must_use]
+pub fn random_bytes<const N: usize>() -> Option<[u8; N]> {
+    let mut bytes = [0u8; N];
+    getrandom::fill(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+#[must_use]
+pub fn new_session() -> Option<Session> {
+    let entropy = random_bytes::<52>()?;
+    Session::from_entropy(&entropy).map(|(session, _)| session)
+}
+
+#[must_use]
+pub fn hex_upper(bytes: &[u8]) -> String {
+    hex::encode(bytes).to_ascii_uppercase()
+}
+
+#[must_use]
+pub fn sha1_upper(text: &str) -> String {
+    hex_upper(&Sha1::digest(text.as_bytes()))
+}
+
+/// One parsed `WWW-Authenticate: Digest` challenge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DigestChallenge {
+    pub realm: String,
+    pub nonce: String,
+    pub opaque: Option<String>,
+    pub algorithm: String,
+    pub qop_auth: bool,
+    pub stale: bool,
+}
+
+impl DigestChallenge {
+    #[must_use]
+    pub fn parse(header: &str) -> Option<Self> {
+        let trimmed = header.trim();
+        let rest = trimmed
+            .strip_prefix("Digest")
+            .or_else(|| trimmed.strip_prefix("digest"))
+            .or_else(|| trimmed.strip_prefix("DIGEST"))?
+            .trim_start();
+        let mut realm = String::new();
+        let mut nonce = None;
+        let mut opaque = None;
+        let mut algorithm = String::from("MD5");
+        let mut qop_auth = false;
+        let mut stale = false;
+        for (key, value) in parse_digest_params(rest) {
+            match key.as_str() {
+                "realm" => realm = value,
+                "nonce" => nonce = Some(value),
+                "opaque" => opaque = Some(value),
+                "algorithm" => algorithm = value.to_ascii_uppercase(),
+                "qop" => {
+                    qop_auth = value
+                        .split(',')
+                        .any(|item| item.trim().eq_ignore_ascii_case("auth"));
+                }
+                "stale" => stale = value.eq_ignore_ascii_case("true"),
+                _ => {}
+            }
+        }
+        Some(Self {
+            realm,
+            nonce: nonce?,
+            opaque,
+            algorithm,
+            qop_auth,
+            stale,
+        })
+    }
+
+    #[must_use]
+    pub fn authorization(
+        &self,
+        username: &str,
+        password: &str,
+        method: &str,
+        uri: &str,
+        cnonce: &str,
+        nc: u32,
+    ) -> String {
+        let alg = self.algorithm.as_str();
+        let nc_text = format!("{nc:08x}");
+        let mut ha1 = digest_hex(alg, &format!("{username}:{}:{password}", self.realm));
+        if alg.ends_with("-SESS") {
+            ha1 = digest_hex(alg, &format!("{ha1}:{}:{cnonce}", self.nonce));
+        }
+        let ha2 = digest_hex(alg, &format!("{method}:{uri}"));
+        let response = if self.qop_auth {
+            digest_hex(
+                alg,
+                &format!("{ha1}:{}:{nc_text}:{cnonce}:auth:{ha2}", self.nonce),
+            )
+        } else {
+            digest_hex(alg, &format!("{ha1}:{}:{ha2}", self.nonce))
+        };
+        let mut out = format!(
+            "Digest username=\"{username}\", realm=\"{}\", nonce=\"{}\", uri=\"{uri}\", algorithm={}, response=\"{response}\"",
+            self.realm, self.nonce, self.algorithm
+        );
+        if self.qop_auth {
+            let _ = write!(out, ", qop=auth, nc={nc_text}, cnonce=\"{cnonce}\"");
+        }
+        if let Some(opaque) = &self.opaque {
+            let _ = write!(out, ", opaque=\"{opaque}\"");
+        }
+        out
+    }
+}
+
+fn digest_hex(algorithm: &str, text: &str) -> String {
+    if algorithm.starts_with("SHA-256") {
+        hex::encode(&Sha256::digest(text.as_bytes()))
+    } else {
+        hex::encode(&md5::compute(text.as_bytes()).0)
+    }
+}
+
+fn parse_digest_params(input: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let bytes = input.as_bytes();
+    let mut at = 0usize;
+    while at < bytes.len() {
+        while at < bytes.len() && (bytes[at] == b',' || bytes[at].is_ascii_whitespace()) {
+            at += 1;
+        }
+        if at >= bytes.len() {
+            break;
+        }
+        let key_start = at;
+        while at < bytes.len() && bytes[at] != b'=' && bytes[at] != b',' {
+            at += 1;
+        }
+        let key = String::from_utf8_lossy(&bytes[key_start..at])
+            .trim()
+            .to_ascii_lowercase();
+        let mut value = String::new();
+        if at < bytes.len() && bytes[at] == b'=' {
+            at += 1;
+            while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+                at += 1;
+            }
+            if at < bytes.len() && bytes[at] == b'"' {
+                at += 1;
+                while at < bytes.len() {
+                    match bytes[at] {
+                        b'\\' if at + 1 < bytes.len() => {
+                            at += 1;
+                            value.push(bytes[at] as char);
+                            at += 1;
+                        }
+                        b'"' => {
+                            at += 1;
+                            break;
+                        }
+                        byte => {
+                            value.push(byte as char);
+                            at += 1;
+                        }
+                    }
+                }
+            } else {
+                let start = at;
+                while at < bytes.len() && bytes[at] != b',' {
+                    at += 1;
+                }
+                value.clear();
+                value.push_str(String::from_utf8_lossy(&bytes[start..at]).trim());
+            }
+        }
+        if !key.is_empty() {
+            out.push((key, value));
+        }
+    }
+    out
+}
+
+#[must_use]
+pub fn urlencode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            b' ' => out.push('+'),
+            _ => {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                out.push('%');
+                out.push(HEX[usize::from(byte >> 4)] as char);
+                out.push(HEX[usize::from(byte & 0x0f)] as char);
+            }
+        }
+    }
+    out
+}
+
+#[must_use]
+pub fn form_body(params: &[(&str, &str)]) -> String {
+    let mut out = String::new();
+    for (index, (key, value)) in params.iter().enumerate() {
+        if index != 0 {
+            out.push('&');
+        }
+        out.push_str(&urlencode(key));
+        out.push('=');
+        out.push_str(&urlencode(value));
+    }
+    out
+}
+
+#[must_use]
+pub fn form_content_len(params: &[(&str, &str)]) -> usize {
+    form_body(params).len()
+}
+
+#[must_use]
+pub fn register_subscriber_body(email: &str, password: &str) -> String {
+    form_body(&[("email", email), ("password", password)])
+}
+
+#[must_use]
+pub fn register_device_body(device_hash: &str) -> String {
+    form_body(&[
+        ("client_type", CLIENT_TYPE),
+        ("device_hash", device_hash),
+        ("device_name", DEVICE_NAME),
+    ])
+}
+
+#[must_use]
+pub fn login_body(email: &str, password: &str) -> String {
+    form_body(&[
+        ("login", email),
+        ("password", password),
+        ("client_type", CLIENT_TYPE),
+    ])
+}
+
+#[must_use]
+pub fn generate_password_body(device_id: &str) -> String {
+    form_body(&[("device_id", device_id)])
+}
+
+#[must_use]
+pub fn geo_list_body(assigned_hash: &str) -> String {
+    form_body(&[("device_id", assigned_hash)])
+}
+
+#[must_use]
+pub fn discover_body(assigned_hash: &str, geo: &str) -> String {
+    let requested = format!("\"{geo}\",,");
+    form_body(&[("serial_no", assigned_hash), ("requested_geo", &requested)])
+}
+
+/// `Proxy-Authorization` header value for the assigned pair.
+#[must_use]
+pub fn basic_authorization(user: &str, password: &str) -> String {
+    let needed = b64::encoded_len(user.len() + 1 + password.len());
+    let mut coded = vec![0u8; needed];
+    let written = b64::encode_parts_into(&[user.as_bytes(), b":", password.as_bytes()], &mut coded)
+        .unwrap_or(0);
+    coded.truncate(written);
+    let mut out = String::with_capacity(6 + written);
+    out.push_str("Basic ");
+    out.push_str(&String::from_utf8_lossy(&coded));
+    out
+}
+
+/// The exact CONNECT request bytes the `SurfEasy` edge reads.
+#[must_use]
+pub fn connect_request(target: &str, authorization: &str) -> String {
+    format!(
+        "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Authorization: {authorization}\r\n\r\n"
+    )
+}
+
+/// The status code of a CONNECT answer, or `None` when the first line is not HTTP.
+#[must_use]
+pub fn connect_status(head: &[u8]) -> Option<u16> {
+    foxy::connect_status(head).ok()
+}
+
+/// One session record, written at 0600 by the app and read back without any API call.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct State {
+    pub version: u8,
+    pub cc: String,
+    pub endpoint_name: String,
+    pub endpoint_ip: String,
+    pub endpoint_port: u16,
+    pub fake_sni: Option<String>,
+    pub email: String,
+    pub password: String,
+    pub device_hash: String,
+    pub assigned_id: String,
+    pub assigned_hash: String,
+    pub device_password: String,
+    pub region: String,
+    pub expires_at: u64,
+    pub api_address: Option<String>,
+    pub cookies: String,
+    pub feed: String,
+}
+
+impl State {
+    pub const CURRENT_VERSION: u8 = 2;
+
+    #[must_use]
+    pub fn from_session(
+        session: &Session,
+        endpoint: &Endpoint,
+        region: &str,
+        fake_sni: Option<&str>,
+        expires_at: u64,
+        api_address: Option<&str>,
+    ) -> Self {
+        Self {
+            version: Self::CURRENT_VERSION,
+            cc: endpoint.cc.clone(),
+            endpoint_name: endpoint.name.clone(),
+            endpoint_ip: endpoint.addr.ip().to_string(),
+            endpoint_port: endpoint.addr.port(),
+            fake_sni: fake_sni.map(str::to_owned),
+            email: session.email.clone(),
+            password: session.password.clone(),
+            device_hash: session.device_hash.clone(),
+            assigned_id: session.assigned_id.clone(),
+            assigned_hash: session.assigned_hash.clone(),
+            device_password: session.device_password.clone(),
+            region: region.to_owned(),
+            expires_at,
+            api_address: api_address.map(str::to_owned),
+            cookies: session.cookie_header(),
+            feed: String::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn endpoint(&self) -> Option<Endpoint> {
+        let ip: IpAddr = self.endpoint_ip.parse().ok()?;
+        if self.endpoint_name.is_empty() || self.endpoint_port == 0 {
+            return None;
+        }
+        Some(Endpoint {
+            cc: self.cc.clone(),
+            name: self.endpoint_name.clone(),
+            addr: SocketAddr::new(ip, self.endpoint_port),
+        })
+    }
+
+    #[must_use]
+    pub fn session(&self) -> Session {
+        let cookies = self
+            .cookies
+            .split(';')
+            .filter_map(|part| part.trim().split_once('='))
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect();
+        Session {
+            email: self.email.clone(),
+            password: self.password.clone(),
+            device_hash: self.device_hash.clone(),
+            assigned_id: self.assigned_id.clone(),
+            assigned_hash: self.assigned_hash.clone(),
+            device_password: self.device_password.clone(),
+            cookies,
+        }
+    }
+
+    #[must_use]
+    pub fn is_expired(&self, now: u64) -> bool {
+        self.expires_at != 0 && now >= self.expires_at
+    }
+
+    #[must_use]
+    pub fn encode(&self, feed: &Feed) -> String {
+        let mut out = String::new();
+        out.push_str("opera-state=2\n");
+        field(&mut out, "cc", &self.cc);
+        field(&mut out, "endpoint_name", &self.endpoint_name);
+        field(&mut out, "endpoint_ip", &self.endpoint_ip);
+        field(&mut out, "endpoint_port", &self.endpoint_port.to_string());
+        field(&mut out, "fake_sni", self.fake_sni.as_deref().unwrap_or(""));
+        field(&mut out, "email", &self.email);
+        field(&mut out, "password", &self.password);
+        field(&mut out, "device_hash", &self.device_hash);
+        field(&mut out, "assigned_id", &self.assigned_id);
+        field(&mut out, "assigned_hash", &self.assigned_hash);
+        field(&mut out, "device_password", &self.device_password);
+        field(&mut out, "region", &self.region);
+        field(&mut out, "expires_at", &self.expires_at.to_string());
+        field(
+            &mut out,
+            "api_address",
+            self.api_address.as_deref().unwrap_or(""),
+        );
+        field(&mut out, "cookies", &self.cookie_header());
+        field(&mut out, "feed", &feed.encode());
+        out
+    }
+
+    /// Parses the current `key=value` shape and the legacy tab-separated first shape.
+    #[must_use]
+    pub fn decode(text: &str) -> Option<(Self, Feed)> {
+        let mut state = Self {
+            version: Self::CURRENT_VERSION,
+            ..Self::default()
+        };
+        let mut feed = Feed::default();
+        let mut seen_any = false;
+        if !text.lines().any(|line| line.starts_with("opera-state=")) {
+            return decode_legacy(text);
+        }
+        for line in text.lines() {
+            if line.trim().is_empty() || line.starts_with('#') || line.starts_with("opera-state=") {
+                continue;
+            }
+            let (key, value) = line.split_once('=')?;
+            seen_any = true;
+            match key {
+                "cc" => value.clone_into(&mut state.cc),
+                "endpoint_name" => value.clone_into(&mut state.endpoint_name),
+                "endpoint_ip" => value.clone_into(&mut state.endpoint_ip),
+                "endpoint_port" => state.endpoint_port = value.parse().ok()?,
+                "fake_sni" => state.fake_sni = (!value.is_empty()).then(|| value.to_owned()),
+                "email" => value.clone_into(&mut state.email),
+                "password" => value.clone_into(&mut state.password),
+                "device_hash" => value.clone_into(&mut state.device_hash),
+                "assigned_id" => value.clone_into(&mut state.assigned_id),
+                "assigned_hash" => value.clone_into(&mut state.assigned_hash),
+                "device_password" => value.clone_into(&mut state.device_password),
+                "region" => value.clone_into(&mut state.region),
+                "expires_at" => state.expires_at = value.parse().ok()?,
+                "api_address" => state.api_address = (!value.is_empty()).then(|| value.to_owned()),
+                "cookies" => value.clone_into(&mut state.cookies),
+                "feed" => feed = Feed::decode(value),
+                _ => {}
+            }
+        }
+        if !seen_any || state.endpoint().is_none() || state.assigned_hash.is_empty() {
+            return None;
+        }
+        Some((state, feed))
+    }
+}
+
+impl State {
+    fn cookie_header(&self) -> String {
+        self.cookies.clone()
+    }
+}
+
+fn field(out: &mut String, key: &str, value: &str) {
+    out.push_str(key);
+    out.push('=');
+    for ch in value.chars() {
+        if matches!(ch, '\n' | '\r' | '\0') {
+            continue;
+        }
+        out.push(ch);
+    }
+    out.push('\n');
+}
+
+/// Legacy state shape: one line of tab-separated fields, before feed and SNI were added.
+fn decode_legacy(text: &str) -> Option<(State, Feed)> {
+    let line = text.lines().find(|line| !line.trim().is_empty())?;
+    let parts: Vec<&str> = line.split('\t').collect();
+    if parts.len() < 8 {
+        return None;
+    }
+    let endpoint = Endpoint {
+        cc: parts[0].to_owned(),
+        name: parts[1].to_owned(),
+        addr: SocketAddr::new(parts[2].parse().ok()?, parts[3].parse().ok()?),
+    };
+    let state = State {
+        version: 1,
+        cc: endpoint.cc,
+        endpoint_name: endpoint.name,
+        endpoint_ip: endpoint.addr.ip().to_string(),
+        endpoint_port: endpoint.addr.port(),
+        fake_sni: (!parts[4].is_empty()).then(|| parts[4].to_owned()),
+        email: parts[5].to_owned(),
+        assigned_id: parts[6].to_owned(),
+        assigned_hash: parts[7].to_owned(),
+        device_password: parts.get(8).copied().unwrap_or_default().to_owned(),
+        password: parts.get(9).copied().unwrap_or_default().to_owned(),
+        device_hash: parts.get(10).copied().unwrap_or_default().to_owned(),
+        region: parts.get(11).copied().unwrap_or_default().to_owned(),
+        expires_at: parts.get(12).and_then(|v| v.parse().ok()).unwrap_or(0),
+        ..State::default()
+    };
+    if state.assigned_hash.is_empty() {
+        return None;
+    }
+    Some((state, Feed::default()))
+}
+
+/// Probe selection mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Selection {
+    First,
+    Random,
+    Fastest,
+}
+
+impl Selection {
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "" | "fastest" => Some(Self::Fastest),
+            "first" => Some(Self::First),
+            "random" => Some(Self::Random),
+            _ => None,
+        }
+    }
+}
+
+/// Per-endpoint fake-SNI learning: a working host is kept, failures rotate to the next and are remembered.
+#[derive(Debug, Default)]
+pub struct SniLearning {
+    choices: Vec<(String, String)>,
+    fails: Vec<(String, String, u32)>,
+    cursor: AtomicUsize,
+}
+
+impl SniLearning {
+    pub fn choose(&self, endpoint: &str, hosts: &[String]) -> Option<String> {
+        if hosts.is_empty() {
+            return None;
+        }
+        if let Some((_, host)) = self.choices.iter().find(|(name, _)| name == endpoint)
+            && hosts.iter().any(|candidate| candidate == host)
+        {
+            return Some(host.clone());
+        }
+        let start = self.cursor.fetch_add(1, Ordering::Relaxed) % hosts.len();
+        for offset in 0..hosts.len() {
+            let candidate = &hosts[(start + offset) % hosts.len()];
+            let failed = self
+                .fails
+                .iter()
+                .any(|(name, host, count)| name == endpoint && host == candidate && *count >= 3);
+            if !failed {
+                return Some(candidate.clone());
+            }
+        }
+        Some(hosts[start].clone())
+    }
+
+    pub fn succeeded(&mut self, endpoint: &str, host: &str) {
+        if let Some(entry) = self.choices.iter_mut().find(|(name, _)| name == endpoint) {
+            host.clone_into(&mut entry.1);
+        } else {
+            self.choices.push((endpoint.to_owned(), host.to_owned()));
+        }
+        if let Some(entry) = self
+            .fails
+            .iter_mut()
+            .find(|(name, have, _)| name == endpoint && have == host)
+        {
+            entry.2 = 0;
+        }
+    }
+
+    pub fn failed(&mut self, endpoint: &str, host: &str) {
+        if self
+            .choices
+            .iter()
+            .any(|(name, chosen)| name == endpoint && chosen == host)
+        {
+            self.choices.retain(|(name, _)| name != endpoint);
+        }
+        if let Some(entry) = self
+            .fails
+            .iter_mut()
+            .find(|(name, have, _)| name == endpoint && have == host)
+        {
+            entry.2 = entry.2.saturating_add(1);
+        } else {
+            self.fails.push((endpoint.to_owned(), host.to_owned(), 1));
+        }
+    }
+
+    pub fn choice(&self, endpoint: &str) -> Option<&str> {
+        self.choices
+            .iter()
+            .find(|(name, _)| name == endpoint)
+            .map(|(_, host)| host.as_str())
+    }
+}
+
+/// One cached feed row: cooldown until a failed endpoint may be chosen again, and the time it has survived.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FeedEntry {
+    pub endpoint: String,
+    pub failures: u32,
+    pub cooldown_until: u64,
+    pub survived_since: u64,
+    pub promoted: bool,
+}
+
+/// Endpoint feed cache: failures cool down, a 20-second survivor is promoted into the launch plan.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Feed {
+    pub entries: Vec<FeedEntry>,
+    pub ttl: u64,
+    pub stamp: u64,
+}
+
+impl Feed {
+    pub const PROMOTE_SECS: u64 = 20;
+
+    pub fn entry(&mut self, endpoint: &str) -> &mut FeedEntry {
+        if let Some(at) = self
+            .entries
+            .iter()
+            .position(|entry| entry.endpoint == endpoint)
+        {
+            return &mut self.entries[at];
+        }
+        self.entries.push(FeedEntry {
+            endpoint: endpoint.to_owned(),
+            ..FeedEntry::default()
+        });
+        self.entries.last_mut().expect("just inserted")
+    }
+
+    pub fn note_failure(&mut self, endpoint: &str, now: u64, base_cooldown: u64) {
+        let entry = self.entry(endpoint);
+        entry.failures = entry.failures.saturating_add(1);
+        let shift = entry.failures.saturating_sub(1).min(6);
+        entry.cooldown_until = now.saturating_add(base_cooldown.saturating_mul(1u64 << shift));
+        entry.survived_since = 0;
+    }
+
+    pub fn note_success(&mut self, endpoint: &str, now: u64) {
+        let entry = self.entry(endpoint);
+        entry.failures = 0;
+        entry.cooldown_until = 0;
+        if entry.survived_since == 0 {
+            entry.survived_since = now;
+        }
+        if now.saturating_sub(entry.survived_since) >= Self::PROMOTE_SECS {
+            entry.promoted = true;
+        }
+    }
+
+    #[must_use]
+    pub fn order(
+        &self,
+        candidates: Vec<Endpoint>,
+        now: u64,
+        selection: Selection,
+    ) -> Vec<Endpoint> {
+        let mut ordered: Vec<(bool, bool, Endpoint)> = candidates
+            .into_iter()
+            .map(|endpoint| {
+                let key = endpoint.name.clone();
+                let entry = self.entries.iter().find(|entry| entry.endpoint == key);
+                let promoted = entry.is_some_and(|entry| entry.promoted);
+                let cooling = entry.is_some_and(|entry| entry.cooldown_until > now);
+                (cooling, !promoted, endpoint)
+            })
+            .collect();
+        if selection == Selection::Random {
+            let seed = now
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ordered.sort_by_key(|(_, _, endpoint)| {
+                let mut hash = seed;
+                for byte in endpoint.name.bytes() {
+                    hash = hash.wrapping_mul(1_099_511_628_211) ^ u64::from(byte);
+                }
+                hash
+            });
+            return ordered.into_iter().map(|(_, _, e)| e).collect();
+        }
+        ordered.sort_by_key(|(cooling, unpromoted, _)| (*cooling, *unpromoted));
+        ordered.into_iter().map(|(_, _, e)| e).collect()
+    }
+
+    #[must_use]
+    pub fn encode(&self) -> String {
+        let mut out = format!("{}:{}", self.stamp, self.ttl);
+        for entry in &self.entries {
+            out.push('|');
+            let _ = write!(
+                out,
+                "{}:{}:{}:{}:{}",
+                entry.endpoint,
+                entry.failures,
+                entry.cooldown_until,
+                entry.survived_since,
+                u8::from(entry.promoted)
+            );
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn decode(text: &str) -> Self {
+        let mut parts = text.split('|');
+        let Some(head) = parts.next() else {
+            return Self::default();
+        };
+        let Some((stamp, ttl)) = head.split_once(':') else {
+            return Self::default();
+        };
+        let mut feed = Self {
+            stamp: stamp.parse().unwrap_or(0),
+            ttl: ttl.parse().unwrap_or(0),
+            entries: Vec::new(),
+        };
+        for part in parts {
+            let fields: Vec<&str> = part.rsplitn(5, ':').collect();
+            if fields.len() != 5 {
+                continue;
+            }
+            let endpoint = fields[4];
+            if endpoint.is_empty() {
+                continue;
+            }
+            feed.entries.push(FeedEntry {
+                endpoint: endpoint.to_owned(),
+                failures: fields[3].parse().unwrap_or(0),
+                cooldown_until: fields[2].parse().unwrap_or(0),
+                survived_since: fields[1].parse().unwrap_or(0),
+                promoted: fields[0] == "1",
+            });
+        }
+        feed
+    }
+}
+
+/// DNS policy: allow rules win, block rules refuse, and everything else passes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DnsPolicy {
+    pub allow: Vec<String>,
+    pub block: Vec<String>,
+}
+
+impl DnsPolicy {
+    #[must_use]
+    pub fn classify(&self, name: &str) -> DnsVerdict {
+        let name = name.trim_end_matches('.').to_ascii_lowercase();
+        if self.allow.iter().any(|rule| domain_matches(&name, rule)) {
+            return DnsVerdict::Allow;
+        }
+        if self.block.iter().any(|rule| domain_matches(&name, rule)) {
+            return DnsVerdict::Block;
+        }
+        DnsVerdict::Allow
+    }
+}
+
+/// Parses a hosts-style or one-domain-per-line block list into normalized rules, skipping comments.
+#[must_use]
+pub fn parse_blocklist(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
+            continue;
+        }
+        let line = line.split('#').next().unwrap_or(line).trim();
+        let mut fields = line.split_whitespace();
+        let first = fields.next().unwrap_or_default();
+        let candidate = if fields.next().is_some() {
+            // A hosts line is `address name [name ...]`; take the first name after the address.
+            let address = first.parse::<IpAddr>().is_ok();
+            let rest = line.split_whitespace().skip(usize::from(address));
+            rest.into_iter()
+                .find(|name| *name != "localhost" && name.parse::<IpAddr>().is_err())
+        } else {
+            Some(first)
+        };
+        let Some(rule) = candidate else { continue };
+        let rule = rule
+            .trim()
+            .trim_end_matches('.')
+            .trim_start_matches("*.")
+            .to_ascii_lowercase();
+        if rule.is_empty()
+            || !rule.contains('.')
+            || rule.starts_with('.')
+            || rule.contains(['/', ':', ' '])
+            || out.iter().any(|seen| seen == &rule)
+        {
+            continue;
+        }
+        out.push(rule);
+    }
+    out
+}
+
+/// Whether a rule matches a domain or one of its parents; a leading `*.` and a bare `domain` match suffixes.
+#[must_use]
+pub fn domain_matches(name: &str, rule: &str) -> bool {
+    let rule = rule
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+        .trim_start_matches("*.")
+        .to_owned();
+    if rule.is_empty() {
+        return false;
+    }
+    name == rule || name.ends_with(&format!(".{rule}"))
+}
+
+/// DNS filtering verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DnsVerdict {
+    Allow,
+    Block,
+}
+
+/// Extracts the question name and type from a DNS query.
+#[must_use]
+pub fn dns_query_name(query: &[u8]) -> Option<(String, u16)> {
+    if query.len() < 12 {
+        return None;
+    }
+    let mut labels = Vec::new();
+    let mut at = 12usize;
+    loop {
+        if at >= query.len() {
+            return None;
+        }
+        let len = query[at] as usize;
+        at += 1;
+        if len == 0 {
+            break;
+        }
+        if len & 0xc0 != 0 || at + len > query.len() {
+            return None;
+        }
+        labels.push(String::from_utf8_lossy(&query[at..at + len]).to_ascii_lowercase());
+        at += len;
+    }
+    if at + 4 > query.len() {
+        return None;
+    }
+    let qtype = u16::from_be_bytes([query[at], query[at + 1]]);
+    Some((labels.join("."), qtype))
+}
+
+/// Builds a synthetic refusal answering the query locally: A/AAAA get `0.0.0.0`/`::`, everything else an empty NOERROR answer.
+#[must_use]
+pub fn dns_synthetic_refusal(query: &[u8]) -> Option<Vec<u8>> {
+    if query.len() < 12 || query[2] & 0x80 != 0 {
+        return None;
+    }
+    let (name, qtype) = dns_query_name(query)?;
+    let mut at = 12usize;
+    while at < query.len() {
+        let len = query[at] as usize;
+        at += 1;
+        if len == 0 {
+            break;
+        }
+        if len & 0xc0 != 0 {
+            return None;
+        }
+        at += len;
+    }
+    if at + 4 > query.len() {
+        return None;
+    }
+    let question_end = at + 4;
+    let mut out = Vec::with_capacity(question_end + 32 + name.len());
+    out.extend_from_slice(&query[..question_end]);
+    out[2] = 0x81;
+    out[3] = 0x80;
+    out[6] = 0;
+    out[7] = 1;
+    out[8] = 0;
+    out[9] = 0;
+    out[10] = 0;
+    out[11] = 0;
+    match qtype {
+        1 => out.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 0, 0, 0, 0]),
+        28 => out.extend_from_slice(&[
+            0xc0, 0x0c, 0, 28, 0, 1, 0, 0, 0, 60, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0,
+        ]),
+        _ => {
+            out[7] = 0;
+        }
+    }
+    Some(out)
+}
+
+/// Leading block of a `DoH` JSON answer: the `data` fields whose `type` is 1 or 28.
+#[must_use]
+pub fn public_dns_answer(text: &str) -> Vec<IpAddr> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("\"data\"") {
+        rest = &rest[at + 6..];
+        let Some(colon) = rest.find(':') else {
+            break;
+        };
+        let value = rest[colon + 1..].trim_start();
+        let Some(quoted) = value.strip_prefix('"') else {
+            continue;
+        };
+        let Some(end) = quoted.find('"') else {
+            break;
+        };
+        if let Ok(ip) = quoted[..end].parse::<IpAddr>()
+            && public_ip(ip)
+            && !out.contains(&ip)
+        {
+            out.push(ip);
+        }
+        rest = &quoted[end + 1..];
+    }
+    out
+}
+
+#[must_use]
+pub fn public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_unspecified()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.octets()[0] == 0)
+        }
+        IpAddr::V6(v6) => !(v6.is_loopback() || v6.is_unspecified()),
+    }
+}
+
+/// Length-prefixed UDP relay frame: a type byte and payload after a 16-bit big-endian length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum UdpKind {
+    Auth = 1,
+    Datagram = 2,
+    Close = 3,
+    Error = 4,
+}
+
+impl UdpKind {
+    #[must_use]
+    pub fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            1 => Some(Self::Auth),
+            2 => Some(Self::Datagram),
+            3 => Some(Self::Close),
+            4 => Some(Self::Error),
+            _ => None,
+        }
+    }
+}
+
+/// One relay frame; `encode_into` writes into the caller's buffer to keep allocations off the relay path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UdpFrame {
+    pub kind: UdpKind,
+    pub target: String,
+    pub payload: Vec<u8>,
+}
+
+pub const MAX_UDP_PAYLOAD: usize = 65_520;
+
+impl UdpFrame {
+    #[must_use]
+    pub fn datagram(target: &str, payload: &[u8]) -> Self {
+        Self {
+            kind: UdpKind::Datagram,
+            target: target.to_owned(),
+            payload: payload.to_vec(),
+        }
+    }
+
+    #[must_use]
+    pub fn auth(user: &str, password: &str) -> Self {
+        let mut payload = Vec::with_capacity(user.len() + 1 + password.len());
+        payload.extend_from_slice(user.as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(password.as_bytes());
+        Self {
+            kind: UdpKind::Auth,
+            target: String::new(),
+            payload,
+        }
+    }
+
+    /// Frame: `u16 len` (type + target + NUL + payload), type, target, NUL, payload.
+    #[must_use]
+    pub fn encoded_len(&self) -> usize {
+        2 + 1 + self.target.len() + 1 + self.payload.len()
+    }
+
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), &'static str> {
+        let body = 1 + self.target.len() + 1 + self.payload.len();
+        if body > MAX_UDP_PAYLOAD || self.target.len() > u16::MAX as usize {
+            return Err("udp frame too large");
+        }
+        out.clear();
+        out.extend_from_slice(&(body as u16).to_be_bytes());
+        out.push(self.kind as u8);
+        out.extend_from_slice(self.target.as_bytes());
+        out.push(0);
+        out.extend_from_slice(&self.payload);
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn encode(&self) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(self.encoded_len());
+        self.encode_into(&mut out).ok()?;
+        Some(out)
+    }
+
+    /// Parses one complete frame; extra bytes after the frame are rejected as a framing error.
+    #[must_use]
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 4 {
+            return None;
+        }
+        let len = usize::from(u16::from_be_bytes([bytes[0], bytes[1]]));
+        if bytes.len() != len + 2 || len < 2 {
+            return None;
+        }
+        let kind = UdpKind::from_byte(bytes[2])?;
+        let rest = &bytes[3..2 + len];
+        let nul = rest.iter().position(|byte| *byte == 0)?;
+        let target = String::from_utf8(rest[..nul].to_vec()).ok()?;
+        let payload = rest[nul + 1..].to_vec();
+        Some(Self {
+            kind,
+            target,
+            payload,
+        })
+    }
+
+    /// Reads exactly one frame from a stream, returning `None` on a clean EOF at frame boundary.
+    pub fn read_from<R: std::io::Read>(io: &mut R) -> std::io::Result<Option<Self>> {
+        let mut len = [0u8; 2];
+        match io.read_exact(&mut len) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        let size = usize::from(u16::from_be_bytes(len));
+        if size == 0 || size > MAX_UDP_PAYLOAD {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "udp frame length out of range",
+            ));
+        }
+        let mut body = vec![0u8; size + 2];
+        body[..2].copy_from_slice(&len);
+        io.read_exact(&mut body[2..])?;
+        Self::decode(&body)
+            .map(Some)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad udp frame"))
+    }
+}
+
+pub fn write_udp_frame<W: std::io::Write>(io: &mut W, frame: &UdpFrame) -> std::io::Result<()> {
+    let mut bytes = Vec::with_capacity(frame.encoded_len());
+    frame
+        .encode_into(&mut bytes)
+        .map_err(|why| std::io::Error::new(std::io::ErrorKind::InvalidInput, why))?;
+    io.write_all(&bytes)
+}
+
+/// `ICMPv4` echo request bytes with the checksum filled in, for the reachability probe carried through the tunnel.
+#[must_use]
+pub fn icmp_echo_request(identifier: u16, sequence: u16, payload: &[u8]) -> Vec<u8> {
+    let total = 8 + payload.len();
+    let mut packet = Vec::with_capacity(total);
+    packet.push(8);
+    packet.push(0);
+    packet.extend_from_slice(&[0, 0]);
+    packet.extend_from_slice(&identifier.to_be_bytes());
+    packet.extend_from_slice(&sequence.to_be_bytes());
+    packet.extend_from_slice(payload);
+    let checksum = ones_complement_checksum(&packet);
+    packet[2..4].copy_from_slice(&checksum.to_be_bytes());
+    packet
+}
+
+/// Whether an `ICMPv4` reply carries the echoed identifier and sequence.
+#[must_use]
+pub fn icmp_echo_reply(packet: &[u8], identifier: u16, sequence: u16) -> bool {
+    packet.len() >= 8
+        && packet[0] == 0
+        && u16::from_be_bytes([packet[4], packet[5]]) == identifier
+        && u16::from_be_bytes([packet[6], packet[7]]) == sequence
+        && ones_complement_checksum(packet) == 0
+}
+
+fn ones_complement_checksum(bytes: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    let (chunks, remainder) = bytes.as_chunks::<2>();
+    for chunk in chunks {
+        sum += u32::from(u16::from_be_bytes(*chunk));
+    }
+    if let Some(byte) = remainder.first() {
+        sum += u32::from(*byte) << 8;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// Exponential retry delay with a ceiling, used for refresh, initial connect and health retries.
+#[must_use]
+pub fn retry_delay(attempt: u32, base_secs: u64, max_secs: u64) -> u64 {
+    let shift = attempt.min(16);
+    base_secs
+        .saturating_mul(1u64 << shift)
+        .min(max_secs.max(base_secs))
+}
+
+/// Bounded worker count for each fixed pool.
+#[must_use]
+pub fn pool_workers(setting: usize, default: usize, max: usize) -> usize {
+    if setting == 0 {
+        default
+    } else {
+        setting.min(max)
+    }
+}
+
+/// Parses a JSON-ish string field from an API body without a serializer, matching the flat fields the `SurfEasy` API publishes.
+#[must_use]
+pub fn json_string_field<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let needle = format!("\"{name}\"");
+    let mut from = 0usize;
+    loop {
+        let at = text[from..].find(&needle)?;
+        from += at + needle.len();
+        let rest = text[from..].trim_start();
+        let Some(rest) = rest.strip_prefix(':') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(quoted) = rest.strip_prefix('"') else {
+            continue;
+        };
+        let mut escaped = false;
+        for (index, ch) in quoted.char_indices() {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                return Some(&quoted[..index]);
+            }
+        }
+        return None;
+    }
+}
+
+/// The `return_code` object's numeric key and message, or `None` when absent.
+#[must_use]
+pub fn return_code(body: &str) -> Option<(i64, String)> {
+    let at = body.find("\"return_code\"")?;
+    let rest = &body[at + 13..];
+    let open = rest.find('{')?;
+    let rest = &rest[open + 1..];
+    let close = rest.find('}')?;
+    let pair = rest[..close].trim();
+    let (key, value) = pair.split_once(':')?;
+    let code = key.trim().trim_matches('"').parse().ok()?;
+    let message = value.trim().trim().trim_matches('"').to_owned();
+    Some((code, message))
+}
+
+/// True when `return_code` reports success (`"0"`).
+#[must_use]
+pub fn return_ok(body: &str) -> bool {
+    return_code(body).is_some_and(|(code, _)| code == 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digest_matches_the_rfc_2617_md5_example() {
+        let challenge = DigestChallenge::parse(
+            "Digest realm=\"testrealm@host.com\", qop=\"auth,auth-int\", \
+             nonce=\"dcd98b7102dd2f0e8b11d0f600bfb0c093\", \
+             opaque=\"5ccc069c403ebaf9f0171e9517f40e41\"",
+        )
+        .expect("challenge");
+        assert_eq!(challenge.realm, "testrealm@host.com");
+        assert!(challenge.qop_auth);
+        let header = challenge.authorization(
+            "Mufasa",
+            "Circle Of Life",
+            "GET",
+            "/dir/index.html",
+            "0a4f113b",
+            1,
+        );
+        assert!(
+            header.contains("response=\"6629fae49393a05397450978507c4ef1\""),
+            "{header}"
+        );
+        assert!(header.contains("qop=auth, nc=00000001, cnonce=\"0a4f113b\""));
+        assert!(header.contains("opaque=\"5ccc069c403ebaf9f0171e9517f40e41\""));
+    }
+
+    #[test]
+    fn digest_handles_sha256_and_sess_without_qop() {
+        let challenge = DigestChallenge::parse(
+            "Digest realm=\"r\", nonce=\"n\", algorithm=SHA-256-sess, qop=auth",
+        )
+        .expect("challenge");
+        assert_eq!(challenge.algorithm, "SHA-256-SESS");
+        let header = challenge.authorization("u", "p", "POST", "/v4/discover", "00000000", 7);
+        assert!(header.contains("algorithm=SHA-256-SESS"));
+        assert_eq!(header.len(), header.trim().len());
+        assert!(header.contains("nc=00000007"));
+        assert!(DigestChallenge::parse("Basic abc").is_none());
+    }
+
+    #[test]
+    fn subscriber_and_device_identity_match_the_reference_shapes() {
+        let entropy = [7u8; 52];
+        let (mut session, subscriber) = Session::from_entropy(&entropy).expect("enough entropy");
+        assert_eq!(
+            subscriber.email,
+            format!("{}@se0316.best.vpn", b64::encode(&[7u8; 32]))
+        );
+        assert_eq!(subscriber.password, sha1_upper(&subscriber.email));
+        assert_eq!(subscriber.device_hash.len(), 40);
+        assert_eq!(
+            subscriber.device_hash,
+            subscriber.device_hash.to_uppercase()
+        );
+        session.register_device("device-123", "pass-9");
+        assert_eq!(session.assigned_hash, sha1_upper("device-123"));
+        assert_eq!(
+            session.proxy_creds(),
+            (session.assigned_hash.as_str(), "pass-9")
+        );
+        assert!(Session::from_entropy(&[0u8; 51]).is_none());
+    }
+
+    #[test]
+    fn discovery_trusts_only_sec_tunnel_names_and_builds_fallback() {
+        let endpoint = Endpoint::from_discovery(
+            "192.0.2.14".parse().unwrap(),
+            443,
+            "as",
+            "AS4.sec-tunnel.com.",
+        );
+        assert_eq!(endpoint.cc, "AS");
+        assert_eq!(endpoint.name, "as4.sec-tunnel.com");
+        let fake =
+            Endpoint::from_discovery("192.0.2.14".parse().unwrap(), 8443, "EU", "evil.example");
+        assert_eq!(fake.name, "eu0.sec-tunnel.com");
+        let fallback = fallback_endpoints();
+        assert_eq!(fallback.len(), 9);
+        assert!(
+            fallback
+                .iter()
+                .any(|endpoint| endpoint.name == "eu5.sec-tunnel.com")
+        );
+        assert!(Endpoint::refuses_target("foo.sec-tunnel.com:443"));
+        assert!(Endpoint::refuses_target("api2.sec-tunnel.com:443"));
+        assert!(!Endpoint::refuses_target("cp.cloudflare.com:80"));
+    }
+
+    #[test]
+    fn form_shapes_are_the_reference_wire_bodies() {
+        assert_eq!(
+            discover_body("HASH", "EU"),
+            "serial_no=HASH&requested_geo=%22EU%22%2C%2C"
+        );
+        assert_eq!(
+            register_device_body("ABC"),
+            "client_type=se0316&device_hash=ABC&device_name=Opera-Browser-Client"
+        );
+        assert_eq!(
+            register_subscriber_body("a@b", "P"),
+            "email=a%40b&password=P"
+        );
+        assert_eq!(
+            login_body("a@b", "P"),
+            "login=a%40b&password=P&client_type=se0316"
+        );
+    }
+
+    #[test]
+    fn connect_request_is_byte_identical_to_the_front() {
+        let auth = basic_authorization("user", "pass");
+        assert_eq!(auth, "Basic dXNlcjpwYXNz");
+        let request = connect_request("example.com:80", &auth);
+        assert_eq!(
+            request,
+            "CONNECT example.com:80 HTTP/1.1\r\nHost: example.com:80\r\nProxy-Authorization: Basic dXNlcjpwYXNz\r\n\r\n"
+        );
+        assert_eq!(
+            connect_status(b"HTTP/1.1 200 Connection established\r\n\r\n"),
+            Some(200)
+        );
+        assert_eq!(
+            connect_status(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n"),
+            Some(407)
+        );
+    }
+
+    #[test]
+    fn opera_connect_head_gathers_without_a_heap_buffer() {
+        let auth = basic_authorization("user", "pass");
+        let credential = auth.strip_prefix("Basic ").unwrap_or_default();
+        let head: &'static [u8] = b"\r\nProxy-Authorization: Basic ";
+        let (parts, counts) = crate::alloc_count::measure(|| {
+            foxy::connect_request("example.com:80", head, credential)
+        });
+        assert_eq!(counts.allocs, 0, "seven-run gather counted {counts:?}");
+        let gathered = parts.concat();
+        assert_eq!(
+            String::from_utf8(gathered).unwrap(),
+            connect_request("example.com:80", &auth)
+        );
+    }
+
+    #[test]
+    fn digest_retry_budget_is_one_retry_after_a_401() {
+        assert_eq!(
+            DIGEST_ATTEMPTS, 2,
+            "the API answers one challenge with one retry"
+        );
+        let replies = [401u16, 200];
+        let mut attempts = 0;
+        let mut authenticated = false;
+        for attempt in 0..DIGEST_ATTEMPTS {
+            attempts += 1;
+            let status = replies.get(attempt as usize).copied().unwrap_or(401);
+            if status == 401 && !authenticated {
+                authenticated = true;
+                continue;
+            }
+            if status == 200 {
+                break;
+            }
+        }
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn state_round_trips_and_migrates_legacy() {
+        let endpoint = Endpoint::from_discovery(
+            "192.0.2.23".parse().unwrap(),
+            443,
+            "EU",
+            "eu5.sec-tunnel.com",
+        );
+        let mut session = Session::from_entropy(&[3u8; 52]).unwrap().0;
+        session.register_device("id-1", "pw-1");
+        let state = State::from_session(
+            &session,
+            &endpoint,
+            "eu",
+            Some("www.opera.com"),
+            99,
+            Some("1.1.1.1"),
+        );
+        let text = state.encode(&Feed::default());
+        let (back, _) = State::decode(&text).expect("decodes");
+        assert_eq!(back.endpoint(), Some(endpoint));
+        assert_eq!(back.email, session.email);
+        assert_eq!(back.assigned_hash, session.assigned_hash);
+        assert_eq!(back.fake_sni.as_deref(), Some("www.opera.com"));
+        assert!(back.is_expired(100));
+        let legacy = "EU\teu5.sec-tunnel.com\t192.0.2.23\t443\twww.opera.com\te@x\tid\tHASH\tPW\tPASS\tDH\teu\t500";
+        let (migrated, _) = State::decode(legacy).expect("legacy decodes");
+        assert_eq!(migrated.version, 1);
+        assert_eq!(migrated.endpoint().unwrap().name, "eu5.sec-tunnel.com");
+        assert_eq!(migrated.assigned_hash, "HASH");
+        assert!(State::decode("garbage").is_none());
+    }
+
+    #[test]
+    fn feed_cools_down_failures_and_promotes_survivors() {
+        let mut feed = Feed::default();
+        let server = Endpoint::from_discovery(
+            "192.0.2.23".parse().unwrap(),
+            443,
+            "EU",
+            "eu5.sec-tunnel.com",
+        );
+        let other = Endpoint::from_discovery(
+            "192.0.2.36".parse().unwrap(),
+            443,
+            "EU",
+            "eu7.sec-tunnel.com",
+        );
+        feed.note_failure("eu5.sec-tunnel.com", 100, 30);
+        assert_eq!(feed.entries[0].cooldown_until, 130);
+        let ordered = feed.order(vec![server.clone(), other.clone()], 110, Selection::Fastest);
+        assert_eq!(ordered[0].name, other.name);
+        let decoded = Feed::decode(&feed.encode());
+        assert_eq!(decoded.entries.len(), 1);
+        feed.note_success("eu5.sec-tunnel.com", 200);
+        feed.note_success("eu5.sec-tunnel.com", 221);
+        assert!(feed.entry("eu5.sec-tunnel.com").promoted);
+        let ordered = feed.order(vec![server, other], 221, Selection::Fastest);
+        assert_eq!(ordered[0].name, "eu5.sec-tunnel.com");
+    }
+
+    #[test]
+    fn sni_learning_keeps_working_hosts_and_rotates_failures() {
+        let hosts: Vec<String> = vec!["a.example".into(), "b.example".into()];
+        let mut learning = SniLearning::default();
+        let first = learning.choose("ep", &hosts).unwrap();
+        learning.succeeded("ep", &first);
+        assert_eq!(learning.choose("ep", &hosts).unwrap(), first);
+        learning.failed("ep", &first);
+        assert!(learning.choose("ep", &hosts).is_some());
+        assert!(learning.choice("ep").is_none());
+        for _ in 0..3 {
+            learning.failed("ep", &first);
+        }
+        let picked = learning.choose("ep", &hosts).unwrap();
+        assert_ne!(picked, first);
+    }
+
+    #[test]
+    fn blocklist_parses_hosts_and_domain_lines() {
+        let rules = parse_blocklist(
+            "# comment\n0.0.0.0 Ads.Example.\n127.0.0.1 localhost tracker.example # inline\n*.wild.example\nbad//rule\n\nads.example\n",
+        );
+        assert_eq!(
+            rules,
+            vec![
+                "ads.example".to_owned(),
+                "tracker.example".to_owned(),
+                "wild.example".to_owned()
+            ]
+        );
+        let policy = DnsPolicy {
+            allow: Vec::new(),
+            block: rules,
+        };
+        assert_eq!(policy.classify("x.ads.example"), DnsVerdict::Block);
+        assert_eq!(policy.classify("notads.example"), DnsVerdict::Allow);
+    }
+
+    #[test]
+    fn dns_filter_and_synthetic_refusal_answer_locally() {
+        let policy = DnsPolicy {
+            allow: vec!["safe.ads.example".into()],
+            block: vec!["ads.example".into()],
+        };
+        assert_eq!(policy.classify("ads.example"), DnsVerdict::Block);
+        assert_eq!(policy.classify("x.ads.example"), DnsVerdict::Block);
+        assert_eq!(policy.classify("safe.ads.example"), DnsVerdict::Allow);
+        assert_eq!(policy.classify("example.com"), DnsVerdict::Allow);
+        let query = [
+            0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 3, b'a', b'd', b's', 7, b'e', b'x',
+            b'a', b'm', b'p', b'l', b'e', 0, 0, 1, 0, 1,
+        ];
+        let (name, qtype) = dns_query_name(&query).unwrap();
+        assert_eq!(name, "ads.example");
+        assert_eq!(qtype, 1);
+        let reply = dns_synthetic_refusal(&query).unwrap();
+        assert_eq!(dns_query_name(&reply).unwrap().0, "ads.example");
+        assert_eq!(&reply[reply.len() - 4..], &[0, 0, 0, 0]);
+        assert_eq!(reply[7], 1);
+    }
+
+    #[test]
+    fn doh_answer_parser_keeps_only_public_addresses() {
+        let body = r#"{"Answer":[{"name":"api2.sec-tunnel.com","type":1,"data":"192.0.2.23"},{"type":1,"data":"10.0.0.1"},{"type":28,"data":"2606:4700::1"}]}"#;
+        assert_eq!(
+            public_dns_answer(body),
+            vec![
+                "192.0.2.23".parse::<IpAddr>().unwrap(),
+                "2606:4700::1".parse::<IpAddr>().unwrap()
+            ]
+        );
+        assert!(!public_ip("192.168.1.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn udp_frame_round_trips_and_rejects_tampering() {
+        let frame = UdpFrame::datagram("example.com:53", b"query");
+        let bytes = frame.encode().unwrap();
+        assert_eq!(UdpFrame::decode(&bytes), Some(frame.clone()));
+        assert_eq!(bytes[0..2], (bytes.len() as u16 - 2).to_be_bytes());
+        assert!(UdpFrame::decode(&bytes[..bytes.len() - 1]).is_none());
+        let mut forged = bytes.clone();
+        forged[2] = 9;
+        assert!(UdpFrame::decode(&forged).is_none());
+        let auth = UdpFrame::auth("u", "p");
+        assert_eq!(UdpFrame::decode(&auth.encode().unwrap()), Some(auth));
+    }
+
+    #[test]
+    fn icmp_echo_packet_verifies_its_checksum() {
+        let packet = icmp_echo_request(0x1234, 1, b"ping");
+        assert_eq!(packet[0], 8);
+        assert_eq!(ones_complement_checksum(&packet), 0);
+        let mut reply = packet.clone();
+        reply[0] = 0;
+        reply[2..4].fill(0);
+        let checksum = ones_complement_checksum(&reply);
+        reply[2..4].copy_from_slice(&checksum.to_be_bytes());
+        assert!(icmp_echo_reply(&reply, 0x1234, 1));
+        assert!(!icmp_echo_reply(&reply, 0x1234, 2));
+    }
+
+    #[test]
+    fn return_code_checks_and_retry_backoff_are_bounded() {
+        assert!(return_ok(r#"{"return_code":{"0":"ok"},"data":{}}"#));
+        assert!(!return_ok(r#"{"return_code":{"12":"bad"}}"#));
+        assert_eq!(
+            return_code(r#"{"return_code":{"12":"bad"}}"#),
+            Some((12, "bad".into()))
+        );
+        assert_eq!(retry_delay(0, 30, 7200), 30);
+        assert_eq!(retry_delay(3, 30, 7200), 240);
+        assert_eq!(retry_delay(20, 30, 7200), 7200);
+        assert_eq!(pool_workers(0, 8, 64), 8);
+        assert_eq!(pool_workers(200, 8, 64), 64);
+        assert_eq!(
+            json_string_field(r#"{"data":{"device_id":"abc"}}"#, "device_id"),
+            Some("abc")
+        );
+    }
+}

@@ -1,0 +1,81 @@
+# Opera lane (SurfEasy registration, TLS-without-SNI CONNECT, warm pool)
+
+The free Opera browser VPN (SurfEasy): anonymous subscriber and device registration over HTTP Digest, DoH-first API discovery, geo/server discovery with a bundled fallback catalogue, a TLS-without-SNI CONNECT front with an optional fake SNI, parallel probing and ranking, a failover pool with a warm idle TLS pool, persistent state, and a local HTTP CONNECT / SOCKS5 front. The whole lane is synchronous blocking Rust on fixed worker pools, with the shared wire types and state file in `ferrox-core` and the tunnel, pool and fronts in `ferrox-app`.
+
+## Data path
+
+```mermaid
+graph TD
+    A["CLI/config: country, state, upstream, relay, SNI, selection"] --> B["OperaOut::with_settings: validate, load 0600 state<br/>or register anonymous subscriber + device via Digest"]
+    B --> C["resolve_api: DoH by literal IP + DoT + system fallback<br/>cache chosen API IP in opera_api.txt"]
+    C --> D["geo_list then parallel discover/geo -> Endpoint list<br/>merged behind bundled servers.csv fallback"]
+    D --> E["rank_endpoints: fixed probe pool, 8 s probe budget,<br/>1200 ms grace after first 204, first/random/fastest"]
+    E --> F["Pool: ordered endpoints + feed cooldown/promotion<br/>WarmPool: idle TLS target 10, max age 20 s, generation guard"]
+    F --> G["CONNECT host:port with Proxy-Authorization: Basic<br/>TLS verified against real edge name, SNI omitted or fake"]
+    G --> H["Tunnel -> HTTP CONNECT + SOCKS5 front<br/>DNS policy filter, .ir bypass, relay_tunnel"]
+    B --> I["state file: opera-state=2 key/value, legacy tab migration<br/>0600 temp-and-rename, 4 h refresh, new identity on 407"]
+```
+
+## Counts
+
+<!-- counts:begin -->
+| key | value | checked by |
+| --- | --- | --- |
+| ops-retired-instructions | UNBLESSED | scripts/count-ops.sh |
+| syscalls-per-connect | UNBLESSED | scripts/count-ops.sh |
+| memory-copies-per-relayed-byte | UNBLESSED | no copy checker yet |
+| nanoseconds-per-connect | UNBLESSED | .github/workflows/bench.yml |
+| connect-request-allocations-per-open | 0 | ferrox-core-opera::tests::opera_connect_head_gathers_without_a_heap_buffer |
+| state-file-mode-bits | 600 | ferrox-app-opera::tests::state_file_is_private_atomic_and_ignores_garbage |
+| digest-retries-per-401 | 2 | ferrox-core-opera::tests::digest_retry_budget_is_one_retry_after_a_401 |
+| probe-timeout-seconds | 8 | ferrox-app-opera::tests::probe_timeout_is_eight_seconds_capped_by_the_setting |
+| warm-idle-connections-target | 10 | ferrox-app-opera::tests::warm_pool_targets_ten_idle_tls_edges |
+| query-log-entries-max | 300 | ferrox-app-opera::tests::dns_policy_blocks_synthetically_and_logs_a_ring |
+<!-- counts:end -->
+
+9 counts declared; 4 `UNBLESSED` for ops, syscalls, copies and time pending CI pricing.
+
+## Why we're a superset
+
+Ledger row `carrier-opera` (carrier, implemented): anonymous SurfEasy subscriber/device registration, API discovery, geo/server discovery with the bundled fallback, TLS-without-SNI CONNECT, credential refresh, parallel probing and selection modes, failover with a warm TLS pool and generation guard, persistent sessions and offline cold start, feed cache, API relay backoff, fake-SNI learning, upstream/api-proxy hops, HTTP CONNECT + SOCKS5 front, TUN packet handling with split-app settings carried for the Android wrapper, in-tunnel DoH and DNS policy filtering, port-53 UDP bridged to DNS-over-TCP, and retry/verify/health budgets plus a JSON config and CLI/env surface. It is a synchronous Rust rewrite of `x-vpn/src/engine/opera` with no tokio and no async TLS. Not shipped: UDP relay frames or ICMP over the tunnel (the edge is TCP-only), TUN route learning / handover reconnect / Fake-IP modes, TOML/YAML config files, a separate `vpn-client` surface, and a parity or benchmark harness.
+
+## Security, stability and explainability improvements
+
+- Zero-copy CONNECT request and Digest helpers in `ferrox-core::opera`, gated by the unit tests named in the counts table.
+- State is written atomically at mode 0600 beside the operator's config directory; malformed or expired state is ignored and re-registered.
+- Every registration/refresh/API exchange bounds its wait; retry and relay-407 backoff are bounded and do not tear down live flows.
+- DNS policy answers blocked names with a synthetic refusal locally and keeps a 300-entry query log and per-rule hit counts.
+- The local front refuses non-loopback binds without `--proxy-user`/`--proxy-pass`, and `.ir` destinations can bypass the tunnel with `--bypass-ir`.
+
+## Post-quantum (and when RSA is solved)
+
+TLS 1.3 with X25519 key exchange protects the edge and API legs; recorded sessions fall to Shor against the certificate and key exchange, and AEAD keys lose only the Grover half. Migration is a hybrid ML-KEM key exchange in the shared TLS layer; the CONNECT wire does not change.
+
+## Are we faster than pinned projects?
+
+Blocking Rust on fixed worker pools with a warm idle TLS pool, parallel probing and an in-process HTTP/SOCKS front removes the async runtime and per-flow handshake from the hot path. No local benchmark or connection-dependent run is quoted; comparisons live in the [benchmark matrix](../benchmarks/matrix.md).
+
+## What we removed
+
+**The async runtime and duplicate pool state.** The Go/tokio references keep a tokio runtime, a watch channel, separate probe and SOCKS listeners, and per-flow handshake state. This lane runs on bounded blocking `JobPool`s with one shared `OperaOut`, one ordered endpoint pool, one warm TLS pool with a generation guard, and one front path that serves both HTTP CONNECT and SOCKS5.
+
+**The blocking system resolver on the API path.** The API address is resolved DoH by literal-IP anycast resolvers raced with custom DoT and only then the system resolver, with the chosen address cached; explicit `--api-address` skips the race.
+
+## References
+
+| what | where |
+| --- | --- |
+| registration, Digest auth, discovery, discovery payloads | `x-vpn/src/engine/opera/se.rs` |
+| edge TLS without SNI, API accept-any TLS | `x-vpn/src/engine/opera/tls.rs` |
+| probe/ranking, failover pool, warm pool, local SOCKS front | `x-vpn/src/engine/opera/proxy.rs` |
+| lane lifecycle, refresh loop, bundled endpoint catalogue | `x-vpn/src/engine/opera/mod.rs`, `x-vpn/src/engine/opera/servers.csv` |
+| HTTP CONNECT grant/refusal shapes kept byte-identical | `upstream/xray-core/proxy/http/` |
+
+## Time
+
+**No bench cell, and no conformance suite.** `bench.yml` has no Opera cell and `conformance.yml` has no upstream suite for it; a local dial measures the tunnel, not this code. The unit tests named in the counts table prove the wire and state invariants; no duration is blessed. Op counts and syscalls stay `UNBLESSED` until CI's `ops.yml` prices them; copies and nanoseconds stay `UNBLESSED` until a copy checker and bench cell exist. Comparisons live in the [benchmark matrix](../benchmarks/matrix.md).
+
+<!-- scope:begin -->
+- paths: crates/ferrox-core/src/opera.rs, crates/ferrox-app/src/opera.rs
+- symbols: opera, find_opera_outbound, serve_opera_front
+<!-- scope:end -->

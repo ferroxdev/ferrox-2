@@ -92,9 +92,40 @@ fn drop_sudo() {
 #[cfg(not(unix))]
 fn drop_sudo() {}
 
+fn print_opera_catalogue(countries: bool, proxies: bool) {
+    let endpoints = [
+        ("eu5.sec-tunnel.com", "77.111.247.23", "EU"),
+        ("eu7.sec-tunnel.com", "77.111.247.36", "EU"),
+        ("eu8.sec-tunnel.com", "77.111.247.80", "EU"),
+        ("eu6.sec-tunnel.com", "77.111.247.25", "EU"),
+        ("am0.sec-tunnel.com", "77.111.246.21", "AM"),
+        ("am3.sec-tunnel.com", "77.111.246.64", "AM"),
+        ("am2.sec-tunnel.com", "77.111.246.63", "AM"),
+        ("am1.sec-tunnel.com", "77.111.246.27", "AM"),
+        ("as4.sec-tunnel.com", "77.111.245.14", "AS"),
+    ];
+    if countries {
+        println!("exit regions from the Opera catalogue: EU, AM, AS");
+        println!("  EU  Europe (default)");
+        println!("  AM  Americas (us, ca, mx, br, ar, cl, co)");
+        println!("  AS  Asia (jp, sg, hk, kr, in, au, nz, ...)");
+        println!("use --country CC to pick one; the offline list needs no connection.");
+    }
+    if proxies {
+        println!("Opera proxy endpoints (offline fallback list):");
+        for (name, ip, cc) in endpoints {
+            println!("  {cc:<2} {name:<22} {ip}:443");
+        }
+    }
+}
+
 fn main() {
     drop_sudo();
     let mut options = args::parse();
+    if options.opera.list_countries || options.opera.list_proxies {
+        print_opera_catalogue(options.opera.list_countries, options.opera.list_proxies);
+        exit(0);
+    }
     if options.vpn && matches!(options.action, Action::Up | Action::Serve) {
         args::require_vpn_admin();
     }
@@ -365,6 +396,8 @@ fn write_lane_config(
         config::save_psiphon_location(options, paths)?;
     } else if options.outbound == Some(Outbound::Veepn) {
         config::save_veepn_location(options, paths)?;
+    } else if options.outbound == Some(Outbound::Opera) {
+        config::save_opera_location(options, paths)?;
     }
     Ok(generated.hidden_socks)
 }
@@ -446,6 +479,7 @@ fn up_once(options: &mut Options, paths: &mut Paths, serve: bool) -> i32 {
     match options.outbound {
         Some(Outbound::Psiphon) => config::load_psiphon_location(options, paths),
         Some(Outbound::Veepn) => config::load_veepn_location(options, paths),
+        Some(Outbound::Opera) => config::load_opera_location(options, paths),
         _ => {}
     }
     reject_duplicate_ports(options);

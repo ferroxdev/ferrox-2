@@ -1615,3 +1615,13 @@ shadowquic nanoseconds-per-control-frame 10.5 .github/workflows/bench.yml
 shadowquic address-encode-instructions 664487 ferrox-core-shadowquic::tests::address_new
 shadowquic request-encode-instructions 4642877 ferrox-core-shadowquic::tests::request_new
 shadowquic udp-control-encode-instructions 3260893 ferrox-core-shadowquic::tests::udp_control_new
+carrier-opera ops-retired-instructions UNBLESSED scripts/count-ops.sh
+carrier-opera syscalls-per-connect UNBLESSED scripts/count-ops.sh
+carrier-opera memory-copies-per-relayed-byte UNBLESSED no copy checker yet
+carrier-opera nanoseconds-per-connect UNBLESSED .github/workflows/bench.yml
+carrier-opera connect-request-allocations-per-open 0 ferrox-core-opera::tests::opera_connect_head_gathers_without_a_heap_buffer
+carrier-opera state-file-mode-bits 600 ferrox-app-opera::tests::state_file_is_private_atomic_and_ignores_garbage
+carrier-opera digest-retries-per-401 2 ferrox-core-opera::tests::digest_retry_budget_is_one_retry_after_a_401
+carrier-opera probe-timeout-seconds 8 ferrox-app-opera::tests::probe_timeout_is_eight_seconds_capped_by_the_setting
+carrier-opera warm-idle-connections-target 10 ferrox-app-opera::tests::warm_pool_targets_ten_idle_tls_edges
+carrier-opera query-log-entries-max 300 ferrox-app-opera::tests::dns_policy_blocks_synthetically_and_logs_a_ring

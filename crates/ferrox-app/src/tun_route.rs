@@ -815,7 +815,7 @@ fn wfp_drain_pending() {
 
 #[cfg(target_os = "windows")]
 fn another_wfp_armed(except: &Guard) -> bool {
-    capture().lock().map_or(false, |slot| {
+    capture().lock().is_ok_and(|slot| {
         slot.iter().filter_map(Weak::upgrade).any(|guard| {
             !std::ptr::eq(Arc::as_ptr(&guard), except)
                 && guard.firewall_wfp.lock().is_ok_and(|state| state.is_some())

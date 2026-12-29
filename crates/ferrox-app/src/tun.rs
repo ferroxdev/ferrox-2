@@ -220,6 +220,8 @@ pub(crate) struct Spec {
     fd: Option<i32>,
     tap: bool,
     peer: Option<String>,
+    split_apps_include: Vec<String>,
+    split_apps_exclude: Vec<String>,
 }
 
 impl Spec {
@@ -272,7 +274,20 @@ impl Spec {
             fd: None,
             tap: false,
             peer: None,
+            split_apps_include: Vec::new(),
+            split_apps_exclude: Vec::new(),
         }
+    }
+
+    /// Per-app package lists kept for a `VpnService` wrapper that enforces them before the fd.
+    pub(crate) fn with_split_apps(mut self, include: Vec<String>, exclude: Vec<String>) -> Self {
+        self.split_apps_include = include;
+        self.split_apps_exclude = exclude;
+        self
+    }
+
+    pub(crate) fn split_apps(&self) -> (&[String], &[String]) {
+        (&self.split_apps_include, &self.split_apps_exclude)
     }
 
     /// The datagram idle budget: the reference's `udp_timeout`, or the tree's own when unset.

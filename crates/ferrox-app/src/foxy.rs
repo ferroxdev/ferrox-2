@@ -204,6 +204,16 @@ fn dial_peers<I: Iterator<Item = SocketAddr>>(
     dial: &FoxyDial,
     peers: I,
 ) -> Result<ferrox_core::tls::RustlsProvider<Connection>, Failure> {
+    let cfg = tls_config(dial);
+    dial_peers_with(dial, peers, &cfg)
+}
+
+/// The same address walk with the caller's TLS material: an Opera edge omits SNI or carries a fake name while still verifying the certificate against the real edge name.
+fn dial_peers_with<I: Iterator<Item = SocketAddr>>(
+    dial: &FoxyDial,
+    peers: I,
+    cfg: &ferrox_core::tls::TlsConfig,
+) -> Result<ferrox_core::tls::RustlsProvider<Connection>, Failure> {
     let mut tried = 0usize;
     let mut last = Failure::Io;
     for peer in peers {
@@ -226,7 +236,7 @@ fn dial_peers<I: Iterator<Item = SocketAddr>>(
             let _ = stream.set_nodelay(true);
             // Half-second handshake budget: a quiet edge would otherwise hold the flow for the OS TCP timeout, which answers EAGAIN on macOS.
             let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-            match finish_tls(dial, stream) {
+            match finish_tls_with(dial, stream, cfg) {
                 Ok(tls) => {
                     // The handshake's budget hands over to the head's: an edge that finishes TLS and never answers the CONNECT costs this open the named head wait, not the life of the flow.
                     let _ = tls
@@ -259,11 +269,22 @@ fn edge_over_hop(
     proxy: &UpstreamProxy,
     dial: &FoxyDial,
 ) -> Result<ferrox_core::tls::RustlsProvider<Connection>, Failure> {
+    let cfg = tls_config(dial);
+    edge_over_hop_with(proxy, dial, &cfg)
+}
+
+fn edge_over_hop_with(
+    proxy: &UpstreamProxy,
+    dial: &FoxyDial,
+    cfg: &ferrox_core::tls::TlsConfig,
+) -> Result<ferrox_core::tls::RustlsProvider<Connection>, Failure> {
     let mut tried = 0usize;
     let mut failure = Failure::Io;
     for attempt in 0..EDGE_ATTEMPTS {
         tried += 1;
-        match tcp_via(proxy, &dial.host, dial.port).and_then(|stream| finish_tls(dial, stream)) {
+        match tcp_via(proxy, &dial.host, dial.port)
+            .and_then(|stream| finish_tls_with(dial, stream, cfg))
+        {
             Ok(tls) => return Ok(tls),
             Err(lost) => {
                 failure = lost;
@@ -308,16 +329,17 @@ fn debug_address(peer: SocketAddr, why: impl FnOnce() -> String) {
 }
 
 /// One address, all the way to a usable session, naming the failed stage — a bare "io" cannot be told apart from any other leg's.
-fn finish_tls(
+fn finish_tls_with(
     dial: &FoxyDial,
     stream: Connection,
+    cfg: &ferrox_core::tls::TlsConfig,
 ) -> Result<ferrox_core::tls::RustlsProvider<Connection>, Failure> {
     let cut = dial
         .fragment
         .as_ref()
         .map(|fragment| ferrox_core::finalmask::Chain::default().with_front(fragment));
     let stream = stream.with_mask(cut.as_ref());
-    let mut tls = match ferrox_core::tls::RustlsProvider::connect(&tls_config(dial), stream) {
+    let mut tls = match ferrox_core::tls::RustlsProvider::connect(cfg, stream) {
         Ok(tls) => tls,
         Err(error) => {
             debug_loss("the TLS client failed to start", || error.to_string());
@@ -617,13 +639,108 @@ pub(crate) fn open_h1(
     })
 }
 
+/// The `Proxy-Authorization` head prefix a `SurfEasy` edge expects; the credential after it is the base64-coded device pair.
+pub(crate) const OPERA_BASIC_HEAD: &[u8] = b"\r\nProxy-Authorization: Basic ";
+
+/// A TLS session to a `SurfEasy` edge, opened before the flow names its target so a warm pool can keep the handshake ready. The SNI is omitted or replaced by a fake host while the certificate is still verified against the real edge name.
+pub(crate) struct OperaTls {
+    tls: ferrox_core::tls::RustlsProvider<Connection>,
+    wait: std::sync::OnceLock<Arc<Connection>>,
+}
+
+impl std::fmt::Debug for OperaTls {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.debug_struct("OperaTls").finish_non_exhaustive()
+    }
+}
+
+impl OperaTls {
+    /// Opens the TLS leg to one endpoint, with SNI omitted or a fake host presented while the real certificate name verifies the chain.
+    pub(crate) fn open(
+        dial: &FoxyDial,
+        omit_sni: bool,
+        fake_sni: Option<&str>,
+    ) -> Result<Self, Failure> {
+        let mut cfg = tls_config(dial);
+        if let Some(fake) = fake_sni.filter(|name| !name.is_empty()) {
+            fake.clone_into(&mut cfg.server_name);
+            cfg.omit_sni = false;
+            cfg.verify_names = std::sync::Arc::from([dial.host.to_string()]);
+        } else {
+            cfg.omit_sni = omit_sni;
+        }
+        let tls = if let Some(proxy) = dial.upstream.as_ref() {
+            edge_over_hop_with(proxy, dial, &cfg)?
+        } else {
+            match dial.address.or_else(|| edge_peer(&dial.host, dial.port)) {
+                Some(peer) => dial_peers_with(dial, std::iter::once(peer), &cfg)?,
+                None => dial_peers_with(
+                    dial,
+                    crate::proxy::resolve_edge_addrs(&dial.host, dial.port)
+                        .ok_or(Failure::Io)?
+                        .into_iter(),
+                    &cfg,
+                )?,
+            }
+        };
+        Ok(Self {
+            tls,
+            wait: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// Sends the `CONNECT` over the already-open TLS leg and returns the byte pipe, the handshake already paid, bounded by the caller's head wait.
+    pub(crate) fn connect_within(
+        mut self,
+        target: &str,
+        credential: &str,
+        wait: Duration,
+    ) -> Result<Tls1, Failure> {
+        let _ = self.tls.get_ref().set_read_timeout(Some(wait));
+        self.tls
+            .write_all_slices(&foxy::connect_request(target, OPERA_BASIC_HEAD, credential))
+            .map_err(|_| Failure::Io)?;
+        let (status, carried) = head_within(&mut self.tls, None, wait)?;
+        opened(status)?;
+        Ok(Tls1 {
+            tls: self.tls,
+            wait: self.wait,
+            carried,
+            at: 0,
+            park: None,
+        })
+    }
+}
+
+/// One probe or cold flow: a fresh `SurfEasy` TLS leg and its `CONNECT` in one call, bounded by the caller's probe timeout.
+pub(crate) fn opera_open_h1_within(
+    dial: &FoxyDial,
+    target: &str,
+    credential: &str,
+    omit_sni: bool,
+    fake_sni: Option<&str>,
+    wait: Duration,
+) -> Result<Tls1, Failure> {
+    let _cap = crate::budgets::cap_handshake(wait);
+    OperaTls::open(dial, omit_sni, fake_sni)?.connect_within(target, credential, wait)
+}
+
 /// Walks the CONNECT answer a window at a time and parses it where the octets landed: the head never enters a buffer of its own. What the last read took past `\r\n\r\n` is the tunnel's own first byte stream, so it comes back as exactly-sized tail rather than being discarded and re-waited for on the socket.
 fn head<S: Read>(
     io: &mut S,
     refused_target: Option<(&[u8], &[u8])>,
 ) -> Result<(u16, Vec<u8>), Failure> {
+    head_within(io, refused_target, crate::budgets::head_arrival())
+}
+
+/// The head walk bounded by an explicit wait instead of the lane's configured arrival budget.
+fn head_within<S: Read>(
+    io: &mut S,
+    refused_target: Option<(&[u8], &[u8])>,
+    wait: Duration,
+) -> Result<(u16, Vec<u8>), Failure> {
     // The budget bounds the whole head, not one read of it: a drip that keeps every read inside the socket's arm still ends at the wall.
-    let until = Instant::now() + crate::budgets::head_arrival();
+    let until = Instant::now() + wait;
     let mut window = [0u8; HEAD_WINDOW];
     let mut filled = 0usize;
     loop {
@@ -4594,6 +4711,14 @@ impl Tunnel {
             return;
         }
         lane.release();
+    }
+
+    /// Arms the edge socket's read timeout on a carrier that owns one socket, for a caller that reads the lane on its own clock.
+    pub(crate) fn arm_read_timeout(&self, wait: Duration) -> std::io::Result<()> {
+        match self {
+            Self::H1(lane) => lane.set_read_quantum(wait),
+            _ => Ok(()),
+        }
     }
 
     /// Bounds one blocking read on every carrier so a relay sharing one lane between its two directions stops holding its lock while idle: reads past the quantum answer `WouldBlock` and the relay retries instead of wedging.

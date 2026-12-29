@@ -304,6 +304,29 @@ pub fn save_veepn_location(options: &Options, paths: &Paths) -> Result<(), Strin
     .map_err(|error| format!("cannot remember the exit: {error}"))
 }
 
+pub fn load_opera_location(options: &mut Options, paths: &Paths) {
+    if options.country_set {
+        return;
+    }
+    if let Some(line) = read_trim(&paths.opera_location)
+        && let Some(country) = line.split_whitespace().next()
+    {
+        options.country = country.to_uppercase();
+        options.country_set = true;
+    }
+}
+
+pub fn save_opera_location(options: &Options, paths: &Paths) -> Result<(), String> {
+    if !options.country_set {
+        return Ok(());
+    }
+    write_private(
+        &paths.opera_location,
+        &format!("{}\n", options.country.to_uppercase()),
+    )
+    .map_err(|error| format!("cannot remember the exit: {error}"))
+}
+
 pub fn load_psiphon_location(options: &mut Options, paths: &Paths) {
     if !options.psiphon.region.is_empty() {
         return;
@@ -361,6 +384,7 @@ pub fn build_outbound(
     match options.outbound {
         Some(Outbound::Foxy) => foxy_outbound(options, paths, account),
         Some(Outbound::Veepn) => veepn_outbound(options, paths),
+        Some(Outbound::Opera) => Ok(opera_outbound(options, paths)),
         Some(Outbound::Psiphon) => psiphon_outbound(options, paths, false),
         Some(Outbound::Warp) => Ok(warp_outbound(options, paths)),
         Some(Outbound::Vless) => vless_outbound(&options.vless),
@@ -379,7 +403,7 @@ pub fn lane_plan(options: &mut Options, paths: &Paths) -> Result<Generated, Stri
     let mut generated = Generated::default();
     if !matches!(
         options.outbound,
-        Some(Outbound::Foxy | Outbound::Psiphon | Outbound::Veepn)
+        Some(Outbound::Foxy | Outbound::Psiphon | Outbound::Veepn | Outbound::Opera)
     ) {
         return Ok(generated);
     }
@@ -555,6 +579,187 @@ fn veepn_outbound(options: &Options, paths: &Paths) -> Result<Value, String> {
         settings.insert("upstreamProxy".to_owned(), json!(options.upstream));
     }
     Ok(json!({"protocol": "veepn", "settings": settings}))
+}
+
+pub fn opera_outbound(options: &Options, paths: &Paths) -> Value {
+    let o = &options.opera;
+    let mut settings = Map::new();
+    let country = if options.country_set {
+        options.country.clone()
+    } else {
+        "auto".to_owned()
+    };
+    settings.insert("country".to_owned(), json!(country));
+    if !options.region.is_empty() {
+        settings.insert("region".to_owned(), json!(options.region));
+    }
+    if !o.no_session {
+        let state = if o.state.is_empty() {
+            paths.opera_state.clone()
+        } else {
+            PathBuf::from(&o.state)
+        };
+        settings.insert("stateFile".to_owned(), json!(state.to_string_lossy()));
+    }
+    settings.insert(
+        "apiCacheFile".to_owned(),
+        json!(paths.opera_api_cache.to_string_lossy()),
+    );
+    if !o.api_address.is_empty() {
+        settings.insert("apiAddress".to_owned(), json!(o.api_address));
+    }
+    if !o.api_client_type.is_empty() {
+        settings.insert("apiClientType".to_owned(), json!(o.api_client_type));
+    }
+    if !o.api_client_version.is_empty() {
+        settings.insert("apiClientVersion".to_owned(), json!(o.api_client_version));
+    }
+    if !o.api_login.is_empty() {
+        settings.insert("apiLogin".to_owned(), json!(o.api_login));
+    }
+    if !o.api_password.is_empty() {
+        settings.insert("apiPassword".to_owned(), json!(o.api_password));
+    }
+    if !o.api_user_agent.is_empty() {
+        settings.insert("apiUserAgent".to_owned(), json!(o.api_user_agent));
+    }
+    if !o.cafile.is_empty() {
+        settings.insert("caCertFile".to_owned(), json!(o.cafile));
+    }
+    let proxy = if !o.proxy.is_empty() {
+        o.proxy.clone()
+    } else if !options.upstream.is_empty() {
+        options.upstream.clone()
+    } else {
+        String::new()
+    };
+    if !proxy.is_empty() {
+        settings.insert("upstreamProxy".to_owned(), json!(proxy));
+    }
+    if o.upstream_tunnel {
+        settings.insert("upstreamTunnel".to_owned(), json!(true));
+    }
+    if !o.api_proxy.is_empty() {
+        settings.insert("apiProxy".to_owned(), json!(o.api_proxy));
+    }
+    if !o.relay.is_empty() {
+        settings.insert("relay".to_owned(), json!(o.relay));
+    }
+    if !o.relay_password.is_empty() {
+        settings.insert("relayPassword".to_owned(), json!(o.relay_password));
+    }
+    if o.no_relay {
+        settings.insert("noRelay".to_owned(), json!(true));
+    }
+    if o.no_sni {
+        settings.insert("noSni".to_owned(), json!(true));
+    }
+    settings.insert("fakeSni".to_owned(), json!(o.fake_sni));
+    let hosts = listed(&o.sni_hosts);
+    if !hosts.is_empty() {
+        settings.insert("sniHosts".to_owned(), json!(hosts));
+    }
+    if !o.override_proxy_address.is_empty() {
+        settings.insert(
+            "overrideProxyAddress".to_owned(),
+            json!(o.override_proxy_address),
+        );
+    }
+    if o.no_feed {
+        settings.insert("noFeed".to_owned(), json!(true));
+    }
+    let bootstrap = listed(&o.bootstrap_dns);
+    if !bootstrap.is_empty() {
+        settings.insert("bootstrapDns".to_owned(), json!(bootstrap));
+    }
+    settings.insert("serverSelection".to_owned(), json!(o.server_selection));
+    if !o.test_url.is_empty() {
+        settings.insert("serverSelectionTestUrl".to_owned(), json!(o.test_url));
+    }
+    if !o.dl_limit.is_empty() {
+        settings.insert("serverSelectionDlLimit".to_owned(), json!(o.dl_limit));
+    }
+    if let Some(secs) = number_text(&o.timeout) {
+        settings.insert("timeout".to_owned(), json!(secs));
+    }
+    if let Some(n) = number_text(&o.init_retries) {
+        settings.insert("initRetries".to_owned(), json!(n));
+    }
+    if let Some(n) = number_text(&o.init_retry_interval) {
+        settings.insert("initRetryInterval".to_owned(), json!(n));
+    }
+    if let Some(n) = number_text(&o.refresh) {
+        settings.insert("refreshSecs".to_owned(), json!(n));
+    }
+    if let Some(n) = number_text(&o.refresh_retry) {
+        settings.insert("refreshRetry".to_owned(), json!(n));
+    }
+    if let Some(n) = number_text(&o.max_cycles) {
+        settings.insert("maxCycles".to_owned(), json!(n));
+    }
+    if let Ok(n) = o.verbosity.parse::<u64>() {
+        settings.insert("verbosity".to_owned(), json!(n));
+    }
+    settings.insert("bindAddress".to_owned(), json!(o.bind_address));
+    settings.insert("socksMode".to_owned(), json!(o.socks_mode));
+    if o.bypass_ir {
+        settings.insert("bypassIr".to_owned(), json!(true));
+    }
+    if let Some(n) = number_text(&o.workers) {
+        settings.insert("workers".to_owned(), json!(n));
+    }
+    if let Some(n) = number_text(&o.probe_workers) {
+        settings.insert("probeWorkers".to_owned(), json!(n));
+    }
+    settings.insert("verify".to_owned(), json!(o.verify));
+    if let Some(n) = number_text(&o.health_secs) {
+        settings.insert("healthSecs".to_owned(), json!(n));
+    }
+    let include = listed(&o.split_include);
+    if !include.is_empty() {
+        settings.insert("splitAppsInclude".to_owned(), json!(include));
+    }
+    let exclude = listed(&o.split_exclude);
+    if !exclude.is_empty() {
+        settings.insert("splitAppsExclude".to_owned(), json!(exclude));
+    }
+    if !o.dp_export.is_empty() {
+        settings.insert("dpExport".to_owned(), json!(o.dp_export));
+    }
+    let allow = listed(&o.dns_allow);
+    if !allow.is_empty() {
+        settings.insert("dnsAllow".to_owned(), json!(allow));
+    }
+    let block = listed(&o.dns_block);
+    if !block.is_empty() {
+        settings.insert("dnsBlock".to_owned(), json!(block));
+    }
+    let block_urls = listed(&o.dns_block_urls);
+    if !block_urls.is_empty() {
+        settings.insert("dnsBlockUrls".to_owned(), json!(block_urls));
+    }
+    if let Some(n) = number_text(&o.dns_block_refresh) {
+        settings.insert("dnsBlockRefresh".to_owned(), json!(n));
+    }
+    if o.dns_direct {
+        settings.insert("dnsDirect".to_owned(), json!(true));
+    }
+    if options.vpn {
+        settings.insert("tun".to_owned(), json!(true));
+    }
+    if !o.proxy_user.is_empty() {
+        settings.insert("proxyUser".to_owned(), json!(o.proxy_user));
+        settings.insert("proxyPass".to_owned(), json!(o.proxy_pass));
+    }
+    json!({"protocol": "opera", "settings": settings})
+}
+
+fn number_text(value: &str) -> Option<u64> {
+    if value.is_empty() {
+        None
+    } else {
+        value.parse::<u64>().ok()
+    }
 }
 
 fn listed(raw: &str) -> Vec<String> {
@@ -1263,17 +1468,68 @@ pub fn write_config(
     generated: Option<&Generated>,
 ) -> Result<(), String> {
     let mut inbounds = Vec::new();
+    let opera = outbound.get("protocol").and_then(Value::as_str) == Some("opera");
     if let Some(vpn) = vpn {
-        inbounds.push(vpn.inbound());
+        let mut inbound = vpn.inbound();
+        if opera {
+            let mut tun_settings = Map::new();
+            for key in ["splitAppsInclude", "splitAppsExclude"] {
+                if let Some(list) = outbound
+                    .get("settings")
+                    .and_then(|s| s.get(key))
+                    .and_then(Value::as_array)
+                    .filter(|list| !list.is_empty())
+                {
+                    tun_settings.insert(key.to_owned(), Value::Array(list.clone()));
+                }
+            }
+            if !tun_settings.is_empty() {
+                inbound["settings"] = Value::Object(tun_settings);
+            }
+        }
+        inbounds.push(inbound);
     }
+    let bind = outbound
+        .get("settings")
+        .and_then(|s| s.get("bindAddress"))
+        .and_then(Value::as_str)
+        .filter(|address| !address.is_empty())
+        .unwrap_or("127.0.0.1");
+    let socks_mode = outbound
+        .get("settings")
+        .and_then(|s| s.get("socksMode"))
+        .and_then(Value::as_str)
+        .unwrap_or("both");
+    let proxy_user = outbound
+        .get("settings")
+        .and_then(|s| s.get("proxyUser"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let proxy_pass = outbound
+        .get("settings")
+        .and_then(|s| s.get("proxyPass"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
     for front in self::fronts(fronts) {
+        if opera
+            && (socks_mode == "socks" && front == "http" || socks_mode == "http" && front != "http")
+        {
+            continue;
+        }
         let port = match front.as_str() {
             "socks" => ports.socks,
             "http" => ports.http,
             "mixed" => ports.mixed,
             other => return Err(format!("unknown front `{other}`: socks, http, mixed")),
         };
-        inbounds.push(json!({"protocol": front, "listen": "127.0.0.1", "port": port}));
+        let mut inbound = json!({"protocol": front, "listen": bind, "port": port});
+        if opera && !proxy_user.is_empty() {
+            inbound["settings"] = json!({
+                "auth": "password",
+                "accounts": [{"user": proxy_user, "pass": proxy_pass}],
+            });
+        }
+        inbounds.push(inbound);
     }
     let mut outbounds = vec![outbound.clone()];
     let mut routing = Vec::new();

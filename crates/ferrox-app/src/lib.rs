@@ -63,6 +63,7 @@ mod noize;
 mod observatory;
 mod openconnect;
 mod openvpn;
+mod opera;
 mod ownership;
 mod policy;
 mod pq_keys;

@@ -149,6 +149,9 @@ pub fn list(options: &Options, paths: &Paths, filter: &str, ping: bool) -> Resul
     if options.outbound == Some(Outbound::Veepn) {
         return veepn_regions(paths, filter);
     }
+    if options.outbound == Some(Outbound::Opera) {
+        return opera_regions(paths, filter);
+    }
     let bin = require_bin();
     secure_dir(&paths.conf_dir)
         .map_err(|error| format!("cannot create the config dir: {error}"))?;
@@ -382,6 +385,62 @@ fn veepn_regions(paths: &Paths, filter: &str) -> Result<(), String> {
     Ok(())
 }
 
+const OPERA_COUNTRIES: &[(&str, &str)] = &[
+    ("AM", "Americas"),
+    ("EU", "Europe"),
+    ("AS", "Asia"),
+    ("US", "United States"),
+    ("CA", "Canada"),
+    ("GB", "United Kingdom"),
+    ("DE", "Germany"),
+    ("FR", "France"),
+    ("JP", "Japan"),
+    ("SG", "Singapore"),
+    ("AU", "Australia"),
+];
+
+fn opera_regions(paths: &Paths, filter: &str) -> Result<(), String> {
+    let wanted = filter.trim().to_uppercase();
+    let rows: Vec<String> = OPERA_COUNTRIES
+        .iter()
+        .filter(|(code, name)| {
+            wanted.is_empty()
+                || code.eq_ignore_ascii_case(&wanted)
+                || name.eq_ignore_ascii_case(&wanted)
+        })
+        .map(|(code, name)| format!("{code}\t{name}"))
+        .collect();
+    if rows.is_empty() {
+        return Err(format!(
+            "{wanted} is not in the Opera country list; run 'ferrox-cli locations --opera' for every code it lists."
+        ));
+    }
+    secure_dir(&paths.conf_dir)
+        .map_err(|error| format!("cannot create the config dir: {error}"))?;
+    write_private(&paths.opera_locations, &format!("{}\n", rows.join("\n")))
+        .map_err(|error| format!("cannot save the Opera list: {error}"))?;
+    let current = read_trim(&paths.opera_location)
+        .and_then(|line| line.split_whitespace().next().map(str::to_uppercase))
+        .unwrap_or_default();
+    println!(
+        "exit locations from the Opera catalogue: {} entries",
+        rows.len()
+    );
+    for row in &rows {
+        let (code, name) = row.split_once('\t').unwrap_or((row.as_str(), ""));
+        let mark = if code.eq_ignore_ascii_case(&current) {
+            "*"
+        } else {
+            " "
+        };
+        println!(" {mark} {code:<3} {name}");
+    }
+    println!();
+    println!("remember one:  ferrox-cli location --opera <CC>");
+    println!("the list is saved in {}", paths.opera_locations.display());
+    Ok(())
+}
+
 fn psiphon_regions(options: &Options, paths: &Paths, filter: &str) -> Result<(), String> {
     let bin = require_bin();
     secure_dir(&paths.conf_dir)
@@ -505,6 +564,14 @@ pub fn remember(options: &Options, paths: &Paths, country: &str, city: &str) -> 
         )
         .map_err(|error| format!("cannot remember the exit: {error}"))?;
         println!("exit remembered: {country}. The next 'up --veepn' moves there.");
+        return Ok(());
+    }
+    if options.outbound == Some(Outbound::Opera) {
+        secure_dir(&paths.conf_dir)
+            .map_err(|error| format!("cannot create the config dir: {error}"))?;
+        write_private(&paths.opera_location, &format!("{country}\n"))
+            .map_err(|error| format!("cannot remember the exit: {error}"))?;
+        println!("exit remembered: {country}. The next 'up --opera' moves there.");
         return Ok(());
     }
     if options.outbound == Some(Outbound::Psiphon) {
