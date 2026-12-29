@@ -3554,6 +3554,9 @@ impl OperaOut {
                     if self.settings.verbosity > 0 {
                         eprintln!("opera: post-connect verify: {why}");
                     }
+                    if let Ok(mut runtime) = self.runtime.lock() {
+                        runtime.verified_generation = runtime.generation;
+                    }
                     self.note_failure(endpoint);
                 }
             }
@@ -3595,7 +3598,7 @@ impl OperaOut {
                 continue;
             }
             let head = String::from_utf8_lossy(&buf[..read]);
-            if http_status_is(&head, 204) {
+            if http_head_is_answer(&head) {
                 return Ok(());
             }
             last = format!(
@@ -3834,6 +3837,10 @@ fn http_status_is(head: &str, want: u16) -> bool {
     let version = parts.next().unwrap_or_default();
     let code = parts.next().unwrap_or_default();
     version.starts_with("HTTP/") && code.parse::<u16>().ok() == Some(want)
+}
+
+fn http_head_is_answer(head: &str) -> bool {
+    head.starts_with("HTTP/")
 }
 
 fn verify_targets(host: &str, path: &str) -> Vec<(String, String)> {
@@ -4728,6 +4735,9 @@ mod tests {
                 ),
             ]
         );
+        assert!(http_head_is_answer("HTTP/1.1 403 Forbidden\r\n\r\n"));
+        assert!(http_head_is_answer("HTTP/1.1 204 No Content\r\n\r\n"));
+        assert!(!http_head_is_answer("SSH-2.0-OpenSSH\r\n"));
     }
 
     #[test]
