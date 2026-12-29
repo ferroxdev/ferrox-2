@@ -9,11 +9,12 @@ graph TD
     A["CLI/config: country, state, upstream/API-proxy hops, relay, SNI, selection,<br/>blacklist, bypass, selection timeout, workers"] --> B["OperaOut::with_settings: validate, load blacklist/bypass,<br/>load 0600 state or register anonymous subscriber + device via Digest"]
     B --> C["resolve_api: pooled DoH by literal IP + DoT + system fallback<br/>cache chosen API IP in opera_api.txt"]
     C --> C2["API proxy candidates: URL/file list, parallel race<br/>through HTTP/HTTPS/SOCKS4/4a/SOCKS5 hops with auth"]
-    C2 --> D["geo_list then parallel discover/geo (repeatable) -> Endpoint list<br/>country/region/blacklist filters, merged behind bundled servers.csv fallback"]
+    C2 --> D["geo_list then parallel discover/geo (repeatable) -> Endpoint list<br/>country/region/blacklist filters; bundled servers.csv only when no live endpoint survives"]
     D --> E["rank_endpoints: fixed probe pool, 8 s probe budget,<br/>1200 ms grace after first 204, first/random/fastest"]
     E --> F["Pool: ordered endpoints + feed cooldown/promotion<br/>WarmPool: idle TLS target 10 spread across the ranked head, max age 20 s, generation guard"]
     F --> G["CONNECT host:port with Proxy-Authorization: Basic<br/>TLS verified against real edge name, SNI omitted or fake"]
     G --> H["Tunnel -> HTTP CONNECT + SOCKS5 front<br/>DNS policy filter, .ir bypass, relay_tunnel"]
+    G --> V["verify_once: requested target then cp.cloudflare.com and<br/>connectivitycheck.gstatic.com /generate_204, any HTTP answer, once per generation"]
     B --> I["state file: opera-state=2 key/value, legacy tab migration<br/>0600 temp-and-rename, 4 h refresh, new identity on 407"]
 ```
 
@@ -45,6 +46,7 @@ Ledger row `carrier-opera` (carrier, implemented): anonymous SurfEasy subscriber
 - Zero-copy CONNECT request and Digest helpers in `ferrox-core::opera`, gated by the unit tests named in the counts table.
 - State is written atomically at mode 0600 beside the operator's config directory; malformed or expired state is ignored and re-registered.
 - Every registration/refresh/API exchange bounds its wait; retry and relay-407 backoff are bounded and do not tear down live flows.
+- Liveness verification tries the configured target then both bundled 204 hosts and accepts any HTTP status line as carriage, recording the attempt per generation so a blocked plain-HTTP status cannot repeat the probe on every flow.
 - DNS policy answers blocked names with a synthetic refusal locally and keeps a 300-entry query log and per-rule hit counts.
 - The local front refuses non-loopback binds without `--proxy-user`/`--proxy-pass`, and `.ir` destinations plus normalized bypass globs (explicit CSV or `proxy-bypass.txt`) bypass the tunnel.
 - HTTP(S) list, block-list and freeproxy fetches share bounded timeouts, redirect resolution with HTTPS-to-HTTP refusal and local-address redirect guard, explicit status reasons, and no credential leak across origins; proxy lists and blocklists accept explicit files, URL loading errors surface without a stealth fallback, and freeproxy output is written atomically at 0644 with trailing newline.
