@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
 
 use crate::json::Json;
 
@@ -79,6 +80,7 @@ pub(crate) struct NetNode {
     pub(crate) services: Vec<(String, u16)>,
     pub(crate) user: Option<i64>,
     pub(crate) hostinfo: bool,
+    pub(crate) peer_relay: bool,
 }
 
 impl NetNode {
@@ -151,6 +153,108 @@ impl CapRule {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct UserProfile {
+    pub(crate) id: i64,
+    pub(crate) login_name: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SshRecorderFailure {
+    pub(crate) reject_session_with_message: String,
+    pub(crate) terminate_session_with_message: String,
+    pub(crate) notify_url: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SshRecordingMetadata {
+    pub(crate) ssh_user: String,
+    pub(crate) src_node: String,
+    pub(crate) src_node_id: String,
+    pub(crate) src_node_numeric_id: i64,
+    pub(crate) src_node_tags: Vec<String>,
+    pub(crate) src_node_user_id: Option<i64>,
+    pub(crate) src_node_user: String,
+}
+
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SshAction {
+    pub(crate) accept: bool,
+    pub(crate) reject: bool,
+    pub(crate) message: String,
+    pub(crate) hold_and_delegate: String,
+    pub(crate) allow_agent_forwarding: bool,
+    pub(crate) allow_local_port_forwarding: bool,
+    pub(crate) allow_remote_port_forwarding: bool,
+    pub(crate) session_duration: Option<Duration>,
+    pub(crate) recorders: Vec<SocketAddr>,
+    pub(crate) on_recording_failure: Option<SshRecorderFailure>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SshPrincipal {
+    pub(crate) any: bool,
+    pub(crate) node: String,
+    pub(crate) node_ip: Option<IpAddr>,
+    pub(crate) user_login: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SshRule {
+    pub(crate) expires: Option<i64>,
+    pub(crate) principals: Vec<SshPrincipal>,
+    pub(crate) ssh_users: HashMap<String, String>,
+    pub(crate) action: Option<SshAction>,
+    pub(crate) accept_env: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SshPolicy {
+    pub(crate) rules: Vec<SshRule>,
+}
+
+#[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum SshDecision {
+    Accept {
+        local_user: String,
+        action: SshAction,
+        accept_env: Vec<String>,
+        metadata: SshRecordingMetadata,
+    },
+    Reject {
+        message: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SshDelegate {
+    pub(crate) action: SshAction,
+    pub(crate) local_user: String,
+    pub(crate) accept_env: Vec<String>,
+    pub(crate) metadata: SshRecordingMetadata,
+    pub(crate) ssh_user: String,
+    pub(crate) src_node_id: i64,
+    pub(crate) src_node_ip: IpAddr,
+    pub(crate) dst_node_id: i64,
+    pub(crate) dst_node_ip: Option<IpAddr>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum SshPrepared {
+    Accept {
+        local_user: String,
+        action: SshAction,
+        accept_env: Vec<String>,
+        metadata: SshRecordingMetadata,
+    },
+    Reject {
+        message: Option<String>,
+    },
+    Hold(SshDelegate),
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DnsState {
     pub(crate) magic_dns: bool,
@@ -164,6 +268,8 @@ pub(crate) struct NetMap {
     pub(crate) domain: String,
     pub(crate) this: Option<NetNode>,
     pub(crate) peers: HashMap<i64, NetNode>,
+    pub(crate) user_profiles: HashMap<i64, UserProfile>,
+    pub(crate) ssh_policy: Option<SshPolicy>,
     pub(crate) dns: DnsState,
     pub(crate) derp_map: DerpMap,
     pub(crate) session_handle: String,
@@ -266,6 +372,9 @@ fn parse_host_info(value: &Json, node: &mut NetNode) -> Result<(), String> {
     }
     if let Some(text) = opt_str(info, "OS")? {
         text.clone_into(&mut node.os);
+    }
+    if let Some(peer_relay) = opt_bool(info, "PeerRelay")? {
+        node.peer_relay = peer_relay;
     }
     Ok(())
 }
@@ -583,6 +692,199 @@ fn parse_dns(value: &Json) -> Result<DnsState, String> {
     Ok(dns)
 }
 
+fn parse_user_profiles(
+    value: &Json,
+    profiles: &mut HashMap<i64, UserProfile>,
+) -> Result<(), String> {
+    let parse_profile =
+        |value: &Json, fallback_id: Option<i64>| -> Result<Option<UserProfile>, String> {
+            if matches!(value, Json::Null) {
+                return Ok(None);
+            }
+            as_object(value, "UserProfile")?;
+            let id = opt_i64(value, "ID")?.or(fallback_id).unwrap_or(0);
+            let login_name = opt_str(value, "LoginName")?.unwrap_or("").to_owned();
+            Ok(Some(UserProfile { id, login_name }))
+        };
+    match value {
+        Json::Arr(items) => {
+            for item in items {
+                if let Some(profile) = parse_profile(item, None)? {
+                    profiles.insert(profile.id, profile);
+                }
+            }
+        }
+        Json::Obj(entries) => {
+            for (key, value) in entries {
+                if matches!(value, Json::Null) {
+                    if let Ok(id) = key.parse::<i64>() {
+                        profiles.remove(&id);
+                    }
+                    continue;
+                }
+                let fallback = key.parse::<i64>().ok();
+                if let Some(profile) = parse_profile(value, fallback)? {
+                    profiles.insert(profile.id, profile);
+                }
+            }
+        }
+        _ => return Err("tailscale: `UserProfiles` is not an array or object".to_owned()),
+    }
+    Ok(())
+}
+
+fn parse_ssh_principal(value: &Json) -> Result<SshPrincipal, String> {
+    as_object(value, "SSHPrincipal")?;
+    Ok(SshPrincipal {
+        any: opt_bool(value, "any")?.unwrap_or(false),
+        node: opt_str(value, "node")?.unwrap_or("").to_owned(),
+        node_ip: opt_str(value, "nodeIP")?
+            .filter(|text| !text.is_empty())
+            .and_then(|text| text.parse::<IpAddr>().ok()),
+        user_login: opt_str(value, "userLogin")?.unwrap_or("").to_owned(),
+    })
+}
+
+pub(crate) fn parse_ssh_action(value: &Json) -> Result<SshAction, String> {
+    as_object(value, "SSHAction")?;
+    let session_duration = match value.get("sessionDuration") {
+        None | Some(Json::Null) => None,
+        Some(value) => match value.as_i64() {
+            Some(nanos) if nanos > 0 => Some(Duration::from_nanos(nanos as u64)),
+            Some(_) => None,
+            None => value
+                .as_str()
+                .and_then(|text| text.parse::<u64>().ok())
+                .filter(|seconds| *seconds > 0)
+                .map(Duration::from_secs),
+        },
+    };
+    let mut recorders = Vec::new();
+    if let Some(items) = opt_arr(value, "recorders")? {
+        for item in items {
+            let text = item
+                .as_str()
+                .ok_or_else(|| "tailscale: SSHAction recorders entry is not a string".to_owned())?;
+            recorders.push(
+                text.parse::<SocketAddr>()
+                    .map_err(|_| format!("tailscale: invalid recorder address `{text}`"))?,
+            );
+        }
+    }
+    let on_recording_failure = match value.get("onRecordingFailure") {
+        None | Some(Json::Null) => None,
+        Some(failure) => {
+            as_object(failure, "SSHRecorderFailureAction")?;
+            let field = |camel: &str, pascal: &str| -> Result<String, String> {
+                Ok(opt_str(failure, camel)?
+                    .or(opt_str(failure, pascal)?)
+                    .unwrap_or("")
+                    .to_owned())
+            };
+            Some(SshRecorderFailure {
+                reject_session_with_message: field(
+                    "rejectSessionWithMessage",
+                    "RejectSessionWithMessage",
+                )?,
+                terminate_session_with_message: field(
+                    "terminateSessionWithMessage",
+                    "TerminateSessionWithMessage",
+                )?,
+                notify_url: opt_str(failure, "notifyURL")?
+                    .or(opt_str(failure, "NotifyURL")?)
+                    .or(opt_str(failure, "notifyUrl")?)
+                    .or(opt_str(failure, "NotifyUrl")?)
+                    .unwrap_or("")
+                    .to_owned(),
+            })
+        }
+    };
+    Ok(SshAction {
+        accept: opt_bool(value, "accept")?.unwrap_or(false),
+        reject: opt_bool(value, "reject")?.unwrap_or(false),
+        message: opt_str(value, "message")?.unwrap_or("").to_owned(),
+        hold_and_delegate: opt_str(value, "holdAndDelegate")?.unwrap_or("").to_owned(),
+        allow_agent_forwarding: opt_bool(value, "allowAgentForwarding")?.unwrap_or(false),
+        allow_local_port_forwarding: opt_bool(value, "allowLocalPortForwarding")?.unwrap_or(false),
+        allow_remote_port_forwarding: opt_bool(value, "allowRemotePortForwarding")?
+            .unwrap_or(false),
+        session_duration,
+        recorders,
+        on_recording_failure,
+    })
+}
+
+fn parse_ssh_rule(value: &Json) -> Result<SshRule, String> {
+    as_object(value, "SSHRule")?;
+    let expires = match value.get("ruleExpires") {
+        None | Some(Json::Null) => None,
+        Some(Json::Str(text)) if !text.is_empty() => Some(
+            time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
+                .map_err(|_| "tailscale: invalid SSHPolicy ruleExpires".to_owned())?
+                .unix_timestamp(),
+        ),
+        Some(Json::Num(_)) => value.get("ruleExpires").and_then(Json::as_i64),
+        Some(_) => return Err("tailscale: invalid SSHPolicy ruleExpires".to_owned()),
+    };
+    let mut principals = Vec::new();
+    if let Some(items) = opt_arr(value, "principals")? {
+        for item in items {
+            if !matches!(item, Json::Null) {
+                principals.push(parse_ssh_principal(item)?);
+            }
+        }
+    }
+    let mut ssh_users = HashMap::new();
+    match value.get("sshUsers") {
+        None | Some(Json::Null) => {}
+        Some(Json::Obj(entries)) => {
+            for (requested, local) in entries {
+                let local = local.as_str().ok_or_else(|| {
+                    "tailscale: SSHPolicy sshUsers entry is not a string".to_owned()
+                })?;
+                ssh_users.insert(requested.clone(), local.to_owned());
+            }
+        }
+        Some(_) => return Err("tailscale: SSHPolicy sshUsers is not an object".to_owned()),
+    }
+    let action = match value.get("action") {
+        None | Some(Json::Null) => None,
+        Some(action) => Some(parse_ssh_action(action)?),
+    };
+    let accept_env = match value.get("acceptEnv") {
+        None | Some(Json::Null) => Vec::new(),
+        Some(Json::Arr(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| "tailscale: SSHPolicy acceptEnv is not a string".to_owned())
+            })
+            .collect::<Result<_, _>>()?,
+        Some(_) => return Err("tailscale: SSHPolicy acceptEnv is not an array".to_owned()),
+    };
+    Ok(SshRule {
+        expires,
+        principals,
+        ssh_users,
+        action,
+        accept_env,
+    })
+}
+
+fn parse_ssh_policy(value: &Json) -> Result<SshPolicy, String> {
+    as_object(value, "SSHPolicy")?;
+    let mut rules = Vec::new();
+    if let Some(items) = opt_arr(value, "rules")? {
+        for item in items {
+            if !matches!(item, Json::Null) {
+                rules.push(parse_ssh_rule(item)?);
+            }
+        }
+    }
+    Ok(SshPolicy { rules })
+}
+
 impl NetMap {
     #[allow(clippy::too_many_lines)]
     pub(crate) fn apply(&mut self, response: &Json) -> Result<bool, String> {
@@ -658,6 +960,18 @@ impl NetMap {
                 }
             }
         }
+        if let Some(profiles) = response
+            .get("UserProfiles")
+            .filter(|profiles| !matches!(profiles, Json::Null))
+        {
+            parse_user_profiles(profiles, &mut self.user_profiles)?;
+        }
+        if let Some(policy) = response
+            .get("SSHPolicy")
+            .filter(|policy| !matches!(policy, Json::Null))
+        {
+            self.ssh_policy = Some(parse_ssh_policy(policy)?);
+        }
         if let Some(config) = response
             .get("DNSConfig")
             .filter(|config| !matches!(config, Json::Null))
@@ -713,6 +1027,127 @@ impl NetMap {
                 .is_some_and(|value| !matches!(value, Json::Null))
         });
         Ok(touched)
+    }
+
+    pub(crate) fn authorize_ssh(&self, requested_user: &str, remote_ip: IpAddr) -> SshDecision {
+        match self.authorize_ssh_prepared(requested_user, remote_ip) {
+            SshPrepared::Accept {
+                local_user,
+                action,
+                accept_env,
+                metadata,
+            } => SshDecision::Accept {
+                local_user,
+                action,
+                accept_env,
+                metadata,
+            },
+            SshPrepared::Reject { message } => SshDecision::Reject { message },
+            SshPrepared::Hold(_) => SshDecision::Reject {
+                message: Some("hold-and-delegate SSH policies need the control loop".to_owned()),
+            },
+        }
+    }
+
+    pub(crate) fn authorize_ssh_prepared(
+        &self,
+        requested_user: &str,
+        remote_ip: IpAddr,
+    ) -> SshPrepared {
+        let Some(policy) = self.ssh_policy.as_ref() else {
+            return SshPrepared::Reject { message: None };
+        };
+        let Some(peer) = self
+            .peers
+            .values()
+            .find(|peer| peer.addresses.contains(&remote_ip))
+        else {
+            return SshPrepared::Reject { message: None };
+        };
+        let user_profile = peer.user.and_then(|id| self.user_profiles.get(&id));
+        let login_name = user_profile.map_or("", |profile| profile.login_name.as_str());
+        let metadata = SshRecordingMetadata {
+            ssh_user: requested_user.to_owned(),
+            src_node: peer.name.trim_end_matches('.').to_owned(),
+            src_node_id: peer.stable_id.clone(),
+            src_node_numeric_id: peer.id,
+            src_node_tags: peer.tags.clone(),
+            src_node_user_id: peer.user,
+            src_node_user: login_name.to_owned(),
+        };
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let env_capable = self
+            .this
+            .as_ref()
+            .is_some_and(|this| this.has_capability("ssh-env-vars"));
+        for rule in &policy.rules {
+            if rule.expires.is_some_and(|expires| now > expires) {
+                continue;
+            }
+            let principal = rule.principals.iter().any(|principal| {
+                principal.any
+                    || (!principal.node.is_empty() && principal.node == peer.stable_id)
+                    || principal.node_ip == Some(remote_ip)
+                    || (!principal.user_login.is_empty() && principal.user_login == login_name)
+            });
+            if !principal {
+                continue;
+            }
+            let Some(action) = rule.action.as_ref() else {
+                continue;
+            };
+            if action.reject {
+                return SshPrepared::Reject {
+                    message: (!action.message.is_empty()).then(|| action.message.clone()),
+                };
+            }
+            let local_user = rule
+                .ssh_users
+                .get(requested_user)
+                .or_else(|| rule.ssh_users.get("*"))
+                .map(String::as_str);
+            let Some(local_user) = local_user.filter(|local| !local.is_empty()) else {
+                continue;
+            };
+            let local_user = if local_user == "=" {
+                requested_user.to_owned()
+            } else {
+                local_user.to_owned()
+            };
+            let accept_env = if env_capable {
+                rule.accept_env.clone()
+            } else {
+                Vec::new()
+            };
+            if !action.hold_and_delegate.is_empty() {
+                return SshPrepared::Hold(SshDelegate {
+                    action: action.clone(),
+                    local_user,
+                    accept_env,
+                    metadata,
+                    ssh_user: requested_user.to_owned(),
+                    src_node_id: peer.id,
+                    src_node_ip: remote_ip,
+                    dst_node_id: self.this.as_ref().map_or(0, |this| this.id),
+                    dst_node_ip: self
+                        .this
+                        .as_ref()
+                        .and_then(|this| this.addresses.first().copied()),
+                });
+            }
+            if !action.accept {
+                return SshPrepared::Reject {
+                    message: (!action.message.is_empty()).then(|| action.message.clone()),
+                };
+            }
+            return SshPrepared::Accept {
+                local_user,
+                action: action.clone(),
+                accept_env,
+                metadata,
+            };
+        }
+        SshPrepared::Reject { message: None }
     }
 
     pub(crate) fn peer_capabilities(&self, peer_ip: IpAddr, local_ip: IpAddr) -> Vec<String> {
@@ -897,5 +1332,90 @@ mod tests {
                 .unwrap()
                 .contains("fd7a::1".parse().unwrap())
         );
+    }
+
+    #[test]
+    fn parses_tailscale_ssh_policy_and_profiles() {
+        let mut map = NetMap::default();
+        let response = crate::json::parse(
+            r#"{
+                "Node": {
+                    "ID": 1,
+                    "Name": "self.tail.example.ts.net.",
+                    "Addresses": ["192.0.2.1/32"],
+                    "Capabilities": ["ssh-env-vars"]
+                },
+                "Peers": [{
+                    "ID": 2,
+                    "Name": "peer.tail.example.ts.net.",
+                    "Addresses": ["192.0.2.2/32"],
+                    "User": 42
+                }],
+                "UserProfiles": [{"ID": 42, "LoginName": "alice@example.com"}],
+                "SSHPolicy": {
+                    "rules": [{
+                        "principals": [{"userLogin": "alice@example.com"}],
+                        "sshUsers": {"root": "="},
+                        "acceptEnv": ["LANG"],
+                        "action": {
+                            "accept": true,
+                            "allowLocalPortForwarding": true,
+                            "allowRemotePortForwarding": true,
+                            "message": "hello",
+                            "sessionDuration": 60000000000
+                        }
+                    }]
+                }
+            }"#,
+        )
+        .unwrap();
+        map.apply(&response).unwrap();
+        assert_eq!(
+            map.user_profiles
+                .get(&42)
+                .map(|profile| profile.login_name.as_str()),
+            Some("alice@example.com")
+        );
+        match map.authorize_ssh("root", "192.0.2.2".parse().unwrap()) {
+            SshDecision::Accept {
+                local_user,
+                action,
+                accept_env,
+                metadata: _,
+            } => {
+                assert_eq!(local_user, "root");
+                assert!(action.accept);
+                assert!(action.allow_local_port_forwarding);
+                assert!(action.allow_remote_port_forwarding);
+                assert_eq!(action.session_duration, Some(Duration::from_secs(60)));
+                assert_eq!(accept_env, vec!["LANG".to_owned()]);
+            }
+            SshDecision::Reject { .. } => panic!("policy should accept"),
+        }
+    }
+
+    #[test]
+    fn parses_peer_relay_hostinfo() {
+        let mut map = NetMap::default();
+        let response = crate::json::parse(
+            r#"{
+                "Node": {
+                    "ID": 1,
+                    "Name": "self.tail.example.ts.net.",
+                    "Addresses": ["192.0.2.1/32"]
+                },
+                "Peers": [{
+                    "ID": 2,
+                    "Name": "relay.tail.example.ts.net.",
+                    "Addresses": ["192.0.2.2/32"],
+                    "Hostinfo": {"PeerRelay": true}
+                }]
+            }"#,
+        )
+        .unwrap();
+        map.apply(&response).unwrap();
+        let peer = map.peers.get(&2).unwrap();
+        assert!(peer.hostinfo);
+        assert!(peer.peer_relay);
     }
 }

@@ -406,6 +406,40 @@ impl Plan {
     /// prefix keeps whatever route already carried it, pinned before the
     /// half-defaults land so longest-prefix still sends it where it went.
     pub(crate) fn new(v4: bool, v6: bool, routes: &[(IpAddr, u8)], keep: &[(IpAddr, u8)]) -> Self {
+        let mut all = Vec::with_capacity(routes.len() + 4);
+        if v4 {
+            all.push((IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 1));
+            all.push((IpAddr::V4(std::net::Ipv4Addr::new(128, 0, 0, 0)), 1));
+        }
+        if v6 {
+            all.push((IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 1));
+            all.push((
+                IpAddr::V6(std::net::Ipv6Addr::new(0x8000, 0, 0, 0, 0, 0, 0, 0)),
+                1,
+            ));
+        }
+        all.extend_from_slice(routes);
+        Self::build(v4, v6, &all, keep, true)
+    }
+
+    /// A plan that captures only the named routes, for a tunnel whose default route is the host's
+    /// choice rather than every destination.
+    pub(crate) fn routed(
+        v4: bool,
+        v6: bool,
+        routes: &[(IpAddr, u8)],
+        keep: &[(IpAddr, u8)],
+    ) -> Self {
+        Self::build(v4, v6, routes, keep, false)
+    }
+
+    fn build(
+        v4: bool,
+        v6: bool,
+        routes: &[(IpAddr, u8)],
+        keep: &[(IpAddr, u8)],
+        skip_default: bool,
+    ) -> Self {
         let mut plan = Self {
             routes: Vec::new(),
             keep: Vec::new(),
@@ -418,26 +452,6 @@ impl Plan {
                 same_family(*outer, address) && covers(*outer, *outer_prefix, address, prefix)
             })
         };
-        if v4 {
-            for half in [
-                IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-                IpAddr::V4(std::net::Ipv4Addr::new(128, 0, 0, 0)),
-            ] {
-                if !kept(half, 1) {
-                    plan.routes.push((half, 1));
-                }
-            }
-        }
-        if v6 {
-            for half in [
-                IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
-                IpAddr::V6(std::net::Ipv6Addr::new(0x8000, 0, 0, 0, 0, 0, 0, 0)),
-            ] {
-                if !kept(half, 1) {
-                    plan.routes.push((half, 1));
-                }
-            }
-        }
         for (address, prefix) in routes {
             let address = network(*address, *prefix);
             if (address.is_ipv4() && !v4) || (address.is_ipv6() && !v6) {
@@ -445,7 +459,10 @@ impl Plan {
                 plan.dropped = true;
                 continue;
             }
-            if *prefix == 0 || plan.routes.contains(&(address, *prefix)) || kept(address, *prefix) {
+            if (skip_default && *prefix == 0)
+                || plan.routes.contains(&(address, *prefix))
+                || kept(address, *prefix)
+            {
                 continue;
             }
             plan.routes.push((address, *prefix));

@@ -1341,6 +1341,7 @@ fn stop_session_pid(pid: u32, pid_file: &Path, dir: &Path, name: &str) -> Result
         if wait_exit(pid, 50) {
             return Ok(());
         }
+        let _ = dir;
     }
     Err(format!(
         "session lane {name} ({pid}) did not stop; its files were kept ({})",

@@ -879,6 +879,7 @@ dependencies = [
  "aes-gcm",
  "aho-corasick",
  "base64",
+ "blake2",
  "blake3",
  "boring",
  "boring-sys",

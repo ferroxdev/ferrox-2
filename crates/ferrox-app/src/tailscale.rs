@@ -14,11 +14,27 @@ use crate::proxy::Destination;
 
 mod control;
 mod derp;
+mod derp_service;
+mod disco;
 mod keys;
 mod netmap;
 mod noise;
+mod relay;
+pub(crate) mod relay_client;
 mod runtime;
+mod stun;
+mod system;
+mod tailcat;
 mod taildrop;
+
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SshServerConfig {
+    pub(crate) enabled: bool,
+    pub(crate) disable_pty: bool,
+    pub(crate) disable_sftp: bool,
+    pub(crate) disable_forwarding: bool,
+}
 
 #[derive(Clone, Debug)]
 #[allow(clippy::struct_excessive_bools, dead_code)]
@@ -37,7 +53,7 @@ struct TailscaleConfig {
     listen_port: Option<u16>,
     relay_server_port: Option<u16>,
     relay_server_static_endpoints: Vec<SocketAddr>,
-    ssh_server: bool,
+    ssh_server: SshServerConfig,
     system_interface: bool,
     system_interface_name: Option<String>,
     system_interface_mtu: Option<u32>,
@@ -50,6 +66,7 @@ struct TailscaleConfig {
 pub(crate) struct TailscaleOut {
     tag: String,
     runtime: Option<Arc<runtime::Runtime>>,
+    tailcat: Option<Arc<tailcat::TailcatRuntime>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -245,10 +262,13 @@ fn parse_hostname(settings: &Json) -> Result<Option<String>, String> {
     Ok(value.filter(|text| !text.is_empty()))
 }
 
-fn parse_ssh_server(settings: &Json) -> Result<bool, String> {
+fn parse_ssh_server(settings: &Json) -> Result<SshServerConfig, String> {
     match settings.get("ssh_server") {
-        None | Some(Json::Null) => Ok(false),
-        Some(Json::Bool(value)) => Ok(*value),
+        None | Some(Json::Null) => Ok(SshServerConfig::default()),
+        Some(Json::Bool(enabled)) => Ok(SshServerConfig {
+            enabled: *enabled,
+            ..SshServerConfig::default()
+        }),
         Some(Json::Obj(pairs)) => {
             for (key, value) in pairs {
                 match key.as_str() {
@@ -262,11 +282,25 @@ fn parse_ssh_server(settings: &Json) -> Result<bool, String> {
                     }
                 }
             }
-            Ok(settings
-                .get("ssh_server")
-                .and_then(|value| value.get("enabled"))
-                .and_then(Json::as_bool)
-                .unwrap_or(false))
+            let object = settings.get("ssh_server");
+            Ok(SshServerConfig {
+                enabled: object
+                    .and_then(|value| value.get("enabled"))
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false),
+                disable_pty: object
+                    .and_then(|value| value.get("disable_pty"))
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false),
+                disable_sftp: object
+                    .and_then(|value| value.get("disable_sftp"))
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false),
+                disable_forwarding: object
+                    .and_then(|value| value.get("disable_forwarding"))
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false),
+            })
         }
         Some(_) => Err("tailscale: `ssh_server` is not a boolean or object".to_owned()),
     }
@@ -425,29 +459,14 @@ impl TailscaleConfig {
     }
 }
 
-impl TailscaleConfig {
-    fn unsupported_preferences(&self) -> Vec<&'static str> {
-        let mut names = Vec::new();
-        if self.relay_server_port.is_some() {
-            names.push("relay_server_port");
-        }
-        if !self.relay_server_static_endpoints.is_empty() {
-            names.push("relay_server_static_endpoints");
-        }
-        if self.ssh_server {
-            names.push("ssh_server");
-        }
-        if self.system_interface {
-            names.push("system_interface");
-        }
-        if self.system_interface_name.is_some() {
-            names.push("system_interface_name");
-        }
-        if self.exit_node_allow_lan_access {
-            names.push("exit_node_allow_lan_access");
-        }
-        names
-    }
+pub(crate) fn endpoint_has_node_key(tag: &str, key: &[u8; 32]) -> Result<bool, String> {
+    let out = registered(tag)
+        .ok_or_else(|| format!("verify_client_endpoint: endpoint `{tag}` not found"))?;
+    out.ensure_started();
+    let Some(runtime) = &out.runtime else {
+        return Ok(false);
+    };
+    Ok(runtime.has_node_key(key))
 }
 
 impl TailscaleOut {
@@ -461,14 +480,11 @@ impl TailscaleOut {
             .unwrap_or("tailscale")
             .to_owned();
         if test {
-            return Ok(Arc::new(Self { tag, runtime: None }));
-        }
-        let unsupported = config.unsupported_preferences();
-        if !unsupported.is_empty() {
-            eprintln!(
-                "tailscale: endpoint `{tag}` ignores unsupported preferences: {}",
-                unsupported.join(", ")
-            );
+            return Ok(Arc::new(Self {
+                tag,
+                runtime: None,
+                tailcat: None,
+            }));
         }
         let deferred = config.on_demand;
         std::fs::create_dir_all(&config.state_directory)
@@ -476,16 +492,49 @@ impl TailscaleOut {
         std::fs::create_dir_all(&config.taildrop_directory)
             .map_err(|error| format!("create Taildrop directory: {error}"))?;
         let keys = keys::load_or_create(&config.state_directory)?;
-        let runtime = Arc::new(runtime::Runtime::new(config, keys));
+        let ssh_host_key = if config.ssh_server.enabled {
+            Some(Arc::new(crate::ssh::server::load_or_create_host_key(
+                &config.state_directory,
+            )?))
+        } else {
+            None
+        };
+        let runtime = Arc::new(runtime::Runtime::new(config, keys, ssh_host_key));
+        runtime.attach_self();
         let out = Arc::new(Self {
             tag,
             runtime: Some(Arc::clone(&runtime)),
+            tailcat: None,
         });
         register(&out.tag, &out);
         if !deferred {
             runtime.start();
         }
         Ok(out)
+    }
+
+    pub(crate) fn new_tailcat(outbound: &Json, test: bool) -> Result<Arc<Self>, String> {
+        let settings = outbound.get("settings").unwrap_or(outbound);
+        let tag = outbound
+            .get("tag")
+            .and_then(Json::as_str)
+            .filter(|tag| !tag.is_empty())
+            .unwrap_or("tailcat")
+            .to_owned();
+        if test {
+            tailcat::refusal(settings, true).map_or(Ok(()), Err)?;
+            return Ok(Arc::new(Self {
+                tag,
+                runtime: None,
+                tailcat: None,
+            }));
+        }
+        let runtime = tailcat::start_client(settings)?;
+        Ok(Arc::new(Self {
+            tag,
+            runtime: None,
+            tailcat: Some(runtime),
+        }))
     }
 
     fn ensure_started(&self) {
@@ -511,6 +560,10 @@ impl TailscaleOut {
     }
 
     pub(crate) fn serve_tcp(&self, client: Connection, asked: &Destination, prefix: &[u8]) {
+        if let Some(tailcat) = &self.tailcat {
+            tailcat.serve_tcp(client, asked, prefix);
+            return;
+        }
         let Some(runtime) = &self.runtime else {
             eprintln!(
                 "tailscale: endpoint `{}` is not ready ({})",
@@ -546,6 +599,10 @@ impl TailscaleOut {
         peer: Option<IpAddr>,
         stop: Option<&AtomicBool>,
     ) {
+        if let Some(tailcat) = &self.tailcat {
+            tailcat.serve_udp(relay, associate, peer, stop);
+            return;
+        }
         let Some(runtime) = &self.runtime else {
             drain_udp(relay, stop);
             return;
@@ -623,6 +680,11 @@ pub(crate) fn refusal(outbound: &Json) -> Option<String> {
         .map(|reason| format!("tailscale outbound: {reason}"))
 }
 
+pub(crate) fn tailcat_refusal(outbound: &Json) -> Option<String> {
+    let settings = outbound.get("settings").unwrap_or(outbound);
+    tailcat::refusal(settings, true).map(|reason| format!("tailcat outbound: {reason}"))
+}
+
 /// Give every live Tailscale endpoint its inbound stack, routed through the
 /// endpoint's own tag in the shared routing table.
 pub(crate) fn serve_inbounds(
@@ -648,6 +710,42 @@ pub(crate) fn serve_inbounds(
     }
 }
 
+pub(crate) fn serve_tailcat_inbounds(
+    root: &Json,
+    route: Option<&Arc<crate::proxy::RouteShared>>,
+    outbound: Option<&crate::proxy::Outbound>,
+    test: bool,
+) {
+    if test {
+        return;
+    }
+    let Some(inbounds) = root.get("inbounds").and_then(Json::as_arr) else {
+        return;
+    };
+    for (index, inbound) in inbounds.iter().enumerate() {
+        let protocol = inbound
+            .get("protocol")
+            .and_then(Json::as_str)
+            .unwrap_or_default();
+        if !protocol.eq_ignore_ascii_case("tailcat") {
+            continue;
+        }
+        let settings = inbound.get("settings").unwrap_or(inbound);
+        let tag = inbound
+            .get("tag")
+            .and_then(Json::as_str)
+            .filter(|tag| !tag.is_empty())
+            .unwrap_or("tailcat-in");
+        let plan = crate::proxy::tailscale_inbound(route, outbound, tag);
+        match tailcat::start_inbound(settings, plan) {
+            Ok(inbound) => tailcat::register_inbound(tag, inbound),
+            Err(error) => {
+                eprintln!("tailcat inbound inbounds[{index}]: {error}");
+            }
+        }
+    }
+}
+
 pub(crate) fn lookup_dns(tag: &str, name: &str, v6: bool, search: bool) -> DnsLookup {
     let Some(out) = registered(tag) else {
         return DnsLookup::Failed;
@@ -658,6 +756,32 @@ pub(crate) fn lookup_dns(tag: &str, name: &str, v6: bool, search: bool) -> DnsLo
     let _activity = runtime.begin_activity();
     out.ensure_started();
     runtime.lookup_dns(name, v6, search)
+}
+
+pub(crate) fn serve_services(
+    root: &Json,
+    route: Option<&Arc<crate::proxy::RouteShared>>,
+    test: bool,
+) -> Result<usize, String> {
+    let Some(services) = root.get("services") else {
+        return Ok(0);
+    };
+    let Some(services) = services.as_arr() else {
+        return Err("tailscale: `services` is not an array".to_owned());
+    };
+    let mut served = 0usize;
+    for (index, service) in services.iter().enumerate() {
+        let kind = service.get("type").and_then(Json::as_str).unwrap_or("");
+        match kind {
+            "derp" => {
+                derp_service::serve(Some(root), service, route, test)
+                    .map_err(|error| format!("services[{index}]: {error}"))?;
+                served += 1;
+            }
+            other => eprintln!("service `{other}` is not supported; skipped"),
+        }
+    }
+    Ok(served)
 }
 
 pub(crate) fn normalize_endpoints(root: &mut Json) -> Result<(), String> {

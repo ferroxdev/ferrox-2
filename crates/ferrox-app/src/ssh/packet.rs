@@ -137,6 +137,28 @@ impl Algorithms {
         })
     }
 
+    pub(super) fn server() -> Self {
+        Self {
+            kex: vec!["curve25519-sha256".to_owned()],
+            ciphers: vec![
+                "aes128-gcm@openssh.com".to_owned(),
+                "aes256-gcm@openssh.com".to_owned(),
+                "aes128-ctr".to_owned(),
+                "aes192-ctr".to_owned(),
+                "aes256-ctr".to_owned(),
+            ],
+            macs: vec![
+                "hmac-sha2-256-etm@openssh.com".to_owned(),
+                "hmac-sha2-512-etm@openssh.com".to_owned(),
+                "hmac-sha1-etm@openssh.com".to_owned(),
+                "hmac-sha2-256".to_owned(),
+                "hmac-sha2-512".to_owned(),
+                "hmac-sha1".to_owned(),
+            ],
+            host_keys: vec!["ssh-ed25519".to_owned()],
+        }
+    }
+
     fn kexinit(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.push(MSG_KEXINIT);
@@ -1053,6 +1075,157 @@ pub(super) fn kex(
     let packet = read_until(reader, MSG_NEWKEYS)?;
     reader.recycle(packet.buffer);
     reader.activate(server);
+    Ok(session_id)
+}
+
+fn parse_kexinit(packet: &[u8]) -> io::Result<(Vec<String>, bool)> {
+    if packet.first() != Some(&MSG_KEXINIT) || packet.len() < 17 {
+        return Err(truncated("invalid ssh kexinit"));
+    }
+    let mut at = 17;
+    let mut lists = Vec::new();
+    for _ in 0..10 {
+        let value = take_str(packet, &mut at)?;
+        lists.push(
+            std::str::from_utf8(value)
+                .map_err(|_| truncated("ssh kexinit is not utf-8"))?
+                .to_owned(),
+        );
+    }
+    let first_follows = take_bool(packet, &mut at)?;
+    Ok((lists, first_follows))
+}
+
+fn pick_server(client: &str, server: &[String]) -> Option<String> {
+    client
+        .split(',')
+        .find(|name| server.iter().any(|offered| offered == name))
+        .map(str::to_owned)
+}
+
+fn negotiate_server(their: &[u8], algorithms: &Algorithms) -> io::Result<Negotiated> {
+    let (lists, first_follows) = parse_kexinit(their)?;
+    pick_server(&lists[0], &algorithms.kex)
+        .ok_or_else(|| unsupported("the client offers no carried key exchange".to_owned()))?;
+    let host_key = pick_server(&lists[1], &algorithms.host_keys)
+        .ok_or_else(|| unsupported("the client offers no carried host key".to_owned()))?;
+    let read_cipher = pick_server(&lists[2], &algorithms.ciphers)
+        .ok_or_else(|| unsupported("the client offers no carried cipher".to_owned()))?;
+    let write_cipher = pick_server(&lists[3], &algorithms.ciphers)
+        .ok_or_else(|| unsupported("the client offers no carried cipher".to_owned()))?;
+    let read_mac = if is_aead(&read_cipher) {
+        String::new()
+    } else {
+        pick_server(&lists[4], &algorithms.macs)
+            .ok_or_else(|| unsupported("the client offers no carried MAC".to_owned()))?
+    };
+    let write_mac = if is_aead(&write_cipher) {
+        String::new()
+    } else {
+        pick_server(&lists[5], &algorithms.macs)
+            .ok_or_else(|| unsupported("the client offers no carried MAC".to_owned()))?
+    };
+    if !has_name(lists[6].as_bytes(), "none") || !has_name(lists[7].as_bytes(), "none") {
+        return Err(unsupported("the client requires compression".to_owned()));
+    }
+    let client_first_kex = lists[0].split(',').next().unwrap_or("");
+    let client_first_host = lists[1].split(',').next().unwrap_or("");
+    let server_first_kex = algorithms.kex.first().map_or("", String::as_str);
+    let server_first_host = algorithms.host_keys.first().map_or("", String::as_str);
+    let discard_guess = first_follows
+        && (client_first_kex != server_first_kex || client_first_host != server_first_host);
+    Ok(Negotiated {
+        host_key,
+        write_cipher,
+        read_cipher,
+        write_mac,
+        read_mac,
+        discard_guess,
+    })
+}
+
+pub(super) struct ServerKexContext<'a> {
+    pub algorithms: &'a Algorithms,
+    pub client_version: &'a [u8],
+    pub server_version: &'a [u8],
+    pub host_key: &'a super::keys::PrivateKey,
+}
+
+pub(super) fn server_kex(
+    writer: &mut PacketWriter,
+    reader: &mut PacketReader,
+    context: &ServerKexContext<'_>,
+) -> io::Result<[u8; 32]> {
+    let ours = context.algorithms.kexinit();
+    writer.send(&ours)?;
+    let packet = read_until(reader, MSG_KEXINIT)?;
+    let theirs = packet.raw().to_vec();
+    reader.recycle(packet.into_buffer());
+    let negotiated = negotiate_server(&theirs, context.algorithms)?;
+    if negotiated.discard_guess {
+        let packet = reader.recv()?;
+        reader.recycle(packet.into_buffer());
+    }
+    let packet = read_until(reader, MSG_KEX_ECDH_INIT)?;
+    let raw = packet.raw();
+    let mut at = 1;
+    let client_public = take_str(raw, &mut at)?.to_vec();
+    reader.recycle(packet.into_buffer());
+    if client_public.len() != 32 {
+        return Err(truncated("the client key is not curve25519"));
+    }
+    let client_public: [u8; 32] = client_public
+        .try_into()
+        .map_err(|_| truncated("the client key is not curve25519"))?;
+    let secret = random::<32>()?;
+    let server_public = x25519(secret, X25519_BASEPOINT_BYTES);
+    let shared = x25519(secret, client_public);
+    if shared.iter().all(|byte| *byte == 0) {
+        return Err(truncated("the client key has the wrong order"));
+    }
+    let shared = mpint(&shared);
+    let mut encoded_k = Vec::new();
+    put_str(&mut encoded_k, &shared);
+    let host_key = context.host_key.blob();
+    let mut transcript = Vec::new();
+    put_str(&mut transcript, context.client_version);
+    put_str(&mut transcript, context.server_version);
+    put_str(&mut transcript, &theirs);
+    put_str(&mut transcript, &ours);
+    put_str(&mut transcript, &host_key);
+    put_str(&mut transcript, &client_public);
+    put_str(&mut transcript, &server_public);
+    put_str(&mut transcript, &shared);
+    let mut exchange = [0u8; 32];
+    exchange.copy_from_slice(&Sha256::digest(&transcript));
+    let signature = context.host_key.sign(&negotiated.host_key, &exchange)?;
+    let mut reply = vec![MSG_KEX_ECDH_REPLY];
+    put_str(&mut reply, &host_key);
+    put_str(&mut reply, &server_public);
+    put_str(&mut reply, &signature);
+    writer.send(&reply)?;
+    let session_id = exchange;
+    let read_keys = keys_for(
+        *b"ACE",
+        &negotiated.read_cipher,
+        &negotiated.read_mac,
+        &encoded_k,
+        &exchange,
+        &session_id,
+    )?;
+    let write_keys = keys_for(
+        *b"BDF",
+        &negotiated.write_cipher,
+        &negotiated.write_mac,
+        &encoded_k,
+        &exchange,
+        &session_id,
+    )?;
+    writer.send(&[MSG_NEWKEYS])?;
+    writer.activate(write_keys);
+    let packet = read_until(reader, MSG_NEWKEYS)?;
+    reader.recycle(packet.into_buffer());
+    reader.activate(read_keys);
     Ok(session_id)
 }
 

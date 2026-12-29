@@ -36,6 +36,8 @@ const CLIENT_WINDOWS: wg_stack::ClientWindows = wg_stack::ClientWindows {
     send: 640 * 1024,
     shared_send: 384 * 1024,
     recv: 88 * 1024,
+    congestion: false,
+    delayed_ack: false,
 };
 const SERVER_SEND_BUFFER: usize = 64 * 1024;
 const SMALL_PACKET_MAX: usize = 128;
@@ -1245,6 +1247,7 @@ fn serve_session(
                 None,
                 true,
                 Some(SERVER_SEND_BUFFER),
+                None,
                 stack_wake_for_thread,
             );
         });
