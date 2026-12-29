@@ -34,14 +34,15 @@ graph TD
 | socket-reads-per-pipelined-answer | 0 | ferrox-app-xdrive::tests::a_lane_keeps_what_arrives_past_the_answer_it_read |
 | lane-buffer-reallocations-per-answer | 0 | ferrox-app-xdrive::tests::a_lane_keeps_what_arrives_past_the_answer_it_read |
 | head-header-allocations-per-reply | 0 | ferrox-app-xdrive::tests::a_reply_head_costs_no_buffer_for_its_headers |
-| form-component-instructions | 14092 | ferrox-app-xdrive::tests::form_fast |
+| form-component-instructions | 14032 | ferrox-app-xdrive::tests::form_fast |
 | quoted-plain-instructions | 2120 | ferrox-app-xdrive::tests::quoted_fast |
 | quoted-escaped-instructions | 195863 | ferrox-app-xdrive::tests::escaped_fast |
 | status-instructions | 8401 | ferrox-app-xdrive::tests::status_fast |
 | chunk-length-instructions | 10705 | ferrox-app-xdrive::tests::chunk_fast |
 | header-word-instructions | 35543 | ferrox-app-xdrive::tests::contains_fast |
-| s3-escape-instructions | 104679 | ferrox-app-xdrive::tests::escape_fast |
-| slot-body-crc-instructions | 968270 | ferrox-app-xdrive::tests::crc32fast |
+| endpoint-percent-decode-instructions | 9904 | ferrox_app::xdrive::percent_cost::percent_fast |
+| s3-escape-instructions | 45272 | ferrox_app::xdrive::s3_escape_cost::escape_fast |
+| slot-body-crc-instructions | 968281 | ferrox-app-xdrive::tests::crc32fast |
 | slot-body-crc-slice-walk-instructions | 6063806 | ferrox-app-xdrive::tests::crc_slicing |
 <!-- counts:end -->
 
@@ -57,7 +58,7 @@ Ledger row `carrier-xdrive` (carrier, partial): local, template, google-drive an
 - Zero on the measured path: `lane-buffer-reallocations-per-answer` = 0 (checker: `ferrox-app-xdrive::tests::a_lane_keeps_what_arrives_past_the_answer_it_read`).
 - Zero on the measured path: `head-header-allocations-per-reply` = 0 (checker: `ferrox-app-xdrive::tests::a_reply_head_costs_no_buffer_for_its_headers`).
 - Bounded: `quoted-escaped-instructions` = 195863 (checker: `ferrox-app-xdrive::tests::escaped_fast`).
-- Bounded: `s3-escape-instructions` = 104679 (checker: `ferrox-app-xdrive::tests::escape_fast`).
+- Bounded: `s3-escape-instructions` = 45272 (checker: `ferrox_app::xdrive::s3_escape_cost::escape_fast`).
 - Unsupported shapes are refused by name at startup, never silently downgraded.
 
 ## Post-quantum (and when RSA is solved)
@@ -76,6 +77,9 @@ Zero-copy/zero-allocation on the hot path: `segment-buffer-reallocations-per-upl
 
 **A reflected `map[string]interface{}` per Drive metadata body.** `drive.go:377` (`putInline`) and `drive.go:411` (`putMedia`) each call `json.Marshal(map[string]interface{}{...})`: a map allocation, reflection over three or four fields, a key sort and an escape pass, and then `putMedia` writes the whole object again through a `bytes.Buffer` that grows geometrically. Here the metadata is written into one buffer in the order that marshaller emits — `description,name,parents` inline, `name,parents` for the media part — through `crate::json::write`, and the multipart body is reserved to `metadata + payload + 128` in one allocation instead of growing into it. Pinned byte-for-byte at 82 bytes by `the_drive_service_asks_in_the_reference_shape`, and the shape of a 12 001-byte object's body — metadata part, payload part, closing boundary — by `a_large_drive_object_rides_the_multipart_body`.
 
+
+- **A byte at a time between an endpoint path's escapes.** `percent_decode` pushed each decoded or literal octet through `Vec::push`, paying its capacity test and length update on every byte. It now writes each octet into the reserved output window through a raw cursor and sets the length once at the end; the bytes are unchanged and `ferrox_app::xdrive::percent_cost::the_endpoint_percent_decode_costs_the_run` prices `percent_fast` at 9904 Ir against 19824 Ir for the per-octet walk with the malformed and lossy shapes swept beside it.
+- **An escape table and exact window for S3 object names.** `s3_escape_bytes` tested the unreserved class with per-byte range and match branches and grew one `Vec` from the input length while pushing; it now selects a 256-entry const table for the slash mode, sums the exact output length into one allocation, writes unreserved bytes or `%XX` directly through a raw cursor, and sets the length once. `xdrive::s3_escape_cost::the_s3_name_costs_one_escape_table_lookup` sweeps all 256 byte values in both slash modes against the old formatter, keeps `capacity() == len()`, and prices `escape_fast` at 45272 Ir against 104535 Ir for the previous writer (`s3-escape-instructions`).
 
 ## What was not removed
 

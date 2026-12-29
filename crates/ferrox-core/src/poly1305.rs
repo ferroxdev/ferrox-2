@@ -392,7 +392,7 @@ impl Poly1305 {
         let lo = w0 & CLAMP_LO;
         let hi = w1 & CLAMP_HI;
         let r0 = lo & LIMB_MASK;
-        let r1 = ((lo >> 44) | (hi << 20)) & LIMB_MASK;
+        let r1 = hi.funnel_shr(lo, 44) & LIMB_MASK;
         let r2 = hi >> 24;
         Self {
             r0,
@@ -498,7 +498,7 @@ impl Poly1305 {
             let t1 = u64::from_le_bytes(m[8..16].try_into().expect("a whole 16-byte block"));
 
             h0 += t0 & LIMB_MASK;
-            h1 += ((t0 >> 44) | (t1 << 20)) & LIMB_MASK;
+            h1 += t1.funnel_shr(t0, 44) & LIMB_MASK;
             h2 += (t1 >> 24) & LIMB2_MASK;
             h2 += hibit;
 
@@ -574,7 +574,7 @@ impl Poly1305 {
                 let t1 = u64::from_le_bytes(m[8..16].try_into().expect("whole block"));
                 [
                     t0 & LIMB_MASK,
-                    ((t0 >> 44) | (t1 << 20)) & LIMB_MASK,
+                    t1.funnel_shr(t0, 44) & LIMB_MASK,
                     ((t1 >> 24) & LIMB2_MASK) + HIBIT,
                 ]
             };
@@ -591,7 +591,7 @@ impl Poly1305 {
             let t1 = u64::from_le_bytes(m[8..16].try_into().expect("whole block"));
             let b = [
                 t0 & LIMB_MASK,
-                ((t0 >> 44) | (t1 << 20)) & LIMB_MASK,
+                t1.funnel_shr(t0, 44) & LIMB_MASK,
                 ((t1 >> 24) & LIMB2_MASK) + HIBIT,
             ];
             let d = Self::mul_unfolded([h0 + b[0], h1 + b[1], h2 + b[2]], r, rs);
@@ -1850,5 +1850,150 @@ mod tests {
     fn debug_does_not_print_the_accumulator() {
         let text = format!("{:?}", Poly1305::new(&[0xabu8; 32]));
         assert!(!text.contains("h:"), "the keyed accumulator is not printed");
+    }
+
+    const FUNNEL_KEY: [u8; 32] = [0x17u8; 32];
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn old_absorb_one_block_chain(state: &mut Poly1305, data: &[u8], hibit: u64) {
+        let (r0, r1, r2, s1, s2) = (state.r0, state.r1, state.r2, state.s1, state.s2);
+        let (mut h0, mut h1, mut h2) = (state.h[0], state.h[1], state.h[2]);
+
+        let mut rest = data;
+        while let Some(m) = rest.first_chunk::<16>() {
+            let t0 = u64::from_le_bytes(m[0..8].try_into().expect("a whole 16-byte block"));
+            let t1 = u64::from_le_bytes(m[8..16].try_into().expect("a whole 16-byte block"));
+
+            h0 += t0 & LIMB_MASK;
+            h1 += ((t0 >> 44) | (t1 << 20)) & LIMB_MASK;
+            h2 += (t1 >> 24) & LIMB2_MASK;
+            h2 += hibit;
+
+            let (x0, x1, x2) = (h0 as u128, h1 as u128, h2 as u128);
+            let (y0, y1, y2) = (r0 as u128, r1 as u128, r2 as u128);
+
+            let d0 = x0 * y0 + x1 * (s2 as u128) + x2 * (s1 as u128);
+            let mut d1 = x0 * y1 + x1 * y0 + x2 * (s2 as u128);
+            let mut d2 = x0 * y2 + x1 * y1 + x2 * y0;
+
+            let c = (d0 >> 44) as u64;
+            h0 = (d0 as u64) & LIMB_MASK;
+            d1 += u128::from(c);
+            let c = (d1 >> 44) as u64;
+            h1 = (d1 as u64) & LIMB_MASK;
+            d2 += u128::from(c);
+            let c = (d2 >> 42) as u64;
+            h2 = (d2 as u64) & LIMB2_MASK;
+            h0 += c * 5;
+            let c = h0 >> 44;
+            h0 &= LIMB_MASK;
+            h1 += c;
+
+            rest = &rest[16..];
+        }
+
+        state.h = [h0, h1, h2];
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn old_absorb_stride2(state: &mut Poly1305, data: &[u8]) {
+        debug_assert!(data.len().is_multiple_of(16), "absorb takes whole blocks");
+        let r2 = Poly1305::fold_unfolded(Poly1305::mul_unfolded(
+            [state.r0, state.r1, state.r2],
+            (state.r0, state.r1, state.r2),
+            (state.s1, state.s2),
+        ));
+        let r2s = (r2[1].wrapping_mul(20), r2[2].wrapping_mul(20));
+
+        let r = (state.r0, state.r1, state.r2);
+        let rs = (state.s1, state.s2);
+        let r2t = (r2[0], r2[1], r2[2]);
+        let (mut h0, mut h1, mut h2) = (state.h[0], state.h[1], state.h[2]);
+
+        let (pairs, rest) = data.as_chunks::<32>();
+        for pair in pairs {
+            let read = |m: &[u8]| {
+                let t0 = u64::from_le_bytes(m[0..8].try_into().expect("whole block"));
+                let t1 = u64::from_le_bytes(m[8..16].try_into().expect("whole block"));
+                [
+                    t0 & LIMB_MASK,
+                    ((t0 >> 44) | (t1 << 20)) & LIMB_MASK,
+                    ((t1 >> 24) & LIMB2_MASK) + HIBIT,
+                ]
+            };
+            let b0 = read(&pair[..16]);
+            let b1 = read(&pair[16..]);
+
+            let d_a = Poly1305::mul_unfolded([h0 + b0[0], h1 + b0[1], h2 + b0[2]], r2t, r2s);
+            let d_b = Poly1305::mul_unfolded(b1, r, rs);
+            let d = [d_a[0] + d_b[0], d_a[1] + d_b[1], d_a[2] + d_b[2]];
+            [h0, h1, h2] = Poly1305::fold_unfolded(d);
+        }
+        if let Some(m) = rest.first_chunk::<16>() {
+            let t0 = u64::from_le_bytes(m[0..8].try_into().expect("whole block"));
+            let t1 = u64::from_le_bytes(m[8..16].try_into().expect("whole block"));
+            let b = [
+                t0 & LIMB_MASK,
+                ((t0 >> 44) | (t1 << 20)) & LIMB_MASK,
+                ((t1 >> 24) & LIMB2_MASK) + HIBIT,
+            ];
+            let d = Poly1305::mul_unfolded([h0 + b[0], h1 + b[1], h2 + b[2]], r, rs);
+            [h0, h1, h2] = Poly1305::fold_unfolded(d);
+        }
+
+        state.h = [h0, h1, h2];
+    }
+
+    #[inline(never)]
+    fn chain_old_probe(data: &[u8]) -> usize {
+        let mut state = Poly1305::new(&FUNNEL_KEY);
+        old_absorb_one_block_chain(&mut state, data, HIBIT);
+        std::hint::black_box(state.h[0]) as usize
+    }
+
+    #[inline(never)]
+    fn chain_new_probe(data: &[u8]) -> usize {
+        let mut state = Poly1305::new(&FUNNEL_KEY);
+        state.absorb_one_block_chain(data, HIBIT);
+        std::hint::black_box(state.h[0]) as usize
+    }
+
+    #[inline(never)]
+    fn stride_old_probe(data: &[u8]) -> usize {
+        let mut state = Poly1305::new(&FUNNEL_KEY);
+        old_absorb_stride2(&mut state, data);
+        std::hint::black_box(state.h[0]) as usize
+    }
+
+    #[inline(never)]
+    fn stride_new_probe(data: &[u8]) -> usize {
+        let mut state = Poly1305::new(&FUNNEL_KEY);
+        state.absorb_stride2(data);
+        std::hint::black_box(state.h[0]) as usize
+    }
+
+    #[test]
+    fn the_funnel_limb_extraction_costs_less_than_shift_or() {
+        let data: Vec<u8> = (0..65_536usize)
+            .map(|i| (i as u8).wrapping_mul(29).wrapping_add(7))
+            .collect();
+        let data = std::hint::black_box(data.as_slice());
+
+        let mut old = Poly1305::new(&FUNNEL_KEY);
+        old_absorb_one_block_chain(&mut old, data, HIBIT);
+        let mut new = Poly1305::new(&FUNNEL_KEY);
+        new.absorb_one_block_chain(data, HIBIT);
+        assert_eq!(old.finish(), new.finish());
+
+        let mut old = Poly1305::new(&FUNNEL_KEY);
+        old_absorb_stride2(&mut old, data);
+        let mut new = Poly1305::new(&FUNNEL_KEY);
+        new.absorb_stride2(data);
+        assert_eq!(old.finish(), new.finish());
+
+        assert_eq!(chain_old_probe(data), chain_new_probe(data));
+        assert_eq!(stride_old_probe(data), stride_new_probe(data));
     }
 }

@@ -8,6 +8,12 @@ pub type RawFd = std::os::fd::RawFd;
 #[cfg(not(unix))]
 pub type RawFd = i32;
 
+/// The ring provider rustls' crate features select; ring has no post-quantum key exchange.
+#[allow(deprecated)]
+pub fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 pub(crate) mod ktls;
 
 pub trait Stream: std::io::Read + std::io::Write {}

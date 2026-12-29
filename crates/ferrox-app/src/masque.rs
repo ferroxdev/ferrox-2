@@ -7664,7 +7664,7 @@ mod tests {
 
     #[test]
     fn a_warp_client_refuses_the_credentials_it_would_not_send() {
-        let key = rcgen::KeyPair::generate().expect("a key");
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("a key");
         let private = ferrox_core::b64::encode(&key.serialize_der());
         let public =
             ferrox_core::b64::encode(&warp_key(&key.public_key_pem()).expect("the public key"));
@@ -7683,7 +7683,7 @@ mod tests {
 
     #[test]
     fn a_debug_rendering_never_names_a_credential_or_a_key() {
-        let key = rcgen::KeyPair::generate().expect("a key");
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("a key");
         let private = ferrox_core::b64::encode(&key.serialize_der());
         let public =
             ferrox_core::b64::encode(&warp_key(&key.public_key_pem()).expect("the public key"));
@@ -8096,7 +8096,7 @@ mod tests {
 
     #[test]
     fn a_warp_identity_carries_the_key_it_was_given() {
-        let key = rcgen::KeyPair::generate().expect("a key");
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("a key");
         let private = key.serialize_der();
         let public = warp_key(&key.public_key_pem()).expect("the public key");
         let (certificate, minted) = warp_identity(&private).expect("an identity");
@@ -8111,7 +8111,7 @@ mod tests {
 
     #[test]
     fn a_sec1_key_is_wrapped_in_the_pkcs8_envelope() {
-        let key = rcgen::KeyPair::generate().expect("a key");
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("a key");
         let pkcs8 = key.serialize_der();
         let mut at = 0;
         let (_, body, _) = der_next(&pkcs8, &mut at).expect("the outer sequence");
@@ -8193,7 +8193,7 @@ mod tests {
 
     #[test]
     fn a_warp_client_config_loads_the_minted_identity() {
-        let key = rcgen::KeyPair::generate().expect("a key");
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("a key");
         let (certificate, minted) = warp_identity(&key.serialize_der()).expect("an identity");
         let warp = Warp {
             public_key: warp_key(&key.public_key_pem()).expect("the public key"),

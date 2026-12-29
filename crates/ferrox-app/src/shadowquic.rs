@@ -12,7 +12,7 @@ use ferrox_core::shadowquic as wire;
 use ferrox_core::shadowquic::{Address, BrutalConfigCore, BrutalCore, SocksAddr};
 use ring::{digest, hmac};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::ring::{cipher_suite, default_provider};
+use rustls::crypto::ring::cipher_suite;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{DigitallySignedStruct, Error as TlsError, SignatureScheme};
 
@@ -177,7 +177,7 @@ impl ServerCertVerifier for JlsVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        default_provider()
+        ferrox_core::tls::ring_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }

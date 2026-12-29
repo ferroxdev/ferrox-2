@@ -354,7 +354,7 @@ pub struct ConnectionError {
 
 #[derive(Debug, Clone)]
 pub struct CapnpMessage {
-    segments: SmallVec<[Vec<u8>; 1]>,
+    segments: SmallVec<Vec<u8>, 1>,
 }
 
 fn capnp_header(data: &[u8]) -> Result<(usize, usize), Error> {
@@ -413,10 +413,10 @@ impl CapnpMessage {
         }
         if count == 1 {
             return Ok(Self {
-                segments: SmallVec::from_buf([data[padded_header..total].to_vec()]),
+                segments: SmallVec::inline([data[padded_header..total].to_vec()]),
             });
         }
-        let mut segments: SmallVec<[Vec<u8>; 1]> = SmallVec::with_capacity(count);
+        let mut segments: SmallVec<Vec<u8>, 1> = SmallVec::with_capacity(count);
         let mut at = padded_header;
         for index in 0..count {
             let size_at = 4 + index * 4;
@@ -458,7 +458,7 @@ impl CapnpMessage {
         if message_bytes > MAX_CAPNP_MESSAGE_BYTES {
             return Err(Error::BadMessage.into());
         }
-        let mut segments: SmallVec<[Vec<u8>; 1]> = SmallVec::with_capacity(count);
+        let mut segments: SmallVec<Vec<u8>, 1> = SmallVec::with_capacity(count);
         for &bytes in &sizes[..count] {
             let mut segment = vec![0u8; bytes];
             reader.read_exact(&mut segment)?;
@@ -469,7 +469,7 @@ impl CapnpMessage {
 
     pub fn from_single_segment(segment: Vec<u8>) -> Self {
         Self {
-            segments: SmallVec::from_buf([segment]),
+            segments: SmallVec::inline([segment]),
         }
     }
 

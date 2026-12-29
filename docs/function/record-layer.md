@@ -55,6 +55,7 @@ graph TD
 | blocks-per-iteration-on-avx512 | 16 | ferrox-core-chacha::backend |
 | fused-head-blocks | 1 | ferrox-core-record::tests::the_head_is_the_references_own_first_block_and_the_rest_is_unshifted |
 | backends-a-differential-test-cannot-lie-to | 6 | ferrox-bench-gate-1 |
+| poly1305-stride2-probe-instructions | 307349 | ferrox_core::poly1305::tests::stride_new_probe |
 <!-- counts:end -->
 
 3 hot-path quantities gated at exactly 0; 4 still `UNBLESSED` pending CI pricing.
@@ -91,6 +92,8 @@ Zero-copy/zero-allocation on the hot path: `allocations-per-fill` = 0. CI-priced
 - **A second `update` and a wasted `absorb(&[])` per padded section.** `Poly1305::pad_to_block` zeroes `buffer` up to a block and absorbs it in one call, replacing `update(&[0u8; 16][..slack])`, which cost a call, a `min`, two bounds checks and a *dynamically sized* `memcpy` for 1..15 bytes. Padding
 - **The empty `absorb` at both ends of every record.** `Poly1305::update` called `absorb(&data[..whole])` and copied `rest` even when `whole` was zero and `rest` was empty, which is exactly the shape of every padding call: a dispatch, three length compares, eight loads of `r`/`s`/`h`, three stores and a call, for no bytes. `update` guards both, and both 4-lane ladders call `absorb_one_block_chain` directly instead of recursing through `absorb` when the head is zero blocks — which is every 64-byte-aligned record, so every 8 KiB VMess frame on the AVX2 and NEON-4 rungs.
 - **The head pass above the length where it pays.** The seal fuses block zero's head into the body only up to 448 bytes, the longest message where the fused pass still saves an invocation. Above that it uses the two-call shape: the fused pass fills whole passes, and the head branch is then a cost rather than a saving. Across the whole-pass rows both sides run the same two-call shape and a ratio there is the harness's own noise. `aead::tests::the_seal_is_the_unfused_seal_on_both_sides_of_the_fused_head_cutoff` compares the in-place, from and uninit seals with the unfused two-call shape at 447, 448 and 449 bytes and at the whole-pass lengths, and `framing::aead_seal_row` still asserts identical bytes and tags at all seven gate lengths. What it did not remove: the MAC still reads the ciphertext, and the large-frame path is the two-call shape, not a fused one; the cut-off's time is the whole-pass row.
+
+- **Cross-word shifts in the scalar Poly1305 limb extraction.** The one-time-key clamp and both scalar absorb loops took the middle limb as `(t0 >> 44) | (t1 << 20)`, which only sometimes contracts to one funnel shift; `u64::funnel_shr` in `Poly1305::new`, `Poly1305::absorb_one_block_chain` and `Poly1305::absorb_stride2` states the extraction directly. On CI's 64 KiB buffer the stride-2 probe costs 307349 instructions against 313388 for the retained shift-or probe, while the single-block chain probe folds onto its twin under thin LTO, so no separate chain win is claimed; `tests::the_funnel_limb_extraction_costs_less_than_shift_or` asserts both pairs produce the same tag before either is priced.
 
 What is **not** removed, and is named rather than claimed:
 

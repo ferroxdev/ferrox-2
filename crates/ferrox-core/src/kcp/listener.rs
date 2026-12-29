@@ -44,17 +44,17 @@ fn arm_gro(sock: &UdpSocket) -> io::Result<()> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn arm_gro(_sock: &UdpSocket) {}
-
 fn plain_lane(config: &Config) -> bool {
     config.mask.is_empty() && config.noise.is_none()
 }
 
 fn arm_timeouts(sock: &UdpSocket, gro: bool) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
     if gro {
         let _ = arm_gro(sock);
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = gro;
     sock.set_read_timeout(Some(SOCKET_TIMEOUT))?;
     sock.set_write_timeout(Some(SOCKET_TIMEOUT))
 }

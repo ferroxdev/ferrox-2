@@ -214,42 +214,69 @@ impl TrojanLink {
         let addr = Addr::of(target_host);
         let need = 56 + 2 + 1 + addr.wire_len() + 2 + 2;
         assert!(out.len() >= need, "trojan header buffer too short");
-        out[..56].copy_from_slice(&self.key);
-        out[56..58].copy_from_slice(b"\r\n");
-        out[58] = command.byte();
-        let mut at = 59;
-        // Trojan numbers the families the SOCKS way, which is not the VLESS numbering `Addr` writes.
-        match addr {
-            Addr::V4(octets) => {
-                out[at] = 1;
-                out[at + 1..at + 5].copy_from_slice(&octets);
-                at += 5;
-            }
-            Addr::V6(octets) => {
-                out[at] = 4;
-                out[at + 1..at + 17].copy_from_slice(&octets);
-                at += 17;
-            }
-            Addr::Name(name) => {
-                out[at] = 3;
-                out[at + 1] = name.len() as u8;
-                out[at + 2..at + 2 + name.len()].copy_from_slice(name);
-                at += 2 + name.len();
-            }
+        // SAFETY: the assert left room for the key, command, address, port and closing CRLF.
+        unsafe {
+            write_header_at(&self.key, command, addr, target_port, out.as_mut_ptr());
         }
-        out[at..at + 2].copy_from_slice(&target_port.to_be_bytes());
-        at += 2;
-        out[at..at + 2].copy_from_slice(b"\r\n");
-        at + 2
+        need
     }
 
     #[must_use]
     pub fn encode_header(&self, command: Command, target_host: &str, target_port: u16) -> Vec<u8> {
-        let len = self.header_len(target_host);
-        let mut out = vec![0u8; len];
-        let written = self.encode_into(command, target_host, target_port, &mut out);
-        debug_assert_eq!(written, len);
+        let addr = Addr::of(target_host);
+        let len = 56 + 2 + 1 + addr.wire_len() + 2 + 2;
+        let mut out = Vec::with_capacity(len);
+        // SAFETY: with_capacity made room for the header, which set_len publishes after every byte is written.
+        unsafe {
+            write_header_at(&self.key, command, addr, target_port, out.as_mut_ptr());
+            out.set_len(len);
+        }
         out
+    }
+}
+
+/// Write the header's fields at `dst` in wire order, with no staging buffer.
+///
+/// # Safety
+/// `dst` must be valid for writes of the header's encoded length.
+unsafe fn write_header_at(
+    key: &[u8; 56],
+    command: Command,
+    addr: Addr<'_>,
+    target_port: u16,
+    dst: *mut u8,
+) {
+    // SAFETY: the caller guarantees room for every field below.
+    unsafe {
+        let mut at = dst;
+        std::ptr::copy_nonoverlapping(key.as_ptr(), at, 56);
+        at = at.add(56);
+        std::ptr::copy_nonoverlapping(b"\r\n".as_ptr(), at, 2);
+        at = at.add(2);
+        at.write(command.byte());
+        at = at.add(1);
+        // Trojan numbers the families the SOCKS way, which is not the VLESS numbering `Addr` writes.
+        match addr {
+            Addr::V4(octets) => {
+                at.write(1);
+                std::ptr::copy_nonoverlapping(octets.as_ptr(), at.add(1), 4);
+                at = at.add(5);
+            }
+            Addr::V6(octets) => {
+                at.write(4);
+                std::ptr::copy_nonoverlapping(octets.as_ptr(), at.add(1), 16);
+                at = at.add(17);
+            }
+            Addr::Name(name) => {
+                at.write(3);
+                at.add(1).write(name.len() as u8);
+                std::ptr::copy_nonoverlapping(name.as_ptr(), at.add(2), name.len());
+                at = at.add(2 + name.len());
+            }
+        }
+        at.cast::<u16>().write_unaligned(target_port.to_be());
+        at = at.add(2);
+        std::ptr::copy_nonoverlapping(b"\r\n".as_ptr(), at, 2);
     }
 }
 
@@ -506,6 +533,173 @@ mod tests {
             want.extend_from_slice(b"\r\n");
             assert_eq!(link.encode_header(Command::Udp, host, port), want, "{host}");
         }
+    }
+
+    #[inline]
+    fn old_encode_into(
+        link: &TrojanLink,
+        command: Command,
+        target_host: &str,
+        target_port: u16,
+        out: &mut [u8],
+    ) -> usize {
+        let addr = Addr::of(target_host);
+        let need = 56 + 2 + 1 + addr.wire_len() + 2 + 2;
+        assert!(out.len() >= need, "trojan header buffer too short");
+        out[..56].copy_from_slice(&link.key);
+        out[56..58].copy_from_slice(b"\r\n");
+        out[58] = command.byte();
+        let mut at = 59;
+        match addr {
+            Addr::V4(octets) => {
+                out[at] = 1;
+                out[at + 1..at + 5].copy_from_slice(&octets);
+                at += 5;
+            }
+            Addr::V6(octets) => {
+                out[at] = 4;
+                out[at + 1..at + 17].copy_from_slice(&octets);
+                at += 17;
+            }
+            Addr::Name(name) => {
+                out[at] = 3;
+                out[at + 1] = name.len() as u8;
+                out[at + 2..at + 2 + name.len()].copy_from_slice(name);
+                at += 2 + name.len();
+            }
+        }
+        out[at..at + 2].copy_from_slice(&target_port.to_be_bytes());
+        at += 2;
+        out[at..at + 2].copy_from_slice(b"\r\n");
+        at + 2
+    }
+
+    #[inline]
+    fn old_encode_header(
+        link: &TrojanLink,
+        command: Command,
+        target_host: &str,
+        target_port: u16,
+    ) -> Vec<u8> {
+        let len = link.header_len(target_host);
+        let mut out = vec![0u8; len];
+        let written = old_encode_into(link, command, target_host, target_port, &mut out);
+        debug_assert_eq!(written, len);
+        out
+    }
+
+    #[inline(never)]
+    fn header_old(
+        link: &TrojanLink,
+        command: Command,
+        host: &str,
+        port: u16,
+        out: &mut [u8],
+    ) -> usize {
+        old_encode_into(link, command, host, port, out)
+    }
+
+    #[inline(never)]
+    fn header_new(
+        link: &TrojanLink,
+        command: Command,
+        host: &str,
+        port: u16,
+        out: &mut [u8],
+    ) -> usize {
+        link.encode_into(command, host, port, out)
+    }
+
+    #[inline(never)]
+    fn header_vec_old(link: &TrojanLink, command: Command, host: &str, port: u16) -> Vec<u8> {
+        old_encode_header(link, command, host, port)
+    }
+
+    #[inline(never)]
+    fn header_vec_new(link: &TrojanLink, command: Command, host: &str, port: u16) -> Vec<u8> {
+        link.encode_header(command, host, port)
+    }
+
+    #[test]
+    fn the_trojan_header_writes_into_one_window() {
+        let link = TrojanLink::parse("trojan://pw@example.com:443").expect("parses");
+        let long = "d".repeat(MAX_DOMAIN + 17);
+        let hosts = [
+            "",
+            "a",
+            "example.com",
+            "192.0.2.53",
+            "2001:db8::1",
+            "::",
+            "a:b",
+            long.as_str(),
+        ];
+        for command in [Command::Connect, Command::Udp] {
+            for &host in &hosts {
+                for port in [0u16, 80, 443, u16::MAX] {
+                    let len = link.header_len(host);
+                    let mut old = vec![0xeau8; len + 8];
+                    let mut new = vec![0xeau8; len + 8];
+                    let old_ptr = old.as_ptr();
+                    let new_ptr = new.as_ptr();
+                    assert_eq!(
+                        header_old(&link, command, host, port, &mut old),
+                        header_new(&link, command, host, port, &mut new)
+                    );
+                    assert_eq!(old, new, "{command:?} {host} {port}");
+                    assert_eq!(old.as_ptr(), old_ptr);
+                    assert_eq!(new.as_ptr(), new_ptr);
+                }
+                for port in [0u16, 80, 443, u16::MAX] {
+                    assert_eq!(
+                        header_vec_old(&link, Command::Connect, host, port),
+                        header_vec_new(&link, Command::Connect, host, port),
+                        "{host} {port}"
+                    );
+                }
+            }
+        }
+        let mut old_fold = 0usize;
+        let mut new_fold = 0usize;
+        let mut old_buf = vec![0u8; link.header_len("2001:db8::1")];
+        let mut new_buf = vec![0u8; old_buf.len()];
+        for _ in 0..4096 {
+            for host in ["192.0.2.53", "2001:db8::1", "example.com"] {
+                old_fold = old_fold.wrapping_add(header_old(
+                    &link,
+                    Command::Connect,
+                    std::hint::black_box(host),
+                    443,
+                    &mut old_buf,
+                ));
+                new_fold = new_fold.wrapping_add(header_new(
+                    &link,
+                    Command::Connect,
+                    std::hint::black_box(host),
+                    443,
+                    &mut new_buf,
+                ));
+                old_fold =
+                    old_fold.wrapping_add(header_vec_old(&link, Command::Connect, host, 443).len());
+                new_fold =
+                    new_fold.wrapping_add(header_vec_new(&link, Command::Connect, host, 443).len());
+            }
+        }
+        assert_eq!(old_fold, new_fold);
+    }
+
+    #[test]
+    fn the_trojan_header_parses_its_target_once() {
+        let link = TrojanLink::parse("trojan://pw@example.com:443").expect("parses");
+        crate::addr::reset_of_calls();
+        let header = link.encode_header(Command::Connect, "example.com", 443);
+        assert_eq!(crate::addr::of_calls(), 1);
+        assert_eq!(header.len(), link.header_len("example.com"));
+        let mut buf = vec![0u8; header.len()];
+        crate::addr::reset_of_calls();
+        let n = link.encode_into(Command::Connect, "example.com", 443, &mut buf);
+        assert_eq!(crate::addr::of_calls(), 1);
+        assert_eq!(&buf[..n], &header[..]);
     }
 
     #[test]

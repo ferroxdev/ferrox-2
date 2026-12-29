@@ -813,6 +813,7 @@ fn veepn_regions() -> Result<Vec<LaneRegion>, String> {
         .timeout_global(Some(std::time::Duration::from_secs(20)))
         .user_agent(format!("ferrox-client/{}", env!("CARGO_PKG_VERSION")))
         .https_only(true)
+        .tls_config(crate::ureq_tls_config())
         .build()
         .into();
     let mut response = agent

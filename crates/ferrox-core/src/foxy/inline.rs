@@ -8,7 +8,7 @@ use std::ops::Deref;
 use smallvec::SmallVec;
 
 pub struct InlineBytes<const N: usize> {
-    bytes: SmallVec<[u8; N]>,
+    bytes: SmallVec<u8, N>,
 }
 
 impl<const N: usize> Clone for InlineBytes<N> {
@@ -56,7 +56,7 @@ impl<const N: usize> InlineBytes<N> {
         } else {
             let mut buf = [0u8; 4];
             self.bytes
-                .extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                .extend_from_slice_copy(ch.encode_utf8(&mut buf).as_bytes());
         }
     }
 
@@ -65,7 +65,7 @@ impl<const N: usize> InlineBytes<N> {
         let len = self.bytes.len();
         let end = len + add.len();
         if len == 0 && add.len() > N {
-            self.bytes = SmallVec::from_slice(add);
+            self.bytes = SmallVec::from(add);
             return;
         }
         if !self.bytes.spilled() && end <= N {
@@ -80,7 +80,7 @@ impl<const N: usize> InlineBytes<N> {
             }
             return;
         }
-        self.bytes.extend_from_slice(add);
+        self.bytes.extend_from_slice_copy(add);
     }
 
     #[inline]
@@ -93,24 +93,24 @@ impl<const N: usize> InlineBytes<N> {
     #[inline]
     pub(crate) fn from_slice(bytes: &[u8]) -> Self {
         Self {
-            bytes: SmallVec::from_slice(bytes),
+            bytes: SmallVec::from(bytes),
         }
     }
 
     /// # Safety
     /// Bytes in `0..len` must be initialised.
     #[inline]
-    pub(crate) unsafe fn from_inline_buf_unchecked(data: MaybeUninit<[u8; N]>, len: usize) -> Self {
+    pub(crate) unsafe fn from_inline_buf_unchecked(data: [MaybeUninit<u8>; N], len: usize) -> Self {
         debug_assert!(len <= N);
         // SAFETY: the caller guarantees bytes 0..len are initialised.
-        let bytes = unsafe { SmallVec::from_buf_and_len_unchecked(data, len) };
+        let bytes = unsafe { SmallVec::inline_with_length_unchecked(data, len) };
         Self { bytes }
     }
 
     #[inline]
     pub(crate) fn from_inline_array(data: [u8; N], len: usize) -> Self {
         Self {
-            bytes: SmallVec::from_buf_and_len(data, len),
+            bytes: SmallVec::inline_with_length(data, len),
         }
     }
 
@@ -369,7 +369,7 @@ impl<const N: usize> PartialOrd for InlineString<N> {
 }
 
 pub(crate) struct InlineWriter<const N: usize> {
-    data: MaybeUninit<[u8; N]>,
+    data: [MaybeUninit<u8>; N],
     len: usize,
 }
 
@@ -377,7 +377,7 @@ impl<const N: usize> InlineWriter<N> {
     #[inline]
     pub(crate) fn new() -> Self {
         Self {
-            data: MaybeUninit::uninit(),
+            data: [MaybeUninit::uninit(); N],
             len: 0,
         }
     }

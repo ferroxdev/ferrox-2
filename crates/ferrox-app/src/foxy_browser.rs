@@ -74,34 +74,53 @@ fn verify_body(code: &str, verifier: &str) -> String {
 
 fn percent_decode(text: &str) -> String {
     let bytes = text.as_bytes();
-    if !bytes.contains(&b'%') {
+    let Some(mut hit) = ferrox_core::foxy::octet_in(bytes, 0, b'%') else {
         return text.to_owned();
-    }
+    };
     let mut out = Vec::with_capacity(bytes.len());
+    let ptr: *mut u8 = out.as_mut_ptr();
+    let mut written = 0usize;
     let mut at = 0;
-    while at < bytes.len() {
-        let Some(hit) = ferrox_core::foxy::octet_in(bytes, at, b'%') else {
-            out.extend_from_slice(&bytes[at..]);
-            break;
-        };
-        out.extend_from_slice(&bytes[at..hit]);
-        let high = bytes
-            .get(hit + 1)
-            .copied()
-            .and_then(ferrox_core::hex::digit);
-        let low = bytes
-            .get(hit + 2)
-            .copied()
-            .and_then(ferrox_core::hex::digit);
-        if let (Some(high), Some(low)) = (high, low) {
-            out.push(high << 4 | low);
+    loop {
+        let run = hit - at;
+        // SAFETY: `written <= at` and `hit <= bytes.len()`, so both windows lie inside the input and the reserved output.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr().add(at), ptr.add(written), run);
+        }
+        written += run;
+        if let Some(pair) = bytes.get(hit + 1..hit + 3)
+            && let (Some(high), Some(low)) = (
+                ferrox_core::hex::digit(pair[0]),
+                ferrox_core::hex::digit(pair[1]),
+            )
+        {
+            // SAFETY: `written <= hit < bytes.len()`, so the slot is inside the reserved window.
+            unsafe { ptr.add(written).write(high << 4 | low) };
+            written += 1;
             at = hit + 3;
         } else {
-            out.push(b'%');
+            // SAFETY: `written <= hit < bytes.len()`, so the slot is inside the reserved window.
+            unsafe { ptr.add(written).write(b'%') };
+            written += 1;
             at = hit + 1;
         }
+        let Some(next) = ferrox_core::foxy::octet_in(bytes, at, b'%') else {
+            break;
+        };
+        hit = next;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    let tail = bytes.len() - at;
+    // SAFETY: `written <= at` and `at + tail == bytes.len()`, so both windows lie inside the input and the reserved output.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr().add(at), ptr.add(written), tail);
+    }
+    written += tail;
+    // SAFETY: every written byte came from the input or a decoded escape, and the capacity is the input length.
+    unsafe { out.set_len(written) };
+    match String::from_utf8(out) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    }
 }
 
 fn exact_code(query: &str) -> Option<&str> {
@@ -356,11 +375,55 @@ mod tests {
 
 #[cfg(test)]
 mod percent_cost {
+    fn before_decode(text: &str) -> String {
+        let bytes = text.as_bytes();
+        if !bytes.contains(&b'%') {
+            return text.to_owned();
+        }
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut at = 0;
+        while at < bytes.len() {
+            let Some(hit) = ferrox_core::foxy::octet_in(bytes, at, b'%') else {
+                out.extend_from_slice(&bytes[at..]);
+                break;
+            };
+            out.extend_from_slice(&bytes[at..hit]);
+            let high = bytes
+                .get(hit + 1)
+                .copied()
+                .and_then(ferrox_core::hex::digit);
+            let low = bytes
+                .get(hit + 2)
+                .copied()
+                .and_then(ferrox_core::hex::digit);
+            if let (Some(high), Some(low)) = (high, low) {
+                out.push(high << 4 | low);
+                at = hit + 3;
+            } else {
+                out.push(b'%');
+                at = hit + 1;
+            }
+        }
+        match String::from_utf8(out) {
+            Ok(text) => text,
+            Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+        }
+    }
+
     #[inline(never)]
     fn percent_fast(text: &str, rounds: usize) -> usize {
         let mut total = 0usize;
         for _ in 0..rounds {
             total = total.wrapping_add(super::percent_decode(std::hint::black_box(text)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn percent_before(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(before_decode(std::hint::black_box(text)).len());
         }
         total
     }
@@ -384,7 +447,7 @@ mod percent_cost {
                 out.push(bytes[at]);
                 at += 1;
             }
-            total = total.wrapping_add(String::from_utf8_lossy(&out).len());
+            total = total.wrapping_add(String::from_utf8_lossy(&out).into_owned().len());
         }
         total
     }
@@ -392,9 +455,30 @@ mod percent_cost {
     #[test]
     fn the_callback_percent_decode_costs_the_run() {
         let plain = "a-plain-code-with-no-escape".repeat(8);
-        assert_eq!(percent_fast(&plain, 4), percent_old(&plain, 4));
+        let fast_plain = percent_fast(&plain, 4);
+        assert_eq!(fast_plain, percent_old(&plain, 4));
+        assert_eq!(fast_plain, percent_before(&plain, 4));
         let escaped = "a%20b%2Fc%3Dd".repeat(16);
-        assert_eq!(percent_fast(&escaped, 4), percent_old(&escaped, 4));
+        let fast_escaped = percent_fast(&escaped, 4);
+        assert_eq!(fast_escaped, percent_old(&escaped, 4));
+        assert_eq!(fast_escaped, percent_before(&escaped, 4));
+        let (decoded, counts) =
+            ferrox_core::alloc_count::measure(|| super::percent_decode(&escaped));
+        assert_eq!(decoded, "a b/c=d".repeat(16));
+        assert_eq!(
+            counts.allocs, 1,
+            "one buffer moves into the string: {counts:?}"
+        );
+        assert_eq!(
+            decoded.capacity(),
+            escaped.len(),
+            "the input-sized buffer is kept"
+        );
+        let (_, old_counts) = ferrox_core::alloc_count::measure(|| percent_old(&escaped, 1));
+        assert_eq!(
+            old_counts.allocs, 2,
+            "the old lossy copy allocated twice: {old_counts:?}"
+        );
         for value in ["", "%", "%2", "%2G", "a%2fb", "%FF"] {
             assert_eq!(percent_fast(value, 1), percent_old(value, 1), "{value}");
         }

@@ -236,23 +236,54 @@ struct DialerShare {
     params: HashMap<String, String>,
 }
 
+fn hex_pair(high: u8, low: u8) -> Option<u8> {
+    if high == b'+' {
+        return ferrox_core::hex::digit(low);
+    }
+    let high = ferrox_core::hex::digit(high)?;
+    let low = ferrox_core::hex::digit(low)?;
+    Some(high << 4 | low)
+}
+
 fn dialer_percent_decode(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok();
-            if let Some(byte) = hex.and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
-                out.push(byte);
-                index += 3;
-                continue;
-            }
+    let ptr: *mut u8 = out.as_mut_ptr();
+    let mut written = 0usize;
+    let mut at = 0usize;
+    while let Some(hit) = ferrox_core::foxy::octet_in(bytes, at, b'%') {
+        let run = hit - at;
+        // SAFETY: `written <= at` and `hit <= bytes.len()`, so both windows lie inside the input and the reserved output.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr().add(at), ptr.add(written), run);
         }
-        out.push(bytes[index]);
-        index += 1;
+        written += run;
+        if let Some(pair) = bytes.get(hit + 1..hit + 3)
+            && let Some(byte) = hex_pair(pair[0], pair[1])
+        {
+            // SAFETY: `written <= hit < bytes.len()`, so the slot is inside the reserved window.
+            unsafe { ptr.add(written).write(byte) };
+            written += 1;
+            at = hit + 3;
+        } else {
+            // SAFETY: `written <= hit < bytes.len()`, so the slot is inside the reserved window.
+            unsafe { ptr.add(written).write(b'%') };
+            written += 1;
+            at = hit + 1;
+        }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    let tail = bytes.len() - at;
+    // SAFETY: `written <= at` and `at + tail == bytes.len()`, so both windows lie inside the input and the reserved output.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr().add(at), ptr.add(written), tail);
+    }
+    written += tail;
+    // SAFETY: every written byte came from the input or a decoded escape, and the output reserves the input length.
+    unsafe { out.set_len(written) };
+    match String::from_utf8(out) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    }
 }
 
 fn dialer_query_decode(value: &str) -> String {
@@ -5283,6 +5314,13 @@ fn read_exact(stream: &mut QuicStream, buf: &mut [u8], deadline: Instant) -> std
     Ok(())
 }
 
+fn host_string(name: Vec<u8>) -> String {
+    match String::from_utf8(name) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    }
+}
+
 fn read_stream_address(stream: &mut QuicStream, deadline: Instant) -> Option<(String, u16)> {
     let mut kind = [0u8; 1];
     read_exact(stream, &mut kind, deadline).ok()?;
@@ -5300,7 +5338,7 @@ fn read_stream_address(stream: &mut QuicStream, deadline: Instant) -> Option<(St
             }
             let mut name = vec![0u8; usize::from(len[0])];
             read_exact(stream, &mut name, deadline).ok()?;
-            String::from_utf8_lossy(&name).into_owned()
+            host_string(name)
         }
         4 => {
             let mut octets = [0u8; 16];
@@ -5312,6 +5350,194 @@ fn read_stream_address(stream: &mut QuicStream, deadline: Instant) -> Option<(St
     let mut port = [0u8; 2];
     read_exact(stream, &mut port, deadline).ok()?;
     Some((host, u16::from_be_bytes(port)))
+}
+
+#[cfg(test)]
+mod dialer_percent_cost {
+    fn old_decode(value: &str) -> String {
+        let bytes = value.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] == b'%' && index + 2 < bytes.len() {
+                let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok();
+                if let Some(byte) = hex.and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
+                    out.push(byte);
+                    index += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[index]);
+            index += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    fn before_decode(value: &str) -> String {
+        let bytes = value.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] == b'%' && index + 2 < bytes.len() {
+                let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok();
+                if let Some(byte) = hex.and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
+                    out.push(byte);
+                    index += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[index]);
+            index += 1;
+        }
+        match String::from_utf8(out) {
+            Ok(text) => text,
+            Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+        }
+    }
+
+    #[inline(never)]
+    fn dialer_fast(value: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total =
+                total.wrapping_add(super::dialer_percent_decode(std::hint::black_box(value)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn dialer_before(value: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(before_decode(std::hint::black_box(value)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn dialer_old(value: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_decode(std::hint::black_box(value)).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_dialer_percent_decode_costs_one_buffer() {
+        let escaped = "user%40host%3A443%2Fpath".repeat(16);
+        let fast = dialer_fast(&escaped, 4);
+        assert_eq!(fast, dialer_old(&escaped, 4));
+        assert_eq!(fast, dialer_before(&escaped, 4));
+        for value in ["", "%", "%2", "%2G", "%2f", "a+b", "%E2%82%AC", "%FF", "é"] {
+            assert_eq!(
+                super::dialer_percent_decode(value),
+                old_decode(value),
+                "{value:?}"
+            );
+        }
+        let alphabet = ['%', '2', 'f', 'F', 'G', '+', 'a'];
+        let mut buf = String::new();
+        for len in 0..=4usize {
+            let count = alphabet.len().pow(u32::try_from(len).expect("fits"));
+            for code in 0..count {
+                let mut rest = code;
+                buf.clear();
+                for _ in 0..len {
+                    buf.push(alphabet[rest % alphabet.len()]);
+                    rest /= alphabet.len();
+                }
+                assert_eq!(
+                    super::dialer_percent_decode(&buf),
+                    old_decode(&buf),
+                    "{buf:?}"
+                );
+            }
+        }
+        let (decoded, counts) =
+            ferrox_core::alloc_count::measure(|| super::dialer_percent_decode(&escaped));
+        assert_eq!(decoded, old_decode(&escaped));
+        assert_eq!(
+            counts.allocs, 1,
+            "one buffer moves into the string: {counts:?}"
+        );
+        assert_eq!(
+            decoded.capacity(),
+            escaped.len(),
+            "the input-sized buffer is kept"
+        );
+        let (_, old_counts) = ferrox_core::alloc_count::measure(|| old_decode(&escaped));
+        assert_eq!(
+            old_counts.allocs, 2,
+            "the old lossy copy allocated twice: {old_counts:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod host_cost {
+    use super::host_string;
+
+    const HOST: &str = "a-long-quic-destination-hostname-for-a-juicity-stream.example.com";
+
+    #[allow(clippy::needless_pass_by_value)]
+    fn old_host(host: Vec<u8>) -> String {
+        String::from_utf8_lossy(&host).into_owned()
+    }
+
+    #[inline(never)]
+    fn host_fast(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let host = std::hint::black_box(HOST.as_bytes().to_vec());
+            total = total.wrapping_add(host_string(host).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn host_old(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let host = std::hint::black_box(HOST.as_bytes().to_vec());
+            total = total.wrapping_add(old_host(host).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_stream_host_costs_one_buffer() {
+        assert_eq!(host_fast(4), host_old(4));
+        let want = old_host(HOST.as_bytes().to_vec());
+        let (host, counts) =
+            ferrox_core::alloc_count::measure(|| host_string(HOST.as_bytes().to_vec()));
+        assert_eq!(host, want);
+        assert_eq!(
+            counts.allocs, 1,
+            "only the caller's buffer is allocated; it moves into the host string: {counts:?}"
+        );
+        assert_eq!(
+            host.capacity(),
+            HOST.len(),
+            "the input-sized buffer is kept"
+        );
+        let (_, old_counts) =
+            ferrox_core::alloc_count::measure(|| old_host(HOST.as_bytes().to_vec()));
+        assert_eq!(
+            old_counts.allocs, 2,
+            "the old lossy copy allocated twice: {old_counts:?}"
+        );
+        for value in [
+            b"".as_slice(),
+            b"host.example",
+            b"\xFF",
+            b"h\xE2\x82\xAC",
+            b"broken\xE2\x82",
+        ] {
+            let value = value.to_vec();
+            assert_eq!(host_string(value.clone()), old_host(value));
+        }
+    }
 }
 
 #[cfg(test)]

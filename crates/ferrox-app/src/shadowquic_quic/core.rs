@@ -895,7 +895,12 @@ impl Connection {
                 }
                 let data = std::mem::take(&mut self.spaces[index].crypto.recv.ready);
                 if !data.is_empty() {
-                    self.crypto.read_handshake(&data)?;
+                    let space = match index {
+                        0 => rustls::quic::Space::Initial,
+                        1 => rustls::quic::Space::Handshake,
+                        _ => rustls::quic::Space::ApplicationData,
+                    };
+                    self.crypto.read_handshake(&data, space)?;
                     progressed = true;
                 }
             }
@@ -2556,7 +2561,11 @@ impl Session for NoSession {
     fn is_handshaking(&self) -> bool {
         true
     }
-    fn read_handshake(&mut self, _buf: &[u8]) -> Result<bool, TransportError> {
+    fn read_handshake(
+        &mut self,
+        _buf: &[u8],
+        _space: rustls::quic::Space,
+    ) -> Result<bool, TransportError> {
         Ok(false)
     }
     fn transport_parameters(&self) -> Result<Option<TransportParameters>, TransportError> {

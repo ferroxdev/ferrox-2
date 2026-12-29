@@ -473,15 +473,27 @@ pub fn encode_udp(message: &UdpMessage, out: &mut Vec<u8>) -> Result<(), Request
 /// again to say the same thing louder. An unchecked caller that hands an invalid message writes the
 /// same bytes the checked form would have refused, and the peer's parser refuses those bytes.
 pub fn encode_udp_unchecked(message: &UdpMessage, out: &mut Vec<u8>) {
-    out.reserve(message.header_len() + message.payload.len());
+    let total = message.header_len() + message.payload.len();
+    let start = out.len();
+    out.reserve(total);
     let head = u64::from(message.session) << 32
         | u64::from(message.packet) << 16
         | u64::from(message.frag) << 8
         | u64::from(message.frags);
-    out.extend_from_slice(&head.to_be_bytes());
-    frames::quic_varint(out, message.address.len() as u64);
-    out.extend_from_slice(message.address.as_bytes());
-    out.extend_from_slice(message.payload);
+    // SAFETY: reserve made room for the eight-byte head, the address-length varint, the address and the payload.
+    unsafe {
+        let dst = out.as_mut_ptr().add(start);
+        dst.cast::<[u8; 8]>().write_unaligned(head.to_be_bytes());
+        let varint = frames::quic_varint_to(dst.add(8), message.address.len() as u64);
+        let address = dst.add(8 + varint);
+        std::ptr::copy_nonoverlapping(message.address.as_ptr(), address, message.address.len());
+        std::ptr::copy_nonoverlapping(
+            message.payload.as_ptr(),
+            address.add(message.address.len()),
+            message.payload.len(),
+        );
+        out.set_len(start + total);
+    }
 }
 
 /// Read one whole UDP message from a datagram; the payload is whatever follows the address, borrowed from the caller's buffer, so a relay never copies it to look at it.
@@ -2201,6 +2213,60 @@ mod tests {
                 encode_udp_unchecked(&frag, &mut bare);
                 assert_eq!(bare, checked, "length {len}");
             }
+        }
+    }
+
+    #[inline(never)]
+    fn udp_v2_old(message: &UdpMessage, out: &mut Vec<u8>) {
+        out.reserve(message.header_len() + message.payload.len());
+        let head = u64::from(message.session) << 32
+            | u64::from(message.packet) << 16
+            | u64::from(message.frag) << 8
+            | u64::from(message.frags);
+        out.extend_from_slice(&head.to_be_bytes());
+        frames::quic_varint(out, message.address.len() as u64);
+        out.extend_from_slice(message.address.as_bytes());
+        out.extend_from_slice(message.payload);
+    }
+
+    #[inline(never)]
+    fn udp_v2_new(message: &UdpMessage, out: &mut Vec<u8>) {
+        encode_udp_unchecked(message, out);
+    }
+
+    #[test]
+    fn the_v2_udp_header_writes_in_one_reserved_window() {
+        let long = "a".repeat(80);
+        let payload = [0x5a; 96];
+        for address in ["a:1", long.as_str(), "edge.example:443"] {
+            let message = UdpMessage {
+                session: 0x0102_0304,
+                packet: 0x1122,
+                frag: 1,
+                frags: 3,
+                address,
+                payload: &payload,
+            };
+            let mut old = Vec::new();
+            let mut new = Vec::new();
+            old.extend_from_slice(b"prefix");
+            new.extend_from_slice(b"prefix");
+            udp_v2_old(&message, &mut old);
+            udp_v2_new(&message, &mut new);
+            assert_eq!(old, new, "address length {}", address.len());
+            old.clear();
+            new.clear();
+            let mut old_fold = 0usize;
+            let mut new_fold = 0usize;
+            for _ in 0..4096 {
+                old.clear();
+                udp_v2_old(std::hint::black_box(&message), &mut old);
+                old_fold = old_fold.wrapping_add(std::hint::black_box(old.len()));
+                new.clear();
+                udp_v2_new(std::hint::black_box(&message), &mut new);
+                new_fold = new_fold.wrapping_add(std::hint::black_box(new.len()));
+            }
+            assert_eq!(old_fold, new_fold);
         }
     }
 

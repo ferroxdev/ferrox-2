@@ -23,11 +23,12 @@ graph TD
 <!-- counts:begin -->
 | key | value | checked by |
 | --- | --- | --- |
-| ops-retired-instructions | 3802 | .github/workflows/ops.yml (method-ops) |
+| ops-retired-instructions | 3818 | .github/workflows/ops.yml (method-ops) |
 | syscalls-per-connect | UNBLESSED | scripts/count-ops.sh |
 | payload-copies-per-channel-record | 0 | ferrox-app-ssh::session::tests::the_queued_record_adopts_the_reader_allocation |
 | nanoseconds-per-channel-record | UNBLESSED | .github/workflows/bench.yml |
 | packet-mac-compare-instructions | 3614 | ferrox-app-ssh::math_order14_eq_cost::eq_fast |
+| remote-path-expand-instructions | 9301 | ferrox_app::ssh::wire::expand_env_cost::expand_fast |
 <!-- counts:end -->
 
 1 hot-path quantities gated at exactly 0; 2 still `UNBLESSED` pending CI pricing.
@@ -53,6 +54,8 @@ Zero-copy/zero-allocation on the hot path: `payload-copies-per-channel-record` =
 
 
 The packet MAC compare calls the relay's word-folded `constant_time_eq` instead of folding one byte at a time; `ferrox-app-ssh::math_order14_eq_cost::eq_fast` gates the warm 40-byte compare at 3614 retired instructions (`packet-mac-compare-instructions`).
+
+**A second string for an expanded remote path.** `expand_env` implements Go's `os.ExpandEnv` for remote paths: it scans for `$` through `foxy::octet_in`, builds one output `Vec`, and, for valid UTF-8, moves that buffer into the `String` with `String::from_utf8`, keeping the lossy fallback only for invalid bytes instead of copying through `from_utf8_lossy(...).into_owned()`. `ssh::wire::expand_env_cost::the_remote_path_expand_costs_one_buffer` sweeps malformed `${}`, `$-`, `$$`, unset and UTF-8 forms against the old decoder, keeps the input-sized capacity, and prices `expand_fast` at 9301 Ir against 22036 Ir for the previous `$`-walk writer and 26449 Ir for the old lossy copy (`remote-path-expand-instructions`) with one allocation against the old two.
 
 SSH is new here, so there is no earlier SSH path to remove. Against sing-box's `protocol/ssh/` this is a rewrite, not a port: one transport type owns the packet reader, writer, sequence counters and channel map; the channel state machine and the relay's lane traits are the only seam between the session and a flow; and the cache is a single slot with a lazy idle check instead of the reference's `sync.Mutex`-guarded `*ssh.Client` and stream counter. The TLS library, the standard SSH package and its agent forwarding are not carried: this tree speaks the wire directly with `ring`, `aes`, `ctr`, `hmac`, `aes-gcm` and `curve25519-dalek`, and one AES-CTR/HMAC path plus one AES-GCM path serve the negotiated ciphers and MACs. The download lane adopts each queued `CHANNEL_DATA` record — the reader's own allocation, not a copy — and offers a batch of up to sixteen to the client in one vectored write, so the download path has neither a queue-to-relay copy nor a write per record. A drained lane waits on the channel's condition and adopts the next record rather than reading it through a copy. The session cache is one reused client per outbound, not a pool.
 

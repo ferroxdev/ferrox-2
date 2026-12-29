@@ -61,12 +61,12 @@ graph TD
 | key | value | checked by |
 | --- | --- | --- |
 | ops-retired-instructions | UNBLESSED | scripts/count-ops.sh |
-| client-hello-instructions | 168589 | ferrox-core-hysteria_v1::tests::client_hello_new |
-| server-hello-instructions | 172692 | ferrox-core-hysteria_v1::tests::server_hello_new |
-| server-response-instructions | 164537 | ferrox-core-hysteria_v1::tests::server_response_new |
+| client-hello-instructions | 160157 | ferrox-core-hysteria_v1::tests::client_hello_new |
+| server-hello-instructions | 164260 | ferrox-core-hysteria_v1::tests::server_hello_new |
+| server-response-instructions | 155894 | ferrox-core-hysteria_v1::tests::server_response_new |
 | xplus-keystream-instructions | 29589504 | ferrox-core-hysteria_v1::tests::xplus_keystream_new |
-| keystream-encrypt-instructions | 11821 | ferrox-core-hysteria_v1::tests::encrypt_fast |
-| keystream-unshift-instructions | 57830 | ferrox-core-hysteria_v1::tests::unshift_fast |
+| keystream-encrypt-instructions | 11832 | ferrox-core-hysteria_v1::tests::encrypt_fast |
+| keystream-unshift-instructions | 57798 | ferrox-core-hysteria_v1::tests::unshift_fast |
 | ordered-walk-instructions | 12299 | ferrox-core-hysteria_v1::tests::ordered_scan_new |
 | tcp-flows-per-handshake | 2 | ferrox-app-proxy::tests::hysteria_shares_one_connection_between_two_flows |
 | closed-connections-reused | 0 | ferrox-app-proxy::tests::hysteria_redials_when_a_pooled_connection_closes |
@@ -125,6 +125,7 @@ graph TD
 | masquerade-unix-origin-served-bytes | 6 | ferrox-app-proxy::tests::hysteria_proxies_a_masquerade_request_to_a_unix_origin |
 | stun-binding-exchange-allocations | 0 | ferrox-core-stun::tests::a_binding_exchange_takes_no_heap |
 | realm-punch-allocations | 0 | ferrox-core-realm::tests::an_encoded_and_decoded_packet_takes_no_heap |
+| realm-keyed-decode-instructions | 941847 | ferrox-core-realm::tests::one_digest_decode_probe |
 | realm-configs-parsed | 3 | ferrox-app-config::tests::a_hysteria_carrier_reads_a_realm_rendezvous |
 | realm-candidate-sorts | 1 | ferrox-core-realm::tests::a_candidate_walk_sorts_once_and_an_expansion_sorts_twice |
 | realm-expansion-sorts | 2 | ferrox-core-realm::tests::a_candidate_walk_sorts_once_and_an_expansion_sorts_twice |
@@ -138,6 +139,9 @@ graph TD
 | waiting-list-flows-per-queued-datagram | 1 | ferrox-app-hysteria_v1::tests::a_datagram_that_queued_nothing_does_not_walk_the_waiting_lists |
 | queue-buffer-allocations-after-the-first | 0 | ferrox-app-hysteria_v1::tests::a_drained_queue_keeps_its_buffer_for_the_next_datagram |
 | hello-cap-bytes | 16384 | ferrox-app-hysteria_v1::tests::a_hello_chunk_is_kept_to_the_cap_and_a_late_one_is_dropped |
+| client-request-instructions | 188850 | ferrox-core-hysteria_v1::tests::client_request_new |
+| udp-header-instructions | 418190 | ferrox-core-hysteria_v1::tests::udp_unchecked_new |
+| udp-v2-header-instructions | 1311817 | ferrox-core-hysteria::tests::udp_v2_new |
 <!-- counts:end -->
 
 30 hot-path quantities gated at exactly 0; 1 still `UNBLESSED` pending CI pricing.
@@ -166,9 +170,11 @@ Zero-copy/zero-allocation on the hot path: `request-parse-reallocations` = 0, `u
 
 
 
-- **The QPACK field list on Hysteria v2 auth reads, browser requests and informational origin responses.** The auth readers and `parse_h3_request` now walk plain-literal QPACK through `visit_plain_qpack`, handing each name and value straight to the caller; the request parser validates and fills `H3Draft` from the slices in one pass, checking an ASCII value and copying its text in that same pass instead of building `qpack_fields` and walking a second list. `parse_origin_response` detects an informational `1xx` status (except `101`) and skips the header-count scan and header `String` materialization while still validating `Transfer-Encoding` and `Content-Length`; `101` and final responses keep the full path. Static-table and Huffman-coded blocks fall back to `qpack_fields` and allocate that list; final origin response headers still become `String`s; invalid UTF-8 in a retained field is replaced lossily as before. The twenty earlier proof rows and the twenty new rows above gate those plain-literal paths, and each row's byte checksum is unchanged.
+- **A second SHA-256 hash per pending realm meta while screening a punch.** `RealmState`'s punch demux screened each pending meta with `punch_salt_key` and then called `decode_punch`, which derived the same salt mask a second time; `decode_punch_with_key` now takes the key the screen already derived, so each candidate meta is hashed once and the magic check and full decode share the mask (`realm-keyed-decode-instructions` 941,847 Ir against the two-digest probe's 1,840,407 Ir). `a_keyed_decode_matches_the_screening_form` holds both forms to the same packet, same wrong-meta refusal and same wrong-key refusal, and `a_punch_passes_decoy_metas_to_its_waiter` proves a screened-out decoy still receives nothing. What is not removed: every pending meta still pays its own salt hash and magic screen in order until one matches, and `decode_punch` keeps its own derivation as the standalone entry point.
 
-- **The v1 control headers and the XPlus prefix.** `encode_client_hello`, `encode_server_hello` and `encode_server_response` built each fixed header from separate writes; each now fills one stack array. `XPlus` keeps the SHA-256 prefix of the password and clones that midstate per salt instead of hashing the password every datagram. `Defrag` records whether the pieces arrived in packet order instead of walking the slot table again; `the_xplus_prefix_is_hashed_once`, `a_client_hello_header_is_one_write`, `a_server_hello_header_is_one_write`, `a_server_response_header_is_one_write` and `the_ordered_walk_is_a_flag` hold the old and new bytes or state equal. The UDP and client-request header arrays were tried and reverted because their instruction count regressed.
+- **The QPACK field list on Hysteria v2 auth reads, browser requests and informational origin responses.** The auth readers and `parse_h3_request` now walk plain-literal QPACK through `visit_plain_qpack`, handing each name and value straight to the caller; the request parser validates and fills `H3Draft` from the slices in one pass, checking an ASCII value and copying its text in that same pass instead of building `qpack_fields` and walking a second list. `parse_origin_response` detects an informational `1xx` status (except `101`) and skips the header-count scan and header `String` materialization while still validating `Transfer-Encoding` and `Content-Length`; `101` and final responses keep the full path. Static-table and Huffman-coded blocks fall back to `qpack_fields` and allocate that list; final origin response headers still become `String`s; invalid UTF-8 in a retained field is replaced lossily as before. CI's Hysteria proof harness (`scripts/hysteria-proof.py`, comparing base and head binaries) keeps all twenty rows bit-identical and at or below the base allocation counts; time, CPU, ops/s, RSS and HWM are reported beside the bytes rather than speed-gated, and every row's byte checksum is unchanged.
+
+- **The control headers, UDP datagram and XPlus prefix.** `encode_client_hello`, `encode_server_hello`, `encode_server_response`, `encode_client_request` and `encode_udp_unchecked` staged each fixed header in a stack array or separate pushes and then `extend_from_slice`d it into the `Vec`; each now reserves once and writes its head, field words and payload straight into the free window at the length, setting the length once. Hysteria v2's `encode_udp_unchecked` likewise writes its eight-byte head, QUIC varint address length, address and payload into one reserved window, with `frames::quic_varint_to` shared by both varint writers. `XPlus` keeps the SHA-256 prefix of the password and clones that midstate per salt instead of hashing the password every datagram. `Defrag` records whether the pieces arrived in packet order instead of walking the slot table again; `the_xplus_prefix_is_hashed_once`, `the_reserved_header_writes_append_the_same_bytes_at_every_length`, `a_client_hello_header_is_one_write`, `a_server_hello_header_is_one_write`, `a_server_response_header_is_one_write`, `a_client_request_header_is_one_write`, `the_udp_header_writes_in_one_reserved_window` (priced in `scripts/method-ops.txt` as `udp_unchecked_old` against `udp_unchecked_new`), `the_v2_udp_header_writes_in_one_reserved_window` (priced as `udp_v2_old` against `udp_v2_new`) and `the_ordered_walk_is_a_flag` hold the old and new bytes or state equal.
 - **A second certificate reader and its temp file.** Both versions now share `tls_identity_from_settings`, so inline `certificate`/`key` and the whole `certificates` list work as on `security: tls`. `a_carrier_that_owns_tls_reads_the_same_certificate_list`, `hysteria_serves_the_certificate_the_sni_names` and `hysteria_v1_serves_the_certificate_the_sni_names` gate the parse and both serves. The file staging, its PEM pass and the second config reader are gone; BoringSSL still parses each DER entry.
 
 

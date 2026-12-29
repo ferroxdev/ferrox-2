@@ -3380,9 +3380,12 @@ fn decode_userinfo_component(raw: &str) -> Result<Vec<u8>, String> {
         return Ok(bytes.to_vec());
     }
     let mut out = Vec::with_capacity(bytes.len());
+    let ptr: *mut u8 = out.as_mut_ptr();
+    let mut written = 0usize;
     let mut at = 0;
     while at < bytes.len() {
-        if bytes[at] == b'%' {
+        let byte = bytes[at];
+        if byte == b'%' {
             let high = userinfo_hex(
                 *bytes
                     .get(at + 1)
@@ -3393,13 +3396,19 @@ fn decode_userinfo_component(raw: &str) -> Result<Vec<u8>, String> {
                     .get(at + 2)
                     .ok_or("URL userinfo has a short percent escape")?,
             )?;
-            out.push(high << 4 | low);
+            // SAFETY: `written <= at < bytes.len()` and `at` advances by at least as much as `written`, so the slot is inside the reserved window.
+            unsafe { ptr.add(written).write(high << 4 | low) };
+            written += 1;
             at += 3;
         } else {
-            out.push(bytes[at]);
+            // SAFETY: `written <= at < bytes.len()`, so the slot is inside the reserved window.
+            unsafe { ptr.add(written).write(byte) };
+            written += 1;
             at += 1;
         }
     }
+    // SAFETY: every written byte came from the input or a decoded escape, and the capacity is the input length.
+    unsafe { out.set_len(written) };
     Ok(out)
 }
 
@@ -7737,12 +7746,77 @@ mod userinfo_cost {
         total
     }
 
+    fn old_component(raw: &str) -> Result<Vec<u8>, String> {
+        let bytes = raw.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut at = 0;
+        while at < bytes.len() {
+            if bytes[at] == b'%' {
+                let high = old_hex(
+                    *bytes
+                        .get(at + 1)
+                        .ok_or("URL userinfo has a short percent escape")?,
+                )
+                .ok_or("URL userinfo has an invalid percent escape")?;
+                let low = old_hex(
+                    *bytes
+                        .get(at + 2)
+                        .ok_or("URL userinfo has a short percent escape")?,
+                )
+                .ok_or("URL userinfo has an invalid percent escape")?;
+                out.push(high << 4 | low);
+                at += 3;
+            } else {
+                out.push(bytes[at]);
+                at += 1;
+            }
+        }
+        Ok(out)
+    }
+
     #[test]
     fn the_userinfo_percent_decode_costs_the_run() {
         let plain = "a-plain-user-name-with-no-escape".repeat(4);
         assert_eq!(userinfo_fast(&plain, 4), userinfo_old(&plain, 4));
         let escaped = "a%20b%2Fc%3Dd".repeat(16);
         assert_eq!(userinfo_fast(&escaped, 4), userinfo_old(&escaped, 4));
+        for raw in [
+            "",
+            "%",
+            "%2",
+            "%2G",
+            "%zz",
+            "a%2fb",
+            "a%2Fb",
+            "%E2%82%AC",
+            "%FF",
+            "é",
+            "a?b",
+        ] {
+            assert_eq!(
+                super::decode_userinfo_component(raw),
+                old_component(raw),
+                "{raw:?}"
+            );
+        }
+        let alphabet = ['%', '2', 'F', 'g', '+', 'a'];
+        let mut buf = String::new();
+        for len in 0..=4usize {
+            let count = alphabet.len().pow(u32::try_from(len).expect("fits"));
+            for code in 0..count {
+                let mut rest = code;
+                buf.clear();
+                for _ in 0..len {
+                    buf.push(alphabet[rest % alphabet.len()]);
+                    rest /= alphabet.len();
+                }
+                assert_eq!(
+                    super::decode_userinfo_component(&buf),
+                    old_component(&buf),
+                    "{buf:?}"
+                );
+            }
+        }
     }
 
     fn proxy_v2(command: u8, family: u8, body: &[u8]) -> Vec<u8> {

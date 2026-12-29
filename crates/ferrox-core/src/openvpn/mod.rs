@@ -421,19 +421,33 @@ impl ReplayWindow {
 }
 
 fn shift_bitmap(bitmap: &mut [u64], shift: u32) {
+    let len = bitmap.len();
+    if len == 1 {
+        bitmap[0] = if shift < 64 { bitmap[0] << shift } else { 0 };
+        return;
+    }
+    if shift == 0 {
+        return;
+    }
     let word_shift = usize::try_from(shift / 64).unwrap_or(0);
     let bit_shift = shift % 64;
-    for target in (0..bitmap.len()).rev() {
-        let source = target.checked_sub(word_shift);
-        let mut result = 0u64;
-        if let Some(source) = source {
-            result = bitmap[source].wrapping_shl(bit_shift);
-            if bit_shift > 0 && source > 0 {
-                result |= bitmap[source - 1].wrapping_shr(64 - bit_shift);
-            }
-        }
-        bitmap[target] = result;
+    if word_shift >= len {
+        bitmap.fill(0);
+        return;
     }
+    let kept = len - word_shift;
+    if bit_shift == 0 {
+        bitmap.copy_within(..kept, word_shift);
+    } else if kept == 1 {
+        bitmap[word_shift] = bitmap[0] << bit_shift;
+    } else {
+        for target in (word_shift + 1..len).rev() {
+            let source = target - word_shift;
+            bitmap[target] = bitmap[source].funnel_shl(bitmap[source - 1], bit_shift);
+        }
+        bitmap[word_shift] = bitmap[0] << bit_shift;
+    }
+    bitmap[..word_shift].fill(0);
 }
 
 /// One half of a 256-byte `OpenVPN` static key: a 64-byte cipher key and a
@@ -2244,6 +2258,37 @@ mod tests {
         assert_eq!(Packet::parse(&[]), Err(PacketError::TooShort));
         assert_eq!(Packet::parse(&[9 << 3]), Err(PacketError::TooShort));
         assert_eq!(Packet::parse(&[4 << 3, 0]), Err(PacketError::TooShort));
+    }
+
+    #[test]
+    fn shifting_a_bitmap_matches_the_word_by_word_reference_at_every_shift() {
+        fn reference(bitmap: &mut [u64], shift: u32) {
+            let word_shift = usize::try_from(shift / 64).unwrap_or(0);
+            let bit_shift = shift % 64;
+            for target in (0..bitmap.len()).rev() {
+                let source = target.checked_sub(word_shift);
+                let mut result = 0u64;
+                if let Some(source) = source {
+                    result = bitmap[source].wrapping_shl(bit_shift);
+                    if bit_shift > 0 && source > 0 {
+                        result |= bitmap[source - 1].wrapping_shr(64 - bit_shift);
+                    }
+                }
+                bitmap[target] = result;
+            }
+        }
+        for len in 1..=40usize {
+            for shift in 0..=(len as u32 * 64 + 130) {
+                let base: Vec<u64> = (0..len)
+                    .map(|i| (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xdead_beef_cafe_babe)
+                    .collect();
+                let mut want = base.clone();
+                let mut got = base;
+                reference(&mut want, shift);
+                shift_bitmap(&mut got, shift);
+                assert_eq!(got, want, "len {len} shift {shift}");
+            }
+        }
     }
 
     #[test]

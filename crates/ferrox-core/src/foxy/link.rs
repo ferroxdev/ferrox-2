@@ -264,7 +264,28 @@ fn needs_percent_decode_long(bytes: &[u8]) -> bool {
     bytes[at..].iter().any(|&byte| byte == b'%' || byte == b'+')
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+fn needs_percent_decode_long(bytes: &[u8]) -> bool {
+    use core::arch::aarch64::{vceqq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vorrq_u8};
+    let mut at = 0usize;
+    // SAFETY: NEON is mandatory on aarch64, and every load stays inside `bytes`.
+    unsafe {
+        let percent = vdupq_n_u8(b'%');
+        let plus = vdupq_n_u8(b'+');
+        while at + 16 <= bytes.len() {
+            let block = vld1q_u8(bytes.as_ptr().add(at));
+            let matched = vorrq_u8(vceqq_u8(block, percent), vceqq_u8(block, plus));
+            if vmaxvq_u8(matched) != 0 {
+                return true;
+            }
+            at += 16;
+        }
+    }
+    bytes[at..].iter().any(|&byte| byte == b'%' || byte == b'+')
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[inline]
 fn needs_percent_decode_long(bytes: &[u8]) -> bool {
     bytes.iter().any(|&byte| byte == b'%' || byte == b'+')

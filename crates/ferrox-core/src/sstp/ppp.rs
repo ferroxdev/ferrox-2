@@ -68,20 +68,41 @@ pub struct Framing {
 }
 
 impl Framing {
-    pub fn header(self, protocol: u16) -> Vec<u8> {
+    /// Writes the protocol header into a four-byte stack buffer and returns how many bytes it used.
+    pub fn header(self, protocol: u16) -> ([u8; 4], usize) {
         if protocol != LCP {
             if self.pfc && protocol < 256 {
                 if self.acfc {
-                    return vec![protocol as u8];
+                    return ([protocol as u8, 0, 0, 0], 1);
                 }
-                return vec![0xff, 3, protocol as u8];
+                return ([0xff, 3, protocol as u8, 0], 3);
             }
             if self.acfc {
-                return vec![(protocol >> 8) as u8, protocol as u8];
+                return ([(protocol >> 8) as u8, protocol as u8, 0, 0], 2);
             }
         }
-        vec![0xff, 3, (protocol >> 8) as u8, protocol as u8]
+        ([0xff, 3, (protocol >> 8) as u8, protocol as u8], 4)
     }
+}
+
+pub(crate) fn encode_packet_frame(framing: Framing, protocol: u16, payload: &[u8]) -> Vec<u8> {
+    let (header, len) = framing.header(protocol);
+    let mut frame = Vec::with_capacity(len + payload.len());
+    frame.extend_from_slice(&header[..len]);
+    frame.extend_from_slice(payload);
+    frame
+}
+
+pub(crate) fn append_packet_frame(
+    framing: Framing,
+    protocol: u16,
+    payload: &[u8],
+    out: &mut Vec<u8>,
+) {
+    let (header, len) = framing.header(protocol);
+    out.reserve(len + payload.len());
+    out.extend_from_slice(&header[..len]);
+    out.extend_from_slice(payload);
 }
 
 fn frame_valid(frame: &[u8]) -> bool {
@@ -109,6 +130,20 @@ pub fn parse_frame(frame: &[u8]) -> (u16, &[u8]) {
         return (0, &[]);
     }
     (u16::from_be_bytes([frame[0], frame[1]]), &frame[2..])
+}
+
+fn frame_prefix(frame: &[u8]) -> (u16, usize) {
+    let (protocol, payload) = parse_frame(frame);
+    (protocol, frame.len() - payload.len())
+}
+
+pub(super) fn decode_uncompressed_owned(
+    mut frame: Vec<u8>,
+    protocol: u16,
+    header: usize,
+) -> (u16, Vec<u8>) {
+    frame.drain(..header);
+    (protocol, frame)
 }
 
 #[derive(Clone)]
@@ -1114,9 +1149,9 @@ impl Link {
                 self.lcp_options.transmit_mru()
             ));
         }
-        let header = self.lcp_options.peer_framing.header(protocol);
-        let mut frame = Vec::with_capacity(header.len() + payload.len());
-        frame.extend_from_slice(&header);
+        let (header, len) = self.lcp_options.peer_framing.header(protocol);
+        let mut frame = Vec::with_capacity(len + payload.len());
+        frame.extend_from_slice(&header[..len]);
         frame.extend_from_slice(payload);
         self.outbox.push(frame);
         Ok(())
@@ -1131,16 +1166,24 @@ impl Link {
     }
 
     pub fn encode_packet(&mut self, protocol: u16, payload: &[u8]) -> Vec<u8> {
-        let (protocol, data) = if self.ccp.sender.is_some() {
-            (COMPRESSED, self.ccp.encrypt(protocol, payload))
+        let (protocol, encrypted) = if self.ccp.sender.is_some() {
+            (COMPRESSED, Some(self.ccp.encrypt(protocol, payload)))
         } else {
-            (protocol, payload.to_vec())
+            (protocol, None)
         };
-        let header = self.lcp_options.peer_framing.header(protocol);
-        let mut frame = Vec::with_capacity(header.len() + data.len());
-        frame.extend_from_slice(&header);
-        frame.extend_from_slice(&data);
-        frame
+        let data = encrypted.as_deref().unwrap_or(payload);
+        encode_packet_frame(self.lcp_options.peer_framing, protocol, data)
+    }
+
+    /// Appends one framed PPP packet to the caller's window.
+    pub fn encode_packet_into(&mut self, protocol: u16, payload: &[u8], out: &mut Vec<u8>) {
+        let (protocol, encrypted) = if self.ccp.sender.is_some() {
+            (COMPRESSED, Some(self.ccp.encrypt(protocol, payload)))
+        } else {
+            (protocol, None)
+        };
+        let data = encrypted.as_deref().unwrap_or(payload);
+        append_packet_frame(self.lcp_options.peer_framing, protocol, data, out);
     }
 
     fn send_control(&mut self, protocol: u16, code: u8, id: u8, data: &[u8]) -> Result<(), String> {
@@ -1300,6 +1343,25 @@ impl Link {
             return Ok(Some((protocol, payload.to_vec())));
         }
         Ok(Some((protocol, payload.to_vec())))
+    }
+
+    pub(super) fn decode_frame_owned(
+        &mut self,
+        frame: Vec<u8>,
+    ) -> Result<Option<(u16, Vec<u8>)>, String> {
+        if !frame_valid(&frame) {
+            return Ok(None);
+        }
+        let (protocol, header) = frame_prefix(&frame);
+        if protocol == COMPRESSED {
+            let decrypted = self.decrypt(&frame[header..])?;
+            if !frame_valid(&decrypted) {
+                return Ok(None);
+            }
+            let (protocol, payload) = parse_frame(&decrypted);
+            return Ok(Some((protocol, payload.to_vec())));
+        }
+        Ok(Some(decode_uncompressed_owned(frame, protocol, header)))
     }
 
     fn reject_protocol(&mut self, protocol: u16, payload: &[u8]) -> Result<(), String> {
@@ -1712,4 +1774,195 @@ fn random_interface_id() -> [u8; 8] {
 
 pub fn local_ipv6_link_local(iid: [u8; 8]) -> [u8; 16] {
     link_local(iid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn framings() -> [Framing; 4] {
+        [
+            Framing {
+                pfc: false,
+                acfc: false,
+            },
+            Framing {
+                pfc: true,
+                acfc: false,
+            },
+            Framing {
+                pfc: false,
+                acfc: true,
+            },
+            Framing {
+                pfc: true,
+                acfc: true,
+            },
+        ]
+    }
+
+    fn protocols() -> [u16; 14] {
+        [
+            LCP, IPV4, IPV6, COMPRESSED, IPCP, IPV6CP, CCP, PAP, CHAP, EAP, 0x0000, 0x00ff, 0x0100,
+            0xffff,
+        ]
+    }
+
+    #[inline]
+    fn framing_encode_old(framing: Framing, protocol: u16) -> Vec<u8> {
+        if protocol != LCP {
+            if framing.pfc && protocol < 256 {
+                if framing.acfc {
+                    return vec![protocol as u8];
+                }
+                return vec![0xff, 3, protocol as u8];
+            }
+            if framing.acfc {
+                return vec![(protocol >> 8) as u8, protocol as u8];
+            }
+        }
+        vec![0xff, 3, (protocol >> 8) as u8, protocol as u8]
+    }
+
+    #[inline]
+    fn packet_encode_old(framing: Framing, protocol: u16, payload: &[u8]) -> Vec<u8> {
+        let data = payload.to_vec();
+        let header = framing_encode_old(framing, protocol);
+        let mut frame = Vec::with_capacity(header.len() + data.len());
+        frame.extend_from_slice(&header);
+        frame.extend_from_slice(&data);
+        frame
+    }
+
+    #[inline(never)]
+    fn framing_old(framing: Framing, protocol: u16, out: &mut Vec<u8>) {
+        out.extend_from_slice(&framing_encode_old(framing, protocol));
+    }
+
+    #[inline(never)]
+    fn framing_new(framing: Framing, protocol: u16, out: &mut Vec<u8>) {
+        let (header, len) = framing.header(protocol);
+        out.extend_from_slice(&header[..len]);
+    }
+
+    #[inline(never)]
+    fn packet_old(framing: Framing, protocol: u16, payload: &[u8]) -> Vec<u8> {
+        packet_encode_old(framing, protocol, payload)
+    }
+
+    #[inline(never)]
+    fn packet_new(framing: Framing, protocol: u16, payload: &[u8]) -> Vec<u8> {
+        encode_packet_frame(framing, protocol, payload)
+    }
+
+    #[test]
+    fn the_ppp_packet_frame_is_written_once() {
+        for framing in framings() {
+            for protocol in protocols() {
+                let mut old = Vec::new();
+                let mut new = Vec::new();
+                framing_old(framing, protocol, &mut old);
+                framing_new(framing, protocol, &mut new);
+                assert_eq!(old, new, "framing protocol {protocol:#06x}");
+                for len in [0usize, 1, 2, 7, 64, 256, 1500] {
+                    let payload: Vec<u8> = (0..len)
+                        .map(|i| (i as u8).wrapping_mul(37).wrapping_add(11))
+                        .collect();
+                    assert_eq!(
+                        packet_old(framing, protocol, &payload),
+                        packet_new(framing, protocol, &payload),
+                        "framing protocol {protocol:#06x} len {len}"
+                    );
+                }
+            }
+        }
+        let framing = Framing {
+            pfc: true,
+            acfc: true,
+        };
+        let payload = vec![0xabu8; 256];
+        let (new, new_counts) =
+            crate::alloc_count::measure(|| encode_packet_frame(framing, IPV4, &payload));
+        let (old, old_counts) = crate::alloc_count::measure(|| packet_old(framing, IPV4, &payload));
+        assert_eq!(new, old);
+        assert_eq!(old_counts.allocs, 3, "{old_counts:?}");
+        assert_eq!(new_counts.allocs, 1, "{new_counts:?}");
+        assert_eq!(new_counts.bytes, new.len(), "{new_counts:?}");
+        assert_eq!(new_counts.zeroed, 0, "{new_counts:?}");
+        let small = [0x5au8; 64];
+        let big = [0xa5u8; 1500];
+        let mut old_fold = 0usize;
+        let mut new_fold = 0usize;
+        let mut old_header = Vec::new();
+        let mut new_header = Vec::new();
+        for _ in 0..4096 {
+            for protocol in [IPV4, IPV6] {
+                old_header.clear();
+                framing_old(framing, std::hint::black_box(protocol), &mut old_header);
+                old_fold = old_fold.wrapping_add(std::hint::black_box(old_header.len()));
+                new_header.clear();
+                framing_new(framing, std::hint::black_box(protocol), &mut new_header);
+                new_fold = new_fold.wrapping_add(std::hint::black_box(new_header.len()));
+                for payload in [b"query".as_slice(), small.as_slice(), big.as_slice()] {
+                    old_fold = old_fold.wrapping_add(std::hint::black_box(
+                        packet_old(framing, protocol, std::hint::black_box(payload)).len(),
+                    ));
+                    new_fold = new_fold.wrapping_add(std::hint::black_box(
+                        packet_new(framing, protocol, std::hint::black_box(payload)).len(),
+                    ));
+                }
+            }
+        }
+        assert_eq!(old_fold, new_fold);
+    }
+
+    #[test]
+    fn the_uncompressed_payload_keeps_the_inbound_buffer() {
+        for framing in framings() {
+            for protocol in [LCP, IPV4, IPV6, 0x00fd, 0x00ff] {
+                for len in [0usize, 1, 63, 64, 1500] {
+                    let payload: Vec<u8> = (0..len)
+                        .map(|i| (i as u8).wrapping_mul(29).wrapping_add(7))
+                        .collect();
+                    let mut frame = framing_encode_old(framing, protocol);
+                    frame.extend_from_slice(&payload);
+                    let (expected_protocol, header) = frame_prefix(&frame);
+                    let expected = parse_frame(&frame).1.to_vec();
+                    let base = frame.as_ptr();
+                    let capacity = frame.capacity();
+                    let (got_protocol, got) = decode_uncompressed_owned(
+                        std::hint::black_box(frame),
+                        std::hint::black_box(expected_protocol),
+                        std::hint::black_box(header),
+                    );
+                    assert_eq!(got_protocol, expected_protocol);
+                    assert_eq!(got, expected);
+                    assert_eq!(
+                        got.as_ptr(),
+                        base,
+                        "the payload moved out of the frame buffer"
+                    );
+                    assert_eq!(
+                        got.capacity(),
+                        capacity,
+                        "the frame allocation was replaced"
+                    );
+                }
+            }
+        }
+        let mut frame = Vec::with_capacity(2048);
+        frame.extend_from_slice(&[0xff, 3, 0x00, 0x21]);
+        frame.extend_from_slice(&[0x5au8; 1200]);
+        let (protocol, header) = frame_prefix(&frame);
+        let base = frame.as_ptr();
+        let capacity = frame.capacity();
+        let ((protocol, payload), counts) =
+            crate::alloc_count::measure(|| decode_uncompressed_owned(frame, protocol, header));
+        assert_eq!(protocol, IPV4);
+        assert_eq!(payload, [0x5au8; 1200]);
+        assert_eq!(payload.as_ptr(), base);
+        assert_eq!(payload.capacity(), capacity);
+        assert_eq!(counts.allocs, 0, "{counts:?}");
+        assert_eq!(counts.zeroed, 0, "{counts:?}");
+    }
 }

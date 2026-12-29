@@ -598,24 +598,31 @@ pub(crate) fn parse_response_fast<'a>(
         return None;
     }
     pos = question_end;
-    let mut answer = [&[][..]; 128];
-    let (count, answer_labels) = if bytes
+    if bytes
         .get(pos..)
         .is_some_and(|rest| rest.starts_with(&[0xc0, 0x0c]))
     {
         pos += 2;
-        (question_count, &parts[..question_count])
-    } else {
-        let (count, _) = read_name_parts(bytes, &mut pos, &mut answer).ok()?;
-        (count, &answer[..count])
-    };
-    if count < zone.0.len() {
-        return None;
-    }
-    let split = count - zone.0.len();
-    for (label, suffix) in answer_labels[split..].iter().zip(&zone.0) {
-        if !label.eq_ignore_ascii_case(suffix) {
+        if question_count < zone.0.len() {
             return None;
+        }
+        let split = question_count - zone.0.len();
+        for (label, suffix) in parts[split..question_count].iter().zip(&zone.0) {
+            if !label.eq_ignore_ascii_case(suffix) {
+                return None;
+            }
+        }
+    } else {
+        let mut answer = [&[][..]; 128];
+        let (count, _) = read_name_parts(bytes, &mut pos, &mut answer).ok()?;
+        if count < zone.0.len() {
+            return None;
+        }
+        let split = count - zone.0.len();
+        for (label, suffix) in answer[split..count].iter().zip(&zone.0) {
+            if !label.eq_ignore_ascii_case(suffix) {
+                return None;
+            }
         }
     }
     let fields_end = pos.checked_add(10)?;
@@ -647,6 +654,19 @@ pub(crate) fn parse_response_fast<'a>(
 
 pub(crate) const MAX_QUERY_WIRE: usize = 12 + 255 + 4 + 11;
 
+const QUERY_ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+const QUERY_PAIRS: [[u8; 2]; 1024] = query_pairs();
+
+const fn query_pairs() -> [[u8; 2]; 1024] {
+    let mut table = [[0u8; 2]; 1024];
+    let mut word = 0usize;
+    while word < 1024 {
+        table[word] = [QUERY_ALPHABET[word >> 5], QUERY_ALPHABET[word & 31]];
+        word += 1;
+    }
+    table
+}
+
 pub(crate) fn write_query<'a>(
     id: u16,
     zone: &Name,
@@ -672,7 +692,6 @@ pub(crate) fn write_query<'a>(
     let out = out
         .get_mut(..total)
         .ok_or_else(|| "name is longer than 255 octets".to_owned())?;
-    const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
     let mut encoded = [0u8; 255];
     let mut encoded_at = 0usize;
     let (chunks, remainder) = decoded.as_chunks::<5>();
@@ -682,16 +701,14 @@ pub(crate) fn write_query<'a>(
             | u64::from(chunk[2]) << 16
             | u64::from(chunk[3]) << 8
             | u64::from(chunk[4]);
-        encoded[encoded_at..encoded_at + 8].copy_from_slice(&[
-            ALPHABET[((bits >> 35) & 31) as usize],
-            ALPHABET[((bits >> 30) & 31) as usize],
-            ALPHABET[((bits >> 25) & 31) as usize],
-            ALPHABET[((bits >> 20) & 31) as usize],
-            ALPHABET[((bits >> 15) & 31) as usize],
-            ALPHABET[((bits >> 10) & 31) as usize],
-            ALPHABET[((bits >> 5) & 31) as usize],
-            ALPHABET[(bits & 31) as usize],
-        ]);
+        encoded[encoded_at..encoded_at + 2]
+            .copy_from_slice(&QUERY_PAIRS[((bits >> 30) & 0x3ff) as usize]);
+        encoded[encoded_at + 2..encoded_at + 4]
+            .copy_from_slice(&QUERY_PAIRS[((bits >> 20) & 0x3ff) as usize]);
+        encoded[encoded_at + 4..encoded_at + 6]
+            .copy_from_slice(&QUERY_PAIRS[((bits >> 10) & 0x3ff) as usize]);
+        encoded[encoded_at + 6..encoded_at + 8]
+            .copy_from_slice(&QUERY_PAIRS[(bits & 0x3ff) as usize]);
         encoded_at += 8;
     }
     if !remainder.is_empty() {
@@ -703,7 +720,7 @@ pub(crate) fn write_query<'a>(
             | u64::from(buf[3]) << 8
             | u64::from(buf[4]);
         for i in 0..(remainder.len() * 8).div_ceil(5) {
-            encoded[encoded_at] = ALPHABET[((bits >> (35 - i * 5)) & 31) as usize];
+            encoded[encoded_at] = QUERY_ALPHABET[((bits >> (35 - i * 5)) & 31) as usize];
             encoded_at += 1;
         }
     }

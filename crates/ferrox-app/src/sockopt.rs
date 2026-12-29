@@ -1889,6 +1889,7 @@ fn protect_over_unix(
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[allow(clippy::unnecessary_wraps)]
 fn protect_socket(_socket: &Socket, _path: &str) -> io::Result<()> {
     Ok(())
 }

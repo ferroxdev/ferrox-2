@@ -1192,9 +1192,36 @@ fn swap_interleave(padding: &mut [u8], cipher: &mut [u8]) {
     } else {
         0
     };
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    let at = if limit >= 16 {
+        swap_interleave_neon(padding, cipher, limit)
+    } else {
+        0
+    };
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let at = 0usize;
     swap_interleave_swar(&mut padding[at..limit], &mut cipher[at..limit]);
+}
+
+#[cfg(target_arch = "aarch64")]
+fn swap_interleave_neon(padding: &mut [u8], cipher: &mut [u8], limit: usize) -> usize {
+    use core::arch::aarch64::{vbslq_u8, vld1q_u8, vst1q_u8};
+    const EVEN: [u8; 16] = [
+        0xff, 0, 0xff, 0, 0xff, 0, 0xff, 0, 0xff, 0, 0xff, 0, 0xff, 0, 0xff, 0,
+    ];
+    let mut at = 0usize;
+    // SAFETY: NEON is mandatory on aarch64, and both slices hold at least `limit` octets.
+    unsafe {
+        let even = vld1q_u8(EVEN.as_ptr());
+        while at + 16 <= limit {
+            let a = vld1q_u8(padding.as_ptr().add(at));
+            let b = vld1q_u8(cipher.as_ptr().add(at));
+            vst1q_u8(padding.as_mut_ptr().add(at), vbslq_u8(even, b, a));
+            vst1q_u8(cipher.as_mut_ptr().add(at), vbslq_u8(even, a, b));
+            at += 16;
+        }
+    }
+    at
 }
 
 #[cfg(target_arch = "x86_64")]

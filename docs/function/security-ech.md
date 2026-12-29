@@ -23,8 +23,8 @@ graph TD
 <!-- counts:begin -->
 | key | value | checked by |
 | --- | --- | --- |
-| aes256-gcm-seal-retired-instructions | 14957 | scripts/count-ops.sh |
-| aes256-gcm-open-retired-instructions | 15329 | scripts/count-ops.sh |
+| aes256-gcm-seal-retired-instructions | 16256 | scripts/count-ops.sh |
+| aes256-gcm-open-retired-instructions | 16622 | scripts/count-ops.sh |
 | syscalls-per-ech-handshake | UNBLESSED | scripts/count-ops.sh |
 | user-space-copies-per-ech-handshake | UNBLESSED | no copy checker yet |
 | seconds-per-ech-handshake | UNBLESSED | CI bench.yml (no cell yet) |

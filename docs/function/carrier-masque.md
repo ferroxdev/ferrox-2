@@ -61,7 +61,7 @@ The noise hook is the HTTP/3 client's: `masqueSettings.noize` is read into `Clie
 | --- | --- | --- |
 | ops-retired-instructions | UNBLESSED | scripts/count-ops.sh |
 | h1-staged-read-probe-ops | 9200701 | scripts/count-ops.sh |
-| h1-tail-read-probe-ops | 8159464 | scripts/count-ops.sh |
+| h1-tail-read-probe-ops | 8159400 | scripts/count-ops.sh |
 | tcp-echo-round-trips | 1 | ferrox-app-masque::tests::a_tcp_flow_crosses_the_tunnel_to_a_freedom_dial |
 | ipv6-tcp-echo-round-trips | 1 | ferrox-app-masque::tests::a_tcp_flow_crosses_the_tunnel_over_ipv6 |
 | udp-echo-round-trips | 1 | ferrox-app-masque::tests::a_datagram_flow_crosses_the_tunnel_to_a_freedom_dial |

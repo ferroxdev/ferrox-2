@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ferrox_core::failure::Kind;
 use ferrox_core::shadowsocks2022::{
-    self, BLOCK_LEN, BlockCipher, Cipher, MAX_CHUNK, Method, TAG_LEN,
+    self, BLOCK_LEN, BlockCipher, Cipher, MAX_CHUNK, Method, TAG_LEN, XNONCE_LEN,
 };
 
 use crate::budgets::RELAY_POLL;
@@ -28,6 +28,21 @@ const TURN_DRAIN: usize = 256;
 const LENGTH_LEN: usize = 2;
 /// Room around one chunk's payload inside the caller's buffer: a sealed length before it and its tag after it, so both seals land beside the payload instead of the payload moving to them.
 const SEAL_HEAD: usize = LENGTH_LEN + TAG_LEN;
+/// Room a 2022 datagram header needs before its payload: the wider `XChaCha` server reply (24-byte nonce + 16-byte session block + 19-byte associated data + IPv6 address) shares the one 78-byte slot the legacy rung already pools.
+pub(crate) const SEAL_ROOM: usize = crate::shadowsocks::SEAL_ROOM;
+
+/// The headroom one client datagram seal writes before its payload: the `XChaCha` nonce and session
+/// block, the AES block or EIH chain, the fixed prefix and the address.
+pub(crate) fn client_head(method: Method, dest: &SocketAddr, psks: usize) -> usize {
+    let addr = if dest.is_ipv6() { 19 } else { 7 };
+    if psks > 1 && !method.is_chacha() {
+        psks * BLOCK_LEN + 11 + addr
+    } else if method.is_chacha() {
+        XNONCE_LEN + BLOCK_LEN + 11 + addr
+    } else {
+        BLOCK_LEN + 11 + addr
+    }
+}
 
 fn now_secs() -> u64 {
     SystemTime::now()
@@ -42,6 +57,23 @@ fn push_seal_ad_head(out: &mut Vec<u8>, client_session: u64) {
     head[1..9].copy_from_slice(&now_secs().to_be_bytes());
     head[9..17].copy_from_slice(&client_session.to_be_bytes());
     out.extend_from_slice(&head);
+}
+
+/// The request body's fixed fields and address, written into the caller's headroom.
+fn write_client_prefix(out: &mut [u8], dest: &SocketAddr) -> usize {
+    out[0] = 0;
+    out[1..9].copy_from_slice(&now_secs().to_be_bytes());
+    out[9..11].copy_from_slice(&0u16.to_be_bytes());
+    11 + crate::shadowsocks::write_addr(&mut out[11..], dest)
+}
+
+/// The server message's associated data and address, written into the caller's headroom.
+fn write_server_prefix(out: &mut [u8], client_session: u64, dest: &SocketAddr) -> usize {
+    out[0] = 1;
+    out[1..9].copy_from_slice(&now_secs().to_be_bytes());
+    out[9..17].copy_from_slice(&client_session.to_be_bytes());
+    out[17..19].copy_from_slice(&0u16.to_be_bytes());
+    19 + crate::shadowsocks::write_addr(&mut out[19..], dest)
 }
 
 fn salt_seen(salt: &[u8]) -> bool {
@@ -1930,6 +1962,152 @@ impl Datagrams {
         body_key.seal_tail_with_nonce(&nonce, out, at)?;
         Some(out)
     }
+    /// Seal one datagram whose payload already sits at `buf[at..at + n]`: the header goes into
+    /// the headroom before it and the tag right after it, so the payload never moves.
+    pub(crate) fn seal_in_place<'a>(
+        &mut self,
+        psk: &[u8],
+        method: Method,
+        dest: &SocketAddr,
+        buf: &'a mut [u8],
+        at: usize,
+        n: usize,
+    ) -> Option<&'a [u8]> {
+        if !self.usable {
+            return None;
+        }
+        let key_len = method.key_len();
+        if psk.len() != key_len {
+            return None;
+        }
+        let addr_bytes = if dest.is_ipv6() { 19 } else { 7 };
+        let head = if method.is_chacha() {
+            XNONCE_LEN + BLOCK_LEN + 11 + addr_bytes
+        } else {
+            BLOCK_LEN + 11 + addr_bytes
+        };
+        if at < head {
+            return None;
+        }
+        let end = at.checked_add(n)?.checked_add(TAG_LEN)?;
+        if end > buf.len() {
+            return None;
+        }
+        let packet = &mut buf[at - head..end];
+        if method.is_chacha() {
+            let mut nonce = [0u8; XNONCE_LEN];
+            crate::entropy::fill(&mut nonce)?;
+            packet[..XNONCE_LEN].copy_from_slice(&nonce);
+            let body_at = XNONCE_LEN;
+            packet[body_at..body_at + 8].copy_from_slice(&self.session.to_be_bytes());
+            packet[body_at + 8..body_at + 16].copy_from_slice(&self.packet.to_be_bytes());
+            self.packet = self.packet.wrapping_add(1);
+            let mut cursor = body_at + BLOCK_LEN;
+            cursor += write_client_prefix(&mut packet[cursor..], dest);
+            debug_assert_eq!(cursor, head);
+            let body_end = head + n;
+            let tag = shadowsocks2022::x_seal_piece(psk, &nonce, &mut packet[body_at..body_end])?;
+            packet[body_end..body_end + TAG_LEN].copy_from_slice(&tag);
+            Some(packet)
+        } else {
+            let mut raw = [0u8; BLOCK_LEN];
+            raw[..8].copy_from_slice(&self.session.to_be_bytes());
+            raw[8..].copy_from_slice(&self.packet.to_be_bytes());
+            self.packet = self.packet.wrapping_add(1);
+            let enc = shadowsocks2022::block_encrypt(psk, &raw)?;
+            let session = self.session.to_be_bytes();
+            let fresh = self.client_body.is_none()
+                || self.client_psk != psk
+                || self.client_session != session;
+            if fresh {
+                let sub = shadowsocks2022::session_subkey(psk, &session)?;
+                let cipher = Cipher::from_subkey(method, &sub[..key_len])?;
+                self.client_body = Some(cipher);
+                self.client_psk = psk.to_vec();
+                self.client_session = session;
+            }
+            let mut nonce = [0u8; 12];
+            nonce.copy_from_slice(&raw[4..16]);
+            let body_key = self.client_body.as_ref()?;
+            packet[..BLOCK_LEN].copy_from_slice(&enc);
+            let body_at = BLOCK_LEN;
+            let mut cursor = body_at;
+            cursor += write_client_prefix(&mut packet[cursor..], dest);
+            debug_assert_eq!(cursor, head);
+            let body_end = head + n;
+            let tag = body_key.seal_piece_with_nonce(&nonce, &mut packet[body_at..body_end]);
+            packet[body_end..body_end + TAG_LEN].copy_from_slice(&tag);
+            Some(packet)
+        }
+    }
+    /// Seal a multi-user datagram in the caller's buffer, writing the EIH chain before the payload.
+    pub(crate) fn seal_list_in_place<'a>(
+        &mut self,
+        method: Method,
+        psks: &[Vec<u8>],
+        dest: &SocketAddr,
+        buf: &'a mut [u8],
+        at: usize,
+        n: usize,
+    ) -> Option<&'a [u8]> {
+        if !self.usable {
+            return None;
+        }
+        let final_psk = psks.last()?;
+        if method.is_chacha() || psks.len() < 2 {
+            return None;
+        }
+        let key_len = method.key_len();
+        if psks.iter().any(|p| p.len() != key_len) {
+            return None;
+        }
+        let addr_bytes = if dest.is_ipv6() { 19 } else { 7 };
+        let blocks = psks.len().checked_mul(BLOCK_LEN)?;
+        let head = blocks.checked_add(11)?.checked_add(addr_bytes)?;
+        if at < head {
+            return None;
+        }
+        let end = at.checked_add(n)?.checked_add(TAG_LEN)?;
+        if end > buf.len() {
+            return None;
+        }
+        let mut raw = [0u8; BLOCK_LEN];
+        raw[..8].copy_from_slice(&self.session.to_be_bytes());
+        raw[8..].copy_from_slice(&self.packet.to_be_bytes());
+        self.packet = self.packet.wrapping_add(1);
+        let session = self.session.to_be_bytes();
+        let fresh = self.client_body.is_none()
+            || self.client_psk != final_psk.as_slice()
+            || self.client_session != session;
+        if fresh {
+            let sub = shadowsocks2022::session_subkey(final_psk, &session)?;
+            let cipher = Cipher::from_subkey(method, &sub[..key_len])?;
+            self.client_body = Some(cipher);
+            self.client_psk.clone_from(final_psk);
+            self.client_session = session;
+        }
+        let enc = shadowsocks2022::block_encrypt(&psks[0], &raw)?;
+        self.refresh_user_hashes(psks);
+        let body_key = self.client_body.as_ref()?;
+        let packet = &mut buf[at - head..end];
+        packet[..BLOCK_LEN].copy_from_slice(&enc);
+        let mut cursor = BLOCK_LEN;
+        for (index, pair) in psks.windows(2).enumerate() {
+            let eih =
+                shadowsocks2022::encrypt_udp_eih(&pair[0], &raw, &self.list_hashes[index + 1])?;
+            packet[cursor..cursor + BLOCK_LEN].copy_from_slice(&eih);
+            cursor += BLOCK_LEN;
+        }
+        debug_assert_eq!(cursor, blocks);
+        cursor += write_client_prefix(&mut packet[cursor..], dest);
+        debug_assert_eq!(cursor, head);
+        let mut nonce = [0u8; 12];
+        nonce.copy_from_slice(&raw[4..16]);
+        let body_end = head + n;
+        let tag = body_key.seal_piece_with_nonce(&nonce, &mut packet[blocks..body_end]);
+        packet[body_end..body_end + TAG_LEN].copy_from_slice(&tag);
+        Some(packet)
+    }
     #[allow(clippy::too_many_lines)]
     pub(crate) fn open<'a>(
         &mut self,
@@ -2146,14 +2324,13 @@ impl Datagrams {
         }
         Some((target, &packet[32 + total..32 + len], idx, session))
     }
-    pub(crate) fn seal_server(
+    /// Next reply ids for one client session, creating its server session and body key on the first reply.
+    fn next_server_reply(
         &mut self,
         method: Method,
         user_psk: &[u8],
         client_session: u64,
-        dest: &SocketAddr,
-        payload: &[u8],
-    ) -> Option<&[u8]> {
+    ) -> Option<(u64, u64)> {
         if !self.usable {
             return None;
         }
@@ -2197,13 +2374,22 @@ impl Datagrams {
                 entry.server_cipher = cipher;
             }
         }
+        let entry = self.sessions.get_mut(&client_session)?;
+        let id = entry.server_packet;
+        entry.server_packet = entry.server_packet.wrapping_add(1);
+        Some((entry.server_session, id))
+    }
+    pub(crate) fn seal_server(
+        &mut self,
+        method: Method,
+        user_psk: &[u8],
+        client_session: u64,
+        dest: &SocketAddr,
+        payload: &[u8],
+    ) -> Option<&[u8]> {
+        let (server_session, server_packet) =
+            self.next_server_reply(method, user_psk, client_session)?;
         if method.is_chacha() {
-            let (server_session, server_packet) = {
-                let entry = self.sessions.get_mut(&client_session)?;
-                let id = entry.server_packet;
-                entry.server_packet = entry.server_packet.wrapping_add(1);
-                (entry.server_session, id)
-            };
             let mut nonce = [0u8; 24];
             crate::entropy::fill(&mut nonce)?;
             let out = &mut self.sealed;
@@ -2220,12 +2406,6 @@ impl Datagrams {
             shadowsocks2022::x_seal_tail(user_psk, &nonce, out, at)?;
             Some(out)
         } else {
-            let (server_session, server_packet, cipher) = {
-                let entry = self.sessions.get_mut(&client_session)?;
-                let id = entry.server_packet;
-                entry.server_packet = entry.server_packet.wrapping_add(1);
-                (entry.server_session, id, entry.server_cipher.as_ref())
-            };
             let mut raw = [0u8; BLOCK_LEN];
             raw[..8].copy_from_slice(&server_session.to_be_bytes());
             raw[8..].copy_from_slice(&server_packet.to_be_bytes());
@@ -2241,8 +2421,79 @@ impl Datagrams {
             push_addr(out, dest, 4);
             out.extend_from_slice(&dest.port().to_be_bytes());
             out.extend_from_slice(payload);
-            cipher?.seal_tail_with_nonce(&nonce, out, at)?;
+            let cipher = self
+                .sessions
+                .get(&client_session)
+                .and_then(|entry| entry.server_cipher.as_ref())?;
+            cipher.seal_tail_with_nonce(&nonce, out, at)?;
             Some(out)
+        }
+    }
+    /// Seal one server reply whose payload already sits at `buf[at..at + n]`: the reply head goes
+    /// into the room before it and the tag right after it, so the reply never moves to a staging buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn seal_server_in_place<'a>(
+        &mut self,
+        method: Method,
+        user_psk: &[u8],
+        client_session: u64,
+        dest: &SocketAddr,
+        buf: &'a mut [u8],
+        at: usize,
+        n: usize,
+    ) -> Option<&'a [u8]> {
+        if !self.usable || user_psk.len() != method.key_len() {
+            return None;
+        }
+        let addr_bytes = if dest.is_ipv6() { 19 } else { 7 };
+        let head = if method.is_chacha() {
+            XNONCE_LEN + BLOCK_LEN + 19 + addr_bytes
+        } else {
+            BLOCK_LEN + 19 + addr_bytes
+        };
+        if at < head {
+            return None;
+        }
+        let end = at.checked_add(n)?.checked_add(TAG_LEN)?;
+        if end > buf.len() {
+            return None;
+        }
+        let (server_session, server_packet) =
+            self.next_server_reply(method, user_psk, client_session)?;
+        let packet = &mut buf[at - head..end];
+        if method.is_chacha() {
+            let mut nonce = [0u8; 24];
+            crate::entropy::fill(&mut nonce)?;
+            packet[..XNONCE_LEN].copy_from_slice(&nonce);
+            packet[XNONCE_LEN..XNONCE_LEN + 8].copy_from_slice(&server_session.to_be_bytes());
+            packet[XNONCE_LEN + 8..XNONCE_LEN + 16].copy_from_slice(&server_packet.to_be_bytes());
+            let mut cursor = XNONCE_LEN + BLOCK_LEN;
+            cursor += write_server_prefix(&mut packet[cursor..], client_session, dest);
+            debug_assert_eq!(cursor, head);
+            let body_end = head + n;
+            let tag =
+                shadowsocks2022::x_seal_piece(user_psk, &nonce, &mut packet[XNONCE_LEN..body_end])?;
+            packet[body_end..body_end + TAG_LEN].copy_from_slice(&tag);
+            Some(packet)
+        } else {
+            let mut raw = [0u8; BLOCK_LEN];
+            raw[..8].copy_from_slice(&server_session.to_be_bytes());
+            raw[8..].copy_from_slice(&server_packet.to_be_bytes());
+            let enc = shadowsocks2022::block_encrypt(user_psk, &raw)?;
+            let mut nonce = [0u8; 12];
+            nonce.copy_from_slice(&raw[4..16]);
+            packet[..BLOCK_LEN].copy_from_slice(&enc);
+            let mut cursor = BLOCK_LEN;
+            cursor += write_server_prefix(&mut packet[cursor..], client_session, dest);
+            debug_assert_eq!(cursor, head);
+            let body_end = head + n;
+            let cipher = self
+                .sessions
+                .get(&client_session)
+                .and_then(|entry| entry.server_cipher.as_ref())?;
+            let tag = cipher.seal_piece_with_nonce(&nonce, &mut packet[BLOCK_LEN..body_end]);
+            packet[body_end..body_end + TAG_LEN].copy_from_slice(&tag);
+            Some(packet)
         }
     }
     pub(crate) fn open_server<'a>(
@@ -2735,7 +2986,7 @@ pub(crate) fn serve_udp_on(
     let mut clients_of: HashMap<u64, SocketAddr> = HashMap::new();
     let mut users: HashMap<u64, usize> = HashMap::new();
     let mut buf = crate::proxy::udp_buffer();
-    let mut reply = crate::proxy::udp_buffer();
+    let mut reply = crate::proxy::shadowsocks_datagram_buffer();
     let mut datagrams = Datagrams::new();
     let mut order: Vec<(u64, bool)> = Vec::new();
     let mut ordered: HashSet<(u64, bool)> = HashSet::new();
@@ -2793,7 +3044,9 @@ pub(crate) fn serve_udp_on(
                     interrupted = true;
                     break;
                 }
-                let Ok((n, from)) = socket.recv_from(&mut reply) else {
+                let Ok((n, from)) =
+                    socket.recv_from(&mut reply[SEAL_ROOM..SEAL_ROOM + crate::proxy::UDP_BUF])
+                else {
                     break;
                 };
                 drained += 1;
@@ -2812,7 +3065,9 @@ pub(crate) fn serve_udp_on(
                     clients,
                     &mut datagrams,
                     &state,
-                    &reply[..n],
+                    &mut reply,
+                    SEAL_ROOM,
+                    n,
                     from,
                     *client,
                     session,
@@ -2897,11 +3152,14 @@ struct UdpAnswer<'a> {
     users: &'a HashMap<u64, usize>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn answer_udp(
     clients: &UdpSocket,
     datagrams: &mut Datagrams,
     state: &UdpAnswer<'_>,
-    reply: &[u8],
+    buf: &mut [u8],
+    at: usize,
+    n: usize,
     dest: SocketAddr,
     client: SocketAddr,
     session: u64,
@@ -2922,7 +3180,16 @@ fn answer_udp(
     if user.len() != state.method.key_len() {
         return;
     }
-    if let Some(packet) = datagrams.seal_server(state.method, user, session, &dest, reply) {
+    let fits = at >= SEAL_ROOM && at + n + TAG_LEN <= buf.len();
+    if fits {
+        if let Some(packet) =
+            datagrams.seal_server_in_place(state.method, user, session, &dest, buf, at, n)
+        {
+            let _ = clients.send_to(packet, client);
+        }
+    } else if let Some(packet) =
+        datagrams.seal_server(state.method, user, session, &dest, &buf[at..at + n])
+    {
         let _ = clients.send_to(packet, client);
     }
 }
@@ -3908,6 +4175,167 @@ mod tests {
                 (start..end).contains(&(payload.as_ptr() as usize)),
                 "round {round}: payload is a separate buffer"
             );
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn a_sealed_datagram_is_the_callers_own_buffer() {
+        let payload = b"a payload worth keeping";
+        let targets: [SocketAddr; 2] = [
+            "127.0.0.1:53".parse().expect("addr"),
+            "[2001:db8::1]:53".parse().expect("addr"),
+        ];
+        for method in [
+            Method::Aes128Gcm,
+            Method::Aes256Gcm,
+            Method::Chacha20Poly1305,
+        ] {
+            let psk = vec![0x11u8; method.key_len()];
+            let mut client = Datagrams::new();
+            client.session = 0x0102_0304_0506_0708;
+            client.packet = 0;
+            let mut server = Datagrams::new();
+            for target in targets {
+                let mut wire = vec![0u8; SEAL_ROOM + payload.len() + TAG_LEN];
+                let base = wire.as_ptr();
+                let capacity = wire.capacity();
+                for round in 0..8 {
+                    wire[SEAL_ROOM..SEAL_ROOM + payload.len()].copy_from_slice(payload);
+                    let payload_at = wire[SEAL_ROOM..].as_ptr() as usize;
+                    let (start, end) = {
+                        let packet = client
+                            .seal_in_place(
+                                &psk,
+                                method,
+                                &target,
+                                &mut wire,
+                                SEAL_ROOM,
+                                payload.len(),
+                            )
+                            .expect("seals");
+                        let start = packet.as_ptr() as usize;
+                        let end = start + packet.len();
+                        let mut opened = packet.to_vec();
+                        let (got, got_payload, _) =
+                            server.open(&psk, method, &mut opened).expect("opens");
+                        assert_eq!(got, target, "{method} round {round}");
+                        assert_eq!(got_payload, payload, "{method} round {round}");
+                        (start, end)
+                    };
+                    assert!(
+                        start >= base as usize && end <= base as usize + capacity,
+                        "{method}: the packet left the caller's buffer"
+                    );
+                    assert!(
+                        start <= payload_at && payload_at + payload.len() <= end,
+                        "{method}: the payload moved out of the caller's buffer"
+                    );
+                    assert_eq!(wire.as_ptr(), base, "{method}: the buffer moved");
+                    assert_eq!(
+                        wire.capacity(),
+                        capacity,
+                        "{method}: the buffer reallocated"
+                    );
+                }
+            }
+        }
+        for method in [Method::Aes128Gcm, Method::Aes256Gcm] {
+            let key_len = method.key_len();
+            let list = vec![vec![0x11u8; key_len], vec![0x22u8; key_len]];
+            let target: SocketAddr = "[2001:db8::1]:53".parse().expect("addr");
+            let mut client = Datagrams::new();
+            client.session = 0x090a_0b0c_0d0e_0f10;
+            client.packet = 0;
+            let mut server = Datagrams::new();
+            let mut wire = vec![0u8; SEAL_ROOM + payload.len() + TAG_LEN];
+            let base = wire.as_ptr();
+            let capacity = wire.capacity();
+            for round in 0..8 {
+                wire[SEAL_ROOM..SEAL_ROOM + payload.len()].copy_from_slice(payload);
+                let (start, end) = {
+                    let packet = client
+                        .seal_list_in_place(
+                            method,
+                            &list,
+                            &target,
+                            &mut wire,
+                            SEAL_ROOM,
+                            payload.len(),
+                        )
+                        .expect("seals");
+                    let start = packet.as_ptr() as usize;
+                    let end = start + packet.len();
+                    let mut opened = packet.to_vec();
+                    let (got, got_payload, idx, _) = server
+                        .open_multi(method, &list, &mut opened)
+                        .expect("opens");
+                    assert_eq!(got, target, "{method} round {round}");
+                    assert_eq!(got_payload, payload, "{method} round {round}");
+                    assert_eq!(idx, 1, "{method} round {round}");
+                    (start, end)
+                };
+                assert!(
+                    start >= base as usize && end <= base as usize + capacity,
+                    "{method}: the list packet left the caller's buffer"
+                );
+                assert_eq!(wire.as_ptr(), base, "{method}: the list buffer moved");
+                assert_eq!(
+                    wire.capacity(),
+                    capacity,
+                    "{method}: the list buffer reallocated"
+                );
+            }
+        }
+        for method in [
+            Method::Aes128Gcm,
+            Method::Aes256Gcm,
+            Method::Chacha20Poly1305,
+        ] {
+            let psk = vec![0x33u8; method.key_len()];
+            let target: SocketAddr = "[2001:db8::1]:53".parse().expect("addr");
+            let client_session = 0x7172_7374_7576_7778;
+            let mut server = Datagrams::new();
+            let mut wire = vec![0u8; SEAL_ROOM + payload.len() + TAG_LEN];
+            let base = wire.as_ptr();
+            let capacity = wire.capacity();
+            for round in 0..8 {
+                wire[SEAL_ROOM..SEAL_ROOM + payload.len()].copy_from_slice(payload);
+                let (start, end) = {
+                    let packet = server
+                        .seal_server_in_place(
+                            method,
+                            &psk,
+                            client_session,
+                            &target,
+                            &mut wire,
+                            SEAL_ROOM,
+                            payload.len(),
+                        )
+                        .expect("seals");
+                    let start = packet.as_ptr() as usize;
+                    let end = start + packet.len();
+                    let mut opened = packet.to_vec();
+                    let mut client = Datagrams::new();
+                    client.session = client_session;
+                    let (got, got_payload) = client
+                        .open_server(&psk, method, &mut opened)
+                        .expect("opens");
+                    assert_eq!(got, target, "{method} round {round}");
+                    assert_eq!(got_payload, payload, "{method} round {round}");
+                    (start, end)
+                };
+                assert!(
+                    start >= base as usize && end <= base as usize + capacity,
+                    "{method}: the reply left the caller's buffer"
+                );
+                assert_eq!(wire.as_ptr(), base, "{method}: the reply buffer moved");
+                assert_eq!(
+                    wire.capacity(),
+                    capacity,
+                    "{method}: the reply buffer reallocated"
+                );
+            }
         }
     }
 
@@ -5262,5 +5690,314 @@ mod tests {
             writer.write(&[1]).is_err(),
             "the caller learns about the failed chunk on its next call"
         );
+    }
+}
+
+#[cfg(test)]
+mod seal_cost {
+    use super::*;
+
+    const PAYLOAD: &[u8] = b"a datagram payload worth sealing";
+    const ROUNDS: usize = 64;
+    const STRIDE: usize = SEAL_ROOM + PAYLOAD.len() + TAG_LEN;
+
+    fn frames() -> Vec<u8> {
+        let mut buf = vec![0u8; ROUNDS * STRIDE];
+        for round in 0..ROUNDS {
+            let at = round * STRIDE + SEAL_ROOM;
+            buf[at..at + PAYLOAD.len()].copy_from_slice(PAYLOAD);
+        }
+        buf
+    }
+
+    #[inline(never)]
+    fn client_stage_probe(rounds: usize) -> usize {
+        let psk = vec![0x33u8; Method::Aes256Gcm.key_len()];
+        let target: SocketAddr = "127.0.0.1:53".parse().expect("addr");
+        let mut client = Datagrams::with_client_session(0x0102_0304_0506_0708);
+        let mut fold = 0usize;
+        for _ in 0..rounds {
+            let packet = client
+                .seal(
+                    std::hint::black_box(&psk),
+                    Method::Aes256Gcm,
+                    std::hint::black_box(&target),
+                    PAYLOAD,
+                )
+                .expect("seals");
+            fold = fold.wrapping_add(packet.len());
+        }
+        std::hint::black_box(fold)
+    }
+
+    #[inline(never)]
+    fn client_inplace_probe(buf: &mut [u8], rounds: usize) -> usize {
+        let psk = vec![0x33u8; Method::Aes256Gcm.key_len()];
+        let target: SocketAddr = "127.0.0.1:53".parse().expect("addr");
+        let mut client = Datagrams::with_client_session(0x0102_0304_0506_0708);
+        let mut fold = 0usize;
+        for round in 0..rounds {
+            let at = round * STRIDE + SEAL_ROOM;
+            let packet = client
+                .seal_in_place(
+                    std::hint::black_box(&psk),
+                    Method::Aes256Gcm,
+                    std::hint::black_box(&target),
+                    buf,
+                    at,
+                    PAYLOAD.len(),
+                )
+                .expect("seals");
+            fold = fold.wrapping_add(packet.len());
+        }
+        std::hint::black_box(fold)
+    }
+
+    #[inline(never)]
+    fn list_stage_probe(rounds: usize) -> usize {
+        let key_len = Method::Aes256Gcm.key_len();
+        let list = vec![vec![0x11u8; key_len], vec![0x22u8; key_len]];
+        let target: SocketAddr = "127.0.0.1:53".parse().expect("addr");
+        let mut client = Datagrams::with_client_session(0x0102_0304_0506_0708);
+        let mut fold = 0usize;
+        for _ in 0..rounds {
+            let packet = client
+                .seal_list(
+                    Method::Aes256Gcm,
+                    std::hint::black_box(&list),
+                    std::hint::black_box(&target),
+                    PAYLOAD,
+                )
+                .expect("seals");
+            fold = fold.wrapping_add(packet.len());
+        }
+        std::hint::black_box(fold)
+    }
+
+    #[inline(never)]
+    fn list_inplace_probe(buf: &mut [u8], rounds: usize) -> usize {
+        let key_len = Method::Aes256Gcm.key_len();
+        let list = vec![vec![0x11u8; key_len], vec![0x22u8; key_len]];
+        let target: SocketAddr = "127.0.0.1:53".parse().expect("addr");
+        let mut client = Datagrams::with_client_session(0x0102_0304_0506_0708);
+        let mut fold = 0usize;
+        for round in 0..rounds {
+            let at = round * STRIDE + SEAL_ROOM;
+            let packet = client
+                .seal_list_in_place(
+                    Method::Aes256Gcm,
+                    std::hint::black_box(&list),
+                    std::hint::black_box(&target),
+                    buf,
+                    at,
+                    PAYLOAD.len(),
+                )
+                .expect("seals");
+            fold = fold.wrapping_add(packet.len());
+        }
+        std::hint::black_box(fold)
+    }
+
+    #[inline(never)]
+    fn reply_stage_probe(rounds: usize) -> usize {
+        let psk = vec![0x33u8; Method::Aes256Gcm.key_len()];
+        let target: SocketAddr = "127.0.0.1:53".parse().expect("addr");
+        let mut server = Datagrams::with_client_session(0x0102_0304_0506_0708);
+        let mut fold = 0usize;
+        for _ in 0..rounds {
+            let packet = server
+                .seal_server(
+                    Method::Aes256Gcm,
+                    std::hint::black_box(&psk),
+                    0x7172_7374_7576_7778,
+                    std::hint::black_box(&target),
+                    PAYLOAD,
+                )
+                .expect("seals");
+            fold = fold.wrapping_add(packet.len());
+        }
+        std::hint::black_box(fold)
+    }
+
+    #[inline(never)]
+    fn reply_inplace_probe(buf: &mut [u8], rounds: usize) -> usize {
+        let psk = vec![0x33u8; Method::Aes256Gcm.key_len()];
+        let target: SocketAddr = "127.0.0.1:53".parse().expect("addr");
+        let mut server = Datagrams::with_client_session(0x0102_0304_0506_0708);
+        let mut fold = 0usize;
+        for round in 0..rounds {
+            let at = round * STRIDE + SEAL_ROOM;
+            let packet = server
+                .seal_server_in_place(
+                    Method::Aes256Gcm,
+                    std::hint::black_box(&psk),
+                    0x7172_7374_7576_7778,
+                    std::hint::black_box(&target),
+                    buf,
+                    at,
+                    PAYLOAD.len(),
+                )
+                .expect("seals");
+            fold = fold.wrapping_add(packet.len());
+        }
+        std::hint::black_box(fold)
+    }
+
+    #[test]
+    fn the_in_place_seal_costs_no_copy() {
+        let mut buf = frames();
+        let mut other = frames();
+        assert_eq!(
+            client_stage_probe(ROUNDS),
+            client_inplace_probe(&mut buf, ROUNDS)
+        );
+        assert_eq!(
+            list_stage_probe(ROUNDS),
+            list_inplace_probe(&mut other, ROUNDS)
+        );
+        let mut reply = frames();
+        assert_eq!(
+            reply_stage_probe(ROUNDS),
+            reply_inplace_probe(&mut reply, ROUNDS)
+        );
+    }
+
+    fn deterministic_reply_server(method: Method, psk: &[u8], client_session: u64) -> Datagrams {
+        let mut server = Datagrams::with_client_session(0x0102_0304_0506_0708);
+        let server_session: u64 = 0x1122_3344_5566_7788;
+        let cipher = if method.is_chacha() {
+            None
+        } else {
+            let sub = shadowsocks2022::session_subkey(psk, &server_session.to_be_bytes())
+                .expect("subkey");
+            Some(Cipher::from_subkey(method, &sub[..method.key_len()]).expect("cipher"))
+        };
+        server.sessions.insert(
+            client_session,
+            ServerUdp {
+                window: shadowsocks2022::SlidingWindow::new(),
+                seen: Instant::now(),
+                cipher: None,
+                user: None,
+                server_session,
+                server_packet: 0,
+                server_cipher: cipher,
+            },
+        );
+        server
+    }
+
+    /// Seal the same bytes through the staging vector and in place, retrying only when the wall
+    /// clock ticked between calls (the sealed prefix carries `now_secs`).
+    fn assert_staged_matches_in_place(
+        method: Method,
+        target: SocketAddr,
+        fresh: &impl Fn() -> Datagrams,
+        staged: &impl Fn(&mut Datagrams) -> Vec<u8>,
+        inplace: &impl Fn(&mut Datagrams, &mut [u8], usize) -> Vec<u8>,
+    ) {
+        let matched = (0..4).any(|_| {
+            let mut a = fresh();
+            let mut b = fresh();
+            let staged_bytes = staged(&mut a);
+            let mut buf = frames();
+            let inplace_bytes = inplace(&mut b, &mut buf, SEAL_ROOM);
+            staged_bytes == inplace_bytes
+        });
+        assert!(
+            matched,
+            "{method} at {target}: the in-place seal is not byte-identical to the staged seal"
+        );
+    }
+
+    #[test]
+    fn an_in_place_seal_matches_the_staged_bytes() {
+        let targets: [SocketAddr; 2] = [
+            "127.0.0.1:53".parse().expect("addr"),
+            "[2001:db8::1]:53".parse().expect("addr"),
+        ];
+        for method in [Method::Aes128Gcm, Method::Aes256Gcm] {
+            let psk = vec![0x11u8; method.key_len()];
+            for target in targets {
+                let staged = |d: &mut Datagrams| {
+                    d.seal(&psk, method, &target, PAYLOAD)
+                        .expect("seals")
+                        .to_vec()
+                };
+                let head = client_head(method, &target, 1);
+                let inplace = |d: &mut Datagrams, buf: &mut [u8], at: usize| {
+                    d.seal_in_place(&psk, method, &target, buf, at, PAYLOAD.len())
+                        .expect("seals")
+                        .to_vec()
+                };
+                let fresh = || Datagrams::with_client_session(0x0102_0304_0506_0708);
+                assert_staged_matches_in_place(method, target, &fresh, &staged, &inplace);
+                let mut tight = vec![0u8; head + PAYLOAD.len() + TAG_LEN - 1];
+                tight[head..head + PAYLOAD.len()].copy_from_slice(PAYLOAD);
+                let mut client = Datagrams::with_client_session(0x0102_0304_0506_0708);
+                assert!(
+                    client
+                        .seal_in_place(&psk, method, &target, &mut tight, head, PAYLOAD.len())
+                        .is_none(),
+                    "{method}: a buffer without the tag room refuses in-place sealing"
+                );
+                let mut short_head = frames();
+                assert!(
+                    client
+                        .seal_in_place(
+                            &psk,
+                            method,
+                            &target,
+                            &mut short_head,
+                            head - 1,
+                            PAYLOAD.len()
+                        )
+                        .is_none(),
+                    "{method}: a buffer without the headroom refuses in-place sealing"
+                );
+            }
+        }
+        for method in [Method::Aes128Gcm, Method::Aes256Gcm] {
+            let key_len = method.key_len();
+            let list = vec![vec![0x11u8; key_len], vec![0x22u8; key_len]];
+            let target: SocketAddr = "[2001:db8::1]:53".parse().expect("addr");
+            let staged = |d: &mut Datagrams| {
+                d.seal_list(method, &list, &target, PAYLOAD)
+                    .expect("seals")
+                    .to_vec()
+            };
+            let inplace = |d: &mut Datagrams, buf: &mut [u8], at: usize| {
+                d.seal_list_in_place(method, &list, &target, buf, at, PAYLOAD.len())
+                    .expect("seals")
+                    .to_vec()
+            };
+            let fresh = || Datagrams::with_client_session(0x0102_0304_0506_0708);
+            assert_staged_matches_in_place(method, target, &fresh, &staged, &inplace);
+        }
+        for method in [Method::Aes128Gcm, Method::Aes256Gcm] {
+            let psk = vec![0x33u8; method.key_len()];
+            let target: SocketAddr = "[2001:db8::1]:53".parse().expect("addr");
+            let client_session = 0x7172_7374_7576_7778;
+            let staged = |d: &mut Datagrams| {
+                d.seal_server(method, &psk, client_session, &target, PAYLOAD)
+                    .expect("seals")
+                    .to_vec()
+            };
+            let inplace = |d: &mut Datagrams, buf: &mut [u8], at: usize| {
+                d.seal_server_in_place(
+                    method,
+                    &psk,
+                    client_session,
+                    &target,
+                    buf,
+                    at,
+                    PAYLOAD.len(),
+                )
+                .expect("seals")
+                .to_vec()
+            };
+            let fresh = || deterministic_reply_server(method, &psk, client_session);
+            assert_staged_matches_in_place(method, target, &fresh, &staged, &inplace);
+        }
     }
 }

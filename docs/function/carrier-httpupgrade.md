@@ -112,6 +112,8 @@ The script names, per case, the fields on which the two sides are known to diffe
 
 **The record read's second copy of its own head.** A stream with no file descriptor cannot `peek`, so `read_exact_head` read into a 512-byte stack probe, copied every octet again into the head `Vec` it returned, and `split_off`'d the tail into a third trip through user space. It is the kept loop now, so a head of `H` crosses once and both record arms hand `UpReader` the buffer the read filled with the cursor past the head (`head-tail-allocations 0`), which `httpupgrade::tests::the_record_head_hands_over_the_buffer_it_filled` holds: the base arithmetic is off by the head's length the moment the tail gets a buffer of its own.
 
+**The bare-LF scan's per-octet walk.** After `foxy::head_end` proved the CRLF terminator, `upgrade_head_end` still walked every octet of the head one byte at a time looking for a bare-LF empty line (`\n\n` or `\n\r\n`), although a forwarded head is mostly header octets that are neither. The LF candidates now come from `foxy::octet_in`, the same eight-octet mask equation the HTTP front uses, and only a `\n` found is checked for the octet or two that close the line; a lone final `\n` still does not end a head, and the earlier of the CRLF and LF offsets still wins. `httpupgrade::tests::the_octet_lf_walk_is_the_byte_loop_at_every_head` holds every shape over `{?, \r, \n}` exhaustively to eight octets, every planted terminator at every start across the word lengths up to 513, and 5000 random heads against the old byte loop; `ops.yml` prices `head_fast` against `head_byte` in `the_head_end_costs_the_two_scans`. What did not move: the bytes consumed, the offset returned, and `foxy::head_end`'s own CRLF scan, which still runs first.
+
 
 ## Time
 

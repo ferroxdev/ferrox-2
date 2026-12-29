@@ -61,15 +61,23 @@ graph TD
 | syscalls-per-connect | UNBLESSED | scripts/count-ops.sh |
 | payload-copies-per-data-record | UNBLESSED | scripts/count-ops.sh |
 | nanoseconds-per-data-record | UNBLESSED | .github/workflows/bench.yml |
+| percent-decode-instructions | 13040 | ferrox_app::tailscale::taildrop::percent_cost::percent_fast |
+| derp-health-decode-instructions | 1296 | ferrox_app::tailscale::derp::health_cost::health_fast |
 <!-- counts:end -->
 
-There is no Tailscale matrix cell yet, so no operation, syscall, copy or duration has been blessed; all four rows stay `UNBLESSED`.
+There is no Tailscale matrix cell yet, so no operation, syscall, copy or duration has been blessed; those four core rows stay `UNBLESSED`.
 
 ## What was removed
 
 Tailscale is new here, so there is no earlier Tailscale path to remove. The endpoint is a rewrite against `sing-box`'s `protocol/tailscale`, not a port: it does not embed an upstream client, run an async runtime, open a kernel TUN, install system DNS or install system routes, and it reuses the tree's synchronous connections and userspace WireGuard stack.
 
 Generic incoming tailnet TCP/UDP routing is carried through the second userspace stack and the endpoint-tagged route plan. Taildrop receive and its peer API are carried through an inbound tap before that plan. The client control, netmap, MagicDNS, DERP client, userspace WireGuard, Taildrop and `on_demand` paths are carried. The embedded DERP relay server, CallMeMaybe/discovery lane, built-in SSH server and system TUN/LAN route integration are not carried; their configuration fields are parsed and warned rather than silently ignored. The DERP client tries every usable node in a region, rotating to the next after a connect, send or receive failure, and polls its reader. `on_demand` defers the initial control loop until the first TCP, UDP, DNS or Taildrop use and suspends it after 30 idle seconds. `preferred_by` route and DNS rule matching is not carried: the routing parser refuses such a rule and DNS rules are not applied.
+
+**A byte at a time through a Taildrop file name's escapes.** `taildrop::percent_decode` keeps an `octet_in` scan to return an unescaped name as the caller's own string, then writes each decoded or literal octet into the reserved output window through a raw cursor and sets the length once at the end; `tailscale::taildrop::percent_cost::the_taildrop_percent_decode_costs_the_run` prices it against the per-octet walk and the exhaustive sweep beside it holds the malformed and lossy shapes to the same answer. What was not removed: the decoded name is still owned as a `String` and the UTF-8 check still walks the output.
+
+**A header head walked four bytes at a time.** Control and Taildrop response heads find `\r\n\r\n` through the shared `foxy::head_end` scan instead of `windows(4).position`; `tailscale::control::head_cost::the_control_head_scan_costs_the_word_scan` and `tailscale::taildrop::head_cost::the_taildrop_head_scan_costs_the_word_scan` compare the old window walk against it at every prefix, and CI prices `head_old`/`head_new` for both. What was not removed: the Taildrop head is still copied into an owned `String` before parsing.
+
+**A DERP health frame body copied into a second string.** The DERP reader converted each health frame body with `String::from_utf8_lossy(&frame.body).into_owned()`, copying the received `Vec`; it now moves that buffer into the `String` for valid UTF-8 and keeps the lossy fallback only for invalid bytes. `tailscale::derp::health_cost::the_derp_health_body_costs_one_buffer` sweeps valid, non-UTF-8 and truncated bodies against the old copy, keeps the input-sized capacity, and prices `health_fast` at 1296 Ir against 3780 Ir (`derp-health-decode-instructions`), asserting one allocation against the old two. What was not removed: the health body is still parsed into an owned `String` because the event carries it across threads.
 
 ## Time
 

@@ -200,6 +200,7 @@ fn http_date() -> String {
 pub struct Conn<S> {
     reader: BufReader<S>,
     frame: Vec<u8>,
+    frame_init: usize,
     out: Vec<u8>,
     nonce: [u8; 32],
     hash_protocol: u8,
@@ -229,6 +230,7 @@ impl<S: Read + Write> Conn<S> {
         let mut conn = Self {
             reader: BufReader::with_capacity(READ_BUFFER, io),
             frame: Vec::new(),
+            frame_init: 0,
             out: Vec::new(),
             nonce: [0; 32],
             hash_protocol: 0,
@@ -252,6 +254,7 @@ impl<S: Read + Write> Conn<S> {
         let mut conn = Self {
             reader: BufReader::with_capacity(READ_BUFFER, io),
             frame: Vec::new(),
+            frame_init: 0,
             out: Vec::new(),
             nonce: [0; 32],
             hash_protocol: 0,
@@ -295,17 +298,26 @@ impl<S: Read + Write> Conn<S> {
     }
 
     fn read_more(&mut self, need: usize) -> Result<()> {
-        let mut scratch = [0u8; 4096];
         while self.frame.len() < need {
-            let want = (need - self.frame.len()).min(scratch.len());
-            match self.reader.read(&mut scratch[..want]) {
+            let have = self.frame.len();
+            // SAFETY: `frame_init` tracks the initialized prefix across reuse and growth.
+            unsafe {
+                crate::read::init_room(&mut self.frame, &mut self.frame_init, need);
+            }
+            match self.reader.read(&mut self.frame[have..need]) {
                 Ok(0) => {
+                    self.frame.truncate(have);
                     self.frame.clear();
                     return Err(Error::Other("unexpected end of SSTP stream".to_owned()));
                 }
-                Ok(size) => self.frame.extend_from_slice(&scratch[..size]),
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error.into()),
+                Ok(size) => self.frame.truncate(have + size),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                    self.frame.truncate(have);
+                }
+                Err(error) => {
+                    self.frame.truncate(have);
+                    return Err(error.into());
+                }
             }
         }
         Ok(())
@@ -327,11 +339,14 @@ impl<S: Read + Write> Conn<S> {
             )));
         }
         self.read_more(length)?;
-        let frame = std::mem::take(&mut self.frame);
-        let control = frame[1] & 1 != 0;
+        let control = self.frame[1] & 1 != 0;
         if !control {
-            return Ok((DATA, frame[HEADER_SIZE..].to_vec()));
+            let payload = self.frame[HEADER_SIZE..length].to_vec();
+            self.frame.clear();
+            return Ok((DATA, payload));
         }
+        let frame = self.frame[..length].to_vec();
+        self.frame.clear();
         if frame.len() < 8 {
             return Err(Error::InvalidControl("short control header".to_owned()));
         }
@@ -375,19 +390,23 @@ impl<S: Read + Write> Conn<S> {
         &mut self,
         payloads: impl IntoIterator<Item = &'a [u8]>,
     ) -> Result<()> {
-        self.out.clear();
-        for payload in payloads {
-            let length = HEADER_SIZE + payload.len();
-            if length > MAX_PACKET_SIZE {
-                self.out.clear();
-                return Err(Error::Other(format!(
-                    "SSTP data packet exceeds maximum length: {length}"
-                )));
+        self.write_data_records(|out| {
+            for payload in payloads {
+                push_data_record(out, payload)?;
             }
-            self.out.push(VERSION);
-            self.out.push(0);
-            self.out.extend_from_slice(&(length as u16).to_be_bytes());
-            self.out.extend_from_slice(payload);
+            Ok(())
+        })
+    }
+
+    /// Stages data records through `fill` into the connection's write buffer and flushes them in one write.
+    pub fn write_data_records(
+        &mut self,
+        fill: impl FnOnce(&mut Vec<u8>) -> Result<()>,
+    ) -> Result<()> {
+        self.out.clear();
+        if let Err(error) = fill(&mut self.out) {
+            self.out.clear();
+            return Err(error);
         }
         if self.out.is_empty() {
             return Ok(());
@@ -542,6 +561,37 @@ impl<S: Read + Write> Conn<S> {
         }
         Ok(())
     }
+}
+
+pub(crate) fn begin_data_record(out: &mut Vec<u8>) -> usize {
+    let at = out.len();
+    out.extend_from_slice(&[VERSION, 0, 0, 0]);
+    at
+}
+
+pub(crate) fn finish_data_record(out: &mut [u8], at: usize) -> Result<()> {
+    let length = out.len() - at;
+    if length > MAX_PACKET_SIZE {
+        return Err(Error::Other(format!(
+            "SSTP data packet exceeds maximum length: {length}"
+        )));
+    }
+    let length = length as u16;
+    out[at + 2] = (length >> 8) as u8;
+    out[at + 3] = length as u8;
+    Ok(())
+}
+
+fn push_data_record(out: &mut Vec<u8>, payload: &[u8]) -> Result<()> {
+    let length = HEADER_SIZE + payload.len();
+    if length > MAX_PACKET_SIZE {
+        return Err(Error::Other(format!(
+            "SSTP data packet exceeds maximum length: {length}"
+        )));
+    }
+    let at = begin_data_record(out);
+    out.extend_from_slice(payload);
+    finish_data_record(out, at)
 }
 
 pub fn status_error(frame: &[u8]) -> Result<()> {
@@ -732,4 +782,327 @@ pub fn data_packet(payload: &[u8]) -> Vec<u8> {
     frame.extend_from_slice(&((HEADER_SIZE + payload.len()) as u16).to_be_bytes());
     frame.extend_from_slice(payload);
     frame
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sstp::ppp::{self, Framing};
+    use std::io::Cursor;
+
+    fn conn() -> Conn<Cursor<Vec<u8>>> {
+        Conn {
+            reader: BufReader::new(Cursor::new(Vec::with_capacity(8192))),
+            frame: Vec::new(),
+            frame_init: 0,
+            out: Vec::new(),
+            nonce: [0; 32],
+            hash_protocol: 0,
+        }
+    }
+
+    #[inline]
+    fn old_write(packets: &[&[u8]], conn: &mut Conn<Cursor<Vec<u8>>>) {
+        let mut frames = Vec::new();
+        for &packet in packets {
+            frames.push(ppp::encode_packet_frame(
+                Framing::default(),
+                ppp::IPV4,
+                packet,
+            ));
+        }
+        if !frames.is_empty() {
+            conn.write_data_batch(frames.iter().map(Vec::as_slice))
+                .expect("writes");
+        }
+    }
+
+    #[inline]
+    fn new_write(packets: &[&[u8]], conn: &mut Conn<Cursor<Vec<u8>>>) {
+        conn.write_data_records(|out| {
+            for &packet in packets {
+                let at = begin_data_record(out);
+                ppp::append_packet_frame(Framing::default(), ppp::IPV4, packet, out);
+                finish_data_record(out, at)?;
+            }
+            Ok(())
+        })
+        .expect("writes");
+    }
+
+    #[inline(never)]
+    fn records_old(packets: &[&[u8]], conn: &mut Conn<Cursor<Vec<u8>>>) {
+        old_write(packets, conn);
+    }
+
+    #[inline(never)]
+    fn records_new(packets: &[&[u8]], conn: &mut Conn<Cursor<Vec<u8>>>) {
+        new_write(packets, conn);
+    }
+
+    #[test]
+    fn the_data_records_write_straight_into_the_reserved_window() {
+        let big = [0xa5u8; 1500];
+        let packets = [b"".as_slice(), b"query".as_slice(), big.as_slice()];
+        let mut old_conn = conn();
+        let mut new_conn = conn();
+        old_write(&packets, &mut old_conn);
+        new_write(&packets, &mut new_conn);
+        let old_bytes = old_conn.reader.get_ref().get_ref().clone();
+        let new_bytes = new_conn.reader.get_ref().get_ref().clone();
+        assert_eq!(old_bytes, new_bytes);
+        let mut expected = Vec::new();
+        for packet in packets {
+            let length = 4 + 4 + packet.len();
+            expected.extend_from_slice(&[VERSION, 0, (length >> 8) as u8, length as u8]);
+            expected.extend_from_slice(&[0xff, 3, 0x00, 0x21]);
+            expected.extend_from_slice(packet);
+        }
+        assert_eq!(new_bytes, expected);
+
+        let mut fast_conn = conn();
+        fast_conn.out.reserve(8192);
+        let capacity = fast_conn.out.capacity();
+        let base = fast_conn.out.as_ptr();
+        let ((), counts) = crate::alloc_count::measure(|| new_write(&packets, &mut fast_conn));
+        assert_eq!(counts.allocs, 0, "{counts:?}");
+        assert_eq!(counts.zeroed, 0, "{counts:?}");
+        assert_eq!(fast_conn.out.capacity(), capacity);
+        assert_eq!(fast_conn.out.as_ptr(), base);
+        assert_eq!(fast_conn.out, expected);
+
+        let mut slow_conn = conn();
+        slow_conn.out.reserve(8192);
+        let ((), old_counts) = crate::alloc_count::measure(|| old_write(&packets, &mut slow_conn));
+        assert_eq!(old_counts.allocs, 4, "{old_counts:?}");
+
+        let mut old_probe = conn();
+        old_probe.out.reserve(8192);
+        let mut new_probe = conn();
+        new_probe.out.reserve(8192);
+        let mut old_fold = 0usize;
+        let mut new_fold = 0usize;
+        for _ in 0..1024 {
+            old_probe.reader.get_mut().set_position(0);
+            old_probe.reader.get_mut().get_mut().clear();
+            records_old(&packets, &mut old_probe);
+            old_fold = old_fold.wrapping_add(std::hint::black_box(old_probe.out.len()));
+            new_probe.reader.get_mut().set_position(0);
+            new_probe.reader.get_mut().get_mut().clear();
+            records_new(&packets, &mut new_probe);
+            new_fold = new_fold.wrapping_add(std::hint::black_box(new_probe.out.len()));
+        }
+        assert_eq!(old_fold, new_fold);
+    }
+
+    fn read_conn(bytes: Vec<u8>) -> Conn<Cursor<Vec<u8>>> {
+        Conn {
+            reader: BufReader::new(Cursor::new(bytes)),
+            frame: Vec::new(),
+            frame_init: 0,
+            out: Vec::new(),
+            nonce: [0; 32],
+            hash_protocol: 0,
+        }
+    }
+
+    fn data_record(payload: &[u8]) -> Vec<u8> {
+        let mut frame = vec![VERSION, 0];
+        let length = HEADER_SIZE + 4 + payload.len();
+        frame.extend_from_slice(&(length as u16).to_be_bytes());
+        frame.extend_from_slice(&[0xff, 3, 0x00, 0x21]);
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    fn control_record(message: u16) -> Vec<u8> {
+        let mut frame = vec![VERSION, 1];
+        frame.extend_from_slice(&8u16.to_be_bytes());
+        frame.extend_from_slice(&message.to_be_bytes());
+        frame.extend_from_slice(&0u16.to_be_bytes());
+        frame
+    }
+
+    fn read_input() -> Vec<u8> {
+        let mut input = Vec::new();
+        input.extend_from_slice(&data_record(b"query"));
+        input.extend_from_slice(&control_record(ECHO_REQUEST));
+        input.extend_from_slice(&data_record(&[0xa5u8; 1200]));
+        input.extend_from_slice(&control_record(CALL_DISCONNECT_ACK));
+        input.extend_from_slice(&data_record(b""));
+        input
+    }
+
+    fn old_read_more(conn: &mut Conn<Cursor<Vec<u8>>>, need: usize) -> Result<()> {
+        let mut scratch = [0u8; 4096];
+        while conn.frame.len() < need {
+            let want = (need - conn.frame.len()).min(scratch.len());
+            match conn.reader.read(&mut scratch[..want]) {
+                Ok(0) => {
+                    conn.frame.clear();
+                    return Err(Error::Other("unexpected end of SSTP stream".to_owned()));
+                }
+                Ok(size) => conn.frame.extend_from_slice(&scratch[..size]),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn old_read_packet_raw(conn: &mut Conn<Cursor<Vec<u8>>>) -> Result<(u16, Vec<u8>)> {
+        old_read_more(conn, HEADER_SIZE)?;
+        if conn.frame[0] != VERSION {
+            let version = conn.frame[0];
+            conn.frame.clear();
+            return Err(Error::Other(format!("unsupported SSTP version: {version}")));
+        }
+        let length =
+            usize::from(u16::from_be_bytes([conn.frame[2], conn.frame[3]])) & MAX_PACKET_SIZE;
+        if length < HEADER_SIZE {
+            conn.frame.clear();
+            return Err(Error::Other(format!(
+                "invalid SSTP packet length: {length}"
+            )));
+        }
+        old_read_more(conn, length)?;
+        let frame = std::mem::take(&mut conn.frame);
+        conn.frame_init = 0;
+        let control = frame[1] & 1 != 0;
+        if !control {
+            return Ok((DATA, frame[HEADER_SIZE..].to_vec()));
+        }
+        if frame.len() < 8 {
+            return Err(Error::InvalidControl("short control header".to_owned()));
+        }
+        let message = u16::from_be_bytes([frame[4], frame[5]]);
+        if message == DATA || message > ECHO_RESPONSE {
+            return Err(Error::InvalidControl(format!(
+                "unknown message type: {message}"
+            )));
+        }
+        if message >= CALL_DISCONNECT_ACK && u16::from_be_bytes([frame[6], frame[7]]) != 0 {
+            return Err(Error::InvalidControl(format!(
+                "unexpected attributes in message {message}"
+            )));
+        }
+        Ok((message, frame))
+    }
+
+    #[inline(never)]
+    fn read_old(conn: &mut Conn<Cursor<Vec<u8>>>, count: usize) -> usize {
+        let mut fold = 0usize;
+        for _ in 0..count {
+            let (message, payload) = old_read_packet_raw(conn).expect("old read");
+            fold = fold.wrapping_add(std::hint::black_box(message as usize ^ payload.len()));
+        }
+        fold
+    }
+
+    #[inline(never)]
+    fn read_new(conn: &mut Conn<Cursor<Vec<u8>>>, count: usize) -> usize {
+        let mut fold = 0usize;
+        for _ in 0..count {
+            let (message, payload) = conn.read_packet_raw().expect("new read");
+            fold = fold.wrapping_add(std::hint::black_box(message as usize ^ payload.len()));
+        }
+        fold
+    }
+
+    #[test]
+    fn the_inbound_packet_reads_into_one_persistent_frame() {
+        let input = read_input();
+        let mut old_conn = read_conn(input.clone());
+        let mut new_conn = read_conn(input.clone());
+        for _ in 0..5 {
+            let old = old_read_packet_raw(&mut old_conn);
+            let new = new_conn.read_packet_raw();
+            match (old, new) {
+                (Ok(old), Ok(new)) => assert_eq!(old, new),
+                (Err(old), Err(new)) => assert_eq!(old.to_string(), new.to_string()),
+                _ => panic!("the old and new readers disagreed"),
+            }
+        }
+
+        let mut steady_input = data_record(&[0xa5u8; 1200]);
+        steady_input.extend_from_slice(&data_record(b"query"));
+        steady_input.extend_from_slice(&control_record(ECHO_REQUEST));
+        steady_input.extend_from_slice(&data_record(b""));
+        steady_input.extend_from_slice(&control_record(CALL_DISCONNECT_ACK));
+        let mut steady = read_conn(steady_input);
+        let first = steady.read_packet_raw().expect("first read");
+        std::hint::black_box(&first);
+        let base = steady.frame.as_ptr();
+        let capacity = steady.frame.capacity();
+        for _ in 0..4 {
+            let packet = steady.read_packet_raw().expect("read");
+            std::hint::black_box(&packet);
+            assert_eq!(
+                steady.frame.as_ptr(),
+                base,
+                "the read frame was reallocated"
+            );
+            assert_eq!(steady.frame.capacity(), capacity, "the read frame grew");
+        }
+
+        let packets = 15usize;
+        let mut many = Vec::new();
+        for _ in 0..packets {
+            many.extend_from_slice(&data_record(&[0x5au8; 1200]));
+        }
+        let mut new_measured = read_conn(many.clone());
+        let warm = new_measured.read_packet_raw().expect("warm read");
+        std::hint::black_box(&warm);
+        new_measured.reader = BufReader::new(Cursor::new(many.clone()));
+        new_measured.frame.clear();
+        let (new_fold, new_counts) =
+            crate::alloc_count::measure(|| read_new(&mut new_measured, packets));
+        let mut old_measured = read_conn(many);
+        let (old_fold, old_counts) =
+            crate::alloc_count::measure(|| read_old(&mut old_measured, packets));
+        assert_eq!(new_fold, old_fold);
+        assert_eq!(
+            new_counts.allocs, packets,
+            "one allocation per returned payload: {new_counts:?}"
+        );
+        assert_eq!(new_counts.zeroed, 0, "{new_counts:?}");
+        assert!(
+            old_counts.allocs >= packets * 2,
+            "the old reader reallocated the frame per packet: {old_counts:?}"
+        );
+
+        let mut old_probe = read_conn(input.clone());
+        let mut new_probe = read_conn(input);
+        let mut old_fold = 0usize;
+        let mut new_fold = 0usize;
+        for _ in 0..1024 {
+            old_probe.reader.get_mut().set_position(0);
+            old_probe.frame.clear();
+            old_fold = old_fold.wrapping_add(read_old(&mut old_probe, 5));
+            new_probe.reader.get_mut().set_position(0);
+            new_probe.frame.clear();
+            new_fold = new_fold.wrapping_add(read_new(&mut new_probe, 5));
+        }
+        assert_eq!(old_fold, new_fold);
+    }
+
+    #[test]
+    fn the_oversized_data_record_is_refused_before_staging() {
+        let payload = vec![0u8; MAX_PACKET_SIZE];
+        let mut staged = conn();
+        staged.out.reserve(64);
+        let capacity = staged.out.capacity();
+        let base = staged.out.as_ptr();
+        let error = staged.write_data(&payload).expect_err("oversized record");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "SSTP data packet exceeds maximum length: {}",
+                HEADER_SIZE + payload.len()
+            )
+        );
+        assert_eq!(staged.out.len(), 0);
+        assert_eq!(staged.out.capacity(), capacity);
+        assert_eq!(staged.out.as_ptr(), base);
+    }
 }

@@ -1264,7 +1264,7 @@ fn server_config(entry: ferrox_core::tls::CertEntry) -> Res<Arc<rustls::ServerCo
             PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(entry.key_der))
         }
     };
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = ferrox_core::tls::ring_provider();
     let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|error| format!("slipstream: tls config: {error}"))?

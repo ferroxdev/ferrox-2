@@ -26,7 +26,7 @@ use rustls::client::{
 };
 use rustls::crypto::SecureRandom;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
-use rustls::quic::{ClientConnection, DirectionalKeys, KeyChange, Keys, Secrets, Version};
+use rustls::quic::{ClientConnection, DirectionalKeys, KeyChange, Keys, Secrets, Space, Version};
 use rustls::server::{ProducesTickets, ServerConfig, ServerConnection};
 use rustls::sign::CertifiedKey;
 use rustls::{DigitallySignedStruct, Side, SignatureScheme};
@@ -315,7 +315,7 @@ fn psk_tickets() -> &'static Mutex<HashMap<String, u8>> {
 fn verifier() -> Arc<dyn ServerCertVerifier> {
     Arc::clone(QUIC_VERIFIER.get_or_init(|| {
         Arc::new(NoVerify {
-            schemes: rustls::crypto::ring::default_provider()
+            schemes: ferrox_core::tls::ring_provider()
                 .signature_verification_algorithms
                 .supported_schemes(),
         }) as Arc<dyn ServerCertVerifier>
@@ -608,7 +608,7 @@ fn drive_handshake(
 
 /// The AES-128-GCM suite the obfuscated ticket names, forced on both local ends.
 fn psk_provider() -> rustls::crypto::CryptoProvider {
-    let mut provider = rustls::crypto::ring::default_provider();
+    let mut provider = ferrox_core::tls::ring_provider();
     provider.cipher_suites = vec![rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256];
     provider
 }
@@ -2706,8 +2706,13 @@ impl Engine {
                 continue;
             }
             let chunk_len = data.len() - skip;
+            let tls_space = match space {
+                INITIAL => Space::Initial,
+                HANDSHAKE => Space::Handshake,
+                _ => Space::ApplicationData,
+            };
             self.tls
-                .read_hs(&data[skip..])
+                .read_hs_in_space(&data[skip..], tls_space)
                 .map_err(|error| format!("psiphon quic tls: {error}"))?;
             self.crypto_next[space] = next.saturating_add(chunk_len as u64);
             self.pump_tls()?;
@@ -2997,7 +3002,7 @@ fn client_config(
     early: bool,
     resume: bool,
 ) -> Result<rustls::ClientConfig, String> {
-    let mut provider = rustls::crypto::ring::default_provider();
+    let mut provider = ferrox_core::tls::ring_provider();
     if randomized {
         randomize_cipher_suites(&mut provider);
         randomize_kx_groups(&mut provider);
@@ -3734,7 +3739,7 @@ mod tests {
 
     #[test]
     fn randomized_cipher_suites_stay_tls13() {
-        let mut provider = rustls::crypto::ring::default_provider();
+        let mut provider = ferrox_core::tls::ring_provider();
         randomize_cipher_suites(&mut provider);
         let first = provider
             .cipher_suites
@@ -3751,7 +3756,7 @@ mod tests {
 
     #[test]
     fn randomized_key_groups_keep_x25519_as_the_key_share() {
-        let mut provider = rustls::crypto::ring::default_provider();
+        let mut provider = ferrox_core::tls::ring_provider();
         randomize_kx_groups(&mut provider);
         let first = provider.kx_groups.first().expect("a group");
         assert_eq!(u16::from(first.name()), 0x001d);

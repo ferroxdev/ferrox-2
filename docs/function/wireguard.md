@@ -34,7 +34,7 @@ graph TD
 | syscalls-per-transport-record | UNBLESSED | scripts/count-ops.sh |
 | wireguard-raw-down-8-client-ubuntu-arm-mib-per-second | 220 | CI benchmark-matrix.yml |
 | seconds-per-relayed-megabyte | 0.0045 | CI benchmark-matrix.yml (220 MiB/s down-8) |
-| route-scan-instructions | 68609 | scripts/count-ops.sh |
+| route-scan-instructions | 66563 | scripts/count-ops.sh |
 | route-table-instructions | 585 | scripts/count-ops.sh |
 | transport-header-bytes | 16 | ferrox-core-wireguard::tests::the_reference_message_sizes |
 | initiation-bytes | 148 | ferrox-core-wireguard::tests::the_reference_message_sizes |

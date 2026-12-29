@@ -71,7 +71,7 @@ A flush hands the socket writer every due segment in batches of up to sixteen: o
 | udphop-time | UNBLESSED | CI bench.yml (no cell yet) |
 | noise-ops-retired-instructions | UNBLESSED | scripts/count-ops.sh |
 | empty-mask-copy-probe-ops | 395819 | scripts/count-ops.sh |
-| empty-mask-borrow-probe-ops | 378279 | scripts/count-ops.sh |
+| empty-mask-borrow-probe-ops | 378278 | scripts/count-ops.sh |
 | noise-syscalls-per-datagram | UNBLESSED | scripts/count-ops.sh |
 | noise-copies-per-datagram | UNBLESSED | scripts/count-ops.sh |
 | noise-time | UNBLESSED | CI bench.yml (no cell yet) |

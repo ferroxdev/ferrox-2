@@ -29,9 +29,9 @@ graph TD
 | key | value | checked by |
 | --- | --- | --- |
 | ops-retired-instructions | UNBLESSED | scripts/count-ops.sh |
-| auth-header-instructions | 45435 | ferrox-core-tuic::tests::auth_header_new |
-| dissociate-header-instructions | 20831 | ferrox-core-tuic::tests::dissociate_header_new |
-| connect-header-instructions | 702340 | ferrox-core-tuic::tests::connect_header_new |
+| auth-header-instructions | 45428 | ferrox-core-tuic::tests::auth_header_new |
+| dissociate-header-instructions | 20825 | ferrox-core-tuic::tests::dissociate_header_new |
+| connect-header-instructions | 1124236 | ferrox-core-tuic::tests::connect_header_new |
 | syscalls-per-connect | UNBLESSED | scripts/count-ops.sh |
 | packet-run-clock-reads | 1 | ferrox-app-tuic::tests::a_packet_run_stamps_its_associations_from_one_clock |
 | single-fragment-payload-copies-per-packet | 0 | ferrox-app-tuic::tests::a_single_fragment_packet_payload_is_not_copied |
@@ -47,6 +47,7 @@ graph TD
 | uni-read-first-frame-tail-allocations | 0 | ferrox-app-tuic::tests::a_uni_run_keeps_only_the_partial_tail |
 | expiry-map-passes-per-sweep | 2 | ferrox-app-tuic::tests::every_expired_association_costs_one_pass_per_map |
 | uuid-compare-instructions | 2844 | ferrox-app-tuic::math_order14_eq_cost::eq_fast |
+| fragment-header-instructions | 262956 | ferrox-core-tuic::tests::fragment_new |
 <!-- counts:end -->
 
 4 hot-path quantities gated at exactly 0; 2 still `UNBLESSED` pending CI pricing.
@@ -74,7 +75,7 @@ Zero-copy/zero-allocation on the hot path: `single-fragment-payload-copies-per-p
 
 
 
-The UUID compare calls the relay's word-folded `constant_time_eq` rather than folding one byte at a time (`eq_fast`, `ops.yml`).
+The authentication header, DISSOCIATE, CONNECT address header and PACKET fragment header each reserve once and write their fixed fields, address and payload straight into the spare window before setting the length, instead of staging a stack array or calling `extend_from_slice` once per field. `an_auth_header_is_one_write`, `a_dissociate_header_is_one_write`, `a_connect_header_is_one_write` and `a_fragment_header_is_one_write` compare the old and new bytes, and `scripts/method-ops.txt` prices all four old/new pairs. The UUID compare calls the relay's word-folded `constant_time_eq` rather than folding one byte at a time (`eq_fast`, `ops.yml`).
 
 Against sing-box and Zray-Core this is a rewrite, not a port: no upstream line or test enters this tree. One wire codec and one association table serve both roles, where the references keep separate inbound and outbound framing. Against Xray-core no removal is claimed: the pinned tree carries no TUIC transport to compare with.
 

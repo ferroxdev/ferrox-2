@@ -58,7 +58,7 @@ use rustls::crypto::{
     SupportedKxGroup,
 };
 use rustls::pki_types::ServerName;
-use rustls::quic::{ClientConnection, KeyChange, ServerConnection, Version};
+use rustls::quic::{ClientConnection, KeyChange, ServerConnection, Space, Version};
 use rustls::{ClientConfig, Error as TlsError, NamedGroup, ServerConfig};
 
 const TLS13_DOWNGRADE_SENTINEL_TLS12: [u8; 8] = *b"DOWNGRD\x01";
@@ -366,7 +366,7 @@ pub fn x25519_group() -> &'static dyn SupportedKxGroup {
 }
 
 pub fn provider() -> CryptoProvider {
-    let mut provider = rustls::crypto::ring::default_provider();
+    let mut provider = ferrox_core::tls::ring_provider();
     provider.secure_random = secure_random();
     provider.kx_groups = vec![x25519_group()];
     provider
@@ -736,7 +736,7 @@ pub fn server_connection(
 ) -> Result<(ServerConnection, TlsWrites), TlsError> {
     if !jls.enable || auth.user().is_none() {
         let mut connection = ServerConnection::new(config, version, params)?;
-        connection.read_hs(client_hello)?;
+        connection.read_hs_in_space(client_hello, Space::Initial)?;
         let writes = drain_write(&mut connection);
         return Ok((connection, writes));
     }
@@ -747,7 +747,7 @@ pub fn server_connection(
     let dry_flight = {
         let _guard = install_deterministic(seed, None);
         let mut connection = ServerConnection::new(Arc::clone(&config), version, params.clone())?;
-        connection.read_hs(client_hello)?;
+        connection.read_hs_in_space(client_hello, Space::Initial)?;
         let writes = drain_write(&mut connection);
         writes
             .into_iter()
@@ -770,7 +770,7 @@ pub fn server_connection(
     }
     let _guard = install_deterministic(seed, Some(fake));
     let mut connection = ServerConnection::new(config, version, params)?;
-    connection.read_hs(client_hello)?;
+    connection.read_hs_in_space(client_hello, Space::Initial)?;
     let writes = drain_write(&mut connection);
     Ok((connection, writes))
 }

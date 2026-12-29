@@ -1758,6 +1758,7 @@ impl Service {
                     .timeout_global(Some(Duration::from_secs(15)))
                     .user_agent(format!("ferrox-client/{}", env!("CARGO_PKG_VERSION")))
                     .https_only(true)
+                    .tls_config(crate::ureq_tls_config())
                     .build()
                     .into();
                 let result = agent
@@ -2034,12 +2035,14 @@ fn fetch_exit_at(
 }
 
 fn trace_over_tls(stream: &mut TcpStream, host: &str) -> Result<String, String> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let config =
+        rustls::ClientConfig::builder_with_provider(Arc::new(ferrox_core::tls::ring_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|error| error.to_string())?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     let server_name = rustls::pki_types::ServerName::try_from(host)
         .map_err(|error| error.to_string())?
         .to_owned();
@@ -2247,6 +2250,7 @@ fn fetch_subscription(subscription: &Subscription) -> Result<Vec<Profile>, Strin
         .timeout_global(Some(Duration::from_secs(30)))
         .user_agent(format!("ferrox-client/{}", env!("CARGO_PKG_VERSION")))
         .max_redirects(0)
+        .tls_config(crate::ureq_tls_config())
         .build();
     let agent: ureq::Agent = ureq::Agent::with_parts(
         config,

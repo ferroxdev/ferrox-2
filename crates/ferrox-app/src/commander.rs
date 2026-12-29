@@ -2067,24 +2067,49 @@ fn grpc_message(body: &[u8]) -> Option<&[u8]> {
 
 fn percent(text: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    if text.bytes().all(percent_keep) {
+    let bytes = text.as_bytes();
+    let Some(first) = percent_escape_in(bytes, 0) else {
         return text.to_owned();
+    };
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    let mut hit = first;
+    loop {
+        out.extend_from_slice(&bytes[at..hit]);
+        let byte = bytes[hit];
+        out.push(b'%');
+        out.push(HEX[usize::from(byte >> 4)]);
+        out.push(HEX[usize::from(byte & 0x0f)]);
+        at = hit + 1;
+        let Some(next) = percent_escape_in(bytes, at) else {
+            out.extend_from_slice(&bytes[at..]);
+            break;
+        };
+        hit = next;
     }
-    let mut out = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        if percent_keep(byte) {
-            out.push(byte as char);
-        } else {
-            out.push('%');
-            out.push(HEX[usize::from(byte >> 4)] as char);
-            out.push(HEX[usize::from(byte & 0x0f)] as char);
-        }
-    }
-    out
+    String::from_utf8(out).expect("percent escapes write ASCII")
 }
 
-fn percent_keep(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte)
+const fn percent_keep(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~')
+}
+
+const PERCENT_KEEP: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut at = 0usize;
+    while at < 256 {
+        table[at] = percent_keep(at as u8);
+        at += 1;
+    }
+    table
+};
+
+fn percent_escape_in(bytes: &[u8], from: usize) -> Option<usize> {
+    bytes
+        .get(from..)?
+        .iter()
+        .position(|&byte| !PERCENT_KEEP[usize::from(byte)])
+        .map(|hit| from + hit)
 }
 
 /// The handler config this tree can synthesize for a JSON inbound: its tag, and nothing else.
@@ -4718,6 +4743,27 @@ mod percent_cost {
         let escaped = "a service/path?x=1&y=2";
         assert_eq!(percent_fast(escaped, 4), percent_old(escaped, 4));
         assert_eq!(super::percent(escaped), old_percent(escaped));
+        for byte in 0u8..=127 {
+            let single = (byte as char).to_string();
+            assert_eq!(super::percent(&single), old_percent(&single), "{byte:#x}");
+        }
+        for text in ["", "é", "aé b", "~-._", "\u{7f}", "\u{ff}"] {
+            assert_eq!(super::percent(text), old_percent(text), "{text:?}");
+        }
+        let alphabet = ['a', 'Z', '0', '-', '.', '~', ' ', '/', '%', '?'];
+        let mut buf = String::new();
+        for len in 0..=3usize {
+            let count = alphabet.len().pow(u32::try_from(len).expect("fits"));
+            for code in 0..count {
+                let mut rest = code;
+                buf.clear();
+                for _ in 0..len {
+                    buf.push(alphabet[rest % alphabet.len()]);
+                    rest /= alphabet.len();
+                }
+                assert_eq!(super::percent(&buf), old_percent(&buf), "{buf:?}");
+            }
+        }
     }
 }
 

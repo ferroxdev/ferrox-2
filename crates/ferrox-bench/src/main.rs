@@ -11,6 +11,7 @@ mod compare_process;
 mod count;
 mod earlydata;
 mod framing;
+mod headbench;
 mod json;
 mod linkconfig;
 mod make_tls;
@@ -821,7 +822,7 @@ struct Gate5 {
     engines: usize,
 }
 
-/// Whether this invocation is the codec's own measurement: a run that names no engines to drive traffic is the one with the machine to itself, and gates 3 to 11 are only readable there.
+/// Whether this invocation is the codec's own measurement: a run that names no engines to drive traffic is the one with the machine to itself, and gates 3 to 12 are only readable there.
 fn codec_measured(args: &Args) -> bool {
     args.engines.is_empty()
 }
@@ -1047,7 +1048,7 @@ fn main() {
 
     let mut report = build_report(&declared, shapes, measured_lengths, &rows);
 
-    let (frames, seals, muxed, early, aes_gcm_rows, b64_rows) = if codec {
+    let (frames, seals, muxed, early, aes_gcm_rows, b64_rows, head_end_rows) = if codec {
         let frames = gate_four(&mut report);
         report.push_str(&tuicbench::report());
         report.push_str(&shadowquicbench::report());
@@ -1063,7 +1064,21 @@ fn main() {
             b64_rows.len()
         );
         report.push_str(&b64bench::report(&b64_rows));
-        (frames, seals, muxed, early, aes_gcm_rows, b64_rows)
+        let head_end_rows = headbench::gate_head_end();
+        println!(
+            "gate 12 passed: {} head-end rows, each the shipped scan against the serial word walk it replaced",
+            head_end_rows.len()
+        );
+        report.push_str(&headbench::report(&head_end_rows));
+        (
+            frames,
+            seals,
+            muxed,
+            early,
+            aes_gcm_rows,
+            b64_rows,
+            head_end_rows,
+        )
     } else {
         Default::default()
     };
@@ -1100,6 +1115,10 @@ fn main() {
         .iter()
         .filter(|r| r.ratio() < b64bench::PARITY)
         .collect();
+    let slow_heads: Vec<&framing::Row> = head_end_rows
+        .iter()
+        .filter(|r| r.ratio() < headbench::PARITY)
+        .collect();
     assert!(
         slow_b64.is_empty(),
         "BASE64 REGRESSION: the shipped coder is slower than the loop it replaced at {} row(s), \
@@ -1110,6 +1129,21 @@ fn main() {
             .map(|r| r.ratio())
             .fold(f64::INFINITY, f64::min),
         slow_b64
+            .iter()
+            .map(|r| format!("{}={:.3}x", r.name, r.ratio()))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    assert!(
+        slow_heads.is_empty(),
+        "HEAD END REGRESSION: the shipped terminator scan is slower than the serial word walk at {} row(s), \
+         worst {:.3}x: {}",
+        slow_heads.len(),
+        slow_heads
+            .iter()
+            .map(|r| r.ratio())
+            .fold(f64::INFINITY, f64::min),
+        slow_heads
             .iter()
             .map(|r| format!("{}={:.3}x", r.name, r.ratio()))
             .collect::<Vec<_>>()

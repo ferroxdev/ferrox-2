@@ -95,27 +95,59 @@ impl SocksAddr {
         self.address.encoded_len() + 2
     }
 
-    pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), FrameError> {
+    fn checked_encoded_len(&self) -> Result<usize, FrameError> {
         match &self.address {
-            Address::V4(octets) => {
-                out.push(1);
-                out.extend_from_slice(octets);
-            }
-            Address::V6(octets) => {
-                out.push(4);
-                out.extend_from_slice(octets);
-            }
+            Address::V4(_) => Ok(7),
+            Address::V6(_) => Ok(19),
             Address::Domain(name) => {
                 if name.len() > MAX_DOMAIN {
                     return Err(FrameError::DomainTooLong);
                 }
-                out.push(3);
-                out.push(name.len() as u8);
-                out.extend_from_slice(name);
+                Ok(name.len() + 4)
             }
         }
-        out.extend_from_slice(&self.port.to_be_bytes());
+    }
+
+    pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), FrameError> {
+        let len = self.checked_encoded_len()?;
+        let start = out.len();
+        out.reserve(len);
+        // SAFETY: reserve made room for the tag, length, name and port.
+        unsafe {
+            write_address(out.as_mut_ptr().add(start), &self.address, self.port);
+            out.set_len(start + len);
+        }
         Ok(())
+    }
+}
+
+/// Writes the address tag, address and big-endian port at `dst`.
+///
+/// # Safety
+/// `dst` must be valid for writes of the address's encoded length in bytes.
+unsafe fn write_address(dst: *mut u8, address: &Address, port: u16) {
+    // SAFETY: the caller guarantees room for the tag, address and port.
+    unsafe {
+        match address {
+            Address::V4(octets) => {
+                dst.write(1);
+                std::ptr::copy_nonoverlapping(octets.as_ptr(), dst.add(1), 4);
+                dst.add(5).cast::<u16>().write_unaligned(port.to_be());
+            }
+            Address::V6(octets) => {
+                dst.write(4);
+                std::ptr::copy_nonoverlapping(octets.as_ptr(), dst.add(1), 16);
+                dst.add(17).cast::<u16>().write_unaligned(port.to_be());
+            }
+            Address::Domain(name) => {
+                dst.write(3);
+                dst.add(1).write(name.len() as u8);
+                std::ptr::copy_nonoverlapping(name.as_ptr(), dst.add(2), name.len());
+                dst.add(2 + name.len())
+                    .cast::<u16>()
+                    .write_unaligned(port.to_be());
+            }
+        }
     }
 }
 
@@ -185,8 +217,23 @@ pub fn encode_request(
     ) {
         return Err(FrameError::BadAddressType(tag));
     }
-    out.push(tag);
-    destination.encode(out)
+    let len = match destination.checked_encoded_len() {
+        Ok(len) => len,
+        Err(err) => {
+            out.push(tag);
+            return Err(err);
+        }
+    };
+    let start = out.len();
+    out.reserve(len + 1);
+    // SAFETY: reserve made room for the request tag and the whole address.
+    unsafe {
+        let dst = out.as_mut_ptr().add(start);
+        dst.write(tag);
+        write_address(dst.add(1), &destination.address, destination.port);
+        out.set_len(start + len + 1);
+    }
+    Ok(())
 }
 
 pub fn encode_udp_control(
@@ -194,8 +241,16 @@ pub fn encode_udp_control(
     id: u16,
     out: &mut Vec<u8>,
 ) -> Result<(), FrameError> {
-    destination.encode(out)?;
-    out.extend_from_slice(&id.to_be_bytes());
+    let len = destination.checked_encoded_len()?;
+    let start = out.len();
+    out.reserve(len + 2);
+    // SAFETY: reserve made room for the address and the association id.
+    unsafe {
+        let dst = out.as_mut_ptr().add(start);
+        write_address(dst, &destination.address, destination.port);
+        dst.add(len).cast::<u16>().write_unaligned(id.to_be());
+        out.set_len(start + len + 2);
+    }
     Ok(())
 }
 
@@ -666,6 +721,227 @@ mod tests {
             ]
         );
     }
+    fn address_cases() -> [SocksAddr; 3] {
+        [
+            SocksAddr {
+                address: Address::V4([192, 0, 2, 7]),
+                port: 80,
+            },
+            SocksAddr {
+                address: Address::V6([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]),
+                port: 8443,
+            },
+            sample_domain(),
+        ]
+    }
+
+    #[inline]
+    fn address_encode_old(destination: &SocksAddr, out: &mut Vec<u8>) -> Result<(), FrameError> {
+        match &destination.address {
+            Address::V4(octets) => {
+                out.push(1);
+                out.extend_from_slice(octets);
+            }
+            Address::V6(octets) => {
+                out.push(4);
+                out.extend_from_slice(octets);
+            }
+            Address::Domain(name) => {
+                if name.len() > MAX_DOMAIN {
+                    return Err(FrameError::DomainTooLong);
+                }
+                out.push(3);
+                out.push(name.len() as u8);
+                out.extend_from_slice(name);
+            }
+        }
+        out.extend_from_slice(&destination.port.to_be_bytes());
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn address_old(destination: &SocksAddr, out: &mut Vec<u8>) -> Result<(), FrameError> {
+        address_encode_old(destination, out)
+    }
+
+    #[inline(never)]
+    fn address_new(destination: &SocksAddr, out: &mut Vec<u8>) -> Result<(), FrameError> {
+        destination.encode(out)
+    }
+
+    #[inline(never)]
+    fn request_old(tag: u8, destination: &SocksAddr, out: &mut Vec<u8>) -> Result<(), FrameError> {
+        if !matches!(
+            tag,
+            REQ_CONNECT | REQ_BIND | REQ_ASSOCIATE_DATAGRAM | REQ_ASSOCIATE_STREAM
+        ) {
+            return Err(FrameError::BadAddressType(tag));
+        }
+        out.push(tag);
+        address_encode_old(destination, out)
+    }
+
+    #[inline(never)]
+    fn request_new(tag: u8, destination: &SocksAddr, out: &mut Vec<u8>) -> Result<(), FrameError> {
+        encode_request(tag, destination, out)
+    }
+
+    #[inline(never)]
+    fn udp_control_old(
+        destination: &SocksAddr,
+        id: u16,
+        out: &mut Vec<u8>,
+    ) -> Result<(), FrameError> {
+        address_encode_old(destination, out)?;
+        out.extend_from_slice(&id.to_be_bytes());
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn udp_control_new(
+        destination: &SocksAddr,
+        id: u16,
+        out: &mut Vec<u8>,
+    ) -> Result<(), FrameError> {
+        encode_udp_control(destination, id, out)
+    }
+
+    #[test]
+    fn an_address_encodes_into_one_reserved_window() {
+        for destination in address_cases() {
+            let mut old = Vec::new();
+            let mut new = Vec::new();
+            old.extend_from_slice(b"prefix");
+            new.extend_from_slice(b"prefix");
+            address_old(&destination, &mut old).unwrap();
+            address_new(&destination, &mut new).unwrap();
+            assert_eq!(old, new);
+            let mut old_fold = 0usize;
+            let mut new_fold = 0usize;
+            for _ in 0..4096 {
+                old.clear();
+                address_old(std::hint::black_box(&destination), &mut old).unwrap();
+                old_fold = old_fold.wrapping_add(std::hint::black_box(old.len()));
+                new.clear();
+                address_new(std::hint::black_box(&destination), &mut new).unwrap();
+                new_fold = new_fold.wrapping_add(std::hint::black_box(new.len()));
+            }
+            assert_eq!(old_fold, new_fold);
+        }
+        let long = SocksAddr {
+            address: Address::Domain(vec![b'a'; MAX_DOMAIN + 1]),
+            port: 1,
+        };
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        assert_eq!(address_old(&long, &mut old), address_new(&long, &mut new));
+        assert_eq!(old, new);
+    }
+
+    #[test]
+    fn a_request_prefix_and_address_are_one_write() {
+        let destinations = [
+            address_cases()[0].clone(),
+            address_cases()[1].clone(),
+            address_cases()[2].clone(),
+            SocksAddr {
+                address: Address::Domain(vec![b'a'; MAX_DOMAIN]),
+                port: 0x1234,
+            },
+        ];
+        for tag in [
+            REQ_CONNECT,
+            REQ_BIND,
+            REQ_ASSOCIATE_DATAGRAM,
+            REQ_ASSOCIATE_STREAM,
+        ] {
+            for destination in &destinations {
+                let mut old = Vec::new();
+                let mut new = Vec::new();
+                old.extend_from_slice(b"prefix");
+                new.extend_from_slice(b"prefix");
+                request_old(tag, destination, &mut old).unwrap();
+                request_new(tag, destination, &mut new).unwrap();
+                assert_eq!(old, new);
+                let mut old_fold = 0usize;
+                let mut new_fold = 0usize;
+                for _ in 0..4096 {
+                    old.clear();
+                    request_old(tag, std::hint::black_box(destination), &mut old).unwrap();
+                    old_fold = old_fold.wrapping_add(std::hint::black_box(old.len()));
+                    new.clear();
+                    request_new(tag, std::hint::black_box(destination), &mut new).unwrap();
+                    new_fold = new_fold.wrapping_add(std::hint::black_box(new.len()));
+                }
+                assert_eq!(old_fold, new_fold);
+            }
+        }
+        let long = SocksAddr {
+            address: Address::Domain(vec![b'a'; MAX_DOMAIN + 1]),
+            port: 1,
+        };
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        assert_eq!(
+            request_old(REQ_CONNECT, &long, &mut old),
+            request_new(REQ_CONNECT, &long, &mut new)
+        );
+        assert_eq!(old, new);
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        assert_eq!(
+            request_old(REQ_AUTHENTICATE, &sample_domain(), &mut old),
+            request_new(REQ_AUTHENTICATE, &sample_domain(), &mut new)
+        );
+        assert_eq!(old, new);
+    }
+
+    #[test]
+    fn a_control_frame_is_one_write() {
+        let destinations = [
+            address_cases()[0].clone(),
+            address_cases()[1].clone(),
+            address_cases()[2].clone(),
+            SocksAddr {
+                address: Address::Domain(vec![b'a'; MAX_DOMAIN]),
+                port: 0x1234,
+            },
+        ];
+        for destination in &destinations {
+            for id in [0u16, 0x1234, u16::MAX] {
+                let mut old = Vec::new();
+                let mut new = Vec::new();
+                old.extend_from_slice(b"prefix");
+                new.extend_from_slice(b"prefix");
+                udp_control_old(destination, id, &mut old).unwrap();
+                udp_control_new(destination, id, &mut new).unwrap();
+                assert_eq!(old, new);
+                let mut old_fold = 0usize;
+                let mut new_fold = 0usize;
+                for _ in 0..4096 {
+                    old.clear();
+                    udp_control_old(std::hint::black_box(destination), id, &mut old).unwrap();
+                    old_fold = old_fold.wrapping_add(std::hint::black_box(old.len()));
+                    new.clear();
+                    udp_control_new(std::hint::black_box(destination), id, &mut new).unwrap();
+                    new_fold = new_fold.wrapping_add(std::hint::black_box(new.len()));
+                }
+                assert_eq!(old_fold, new_fold);
+            }
+        }
+        let long = SocksAddr {
+            address: Address::Domain(vec![b'a'; MAX_DOMAIN + 1]),
+            port: 1,
+        };
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        assert_eq!(
+            udp_control_old(&long, 1, &mut old),
+            udp_control_new(&long, 1, &mut new)
+        );
+        assert_eq!(old, new);
+    }
+
     #[test]
     fn brutal_negotiation_frames_match_mihomo_bytes() {
         let mut request = Vec::new();

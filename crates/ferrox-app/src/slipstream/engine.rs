@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use rustls::Side;
 use rustls::client::ClientConfig;
 use rustls::pki_types::ServerName;
-use rustls::quic::{Connection, DirectionalKeys, KeyChange, Keys, Version};
+use rustls::quic::{Connection, DirectionalKeys, KeyChange, Keys, Space, Version};
 use rustls::server::ServerConfig;
 
 use super::{Congestion, Res};
@@ -2276,8 +2276,13 @@ impl Engine {
                 continue;
             }
             self.tls_idle = false;
+            let tls_space = match space {
+                INITIAL => Space::Initial,
+                HANDSHAKE => Space::Handshake,
+                _ => Space::ApplicationData,
+            };
             self.tls
-                .read_hs(&data[skip..])
+                .read_hs_in_space(&data[skip..], tls_space)
                 .map_err(|error| format!("slipstream: tls read: {error}"))?;
             self.crypto_next[space] = next.saturating_add((data.len() - skip) as u64);
             self.pump_tls()?;
@@ -2781,7 +2786,7 @@ mod tests {
     fn test_server() -> Engine {
         let minted =
             rcgen::generate_simple_self_signed(vec!["slipstream.test".to_owned()]).expect("mints");
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = ferrox_core::tls::ring_provider();
         let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .expect("versions")

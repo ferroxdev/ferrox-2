@@ -1,6 +1,6 @@
 # Cases for the tun-oracle: one client-side TCP flow per line, rendered into
-# packets by the same rules in the recorder (main.rs, smoltcp at the version the
-# pinned zero-tun references) and in Rust (crates/ferrox-app/src/tun.rs):
+# packets by the same rules in the recorder (main.rs, smoltcp 0.14, which matches
+# the pinned zero-tun reference) and in Rust (crates/ferrox-app/src/tun.rs):
 #
 #   FLOW <dst ip:port> <src port> <syn seq> <hex payload> [<hex payload 2> ...]
 #

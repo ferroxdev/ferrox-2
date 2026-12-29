@@ -83,7 +83,11 @@ pub trait Session: Send {
     fn early_crypto(&self) -> Option<(Box<dyn HeaderProtectionKey>, Box<dyn PacketKey>)>;
     fn early_data_accepted(&self) -> Option<bool>;
     fn is_handshaking(&self) -> bool;
-    fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError>;
+    fn read_handshake(
+        &mut self,
+        buf: &[u8],
+        space: rustls::quic::Space,
+    ) -> Result<bool, TransportError>;
     fn transport_parameters(&self) -> Result<Option<TransportParameters>, TransportError>;
     fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<Keys>;
     fn next_1rtt_keys(&mut self) -> Option<PacketKeySet>;

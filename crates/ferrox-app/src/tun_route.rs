@@ -667,29 +667,32 @@ fn pfctl(args: &[&str]) -> Option<std::process::Output> {
 
 #[cfg(target_os = "macos")]
 fn pf_rules_text(state: &PfState) -> String {
+    use std::fmt::Write as _;
     let mut text = String::from("pass quick on lo0 all\n");
-    text.push_str(&format!("pass quick on {} all\n", state.interface));
+    let _ = writeln!(text, "pass quick on {} all", state.interface);
     if !state.allowed_v4.is_empty() {
         let joined = state
             .allowed_v4
             .iter()
-            .map(|ip| ip.to_string())
+            .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(", ");
-        text.push_str(&format!(
-            "pass quick inet proto {{ tcp udp }} to {{ {joined} }}\n"
-        ));
+        let _ = writeln!(
+            text,
+            "pass quick inet proto {{ tcp udp }} to {{ {joined} }}"
+        );
     }
     if !state.allowed_v6.is_empty() {
         let joined = state
             .allowed_v6
             .iter()
-            .map(|ip| ip.to_string())
+            .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(", ");
-        text.push_str(&format!(
-            "pass quick inet6 proto {{ tcp udp }} to {{ {joined} }}\n"
-        ));
+        let _ = writeln!(
+            text,
+            "pass quick inet6 proto {{ tcp udp }} to {{ {joined} }}"
+        );
     }
     text.push_str("block quick all\n");
     text
@@ -834,7 +837,7 @@ fn pf_drain_pending() {
 
 #[cfg(target_os = "macos")]
 fn another_pf_armed(except: &Guard) -> bool {
-    capture().lock().map_or(false, |slot| {
+    capture().lock().is_ok_and(|slot| {
         slot.iter().filter_map(Weak::upgrade).any(|guard| {
             !std::ptr::eq(Arc::as_ptr(&guard), except)
                 && guard.firewall_pf.lock().is_ok_and(|state| state.is_some())

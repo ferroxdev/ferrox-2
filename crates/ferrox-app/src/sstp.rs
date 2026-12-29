@@ -561,7 +561,7 @@ fn run_client(
         match call.poll_packet() {
             Ok(Some((message, packet))) => {
                 active_until = Instant::now() + ACTIVE_HOLD;
-                match call.handle_packet(message, &packet, now) {
+                match call.handle_packet(message, packet, now) {
                     Ok(inner) => {
                         if let Some(tunnel) = &tunnel {
                             for payload in inner {
@@ -1328,7 +1328,7 @@ fn run_server_call<S: Read + Write>(
         match call.poll_packet() {
             Ok(Some((message, packet))) => {
                 active_until = Instant::now() + ACTIVE_HOLD;
-                match call.handle_packet(message, &packet, now) {
+                match call.handle_packet(message, packet, now) {
                     Ok(inner) => {
                         for payload in inner {
                             if packets

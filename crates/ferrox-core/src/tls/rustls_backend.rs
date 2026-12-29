@@ -9,7 +9,7 @@ type RootStore = rustls::RootCertStore;
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     static PROVIDER: std::sync::OnceLock<Arc<rustls::crypto::CryptoProvider>> =
         std::sync::OnceLock::new();
-    Arc::clone(PROVIDER.get_or_init(|| Arc::new(rustls::crypto::ring::default_provider())))
+    Arc::clone(PROVIDER.get_or_init(|| Arc::new(crate::tls::ring_provider())))
 }
 
 /// Whether ring's provider has a suite, which decides if a named id can stay on the rustls path.
@@ -2283,7 +2283,8 @@ pub(crate) fn issuer_usable(cert_pem: &[u8], key_pem: &[u8]) -> Result<(), Strin
         .map_err(|error| format!("{error}"))?;
     params.not_before = date_time(starts).ok_or("ca notBefore is out of range")?;
     params.not_after = date_time(ends).ok_or("ca notAfter is out of range")?;
-    let probe = rcgen::KeyPair::generate().map_err(|error| format!("{error}"))?;
+    let probe = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .map_err(|error| format!("{error}"))?;
     params
         .signed_by(&probe, &authority)
         .map(|_| ())
@@ -2333,7 +2334,7 @@ impl IdentityResolver {
             params
                 .distinguished_name
                 .push(rcgen::DnType::CommonName, sni);
-            let leaf_key = rcgen::KeyPair::generate().ok()?;
+            let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).ok()?;
             let leaf = params.signed_by(&leaf_key, &authority).ok()?;
             let mut chain = vec![leaf.der().clone()];
             if issuer.build_chain {
@@ -3513,7 +3514,7 @@ mod tests {
     }
     #[test]
     fn a_non_ca_certificate_is_not_a_usable_issuer() {
-        let key = rcgen::KeyPair::generate().expect("key");
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
         let params =
             rcgen::CertificateParams::new(vec!["not-a-ca.test".to_owned()]).expect("params");
         let cert = params.self_signed(&key).expect("cert");
@@ -3542,7 +3543,7 @@ mod tests {
 
     #[test]
     fn an_issued_leaf_keeps_a_common_name_only_identity_reachable() {
-        let key = rcgen::KeyPair::generate().expect("key");
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
         let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).expect("params");
         params
             .distinguished_name
@@ -3562,7 +3563,7 @@ mod tests {
 
     #[test]
     fn an_issued_leaf_ignores_a_common_name_once_it_has_a_dns_san() {
-        let key = rcgen::KeyPair::generate().expect("key");
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
         let mut params =
             rcgen::CertificateParams::new(vec!["san.test".to_owned()]).expect("params");
         params
@@ -3673,14 +3674,13 @@ mod tests {
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
             rustls::pki_types::PrivatePkcs8KeyDer::from(ANCHOR_KEY.to_vec()),
         );
-        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .expect("server versions")
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
-        .expect("server cert");
+        let mut config =
+            rustls::ServerConfig::builder_with_provider(Arc::new(crate::tls::ring_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("server versions")
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], key)
+                .expect("server cert");
         config.alpn_protocols = vec![b"test-only".to_vec()];
         let (mut stream, _) = listener.accept().expect("accepts");
         let mut conn = rustls::ServerConnection::new(Arc::new(config)).expect("server session");
@@ -3698,14 +3698,13 @@ mod tests {
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
             rustls::pki_types::PrivatePkcs8KeyDer::from(ANCHOR_KEY.to_vec()),
         );
-        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .expect("server versions")
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
-        .expect("server cert");
+        let mut config =
+            rustls::ServerConfig::builder_with_provider(Arc::new(crate::tls::ring_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("server versions")
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], key)
+                .expect("server cert");
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let (mut stream, _) = listener.accept().expect("accepts");
         let mut conn = rustls::ServerConnection::new(Arc::new(config)).expect("server session");
@@ -4039,14 +4038,13 @@ mod tests {
             let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
                 rustls::pki_types::PrivatePkcs8KeyDer::from(ANCHOR_KEY.to_vec()),
             );
-            let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .expect("server versions")
-            .with_no_client_auth()
-            .with_single_cert(vec![cert], key)
-            .expect("server cert");
+            let mut config =
+                rustls::ServerConfig::builder_with_provider(Arc::new(crate::tls::ring_provider()))
+                    .with_safe_default_protocol_versions()
+                    .expect("server versions")
+                    .with_no_client_auth()
+                    .with_single_cert(vec![cert], key)
+                    .expect("server cert");
             config.alpn_protocols = vec![b"http/1.1".to_vec()];
             let (mut stream, _) = listener.accept().expect("accepts");
             let mut conn = rustls::ServerConnection::new(Arc::new(config)).expect("server session");
@@ -5166,14 +5164,15 @@ mod tests {
         use rustls::client::danger::ServerCertVerifier as _;
 
         let mint = |ca: bool| {
-            let x_key = rcgen::KeyPair::generate().expect("key");
+            let x_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
             let mut x_params = rcgen::CertificateParams::new(Vec::<String>::new()).expect("params");
             if ca {
                 x_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
             }
             let x_cert = x_params.self_signed(&x_key).expect("x cert");
             let issuer = rcgen::Issuer::from_ca_cert_pem(&x_cert.pem(), x_key).expect("issuer");
-            let leaf_key = rcgen::KeyPair::generate().expect("leaf key");
+            let leaf_key =
+                rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("leaf key");
             let leaf_params =
                 rcgen::CertificateParams::new(vec!["tls.test".to_owned()]).expect("params");
             let leaf = leaf_params.signed_by(&leaf_key, &issuer).expect("leaf");
@@ -5203,12 +5202,13 @@ mod tests {
     #[test]
     fn a_pinned_ca_honours_verify_names_while_a_leaf_pin_ignores_them() {
         let mint = || {
-            let x_key = rcgen::KeyPair::generate().expect("key");
+            let x_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
             let mut x_params = rcgen::CertificateParams::new(Vec::<String>::new()).expect("params");
             x_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
             let x_cert = x_params.self_signed(&x_key).expect("x cert");
             let issuer = rcgen::Issuer::from_ca_cert_pem(&x_cert.pem(), x_key).expect("issuer");
-            let leaf_key = rcgen::KeyPair::generate().expect("leaf key");
+            let leaf_key =
+                rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("leaf key");
             let leaf_params =
                 rcgen::CertificateParams::new(vec!["tls.test".to_owned()]).expect("params");
             let leaf = leaf_params.signed_by(&leaf_key, &issuer).expect("leaf");
@@ -5311,14 +5311,13 @@ mod tests {
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
             rustls::pki_types::PrivatePkcs8KeyDer::from(ANCHOR_KEY.to_vec()),
         );
-        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .expect("server versions")
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
-        .expect("server cert");
+        let mut config =
+            rustls::ServerConfig::builder_with_provider(Arc::new(crate::tls::ring_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("server versions")
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], key)
+                .expect("server cert");
         config.alpn_protocols = vec![b"test-only".to_vec()];
         // A builder's config tickets statefully through one shared store, and `take` spends a stored session at first use, so the second dial's offer would already be consumed: a stateless ticketer carries the secret inside the ticket itself.
         config.ticketer = rustls::crypto::ring::Ticketer::new().expect("edge ticketer");
@@ -5669,7 +5668,7 @@ mod tests {
     fn stock_client(
         versions: &[&'static rustls::SupportedProtocolVersion],
     ) -> rustls::ClientConfig {
-        stock_client_with(versions, rustls::crypto::ring::default_provider())
+        stock_client_with(versions, crate::tls::ring_provider())
     }
 
     fn stock_session(config: rustls::ClientConfig) -> rustls::ClientConnection {
@@ -5767,7 +5766,7 @@ mod tests {
                 let mut server = rustls::ServerConnection::new(server_config).expect("session");
                 server.complete_io(&mut stream).expect("handshakes");
             });
-            let mut provider = rustls::crypto::ring::default_provider();
+            let mut provider = crate::tls::ring_provider();
             provider
                 .cipher_suites
                 .retain(|suite| u16::from(suite.suite()) == 0xc02b);
@@ -5883,21 +5882,23 @@ mod tests {
                 .add(rustls::pki_types::CertificateDer::from(ANCHOR.to_vec()))
                 .expect("anchor");
             let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> =
-                rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
-                    .build()
-                    .expect("verifier")
+                rustls::client::WebPkiServerVerifier::builder_with_provider(
+                    Arc::new(roots),
+                    Arc::new(crate::tls::ring_provider()),
+                )
+                .build()
+                .expect("verifier")
                     as Arc<dyn rustls::client::danger::ServerCertVerifier>;
             let mut anchor_roots = RootStore::empty();
             anchor_roots
                 .add(rustls::pki_types::CertificateDer::from(ANCHOR.to_vec()))
                 .expect("anchor");
-            let mut client_config = rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .expect("client versions")
-            .with_root_certificates(anchor_roots)
-            .with_no_client_auth();
+            let mut client_config =
+                rustls::ClientConfig::builder_with_provider(Arc::new(crate::tls::ring_provider()))
+                    .with_protocol_versions(&[&rustls::version::TLS13])
+                    .expect("client versions")
+                    .with_root_certificates(anchor_roots)
+                    .with_no_client_auth();
             client_config
                 .dangerous()
                 .set_certificate_verifier(Arc::new(StapleWitness {
@@ -5926,17 +5927,18 @@ mod tests {
             .add(rustls::pki_types::CertificateDer::from(ANCHOR.to_vec()))
             .expect("anchor");
         let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> =
-            rustls::client::WebPkiServerVerifier::builder(Arc::new(roots.clone()))
-                .build()
-                .expect("verifier")
-                as Arc<dyn rustls::client::danger::ServerCertVerifier>;
-        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS12])
-        .expect("client versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+            rustls::client::WebPkiServerVerifier::builder_with_provider(
+                Arc::new(roots.clone()),
+                Arc::new(crate::tls::ring_provider()),
+            )
+            .build()
+            .expect("verifier") as Arc<dyn rustls::client::danger::ServerCertVerifier>;
+        let mut config =
+            rustls::ClientConfig::builder_with_provider(Arc::new(crate::tls::ring_provider()))
+                .with_protocol_versions(&[&rustls::version::TLS12])
+                .expect("client versions")
+                .with_root_certificates(roots)
+                .with_no_client_auth();
         config
             .dangerous()
             .set_certificate_verifier(Arc::new(StapleWitness {

@@ -256,36 +256,37 @@ impl<S: Read + Write> Call<S> {
             let config = self.link.configuration();
             (config.local4, config.local6, config.mtu)
         };
-        let mut frames = Vec::new();
-        for packet in packets {
-            let Some(destination) = ip::packet_destination(packet) else {
-                continue;
-            };
-            let allowed = match destination {
-                IpAddr::V4(_) => local4 != [0; 4],
-                IpAddr::V6(_) => local6.is_some(),
-            };
-            if !allowed || u32::try_from(packet.len()).is_ok_and(|length| length > mtu) {
-                continue;
+        let Self { conn, link, .. } = self;
+        conn.write_data_records(|out| {
+            for packet in packets {
+                let Some(destination) = ip::packet_destination(packet) else {
+                    continue;
+                };
+                let allowed = match destination {
+                    IpAddr::V4(_) => local4 != [0; 4],
+                    IpAddr::V6(_) => local6.is_some(),
+                };
+                if !allowed || u32::try_from(packet.len()).is_ok_and(|length| length > mtu) {
+                    continue;
+                }
+                let protocol = if destination.is_ipv4() {
+                    ppp::IPV4
+                } else {
+                    ppp::IPV6
+                };
+                let at = wire::begin_data_record(out);
+                link.encode_packet_into(protocol, packet, out);
+                wire::finish_data_record(out, at)?;
             }
-            let protocol = if destination.is_ipv4() {
-                ppp::IPV4
-            } else {
-                ppp::IPV6
-            };
-            frames.push(self.link.encode_packet(protocol, packet));
-        }
-        if !frames.is_empty() {
-            self.conn
-                .write_data_batch(frames.iter().map(Vec::as_slice))?;
-        }
+            Ok(())
+        })?;
         Ok(())
     }
 
     pub fn handle_packet(
         &mut self,
         message: u16,
-        packet: &[u8],
+        packet: Vec<u8>,
         now: Instant,
     ) -> Result<Vec<Vec<u8>>, String> {
         if self.connected {
@@ -295,14 +296,14 @@ impl<S: Read + Write> Call<S> {
             DATA => self.receive_data(packet, now),
             CALL_ABORT => {
                 let _ = self.conn.write_control(CALL_ABORT);
-                Err(wire::status_error(packet).err().map_or_else(
+                Err(wire::status_error(&packet).err().map_or_else(
                     || "SSTP peer aborted the call".to_owned(),
                     |error| error.to_string(),
                 ))
             }
             CALL_DISCONNECT => {
                 let _ = self.conn.write_control(CALL_DISCONNECT_ACK);
-                if let Err(error) = wire::status_error(packet) {
+                if let Err(error) = wire::status_error(&packet) {
                     return Err(error.to_string());
                 }
                 Err("SSTP peer disconnected".to_owned())
@@ -321,7 +322,7 @@ impl<S: Read + Write> Call<S> {
                 };
                 if let Err(error) =
                     self.conn
-                        .verify_connected(packet, &self.certificate, &result.hlak)
+                        .verify_connected(&packet, &self.certificate, &result.hlak)
                 {
                     let _ = self.conn.write_status(
                         CALL_ABORT,
@@ -391,8 +392,8 @@ impl<S: Read + Write> Call<S> {
         Ok(())
     }
 
-    fn receive_data(&mut self, packet: &[u8], now: Instant) -> Result<Vec<Vec<u8>>, String> {
-        let Some((protocol, payload)) = self.link.decode_frame(packet)? else {
+    fn receive_data(&mut self, packet: Vec<u8>, now: Instant) -> Result<Vec<Vec<u8>>, String> {
+        let Some((protocol, payload)) = self.link.decode_frame_owned(packet)? else {
             return Ok(Vec::new());
         };
         if protocol == ppp::IPV4 || protocol == ppp::IPV6 {
