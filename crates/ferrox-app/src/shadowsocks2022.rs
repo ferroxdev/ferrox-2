@@ -999,9 +999,8 @@ impl<W: Write> Write for MuxWriter<W> {
         Ok(buf.len())
     }
 
-    /// A vectored mux write packs its runs to the outbound's fill before sealing, so a client batch of
-    /// frame headers and payloads costs two carrier writes instead of one per segment and a server
-    /// batch keeps each carrier chunk near one 8 KiB frame.
+    /// A vectored mux write packs a client's runs into full 2022 chunks, while the server keeps each
+    /// frame part in its own chunk so xray-core's mux reader receives one 8 KiB payload per read.
     fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
         if let Some(error) = self.pending.take() {
             return Err(error);
@@ -1010,10 +1009,26 @@ impl<W: Write> Write for MuxWriter<W> {
         if total == 0 {
             return Ok(0);
         }
-        let fill = match self.outbound {
-            Outbound::Client(_) => MAX_CHUNK,
-            Outbound::Server(_) => SERVER_FILL,
-        };
+        if matches!(self.outbound, Outbound::Server(_)) {
+            let mut accepted = 0usize;
+            for buf in bufs {
+                match self.write(buf) {
+                    Ok(n) => {
+                        accepted += n;
+                        if n < buf.len() {
+                            return Ok(accepted);
+                        }
+                    }
+                    Err(error) if accepted == 0 => return Err(error),
+                    Err(error) => {
+                        self.pending = Some(error);
+                        return Ok(accepted);
+                    }
+                }
+            }
+            return Ok(accepted);
+        }
+        let fill = MAX_CHUNK;
         let mut accepted = 0usize;
         let mut filled = 0usize;
         let mut failed = None;
@@ -5802,7 +5817,7 @@ mod tests {
     }
 
     #[test]
-    fn a_mux_server_vectored_write_keeps_each_frame_near_8k() {
+    fn a_mux_server_vectored_write_seals_each_frame_part() {
         struct Recording {
             chunks: Vec<usize>,
             wire: Vec<u8>,
@@ -5843,14 +5858,13 @@ mod tests {
         let Recording { chunks, wire } = writer.writer;
         assert_eq!(
             chunks.len(),
-            8,
-            "eight mux frames stay eight carrier chunks"
+            16,
+            "each frame header and payload leaves as its own carrier chunk"
         );
-        assert!(
-            chunks
-                .iter()
-                .all(|&len| len <= SEAL_HEAD + SERVER_FILL + TAG_LEN)
-        );
+        for pair in chunks.chunks_exact(2) {
+            assert_eq!(pair[0], SEAL_HEAD + 8 + TAG_LEN);
+            assert_eq!(pair[1], SEAL_HEAD + 8192 + TAG_LEN);
+        }
         let expected: Vec<u8> = heads
             .iter()
             .zip(&payloads)

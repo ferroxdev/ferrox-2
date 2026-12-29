@@ -1564,6 +1564,8 @@ shadowsocks-2022 mux-vectored-write-carrier-chunks 2 ferrox-app-shadowsocks2022:
 >>>>>>> 94aaf7369 (fix(bench): unblock matrix tiers, platforms and gates)
 naive basic-credential-compare-instructions 3227 ferrox-app-naive::math_order14_eq_cost::eq_fast
 shadowsocks-2022 mux-server-vectored-write-carrier-chunks 8 ferrox-app-shadowsocks2022::tests::a_mux_server_vectored_write_keeps_each_frame_near_8k
+shadowsocks-2022 mux-server-vectored-write-carrier-chunks 16 ferrox-app-shadowsocks2022::tests::a_mux_server_vectored_write_seals_each_frame_part
+>>>>>>> 106ba6dc8 (fix(shadowsocks2022): align server mux chunks with xray frame parts)
 naive basic-credential-compare-instructions 2457 ferrox-app-naive::math_order14_eq_cost::eq_fast
 >>>>>>> 0fb7582e0 (fix(shadowsocks2022): keep server mux chunks near one 8 KiB frame)
 tuic uuid-compare-instructions 2844 ferrox-app-tuic::math_order14_eq_cost::eq_fast
