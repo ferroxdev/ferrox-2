@@ -21,7 +21,12 @@ import tempfile
 import time
 from pathlib import Path
 
-DOWNLOAD_URL = "https://speed.cloudflare.com/__down?bytes={bytes}"
+DOWNLOAD_CANDIDATES = (
+    "https://proof.ovh.net/files/10Mb.dat",
+    "https://speed.hetzner.de/10MB.bin",
+    "https://ipv4.download.thinkbroadband.com/10MB.zip",
+    "https://speed.cloudflare.com/__down?bytes={bytes}",
+)
 TRACE_URL = "https://www.cloudflare.com/cdn-cgi/trace"
 LOOPBACK = "127.0.0.1"
 PYPROXY_PORT = 18080
@@ -168,6 +173,7 @@ def curl(
     out_path: Path,
     timeout: int,
     write_out: bool = True,
+    range_bytes: int = 0,
 ) -> tuple[int, float, float, float, str]:
     command = [
         "curl",
@@ -184,6 +190,8 @@ def curl(
         command += ["--noproxy", "*"]
     if write_out:
         command += ["-w", "%{size_download} %{time_total} %{speed_download}"]
+    if range_bytes > 0:
+        command += ["-r", f"0-{range_bytes - 1}"]
     command += ["-o", str(out_path), url]
     result = subprocess.run(
         command,
@@ -356,6 +364,58 @@ def mark_ready(
     )
 
 
+def select_target(
+    bytes_each: int, work_dir: Path, timeout: int = 120
+) -> tuple[str | None, tuple[int, float, float, int, str]]:
+    body = work_dir / "select-target.bin"
+    last = (0, 0.0, 0.0, 1, "no download candidate")
+    try:
+        for template in DOWNLOAD_CANDIDATES:
+            url = template.format(bytes=bytes_each)
+            try:
+                rc, _, seconds, speed, stderr = curl(
+                    "direct",
+                    None,
+                    url,
+                    body,
+                    timeout,
+                    range_bytes=bytes_each,
+                )
+                actual = body.stat().st_size if body.exists() else 0
+            except (OSError, subprocess.SubprocessError) as why:
+                rc, seconds, speed, actual, stderr = 1, 0.0, 0.0, 0, str(why)
+            finally:
+                body.unlink(missing_ok=True)
+            if rc == 0 and actual == bytes_each and seconds > 0:
+                return url, (actual, seconds, speed, rc, "")
+            last = (actual, seconds, speed, rc, stderr.strip())
+    finally:
+        body.unlink(missing_ok=True)
+    return None, last
+
+
+def control_command(args: argparse.Namespace) -> int:
+    work_dir = Path(args.work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    url, (got, secs, speed, code, stderr) = select_target(args.bytes, work_dir)
+    Path(args.out).write_text(
+        f"no lane\t{got}\t{secs:.3f}\t{speed:.3f}\t{code}\n", encoding="utf-8"
+    )
+    if url is not None:
+        Path(args.target_out).write_text(url + "\n", encoding="utf-8")
+        print(
+            f"egress control: curl exit {code}, {got} bytes of {args.bytes} in "
+            f"{secs:.3f}s via {url}"
+        )
+        return 0
+    Path(args.target_out).write_text("", encoding="utf-8")
+    print(
+        f"::warning::this runner cannot itself download {args.bytes} bytes "
+        f"(curl exit {code}, {got} bytes): {stderr or 'all candidates failed'}"
+    )
+    return 0
+
+
 def measure_front(
     lane: str,
     front: str,
@@ -365,6 +425,7 @@ def measure_front(
     legs_path: Path,
     bytes_each: int,
     rounds: int,
+    target_url: str,
 ) -> bool:
     pid = proc.pid
     cpu_before = read_cpu(pid)
@@ -377,9 +438,10 @@ def measure_front(
             rc, size_field, seconds, _, stderr = curl(
                 front,
                 port,
-                DOWNLOAD_URL.format(bytes=bytes_each),
+                target_url,
                 body,
                 timeout=300,
+                range_bytes=bytes_each,
             )
             actual = body.stat().st_size if body.exists() else 0
             total_bytes += actual
@@ -446,6 +508,7 @@ def run_lane(
     marks_path: Path,
     bytes_each: int,
     rounds: int,
+    target_url: str,
     port_from_log: bool = False,
 ) -> bool:
     log_path = work_dir / f"opera-{lane}.log"
@@ -489,7 +552,7 @@ def run_lane(
             mark_ready(marks_path, lane, front, proc.pid, time.monotonic() - started)
         for front, port in realized:
             if not measure_front(
-                lane, front, port, proc, runtime, legs_path, bytes_each, rounds
+                lane, front, port, proc, runtime, legs_path, bytes_each, rounds, target_url
             ):
                 ok = False
                 if lane == "native":
@@ -524,6 +587,17 @@ def run_live(args: argparse.Namespace) -> int:
 
     bytes_each = args.bytes
     rounds = args.rounds
+    target_url = None
+    if args.target_file:
+        try:
+            target_url = Path(args.target_file).read_text(encoding="utf-8").strip() or None
+        except OSError:
+            target_url = None
+    if target_url is None:
+        target_url, _ = select_target(bytes_each, runtime)
+    if target_url is None:
+        target_url = DOWNLOAD_CANDIDATES[0].format(bytes=bytes_each)
+    print(f"download target: {target_url}")
     results: dict[str, bool] = {}
 
     native = Path(args.ferrox)
@@ -539,6 +613,7 @@ def run_live(args: argparse.Namespace) -> int:
         marks_path,
         bytes_each,
         rounds,
+        target_url,
     )
 
     cli = Path(args.cli)
@@ -566,6 +641,7 @@ def run_live(args: argparse.Namespace) -> int:
         marks_path,
         bytes_each,
         rounds,
+        target_url,
     )
 
     xvpn = Path(args.xvpn)
@@ -581,6 +657,7 @@ def run_live(args: argparse.Namespace) -> int:
         marks_path,
         bytes_each,
         rounds,
+        target_url,
         port_from_log=True,
     )
 
@@ -597,6 +674,7 @@ def run_live(args: argparse.Namespace) -> int:
             marks_path,
             bytes_each,
             rounds,
+            target_url,
         )
     else:
         print(
@@ -721,7 +799,8 @@ def build_report(
     lines.append("")
     lines.append(
         "The native lane and each pinned reference run one at a time on the same runner, "
-        "fresh state and the same loopback ports; each front carries 3 x 10 MB sequentially. "
+        "fresh state and the same loopback ports; each front carries 3 x 10 MB sequentially "
+        "from the same direct-selected HTTPS target. "
         "`opera-proxy-cli` runs with `-country eu -no-relay -no-feed` so its bootstrap API "
         "path matches the native default; `x-vpn` is a CI-generated headless adapter around "
         "the pinned engine and selects EU; `opera-vpn-proxy` serves HTTP only on its fixed "
@@ -944,7 +1023,15 @@ def main() -> int:
     run.add_argument("--region", default="EU")
     run.add_argument("--bytes", type=int, default=DEFAULT_BYTES)
     run.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS)
+    run.add_argument("--target-file", default="")
     run.set_defaults(func=run_command)
+
+    control = sub.add_parser("control")
+    control.add_argument("--out", required=True)
+    control.add_argument("--target-out", required=True)
+    control.add_argument("--work-dir", default=".")
+    control.add_argument("--bytes", type=int, default=DEFAULT_BYTES)
+    control.set_defaults(func=control_command)
 
     report = sub.add_parser("report")
     report.add_argument("--legs", required=True)

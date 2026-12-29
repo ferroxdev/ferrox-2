@@ -2306,9 +2306,9 @@ impl OperaOut {
         &self,
         endpoints: Vec<Endpoint>,
         credential: &str,
-    ) -> Vec<(Endpoint, Duration)> {
+    ) -> (Vec<(Endpoint, Duration)>, Option<String>) {
         if endpoints.is_empty() {
-            return Vec::new();
+            return (Vec::new(), None);
         }
         let selection = self.settings.selection_mode();
         let now = now_secs();
@@ -2349,6 +2349,7 @@ impl OperaOut {
         let mut cut = hard;
         let mut seen = 0usize;
         let mut ok: Vec<(usize, Endpoint, Duration)> = Vec::new();
+        let mut first_error: Option<String> = None;
         while seen < total {
             let left = cut.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -2357,11 +2358,18 @@ impl OperaOut {
             match rx.recv_timeout(left) {
                 Ok((at, endpoint, result)) => {
                     seen += 1;
-                    if let Ok(duration) = result {
-                        ok.push((at, endpoint, duration));
-                        let grace = Instant::now() + Duration::from_millis(PROBE_GRACE_MS);
-                        if grace < cut {
-                            cut = grace.min(hard);
+                    match result {
+                        Ok(duration) => {
+                            ok.push((at, endpoint, duration));
+                            let grace = Instant::now() + Duration::from_millis(PROBE_GRACE_MS);
+                            if grace < cut {
+                                cut = grace.min(hard);
+                            }
+                        }
+                        Err(why) => {
+                            if first_error.is_none() {
+                                first_error = Some(why);
+                            }
                         }
                     }
                 }
@@ -2379,9 +2387,12 @@ impl OperaOut {
                 hash
             }),
         }
-        ok.into_iter()
-            .map(|(_, endpoint, duration)| (endpoint, duration))
-            .collect()
+        (
+            ok.into_iter()
+                .map(|(_, endpoint, duration)| (endpoint, duration))
+                .collect(),
+            first_error,
+        )
     }
 
     #[allow(clippy::too_many_lines)]
@@ -2475,9 +2486,12 @@ impl OperaOut {
             &session.assigned_hash,
             &session.device_password,
         ));
-        let ranked = self.rank_endpoints(endpoints, &credential);
+        let (ranked, probe_error) = self.rank_endpoints(endpoints, &credential);
         if ranked.is_empty() {
-            return Err("opera: none of the servers carried traffic".to_owned());
+            return Err(match probe_error {
+                Some(why) => format!("opera: none of the servers carried traffic ({why})"),
+                None => "opera: none of the servers carried traffic".to_owned(),
+            });
         }
         let first = ranked[0].0.clone();
         let (_, fake) = self.choose_sni(&first);

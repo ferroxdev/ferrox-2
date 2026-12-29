@@ -21,7 +21,7 @@ on:
   workflow_dispatch:
     inputs:
       min_speed:
-        description: "fail when a complete reference's speed over the native lane falls below this (default 1.0)"
+        description: "fail when the native lane's speed over a complete reference falls below this (default 1.0)"
         required: false
         type: string
       min_cpu_ratio:
@@ -145,20 +145,13 @@ jobs:
         run: python3 scripts/opera-live.py selftest
       - name: Egress control - 10 MB with no lane
         run: |
-          rm -f opera-control.tsv control.bin
-          code=0
-          timing=$(curl -sS --noproxy '*' --max-time 300 \
-            -w '%{size_download} %{time_total} %{speed_download}' \
-            'https://speed.cloudflare.com/__down?bytes=10000000' -o control.bin) || code=$?
-          IFS=' ' read -r size secs speed <<<"${timing:-0 0 0}"
-          got=$(wc -c < control.bin 2>/dev/null | tr -d ' ' || true)
-          printf 'no lane\t%s\t%s\t%s\t%s\n' "${got:-0}" "${secs:-0}" "${speed:-0}" "$code" > opera-control.tsv
-          echo "egress control: curl exit $code, ${got:-0} bytes of 10000000"
-          if test "$code" = 0 && test "${got:-0}" = 10000000; then
-            echo "egress control carried the whole ten megabytes"
-          else
-            echo "::warning::this runner cannot itself download 10 MB (curl exit $code, ${got:-0} bytes)"
-          fi
+          mkdir -p "$RUNNER_TEMP/opera-live"
+          rm -f opera-control.tsv "$RUNNER_TEMP/opera-target.txt"
+          python3 scripts/opera-live.py control \
+            --out opera-control.tsv \
+            --target-out "$RUNNER_TEMP/opera-target.txt" \
+            --work-dir "$RUNNER_TEMP/opera-live" \
+            --bytes 10000000
       - name: Run the live comparison
         run: |
           BIN=target/release/ferrox-app
@@ -212,6 +205,7 @@ jobs:
             --http-port "$P_HTTP" \
             --runtime-dir "$RUNNER_TEMP/opera-live" \
             --work-dir . \
+            --target-file "$RUNNER_TEMP/opera-target.txt" \
             --legs opera-live-legs.tsv \
             --marks opera-live-marks.tsv \
             --region EU \

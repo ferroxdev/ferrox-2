@@ -362,6 +362,10 @@ fn finish_tls_with(
         });
         return Err(error.into());
     }
+    if cfg.alpn.is_empty() {
+        // A hello that offered no protocol cannot be refused for one the edge did not select.
+        return Ok(tls);
+    }
     negotiated(&tls, dial)
         .inspect_err(|_| debug_stage("the edge named no protocol this lane speaks"))
         .map(|()| tls)
@@ -672,6 +676,8 @@ impl OperaTls {
         fake_sni: Option<&str>,
     ) -> Result<Self, Failure> {
         let mut cfg = tls_config(dial);
+        // The edge speaks plain HTTP/1.1 CONNECT and selects no ALPN, so the hello offers none.
+        cfg.alpn = std::sync::Arc::from(Vec::<Vec<u8>>::new());
         if let Some(fake) = fake_sni.filter(|name| !name.is_empty()) {
             fake.clone_into(&mut cfg.server_name);
             cfg.omit_sni = false;
@@ -5605,6 +5611,44 @@ pub(crate) mod loopback {
             tls_to_edge(&dial).is_err(),
             "the named address is the only one"
         );
+    }
+
+    /// An edge that offers no ALPN still opens: the CONNECT hop speaks plain HTTP/1.1 and the edge selects nothing, so a hello that offered http/1.1 was refused for a protocol it never chose. Both SNI modes must reach it.
+    #[test]
+    fn opera_tls_opens_an_edge_that_selects_no_alpn() {
+        let (roots, mut server) = minted(b"h2");
+        server.alpn.clear();
+        let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let port = listener.local_addr().expect("addr").port();
+        let edge = std::thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let stream = stream.expect("accepts");
+                let mut tls =
+                    ferrox_core::tls::RustlsServerProvider::accept(server.clone(), stream)
+                        .expect("accepts");
+                tls.handshake().expect("handshakes");
+                let head = read_head(&mut tls);
+                assert!(
+                    head.starts_with("CONNECT example.com:80 "),
+                    "the probe names its target: {head}"
+                );
+                tls.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    .expect("answers");
+                tls.flush().expect("flushes");
+            }
+        });
+        let dial = dial_for(roots, port, Carrier::H1, foxy::pin::Pins::default());
+        let omit = OperaTls::open(&dial, true, None)
+            .expect("an omitted-SNI hello opens")
+            .connect_within("example.com:80", "cred", Duration::from_secs(5))
+            .expect("connects without SNI");
+        drop(omit);
+        let fake = OperaTls::open(&dial, false, Some("www.opera.com"))
+            .expect("a fake-SNI hello opens")
+            .connect_within("example.com:80", "cred", Duration::from_secs(5))
+            .expect("connects with fake SNI");
+        drop(fake);
+        edge.join().expect("joins");
     }
 
     /// An edge whose chain this device does not trust is a fact about the certificate, not about the moment: the lane asks it once and names the refusal, where an io failure reads as a peer that is merely slow.
