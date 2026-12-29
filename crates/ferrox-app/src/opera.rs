@@ -792,6 +792,71 @@ fn append_discovery_endpoints(
     }
 }
 
+/// Orders live discovery results with the requested region first and falls back to the bundled
+/// catalogue only when no live endpoint survived, as the pinned engines do.
+fn assemble_discovered(
+    by_geo: &[(String, Vec<Endpoint>, Option<String>)],
+    blacklist: &[String],
+    wanted_geo: &str,
+    single_cc: Option<&str>,
+    being_specific: bool,
+    allowed: &[String],
+) -> Vec<Endpoint> {
+    let mut ordered: Vec<Endpoint> = Vec::new();
+    let mut others: Vec<Endpoint> = Vec::new();
+    for (geo, endpoints, _) in by_geo {
+        for endpoint in endpoints {
+            if being_specific
+                && !allowed.is_empty()
+                && !allowed
+                    .iter()
+                    .any(|cc| endpoint.cc.eq_ignore_ascii_case(cc))
+            {
+                continue;
+            }
+            if single_cc.is_some_and(|cc| !endpoint.cc.eq_ignore_ascii_case(cc)) {
+                continue;
+            }
+            let target = if wanted_geo.is_empty() || geo.eq_ignore_ascii_case(wanted_geo) {
+                &mut ordered
+            } else {
+                &mut others
+            };
+            if !target.iter().any(|seen| seen.addr == endpoint.addr) {
+                target.push(endpoint.clone());
+            }
+        }
+    }
+    for endpoint in others {
+        if !ordered.iter().any(|seen| seen.addr == endpoint.addr) {
+            ordered.push(endpoint);
+        }
+    }
+    if ordered.is_empty() {
+        for endpoint in catalogue() {
+            if !ordinal_blacklisted(blacklist, endpoint.addr)
+                && !ordered.iter().any(|seen| seen.addr == endpoint.addr)
+            {
+                ordered.push(endpoint);
+            }
+        }
+    }
+    ordered
+        .into_iter()
+        .filter(|endpoint| !ordinal_blacklisted(blacklist, endpoint.addr))
+        .collect()
+}
+
+fn wanted_cc_settled(endpoints: &[Endpoint], current: usize, wanted: &str) -> bool {
+    wanted.is_empty()
+        || endpoints
+            .get(current)
+            .is_some_and(|endpoint| endpoint.cc.eq_ignore_ascii_case(wanted))
+        || !endpoints
+            .iter()
+            .any(|endpoint| endpoint.cc.eq_ignore_ascii_case(wanted))
+}
+
 impl OperaOut {
     /// Builds the lane from settings and trust anchors. A saved, unexpired state file is
     /// loaded here so the first flow needs no API call, relay or upstream.
@@ -2521,56 +2586,17 @@ impl OperaOut {
                 }
             }
         }
-        let mut ordered: Vec<Endpoint> = Vec::new();
-        let mut others: Vec<Endpoint> = Vec::new();
-        let push = |geo: &str,
-                    endpoints: Vec<Endpoint>,
-                    ordered: &mut Vec<Endpoint>,
-                    others: &mut Vec<Endpoint>| {
-            for endpoint in endpoints {
-                if being_specific
-                    && !allowed.is_empty()
-                    && !allowed
-                        .iter()
-                        .any(|cc| endpoint.cc.eq_ignore_ascii_case(cc))
-                {
-                    continue;
-                }
-                if single_cc
-                    .as_deref()
-                    .is_some_and(|cc| !endpoint.cc.eq_ignore_ascii_case(cc))
-                {
-                    continue;
-                }
-                let target = if wanted_geo.is_empty() || geo.eq_ignore_ascii_case(&wanted_geo) {
-                    &mut *ordered
-                } else {
-                    &mut *others
-                };
-                if !target.iter().any(|seen| seen.addr == endpoint.addr) {
-                    target.push(endpoint);
-                }
-            }
-        };
-        for (geo, endpoints, _) in &by_geo {
-            push(geo, endpoints.clone(), &mut ordered, &mut others);
-        }
-        for endpoint in others {
-            if !ordered.iter().any(|seen| seen.addr == endpoint.addr) {
-                ordered.push(endpoint);
-            }
-        }
-        for endpoint in catalogue() {
-            if !ordinal_blacklisted(blacklist, endpoint.addr)
-                && !ordered.iter().any(|seen| seen.addr == endpoint.addr)
-            {
-                ordered.push(endpoint);
-            }
-        }
+        let ordered = assemble_discovered(
+            &by_geo,
+            blacklist,
+            &wanted_geo,
+            single_cc.as_deref(),
+            being_specific,
+            &allowed,
+        );
         Discovery {
             entries: ordered
                 .into_iter()
-                .filter(|endpoint| !ordinal_blacklisted(blacklist, endpoint.addr))
                 .map(|endpoint| (endpoint, String::new()))
                 .collect(),
             live_error,
@@ -3332,11 +3358,7 @@ impl OperaOut {
                 .map_err(|_| OperaRefusal::from("opera: the state lock is poisoned".to_owned()))?;
             let ready = runtime.prepared
                 && now < runtime.next_refresh
-                && (self.wanted_cc.is_empty()
-                    || runtime
-                        .endpoints
-                        .get(runtime.current)
-                        .is_some_and(|endpoint| endpoint.cc.eq_ignore_ascii_case(&self.wanted_cc)));
+                && wanted_cc_settled(&runtime.endpoints, runtime.current, &self.wanted_cc);
             ready.then(|| {
                 (
                     Arc::clone(&runtime.endpoints),
@@ -3541,31 +3563,47 @@ impl OperaOut {
 
     /// One request through the pool, used by the verify and health-check budgets.
     pub(crate) fn verify_once(&self, host: &str, path: &str) -> Result<(), String> {
-        let target = format!("{host}:80");
-        let mut tunnel = self.open_inner(&target, false).map_err(|why| why.why)?;
-        let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
-        tunnel
-            .write_all(request.as_bytes())
-            .map_err(|error| format!("opera: verify write: {error}"))?;
-        tunnel
-            .flush()
-            .map_err(|error| format!("opera: verify flush: {error}"))?;
-        let mut buf = [0u8; 128];
-        let read = tunnel
-            .read(&mut buf)
-            .map_err(|error| format!("opera: verify read: {error}"))?;
-        if read == 0 {
-            return Err("opera: verify closed without an answer".to_owned());
-        }
-        let head = String::from_utf8_lossy(&buf[..read]);
-        if http_status_is(&head, 204) {
-            Ok(())
-        } else {
-            Err(format!(
+        let mut last = String::from("no verify target answered");
+        for (host, path) in verify_targets(host, path) {
+            let target = format!("{host}:80");
+            let mut tunnel = match self.open_inner(&target, false) {
+                Ok(tunnel) => tunnel,
+                Err(why) => {
+                    last = why.why;
+                    continue;
+                }
+            };
+            let request =
+                format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+            if let Err(error) = tunnel
+                .write_all(request.as_bytes())
+                .and_then(|()| tunnel.flush())
+            {
+                last = format!("opera: verify write: {error}");
+                continue;
+            }
+            let mut buf = [0u8; 128];
+            let read = match tunnel.read(&mut buf) {
+                Ok(read) => read,
+                Err(error) => {
+                    last = format!("opera: verify read: {error}");
+                    continue;
+                }
+            };
+            if read == 0 {
+                "opera: verify closed without an answer".clone_into(&mut last);
+                continue;
+            }
+            let head = String::from_utf8_lossy(&buf[..read]);
+            if http_status_is(&head, 204) {
+                return Ok(());
+            }
+            last = format!(
                 "opera: verify answered {}",
                 head.lines().next().unwrap_or_default()
-            ))
+            );
         }
+        Err(last)
     }
 }
 
@@ -3796,6 +3834,19 @@ fn http_status_is(head: &str, want: u16) -> bool {
     let version = parts.next().unwrap_or_default();
     let code = parts.next().unwrap_or_default();
     version.starts_with("HTTP/") && code.parse::<u16>().ok() == Some(want)
+}
+
+fn verify_targets(host: &str, path: &str) -> Vec<(String, String)> {
+    let mut targets = vec![(host.to_owned(), path.to_owned())];
+    for (candidate_host, candidate_path) in [
+        ("cp.cloudflare.com", "/generate_204"),
+        ("connectivitycheck.gstatic.com", "/generate_204"),
+    ] {
+        if !targets.iter().any(|(seen, _)| seen == candidate_host) {
+            targets.push((candidate_host.to_owned(), candidate_path.to_owned()));
+        }
+    }
+    targets
 }
 
 fn parse_test_url(url: &str) -> Option<(String, String)> {
@@ -4637,6 +4688,45 @@ mod tests {
             found
                 .iter()
                 .any(|endpoint| endpoint.addr.to_string() == "192.0.2.2:443")
+        );
+    }
+
+    #[test]
+    fn live_discovery_is_not_polluted_by_the_bundled_catalogue() {
+        let live = Endpoint::from_discovery(
+            "192.0.2.40".parse().unwrap(),
+            443,
+            "AM",
+            "am0.sec-tunnel.com",
+        );
+        let by_geo = vec![
+            ("EU".to_owned(), Vec::new(), None),
+            ("AM".to_owned(), vec![live.clone()], None),
+        ];
+        let ordered = assemble_discovered(&by_geo, &[], "EU", None, false, &[]);
+        assert_eq!(ordered, vec![live.clone()]);
+        let empty: Vec<(String, Vec<Endpoint>, Option<String>)> =
+            vec![("EU".to_owned(), Vec::new(), Some("failed".to_owned()))];
+        let fallback = assemble_discovered(&empty, &[], "EU", None, false, &[]);
+        assert_eq!(fallback, catalogue());
+        assert!(wanted_cc_settled(std::slice::from_ref(&live), 0, "EU"));
+        let eu = Endpoint::from_discovery(
+            "192.0.2.41".parse().unwrap(),
+            443,
+            "EU",
+            "eu0.sec-tunnel.com",
+        );
+        assert!(!wanted_cc_settled(&[live, eu.clone()], 0, "EU"));
+        assert!(wanted_cc_settled(&[eu], 0, "EU"));
+        assert_eq!(
+            verify_targets("cp.cloudflare.com", "/generate_204"),
+            vec![
+                ("cp.cloudflare.com".to_owned(), "/generate_204".to_owned()),
+                (
+                    "connectivitycheck.gstatic.com".to_owned(),
+                    "/generate_204".to_owned()
+                ),
+            ]
         );
     }
 
