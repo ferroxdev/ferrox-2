@@ -3086,7 +3086,7 @@ impl Retx {
         let Some(flow) = self.flows.get_mut(&rk) else {
             return false;
         };
-        let duplicate = seg.flags & 0x07 == 0
+        let duplicate = seg.flags.trailing_zeros() >= 3
             && seg.payload == 0
             && seg.window != 0
             && flow.acked == Some((seg.ack, seg.window));
@@ -5674,6 +5674,17 @@ mod tests {
         ))
     }
 
+    fn deliver_to_client(stack: &mut ClientStack, packet: Vec<u8>) {
+        receive_client(
+            stack,
+            Packet {
+                peer: [0u8; 32],
+                bytes: Buf::from(packet),
+                at: 0,
+            },
+        );
+    }
+
     /// A client stack whose first flow is established, its handshake packets drained, and the local end of the flow kept alive by the returned handle.
     fn established_client() -> (ClientStack, std::sync::mpsc::Receiver<Vec<u8>>, Connection) {
         let (stack, packets, app, _syn) = established_client_with_syn();
@@ -6054,16 +6065,6 @@ mod tests {
 
     #[test]
     fn duplicate_acks_from_tunnel_retransmits_do_not_cut_the_client_window() {
-        fn deliver(stack: &mut ClientStack, packet: Vec<u8>) {
-            receive_client(
-                stack,
-                Packet {
-                    peer: [0u8; 32],
-                    bytes: Buf::from(packet),
-                    at: 0,
-                },
-            );
-        }
         let window = 128 * 1024;
         let (mut stack, packets, mut app, syn) =
             established_client_with_windows(Some(ClientWindows {
@@ -6076,6 +6077,17 @@ mod tests {
         let client_port = u16::from_be_bytes([syn[20], syn[21]]);
         let client_sequence =
             u32::from_be_bytes(syn[24..28].try_into().expect("the client's sequence"));
+        let ack = |acknowledgement| {
+            tcp_segment(
+                [192, 0, 2, 1],
+                80,
+                [10, 0, 0, 2],
+                client_port,
+                0x1235,
+                acknowledgement,
+                0x10,
+            )
+        };
         app.set_nonblocking(true).expect("a nonblocking local peer");
         let chunk = vec![b'w'; 64 * 1024];
         let mut written = 0usize;
@@ -6098,18 +6110,7 @@ mod tests {
         let first_ack = client_sequence
             .wrapping_add(1)
             .wrapping_add(u32::try_from(first).expect("first fits u32"));
-        deliver(
-            &mut stack,
-            tcp_segment(
-                [192, 0, 2, 1],
-                80,
-                [10, 0, 0, 2],
-                client_port,
-                0x1235,
-                first_ack,
-                0x10,
-            ),
-        );
+        deliver_to_client(&mut stack, ack(first_ack));
         stack.poll();
         let mut second = 0usize;
         while let Ok(packet) = packets.try_recv() {
@@ -6120,18 +6121,7 @@ mod tests {
             "the first acknowledgement grows the send window"
         );
         for _ in 0..3 {
-            deliver(
-                &mut stack,
-                tcp_segment(
-                    [192, 0, 2, 1],
-                    80,
-                    [10, 0, 0, 2],
-                    client_port,
-                    0x1235,
-                    first_ack,
-                    0x10,
-                ),
-            );
+            deliver_to_client(&mut stack, ack(first_ack));
             stack.poll();
         }
         let mut retransmitted = false;
@@ -6145,18 +6135,7 @@ mod tests {
             "three duplicate acknowledgements still retransmit the missing segment"
         );
         let second_ack = first_ack.wrapping_add(u32::try_from(second).expect("second fits u32"));
-        deliver(
-            &mut stack,
-            tcp_segment(
-                [192, 0, 2, 1],
-                80,
-                [10, 0, 0, 2],
-                client_port,
-                0x1235,
-                second_ack,
-                0x10,
-            ),
-        );
+        deliver_to_client(&mut stack, ack(second_ack));
         stack.poll();
         let mut after = 0usize;
         while let Ok(packet) = packets.try_recv() {
@@ -6176,16 +6155,6 @@ mod tests {
 
     #[test]
     fn a_windowed_client_coalesces_and_piggybacks_acknowledgements() {
-        fn deliver(stack: &mut ClientStack, packet: Vec<u8>) {
-            receive_client(
-                stack,
-                Packet {
-                    peer: [0u8; 32],
-                    bytes: Buf::from(packet),
-                    at: 0,
-                },
-            );
-        }
         let (mut stack, packets, mut app, syn) =
             established_client_with_windows(Some(ClientWindows {
                 send: 512 * 1024,
@@ -6194,11 +6163,12 @@ mod tests {
                 congestion: true,
                 delayed_ack: true,
             }));
+        stack.started = StdInstant::now() + Duration::from_secs(3600);
         let client_port = u16::from_be_bytes([syn[20], syn[21]]);
         let client_sequence =
             u32::from_be_bytes(syn[24..28].try_into().expect("the client's sequence"));
         let acknowledgement = client_sequence + 1;
-        deliver(
+        deliver_to_client(
             &mut stack,
             tcp_segment_data(
                 [192, 0, 2, 1],
@@ -6215,7 +6185,7 @@ mod tests {
             packets.try_recv().is_err(),
             "one segment waits for a second or reverse data"
         );
-        deliver(
+        deliver_to_client(
             &mut stack,
             tcp_segment_data(
                 [192, 0, 2, 1],
@@ -6235,13 +6205,13 @@ mod tests {
             u32::from_be_bytes(first[28..32].try_into().unwrap()),
             0x1235 + 600
         );
-        assert!(tcp_payload(&first).is_empty());
+        assert_eq!(tcp_payload(&first), b"");
         assert!(
             packets.try_recv().is_err(),
             "one acknowledgement covers both segments"
         );
         app.set_nonblocking(true).expect("a nonblocking local peer");
-        deliver(
+        deliver_to_client(
             &mut stack,
             tcp_segment_data(
                 [192, 0, 2, 1],
