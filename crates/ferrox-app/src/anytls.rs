@@ -1921,6 +1921,10 @@ impl crate::uot::UotStream for AnyTlsStream {
     fn finish(&self) {
         self.finish_write();
     }
+
+    fn inline_lane() -> bool {
+        true
+    }
 }
 
 impl proxy::Duplicate for AnyTlsStream {

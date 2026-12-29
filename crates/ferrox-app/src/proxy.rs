@@ -53646,7 +53646,7 @@ pub(crate) fn read_socks_named(stream: &mut dyn Read, atyp: u8) -> Option<Destin
 }
 
 /// What the client asked for: a name the edge resolves itself, or an address. A name stays a name down to the request bytes, because a client that looks the name up itself sends the edge an address for a destination it never kept, and the lookup itself is visible to whoever watches its resolver.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Destination {
     Name(String, u16),
     Address(SocketAddr),
