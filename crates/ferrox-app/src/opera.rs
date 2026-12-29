@@ -2709,12 +2709,21 @@ impl OperaOut {
                 hash
             }),
         }
-        (
-            ok.into_iter()
-                .map(|(_, endpoint, duration)| (endpoint, duration))
-                .collect(),
-            first_error,
-        )
+        let ranked: Vec<(Endpoint, Duration)> = ok
+            .into_iter()
+            .map(|(_, endpoint, duration)| (endpoint, duration))
+            .collect();
+        if self.settings.verbosity > 0 {
+            for (endpoint, duration) in ranked.iter().take(8) {
+                eprintln!(
+                    "opera: probe {} {} {}ms",
+                    endpoint.name,
+                    endpoint.addr,
+                    duration.as_millis()
+                );
+            }
+        }
+        (ranked, first_error)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -3055,7 +3064,9 @@ impl OperaOut {
             });
         }
         let first = ranked[0].0.clone();
+        let best = ranked[0].1;
         let (_, fake) = self.choose_sni(&first);
+        let fake_label = fake.clone();
         let now = now_secs();
         let mut state = State::from_session(
             &session,
@@ -3096,12 +3107,13 @@ impl OperaOut {
             let regions = self.regions();
             let catalogue = self.endpoint_catalogue();
             eprintln!(
-                "opera: {} endpoints in {} regions ready ({} first)",
+                "opera: {} endpoints in {} regions ready; first {} ({}) {}ms sni={}",
                 catalogue.len(),
                 regions.len(),
-                catalogue
-                    .first()
-                    .map_or_else(|| "-".to_owned(), |endpoint| endpoint.name.clone())
+                first.name,
+                first.addr,
+                best.as_millis(),
+                fake_label.as_deref().unwrap_or("-")
             );
         }
         self.warm.set_generation(generation);
@@ -3414,6 +3426,9 @@ impl OperaOut {
                 verify_after = true;
             }
             self.persist_locked(&mut runtime);
+        }
+        if self.settings.verbosity > 0 {
+            eprintln!("opera: flow via {} ({})", endpoint.name, endpoint.addr);
         }
         if let Some(generation) = generation {
             self.refill(generation);

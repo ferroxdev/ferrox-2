@@ -284,6 +284,7 @@ jobs:
                   "protocol": "opera",
                   "settings": {
                       "country": "eu",
+                      "verbosity": 1,
                       "noRelay": True,
                       "noFeed": True,
                       "stateFile": os.path.join(os.environ["OPERA_STATE_DIR"], "opera-state"),
