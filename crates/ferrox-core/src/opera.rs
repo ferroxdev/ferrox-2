@@ -1595,7 +1595,7 @@ mod tests {
             "eu",
             Some("www.opera.com"),
             99,
-            Some("1.1.1.1"),
+            Some("192.0.2.53"),
         );
         let text = state.encode(&Feed::default());
         let (back, _) = State::decode(&text).expect("decodes");

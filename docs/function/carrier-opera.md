@@ -37,7 +37,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `carrier-opera` (carrier, implemented): anonymous SurfEasy subscriber/device registration, API discovery, geo/server discovery with the bundled fallback, TLS-without-SNI CONNECT, credential refresh, parallel probing and selection modes, failover with a warm TLS pool and generation guard, persistent sessions and offline cold start, feed cache, API relay backoff, fake-SNI learning, upstream/api-proxy hops, HTTP CONNECT + SOCKS5 front, TUN packet handling with split-app settings carried for the Android wrapper, in-tunnel DoH and DNS policy filtering, port-53 UDP bridged to DNS-over-TCP, and retry/verify/health budgets plus a JSON config and CLI/env surface. It is a synchronous Rust rewrite of `x-vpn/src/engine/opera` with no tokio and no async TLS. Not shipped: UDP relay frames or ICMP over the tunnel (the edge is TCP-only), TUN route learning / handover reconnect / Fake-IP modes, TOML/YAML config files, a separate `vpn-client` surface, and a parity or benchmark harness.
+Ledger row `carrier-opera` (carrier, implemented): anonymous SurfEasy subscriber/device registration, API discovery, geo/server discovery with the bundled fallback, TLS-without-SNI CONNECT, credential refresh, parallel probing and selection modes, failover with a warm TLS pool and generation guard, persistent sessions and offline cold start, feed cache, API relay backoff, fake-SNI learning, upstream/api-proxy hops, HTTP CONNECT + SOCKS5 front, TUN packet handling with split-app settings carried for the Android wrapper, in-tunnel DoH and DNS policy filtering, port-53 UDP bridged to DNS-over-TCP, and retry/verify/health budgets plus a JSON config and CLI/env surface. It is a synchronous Rust rewrite of `x-vpn/src/engine/opera` with no tokio and no async TLS. The references `x-vpn`, `opera-proxy-cli` and `opera-vpn-proxy` are pinned and compared live by `.github/workflows/opera-live.yml`. Not shipped: UDP relay frames or ICMP over the tunnel (the edge is TCP-only), TUN route learning / handover reconnect / Fake-IP modes, TOML/YAML config files, a separate `vpn-client` surface, and a conformance/parity suite.
 
 ## Security, stability and explainability improvements
 
@@ -53,7 +53,7 @@ TLS 1.3 with X25519 key exchange protects the edge and API legs; recorded sessio
 
 ## Are we faster than pinned projects?
 
-Blocking Rust on fixed worker pools with a warm idle TLS pool, parallel probing and an in-process HTTP/SOCKS front removes the async runtime and per-flow handshake from the hot path. No local benchmark or connection-dependent run is quoted; comparisons live in the [benchmark matrix](../benchmarks/matrix.md).
+Blocking Rust on fixed worker pools with a warm idle TLS pool, parallel probing and an in-process HTTP/SOCKS front removes the async runtime and per-flow handshake from the hot path. The live comparison is `.github/workflows/opera-live.yml` (weekly schedule and dispatch): `ferrox-app` and each pinned reference run one at a time on one runner over 3 × 10 MB per front, reporting throughput, CPU seconds and RSS as reference/native ratios that gate at 1.0x by default; reference failures are warning lines and native legs gate. No local benchmark or connection-dependent run is quoted; comparisons live in the [benchmark matrix](../benchmarks/matrix.md).
 
 ## What we removed
 
@@ -65,17 +65,19 @@ Blocking Rust on fixed worker pools with a warm idle TLS pool, parallel probing 
 
 | what | where |
 | --- | --- |
-| registration, Digest auth, discovery, discovery payloads | `x-vpn/src/engine/opera/se.rs` |
+| registration, Digest auth, discovery, discovery payloads | `x-vpn/src/engine/opera/se.rs` (pinned: `x-vpn`) |
 | edge TLS without SNI, API accept-any TLS | `x-vpn/src/engine/opera/tls.rs` |
 | probe/ranking, failover pool, warm pool, local SOCKS front | `x-vpn/src/engine/opera/proxy.rs` |
 | lane lifecycle, refresh loop, bundled endpoint catalogue | `x-vpn/src/engine/opera/mod.rs`, `x-vpn/src/engine/opera/servers.csv` |
+| Go HTTP CONNECT + SOCKS5 fronts, state/cache/relay/feed flags | `FossilizedProgrammer/opera-proxy-cli` (pinned: `opera-proxy-cli`) |
+| Python EU-only HTTP CONNECT reference | `bitstuffing/opera-vpn-proxy` (pinned: `opera-vpn-proxy`) |
 | HTTP CONNECT grant/refusal shapes kept byte-identical | `upstream/xray-core/proxy/http/` |
 
 ## Time
 
-**No bench cell, and no conformance suite.** `bench.yml` has no Opera cell and `conformance.yml` has no upstream suite for it; a local dial measures the tunnel, not this code. The unit tests named in the counts table prove the wire and state invariants; no duration is blessed. Op counts and syscalls stay `UNBLESSED` until CI's `ops.yml` prices them; copies and nanoseconds stay `UNBLESSED` until a copy checker and bench cell exist. Comparisons live in the [benchmark matrix](../benchmarks/matrix.md).
+**Live comparison, no local numbers.** `.github/workflows/opera-live.yml` runs `ferrox-app`, pinned `opera-proxy-cli`, a CI-generated headless adapter around the pinned `x-vpn` engine, and pinned `opera-vpn-proxy` one at a time on the same runner and loopback ports with fresh state; each front carries 3 × 10 MB and the summary reports throughput, CPU seconds and RSS as reference/native ratios (default gate 1.0x, higher favours native). Native legs and ratios against complete references gate; reference failures are warning lines. No local dial or duration is quoted. The unit tests named in the counts table prove wire and state invariants; ops, syscalls, copies and per-connect nanoseconds stay `UNBLESSED` until CI's `ops.yml` and a bench cell price them. Comparisons live in the [benchmark matrix](../benchmarks/matrix.md).
 
 <!-- scope:begin -->
-- paths: crates/ferrox-core/src/opera.rs, crates/ferrox-app/src/opera.rs
+- paths: crates/ferrox-core/src/opera.rs, crates/ferrox-app/src/opera.rs, scripts/opera-live.py, .github/workflows/opera-live.yml
 - symbols: opera, find_opera_outbound, serve_opera_front
 <!-- scope:end -->

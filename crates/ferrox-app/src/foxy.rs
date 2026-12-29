@@ -236,9 +236,11 @@ fn dial_peers_with<I: Iterator<Item = SocketAddr>>(
             let _ = stream.set_nodelay(true);
             // Half-second handshake budget: a quiet edge would otherwise hold the flow for the OS TCP timeout, which answers EAGAIN on macOS.
             let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
             match finish_tls_with(dial, stream, cfg) {
                 Ok(tls) => {
                     // The handshake's budget hands over to the head's: an edge that finishes TLS and never answers the CONNECT costs this open the named head wait, not the life of the flow.
+                    let _ = tls.get_ref().set_write_timeout(None);
                     let _ = tls
                         .get_ref()
                         .set_read_timeout(Some(crate::budgets::head_arrival()));
@@ -282,9 +284,17 @@ fn edge_over_hop_with(
     let mut failure = Failure::Io;
     for attempt in 0..EDGE_ATTEMPTS {
         tried += 1;
-        match tcp_via(proxy, &dial.host, dial.port)
-            .and_then(|stream| finish_tls_with(dial, stream, cfg))
-        {
+        match tcp_via(proxy, &dial.host, dial.port).and_then(|stream| {
+            // The hop's own head is bounded by its read timeout; the TLS handshake over the granted stream gets the same half-second as a direct dial.
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+            let tls = finish_tls_with(dial, stream, cfg)?;
+            let _ = tls.get_ref().set_write_timeout(None);
+            let _ = tls
+                .get_ref()
+                .set_read_timeout(Some(crate::budgets::head_arrival()));
+            Ok(tls)
+        }) {
             Ok(tls) => return Ok(tls),
             Err(lost) => {
                 failure = lost;
@@ -697,9 +707,11 @@ impl OperaTls {
         wait: Duration,
     ) -> Result<Tls1, Failure> {
         let _ = self.tls.get_ref().set_read_timeout(Some(wait));
+        let _ = self.tls.get_ref().set_write_timeout(Some(wait));
         self.tls
             .write_all_slices(&foxy::connect_request(target, OPERA_BASIC_HEAD, credential))
             .map_err(|_| Failure::Io)?;
+        let _ = self.tls.get_ref().set_write_timeout(None);
         let (status, carried) = head_within(&mut self.tls, None, wait)?;
         opened(status)?;
         Ok(Tls1 {

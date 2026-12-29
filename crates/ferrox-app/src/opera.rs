@@ -397,7 +397,9 @@ struct QueryLogEntry {
 struct Runtime {
     state: State,
     feed: Feed,
-    endpoints: Vec<Endpoint>,
+    endpoints: Arc<Vec<Endpoint>>,
+    credential: Arc<str>,
+    persisted: Option<String>,
     current: usize,
     generation: u64,
     api_ip: Option<IpAddr>,
@@ -424,7 +426,9 @@ impl Default for Runtime {
         Self {
             state: State::default(),
             feed: Feed::default(),
-            endpoints: Vec::new(),
+            endpoints: Arc::new(Vec::new()),
+            credential: Arc::from(""),
+            persisted: None,
             current: 0,
             generation: 1,
             api_ip: None,
@@ -484,10 +488,13 @@ impl std::fmt::Debug for HealthControl {
 impl Drop for HealthControl {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Ok(mut guard) = self.handle.lock()
-            && let Some(handle) = guard.take()
-        {
-            let _ = handle.join();
+        if let Ok(mut guard) = self.handle.lock() {
+            if let Some(handle) = guard.as_ref() {
+                handle.thread().unpark();
+            }
+            if let Some(handle) = guard.take() {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -505,6 +512,11 @@ pub(crate) struct OperaOut {
     probe_pool: Arc<JobPool>,
     doh: Arc<Mutex<Option<DohSession>>>,
     verifying: Arc<AtomicBool>,
+    upstream_proxy: Option<UpstreamProxy>,
+    api_proxy_hop: Option<UpstreamProxy>,
+    relay_proxy: Option<UpstreamProxy>,
+    wanted_cc: String,
+    override_ip: Option<IpAddr>,
     _health: Option<Arc<HealthControl>>,
 }
 
@@ -629,9 +641,14 @@ impl OperaOut {
                 && !state.is_expired(now)
             {
                 runtime.feed = feed;
-                runtime.endpoints = state.endpoint().into_iter().collect();
+                runtime.endpoints = Arc::new(state.endpoint().into_iter().collect());
                 runtime.current = 0;
                 runtime.state = state;
+                runtime.credential = Arc::from(basic_credential(
+                    &runtime.state.assigned_hash,
+                    &runtime.state.device_password,
+                ));
+                runtime.persisted = Some(runtime.state.encode(&runtime.feed));
                 runtime.prepared = true;
                 runtime.next_refresh = now.saturating_add(settings.refresh_secs);
                 runtime.api_ip = runtime
@@ -669,8 +686,32 @@ impl OperaOut {
         let health_enabled = settings.health_secs > 0;
         let verbosity = settings.verbosity;
         let upstream_tunnel = settings.upstream_tunnel;
+        let upstream_proxy = settings
+            .upstream
+            .as_deref()
+            .and_then(crate::foxy::upstream_proxy);
+        let api_proxy_hop = settings
+            .api_proxy
+            .as_deref()
+            .and_then(crate::foxy::upstream_proxy);
+        let relay_proxy = settings
+            .relay
+            .as_deref()
+            .and_then(crate::foxy::upstream_proxy);
+        let wanted_cc = region_plan(&settings)
+            .1
+            .unwrap_or_else(|| region_label(&settings));
+        let override_ip = settings
+            .override_proxy_address
+            .as_deref()
+            .and_then(|text| text.parse::<IpAddr>().ok());
         if verbosity > 0 && upstream_tunnel {
             eprintln!("opera: upstream carries the API, bootstrap DNS and the tunnel");
+        }
+        let initial_generation = runtime.generation;
+        let warm = Arc::new(WarmPool::new(workers, target));
+        if runtime.prepared {
+            warm.set_generation(initial_generation);
         }
         let lane = Self {
             settings: Arc::new(settings),
@@ -678,11 +719,16 @@ impl OperaOut {
             runtime: Arc::new(Mutex::new(runtime)),
             prepare: Arc::new(Mutex::new(())),
             refresh: Arc::new(Mutex::new(())),
-            warm: Arc::new(WarmPool::new(workers, target)),
+            warm,
             dial_pool: Arc::new(JobPool::new(workers)),
             probe_pool: Arc::new(JobPool::new(probe_workers)),
             doh: Arc::new(Mutex::new(None)),
             verifying: Arc::new(AtomicBool::new(false)),
+            upstream_proxy,
+            api_proxy_hop,
+            relay_proxy,
+            wanted_cc,
+            override_ip,
             _health: None,
         };
         if !health_enabled {
@@ -714,7 +760,7 @@ impl OperaOut {
     pub(crate) fn edges(&self) -> Vec<SocketAddr> {
         let mut out = Vec::new();
         if let Ok(runtime) = self.runtime.lock() {
-            for endpoint in &runtime.endpoints {
+            for endpoint in runtime.endpoints.iter() {
                 if !out.contains(&endpoint.addr) {
                     out.push(endpoint.addr);
                 }
@@ -732,7 +778,7 @@ impl OperaOut {
     pub(crate) fn regions(&self) -> Vec<String> {
         let mut out = Vec::new();
         if let Ok(runtime) = self.runtime.lock() {
-            for endpoint in &runtime.endpoints {
+            for endpoint in runtime.endpoints.iter() {
                 if !out.contains(&endpoint.cc) {
                     out.push(endpoint.cc.clone());
                 }
@@ -744,9 +790,10 @@ impl OperaOut {
     pub(crate) fn endpoint_catalogue(&self) -> Vec<Endpoint> {
         self.runtime
             .lock()
-            .map_or_default(|runtime| runtime.endpoints.clone())
+            .map_or_default(|runtime| runtime.endpoints.as_ref().clone())
     }
 
+    #[cfg(test)]
     pub(crate) fn policy(&self) -> DnsPolicy {
         self.runtime
             .lock()
@@ -774,14 +821,13 @@ impl OperaOut {
     /// Classifies one DNS query against the configured policy and logs it. A direct policy skips blocking.
     pub(crate) fn filter_dns(&self, query: &[u8]) -> Option<Vec<u8>> {
         let (name, qtype) = opera::dns_query_name(query)?;
-        let policy = self.policy();
-        let verdict = if self.settings.dns_direct {
-            DnsVerdict::Allow
-        } else {
-            policy.classify(&name)
-        };
-        {
+        let verdict = {
             let mut runtime = self.runtime.lock().ok()?;
+            let verdict = if self.settings.dns_direct {
+                DnsVerdict::Allow
+            } else {
+                runtime.policy.classify(&name)
+            };
             if verdict == DnsVerdict::Block {
                 if let Some(hit) = runtime
                     .block_hits
@@ -792,15 +838,21 @@ impl OperaOut {
                 } else {
                     runtime.block_hits.push((name.clone(), 1));
                 }
-            } else if let Some(rule) = policy
+            } else if let Some(rule) = runtime
+                .policy
                 .allow
                 .iter()
                 .find(|rule| opera::domain_matches(&name, rule))
+                .cloned()
             {
-                if let Some(hit) = runtime.allow_hits.iter_mut().find(|(have, _)| have == rule) {
+                if let Some(hit) = runtime
+                    .allow_hits
+                    .iter_mut()
+                    .find(|(have, _)| have == &rule)
+                {
                     hit.1 = hit.1.saturating_add(1);
                 } else {
-                    runtime.allow_hits.push((rule.clone(), 1));
+                    runtime.allow_hits.push((rule, 1));
                 }
             }
             if runtime.query_log.len() >= QUERY_LOG_MAX {
@@ -812,7 +864,8 @@ impl OperaOut {
                 verdict: u8::from(verdict == DnsVerdict::Block),
                 at: now_secs(),
             });
-        }
+            verdict
+        };
         if self.settings.verbosity > 1 {
             let log = self.query_log();
             let blocked = self.block_hits();
@@ -1109,10 +1162,10 @@ impl OperaOut {
             .endpoint_ip
             .clone_from(&state_endpoint.addr.ip().to_string());
         runtime.state.endpoint_port = state_endpoint.addr.port();
+        self.persist_locked(&mut runtime);
         drop(runtime);
         self.warm.set_generation(generation);
-        self.persist();
-        self.refill();
+        self.refill(generation);
     }
 
     /// A manual credential refresh; the old pair stays in service until a new pair is proven.
@@ -1187,9 +1240,13 @@ impl OperaOut {
                     .cookie_header()
                     .clone_into(&mut runtime.state.cookies);
                 runtime.state.expires_at = now_secs().saturating_add(self.settings.refresh_secs);
+                runtime.credential = Arc::from(basic_credential(
+                    &runtime.state.assigned_hash,
+                    &runtime.state.device_password,
+                ));
                 runtime.refresh_failures = 0;
                 runtime.next_refresh = runtime.state.expires_at;
-                self.persist_locked(&runtime);
+                self.persist_locked(&mut runtime);
                 Ok(())
             }
             Err(why) => {
@@ -1217,7 +1274,8 @@ impl OperaOut {
         runtime.prepared = false;
         runtime.state = State::default();
         runtime.feed = Feed::default();
-        runtime.endpoints.clear();
+        runtime.endpoints = Arc::new(Vec::new());
+        runtime.credential = Arc::from("");
         runtime.current = 0;
         runtime.api_ip = None;
         runtime.next_refresh = 0;
@@ -1226,29 +1284,24 @@ impl OperaOut {
         runtime.relay_failures = 0;
         runtime.generation = runtime.generation.wrapping_add(1);
         let generation = runtime.generation;
+        self.persist_locked(&mut runtime);
         drop(runtime);
         self.warm.set_generation(generation);
-        self.persist();
         self.prepare_lane(true)
     }
 
     fn health_loop(&self, stop: &AtomicBool) {
-        let tick = Duration::from_millis(200);
+        let tick = Duration::from_secs(1);
         let interval = Duration::from_secs(self.settings.health_secs.max(1));
         let mut waited = Duration::ZERO;
-        let mut swept = Duration::ZERO;
         while !stop.load(Ordering::Relaxed) {
-            std::thread::sleep(tick);
+            std::thread::park_timeout(tick);
             if stop.load(Ordering::Relaxed) {
                 return;
             }
             waited += tick;
-            swept += tick;
-            if swept >= Duration::from_secs(1) {
-                swept = Duration::ZERO;
-                self.sweep_doh();
-                self.maybe_refresh_blocklist();
-            }
+            self.sweep_doh();
+            self.maybe_refresh_blocklist();
             if waited >= interval {
                 waited = Duration::ZERO;
                 self.health_tick();
@@ -1337,14 +1390,13 @@ impl OperaOut {
             let generation = runtime.generation;
             let prepared = runtime.prepared;
             runtime.verified_generation = 0;
-            runtime.state.feed = runtime.feed.encode();
-            self.persist_locked(&runtime);
+            self.persist_locked(&mut runtime);
             (generation, prepared)
         };
         self.warm.set_generation(generation);
         self.export_diagnostics();
         if prepared {
-            self.refill();
+            self.refill(generation);
         }
     }
 
@@ -1472,21 +1524,17 @@ impl OperaOut {
         added
     }
 
-    fn persist_locked(&self, runtime: &Runtime) {
+    fn persist_locked(&self, runtime: &mut Runtime) {
         let Some(path) = &self.settings.state_file else {
             return;
         };
-        let mut state = runtime.state.clone();
-        state.feed = runtime.feed.encode();
-        let text = state.encode(&runtime.feed);
-        if let Err(error) = write_private_atomic(path, &text) {
-            eprintln!("opera: {error}");
+        let text = runtime.state.encode(&runtime.feed);
+        if runtime.persisted.as_deref() == Some(text.as_str()) {
+            return;
         }
-    }
-
-    fn persist(&self) {
-        if let Ok(runtime) = self.runtime.lock() {
-            self.persist_locked(&runtime);
+        match write_private_atomic(path, &text) {
+            Ok(()) => runtime.persisted = Some(text),
+            Err(error) => eprintln!("opera: {error}"),
         }
     }
 
@@ -1529,31 +1577,24 @@ impl OperaOut {
         Some(endpoint)
     }
 
-    fn parse_upstream(text: &str) -> Option<UpstreamProxy> {
-        crate::foxy::upstream_proxy(text)
-    }
-
     /// The hop bootstrap DNS rides: `--api-proxy` moves only account calls, not resolution or the tunnel.
     fn bootstrap_upstream(&self) -> Option<UpstreamProxy> {
-        self.settings
-            .upstream
-            .as_deref()
-            .and_then(Self::parse_upstream)
+        self.upstream_proxy.clone()
     }
 
     fn api_upstream(&self, relay: bool) -> (Option<UpstreamProxy>, bool) {
         let settings = &self.settings;
         if !relay {
-            if let Some(proxy) = settings.api_proxy.as_deref().and_then(Self::parse_upstream) {
+            if let Some(proxy) = self.api_proxy_hop.clone() {
                 return (Some(proxy), false);
             }
-            if let Some(proxy) = settings.upstream.as_deref().and_then(Self::parse_upstream) {
+            if let Some(proxy) = self.upstream_proxy.clone() {
                 return (Some(proxy), false);
             }
             return (None, false);
         }
         if !settings.no_relay
-            && let Some(proxy) = settings.relay.as_deref().and_then(Self::parse_upstream)
+            && let Some(proxy) = self.relay_proxy.clone()
         {
             let backoff = self
                 .runtime
@@ -1563,10 +1604,10 @@ impl OperaOut {
                 return (Some(proxy), true);
             }
         }
-        if let Some(proxy) = settings.api_proxy.as_deref().and_then(Self::parse_upstream) {
+        if let Some(proxy) = self.api_proxy_hop.clone() {
             return (Some(proxy), false);
         }
-        if let Some(proxy) = settings.upstream.as_deref().and_then(Self::parse_upstream) {
+        if let Some(proxy) = self.upstream_proxy.clone() {
             return (Some(proxy), false);
         }
         (None, false)
@@ -1769,22 +1810,22 @@ impl OperaOut {
             }
         }
         out.push((
-            "1.1.1.1".parse().expect("literal"),
+            IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)),
             "cloudflare-dns.com".to_owned(),
             "/dns-query".to_owned(),
         ));
         out.push((
-            "1.0.0.1".parse().expect("literal"),
+            IpAddr::V4(std::net::Ipv4Addr::new(1, 0, 0, 1)),
             "cloudflare-dns.com".to_owned(),
             "/dns-query".to_owned(),
         ));
         out.push((
-            "8.8.8.8".parse().expect("literal"),
+            IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8)),
             "dns.google".to_owned(),
             "/resolve".to_owned(),
         ));
         out.push((
-            "8.8.4.4".parse().expect("literal"),
+            IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 4, 4)),
             "dns.google".to_owned(),
             "/resolve".to_owned(),
         ));
@@ -2165,18 +2206,13 @@ impl OperaOut {
         (false, choice)
     }
 
-    fn dial_for(&self, endpoint: &Endpoint) -> FoxyDial {
-        let upstream = self
-            .settings
-            .upstream
-            .as_deref()
-            .and_then(Self::parse_upstream);
+    fn dial_for(&self, endpoint: &Endpoint, addr: SocketAddr) -> FoxyDial {
         FoxyDial {
             host: Arc::from(endpoint.name.as_str()),
             port: endpoint.addr.port(),
-            address: Some(endpoint.addr),
+            address: Some(addr),
             carrier: Carrier::H1,
-            upstream,
+            upstream: self.upstream_proxy.clone(),
             roots: self.roots.clone(),
             pins: ferrox_core::foxy::pin::Pins::default(),
             pass: Pass {
@@ -2190,20 +2226,14 @@ impl OperaOut {
         }
     }
 
-    fn endpoint_with_override(&self, endpoint: &Endpoint) -> Endpoint {
-        let Some(ip) = self.settings.override_proxy_address.as_deref() else {
-            return endpoint.clone();
-        };
-        let Ok(ip) = ip.parse::<IpAddr>() else {
-            return endpoint.clone();
-        };
-        let mut out = endpoint.clone();
-        out.addr = SocketAddr::new(ip, endpoint.addr.port());
-        out
+    fn endpoint_addr(&self, endpoint: &Endpoint) -> SocketAddr {
+        self.override_ip.map_or(endpoint.addr, |ip| {
+            SocketAddr::new(ip, endpoint.addr.port())
+        })
     }
 
     fn probe_endpoint(&self, endpoint: &Endpoint, credential: &str) -> Result<Duration, String> {
-        let dial = self.dial_for(endpoint);
+        let dial = self.dial_for(endpoint, endpoint.addr);
         let (omit, fake) = self.choose_sni(endpoint);
         let started = Instant::now();
         let urls = [
@@ -2356,6 +2386,9 @@ impl OperaOut {
 
     #[allow(clippy::too_many_lines)]
     fn prepare_lane(&self, force: bool) -> Result<(), String> {
+        if !force && matches!(self.runtime.lock(), Ok(runtime) if runtime.prepared) {
+            return Ok(());
+        }
         let _guard = self
             .prepare
             .lock()
@@ -2438,7 +2471,10 @@ impl OperaOut {
             return Err("opera: discovery returned no servers".to_owned());
         }
         let endpoints: Vec<Endpoint> = discovered.into_iter().map(|(e, _)| e).collect();
-        let credential = basic_credential(&session.assigned_hash, &session.device_password);
+        let credential = Arc::from(basic_credential(
+            &session.assigned_hash,
+            &session.device_password,
+        ));
         let ranked = self.rank_endpoints(endpoints, &credential);
         if ranked.is_empty() {
             return Err("opera: none of the servers carried traffic".to_owned());
@@ -2462,7 +2498,9 @@ impl OperaOut {
             runtime.generation = runtime.generation.wrapping_add(1);
             let generation = runtime.generation;
             runtime.state = state.clone();
-            runtime.endpoints = ranked.into_iter().map(|(endpoint, _)| endpoint).collect();
+            runtime.credential = Arc::clone(&credential);
+            runtime.endpoints =
+                Arc::new(ranked.into_iter().map(|(endpoint, _)| endpoint).collect());
             runtime.current = 0;
             runtime.api_ip = Some(ip);
             runtime.prepared = true;
@@ -2473,10 +2511,9 @@ impl OperaOut {
             }
             state.fake_sni = fake;
             runtime.state.fake_sni = state.fake_sni;
-            runtime.state.feed = runtime.feed.encode();
             (runtime, generation)
         };
-        self.persist_locked(&runtime);
+        self.persist_locked(&mut runtime);
         runtime.prepared = true;
         drop(runtime);
         self.export_diagnostics();
@@ -2493,26 +2530,37 @@ impl OperaOut {
             );
         }
         self.warm.set_generation(generation);
-        self.refill();
+        self.refill(generation);
         Ok(())
     }
 
-    fn refill(&self) {
-        let snapshot = {
+    fn refill(&self, generation: u64) {
+        let target = self.warm.target;
+        {
+            let Ok(mut guard) = self.warm.inner.lock() else {
+                return;
+            };
+            if guard.generation != generation {
+                return;
+            }
+            guard.idle.retain(|entry| entry.generation == generation);
+            if guard.idle.len() + guard.pending >= target {
+                return;
+            }
+        }
+        let endpoint = {
             let Ok(runtime) = self.runtime.lock() else {
                 return;
             };
+            if runtime.generation != generation || runtime.state.assigned_hash.is_empty() {
+                return;
+            }
             let Some(endpoint) = runtime.endpoints.get(runtime.current).cloned() else {
                 return;
             };
-            if runtime.state.assigned_hash.is_empty() {
-                return;
-            }
-            (endpoint, runtime.generation)
+            endpoint
         };
-        let (endpoint, generation) = snapshot;
-        let endpoint = self.endpoint_with_override(&endpoint);
-        let target = self.warm.target;
+        let addr = self.endpoint_addr(&endpoint);
         let wanted = {
             let Ok(mut guard) = self.warm.inner.lock() else {
                 return;
@@ -2529,13 +2577,14 @@ impl OperaOut {
         if wanted > 0 {
             let lane = self.clone();
             let warm = Arc::clone(&self.warm);
+            let endpoint = Arc::new(endpoint);
             for _ in 0..wanted {
                 let lane = lane.clone();
-                let endpoint = endpoint.clone();
+                let endpoint = Arc::clone(&endpoint);
                 let warm = Arc::clone(&warm);
                 let pool = Arc::clone(&warm.pool);
                 let submitted = pool.submit(move || {
-                    let dial = lane.dial_for(&endpoint);
+                    let dial = lane.dial_for(&endpoint, addr);
                     let (omit, fake) = lane.choose_sni(&endpoint);
                     let opened = OperaTls::open(&dial, omit, fake.as_deref());
                     if let Ok(mut inner) = warm.inner.lock() {
@@ -2545,7 +2594,7 @@ impl OperaOut {
                         {
                             inner.idle.push(WarmEntry {
                                 endpoint: endpoint.name.clone(),
-                                addr: endpoint.addr,
+                                addr,
                                 generation,
                                 opened: Instant::now(),
                                 tls,
@@ -2573,26 +2622,6 @@ impl OperaOut {
         }
     }
 
-    fn note_success(&self, endpoint: &Endpoint, fake: Option<&str>) {
-        let Ok(mut runtime) = self.runtime.lock() else {
-            return;
-        };
-        runtime.feed.note_success(&endpoint.name, now_secs());
-        if let Some(fake) = fake {
-            runtime.sni.succeeded(&endpoint.name, fake);
-            runtime.state.fake_sni = Some(fake.to_owned());
-        }
-        runtime.state.cc.clone_from(&endpoint.cc);
-        endpoint.name.clone_into(&mut runtime.state.endpoint_name);
-        runtime
-            .state
-            .endpoint_ip
-            .clone_from(&endpoint.addr.ip().to_string());
-        runtime.state.endpoint_port = endpoint.addr.port();
-        runtime.state.feed = runtime.feed.encode();
-        self.persist_locked(&runtime);
-    }
-
     fn note_failure(&self, endpoint: &Endpoint) {
         if let Ok(mut runtime) = self.runtime.lock()
             && !self.settings.no_feed
@@ -2600,8 +2629,7 @@ impl OperaOut {
             runtime
                 .feed
                 .note_failure(&endpoint.name, now_secs(), BASE_COOLDOWN_SECS);
-            runtime.state.feed = runtime.feed.encode();
-            self.persist_locked(&runtime);
+            self.persist_locked(&mut runtime);
         }
     }
 
@@ -2619,42 +2647,61 @@ impl OperaOut {
             });
         }
         let open_timeout = Duration::from_secs(self.settings.timeout_secs.clamp(1, 120));
-        self.maybe_refresh();
-        self.prepare_lane(false).map_err(OperaRefusal::from)?;
-        let (wanted_cc, current_cc) = {
+        let now = now_secs();
+        let mut snapshot = {
             let runtime = self
                 .runtime
                 .lock()
                 .map_err(|_| OperaRefusal::from("opera: the state lock is poisoned".to_owned()))?;
-            let wanted = region_plan(&self.settings)
-                .1
-                .unwrap_or_else(|| region_label(&self.settings));
-            let current = runtime
-                .endpoints
-                .get(runtime.current)
-                .map_or_default(|endpoint| endpoint.cc.clone());
-            (wanted, current)
+            let ready = runtime.prepared
+                && now < runtime.next_refresh
+                && (self.wanted_cc.is_empty()
+                    || runtime
+                        .endpoints
+                        .get(runtime.current)
+                        .is_some_and(|endpoint| endpoint.cc.eq_ignore_ascii_case(&self.wanted_cc)));
+            ready.then(|| {
+                (
+                    Arc::clone(&runtime.endpoints),
+                    runtime.current,
+                    runtime.generation,
+                    Arc::clone(&runtime.credential),
+                )
+            })
         };
-        if !wanted_cc.is_empty() && !wanted_cc.eq_ignore_ascii_case(&current_cc) {
-            self.select_cc(&wanted_cc);
+        if snapshot.is_none() {
+            self.maybe_refresh();
+            self.prepare_lane(false).map_err(OperaRefusal::from)?;
+            let current_matches = {
+                let runtime = self.runtime.lock().map_err(|_| {
+                    OperaRefusal::from("opera: the state lock is poisoned".to_owned())
+                })?;
+                runtime
+                    .endpoints
+                    .get(runtime.current)
+                    .is_some_and(|endpoint| endpoint.cc.eq_ignore_ascii_case(&self.wanted_cc))
+            };
+            if !self.wanted_cc.is_empty() && !current_matches {
+                self.select_cc(&self.wanted_cc);
+            }
         }
         let mut credential_refused = false;
         let mut renewed = false;
         for pass in 0..2 {
-            let snapshot = {
-                let runtime = self.runtime.lock().map_err(|_| {
-                    OperaRefusal::from("opera: the state lock is poisoned".to_owned())
-                })?;
-                let credential =
-                    basic_credential(&runtime.state.assigned_hash, &runtime.state.device_password);
-                (
-                    runtime.endpoints.clone(),
-                    runtime.current,
-                    runtime.generation,
-                    credential,
-                )
-            };
-            let (endpoints, current, generation, credential) = snapshot;
+            let (endpoints, current, generation, credential) =
+                if let Some(snapshot) = snapshot.take() {
+                    snapshot
+                } else {
+                    let runtime = self.runtime.lock().map_err(|_| {
+                        OperaRefusal::from("opera: the state lock is poisoned".to_owned())
+                    })?;
+                    (
+                        Arc::clone(&runtime.endpoints),
+                        runtime.current,
+                        runtime.generation,
+                        Arc::clone(&runtime.credential),
+                    )
+                };
             if endpoints.is_empty() {
                 return Err(OperaRefusal::from(
                     "opera: the pool lists no endpoint to dial".to_owned(),
@@ -2666,15 +2713,17 @@ impl OperaOut {
             let mut last: Option<String> = None;
             for offset in 0..total {
                 let at = (start + offset) % total;
-                let endpoint = self.endpoint_with_override(&endpoints[at]);
+                let endpoint = &endpoints[at];
+                let addr = self.endpoint_addr(endpoint);
                 tried += 1;
                 if at == start {
-                    while let Some(entry) =
-                        self.warm.take(&endpoint.name, endpoint.addr, generation)
-                    {
-                        match entry.tls.connect_within(target, &credential, open_timeout) {
+                    while let Some(entry) = self.warm.take(&endpoint.name, addr, generation) {
+                        match entry
+                            .tls
+                            .connect_within(target, credential.as_ref(), open_timeout)
+                        {
                             Ok(lane) => {
-                                self.finish_open(&endpoint, at, verify_after, None);
+                                self.finish_open(endpoint, at, verify_after, None);
                                 return Ok(Tunnel::H1(Box::new(lane)));
                             }
                             Err(Failure::Rejected(407)) => {
@@ -2682,7 +2731,7 @@ impl OperaOut {
                                 break;
                             }
                             Err(Failure::Rejected(status)) => {
-                                self.note_failure(&endpoint);
+                                self.note_failure(endpoint);
                                 return Err(OperaRefusal {
                                     why: format!("opera: {target} was refused ({status})"),
                                     code: 0x04,
@@ -2692,13 +2741,13 @@ impl OperaOut {
                         }
                     }
                 }
-                let dial = self.dial_for(&endpoint);
-                let (omit, fake) = self.choose_sni(&endpoint);
+                let dial = self.dial_for(endpoint, addr);
+                let (omit, fake) = self.choose_sni(endpoint);
                 match OperaTls::open(&dial, omit, fake.as_deref())
-                    .and_then(|tls| tls.connect_within(target, &credential, open_timeout))
+                    .and_then(|tls| tls.connect_within(target, credential.as_ref(), open_timeout))
                 {
                     Ok(lane) => {
-                        self.finish_open(&endpoint, at, verify_after, fake.as_deref());
+                        self.finish_open(endpoint, at, verify_after, fake.as_deref());
                         return Ok(Tunnel::H1(Box::new(lane)));
                     }
                     Err(Failure::Rejected(407)) => {
@@ -2706,14 +2755,14 @@ impl OperaOut {
                         last = Some(format!("{} refused the credentials (407)", endpoint.name));
                     }
                     Err(Failure::Rejected(status)) => {
-                        self.note_failure(&endpoint);
+                        self.note_failure(endpoint);
                         return Err(OperaRefusal {
                             why: format!("opera: {target} was refused ({status})"),
                             code: 0x04,
                         });
                     }
                     Err(failure) => {
-                        self.note_failure(&endpoint);
+                        self.note_failure(endpoint);
                         if let Some(fake_host) = fake.as_deref()
                             && let Ok(mut runtime) = self.runtime.lock()
                         {
@@ -2752,22 +2801,43 @@ impl OperaOut {
     }
 
     fn finish_open(&self, endpoint: &Endpoint, at: usize, allow_verify: bool, fake: Option<&str>) {
-        let fake = fake.map(str::to_owned).or_else(|| {
-            self.runtime
-                .lock()
-                .ok()
-                .and_then(|runtime| runtime.sni.choice(&endpoint.name).map(str::to_owned))
-        });
-        self.note_success(endpoint, fake.as_deref());
         let mut verify_after = false;
+        let mut generation = None;
         if let Ok(mut runtime) = self.runtime.lock() {
+            generation = Some(runtime.generation);
+            runtime.feed.note_success(&endpoint.name, now_secs());
+            let chosen = fake
+                .map(str::to_owned)
+                .or_else(|| runtime.sni.choice(&endpoint.name).map(str::to_owned));
+            if let Some(fake_host) = chosen.as_deref() {
+                runtime.sni.succeeded(&endpoint.name, fake_host);
+                if runtime.state.fake_sni.as_deref() != Some(fake_host) {
+                    runtime.state.fake_sni = Some(fake_host.to_owned());
+                }
+            }
+            let same_endpoint = runtime.current == at
+                && runtime.state.cc == endpoint.cc
+                && runtime.state.endpoint_name == endpoint.name
+                && runtime.state.endpoint_port == endpoint.addr.port();
             runtime.current = at;
+            if !same_endpoint {
+                runtime.state.cc.clone_from(&endpoint.cc);
+                endpoint.name.clone_into(&mut runtime.state.endpoint_name);
+                runtime
+                    .state
+                    .endpoint_ip
+                    .clone_from(&endpoint.addr.ip().to_string());
+                runtime.state.endpoint_port = endpoint.addr.port();
+            }
             let needs = self.settings.verify && runtime.verified_generation != runtime.generation;
             if allow_verify && needs && !self.verifying.swap(true, Ordering::AcqRel) {
                 verify_after = true;
             }
+            self.persist_locked(&mut runtime);
         }
-        self.refill();
+        if let Some(generation) = generation {
+            self.refill(generation);
+        }
         if verify_after {
             let host = parse_test_url(self.settings.test_url.trim())
                 .unwrap_or_else(|| ("cp.cloudflare.com".to_owned(), "/generate_204".to_owned()));
@@ -3105,7 +3175,7 @@ mod tests {
             "EU",
             Some("www.opera.com"),
             now_secs() + 1000,
-            Some("1.1.1.1"),
+            Some("192.0.2.53"),
         );
         write_private_atomic(&path, &state.encode(&Feed::default())).expect("writes");
         #[cfg(unix)]
@@ -3128,6 +3198,11 @@ mod tests {
             assert!(runtime.prepared);
             assert_eq!(runtime.endpoints.len(), 1);
             assert_eq!(runtime.state.assigned_hash, session.assigned_hash);
+            assert_eq!(
+                lane.warm.inner.lock().expect("warm").generation,
+                runtime.generation,
+                "a saved cold-start state arms the warm pool for its own generation"
+            );
         }
         std::fs::write(&path, "garbage\n").expect("garbage");
         let lane = OperaOut::with_settings(settings, ferrox_core::tls::Anchors::from(Vec::new()))
@@ -3147,7 +3222,7 @@ mod tests {
         settings.workers = 0;
         assert!(settings.validate().is_err());
         settings.workers = 8;
-        settings.bootstrap_dns = vec!["1.1.1.1:53".to_owned()];
+        settings.bootstrap_dns = vec!["192.0.2.53:53".to_owned()];
         assert!(settings.validate().is_err());
     }
 
@@ -3290,6 +3365,128 @@ mod tests {
     }
 
     #[test]
+    fn blocklist_partial_failure_merges_reachable_rules_without_pruning() {
+        let dir = scratch("block-partial");
+        let bound = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let port = bound.local_addr().expect("addr").port();
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let closed_port = closed.local_addr().expect("addr").port();
+        drop(closed);
+        let server = std::thread::spawn(move || {
+            let bodies = ["0.0.0.0 one.example\n", "0.0.0.0 two.example\n"];
+            for body in bodies {
+                let (mut stream, _) = bound.accept().expect("accepts");
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 256];
+                while !head.windows(4).any(|part| part == b"\r\n\r\n") {
+                    let read = stream.read(&mut chunk).expect("reads request");
+                    if read == 0 {
+                        break;
+                    }
+                    head.extend_from_slice(&chunk[..read]);
+                }
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).expect("writes reply");
+            }
+        });
+        let settings = OperaSettings {
+            state_file: Some(dir.join("state")),
+            dns_block_urls: vec![
+                format!("http://127.0.0.1:{port}/list.txt"),
+                format!("http://127.0.0.1:{closed_port}/missing.txt"),
+            ],
+            timeout_secs: 2,
+            health_secs: 0,
+            verify: false,
+            ..OperaSettings::default()
+        };
+        let lane = OperaOut::with_settings(settings, ferrox_core::tls::Anchors::from(Vec::new()))
+            .expect("lane");
+        assert_eq!(lane.maybe_refresh_blocklist(), 1);
+        assert!(lane.policy().block.iter().any(|rule| rule == "one.example"));
+        lane.runtime.lock().expect("lock").next_block_refresh = 0;
+        assert_eq!(lane.maybe_refresh_blocklist(), 1);
+        server.join().expect("joins");
+        let policy = lane.policy();
+        assert!(
+            policy.block.iter().any(|rule| rule == "one.example"),
+            "a partial failure keeps the previously cached rule"
+        );
+        assert!(policy.block.iter().any(|rule| rule == "two.example"));
+        let cached = std::fs::read_to_string(dir.join("opera-blocklist.txt")).expect("cached");
+        assert!(cached.contains("one.example"));
+        assert!(cached.contains("two.example"));
+    }
+
+    #[test]
+    fn settings_refuse_inconsistent_budgets_and_block_urls() {
+        let mut settings = OperaSettings {
+            upstream_tunnel: true,
+            ..OperaSettings::default()
+        };
+        assert!(settings.validate().is_err());
+        settings.upstream_tunnel = false;
+        settings.socks_mode = "wat".to_owned();
+        assert!(settings.validate().is_err());
+        settings.socks_mode = "both".to_owned();
+        settings.dns_block_urls = vec!["ftp://example.test/list".to_owned()];
+        assert!(settings.validate().is_err());
+        settings.dns_block_urls = vec!["https://example.test/list".to_owned()];
+        settings.dns_block_refresh_secs = 0;
+        assert!(settings.validate().is_err());
+        settings.dns_block_refresh_secs = 60;
+        settings.verify = true;
+        settings.health_secs = 0;
+        assert!(settings.validate().is_err());
+        settings.health_secs = 60;
+        assert!(settings.validate().is_ok());
+    }
+
+    #[test]
+    fn repeated_open_does_not_rewrite_the_state_file() {
+        let dir = scratch("state-dedup");
+        let state_path = dir.join("state");
+        let settings = OperaSettings {
+            state_file: Some(state_path.clone()),
+            workers: 1,
+            health_secs: 0,
+            verify: false,
+            ..OperaSettings::default()
+        };
+        let lane = OperaOut::with_settings(settings, ferrox_core::tls::Anchors::from(Vec::new()))
+            .expect("lane");
+        let endpoint = Endpoint::from_discovery(
+            "192.0.2.23".parse().expect("ip"),
+            443,
+            "EU",
+            "eu5.sec-tunnel.com",
+        );
+        {
+            let mut runtime = lane.runtime.lock().expect("lock");
+            runtime.endpoints = Arc::new(vec![endpoint.clone()]);
+            runtime.current = 0;
+            runtime.prepared = true;
+            runtime.state.assigned_hash.clear();
+        }
+        lane.finish_open(&endpoint, 0, false, None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let first = std::fs::metadata(&state_path).expect("state exists").ino();
+            lane.finish_open(&endpoint, 0, false, None);
+            let second = std::fs::metadata(&state_path).expect("state exists").ino();
+            assert_eq!(first, second, "unchanged state skips the atomic rewrite");
+        }
+        #[cfg(not(unix))]
+        {
+            lane.finish_open(&endpoint, 0, false, None);
+        }
+    }
+
+    #[test]
     fn max_cycles_clears_prepared_and_rotates_after_failure() {
         let dir = scratch("cycles");
         let settings = OperaSettings {
@@ -3315,7 +3512,7 @@ mod tests {
         );
         {
             let mut runtime = lane.runtime.lock().expect("lock");
-            runtime.endpoints = vec![first.clone(), second.clone()];
+            runtime.endpoints = Arc::new(vec![first.clone(), second.clone()]);
             runtime.current = 0;
             runtime.prepared = true;
             runtime.generation = 7;
@@ -3427,7 +3624,7 @@ mod tests {
             "EU",
             None,
             now_secs() + 3600,
-            Some("1.1.1.1"),
+            Some("192.0.2.53"),
         );
         let path = dir.join("state");
         write_private_atomic(&path, &state.encode(&Feed::default())).expect("writes state");

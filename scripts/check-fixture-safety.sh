@@ -121,6 +121,9 @@ def allowed(a, b, c, d, f):
     if a == 77 and b == 111 and c in (245, 246, 247):
         # The public SurfEasy edge catalogue bundled as runtime fallback data, not proof material.
         return f in OPERA
+    if (a, b, c, d) in ((128, 0, 0, 0), (114, 0, 0, 0)) and f == "crates/ferrox-core/src/opera.rs":
+        # Browser product versions in the runtime User-Agent constant, not dial targets.
+        return True
     if (a, b) in ((192, 0), (198, 51), (203, 0)) and (
         (c == 2 and a == 192) or (c == 100 and a == 198) or (c == 113 and a == 203)):
         return True

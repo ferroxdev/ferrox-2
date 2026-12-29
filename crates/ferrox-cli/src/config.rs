@@ -2449,6 +2449,79 @@ mod tests {
     }
 
     #[test]
+    fn opera_settings_carry_dns_split_front_and_tun_options() {
+        let dir = scratch("opera");
+        let paths = Paths::with_dirs(dir.clone(), dir.join("state"), None);
+        let mut options = options();
+        options.outbound = Some(Outbound::Opera);
+        options.country = "JP".to_owned();
+        options.country_set = true;
+        options.vpn = true;
+        options.opera.bypass_ir = true;
+        options.opera.dns_direct = true;
+        options.opera.dns_allow = "good.ads.example".to_owned();
+        options.opera.dns_block = "ads.example".to_owned();
+        options.opera.dns_block_urls =
+            "https://a.example/list.txt, https://b.example/list.txt".to_owned();
+        options.opera.dns_block_refresh = "600".to_owned();
+        options.opera.split_include = "com.app.one, com.app.two".to_owned();
+        options.opera.split_exclude = "com.app.three".to_owned();
+        options.opera.proxy_user = "alice".to_owned();
+        options.opera.proxy_pass = "secret".to_owned();
+        let outbound = build_outbound(&options, &paths, None).unwrap();
+        assert_eq!(outbound["protocol"], "opera");
+        let settings = &outbound["settings"];
+        assert_eq!(settings["country"], "JP");
+        assert_eq!(settings["bypassIr"], true);
+        assert_eq!(settings["dnsDirect"], true);
+        assert_eq!(settings["dnsAllow"][0], "good.ads.example");
+        assert_eq!(settings["dnsBlock"][0], "ads.example");
+        assert_eq!(settings["dnsBlockUrls"][1], "https://b.example/list.txt");
+        assert_eq!(settings["dnsBlockRefresh"], 600);
+        assert_eq!(settings["splitAppsInclude"][1], "com.app.two");
+        assert_eq!(settings["splitAppsExclude"][0], "com.app.three");
+        assert_eq!(settings["proxyUser"], "alice");
+        let ports = Ports {
+            socks: 1,
+            http: 2,
+            mixed: 3,
+        };
+        let vpn = Vpn::from_options(&options);
+        write_config(
+            &paths.cfg,
+            &outbound,
+            "socks,http,mixed",
+            ports,
+            Some(&vpn),
+            None,
+        )
+        .unwrap();
+        let document: Value =
+            serde_json::from_str(&std::fs::read_to_string(&paths.cfg).unwrap()).unwrap();
+        assert_eq!(document["inbounds"][0]["protocol"], "tun");
+        assert_eq!(
+            document["inbounds"][0]["settings"]["splitAppsInclude"][1],
+            "com.app.two"
+        );
+        assert_eq!(
+            document["inbounds"][0]["settings"]["splitAppsExclude"][0],
+            "com.app.three"
+        );
+        assert_eq!(document["inbounds"][1]["listen"], "127.0.0.1");
+        assert_eq!(document["inbounds"][1]["settings"]["auth"], "password");
+        assert_eq!(
+            document["inbounds"][1]["settings"]["accounts"][0]["user"],
+            "alice"
+        );
+        assert_eq!(
+            document["inbounds"][1]["settings"]["accounts"][0]["pass"],
+            "secret"
+        );
+        assert_eq!(document["outbounds"][0]["protocol"], "opera");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn effective_region_lowers_the_country_alias() {
         let mut options = options();
         options.country = "US".to_owned();

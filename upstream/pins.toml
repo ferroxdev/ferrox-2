@@ -510,3 +510,31 @@ path          = "core/hint/proxy/juicity"
 test_enabled  = false
 ferrox_binary = ""
 note          = "v2rayA's merged v2raya-core: xray-core plus native Juicity, TUIC and AnyTLS outbounds through daeuniverse/outbound. The Juicity handler is client-only and always dials a TCP destination, so its UDP cells are skipped; scripts/run-v2raya.py translates the matrix outbound into its flat settings so the benchmark matrix measures its TCP cells beside the Go Juicity reference."
+
+[sources.opera-proxy-cli]
+repo          = "https://github.com/FossilizedProgrammer/opera-proxy-cli"
+rev           = "73a399b75bc89443cb7b1ad8455272625ffe4f1a"
+topics        = "opera, surfeasy, proxy, go"
+default_branch = "master"
+test_enabled  = false
+ferrox_binary = ""
+note          = "FossilizedProgrammer's Go Opera/SurfEasy proxy (MIT), the pinned reference for the Opera lane: HTTP CONNECT and SOCKS5 fronts over the same tunnel, state/cache/relay/feed flags. .github/workflows/opera-live.yml builds it with -mod=vendor and measures it beside ferrox-app and the other pinned implementations on one runner."
+
+[sources.opera-vpn-proxy]
+repo          = "https://github.com/bitstuffing/opera-vpn-proxy"
+rev           = "11ed8c6a213b5d6cefb72ca93c7ecce2e3ef1df6"
+topics        = "opera, surfeasy, proxy, python"
+default_branch = "master"
+test_enabled  = false
+ferrox_binary = ""
+note          = "bitstuffing's Python Opera/SurfEasy HTTP proxy (GPLv3, read only), EU-only with a fixed loopback HTTP listener. .github/workflows/opera-live.yml runs it from its pinned checkout in a requests venv for the HTTP comparison leg; it is a reference measurement, not a gate."
+
+[sources.x-vpn]
+repo          = "https://github.com/amirh00sain/x-vpn"
+rev           = "56094a263f2bd15df497d9a4094dfde15f80085a"
+topics        = "opera, surfeasy, vpn, rust"
+default_branch = "main"
+path          = "src/engine/opera"
+test_enabled  = false
+ferrox_binary = ""
+note          = "x-vpn's Rust Dioxus client (MIT); its Opera engine is the Rust/tokio reference the Opera lane's wire and lifecycle are rewritten from. .github/workflows/opera-live.yml generates a disposable headless adapter around the pinned engine in the runner temp directory and measures its SOCKS5 front beside ferrox-app."
