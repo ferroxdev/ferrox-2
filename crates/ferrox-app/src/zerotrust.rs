@@ -1481,6 +1481,7 @@ mod tests {
     fn reply(status: u16, headers: Vec<(String, String)>, body: &str) -> Reply {
         Reply {
             status,
+            reason: String::new(),
             headers,
             body: body.as_bytes().to_vec(),
         }

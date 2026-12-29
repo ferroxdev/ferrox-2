@@ -40412,7 +40412,7 @@ fn serve_opera_front(
     prefix: &[u8],
     front_granted: bool,
 ) {
-    if lane.bypass_ir() && crate::opera::bypass_ir(&asked.authority()) {
+    if lane.bypasses(&asked.authority()) {
         let failed = || front.refusal(0x04);
         let Some(target) = asked.socket() else {
             let _ = client.write_all(&failed());
@@ -57578,6 +57578,33 @@ fn find_opera_outbound(root: &Json) -> Option<crate::opera::OperaOut> {
         if !api_proxy.is_empty() {
             parsed.api_proxy = Some(api_proxy);
         }
+        let api_proxy_file = text("apiProxyFile");
+        if !api_proxy_file.is_empty() {
+            parsed.api_proxy_file = Some(std::path::PathBuf::from(api_proxy_file));
+        }
+        let api_proxy_list_url = text("apiProxyListUrl");
+        if !api_proxy_list_url.is_empty() {
+            parsed.api_proxy_list_url = Some(api_proxy_list_url);
+        }
+        let proxy_blacklist = text("proxyBlacklist");
+        if !proxy_blacklist.is_empty() {
+            parsed.proxy_blacklist = Some(std::path::PathBuf::from(proxy_blacklist));
+        }
+        let fake_sni_host = text("fakeSniHost");
+        if !fake_sni_host.is_empty() {
+            parsed.fake_sni_host = Some(fake_sni_host);
+        }
+        let bypass = foxy_strings(settings.and_then(|s| s.get("proxyBypass")));
+        if !bypass.is_empty() {
+            parsed.proxy_bypass = bypass;
+        }
+        parsed.discover_repeat = number("discoverRepeat", u64::from(parsed.discover_repeat)) as u32;
+        parsed.api_proxy_parallel =
+            number("apiProxyParallel", parsed.api_proxy_parallel as u64) as usize;
+        parsed.server_selection_timeout_secs = number(
+            "serverSelectionTimeout",
+            parsed.server_selection_timeout_secs,
+        );
         let relay = text("relay");
         if !relay.is_empty() {
             parsed.relay = Some(relay);

@@ -126,6 +126,31 @@ fn main() {
         print_opera_catalogue(options.opera.list_countries, options.opera.list_proxies);
         exit(0);
     }
+    if !options.opera.fetch_freeproxy_out.is_empty() {
+        let bin = lane::require_bin();
+        let url = if options.opera.fetch_freeproxy_url.is_empty() {
+            "https://advanced.name/freeproxy"
+        } else {
+            &options.opera.fetch_freeproxy_url
+        };
+        let timeout = if options.opera.timeout.is_empty() {
+            "30"
+        } else {
+            &options.opera.timeout
+        };
+        let status = std::process::Command::new(bin)
+            .args([
+                "opera-freeproxy",
+                url,
+                &options.opera.fetch_freeproxy_out,
+                timeout,
+            ])
+            .status();
+        match status {
+            Ok(status) => exit(status.code().unwrap_or(1)),
+            Err(error) => args::die(&format!("cannot run the free proxy fetcher: {error}")),
+        }
+    }
     if options.vpn && matches!(options.action, Action::Up | Action::Serve) {
         args::require_vpn_admin();
     }

@@ -1194,6 +1194,7 @@ mod tests {
                        {"username":"x","password":"y","port":443,"addresses":["edge.example"]}]"#;
         let reply = foxy_account::Reply {
             status: 200,
+            reason: String::new(),
             headers: Vec::new(),
             body: body.as_bytes().to_vec(),
         };
@@ -1259,6 +1260,7 @@ mod tests {
             servers_of(
                 &foxy_account::Reply {
                     status: 200,
+                    reason: String::new(),
                     headers: Vec::new(),
                     body: b"{\"detail\": \"no json array here\"}".to_vec(),
                 },

@@ -957,6 +957,7 @@ mod tests {
     fn reply(headers: &[(&str, &str)], body: &str) -> Reply {
         Reply {
             status: 200,
+            reason: String::new(),
             headers: headers
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
@@ -1565,6 +1566,7 @@ mod header_host_cost {
         let mut jar = Jar::default();
         let reply = crate::foxy_account::Reply {
             status: 200,
+            reason: String::new(),
             headers: vec![(
                 "Set-Cookie".to_owned(),
                 "session=abc; Domain=.accounts.firefox.com; Path=/".to_owned(),
@@ -1604,6 +1606,7 @@ mod header_host_cost {
         let long_value = "x".repeat(5000);
         let reply = crate::foxy_account::Reply {
             status: 200,
+            reason: String::new(),
             headers: vec![
                 ("Set-Cookie".to_owned(), format!("big={long_value}")),
                 ("Set-Cookie".to_owned(), "small=1".to_owned()),
@@ -1616,6 +1619,7 @@ mod header_host_cost {
         for index in 0..(super::MAX_COOKIES + 64) {
             let reply = crate::foxy_account::Reply {
                 status: 200,
+                reason: String::new(),
                 headers: vec![("Set-Cookie".to_owned(), format!("c{index}=v{index}"))],
                 body: Vec::new(),
             };
@@ -1857,6 +1861,7 @@ mod absorb_host_cost {
     fn plain_reply() -> crate::foxy_account::Reply {
         crate::foxy_account::Reply {
             status: 200,
+            reason: String::new(),
             headers: vec![("Content-Type".to_owned(), "text/plain".to_owned())],
             body: Vec::new(),
         }

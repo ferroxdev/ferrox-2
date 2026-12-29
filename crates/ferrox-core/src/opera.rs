@@ -1409,6 +1409,609 @@ pub fn return_ok(body: &str) -> bool {
     return_code(body).is_some_and(|(code, _)| code == 0)
 }
 
+/// The default bypass file the reference reads from the working directory.
+pub const DEFAULT_PROXY_BYPASS: &str = "proxy-bypass.txt";
+
+/// One proxy row from the live discovery API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyEntry {
+    pub cc: String,
+    pub country: String,
+    pub host: String,
+    pub ip: String,
+    pub port: u16,
+}
+
+impl ProxyEntry {
+    #[must_use]
+    pub fn endpoint(&self, index: usize) -> Option<Endpoint> {
+        let ip = self.ip.parse::<IpAddr>().ok()?;
+        let host = if self.host.is_empty() {
+            format!("{}{index}.{PROXY_SUFFIX}", self.cc.to_ascii_lowercase())
+        } else {
+            self.host.clone()
+        };
+        Some(Endpoint::from_discovery(ip, self.port, &self.cc, &host))
+    }
+
+    #[must_use]
+    pub fn address(&self) -> String {
+        join_host_port(&self.ip, self.port)
+    }
+}
+
+#[must_use]
+pub fn join_host_port(host: &str, port: u16) -> String {
+    let bare = host.trim_matches(['[', ']']);
+    if bare.contains(':') {
+        format!("[{bare}]:{port}")
+    } else {
+        format!("{bare}:{port}")
+    }
+}
+
+fn strip_comment(line: &str) -> &str {
+    match line.find('#') {
+        Some(at) => line[..at].trim(),
+        None => line.trim(),
+    }
+}
+
+/// Splits one comma-separated line into fields, honouring quoted fields and doubled quotes.
+fn csv_fields(line: &str) -> Result<Vec<String>, String> {
+    let mut fields = Vec::new();
+    let mut field = String::new();
+    let mut chars = line.chars().peekable();
+    let mut quoted = false;
+    let mut at_start = true;
+    while let Some(ch) = chars.next() {
+        if quoted {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    quoted = false;
+                }
+            } else {
+                field.push(ch);
+            }
+        } else if ch == ',' {
+            fields.push(field.trim().to_owned());
+            field.clear();
+            at_start = true;
+        } else if at_start && ch == ' ' {
+        } else if ch == '"' && at_start {
+            quoted = true;
+            at_start = false;
+        } else if ch == '"' {
+            return Err("a bare quote in a comma-separated field".to_owned());
+        } else {
+            field.push(ch);
+            at_start = false;
+        }
+    }
+    if quoted {
+        return Err("an unterminated quoted field".to_owned());
+    }
+    fields.push(field.trim().to_owned());
+    Ok(fields)
+}
+
+/// Splits a comma-separated country filter; `ALL` or `*` asks for every country.
+#[must_use]
+pub fn parse_country_filters(raw: &str) -> (Vec<String>, bool) {
+    let mut filters = Vec::new();
+    for part in raw.split(',') {
+        let country = part.trim().to_ascii_uppercase();
+        if country.is_empty() {
+            continue;
+        }
+        if country == "ALL" || country == "*" {
+            return (Vec::new(), true);
+        }
+        if !filters.contains(&country) {
+            filters.push(country);
+        }
+    }
+    (filters, false)
+}
+
+/// Reads a blacklist file: one `host[:port]` per line, `#` comments stripped, default port 443.
+#[must_use]
+fn sanitize_fixed_proxy_address(line: &str) -> String {
+    if line.starts_with('[')
+        && let Some(end) = line.find(']')
+    {
+        let rest = &line[end + 1..];
+        if let Some(port) = rest.strip_prefix(':')
+            && !port.is_empty()
+        {
+            return line.to_owned();
+        }
+        let host = &line[1..end];
+        return join_host_port(host, 443);
+    }
+    match line.split_once(':') {
+        Some((host, port)) if !host.is_empty() && !port.is_empty() && !port.contains(':') => {
+            line.to_owned()
+        }
+        _ => join_host_port(line, 443),
+    }
+}
+
+pub fn parse_proxy_blacklist(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let line = strip_comment(raw);
+        if line.is_empty() {
+            continue;
+        }
+        let entry = sanitize_fixed_proxy_address(line);
+        if !out.contains(&entry) {
+            out.push(entry);
+        }
+    }
+    out
+}
+
+fn blacklist_hits(ip: &str, ports: &[u16], blacklist: &[String]) -> bool {
+    if ports.is_empty() {
+        return blacklist.contains(&join_host_port(ip, 443));
+    }
+    ports
+        .iter()
+        .any(|port| blacklist.contains(&join_host_port(ip, *port)))
+}
+
+fn keep_blacklisted(
+    entries: Vec<ProxyEntry>,
+    blacklist: &[String],
+) -> (Vec<ProxyEntry>, Vec<String>) {
+    if blacklist.is_empty() {
+        return (entries, Vec::new());
+    }
+    let mut kept = Vec::new();
+    let mut blocked = Vec::new();
+    for entry in entries {
+        let address = entry.address();
+        if blacklisted_exact(blacklist, &entry) {
+            if !blocked.contains(&address) {
+                blocked.push(address);
+            }
+        } else {
+            kept.push(entry);
+        }
+    }
+    (kept, blocked)
+}
+
+fn blacklisted_exact(blacklist: &[String], entry: &ProxyEntry) -> bool {
+    blacklist_hits(&entry.ip, &[entry.port], blacklist)
+}
+
+/// Filters already-loaded entries against a blacklist and names what was dropped.
+#[must_use]
+pub fn filter_blacklisted_entries(
+    entries: Vec<ProxyEntry>,
+    blacklist: &[String],
+) -> (Vec<ProxyEntry>, Vec<String>) {
+    keep_blacklisted(entries, blacklist)
+}
+
+/// Normalizes one bypass pattern to a lowercase host glob: URL patterns keep only the host.
+pub fn normalize_bypass_pattern(raw: &str) -> Result<String, String> {
+    let pattern = raw.trim();
+    if pattern.is_empty() {
+        return Err("invalid proxy bypass pattern \"\": empty pattern".to_owned());
+    }
+    let mut host = if pattern.contains("://") {
+        url_host(pattern)?
+    } else if let Some(rest) = pattern.strip_prefix("//") {
+        url_host(&format!("https://{rest}"))?
+    } else if pattern.contains(['/', '?']) {
+        url_host(&format!("https://{}", pattern.trim_start_matches('/')))?
+    } else if let Some(host) = split_host_lenient(pattern) {
+        host
+    } else {
+        pattern.to_owned()
+    };
+    host = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if host.is_empty() {
+        return Err(format!(
+            "invalid proxy bypass pattern {raw:?}: empty host pattern"
+        ));
+    }
+    validate_glob(&host).map_err(|why| format!("invalid proxy bypass pattern {raw:?}: {why}"))?;
+    Ok(host)
+}
+
+fn url_host(url: &str) -> Result<String, String> {
+    let rest = url.split_once("://").map_or(url, |(_, after)| after);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if authority.is_empty() {
+        return Err(format!("URL does not contain a host: {url:?}"));
+    }
+    let host = if let Some(inner) = authority.strip_prefix('[') {
+        inner.split(']').next().unwrap_or_default().to_owned()
+    } else {
+        authority.split(':').next().unwrap_or_default().to_owned()
+    };
+    if host.is_empty() {
+        return Err(format!("URL does not contain a host: {url:?}"));
+    }
+    Ok(host)
+}
+
+fn split_host_lenient(value: &str) -> Option<String> {
+    if let Some(inner) = value.strip_prefix('[') {
+        let host = inner.split(']').next().unwrap_or_default();
+        if !host.is_empty() {
+            return Some(host.to_owned());
+        }
+    }
+    let mut parts = value.split(':');
+    let first = parts.next().unwrap_or_default();
+    let second = parts.next();
+    if second.is_some() && parts.next().is_none() {
+        if first.is_empty() {
+            return None;
+        }
+        return Some(first.to_owned());
+    }
+    None
+}
+
+fn validate_glob(pattern: &str) -> Result<(), String> {
+    let bytes = pattern.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' => {
+                if at + 1 >= bytes.len() {
+                    return Err("trailing escape".to_owned());
+                }
+                at += 2;
+            }
+            b'[' => {
+                let mut end = at + 1;
+                if end < bytes.len() && bytes[end] == b'^' {
+                    end += 1;
+                }
+                let start = end;
+                while end < bytes.len() && bytes[end] != b']' {
+                    end += 1;
+                }
+                if end >= bytes.len() || end == start {
+                    return Err("unterminated character class".to_owned());
+                }
+                at = end + 1;
+            }
+            _ => at += 1,
+        }
+    }
+    Ok(())
+}
+
+/// Matches a host against a normalized bypass glob (`*`, `?`, `[class]`; case-insensitive).
+#[must_use]
+pub fn bypass_matches(patterns: &[String], address: &str) -> bool {
+    let Some(host) = normalize_dial_target(address) else {
+        return false;
+    };
+    if host.is_empty() {
+        return false;
+    }
+    patterns
+        .iter()
+        .any(|pattern| glob_matches(pattern.as_bytes(), host.as_bytes()))
+}
+
+/// Normalizes a dial target to its lowercase host.
+#[must_use]
+pub fn normalize_dial_target(address: &str) -> Option<String> {
+    let target = address.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let host = if target.contains("://") {
+        url_host(target).ok()?
+    } else if let Some(rest) = target.strip_prefix("//") {
+        url_host(&format!("https://{rest}")).ok()?
+    } else if let Some(host) = split_host_lenient(target) {
+        host
+    } else {
+        target.to_owned()
+    };
+    Some(host.trim_matches(['[', ']']).to_ascii_lowercase())
+}
+
+fn glob_matches(pattern: &[u8], text: &[u8]) -> bool {
+    fn visit(
+        pattern: &[u8],
+        text: &[u8],
+        p: usize,
+        t: usize,
+        seen: &mut Vec<(usize, usize)>,
+    ) -> bool {
+        if seen.contains(&(p, t)) {
+            return false;
+        }
+        seen.push((p, t));
+        if p == pattern.len() {
+            return t == text.len();
+        }
+        match pattern[p] {
+            b'*' => {
+                let mut next = p;
+                while next < pattern.len() && pattern[next] == b'*' {
+                    next += 1;
+                }
+                (t..=text.len()).any(|at| visit(pattern, text, next, at, seen))
+            }
+            b'?' => t < text.len() && visit(pattern, text, p + 1, t + 1, seen),
+            b'\\' if p + 1 < pattern.len() => {
+                t < text.len()
+                    && pattern[p + 1] == text[t]
+                    && visit(pattern, text, p + 2, t + 1, seen)
+            }
+            b'[' => {
+                if t >= text.len() {
+                    return false;
+                }
+                let mut end = p + 1;
+                let negated = end < pattern.len() && pattern[end] == b'^';
+                if negated {
+                    end += 1;
+                }
+                let mut matched = false;
+                let ch = text[t];
+                while end < pattern.len() && pattern[end] != b']' {
+                    if end + 2 < pattern.len() && pattern[end + 1] == b'-' {
+                        let (lo, hi) = (pattern[end], pattern[end + 2]);
+                        if lo <= ch && ch <= hi {
+                            matched = true;
+                        }
+                        end += 3;
+                    } else {
+                        matched |= pattern[end] == ch;
+                        end += 1;
+                    }
+                }
+                if end < pattern.len() && matched != negated {
+                    visit(pattern, text, end + 1, t + 1, seen)
+                } else {
+                    false
+                }
+            }
+            literal => {
+                t < text.len()
+                    && literal.eq_ignore_ascii_case(&text[t])
+                    && visit(pattern, text, p + 1, t + 1, seen)
+            }
+        }
+    }
+    visit(pattern, text, 0, 0, &mut Vec::new())
+}
+
+/// Splits a bypass file into normalized patterns, stripping `#` comments and deduplicating.
+pub fn parse_bypass_list(text: &str) -> Result<Vec<String>, String> {
+    let mut patterns: Vec<String> = Vec::new();
+    for raw in text.lines() {
+        let line = strip_comment(raw);
+        if line.is_empty() {
+            continue;
+        }
+        let values = csv_fields(line)
+            .map_err(|error| format!("unable to parse proxy bypass entry {line:?}: {error}"))?;
+        for value in values {
+            let pattern = value.trim();
+            if pattern.is_empty() {
+                continue;
+            }
+            let normalized = normalize_bypass_pattern(pattern)?;
+            if !patterns.contains(&normalized) {
+                patterns.push(normalized);
+            }
+        }
+    }
+    Ok(patterns)
+}
+
+/// Parses one comma-separated CSV bypass entry into normalized host globs, deduplicating raw values first.
+pub fn parse_bypass_entry(line: &str) -> Result<Vec<String>, String> {
+    let values = csv_fields(line)
+        .map_err(|error| format!("unable to parse proxy bypass entry {line:?}: {error}"))?;
+    let mut out = Vec::new();
+    for value in values {
+        let pattern = value.trim();
+        if pattern.is_empty() {
+            continue;
+        }
+        let normalized = normalize_bypass_pattern(pattern)?;
+        if !out.contains(&normalized) {
+            out.push(normalized);
+        }
+    }
+    Ok(out)
+}
+
+/// Compiles raw bypass flag entries (each one CSV record) into normalized host globs.
+pub fn compile_bypass_patterns(raw: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for raw_line in raw {
+        for normalized in parse_bypass_entry(raw_line)? {
+            if !out.contains(&normalized) {
+                out.push(normalized);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Normalizes one candidate API proxy (`URL`, `user:pass@host:port`, `host:port:user:pass`, `host:port`).
+pub fn normalize_api_proxy(raw: &str) -> Result<String, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(String::new());
+    }
+    if raw.contains("://") {
+        return Ok(raw.to_owned());
+    }
+    if raw.contains('@') {
+        return Ok(format!("http://{raw}"));
+    }
+    let parts: Vec<&str> = raw.split(':').collect();
+    if parts.len() == 4 {
+        let host = parts[0].trim();
+        let port = parts[1].trim();
+        let user = parts[2].trim();
+        let password = parts[3].trim();
+        if host.is_empty() || port.is_empty() || user.is_empty() {
+            return Err(format!("invalid proxy entry {raw:?}"));
+        }
+        let authority = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        return Ok(format!(
+            "http://{}:{}@{authority}",
+            percent_userinfo(user),
+            percent_userinfo(password)
+        ));
+    }
+    if parts.len() == 2 {
+        let host = parts[0].trim();
+        let port = parts[1].trim();
+        if host.is_empty() || port.is_empty() {
+            return Err(format!("invalid proxy entry {raw:?}"));
+        }
+        let host_part = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            host.to_owned()
+        };
+        return Ok(format!("http://{host_part}:{port}"));
+    }
+    Err(format!("unsupported proxy entry format {raw:?}"))
+}
+
+fn percent_userinfo(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+/// Parses a newline-delimited API proxy list (`#` comments, blank lines skipped, duplicates removed).
+pub fn parse_api_proxy_list(text: &str, source: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut seen = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let proxy = normalize_api_proxy(line)
+            .map_err(|error| format!("invalid API proxy entry {line:?} from {source}: {error}"))?;
+        if proxy.is_empty() {
+            return Err(format!("invalid API proxy entry {line:?} from {source}"));
+        }
+        if !seen.contains(&proxy) {
+            seen.push(proxy.clone());
+            out.push(proxy);
+        }
+    }
+    if out.is_empty() {
+        return Err(format!("no API proxies found in {source}"));
+    }
+    Ok(out)
+}
+
+/// Extracts one HTML `data-ip`/`data-port` pair list from an advanced.name freeproxy page.
+pub fn parse_freeproxy_page(body: &str) -> Result<Vec<String>, String> {
+    fn attr<'a>(body: &'a str, needle: &str) -> Vec<&'a str> {
+        let mut out = Vec::new();
+        let mut from = 0;
+        while let Some(at) = body[from..].find(needle) {
+            let start = from + at + needle.len();
+            let Some(end) = body[start..].find('"') else {
+                break;
+            };
+            out.push(&body[start..start + end]);
+            from = start + end + 1;
+        }
+        out
+    }
+    let ips = attr(body, "data-ip=\"");
+    let ports = attr(body, "data-port=\"");
+    let rows = ips.len().min(ports.len());
+    let mut out = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let ip = b64::decode(ips[row].as_bytes())
+            .ok_or_else(|| format!("decode ip on row {}: invalid base64", row + 1))?;
+        let port = b64::decode(ports[row].as_bytes())
+            .ok_or_else(|| format!("decode port on row {}: invalid base64", row + 1))?;
+        let ip = String::from_utf8(ip)
+            .map_err(|_| format!("decode ip on row {}: not UTF-8", row + 1))?;
+        let port = String::from_utf8(port)
+            .map_err(|_| format!("decode port on row {}: not UTF-8", row + 1))?;
+        out.push(format!("{ip}:{port}"));
+    }
+    Ok(out)
+}
+
+/// Builds the pagination URL the freeproxy fetcher requests (`page` omitted on the first page).
+#[must_use]
+pub fn freeproxy_page_url(raw: &str, page: u32) -> String {
+    let (base, query) = raw.split_once('?').unwrap_or((raw, ""));
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    if !query.is_empty() {
+        for part in query.split('&') {
+            if part.is_empty() {
+                continue;
+            }
+            let (key, value) = part.split_once('=').unwrap_or((part, ""));
+            if key != "page" {
+                pairs.push((key.to_owned(), value.to_owned()));
+            }
+        }
+    }
+    if page > 1 {
+        pairs.push(("page".to_owned(), page.to_string()));
+    }
+    if pairs.is_empty() {
+        return base.to_owned();
+    }
+    pairs.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut out = String::from(base);
+    out.push('?');
+    for (index, (key, value)) in pairs.iter().enumerate() {
+        if index > 0 {
+            out.push('&');
+        }
+        out.push_str(key);
+        out.push('=');
+        out.push_str(value);
+    }
+    out
+}
+
+/// The lane's own flag: `--list-countries` and `--list-proxies` print the catalogue without connecting.
+#[must_use]
+pub fn catalogue() -> Vec<Endpoint> {
+    fallback_endpoints()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1740,6 +2343,158 @@ mod tests {
         reply[2..4].copy_from_slice(&checksum.to_be_bytes());
         assert!(icmp_echo_reply(&reply, 0x1234, 1));
         assert!(!icmp_echo_reply(&reply, 0x1234, 2));
+    }
+
+    #[test]
+    fn blacklist_entries_normalize_and_filter_api_entries() {
+        let blacklist = parse_proxy_blacklist("# skip\n192.0.2.2\n[2001:db8::1]:8443\n");
+        assert_eq!(
+            blacklist,
+            ["192.0.2.2:443".to_owned(), "[2001:db8::1]:8443".to_owned()]
+        );
+        let entries = vec![
+            ProxyEntry {
+                cc: "EU".to_owned(),
+                country: String::new(),
+                host: String::new(),
+                ip: "192.0.2.2".to_owned(),
+                port: 443,
+            },
+            ProxyEntry {
+                cc: "EU".to_owned(),
+                country: String::new(),
+                host: String::new(),
+                ip: "192.0.2.3".to_owned(),
+                port: 443,
+            },
+        ];
+        let (kept, blocked) = filter_blacklisted_entries(entries, &blacklist);
+        assert_eq!(blocked, ["192.0.2.2:443"]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].ip, "192.0.2.3");
+    }
+
+    #[test]
+    fn bypass_list_and_glob_match_hosts() {
+        let list = "# comment only\napi2.sec-tunnel.com\n*.example.com, https://download.test.local/list.txt\napi2.sec-tunnel.com # duplicate\n";
+        let patterns = parse_bypass_list(list).expect("patterns");
+        assert_eq!(
+            patterns,
+            [
+                "api2.sec-tunnel.com",
+                "*.example.com",
+                "download.test.local"
+            ]
+        );
+        assert!(bypass_matches(&patterns, "API2.sec-tunnel.com:443"));
+        assert!(bypass_matches(&patterns, "a.example.com:8080"));
+        assert!(bypass_matches(&patterns, "DOWNLOAD.TEST.LOCAL:443"));
+        assert!(bypass_matches(&patterns, "//A.EXAMPLE.COM:443/ignored"));
+        assert!(!bypass_matches(&patterns, "sec-tunnel.com:443"));
+        assert!(parse_bypass_list("a[b\n").is_err());
+        let entries = vec![
+            "\"a, b.example\", *.example.com".to_owned(),
+            "https://a.example/path, a.example".to_owned(),
+        ];
+        assert_eq!(
+            compile_bypass_patterns(&entries).unwrap(),
+            ["a, b.example", "*.example.com", "a.example"]
+        );
+        assert!(compile_bypass_patterns(&["\"unterminated".to_owned()]).is_err());
+        assert_eq!(
+            normalize_dial_target("https://Example.COM:443/path").unwrap(),
+            "example.com"
+        );
+        assert_eq!(
+            normalize_dial_target("[2001:db8::1]:443").unwrap(),
+            "2001:db8::1"
+        );
+        assert_eq!(
+            parse_proxy_blacklist("proxy.test:8080\n")[0],
+            "proxy.test:8080"
+        );
+        let globs =
+            parse_bypass_list("a*.example.com, host[0-9].test, literal\\*name.test").unwrap();
+        assert!(bypass_matches(&globs, "a1.example.com:443"));
+        assert!(bypass_matches(&globs, "a12.example.com:443"));
+        assert!(!bypass_matches(&globs, "b.example.com:443"));
+        assert!(bypass_matches(&globs, "host7.test:443"));
+        assert!(!bypass_matches(&globs, "hosta.test:443"));
+        assert!(bypass_matches(&globs, "literal*name.test:443"));
+        assert!(!bypass_matches(&globs, "literalXname.test:443"));
+        assert_eq!(
+            normalize_bypass_pattern("http://[2001:DB8::1]:8443/p").unwrap(),
+            "2001:db8::1"
+        );
+        assert!(normalize_bypass_pattern("host[abc").is_err());
+        assert!(normalize_bypass_pattern("host\\").is_err());
+    }
+
+    #[test]
+    fn api_proxy_entries_normalize_and_dedupe() {
+        assert_eq!(
+            normalize_api_proxy("http://u:p@host:8080").unwrap(),
+            "http://u:p@host:8080"
+        );
+        assert_eq!(
+            normalize_api_proxy("u:p@host:8080").unwrap(),
+            "http://u:p@host:8080"
+        );
+        assert_eq!(
+            normalize_api_proxy("host:8080:u:p").unwrap(),
+            "http://u:p@host:8080"
+        );
+        assert_eq!(
+            normalize_api_proxy("host:8080").unwrap(),
+            "http://host:8080"
+        );
+        assert!(normalize_api_proxy("one:two:three").is_err());
+        assert_eq!(
+            normalize_api_proxy("http://u%40x:p%3Ay@host:8080").unwrap(),
+            "http://u%40x:p%3Ay@host:8080"
+        );
+        assert_eq!(
+            normalize_api_proxy("host:8080:a b:c d").unwrap(),
+            "http://a%20b:c%20d@host:8080"
+        );
+        assert_eq!(
+            normalize_api_proxy("a b:c@host:8080").unwrap(),
+            "http://a b:c@host:8080"
+        );
+        assert_eq!(normalize_api_proxy("  ").unwrap(), "");
+        let list = parse_api_proxy_list(
+            "# comment\nhost:1:u:p\n\nhttp://u:p@host:1\nhost:2\n",
+            "file",
+        )
+        .unwrap();
+        assert_eq!(list, ["http://u:p@host:1", "http://host:2"]);
+        assert!(parse_api_proxy_list("# only\n", "file").is_err());
+    }
+
+    #[test]
+    fn freeproxy_pages_decode_base64_rows() {
+        let page = "<tr data-ip=\"MTkyLjAuMi4x\" data-port=\"ODA4MA==\"></tr>\
+<tr data-ip=\"MTkyLjAuMi4y\" data-port=\"NDQ5\"></tr>";
+        assert_eq!(
+            parse_freeproxy_page(page).unwrap(),
+            ["192.0.2.1:8080", "192.0.2.2:449"]
+        );
+        assert!(parse_freeproxy_page("data-ip=\"%%\" data-port=\"JDQ0Mw==\"").is_err());
+        assert_eq!(
+            parse_freeproxy_page(
+                "data-ip=\"MTkyLjAuMi4x\" data-port=\"ODA4MA==\" data-port=\"ODQ0Mw==\""
+            )
+            .unwrap(),
+            ["192.0.2.1:8080"]
+        );
+        assert_eq!(
+            freeproxy_page_url("https://example.test/list", 1),
+            "https://example.test/list"
+        );
+        assert_eq!(
+            freeproxy_page_url("https://example.test/list?b=2&page=4&a=1", 2),
+            "https://example.test/list?a=1&b=2&page=2"
+        );
     }
 
     #[test]

@@ -99,6 +99,12 @@ pub struct Opera {
     pub relay: String,
     pub relay_password: String,
     pub api_proxy: String,
+    pub api_proxy_file: String,
+    pub api_proxy_list_url: String,
+    pub api_proxy_parallel: String,
+    pub proxy_blacklist: String,
+    pub proxy_bypass: String,
+    pub discover_repeat: String,
     pub api_cache: String,
     pub bootstrap_dns: String,
     pub server_selection: String,
@@ -107,6 +113,10 @@ pub struct Opera {
     pub bind_address: String,
     pub socks_mode: String,
     pub fake_sni: bool,
+    pub fake_sni_host: String,
+    pub server_selection_timeout: String,
+    pub fetch_freeproxy_out: String,
+    pub fetch_freeproxy_url: String,
     pub init_retries: String,
     pub init_retry_interval: String,
     pub list_countries: bool,
@@ -155,6 +165,12 @@ impl Default for Opera {
             relay: String::new(),
             relay_password: String::new(),
             api_proxy: String::new(),
+            api_proxy_file: String::new(),
+            api_proxy_list_url: String::new(),
+            api_proxy_parallel: String::new(),
+            proxy_blacklist: String::new(),
+            proxy_bypass: String::new(),
+            discover_repeat: String::new(),
             api_cache: String::new(),
             bootstrap_dns: String::new(),
             server_selection: "fastest".to_owned(),
@@ -163,6 +179,10 @@ impl Default for Opera {
             bind_address: "127.0.0.1".to_owned(),
             socks_mode: "both".to_owned(),
             fake_sni: true,
+            fake_sni_host: String::new(),
+            server_selection_timeout: String::new(),
+            fetch_freeproxy_out: String::new(),
+            fetch_freeproxy_url: String::new(),
             init_retries: String::new(),
             init_retry_interval: String::new(),
             list_countries: false,
@@ -375,12 +395,24 @@ fn apply_opera_env(options: &mut Options) {
         options.country = value;
         options.country_set = true;
     }
-    let pairs: [(&str, &mut String); 33] = [
+    let pairs: [(&str, &mut String); 42] = [
         ("OPERA_STATE", &mut o.state),
         ("OPERA_SNI_HOSTS", &mut o.sni_hosts),
         ("OPERA_RELAY", &mut o.relay),
         ("OPERA_RELAY_PASSWORD", &mut o.relay_password),
         ("OPERA_API_PROXY", &mut o.api_proxy),
+        ("OPERA_API_PROXY_FILE", &mut o.api_proxy_file),
+        ("OPERA_API_PROXY_LIST_URL", &mut o.api_proxy_list_url),
+        ("OPERA_API_PROXY_PARALLEL", &mut o.api_proxy_parallel),
+        ("OPERA_PROXY_BLACKLIST", &mut o.proxy_blacklist),
+        ("OPERA_PROXY_BYPASS", &mut o.proxy_bypass),
+        ("OPERA_DISCOVER_REPEAT", &mut o.discover_repeat),
+        ("OPERA_FAKE_SNI_HOST", &mut o.fake_sni_host),
+        (
+            "OPERA_SERVER_SELECTION_TIMEOUT",
+            &mut o.server_selection_timeout,
+        ),
+        ("OPERA_FETCH_FREEPROXY_URL", &mut o.fetch_freeproxy_url),
         ("OPERA_API_CACHE", &mut o.api_cache),
         ("OPERA_BOOTSTRAP_DNS", &mut o.bootstrap_dns),
         ("OPERA_SERVER_SELECTION_DL_LIMIT", &mut o.dl_limit),
@@ -505,6 +537,24 @@ fn value_after(args: &[String], index: usize) -> Option<&str> {
     args.get(index + 1)
         .filter(|value| !(value.starts_with("--") || matches!(value.as_str(), "-h" | "-V" | "-?")))
         .map(String::as_str)
+}
+
+fn is_command_word(value: &str) -> bool {
+    matches!(
+        value,
+        "up" | "serve"
+            | "down"
+            | "status"
+            | "ports"
+            | "exit"
+            | "tun"
+            | "login"
+            | "logout"
+            | "locations"
+            | "location"
+            | "version"
+            | "__supervise"
+    )
 }
 
 fn need<'a>(args: &'a [String], index: usize, flag: &str, hint: &str) -> &'a str {
@@ -846,6 +896,76 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
                     need(&args, index, "api-proxy", "an http:// or socks5:// URL").to_owned();
                 index += 2;
             }
+            "--api-proxy-file" => {
+                options.opera.api_proxy_file = need(
+                    &args,
+                    index,
+                    "api-proxy-file",
+                    "a path to an API proxy list",
+                )
+                .to_owned();
+                index += 2;
+            }
+            "--api-proxy-list-url" => {
+                options.opera.api_proxy_list_url = need(
+                    &args,
+                    index,
+                    "api-proxy-list-url",
+                    "an http:// or https:// URL",
+                )
+                .to_owned();
+                index += 2;
+            }
+            "--api-proxy-parallel" => {
+                options.opera.api_proxy_parallel =
+                    digits(&args, index, "api-proxy-parallel", "a candidate count", 1);
+                index += 2;
+            }
+            "--discover-repeat" => {
+                options.opera.discover_repeat =
+                    digits(&args, index, "discover-repeat", "a pass count", 1);
+                index += 2;
+            }
+            "--proxy-blacklist" => {
+                options.opera.proxy_blacklist =
+                    need(&args, index, "proxy-blacklist", "a blacklist file path").to_owned();
+                index += 2;
+            }
+            "--proxy-bypass" => {
+                options.opera.proxy_bypass = need(
+                    &args,
+                    index,
+                    "proxy-bypass",
+                    "comma-separated host patterns",
+                )
+                .to_owned();
+                index += 2;
+            }
+            "--server-selection-timeout" => {
+                options.opera.server_selection_timeout = digits(
+                    &args,
+                    index,
+                    "server-selection-timeout",
+                    "seconds, at least 1",
+                    1,
+                );
+                index += 2;
+            }
+            "--fetch-freeproxy-out" => {
+                options.opera.fetch_freeproxy_out =
+                    need(&args, index, "fetch-freeproxy-out", "an output file path").to_owned();
+                index += 2;
+            }
+            "--fetch-freeproxy-url" => {
+                options.opera.fetch_freeproxy_url = need(
+                    &args,
+                    index,
+                    "fetch-freeproxy-url",
+                    "an http:// or https:// URL",
+                )
+                .to_owned();
+                index += 2;
+            }
             "--api-cache" => {
                 options.opera.api_cache =
                     need(&args, index, "api-cache", "an API address cache path").to_owned();
@@ -893,22 +1013,37 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
             }
             "--bind-address" => {
                 options.opera.bind_address =
-                    need(&args, index, "bind-address", "an IP address or localhost").to_owned();
+                    need(&args, index, "bind-address", "ADDR[:PORT] or localhost").to_owned();
                 index += 2;
             }
             "--socks-mode" => {
-                let value = need(&args, index, "socks-mode", "both, socks or http");
-                if !matches!(value, "both" | "socks" | "http") {
-                    die(&format!(
-                        "--socks-mode wants both, socks or http, got '{value}'; nothing was started."
-                    ));
+                if let Some(value) = value_after(&args, index)
+                    && !is_command_word(value)
+                {
+                    if !matches!(value, "both" | "socks" | "http") {
+                        die(&format!(
+                            "--socks-mode wants both, socks or http, got '{value}'; nothing was started."
+                        ));
+                    }
+                    options.opera.socks_mode = value.to_owned();
+                    index += 2;
+                } else {
+                    options.opera.socks_mode = "socks".to_owned();
+                    index += 1;
                 }
-                options.opera.socks_mode = value.to_owned();
-                index += 2;
             }
             "--fake-SNI" => {
                 options.opera.fake_sni = true;
-                index += 1;
+                if let Some(value) = value_after(&args, index)
+                    && !is_command_word(value)
+                    && !value.starts_with('-')
+                    && !value.contains(['/', ' '])
+                {
+                    options.opera.fake_sni_host = value.to_owned();
+                    index += 2;
+                } else {
+                    index += 1;
+                }
             }
             "--no-fake-SNI" => {
                 options.opera.fake_sni = false;
@@ -1852,10 +1987,7 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
         die("--proxy-user and --proxy-pass name a pair; nothing was started.");
     }
     if options.outbound == Some(Outbound::Opera)
-        && !matches!(
-            options.opera.bind_address.as_str(),
-            "127.0.0.1" | "::1" | "localhost"
-        )
+        && !bind_address_is_loopback(&options.opera.bind_address)
         && options.opera.proxy_user.is_empty()
     {
         die(
@@ -1913,7 +2045,46 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
         );
     }
     apply_env_ports(&mut options);
+    if !options.opera.fetch_freeproxy_url.is_empty() && options.opera.fetch_freeproxy_out.is_empty()
+    {
+        die("--fetch-freeproxy-url needs --fetch-freeproxy-out; nothing was started.");
+    }
+    if !options.opera.fetch_freeproxy_out.is_empty()
+        && (options.opera.list_countries
+            || options.opera.list_proxies
+            || !options.opera.dp_export.is_empty())
+    {
+        die("mutually exclusive output arguments were provided; nothing was started.");
+    }
     options
+}
+
+fn bind_address_is_loopback(raw: &str) -> bool {
+    let raw = raw.trim();
+    if raw == "localhost"
+        || raw
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+    {
+        return true;
+    }
+    let host = raw
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once("]:"))
+        .or_else(|| {
+            (raw.matches(':').count() == 1)
+                .then(|| raw.rsplit_once(':'))
+                .flatten()
+        });
+    host.is_some_and(|(host, port)| {
+        port.parse::<u16>().is_ok()
+            && (host == "localhost"
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback()))
+    })
 }
 
 /// Windows reserves the TUN device for an Administrator and cannot re-execute
@@ -2010,14 +2181,17 @@ opera options
   --state FILE           persistent session file (--no-session disables it)
   --upstream URL / --upstream-tunnel  proxy for the tunnel and API
   --api-proxy URL        proxy for API calls only
-  --no-sni / --sni-hosts LIST / --fake-SNI  TLS SNI shaping
+  --api-proxy-file FILE / --api-proxy-list-url URL / --api-proxy-parallel N
+  --proxy-blacklist FILE / --proxy-bypass LIST / --discover-repeat N
+  --no-sni / --sni-hosts LIST / --fake-SNI [HOST]  TLS SNI shaping
   --no-feed / --no-relay / --relay-password PW  endpoint feed and API relay
   --bootstrap-dns LIST / --api-address ADDR / --api-cache FILE
   --api-client-type TYPE / --api-client-version VER / --api-login U
   --api-password PW / --api-user-agent UA / --cafile FILE
   --server-selection MODE / --server-selection-dl-limit N
-  --server-selection-test-url URL / --timeout SECS
-  --bind-address ADDR / --socks-mode MODE / --proxy URL
+  --server-selection-test-url URL / --server-selection-timeout SECS / --timeout SECS
+  --bind-address ADDR[:PORT] / --socks-mode [MODE] / --proxy URL
+  --fetch-freeproxy-out FILE / --fetch-freeproxy-url URL
   --override-proxy-address IP / --init-retries N / --init-retry-interval SECS
   --refresh SECS / --refresh-retry N / --health-secs SECS / --max-cycles N
   --list-countries / --list-proxies  print the offline catalogue
@@ -2091,7 +2265,34 @@ vpn (whole-device capture; needs root or Administrator)
 
 #[cfg(test)]
 mod tests {
-    use super::{read_secret, value_after};
+    use super::{Action, parse_from, read_secret, value_after};
+
+    fn parsed(args: &[&str]) -> super::Options {
+        parse_from(
+            args.iter()
+                .map(|arg| std::ffi::OsString::from(*arg))
+                .collect::<Vec<_>>()
+                .into_iter(),
+        )
+    }
+
+    #[test]
+    fn an_optional_sni_host_does_not_swallow_a_command_or_a_flag() {
+        let no_value = parsed(&["--opera", "--fake-SNI", "--socks-mode", "up"]);
+        assert_eq!(no_value.action, Action::Up);
+        assert!(no_value.opera.fake_sni);
+        assert_eq!(no_value.opera.fake_sni_host, "");
+        assert_eq!(no_value.opera.socks_mode, "socks");
+        let host = parsed(&["--opera", "--fake-SNI", "edge.example", "up"]);
+        assert_eq!(host.action, Action::Up);
+        assert_eq!(host.opera.fake_sni_host, "edge.example");
+        let command = parsed(&["--opera", "--fake-SNI", "serve"]);
+        assert_eq!(command.action, Action::Serve);
+        assert_eq!(command.opera.fake_sni_host, "");
+        let mode = parsed(&["--opera", "--socks-mode", "http", "serve"]);
+        assert_eq!(mode.action, Action::Serve);
+        assert_eq!(mode.opera.socks_mode, "http");
+    }
 
     #[test]
     fn a_value_may_start_with_one_dash_but_not_with_a_flag() {

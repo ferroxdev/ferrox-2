@@ -28,6 +28,10 @@ const PROBE_GRACE_MS: u64 = 1200;
 const PROBE_HARD_SECS: u64 = 20;
 const IDLE_TARGET: usize = 10;
 const IDLE_MAX_AGE_SECS: u64 = 20;
+const RESOLVE_WORKERS: usize = 4;
+/// How many of the ranked head the warm pool keeps handshakes for, so a failover to the next
+/// endpoint meets a warm leg instead of paying a cold handshake.
+const WARM_SPREAD: usize = 3;
 const BASE_COOLDOWN_SECS: u64 = 30;
 const RELAY_BACKOFF_MIN_SECS: u64 = 30 * 60;
 const RELAY_BACKOFF_MAX_SECS: u64 = 12 * 3600;
@@ -39,6 +43,30 @@ const DOH_PATH: &str = "/dns-query";
 
 fn probe_wait(timeout_secs: u64) -> Duration {
     Duration::from_secs(PROBE_TIMEOUT_SECS.min(timeout_secs.max(1)))
+}
+
+fn valid_bind_address(raw: &str) -> bool {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.contains(char::is_whitespace) || raw.contains('/') {
+        return false;
+    }
+    if raw == "localhost" || raw.trim_matches(['[', ']']).parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    if let Some(bracketed) = raw.strip_prefix('[')
+        && let Some((host, bind_port)) = bracketed.split_once("]:")
+    {
+        return !host.is_empty() && bind_port.parse::<u16>().is_ok();
+    }
+    if let Some((host, port)) = raw.rsplit_once(':') {
+        if !host.is_empty() && port.parse::<u16>().is_ok() {
+            return true;
+        }
+        if raw.matches(':').count() > 1 {
+            return false;
+        }
+    }
+    !raw.contains(':')
 }
 
 /// The configuration one Opera outbound carries, as the config file names it.
@@ -58,11 +86,18 @@ pub(crate) struct OperaSettings {
     pub upstream: Option<String>,
     pub upstream_tunnel: bool,
     pub api_proxy: Option<String>,
+    pub api_proxy_file: Option<PathBuf>,
+    pub api_proxy_list_url: Option<String>,
+    pub api_proxy_parallel: usize,
+    pub proxy_blacklist: Option<PathBuf>,
+    pub proxy_bypass: Vec<String>,
+    pub discover_repeat: u32,
     pub relay: Option<String>,
     pub relay_password: String,
     pub no_relay: bool,
     pub no_sni: bool,
     pub fake_sni: bool,
+    pub fake_sni_host: Option<String>,
     pub sni_hosts: Vec<String>,
     pub override_proxy_address: Option<String>,
     pub no_feed: bool,
@@ -71,6 +106,7 @@ pub(crate) struct OperaSettings {
     pub test_url: String,
     pub dl_limit: String,
     pub timeout_secs: u64,
+    pub server_selection_timeout_secs: u64,
     pub init_retries: u32,
     pub init_retry_interval: u64,
     pub refresh_secs: u64,
@@ -111,11 +147,18 @@ impl Default for OperaSettings {
             upstream: None,
             upstream_tunnel: false,
             api_proxy: None,
+            api_proxy_file: None,
+            api_proxy_list_url: None,
+            api_proxy_parallel: 15,
+            proxy_blacklist: None,
+            proxy_bypass: Vec::new(),
+            discover_repeat: 1,
             relay: None,
             relay_password: String::new(),
             no_relay: false,
             no_sni: false,
             fake_sni: true,
+            fake_sni_host: None,
             sni_hosts: opera::DEFAULT_SNI_HOSTS
                 .iter()
                 .map(|host| (*host).to_owned())
@@ -127,6 +170,7 @@ impl Default for OperaSettings {
             test_url: String::new(),
             dl_limit: String::new(),
             timeout_secs: 15,
+            server_selection_timeout_secs: PROBE_HARD_SECS,
             init_retries: 3,
             init_retry_interval: 2,
             refresh_secs: REFRESH_SECS,
@@ -154,9 +198,24 @@ impl Default for OperaSettings {
 }
 
 impl OperaSettings {
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn validate(&self) -> Result<(), String> {
         if self.timeout_secs == 0 {
             return Err("opera: timeout must be at least one second".to_owned());
+        }
+        if self.server_selection_timeout_secs == 0 {
+            return Err("opera: server selection timeout must be at least one second".to_owned());
+        }
+        if self.discover_repeat == 0 {
+            return Err("opera: discover repeat must be at least one pass".to_owned());
+        }
+        if let Some(host) = &self.fake_sni_host
+            && (host.trim().is_empty() || host.contains(['/', ':', ' ']))
+        {
+            return Err(format!("opera: fake-SNI host {host:?} is not a hostname"));
+        }
+        if !matches!(self.api_proxy_parallel, 1..=64) {
+            return Err("opera: API proxy parallelism must be between 1 and 64".to_owned());
         }
         if Selection::parse(&self.selection).is_none() {
             return Err(format!(
@@ -176,9 +235,7 @@ impl OperaSettings {
         if self.probe_workers == 0 || self.probe_workers > 64 {
             return Err("opera: probe worker count must be between 1 and 64".to_owned());
         }
-        if self.bind_address.trim().is_empty()
-            || (self.bind_address != "localhost" && self.bind_address.parse::<IpAddr>().is_err())
-        {
+        if self.bind_address.trim().is_empty() || !valid_bind_address(&self.bind_address) {
             return Err(format!(
                 "opera: bind address {:?} is not an address",
                 self.bind_address
@@ -398,6 +455,7 @@ struct Runtime {
     state: State,
     feed: Feed,
     endpoints: Arc<Vec<Endpoint>>,
+    country_names: Vec<(String, String)>,
     credential: Arc<str>,
     persisted: Option<String>,
     current: usize,
@@ -427,6 +485,7 @@ impl Default for Runtime {
             state: State::default(),
             feed: Feed::default(),
             endpoints: Arc::new(Vec::new()),
+            country_names: Vec::new(),
             credential: Arc::from(""),
             persisted: None,
             current: 0,
@@ -509,12 +568,16 @@ pub(crate) struct OperaOut {
     refresh: Arc<Mutex<()>>,
     warm: Arc<WarmPool>,
     dial_pool: Arc<JobPool>,
+    resolve_pool: Arc<JobPool>,
+    api_pool: Arc<JobPool>,
     probe_pool: Arc<JobPool>,
     doh: Arc<Mutex<Option<DohSession>>>,
     verifying: Arc<AtomicBool>,
     upstream_proxy: Option<UpstreamProxy>,
     api_proxy_hop: Option<UpstreamProxy>,
     relay_proxy: Option<UpstreamProxy>,
+    blacklist: Arc<Vec<String>>,
+    bypass_patterns: Arc<Vec<String>>,
     wanted_cc: String,
     override_ip: Option<IpAddr>,
     _health: Option<Arc<HealthControl>>,
@@ -604,6 +667,74 @@ fn json_str<'a>(value: &'a Json, name: &str) -> Option<&'a str> {
     value.get(name).and_then(Json::as_str)
 }
 
+fn candidate_requested_geo(country: &str) -> String {
+    let raw = country.trim();
+    match raw.to_ascii_lowercase().as_str() {
+        "" | "auto" | "eu" | "europe" => "EU".to_owned(),
+        "am" | "americas" => "AM".to_owned(),
+        "as" | "asia" => "AS".to_owned(),
+        _ => raw.to_ascii_uppercase(),
+    }
+}
+
+fn parse_discovery_entries(items: &[Json], fallback_geo: &str) -> Vec<opera::ProxyEntry> {
+    let mut entries: Vec<opera::ProxyEntry> = Vec::new();
+    for item in items {
+        let Some(addr) = json_str(item, "ip").and_then(|text| text.parse::<IpAddr>().ok()) else {
+            continue;
+        };
+        let geo_obj = item.get("geo");
+        let cc = geo_obj
+            .and_then(|geo| json_str(geo, "country_code"))
+            .unwrap_or(fallback_geo)
+            .to_ascii_uppercase();
+        let country = geo_obj
+            .and_then(|geo| json_str(geo, "country"))
+            .unwrap_or("")
+            .to_owned();
+        let host = json_str(item, "host").unwrap_or("").to_owned();
+        let ports: Vec<u16> = item
+            .get("ports")
+            .and_then(Json::as_arr)
+            .map(|ports| {
+                ports
+                    .iter()
+                    .filter_map(Json::as_u32)
+                    .filter_map(|port| u16::try_from(port).ok())
+                    .collect()
+            })
+            .filter(|ports: &Vec<u16>| !ports.is_empty())
+            .unwrap_or_else(|| vec![443]);
+        for port in ports {
+            entries.push(opera::ProxyEntry {
+                cc: cc.clone(),
+                country: country.clone(),
+                host: host.clone(),
+                ip: addr.to_string(),
+                port,
+            });
+        }
+    }
+    entries
+}
+
+fn append_discovery_endpoints(
+    blacklist: &[String],
+    items: &[Json],
+    geo: &str,
+    found: &mut Vec<Endpoint>,
+) {
+    let entries = parse_discovery_entries(items, geo);
+    let (entries, _blocked) = opera::filter_blacklisted_entries(entries, blacklist);
+    for entry in entries {
+        if let Some(endpoint) = entry.endpoint(found.len())
+            && !found.iter().any(|seen| seen.addr == endpoint.addr)
+        {
+            found.push(endpoint);
+        }
+    }
+}
+
 impl OperaOut {
     /// Builds the lane from settings and trust anchors. A saved, unexpired state file is
     /// loaded here so the first flow needs no API call, relay or upstream.
@@ -614,22 +745,59 @@ impl OperaOut {
     ) -> Result<Self, String> {
         settings.validate()?;
         if let Some(upstream) = &settings.upstream
-            && crate::foxy::upstream_proxy(upstream).is_none()
+            && crate::foxy::upstream_proxy_with_auth(upstream).is_none()
         {
             return Err(format!(
-                "opera: upstream {upstream:?} is not an http:// or socks5:// hop"
+                "opera: upstream {upstream:?} is not an http://, https://, socks5://, socks5h://, socks4:// or socks4a:// hop"
             ));
         }
         if let Some(proxy) = &settings.api_proxy
-            && crate::foxy::upstream_proxy(proxy).is_none()
+            && crate::foxy::explicit_proxy(proxy).is_none()
+            && crate::foxy::upstream_proxy_with_auth(proxy).is_none()
         {
             return Err(format!(
-                "opera: api proxy {proxy:?} is not an http:// or socks5:// hop"
+                "opera: api proxy {proxy:?} is not an http://, https://, socks5://, socks5h://, socks4://, socks4a:// or host:port hop"
             ));
         }
+        let blacklist = match &settings.proxy_blacklist {
+            Some(path) => {
+                let text = std::fs::read_to_string(path).map_err(|error| {
+                    format!(
+                        "opera: cannot load proxy blacklist {}: {error}",
+                        path.display()
+                    )
+                })?;
+                Arc::new(opera::parse_proxy_blacklist(&text))
+            }
+            None => Arc::new(Vec::new()),
+        };
+        let bypass_patterns = Arc::new(if settings.proxy_bypass.is_empty() {
+            match std::fs::read_to_string(opera::DEFAULT_PROXY_BYPASS) {
+                Ok(text) => {
+                    opera::parse_bypass_list(&text).map_err(|error| format!("opera: {error}"))?
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(error) => {
+                    return Err(format!(
+                        "opera: cannot load proxy bypass {}: {error}",
+                        opera::DEFAULT_PROXY_BYPASS
+                    ));
+                }
+            }
+        } else {
+            opera::compile_bypass_patterns(&settings.proxy_bypass)
+                .map_err(|error| format!("opera: {error}"))?
+        });
         let target = OperaSettings::idle_target();
         let workers = opera::pool_workers(settings.workers, 8, 64);
         let probe_workers = opera::pool_workers(settings.probe_workers, 16, 64);
+        let resolve_workers = RESOLVE_WORKERS.max(
+            if settings.bootstrap_dns.is_empty() {
+                0
+            } else {
+                settings.bootstrap_dns.len()
+            } + 1,
+        );
         let mut runtime = Runtime::default();
         if let Some(path) = &settings.state_file
             && let Some((state, feed)) = read_state_file(path)
@@ -689,15 +857,14 @@ impl OperaOut {
         let upstream_proxy = settings
             .upstream
             .as_deref()
-            .and_then(crate::foxy::upstream_proxy);
-        let api_proxy_hop = settings
-            .api_proxy
-            .as_deref()
-            .and_then(crate::foxy::upstream_proxy);
+            .and_then(crate::foxy::upstream_proxy_with_auth);
+        let api_proxy_hop = settings.api_proxy.as_deref().and_then(|raw| {
+            crate::foxy::upstream_proxy_with_auth(raw).or_else(|| crate::foxy::explicit_proxy(raw))
+        });
         let relay_proxy = settings
             .relay
             .as_deref()
-            .and_then(crate::foxy::upstream_proxy);
+            .and_then(crate::foxy::upstream_proxy_with_auth);
         let wanted_cc = region_plan(&settings)
             .1
             .unwrap_or_else(|| region_label(&settings));
@@ -721,12 +888,16 @@ impl OperaOut {
             refresh: Arc::new(Mutex::new(())),
             warm,
             dial_pool: Arc::new(JobPool::new(workers)),
+            resolve_pool: Arc::new(JobPool::new(resolve_workers)),
+            api_pool: Arc::new(JobPool::new(workers)),
             probe_pool: Arc::new(JobPool::new(probe_workers)),
             doh: Arc::new(Mutex::new(None)),
             verifying: Arc::new(AtomicBool::new(false)),
             upstream_proxy,
             api_proxy_hop,
             relay_proxy,
+            blacklist,
+            bypass_patterns,
             wanted_cc,
             override_ip,
             _health: None,
@@ -752,8 +923,10 @@ impl OperaOut {
         })
     }
 
-    pub(crate) fn bypass_ir(&self) -> bool {
-        self.settings.bypass_ir
+    /// True when the local front sends this destination straight out instead of through the pool.
+    pub(crate) fn bypasses(&self, target: &str) -> bool {
+        (self.settings.bypass_ir && bypass_ir(target))
+            || opera::bypass_matches(&self.bypass_patterns, target)
     }
 
     /// Every endpoint address and API address this lane may dial outside a TUN capture.
@@ -1198,7 +1371,7 @@ impl OperaOut {
         };
         let result = (|| {
             session.cookies.clear();
-            self.api_call(&mut session, ip, "/v4/subscriber_login", &login, true)?;
+            self.api_call(&mut session, ip, "/v4/subscriber_login", &login, true, None)?;
             let body = opera::generate_password_body(&session.assigned_id);
             let reply = self.api_call(
                 &mut session,
@@ -1206,6 +1379,7 @@ impl OperaOut {
                 "/v4/device_generate_password",
                 &body,
                 true,
+                None,
             )?;
             let document = json_document(&reply)?;
             let password = document
@@ -1453,11 +1627,12 @@ impl OperaOut {
         let mut fresh = Vec::new();
         let mut failed = false;
         let timeout = Duration::from_secs(self.settings.timeout_secs.clamp(2, 30));
+        let bootstrap_upstream = self.bootstrap_upstream();
         for url in &self.settings.dns_block_urls {
             match fetch_http_text(
                 url,
-                self.roots.clone(),
-                self.bootstrap_upstream(),
+                &self.roots,
+                bootstrap_upstream.as_ref(),
                 &self.settings.api_user_agent,
                 timeout,
             ) {
@@ -1582,7 +1757,14 @@ impl OperaOut {
         self.upstream_proxy.clone()
     }
 
-    fn api_upstream(&self, relay: bool) -> (Option<UpstreamProxy>, bool) {
+    fn api_upstream(
+        &self,
+        relay: bool,
+        forced: Option<&UpstreamProxy>,
+    ) -> (Option<UpstreamProxy>, bool) {
+        if let Some(proxy) = forced {
+            return (Some(proxy.clone()), false);
+        }
         let settings = &self.settings;
         if !relay {
             if let Some(proxy) = self.api_proxy_hop.clone() {
@@ -1642,10 +1824,29 @@ impl OperaOut {
         path: &str,
         body: &str,
         relay_allowed: bool,
+        forced: Option<&UpstreamProxy>,
+    ) -> Result<Reply, String> {
+        self.api_call_guarded(session, ip, path, body, relay_allowed, forced, None, None)
+    }
+
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn api_call_guarded(
+        &self,
+        session: &mut Session,
+        ip: IpAddr,
+        path: &str,
+        body: &str,
+        relay_allowed: bool,
+        forced: Option<&UpstreamProxy>,
+        cancel: Option<&AtomicBool>,
+        budget_cap: Option<Duration>,
     ) -> Result<Reply, String> {
         let mut relay = relay_allowed;
         for _ in 0..2 {
-            let (upstream, via_relay) = self.api_upstream(relay);
+            if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Err("opera: cancelled".to_owned());
+            }
+            let (upstream, via_relay) = self.api_upstream(relay, forced);
             if relay && via_relay && upstream.is_none() {
                 relay = false;
                 continue;
@@ -1653,10 +1854,16 @@ impl OperaOut {
             let Some(endpoint) = self.api_endpoint(ip, upstream) else {
                 return Err("opera: cannot build the API origin".to_owned());
             };
-            let budget = self.api_budget(via_relay);
+            let budget = match budget_cap {
+                Some(cap) => cap.min(self.api_budget(via_relay || forced.is_some())),
+                None => self.api_budget(via_relay || forced.is_some()),
+            };
             let mut auth: Option<String> = None;
             let mut saw_relay_407 = false;
             for attempt in 0..opera::DIGEST_ATTEMPTS {
+                if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                    return Err("opera: cancelled".to_owned());
+                }
                 let cookie = session.cookie_header();
                 let mut fields: Vec<(&str, String)> = vec![
                     (
@@ -1869,53 +2076,47 @@ impl OperaOut {
             return Vec::new();
         };
         let upstream = self.bootstrap_upstream();
-        let collector = std::sync::Arc::new(Mutex::new(Vec::<IpAddr>::new()));
-        let out = std::sync::Arc::clone(&collector);
         let host_owned = host.to_owned();
         let roots = self.roots.clone();
-        let done = mpsc::channel::<()>();
-        let tx = done.0;
-        let _ = self.dial_pool.submit(move || {
-            let started = Instant::now();
-            let deadline = started + timeout;
-            let stream = match upstream {
-                Some(proxy) => crate::foxy::tcp_via(&proxy, &host_owned, port).ok(),
-                None => crate::conn::dial_tcp(&SocketAddr::new(ip, port), timeout).ok(),
-            };
-            if let Some(stream) = stream {
-                let _ = stream.set_read_timeout(Some(timeout));
-                let mut cfg = ferrox_core::tls::TlsConfig {
-                    server_name: host_owned.clone(),
-                    alpn: vec![].into(),
-                    roots,
-                    ..Default::default()
-                };
-                cfg.omit_sni = host_owned.parse::<IpAddr>().is_ok();
-                if let Ok(mut tls) = ferrox_core::tls::RustlsProvider::connect(&cfg, stream)
-                    && tls.handshake().is_ok()
-                {
-                    let mut framed = Vec::with_capacity(2 + query.len());
-                    framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
-                    framed.extend_from_slice(&query);
-                    if tls.write_all(&framed).is_ok() && tls.flush().is_ok() {
-                        let mut len = [0u8; 2];
-                        if tls.read_exact(&mut len).is_ok() {
-                            let size = usize::from(u16::from_be_bytes(len));
-                            let mut answer = vec![0u8; size];
-                            if tls.read_exact(&mut answer).is_ok()
-                                && Instant::now() < deadline
-                                && let Ok(mut guard) = out.lock()
-                            {
-                                guard.extend(parse_dns_answers(&answer));
-                            }
-                        }
-                    }
-                }
-            }
-            let _ = tx.send(());
-        });
-        let _ = done.1.recv_timeout(timeout + Duration::from_millis(200));
-        collector.lock().map_or_default(|guard| guard.clone())
+        let deadline = Instant::now() + timeout;
+        let stream = match upstream {
+            Some(proxy) => crate::foxy::tcp_via(&proxy, &host_owned, port).ok(),
+            None => crate::conn::dial_tcp(&SocketAddr::new(ip, port), timeout).ok(),
+        };
+        let Some(stream) = stream else {
+            return Vec::new();
+        };
+        let _ = stream.set_read_timeout(Some(timeout));
+        let mut cfg = ferrox_core::tls::TlsConfig {
+            server_name: host_owned.clone(),
+            alpn: vec![].into(),
+            roots,
+            ..Default::default()
+        };
+        cfg.omit_sni = host_owned.parse::<IpAddr>().is_ok();
+        let Ok(mut tls) = ferrox_core::tls::RustlsProvider::connect(&cfg, stream) else {
+            return Vec::new();
+        };
+        if tls.handshake().is_err() {
+            return Vec::new();
+        }
+        let mut framed = Vec::with_capacity(2 + query.len());
+        framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
+        framed.extend_from_slice(&query);
+        if tls.write_all(&framed).is_err() || tls.flush().is_err() {
+            return Vec::new();
+        }
+        let mut len = [0u8; 2];
+        if tls.read_exact(&mut len).is_err() {
+            return Vec::new();
+        }
+        let size = usize::from(u16::from_be_bytes(len));
+        let mut answer = vec![0u8; size];
+        if tls.read_exact(&mut answer).is_ok() && Instant::now() < deadline {
+            parse_dns_answers(&answer)
+        } else {
+            Vec::new()
+        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1942,11 +2143,16 @@ impl OperaOut {
             8
         };
         let timeout = Duration::from_secs(limit);
+        let cancel = Arc::new(AtomicBool::new(false));
         let resolvers = self.doh_resolvers();
         for (ip, host, path) in resolvers {
             let lane = self.clone();
             let tx = tx.clone();
-            let _ = self.dial_pool.submit(move || {
+            let cancel = Arc::clone(&cancel);
+            let _ = self.resolve_pool.submit(move || {
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
                 let found = lane.doh_lookup(ip, &host, &path, opera::API_HOST, timeout);
                 let _ = tx.send(found);
             });
@@ -1966,14 +2172,22 @@ impl OperaOut {
             };
             let lane = self.clone();
             let tx = tx.clone();
-            let _ = self.dial_pool.submit(move || {
+            let cancel = Arc::clone(&cancel);
+            let _ = self.resolve_pool.submit(move || {
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
                 let found = lane.dot_lookup(&host, port, opera::API_HOST, timeout);
                 let _ = tx.send(found);
             });
         }
         if self.settings.upstream.is_none() {
             let tx = tx.clone();
-            let _ = self.dial_pool.submit(move || {
+            let cancel = Arc::clone(&cancel);
+            let _ = self.resolve_pool.submit(move || {
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
                 let found = crate::proxy::resolve_edge_addrs(opera::API_HOST, 443)
                     .map_or_default(|addrs| addrs.into_iter().map(|addr| addr.ip()).collect());
                 let _ = tx.send(found);
@@ -2008,13 +2222,21 @@ impl OperaOut {
                 Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
             }
         }
+        cancel.store(true, Ordering::Release);
         if out.is_empty() {
             return Err("opera: the API address did not resolve".to_owned());
         }
         Ok(out)
     }
 
-    fn register_at(&self, ip: IpAddr) -> Result<Session, String> {
+    fn register_at(
+        &self,
+        ip: IpAddr,
+        forced: Option<&UpstreamProxy>,
+        candidate: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Session, String> {
+        let budget_cap = candidate.then(|| Duration::from_secs(self.settings.timeout_secs.max(1)));
         let mut session = opera::new_session().ok_or("opera: no entropy for a subscriber")?;
         let subscriber_body = if self.settings.api_client_type == opera::CLIENT_TYPE {
             opera::register_subscriber_body(&session.email, &session.password)
@@ -2025,14 +2247,23 @@ impl OperaOut {
             }
             opera::form_body(&[("email", &session.email), ("password", &session.password)])
         };
-        self.api_call(
+        self.api_call_guarded(
             &mut session,
             ip,
             "/v4/register_subscriber",
             &subscriber_body,
             true,
+            forced,
+            cancel,
+            budget_cap,
         )
-        .map_err(|why| format!("registration: {why}"))?;
+        .map_err(|why| {
+            if candidate {
+                format!("anonymous registration failed: {why}")
+            } else {
+                format!("registration: {why}")
+            }
+        })?;
         let device_body = if self.settings.api_client_type == opera::CLIENT_TYPE {
             opera::register_device_body(&session.device_hash)
         } else {
@@ -2043,28 +2274,65 @@ impl OperaOut {
             ])
         };
         let reply = self
-            .api_call(&mut session, ip, "/v4/register_device", &device_body, true)
+            .api_call_guarded(
+                &mut session,
+                ip,
+                "/v4/register_device",
+                &device_body,
+                true,
+                forced,
+                cancel,
+                budget_cap,
+            )
             .map_err(|why| format!("device registration: {why}"))?;
-        let document = json_document(&reply)?;
-        let data = document
-            .get("data")
-            .ok_or("opera: device registration answers no data")?;
-        let device_id = json_str(data, "device_id")
-            .filter(|id| !id.is_empty())
-            .ok_or("opera: device registration answers no device_id")?;
-        let device_password = json_str(data, "device_password")
-            .filter(|password| !password.is_empty())
-            .ok_or("opera: device registration answers no device_password")?;
-        session.register_device(device_id, device_password);
+        let parsed = (|| -> Result<(String, String), String> {
+            let document = json_document(&reply)?;
+            let data = document
+                .get("data")
+                .ok_or_else(|| "opera: device registration answers no data".to_owned())?;
+            let device_id = json_str(data, "device_id")
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| "opera: device registration answers no device_id".to_owned())?
+                .to_owned();
+            let device_password = json_str(data, "device_password")
+                .filter(|password| !password.is_empty())
+                .ok_or_else(|| "opera: device registration answers no device_password".to_owned())?
+                .to_owned();
+            Ok((device_id, device_password))
+        })();
+        let (device_id, device_password) = match parsed {
+            Ok(values) => values,
+            Err(why) if candidate => {
+                return Err(format!("device registration failed: {why}"));
+            }
+            Err(why) => return Err(why),
+        };
+        session.register_device(&device_id, &device_password);
         Ok(session)
     }
 
     #[allow(clippy::too_many_lines)]
-    fn discover_servers(&self, session: &Session, ip: IpAddr) -> Vec<(Endpoint, String)> {
-        let mut geos = Vec::new();
+    // The spawned discovery task owns its proxy, so passing it by value keeps the hop alive past a wait that timed out.
+    #[allow(clippy::needless_pass_by_value)]
+    fn discover_servers(
+        &self,
+        session: &Session,
+        ip: IpAddr,
+        forced: Option<UpstreamProxy>,
+    ) -> Discovery {
+        let blacklist = &self.blacklist;
+        let country_raw = self.settings.country.trim();
+        let (wanted_geo, single_cc) = region_plan(&self.settings);
+        let mut geos: Vec<(String, String)> = Vec::new();
         let geo_body = opera::geo_list_body(&session.assigned_hash);
-        if let Ok(reply) = self.api_call(&mut session.clone(), ip, "/v4/geo_list", &geo_body, true)
-            && let Ok(document) = json_document(&reply)
+        if let Ok(reply) = self.api_call(
+            &mut session.clone(),
+            ip,
+            "/v4/geo_list",
+            &geo_body,
+            true,
+            forced.as_ref(),
+        ) && let Ok(document) = json_document(&reply)
             && let Some(items) = document
                 .get("data")
                 .and_then(|data| data.get("geos"))
@@ -2073,59 +2341,83 @@ impl OperaOut {
             for item in items {
                 if let Some(code) = json_str(item, "country_code")
                     && !code.is_empty()
-                    && !geos.iter().any(|seen: &String| seen == code)
+                    && !geos.iter().any(|(seen, _)| seen == code)
                 {
-                    geos.push(code.to_owned());
+                    let name = json_str(item, "country").unwrap_or("").to_owned();
+                    geos.push((code.to_owned(), name));
                 }
             }
         }
         if geos.is_empty() {
-            geos.extend(["EU".to_owned(), "AM".to_owned(), "AS".to_owned()]);
+            geos.extend([
+                ("EU".to_owned(), String::new()),
+                ("AM".to_owned(), String::new()),
+                ("AS".to_owned(), String::new()),
+            ]);
         }
         geos.truncate(8);
-        let (tx, rx) = mpsc::channel::<(String, Vec<Endpoint>)>();
-        for geo in &geos {
+        if let Ok(mut runtime) = self.runtime.lock() {
+            runtime.country_names.clone_from(&geos);
+        }
+        let repeat = self.settings.discover_repeat.max(1);
+        let (tx, rx) = mpsc::channel::<(String, Vec<Endpoint>, Option<String>)>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        for (geo, _) in &geos {
             let lane = self.clone();
             let session = session.clone();
             let tx = tx.clone();
             let geo_owned = geo.clone();
+            let forced = forced.clone();
+            let cancel = Arc::clone(&cancel);
             let _ = self.dial_pool.submit(move || {
-                let body = opera::discover_body(&session.assigned_hash, &geo_owned);
-                let mut found = Vec::new();
-                if let Ok(reply) =
-                    lane.api_call(&mut session.clone(), ip, "/v4/discover", &body, true)
-                    && let Ok(document) = json_document(&reply)
-                    && let Some(items) = document
-                        .get("data")
-                        .and_then(|data| data.get("ips"))
-                        .and_then(Json::as_arr)
-                {
-                    for item in items {
-                        let Some(addr) =
-                            json_str(item, "ip").and_then(|text| text.parse::<IpAddr>().ok())
-                        else {
-                            continue;
-                        };
-                        let port = item
-                            .get("ports")
-                            .and_then(Json::as_arr)
-                            .and_then(|ports| ports.first())
-                            .and_then(Json::as_u32)
-                            .and_then(|port| u16::try_from(port).ok())
-                            .unwrap_or(443);
-                        let cc = item
-                            .get("geo")
-                            .and_then(|geo| json_str(geo, "country_code"))
-                            .unwrap_or(&geo_owned);
-                        let host = json_str(item, "host").unwrap_or("");
-                        found.push(Endpoint::from_discovery(addr, port, cc, host));
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                let mut found: Vec<Endpoint> = Vec::new();
+                let mut first_error: Option<String> = None;
+                for _ in 0..repeat {
+                    if cancel.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let body = opera::discover_body(&session.assigned_hash, &geo_owned);
+                    match lane.api_call_guarded(
+                        &mut session.clone(),
+                        ip,
+                        "/v4/discover",
+                        &body,
+                        true,
+                        forced.as_ref(),
+                        Some(&cancel),
+                        None,
+                    ) {
+                        Ok(reply) => {
+                            if let Ok(document) = json_document(&reply)
+                                && let Some(items) = document
+                                    .get("data")
+                                    .and_then(|data| data.get("ips"))
+                                    .and_then(Json::as_arr)
+                            {
+                                append_discovery_endpoints(
+                                    &lane.blacklist,
+                                    items,
+                                    &geo_owned,
+                                    &mut found,
+                                );
+                            }
+                        }
+                        Err(why) => {
+                            if first_error.is_none() {
+                                first_error = Some(why);
+                            }
+                            break;
+                        }
                     }
                 }
-                let _ = tx.send((geo_owned, found));
+                let _ = tx.send((geo_owned, found, first_error));
             });
         }
         drop(tx);
-        let mut by_geo: Vec<(String, Vec<Endpoint>)> = Vec::new();
+        let mut by_geo: Vec<(String, Vec<Endpoint>, Option<String>)> = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(30);
         while by_geo.len() < geos.len() {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -2137,7 +2429,28 @@ impl OperaOut {
                 Err(_) => break,
             }
         }
-        let (wanted_geo, cc_filter) = region_plan(&self.settings);
+        cancel.store(true, Ordering::Release);
+        let live_count: usize = by_geo.iter().map(|(_, endpoints, _)| endpoints.len()).sum();
+        let live_error = if live_count > 0 {
+            None
+        } else {
+            let first = by_geo.iter().find_map(|(_, _, error)| error.clone());
+            Some(match first {
+                Some(why) => format!("discover request failed: {why}"),
+                None => "discover request returned an empty endpoints list".to_owned(),
+            })
+        };
+        let being_specific = !(country_raw.is_empty()
+            || country_raw.eq_ignore_ascii_case("auto")
+            || country_raw.eq_ignore_ascii_case("eu")
+            || country_raw.eq_ignore_ascii_case("europe")
+            || country_raw.eq_ignore_ascii_case("am")
+            || country_raw.eq_ignore_ascii_case("americas")
+            || country_raw.eq_ignore_ascii_case("as")
+            || country_raw.eq_ignore_ascii_case("asia")
+            || country_raw.eq_ignore_ascii_case("all")
+            || country_raw == "*");
+        let (allowed, _) = opera::parse_country_filters(country_raw);
         let mut ordered: Vec<Endpoint> = Vec::new();
         let mut others: Vec<Endpoint> = Vec::new();
         let push = |geo: &str,
@@ -2145,7 +2458,15 @@ impl OperaOut {
                     ordered: &mut Vec<Endpoint>,
                     others: &mut Vec<Endpoint>| {
             for endpoint in endpoints {
-                if cc_filter
+                if being_specific
+                    && !allowed.is_empty()
+                    && !allowed
+                        .iter()
+                        .any(|cc| endpoint.cc.eq_ignore_ascii_case(cc))
+                {
+                    continue;
+                }
+                if single_cc
                     .as_deref()
                     .is_some_and(|cc| !endpoint.cc.eq_ignore_ascii_case(cc))
                 {
@@ -2161,7 +2482,7 @@ impl OperaOut {
                 }
             }
         };
-        for (geo, endpoints) in &by_geo {
+        for (geo, endpoints, _) in &by_geo {
             push(geo, endpoints.clone(), &mut ordered, &mut others);
         }
         for endpoint in others {
@@ -2169,24 +2490,21 @@ impl OperaOut {
                 ordered.push(endpoint);
             }
         }
-        if ordered.is_empty() {
-            for (_, endpoints) in by_geo {
-                for endpoint in endpoints {
-                    if !ordered.iter().any(|seen| seen.addr == endpoint.addr) {
-                        ordered.push(endpoint);
-                    }
-                }
-            }
-        }
         for endpoint in catalogue() {
-            if !ordered.iter().any(|seen| seen.addr == endpoint.addr) {
+            if !ordinal_blacklisted(blacklist, endpoint.addr)
+                && !ordered.iter().any(|seen| seen.addr == endpoint.addr)
+            {
                 ordered.push(endpoint);
             }
         }
-        ordered
-            .into_iter()
-            .map(|endpoint| (endpoint, String::new()))
-            .collect()
+        Discovery {
+            entries: ordered
+                .into_iter()
+                .filter(|endpoint| !ordinal_blacklisted(blacklist, endpoint.addr))
+                .map(|endpoint| (endpoint, String::new()))
+                .collect(),
+            live_error,
+        }
     }
 
     fn choose_sni(&self, endpoint: &Endpoint) -> (bool, Option<String>) {
@@ -2196,6 +2514,9 @@ impl OperaOut {
         }
         if !settings.fake_sni {
             return (false, None);
+        }
+        if let Some(host) = &settings.fake_sni_host {
+            return (false, Some(host.trim().to_owned()));
         }
         let hosts = &settings.sni_hosts;
         let choice = self
@@ -2345,7 +2666,8 @@ impl OperaOut {
         }
         drop(tx);
         let started = Instant::now();
-        let hard = started + Duration::from_secs(PROBE_HARD_SECS);
+        let hard =
+            started + Duration::from_secs(self.settings.server_selection_timeout_secs.max(1));
         let mut cut = hard;
         let mut seen = 0usize;
         let mut ok: Vec<(usize, Endpoint, Duration)> = Vec::new();
@@ -2431,57 +2753,296 @@ impl OperaOut {
         Err(last)
     }
 
+    fn load_api_proxy_candidates(&self) -> Result<Vec<UpstreamProxy>, String> {
+        if self.settings.api_proxy_list_url.is_none() && self.settings.api_proxy_file.is_none() {
+            return Ok(Vec::new());
+        }
+        let mut entries: Vec<String> = Vec::new();
+        if let Some(list_url) = &self.settings.api_proxy_list_url {
+            let timeout = Duration::from_secs(self.settings.timeout_secs.clamp(2, 120));
+            let loaded = fetch_http_text(
+                list_url,
+                &self.roots,
+                self.upstream_proxy.as_ref(),
+                "opera-proxy api-proxy-list fetcher/1.0",
+                timeout,
+            )
+            .and_then(|text| opera::parse_api_proxy_list(&text, &format!("URL {list_url:?}")));
+            match loaded {
+                Ok(listed) => entries = listed,
+                Err(why) if self.settings.api_proxy_file.is_none() => {
+                    return Err(format!(
+                        "opera: unable to load API proxy list from URL: {why}"
+                    ));
+                }
+                Err(why) => {
+                    if self.settings.verbosity > 0 {
+                        eprintln!(
+                            "opera: unable to load API proxy list from URL {list_url:?}, falling back to file: {why}"
+                        );
+                    }
+                }
+            }
+        }
+        if entries.is_empty() {
+            let Some(path) = &self.settings.api_proxy_file else {
+                return Err("opera: no API proxy list source answered".to_owned());
+            };
+            let text = std::fs::read_to_string(path).map_err(|error| {
+                format!(
+                    "opera: cannot load API proxy list {}: {error}",
+                    path.display()
+                )
+            })?;
+            let source = format!("file {:?}", path.display().to_string());
+            entries = opera::parse_api_proxy_list(&text, &source)
+                .map_err(|error| format!("opera: {error}"))?;
+        }
+        if let Some(explicit) = &self.settings.api_proxy {
+            let normalized = opera::normalize_api_proxy(explicit)
+                .map_err(|error| format!("opera: unable to parse explicit API proxy: {error}"))?;
+            if !normalized.is_empty() {
+                let mut filtered = Vec::with_capacity(entries.len() + 1);
+                filtered.push(normalized.clone());
+                for entry in entries {
+                    if entry != normalized {
+                        filtered.push(entry);
+                    }
+                }
+                entries = filtered;
+            }
+        }
+        let mut hops = Vec::with_capacity(entries.len());
+        for entry in entries {
+            hops.push(
+                crate::foxy::upstream_proxy_with_auth(&entry)
+                    .ok_or_else(|| format!("opera: API proxy candidate {entry:?} is not a hop"))?,
+            );
+        }
+        Ok(hops)
+    }
+
+    fn candidate_discover(
+        &self,
+        session: &Session,
+        ip: IpAddr,
+        proxy: &UpstreamProxy,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<Endpoint>, String> {
+        let geo = candidate_requested_geo(&self.settings.country);
+        let repeat = self.settings.discover_repeat.max(1);
+        let budget_cap = Some(Duration::from_secs(self.settings.timeout_secs.max(1)));
+        let mut found: Vec<Endpoint> = Vec::new();
+        for _ in 0..repeat {
+            if cancel.load(Ordering::Acquire) {
+                return Err("opera: cancelled".to_owned());
+            }
+            let body = opera::discover_body(&session.assigned_hash, &geo);
+            let reply = self
+                .api_call_guarded(
+                    &mut session.clone(),
+                    ip,
+                    "/v4/discover",
+                    &body,
+                    true,
+                    Some(proxy),
+                    Some(cancel),
+                    budget_cap,
+                )
+                .map_err(|why| format!("discover request failed: {why}"))?;
+            if let Ok(document) = json_document(&reply)
+                && let Some(items) = document
+                    .get("data")
+                    .and_then(|data| data.get("ips"))
+                    .and_then(Json::as_arr)
+            {
+                append_discovery_endpoints(&self.blacklist, items, &geo, &mut found);
+            }
+        }
+        if found.is_empty() {
+            return Err("discover request returned an empty endpoints list".to_owned());
+        }
+        Ok(found)
+    }
+
+    fn candidate_lane(
+        &self,
+        ips: &[IpAddr],
+        proxy: &UpstreamProxy,
+        cancel: &AtomicBool,
+    ) -> Result<(IpAddr, Session, Vec<Endpoint>), String> {
+        let mut last = String::from("no API address");
+        for ip in ips.iter().copied().take(2) {
+            if cancel.load(Ordering::Acquire) {
+                return Err("opera: cancelled".to_owned());
+            }
+            match self.register_at(ip, Some(proxy), true, Some(cancel)) {
+                Ok(session) => {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err("opera: cancelled".to_owned());
+                    }
+                    match self.candidate_discover(&session, ip, proxy, cancel) {
+                        Ok(endpoints) => return Ok((ip, session, endpoints)),
+                        Err(why) => last = why,
+                    }
+                }
+                Err(why) => last = why,
+            }
+        }
+        Err(last)
+    }
+
     #[allow(clippy::too_many_lines)]
     fn prepare_once(&self, force: bool) -> Result<(), String> {
         let _ = force;
         let ips = self.resolve_api()?;
-        let per = if self.settings.upstream.is_some() || self.settings.api_proxy.is_some() {
-            API_BUDGET_UPSTREAM_SECS + 20
-        } else {
-            25
-        };
-        let take = if self.settings.upstream.is_some() {
-            2
-        } else {
-            4
-        }
-        .min(ips.len());
-        let (tx, rx) = mpsc::channel::<(IpAddr, Result<Session, String>)>();
-        for ip in ips.iter().copied().take(take) {
-            let lane = self.clone();
-            let tx = tx.clone();
-            let _ = self.dial_pool.submit(move || {
-                let result = lane.register_at(ip);
-                let _ = tx.send((ip, result));
-            });
-        }
-        drop(tx);
-        let deadline = Instant::now() + Duration::from_secs(per);
-        let mut last = String::from("no answer");
-        let mut chosen: Option<(IpAddr, Session)> = None;
-        for _ in 0..take {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break;
+        let candidates = self.load_api_proxy_candidates()?;
+        let (ip, session, endpoints): (IpAddr, Session, Vec<Endpoint>) = if candidates.is_empty() {
+            let per = if self.settings.upstream.is_some() || self.settings.api_proxy.is_some() {
+                API_BUDGET_UPSTREAM_SECS + 20
+            } else {
+                25
+            };
+            let take = if self.settings.upstream.is_some() {
+                2
+            } else {
+                4
             }
-            match rx.recv_timeout(left) {
-                Ok((ip, Ok(session))) => {
-                    chosen = Some((ip, session));
+            .min(ips.len());
+            let (tx, rx) = mpsc::channel::<(IpAddr, Result<Session, String>)>();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let mut workers = 0usize;
+            for ip in ips.iter().copied().take(take) {
+                let lane = self.clone();
+                let tx = tx.clone();
+                let cancel = Arc::clone(&cancel);
+                if self.api_pool.submit(move || {
+                    if cancel.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let forced_proxy = lane.api_proxy_hop.clone();
+                    let result = lane.register_at(ip, forced_proxy.as_ref(), false, Some(&cancel));
+                    let _ = tx.send((ip, result));
+                }) {
+                    workers += 1;
+                }
+            }
+            drop(tx);
+            let deadline = Instant::now() + Duration::from_secs(per);
+            let mut last = String::from("no answer");
+            let mut chosen: Option<(IpAddr, Session)> = None;
+            for _ in 0..workers {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
                     break;
                 }
-                Ok((_, Err(why))) => last = why,
-                Err(_) => break,
+                match rx.recv_timeout(left) {
+                    Ok((ip, Ok(session))) => {
+                        chosen = Some((ip, session));
+                        break;
+                    }
+                    Ok((_, Err(why))) => last = why,
+                    Err(_) => break,
+                }
             }
-        }
-        let Some((ip, session)) = chosen else {
-            return Err(format!("opera: the API did not answer ({last})"));
+            cancel.store(true, Ordering::Release);
+            let Some((ip, session)) = chosen else {
+                return Err(format!("opera: the API did not answer ({last})"));
+            };
+            let discovered = self.discover_servers(&session, ip, self.api_proxy_hop.clone());
+            if let Some(why) = &discovered.live_error
+                && self.settings.verbosity > 0
+            {
+                eprintln!("opera: live discovery unavailable ({why}); using the bundled catalogue");
+            }
+            if discovered.entries.is_empty() {
+                return Err("opera: discovery returned no servers".to_owned());
+            }
+            let endpoints: Vec<Endpoint> = discovered.entries.into_iter().map(|(e, _)| e).collect();
+            (ip, session, endpoints)
+        } else {
+            type CandidateResult = Result<(IpAddr, Session, Vec<Endpoint>), String>;
+            enum CandidateEvent {
+                Job(Box<CandidateResult>),
+                WorkerDone,
+            }
+            let parallel = self
+                .settings
+                .api_proxy_parallel
+                .clamp(1, 64)
+                .min(candidates.len());
+            let queue = Arc::new(Mutex::new(VecDeque::from(candidates.clone())));
+            let done = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = mpsc::channel::<CandidateEvent>();
+            let mut workers = 0usize;
+            for _ in 0..parallel {
+                let lane = self.clone();
+                let queue = Arc::clone(&queue);
+                let done = Arc::clone(&done);
+                let tx = tx.clone();
+                let ips = ips.clone();
+                let submitted = self.api_pool.submit(move || {
+                    loop {
+                        if done.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let proxy = match queue.lock() {
+                            Ok(mut queue) => queue.pop_front(),
+                            Err(_) => None,
+                        };
+                        let Some(proxy) = proxy else { break };
+                        let result = lane.candidate_lane(&ips, &proxy, &done);
+                        let success = result.is_ok();
+                        if success {
+                            done.store(true, Ordering::Release);
+                        }
+                        let _ = tx.send(CandidateEvent::Job(Box::new(result)));
+                        if success {
+                            break;
+                        }
+                    }
+                    let _ = tx.send(CandidateEvent::WorkerDone);
+                });
+                if submitted {
+                    workers += 1;
+                } else {
+                    break;
+                }
+            }
+            drop(tx);
+            let deadline = Instant::now() + Duration::from_secs(API_BUDGET_UPSTREAM_SECS + 20);
+            let mut last = String::from("no candidate answered");
+            let mut chosen = None;
+            let mut finished = 0usize;
+            while finished < workers {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    done.store(true, Ordering::Release);
+                    break;
+                }
+                match rx.recv_timeout(left) {
+                    Ok(CandidateEvent::Job(result)) => match *result {
+                        Ok(result) => {
+                            chosen = Some(result);
+                            break;
+                        }
+                        Err(why) => last = why,
+                    },
+                    Ok(CandidateEvent::WorkerDone) => finished += 1,
+                    Err(_) => {
+                        done.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+            }
+            match chosen {
+                Some(result) => result,
+                None => {
+                    return Err(format!("opera: all API proxy candidates failed ({last})"));
+                }
+            }
         };
         self.save_api_ip(ip);
-        let discovered = self.discover_servers(&session, ip);
-        if discovered.is_empty() {
-            return Err("opera: discovery returned no servers".to_owned());
-        }
-        let endpoints: Vec<Endpoint> = discovered.into_iter().map(|(e, _)| e).collect();
         let credential = Arc::from(basic_credential(
             &session.assigned_hash,
             &session.device_password,
@@ -2562,19 +3123,27 @@ impl OperaOut {
                 return;
             }
         }
-        let endpoint = {
+        // Warm the head of the ranked pool so a failover meets a warm handshake, not a cold one.
+        let spread = {
             let Ok(runtime) = self.runtime.lock() else {
                 return;
             };
             if runtime.generation != generation || runtime.state.assigned_hash.is_empty() {
                 return;
             }
-            let Some(endpoint) = runtime.endpoints.get(runtime.current).cloned() else {
+            if runtime.endpoints.is_empty() {
                 return;
-            };
-            endpoint
+            }
+            let total = runtime.endpoints.len();
+            let start = runtime.current.min(total.saturating_sub(1));
+            let width = total.min(WARM_SPREAD);
+            (0..width)
+                .map(|offset| runtime.endpoints[(start + offset) % total].clone())
+                .collect::<Vec<_>>()
         };
-        let addr = self.endpoint_addr(&endpoint);
+        if spread.is_empty() {
+            return;
+        }
         let wanted = {
             let Ok(mut guard) = self.warm.inner.lock() else {
                 return;
@@ -2588,37 +3157,34 @@ impl OperaOut {
             guard.pending += wanted;
             wanted
         };
-        if wanted > 0 {
+        // Slots land round-robin on the ranked head so neighbours hold warm legs under the target.
+        for slot in 0..wanted {
+            let endpoint = Arc::new(spread[slot % spread.len()].clone());
+            let addr = self.endpoint_addr(&endpoint);
             let lane = self.clone();
             let warm = Arc::clone(&self.warm);
-            let endpoint = Arc::new(endpoint);
-            for _ in 0..wanted {
-                let lane = lane.clone();
-                let endpoint = Arc::clone(&endpoint);
-                let warm = Arc::clone(&warm);
-                let pool = Arc::clone(&warm.pool);
-                let submitted = pool.submit(move || {
-                    let dial = lane.dial_for(&endpoint, addr);
-                    let (omit, fake) = lane.choose_sni(&endpoint);
-                    let opened = OperaTls::open(&dial, omit, fake.as_deref());
-                    if let Ok(mut inner) = warm.inner.lock() {
-                        inner.pending = inner.pending.saturating_sub(1);
-                        if inner.generation == generation
-                            && let Ok(tls) = opened
-                        {
-                            inner.idle.push(WarmEntry {
-                                endpoint: endpoint.name.clone(),
-                                addr,
-                                generation,
-                                opened: Instant::now(),
-                                tls,
-                            });
-                        }
-                    }
-                });
-                if !submitted && let Ok(mut inner) = self.warm.inner.lock() {
+            let pool = Arc::clone(&warm.pool);
+            let submitted = pool.submit(move || {
+                let dial = lane.dial_for(&endpoint, addr);
+                let (omit, fake) = lane.choose_sni(&endpoint);
+                let opened = OperaTls::open(&dial, omit, fake.as_deref());
+                if let Ok(mut inner) = warm.inner.lock() {
                     inner.pending = inner.pending.saturating_sub(1);
+                    if inner.generation == generation
+                        && let Ok(tls) = opened
+                    {
+                        inner.idle.push(WarmEntry {
+                            endpoint: endpoint.name.clone(),
+                            addr,
+                            generation,
+                            opened: Instant::now(),
+                            tls,
+                        });
+                    }
                 }
+            });
+            if !submitted && let Ok(mut inner) = self.warm.inner.lock() {
+                inner.pending = inner.pending.saturating_sub(1);
             }
         }
     }
@@ -2904,77 +3470,181 @@ impl OperaOut {
 }
 
 /// Fetches one plain HTTP or HTTPS URL, bounded by the caller's timeout and the configured bootstrap hop.
+pub(crate) fn fetch_freeproxy_to_file(
+    source_url: &str,
+    out_path: &std::path::Path,
+    timeout_secs: u64,
+) -> Result<usize, String> {
+    let timeout = Duration::from_secs(timeout_secs.max(1));
+    let roots = crate::quic::system_roots();
+    let mut seen: Vec<String> = Vec::new();
+    let mut page = 1u32;
+    loop {
+        let page_url = opera::freeproxy_page_url(source_url, page);
+        let body = fetch_http_text(
+            &page_url,
+            &roots,
+            None,
+            "opera-proxy freeproxy fetcher/1.0",
+            timeout,
+        )
+        .map_err(|why| format!("page {page}: {why}"))?;
+        let listed =
+            opera::parse_freeproxy_page(&body).map_err(|why| format!("page {page}: {why}"))?;
+        if listed.is_empty() {
+            break;
+        }
+        for entry in listed {
+            if !seen.contains(&entry) {
+                seen.push(entry);
+            }
+        }
+        match page.checked_add(1) {
+            Some(next) => page = next,
+            None => break,
+        }
+    }
+    if seen.is_empty() {
+        return Err(format!("no proxies found at {source_url}"));
+    }
+    let text = format!("{}\n", seen.join("\n"));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o644);
+    }
+    let mut file = options
+        .open(out_path)
+        .map_err(|error| format!("write {}: {error}", out_path.display()))?;
+    file.write_all(text.as_bytes())
+        .map_err(|error| format!("write {}: {error}", out_path.display()))?;
+    Ok(seen.len())
+}
+
+fn http_reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        418 => "I'm a teapot",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "",
+    }
+}
+
+fn unexpected_status(status: u16, reason: &str) -> String {
+    let phrase = reason.trim();
+    if !phrase.is_empty() {
+        return format!("unexpected status {status} {phrase}");
+    }
+    let fallback = http_reason(status);
+    if fallback.is_empty() {
+        format!("unexpected status {status}")
+    } else {
+        format!("unexpected status {status} {fallback}")
+    }
+}
+
 fn fetch_http_text(
     url: &str,
-    roots: ferrox_core::tls::Anchors,
-    upstream: Option<UpstreamProxy>,
+    roots: &ferrox_core::tls::Anchors,
+    upstream: Option<&UpstreamProxy>,
     user_agent: &str,
     timeout: Duration,
 ) -> Result<String, String> {
-    let headers = [
-        ("Accept", "text/plain, */*"),
-        ("User-Agent", user_agent),
-        ("Connection", "close"),
-    ];
-    if url.starts_with("https://") {
-        let rest = url.trim_start_matches("https://");
-        let (authority, path) = match rest.find('/') {
-            Some(at) => (&rest[..at], &rest[at..]),
-            None => (rest, "/"),
+    let deadline = Instant::now() + timeout;
+    let mut current = url.trim().to_owned();
+    let mut redirects = 0usize;
+    let mut initial_authority: Option<String> = None;
+    loop {
+        let parsed = crate::conn::HttpUrl::parse(&current)?;
+        let initial = initial_authority.get_or_insert_with(|| parsed.authority.clone());
+        if !parsed.authority.eq_ignore_ascii_case(initial)
+            && crate::conn::host_is_local_literal(&parsed.host)
+        {
+            return Err("refuses a redirect to a local address".to_owned());
+        }
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| "the request timed out".to_owned())?;
+        let auth = parsed
+            .userinfo
+            .as_deref()
+            .map(|userinfo| format!("Basic {}", ferrox_core::b64::encode(userinfo)));
+        let mut headers = vec![
+            ("Accept", "text/plain, */*"),
+            ("User-Agent", user_agent),
+            ("Connection", "close"),
+        ];
+        if let Some(auth) = &auth {
+            headers.push(("Authorization", auth.as_str()));
+        }
+        let reply = if parsed.tls {
+            let mut endpoint =
+                HttpEndpoint::from_authority(&parsed.authority, String::new(), roots.clone())
+                    .ok_or_else(|| "bad https URL".to_owned())?;
+            endpoint.upstream = upstream.cloned();
+            foxy_account::ask_within(&endpoint, "GET", &parsed.path, &headers, &[], left)?
+        } else {
+            let stream = if let Some(proxy) = &upstream {
+                crate::foxy::tcp_via(proxy, &parsed.host, parsed.port)
+                    .map_err(|error| format!("upstream dial: {error}"))?
+            } else {
+                let addr = crate::proxy::resolve_edge_addrs(&parsed.host, parsed.port)
+                    .and_then(|addrs| addrs.into_iter().next())
+                    .ok_or_else(|| format!("cannot resolve {}", parsed.host))?;
+                crate::conn::dial_tcp(&addr, left).map_err(|error| format!("dial: {error}"))?
+            };
+            let _ = stream.set_write_timeout(Some(left));
+            let _ = stream.set_read_timeout(Some(left));
+            let request =
+                foxy_account::request("GET", &parsed.authority, &parsed.path, &headers, &[]);
+            let mut stream = stream;
+            stream
+                .write_all(&request)
+                .and_then(|()| stream.flush())
+                .map_err(|error| format!("write: {error}"))?;
+            foxy_account::read_reply_limited(&mut stream, 4096, 4 * 1024 * 1024)
+                .map_err(|failure| format!("read: {failure}"))?
         };
-        let mut endpoint = HttpEndpoint::from_authority(authority, path.to_owned(), roots)
-            .ok_or_else(|| "bad https URL".to_owned())?;
-        endpoint.upstream = upstream;
-        let reply =
-            foxy_account::ask_within(&endpoint, "GET", &endpoint.url(""), &headers, &[], timeout)?;
+        if matches!(reply.status, 301 | 302 | 303 | 307 | 308)
+            && let Some(location) = reply.header("Location")
+        {
+            if redirects >= 10 {
+                return Err("stopped after 10 redirects".to_owned());
+            }
+            redirects += 1;
+            current = crate::redirect_location(&parsed, location)?;
+            continue;
+        }
         if reply.status != 200 {
-            return Err(format!("HTTP {}", reply.status));
+            return Err(unexpected_status(reply.status, &reply.reason));
         }
         return String::from_utf8(reply.body).map_err(|_| "the body is not UTF-8".to_owned());
     }
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| "not an http:// or https:// URL".to_owned())?;
-    let (authority, path) = match rest.find('/') {
-        Some(at) => (&rest[..at], &rest[at..]),
-        None => (rest, "/"),
-    };
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port)) if port.parse::<u16>().is_ok() => {
-            (host, port.parse::<u16>().unwrap_or(80))
-        }
-        _ => (authority, 80),
-    };
-    if host.is_empty() {
-        return Err("the URL has no host".to_owned());
-    }
-    let stream = if let Some(proxy) = &upstream {
-        crate::foxy::tcp_via(proxy, host, port)
-            .map_err(|error| format!("upstream dial: {error}"))?
-    } else {
-        let addr = if let Ok(ip) = host.parse::<IpAddr>() {
-            SocketAddr::new(ip, port)
-        } else {
-            crate::proxy::resolve_edge_addrs(host, port)
-                .and_then(|addrs| addrs.into_iter().next())
-                .ok_or_else(|| format!("cannot resolve {host}"))?
-        };
-        crate::conn::dial_tcp(&addr, timeout).map_err(|error| format!("dial: {error}"))?
-    };
-    let _ = stream.set_write_timeout(Some(timeout));
-    let _ = stream.set_read_timeout(Some(timeout));
-    let request = foxy_account::request("GET", authority, path, &headers, &[]);
-    let mut stream = stream;
-    stream
-        .write_all(&request)
-        .and_then(|()| stream.flush())
-        .map_err(|error| format!("write: {error}"))?;
-    let reply = foxy_account::read_reply_limited(&mut stream, 4096, 4 * 1024 * 1024)
-        .map_err(|failure| format!("read: {failure}"))?;
-    if reply.status != 200 {
-        return Err(format!("HTTP {}", reply.status));
-    }
-    String::from_utf8(reply.body).map_err(|_| "the body is not UTF-8".to_owned())
 }
 
 fn region_label(settings: &OperaSettings) -> String {
@@ -2993,6 +3663,7 @@ fn region_label(settings: &OperaSettings) -> String {
 fn region_plan(settings: &OperaSettings) -> (String, Option<String>) {
     let country = settings.country.trim().to_ascii_lowercase();
     match country.as_str() {
+        "all" | "*" => (String::new(), None),
         "" | "auto" | "eu" | "europe" => ("EU".to_owned(), None),
         "am" | "americas" => ("AM".to_owned(), None),
         "as" | "asia" => ("AS".to_owned(), None),
@@ -3013,6 +3684,10 @@ fn region_plan(settings: &OperaSettings) -> (String, Option<String>) {
         | "tw" => ("AS".to_owned(), Some(country.to_ascii_uppercase())),
         _ => (String::new(), Some(country.to_ascii_uppercase())),
     }
+}
+
+fn ordinal_blacklisted(blacklist: &[String], addr: SocketAddr) -> bool {
+    blacklist.contains(&opera::join_host_port(&addr.ip().to_string(), addr.port()))
 }
 
 fn http_status_is(head: &str, want: u16) -> bool {
@@ -3149,6 +3824,13 @@ pub(crate) fn bypass_ir(target: &str) -> bool {
         || std::path::Path::new(&host)
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("ir"))
+}
+
+/// The endpoint list a discovery pass produced, with the live-API verdict kept apart from
+/// the bundled catalogue fallback so a candidate proxy is never accepted on catalogue rows alone.
+struct Discovery {
+    entries: Vec<(Endpoint, String)>,
+    live_error: Option<String>,
 }
 
 /// The lane's own flag: `--list-countries` and `--list-proxies` print the catalogue without connecting.
@@ -3670,5 +4352,330 @@ mod tests {
             Some(want.as_str()),
             "{header}"
         );
+    }
+
+    #[test]
+    fn fetch_http_text_follows_redirects_and_keeps_the_query() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (mut first, _) = listener.accept().expect("accepts");
+            let mut buf = [0u8; 4096];
+            let n = first.read(&mut buf).expect("reads");
+            let request = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                request.starts_with("GET /start?x=1 HTTP/1.1\r\n"),
+                "{request}"
+            );
+            first
+                .write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: /final?x=2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .expect("redirects");
+            let (mut second, _) = listener.accept().expect("accepts");
+            let n = second.read(&mut buf).expect("reads");
+            let request = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                request.starts_with("GET /final?x=2 HTTP/1.1\r\n"),
+                "{request}"
+            );
+            second
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                )
+                .expect("answers");
+        });
+        let body = fetch_http_text(
+            &format!("http://{addr}/start?x=1"),
+            &ferrox_core::tls::Anchors::from(Vec::new()),
+            None,
+            "test-agent",
+            Duration::from_secs(5),
+        )
+        .expect("fetches");
+        assert_eq!(body, "hello");
+        server.join().expect("joins");
+    }
+
+    #[test]
+    fn fetch_http_text_reports_the_parse_reason_on_a_refusal() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            stream
+                .write_all(b"HTTP/1.1 418 I'm a teapot\r\nContent-Length: 0\r\n\r\n")
+                .expect("answers");
+        });
+        let error = fetch_http_text(
+            &format!("http://{addr}/"),
+            &ferrox_core::tls::Anchors::from(Vec::new()),
+            None,
+            "test-agent",
+            Duration::from_secs(5),
+        )
+        .expect_err("refused");
+        assert_eq!(error, "unexpected status 418 I'm a teapot");
+        server.join().expect("joins");
+    }
+
+    #[test]
+    fn freeproxy_fetch_pages_dedupes_and_writes_0644() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("addr");
+        let pages = vec![
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n<tr data-ip=\"MTkyLjAuMi4x\" data-port=\"ODA4MA==\"></tr>".to_vec(),
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n<tr data-ip=\"MTkyLjAuMi4x\" data-port=\"ODA4MA==\"></tr><tr data-ip=\"MTkyLjAuMi4y\" data-port=\"ODQ0Mw==\"></tr>".to_vec(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        ];
+        let server = std::thread::spawn(move || {
+            for (index, response) in pages.into_iter().enumerate() {
+                let (mut stream, _) = listener.accept().expect("accepts");
+                let mut buf = [0u8; 4096];
+                let read = stream.read(&mut buf).expect("reads");
+                let request = String::from_utf8_lossy(&buf[..read]);
+                let path = match index {
+                    0 => "GET /list HTTP/1.1\r\n",
+                    1 => "GET /list?page=2 HTTP/1.1\r\n",
+                    _ => "GET /list?page=3 HTTP/1.1\r\n",
+                };
+                assert!(request.starts_with(path), "{request}");
+                assert!(
+                    request.contains("User-Agent: opera-proxy freeproxy fetcher/1.0\r\n"),
+                    "{request}"
+                );
+                stream.write_all(&response).expect("answers");
+            }
+        });
+        let dir = scratch("freeproxy");
+        let out = dir.join("proxies.txt");
+        let count =
+            fetch_freeproxy_to_file(&format!("http://{addr}/list"), &out, 5).expect("fetches");
+        assert_eq!(count, 2);
+        assert_eq!(
+            std::fs::read_to_string(&out).expect("reads"),
+            "192.0.2.1:8080\n192.0.2.2:8443\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&out)
+                    .expect("metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o644
+            );
+        }
+        server.join().expect("joins");
+    }
+
+    #[test]
+    fn bind_address_accepts_ports_and_ipv6_forms() {
+        for good in [
+            "127.0.0.1",
+            "127.0.0.1:1080",
+            "localhost",
+            "localhost:1080",
+            "::1",
+            "[::1]",
+            "[::1]:1080",
+        ] {
+            assert!(valid_bind_address(good), "{good}");
+        }
+        for bad in [
+            "",
+            "localhost/path",
+            "host name",
+            "bad:port",
+            "127.0.0.1:99999",
+        ] {
+            assert!(!valid_bind_address(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn candidate_geo_maps_presets_and_countries() {
+        assert_eq!(candidate_requested_geo(""), "EU");
+        assert_eq!(candidate_requested_geo("auto"), "EU");
+        assert_eq!(candidate_requested_geo("europe"), "EU");
+        assert_eq!(candidate_requested_geo("americas"), "AM");
+        assert_eq!(candidate_requested_geo("AS"), "AS");
+        assert_eq!(candidate_requested_geo("jp"), "JP");
+    }
+
+    #[test]
+    fn discovery_entries_split_ports_and_honour_the_blacklist() {
+        let document = crate::json::parse(
+            r#"{"ips":[
+                {"ip":"192.0.2.1","host":"eu1.example","ports":[443,8443],"geo":{"country_code":"de","country":"Germany"}},
+                {"ip":"192.0.2.2","ports":[]},
+                {"ip":"bad"}
+            ]}"#,
+        )
+        .expect("json");
+        let items = document.get("ips").and_then(Json::as_arr).expect("items");
+        let entries = parse_discovery_entries(items, "EU");
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].address(), "192.0.2.1:443");
+        assert_eq!(entries[1].address(), "192.0.2.1:8443");
+        assert_eq!(entries[1].cc, "DE");
+        assert_eq!(entries[2].address(), "192.0.2.2:443");
+        assert_eq!(entries[2].cc, "EU");
+        let blacklist = opera::parse_proxy_blacklist("192.0.2.1:8443\n");
+        let mut found = Vec::new();
+        append_discovery_endpoints(&blacklist, items, "AS", &mut found);
+        assert!(
+            found
+                .iter()
+                .all(|endpoint| endpoint.addr.to_string() != "192.0.2.1:8443")
+        );
+        assert!(
+            found
+                .iter()
+                .any(|endpoint| endpoint.addr.to_string() == "192.0.2.2:443")
+        );
+    }
+
+    #[test]
+    fn status_helpers_prefer_the_reason_and_fall_back() {
+        assert_eq!(
+            unexpected_status(404, "Not Found"),
+            "unexpected status 404 Not Found"
+        );
+        assert_eq!(
+            unexpected_status(404, "  "),
+            "unexpected status 404 Not Found"
+        );
+        assert_eq!(
+            unexpected_status(418, ""),
+            "unexpected status 418 I'm a teapot"
+        );
+        assert_eq!(unexpected_status(499, ""), "unexpected status 499");
+    }
+
+    #[test]
+    fn api_proxy_candidates_load_from_file_with_explicit_first_and_deduped() {
+        let dir = scratch("api-candidates");
+        let path = dir.join("list.txt");
+        std::fs::write(&path, "http://host.example:9000\nhttp://a.example:8080\n").expect("writes");
+        let settings = OperaSettings {
+            api_proxy_file: Some(path),
+            api_proxy: Some("host.example:9000".to_owned()),
+            health_secs: 0,
+            verify: false,
+            ..OperaSettings::default()
+        };
+        let lane = OperaOut::with_settings(settings, ferrox_core::tls::Anchors::from(Vec::new()))
+            .expect("lane");
+        let candidates = lane.load_api_proxy_candidates().expect("candidates");
+        assert_eq!(
+            candidates,
+            [
+                crate::foxy::upstream_proxy_with_auth("http://host.example:9000").unwrap(),
+                crate::foxy::upstream_proxy_with_auth("http://a.example:8080").unwrap(),
+            ]
+        );
+        assert!(candidates[0].http());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn fake_sni_host_override_and_bypass_patterns_reach_the_lane() {
+        let settings = OperaSettings {
+            fake_sni: true,
+            fake_sni_host: Some("override.example".to_owned()),
+            proxy_bypass: vec!["api.example, *.local".to_owned()],
+            health_secs: 0,
+            verify: false,
+            ..OperaSettings::default()
+        };
+        let lane = OperaOut::with_settings(settings, ferrox_core::tls::Anchors::from(Vec::new()))
+            .expect("lane");
+        let endpoint = Endpoint::from_discovery(
+            "192.0.2.23".parse().unwrap(),
+            443,
+            "EU",
+            "eu5.sec-tunnel.com",
+        );
+        assert_eq!(
+            lane.choose_sni(&endpoint),
+            (false, Some("override.example".to_owned()))
+        );
+        assert!(lane.bypasses("api.example:443"));
+        assert!(lane.bypasses("host.local:443"));
+        assert!(!lane.bypasses("eu5.sec-tunnel.com:443"));
+    }
+
+    #[test]
+    fn fetch_http_text_reads_an_https_body_through_a_trusted_edge() {
+        let (roots, server) = crate::foxy::loopback::minted_at(b"http/1.1", "localhost");
+        let roots: ferrox_core::tls::Anchors = roots.into();
+        let bound = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let port = bound.local_addr().expect("addr").port();
+        let listener = crate::conn::Listener::Tcp(bound);
+        let edge = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accepts");
+            let mut tls = ferrox_core::tls::RustlsServerProvider::accept(server, stream)
+                .expect("accepts tls");
+            tls.handshake().expect("handshakes");
+            let mut head = Vec::new();
+            let mut buf = [0u8; 512];
+            while !head.windows(4).any(|part| part == b"\r\n\r\n") {
+                let read = tls.read(&mut buf).expect("reads");
+                if read == 0 {
+                    break;
+                }
+                head.extend_from_slice(&buf[..read]);
+            }
+            let text = String::from_utf8_lossy(&head);
+            assert!(text.starts_with("GET /list HTTP/1.1\r\n"), "{text}");
+            assert!(text.contains("User-Agent: test-agent\r\n"), "{text}");
+            tls.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nproxies",
+            )
+            .expect("writes");
+        });
+        let body = fetch_http_text(
+            &format!("https://localhost:{port}/list"),
+            &roots,
+            None,
+            "test-agent",
+            Duration::from_secs(5),
+        )
+        .expect("fetches");
+        assert_eq!(body, "proxies");
+        edge.join().expect("joins");
+    }
+
+    #[test]
+    fn fetch_http_text_refuses_a_redirect_to_another_local_authority() {
+        let target = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let target_port = target.local_addr().expect("addr").port();
+        let bound = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let port = bound.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = bound.accept().expect("accepts");
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).expect("reads");
+            let reply = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(reply.as_bytes()).expect("writes");
+        });
+        let error = fetch_http_text(
+            &format!("http://127.0.0.1:{port}/start"),
+            &ferrox_core::tls::Anchors::from(Vec::new()),
+            None,
+            "test-agent",
+            Duration::from_secs(5),
+        )
+        .expect_err("refused");
+        assert_eq!(error, "refuses a redirect to a local address");
+        server.join().expect("joins");
+        drop(target);
     }
 }

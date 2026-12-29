@@ -143,12 +143,17 @@ pub(crate) struct FoxyDial {
     pub(crate) interface: Option<std::sync::Arc<str>>,
 }
 
-/// One hop before the edge: plain HTTP CONNECT or a no-auth SOCKS5 handshake; anything else, including credentials, refuses.
+/// One hop before the edge: an HTTP CONNECT, a SOCKS5 or a SOCKS4/4a handshake, with optional URL userinfo.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct UpstreamProxy {
     http: bool,
+    tls: bool,
+    socks4: bool,
     host: std::sync::Arc<str>,
     port: u16,
+    user: Option<std::sync::Arc<str>>,
+    password: Option<std::sync::Arc<str>>,
+    auth_header: Option<std::sync::Arc<str>>,
 }
 
 impl UpstreamProxy {
@@ -158,28 +163,161 @@ impl UpstreamProxy {
     }
 }
 
-pub(crate) fn upstream_proxy(text: &str) -> Option<UpstreamProxy> {
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%'
+            && at + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (
+                (bytes[at + 1] as char).to_digit(16),
+                (bytes[at + 2] as char).to_digit(16),
+            )
+        {
+            out.push((high * 16 + low) as u8);
+            at += 3;
+            continue;
+        }
+        out.push(bytes[at]);
+        at += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_proxy(text: &str, allow_auth: bool) -> Option<UpstreamProxy> {
     let text = text.trim();
-    let (http, rest) = text
+    let (http, tls, socks4, rest) = text
         .strip_prefix("http://")
-        .map(|rest| (true, rest))
-        .or_else(|| text.strip_prefix("socks5://").map(|rest| (false, rest)))
-        .or_else(|| text.strip_prefix("socks5h://").map(|rest| (false, rest)))?;
-    let (host, port) = rest.rsplit_once(':')?;
-    if host.is_empty() || host.contains('/') || host.contains('@') {
+        .map(|rest| (true, false, false, rest))
+        .or_else(|| {
+            text.strip_prefix("https://")
+                .map(|rest| (true, true, false, rest))
+        })
+        .or_else(|| {
+            text.strip_prefix("socks5://")
+                .map(|rest| (false, false, false, rest))
+        })
+        .or_else(|| {
+            text.strip_prefix("socks5h://")
+                .map(|rest| (false, false, false, rest))
+        })
+        .or_else(|| {
+            text.strip_prefix("socks4://")
+                .map(|rest| (false, false, true, rest))
+        })
+        .or_else(|| {
+            text.strip_prefix("socks4a://")
+                .map(|rest| (false, false, true, rest))
+        })?;
+    let (userinfo, rest) = match rest.rsplit_once('@') {
+        Some((userinfo, rest)) => {
+            if !allow_auth {
+                return None;
+            }
+            (Some(userinfo), rest)
+        }
+        None => (None, rest),
+    };
+    if rest.contains('/') || rest.contains('@') {
         return None;
     }
-    let port = port.parse::<u16>().ok()?;
-    // A URL spells a v6 host in brackets and the lane's address reader wants the bare address; `authority` puts them back where a name is what the wire needs.
-    let host = host
-        .strip_prefix('[')
-        .and_then(|bare| bare.strip_suffix(']'))
-        .unwrap_or(host);
+    // A bracketed literal keeps the colons an IPv6 address spells; a bare name takes `host:port` or falls back to the scheme's default port.
+    let default_port = if tls {
+        443
+    } else if http {
+        80
+    } else {
+        1080
+    };
+    let (host, port) = if let Some(bare) = rest.strip_prefix('[') {
+        let (host, tail) = bare.split_once(']')?;
+        if host.is_empty() {
+            return None;
+        }
+        let port = match tail.strip_prefix(':') {
+            Some(port) => port.parse::<u16>().ok()?,
+            None if tail.is_empty() => default_port,
+            None => return None,
+        };
+        (host, port)
+    } else {
+        match rest.split_once(':') {
+            Some((host, port)) if !host.is_empty() => (host, port.parse::<u16>().ok()?),
+            _ => (rest, default_port),
+        }
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let (user, password) = match userinfo {
+        Some(raw) => {
+            let (user, password) = raw.split_once(':').unwrap_or((raw, ""));
+            let user = percent_decode(user);
+            if user.is_empty() {
+                return None;
+            }
+            (
+                Some(std::sync::Arc::from(user)),
+                Some(std::sync::Arc::from(percent_decode(password))),
+            )
+        }
+        None => (None, None),
+    };
+    let auth_header = if http {
+        user.as_ref().map(|user| {
+            let password = password.as_deref().unwrap_or("");
+            let raw = format!("{user}:{password}");
+            std::sync::Arc::from(format!(
+                "Basic {}",
+                ferrox_core::b64::encode(raw.as_bytes())
+            ))
+        })
+    } else {
+        None
+    };
     Some(UpstreamProxy {
         http,
+        tls,
+        socks4,
         host: std::sync::Arc::from(host),
         port,
+        user,
+        password,
+        auth_header,
     })
+}
+
+pub(crate) fn upstream_proxy(text: &str) -> Option<UpstreamProxy> {
+    parse_proxy(text, false)
+}
+
+/// A hop whose URL may carry `user:pass@` credentials (API proxy lists and explicit flags).
+pub(crate) fn upstream_proxy_with_auth(text: &str) -> Option<UpstreamProxy> {
+    parse_proxy(text, true)
+}
+
+/// A bare `host:port`, `user:pass@host:port` or `host:port:user:pass` explicit hop: the app treats a schemeless `--api-proxy` as SOCKS5.
+pub(crate) fn explicit_proxy(text: &str) -> Option<UpstreamProxy> {
+    let text = text.trim();
+    if text.contains("://") {
+        return None;
+    }
+    if text.contains('@') {
+        return parse_proxy(&format!("socks5://{text}"), true);
+    }
+    let parts: Vec<&str> = text.split(':').collect();
+    if parts.len() == 4 {
+        let host = parts[0].trim();
+        let port = parts[1].trim();
+        let user = parts[2].trim();
+        let password = parts[3].trim();
+        if host.is_empty() || port.is_empty() || user.is_empty() {
+            return None;
+        }
+        return parse_proxy(&format!("socks5://{user}:{password}@{host}:{port}"), true);
+    }
+    parse_proxy(&format!("socks5://{text}"), true)
 }
 
 /// The TLS session to the edge, dialed address by address — the handshake and ALPN are part of "does this address work"; a configured hop is the dial instead.
@@ -430,7 +568,12 @@ fn tls_config(dial: &FoxyDial) -> ferrox_core::tls::TlsConfig {
 }
 
 /// The CONNECT a plain HTTP hop is asked to tunnel and the answer it gives: the authority is gathered out of the name, the port's digits and the brackets a literal already spells, so no joined form is built to be copied again, and the head is proved by a `peek` that consumes only its own octets — whatever the hop sent after `\r\n\r\n` is the record the caller reads next.
-fn hop_connect(stream: &mut Connection, host: &str, port: u16) -> Result<(), Failure> {
+fn hop_connect(
+    stream: &mut Connection,
+    host: &str,
+    port: u16,
+    auth_header: Option<&str>,
+) -> Result<(), Failure> {
     // The digits land at the end of a stack array, as the masquerade answer puts its status there.
     let mut digits = [0u8; 5];
     let mut at = digits.len();
@@ -447,25 +590,49 @@ fn hop_connect(stream: &mut Connection, host: &str, port: u16) -> Result<(), Fai
     let bracketed = host.contains(':');
     let open: &[u8] = if bracketed { b"[" } else { b"" };
     let close: &[u8] = if bracketed { b"]" } else { b"" };
-    crate::proxy::write_all_parts::<13>(
-        stream,
-        &[
-            b"CONNECT ",
-            open,
-            host.as_bytes(),
-            close,
-            b":",
-            port,
-            b" HTTP/1.1\r\nHost: ",
-            open,
-            host.as_bytes(),
-            close,
-            b":",
-            port,
-            b"\r\n\r\n",
-        ],
-    )
-    .map_err(|_| Failure::Io)?;
+    if let Some(auth) = auth_header {
+        crate::proxy::write_all_parts::<16>(
+            stream,
+            &[
+                b"CONNECT ",
+                open,
+                host.as_bytes(),
+                close,
+                b":",
+                port,
+                b" HTTP/1.1\r\nHost: ",
+                open,
+                host.as_bytes(),
+                close,
+                b":",
+                port,
+                b"\r\nProxy-Authorization: ",
+                auth.as_bytes(),
+                b"\r\n\r\n",
+            ],
+        )
+        .map_err(|_| Failure::Io)?;
+    } else {
+        crate::proxy::write_all_parts::<13>(
+            stream,
+            &[
+                b"CONNECT ",
+                open,
+                host.as_bytes(),
+                close,
+                b":",
+                port,
+                b" HTTP/1.1\r\nHost: ",
+                open,
+                host.as_bytes(),
+                close,
+                b":",
+                port,
+                b"\r\n\r\n",
+            ],
+        )
+        .map_err(|_| Failure::Io)?;
+    }
     let mut head = [0u8; HOP_HEAD];
     let mut have = 0usize;
     let mut scanned = 0usize;
@@ -494,36 +661,91 @@ fn hop_connect(stream: &mut Connection, host: &str, port: u16) -> Result<(), Fai
 pub(crate) fn tcp_via(proxy: &UpstreamProxy, host: &str, port: u16) -> Result<Connection, Failure> {
     let mut stream = tcp_to_proxy(proxy).ok_or(Failure::Io)?;
     if proxy.http {
-        hop_connect(&mut stream, host, port)?;
+        hop_connect(&mut stream, host, port, proxy.auth_header.as_deref())?;
+    } else if proxy.socks4 {
+        socks4_connect(&mut stream, proxy, host, port)?;
     } else {
-        socks_greeting(&mut stream)?;
-        let host_len = u8::try_from(host.len()).map_err(|_| Failure::Io)?;
+        socks_greeting(&mut stream, proxy)?;
         let mut request = [0u8; 262];
-        request[..5].copy_from_slice(&[5, 1, 0, 3, host_len]);
-        let host_end = 5 + host.len();
-        request[5..host_end].copy_from_slice(host.as_bytes());
-        request[host_end..host_end + 2].copy_from_slice(&port.to_be_bytes());
+        let end = match host.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V4(ip)) => {
+                request[..4].copy_from_slice(&[5, 1, 0, 1]);
+                request[4..8].copy_from_slice(&ip.octets());
+                8
+            }
+            Ok(std::net::IpAddr::V6(ip)) => {
+                request[..4].copy_from_slice(&[5, 1, 0, 4]);
+                request[4..20].copy_from_slice(&ip.octets());
+                20
+            }
+            Err(_) => {
+                let host_len = u8::try_from(host.len()).map_err(|_| Failure::Io)?;
+                request[..5].copy_from_slice(&[5, 1, 0, 3, host_len]);
+                let host_end = 5 + host.len();
+                request[5..host_end].copy_from_slice(host.as_bytes());
+                host_end
+            }
+        };
+        request[end..end + 2].copy_from_slice(&port.to_be_bytes());
         stream
-            .write_all(&request[..host_end + 2])
+            .write_all(&request[..end + 2])
             .map_err(|_| Failure::Io)?;
         // The hop's bound address is not the edge's: read past it and drop it, the connection itself is the answer.
-        if socks_reply(&mut stream)?.is_none() {
+        if matches!(socks_reply(&mut stream)?, SocksReply::Refused) {
             return Err(Failure::Io);
         }
     }
     Ok(stream)
 }
 
+/// One SOCKS4/4a CONNECT: an IPv4 literal rides in the four address bytes, a name rides after the
+/// `0x00000001` placeholder as `SOCKS4a` spells it, and the userid is the URL's user with no password half.
+fn socks4_connect(
+    stream: &mut Connection,
+    proxy: &UpstreamProxy,
+    host: &str,
+    port: u16,
+) -> Result<(), Failure> {
+    let user = proxy.user.as_deref().unwrap_or("");
+    let mut request = Vec::with_capacity(10 + host.len() + user.len());
+    request.push(4);
+    request.push(1);
+    request.extend_from_slice(&port.to_be_bytes());
+    let is_v4 = matches!(
+        host.parse::<std::net::IpAddr>(),
+        Ok(std::net::IpAddr::V4(_))
+    );
+    if let Ok(std::net::IpAddr::V4(v4)) = host.parse::<std::net::IpAddr>() {
+        request.extend_from_slice(&v4.octets());
+    } else {
+        request.extend_from_slice(&[0, 0, 0, 1]);
+    }
+    request.extend_from_slice(user.as_bytes());
+    request.push(0);
+    if !is_v4 {
+        request.extend_from_slice(host.as_bytes());
+        request.push(0);
+    }
+    stream.write_all(&request).map_err(|_| Failure::Io)?;
+    // The hop's bound address is not the edge's: read the eight-byte answer and keep only the verdict.
+    let mut reply = [0u8; 8];
+    read_exact(stream, &mut reply).map_err(|_| Failure::Io)?;
+    if reply[0] != 0x00 || reply[1] != 0x5A {
+        return Err(Failure::Io);
+    }
+    Ok(())
+}
+
 /// One UDP association with a SOCKS5 hop: greeting, a request naming no destination, the relay address; the caller holds the control connection — dropping it ends the association.
 pub(crate) fn associate_udp(proxy: &UpstreamProxy) -> Option<(Arc<Connection>, SocketAddr)> {
     let mut control = tcp_to_proxy(proxy)?;
-    if socks_greeting(&mut control).is_err() {
+    if socks_greeting(&mut control, proxy).is_err() {
         return None;
     }
     if control.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).is_err() {
         return None;
     }
-    let Ok(Some(relay)) = socks_reply(&mut control) else {
+    let SocksReply::Address(relay) = socks_reply(&mut control).ok()? else {
         return None;
     };
     Some((Arc::new(control), relay))
@@ -531,11 +753,30 @@ pub(crate) fn associate_udp(proxy: &UpstreamProxy) -> Option<(Arc<Connection>, S
 
 /// The one hop this tree speaks to, dialed: a proxy that does not answer at all is a failed dial, not a lane running direct.
 fn tcp_to_proxy(proxy: &UpstreamProxy) -> Option<Connection> {
-    match edge_peer(&proxy.host, proxy.port) {
+    let stream = match edge_peer(&proxy.host, proxy.port) {
         Some(peer) => tcp_to_peers(std::iter::once(peer)),
         None => {
             tcp_to_peers(crate::proxy::resolve_edge_addrs(&proxy.host, proxy.port)?.into_iter())
         }
+    };
+    let stream = stream?;
+    if proxy.tls {
+        let cfg = ferrox_core::tls::TlsConfig {
+            server_name: proxy.host.to_string(),
+            alpn: std::sync::Arc::from(Vec::new()),
+            roots: crate::quic::system_roots(),
+            pins: ferrox_core::foxy::pin::Pins::default(),
+            cert_pins: std::sync::Arc::from([[0u8; 32]; 0]),
+            verify_names: std::sync::Arc::from(Vec::new()),
+            cipher_suites: std::sync::Arc::from(Vec::new()),
+            curves: std::sync::Arc::from(Vec::new()),
+            insecure: false,
+            resumption: false,
+            ..Default::default()
+        };
+        Connection::tls_proxy(stream, &cfg).ok()
+    } else {
+        Some(stream)
     }
 }
 
@@ -553,7 +794,36 @@ fn tcp_to_peers<I: Iterator<Item = SocketAddr>>(peers: I) -> Option<Connection> 
 }
 
 /// No authentication offered, none accepted: a hop that selects anything else is one this lane cannot use.
-fn socks_greeting(stream: &mut Connection) -> Result<(), Failure> {
+fn socks_greeting(stream: &mut Connection, proxy: &UpstreamProxy) -> Result<(), Failure> {
+    if let Some(user) = &proxy.user {
+        stream.write_all(&[5, 2, 0, 2]).map_err(|_| Failure::Io)?;
+        let mut method = [0u8; 2];
+        read_exact(stream, &mut method).map_err(|_| Failure::Io)?;
+        if method[0] != 5 {
+            return Err(Failure::Io);
+        }
+        match method[1] {
+            0 => return Ok(()),
+            2 => {
+                let password = proxy.password.as_deref().unwrap_or("");
+                let user_len = u8::try_from(user.len()).map_err(|_| Failure::Io)?;
+                let pass_len = u8::try_from(password.len()).map_err(|_| Failure::Io)?;
+                let mut auth = Vec::with_capacity(3 + user.len() + password.len());
+                auth.extend_from_slice(&[1, user_len]);
+                auth.extend_from_slice(user.as_bytes());
+                auth.push(pass_len);
+                auth.extend_from_slice(password.as_bytes());
+                stream.write_all(&auth).map_err(|_| Failure::Io)?;
+                let mut reply = [0u8; 2];
+                read_exact(stream, &mut reply).map_err(|_| Failure::Io)?;
+                if reply != [1, 0] {
+                    return Err(Failure::Io);
+                }
+                return Ok(());
+            }
+            _ => return Err(Failure::Io),
+        }
+    }
     stream.write_all(&[5, 1, 0]).map_err(|_| Failure::Io)?;
     let mut method = [0u8; 2];
     read_exact(stream, &mut method).map_err(|_| Failure::Io)?;
@@ -564,29 +834,48 @@ fn socks_greeting(stream: &mut Connection) -> Result<(), Failure> {
 }
 
 /// Whether the hop granted the request, and the address it bound: a refusal answers the same reply with a non-zero status, and a name in the reply is something this tree cannot address back.
-fn socks_reply(stream: &mut Connection) -> Result<Option<SocketAddr>, Failure> {
+enum SocksReply {
+    Address(SocketAddr),
+    Unnamed,
+    Refused,
+}
+
+fn socks_reply(stream: &mut Connection) -> Result<SocksReply, Failure> {
     let mut head = [0u8; 4];
     read_exact(stream, &mut head).map_err(|_| Failure::Io)?;
+    if head[0] != 5 {
+        return Err(Failure::Io);
+    }
     if head[1] != 0 {
-        return Ok(None);
+        return Ok(SocksReply::Refused);
     }
     let mut read = |into: &mut [u8]| read_exact(stream, into).map_err(|_| Failure::Io);
     let ip = match head[3] {
         1 => {
             let mut octets = [0u8; 4];
             read(&mut octets)?;
-            std::net::Ipv4Addr::from(octets).into()
+            Some(std::net::IpAddr::from(octets))
         }
         4 => {
             let mut octets = [0u8; 16];
             read(&mut octets)?;
-            std::net::Ipv6Addr::from(octets).into()
+            Some(std::net::IpAddr::from(octets))
+        }
+        3 => {
+            let mut len = [0u8; 1];
+            read(&mut len)?;
+            let mut name = vec![0u8; usize::from(len[0])];
+            read(&mut name)?;
+            None
         }
         _ => return Err(Failure::Io),
     };
     let mut port = [0u8; 2];
     read(&mut port)?;
-    Ok(Some(SocketAddr::new(ip, u16::from_be_bytes(port))))
+    Ok(match ip {
+        Some(ip) => SocksReply::Address(SocketAddr::new(ip, u16::from_be_bytes(port))),
+        None => SocksReply::Unnamed,
+    })
 }
 
 /// A handshake that answered a different ALPN is a refusal, not a downgrade: the lane asked for exactly one protocol.
@@ -5358,23 +5647,59 @@ mod tests {
     fn an_upstream_proxy_names_its_scheme_host_and_port() {
         let http = upstream_proxy("http://proxy.local:8080").expect("parses");
         assert!(http.http);
+        assert!(!http.socks4);
         assert_eq!((&*http.host, http.port), ("proxy.local", 8080));
         let socks = upstream_proxy("socks5://proxy.local:1080").expect("parses");
         assert!(!socks.http);
+        assert!(!socks.socks4);
         assert_eq!((&*socks.host, socks.port), ("proxy.local", 1080));
         let h = upstream_proxy("socks5h://proxy.local:1080").expect("parses");
         assert!(!h.http);
+        assert!(!h.socks4);
         let v6 = upstream_proxy("socks5://[2001:db8::1]:1080").expect("parses");
         assert_eq!(
             (v6.host, v6.port),
             (std::sync::Arc::from("2001:db8::1"), 1080),
             "a v6 hop is read as the address it spells, brackets and all"
         );
+        let four = upstream_proxy("socks4://proxy.local:1080").expect("parses");
+        assert!(!four.http);
+        assert!(four.socks4);
+        assert_eq!((&*four.host, four.port), ("proxy.local", 1080));
+        let foura = upstream_proxy("socks4a://proxy.local:1080").expect("parses");
+        assert!(foura.socks4);
+        assert_eq!((&*foura.host, foura.port), ("proxy.local", 1080));
+        // A hop that spells no port takes the one its scheme names.
+        assert_eq!(
+            upstream_proxy("http://proxy.local").expect("parses").port,
+            80
+        );
+        assert_eq!(
+            upstream_proxy("https://proxy.local").expect("parses").port,
+            443
+        );
+        assert_eq!(
+            upstream_proxy("socks5://proxy.local").expect("parses").port,
+            1080
+        );
+        assert_eq!(
+            upstream_proxy("socks4://proxy.local").expect("parses").port,
+            1080
+        );
+        // A userinfo hop is carried by the auth-allowing reader and refused by the plain one.
+        let auth = upstream_proxy_with_auth("http://user:pass@proxy.local:8080").expect("parses");
+        assert_eq!(
+            (auth.user.as_deref(), auth.password.as_deref()),
+            (Some("user"), Some("pass"))
+        );
+        assert_eq!(
+            auth.auth_header.as_deref(),
+            Some(format!("Basic {}", ferrox_core::b64::encode(b"user:pass")).as_str())
+        );
         for bad in [
             "",
             "proxy.local:8080",
             "gopher://proxy.local:70",
-            "http://proxy.local",
             "http://proxy.local:99999",
             "http://proxy.local:80/extra",
             "http://user:pass@proxy.local:8080",
@@ -5927,11 +6252,43 @@ pub(crate) mod loopback {
             head
         });
         let mut client = Connection::connect(addr).expect("connects");
-        hop_connect(&mut client, "::1", 2499).expect("opens the tunnel");
+        hop_connect(&mut client, "::1", 2499, None).expect("opens the tunnel");
         assert_eq!(
             seen.join().expect("joins"),
             "CONNECT [::1]:2499 HTTP/1.1\r\nHost: [::1]:2499\r\n\r\n"
         );
+    }
+
+    /// A SOCKS4/4a hop is asked for a CONNECT with the destination name after the `0x00000001` placeholder and the URL's user as the userid; the eight-byte grant is the verdict.
+    #[test]
+    fn a_socks4_hop_connects_a_name_and_reads_its_grant() {
+        let front = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let addr = front.local_addr().expect("addr");
+        let want = {
+            let mut request = vec![4u8, 1];
+            request.extend_from_slice(&443u16.to_be_bytes());
+            request.extend_from_slice(&[0, 0, 0, 1]);
+            request.extend_from_slice(b"user");
+            request.push(0);
+            request.extend_from_slice(b"edge.test");
+            request.push(0);
+            request
+        };
+        let asked = want.clone();
+        let seen = std::thread::spawn(move || {
+            let (mut hop, _) = front.accept().expect("accepts");
+            hop.set_read_timeout(Some(Duration::from_secs(20)))
+                .expect("times out");
+            let mut head = vec![0u8; asked.len()];
+            read_exact(&mut hop, &mut head).expect("reads the request");
+            assert_eq!(head, asked, "the SOCKS4a request the hop is asked for");
+            hop.write_all(&[0x00, 0x5A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+                .expect("grants");
+        });
+        let proxy = upstream_proxy_with_auth(&format!("socks4://user@127.0.0.1:{}", addr.port()))
+            .expect("parses");
+        let _tunnel = tcp_via(&proxy, "edge.test", 443).expect("opens the tunnel");
+        seen.join().expect("joins");
     }
 
     /// The hop's CONNECT and the head it is answered with, counted in the window the app's tests share: the name never enters a buffer of its own and neither does the answer.
@@ -5954,7 +6311,7 @@ pub(crate) mod loopback {
         }
         let ((), counts) = ferrox_core::alloc_count::measure(|| {
             for client in &mut clients {
-                hop_connect(client, "edge.test", 2499).expect("opens the tunnel");
+                hop_connect(client, "edge.test", 2499, None).expect("opens the tunnel");
             }
         });
         assert_eq!(
@@ -5982,7 +6339,7 @@ pub(crate) mod loopback {
             head
         });
         let mut client = Connection::connect(addr).expect("connects");
-        hop_connect(&mut client, "edge.test", 2499).expect("opens the tunnel");
+        hop_connect(&mut client, "edge.test", 2499, None).expect("opens the tunnel");
         let mut tail = [0u8; 25];
         read_exact(&mut client, &mut tail).expect("the tail is still on the socket");
         assert_eq!(&tail, b"first-bytes-of-the-tunnel");
@@ -6016,7 +6373,7 @@ pub(crate) mod loopback {
             .expect("the hop answered before the walk started");
         let (verdict_tx, verdict_rx) = std::sync::mpsc::channel();
         let _walked = std::thread::spawn(move || {
-            let _ = verdict_tx.send(hop_connect(&mut client, "edge.test", 2499));
+            let _ = verdict_tx.send(hop_connect(&mut client, "edge.test", 2499, None));
         });
         let verdict = verdict_rx.recv_timeout(GIVE_UP).expect(
             "a withheld terminator cost the walk its read arm, not a spin over the octets it had already seen",
@@ -13168,5 +13525,34 @@ pub(crate) mod loopback {
             "and left nothing of itself behind"
         );
         edge.join().expect("joins");
+    }
+
+    #[test]
+    fn a_socks5_hop_gets_ip_literals_as_addresses_and_accepts_a_named_bound_reply() {
+        let proxy = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let port = proxy.local_addr().expect("addr").port();
+        let seen = std::thread::spawn(move || {
+            let (mut stream, _) = proxy.accept().expect("accepts");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .expect("times out");
+            let mut greet = [0u8; 3];
+            read_exact(&mut stream, &mut greet).expect("greets");
+            stream.write_all(&[5, 0]).expect("selects");
+            let mut request = [0u8; 10];
+            read_exact(&mut stream, &mut request).expect("connects");
+            stream
+                .write_all(&[
+                    5, 0, 0, 3, 9, b'l', b'o', b'c', b'a', b'l', b'h', b'o', b's', b't', 0, 80,
+                ])
+                .expect("grants");
+            request
+        });
+        let proxy = upstream_proxy(&format!("socks5://127.0.0.1:{port}")).expect("parses");
+        let _tunnel = tcp_via(&proxy, "127.0.0.1", 443).expect("connects to the literal");
+        assert_eq!(
+            seen.join().expect("joins"),
+            [5, 1, 0, 1, 127, 0, 0, 1, 1, 187]
+        );
     }
 }

@@ -737,6 +737,21 @@ fn util_command<I: Iterator<Item = String>>(name: &str, args: &mut I, usage: fn(
         "wg" => wg_keys::wg_command(args, usage),
         "vlessenc" => vlessenc::vlessenc_command(args, usage),
         "tls" => tls_tool::tls_command(args, usage),
+        "opera-freeproxy" => {
+            let url = args.next().unwrap_or_else(|| usage());
+            let out = args.next().unwrap_or_else(|| usage());
+            let timeout = args
+                .next()
+                .and_then(|text| text.parse::<u64>().ok())
+                .unwrap_or_else(|| usage());
+            match opera::fetch_freeproxy_to_file(&url, std::path::Path::new(&out), timeout) {
+                Ok(count) => println!("Saved {count} proxies to {out}"),
+                Err(why) => {
+                    eprintln!("failed to fetch free proxy list: {why}");
+                    std::process::exit(19);
+                }
+            }
+        }
         _ => usage(),
     }
 }
@@ -744,7 +759,7 @@ fn util_command<I: Iterator<Item = String>>(name: &str, args: &mut I, usage: fn(
 fn is_util_command(name: &str) -> bool {
     matches!(
         name,
-        "uuid" | "base64" | "mldsa65" | "mlkem768" | "wg" | "vlessenc" | "tls"
+        "uuid" | "base64" | "mldsa65" | "mlkem768" | "wg" | "vlessenc" | "tls" | "opera-freeproxy"
     )
 }
 

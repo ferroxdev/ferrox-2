@@ -96,6 +96,23 @@ pub fn port_of(front: &str, ports: Ports) -> u16 {
     }
 }
 
+/// Splits an optional `:PORT` off `--bind-address`, keeping IPv6 literals intact.
+fn split_bind_address(raw: &str) -> (&str, Option<u16>) {
+    if let Some(rest) = raw.strip_prefix('[')
+        && let Some((host, port)) = rest.split_once("]:")
+        && let Ok(port) = port.parse::<u16>()
+    {
+        return (&raw[..host.len() + 2], Some(port));
+    }
+    if raw.matches(':').count() == 1
+        && let Some((host, port)) = raw.rsplit_once(':')
+        && let Ok(port) = port.parse::<u16>()
+    {
+        return (host, Some(port));
+    }
+    (raw, None)
+}
+
 fn split_host_port(value: &str, flag: &str) -> Result<(String, u64), String> {
     let Some((host, port)) = value.rsplit_once(':') else {
         return Err(format!("--{flag} wants HOST:PORT, got '{value}'"));
@@ -642,6 +659,25 @@ pub fn opera_outbound(options: &Options, paths: &Paths) -> Value {
     if !o.api_proxy.is_empty() {
         settings.insert("apiProxy".to_owned(), json!(o.api_proxy));
     }
+    if !o.api_proxy_file.is_empty() {
+        settings.insert("apiProxyFile".to_owned(), json!(o.api_proxy_file));
+    }
+    if !o.api_proxy_list_url.is_empty() {
+        settings.insert("apiProxyListUrl".to_owned(), json!(o.api_proxy_list_url));
+    }
+    if let Some(n) = number_text(&o.api_proxy_parallel) {
+        settings.insert("apiProxyParallel".to_owned(), json!(n));
+    }
+    if !o.proxy_blacklist.is_empty() {
+        settings.insert("proxyBlacklist".to_owned(), json!(o.proxy_blacklist));
+    }
+    let bypass = &o.proxy_bypass;
+    if !bypass.trim().is_empty() {
+        settings.insert("proxyBypass".to_owned(), json!([bypass]));
+    }
+    if let Some(n) = number_text(&o.discover_repeat) {
+        settings.insert("discoverRepeat".to_owned(), json!(n));
+    }
     if !o.relay.is_empty() {
         settings.insert("relay".to_owned(), json!(o.relay));
     }
@@ -655,6 +691,9 @@ pub fn opera_outbound(options: &Options, paths: &Paths) -> Value {
         settings.insert("noSni".to_owned(), json!(true));
     }
     settings.insert("fakeSni".to_owned(), json!(o.fake_sni));
+    if !o.fake_sni_host.is_empty() {
+        settings.insert("fakeSniHost".to_owned(), json!(o.fake_sni_host));
+    }
     let hosts = listed(&o.sni_hosts);
     if !hosts.is_empty() {
         settings.insert("sniHosts".to_owned(), json!(hosts));
@@ -681,6 +720,9 @@ pub fn opera_outbound(options: &Options, paths: &Paths) -> Value {
     }
     if let Some(secs) = number_text(&o.timeout) {
         settings.insert("timeout".to_owned(), json!(secs));
+    }
+    if let Some(secs) = number_text(&o.server_selection_timeout) {
+        settings.insert("serverSelectionTimeout".to_owned(), json!(secs));
     }
     if let Some(n) = number_text(&o.init_retries) {
         settings.insert("initRetries".to_owned(), json!(n));
@@ -1500,6 +1542,26 @@ pub fn write_config(
         .and_then(|s| s.get("socksMode"))
         .and_then(Value::as_str)
         .unwrap_or("both");
+    let (bind_host, bind_port) = split_bind_address(bind);
+    let selected: Vec<String> = self::fronts(fronts)
+        .into_iter()
+        .filter(|front| {
+            !(opera
+                && (socks_mode == "socks" && front == "http"
+                    || socks_mode == "http" && front != "http"))
+        })
+        .collect();
+    let bind_owner = bind_port.and_then(|_| {
+        let wanted: &[&str] = match socks_mode {
+            "socks" => &["socks", "mixed"],
+            "http" => &["http", "mixed"],
+            _ => &["mixed", "socks", "http"],
+        };
+        wanted
+            .iter()
+            .find(|name| selected.iter().any(|front| front == *name))
+            .copied()
+    });
     let proxy_user = outbound
         .get("settings")
         .and_then(|s| s.get("proxyUser"))
@@ -1510,19 +1572,19 @@ pub fn write_config(
         .and_then(|s| s.get("proxyPass"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    for front in self::fronts(fronts) {
-        if opera
-            && (socks_mode == "socks" && front == "http" || socks_mode == "http" && front != "http")
-        {
-            continue;
-        }
-        let port = match front.as_str() {
+    for front in selected {
+        let mut port = match front.as_str() {
             "socks" => ports.socks,
             "http" => ports.http,
             "mixed" => ports.mixed,
             other => return Err(format!("unknown front `{other}`: socks, http, mixed")),
         };
-        let mut inbound = json!({"protocol": front, "listen": bind, "port": port});
+        if bind_owner == Some(front.as_str())
+            && let Some(port_override) = bind_port
+        {
+            port = port_override;
+        }
+        let mut inbound = json!({"protocol": front, "listen": bind_host, "port": port});
         if opera && !proxy_user.is_empty() {
             inbound["settings"] = json!({
                 "auth": "password",
@@ -2540,5 +2602,85 @@ mod tests {
         let second = stable_udid(&options, &paths).unwrap();
         assert_eq!(first, second);
         assert_eq!(first.len(), 36);
+    }
+
+    #[test]
+    fn split_bind_address_keeps_ipv6_and_ignores_a_non_port() {
+        assert_eq!(
+            split_bind_address("127.0.0.1:9000"),
+            ("127.0.0.1", Some(9000))
+        );
+        assert_eq!(split_bind_address("[::1]:9000"), ("[::1]", Some(9000)));
+        assert_eq!(split_bind_address("::1"), ("::1", None));
+        assert_eq!(split_bind_address("localhost:bad"), ("localhost:bad", None));
+        assert_eq!(split_bind_address("127.0.0.1"), ("127.0.0.1", None));
+    }
+
+    #[test]
+    fn opera_settings_carry_candidate_bypass_and_selection_flags() {
+        let dir = scratch("opera-candidates");
+        let paths = Paths::with_dirs(dir.clone(), dir.join("state"), None);
+        let mut options = options();
+        options.outbound = Some(Outbound::Opera);
+        options.opera.api_proxy = "host:8080".to_owned();
+        options.opera.api_proxy_file = "/tmp/list.txt".to_owned();
+        options.opera.api_proxy_list_url = "https://list.example/api".to_owned();
+        options.opera.api_proxy_parallel = "9".to_owned();
+        options.opera.proxy_blacklist = "/tmp/blacklist.txt".to_owned();
+        options.opera.proxy_bypass = "api.example, *.local".to_owned();
+        options.opera.discover_repeat = "3".to_owned();
+        options.opera.fake_sni_host = "edge.example".to_owned();
+        options.opera.server_selection_timeout = "25".to_owned();
+        let outbound = build_outbound(&options, &paths, None).unwrap();
+        let settings = &outbound["settings"];
+        assert_eq!(settings["apiProxy"], "host:8080");
+        assert_eq!(settings["apiProxyFile"], "/tmp/list.txt");
+        assert_eq!(settings["apiProxyListUrl"], "https://list.example/api");
+        assert_eq!(settings["apiProxyParallel"], 9);
+        assert_eq!(settings["proxyBlacklist"], "/tmp/blacklist.txt");
+        assert_eq!(
+            settings["proxyBypass"],
+            serde_json::json!(["api.example, *.local"])
+        );
+        assert_eq!(settings["discoverRepeat"], 3);
+        assert_eq!(settings["fakeSniHost"], "edge.example");
+        assert_eq!(settings["serverSelectionTimeout"], 25);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bind_address_port_overrides_the_owner_front() {
+        let dir = scratch("bind-port");
+        let paths = Paths::with_dirs(dir.clone(), dir.join("state"), None);
+        let mut options = options();
+        options.outbound = Some(Outbound::Opera);
+        options.opera.bind_address = "[::1]:18080".to_owned();
+        options.opera.socks_mode = "socks".to_owned();
+        let outbound = build_outbound(&options, &paths, None).unwrap();
+        assert_eq!(outbound["settings"]["bindAddress"], "[::1]:18080");
+        write_config(
+            &paths.cfg,
+            &outbound,
+            "socks,http,mixed",
+            Ports {
+                socks: 1,
+                http: 2,
+                mixed: 3,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        let document: Value =
+            serde_json::from_str(&std::fs::read_to_string(&paths.cfg).unwrap()).unwrap();
+        let inbounds = document["inbounds"].as_array().unwrap();
+        assert_eq!(inbounds.len(), 2);
+        assert_eq!(inbounds[0]["protocol"], "socks");
+        assert_eq!(inbounds[0]["listen"], "[::1]");
+        assert_eq!(inbounds[0]["port"], 18080);
+        assert_eq!(inbounds[1]["protocol"], "mixed");
+        assert_eq!(inbounds[1]["listen"], "[::1]");
+        assert_eq!(inbounds[1]["port"], 3);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

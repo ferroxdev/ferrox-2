@@ -6,11 +6,12 @@ The free Opera browser VPN (SurfEasy): anonymous subscriber and device registrat
 
 ```mermaid
 graph TD
-    A["CLI/config: country, state, upstream, relay, SNI, selection"] --> B["OperaOut::with_settings: validate, load 0600 state<br/>or register anonymous subscriber + device via Digest"]
-    B --> C["resolve_api: DoH by literal IP + DoT + system fallback<br/>cache chosen API IP in opera_api.txt"]
-    C --> D["geo_list then parallel discover/geo -> Endpoint list<br/>merged behind bundled servers.csv fallback"]
+    A["CLI/config: country, state, upstream/API-proxy hops, relay, SNI, selection,<br/>blacklist, bypass, selection timeout, workers"] --> B["OperaOut::with_settings: validate, load blacklist/bypass,<br/>load 0600 state or register anonymous subscriber + device via Digest"]
+    B --> C["resolve_api: pooled DoH by literal IP + DoT + system fallback<br/>cache chosen API IP in opera_api.txt"]
+    C --> C2["API proxy candidates: URL/file list, parallel race<br/>through HTTP/HTTPS/SOCKS4/4a/SOCKS5 hops with auth"]
+    C2 --> D["geo_list then parallel discover/geo (repeatable) -> Endpoint list<br/>country/region/blacklist filters, merged behind bundled servers.csv fallback"]
     D --> E["rank_endpoints: fixed probe pool, 8 s probe budget,<br/>1200 ms grace after first 204, first/random/fastest"]
-    E --> F["Pool: ordered endpoints + feed cooldown/promotion<br/>WarmPool: idle TLS target 10, max age 20 s, generation guard"]
+    E --> F["Pool: ordered endpoints + feed cooldown/promotion<br/>WarmPool: idle TLS target 10 spread across the ranked head, max age 20 s, generation guard"]
     F --> G["CONNECT host:port with Proxy-Authorization: Basic<br/>TLS verified against real edge name, SNI omitted or fake"]
     G --> H["Tunnel -> HTTP CONNECT + SOCKS5 front<br/>DNS policy filter, .ir bypass, relay_tunnel"]
     B --> I["state file: opera-state=2 key/value, legacy tab migration<br/>0600 temp-and-rename, 4 h refresh, new identity on 407"]
@@ -33,11 +34,11 @@ graph TD
 | query-log-entries-max | 300 | ferrox-app-opera::tests::dns_policy_blocks_synthetically_and_logs_a_ring |
 <!-- counts:end -->
 
-9 counts declared; 4 `UNBLESSED` for ops, syscalls, copies and time pending CI pricing.
+10 counts declared; 4 `UNBLESSED` for ops, syscalls, copies and time pending CI pricing.
 
 ## Why we're a superset
 
-Ledger row `carrier-opera` (carrier, implemented): anonymous SurfEasy subscriber/device registration, API discovery, geo/server discovery with the bundled fallback, TLS-without-SNI CONNECT, credential refresh, parallel probing and selection modes, failover with a warm TLS pool and generation guard, persistent sessions and offline cold start, feed cache, API relay backoff, fake-SNI learning, upstream/api-proxy hops, HTTP CONNECT + SOCKS5 front, TUN packet handling with split-app settings carried for the Android wrapper, in-tunnel DoH and DNS policy filtering, port-53 UDP bridged to DNS-over-TCP, and retry/verify/health budgets plus a JSON config and CLI/env surface. It is a synchronous Rust rewrite of `x-vpn/src/engine/opera` with no tokio and no async TLS. The references `x-vpn`, `opera-proxy-cli` and `opera-vpn-proxy` are pinned and compared live by `.github/workflows/opera-live.yml`. Not shipped: UDP relay frames or ICMP over the tunnel (the edge is TCP-only), TUN route learning / handover reconnect / Fake-IP modes, TOML/YAML config files, a separate `vpn-client` surface, and a conformance/parity suite.
+Ledger row `carrier-opera` (carrier, implemented): anonymous SurfEasy subscriber/device registration, API discovery, geo/server discovery with repeatable queries and the bundled fallback, TLS-without-SNI CONNECT with a fixed fake-SNI host override, credential refresh, parallel probing and selection modes with a bounded selection timeout, failover with a warm TLS pool spread across the ranked head and generation guard, persistent sessions and offline cold start, feed cache, API relay backoff, fake-SNI learning, upstream/API-proxy hops speaking http, https (TLS-wrapped), socks5, socks5h, socks4 and socks4a with optional userinfo and Basic auth, API-proxy list URL/file candidates raced in parallel, proxy blacklist and bypass CSV filters with a bundled `proxy-bypass.txt` fallback, freeproxy pagination fetcher, HTTP CONNECT + SOCKS5 front with `--bind-address` host:port and `--socks-mode` selection, TUN packet handling with split-app settings carried for the Android wrapper, in-tunnel DoH and DNS policy filtering, port-53 UDP bridged to DNS-over-TCP, and retry/verify/health budgets plus a JSON config and CLI/env surface. It is a synchronous Rust rewrite of `x-vpn/src/engine/opera` with no tokio and no async TLS. The references `x-vpn`, `opera-proxy-cli` and `opera-vpn-proxy` are pinned and compared live by `.github/workflows/opera-live.yml`. Not shipped: UDP relay frames or ICMP over the tunnel (the edge is TCP-only), TUN route learning / handover reconnect / Fake-IP modes, TOML/YAML config files, a separate `vpn-client` surface, and a conformance/parity suite.
 
 ## Security, stability and explainability improvements
 
@@ -45,7 +46,8 @@ Ledger row `carrier-opera` (carrier, implemented): anonymous SurfEasy subscriber
 - State is written atomically at mode 0600 beside the operator's config directory; malformed or expired state is ignored and re-registered.
 - Every registration/refresh/API exchange bounds its wait; retry and relay-407 backoff are bounded and do not tear down live flows.
 - DNS policy answers blocked names with a synthetic refusal locally and keeps a 300-entry query log and per-rule hit counts.
-- The local front refuses non-loopback binds without `--proxy-user`/`--proxy-pass`, and `.ir` destinations can bypass the tunnel with `--bypass-ir`.
+- The local front refuses non-loopback binds without `--proxy-user`/`--proxy-pass`, and `.ir` destinations plus normalized bypass globs (explicit CSV or `proxy-bypass.txt`) bypass the tunnel.
+- HTTP(S) list, block-list and freeproxy fetches share bounded timeouts, redirect resolution with HTTPS-to-HTTP refusal and local-address redirect guard, explicit status reasons, and no credential leak across origins; proxy lists and blocklists accept explicit files, URL loading errors surface without a stealth fallback, and freeproxy output is written atomically at 0644 with trailing newline.
 
 ## Post-quantum (and when RSA is solved)
 
