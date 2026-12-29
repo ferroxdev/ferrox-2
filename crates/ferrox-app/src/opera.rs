@@ -2508,6 +2508,19 @@ impl OperaOut {
             || country_raw.eq_ignore_ascii_case("all")
             || country_raw == "*");
         let (allowed, _) = opera::parse_country_filters(country_raw);
+        if self.settings.verbosity > 0 {
+            for (geo, endpoints, error) in &by_geo {
+                for endpoint in endpoints {
+                    eprintln!(
+                        "opera: discover {geo}: {} {} cc={}",
+                        endpoint.name, endpoint.addr, endpoint.cc
+                    );
+                }
+                if let Some(why) = error {
+                    eprintln!("opera: discover {geo}: failed: {why}");
+                }
+            }
+        }
         let mut ordered: Vec<Endpoint> = Vec::new();
         let mut others: Vec<Endpoint> = Vec::new();
         let push = |geo: &str,
@@ -2737,6 +2750,21 @@ impl OperaOut {
             match rx.recv_timeout(left) {
                 Ok((at, endpoint, result)) => {
                     seen += 1;
+                    if self.settings.verbosity > 0 {
+                        match &result {
+                            Ok(duration) => eprintln!(
+                                "opera: probe ok {} {} cc={} {}ms",
+                                endpoint.name,
+                                endpoint.addr,
+                                endpoint.cc,
+                                duration.as_millis()
+                            ),
+                            Err(why) => eprintln!(
+                                "opera: probe fail {} {} cc={}: {why}",
+                                endpoint.name, endpoint.addr, endpoint.cc
+                            ),
+                        }
+                    }
                     match result {
                         Ok(duration) => {
                             ok.push((at, endpoint, duration));
