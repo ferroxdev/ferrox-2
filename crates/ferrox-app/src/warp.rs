@@ -6550,6 +6550,36 @@ mod tests {
     }
 
     #[test]
+    fn a_warp_quic_v2_setting_reaches_the_masque_client() {
+        fn quic_v2_on(name: &str) -> Option<String> {
+            (name == "AETHER_QUIC_V2").then(|| "1".to_owned())
+        }
+        let env = Env {
+            var: &quic_v2_on,
+            present: &empty_present,
+        };
+        let key = rcgen::KeyPair::generate().expect("a MASQUE key");
+        let identity = Identity {
+            masque: Some(MasqueIdentity {
+                private: key.serialize_der(),
+                server: decode_pem(&key.public_key_pem()).expect("the server key"),
+                addresses: vec!["172.16.0.2".parse().expect("a v4 address")],
+            }),
+            ..sample_identity()
+        };
+        for (project, expected) in [
+            (r#"{"mode":"masque","register":true,"quicV2":false}"#, false),
+            (r#"{"mode":"masque","register":true}"#, true),
+        ] {
+            let settings = crate::json::parse(project).expect("settings");
+            let spec = WarpSpec::from_with(&settings, &env).expect("a warp spec");
+            let outbound = masque_outbound(&identity, &spec).expect("the MASQUE half");
+            let carrier = crate::masque::MasqueOut::new(&outbound).expect("the carrier");
+            assert_eq!(carrier.quic_v2(), expected, "{project}");
+        }
+    }
+
+    #[test]
     fn six_register_kinds_parse() {
         let kinds = ["masque", "wg", "gool", "gool-classic", "mim", "all"];
         assert_eq!(kinds.len(), 6);
