@@ -1781,11 +1781,9 @@ fn glob_matches(pattern: &[u8], text: &[u8]) -> bool {
                         end += 1;
                     }
                 }
-                if end < pattern.len() && matched != negated {
-                    visit(pattern, text, end + 1, t + 1, seen)
-                } else {
-                    false
-                }
+                end < pattern.len()
+                    && matched != negated
+                    && visit(pattern, text, end + 1, t + 1, seen)
             }
             literal => {
                 t < text.len()

@@ -1294,7 +1294,8 @@ export component AppWindow inherits Window {
                         }
                         HorizontalLayout {
                             spacing: 8px;
-                            GhostButton { text: "WARP"; icon: Icons.bolt; width: 104px; clicked => { root.quick-lane(5); } }
+                            GhostButton { text: "WARP"; icon: Icons.bolt; width: 104px; clicked => { root.quick-lane(6); } }
+                            GhostButton { text: "Opera"; width: 94px; clicked => { root.quick-lane(5); } }
                             GhostButton { text: "Psiphon"; width: 110px; clicked => { root.quick-lane(3); } }
                             GhostButton { text: "Psiphon CDN"; width: 132px; clicked => { root.quick-lane(4); } }
                             GhostButton { text: "VeePN"; width: 102px; clicked => { root.quick-lane(2); } }
@@ -2738,7 +2739,7 @@ export component AppWindow inherits Window {
                                     FieldLabel { text: "KIND"; }
                                     ComboBox {
                                         vertical-stretch: 0; width: 100%;
-                                        model: ["Profiles", "Foxy", "VeePN", "Psiphon", "Psiphon CDN", "WARP"];
+                                        model: ["Profiles", "Foxy", "VeePN", "Psiphon", "Psiphon CDN", "Opera", "WARP"];
                                         current-index <=> root.lane-kind-index;
                                         selected(value) => { root.fetch-lane-regions(root.lane-kind-index); }
                                     }
@@ -2830,7 +2831,8 @@ export component AppWindow inherits Window {
                         }
                         HorizontalLayout {
                             spacing: 8px;
-                            GhostButton { text: "WARP"; icon: Icons.bolt; width: 110px; clicked => { root.quick-lane(5); } }
+                            GhostButton { text: "WARP"; icon: Icons.bolt; width: 110px; clicked => { root.quick-lane(6); } }
+                            GhostButton { text: "Opera"; width: 96px; clicked => { root.quick-lane(5); } }
                             GhostButton { text: "Psiphon"; width: 116px; clicked => { root.quick-lane(3); } }
                             GhostButton { text: "Psiphon CDN"; width: 138px; clicked => { root.quick-lane(4); } }
                             GhostButton { text: "VeePN"; width: 108px; clicked => { root.quick-lane(2); } }
@@ -2847,7 +2849,7 @@ export component AppWindow inherits Window {
                         Text { text: "Profiles carries the selected subscription profile over its own protocol."; color: Theme.muted; font-size: 11px; wrap: word-wrap; }
                         Text { text: "WARP is the free Cloudflare tunnel; chain it under another lane to change the exit."; color: Theme.muted; font-size: 11px; wrap: word-wrap; }
                         Text { text: "Psiphon dials the free SSH/OSSH network directly; Psiphon CDN front-loads the same network through a CDN front."; color: Theme.muted; font-size: 11px; wrap: word-wrap; }
-                        Text { text: "VeePN uses the free VeePN plane; Foxy signs in to your Foxy account, or resumes a pasted link."; color: Theme.muted; font-size: 11px; wrap: word-wrap; }
+                        Text { text: "VeePN uses the free VeePN plane; Foxy signs in to your Foxy account, or resumes a pasted link; Opera runs its public browser proxy pool."; color: Theme.muted; font-size: 11px; wrap: word-wrap; }
                         Text { text: "A free lane listens on loopback only and never arms the system proxy; arm it from Home when you want the whole device."; color: Theme.muted; font-size: 11px; wrap: word-wrap; }
                     }
                 }
