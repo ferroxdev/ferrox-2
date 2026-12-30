@@ -2896,10 +2896,7 @@ mod tests {
             split_bind_address("127.0.0.1:9000"),
             Ok(("127.0.0.1", Some(9000)))
         );
-        assert_eq!(
-            split_bind_address("[::1]:9000"),
-            Ok(("[::1]", Some(9000)))
-        );
+        assert_eq!(split_bind_address("[::1]:9000"), Ok(("[::1]", Some(9000))));
         assert_eq!(split_bind_address("[::1]"), Ok(("[::1]", None)));
         assert_eq!(split_bind_address("::1"), Ok(("::1", None)));
         assert_eq!(
@@ -2907,14 +2904,8 @@ mod tests {
             Ok(("localhost", Some(1080)))
         );
         assert_eq!(split_bind_address("localhost"), Ok(("localhost", None)));
-        assert_eq!(
-            split_bind_address("127.0.0.1"),
-            Ok(("127.0.0.1", None))
-        );
-        assert_eq!(
-            split_bind_address(" 127.0.0.1 "),
-            Ok(("127.0.0.1", None))
-        );
+        assert_eq!(split_bind_address("127.0.0.1"), Ok(("127.0.0.1", None)));
+        assert_eq!(split_bind_address(" 127.0.0.1 "), Ok(("127.0.0.1", None)));
         for bad in [
             "127.0.0.1:99999",
             "127.0.0.1:0",

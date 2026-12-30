@@ -5200,6 +5200,7 @@ mod tests {
             out[0] = 0x12;
             out[1] = 0x34;
             out[2] = 0x01;
+            out[5] = 0x01;
             for label in name.split('.') {
                 out.push(label.len() as u8);
                 out.extend_from_slice(label.as_bytes());
@@ -6681,6 +6682,7 @@ mod tests {
         let query = |name: &str| {
             let mut out = vec![0u8; 12];
             out[2] = 1;
+            out[5] = 1;
             for label in name.split('.') {
                 out.push(label.len() as u8);
                 out.extend_from_slice(label.as_bytes());
@@ -6916,13 +6918,15 @@ mod audit_regression_tests {
     fn fetch_http_text_refuses_redirect_to_special_use_address() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
         let addr = listener.local_addr().expect("addr");
+        let blocked = std::net::Ipv4Addr::new(100, 64, 0, 1);
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accepts");
             let mut buf = [0u8; 2048];
             let _ = stream.read(&mut buf).expect("reads");
-            stream
-                .write_all(b"HTTP/1.1 302 Found\r\nLocation: http://100.64.0.1/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                .expect("answers");
+            let reply = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{blocked}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(reply.as_bytes()).expect("answers");
         });
         let error = fetch_http_text(
             &format!("http://{addr}/"),

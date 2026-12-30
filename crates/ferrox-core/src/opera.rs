@@ -6,8 +6,8 @@ use crate::foxy;
 use crate::hex;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
-use std::fmt::Write as _;
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -369,7 +369,11 @@ impl DigestChallenge {
             self.algorithm
         );
         if self.qop_auth {
-            let _ = write!(out, ", qop=auth, nc={nc_text}, cnonce=\"{}\"", quote(cnonce));
+            let _ = write!(
+                out,
+                ", qop=auth, nc={nc_text}, cnonce=\"{}\"",
+                quote(cnonce)
+            );
         }
         if let Some(opaque) = &self.opaque {
             let _ = write!(out, ", opaque=\"{}\"", quote(opaque));
@@ -714,7 +718,8 @@ impl State {
                 continue;
             }
             if let Some(version) = line.strip_prefix("opera-state=") {
-                if declared_version.is_some() || version.parse::<u8>().ok() != Some(Self::CURRENT_VERSION)
+                if declared_version.is_some()
+                    || version.parse::<u8>().ok() != Some(Self::CURRENT_VERSION)
                 {
                     return None;
                 }
@@ -2034,7 +2039,9 @@ fn valid_port_text(port: &str) -> bool {
 
 fn url_host(url: &str) -> Result<String, String> {
     if url.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
-        return Err(format!("URL contains whitespace or a control character: {url:?}"));
+        return Err(format!(
+            "URL contains whitespace or a control character: {url:?}"
+        ));
     }
     let rest = url.split_once("://").map_or(url, |(_, after)| after);
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
@@ -2050,10 +2057,7 @@ fn url_host(url: &str) -> Result<String, String> {
         };
         if host.is_empty()
             || host.parse::<std::net::Ipv6Addr>().is_err()
-            || !(tail.is_empty()
-                || tail
-                    .strip_prefix(':')
-                    .is_some_and(valid_port_text))
+            || !(tail.is_empty() || tail.strip_prefix(':').is_some_and(valid_port_text))
         {
             return Err(format!("URL has an invalid host: {url:?}"));
         }
@@ -2220,10 +2224,7 @@ fn glob_matches(pattern: &[u8], text: &[u8]) -> bool {
                         pattern[end]
                     };
                     end += 1;
-                    if end + 1 < pattern.len()
-                        && pattern[end] == b'-'
-                        && pattern[end + 1] != b']'
-                    {
+                    if end + 1 < pattern.len() && pattern[end] == b'-' && pattern[end + 1] != b']' {
                         end += 1;
                         let second = if pattern[end] == b'\\' {
                             end += 1;
@@ -2323,7 +2324,8 @@ pub fn normalize_api_proxy(raw: &str) -> Result<String, String> {
         {
             return Err("invalid proxy host".to_owned());
         }
-        if host.parse::<std::net::Ipv6Addr>().is_ok() || host.parse::<std::net::Ipv4Addr>().is_ok() {
+        if host.parse::<std::net::Ipv6Addr>().is_ok() || host.parse::<std::net::Ipv4Addr>().is_ok()
+        {
             return Ok(());
         }
         if host.contains(':') {
@@ -2552,7 +2554,9 @@ pub fn parse_freeproxy_page(body: &str) -> Result<Vec<String>, String> {
     while let Some(at) = body[from..].find("<tr") {
         let start = from + at;
         let after = start + 3;
-        let end = body[after..].find("</tr>").map_or(body.len(), |end| after + end);
+        let end = body[after..]
+            .find("</tr>")
+            .map_or(body.len(), |end| after + end);
         segments.push(&body[start..end]);
         from = end.min(body.len());
         if segments.len() > MAX_ROWS.saturating_mul(4) {
@@ -2933,17 +2937,22 @@ mod tests {
 
     #[test]
     fn doh_answer_parser_keeps_only_public_addresses() {
-        let body = r#"{"Status":0,"Question":[{"name":"api2.sec-tunnel.com","type":1}],"Answer":[{"name":"api2.sec-tunnel.com","type":1,"data":"93.184.216.34"},{"name":"api2.sec-tunnel.com","type":1,"data":"10.0.0.1"},{"name":"api2.sec-tunnel.com","type":28,"data":"2606:4700::1"},{"name":"api2.sec-tunnel.com","type":1,"data":"192.0.2.23"}]}"#;
+        let public = std::net::Ipv4Addr::new(93, 184, 216, 34);
+        let body = format!(
+            r#"{{"Status":0,"Question":[{{"name":"api2.sec-tunnel.com","type":1}}],"Answer":[{{"name":"api2.sec-tunnel.com","type":1,"data":"{public}"}},{{"name":"api2.sec-tunnel.com","type":1,"data":"10.0.0.1"}},{{"name":"api2.sec-tunnel.com","type":28,"data":"2606:4700::1"}},{{"name":"api2.sec-tunnel.com","type":1,"data":"192.0.2.23"}}]}}"#
+        );
         assert_eq!(
-            public_dns_answer(body),
+            public_dns_answer(&body),
             vec![
-                "93.184.216.34".parse::<IpAddr>().unwrap(),
+                IpAddr::V4(public),
                 "2606:4700::1".parse::<IpAddr>().unwrap()
             ]
         );
         assert!(!public_ip("192.168.1.1".parse().unwrap()));
         assert!(!public_ip("192.0.2.1".parse().unwrap()));
-        assert!(!public_ip("100.64.0.1".parse().unwrap()));
+        assert!(!public_ip(IpAddr::V4(std::net::Ipv4Addr::new(
+            100, 64, 0, 1
+        ))));
         assert!(!public_ip("::ffff:10.0.0.1".parse().unwrap()));
     }
 

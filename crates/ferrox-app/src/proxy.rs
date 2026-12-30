@@ -21352,31 +21352,34 @@ mod fallback_merge_tests {
 
     #[test]
     fn a_global_bootstrap_candidate_outranks_a_private_answer() {
-        let mut merged = global_first(vec!["10.10.34.36:443".parse().unwrap()]);
-        merge_unique(&mut merged, vec!["93.184.216.34:443".parse().unwrap()]);
-        assert_eq!(
-            global_first(merged)[0],
-            "93.184.216.34:443".parse::<SocketAddr>().unwrap()
+        let public = std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34)),
+            443,
         );
-        assert!(!is_global_ip("100.64.0.1".parse().unwrap()));
-        assert!(!is_global_ip("0.1.2.3".parse().unwrap()));
+        let mut merged = global_first(vec!["10.10.34.36:443".parse().unwrap()]);
+        merge_unique(&mut merged, vec![public]);
+        assert_eq!(global_first(merged)[0], public);
+        assert!(!is_global_ip(std::net::IpAddr::V4(
+            std::net::Ipv4Addr::new(100, 64, 0, 1)
+        )));
+        assert!(!is_global_ip(std::net::IpAddr::V4(
+            std::net::Ipv4Addr::new(0, 1, 2, 3)
+        )));
         assert!(!is_global_ip("192.0.2.34".parse().unwrap()));
         assert!(!is_global_ip("::ffff:10.0.0.1".parse().unwrap()));
     }
 
     #[test]
     fn a_public_name_drops_the_hijacked_answer_beside_the_real_one() {
+        let public = std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34)),
+            443,
+        );
         let kept = public_global_only(
             "edge.example",
-            vec![
-                "10.10.34.36:443".parse().unwrap(),
-                "93.184.216.34:443".parse().unwrap(),
-            ],
+            vec!["10.10.34.36:443".parse().unwrap(), public],
         );
-        assert_eq!(
-            kept,
-            vec!["93.184.216.34:443".parse::<SocketAddr>().unwrap()]
-        );
+        assert_eq!(kept, vec![public]);
         assert_eq!(
             public_global_only("edge.example", vec!["10.10.34.36:443".parse().unwrap()]),
             Vec::<SocketAddr>::new()
@@ -42810,7 +42813,11 @@ pub(crate) fn source_ip_ok(peer: Option<IpAddr>, datagram: SocketAddr) -> bool {
 }
 
 /// A datagram is admitted before parsing when it comes from the control peer and, after the first, from the same UDP source the client pinned.
-pub(crate) fn source_admitted(peer: Option<IpAddr>, pinned: Option<SocketAddr>, datagram: SocketAddr) -> bool {
+pub(crate) fn source_admitted(
+    peer: Option<IpAddr>,
+    pinned: Option<SocketAddr>,
+    datagram: SocketAddr,
+) -> bool {
     source_ip_ok(peer, datagram) && pinned.is_none_or(|held| held == datagram)
 }
 

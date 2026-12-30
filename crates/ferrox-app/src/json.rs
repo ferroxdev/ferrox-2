@@ -1557,7 +1557,9 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad:?} was accepted");
         }
-        for good in ["0", "-0", "1", "-1", "1.0", "-1.5", "1e2", "1E+2", "1e-2", "-0.5"] {
+        for good in [
+            "0", "-0", "1", "-1", "1.0", "-1.5", "1e2", "1E+2", "1e-2", "-0.5",
+        ] {
             assert!(parse(good).is_ok(), "{good:?} was refused");
         }
     }

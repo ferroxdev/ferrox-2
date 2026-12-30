@@ -371,10 +371,7 @@ pub(crate) fn explicit_proxy(text: &str) -> Option<UpstreamProxy> {
             if user.is_empty() || port.is_empty() || port.parse::<u16>().ok()? == 0 {
                 return None;
             }
-            return parse_proxy(
-                &format!("socks5://{user}:{password}@[{host}]:{port}"),
-                true,
-            );
+            return parse_proxy(&format!("socks5://{user}:{password}@[{host}]:{port}"), true);
         }
         return parse_proxy(&format!("socks5://[{host}]:{tail}"), true);
     }
@@ -387,10 +384,7 @@ pub(crate) fn explicit_proxy(text: &str) -> Option<UpstreamProxy> {
         if host.is_empty() || port.is_empty() || user.is_empty() {
             return None;
         }
-        return parse_proxy(
-            &format!("socks5://{user}:{password}@{host}:{port}"),
-            true,
-        );
+        return parse_proxy(&format!("socks5://{user}:{password}@{host}:{port}"), true);
     }
     parse_proxy(&format!("socks5://{text}"), true)
 }
@@ -6086,7 +6080,11 @@ mod tests {
             ("host.example:1080:u:p", "host.example", 1080, Some("u")),
         ] {
             let proxy = explicit_proxy(text).unwrap_or_else(|| panic!("{text}"));
-            assert_eq!((&*proxy.host, proxy.port, proxy.user.as_deref()), (want_host, want_port, want_user), "{text}");
+            assert_eq!(
+                (&*proxy.host, proxy.port, proxy.user.as_deref()),
+                (want_host, want_port, want_user),
+                "{text}"
+            );
         }
         for bad in ["[::1]:0", "[::1]:1080:u", "host:0", "host name:80"] {
             assert!(explicit_proxy(bad).is_none(), "{bad:?}");
@@ -6100,9 +6098,13 @@ mod tests {
             Some(Failure::Io)
         );
         let (mut hop, _) = front.accept().expect("accepts");
-        hop.set_read_timeout(Some(Duration::from_millis(100))).expect("timeout");
+        hop.set_read_timeout(Some(Duration::from_millis(100)))
+            .expect("timeout");
         let mut byte = [0u8; 1];
-        assert!(hop.read(&mut byte).is_err(), "no injected head reached the hop");
+        assert!(
+            hop.read(&mut byte).is_err(),
+            "no injected head reached the hop"
+        );
     }
 
     #[test]
