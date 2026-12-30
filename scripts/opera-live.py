@@ -96,6 +96,35 @@ pub(crate) mod relay {
 pub mod opera;
 """
 
+ADAPTER_PIN = """
+pub fn pin_endpoint(
+    mut prepared: Prepared,
+    endpoint: Option<&str>,
+    region: &str,
+) -> Result<Prepared, String> {
+    let Some(raw) = endpoint.filter(|value| !value.trim().is_empty()) else {
+        return Ok(prepared);
+    };
+    let addr = raw
+        .trim()
+        .parse::<SocketAddr>()
+        .map_err(|why| format!("bad pinned endpoint {raw:?}: {why}"))?;
+    let found = prepared
+        .eps
+        .iter()
+        .find(|entry| entry.addr == addr)
+        .cloned()
+        .unwrap_or_else(|| Endpoint {
+            cc: region.to_ascii_uppercase(),
+            name: format!("{}0.{}", region.to_ascii_lowercase(), se::PROXY_SUFFIX),
+            addr,
+        });
+    eprintln!("adapter endpoint pinned: {}", found.addr);
+    prepared.eps = vec![found];
+    Ok(prepared)
+}
+"""
+
 ADAPTER_MAIN = """mod engine;
 
 use std::io::Write;
@@ -108,6 +137,7 @@ const REGION_ATTEMPTS: u32 = 3;
 async fn main() {
     let store = std::env::args().nth(1).unwrap_or_else(|| ".".to_owned());
     let region = std::env::var("OPERA_REGION").unwrap_or_else(|_| "EU".to_owned());
+    let endpoint = std::env::var("OPERA_ENDPOINT").ok();
     let say: engine::Say<'_> = &|line| eprintln!("{line}");
     let mut last = String::from("no attempt");
     let mut chosen: Option<engine::opera::Instance> = None;
@@ -119,6 +149,13 @@ async fn main() {
                 last = format!("prepare: {why}");
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 continue;
+            }
+        };
+        let prepared = match engine::opera::pin_endpoint(prepared, endpoint.as_deref(), &region) {
+            Ok(prepared) => prepared,
+            Err(why) => {
+                eprintln!("endpoint pin failed: {why}");
+                std::process::exit(1);
             }
         };
         let instance = match engine::opera::Instance::launch(prepared, false, say).await {
@@ -207,6 +244,8 @@ def write_adapter(source: Path, out: Path) -> None:
     (out / "src" / "main.rs").write_text(ADAPTER_MAIN, encoding="utf-8")
     for name in ENGINE_FILES:
         shutil.copyfile(engine_src / name, out / "src" / "engine" / "opera" / name)
+    opera_mod = out / "src" / "engine" / "opera" / "mod.rs"
+    opera_mod.write_text(opera_mod.read_text(encoding="utf-8") + ADAPTER_PIN, encoding="utf-8")
 
 
 def clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -326,6 +365,38 @@ def write_pinned_cli_state(path: Path, endpoint: str, region: str = "EU") -> Non
         "sessions": {},
     }
     path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+
+
+PYPROXY_WRAPPER = """import os
+import runpy
+import sys
+
+source = sys.argv[1]
+sys.path.insert(0, source)
+from core.seclient import SEClient
+
+endpoint = os.environ.get("OPERA_ENDPOINT", "")
+if endpoint:
+    host, _, port = endpoint.rpartition(":")
+    host = host.strip("[]")
+    port = int(port)
+    original = SEClient.discover
+
+    def pinned(self, country_code):
+        original(self, country_code)
+        return [{"ip": host, "ports": [port]}]
+
+    SEClient.discover = pinned
+    sys.stderr.write(f"opera-vpn-proxy pinned endpoint: {host}:{port}\n")
+
+runpy.run_path(os.path.join(source, "proxy.py"), run_name="__main__")
+"""
+
+
+def write_pyproxy_wrapper(runtime: Path) -> Path:
+    wrapper = runtime / "pyproxy_wrapper.py"
+    wrapper.write_text(PYPROXY_WRAPPER, encoding="utf-8")
+    return wrapper
 
 
 def log_contains(path: Path, needle: str) -> bool:
@@ -962,7 +1033,10 @@ def run_live(args: argparse.Namespace) -> int:
         "x-vpn",
         [str(xvpn), str(xvpn_store)],
         work_dir,
-        {"OPERA_REGION": args.region.upper()},
+        {
+            "OPERA_REGION": args.region.upper(),
+            "OPERA_ENDPOINT": endpoint,
+        },
         [("socks", 0)],
         runtime,
         work_dir,
@@ -974,13 +1048,23 @@ def run_live(args: argparse.Namespace) -> int:
         target_url,
         port_from_log=True,
     )
+    if results["x-vpn"] and not log_contains(
+        work_dir / "opera-x-vpn.log", f"adapter endpoint pinned: {endpoint}"
+    ):
+        print("::error::x-vpn adapter did not log the pinned endpoint", file=sys.stderr)
+        return 1
 
+    pyproxy_wrapper = write_pyproxy_wrapper(runtime)
     if port_18080_free():
         results["opera-vpn-proxy"] = run_lane(
             "opera-vpn-proxy",
-            [str(args.pyproxy_python), "proxy.py"],
+            [
+                str(args.pyproxy_python),
+                str(pyproxy_wrapper),
+                str(Path(args.pyproxy_dir).resolve()),
+            ],
             Path(args.pyproxy_dir),
-            {},
+            {"OPERA_ENDPOINT": endpoint},
             [("http", PYPROXY_PORT)],
             runtime,
             work_dir,
@@ -991,6 +1075,14 @@ def run_live(args: argparse.Namespace) -> int:
             rounds,
             target_url,
         )
+        if results["opera-vpn-proxy"] and not log_contains(
+            work_dir / "opera-opera-vpn-proxy.log", f"Using proxy: {endpoint}"
+        ):
+            print(
+                "::error::opera-vpn-proxy wrapper did not log the pinned endpoint",
+                file=sys.stderr,
+            )
+            return 1
     else:
         print(
             f"::warning::loopback port {PYPROXY_PORT} is already in use; skipping the opera-vpn-proxy HTTP leg"
@@ -1175,9 +1267,9 @@ def build_report(
         f"{rounds} x {bytes_each // 1_000_000} MB sequentially "
         "from the same direct-selected HTTPS target. "
         "`opera-proxy-cli` runs with `-country eu -no-relay -no-feed` so its bootstrap API "
-        "path matches the native default. Both native and `opera-proxy-cli` are pinned to the "
-        "same discovered EU edge endpoint (the native override and the CLI endpoint cache) so "
-        "the throughput and latency ratios compare implementations on one server; `x-vpn` "
+        "path matches the native default. Every lane is pinned to the same discovered EU edge "
+        "endpoint (the native override, the CLI endpoint cache, and the CI adapter/wrapper "
+        "endpoint selection) so all ratios compare implementations on one server; `x-vpn` "
         "is a CI-generated headless adapter around "
         "the pinned engine that retries bounded sessions until the requested region is "
         "present, selected and current, failing the reference leg when it is unavailable; "
@@ -1608,6 +1700,9 @@ def report_selftest() -> int:
             return 1
     for needle in (
         "REGION_ATTEMPTS",
+        "pin_endpoint",
+        "OPERA_ENDPOINT",
+        "adapter endpoint pinned",
         ".locations()",
         ".current_location()",
         ".select_location(target)",
@@ -1615,8 +1710,12 @@ def report_selftest() -> int:
         "requested region {region} unavailable",
         "select_location({target}) left current={after}",
     ):
-        if needle not in ADAPTER_MAIN:
+        if needle not in ADAPTER_MAIN and needle not in ADAPTER_PIN:
             print(f"selftest: x-vpn adapter lost {needle!r}", file=sys.stderr)
+            return 1
+    for needle in ("SEClient.discover", "OPERA_ENDPOINT", "pinned endpoint"):
+        if needle not in PYPROXY_WRAPPER:
+            print(f"selftest: pyproxy wrapper lost {needle!r}", file=sys.stderr)
             return 1
     print("opera-live selftest ok")
     return 0
