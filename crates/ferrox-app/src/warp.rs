@@ -1342,7 +1342,7 @@ where
 }
 
 fn enrollment_key() -> Result<(rcgen::KeyPair, Vec<u8>), RegisterError> {
-    let key = rcgen::KeyPair::generate()
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
         .map_err(|error| RegisterError::fatal(format!("warp MASQUE key: {error}")))?;
     let spki = decode_pem(&key.public_key_pem())
         .ok_or_else(|| RegisterError::fatal("warp MASQUE key: no public key"))?;
@@ -5227,7 +5227,8 @@ mod tests {
 
     #[test]
     fn a_registration_is_register_enroll_enable() {
-        let key = rcgen::KeyPair::generate().expect("a MASQUE key");
+        let key =
+            rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("a MASQUE key");
         let server = key.public_key_pem();
         let calls = Mutex::new(Vec::new());
         let spec = WarpSpec {
@@ -5304,7 +5305,8 @@ mod tests {
 
     #[test]
     fn a_registered_identity_builds_both_tunnels() {
-        let key = rcgen::KeyPair::generate().expect("a MASQUE key");
+        let key =
+            rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("a MASQUE key");
         let identity = Identity {
             device_id: "a-device".to_owned(),
             team: None,
@@ -5400,7 +5402,8 @@ mod tests {
         .expect("settings");
         let parsed = WarpSpec::from(&settings).expect("a warp spec");
         assert!(parsed.xmux.is_some(), "the warp spec keeps the lane pool");
-        let key = rcgen::KeyPair::generate().expect("a MASQUE key");
+        let key =
+            rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("a MASQUE key");
         let identity = Identity {
             masque: Some(MasqueIdentity {
                 private: key.serialize_der(),
@@ -5436,7 +5439,8 @@ mod tests {
                 .large_segments,
             "the warp spec keeps the opt-in"
         );
-        let key = rcgen::KeyPair::generate().expect("a MASQUE key");
+        let key =
+            rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("a MASQUE key");
         let identity = Identity {
             masque: Some(MasqueIdentity {
                 private: key.serialize_der(),
@@ -5470,7 +5474,8 @@ mod tests {
 
     #[test]
     fn the_mim_test_dial_validates_both_halves_without_the_forwarder() {
-        let key = rcgen::KeyPair::generate().expect("a MASQUE key");
+        let key =
+            rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("a MASQUE key");
         let identity = Identity {
             masque: Some(MasqueIdentity {
                 private: key.serialize_der(),
@@ -6938,7 +6943,7 @@ mod tests {
 
     #[test]
     fn the_mim_inner_outbound_parses_back_into_its_budget() {
-        let key = rcgen::KeyPair::generate().expect("a key");
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("a key");
         let identity = Identity {
             device_id: "mim".to_owned(),
             team: None,

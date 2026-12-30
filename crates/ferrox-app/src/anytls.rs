@@ -4895,6 +4895,12 @@ mod math_order19_pending_cost {
         let new_shared = shared(None);
         let mut old_stream = stream_for(&old_shared);
         let mut new_stream = stream_for(&new_shared);
+        #[cfg(target_os = "macos")]
+        {
+            // Prime each stream's platform locks before counting the fast path.
+            let _ = old_push(&mut old_stream, &data);
+            let _ = LaneWrite::push(&mut new_stream, &data);
+        }
         let (old_total, old_counts) =
             ferrox_core::alloc_count::measure(|| old_probe(&mut old_stream, &data, 64));
         let (new_total, new_counts) =

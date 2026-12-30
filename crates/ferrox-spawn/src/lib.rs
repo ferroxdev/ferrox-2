@@ -2,7 +2,7 @@
 //! over, plus the capture-pipe command runner the Kotlin client falls back to.
 //!
 //! The JNI boundary never substitutes `""` for a failed conversion and never
-//! calls back into `JNIEnv` with an exception pending: every failed string or
+//! calls back into the JNI environment with an exception pending: every failed string or
 //! array read clears the exception and fails the whole call. Panics are caught
 //! at each export so a Rust panic aborts nothing the JVM owns.
 
@@ -143,9 +143,10 @@ pub(crate) mod android {
         "ferrox-spawn JNI shim requires the release-unwind profile (panic = \"unwind\"); plain --release aborts the host app on any panic"
     );
     use crate::pure;
-    use jni::JNIEnv;
-    use jni::objects::{JClass, JObjectArray, JString};
+    use jni::objects::{JClass, JObjectArray, JString, Reference};
+    use jni::strings::JNIString;
     use jni::sys::{jboolean, jint, jstring};
+    use jni::{Env, EnvUnowned, Outcome, jni_str};
     use std::ffi::{CString, c_char};
     use std::io::Read;
     use std::os::fd::FromRawFd;
@@ -172,49 +173,52 @@ pub(crate) mod android {
         fn vfork() -> i32;
     }
 
-    fn fail(env: &JNIEnv) {
-        let _ = env.exception_clear();
+    fn fail(env: &Env) {
+        env.exception_clear();
     }
 
-    fn string(env: &mut JNIEnv, value: &JString) -> Result<String, ()> {
-        let java = env.get_string(value).map_err(|_| {
+    fn string(env: &Env, value: &JString) -> Result<String, ()> {
+        let java = value.mutf8_chars(env).map_err(|_| {
             fail(env);
             ()
         })?;
         // Strict decode: the lossy fallback would silently substitute U+FFFD for lone surrogates, contradicting the module contract that failed conversions fail the call.
-        pure::decode_cesu8(&java.to_bytes()).ok_or_else(|| {
+        pure::decode_cesu8(java.to_bytes()).ok_or_else(|| {
             fail(env);
             ()
         })
     }
 
-    fn strings(env: &mut JNIEnv, array: &JObjectArray) -> Result<Vec<String>, ()> {
-        let len = env.get_array_length(array).map_err(|_| {
+    fn strings<'local>(
+        env: &mut Env<'local>,
+        array: &JObjectArray<'local, JString<'local>>,
+    ) -> Result<Vec<String>, ()> {
+        let len = array.len(env).map_err(|_| {
             fail(env);
             ()
         })?;
-        if len < 0 || len as usize > pure::MAX_STRINGS {
+        if len > pure::MAX_STRINGS {
             return Err(());
         }
-        // One local frame for the whole conversion: per-element `get_string` creates class refs that jni 0.21 never deletes itself, so hundreds of elements would accumulate local refs until the frame pops at return.
-        env.with_local_frame(pure::MAX_STRINGS as i32 + 8, |env| {
-            let mut out = Vec::with_capacity(len as usize);
-            for index in 0..len {
-                let object = env.get_object_array_element(array, index)?;
-                if object.as_raw().is_null() {
-                    let _ = env.delete_local_ref(object);
-                    fail(env);
-                    return Err(jni::errors::Error::NullPtr("array element"));
+        // One local frame for the whole conversion bounds per-element string refs until the frame pops at return.
+        env.with_local_frame(
+            pure::MAX_STRINGS + 8,
+            |env| -> jni::errors::Result<Vec<String>> {
+                let mut out = Vec::with_capacity(len);
+                for index in 0..len {
+                    let text = array.get_element(env, index)?;
+                    if text.is_null() {
+                        fail(env);
+                        return Err(jni::errors::Error::NullPtr("array element"));
+                    }
+                    let converted = string(env, &text)
+                        .map_err(|_| jni::errors::Error::NullPtr("array element"))?;
+                    env.delete_local_ref(text);
+                    out.push(converted);
                 }
-                // Transfer ownership to the JString wrapper instead of double-wrapping the live ref.
-                let text = unsafe { JString::from_raw(object.into_raw()) };
-                let converted =
-                    string(env, &text).map_err(|_| jni::errors::Error::NullPtr("array element"))?;
-                let _ = env.delete_local_ref(text);
-                out.push(converted);
-            }
-            Ok(out)
-        })
+                Ok(out)
+            },
+        )
         .map_err(|_| {
             fail(env);
             ()
@@ -649,17 +653,17 @@ pub(crate) mod android {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    fn spawn_inner(
-        mut env: JNIEnv,
-        _this: JClass,
-        argv: JObjectArray,
-        env_pairs: JObjectArray,
+    fn spawn_inner<'local>(
+        env: &mut Env<'local>,
+        _this: &JClass<'local>,
+        argv: &JObjectArray<'local, JString<'local>>,
+        env_pairs: &JObjectArray<'local, JString<'local>>,
         tun_fd: jint,
     ) -> jint {
-        let Ok(argv) = strings(&mut env, &argv) else {
+        let Ok(argv) = strings(env, argv) else {
             return -1;
         };
-        let Ok(env_pairs) = strings(&mut env, &env_pairs) else {
+        let Ok(env_pairs) = strings(env, env_pairs) else {
             return -1;
         };
         sweep_log_fds();
@@ -709,32 +713,32 @@ pub(crate) mod android {
         }
     }
 
-    fn stop_inner(_env: JNIEnv, _this: JClass, pid: jint) -> jboolean {
+    fn stop_inner(pid: jint) -> jboolean {
         if pid <= 0 {
-            return 1;
+            return true;
         }
         // Only a child this process still owns may be signalled: a recycled pid is not ours to kill.
         if wait_pid(pid, false) != 0 {
             close_log_fd(pid);
-            return 1;
+            return true;
         }
         unsafe { libc::kill(pid, libc::SIGTERM) };
         for _ in 0..80 {
             if wait_pid(pid, false) != 0 {
                 close_log_fd(pid);
-                return 1;
+                return true;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
         unsafe { libc::kill(pid, libc::SIGKILL) };
         wait_pid(pid, true);
         close_log_fd(pid);
-        1
+        true
     }
 
-    fn is_running_inner(_env: JNIEnv, _this: JClass, pid: jint) -> jboolean {
+    fn is_running_inner(pid: jint) -> jboolean {
         if pid <= 0 {
-            return 0;
+            return false;
         }
         // Peek without consuming: `waitpid(WNOHANG)` here would reap the child and steal the exit status a `Process`-based caller's wait must observe. `WNOWAIT` reports the exited child while leaving it reapable; only a child this process still owns counts as the engine.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -747,30 +751,36 @@ pub(crate) mod android {
             )
         };
         if peeked != 0 {
-            return 0;
+            return false;
         }
         let exited = info.si_signo == libc::SIGCHLD && unsafe { info.si_pid() } == pid;
-        u8::from(!exited)
+        !exited
     }
 
-    fn run_command_inner(
-        mut env: JNIEnv,
-        _this: JClass,
-        argv: JObjectArray,
-        env_pairs: JObjectArray,
+    fn run_command_inner<'local>(
+        env: &mut Env<'local>,
+        _this: &JClass<'local>,
+        argv: &JObjectArray<'local, JString<'local>>,
+        env_pairs: &JObjectArray<'local, JString<'local>>,
         timeout_ms: jint,
     ) -> jstring {
-        let argv = match strings(&mut env, &argv) {
+        let argv = match strings(env, argv) {
             Ok(values) => values,
             Err(()) => {
-                let _ = env.throw_new("java/lang/Exception", "invalid argument");
+                let _ = env.throw_new(
+                    jni_str!("java/lang/Exception"),
+                    jni_str!("invalid argument"),
+                );
                 return std::ptr::null_mut();
             }
         };
-        let env_pairs = match strings(&mut env, &env_pairs) {
+        let env_pairs = match strings(env, env_pairs) {
             Ok(values) => values,
             Err(()) => {
-                let _ = env.throw_new("java/lang/Exception", "invalid argument");
+                let _ = env.throw_new(
+                    jni_str!("java/lang/Exception"),
+                    jni_str!("invalid argument"),
+                );
                 return std::ptr::null_mut();
             }
         };
@@ -792,8 +802,8 @@ pub(crate) mod android {
                     let _ = wait_pid(pid, true);
                 }
                 let _ = env.throw_new(
-                    "java/lang/Exception",
-                    "command aborted after start; not retried",
+                    jni_str!("java/lang/Exception"),
+                    jni_str!("command aborted after start; not retried"),
                 );
                 return std::ptr::null_mut();
             }
@@ -832,8 +842,8 @@ pub(crate) mod android {
                     // An encode failure is not a spawn failure: throw so the caller never re-runs a command that already ran.
                     Err(_) => {
                         let _ = env.throw_new(
-                            "java/lang/Exception",
-                            "command result could not be encoded",
+                            jni_str!("java/lang/Exception"),
+                            jni_str!("command result could not be encoded"),
                         );
                         std::ptr::null_mut()
                     }
@@ -844,7 +854,7 @@ pub(crate) mod android {
                 } else {
                     text
                 };
-                let _ = env.throw_new("java/lang/Exception", &message);
+                let _ = env.throw_new(jni_str!("java/lang/Exception"), JNIString::new(&message));
                 std::ptr::null_mut()
             }
         }));
@@ -854,8 +864,8 @@ pub(crate) mod android {
                 unsafe { libc::kill(pid, libc::SIGKILL) };
                 let _ = wait_pid(pid, true);
                 let _ = env.throw_new(
-                    "java/lang/Exception",
-                    "command aborted after start; not retried",
+                    jni_str!("java/lang/Exception"),
+                    jni_str!("command aborted after start; not retried"),
                 );
                 std::ptr::null_mut()
             }
@@ -863,23 +873,28 @@ pub(crate) mod android {
     }
 
     #[unsafe(no_mangle)]
-    pub extern "system" fn Java_dev_ferrox_client_data_Engine_nativeSpawn(
-        env: JNIEnv,
-        this: JClass,
-        argv: JObjectArray,
-        env_pairs: JObjectArray,
+    pub extern "system" fn Java_dev_ferrox_client_data_Engine_nativeSpawn<'local>(
+        mut env: EnvUnowned<'local>,
+        this: JClass<'local>,
+        argv: JObjectArray<'local, JString<'local>>,
+        env_pairs: JObjectArray<'local, JString<'local>>,
         tun_fd: jint,
     ) -> jint {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            spawn_inner(env, this, argv, env_pairs, tun_fd)
-        }))
-        .unwrap_or(-1)
+        match env
+            .with_env(|env| -> jni::errors::Result<jint> {
+                Ok(spawn_inner(env, &this, &argv, &env_pairs, tun_fd))
+            })
+            .into_outcome()
+        {
+            Outcome::Ok(pid) => pid,
+            Outcome::Err(_) | Outcome::Panic(_) => -1,
+        }
     }
 
     #[unsafe(no_mangle)]
-    pub extern "system" fn Java_dev_ferrox_client_data_Engine_nativeTakeLogFd(
-        _env: JNIEnv,
-        _this: JClass,
+    pub extern "system" fn Java_dev_ferrox_client_data_Engine_nativeTakeLogFd<'local>(
+        _env: EnvUnowned<'local>,
+        _this: JClass<'local>,
         pid: jint,
     ) -> jint {
         // Take, do not peek: the returned fd is now the caller's (adopted into `ParcelFileDescriptor`), so `stop`/`sweep` must not close it behind the stream reading it.
@@ -895,9 +910,9 @@ pub(crate) mod android {
 
     /// Close a raw fd `nativeTakeLogFd` handed out but the caller could not adopt. The take already removed it from the map, so this is the only owner.
     #[unsafe(no_mangle)]
-    pub extern "system" fn Java_dev_ferrox_client_data_Engine_nativeCloseFd(
-        _env: JNIEnv,
-        _this: JClass,
+    pub extern "system" fn Java_dev_ferrox_client_data_Engine_nativeCloseFd<'local>(
+        _env: EnvUnowned<'local>,
+        _this: JClass<'local>,
         fd: jint,
     ) {
         let _ = std::panic::catch_unwind(|| {
@@ -913,39 +928,40 @@ pub(crate) mod android {
     }
 
     #[unsafe(no_mangle)]
-    pub extern "system" fn Java_dev_ferrox_client_data_Engine_nativeStop(
-        env: JNIEnv,
-        this: JClass,
+    pub extern "system" fn Java_dev_ferrox_client_data_Engine_nativeStop<'local>(
+        _env: EnvUnowned<'local>,
+        _this: JClass<'local>,
         pid: jint,
     ) -> jboolean {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| stop_inner(env, this, pid)))
-            .unwrap_or(0)
+        std::panic::catch_unwind(|| stop_inner(pid)).unwrap_or(false)
     }
 
     #[unsafe(no_mangle)]
-    pub extern "system" fn Java_dev_ferrox_client_data_Engine_nativeIsRunning(
-        env: JNIEnv,
-        this: JClass,
+    pub extern "system" fn Java_dev_ferrox_client_data_Engine_nativeIsRunning<'local>(
+        _env: EnvUnowned<'local>,
+        _this: JClass<'local>,
         pid: jint,
     ) -> jboolean {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            is_running_inner(env, this, pid)
-        }))
-        .unwrap_or(0)
+        std::panic::catch_unwind(|| is_running_inner(pid)).unwrap_or(false)
     }
 
     #[unsafe(no_mangle)]
-    pub extern "system" fn Java_dev_ferrox_client_data_Engine_nativeRunCommand(
-        env: JNIEnv,
-        this: JClass,
-        argv: JObjectArray,
-        env_pairs: JObjectArray,
+    pub extern "system" fn Java_dev_ferrox_client_data_Engine_nativeRunCommand<'local>(
+        mut env: EnvUnowned<'local>,
+        this: JClass<'local>,
+        argv: JObjectArray<'local, JString<'local>>,
+        env_pairs: JObjectArray<'local, JString<'local>>,
         timeout_ms: jint,
     ) -> jstring {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run_command_inner(env, this, argv, env_pairs, timeout_ms)
-        }))
-        .unwrap_or(std::ptr::null_mut())
+        match env
+            .with_env(|env| -> jni::errors::Result<jstring> {
+                Ok(run_command_inner(env, &this, &argv, &env_pairs, timeout_ms))
+            })
+            .into_outcome()
+        {
+            Outcome::Ok(value) => value,
+            Outcome::Err(_) | Outcome::Panic(_) => std::ptr::null_mut(),
+        }
     }
 }
 

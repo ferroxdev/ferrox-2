@@ -413,12 +413,7 @@ impl Cipher {
     ) -> Option<()> {
         let at = out.len();
         out.extend_from_slice(plaintext);
-        let body = &mut out[at..];
-        let tag = match &self.aead {
-            Aead::Aes128(c) => c.seal_in_place(nonce, b"", body),
-            Aead::Aes256(c) => c.seal_in_place(nonce, b"", body),
-            Aead::ChaCha => chacha20_poly1305_seal_in_place(&self.key, nonce, b"", body),
-        };
+        let tag = self.seal_piece_with_nonce(nonce, &mut out[at..]);
         out.extend_from_slice(&tag);
         Some(())
     }
@@ -428,14 +423,18 @@ impl Cipher {
         out: &mut Vec<u8>,
         at: usize,
     ) -> Option<()> {
-        let body = out.get_mut(at..)?;
-        let tag = match &self.aead {
+        let tag = self.seal_piece_with_nonce(nonce, out.get_mut(at..)?);
+        out.extend_from_slice(&tag);
+        Some(())
+    }
+    /// Seal one piece at an explicit nonce and hand back its tag, so a caller whose payload
+    /// already sits in its own buffer can carry the tag after it without staging a copy.
+    pub fn seal_piece_with_nonce(&self, nonce: &[u8; NONCE_LEN], body: &mut [u8]) -> [u8; TAG_LEN] {
+        match &self.aead {
             Aead::Aes128(c) => c.seal_in_place(nonce, b"", body),
             Aead::Aes256(c) => c.seal_in_place(nonce, b"", body),
             Aead::ChaCha => chacha20_poly1305_seal_in_place(&self.key, nonce, b"", body),
-        };
-        out.extend_from_slice(&tag);
-        Some(())
+        }
     }
     pub fn open_with_nonce(&self, nonce: &[u8; NONCE_LEN], chunk: &mut [u8]) -> Option<usize> {
         if chunk.len() < TAG_LEN {
@@ -489,6 +488,19 @@ pub fn x_seal_tail(
     out: &mut Vec<u8>,
     at: usize,
 ) -> Option<()> {
+    let tag = x_seal_piece(psk, nonce, out.get_mut(at..)?)?;
+    out.extend_from_slice(&tag);
+    Some(())
+}
+
+/// Seal one piece under the `XChaCha` subkey and hand back its tag, so a payload that already
+/// sits in the caller's buffer is sealed where it lies.
+#[must_use]
+pub fn x_seal_piece(
+    psk: &[u8],
+    nonce: &[u8; XNONCE_LEN],
+    body: &mut [u8],
+) -> Option<[u8; TAG_LEN]> {
     if psk.len() != 32 {
         return None;
     }
@@ -497,10 +509,7 @@ pub fn x_seal_tail(
     let sub = crate::chacha::hchacha(&key, nonce[..16].try_into().ok()?);
     let mut inner = [0u8; NONCE_LEN];
     inner[4..].copy_from_slice(&nonce[16..]);
-    let body = out.get_mut(at..)?;
-    let tag = chacha20_poly1305_seal_in_place(&sub, &inner, b"", body);
-    out.extend_from_slice(&tag);
-    Some(())
+    Some(chacha20_poly1305_seal_in_place(&sub, &inner, b"", body))
 }
 
 #[must_use]

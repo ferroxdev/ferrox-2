@@ -40565,7 +40565,41 @@ pub(crate) fn wire_name_ok(host: &str) -> bool {
     bytes[at..].iter().all(|&byte| wire_byte_ok(byte))
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn wire_name_ok(host: &str) -> bool {
+    use core::arch::aarch64::{vceqq_u8, vcleq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vorrq_u8};
+    let bytes = host.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut at = 0usize;
+    if bytes.len() >= 16 {
+        // SAFETY: NEON is mandatory on aarch64, and every load stays inside `bytes`.
+        unsafe {
+            let space = vdupq_n_u8(b' ');
+            let delimiters = *b"/\\?#@[]:";
+            let mut delimiter_vectors = [vdupq_n_u8(0); 8];
+            for (slot, &delimiter) in delimiter_vectors.iter_mut().zip(&delimiters) {
+                *slot = vdupq_n_u8(delimiter);
+            }
+            let delete = vdupq_n_u8(0x7f);
+            while at + 16 <= bytes.len() {
+                let word = vld1q_u8(bytes.as_ptr().add(at));
+                let mut bad = vorrq_u8(vcleq_u8(word, space), vceqq_u8(word, delete));
+                for delimiter in delimiter_vectors {
+                    bad = vorrq_u8(bad, vceqq_u8(word, delimiter));
+                }
+                if vmaxvq_u8(bad) != 0 {
+                    return false;
+                }
+                at += 16;
+            }
+        }
+    }
+    bytes[at..].iter().all(|&byte| wire_byte_ok(byte))
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(crate) fn wire_name_ok(host: &str) -> bool {
     !host.is_empty() && host.bytes().all(wire_byte_ok)
 }
@@ -40790,7 +40824,12 @@ fn decoded_path(path: &str) -> std::borrow::Cow<'_, str> {
     if ferrox_core::foxy::octet_in(bytes, 0, b'%').is_none() {
         return std::borrow::Cow::Borrowed(path);
     }
-    std::borrow::Cow::Owned(String::from_utf8_lossy(&percent_decode(bytes)).into_owned())
+    match String::from_utf8(percent_decode(bytes)) {
+        Ok(text) => std::borrow::Cow::Owned(text),
+        Err(error) => {
+            std::borrow::Cow::Owned(String::from_utf8_lossy(error.as_bytes()).into_owned())
+        }
+    }
 }
 
 fn percent_decode(bytes: &[u8]) -> Vec<u8> {
@@ -44004,7 +44043,15 @@ impl Ss2022UdpLane {
         })
     }
 
-    fn send(&self, relay: &UdpSocket, src: SocketAddr, dest: SocketAddr, payload: &[u8]) -> bool {
+    fn send(
+        &self,
+        relay: &UdpSocket,
+        src: SocketAddr,
+        dest: SocketAddr,
+        buf: &mut [u8],
+        at: usize,
+        len: usize,
+    ) -> bool {
         let Ok(mut guard) = self.sources.lock() else {
             return false;
         };
@@ -44055,14 +44102,25 @@ impl Ss2022UdpLane {
             return true;
         };
         source.last = Instant::now();
-        let packet = if self.psks.len() > 1 && !self.method.is_chacha() {
+        let multi = self.psks.len() > 1 && !self.method.is_chacha();
+        let head = crate::shadowsocks2022::client_head(self.method, &dest, self.psks.len());
+        let fits = at >= head && at + len + ferrox_core::shadowsocks2022::TAG_LEN <= buf.len();
+        let packet = if multi && fits {
             source
                 .datagrams
-                .seal_list(self.method, &self.psks, &dest, payload)
+                .seal_list_in_place(self.method, &self.psks, &dest, buf, at, len)
+        } else if multi {
+            source
+                .datagrams
+                .seal_list(self.method, &self.psks, &dest, &buf[at..at + len])
+        } else if fits {
+            source
+                .datagrams
+                .seal_in_place(&self.psk, self.method, &dest, buf, at, len)
         } else {
             source
                 .datagrams
-                .seal(&self.psk, self.method, &dest, payload)
+                .seal(&self.psk, self.method, &dest, &buf[at..at + len])
         };
         if let Some(packet) = packet {
             let _ = source.uplink.send(packet);
@@ -44103,7 +44161,7 @@ impl SsSkipLane {
     ) -> bool {
         match self {
             Self::Legacy(lane) => lane.send(src, dest, buf, at, len),
-            Self::V2022(lane) => lane.send(socket, src, dest, &buf[at..at + len]),
+            Self::V2022(lane) => lane.send(socket, src, dest, buf, at, len),
         }
     }
 
@@ -44135,6 +44193,7 @@ fn serve_socks_udp_shadowsocks(relay: &UdpSocket, ss: &ShadowsocksOut, peer: Opt
             "shadowsocks",
             false,
             peer,
+            crate::shadowsocks::SEAL_ROOM,
             |_| true,
             |socket, src, dest, buf, at, len| {
                 if lane.is_none() {
@@ -44280,25 +44339,40 @@ fn serve_socks_udp_shadowsocks2022(
     ) else {
         return;
     };
-    let mut buf = udp_buffer();
+    let mut buf = shadowsocks_datagram_buffer();
+    let room = crate::shadowsocks2022::SEAL_ROOM;
     let mut pinned = None;
     let multi = !method.is_chacha() && list.len() > 1;
-    while let Ok((n, src)) = relay.recv_from(&mut buf) {
+    while let Ok((n, src)) = relay.recv_from(&mut buf[room..room + UDP_BUF]) {
         if !source_admitted(peer, pinned, src) {
             continue;
         }
-        let Some((dest, payload)) = parse_socks_udp(&buf[..n]) else {
+        let Some((dest, payload)) = parse_socks_udp(&buf[room..room + n]) else {
             continue;
         };
         if payload.is_empty() {
             continue;
         }
         pin_source(&mut pinned, &source, src);
-        if multi {
-            if let Some(packet) = datagrams.seal_list(method, &list, &dest, payload) {
+        let at = payload.as_ptr() as usize - buf.as_ptr() as usize;
+        let len = payload.len();
+        let head = crate::shadowsocks2022::client_head(method, &dest, list.len());
+        let fits = at >= head && at + len + ferrox_core::shadowsocks2022::TAG_LEN <= buf.len();
+        if multi && fits {
+            if let Some(packet) =
+                datagrams.seal_list_in_place(method, &list, &dest, &mut buf, at, len)
+            {
                 let _ = uplink.send(packet);
             }
-        } else if let Some(packet) = datagrams.seal(&psk, method, &dest, payload) {
+        } else if multi {
+            if let Some(packet) = datagrams.seal_list(method, &list, &dest, &buf[at..at + len]) {
+                let _ = uplink.send(packet);
+            }
+        } else if fits {
+            if let Some(packet) = datagrams.seal_in_place(&psk, method, &dest, &mut buf, at, len) {
+                let _ = uplink.send(packet);
+            }
+        } else if let Some(packet) = datagrams.seal(&psk, method, &dest, &buf[at..at + len]) {
             let _ = uplink.send(packet);
         }
     }
@@ -44365,6 +44439,7 @@ fn serve_socks_udp_vmess(relay: &UdpSocket, vmess: &VmessOut, peer: Option<IpAdd
             "vmess",
             false,
             peer,
+            0,
             |_| true,
             |socket, src, dest, buf, at, len| {
                 if lane.is_none() {
@@ -44589,6 +44664,7 @@ fn serve_socks_udp_pool<F, G>(
     label: &str,
     nat: bool,
     peer: Option<IpAddr>,
+    headroom: usize,
     mut allowed: F,
     mut skip: G,
 ) where
@@ -44600,17 +44676,21 @@ fn serve_socks_udp_pool<F, G>(
         return;
     };
     let reply = Arc::new(reply);
-    let mut buf = udp_buffer();
+    let mut buf = if headroom == 0 {
+        udp_buffer()
+    } else {
+        shadowsocks_datagram_buffer()
+    };
     let mut flows: HashMap<SocketAddr, PooledUdpFlow> = HashMap::new();
     let mut identity: Option<[u8; ferrox_core::mux::GLOBAL_ID]> = None;
     let mut pinned = None;
     let mut said_reject = false;
     let mut said_skip = false;
-    while let Ok((n, src)) = relay.recv_from(&mut buf) {
+    while let Ok((n, src)) = relay.recv_from(&mut buf[headroom..headroom + UDP_BUF]) {
         if !source_admitted(peer, pinned, src) {
             continue;
         }
-        let Some((dest, payload)) = parse_socks_udp_dest(&buf[..n]) else {
+        let Some((dest, payload)) = parse_socks_udp_dest(&buf[headroom..headroom + n]) else {
             continue;
         };
         let at = payload.as_ptr() as usize - buf.as_ptr() as usize;
@@ -44758,6 +44838,7 @@ fn serve_socks_udp_vless_xudp(relay: &UdpSocket, vless: &VlessOut, peer: Option<
         "vless",
         true,
         peer,
+        0,
         |dest| vless_udp_target_allowed(vless, dest),
         |socket, src, dest, buf, at, len| {
             if lane.is_none() {
@@ -44791,6 +44872,7 @@ fn serve_socks_udp_trojan(relay: &UdpSocket, trojan: &TrojanOut, peer: Option<Ip
             "trojan",
             true,
             peer,
+            0,
             |_| true,
             |socket, src, dest, buf, at, len| {
                 if let Some(lane) = lane.as_mut() {
@@ -103775,7 +103857,7 @@ mod poll_copy {
                 libc::SOL_SOCKET,
                 libc::SO_SNDBUF,
                 std::ptr::addr_of_mut!(buffer).cast(),
-                &mut length,
+                &raw mut length,
             )
         };
         if read != 0 || buffer <= 0 {
@@ -104261,7 +104343,7 @@ mod poll_copy {
                     libc::SOL_SOCKET,
                     option,
                     std::ptr::addr_of_mut!(value).cast(),
-                    &mut length,
+                    &raw mut length,
                 )
             };
             assert_eq!(got, 0, "getsockopt {option} refused");
@@ -110696,6 +110778,26 @@ mod scan_cost {
         total
     }
 
+    #[inline(never)]
+    fn path_fast(path: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::decoded_path(std::hint::black_box(path)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn path_old(path: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let bytes = std::hint::black_box(path).as_bytes();
+            let decoded = super::percent_decode(bytes);
+            total = total.wrapping_add(String::from_utf8_lossy(&decoded).into_owned().len());
+        }
+        total
+    }
+
     #[test]
     fn the_percent_decode_copies_the_run_between_escapes() {
         for path in [
@@ -110714,6 +110816,28 @@ mod scan_cost {
         let mut path = vec![b'a'; 200];
         path.extend_from_slice(b"%41b");
         assert_eq!(percent_run(&path, 4), percent_byte(&path, 4));
+        let escaped = "/a%20b%2Fc%3Dd".repeat(16);
+        let old_decoded = String::from_utf8_lossy(&old_percent(escaped.as_bytes())).into_owned();
+        let (decoded, counts) =
+            ferrox_core::alloc_count::measure(|| super::decoded_path(&escaped).into_owned());
+        assert_eq!(decoded, old_decoded);
+        assert_eq!(
+            counts.allocs, 1,
+            "one buffer moves into the string: {counts:?}"
+        );
+        assert_eq!(
+            decoded.capacity(),
+            escaped.len(),
+            "the input-sized buffer is kept"
+        );
+        let (_, old_counts) = ferrox_core::alloc_count::measure(|| {
+            String::from_utf8_lossy(&old_percent(escaped.as_bytes())).into_owned()
+        });
+        assert_eq!(
+            old_counts.allocs, 2,
+            "the old lossy copy allocated twice: {old_counts:?}"
+        );
+        assert_eq!(path_fast(&escaped, 4), path_old(&escaped, 4));
     }
 }
 

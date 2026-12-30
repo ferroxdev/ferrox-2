@@ -199,13 +199,17 @@ pub fn parse_packet(data: &[u8]) -> Result<Packet<'_>, FrameError> {
 }
 
 pub fn encode_auth(uuid: &[u8; 16], token: &[u8; TOKEN_LEN], out: &mut Vec<u8>) {
-    let mut head = [0u8; AUTH_LEN];
-    head[0] = VERSION;
-    head[1] = AUTHENTICATE;
-    head[2..18].copy_from_slice(uuid);
-    head[18..].copy_from_slice(token);
+    let start = out.len();
     out.reserve(AUTH_LEN);
-    out.extend_from_slice(&head);
+    // SAFETY: reserve made room for the fixed two-byte command, the identifier and the token.
+    unsafe {
+        let dst = out.as_mut_ptr().add(start);
+        dst.write(VERSION);
+        dst.add(1).write(AUTHENTICATE);
+        std::ptr::copy_nonoverlapping(uuid.as_ptr(), dst.add(2), 16);
+        std::ptr::copy_nonoverlapping(token.as_ptr(), dst.add(18), TOKEN_LEN);
+        out.set_len(start + AUTH_LEN);
+    }
 }
 
 pub fn encode_connect(host: &str, port: u16, out: &mut Vec<u8>) -> Result<(), FrameError> {
@@ -218,44 +222,56 @@ pub fn encode_connect_address(
     port: u16,
     out: &mut Vec<u8>,
 ) -> Result<(), FrameError> {
-    out.reserve(2 + address.wire_len() + 2);
-    match address {
-        Address::V4(octets) => {
-            let mut head = [0u8; 9];
-            head[0] = VERSION;
-            head[1] = CONNECT;
-            head[2] = 1;
-            head[3..7].copy_from_slice(&octets);
-            head[7..9].copy_from_slice(&port.to_be_bytes());
-            out.extend_from_slice(&head);
+    let total = 2 + address.wire_len() + 2;
+    let start = out.len();
+    out.reserve(total);
+    // SAFETY: reserve made room for the command, the address and the port.
+    unsafe {
+        let dst = out.as_mut_ptr().add(start);
+        dst.write(VERSION);
+        dst.add(1).write(CONNECT);
+        match address {
+            Address::V4(octets) => {
+                dst.add(2).write(1);
+                std::ptr::copy_nonoverlapping(octets.as_ptr(), dst.add(3), 4);
+                dst.add(7)
+                    .cast::<[u8; 2]>()
+                    .write_unaligned(port.to_be_bytes());
+            }
+            Address::V6(octets) => {
+                dst.add(2).write(2);
+                std::ptr::copy_nonoverlapping(octets.as_ptr(), dst.add(3), 16);
+                dst.add(19)
+                    .cast::<[u8; 2]>()
+                    .write_unaligned(port.to_be_bytes());
+            }
+            Address::Name(bytes) => {
+                dst.add(2).write(0);
+                dst.add(3).write(bytes.len() as u8);
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.add(4), bytes.len());
+                dst.add(4 + bytes.len())
+                    .cast::<[u8; 2]>()
+                    .write_unaligned(port.to_be_bytes());
+            }
         }
-        Address::V6(octets) => {
-            let mut head = [0u8; 21];
-            head[0] = VERSION;
-            head[1] = CONNECT;
-            head[2] = 2;
-            head[3..19].copy_from_slice(&octets);
-            head[19..21].copy_from_slice(&port.to_be_bytes());
-            out.extend_from_slice(&head);
-        }
-        Address::Name(bytes) => {
-            out.extend_from_slice(&[VERSION, CONNECT]);
-            out.push(0);
-            out.push(bytes.len() as u8);
-            out.extend_from_slice(bytes);
-            out.extend_from_slice(&port.to_be_bytes());
-        }
+        out.set_len(start + total);
     }
     Ok(())
 }
 
 pub fn encode_dissociate(association: u16, out: &mut Vec<u8>) {
-    let mut head = [0u8; 4];
-    head[0] = VERSION;
-    head[1] = DISSOCIATE;
-    head[2..4].copy_from_slice(&association.to_be_bytes());
+    let start = out.len();
     out.reserve(4);
-    out.extend_from_slice(&head);
+    // SAFETY: reserve made room for the four-byte command.
+    unsafe {
+        let dst = out.as_mut_ptr().add(start);
+        dst.write(VERSION);
+        dst.add(1).write(DISSOCIATE);
+        dst.add(2)
+            .cast::<[u8; 2]>()
+            .write_unaligned(association.to_be_bytes());
+        out.set_len(start + 4);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -296,19 +312,34 @@ pub fn encode_fragment(
     out: &mut Vec<u8>,
 ) -> Result<(), FrameError> {
     let payload_len = u16::try_from(payload.len()).map_err(|_| FrameError::TooManyFragments)?;
+    let address_len = if index == 0 { address.len() } else { 1 };
+    let len = 10 + address_len + payload.len();
     out.clear();
-    out.extend_from_slice(&[VERSION, PACKET]);
-    out.extend_from_slice(&association.to_be_bytes());
-    out.extend_from_slice(&packet.to_be_bytes());
-    out.push(total);
-    out.push(index);
-    out.extend_from_slice(&payload_len.to_be_bytes());
-    if index == 0 {
-        out.extend_from_slice(address);
-    } else {
-        out.push(CONTINUATION);
+    out.reserve(len);
+    // SAFETY: reserve made room for the ten-byte header, the address or marker and the payload.
+    unsafe {
+        let dst = out.as_mut_ptr();
+        dst.write(VERSION);
+        dst.add(1).write(PACKET);
+        dst.add(2)
+            .cast::<[u8; 2]>()
+            .write_unaligned(association.to_be_bytes());
+        dst.add(4)
+            .cast::<[u8; 2]>()
+            .write_unaligned(packet.to_be_bytes());
+        dst.add(6).write(total);
+        dst.add(7).write(index);
+        dst.add(8)
+            .cast::<[u8; 2]>()
+            .write_unaligned(payload_len.to_be_bytes());
+        if index == 0 {
+            std::ptr::copy_nonoverlapping(address.as_ptr(), dst.add(10), address.len());
+        } else {
+            dst.add(10).write(CONTINUATION);
+        }
+        std::ptr::copy_nonoverlapping(payload.as_ptr(), dst.add(10 + address_len), payload.len());
+        out.set_len(len);
     }
-    out.extend_from_slice(payload);
     Ok(())
 }
 
@@ -668,6 +699,73 @@ mod tests {
             spent = spent.wrapping_add(std::hint::black_box(out.len()));
         }
         spent
+    }
+
+    #[inline(never)]
+    fn fragment_old(
+        ids: (u16, u16, u8),
+        index: u8,
+        address: &[u8],
+        payload: &[u8],
+        out: &mut Vec<u8>,
+        rounds: usize,
+    ) -> usize {
+        let (association, packet, total) = ids;
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            let payload_len = u16::try_from(payload.len()).expect("payload fits");
+            out.extend_from_slice(&[VERSION, PACKET]);
+            out.extend_from_slice(&association.to_be_bytes());
+            out.extend_from_slice(&packet.to_be_bytes());
+            out.push(total);
+            out.push(index);
+            out.extend_from_slice(&payload_len.to_be_bytes());
+            if index == 0 {
+                out.extend_from_slice(address);
+            } else {
+                out.push(CONTINUATION);
+            }
+            out.extend_from_slice(payload);
+            spent = spent.wrapping_add(std::hint::black_box(out.len()));
+        }
+        spent
+    }
+
+    #[inline(never)]
+    fn fragment_new(
+        ids: (u16, u16, u8),
+        index: u8,
+        address: &[u8],
+        payload: &[u8],
+        out: &mut Vec<u8>,
+        rounds: usize,
+    ) -> usize {
+        let (association, packet, total) = ids;
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            encode_fragment(association, packet, total, index, address, payload, out)
+                .expect("payload fits");
+            spent = spent.wrapping_add(std::hint::black_box(out.len()));
+        }
+        spent
+    }
+
+    #[test]
+    fn a_fragment_header_is_one_write() {
+        let address = address_port("dns.example", 53).expect("an address");
+        let payload = [0x5a; 96];
+        for index in [0u8, 1] {
+            let mut old = Vec::new();
+            let mut new = Vec::new();
+            let old_spent = fragment_old((7, 9, 2), index, &address, &payload, &mut old, 1);
+            let new_spent = fragment_new((7, 9, 2), index, &address, &payload, &mut new, 1);
+            assert_eq!(old, new, "index {index}");
+            assert_eq!(old_spent, new_spent);
+            let old_spent = fragment_old((7, 9, 2), index, &address, &payload, &mut old, 4096);
+            let new_spent = fragment_new((7, 9, 2), index, &address, &payload, &mut new, 4096);
+            assert_eq!(old_spent, new_spent);
+        }
     }
 
     #[test]

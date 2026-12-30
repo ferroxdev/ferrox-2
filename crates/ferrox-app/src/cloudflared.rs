@@ -3288,6 +3288,13 @@ fn socks_reply_for_dial_error(error: &str) -> u8 {
     }
 }
 
+fn host_string(host: Vec<u8>) -> String {
+    match String::from_utf8(host) {
+        Ok(host) => host,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    }
+}
+
 fn socks_handshake(reader: &mut dyn Read, writer: &mut dyn Write) -> Result<String, String> {
     let version = read_socks_u8(reader)?;
     if version != 5 {
@@ -3332,7 +3339,7 @@ fn socks_handshake(reader: &mut dyn Read, writer: &mut dyn Write) -> Result<Stri
             reader
                 .read_exact(&mut host)
                 .map_err(|error| format!("read socks host: {error}"))?;
-            String::from_utf8_lossy(&host).into_owned()
+            host_string(host)
         }
         4 => {
             let mut addr = [0u8; 16];
@@ -4176,9 +4183,9 @@ fn parse_pem_certificates(pem: &[u8]) -> Vec<Vec<u8>> {
     const END: &[u8] = b"-----END CERTIFICATE-----";
     let mut out = Vec::new();
     let mut at = 0;
-    while let Some(start) = find_bytes(&pem[at..], BEGIN) {
+    while let Some(start) = ferrox_core::foxy::bytes_in(&pem[at..], 0, BEGIN) {
         let body_start = at + start + BEGIN.len();
-        let Some(end) = find_bytes(&pem[body_start..], END) else {
+        let Some(end) = ferrox_core::foxy::bytes_in(&pem[body_start..], 0, END) else {
             break;
         };
         let body = &pem[body_start..body_start + end];
@@ -4195,12 +4202,6 @@ fn parse_pem_certificates(pem: &[u8]) -> Vec<Vec<u8>> {
         at = body_start + end + END.len();
     }
     out
-}
-
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
 }
 
 fn edge_roots() -> ferrox_core::tls::Anchors {
@@ -4713,8 +4714,7 @@ impl<'a> OriginReader<'a> {
                 return Ok(());
             }
             let mut scan = 0;
-            while let Some(offset) = bytes[scan..].iter().position(|&byte| byte == b'\n') {
-                let at = scan + offset;
+            while let Some(at) = ferrox_core::foxy::octet_in(bytes, scan, b'\n') {
                 if at > 0 && bytes[at - 1] == b'\r' {
                     out.extend_from_slice(&bytes[..at - 1]);
                     self.start += at + 1;
@@ -6771,5 +6771,126 @@ mod tests {
             datagram_drain_copy_probe(&backing, 64),
             datagram_drain_move_probe(&backing, 64)
         );
+    }
+}
+
+#[cfg(test)]
+mod pem_cost {
+    const BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----";
+    const END: &[u8] = b"-----END CERTIFICATE-----";
+
+    fn needle_old(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        haystack
+            .windows(needle.len())
+            .position(|window| window == needle)
+    }
+
+    #[inline(never)]
+    fn pem_old(pem: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut rest = std::hint::black_box(pem);
+            while let Some(start) = needle_old(rest, BEGIN) {
+                let after = &rest[start + BEGIN.len()..];
+                let Some(end) = needle_old(after, END) else {
+                    break;
+                };
+                total = total.wrapping_add(start + end);
+                rest = &after[end + END.len()..];
+            }
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn pem_new(pem: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut rest = std::hint::black_box(pem);
+            while let Some(start) = ferrox_core::foxy::bytes_in(rest, 0, BEGIN) {
+                let after = &rest[start + BEGIN.len()..];
+                let Some(end) = ferrox_core::foxy::bytes_in(after, 0, END) else {
+                    break;
+                };
+                total = total.wrapping_add(start + end);
+                rest = &after[end + END.len()..];
+            }
+        }
+        total
+    }
+
+    #[test]
+    fn the_pem_needle_scan_costs_the_word_scan() {
+        let pem = super::CLOUDFLARE_CA_PEM;
+        assert_eq!(pem_old(pem, 2), pem_new(pem, 2));
+        for length in 0..pem.len().min(200) {
+            assert_eq!(pem_old(&pem[..length], 1), pem_new(&pem[..length], 1));
+        }
+        assert_eq!(pem_old(pem, 16), pem_new(pem, 16));
+    }
+}
+
+#[cfg(test)]
+mod socks_host_cost {
+    use super::host_string;
+
+    const HOST: &str = "a-long-subdomain-for-a-socks-destination.example.com";
+
+    fn old_host(host: Vec<u8>) -> String {
+        String::from_utf8_lossy(&host).into_owned()
+    }
+
+    #[inline(never)]
+    fn host_fast(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let host = std::hint::black_box(HOST.as_bytes().to_vec());
+            total = total.wrapping_add(host_string(host).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn host_old(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let host = std::hint::black_box(HOST.as_bytes().to_vec());
+            total = total.wrapping_add(old_host(host).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_socks_host_costs_one_buffer() {
+        assert_eq!(host_fast(4), host_old(4));
+        let want = old_host(HOST.as_bytes().to_vec());
+        let (host, counts) =
+            ferrox_core::alloc_count::measure(|| host_string(HOST.as_bytes().to_vec()));
+        assert_eq!(host, want);
+        assert_eq!(
+            counts.allocs, 1,
+            "only the caller's buffer is allocated; it moves into the host string: {counts:?}"
+        );
+        assert_eq!(
+            host.capacity(),
+            HOST.len(),
+            "the input-sized buffer is kept"
+        );
+        let (_, old_counts) =
+            ferrox_core::alloc_count::measure(|| old_host(HOST.as_bytes().to_vec()));
+        assert_eq!(
+            old_counts.allocs, 2,
+            "the old lossy copy allocated twice: {old_counts:?}"
+        );
+        for value in [
+            b"".as_slice(),
+            b"plain.example",
+            b"\xFF",
+            b"host\xE2\x82\xAC",
+            b"broken\xE2\x82",
+        ] {
+            let value = value.to_vec();
+            assert_eq!(host_string(value.clone()), old_host(value));
+        }
     }
 }

@@ -458,8 +458,7 @@ fn solve_page(
         if reply.status / 100 != 2 {
             return Err(Challenge::Absent);
         }
-        let answer =
-            json::parse(&String::from_utf8_lossy(&reply.body)).map_err(|_| Challenge::Absent)?;
+        let answer = json::parse(&page_string(reply.body)).map_err(|_| Challenge::Absent)?;
         if answer.get("status").and_then(Json::as_str) == Some("success") {
             return confirm(endpoint, jar, agent);
         }
@@ -532,7 +531,14 @@ fn get_as(
     if reply.status / 100 != 2 {
         return Err(Challenge::Absent);
     }
-    Ok(String::from_utf8_lossy(&reply.body).into_owned())
+    Ok(page_string(reply.body))
+}
+
+fn page_string(body: Vec<u8>) -> String {
+    match String::from_utf8(body) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    }
 }
 
 /// The asset prefix the page points at (`/_fs-ch-<id>`), which every later call goes to.
@@ -788,7 +794,7 @@ fn ask_vision(vision: &Vision, image: &str, roots: &ferrox_core::tls::Anchors) -
     if reply.status / 100 != 2 {
         return None;
     }
-    let answer = json::parse(&String::from_utf8_lossy(&reply.body)).ok()?;
+    let answer = json::parse(&page_string(reply.body)).ok()?;
     let content = answer
         .get("choices")?
         .as_arr()?
@@ -876,7 +882,7 @@ fn fetch_pat(
     if reply.status / 100 != 2 {
         return Err(Challenge::Absent);
     }
-    let body = json::parse(&String::from_utf8_lossy(&reply.body)).map_err(|_| Challenge::Absent)?;
+    let body = json::parse(&page_string(reply.body)).map_err(|_| Challenge::Absent)?;
     body.get("auth")
         .and_then(Json::as_str)
         .filter(|auth| !auth.is_empty())
@@ -914,19 +920,25 @@ pub(crate) fn encode(text: &str) -> String {
         .map(|byte| if safe(*byte) { 1 } else { 3 })
         .sum();
     let mut out = Vec::with_capacity(extra);
+    let ptr: *mut u8 = out.as_mut_ptr();
+    let mut written = 0usize;
     for &byte in bytes {
         if safe(byte) {
-            out.push(byte);
-        } else if byte == b' ' {
-            out.extend_from_slice(b"%20");
+            // SAFETY: `written < extra`, so the slot is inside the reserved window.
+            unsafe { ptr.add(written).write(byte) };
+            written += 1;
         } else {
-            out.extend_from_slice(&[
-                b'%',
-                HEX[usize::from(byte >> 4)],
-                HEX[usize::from(byte & 0x0f)],
-            ]);
+            // SAFETY: three slots are reserved per escaped byte and `written + 3 <= extra`.
+            unsafe {
+                ptr.add(written).write(b'%');
+                ptr.add(written + 1).write(HEX[usize::from(byte >> 4)]);
+                ptr.add(written + 2).write(HEX[usize::from(byte & 0x0f)]);
+            }
+            written += 3;
         }
     }
+    // SAFETY: every written byte is ASCII and the count is the size the first pass reserved.
+    unsafe { out.set_len(written) };
     // SAFETY: every byte written is ASCII.
     unsafe { String::from_utf8_unchecked(out) }
 }
@@ -1732,6 +1744,40 @@ mod percent_cost {
         total
     }
 
+    fn before_encode(text: &str) -> String {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let bytes = text.as_bytes();
+        let extra: usize = bytes
+            .iter()
+            .map(|byte| if super::safe(*byte) { 1 } else { 3 })
+            .sum();
+        let mut out = Vec::with_capacity(extra);
+        for &byte in bytes {
+            if super::safe(byte) {
+                out.push(byte);
+            } else if byte == b' ' {
+                out.extend_from_slice(b"%20");
+            } else {
+                out.extend_from_slice(&[
+                    b'%',
+                    HEX[usize::from(byte >> 4)],
+                    HEX[usize::from(byte & 0x0f)],
+                ]);
+            }
+        }
+        // SAFETY: every byte written is ASCII.
+        unsafe { String::from_utf8_unchecked(out) }
+    }
+
+    #[inline(never)]
+    fn encode_before(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(sample(&before_encode(std::hint::black_box(TEXT))));
+        }
+        total
+    }
+
     #[inline(never)]
     fn encode_slow(rounds: usize) -> usize {
         let mut total = 0usize;
@@ -1743,8 +1789,13 @@ mod percent_cost {
 
     #[test]
     fn the_query_value_costs_the_hex_table() {
-        assert_eq!(super::encode(TEXT), encode_old(TEXT));
-        assert_eq!(encode_fast(8), encode_slow(8));
+        let encoded = super::encode(TEXT);
+        assert_eq!(encoded, encode_old(TEXT));
+        assert_eq!(encoded, before_encode(TEXT));
+        assert_eq!(encoded.capacity(), encoded.len());
+        let fast = encode_fast(8);
+        assert_eq!(fast, encode_slow(8));
+        assert_eq!(fast, encode_before(8));
     }
 }
 
@@ -1844,5 +1895,71 @@ mod absorb_host_cost {
     fn a_reply_with_no_cookie_does_not_lower_the_host() {
         let reply = plain_reply();
         assert_eq!(absorb_fast(&reply, 8), absorb_old(&reply, 8));
+    }
+}
+
+#[cfg(test)]
+mod page_body_cost {
+    use super::page_string;
+
+    const PAGE: &str = "<!doctype html><html lang=\"en\"><head><title>Firefox Accounts</title></head><body><main><h1>Confirm your settings</h1><p>The page you opened belongs to a protected origin and needs one more step before it loads.</p><noscript>Enable JavaScript to continue.</noscript></main></body></html>";
+
+    #[allow(clippy::needless_pass_by_value)]
+    fn old_page(body: Vec<u8>) -> String {
+        String::from_utf8_lossy(&body).into_owned()
+    }
+
+    #[inline(never)]
+    fn page_fast(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let body = std::hint::black_box(PAGE.as_bytes().to_vec());
+            total = total.wrapping_add(page_string(body).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn page_old(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let body = std::hint::black_box(PAGE.as_bytes().to_vec());
+            total = total.wrapping_add(old_page(body).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_challenge_page_costs_one_buffer() {
+        assert_eq!(page_fast(4), page_old(4));
+        let want = old_page(PAGE.as_bytes().to_vec());
+        let (decoded, counts) =
+            ferrox_core::alloc_count::measure(|| page_string(PAGE.as_bytes().to_vec()));
+        assert_eq!(decoded, want);
+        assert_eq!(
+            counts.allocs, 1,
+            "only the caller's buffer is allocated; it moves into the page string: {counts:?}"
+        );
+        assert_eq!(
+            decoded.capacity(),
+            PAGE.len(),
+            "the input-sized buffer is kept"
+        );
+        let (_, old_counts) =
+            ferrox_core::alloc_count::measure(|| old_page(PAGE.as_bytes().to_vec()));
+        assert_eq!(
+            old_counts.allocs, 2,
+            "the old lossy copy allocated the body and the string: {old_counts:?}"
+        );
+        for value in [
+            b"".as_slice(),
+            b"plain",
+            b"\xFF",
+            b"a\xE2\x82\xAC",
+            b"broken\xE2\x82",
+        ] {
+            let value = value.to_vec();
+            assert_eq!(page_string(value.clone()), old_page(value));
+        }
     }
 }

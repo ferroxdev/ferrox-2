@@ -167,7 +167,7 @@ pub fn connect_request<'a>(
 
 /// Where the head ends: the offset of the empty line that closes an HTTP/1.1 answer, or `None` while it has not arrived. The lane walks a window at a time and asks this before it reads again, so the delimiter rule lives in one place.
 ///
-/// A window settles twenty-nine starts at once. Two lanes of comparison turn the window into one bit per octet — a `\r` mask and a `\n` mask — and the terminator is then an equation on those masks rather than a walk: `\r` at `j` and `\n` at `j+1` is `cr & (lf >> 1)`, so a whole terminator at `j` is that pair mask and the same pair mask two starts later, `pair & (pair >> 2)`. That is the four-byte weigh `head.windows(4).position(|w| w == b"\r\n\r\n")` makes at every offset, done for twenty-nine offsets in two compares, two mask extracts and six arithmetic ops. On x86-64 the lanes are one AVX2 compare each, behind the cached feature probe this tree's crypto ladder already pays; everywhere else the portable word walk runs — a SWAR pass marks the `\n` lanes of each eight-byte block and only the byte after a marked `\n` is checked against the whole terminator — and the two kernels answer the same offset because the sweeps below assert both against the byte walk. The window is stepped by the starts it proves, so no start is skipped and none is weighed twice, and the last window ends the buffer so the stride's remainder is weighed by a window rather than a start at a time. It is the tree's one terminator scan, and every reader that ends a head at `\r\n\r\n` — this lane's window walk, the `httpUpgrade` and xHTTP head readers, the observatory's probe head and the `hc` front's head reader — reaches it rather than reopening the byte loop.
+/// On x86-64 a 32-octet AVX2 window settles twenty-nine starts at once when a head reaches `WINDOW`, and a 16-octet baseline SSE2 window settles thirteen for shorter heads or without AVX2: the terminator is an equation on masks rather than a walk — `\r` at `j` and `\n` at `j+1` is `cr & (lf >> 1)`, so a whole terminator at `j` is that pair mask and the same pair mask two starts later, `pair & (pair >> 2)`. That is the four-byte weigh `head.windows(4).position(|w| w == b"\r\n\r\n")` makes at every offset, done for every start the window proves, and the x86 kernels extract the `\r` and `\n` lane masks from two compares, with AVX2 gated behind the cached feature probe this tree's crypto ladder already pays and SSE2 unconditional on x86-64. On aarch64 a 32-octet NEON window stitches two 16-octet compares and shifts with `vext`, settling twenty-nine starts, with a 16-octet NEON window covering shorter heads and the stride remainder, and gathers the hit lanes from each vector's two `u64` halves. Everywhere else, and below a block on either vector target, the portable word walk runs — a SWAR pass marks the `\n` lanes of each eight-byte block and only the byte after a marked `\n` is checked against the whole terminator — and the kernels answer the same offset because the sweeps below assert each against the byte walk. Each window is stepped by the starts it proves, so no start is skipped and none is weighed twice, and the last window ends the buffer so the stride's remainder is weighed by a window rather than a start at a time. It is the tree's one terminator scan, and every reader that ends a head at `\r\n\r\n` — this lane's window walk, the `httpUpgrade` and xHTTP head readers, the observatory's probe head and the `hc` front's head reader — reaches it rather than reopening the byte loop.
 #[must_use]
 pub fn head_end(head: &[u8]) -> Option<usize> {
     // A terminator needs four bytes, so the latest start that can still hold one.
@@ -204,12 +204,20 @@ fn head_end_at(head: &[u8], last: usize, mut at: usize) -> Option<usize> {
     None
 }
 
-/// The octets one probe weighs.
+/// The octets one AVX2 probe weighs.
 #[cfg(target_arch = "x86_64")]
 const WINDOW: usize = 32;
 
-/// The scan a kernel runs once a window is one mask pair: `WINDOW` octets are weighed at `at`, the window steps by the starts it proves, and the last one is placed to end the buffer so the stride's remainder costs a window rather than a start at a time.
+/// The octets one SSE2 probe weighs.
 #[cfg(target_arch = "x86_64")]
+const SSE2_BLOCK: usize = 16;
+
+/// The octets one NEON window weighs.
+#[cfg(target_arch = "aarch64")]
+const NEON_BLOCK: usize = 16;
+
+/// The scan a window kernel runs once a window is one mask pair: `WINDOW` octets are weighed at `at`, the window steps by the starts it proves, and the last one is placed to end the buffer so the stride's remainder costs a window rather than a start at a time.
+#[cfg(any(target_arch = "x86_64", test))]
 #[inline]
 fn head_end_by<const WINDOW: usize>(
     weigh: impl Fn(usize) -> u32,
@@ -236,14 +244,50 @@ fn head_end_by<const WINDOW: usize>(
     None
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline]
 fn head_end_in(head: &[u8], last: usize) -> Option<usize> {
-    // Four starts per mask extract, and one probe of the same cached word the crypto ladder reads.
+    // One probe of the same cached word the crypto ladder reads, and only a whole window can weigh it.
+    #[cfg(target_arch = "x86_64")]
     if head.len() >= WINDOW && std::is_x86_feature_detected!("avx2") {
         // SAFETY: the probe above is the guard, and the kernel loads only windows it has proved end inside `head`.
         return unsafe { head_end_avx2(head, last) };
     }
+    #[cfg(target_arch = "x86_64")]
+    if head.len() >= SSE2_BLOCK {
+        return head_end_sse2(head, last);
+    }
+    #[cfg(target_arch = "aarch64")]
+    if head.len() >= NEON_BLOCK {
+        return head_end_neon(head, last);
+    }
     head_end_words(head, last)
+}
+
+/// Sixteen baseline SSE2 lanes a window for heads shorter than `WINDOW` or hosts without AVX2.
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn head_end_sse2(head: &[u8], last: usize) -> Option<usize> {
+    use core::arch::x86_64::{
+        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
+    };
+    // SAFETY: x86-64 guarantees SSE2, and the kernel loads only windows it has proved end inside `head`.
+    let cr: __m128i = unsafe { _mm_set1_epi8(b'\r'.cast_signed()) };
+    let lf: __m128i = unsafe { _mm_set1_epi8(b'\n'.cast_signed()) };
+    head_end_by::<SSE2_BLOCK>(
+        |at| {
+            // SAFETY: the compares are baseline SSE2 and the load is bounded by the caller's window.
+            let block: __m128i = unsafe { _mm_loadu_si128(head.as_ptr().add(at).cast()) };
+            unsafe {
+                window_hits(
+                    _mm_movemask_epi8(_mm_cmpeq_epi8(block, cr)) as u32,
+                    _mm_movemask_epi8(_mm_cmpeq_epi8(block, lf)) as u32,
+                )
+            }
+        },
+        head.len(),
+        last,
+    )
 }
 
 /// Thirty-two octets per two compares, and every start the window can prove.
@@ -268,7 +312,108 @@ unsafe fn head_end_avx2(head: &[u8], last: usize) -> Option<usize> {
     )
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+/// The bit per start two `u64` lanes hold after masking their high bits and gathering them into
+/// two sixteen-bit masks.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn neon_lanes(lo: u64, hi: u64) -> u32 {
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    const GATHER: u64 = 0x0102_0408_1020_4080;
+    let lo = (lo & HIGH) >> 7;
+    let hi = (hi & HIGH) >> 7;
+    ((lo.wrapping_mul(GATHER) >> 56) as u32) | (((hi.wrapping_mul(GATHER) >> 56) as u32) << 8)
+}
+
+/// Sixteen octets per window: two compares form the `\r\n` pair, two lane shifts repeat it two
+/// starts later, and the hit lanes gather out of the two `u64` halves.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn neon_block_hits(head: &[u8], at: usize) -> u32 {
+    use core::arch::aarch64::{
+        vandq_u8, vceqq_u8, vdupq_n_u8, vextq_u8, vgetq_lane_u64, vld1q_u8, vmaxvq_u8,
+        vreinterpretq_u64_u8,
+    };
+    // SAFETY: NEON is mandatory on aarch64, and the caller proves the load stays inside `head`.
+    unsafe {
+        let (cr, lf, zero) = (vdupq_n_u8(b'\r'), vdupq_n_u8(b'\n'), vdupq_n_u8(0));
+        let block = vld1q_u8(head.as_ptr().add(at));
+        let pair = vandq_u8(
+            vceqq_u8(block, cr),
+            vextq_u8::<1>(vceqq_u8(block, lf), zero),
+        );
+        let hits = vandq_u8(pair, vextq_u8::<2>(pair, zero));
+        if vmaxvq_u8(hits) == 0 {
+            return 0;
+        }
+        let lanes = vreinterpretq_u64_u8(hits);
+        neon_lanes(vgetq_lane_u64::<0>(lanes), vgetq_lane_u64::<1>(lanes))
+    }
+}
+
+/// Thirty-two octets per window across two adjacent vectors: the pair shift carries the next
+/// vector's first byte across the seam, and one lane reduction settles all twenty-nine starts.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn neon_wide_hits(head: &[u8], at: usize) -> u32 {
+    use core::arch::aarch64::{
+        vandq_u8, vceqq_u8, vdupq_n_u8, vextq_u8, vgetq_lane_u64, vld1q_u8, vmaxvq_u8, vorrq_u8,
+        vreinterpretq_u64_u8,
+    };
+    // SAFETY: NEON is mandatory on aarch64, and the caller proves both loads stay inside `head`.
+    unsafe {
+        let (cr, lf, zero) = (vdupq_n_u8(b'\r'), vdupq_n_u8(b'\n'), vdupq_n_u8(0));
+        let b0 = vld1q_u8(head.as_ptr().add(at));
+        let b1 = vld1q_u8(head.as_ptr().add(at + NEON_BLOCK));
+        let n0 = vceqq_u8(b0, lf);
+        let n1 = vceqq_u8(b1, lf);
+        let pair0 = vandq_u8(vceqq_u8(b0, cr), vextq_u8::<1>(n0, n1));
+        let pair1 = vandq_u8(vceqq_u8(b1, cr), vextq_u8::<1>(n1, zero));
+        let h0 = vandq_u8(pair0, vextq_u8::<2>(pair0, pair1));
+        let h1 = vandq_u8(pair1, vextq_u8::<2>(pair1, zero));
+        if vmaxvq_u8(vorrq_u8(h0, h1)) == 0 {
+            return 0;
+        }
+        let l0 = vreinterpretq_u64_u8(h0);
+        let l1 = vreinterpretq_u64_u8(h1);
+        (neon_lanes(vgetq_lane_u64::<0>(l0), vgetq_lane_u64::<1>(l0)) & 0xFFFF)
+            | ((neon_lanes(vgetq_lane_u64::<0>(l1), vgetq_lane_u64::<1>(l1)) & 0x1FFF) << 16)
+    }
+}
+
+/// The aarch64 terminator scan: a 32-octet window while a whole one fits, then a 16-octet window
+/// for the stride remainder and shorter heads.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn head_end_neon(head: &[u8], last: usize) -> Option<usize> {
+    const WIDE: usize = 2 * NEON_BLOCK;
+    const NARROW: usize = NEON_BLOCK - 3;
+    let mut at = 0usize;
+    while at + WIDE <= head.len() {
+        let hits = neon_wide_hits(head, at);
+        if hits != 0 {
+            return Some(at + hits.trailing_zeros() as usize);
+        }
+        at += WIDE - 3;
+    }
+    while at + NEON_BLOCK <= head.len() {
+        let hits = neon_block_hits(head, at);
+        if hits != 0 {
+            return Some(at + hits.trailing_zeros() as usize);
+        }
+        at += NARROW;
+    }
+    if at <= last {
+        let base = head.len() - NEON_BLOCK;
+        let hits = neon_block_hits(head, base) & !((1u32 << (at - base)) - 1);
+        if hits != 0 {
+            return Some(base + hits.trailing_zeros() as usize);
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[inline]
 fn head_end_in(head: &[u8], last: usize) -> Option<usize> {
     head_end_words(head, last)
 }
@@ -308,6 +453,16 @@ fn head_end_words(head: &[u8], last: usize) -> Option<usize> {
     head_end_at(head, last, if word == 0 { 0 } else { word - 1 })
 }
 
+/// The serial word walk the vector lanes replaced, kept behind `bench-reference` so the benchmark gate times the shipped scan against the form it replaced.
+#[cfg(any(test, feature = "bench-reference"))]
+#[must_use]
+pub fn head_end_serial(head: &[u8]) -> Option<usize> {
+    match head.len() {
+        0..=3 => None,
+        n => head_end_words(head, n - 4),
+    }
+}
+
 /// The first octet equal to `needle` at or after `from`, or `None` — eight octets a step and one mask a step.
 ///
 /// Subtracting a byte-at-a-time `0x01` from the block with the needle folded out of it underflows to `0xff` at every octet that equals the needle, and `& !miss` keeps only those underflows, so one and-mask marks every hit in eight octets. Reading the mask low to high is exact: every octet below the first hit is nonzero, so no borrow reaches it from below, the subtraction leaves its high bit clear or takes it away with `& !miss`, and the lowest set high bit is therefore the first hit's own — `trailing_zeros / 8` names it, and the loop never looks back. A line, a field name and a request line are all shorter than a vector is wide, so this walks a word at a time on every target: eight octets a step is already the whole line for the spans a head is made of, where a thirty-two-octet window would spend more in its broadcast and its mask extract than the line has octets to weigh.
@@ -331,6 +486,52 @@ pub fn octet_in(bytes: &[u8], from: usize, needle: u8) -> Option<usize> {
     tail[at..]
         .iter()
         .position(|byte| *byte == needle)
+        .map(|hit| from + at + hit)
+}
+
+/// The first occurrence of the byte string `needle` at or after `from`, or `None`: `octet_in` finds each candidate from the needle's first octet a word at a time, and only those candidates weigh the rest of the needle.
+#[must_use]
+#[inline]
+pub fn bytes_in(bytes: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+    let Some(&first) = needle.first() else {
+        return bytes.get(from..).map(|_| from);
+    };
+    let mut at = from;
+    while let Some(hit) = octet_in(bytes, at, first) {
+        if bytes[hit..].starts_with(needle) {
+            return Some(hit);
+        }
+        at = hit + 1;
+    }
+    None
+}
+
+/// The first octet equal to either `first` or `second` at or after `from`, or `None` — the same eight-octet mask equation as `octet_in`, with both needles folded out of one block.
+#[must_use]
+#[inline]
+pub fn octet_either_in(bytes: &[u8], from: usize, first: u8, second: u8) -> Option<usize> {
+    const LOW: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    if first == second {
+        return octet_in(bytes, from, first);
+    }
+    let tail = bytes.get(from..)?;
+    let first_word = u64::from(first).wrapping_mul(LOW);
+    let second_word = u64::from(second).wrapping_mul(LOW);
+    let mut at = 0;
+    while at + 8 <= tail.len() {
+        let block = u64::from_le_bytes(tail[at..at + 8].try_into().expect("one eight-byte block"));
+        let a = block ^ first_word;
+        let b = block ^ second_word;
+        let hits = ((a.wrapping_sub(LOW) & !a) | (b.wrapping_sub(LOW) & !b)) & HIGH;
+        if hits != 0 {
+            return Some(from + at + (hits.trailing_zeros() / 8) as usize);
+        }
+        at += 8;
+    }
+    tail[at..]
+        .iter()
+        .position(|byte| *byte == first || *byte == second)
         .map(|hit| from + at + hit)
 }
 
@@ -383,7 +584,7 @@ pub fn head_field<'a>(head: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
     lines.next()?;
     for line in lines {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
-        // A slice has no `split_once` on this toolchain, and the separator is one byte to find.
+        // Heads hold short field lines, where the word scan beats slice split_once.
         let Some(at) = octet_in(line, 0, b':') else {
             continue;
         };
@@ -601,7 +802,7 @@ pub fn refusal_backoff(strikes: u32) -> std::time::Duration {
 /// The lookup takes the three parts rather than a key, so a caller that already holds the edge's name asks without copying it: the copy is paid once, when the silence is remembered.
 #[derive(Debug)]
 pub struct Refusals {
-    entries: SmallVec<[(CarrierKey, u64); 8]>,
+    entries: SmallVec<(CarrierKey, u64), 8>,
     cap: usize,
 }
 
@@ -706,7 +907,7 @@ pub fn count_tunnel_end(in_a_row: u32, lasted: std::time::Duration) -> u32 {
 /// The entries are a list keyed by the edge's own name and port rather than a map keyed by a joined string, the way [`Refusals`] is keyed: the lookup is on the dial path, once per edge per flow, and the joined key cost one allocation and a hash of the joined bytes every time.
 #[derive(Debug)]
 pub struct EdgeStrikes {
-    entries: SmallVec<[(EdgeKey, (u32, u64)); 8]>,
+    entries: SmallVec<(EdgeKey, (u32, u64)), 8>,
     cap: usize,
 }
 
@@ -946,7 +1147,7 @@ pub enum Verdict {
 
 #[derive(Debug, Default)]
 pub struct Health {
-    timeouts: SmallVec<[String; 10]>,
+    timeouts: SmallVec<String, 10>,
 }
 
 impl Health {
@@ -2040,7 +2241,7 @@ mod tests {
     /// the starts a window proves, and the one window placed to end the buffer are swept over every
     /// start of every length with a scalar mask builder, so the arithmetic is proved by the same code
     /// the kernel hands its own masks to.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn a_window_scan_is_the_byte_walk_at_every_width() {
         fn weigh(window: &[u8]) -> u32 {
@@ -2098,25 +2299,68 @@ mod tests {
         sweep::<32>();
     }
 
-    /// The two kernels are one answer: where the feature is present every start of a sweep is asked of the vector kernel, the portable walk and `head_end`, and all three must name the same offset. The dispatch itself is not a behavioural claim — a fallback answers correctly too — so this test holds the kernels, and the count row is what says which one ran.
-    #[cfg(target_arch = "x86_64")]
+    /// The vector kernels, the portable walk, the dispatch and the benchmark serial walk are one
+    /// answer: every start of a sweep, a one-octet damaged near miss and the no-terminator case are
+    /// asked of all of them, and each must name the same offset or the same `None`. The dispatch is
+    /// asked on both sides of the AVX2 threshold; the count row and CI gate are what say which
+    /// kernel ran.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn the_vector_kernel_answers_the_word_walk_at_every_start() {
-        if !std::is_x86_feature_detected!("avx2") {
-            return;
-        }
-        for len in WINDOW..=WINDOW * 3 + 7 {
+        #[cfg(target_arch = "x86_64")]
+        let (probe, ceiling) = (SSE2_BLOCK, WINDOW * 4 + 40);
+        #[cfg(target_arch = "aarch64")]
+        let (probe, ceiling) = (NEON_BLOCK, NEON_BLOCK * 5 + 17);
+        for len in probe..=ceiling {
             for start in 0..len - 3 {
                 let mut buf: Vec<u8> = (0..len)
                     .map(|i| if i % 5 == 0 { b'\n' } else { b'Z' })
                     .collect();
                 buf[start..start + 4].copy_from_slice(b"\r\n\r\n");
                 let last = len - 4;
-                // SAFETY: the probe above is the guard, and every load ends inside `buf`.
-                let vector = unsafe { head_end_avx2(&buf, last) };
-                assert_eq!(vector, head_end_words(&buf, last), "len {len} at {start}");
-                assert_eq!(head_end(&buf), vector, "len {len} at {start}");
+                let words = head_end_words(&buf, last);
+                #[cfg(target_arch = "x86_64")]
+                {
+                    assert_eq!(
+                        head_end_sse2(&buf, last),
+                        words,
+                        "sse2 len {len} at {start}"
+                    );
+                    if len >= WINDOW && std::is_x86_feature_detected!("avx2") {
+                        // SAFETY: the probe above is the guard, and every load ends inside `buf`.
+                        let vector = unsafe { head_end_avx2(&buf, last) };
+                        assert_eq!(vector, words, "avx2 len {len} at {start}");
+                        assert_eq!(head_end_serial(&buf), vector, "len {len} at {start}");
+                    }
+                }
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let vector = head_end_neon(&buf, last);
+                    assert_eq!(vector, words, "neon len {len} at {start}");
+                    assert_eq!(head_end_serial(&buf), vector, "len {len} at {start}");
+                }
+                assert_eq!(head_end(&buf), words, "dispatch len {len} at {start}");
+                assert_eq!(head_end_serial(&buf), words, "serial len {len} at {start}");
+                for damaged in 0..4usize {
+                    let mut miss = buf.clone();
+                    miss[start + damaged] = b'Q';
+                    let none = head_end_words(&miss, last);
+                    assert_eq!(
+                        head_end_serial(&miss),
+                        none,
+                        "len {len} miss {start}/{damaged}"
+                    );
+                    assert_eq!(head_end(&miss), none, "len {len} miss {start}/{damaged}");
+                    assert_eq!(
+                        miss.windows(4).position(|w| w == b"\r\n\r\n"),
+                        none,
+                        "len {len} oracle miss {start}/{damaged}"
+                    );
+                }
             }
+            let bare = vec![b'Z'; len];
+            assert_eq!(head_end(&bare), None, "len {len} no terminator");
+            assert_eq!(head_end_serial(&bare), None, "len {len} no terminator");
         }
     }
 
@@ -2213,6 +2457,100 @@ mod tests {
                     octet_in(&body, from, needle),
                     oracle(&body, from, needle),
                     "dense body from {from}"
+                );
+            }
+        }
+    }
+
+    /// The byte-string scan is the window walk for every needle occurrence and every start, including overlapping needles and starts past the end.
+    #[test]
+    fn the_bytes_scan_is_the_window_walk_at_every_start() {
+        let oracle = |bytes: &[u8], from: usize, needle: &[u8]| {
+            bytes
+                .get(from..)
+                .and_then(|tail| {
+                    tail.windows(needle.len())
+                        .position(|window| window == needle)
+                })
+                .map(|hit| hit + from)
+        };
+        for needle in [
+            b"\r\n\r\n".as_slice(),
+            b"ab".as_slice(),
+            b"aaa".as_slice(),
+            b"z".as_slice(),
+            b"miss".as_slice(),
+        ] {
+            for len in 0..=24usize {
+                for seed in 0..8u32 {
+                    let bytes: Vec<u8> = (0..len)
+                        .map(|at| match (at as u32 * 7 + seed) % 5 {
+                            0 => b'\r',
+                            1 => b'\n',
+                            2 => b'a',
+                            3 => b'b',
+                            _ => b'z',
+                        })
+                        .collect();
+                    for from in 0..=len + 1 {
+                        assert_eq!(
+                            bytes_in(&bytes, from, needle),
+                            oracle(&bytes, from, needle),
+                            "needle {needle:?} bytes {bytes:?} from {from}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(bytes_in(b"abc", 0, b""), Some(0));
+        assert_eq!(bytes_in(b"abc", 3, b""), Some(3));
+        assert_eq!(bytes_in(b"abc", 4, b""), None);
+    }
+
+    /// The two-needle scan is the byte walk for either octet at every start, including the same needle twice.
+    #[test]
+    fn the_pair_scan_is_the_byte_walk_at_every_start() {
+        let oracle = |bytes: &[u8], from: usize, first: u8, second: u8| {
+            bytes.get(from..).and_then(|tail| {
+                tail.iter()
+                    .position(|byte| *byte == first || *byte == second)
+                    .map(|hit| hit + from)
+            })
+        };
+        for (first, second) in [(b'%', b'+'), (b'\r', b'\n'), (b'x', b'x')] {
+            let other = if first == second {
+                first.wrapping_add(1)
+            } else {
+                b'a'
+            };
+            for len in 0..=24usize {
+                for plant in 0..len {
+                    for needle in [first, second] {
+                        let body: Vec<u8> = (0..len)
+                            .map(|at| if at == plant { needle } else { other })
+                            .collect();
+                        for from in 0..=len + 1 {
+                            assert_eq!(
+                                octet_either_in(&body, from, first, second),
+                                oracle(&body, from, first, second),
+                                "{first} {second} len {len} plant {plant} from {from}"
+                            );
+                        }
+                    }
+                }
+            }
+            let dense: Vec<u8> = (0..64)
+                .map(|at| match at % 3 {
+                    0 => first,
+                    1 => second,
+                    _ => other,
+                })
+                .collect();
+            for from in 0..=dense.len() {
+                assert_eq!(
+                    octet_either_in(&dense, from, first, second),
+                    oracle(&dense, from, first, second),
+                    "dense from {from}"
                 );
             }
         }
@@ -2335,5 +2673,62 @@ mod math_order10_edge_authority_cost {
                 old_probe("edge.example.invalid", port, 64)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod bytes_cost {
+    #[inline(never)]
+    fn bytes_old(bytes: &[u8], from: usize, needle: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let hit = std::hint::black_box(bytes)
+                .get(from..)
+                .and_then(|tail| {
+                    tail.windows(needle.len())
+                        .position(|window| window == needle)
+                })
+                .map_or(0, |at| at + from);
+            total = total.wrapping_add(hit);
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn bytes_new(bytes: &[u8], from: usize, needle: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                super::bytes_in(
+                    std::hint::black_box(bytes),
+                    from,
+                    std::hint::black_box(needle),
+                )
+                .unwrap_or(0),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_bytes_needle_scan_costs_the_octet_walk() {
+        let bytes = b"-----BEGIN CERTIFICATE-----\r\nMIIB\r\n-----END CERTIFICATE-----\r\n";
+        for needle in [
+            b"-----END".as_slice(),
+            b"\r\n\r\n".as_slice(),
+            b"zz".as_slice(),
+        ] {
+            for from in 0..=bytes.len() + 1 {
+                assert_eq!(
+                    bytes_old(bytes, from, needle, 1),
+                    bytes_new(bytes, from, needle, 1),
+                    "{needle:?} {from}"
+                );
+            }
+        }
+        assert_eq!(
+            bytes_old(bytes, 0, b"-----END", 64),
+            bytes_new(bytes, 0, b"-----END", 64)
+        );
     }
 }

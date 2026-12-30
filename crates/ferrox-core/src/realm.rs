@@ -355,17 +355,33 @@ pub fn decode_punch(packet: &[u8], meta: &Metadata) -> Option<PunchPacket> {
     let mut salt = [0u8; SALT_LEN];
     salt.copy_from_slice(&packet[..SALT_LEN]);
     let key = mask(&meta.obfs, salt);
+    decode_punch_with_key(packet, meta, &key)
+}
+
+/// Decode one punch packet with the mask `key` already derived by [`punch_salt_key`] for this
+/// packet and meta, so a router that screens on the magic and then decodes pays one digest per meta
+/// and packet instead of two. Length, magic, type and nonce are checked exactly as [`decode_punch`]
+/// checks them.
+#[must_use]
+pub fn decode_punch_with_key(
+    packet: &[u8],
+    meta: &Metadata,
+    key: &[u8; 32],
+) -> Option<PunchPacket> {
+    if packet.len() < MIN_WIRE_LEN || packet.len() > MAX_WIRE_LEN {
+        return None;
+    }
     for (at, &want) in MAGIC.iter().enumerate() {
-        if unmasked(packet[SALT_LEN + at], &key, at) != want {
+        if unmasked(packet[SALT_LEN + at], key, at) != want {
             return None;
         }
     }
     let packet_type =
-        PacketType::from_byte(unmasked(packet[SALT_LEN + MAGIC.len()], &key, MAGIC.len()))?;
+        PacketType::from_byte(unmasked(packet[SALT_LEN + MAGIC.len()], key, MAGIC.len()))?;
     for (at, &want) in meta.nonce.iter().enumerate() {
         if unmasked(
             packet[SALT_LEN + MAGIC.len() + 1 + at],
-            &key,
+            key,
             MAGIC.len() + 1 + at,
         ) != want
         {
@@ -609,6 +625,73 @@ mod tests {
             (counts.allocs, counts.bytes, counts.zeroed),
             (0, 0, 0),
             "4096 packets take no heap at all"
+        );
+    }
+
+    #[inline(never)]
+    fn double_digest_decode_probe(packet: &[u8], meta: &Metadata, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let packet = std::hint::black_box(packet);
+            let key = punch_salt_key(packet, &meta.obfs);
+            if key.is_some_and(|key| magic_matches(packet, &key))
+                && decode_punch(packet, meta).is_some()
+            {
+                total += 1;
+            }
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn one_digest_decode_probe(packet: &[u8], meta: &Metadata, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let packet = std::hint::black_box(packet);
+            let Some(key) = punch_salt_key(packet, &meta.obfs) else {
+                continue;
+            };
+            if magic_matches(packet, &key) && decode_punch_with_key(packet, meta, &key).is_some() {
+                total += 1;
+            }
+        }
+        total
+    }
+
+    /// Decoding with the key the screen already derived answers the same packet and refuses the same
+    /// wrong meta, while the single-digest route carries both probes to the same total.
+    #[test]
+    fn a_keyed_decode_matches_the_screening_form() {
+        let mut frame = [0u8; MIN_WIRE_LEN + 5];
+        let written = encode_punch_with_salt_and_padding(
+            PacketType::Hello,
+            &meta(),
+            &SALT,
+            b"12345",
+            &mut frame,
+        )
+        .expect("fits");
+        let packet = &frame[..written];
+        let key = punch_salt_key(packet, &OBFS).expect("salt present");
+        assert_eq!(
+            decode_punch_with_key(packet, &meta(), &key),
+            decode_punch(packet, &meta())
+        );
+        let other = Metadata {
+            nonce: [0u8; NONCE_SIZE],
+            obfs: OBFS,
+        };
+        let other_key = punch_salt_key(packet, &other.obfs).expect("salt present");
+        assert!(decode_punch_with_key(packet, &other, &other_key).is_none());
+        let mut wrong_key = key;
+        wrong_key[0] ^= 0xff;
+        assert!(
+            decode_punch_with_key(packet, &meta(), &wrong_key).is_none(),
+            "a key that does not match the packet's mask is refused"
+        );
+        assert_eq!(
+            one_digest_decode_probe(packet, &meta(), 256),
+            double_digest_decode_probe(packet, &meta(), 256)
         );
     }
 

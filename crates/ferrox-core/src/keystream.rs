@@ -3,19 +3,19 @@
 const WIDTH: usize = 32;
 const STEP: usize = 16;
 
-/// The 16-byte little-endian word at `at`.
+#[cfg(any(not(any(target_arch = "x86_64", target_arch = "aarch64")), test))]
 #[inline]
 fn wide(bytes: &[u8], at: usize) -> u128 {
     u128::from_le_bytes(bytes[at..at + STEP].try_into().unwrap())
 }
 
-/// Write `value` as the 16-byte little-endian word at `at`.
+#[cfg(any(not(any(target_arch = "x86_64", target_arch = "aarch64")), test))]
 #[inline]
 fn store(bytes: &mut [u8], at: usize, value: u128) {
     bytes[at..at + STEP].copy_from_slice(&value.to_le_bytes());
 }
 
-/// The key's two 16-byte words, loaded once per call.
+#[cfg(any(not(any(target_arch = "x86_64", target_arch = "aarch64")), test))]
 fn key_words(key: &[u8; WIDTH]) -> [u128; 2] {
     [wide(key, 0), wide(key, STEP)]
 }
@@ -31,11 +31,13 @@ pub(crate) fn encrypt(dst: &mut [u8], src: &[u8], key: &[u8; WIDTH]) {
             x86::encrypt(dst, src, key);
         }
     };
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    neon::encrypt(dst, src, key);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     encrypt_scalar(dst, src, key);
 }
 
-#[cfg(any(not(target_arch = "x86_64"), test))]
+#[cfg(any(not(any(target_arch = "x86_64", target_arch = "aarch64")), test))]
 fn encrypt_scalar(dst: &mut [u8], src: &[u8], key: &[u8; WIDTH]) {
     let words = key_words(key);
     let mut at = 0usize;
@@ -56,9 +58,21 @@ fn encrypt_scalar(dst: &mut [u8], src: &[u8], key: &[u8; WIDTH]) {
 
 /// In-place `bytes ^= keystream`.
 pub(crate) fn apply(bytes: &mut [u8], key: &[u8; WIDTH]) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        if std::is_x86_feature_detected!("avx2") {
+            x86::apply_avx2(bytes, key);
+        } else {
+            x86::apply(bytes, key);
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    neon::apply(bytes, key);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     apply_scalar(bytes, key);
 }
 
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn apply_scalar(bytes: &mut [u8], key: &[u8; WIDTH]) {
     let words = key_words(key);
     let mut at = 0usize;
@@ -90,11 +104,15 @@ pub(crate) fn unshift(datagram: &mut [u8], shift: usize, key: &[u8; WIDTH]) -> u
             x86::unshift(datagram, shift, key)
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        neon::unshift(datagram, shift, key)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     unshift_scalar(datagram, shift, key)
 }
 
-#[cfg(any(not(target_arch = "x86_64"), test))]
+#[cfg(any(not(any(target_arch = "x86_64", target_arch = "aarch64")), test))]
 fn unshift_scalar(datagram: &mut [u8], shift: usize, key: &[u8; WIDTH]) -> usize {
     let payload = datagram.len().saturating_sub(shift);
     let words = key_words(key);
@@ -221,6 +239,64 @@ mod x86 {
         }
     }
 
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn apply(bytes: &mut [u8], key: &[u8; WIDTH]) {
+        let key0 = unsafe { _mm_loadu_si128(key.as_ptr().cast()) };
+        let key1 = unsafe { _mm_loadu_si128(key.as_ptr().add(STEP).cast()) };
+        let mut at = 0usize;
+        while at + WIDTH <= bytes.len() {
+            let low = unsafe { _mm_loadu_si128(bytes.as_ptr().add(at).cast()) };
+            let high = unsafe { _mm_loadu_si128(bytes.as_ptr().add(at + STEP).cast()) };
+            unsafe {
+                _mm_storeu_si128(bytes.as_mut_ptr().add(at).cast(), _mm_xor_si128(low, key0));
+                _mm_storeu_si128(
+                    bytes.as_mut_ptr().add(at + STEP).cast(),
+                    _mm_xor_si128(high, key1),
+                );
+            }
+            at += WIDTH;
+        }
+        if at + STEP <= bytes.len() {
+            let low = unsafe { _mm_loadu_si128(bytes.as_ptr().add(at).cast()) };
+            unsafe {
+                _mm_storeu_si128(bytes.as_mut_ptr().add(at).cast(), _mm_xor_si128(low, key0));
+            }
+            at += STEP;
+        }
+        while at < bytes.len() {
+            bytes[at] ^= key[at & (WIDTH - 1)];
+            at += 1;
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn apply_avx2(bytes: &mut [u8], key: &[u8; WIDTH]) {
+        let stream = unsafe { _mm256_loadu_si256(key.as_ptr().cast()) };
+        let mut at = 0usize;
+        while at + WIDTH <= bytes.len() {
+            let block = unsafe { _mm256_loadu_si256(bytes.as_ptr().add(at).cast()) };
+            unsafe {
+                _mm256_storeu_si256(
+                    bytes.as_mut_ptr().add(at).cast(),
+                    _mm256_xor_si256(block, stream),
+                );
+            }
+            at += WIDTH;
+        }
+        if at + STEP <= bytes.len() {
+            let low = unsafe { _mm_loadu_si128(bytes.as_ptr().add(at).cast()) };
+            let key0 = unsafe { _mm_loadu_si128(key.as_ptr().cast()) };
+            unsafe {
+                _mm_storeu_si128(bytes.as_mut_ptr().add(at).cast(), _mm_xor_si128(low, key0));
+            }
+            at += STEP;
+        }
+        while at < bytes.len() {
+            bytes[at] ^= key[at & (WIDTH - 1)];
+            at += 1;
+        }
+    }
+
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn unshift_avx2(
         datagram: &mut [u8],
@@ -250,6 +326,105 @@ mod x86 {
                 );
             }
             at += STEP;
+        }
+        while at < payload {
+            datagram[at] = datagram[at + shift] ^ key[at & (WIDTH - 1)];
+            at += 1;
+        }
+        payload
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use super::{STEP, WIDTH};
+    #[allow(
+        clippy::wildcard_imports,
+        reason = "arch intrinsics: the module's whole API is register operations"
+    )]
+    use core::arch::aarch64::*;
+
+    /// Both 16-byte loads happen before either store, so an in-place shift by eight or more keeps every source octet.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn xor_step(dst: *mut u8, src: *const u8, key0: uint8x16_t, key1: uint8x16_t) {
+        // SAFETY: the caller has checked that both 32-byte windows stay inside their slices.
+        unsafe {
+            let low = vld1q_u8(src);
+            let high = vld1q_u8(src.add(STEP));
+            vst1q_u8(dst, veorq_u8(low, key0));
+            vst1q_u8(dst.add(STEP), veorq_u8(high, key1));
+        }
+    }
+
+    /// `dst = src ^ keystream`, one whole key per step.
+    #[inline]
+    pub(super) fn encrypt(dst: &mut [u8], src: &[u8], key: &[u8; WIDTH]) {
+        let mut at = 0usize;
+        // SAFETY: NEON is mandatory on aarch64, and the caller's contract keeps `dst` at least `src.len()` octets.
+        unsafe {
+            let key0 = vld1q_u8(key.as_ptr());
+            let key1 = vld1q_u8(key.as_ptr().add(STEP));
+            while at + WIDTH <= src.len() {
+                xor_step(dst.as_mut_ptr().add(at), src.as_ptr().add(at), key0, key1);
+                at += WIDTH;
+            }
+            if at + STEP <= src.len() {
+                let low = vld1q_u8(src.as_ptr().add(at));
+                vst1q_u8(dst.as_mut_ptr().add(at), veorq_u8(low, key0));
+                at += STEP;
+            }
+        }
+        while at < src.len() {
+            dst[at] = src[at] ^ key[at & (WIDTH - 1)];
+            at += 1;
+        }
+    }
+
+    /// In-place `bytes ^= keystream`.
+    #[inline]
+    pub(super) fn apply(bytes: &mut [u8], key: &[u8; WIDTH]) {
+        let ptr = bytes.as_mut_ptr();
+        let mut at = 0usize;
+        // SAFETY: NEON is mandatory on aarch64, and every step reads and writes inside `bytes`.
+        unsafe {
+            let key0 = vld1q_u8(key.as_ptr());
+            let key1 = vld1q_u8(key.as_ptr().add(STEP));
+            while at + WIDTH <= bytes.len() {
+                xor_step(ptr.add(at), ptr.add(at), key0, key1);
+                at += WIDTH;
+            }
+            if at + STEP <= bytes.len() {
+                let low = vld1q_u8(ptr.add(at));
+                vst1q_u8(ptr.add(at), veorq_u8(low, key0));
+                at += STEP;
+            }
+        }
+        while at < bytes.len() {
+            bytes[at] ^= key[at & (WIDTH - 1)];
+            at += 1;
+        }
+    }
+
+    /// Drop `shift` salt octets and unmask the payload to the front, in place.
+    #[inline]
+    pub(super) fn unshift(datagram: &mut [u8], shift: usize, key: &[u8; WIDTH]) -> usize {
+        let payload = datagram.len().saturating_sub(shift);
+        let ptr = datagram.as_mut_ptr();
+        let mut at = 0usize;
+        // SAFETY: NEON is mandatory on aarch64, every source starts at `at + shift` and stays inside the original datagram, and each step loads before it stores.
+        unsafe {
+            let key0 = vld1q_u8(key.as_ptr());
+            let key1 = vld1q_u8(key.as_ptr().add(STEP));
+            while at + WIDTH <= payload {
+                xor_step(ptr.add(at), ptr.add(at + shift), key0, key1);
+                at += WIDTH;
+            }
+            if at + STEP <= payload {
+                let low = vld1q_u8(ptr.add(at + shift));
+                vst1q_u8(ptr.add(at), veorq_u8(low, key0));
+                at += STEP;
+            }
         }
         while at < payload {
             datagram[at] = datagram[at + shift] ^ key[at & (WIDTH - 1)];

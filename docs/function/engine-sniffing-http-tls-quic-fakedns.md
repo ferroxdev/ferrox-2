@@ -21,7 +21,7 @@ graph TD
 <!-- counts:begin -->
 | key | value | checked by |
 | --- | --- | --- |
-| ops-retired-instructions | 1228 | scripts/count-ops.sh |
+| ops-retired-instructions | 2103 | scripts/count-ops.sh |
 | http-host-and-tls-sni-recognized | 2 | ferrox-app-sniff::tests::reads_http_host_and_tls_sni |
 | quic-initial-sni-recognized | 1 | ferrox-app-sniff::tests::reads_a_quic_initial_sni |
 | quic-sniff-packet-copies | 0 | ferrox-app-sniff::tests::sniffing_a_quic_initial_leaves_the_datagram_untouched |

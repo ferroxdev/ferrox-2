@@ -5790,19 +5790,28 @@ fn percent_decode(text: &str) -> Vec<u8> {
         return bytes.to_vec();
     }
     let mut out = Vec::with_capacity(bytes.len());
+    let ptr: *mut u8 = out.as_mut_ptr();
+    let mut written = 0usize;
     let mut at = 0;
     while at < bytes.len() {
-        if bytes[at] == b'%'
-            && at + 2 < bytes.len()
-            && let (Some(high), Some(low)) = (hex_digit(bytes[at + 1]), hex_digit(bytes[at + 2]))
+        let byte = bytes[at];
+        if byte == b'%'
+            && let Some(pair) = bytes.get(at + 1..at + 3)
+            && let (Some(high), Some(low)) = (hex_digit(pair[0]), hex_digit(pair[1]))
         {
-            out.push(high << 4 | low);
+            // SAFETY: `written <= at < bytes.len()` and `at` advances by at least as much as `written`, so the slot is inside the reserved window.
+            unsafe { ptr.add(written).write(high << 4 | low) };
+            written += 1;
             at += 3;
-            continue;
+        } else {
+            // SAFETY: `written <= at < bytes.len()`, so the slot is inside the reserved window.
+            unsafe { ptr.add(written).write(byte) };
+            written += 1;
+            at += 1;
         }
-        out.push(bytes[at]);
-        at += 1;
     }
+    // SAFETY: every written byte came from the input or a decoded escape, and the capacity is the input length.
+    unsafe { out.set_len(written) };
     out
 }
 
@@ -5818,18 +5827,52 @@ fn s3_escape_with(value: &str, slash: bool) -> String {
     s3_escape_bytes(value.as_bytes(), slash)
 }
 
+const fn s3_unreserved(byte: u8, slash: bool) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(byte, b'-' | b'_' | b'.' | b'~')
+        || (byte == b'/' && !slash)
+}
+
+const S3_UNRESERVED: [[bool; 256]; 2] = {
+    let mut table = [[false; 256]; 2];
+    let mut byte = 0usize;
+    while byte < 256 {
+        table[0][byte] = s3_unreserved(byte as u8, false);
+        table[1][byte] = s3_unreserved(byte as u8, true);
+        byte += 1;
+    }
+    table
+};
+
 fn s3_escape_bytes(value: &[u8], slash: bool) -> String {
-    let mut out = Vec::with_capacity(value.len());
+    let table = if slash {
+        &S3_UNRESERVED[1]
+    } else {
+        &S3_UNRESERVED[0]
+    };
+    let extra: usize = value
+        .iter()
+        .map(|&byte| if table[usize::from(byte)] { 1 } else { 3 })
+        .sum();
+    let mut out = Vec::with_capacity(extra);
+    let ptr: *mut u8 = out.as_mut_ptr();
+    let mut written = 0usize;
     for &byte in value {
-        if byte.is_ascii_alphanumeric()
-            || matches!(byte, b'-' | b'_' | b'.' | b'~')
-            || (byte == b'/' && !slash)
-        {
-            out.push(byte);
+        if table[usize::from(byte)] {
+            // SAFETY: `written < extra`, so the slot is inside the reserved window.
+            unsafe { ptr.add(written).write(byte) };
+            written += 1;
         } else {
-            out.extend_from_slice(&PCT_BYTES[byte as usize]);
+            let escape = &PCT_BYTES[usize::from(byte)];
+            // SAFETY: three slots are reserved per escaped byte and `written + 3 <= extra`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(escape.as_ptr(), ptr.add(written), 3);
+            }
+            written += 3;
         }
     }
+    // SAFETY: every written byte is ASCII and the count is the size the first pass reserved.
+    unsafe { out.set_len(written) };
     // Every byte written here is ASCII: verbatim unreserved bytes or a `%` and two hex digits.
     unsafe { String::from_utf8_unchecked(out) }
 }
@@ -9698,12 +9741,60 @@ mod percent_cost {
         total
     }
 
+    fn old_decode(text: &str) -> Vec<u8> {
+        let bytes = text.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut at = 0;
+        while at < bytes.len() {
+            if bytes[at] == b'%'
+                && at + 2 < bytes.len()
+                && let (Some(high), Some(low)) = (old_hex(bytes[at + 1]), old_hex(bytes[at + 2]))
+            {
+                out.push(high << 4 | low);
+                at += 3;
+                continue;
+            }
+            out.push(bytes[at]);
+            at += 1;
+        }
+        out
+    }
+
     #[test]
     fn the_endpoint_percent_decode_costs_the_run() {
         let plain = "a-plain-endpoint-path-with-no-escape".repeat(4);
         assert_eq!(percent_fast(&plain, 4), percent_old(&plain, 4));
         let escaped = "a%20b%2Fc%3Dd".repeat(16);
         assert_eq!(percent_fast(&escaped, 4), percent_old(&escaped, 4));
+        for text in [
+            "",
+            "%",
+            "%2",
+            "%2G",
+            "%zz",
+            "a%2fb",
+            "a%2Fb",
+            "%E2%82%AC",
+            "%FF",
+            "é",
+            "a?b",
+        ] {
+            assert_eq!(super::percent_decode(text), old_decode(text), "{text:?}");
+        }
+        let alphabet = ['%', '2', 'F', 'g', '+', 'a'];
+        let mut buf = String::new();
+        for len in 0..=4usize {
+            let count = alphabet.len().pow(u32::try_from(len).expect("fits"));
+            for code in 0..count {
+                let mut rest = code;
+                buf.clear();
+                for _ in 0..len {
+                    buf.push(alphabet[rest % alphabet.len()]);
+                    rest /= alphabet.len();
+                }
+                assert_eq!(super::percent_decode(&buf), old_decode(&buf), "{buf:?}");
+            }
+        }
     }
 }
 
@@ -9990,12 +10081,34 @@ mod s3_escape_cost {
         out
     }
 
+    fn before_escape(value: &[u8], slash: bool) -> String {
+        let mut out = Vec::with_capacity(value.len());
+        for &byte in value {
+            if super::s3_unreserved(byte, slash) {
+                out.push(byte);
+            } else {
+                out.extend_from_slice(&super::PCT_BYTES[byte as usize]);
+            }
+        }
+        // SAFETY: every byte written is ASCII.
+        unsafe { String::from_utf8_unchecked(out) }
+    }
+
     #[inline(never)]
     fn escape_fast(value: &[u8], slash: bool, rounds: usize) -> usize {
         let mut total = 0usize;
         for _ in 0..rounds {
             total = total
                 .wrapping_add(super::s3_escape_bytes(std::hint::black_box(value), slash).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn escape_before(value: &[u8], slash: bool, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(before_escape(std::hint::black_box(value), slash).len());
         }
         total
     }
@@ -10012,9 +10125,25 @@ mod s3_escape_cost {
     #[test]
     fn the_s3_name_costs_one_escape_table_lookup() {
         let name = b"a folder/with spaces & symbols?=\xff";
+        let all: Vec<u8> = (0..=255).collect();
         for slash in [false, true] {
             assert_eq!(super::s3_escape_bytes(name, slash), old_escape(name, slash));
+            assert_eq!(
+                super::s3_escape_bytes(name, slash),
+                before_escape(name, slash)
+            );
+            assert_eq!(super::s3_escape_bytes(&all, slash), old_escape(&all, slash));
+            assert_eq!(
+                super::s3_escape_bytes(&all, slash),
+                before_escape(&all, slash)
+            );
         }
-        assert_eq!(escape_fast(name, false, 64), escape_old(name, false, 64));
+        let escaped = super::s3_escape_bytes(name, false);
+        assert_eq!(escaped.capacity(), escaped.len());
+        let all_escaped = super::s3_escape_bytes(&all, true);
+        assert_eq!(all_escaped.capacity(), all_escaped.len());
+        let fast = escape_fast(name, false, 64);
+        assert_eq!(fast, escape_old(name, false, 64));
+        assert_eq!(fast, escape_before(name, false, 64));
     }
 }

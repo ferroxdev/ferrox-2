@@ -450,7 +450,9 @@ fn fallback_network(kind: &str, dest: &str) -> Option<FallbackNetwork> {
         return Some(FallbackNetwork::NotDialable);
     }
     if dest.starts_with('@') || dest.starts_with('/') {
-        return fallback_named_network("unix", &pad_abstract(dest));
+        return Some(FallbackNetwork::Unix {
+            path: pad_abstract(dest),
+        });
     }
     if let Ok(port) = dest.parse::<u16>() {
         return fallback_named_network("tcp", &format!("localhost:{port}"));
@@ -509,7 +511,10 @@ fn pad_abstract(dest: &str) -> String {
     let body = &dest.as_bytes()[1..];
     let end = body.len().min(full.len());
     full[..end].copy_from_slice(&body[..end]);
-    String::from_utf8_lossy(&full).into_owned()
+    match String::from_utf8(full) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    }
 }
 
 fn client_ver(text: &str) -> Option<[u8; 3]> {
@@ -6457,13 +6462,14 @@ mod tests {
         ca_params
             .distinguished_name
             .push(rcgen::DnType::CommonName, "ferrox test ca");
-        let ca_key = rcgen::KeyPair::generate().expect("ca key");
+        let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("ca key");
         let ca = ca_params.self_signed(&ca_key).expect("ca");
         let mut leaf_params = rcgen::CertificateParams::new(vec![host.to_owned()]).expect("params");
         leaf_params
             .distinguished_name
             .push(rcgen::DnType::CommonName, host);
-        let leaf_key = rcgen::KeyPair::generate().expect("leaf key");
+        let leaf_key =
+            rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("leaf key");
         let leaf = leaf_params
             .signed_by(&leaf_key, &rcgen::Issuer::from_params(&ca_params, &ca_key))
             .expect("leaf");
@@ -8467,5 +8473,98 @@ mod uuid_cost {
         assert_eq!(super::uuid_bytes(text), old_uuid(text));
         let dashed = "00112233-4455-6677-8899-aabbccddeeff";
         assert_eq!(super::uuid_bytes(dashed), old_uuid(dashed));
+    }
+}
+
+#[cfg(test)]
+mod abstract_cost {
+    use super::{FallbackNetwork, fallback_network, pad_abstract};
+
+    const DEST: &str = "@@ferrox-abstract-path-that-is-long-enough-to-fill-the-kernel-socket-name";
+
+    fn old_pad(dest: &str) -> String {
+        if !dest.starts_with("@@") {
+            return dest.into();
+        }
+        if !cfg!(any(target_os = "linux", target_os = "android")) {
+            return dest.into();
+        }
+        let mut full = vec![0u8; 108];
+        let body = &dest.as_bytes()[1..];
+        let end = body.len().min(full.len());
+        full[..end].copy_from_slice(&body[..end]);
+        String::from_utf8_lossy(&full).into_owned()
+    }
+
+    fn old_fallback(dest: &str) -> Option<FallbackNetwork> {
+        if dest.starts_with('@') || dest.starts_with('/') {
+            return super::fallback_named_network("unix", &old_pad(dest));
+        }
+        None
+    }
+
+    #[inline(never)]
+    fn path_fast(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(pad_abstract(std::hint::black_box(DEST)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn path_old(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_pad(std::hint::black_box(DEST)).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_abstract_path_costs_one_buffer() {
+        assert_eq!(path_fast(4), path_old(4));
+        let want = old_pad(DEST);
+        let (path, counts) = ferrox_core::alloc_count::measure(|| pad_abstract(DEST));
+        assert_eq!(path, want);
+        if cfg!(any(target_os = "linux", target_os = "android")) {
+            assert_eq!(
+                counts.allocs, 1,
+                "the 108-byte path buffer moves into the string: {counts:?}"
+            );
+            assert_eq!(path.capacity(), 108, "the kernel path buffer is kept");
+            let (_, old_counts) = ferrox_core::alloc_count::measure(|| old_pad(DEST));
+            assert_eq!(
+                old_counts.allocs, 2,
+                "the old lossy conversion copied the path: {old_counts:?}"
+            );
+            let (row, row_counts) =
+                ferrox_core::alloc_count::measure(|| fallback_network("", DEST));
+            assert_eq!(
+                row_counts.allocs, 1,
+                "the path moves straight into the fallback row: {row_counts:?}"
+            );
+            match row {
+                Some(FallbackNetwork::Unix { path }) => assert_eq!(path, want),
+                other => panic!("expected a unix fallback row, got {other:?}"),
+            }
+            let (_, old_row_counts) = ferrox_core::alloc_count::measure(|| old_fallback(DEST));
+            assert_eq!(
+                old_row_counts.allocs, 3,
+                "the old path allocated its buffer, copied it, and copied it into the row: {old_row_counts:?}"
+            );
+        }
+        let long = format!("@@{}", "x".repeat(200));
+        let unicode = format!("@@{}é", "x".repeat(106));
+        for dest in [
+            "@@",
+            "@@short",
+            "plain",
+            "/tmp/socket",
+            long.as_str(),
+            unicode.as_str(),
+        ] {
+            assert_eq!(pad_abstract(dest), old_pad(dest), "{dest:?}");
+        }
     }
 }

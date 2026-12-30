@@ -180,10 +180,6 @@ fn read_to_end<R: Read + ?Sized>(
     }
 }
 
-fn find_head_end(bytes: &[u8]) -> Option<usize> {
-    bytes.windows(4).position(|window| window == b"\r\n\r\n")
-}
-
 pub(crate) fn read_head<R: Read + ?Sized>(
     reader: &mut R,
     deadline: Instant,
@@ -191,7 +187,7 @@ pub(crate) fn read_head<R: Read + ?Sized>(
     let mut bytes = Vec::with_capacity(512);
     let mut chunk = [0u8; 512];
     let head_end = loop {
-        if let Some(at) = find_head_end(&bytes) {
+        if let Some(at) = ferrox_core::foxy::head_end(&bytes) {
             break at;
         }
         if bytes.len() >= MAX_HEAD {
@@ -767,5 +763,47 @@ mod tests {
         assert_eq!(endpoint.host, "::1");
         assert_eq!(endpoint.port, 443);
         assert!(Endpoint::parse("ftp://example.com").is_err());
+    }
+}
+
+#[cfg(test)]
+mod head_cost {
+    #[inline(never)]
+    fn head_old(bytes: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                std::hint::black_box(bytes)
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
+                    .unwrap_or(0),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn head_new(bytes: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                ferrox_core::foxy::head_end(std::hint::black_box(bytes)).unwrap_or(0),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_control_head_scan_costs_the_word_scan() {
+        let head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 128\r\nConnection: keep-alive\r\nCache-Control: no-store\r\nServer: tailscale-control\r\nX-Tailscale-Request-Id: 0123456789abcdef\r\n\r\nbody";
+        assert_eq!(head_old(head, 4), head_new(head, 4));
+        for length in 0..head.len() {
+            assert_eq!(
+                head_old(&head[..length], 1),
+                head_new(&head[..length], 1),
+                "{length}"
+            );
+        }
+        assert_eq!(head_old(head, 64), head_new(head, 64));
     }
 }

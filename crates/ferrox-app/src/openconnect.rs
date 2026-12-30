@@ -510,26 +510,48 @@ fn decode_base32(secret: &str) -> Result<Vec<u8>, String> {
 
 fn percent_decode(value: &str) -> String {
     let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'%' if index + 2 < bytes.len() => {
-                let high = (bytes[index + 1] as char).to_digit(16);
-                let low = (bytes[index + 2] as char).to_digit(16);
-                if let (Some(high), Some(low)) = (high, low) {
-                    out.push((high * 16 + low) as u8);
-                    index += 3;
-                    continue;
-                }
-                out.push(bytes[index]);
-            }
-            b'+' => out.push(b' '),
-            byte => out.push(byte),
-        }
-        index += 1;
+    if ferrox_core::foxy::octet_either_in(bytes, 0, b'%', b'+').is_none() {
+        return value.to_owned();
     }
-    String::from_utf8_lossy(&out).into_owned()
+    let mut out = Vec::with_capacity(bytes.len());
+    let ptr: *mut u8 = out.as_mut_ptr();
+    let mut written = 0usize;
+    let mut at = 0;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if byte == b'+' {
+            // SAFETY: `written <= at < bytes.len()`, so the slot is inside the reserved window.
+            unsafe { ptr.add(written).write(b' ') };
+            written += 1;
+            at += 1;
+        } else if byte == b'%'
+            && let Some(pair) = bytes.get(at + 1..at + 3)
+            && let (Some(high), Some(low)) = (
+                ferrox_core::hex::digit(pair[0]),
+                ferrox_core::hex::digit(pair[1]),
+            )
+        {
+            // SAFETY: `written <= at < bytes.len()`, so the slot is inside the reserved window.
+            unsafe { ptr.add(written).write(high << 4 | low) };
+            written += 1;
+            at += 3;
+        } else {
+            // SAFETY: `written <= at < bytes.len()`, so the slot is inside the reserved window.
+            unsafe { ptr.add(written).write(byte) };
+            written += 1;
+            at += 1;
+        }
+    }
+    // SAFETY: every written byte came from the input, a space or a decoded escape, and the capacity is the input length.
+    unsafe { out.set_len(written) };
+    text_from_utf8(out)
+}
+
+fn text_from_utf8(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    }
 }
 
 fn hmac_sha1(key: &[u8], message: &[u8]) -> Vec<u8> {
@@ -1221,7 +1243,7 @@ fn request_form(
             response.status
         ));
     }
-    let text = String::from_utf8_lossy(&response.body);
+    let text = text_from_utf8(response.body);
     let form = parse_auth_form(&text);
     if let Some(token) = form.session_token.clone() {
         *cookie = Some(token);
@@ -1301,8 +1323,7 @@ fn target_path(target: &str, server: &ServerUrl) -> Result<String, String> {
 }
 
 fn read_response(session: &mut ClientSession<Connection>) -> Result<HttpResponse, String> {
-    let head = read_head(session)?;
-    let text = String::from_utf8_lossy(&head);
+    let text = text_from_utf8(read_head(session)?);
     let mut lines = text.split("\r\n");
     let status_line = lines
         .next()
@@ -1422,7 +1443,7 @@ fn read_line(session: &mut ClientSession<Connection>) -> Result<String, String> 
             if line.last() == Some(&b'\r') {
                 line.pop();
             }
-            return Ok(String::from_utf8_lossy(&line).into_owned());
+            return Ok(text_from_utf8(line));
         }
         line.push(byte[0]);
     }
@@ -1739,8 +1760,7 @@ fn connect_cstp(
     session
         .flush()
         .map_err(|error| format!("openconnect: CSTP CONNECT flush: {error}"))?;
-    let head = read_head(&mut session)?;
-    let text = String::from_utf8_lossy(&head);
+    let text = text_from_utf8(read_head(&mut session)?);
     let mut lines = text.split("\r\n");
     let status = lines
         .next()
@@ -2213,5 +2233,172 @@ mod tests {
             )
             .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod percent_cost {
+    fn old_decode(value: &str) -> String {
+        let bytes = value.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut index = 0;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'%' if index + 2 < bytes.len() => {
+                    let high = (bytes[index + 1] as char).to_digit(16);
+                    let low = (bytes[index + 2] as char).to_digit(16);
+                    if let (Some(high), Some(low)) = (high, low) {
+                        out.push((high * 16 + low) as u8);
+                        index += 3;
+                        continue;
+                    }
+                    out.push(bytes[index]);
+                }
+                b'+' => out.push(b' '),
+                byte => out.push(byte),
+            }
+            index += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    #[inline(never)]
+    fn percent_fast(value: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::percent_decode(std::hint::black_box(value)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn percent_old(value: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_decode(std::hint::black_box(value)).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_anyconnect_percent_decode_costs_the_run() {
+        let plain = "a-plain-return-to-path-with-no-escape".repeat(4);
+        assert_eq!(percent_fast(&plain, 4), percent_old(&plain, 4));
+        let escaped = "a%20b%2Fc%3Dd+e".repeat(16);
+        assert_eq!(percent_fast(&escaped, 4), percent_old(&escaped, 4));
+        let (decoded, counts) =
+            ferrox_core::alloc_count::measure(|| super::percent_decode(&escaped));
+        assert_eq!(decoded, old_decode(&escaped));
+        assert_eq!(
+            counts.allocs, 1,
+            "one buffer moves into the string: {counts:?}"
+        );
+        assert_eq!(
+            decoded.capacity(),
+            escaped.len(),
+            "the input-sized buffer is kept"
+        );
+        let (_, old_counts) = ferrox_core::alloc_count::measure(|| old_decode(&escaped));
+        assert_eq!(
+            old_counts.allocs, 2,
+            "the old lossy copy allocated twice: {old_counts:?}"
+        );
+        for value in [
+            "",
+            "%",
+            "%2",
+            "%2G",
+            "%zz",
+            "+",
+            "a+b",
+            "a%2fb",
+            "a%2Fb",
+            "%E2%82%AC",
+            "%FF",
+            "é",
+            "a?b",
+        ] {
+            assert_eq!(super::percent_decode(value), old_decode(value), "{value:?}");
+        }
+        let alphabet = ['%', '2', 'F', 'g', '+', 'a'];
+        let mut buf = String::new();
+        for len in 0..=4usize {
+            let count = alphabet.len().pow(u32::try_from(len).expect("fits"));
+            for code in 0..count {
+                let mut rest = code;
+                buf.clear();
+                for _ in 0..len {
+                    buf.push(alphabet[rest % alphabet.len()]);
+                    rest /= alphabet.len();
+                }
+                assert_eq!(super::percent_decode(&buf), old_decode(&buf), "{buf:?}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod line_cost {
+    use super::text_from_utf8;
+
+    const LINE: &str = "Content-Security-Policy: default-src 'none'; connect-src 'self'; frame-ancestors 'none'; script-src 'nonce-1a2b3c4d5e6f'";
+
+    #[allow(clippy::needless_pass_by_value)]
+    fn old_line(line: Vec<u8>) -> String {
+        String::from_utf8_lossy(&line).into_owned()
+    }
+
+    #[inline(never)]
+    fn line_fast(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let line = std::hint::black_box(LINE.as_bytes().to_vec());
+            total = total.wrapping_add(text_from_utf8(line).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn line_old(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let line = std::hint::black_box(LINE.as_bytes().to_vec());
+            total = total.wrapping_add(old_line(line).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_http_head_line_costs_one_buffer() {
+        assert_eq!(line_fast(4), line_old(4));
+        let want = old_line(LINE.as_bytes().to_vec());
+        let (line, counts) =
+            ferrox_core::alloc_count::measure(|| text_from_utf8(LINE.as_bytes().to_vec()));
+        assert_eq!(line, want);
+        assert_eq!(
+            counts.allocs, 1,
+            "only the caller's buffer is allocated; it moves into the line string: {counts:?}"
+        );
+        assert_eq!(
+            line.capacity(),
+            LINE.len(),
+            "the input-sized buffer is kept"
+        );
+        let (_, old_counts) =
+            ferrox_core::alloc_count::measure(|| old_line(LINE.as_bytes().to_vec()));
+        assert_eq!(
+            old_counts.allocs, 2,
+            "the old lossy copy allocated twice: {old_counts:?}"
+        );
+        for value in [
+            b"".as_slice(),
+            b"HTTP/1.1 200 OK",
+            b"\xFF",
+            b"x-\xE2\x82\xAC",
+            b"broken\xE2\x82",
+        ] {
+            let value = value.to_vec();
+            assert_eq!(text_from_utf8(value.clone()), old_line(value));
+        }
     }
 }

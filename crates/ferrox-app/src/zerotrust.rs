@@ -444,73 +444,116 @@ fn hex_nibble(byte: u8) -> Option<u8> {
     ferrox_core::hex::digit(byte)
 }
 
+fn decode_pair(high: u8, low: u8) -> Option<u8> {
+    if let (Some(high), Some(low)) = (hex_nibble(high), hex_nibble(low)) {
+        return Some(high << 4 | low);
+    }
+    let pair = [high, low];
+    std::str::from_utf8(&pair)
+        .ok()
+        .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+}
+
 fn percent_decode(raw: &str) -> String {
     let bytes = raw.as_bytes();
-    if !bytes.contains(&b'%') && !bytes.contains(&b'+') {
+    let Some(first) = ferrox_core::foxy::octet_either_in(bytes, 0, b'%', b'+') else {
         return raw.to_owned();
-    }
+    };
     let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        let start = index;
-        while index < bytes.len() && bytes[index] != b'%' && bytes[index] != b'+' {
-            index += 1;
-        }
-        out.extend_from_slice(&bytes[start..index]);
-        if index == bytes.len() {
-            break;
-        }
-        if bytes[index] == b'+' {
+    let mut at = 0;
+    let mut hit = first;
+    loop {
+        out.extend_from_slice(&bytes[at..hit]);
+        if bytes[hit] == b'+' {
             out.push(b' ');
-            index += 1;
-            continue;
+            at = hit + 1;
+        } else if let Some(pair) = bytes.get(hit + 1..hit + 3)
+            && let Some(byte) = decode_pair(pair[0], pair[1])
+        {
+            out.push(byte);
+            at = hit + 3;
+        } else {
+            out.push(b'%');
+            at = hit + 1;
         }
-        if index + 2 < bytes.len() {
-            let pair = &bytes[index + 1..index + 3];
-            let decoded = hex_nibble(pair[0])
-                .zip(hex_nibble(pair[1]))
-                .map(|(high, low)| (high << 4) | low)
-                .or_else(|| {
-                    std::str::from_utf8(pair)
-                        .ok()
-                        .and_then(|hex| u8::from_str_radix(hex, 16).ok())
-                });
-            if let Some(byte) = decoded {
-                out.push(byte);
-                index += 3;
-                continue;
-            }
-        }
-        out.push(b'%');
-        index += 1;
+        let Some(next) = ferrox_core::foxy::octet_either_in(bytes, at, b'%', b'+') else {
+            out.extend_from_slice(&bytes[at..]);
+            break;
+        };
+        hit = next;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    match String::from_utf8(out) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    }
 }
 
 fn percent_encode(out: &mut String, text: &str) {
-    if text.bytes().all(percent_keep) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let bytes = text.as_bytes();
+    let Some(first) = percent_escape_in(bytes, 0) else {
         out.push_str(text);
         return;
+    };
+    out.reserve(bytes.len().saturating_mul(3));
+    // SAFETY: only ASCII octets are appended below, so the string stays valid UTF-8, and the reserved window holds up to three octets per input byte.
+    let vec = unsafe { out.as_mut_vec() };
+    let mut written = vec.len();
+    let ptr: *mut u8 = vec.as_mut_ptr();
+    if first > 0 {
+        // SAFETY: `first <= bytes.len()` and the reserved window begins at `written = vec.len()`.
+        unsafe {
+            ptr.add(written)
+                .copy_from_nonoverlapping(bytes.as_ptr(), first);
+        };
+        written += first;
     }
-    for byte in text.bytes() {
-        match byte {
-            b' ' => out.push('+'),
-            other if percent_keep(other) => out.push(char::from(other)),
-            _ => {
-                const HEX: &[u8; 16] = b"0123456789ABCDEF";
-                out.push('%');
-                out.push(char::from(HEX[usize::from(byte >> 4)]));
-                out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    for &byte in &bytes[first..] {
+        if PERCENT_KEEP[usize::from(byte)] {
+            // SAFETY: the output is at most three octets per input byte, inside the reserved window.
+            unsafe { ptr.add(written).write(byte) };
+            written += 1;
+        } else if byte == b' ' {
+            // SAFETY: the output is at most three octets per input byte, inside the reserved window.
+            unsafe { ptr.add(written).write(b'+') };
+            written += 1;
+        } else {
+            // SAFETY: the output is at most three octets per input byte, inside the reserved window.
+            unsafe {
+                ptr.add(written).write(b'%');
+                ptr.add(written + 1).write(HEX[usize::from(byte >> 4)]);
+                ptr.add(written + 2).write(HEX[usize::from(byte & 0x0f)]);
             }
+            written += 3;
         }
     }
+    // SAFETY: `written` octets were initialized from ASCII bytes and are exactly the appended string contents.
+    unsafe { vec.set_len(written) };
 }
 
-fn percent_keep(byte: u8) -> bool {
+const fn percent_keep(byte: u8) -> bool {
     matches!(
         byte,
         b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~'
     )
+}
+
+const PERCENT_KEEP: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut at = 0usize;
+    while at < 256 {
+        table[at] = percent_keep(at as u8);
+        at += 1;
+    }
+    table
+};
+
+fn percent_escape_in(bytes: &[u8], from: usize) -> Option<usize> {
+    bytes
+        .get(from..)?
+        .iter()
+        .position(|&byte| !PERCENT_KEEP[usize::from(byte)])
+        .map(|hit| from + hit)
 }
 
 fn form_encode(form: &[(&str, &str)]) -> String {
@@ -2954,6 +2997,39 @@ mod percent_cost {
         super::percent_encode(&mut fast, escaped);
         old_encode(&mut old, escaped);
         assert_eq!(fast, old);
+        for byte in 0u8..=127 {
+            let single = (byte as char).to_string();
+            let mut fast = String::new();
+            let mut old = String::new();
+            super::percent_encode(&mut fast, &single);
+            old_encode(&mut old, &single);
+            assert_eq!(fast, old, "{byte:#x}");
+        }
+        for text in ["", "é", "aé b", "~-._", "\u{7f}", "\u{ff}", "a+b", "a%20b"] {
+            let mut fast = String::new();
+            let mut old = String::new();
+            super::percent_encode(&mut fast, text);
+            old_encode(&mut old, text);
+            assert_eq!(fast, old, "{text:?}");
+        }
+        let alphabet = ['a', 'Z', '0', '-', '.', '~', ' ', '/', '%', '?'];
+        let mut buf = String::new();
+        for len in 0..=3usize {
+            let count = alphabet.len().pow(u32::try_from(len).expect("fits"));
+            for code in 0..count {
+                let mut rest = code;
+                buf.clear();
+                for _ in 0..len {
+                    buf.push(alphabet[rest % alphabet.len()]);
+                    rest /= alphabet.len();
+                }
+                let mut fast = String::new();
+                let mut old = String::new();
+                super::percent_encode(&mut fast, &buf);
+                old_encode(&mut old, &buf);
+                assert_eq!(fast, old, "{buf:?}");
+            }
+        }
     }
 }
 
@@ -3034,5 +3110,56 @@ mod decode_cost {
         let escaped = "a+query%20value%2Fwith%3Fescapes";
         assert_eq!(decode_fast(escaped, 4), decode_old(escaped, 4));
         assert_eq!(super::percent_decode(escaped), old_decode(escaped));
+        let (decoded, counts) =
+            ferrox_core::alloc_count::measure(|| super::percent_decode(escaped));
+        assert_eq!(decoded, old_decode(escaped));
+        assert_eq!(
+            counts.allocs, 1,
+            "one buffer moves into the string: {counts:?}"
+        );
+        assert_eq!(
+            decoded.capacity(),
+            escaped.len(),
+            "the input-sized buffer is kept"
+        );
+        let (_, old_counts) = ferrox_core::alloc_count::measure(|| old_decode(escaped));
+        assert_eq!(
+            old_counts.allocs, 2,
+            "the old lossy copy allocated twice: {old_counts:?}"
+        );
+        for raw in [
+            "",
+            "%",
+            "%2",
+            "%2G",
+            "%zz",
+            "+",
+            "a+b",
+            "a%2fb",
+            "a%2Fb",
+            "%+F",
+            "%+a",
+            "%+G",
+            "%E2%82%AC",
+            "%FF",
+            "é",
+            "a?b",
+        ] {
+            assert_eq!(super::percent_decode(raw), old_decode(raw), "{raw:?}");
+        }
+        let alphabet = ['%', '+', '2', 'F', 'g', 'a'];
+        let mut buf = String::new();
+        for len in 0..=4usize {
+            let count = alphabet.len().pow(u32::try_from(len).expect("fits"));
+            for code in 0..count {
+                let mut rest = code;
+                buf.clear();
+                for _ in 0..len {
+                    buf.push(alphabet[rest % alphabet.len()]);
+                    rest /= alphabet.len();
+                }
+                assert_eq!(super::percent_decode(&buf), old_decode(&buf), "{buf:?}");
+            }
+        }
     }
 }

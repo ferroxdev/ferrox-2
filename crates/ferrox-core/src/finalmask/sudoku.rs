@@ -461,45 +461,71 @@ impl Encoder {
     }
 
     fn encode_pure(&mut self, p: &[u8]) -> io::Result<()> {
+        let (padding_min, padding_max) = (self.padding_min, self.padding_max);
+        let factor = if padding_max != 0 { 9 } else { 4 };
         self.out
-            .reserve(p.len().saturating_mul(9).saturating_add(8));
+            .reserve(p.len().saturating_mul(factor).saturating_add(8));
         let mut out = mem::take(&mut self.out);
         let tables = &self.tables;
         let len = tables.len();
-        let (padding_min, padding_max) = (self.padding_min, self.padding_max);
-        let pad = padding_max != 0;
         let rng = &mut self.rng;
         let chance = &mut self.chance;
         let mut table_index = self.table_index;
-        for &byte in p {
-            let table = &tables[table_index];
-            if pad && should_pad(rng, chance, padding_min, padding_max)? {
-                push_pure_pad(rng, &mut out, &table.layout)?;
+        if padding_max == 0 {
+            for &byte in p {
+                let table = &tables[table_index];
+                let Some(choices) = table
+                    .encode
+                    .get(usize::from(byte))
+                    .filter(|list| !list.is_empty())
+                else {
+                    self.out = out;
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "sudoku table missing an entry",
+                    ));
+                };
+                let hints = choices[rng.int_n(choices.len())?];
+                let perm = PERM4[rng.int_n(PERM4.len())?];
+                out.extend_from_slice(&[
+                    hints[usize::from(perm[0])],
+                    hints[usize::from(perm[1])],
+                    hints[usize::from(perm[2])],
+                    hints[usize::from(perm[3])],
+                ]);
+                table_index = next_slot(table_index, len);
             }
-            let choices = table
-                .encode
-                .get(byte as usize)
-                .filter(|list| !list.is_empty());
-            let Some(choices) = choices else {
-                self.out = out;
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "sudoku table missing an entry",
-                ));
-            };
-            let hints = choices[rng.int_n(choices.len())?];
-            let perm = PERM4[rng.int_n(PERM4.len())?];
-            for index in perm {
-                if pad && should_pad(rng, chance, padding_min, padding_max)? {
+        } else {
+            for &byte in p {
+                let table = &tables[table_index];
+                if should_pad(rng, chance, padding_min, padding_max)? {
                     push_pure_pad(rng, &mut out, &table.layout)?;
                 }
-                out.push(hints[index as usize]);
+                let Some(choices) = table
+                    .encode
+                    .get(usize::from(byte))
+                    .filter(|list| !list.is_empty())
+                else {
+                    self.out = out;
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "sudoku table missing an entry",
+                    ));
+                };
+                let hints = choices[rng.int_n(choices.len())?];
+                let perm = PERM4[rng.int_n(PERM4.len())?];
+                for index in perm {
+                    if should_pad(rng, chance, padding_min, padding_max)? {
+                        push_pure_pad(rng, &mut out, &table.layout)?;
+                    }
+                    out.push(hints[usize::from(index)]);
+                }
+                table_index = next_slot(table_index, len);
             }
-            table_index = next_slot(table_index, len);
-        }
-        let table = &tables[table_index];
-        if pad && should_pad(rng, chance, padding_min, padding_max)? {
-            push_pure_pad(rng, &mut out, &table.layout)?;
+            let table = &tables[table_index];
+            if should_pad(rng, chance, padding_min, padding_max)? {
+                push_pure_pad(rng, &mut out, &table.layout)?;
+            }
         }
         self.table_index = table_index;
         self.out = out;

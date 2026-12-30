@@ -1225,15 +1225,14 @@ pub(crate) fn demux(
     }
     let mut found = None;
     if let Ok(map) = state.punch.lock() {
-        let screen_ok = map.values().any(|(meta, _)| {
-            realm::punch_salt_key(packet, &meta.obfs)
-                .is_some_and(|key| realm::magic_matches(packet, &key))
-        });
-        if !screen_ok {
-            return false;
-        }
         for (meta, sender) in map.values() {
-            if let Some(decoded) = realm::decode_punch(packet, meta) {
+            let Some(key) = realm::punch_salt_key(packet, &meta.obfs) else {
+                continue;
+            };
+            if !realm::magic_matches(packet, &key) {
+                continue;
+            }
+            if let Some(decoded) = realm::decode_punch_with_key(packet, meta, &key) {
                 found = Some((decoded.packet_type, meta.clone(), sender.clone()));
                 break;
             }
@@ -2273,6 +2272,44 @@ mod tests {
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(1)).expect("the waiter"),
             from
+        );
+    }
+
+    #[test]
+    fn a_punch_passes_decoy_metas_to_its_waiter() {
+        let state = RealmState::new();
+        let decoy = Metadata {
+            nonce: [1; realm::NONCE_SIZE],
+            obfs: [2; realm::OBFS_SIZE],
+        };
+        let (decoy_tx, decoy_rx) = std::sync::mpsc::channel();
+        state
+            .punch
+            .lock()
+            .expect("punch lock")
+            .insert(decoy.nonce, (decoy, decoy_tx));
+        let meta = Metadata {
+            nonce: [7; realm::NONCE_SIZE],
+            obfs: [9; realm::OBFS_SIZE],
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        state
+            .punch
+            .lock()
+            .expect("punch lock")
+            .insert(meta.nonce, (meta.clone(), tx));
+        let sock = crate::quic::Datagram::plain(UdpSocket::bind("127.0.0.1:0").expect("binds"));
+        let mut packet = [0u8; realm::MAX_WIRE_LEN];
+        let written = realm::encode_punch(PacketType::Ack, &meta, &mut packet).expect("ack packet");
+        let from: SocketAddr = "127.0.0.1:9".parse().expect("address");
+        assert!(demux(&state, &sock, &packet[..written], from));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)).expect("the waiter"),
+            from
+        );
+        assert!(
+            decoy_rx.recv_timeout(Duration::from_millis(10)).is_err(),
+            "a decoy meta is never delivered a packet its key did not screen"
         );
     }
 

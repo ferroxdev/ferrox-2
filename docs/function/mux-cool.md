@@ -30,10 +30,10 @@ graph TD
 <!-- counts:begin -->
 | key | value | checked by |
 | --- | --- | --- |
-| ops-retired-instructions | 610304 | scripts/count-ops.sh |
+| ops-retired-instructions | 651264 | scripts/count-ops.sh |
 | seconds-per-framed-megabyte | UNBLESSED | CI parity.yml |
 | frame-encode-ops-retired-instructions | 876544 | scripts/count-ops.sh |
-| header-encode-ops-retired-instructions | 507904 | scripts/count-ops.sh |
+| header-encode-ops-retired-instructions | 491520 | scripts/count-ops.sh |
 | maximum-frame-payload-bytes | 8192 | ferrox-core-mux::tests::the_decoder_refuses_only_what_it_cannot_frame |
 | downlink-copies-per-byte-written | 0 | ferrox-app-proxy::tests::a_two_part_write_hands_the_payload_over_by_pointer |
 | xudp-uplink-copies-per-byte-written | 0 | ferrox-app-proxy::tests::xudp_uplink_hands_the_payload_over_by_pointer |

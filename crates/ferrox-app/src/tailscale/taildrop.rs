@@ -1193,7 +1193,7 @@ fn read_head(stream: &mut Connection) -> io::Result<Option<(RequestHead, Vec<u8>
     let mut buffer = Vec::new();
     let mut block = [0u8; 1024];
     loop {
-        if let Some(at) = find_header_end(&buffer) {
+        if let Some(at) = ferrox_core::foxy::head_end(&buffer) {
             let head = String::from_utf8_lossy(&buffer[..at]).into_owned();
             let leftover = buffer[at + 4..].to_vec();
             return parse_head(&head).map(|head| Some((head, leftover)));
@@ -1213,10 +1213,6 @@ fn read_head(stream: &mut Connection) -> io::Result<Option<(RequestHead, Vec<u8>
         }
         buffer.extend_from_slice(&block[..read]);
     }
-}
-
-fn find_header_end(buffer: &[u8]) -> Option<usize> {
-    buffer.windows(4).position(|window| window == b"\r\n\r\n")
 }
 
 fn parse_head(head: &str) -> io::Result<RequestHead> {
@@ -1284,22 +1280,34 @@ fn parse_range(head: &RequestHead) -> Result<i64, ()> {
 
 fn percent_decode(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
+    if ferrox_core::foxy::octet_in(bytes, 0, b'%').is_none() {
+        return Some(text.to_owned());
+    }
     let mut out = Vec::with_capacity(bytes.len());
+    let ptr: *mut u8 = out.as_mut_ptr();
+    let mut written = 0usize;
     let mut at = 0;
     while at < bytes.len() {
-        if bytes[at] == b'%' {
+        let byte = bytes[at];
+        if byte == b'%' {
             if at + 2 >= bytes.len() {
                 return None;
             }
-            let high = (bytes[at + 1] as char).to_digit(16)?;
-            let low = (bytes[at + 2] as char).to_digit(16)?;
-            out.push(((high << 4) | low) as u8);
+            let high = ferrox_core::hex::digit(bytes[at + 1])?;
+            let low = ferrox_core::hex::digit(bytes[at + 2])?;
+            // SAFETY: `written <= at < bytes.len()`, so the slot is inside the reserved window.
+            unsafe { ptr.add(written).write((high << 4) | low) };
+            written += 1;
             at += 3;
         } else {
-            out.push(bytes[at]);
+            // SAFETY: `written <= at < bytes.len()`, so the slot is inside the reserved window.
+            unsafe { ptr.add(written).write(byte) };
+            written += 1;
             at += 1;
         }
     }
+    // SAFETY: every written byte came from the input or a decoded escape, and the capacity is the input length.
+    unsafe { out.set_len(written) };
     String::from_utf8(out).ok()
 }
 
@@ -2635,5 +2643,140 @@ mod tests {
         assert!(
             matches!(error, TaildropError::Other(message) if message.contains("unexpected end of file"))
         );
+    }
+}
+
+#[cfg(test)]
+mod percent_cost {
+    fn old_digit(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    fn old_decode(text: &str) -> Option<String> {
+        let bytes = text.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut at = 0;
+        while at < bytes.len() {
+            if bytes[at] == b'%' {
+                if at + 2 >= bytes.len() {
+                    return None;
+                }
+                let high = old_digit(bytes[at + 1])?;
+                let low = old_digit(bytes[at + 2])?;
+                out.push((high << 4) | low);
+                at += 3;
+            } else {
+                out.push(bytes[at]);
+                at += 1;
+            }
+        }
+        String::from_utf8(out).ok()
+    }
+
+    #[inline(never)]
+    fn percent_fast(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                super::percent_decode(std::hint::black_box(text))
+                    .map_or(0, |decoded| decoded.len()),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn percent_old(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                old_decode(std::hint::black_box(text)).map_or(0, |decoded| decoded.len()),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_taildrop_percent_decode_costs_the_run() {
+        let plain = "a-plain-taildrop-file-name-with-no-escape".repeat(4);
+        assert_eq!(percent_fast(&plain, 4), percent_old(&plain, 4));
+        let escaped = "a%20b%2Fc%3Dd%2Ee".repeat(16);
+        assert_eq!(percent_fast(&escaped, 4), percent_old(&escaped, 4));
+        for text in [
+            "",
+            "%",
+            "%2",
+            "%2G",
+            "%zz",
+            "a%2fb",
+            "a%2Fb",
+            "%E2%82%AC",
+            "%FF",
+            "é",
+            "a?b",
+        ] {
+            assert_eq!(super::percent_decode(text), old_decode(text), "{text:?}");
+        }
+        let alphabet = ['%', '2', 'F', 'g', '+', 'a'];
+        let mut buf = String::new();
+        for len in 0..=4usize {
+            let count = alphabet.len().pow(u32::try_from(len).expect("fits"));
+            for code in 0..count {
+                let mut rest = code;
+                buf.clear();
+                for _ in 0..len {
+                    buf.push(alphabet[rest % alphabet.len()]);
+                    rest /= alphabet.len();
+                }
+                assert_eq!(super::percent_decode(&buf), old_decode(&buf), "{buf:?}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod head_cost {
+    #[inline(never)]
+    fn head_old(buffer: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                std::hint::black_box(buffer)
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
+                    .unwrap_or(0),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn head_new(buffer: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                ferrox_core::foxy::head_end(std::hint::black_box(buffer)).unwrap_or(0),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_taildrop_head_scan_costs_the_word_scan() {
+        let head = b"PUT /taildrop/file HTTP/1.1\r\nHost: node.example.ts.net\r\nContent-Length: 128\r\nConnection: keep-alive\r\nCache-Control: no-store\r\nX-Tailscale-Request-Id: 0123456789abcdef\r\n\r\nbody";
+        assert_eq!(head_old(head, 4), head_new(head, 4));
+        for length in 0..head.len() {
+            assert_eq!(
+                head_old(&head[..length], 1),
+                head_new(&head[..length], 1),
+                "{length}"
+            );
+        }
+        assert_eq!(head_old(head, 64), head_new(head, 64));
     }
 }

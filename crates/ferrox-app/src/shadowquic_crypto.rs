@@ -54,7 +54,7 @@ use rustls::crypto::CryptoProvider;
 use rustls::pki_types::ServerName;
 use rustls::quic::{
     Connection, DirectionalKeys, HeaderProtectionKey, KeyChange, Keys, PacketKey, PacketKeySet,
-    Secrets, Suite, Tag, Version as TlsVersion,
+    Secrets, Space, Suite, Tag, Version as TlsVersion,
 };
 use rustls::{CipherSuite, Error as TlsError};
 
@@ -540,9 +540,11 @@ struct ShadowSession {
 }
 
 impl ShadowSession {
-    fn read_inner_hs(&mut self, buf: &[u8]) -> Result<(), TransportError> {
+    fn read_inner_hs(&mut self, buf: &[u8], space: Space) -> Result<(), TransportError> {
         let result = match self.inner.as_mut() {
-            Some(inner) => inner.read_hs(buf).map_err(|error| error.to_string()),
+            Some(inner) => inner
+                .read_hs_in_space(buf, space)
+                .map_err(|error| error.to_string()),
             None => return Ok(()),
         };
         if let Err(reason) = result {
@@ -610,7 +612,7 @@ impl crypto::Session for ShadowSession {
             .is_none_or(|inner| inner.is_handshaking())
     }
 
-    fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
+    fn read_handshake(&mut self, buf: &[u8], space: Space) -> Result<bool, TransportError> {
         if self.inner.is_none() {
             let Some(mut pending) = self.pending.take() else {
                 return Ok(false);
@@ -655,7 +657,7 @@ impl crypto::Session for ShadowSession {
             self.inner = Some(Connection::Server(conn));
             let leftover = pending.input.split_off(total);
             if !leftover.is_empty() {
-                self.read_inner_hs(&leftover)?;
+                self.read_inner_hs(&leftover, space)?;
             }
             return Ok(false);
         }
@@ -686,14 +688,14 @@ impl crypto::Session for ShadowSession {
                 }
                 let rest = self.client_incoming.split_off(total);
                 self.client_incoming = Vec::new();
-                self.read_inner_hs(&hello)?;
+                self.read_inner_hs(&hello, space)?;
                 if !rest.is_empty() {
-                    self.read_inner_hs(&rest)?;
+                    self.read_inner_hs(&rest, space)?;
                 }
                 return Ok(false);
             }
         }
-        self.read_inner_hs(buf)?;
+        self.read_inner_hs(buf, space)?;
         Ok(false)
     }
 

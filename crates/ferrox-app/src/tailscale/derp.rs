@@ -82,6 +82,13 @@ struct Frame {
     body: Vec<u8>,
 }
 
+fn health_string(body: Vec<u8>) -> String {
+    match String::from_utf8(body) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    }
+}
+
 fn field_str(value: &Json, key: &str, what: &str) -> Result<Option<String>, String> {
     match value.get(key) {
         None | Some(Json::Null) => Ok(None),
@@ -577,8 +584,7 @@ impl DerpClient {
                     }));
                 }
                 FRAME_HEALTH => {
-                    let text = String::from_utf8_lossy(&frame.body).into_owned();
-                    return Ok(Some(DerpEvent::Health(text)));
+                    return Ok(Some(DerpEvent::Health(health_string(frame.body))));
                 }
                 FRAME_RESTARTING => {
                     if frame.body.len() != 8 {
@@ -947,6 +953,73 @@ mod tests {
                 self.bytes.lock().unwrap().extend_from_slice(part);
             }
             true
+        }
+    }
+}
+
+#[cfg(test)]
+mod health_cost {
+    use super::health_string;
+
+    const HEALTH: &str =
+        "{\"health\":\"ok\",\"detail\":\"the relay is reachable and serving peers\"}";
+
+    #[allow(clippy::needless_pass_by_value)]
+    fn old_health(body: Vec<u8>) -> String {
+        String::from_utf8_lossy(&body).into_owned()
+    }
+
+    #[inline(never)]
+    fn health_fast(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let body = std::hint::black_box(HEALTH.as_bytes().to_vec());
+            total = total.wrapping_add(health_string(body).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn health_old(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let body = std::hint::black_box(HEALTH.as_bytes().to_vec());
+            total = total.wrapping_add(old_health(body).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_derp_health_body_costs_one_buffer() {
+        assert_eq!(health_fast(4), health_old(4));
+        let want = old_health(HEALTH.as_bytes().to_vec());
+        let (text, counts) =
+            ferrox_core::alloc_count::measure(|| health_string(HEALTH.as_bytes().to_vec()));
+        assert_eq!(text, want);
+        assert_eq!(
+            counts.allocs, 1,
+            "only the caller's buffer is allocated; it moves into the health string: {counts:?}"
+        );
+        assert_eq!(
+            text.capacity(),
+            HEALTH.len(),
+            "the input-sized buffer is kept"
+        );
+        let (_, old_counts) =
+            ferrox_core::alloc_count::measure(|| old_health(HEALTH.as_bytes().to_vec()));
+        assert_eq!(
+            old_counts.allocs, 2,
+            "the old lossy copy allocated twice: {old_counts:?}"
+        );
+        for value in [
+            b"".as_slice(),
+            b"ok",
+            b"\xFF",
+            b"health\xE2\x82\xAC",
+            b"broken\xE2\x82",
+        ] {
+            let value = value.to_vec();
+            assert_eq!(health_string(value.clone()), old_health(value));
         }
     }
 }

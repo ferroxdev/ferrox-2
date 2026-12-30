@@ -91,6 +91,31 @@ pub(crate) fn quiet(stream: &Connection) {
 fn upgrade_head_end(head: &[u8]) -> Option<usize> {
     let crlf = ferrox_core::foxy::head_end(head).map(|at| at + 4);
     let mut lf = None;
+    let mut from = 0;
+    while let Some(at) = ferrox_core::foxy::octet_in(head, from, b'\n') {
+        if at + 1 >= head.len() {
+            break;
+        }
+        if head[at + 1] == b'\n' {
+            lf = Some(at + 2);
+            break;
+        }
+        if head[at + 1] == b'\r' && head.get(at + 2) == Some(&b'\n') {
+            lf = Some(at + 3);
+            break;
+        }
+        from = at + 1;
+    }
+    match (crlf, lf) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+#[cfg(test)]
+fn upgrade_head_end_byte_loop(head: &[u8]) -> Option<usize> {
+    let crlf = ferrox_core::foxy::head_end(head).map(|at| at + 4);
+    let mut lf = None;
     let mut at = 0;
     while at + 1 < head.len() {
         if head[at] == b'\n' {
@@ -2108,6 +2133,67 @@ mod tests {
         let end = upgrade_head_end(head).expect("an empty line");
         assert_eq!(&head[..end], b"POST / HTTP/1.1\nHost: x\n\n");
     }
+
+    /// The octet walk is the byte loop at every shape: exhaustive over the three
+    /// octets a terminator can hold, then every planted start and every word
+    /// boundary a stride can leave a candidate beside.
+    #[test]
+    fn the_octet_lf_walk_is_the_byte_loop_at_every_head() {
+        const ALPHABET: [u8; 3] = *b"?\r\n";
+        let mut small = [0u8; 8];
+        for len in 0..=8usize {
+            for code in 0..ALPHABET.len().pow(len as u32) {
+                let mut rest = code;
+                for slot in &mut small[..len] {
+                    *slot = ALPHABET[rest % ALPHABET.len()];
+                    rest /= ALPHABET.len();
+                }
+                let view = &small[..len];
+                assert_eq!(
+                    upgrade_head_end(view),
+                    super::upgrade_head_end_byte_loop(view),
+                    "exhaustive {view:?}"
+                );
+            }
+        }
+        for len in (0..=80usize).chain([127, 128, 129, 511, 512, 513]) {
+            let base: Vec<u8> = (0..len)
+                .map(|i| if i % 5 == 0 { b'\r' } else { b'a' })
+                .collect();
+            for start in 0..len {
+                for tail in [&b"\n\n"[..], &b"\n\r\n"[..], &b"\r\n\r\n"[..]] {
+                    if start + tail.len() <= len {
+                        let mut head = base.clone();
+                        head[start..start + tail.len()].copy_from_slice(tail);
+                        assert_eq!(
+                            upgrade_head_end(&head),
+                            super::upgrade_head_end_byte_loop(&head),
+                            "len {len} start {start} tail {tail:?}"
+                        );
+                    }
+                }
+            }
+        }
+        let mut word = 0x9e37_79b9_7f4a_7c15_u64;
+        for _ in 0..5000 {
+            word ^= word << 13;
+            word ^= word >> 7;
+            word ^= word << 17;
+            let len = (word as usize >> 7) % 130;
+            let mut head = Vec::with_capacity(len);
+            for _ in 0..len {
+                word ^= word << 13;
+                word ^= word >> 7;
+                word ^= word << 17;
+                head.push(ALPHABET[(word as usize >> 11) % ALPHABET.len()]);
+            }
+            assert_eq!(
+                upgrade_head_end(&head),
+                super::upgrade_head_end_byte_loop(&head),
+                "{head:?}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2224,5 +2310,79 @@ mod path_cost {
                 "{target:?} vs {path:?}"
             );
         }
+        let target_alphabet = ['%', '2', 'F', 'a'];
+        let path_alphabet = ['%', '2', 'F', 'a', ' '];
+        let mut targets = Vec::new();
+        let mut target = String::new();
+        for len in 0..=3usize {
+            let count = target_alphabet.len().pow(u32::try_from(len).expect("fits"));
+            for code in 0..count {
+                let mut rest = code;
+                target.clear();
+                for _ in 0..len {
+                    target.push(target_alphabet[rest % target_alphabet.len()]);
+                    rest /= target_alphabet.len();
+                }
+                targets.push(target.clone());
+                targets.push(format!("{target}?x"));
+            }
+        }
+        let mut paths = Vec::new();
+        let mut path = String::new();
+        for len in 0..=3usize {
+            let count = path_alphabet.len().pow(u32::try_from(len).expect("fits"));
+            for code in 0..count {
+                let mut rest = code;
+                path.clear();
+                for _ in 0..len {
+                    path.push(path_alphabet[rest % path_alphabet.len()]);
+                    rest /= path_alphabet.len();
+                }
+                paths.push(path.clone());
+            }
+        }
+        for target in &targets {
+            for path in &paths {
+                assert_eq!(
+                    super::path_matches(target, path),
+                    path_old(target, path),
+                    "{target:?} vs {path:?}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod head_cost {
+    #[inline(never)]
+    fn head_fast(head: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total
+                .wrapping_add(super::upgrade_head_end(std::hint::black_box(head)).unwrap_or(0));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn head_byte(head: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                super::upgrade_head_end_byte_loop(std::hint::black_box(head)).unwrap_or(0),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_head_end_costs_the_two_scans() {
+        let head = b"GET / HTTP/1.1\r\nHost: example.invalid\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+        assert_eq!(
+            super::upgrade_head_end(head),
+            super::upgrade_head_end_byte_loop(head)
+        );
+        assert_eq!(head_fast(head, 4), head_byte(head, 4));
     }
 }

@@ -344,62 +344,79 @@ impl VlessLink {
             None => head,
         };
         assert!(out.len() >= need, "vless header buffer too short");
-        let mut at = 0;
-        let written = self.write_request(command, addr, target_port, |bytes| {
-            out[at..at + bytes.len()].copy_from_slice(bytes);
-            at += bytes.len();
-        });
-        debug_assert_eq!(written, need);
-        at
+        // SAFETY: the assert left room for the header and the target was parsed before the write.
+        unsafe {
+            self.write_request_at(command, addr, target_port, out.as_mut_ptr());
+        }
+        need
     }
 
     #[must_use]
     pub fn encode_request_header(&self, target_host: &str, target_port: u16) -> Vec<u8> {
-        let len = self.request_header_len(target_host);
-        let mut out = Vec::with_capacity(len);
         let addr = Addr::of(target_host);
-        let written = self.write_request(Command::Tcp, Some(addr), target_port, |bytes| {
-            out.extend_from_slice(bytes);
-        });
-        debug_assert_eq!(written, len);
+        let len = 1 + 16 + self.addons_len() + 1 + 2 + addr.wire_len();
+        let mut out = Vec::with_capacity(len);
+        // SAFETY: with_capacity made room for the header, which set_len publishes after every byte is written.
+        unsafe {
+            self.write_request_at(Command::Tcp, Some(addr), target_port, out.as_mut_ptr());
+            out.set_len(len);
+        }
         out
     }
 
-    /// Write the request's fields through one sink, so the caller's slice and its own vector share
-    /// the order without either staging the other.
-    fn write_request(
+    /// Write the request's fields at `dst` in the wire order, with no staging buffer.
+    ///
+    /// # Safety
+    /// `dst` must be valid for writes of the request header's encoded length.
+    unsafe fn write_request_at(
         &self,
         command: Command,
         addr: Option<Addr<'_>>,
         target_port: u16,
-        mut put: impl FnMut(&[u8]),
-    ) -> usize {
-        let vision = self.is_vision();
-        put(&[0]);
-        put(&self.uuid_bytes);
-        if vision {
-            put(&[VISION_ADDONS.len() as u8]);
-            put(&VISION_ADDONS);
-        } else {
-            put(&[0]);
-        }
-        put(&[command.byte()]);
-        let mut written = 17 + self.addons_len() + 1;
-        if let Some(addr) = addr {
-            put(&target_port.to_be_bytes());
-            let family = match addr {
-                Addr::V4(_) => crate::addr::IPV4,
-                Addr::V6(_) => crate::addr::IPV6,
-                Addr::Name(_) => crate::addr::DOMAIN,
-            };
-            put(&[family]);
-            if let Addr::Name(bytes) = addr {
-                put(&[bytes.len() as u8]);
+        dst: *mut u8,
+    ) {
+        let mut at = dst;
+        // SAFETY: the caller guarantees room for the head, target and address below.
+        unsafe {
+            at.write(0);
+            at = at.add(1);
+            std::ptr::copy_nonoverlapping(self.uuid_bytes.as_ptr(), at, 16);
+            at = at.add(16);
+            if self.is_vision() {
+                at.write(VISION_ADDONS.len() as u8);
+                at = at.add(1);
+                std::ptr::copy_nonoverlapping(VISION_ADDONS.as_ptr(), at, VISION_ADDONS.len());
+                at = at.add(VISION_ADDONS.len());
+            } else {
+                at.write(0);
+                at = at.add(1);
             }
-            put(addr.body());
-            written += 2 + addr.wire_len();
+            at.write(command.byte());
+            at = at.add(1);
+            if let Some(addr) = addr {
+                at.cast::<u16>().write_unaligned(target_port.to_be());
+                at = at.add(2);
+                match addr {
+                    Addr::V4(octets) => {
+                        at.write(crate::addr::IPV4);
+                        at = at.add(1);
+                        std::ptr::copy_nonoverlapping(octets.as_ptr(), at, 4);
+                    }
+                    Addr::V6(octets) => {
+                        at.write(crate::addr::IPV6);
+                        at = at.add(1);
+                        std::ptr::copy_nonoverlapping(octets.as_ptr(), at, 16);
+                    }
+                    Addr::Name(bytes) => {
+                        at.write(crate::addr::DOMAIN);
+                        at = at.add(1);
+                        at.write(bytes.len() as u8);
+                        at = at.add(1);
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), at, bytes.len());
+                    }
+                }
+            }
         }
-        written
     }
 
     pub fn decode_response_header(buf: &[u8]) -> Result<usize, VlessError> {
@@ -1019,19 +1036,28 @@ fn percent_decode(s: &str) -> String {
         return s.to_owned();
     }
     let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(high), Some(low)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+    let ptr: *mut u8 = out.as_mut_ptr();
+    let mut written = 0usize;
+    let mut at = 0;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if byte == b'%'
+            && let Some(pair) = bytes.get(at + 1..at + 3)
+            && let (Some(high), Some(low)) = (hex_val(pair[0]), hex_val(pair[1]))
         {
-            out.push(high << 4 | low);
-            i += 3;
-            continue;
+            // SAFETY: `written <= at < bytes.len()` and `at` advances by at least as much as `written`, so the slot is inside the reserved window.
+            unsafe { ptr.add(written).write(high << 4 | low) };
+            written += 1;
+            at += 3;
+        } else {
+            // SAFETY: `written <= at < bytes.len()`, so the slot is inside the reserved window.
+            unsafe { ptr.add(written).write(byte) };
+            written += 1;
+            at += 1;
         }
-        out.push(bytes[i]);
-        i += 1;
     }
+    // SAFETY: every written byte came from the input or a decoded escape, and the capacity is the input length.
+    unsafe { out.set_len(written) };
     String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
@@ -2102,6 +2128,204 @@ mod tests {
         assert_eq!(seal.blocks_used(), 2);
     }
 
+    #[inline]
+    fn old_write_request(
+        link: &VlessLink,
+        command: Command,
+        addr: Option<Addr<'_>>,
+        target_port: u16,
+        mut put: impl FnMut(&[u8]),
+    ) -> usize {
+        let vision = link.is_vision();
+        put(&[0]);
+        put(&link.uuid_bytes);
+        if vision {
+            put(&[VISION_ADDONS.len() as u8]);
+            put(&VISION_ADDONS);
+        } else {
+            put(&[0]);
+        }
+        put(&[command.byte()]);
+        let mut written = 17 + link.addons_len() + 1;
+        if let Some(addr) = addr {
+            put(&target_port.to_be_bytes());
+            let family = match addr {
+                Addr::V4(_) => crate::addr::IPV4,
+                Addr::V6(_) => crate::addr::IPV6,
+                Addr::Name(_) => crate::addr::DOMAIN,
+            };
+            put(&[family]);
+            if let Addr::Name(bytes) = addr {
+                put(&[bytes.len() as u8]);
+            }
+            put(addr.body());
+            written += 2 + addr.wire_len();
+        }
+        written
+    }
+
+    #[inline]
+    fn old_request_into(
+        link: &VlessLink,
+        command: Command,
+        target_host: &str,
+        target_port: u16,
+        out: &mut [u8],
+    ) -> usize {
+        let addr = carries_address(command).then(|| Addr::of(target_host));
+        let head = 1 + 16 + link.addons_len() + 1;
+        let need = match &addr {
+            Some(addr) => head + 2 + addr.wire_len(),
+            None => head,
+        };
+        assert!(out.len() >= need, "vless header buffer too short");
+        let mut at = 0;
+        let written = old_write_request(link, command, addr, target_port, |bytes| {
+            out[at..at + bytes.len()].copy_from_slice(bytes);
+            at += bytes.len();
+        });
+        debug_assert_eq!(written, need);
+        at
+    }
+
+    #[inline]
+    fn old_request_header(link: &VlessLink, target_host: &str, target_port: u16) -> Vec<u8> {
+        let len = link.request_header_len(target_host);
+        let mut out = Vec::with_capacity(len);
+        let addr = Addr::of(target_host);
+        let written = old_write_request(link, Command::Tcp, Some(addr), target_port, |bytes| {
+            out.extend_from_slice(bytes);
+        });
+        debug_assert_eq!(written, len);
+        out
+    }
+
+    #[inline(never)]
+    fn request_old(
+        link: &VlessLink,
+        command: Command,
+        host: &str,
+        port: u16,
+        out: &mut [u8],
+    ) -> usize {
+        old_request_into(link, command, host, port, out)
+    }
+
+    #[inline(never)]
+    fn request_new(
+        link: &VlessLink,
+        command: Command,
+        host: &str,
+        port: u16,
+        out: &mut [u8],
+    ) -> usize {
+        link.encode_request_into(command, host, port, out)
+    }
+
+    #[inline(never)]
+    fn header_old(link: &VlessLink, host: &str, port: u16) -> Vec<u8> {
+        old_request_header(link, host, port)
+    }
+
+    #[inline(never)]
+    fn header_new(link: &VlessLink, host: &str, port: u16) -> Vec<u8> {
+        link.encode_request_header(host, port)
+    }
+
+    #[test]
+    fn the_request_header_writes_into_one_window() {
+        let vision = VlessLink::parse(BRIEF_LINK).expect("parses");
+        let plain = VlessLink::parse(
+            "vless://aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee@192.0.2.53:80?security=none&encryption=none&type=tcp#plain",
+        )
+        .expect("parses");
+        let long = "d".repeat(crate::addr::MAX_DOMAIN + 17);
+        let hosts = [
+            "",
+            "a",
+            "example.com",
+            "192.0.2.53",
+            "2001:db8::1",
+            "::",
+            "a:b",
+            long.as_str(),
+        ];
+        for link in [&vision, &plain] {
+            for command in [Command::Tcp, Command::Udp, Command::Mux, Command::Reverse] {
+                for &host in &hosts {
+                    for port in [0u16, 80, 443, u16::MAX] {
+                        let len = link.request_command_len(command, host);
+                        let mut old = vec![0xeau8; len + 8];
+                        let mut new = vec![0xeau8; len + 8];
+                        let old_ptr = old.as_ptr();
+                        let new_ptr = new.as_ptr();
+                        assert_eq!(
+                            request_old(link, command, host, port, &mut old),
+                            request_new(link, command, host, port, &mut new)
+                        );
+                        assert_eq!(old, new, "{command:?} {host} {port}");
+                        assert_eq!(old.as_ptr(), old_ptr);
+                        assert_eq!(new.as_ptr(), new_ptr);
+                    }
+                }
+            }
+            for &host in &hosts {
+                for port in [0u16, 80, 443, u16::MAX] {
+                    assert_eq!(
+                        header_old(link, host, port),
+                        header_new(link, host, port),
+                        "{host} {port}"
+                    );
+                }
+            }
+        }
+        let mut old_fold = 0usize;
+        let mut new_fold = 0usize;
+        let mut old_buf = vec![0u8; vision.request_header_len("2001:db8::1")];
+        let mut new_buf = vec![0u8; old_buf.len()];
+        for _ in 0..2048 {
+            for host in ["192.0.2.53", "2001:db8::1", "example.com"] {
+                old_fold = old_fold.wrapping_add(request_old(
+                    &vision,
+                    Command::Tcp,
+                    std::hint::black_box(host),
+                    443,
+                    &mut old_buf,
+                ));
+                new_fold = new_fold.wrapping_add(request_new(
+                    &vision,
+                    Command::Tcp,
+                    std::hint::black_box(host),
+                    443,
+                    &mut new_buf,
+                ));
+                old_fold = old_fold
+                    .wrapping_add(header_old(&vision, std::hint::black_box(host), 443).len());
+                new_fold = new_fold
+                    .wrapping_add(header_new(&vision, std::hint::black_box(host), 443).len());
+            }
+        }
+        assert_eq!(old_fold, new_fold);
+    }
+
+    #[test]
+    fn the_request_header_parses_its_target_once() {
+        let link = VlessLink::parse(BRIEF_LINK).expect("parses");
+        crate::addr::reset_of_calls();
+        let header = link.encode_request_header("example.com", 443);
+        assert_eq!(
+            crate::addr::of_calls(),
+            1,
+            "the header length and write share one parse of the target"
+        );
+        assert_eq!(header.len(), link.request_header_len("example.com"));
+        let mut buf = vec![0u8; link.request_header_len("example.com")];
+        crate::addr::reset_of_calls();
+        let n = link.encode_into("example.com", 443, &mut buf);
+        assert_eq!(crate::addr::of_calls(), 1);
+        assert_eq!(&buf[..n], &header[..]);
+    }
+
     #[test]
     fn seal_len_is_exact() {
         let mut seal = VisionSeal::new(&SEAL_KEY, &SEAL_NONCE, &SEAL_UUID);
@@ -2207,6 +2431,20 @@ mod percent_cost {
             "a?b",
         ] {
             assert_eq!(super::percent_decode(value), percent_old(value), "{value}");
+        }
+        let alphabet = ['%', '2', 'F', 'g', '+', 'a'];
+        let mut buf = String::new();
+        for len in 0..=4usize {
+            let count = alphabet.len().pow(u32::try_from(len).expect("fits"));
+            for code in 0..count {
+                let mut rest = code;
+                buf.clear();
+                for _ in 0..len {
+                    buf.push(alphabet[rest % alphabet.len()]);
+                    rest /= alphabet.len();
+                }
+                assert_eq!(super::percent_decode(&buf), percent_old(&buf), "{buf:?}");
+            }
         }
     }
 }

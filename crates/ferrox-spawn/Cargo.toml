@@ -11,7 +11,7 @@ description = "Android spawn shim: vfork+execve the engine with its TUN descript
 crate-type = ["cdylib"]
 
 [target.'cfg(target_os = "android")'.dependencies]
-jni = "0.21"
+jni = "0.22"
 libc = "0.2"
 
 [lints]

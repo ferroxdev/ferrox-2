@@ -29,6 +29,13 @@ pub use model::{
 };
 pub use service::Client;
 
+pub(crate) fn ureq_tls_config() -> ureq::tls::TlsConfig {
+    ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::Rustls)
+        .unversioned_rustls_crypto_provider(std::sync::Arc::new(ferrox_core::tls::ring_provider()))
+        .build()
+}
+
 /// Human-readable byte count with one decimal place, for either GUI.
 #[must_use]
 #[allow(clippy::cast_precision_loss)]

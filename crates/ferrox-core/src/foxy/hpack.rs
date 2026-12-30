@@ -112,15 +112,38 @@ fn huffman() -> &'static Huffman {
 }
 
 /// Decodes one Huffman-coded string: the 257th entry is the EOS code rather than a symbol, so a block decoding one is malformed, and only the all-ones prefix under eight bits may follow the last symbol. The unread bits sit in one register, refilled up to eight bytes at a time, so a symbol costs a shift and a load of the 4096-entry static table beside the probe rows — it answers every code of length `PEEK` or shorter, which is most of the printable ASCII range — and a miss hands the register's high bits to the same serial probe the pre-table decoder ran, for the 13..30-bit codes, without reading a byte for it.
+#[allow(clippy::too_many_lines)]
 pub fn huffman_decode(code: &[u8], out: &mut Vec<u8>) -> Option<()> {
-    out.reserve(decoded_bound(code.len()));
+    let bound = decoded_bound(code.len());
+    out.reserve(bound);
     let table = huffman();
+    let start = out.len();
+    let base = out.as_mut_ptr();
+    let mut written = 0usize;
+    macro_rules! emit {
+        ($symbol:expr) => {{
+            // SAFETY: `reserve` opened `bound` slots and every emitted symbol spends at least `SHORTEST` of the `8 * code.len()` bits, so `written < bound`.
+            unsafe {
+                base.add(start + written).write($symbol);
+            }
+            written += 1;
+        }};
+    }
+    macro_rules! finish {
+        ($value:expr) => {{
+            // SAFETY: the caller's prefix and all `written` emitted symbols are initialized.
+            unsafe {
+                out.set_len(start + written);
+            }
+            return $value;
+        }};
+    }
     // The register is left-justified at the next unread bit, so consuming a symbol is one shift, and `held + 8 * (code.len() - cursor)` is the string's remaining bit count at every point of the walk.
     let mut held = 0u64;
     let mut bits = 0usize;
     let mut cursor = 0usize;
     'symbol: loop {
-        while bits <= 56 && cursor < code.len() {
+        while bits < MAX_BITS && cursor < code.len() {
             let take = ((64 - bits) / 8).min(code.len() - cursor);
             if cursor + 8 <= code.len() {
                 let raw =
@@ -140,7 +163,7 @@ pub fn huffman_decode(code: &[u8], out: &mut Vec<u8>) -> Option<()> {
         }
         let entry = table.primary[(held >> (64 - PEEK)) as usize];
         if entry != 0 {
-            out.push((entry >> 5) as u8);
+            emit!((entry >> 5) as u8);
             let used = usize::from(entry & 31);
             held <<= used;
             bits -= used;
@@ -157,14 +180,20 @@ pub fn huffman_decode(code: &[u8], out: &mut Vec<u8>) -> Option<()> {
             }
             let symbol = table.symbols[table.base[length] as usize + offset as usize];
             if symbol == 256 {
-                return None;
+                finish!(None);
             }
-            out.push(symbol as u8);
+            emit!(symbol as u8);
             held <<= length;
             bits -= length;
             continue 'symbol;
         }
-        return None;
+        finish!(None);
+    }
+    if bits == 0 {
+        finish!(Some(()));
+    }
+    if held >> (64 - bits) == (1u64 << bits) - 1 {
+        finish!(if bits < 8 { Some(()) } else { None });
     }
     let mut acc = 0u32;
     let mut length = 0usize;
@@ -178,17 +207,17 @@ pub fn huffman_decode(code: &[u8], out: &mut Vec<u8>) -> Option<()> {
         if offset < probe as u32 {
             let symbol = table.symbols[table.base[length] as usize + offset as usize];
             if symbol == 256 {
-                return None;
+                finish!(None);
             }
-            out.push(symbol as u8);
+            emit!(symbol as u8);
             acc = 0;
             length = 0;
         }
     }
     if length != 0 && (length >= 8 || acc != (1 << length) - 1) {
-        return None;
+        finish!(None);
     }
-    Some(())
+    finish!(Some(()));
 }
 
 /// Encodes one Huffman-coded string: each symbol's canonical code from the same table the decoder derives, written MSB-first, the last byte padded with the EOS prefix.

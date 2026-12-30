@@ -701,7 +701,7 @@ fn handshake_bounded(
     verify: bool,
     timeout: std::time::Duration,
 ) -> Result<PingReport, HandshakeError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(ferrox_core::tls::ring_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .map_err(|error| HandshakeError::Handshake(error.to_string()))?;
@@ -904,7 +904,7 @@ impl rustls::client::danger::ServerCertVerifier for NoVerify {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        ferrox_core::tls::ring_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -1194,7 +1194,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let handle = std::thread::spawn(move || {
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let provider = Arc::new(ferrox_core::tls::ring_provider());
             let config = rustls::ServerConfig::builder_with_provider(provider)
                 .with_protocol_versions(&[&rustls::version::TLS13])
                 .expect("versions")

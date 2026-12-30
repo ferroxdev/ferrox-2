@@ -51,14 +51,16 @@ struct Segment {
 
 impl Segment {
     fn encode(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.conv.to_le_bytes());
-        out.push(self.cmd);
-        out.push(self.frg);
-        out.extend_from_slice(&self.wnd.to_le_bytes());
-        out.extend_from_slice(&self.ts.to_le_bytes());
-        out.extend_from_slice(&self.sn.to_le_bytes());
-        out.extend_from_slice(&self.una.to_le_bytes());
-        out.extend_from_slice(&(self.data.len() as u32).to_le_bytes());
+        let mut head = [0u8; OVERHEAD];
+        head[..4].copy_from_slice(&self.conv.to_le_bytes());
+        head[4] = self.cmd;
+        head[5] = self.frg;
+        head[6..8].copy_from_slice(&self.wnd.to_le_bytes());
+        head[8..12].copy_from_slice(&self.ts.to_le_bytes());
+        head[12..16].copy_from_slice(&self.sn.to_le_bytes());
+        head[16..20].copy_from_slice(&self.una.to_le_bytes());
+        head[20..].copy_from_slice(&(self.data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&head);
     }
 }
 
@@ -102,9 +104,9 @@ pub(crate) struct Kcp {
     nocwnd: i32,
     stream: i32,
     defer_new_data: bool,
-    snd_queue: Vec<Segment>,
-    rcv_queue: Vec<Segment>,
-    snd_buf: Vec<Segment>,
+    snd_queue: VecDeque<Segment>,
+    rcv_queue: VecDeque<Segment>,
+    snd_buf: VecDeque<Segment>,
     rcv_buf: Vec<Segment>,
     acklist: Vec<AckItem>,
     data_pool: Vec<Vec<u8>>,
@@ -142,9 +144,9 @@ impl Kcp {
             nocwnd: 0,
             stream: 0,
             defer_new_data: false,
-            snd_queue: Vec::new(),
-            rcv_queue: Vec::new(),
-            snd_buf: Vec::new(),
+            snd_queue: VecDeque::new(),
+            rcv_queue: VecDeque::new(),
+            snd_buf: VecDeque::new(),
             rcv_buf: Vec::new(),
             acklist: Vec::new(),
             data_pool: Vec::new(),
@@ -198,7 +200,7 @@ impl Kcp {
 
     fn take_queued(&mut self, max: usize) -> Option<(Vec<u8>, u8)> {
         let (len, frg) = {
-            let first = self.snd_queue.first()?;
+            let first = self.snd_queue.front()?;
             (first.data.len(), first.frg)
         };
         if len > max {
@@ -208,22 +210,26 @@ impl Kcp {
             self.snd_queue[0].data.drain(..max);
             return Some((chunk, frg));
         }
-        let mut segment = self.snd_queue.remove(0);
+        let mut segment = self.snd_queue.pop_front()?;
         if self.stream != 0 {
             while segment.data.len() < max {
-                let Some(next) = self.snd_queue.first() else {
+                let Some(next_len) = self.snd_queue.front().map(|seg| seg.data.len()) else {
                     break;
                 };
                 let take = max - segment.data.len();
-                if next.data.len() <= take {
-                    let mut next = self.snd_queue.remove(0);
+                if next_len <= take {
+                    let Some(mut next) = self.snd_queue.pop_front() else {
+                        break;
+                    };
                     segment.data.extend_from_slice(&next.data);
                     next.data.clear();
                     if self.data_pool.len() < DATA_POOL {
                         self.data_pool.push(next.data);
                     }
                 } else {
-                    let next = &mut self.snd_queue[0];
+                    let Some(next) = self.snd_queue.front_mut() else {
+                        break;
+                    };
                     segment.data.extend_from_slice(&next.data[..take]);
                     next.data.drain(..take);
                     break;
@@ -284,7 +290,7 @@ impl Kcp {
             debug_assert!(2 + out.len() <= budget);
             budget = budget.saturating_sub(2 + out.len());
             available -= 1;
-            self.snd_buf.push(segment);
+            self.snd_buf.push_back(segment);
             output(out);
         }
     }
@@ -299,7 +305,7 @@ impl Kcp {
     }
 
     pub(crate) fn peek_size(&self) -> i32 {
-        let Some(first) = self.rcv_queue.first() else {
+        let Some(first) = self.rcv_queue.front() else {
             return -1;
         };
         if first.frg == 0 {
@@ -327,20 +333,21 @@ impl Kcp {
             return -2;
         }
         let fast_recover = self.rcv_queue.len() >= self.rcv_wnd as usize;
-        let mut count = 0usize;
         let mut offset = 0usize;
-        for seg in &self.rcv_queue {
-            buffer[offset..offset + seg.data.len()].copy_from_slice(&seg.data);
-            offset += seg.data.len();
-            count += 1;
-            if seg.frg == 0 {
+        while let Some(front) = self.rcv_queue.front() {
+            let len = front.data.len();
+            let frg = front.frg;
+            buffer[offset..offset + len].copy_from_slice(&front.data);
+            offset += len;
+            let Some(mut seg) = self.rcv_queue.pop_front() else {
                 break;
-            }
-        }
-        for mut seg in self.rcv_queue.drain(..count) {
+            };
             if !seg.data.is_empty() && self.data_pool.len() < DATA_POOL {
                 seg.data.clear();
                 self.data_pool.push(seg.data);
+            }
+            if frg == 0 {
+                break;
             }
         }
         let mut moved = 0usize;
@@ -354,7 +361,7 @@ impl Kcp {
         }
         if moved > 0 {
             for seg in self.rcv_buf.drain(..moved) {
-                self.rcv_queue.push(seg);
+                self.rcv_queue.push_back(seg);
             }
         }
         if self.rcv_queue.len() < self.rcv_wnd as usize && fast_recover {
@@ -369,7 +376,7 @@ impl Kcp {
         }
         let mss = self.mss as usize;
         if self.stream != 0 {
-            if let Some(seg) = self.snd_queue.last_mut()
+            if let Some(seg) = self.snd_queue.back_mut()
                 && seg.data.len() < mss
             {
                 let extend = (mss - seg.data.len()).min(buffer.len());
@@ -402,7 +409,7 @@ impl Kcp {
                 },
                 ..Segment::default()
             };
-            self.snd_queue.push(seg);
+            self.snd_queue.push_back(seg);
             buffer = &buffer[size..];
         }
         0
@@ -429,7 +436,7 @@ impl Kcp {
     }
 
     fn shrink_buf(&mut self) {
-        self.snd_una = self.snd_buf.first().map_or(self.snd_nxt, |seg| seg.sn);
+        self.snd_una = self.snd_buf.front().map_or(self.snd_nxt, |seg| seg.sn);
     }
 
     fn parse_ack(&mut self, sn: u32) {
@@ -462,16 +469,19 @@ impl Kcp {
     }
 
     fn parse_una(&mut self, una: u32) -> usize {
-        let count = self
-            .snd_buf
-            .iter()
-            .take_while(|seg| timediff(una, seg.sn) > 0)
-            .count();
-        for mut seg in self.snd_buf.drain(..count) {
+        let mut count = 0usize;
+        while let Some(sn) = self.snd_buf.front().map(|seg| seg.sn) {
+            if timediff(una, sn) <= 0 {
+                break;
+            }
+            let Some(mut seg) = self.snd_buf.pop_front() else {
+                break;
+            };
             if !seg.data.is_empty() && self.data_pool.len() < DATA_POOL {
                 seg.data.clear();
                 self.data_pool.push(seg.data);
             }
+            count += 1;
         }
         count
     }
@@ -510,7 +520,7 @@ impl Kcp {
         }
         if count > 0 {
             for seg in self.rcv_buf.drain(..count) {
-                self.rcv_queue.push(seg);
+                self.rcv_queue.push_back(seg);
             }
         }
         None
@@ -634,14 +644,14 @@ impl Kcp {
         now: u32,
         output: &mut dyn FnMut(Vec<u8>),
     ) -> u32 {
-        let mut out = Vec::with_capacity(self.mtu as usize);
+        let mut out = Vec::new();
         macro_rules! make_space {
             ($space:expr) => {
-                if out.len() + $space > self.mtu as usize {
-                    if !out.is_empty() {
-                        output(std::mem::take(&mut out));
-                        out = Vec::with_capacity(self.mtu as usize);
-                    }
+                if out.len() + $space > self.mtu as usize && !out.is_empty() {
+                    output(std::mem::take(&mut out));
+                }
+                if out.capacity() == 0 {
+                    out.reserve_exact((self.mtu as usize).max($space));
                 }
             };
         }
@@ -715,11 +725,14 @@ impl Kcp {
                 new_count += 1;
             }
             if new_count > 0 {
-                for (i, mut seg) in self.snd_queue.drain(..new_count).enumerate() {
+                for i in 0..new_count {
+                    let Some(mut seg) = self.snd_queue.pop_front() else {
+                        break;
+                    };
                     seg.conv = self.conv;
                     seg.cmd = CMD_PUSH;
                     seg.sn = self.snd_nxt.wrapping_add(i as u32);
-                    self.snd_buf.push(seg);
+                    self.snd_buf.push_back(seg);
                 }
                 self.snd_nxt = next;
             }
@@ -1402,5 +1415,473 @@ mod tests {
         ));
         assert_eq!(conn.state.lock().unwrap().buffer.capacity(), capacity);
         conn.close();
+    }
+
+    #[test]
+    fn an_idle_flush_allocates_nothing() {
+        let mut kcp = Kcp::new(7);
+        let ((interval, sent), counts) = ferrox_core::alloc_count::measure(|| {
+            let mut sent = 0usize;
+            let interval = kcp.flush(false, 0, &mut |packet| {
+                sent = sent.wrapping_add(packet.len());
+            });
+            (interval, sent)
+        });
+        assert_eq!(interval, INTERVAL);
+        assert_eq!(sent, 0);
+        assert_eq!(counts.allocs, 0, "an idle flush allocated: {counts:?}");
+    }
+
+    #[test]
+    fn the_queues_keep_wire_order_across_receive_and_reply() {
+        let mut sender = Kcp::new(9);
+        let mut receiver = Kcp::new(9);
+        sender.no_delay(0, 0, 0, 1);
+        sender.wnd_size(64, 64);
+        receiver.wnd_size(64, 64);
+        for chunk in [
+            b"one".as_slice(),
+            b"two".as_slice(),
+            b"three".as_slice(),
+            b"four".as_slice(),
+        ] {
+            assert_eq!(sender.send(chunk), 0);
+        }
+        let mut packets = Vec::new();
+        sender.flush(false, 0, &mut |packet| packets.push(packet));
+        assert_eq!(packets.len(), 1);
+        for packet in &packets {
+            receiver.input(packet, false, false, 0, &mut |_| {});
+        }
+        let mut out = [0u8; 16];
+        for expected in [
+            b"one".as_slice(),
+            b"two".as_slice(),
+            b"three".as_slice(),
+            b"four".as_slice(),
+        ] {
+            assert_eq!(receiver.recv(&mut out), expected.len() as i32);
+            assert_eq!(&out[..expected.len()], expected);
+        }
+        assert_eq!(receiver.recv(&mut out), -1);
+    }
+
+    #[test]
+    fn the_segment_header_is_the_wire_layout() {
+        let seg = Segment {
+            conv: 0x1122_3344,
+            cmd: CMD_PUSH,
+            frg: 2,
+            wnd: 64,
+            ts: 0x5566_7788,
+            sn: 0x1234_5678,
+            una: 0x9abc_def0,
+            data: vec![0xab; 100],
+            ..Segment::default()
+        };
+        let mut out = Vec::new();
+        seg.encode(&mut out);
+        let mut old = Vec::new();
+        old.extend_from_slice(&seg.conv.to_le_bytes());
+        old.push(seg.cmd);
+        old.push(seg.frg);
+        old.extend_from_slice(&seg.wnd.to_le_bytes());
+        old.extend_from_slice(&seg.ts.to_le_bytes());
+        old.extend_from_slice(&seg.sn.to_le_bytes());
+        old.extend_from_slice(&seg.una.to_le_bytes());
+        old.extend_from_slice(&(seg.data.len() as u32).to_le_bytes());
+        assert_eq!(out, old);
+    }
+
+    const PROBE_ROUNDS: usize = 8;
+    const HEADER_ROUNDS: usize = 1024;
+
+    #[inline(never)]
+    fn flush_queue_probe(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut kcp = Kcp::new(7);
+            kcp.no_delay(0, 0, 0, 1);
+            kcp.wnd_size(16, 16);
+            kcp.rmt_wnd = 16;
+            kcp.set_mtu(1400);
+            for i in 0..64u8 {
+                kcp.send(&[i; 16]);
+            }
+            for step in 0..4u32 {
+                kcp.flush(false, step, &mut |packet| {
+                    total = total.wrapping_add(packet.len());
+                });
+                kcp.snd_una = kcp.snd_una.wrapping_add(16);
+            }
+        }
+        total
+    }
+
+    #[test]
+    fn the_kcp_flush_queue_probe_costs_the_queue_drain() {
+        assert_eq!(
+            flush_queue_probe(PROBE_ROUNDS),
+            PROBE_ROUNDS * 64 * (OVERHEAD + 16)
+        );
+    }
+
+    #[inline(never)]
+    fn budget_flush_probe(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut kcp = Kcp::new(7);
+            kcp.no_delay(0, 0, 0, 1);
+            kcp.wnd_size(64, 64);
+            kcp.rmt_wnd = 64;
+            kcp.set_mtu(1400);
+            kcp.defer_new_data();
+            for i in 0..64u8 {
+                kcp.send(&[i; 16]);
+            }
+            for _ in 0..64 {
+                kcp.flush_data_budget(2 + OVERHEAD + 16, 0, &mut |packet| {
+                    total = total.wrapping_add(packet.len());
+                });
+            }
+        }
+        total
+    }
+
+    #[test]
+    fn the_kcp_budget_flush_probe_costs_the_queue_drain() {
+        assert_eq!(
+            budget_flush_probe(PROBE_ROUNDS),
+            PROBE_ROUNDS * 64 * (OVERHEAD + 16)
+        );
+    }
+
+    #[inline(never)]
+    fn recv_queue_probe(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut kcp = Kcp::new(7);
+            kcp.wnd_size(64, 64);
+            kcp.rmt_wnd = 64;
+            for sn in 0..32u32 {
+                let packet = push(7, sn, &[sn as u8; 16]);
+                kcp.input(&packet, false, false, 0, &mut |_| {});
+            }
+            let mut out = [0u8; 64];
+            for _ in 0..32 {
+                total = total.wrapping_add(kcp.recv(&mut out).max(0) as usize);
+            }
+        }
+        total
+    }
+
+    #[test]
+    fn the_kcp_recv_queue_probe_costs_the_queue_drain() {
+        assert_eq!(recv_queue_probe(PROBE_ROUNDS), PROBE_ROUNDS * 32 * 16);
+    }
+
+    #[inline(never)]
+    fn parse_una_probe(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut kcp = Kcp::new(7);
+            kcp.snd_buf.extend((0..32u32).map(|sn| Segment {
+                sn,
+                ..Segment::default()
+            }));
+            for una in 1..=32u32 {
+                total = total.wrapping_add(kcp.parse_una(una));
+            }
+            std::hint::black_box(&kcp);
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn parse_una_old_probe(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut snd_buf: Vec<Segment> = (0..32u32)
+                .map(|sn| Segment {
+                    sn,
+                    ..Segment::default()
+                })
+                .collect();
+            let mut data_pool: Vec<Vec<u8>> = Vec::new();
+            for una in 1..=32u32 {
+                let count = snd_buf
+                    .iter()
+                    .take_while(|seg| timediff(una, seg.sn) > 0)
+                    .count();
+                for mut seg in snd_buf.drain(..count) {
+                    if !seg.data.is_empty() && data_pool.len() < DATA_POOL {
+                        seg.data.clear();
+                        data_pool.push(seg.data);
+                    }
+                }
+                total = total.wrapping_add(count);
+            }
+            std::hint::black_box((&snd_buf, &data_pool));
+        }
+        total
+    }
+
+    #[test]
+    fn the_kcp_parse_una_probe_costs_the_buffer_drain() {
+        assert_eq!(parse_una_probe(PROBE_ROUNDS), PROBE_ROUNDS * 32);
+        assert_eq!(
+            parse_una_old_probe(PROBE_ROUNDS),
+            parse_una_probe(PROBE_ROUNDS)
+        );
+    }
+
+    #[inline(never)]
+    fn idle_flush_probe(rounds: u32) -> u32 {
+        let mut kcp = Kcp::new(7);
+        let mut sent = 0usize;
+        let mut total = 0u32;
+        for step in 0..rounds {
+            total = total.wrapping_add(kcp.flush(false, step, &mut |packet| {
+                sent = sent.wrapping_add(packet.len());
+            }));
+        }
+        total.wrapping_add(sent as u32)
+    }
+
+    #[test]
+    fn the_kcp_idle_flush_probe_costs_no_work() {
+        assert_eq!(
+            idle_flush_probe(HEADER_ROUNDS as u32),
+            HEADER_ROUNDS as u32 * INTERVAL
+        );
+    }
+
+    #[inline(never)]
+    fn encode_old_probe(seg: &Segment, rounds: usize) -> usize {
+        let mut out = Vec::with_capacity(OVERHEAD);
+        let mut fold = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            out.extend_from_slice(&seg.conv.to_le_bytes());
+            out.push(seg.cmd);
+            out.push(seg.frg);
+            out.extend_from_slice(&seg.wnd.to_le_bytes());
+            out.extend_from_slice(&seg.ts.to_le_bytes());
+            out.extend_from_slice(&seg.sn.to_le_bytes());
+            out.extend_from_slice(&seg.una.to_le_bytes());
+            out.extend_from_slice(&(seg.data.len() as u32).to_le_bytes());
+            std::hint::black_box(&out);
+            fold = fold.wrapping_add(std::hint::black_box(out.len()));
+        }
+        fold
+    }
+
+    #[inline(never)]
+    fn encode_fast_probe(seg: &Segment, rounds: usize) -> usize {
+        let mut out = Vec::with_capacity(OVERHEAD);
+        let mut fold = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            seg.encode(&mut out);
+            std::hint::black_box(&out);
+            fold = fold.wrapping_add(std::hint::black_box(out.len()));
+        }
+        fold
+    }
+
+    #[test]
+    fn the_kcp_header_encode_probe_costs_the_header() {
+        let seg = Segment {
+            conv: 0x1122_3344,
+            cmd: CMD_PUSH,
+            frg: 2,
+            wnd: 64,
+            ts: 0x5566_7788,
+            sn: 0x1234_5678,
+            una: 0x9abc_def0,
+            data: vec![0xab; 100],
+            ..Segment::default()
+        };
+        let fast = encode_fast_probe(&seg, HEADER_ROUNDS);
+        let old = encode_old_probe(&seg, HEADER_ROUNDS);
+        assert_eq!(fast, HEADER_ROUNDS * OVERHEAD);
+        assert_eq!(fast, old);
+    }
+
+    #[inline(never)]
+    fn snd_queue_old_probe(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut snd_queue: Vec<Segment> = (0..64u32)
+                .map(|sn| Segment {
+                    data: vec![sn as u8; 16],
+                    ..Segment::default()
+                })
+                .collect();
+            let mut snd_buf: Vec<Segment> = Vec::new();
+            let mut snd_nxt = 0u32;
+            for _step in 0..4u32 {
+                let take = 16.min(snd_queue.len());
+                if take > 0 {
+                    for (i, mut seg) in snd_queue.drain(..take).enumerate() {
+                        seg.conv = 7;
+                        seg.cmd = CMD_PUSH;
+                        seg.sn = snd_nxt.wrapping_add(i as u32);
+                        snd_buf.push(seg);
+                    }
+                    snd_nxt = snd_nxt.wrapping_add(take as u32);
+                }
+            }
+            total = total.wrapping_add(snd_buf.iter().map(|seg| seg.data.len()).sum::<usize>());
+            std::hint::black_box((&snd_queue, &snd_buf));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn snd_queue_fast_probe(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut snd_queue: VecDeque<Segment> = (0..64u32)
+                .map(|sn| Segment {
+                    data: vec![sn as u8; 16],
+                    ..Segment::default()
+                })
+                .collect();
+            let mut snd_buf: VecDeque<Segment> = VecDeque::new();
+            let mut snd_nxt = 0u32;
+            for _step in 0..4u32 {
+                let take = 16.min(snd_queue.len());
+                for i in 0..take {
+                    let Some(mut seg) = snd_queue.pop_front() else {
+                        break;
+                    };
+                    seg.conv = 7;
+                    seg.cmd = CMD_PUSH;
+                    seg.sn = snd_nxt.wrapping_add(i as u32);
+                    snd_buf.push_back(seg);
+                }
+                snd_nxt = snd_nxt.wrapping_add(take as u32);
+            }
+            total = total.wrapping_add(snd_buf.iter().map(|seg| seg.data.len()).sum::<usize>());
+            std::hint::black_box((&snd_queue, &snd_buf));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn recv_drain_old_probe(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut rcv_queue: Vec<Segment> = (0..32u32)
+                .map(|sn| Segment {
+                    sn,
+                    data: vec![sn as u8; 16],
+                    ..Segment::default()
+                })
+                .collect();
+            let mut data_pool: Vec<Vec<u8>> = Vec::new();
+            let mut out = [0u8; 16];
+            for _ in 0..32 {
+                let first = rcv_queue.first().expect("queued");
+                out[..first.data.len()].copy_from_slice(&first.data);
+                std::hint::black_box(&out);
+                let mut count = 0usize;
+                for seg in &rcv_queue {
+                    count += 1;
+                    if seg.frg == 0 {
+                        break;
+                    }
+                }
+                for mut seg in rcv_queue.drain(..count) {
+                    if !seg.data.is_empty() && data_pool.len() < DATA_POOL {
+                        seg.data.clear();
+                        data_pool.push(seg.data);
+                    }
+                }
+                total = total.wrapping_add(out.len());
+            }
+            std::hint::black_box((&rcv_queue, &data_pool));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn recv_drain_fast_probe(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut rcv_queue: VecDeque<Segment> = (0..32u32)
+                .map(|sn| Segment {
+                    sn,
+                    data: vec![sn as u8; 16],
+                    ..Segment::default()
+                })
+                .collect();
+            let mut data_pool: Vec<Vec<u8>> = Vec::new();
+            let mut out = [0u8; 16];
+            for _ in 0..32 {
+                while let Some(front) = rcv_queue.front() {
+                    let len = front.data.len();
+                    let frg = front.frg;
+                    out[..len].copy_from_slice(&front.data);
+                    std::hint::black_box(&out);
+                    let Some(mut seg) = rcv_queue.pop_front() else {
+                        break;
+                    };
+                    if !seg.data.is_empty() && data_pool.len() < DATA_POOL {
+                        seg.data.clear();
+                        data_pool.push(seg.data);
+                    }
+                    if frg == 0 {
+                        break;
+                    }
+                }
+                total = total.wrapping_add(out.len());
+            }
+            std::hint::black_box((&rcv_queue, &data_pool));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn idle_buffer_old_probe(rounds: usize, mtu: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let out = Vec::<u8>::with_capacity(std::hint::black_box(mtu));
+            std::hint::black_box(&out);
+            total = total.wrapping_add(out.capacity());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn idle_buffer_fast_probe(rounds: usize, mtu: usize) -> usize {
+        std::hint::black_box(mtu);
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let out = Vec::<u8>::new();
+            std::hint::black_box(&out);
+            total = total.wrapping_add(out.capacity());
+        }
+        total
+    }
+
+    #[test]
+    fn the_kcp_queue_front_drain_probes_agree() {
+        assert_eq!(snd_queue_old_probe(PROBE_ROUNDS), PROBE_ROUNDS * 64 * 16);
+        assert_eq!(
+            snd_queue_old_probe(PROBE_ROUNDS),
+            snd_queue_fast_probe(PROBE_ROUNDS)
+        );
+        assert_eq!(recv_drain_old_probe(PROBE_ROUNDS), PROBE_ROUNDS * 32 * 16);
+        assert_eq!(
+            recv_drain_old_probe(PROBE_ROUNDS),
+            recv_drain_fast_probe(PROBE_ROUNDS)
+        );
+        assert_eq!(
+            idle_buffer_old_probe(HEADER_ROUNDS, 1400),
+            HEADER_ROUNDS * 1400
+        );
+        assert_eq!(idle_buffer_fast_probe(HEADER_ROUNDS, 1400), 0);
     }
 }

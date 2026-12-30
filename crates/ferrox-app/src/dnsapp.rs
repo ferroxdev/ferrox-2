@@ -4775,18 +4775,18 @@ mod resolver_tests {
         )
     }
 
-    /// Windows reserves separate TCP and UDP ephemeral ranges, so let TCP pick first and hold the failed listener so the next attempt draws a different port.
+    /// Windows reserves separate TCP and UDP ephemeral ranges, so pick a fixed high port and bind both stacks on it.
     fn same_port() -> (std::net::UdpSocket, std::net::TcpListener, u16) {
-        let mut held = Vec::new();
-        for _ in 0..128 {
-            let tcp = std::net::TcpListener::bind("127.0.0.1:0").expect("tcp bind");
-            let port = tcp.local_addr().expect("addr").port();
-            match std::net::UdpSocket::bind(("127.0.0.1", port)) {
-                Ok(udp) => return (udp, tcp, port),
-                Err(_) => held.push(tcp),
-            }
+        for port in (49152..=65535).chain(1024..49152) {
+            let Ok(tcp) = std::net::TcpListener::bind(("127.0.0.1", port)) else {
+                continue;
+            };
+            let Ok(udp) = std::net::UdpSocket::bind(("127.0.0.1", port)) else {
+                continue;
+            };
+            return (udp, tcp, port);
         }
-        panic!("udp on the same port as tcp");
+        panic!("no port free for both tcp and udp");
     }
 
     fn answer_with(query: &[u8], octets: [u8; 4]) -> Vec<u8> {

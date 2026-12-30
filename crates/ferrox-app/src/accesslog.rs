@@ -1000,12 +1000,52 @@ unsafe fn escape_mask(bytes: *const u8) -> u32 {
     _mm256_movemask_epi8(bad) as u32
 }
 
+#[cfg(target_arch = "aarch64")]
+fn escape_mask_neon(bytes: *const u8) -> u32 {
+    use core::arch::aarch64::{
+        vaddv_u8, vandq_u8, vceqq_u8, vcgeq_u8, vcleq_u8, vdupq_n_u8, vget_high_u8, vget_low_u8,
+        vld1q_u8, vorrq_u8,
+    };
+    const BITS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+    // SAFETY: the caller holds sixteen readable octets at `bytes`, and NEON is mandatory on aarch64.
+    unsafe {
+        let data = vld1q_u8(bytes);
+        let bad_range = vorrq_u8(
+            vcleq_u8(data, vdupq_n_u8(b' ')),
+            vcgeq_u8(data, vdupq_n_u8(0x7f)),
+        );
+        let brackets = vorrq_u8(
+            vorrq_u8(
+                vceqq_u8(data, vdupq_n_u8(b'\\')),
+                vceqq_u8(data, vdupq_n_u8(b'[')),
+            ),
+            vceqq_u8(data, vdupq_n_u8(b']')),
+        );
+        let weighted = vandq_u8(vorrq_u8(bad_range, brackets), vld1q_u8(BITS.as_ptr()));
+        u32::from(vaddv_u8(vget_low_u8(weighted)))
+            | (u32::from(vaddv_u8(vget_high_u8(weighted))) << 8)
+    }
+}
+
 /// A field holds one token: a path, tag or account that carries a control byte, whitespace or a
 /// bracket is escaped, not written through, so nothing a peer names can start a second field or record.
 fn push_escaped(out: &mut String, value: &str) {
     let bytes = value.as_bytes();
     let mut start = 0;
     let mut at = 0;
+    #[cfg(target_arch = "aarch64")]
+    if bytes.len() >= 16 {
+        while at + 16 <= bytes.len() {
+            // SAFETY: the load stays inside the sixteen bytes still ahead.
+            let mask = unsafe { escape_mask_neon(bytes.as_ptr().add(at)) };
+            if mask == 0 {
+                at += 16;
+                continue;
+            }
+            at += mask.trailing_zeros() as usize;
+            break;
+        }
+    }
     #[cfg(target_arch = "x86_64")]
     if bytes.len() >= 32 && std::is_x86_feature_detected!("avx2") {
         while at + 32 <= bytes.len() {
@@ -1149,29 +1189,67 @@ fn push_source(out: &mut String, source: Option<SocketAddr>, mask4: u8, mask6: i
 fn push_address(out: &mut String, address: SocketAddr, mask4: u8, mask6: i64) {
     match address {
         SocketAddr::V4(address) => {
-            if mask4 >= 32 {
-                for (index, &octet) in address.ip().octets().iter().enumerate() {
-                    if index > 0 {
-                        out.push('.');
-                    }
-                    push_octet(out, octet);
-                }
-            } else {
-                push_masked_v4(out, *address.ip(), mask4);
-            }
-            out.push(':');
-            push_u16(out, address.port());
+            let mut buf = [0u8; 21];
+            let len = write_v4(&mut buf, *address.ip(), mask4, address.port());
+            // SAFETY: `write_v4` writes only decimal digits, dots, colons, asterisks and ASCII text.
+            out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[..len]) });
         }
         SocketAddr::V6(address) => {
-            out.push('[');
-            push_masked_v6(out, *address.ip(), mask6);
-            out.push_str("]:");
-            push_u16(out, address.port());
+            let mut buf = [0u8; 56];
+            let len = write_v6(&mut buf, *address.ip(), mask6, address.port());
+            // SAFETY: `write_v6` writes only hexadecimal digits, dots, colons, brackets, slashes, digits and ASCII text.
+            out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[..len]) });
         }
     }
 }
 
-fn push_u16(out: &mut String, value: u16) {
+fn write_v4(dst: &mut [u8], ip: Ipv4Addr, mask4: u8, port: u16) -> usize {
+    let mut at = if mask4 >= 32 {
+        write_v4_full(dst, ip)
+    } else {
+        write_v4_masked(dst, ip, mask4)
+    };
+    dst[at] = b':';
+    at += 1;
+    at + write_u16(&mut dst[at..], port)
+}
+
+fn write_v4_full(dst: &mut [u8], ip: Ipv4Addr) -> usize {
+    let mut at = 0usize;
+    for (index, &octet) in ip.octets().iter().enumerate() {
+        if index > 0 {
+            dst[at] = b'.';
+            at += 1;
+        }
+        at += write_octet(&mut dst[at..], octet);
+    }
+    at
+}
+
+fn write_v4_masked(dst: &mut [u8], ip: Ipv4Addr, mask: u8) -> usize {
+    if mask == 0 {
+        let text = b"[Masked IPv4]";
+        dst[..text.len()].copy_from_slice(text);
+        return text.len();
+    }
+    let keep = usize::from(mask / 8);
+    let mut at = 0usize;
+    for (index, &octet) in ip.octets().iter().enumerate() {
+        if index > 0 {
+            dst[at] = b'.';
+            at += 1;
+        }
+        if index < keep {
+            at += write_octet(&mut dst[at..], octet);
+        } else {
+            dst[at] = b'*';
+            at += 1;
+        }
+    }
+    at
+}
+
+fn write_u16(dst: &mut [u8], value: u16) -> usize {
     let mut digits = [0u8; 5];
     let mut at = digits.len();
     let mut value = value;
@@ -1183,8 +1261,146 @@ fn push_u16(out: &mut String, value: u16) {
             break;
         }
     }
-    for &digit in &digits[at..] {
-        out.push(char::from(digit));
+    let len = digits.len() - at;
+    dst[..len].copy_from_slice(&digits[at..]);
+    len
+}
+
+fn write_v6(dst: &mut [u8], ip: Ipv6Addr, mask: i64, port: u16) -> usize {
+    let mut at = 0usize;
+    dst[at] = b'[';
+    at += 1;
+    at += write_masked_v6(&mut dst[at..], ip, mask);
+    dst[at] = b']';
+    at += 1;
+    dst[at] = b':';
+    at += 1;
+    at + write_u16(&mut dst[at..], port)
+}
+
+fn write_masked_v6(dst: &mut [u8], ip: Ipv6Addr, mask: i64) -> usize {
+    if mask == 128 {
+        return write_v6_full(dst, ip);
+    }
+    if mask == 0 {
+        let text = b"Masked IPv6";
+        dst[..text.len()].copy_from_slice(text);
+        return text.len();
+    }
+    if !(1..128).contains(&mask) {
+        let text = b"<nil>/";
+        dst[..text.len()].copy_from_slice(text);
+        return text.len() + write_i64(&mut dst[text.len()..], mask);
+    }
+    let bits = u128::from(ip) & (u128::MAX << (128 - mask as u32));
+    let mut at = write_v6_full(dst, Ipv6Addr::from(bits));
+    dst[at] = b'/';
+    at += 1;
+    at + write_u64(&mut dst[at..], mask as u64)
+}
+
+fn write_v6_full(dst: &mut [u8], ip: Ipv6Addr) -> usize {
+    if let Some(ipv4) = ip.to_ipv4_mapped() {
+        let text = b"::ffff:";
+        dst[..text.len()].copy_from_slice(text);
+        let mut at = text.len();
+        for (index, &octet) in ipv4.octets().iter().enumerate() {
+            if index > 0 {
+                dst[at] = b'.';
+                at += 1;
+            }
+            at += write_octet(&mut dst[at..], octet);
+        }
+        return at;
+    }
+    let segments = ip.segments();
+    let mut longest_start = 0usize;
+    let mut longest_len = 0usize;
+    let mut current_start = 0usize;
+    let mut current_len = 0usize;
+    for (index, &segment) in segments.iter().enumerate() {
+        if segment == 0 {
+            if current_len == 0 {
+                current_start = index;
+            }
+            current_len += 1;
+            if current_len > longest_len {
+                longest_start = current_start;
+                longest_len = current_len;
+            }
+        } else {
+            current_len = 0;
+        }
+    }
+    if longest_len > 1 {
+        let mut at = write_v6_groups(dst, &segments[..longest_start]);
+        dst[at] = b':';
+        dst[at + 1] = b':';
+        at += 2;
+        at += write_v6_groups(&mut dst[at..], &segments[longest_start + longest_len..]);
+        at
+    } else {
+        write_v6_groups(dst, &segments)
+    }
+}
+
+fn write_v6_groups(dst: &mut [u8], groups: &[u16]) -> usize {
+    let mut at = 0usize;
+    for (index, &group) in groups.iter().enumerate() {
+        if index > 0 {
+            dst[at] = b':';
+            at += 1;
+        }
+        at += write_hex_group(&mut dst[at..], group);
+    }
+    at
+}
+
+fn write_hex_group(dst: &mut [u8], group: u16) -> usize {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    if group < 0x10 {
+        dst[0] = HEX[usize::from(group)];
+        1
+    } else if group < 0x100 {
+        dst[0] = HEX[usize::from(group >> 4)];
+        dst[1] = HEX[usize::from(group & 0xf)];
+        2
+    } else if group < 0x1000 {
+        dst[0] = HEX[usize::from(group >> 8)];
+        dst[1] = HEX[usize::from((group >> 4) & 0xf)];
+        dst[2] = HEX[usize::from(group & 0xf)];
+        3
+    } else {
+        dst[0] = HEX[usize::from(group >> 12)];
+        dst[1] = HEX[usize::from((group >> 8) & 0xf)];
+        dst[2] = HEX[usize::from((group >> 4) & 0xf)];
+        dst[3] = HEX[usize::from(group & 0xf)];
+        4
+    }
+}
+
+fn write_u64(dst: &mut [u8], mut value: u64) -> usize {
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    let len = digits.len() - at;
+    dst[..len].copy_from_slice(&digits[at..]);
+    len
+}
+
+fn write_i64(dst: &mut [u8], value: i64) -> usize {
+    if value < 0 {
+        dst[0] = b'-';
+        1 + write_u64(&mut dst[1..], value.unsigned_abs())
+    } else {
+        write_u64(dst, value as u64)
     }
 }
 
@@ -1198,6 +1414,7 @@ fn mask_v4(ip: Ipv4Addr, mask: u8) -> String {
     out
 }
 
+#[cfg(test)]
 fn push_masked_v4(out: &mut String, ip: Ipv4Addr, mask: u8) {
     if mask == 0 {
         out.push_str("[Masked IPv4]");
@@ -1216,7 +1433,7 @@ fn push_masked_v4(out: &mut String, ip: Ipv4Addr, mask: u8) {
     }
 }
 
-/// Writes one octet's decimal digits without the formatting machinery a per-octet `to_string` pays.
+#[cfg(test)]
 fn push_octet(out: &mut String, octet: u8) {
     if octet >= 100 {
         let rest = octet % 100;
@@ -1231,14 +1448,33 @@ fn push_octet(out: &mut String, octet: u8) {
     }
 }
 
+/// Writes one octet's decimal digits without the formatting machinery a per-octet `to_string` pays.
+fn write_octet(dst: &mut [u8], octet: u8) -> usize {
+    if octet >= 100 {
+        let rest = octet % 100;
+        dst[0] = b'0' + octet / 100;
+        dst[1] = b'0' + rest / 10;
+        dst[2] = b'0' + rest % 10;
+        3
+    } else if octet >= 10 {
+        dst[0] = b'0' + octet / 10;
+        dst[1] = b'0' + octet % 10;
+        2
+    } else {
+        dst[0] = b'0' + octet;
+        1
+    }
+}
+
 #[cfg(test)]
 fn mask_v6(ip: Ipv6Addr, mask: i64) -> String {
     let mut out = String::with_capacity(45);
-    push_masked_v6(&mut out, ip, mask);
+    push_masked_v6_old(&mut out, ip, mask);
     out
 }
 
-fn push_masked_v6(out: &mut String, ip: Ipv6Addr, mask: i64) {
+#[cfg(test)]
+fn push_masked_v6_old(out: &mut String, ip: Ipv6Addr, mask: i64) {
     if mask == 128 {
         let _ = std::fmt::write(out, format_args!("{ip}"));
         return;
@@ -1258,7 +1494,7 @@ fn push_masked_v6(out: &mut String, ip: Ipv6Addr, mask: i64) {
 #[cfg(test)]
 mod address_cost {
     use super::{address, push_address};
-    use std::net::SocketAddr;
+    use std::net::{Ipv6Addr, SocketAddr};
 
     fn old_address(source: SocketAddr, mask4: u8, mask6: i64) -> String {
         match source {
@@ -1484,6 +1720,132 @@ mod address_cost {
         assert_eq!(address_masked_old(4096), address_masked_new(4096));
         assert_eq!(address_v6_masked_old(4096), address_v6_masked_new(4096));
         assert_eq!(address_v6_full_old(4096), address_v6_full_new(4096));
+    }
+
+    #[test]
+    fn every_ipv4_octet_and_port_boundary_matches_the_format() {
+        let ports = [0u16, 1, 9, 10, 99, 100, 999, 1000, 9999, 10000, 65535];
+        for octet in 0u8..=255 {
+            let ip = [
+                octet,
+                octet.wrapping_mul(37).wrapping_add(11),
+                octet.wrapping_mul(91).wrapping_add(200),
+                255 - octet,
+            ];
+            for mask4 in [0u8, 4, 7, 8, 15, 16, 23, 24, 31, 32] {
+                for port in ports {
+                    let source = SocketAddr::from((ip, port));
+                    assert_eq!(
+                        address(source, mask4, 128),
+                        old_address(source, mask4, 128),
+                        "{source} /{mask4}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_ipv6_shape_matches_the_format() {
+        let seeds = [
+            "::",
+            "::1",
+            "::ffff:192.0.2.1",
+            "::ffff:0:0",
+            "::ffff:255.255.255.255",
+            "2001:db8::1",
+            "2001:db8:0:0:1:0:0:0",
+            "2001:0:0:1:0:0:1:1",
+            "0:0:1:0:0:1:0:0",
+            "1::",
+            "0:1:2:3:4:5:6:7",
+            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "1:0:0:0:0:0:0:0",
+            "0:0:0:0:0:0:0:1",
+            "fe80::200:5eff:fe00:5301",
+            "2001:db8:85a3::8a2e:370:7334",
+            "::ffff:c000:0201",
+        ];
+        let masks = [
+            i64::MIN,
+            -1,
+            0,
+            1,
+            7,
+            8,
+            15,
+            16,
+            31,
+            32,
+            47,
+            48,
+            63,
+            64,
+            65,
+            96,
+            112,
+            127,
+            128,
+            129,
+            200,
+            i64::MAX,
+        ];
+        let ports = [0u16, 1, 9, 10, 99, 100, 999, 1000, 9999, 10000, 65535];
+        for text in seeds {
+            let ip: Ipv6Addr = text.parse().expect("ipv6");
+            for mask6 in masks {
+                for port in ports {
+                    let source = SocketAddr::new(std::net::IpAddr::V6(ip), port);
+                    assert_eq!(
+                        address(source, 32, mask6),
+                        old_address(source, 32, mask6),
+                        "{source} /{mask6}"
+                    );
+                }
+            }
+        }
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for round in 0..1024usize {
+            let mut segments = [0u16; 8];
+            if round % 17 == 0 {
+                segments = [0, 0, 0, 0, 0, 0xffff, (next() >> 16) as u16, next() as u16];
+            } else {
+                for (index, segment) in segments.iter_mut().enumerate() {
+                    *segment = if (next() >> (index % 64)) < 4 {
+                        0
+                    } else {
+                        next() as u16
+                    };
+                }
+            }
+            let ip = Ipv6Addr::new(
+                segments[0],
+                segments[1],
+                segments[2],
+                segments[3],
+                segments[4],
+                segments[5],
+                segments[6],
+                segments[7],
+            );
+            let port = ports[round % ports.len()];
+            let source = SocketAddr::new(std::net::IpAddr::V6(ip), port);
+            for mask6 in [
+                0i64, 1, 7, 8, 16, 32, 47, 48, 64, 96, 112, 127, 128, 129, 200,
+            ] {
+                assert_eq!(
+                    address(source, 32, mask6),
+                    old_address(source, 32, mask6),
+                    "{source} /{mask6}"
+                );
+            }
+        }
     }
 }
 

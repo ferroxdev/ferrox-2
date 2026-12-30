@@ -2402,8 +2402,8 @@ fn open_into(recv: &mut Cipher, chunk: &mut [u8]) -> Option<usize> {
     recv.open_in_place(chunk)
 }
 
-/// Room a sealed datagram's salt and address header take before its payload: the widest header is an IPv6 one at 19 bytes.
-pub(crate) const SEAL_ROOM: usize = SALT_LEN + 19;
+/// Room a sealed datagram's head takes before its payload: the widest either Shadowsocks rung writes is the 2022 `XChaCha` server reply, 24-byte nonce + 16-byte session block + 19-byte associated data + IPv6 address, 78 bytes; the legacy salt (32) + IPv6 address (19) fits inside it.
+pub(crate) const SEAL_ROOM: usize = 24 + 16 + 19 + 19;
 
 /// One UDP datagram's whole wire room: the headroom a seal needs, the payload, and one AEAD tag.
 pub(crate) const DATAGRAM_MAX: usize = SEAL_ROOM + UDP_BUF + TAG_LEN;

@@ -807,33 +807,52 @@ fn tls_exchange(
 }
 
 fn http_response_complete(raw: &[u8]) -> bool {
-    let Some(header_end) = raw.windows(4).position(|window| window == b"\r\n\r\n") else {
+    let Some(header_end) = ferrox_core::foxy::head_end(raw) else {
         return false;
     };
-    let headers = String::from_utf8_lossy(&raw[..header_end]).to_ascii_lowercase();
+    let headers = &raw[..header_end];
     let body = &raw[header_end + 4..];
-    if let Some(length) = header_value(&headers, "content-length")
+    if let Some(length) = header_value(headers, b"content-length")
+        .and_then(|value| std::str::from_utf8(value).ok())
         .and_then(|value| value.trim().parse::<usize>().ok())
     {
         return body.len() >= length;
     }
-    if header_value(&headers, "transfer-encoding")
-        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"))
+    if header_value(headers, b"transfer-encoding")
+        .is_some_and(|value| contains_ignore_ascii_case(value, b"chunked"))
     {
-        return body.windows(5).any(|window| window == b"0\r\n\r\n");
+        return has_zero_chunk(body);
+    }
+    false
+}
+
+fn has_zero_chunk(body: &[u8]) -> bool {
+    let mut from = 0;
+    while let Some(at) = ferrox_core::foxy::octet_in(body, from, b'0') {
+        if body[at..].starts_with(b"0\r\n\r\n") {
+            return true;
+        }
+        from = at + 1;
     }
     false
 }
 
 fn parse_http_body(raw: &[u8]) -> Res<Vec<u8>> {
-    let Some(header_end) = raw.windows(4).position(|window| window == b"\r\n\r\n") else {
+    let Some(header_end) = ferrox_core::foxy::head_end(raw) else {
         return Err("slipstream: DoH response has no headers".to_owned());
     };
-    let headers = String::from_utf8_lossy(&raw[..header_end]);
+    let headers = &raw[..header_end];
     let status = headers
-        .lines()
+        .split(|byte| *byte == b'\n')
         .next()
-        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|line| {
+            line.strip_suffix(b"\r")
+                .unwrap_or(line)
+                .split(|byte| byte.is_ascii_whitespace())
+                .filter(|piece| !piece.is_empty())
+                .nth(1)
+        })
+        .and_then(|code| std::str::from_utf8(code).ok())
         .and_then(|code| code.parse::<u16>().ok());
     if !status.is_some_and(|code| (200..300).contains(&code)) {
         return Err(format!(
@@ -841,15 +860,15 @@ fn parse_http_body(raw: &[u8]) -> Res<Vec<u8>> {
             status.unwrap_or(0)
         ));
     }
-    let lower = headers.to_ascii_lowercase();
     let body = &raw[header_end + 4..];
-    if header_value(&lower, "transfer-encoding")
-        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"))
+    if header_value(headers, b"transfer-encoding")
+        .is_some_and(|value| contains_ignore_ascii_case(value, b"chunked"))
     {
         return decode_chunked(body);
     }
-    if let Some(length) =
-        header_value(&lower, "content-length").and_then(|value| value.trim().parse::<usize>().ok())
+    if let Some(length) = header_value(headers, b"content-length")
+        .and_then(|value| std::str::from_utf8(value).ok())
+        .and_then(|value| value.trim().parse::<usize>().ok())
     {
         if body.len() < length {
             return Err("slipstream: DoH response is incomplete".to_owned());
@@ -859,17 +878,27 @@ fn parse_http_body(raw: &[u8]) -> Res<Vec<u8>> {
     Ok(body.to_vec())
 }
 
-fn header_value<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
-    headers.lines().find_map(|line| {
-        let (key, value) = line.split_once(':')?;
-        key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+fn header_value<'a>(headers: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    headers.split(|byte| *byte == b'\n').find_map(|line| {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let colon = ferrox_core::foxy::octet_in(line, 0, b':')?;
+        let key = line[..colon].trim_ascii();
+        key.eq_ignore_ascii_case(name)
+            .then(|| line[colon + 1..].trim_ascii())
     })
 }
 
+fn contains_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.len() >= needle.len()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
 fn decode_chunked(mut body: &[u8]) -> Res<Vec<u8>> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(body.len());
     loop {
-        let Some(line_end) = body.windows(2).position(|window| window == b"\r\n") else {
+        let Some(line_end) = ferrox_core::foxy::line_end(body) else {
             return Err("slipstream: DoH chunked response is incomplete".to_owned());
         };
         let size = std::str::from_utf8(&body[..line_end])
@@ -895,7 +924,7 @@ fn tls_config(
     early_data: bool,
     tls13_only: bool,
 ) -> Res<Arc<rustls::ClientConfig>> {
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = ferrox_core::tls::ring_provider();
     let builder = if tls13_only {
         rustls::ClientConfig::builder_with_provider(Arc::new(provider.clone()))
             .with_protocol_versions(&[&rustls::version::TLS13])
@@ -1333,5 +1362,195 @@ mod tests {
                 .collect::<Vec<_>>(),
             before
         );
+    }
+}
+
+#[cfg(test)]
+mod http_cost {
+    fn old_header_value<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
+        headers.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+    }
+
+    fn old_http_response_complete(raw: &[u8]) -> bool {
+        let Some(header_end) = raw.windows(4).position(|window| window == b"\r\n\r\n") else {
+            return false;
+        };
+        let headers = String::from_utf8_lossy(&raw[..header_end]).to_ascii_lowercase();
+        let body = &raw[header_end + 4..];
+        if let Some(length) = old_header_value(&headers, "content-length")
+            .and_then(|value| value.trim().parse::<usize>().ok())
+        {
+            return body.len() >= length;
+        }
+        if old_header_value(&headers, "transfer-encoding")
+            .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"))
+        {
+            return body.windows(5).any(|window| window == b"0\r\n\r\n");
+        }
+        false
+    }
+
+    fn old_parse_http_body(raw: &[u8]) -> Result<Vec<u8>, String> {
+        let Some(header_end) = raw.windows(4).position(|window| window == b"\r\n\r\n") else {
+            return Err("slipstream: DoH response has no headers".to_owned());
+        };
+        let headers = String::from_utf8_lossy(&raw[..header_end]);
+        let status = headers
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok());
+        if !status.is_some_and(|code| (200..300).contains(&code)) {
+            return Err(format!(
+                "slipstream: DoH response status {}",
+                status.unwrap_or(0)
+            ));
+        }
+        let lower = headers.to_ascii_lowercase();
+        let body = &raw[header_end + 4..];
+        if old_header_value(&lower, "transfer-encoding")
+            .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"))
+        {
+            return old_decode_chunked(body)
+                .ok_or_else(|| "slipstream: DoH chunked response is incomplete".to_owned());
+        }
+        if let Some(length) = old_header_value(&lower, "content-length")
+            .and_then(|value| value.trim().parse::<usize>().ok())
+        {
+            if body.len() < length {
+                return Err("slipstream: DoH response is incomplete".to_owned());
+            }
+            return Ok(body[..length].to_vec());
+        }
+        Ok(body.to_vec())
+    }
+
+    #[inline(never)]
+    fn complete_old(raw: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += usize::from(old_http_response_complete(std::hint::black_box(raw)));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn complete_new(raw: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += usize::from(super::http_response_complete(std::hint::black_box(raw)));
+        }
+        total
+    }
+
+    fn old_decode_chunked(mut body: &[u8]) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        loop {
+            let line_end = body.windows(2).position(|window| window == b"\r\n")?;
+            let size = std::str::from_utf8(&body[..line_end])
+                .ok()
+                .and_then(|line| line.split(';').next())
+                .and_then(|size| usize::from_str_radix(size.trim(), 16).ok())?;
+            body = &body[line_end + 2..];
+            if size == 0 {
+                return Some(out);
+            }
+            if body.len() < size + 2 {
+                return None;
+            }
+            out.extend_from_slice(&body[..size]);
+            body = &body[size + 2..];
+        }
+    }
+
+    #[inline(never)]
+    fn chunked_old(body: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += old_decode_chunked(std::hint::black_box(body)).map_or(0, |v| v.len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn chunked_new(body: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += super::decode_chunked(std::hint::black_box(body)).map_or(0, |v| v.len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn parse_old(raw: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += old_parse_http_body(std::hint::black_box(raw)).map_or(0, |v| v.len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn parse_new(raw: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += super::parse_http_body(std::hint::black_box(raw)).map_or(0, |v| v.len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_http_complete_scan_costs_the_word_scan() {
+        let response = b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\nCache-Control: no-store\r\nServer: rfc8484\r\nX-Request-Id: 0123456789abcdef\r\n\r\n1a\r\n0123456789abcdef0123456789\r\n0\r\n\r\n";
+        assert_eq!(complete_old(response, 4), complete_new(response, 4));
+        for length in 0..response.len() {
+            assert_eq!(
+                complete_old(&response[..length], 1),
+                complete_new(&response[..length], 1),
+                "{length}"
+            );
+        }
+        assert_eq!(complete_old(response, 64), complete_new(response, 64));
+    }
+
+    #[test]
+    fn the_chunked_decode_scan_costs_the_word_scan() {
+        let body = b"1a\r\n0123456789abcdef0123456789\r\n20;ext=1\r\n0123456789abcdef0123456789abcdef\r\n7\r\npayload\r\n0\r\n\r\n";
+        assert_eq!(chunked_old(body, 4), chunked_new(body, 4));
+        for length in 0..body.len() {
+            assert_eq!(
+                chunked_old(&body[..length], 1),
+                chunked_new(&body[..length], 1)
+            );
+        }
+        assert_eq!(chunked_old(body, 64), chunked_new(body, 64));
+    }
+
+    #[test]
+    fn the_http_body_parse_costs_the_header_walk() {
+        let chunked = b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\nCache-Control: no-store\r\nServer: rfc8484\r\nX-Request-Id: 0123456789abcdef\r\n\r\n1a\r\n0123456789abcdef0123456789\r\n20;ext=1\r\n0123456789abcdef0123456789abcdef\r\n0\r\n\r\n";
+        assert_eq!(parse_old(chunked, 4), parse_new(chunked, 4));
+        let sized = b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: 12\r\nCache-Control: no-store\r\n\r\nhello world!";
+        assert_eq!(parse_old(sized, 4), parse_new(sized, 4));
+        assert_eq!(
+            super::parse_http_body(chunked).expect("chunked body"),
+            b"0123456789abcdef01234567890123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(
+            super::parse_http_body(sized).expect("sized body"),
+            b"hello world!"
+        );
+        assert_eq!(parse_old(chunked, 64), parse_new(chunked, 64));
+        assert_eq!(parse_old(sized, 64), parse_new(sized, 64));
+        for bad in [
+            b"HTTP/1.1 500 Nope\r\n\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nshort",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+        ] {
+            assert_eq!(parse_old(bad, 1), parse_new(bad, 1));
+        }
     }
 }

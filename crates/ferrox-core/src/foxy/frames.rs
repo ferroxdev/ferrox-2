@@ -365,6 +365,30 @@ pub fn setting(payload: &[u8], at: usize) -> Option<(u16, u32)> {
     ))
 }
 
+/// Writes one QUIC variable-length integer at `dst` and returns its width.
+///
+/// # Safety
+/// `dst` must be valid for writes of [`quic_varint_len`]`(value)` bytes.
+pub unsafe fn quic_varint_to(dst: *mut u8, value: u64) -> usize {
+    let width = quic_varint_len(value);
+    // SAFETY: the caller guarantees room for `width` bytes.
+    unsafe {
+        match width {
+            1 => dst.write(value as u8),
+            2 => dst
+                .cast::<u16>()
+                .write_unaligned(((value as u16) | 0x4000).to_be()),
+            4 => dst
+                .cast::<u32>()
+                .write_unaligned(((value as u32) | 0x8000_0000).to_be()),
+            _ => dst
+                .cast::<u64>()
+                .write_unaligned((value | 0xc000_0000_0000_0000).to_be()),
+        }
+    }
+    width
+}
+
 /// A QUIC variable-length integer: two bits of the first byte say how many bytes follow, and the value is big-endian across them.
 pub fn quic_varint(out: &mut Vec<u8>, value: u64) {
     let width = quic_varint_len(value);
@@ -375,21 +399,7 @@ pub fn quic_varint(out: &mut Vec<u8>, value: u64) {
     let dst = out.as_mut_ptr();
     // SAFETY: `width` bytes are reserved from `len` and written before the length is set.
     unsafe {
-        match width {
-            1 => *dst.add(len) = value as u8,
-            2 => std::ptr::write_unaligned(
-                dst.add(len).cast::<u16>(),
-                ((value as u16) | 0x4000).to_be(),
-            ),
-            4 => std::ptr::write_unaligned(
-                dst.add(len).cast::<u32>(),
-                ((value as u32) | 0x8000_0000).to_be(),
-            ),
-            _ => std::ptr::write_unaligned(
-                dst.add(len).cast::<u64>(),
-                (value | 0xc000_0000_0000_0000).to_be(),
-            ),
-        }
+        quic_varint_to(dst.add(len), value);
         out.set_len(len + width);
     }
 }
@@ -406,25 +416,14 @@ pub fn quic_varint_len(value: u64) -> usize {
 
 /// The same varint written into a fixed buffer, so a frame header travels beside a payload that already has a home instead of staging it: the first byte carries the length tag and the value's top six bits, every later byte a whole eight, as `quic_varint` writes. The buffer must hold at least [`quic_varint_len`] of the value's bytes, exactly as many as are written.
 pub fn quic_varint_into(out: &mut [u8], value: u64) -> usize {
-    // The four forms mirror `quic_varint` op for op — same width, same tag `or` — so the bytes are identical by construction, each one `to_be_bytes` plus a fixed copy instead of a value-sized byte loop; `the_fixed_buffer_varint_is_the_vec_one` reads them against each other at every width.
-    match value {
-        0..=63 => {
-            out[0] = value as u8;
-            1
-        }
-        64..=16_383 => {
-            out[..2].copy_from_slice(&((value as u16) | 0x4000).to_be_bytes());
-            2
-        }
-        16_384..=1_073_741_823 => {
-            out[..4].copy_from_slice(&((value as u32) | 0x8000_0000).to_be_bytes());
-            4
-        }
-        _ => {
-            out[..8].copy_from_slice(&(value | 0xc000_0000_0000_0000).to_be_bytes());
-            8
-        }
+    // Both fixed-buffer and Vec varints share one raw writer, so a header sent in two pieces is the frame a single write would have been; `the_fixed_buffer_varint_is_the_vec_one` reads them against each other at every width.
+    let width = quic_varint_len(value);
+    assert!(out.len() >= width, "varint buffer too short");
+    // SAFETY: the length check proves `width` writable bytes lie in `out`.
+    unsafe {
+        quic_varint_to(out.as_mut_ptr(), value);
     }
+    width
 }
 
 /// An HTTP/3 DATA frame header written where it is read: the type varint — always one byte, since `H3_DATA` is below 64 — then the payload length varint, into a buffer of at least nine bytes. Returns the header's length. The type and length go straight to their own offsets, so a frame header costs two stores rather than a varint, a one-byte shift of it, and a rewrite of the byte just shifted.

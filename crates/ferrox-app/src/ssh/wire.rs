@@ -123,25 +123,28 @@ pub(super) fn expand_env(text: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut start = 0;
     let mut at = 0;
-    while at < bytes.len() {
-        if bytes[at] == b'$' && at + 1 < bytes.len() {
-            out.extend_from_slice(&bytes[start..at]);
-            let (name, width) = shell_name(&bytes[at + 1..]);
-            if name.is_empty() {
-                if width == 0 {
-                    out.push(b'$');
-                }
-            } else {
-                let name = std::str::from_utf8(name).unwrap_or("");
-                out.extend_from_slice(std::env::var(name).unwrap_or_default().as_bytes());
-            }
-            at += width;
-            start = at + 1;
+    while let Some(hit) = ferrox_core::foxy::octet_in(bytes, at, b'$') {
+        if hit + 1 >= bytes.len() {
+            break;
         }
-        at += 1;
+        out.extend_from_slice(&bytes[start..hit]);
+        let (name, width) = shell_name(&bytes[hit + 1..]);
+        if name.is_empty() {
+            if width == 0 {
+                out.push(b'$');
+            }
+        } else {
+            let name = std::str::from_utf8(name).unwrap_or("");
+            out.extend_from_slice(std::env::var(name).unwrap_or_default().as_bytes());
+        }
+        start = hit + width + 1;
+        at = start;
     }
     out.extend_from_slice(&bytes[start..]);
-    String::from_utf8_lossy(&out).into_owned()
+    match String::from_utf8(out) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    }
 }
 
 fn shell_name(rest: &[u8]) -> (&[u8], usize) {
@@ -181,6 +184,138 @@ const fn is_shell_special(byte: u8) -> bool {
 
 pub(super) fn truncated(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod expand_env_cost {
+    fn old_expand_env(text: &str) -> String {
+        let bytes = text.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut start = 0;
+        let mut at = 0;
+        while at < bytes.len() {
+            if bytes[at] == b'$' && at + 1 < bytes.len() {
+                out.extend_from_slice(&bytes[start..at]);
+                let (name, width) = super::shell_name(&bytes[at + 1..]);
+                if name.is_empty() {
+                    if width == 0 {
+                        out.push(b'$');
+                    }
+                } else {
+                    let name = std::str::from_utf8(name).unwrap_or("");
+                    out.extend_from_slice(std::env::var(name).unwrap_or_default().as_bytes());
+                }
+                at += width;
+                start = at + 1;
+            }
+            at += 1;
+        }
+        out.extend_from_slice(&bytes[start..]);
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    fn before_expand_env(text: &str) -> String {
+        let bytes = text.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut start = 0;
+        let mut at = 0;
+        while at < bytes.len() {
+            if bytes[at] == b'$' && at + 1 < bytes.len() {
+                out.extend_from_slice(&bytes[start..at]);
+                let (name, width) = super::shell_name(&bytes[at + 1..]);
+                if name.is_empty() {
+                    if width == 0 {
+                        out.push(b'$');
+                    }
+                } else {
+                    let name = std::str::from_utf8(name).unwrap_or("");
+                    out.extend_from_slice(std::env::var(name).unwrap_or_default().as_bytes());
+                }
+                at += width;
+                start = at + 1;
+            }
+            at += 1;
+        }
+        out.extend_from_slice(&bytes[start..]);
+        match String::from_utf8(out) {
+            Ok(text) => text,
+            Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+        }
+    }
+
+    #[inline(never)]
+    fn expand_fast(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::expand_env(std::hint::black_box(text)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn expand_before(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(before_expand_env(std::hint::black_box(text)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn expand_old(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_expand_env(std::hint::black_box(text)).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_remote_path_expand_costs_one_buffer() {
+        let plain = "plain-path-no-variable-here-ключ".repeat(8);
+        let fast = expand_fast(&plain, 4);
+        assert_eq!(fast, expand_old(&plain, 4));
+        assert_eq!(fast, expand_before(&plain, 4));
+        let escaped = "/srv/$FERROX_SSH_TEST_UNSET/home/$FERROX_SSH_TEST_UNSET".repeat(4);
+        assert_eq!(super::expand_env(&escaped), old_expand_env(&escaped));
+        assert_eq!(super::expand_env(&escaped), before_expand_env(&escaped));
+        for value in [
+            "",
+            "$",
+            "$-",
+            "${",
+            "a$$b",
+            "$FERROX_SSH_TEST_UNSET-x",
+            "ключ$FERROX_SSH_TEST_UNSET",
+            "$",
+            "x$",
+            "$A",
+            "${A}",
+            "${}",
+            "a$%b",
+            "$0$1",
+            "$$$",
+            "a$FERROX_SSH_TEST_UNSET$b",
+        ] {
+            assert_eq!(super::expand_env(value), old_expand_env(value), "{value:?}");
+        }
+        let (expanded, counts) = ferrox_core::alloc_count::measure(|| super::expand_env(&plain));
+        assert_eq!(expanded, plain);
+        assert_eq!(
+            counts.allocs, 1,
+            "one buffer moves into the string: {counts:?}"
+        );
+        assert_eq!(
+            expanded.capacity(),
+            plain.len(),
+            "the input-sized buffer is kept"
+        );
+        let (_, old_counts) = ferrox_core::alloc_count::measure(|| old_expand_env(&plain));
+        assert_eq!(
+            old_counts.allocs, 2,
+            "the old lossy copy allocated twice: {old_counts:?}"
+        );
+    }
 }
 
 #[cfg(test)]

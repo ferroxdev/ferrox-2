@@ -30,9 +30,9 @@ graph TD
 | key | value | checked by |
 | --- | --- | --- |
 | ops-retired-instructions | UNBLESSED | scripts/count-ops.sh |
-| frame-header-instructions | 61825 | ferrox-app-anytls::tests::frame_header_new |
+| frame-header-instructions | 61808 | ferrox-app-anytls::tests::frame_header_new |
 | settings-bytes-instructions | 1254557 | ferrox-app-anytls::tests::settings_bytes_new |
-| padded-packet-instructions | 15503 | ferrox-app-anytls::tests::padded_fast |
+| padded-packet-instructions | 14847 | ferrox-app-anytls::tests::padded_fast |
 | padded-write-instructions | 14414 | ferrox-app-anytls::tests::write_record_fast |
 | padded-write-allocations | 0 | ferrox-app-anytls::tests::a_padded_write_does_not_stage_the_payload |
 | pending-lock-instructions | 12375 | ferrox-app-anytls::math_order19_pending_cost::fast_probe |

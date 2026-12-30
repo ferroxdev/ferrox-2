@@ -82,6 +82,7 @@ if [[ $fast == 0 ]]; then
   python3 scripts/foxy-proof.py --selftest
   python3 scripts/dns-proof.py --selftest
   python3 scripts/cloudflared-proof.py --selftest
+  python3 scripts/hysteria-proof.py --selftest
   ./scripts/check-fixture-safety.sh --selftest
   ./scripts/run-benchmark-matrix.sh --selftest
   ./scripts/release-plan.sh --selftest

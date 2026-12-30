@@ -686,9 +686,9 @@ pub(crate) fn parse_ca_pem(pem: &[u8]) -> Vec<Vec<u8>> {
     const END: &[u8] = b"-----END CERTIFICATE-----";
     let mut certs = Vec::new();
     let mut rest = pem;
-    while let Some(start) = rest.windows(BEGIN.len()).position(|w| w == BEGIN) {
+    while let Some(start) = ferrox_core::foxy::bytes_in(rest, 0, BEGIN) {
         let after = &rest[start + BEGIN.len()..];
-        let Some(end) = after.windows(END.len()).position(|w| w == END) else {
+        let Some(end) = ferrox_core::foxy::bytes_in(after, 0, END) else {
             return Vec::new();
         };
         let mut der = Vec::new();

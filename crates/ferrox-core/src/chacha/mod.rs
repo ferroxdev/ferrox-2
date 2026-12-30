@@ -548,7 +548,18 @@ pub(crate) fn xor_blocks(
     buf: &mut [u8],
 ) -> u32 {
     if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx2") {
-        unsafe { avx512::xor_blocks(key, nonce, start, head, buf) }
+        // A short buffer reaches the eighteen-block pass only from avx512::xor_blocks, which would pay a second base_state and branch before calling the same avx2 tail.
+        let needs_pass = buf.len()
+            >= if head.is_some() {
+                wide::PASS_BYTES - 64
+            } else {
+                wide::PASS_BYTES
+            };
+        if needs_pass {
+            unsafe { avx512::xor_blocks(key, nonce, start, head, buf) }
+        } else {
+            unsafe { avx2::xor_blocks(key, nonce, start, head, buf) }
+        }
     } else if std::is_x86_feature_detected!("avx2") {
         unsafe { avx2::xor_blocks(key, nonce, start, head, buf) }
     } else {
@@ -578,7 +589,17 @@ fn xor_blocks_from_dst(
     dst: Dst,
 ) -> u32 {
     if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx2") {
-        unsafe { avx512::xor_blocks_from_dst(key, nonce, start, head, src, dst) }
+        let needs_pass = src.len()
+            >= if head.is_some() {
+                wide::PASS_BYTES - 64
+            } else {
+                wide::PASS_BYTES
+            };
+        if needs_pass {
+            unsafe { avx512::xor_blocks_from_dst(key, nonce, start, head, src, dst) }
+        } else {
+            unsafe { avx2::xor_blocks_from_dst(key, nonce, start, head, src, dst) }
+        }
     } else if std::is_x86_feature_detected!("avx2") {
         unsafe { avx2::xor_blocks_from_dst(key, nonce, start, head, src, dst) }
     } else {

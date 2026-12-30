@@ -110,6 +110,7 @@ graph TD
 | quic-v2-bait-answer | consumed | ferrox-app-masque::tests::the_bait_triggers_a_version_negotiation_from_a_v1_only_server |
 | team-code-attempts | 3 | zerotrust::tests::a_rejected_code_is_tried_three_times |
 | team-install-id-length | 22 | zerotrust::tests::an_install_id_is_twenty_two_alphanumerics |
+| query-decode-instructions | 4334 | ferrox_app::zerotrust::decode_cost::decode_fast |
 | team-registration-fields | 8 | warp::tests::a_team_registration_posts_the_managed_shape |
 | gateway-ports | 2 | warp::tests::only_http_and_https_use_the_gateway |
 | gateway-connect-status | 200 | warp::tests::a_connect_status_line_is_read_not_guessed |
@@ -164,6 +165,10 @@ Against the references: Aether's `fragment.rs` draws the same inclusive bounds, 
 The gateway status code is assembled from its three checked digits instead of validating the slice as UTF-8 and parsing it again. `a_connect_status_line_is_read_not_guessed` holds the status bytes; the instruction count the rewrite should move stays `UNBLESSED`. What is **not** removed: the reason phrase and header walk that guard the same status line are unchanged.
 
 The CONNECT reply head is found by one octet scan for the blank line instead of two overlapping `windows` passes, and the HTTP status line is parsed as bytes rather than a lossy `String`; `a_connect_head_end_matches_the_window_scan` sweeps the scan against the old window search, and `an_http_status_line_is_read_not_guessed` holds the status bytes. The instruction count the rewrite should move stays `UNBLESSED`. What is **not** removed: the head is still copied into the read buffer, and the status parse still walks the line once.
+
+The Zero Trust query decoder now scans eight octets a step for `%` or `+` through the shared `foxy::octet_either_in` and copies each run between them in one slice, where it walked and pushed every octet; a valid UTF-8 result also moves that decoded buffer into the `String` instead of copying it through `from_utf8_lossy(...).into_owned()`, with the lossy conversion kept only for invalid bytes. `zerotrust::decode_cost::the_query_decode_costs_the_plain_copy` prices `decode_fast` at 4334 Ir against 7958 Ir for the old decoder (`query-decode-instructions`), asserts one allocation against the old two, and the exhaustive sweep beside it holds every malformed escape and `+` shape to the same bytes, including the `%+F` numeric fallback. The decoder did not remove the `contains` fast path for a value with neither escape.
+
+The Zero Trust form encoder `percent_encode` now scans for the first byte outside the unreserved set with a lookup table, reserves the worst-case output window, and writes kept octets, `+` spaces and `%XX` escapes through a raw cursor before setting the string length once, where it pushed one `char` per input byte; `zerotrust::percent_cost::the_form_value_costs_the_copy` prices it against the per-byte writer and the sweep beside it holds every ASCII byte, non-ASCII scalar and mixed string to the same output. It keeps the direct `push_str` fast path for a fully unreserved value and writes only ASCII octets, so the string stays valid UTF-8.
 
 
 ## Time

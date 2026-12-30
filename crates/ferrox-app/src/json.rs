@@ -383,16 +383,55 @@ pub(crate) fn write_string_content(text: &str, out: &mut String) {
     out.push_str(&text[copy..]);
 }
 
+#[cfg(target_arch = "aarch64")]
+fn match_mask(matches: core::arch::aarch64::uint8x16_t) -> u32 {
+    use core::arch::aarch64::{vaddv_u8, vandq_u8, vget_high_u8, vget_low_u8, vld1q_u8};
+    const BITS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+    // SAFETY: NEON is mandatory on aarch64, and `BITS` holds one bit weight per lane.
+    unsafe {
+        let weighted = vandq_u8(matches, vld1q_u8(BITS.as_ptr()));
+        u32::from(vaddv_u8(vget_low_u8(weighted)))
+            | (u32::from(vaddv_u8(vget_high_u8(weighted))) << 8)
+    }
+}
+
 /// The first byte a JSON string must escape: a quote, a backslash, or a control byte.
 /// AVX2 walks 32 bytes per turn when the CPU has it; the SWAR tail keeps the same
 /// unsigned-control test. Bytes at or above `0x80` are not special.
 fn next_json_special(bytes: &[u8]) -> Option<(usize, u8)> {
+    #[cfg(target_arch = "aarch64")]
+    if bytes.len() >= 16 {
+        return next_json_special_neon(bytes);
+    }
     #[cfg(target_arch = "x86_64")]
     if bytes.len() >= 32 && std::is_x86_feature_detected!("avx2") {
         // SAFETY: the runtime feature test above proves AVX2 is available.
         return unsafe { next_json_special_avx2(bytes) };
     }
     next_json_special_swar(bytes)
+}
+
+#[cfg(target_arch = "aarch64")]
+fn next_json_special_neon(bytes: &[u8]) -> Option<(usize, u8)> {
+    use core::arch::aarch64::{vceqq_u8, vcleq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vorrq_u8};
+    let mut at = 0usize;
+    while at + 16 <= bytes.len() {
+        // SAFETY: `at + 16` is inside `bytes`, and NEON is mandatory on aarch64.
+        let matched = unsafe {
+            let block = vld1q_u8(bytes.as_ptr().add(at));
+            let quote = vceqq_u8(block, vdupq_n_u8(b'"'));
+            let slash = vceqq_u8(block, vdupq_n_u8(b'\\'));
+            let control = vcleq_u8(block, vdupq_n_u8(0x1f));
+            vorrq_u8(vorrq_u8(quote, slash), control)
+        };
+        if unsafe { vmaxvq_u8(matched) } != 0 {
+            let marked = match_mask(matched);
+            let found = at + marked.trailing_zeros() as usize;
+            return Some((found, bytes[found]));
+        }
+        at += 16;
+    }
+    next_json_special_swar(&bytes[at..]).map(|(found, byte)| (at + found, byte))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -489,10 +528,19 @@ fn next_json_special_swar(bytes: &[u8]) -> Option<(usize, u8)> {
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
 /// The first byte of `needles` at or after the front: AVX2 walks 32 bytes per turn when the CPU
-/// has it, and the SWAR tail takes two eight-byte words per turn, marking each lane whose byte
-/// equals a needle once; the earliest mark is always a real lane.
+/// has it, NEON walks 16 on aarch64, and the SWAR tail takes two eight-byte words per turn,
+/// marking each lane whose byte equals a needle once; the earliest mark is always a real lane.
+/// The needle table's length is part of the type so every broadcast is built once before the
+/// block loop and the compare chain unrolls to the exact needle count.
 #[inline]
-fn next_in(bytes: &[u8], needles: &[u8]) -> Option<(usize, u8)> {
+fn next_in<const N: usize>(bytes: &[u8], needles: &[u8; N]) -> Option<(usize, u8)> {
+    if bytes.len() < 8 {
+        return next_in_scalar(bytes, needles);
+    }
+    #[cfg(target_arch = "aarch64")]
+    if bytes.len() >= 16 {
+        return next_in_neon(bytes, needles);
+    }
     #[cfg(target_arch = "x86_64")]
     if bytes.len() >= 32 && std::is_x86_feature_detected!("avx2") {
         // SAFETY: the runtime feature test above proves AVX2 is available.
@@ -501,24 +549,62 @@ fn next_in(bytes: &[u8], needles: &[u8]) -> Option<(usize, u8)> {
     next_in_swar(bytes, needles)
 }
 
+#[inline]
+fn next_in_scalar<const N: usize>(bytes: &[u8], needles: &[u8; N]) -> Option<(usize, u8)> {
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if needles.contains(&byte) {
+            return Some((at, byte));
+        }
+        at += 1;
+    }
+    None
+}
+
+#[cfg(target_arch = "aarch64")]
+fn next_in_neon<const N: usize>(bytes: &[u8], needles: &[u8; N]) -> Option<(usize, u8)> {
+    use core::arch::aarch64::{uint8x16_t, vceqq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vorrq_u8};
+    let broadcasts: [uint8x16_t; N] =
+        core::array::from_fn(|index| unsafe { vdupq_n_u8(needles[index]) });
+    let mut at = 0usize;
+    while at + 16 <= bytes.len() {
+        // SAFETY: `at + 16` is inside `bytes`, and NEON is mandatory on aarch64.
+        let found = unsafe {
+            let block = vld1q_u8(bytes.as_ptr().add(at));
+            let mut found = vdupq_n_u8(0);
+            for &lane in &broadcasts {
+                found = vorrq_u8(found, vceqq_u8(block, lane));
+            }
+            found
+        };
+        if unsafe { vmaxvq_u8(found) } != 0 {
+            let marked = match_mask(found);
+            let found = at + marked.trailing_zeros() as usize;
+            return Some((found, bytes[found]));
+        }
+        at += 16;
+    }
+    next_in_swar(&bytes[at..], needles).map(|(found, byte)| (at + found, byte))
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn next_in_avx2(bytes: &[u8], needles: &[u8]) -> Option<(usize, u8)> {
+unsafe fn next_in_avx2<const N: usize>(bytes: &[u8], needles: &[u8; N]) -> Option<(usize, u8)> {
     use core::arch::x86_64::{
-        _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_or_si256,
+        __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_or_si256,
         _mm256_set1_epi8, _mm256_setzero_si256,
     };
+    let broadcasts: [__m256i; N] =
+        core::array::from_fn(|index| _mm256_set1_epi8(needles[index].cast_signed()));
     let mut at = 0usize;
     while at + 32 <= bytes.len() {
         // SAFETY: `at + 32` is inside `bytes`, and the load is unaligned.
         let marked = unsafe {
             let block = _mm256_loadu_si256(bytes.as_ptr().add(at).cast());
             let mut found = _mm256_setzero_si256();
-            for &needle in needles {
-                found = _mm256_or_si256(
-                    found,
-                    _mm256_cmpeq_epi8(block, _mm256_set1_epi8(needle.cast_signed())),
-                );
+            for &lane in &broadcasts {
+                found = _mm256_or_si256(found, _mm256_cmpeq_epi8(block, lane));
             }
             _mm256_movemask_epi8(found)
         };
@@ -531,15 +617,18 @@ unsafe fn next_in_avx2(bytes: &[u8], needles: &[u8]) -> Option<(usize, u8)> {
     next_in_swar(&bytes[at..], needles).map(|(found, byte)| (at + found, byte))
 }
 
-/// The SWAR tail: two eight-byte words per turn, and the earliest mark is always a real lane.
+/// The SWAR tail: two eight-byte words per turn and one more before the scalar byte tail, with
+/// the needle words folded once before the loop; the earliest mark is always a real lane.
 #[inline]
-fn next_in_swar(bytes: &[u8], needles: &[u8]) -> Option<(usize, u8)> {
+fn next_in_swar<const N: usize>(bytes: &[u8], needles: &[u8; N]) -> Option<(usize, u8)> {
     const SPREAD: u64 = 0x0101_0101_0101_0101;
     const HIGH: u64 = 0x8080_8080_8080_8080;
+    let repeated: [u64; N] =
+        core::array::from_fn(|index| u64::from(needles[index]).wrapping_mul(SPREAD));
     let mark = |word: u64| {
         let mut marked = 0u64;
-        for &needle in needles {
-            let same = word ^ u64::from(needle).wrapping_mul(SPREAD);
+        for &needle in &repeated {
+            let same = word ^ needle;
             marked |= same.wrapping_sub(SPREAD) & !same & HIGH;
         }
         marked
@@ -564,13 +653,16 @@ fn next_in_swar(bytes: &[u8], needles: &[u8]) -> Option<(usize, u8)> {
         }
         at += 16;
     }
-    while at < bytes.len() {
-        if needles.contains(&bytes[at]) {
-            return Some((at, bytes[at]));
+    if at + 8 <= bytes.len() {
+        let word = u64::from_le_bytes(bytes[at..at + 8].try_into().expect("one eight-byte block"));
+        let marked = mark(word);
+        if marked != 0 {
+            let found = at + marked.trailing_zeros() as usize / 8;
+            return Some((found, bytes[found]));
         }
-        at += 1;
+        at += 8;
     }
-    None
+    next_in_scalar(&bytes[at..], needles).map(|(found, byte)| (at + found, byte))
 }
 
 /// What one walk finds: a comment or a comma that closes its array. A backslash outside a string
@@ -778,30 +870,42 @@ fn strip_comments(bytes: &[u8], out: &mut Vec<u8>) {
             b'#' => {
                 out.extend_from_slice(&bytes[copy..at]);
                 at += 1;
-                while at < bytes.len() && bytes[at] != b'\n' && bytes[at] != b'\r' {
-                    at += 1;
-                }
+                at = ferrox_core::foxy::octet_either_in(bytes, at, b'\n', b'\r')
+                    .unwrap_or(bytes.len());
                 copy = at;
             }
             _ => match bytes.get(at + 1) {
                 Some(b'/') => {
                     out.extend_from_slice(&bytes[copy..at]);
                     at += 2;
-                    while at < bytes.len() && bytes[at] != b'\n' && bytes[at] != b'\r' {
-                        at += 1;
-                    }
+                    at = ferrox_core::foxy::octet_either_in(bytes, at, b'\n', b'\r')
+                        .unwrap_or(bytes.len());
                     copy = at;
                 }
                 Some(b'*') => {
                     out.extend_from_slice(&bytes[copy..at]);
                     at += 2;
-                    while at + 1 < bytes.len() && !(bytes[at] == b'*' && bytes[at + 1] == b'/') {
-                        if bytes[at] == b'\n' {
+                    let mut closed = false;
+                    while at + 1 < bytes.len() {
+                        let Some((offset, special)) = next_in(&bytes[at..bytes.len() - 1], b"*\n")
+                        else {
+                            break;
+                        };
+                        at += offset;
+                        if special == b'\n' {
                             out.push(b'\n');
+                            at += 1;
+                        } else if bytes[at + 1] == b'/' {
+                            at += 2;
+                            closed = true;
+                            break;
+                        } else {
+                            at += 1;
                         }
-                        at += 1;
                     }
-                    at = (at + 2).min(bytes.len());
+                    if !closed {
+                        at = bytes.len();
+                    }
                     copy = at;
                 }
                 _ => at += 1,
@@ -1859,6 +1963,33 @@ mod tests {
                 "text {text:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_block_comment_scan_keeps_its_newlines_and_finds_the_close() {
+        for shape in [
+            "/*\n*/",
+            "/*\n*\n*/",
+            "/*",
+            "/*\n",
+            "/*\nab",
+            "a/**/b",
+            "/* **/ */",
+            "/*\n* */\n{}",
+            "/**/*/",
+            "{/*\r\n*/\n\"a\":1,}",
+        ] {
+            assert_eq!(
+                strip_jsonc(shape).as_ref(),
+                slow_strip(shape),
+                "shape {shape:?}"
+            );
+        }
+        let long_comment = format!("{{{}/*{}*/\"a\":1,}}", "//x\n".repeat(64), "y".repeat(200));
+        assert_eq!(
+            strip_jsonc(&long_comment).as_ref(),
+            slow_strip(&long_comment)
+        );
     }
 
     #[test]

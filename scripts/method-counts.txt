@@ -19,6 +19,7 @@ cloudflared syscalls-per-connect UNBLESSED scripts/count-ops.sh
 cloudflared payload-copies-per-frame UNBLESSED scripts/count-ops.sh
 cloudflared origin-head-reads-whole-response 1 ferrox-app-cloudflared::tests::an_origin_response_head_is_one_buffered_read_and_leaves_the_body
 cloudflared nanoseconds-per-connect UNBLESSED .github/workflows/bench.yml
+cloudflared socks-host-decode-instructions 1280 ferrox_app::cloudflared::socks_host_cost::host_fast
 
 # --- the rung every AEAD method sits on -------------------------------------
 record-layer ops-retired-instructions UNBLESSED scripts/count-ops.sh
@@ -33,12 +34,14 @@ record-layer blocks-per-iteration 8 ferrox-core-chacha::backend
 record-layer blocks-per-iteration-on-avx512 16 ferrox-core-chacha::backend
 record-layer fused-head-blocks 1 ferrox-core-record::tests::the_head_is_the_references_own_first_block_and_the_rest_is_unshifted
 record-layer backends-a-differential-test-cannot-lie-to 6 ferrox-bench-gate-1
+record-layer poly1305-stride2-probe-instructions 307349 ferrox_core::poly1305::tests::stride_new_probe
 
 # --- TUIC v5 ----------------------------------------------------------------
 tuic ops-retired-instructions UNBLESSED scripts/count-ops.sh
-tuic auth-header-instructions 45435 ferrox-core-tuic::tests::auth_header_new
-tuic dissociate-header-instructions 20831 ferrox-core-tuic::tests::dissociate_header_new
-tuic connect-header-instructions 702340 ferrox-core-tuic::tests::connect_header_new
+tuic auth-header-instructions 45428 ferrox-core-tuic::tests::auth_header_new
+tuic dissociate-header-instructions 20825 ferrox-core-tuic::tests::dissociate_header_new
+tuic connect-header-instructions 1124236 ferrox-core-tuic::tests::connect_header_new
+tuic fragment-header-instructions 262956 ferrox-core-tuic::tests::fragment_new
 tuic syscalls-per-connect UNBLESSED scripts/count-ops.sh
 tuic packet-run-clock-reads 1 ferrox-app-tuic::tests::a_packet_run_stamps_its_associations_from_one_clock
 tuic single-fragment-payload-copies-per-packet 0 ferrox-app-tuic::tests::a_single_fragment_packet_payload_is_not_copied
@@ -57,11 +60,19 @@ juicity nanoseconds-per-frame UNBLESSED .github/workflows/bench.yml
 juicity address-families 3 ferrox-core-juicity::tests::trojanc_addresses_use_the_reference_tags
 juicity outbound-spellings-parsed 1 ferrox-app-juicity::tests::a_juicity_outbound_reads_the_reference_spellings
 juicity users-shapes-read 3 ferrox-app-juicity::tests::juicity_users_are_read_from_each_reference_shape
+juicity address-encode-instructions 833370 ferrox-core-juicity::tests::address_new
+juicity metadata-encode-instructions 967792 ferrox-core-juicity::tests::metadata_new
+juicity auth-encode-instructions 106922 ferrox-core-juicity::tests::auth_new
+juicity proxy-header-encode-instructions 1018504 ferrox-core-juicity::tests::proxy_header_new
+juicity udp-frame-encode-instructions 2989774 ferrox-core-juicity::tests::udp_frame_new
+juicity underlay-auth-encode-instructions 1137507 ferrox-core-juicity::tests::underlay_auth_new
+juicity percent-decode-instructions 18189 ferrox_app::juicity::dialer_percent_cost::dialer_fast
+juicity stream-host-decode-instructions 1256 ferrox_app::juicity::host_cost::host_fast
 
 anytls ops-retired-instructions UNBLESSED scripts/count-ops.sh
-anytls frame-header-instructions 61825 ferrox-app-anytls::tests::frame_header_new
+anytls frame-header-instructions 61808 ferrox-app-anytls::tests::frame_header_new
 anytls settings-bytes-instructions 1254557 ferrox-app-anytls::tests::settings_bytes_new
-anytls padded-packet-instructions 15503 ferrox-app-anytls::tests::padded_fast
+anytls padded-packet-instructions 14847 ferrox-app-anytls::tests::padded_fast
 anytls padded-write-instructions 14414 ferrox-app-anytls::tests::write_record_fast
 anytls padded-write-allocations 0 ferrox-app-anytls::tests::a_padded_write_does_not_stage_the_payload
 anytls pending-lock-instructions 12375 ferrox-app-anytls::math_order19_pending_cost::fast_probe
@@ -76,8 +87,8 @@ anytls address-families 3 ferrox-app-anytls::tests::addresses_round_trip
 anytls padding-scheme-md5 75cff2ad89aadf5e257059ee571ebe11 ferrox-app-anytls::tests::the_default_padding_md5_is_the_reference_one
 anytls outbound-spellings-parsed 2 ferrox-app-anytls::tests::outbound_spellings_parse
 naive ops-retired-instructions UNBLESSED scripts/count-ops.sh
-naive uot-frame-instructions 160204 ferrox-app-naive::tests::uot_frame_fast
-naive uot-borrow-instructions 140094 ferrox-app-naive::tests::uot_borrow_fast
+naive uot-frame-instructions 160270 ferrox-app-naive::tests::uot_frame_fast
+naive uot-borrow-instructions 139977 ferrox-app-naive::tests::uot_borrow_fast
 naive uot-frame-allocations 0 ferrox-app-naive::tests::a_uot_frame_lands_in_the_reused_buffer
 naive uot-send-allocations 0 ferrox-app-naive::tests::a_uot_payload_is_sent_where_it_lies
 naive syscalls-per-connect UNBLESSED no per-connect syscall checker yet
@@ -165,6 +176,8 @@ vless ops-retired-instructions UNBLESSED scripts/count-ops.sh
 vless syscalls-per-request UNBLESSED no syscall checker yet
 vless request-header-allocations 0 ferrox-bench-gate-2
 vless request-header-bytes-zero-filled 0 ferrox-bench-gate-2
+vless request-into-instructions 2724352 ferrox-core-vless::tests::request_new
+vless request-vector-instructions 3009746 ferrox-core-vless::tests::header_new
 vless address-families-encoded 4 ferrox-core-vless::tests::header_address_families_encode_stably
 vless reality-outbound-rows-dialled 6 ferrox-app-proxy::tests::vless_outbound_with_reality_dials_raw_and_every_carrier
 vless vision-header-targets-matching-core 2 ferrox-app-proxy::tests::vision_header_matches_the_core_encoder
@@ -183,7 +196,7 @@ vless sealed-record-buffer-growth 0 ferrox-core-vless::tests::a_record_is_opened
 vless sealed-record-sizes-swept 12 ferrox-core-vless::tests::a_record_of_any_size_reads_back_the_octets_that_were_written
 vless sealed-record-writes-per-batch 1 ferrox-core-vless::tests::a_batched_record_write_is_one_call_and_the_same_bytes
 vless sealed-record-copies 2 ferrox-core-vless::tests::a_record_inside_one_part_is_sealed_from_that_part
-vless sealed-record-write-instructions 50877299 scripts/count-ops.sh
+vless sealed-record-write-instructions 50928526 scripts/count-ops.sh
 
 # --- Trojan -----------------------------------------------------------------
 trojan ops-retired-instructions 1285 scripts/count-ops.sh
@@ -199,7 +212,7 @@ trojan mux-tcp-carriers-holding-a-stream 21 ferrox-app-proxy::tests::a_trojan_mu
 trojan mux-udp-carriers-holding-an-association 4 ferrox-app-proxy::tests::a_trojan_mux_carries_a_udp_association_over_raw_and_reality
 
 # --- XTLS Vision ------------------------------------------------------------
-xtls-vision ops-retired-instructions 26304 scripts/count-ops.sh
+xtls-vision ops-retired-instructions 33344 scripts/count-ops.sh
 xtls-vision syscalls-per-framed-read UNBLESSED scripts/count-ops.sh
 xtls-vision seconds-per-framed-read UNBLESSED CI bench.yml (no cell yet)
 xtls-vision padding-command-bytes 5 ferrox-app-vision::tests::writing_frames_the_payload_and_heads_the_first_with_the_uuid
@@ -225,10 +238,10 @@ xtls-vision shared-state-acquisitions-per-steady-framed-write 1 ferrox-app-visio
 xtls-vision shared-state-acquisitions-per-spent-direct-read 0 ferrox-app-vision::tests::a_spent_direct_read_takes_no_shared_state
 
 # --- Mux.Cool ---------------------------------------------------------------
-mux-cool ops-retired-instructions 610304 scripts/count-ops.sh
+mux-cool ops-retired-instructions 651264 scripts/count-ops.sh
 mux-cool seconds-per-framed-megabyte UNBLESSED CI parity.yml
 mux-cool frame-encode-ops-retired-instructions 876544 scripts/count-ops.sh
-mux-cool header-encode-ops-retired-instructions 507904 scripts/count-ops.sh
+mux-cool header-encode-ops-retired-instructions 491520 scripts/count-ops.sh
 mux-cool maximum-frame-payload-bytes 8192 ferrox-core-mux::tests::the_decoder_refuses_only_what_it_cannot_frame
 mux-cool downlink-copies-per-byte-written 0 ferrox-app-proxy::tests::a_two_part_write_hands_the_payload_over_by_pointer
 mux-cool xudp-uplink-copies-per-byte-written 0 ferrox-app-proxy::tests::xudp_uplink_hands_the_payload_over_by_pointer
@@ -334,14 +347,15 @@ carrier-xdrive segment-buffer-reallocations-per-upload-cycle 0 ferrox-app-xdrive
 carrier-xdrive socket-reads-per-pipelined-answer 0 ferrox-app-xdrive::tests::a_lane_keeps_what_arrives_past_the_answer_it_read
 carrier-xdrive lane-buffer-reallocations-per-answer 0 ferrox-app-xdrive::tests::a_lane_keeps_what_arrives_past_the_answer_it_read
 carrier-xdrive head-header-allocations-per-reply 0 ferrox-app-xdrive::tests::a_reply_head_costs_no_buffer_for_its_headers
-carrier-xdrive form-component-instructions 14092 ferrox-app-xdrive::tests::form_fast
+carrier-xdrive form-component-instructions 14032 ferrox-app-xdrive::tests::form_fast
 carrier-xdrive quoted-plain-instructions 2120 ferrox-app-xdrive::tests::quoted_fast
 carrier-xdrive quoted-escaped-instructions 195863 ferrox-app-xdrive::tests::escaped_fast
 carrier-xdrive status-instructions 8401 ferrox-app-xdrive::tests::status_fast
 carrier-xdrive chunk-length-instructions 10705 ferrox-app-xdrive::tests::chunk_fast
 carrier-xdrive header-word-instructions 35543 ferrox-app-xdrive::tests::contains_fast
-carrier-xdrive s3-escape-instructions 104679 ferrox-app-xdrive::tests::escape_fast
-carrier-xdrive slot-body-crc-instructions 968270 ferrox-app-xdrive::tests::crc32fast
+carrier-xdrive endpoint-percent-decode-instructions 9904 ferrox_app::xdrive::percent_cost::percent_fast
+carrier-xdrive s3-escape-instructions 45272 ferrox_app::xdrive::s3_escape_cost::escape_fast
+carrier-xdrive slot-body-crc-instructions 968281 ferrox-app-xdrive::tests::crc32fast
 carrier-xdrive slot-body-crc-slice-walk-instructions 6063806 ferrox-app-xdrive::tests::crc_slicing
 
 carrier-httpheader ops-retired-instructions UNBLESSED scripts/count-ops.sh
@@ -561,6 +575,10 @@ carrier-foxy renewal-pauses-past-their-own-ceiling 0 ferrox-app-foxy_account::te
 carrier-foxy edge-peer-read-allocations-per-open 0 ferrox-core-foxy::tests::a_literal_edge_address_is_read_without_a_buffer_of_its_own
 carrier-foxy edge-authority-allocations-per-lane-open 0 ferrox-core-foxy::tests::an_edge_authority_brackets_an_address_and_borrows_a_plain_default_port_name
 carrier-foxy huffman-literal-allocations-per-decode 1 ferrox-core-foxy::hpack::tests::a_coded_literal_is_decoded_into_one_allocation
+carrier-foxy huffman-decode-instructions 28033 ferrox_core::foxy::hpack::huffman_decode
+carrier-foxy callback-percent-decode-instructions 21110 ferrox_app::foxy_browser::percent_cost::percent_fast
+carrier-foxy callback-query-encode-instructions 19781 ferrox_app::foxy_challenge::percent_cost::encode_fast
+carrier-foxy callback-page-decode-instructions 2121 ferrox_app::foxy_challenge::page_body_cost::page_fast
 carrier-foxy ip-packet-allocations-per-datagram 0 ferrox-app-foxy::loopback::the_packet_scratch_is_the_lanes_own_buffer_and_it_stays_there
 carrier-foxy ip-read-packet-allocations-per-datagram 0 ferrox-app-foxy::loopback::the_read_packet_is_the_callers_own_buffer_and_it_stays_there
 carrier-foxy pass-token-copies-per-dial 0 ferrox-core-foxy::tests::a_cloned_pass_shares_its_token_rather_than_copying_it
@@ -694,7 +712,7 @@ kcp udphop-copies-per-datagram UNBLESSED scripts/count-ops.sh
 kcp udphop-time UNBLESSED CI bench.yml (no cell yet)
 kcp noise-ops-retired-instructions UNBLESSED scripts/count-ops.sh
 kcp empty-mask-copy-probe-ops 395819 scripts/count-ops.sh
-kcp empty-mask-borrow-probe-ops 378279 scripts/count-ops.sh
+kcp empty-mask-borrow-probe-ops 378278 scripts/count-ops.sh
 kcp noise-syscalls-per-datagram UNBLESSED scripts/count-ops.sh
 kcp noise-copies-per-datagram UNBLESSED scripts/count-ops.sh
 kcp noise-time UNBLESSED CI bench.yml (no cell yet)
@@ -706,16 +724,21 @@ kcp oracle-mask-lines-against-the-pinned-go 86 ferrox-core-kcp::oracle::the_scri
 trojan header-reads-numeric-address 2 ferrox-app-proxy::tests::the_trojan_header_costs_two_reads_not_seven
 trojan header-reads-domain-address 3 ferrox-app-proxy::tests::the_trojan_header_costs_two_reads_not_seven
 trojan header-bytes-copied-out-of-the-buffer 0 ferrox-app-proxy::tests::the_trojan_header_costs_two_reads_not_seven
+trojan header-into-instructions 5083624 ferrox-core-trojan::tests::header_new
+trojan header-vector-instructions 5927784 ferrox-core-trojan::tests::header_vec_new
 trojan key-bytes-compared-early-exit 0 ferrox-app-proxy::tests::the_key_compare_reads_every_byte
 trojan numeric-domain-header-allocations 0 ferrox-app-proxy::tests::the_trojan_numeric_domain_header_allocates_nothing
 carrier-hysteria ops-retired-instructions UNBLESSED scripts/count-ops.sh
-carrier-hysteria client-hello-instructions 168589 ferrox-core-hysteria_v1::tests::client_hello_new
-carrier-hysteria server-hello-instructions 172692 ferrox-core-hysteria_v1::tests::server_hello_new
-carrier-hysteria server-response-instructions 164537 ferrox-core-hysteria_v1::tests::server_response_new
+carrier-hysteria client-hello-instructions 160157 ferrox-core-hysteria_v1::tests::client_hello_new
+carrier-hysteria server-hello-instructions 164260 ferrox-core-hysteria_v1::tests::server_hello_new
+carrier-hysteria server-response-instructions 155894 ferrox-core-hysteria_v1::tests::server_response_new
 carrier-hysteria xplus-keystream-instructions 29589504 ferrox-core-hysteria_v1::tests::xplus_keystream_new
-carrier-hysteria keystream-encrypt-instructions 11821 ferrox-core-hysteria_v1::tests::encrypt_fast
-carrier-hysteria keystream-unshift-instructions 57830 ferrox-core-hysteria_v1::tests::unshift_fast
+carrier-hysteria keystream-encrypt-instructions 11832 ferrox-core-hysteria_v1::tests::encrypt_fast
+carrier-hysteria keystream-unshift-instructions 57798 ferrox-core-hysteria_v1::tests::unshift_fast
 carrier-hysteria ordered-walk-instructions 12299 ferrox-core-hysteria_v1::tests::ordered_scan_new
+carrier-hysteria client-request-instructions 188850 ferrox-core-hysteria_v1::tests::client_request_new
+carrier-hysteria udp-header-instructions 418190 ferrox-core-hysteria_v1::tests::udp_unchecked_new
+carrier-hysteria udp-v2-header-instructions 1311817 ferrox-core-hysteria::tests::udp_v2_new
 carrier-hysteria tcp-flows-per-handshake 2 ferrox-app-proxy::tests::hysteria_shares_one_connection_between_two_flows
 carrier-hysteria closed-connections-reused 0 ferrox-app-proxy::tests::hysteria_redials_when_a_pooled_connection_closes
 carrier-hysteria datagrams-per-turn-witnessed 16 ferrox-app-hysteria::tests::a_turn_takes_the_datagrams_queued_behind_its_first
@@ -773,6 +796,7 @@ carrier-hysteria masquerade-https-untrusted-refusals 1 ferrox-app-proxy::tests::
 carrier-hysteria masquerade-unix-origin-served-bytes 6 ferrox-app-proxy::tests::hysteria_proxies_a_masquerade_request_to_a_unix_origin
 carrier-hysteria stun-binding-exchange-allocations 0 ferrox-core-stun::tests::a_binding_exchange_takes_no_heap
 carrier-hysteria realm-punch-allocations 0 ferrox-core-realm::tests::an_encoded_and_decoded_packet_takes_no_heap
+carrier-hysteria realm-keyed-decode-instructions 941847 ferrox-core-realm::tests::one_digest_decode_probe
 carrier-hysteria realm-configs-parsed 3 ferrox-app-config::tests::a_hysteria_carrier_reads_a_realm_rendezvous
 carrier-hysteria realm-candidate-sorts 1 ferrox-core-realm::tests::a_candidate_walk_sorts_once_and_an_expansion_sorts_twice
 carrier-hysteria realm-expansion-sorts 2 ferrox-core-realm::tests::a_candidate_walk_sorts_once_and_an_expansion_sorts_twice
@@ -872,8 +896,8 @@ security-tls-options server-curve-lists-ordered-by-the-stock-lane 1 ferrox-core-
 security-tls-options server-curve-lists-picked-by-the-shaped-lane 1 ferrox-core-tls::shaped::server::tests::a_configured_server_curve_is_the_one_the_listener_picks
 
 # --- ECH -------------------------------------------------------------------
-security-ech aes256-gcm-seal-retired-instructions 14957 scripts/count-ops.sh
-security-ech aes256-gcm-open-retired-instructions 15329 scripts/count-ops.sh
+security-ech aes256-gcm-seal-retired-instructions 16256 scripts/count-ops.sh
+security-ech aes256-gcm-open-retired-instructions 16622 scripts/count-ops.sh
 security-ech syscalls-per-ech-handshake UNBLESSED scripts/count-ops.sh
 security-ech user-space-copies-per-ech-handshake UNBLESSED no copy checker yet
 security-ech seconds-per-ech-handshake UNBLESSED CI bench.yml (no cell yet)
@@ -887,7 +911,7 @@ security-ech quic-lanes-that-fall-back-without-an-offer 1 ferrox-app-quic::tests
 security-ech heap-buffers-for-an-ech-cover 1 ferrox-core-tls::shaped::hello::tests::an_ech_cover_is_written_into_one_buffer
 
 # --- engine sniffing --------------------------------------------------------
-engine-sniffing-http-tls-quic-fakedns ops-retired-instructions 1228 scripts/count-ops.sh
+engine-sniffing-http-tls-quic-fakedns ops-retired-instructions 2103 scripts/count-ops.sh
 engine-sniffing-http-tls-quic-fakedns http-host-and-tls-sni-recognized 2 ferrox-app-sniff::tests::reads_http_host_and_tls_sni
 engine-sniffing-http-tls-quic-fakedns quic-initial-sni-recognized 1 ferrox-app-sniff::tests::reads_a_quic_initial_sni
 engine-sniffing-http-tls-quic-fakedns quic-sniff-packet-copies 0 ferrox-app-sniff::tests::sniffing_a_quic_initial_leaves_the_datagram_untouched
@@ -923,7 +947,7 @@ unix unix-mode-path-at-field-limit 107 ferrox-app-conn::tests::a_unix_mode_on_a_
 unix unix-mode-staging-litter 0 ferrox-app-conn::tests::a_unix_mode_staging_leaves_only_the_socket
 
 # --- tun device inbound -----------------------------------------------------
-front-tun-smoltcp ops-retired-instructions 32598 scripts/count-ops.sh
+front-tun-smoltcp ops-retired-instructions 33178 scripts/count-ops.sh
 front-tun-smoltcp syscalls-per-tun-packet UNBLESSED no syscall checker yet
 front-tun-smoltcp user-space-copies-per-tun-packet UNBLESSED no copy checker yet
 front-tun-smoltcp time-tcp-down-1 ferrox=13.767Gbit/s,hev=16.039Gbit/s,ratio=0.86 tun-bench.yml
@@ -984,7 +1008,7 @@ finalmask sudoku-entropy-getrandoms 512 ferrox-core-finalmask-sudoku::tests::the
 finalmask sudoku-encoder-capacity-growth 0 ferrox-core-finalmask-sudoku::tests::the_encoder_buffer_holds_its_capacity
 finalmask sudoku-pure-octets-per-plaintext-octet 4 ferrox-core-finalmask-sudoku::tests::the_wire_ratio_is_the_reference_shape
 finalmask sudoku-packed-octets-per-three-octets 4 ferrox-core-finalmask-sudoku::tests::the_wire_ratio_is_the_reference_shape
-finalmask ops-retired-instructions 389911 scripts/count-ops.sh
+finalmask ops-retired-instructions 389655 scripts/count-ops.sh
 finalmask pieces-restaged-per-hello 0 ferrox-core-finalmask::tests::a_delayed_piece_hands_the_body_over_where_it_lies
 finalmask filter-verdicts-from-one-list 5 ferrox-app-config::tests::a_finalmask_filter_reads_both_lists
 finalmask merged-pieces-restaged-per-hello 0 ferrox-core-finalmask::tests::a_merged_run_gathers_the_callers_body_without_restaging_it
@@ -1021,6 +1045,7 @@ http-proxy forwarded-head-allocations 0 ferrox-app-proxy::tests::an_origin_form_
 http-proxy forwarded-head-copies 0 ferrox-app-proxy::tests::a_forwarded_head_is_the_head_that_was_read
 http-proxy pb-client-endpoints-decoded 1 ferrox-app-xray_pb::tests::a_socks_http_fallback_scenario_decodes_both_sides
 http-proxy hop-relay-splice-pipes 2 ferrox-app-proxy::tests::a_plain_http_hop_relays_without_a_user_space_copy
+http-proxy front-path-decode-instructions 18416 ferrox_app::proxy::scan_cost::path_fast
 
 # --- Routing rules and geosite/geoip -----------------------------------------
 engine-router ops-retired-instructions UNBLESSED scripts/count-ops.sh
@@ -1151,7 +1176,7 @@ carrier-foxy hello-cut-segments-sni 3 ferrox-core-finalmask::tests::an_sni_cut_h
 carrier-foxy hello-cut-bytes-staged 0 ferrox-core-finalmask::tests::a_raw_cut_hands_the_socket_the_callers_octets
 
 # --- the DNS outbound -------------------------------------------------------
-dns-outbound ops-retired-instructions 53416368 scripts/count-ops.sh
+dns-outbound ops-retired-instructions 53399958 scripts/count-ops.sh
 dns-outbound syscalls-per-forwarded-question UNBLESSED scripts/count-ops.sh
 dns-outbound user-space-copies-per-forwarded-question UNBLESSED no copy checker yet
 dns-outbound seconds-per-forwarded-question UNBLESSED CI bench.yml (no cell yet)
@@ -1177,7 +1202,7 @@ engine-dns fake-name-allocations 1 ferrox-app-dnsapp::resolver_tests::a_fake_nam
 engine-dns seconds-per-lookup UNBLESSED CI bench.yml (no cell yet)
 
 # --- the reverse tunnel -----------------------------------------------------
-reverse ops-retired-instructions 90338 scripts/count-ops.sh
+reverse ops-retired-instructions 93654 scripts/count-ops.sh
 reverse tcp-echo-bytes-preserved 5 ferrox-app-proxy::reverse_tests::a_portal_flow_reaches_the_bridge_and_comes_back
 reverse fixed-bridge-route-allocations-per-datagram 0 ferrox-app-proxy::tests::a_bridge_datagram_route_borrows_its_lane
 
@@ -1224,13 +1249,17 @@ engine-api syscalls-per-api-call UNBLESSED scripts/count-ops.sh
 engine-api seconds-per-api-call UNBLESSED CI bench.yml (no cell yet)
 engine-api newline-scan-first-instructions 185809 ferrox-app-accesslog::math_order16_scan_cost::scan_first_word
 engine-api newline-scan-last-instructions 14242 ferrox-app-accesslog::math_order16_scan_cost::scan_last_word
+engine-api address-format-instructions 6922355 ferrox-app-accesslog::address_cost::address_new
+engine-api address-masked-format-instructions 1438010 ferrox-app-accesslog::address_cost::address_masked_new
+engine-api address-v6-format-instructions 2183974 ferrox-app-accesslog::address_cost::address_v6_full_new
+engine-api address-v6-masked-format-instructions 2532134 ferrox-app-accesslog::address_cost::address_v6_masked_new
 
 # --- wireguard tunnel, both roles ---------------------------------------------
 wireguard ops-retired-instructions UNBLESSED scripts/count-ops.sh
 wireguard syscalls-per-transport-record UNBLESSED scripts/count-ops.sh
 wireguard wireguard-raw-down-8-client-ubuntu-arm-mib-per-second 220 CI benchmark-matrix.yml
 wireguard seconds-per-relayed-megabyte 0.0045 CI benchmark-matrix.yml (220 MiB/s down-8)
-wireguard route-scan-instructions 68609 scripts/count-ops.sh
+wireguard route-scan-instructions 66563 scripts/count-ops.sh
 wireguard route-table-instructions 585 scripts/count-ops.sh
 wireguard transport-header-bytes 16 ferrox-core-wireguard::tests::the_reference_message_sizes
 wireguard initiation-bytes 148 ferrox-core-wireguard::tests::the_reference_message_sizes
@@ -1272,7 +1301,7 @@ wireguard routed-lane-target-allocations 0 ferrox-app-wg-stack::tests::a_datagra
 wireguard routed-lane-targets-kept-in-answer-order 2 ferrox-app-wg-stack::tests::a_datagrams_targets_never_reach_the_allocator
 carrier-masque ops-retired-instructions UNBLESSED scripts/count-ops.sh
 carrier-masque h1-staged-read-probe-ops 9200701 scripts/count-ops.sh
-carrier-masque h1-tail-read-probe-ops 8159464 scripts/count-ops.sh
+carrier-masque h1-tail-read-probe-ops 8159400 scripts/count-ops.sh
 carrier-masque tcp-echo-round-trips 1 ferrox-app-masque::tests::a_tcp_flow_crosses_the_tunnel_to_a_freedom_dial
 carrier-masque ipv6-tcp-echo-round-trips 1 ferrox-app-masque::tests::a_tcp_flow_crosses_the_tunnel_over_ipv6
 carrier-masque udp-echo-round-trips 1 ferrox-app-masque::tests::a_datagram_flow_crosses_the_tunnel_to_a_freedom_dial
@@ -1330,7 +1359,7 @@ carrier-psiphon move-to-front-allocations 0 ferrox-app-psiphon::tests::a_live_se
 carrier-psiphon capability-name-allocations 0 ferrox-app-psiphon::tests::capability_names_borrow_when_no_mask_is_needed
 carrier-psiphon preresolved-pick-allocations 0 ferrox-app-psiphon-dns::tests::a_preresolved_pick_takes_no_heap
 carrier-psiphon ss-direct-write-probe-ops UNBLESSED scripts/count-ops.sh
-carrier-psiphon ss-flatten-write-probe-ops 49812779 scripts/count-ops.sh
+carrier-psiphon ss-flatten-write-probe-ops 49444194 scripts/count-ops.sh
 carrier-psiphon quic-varint-probe-ops 131079 scripts/count-ops.sh
 carrier-psiphon seconds-per-live-transfer UNBLESSED .github/workflows/psiphon-live.yml
 carrier-psiphon rc4-passes-per-byte 1 ferrox-app-psiphon-ssh::tests::rc4_apply_matches_the_stream_across_every_length
@@ -1372,6 +1401,7 @@ warp last-edge-cap 8 warp_scan::tests::the_last_edge_keeps_one_entry_per_carrier
 warp ironclad-status 204 warp::tests::an_http_status_line_is_read_not_guessed
 warp team-code-attempts 3 zerotrust::tests::a_rejected_code_is_tried_three_times
 warp team-install-id-length 22 zerotrust::tests::an_install_id_is_twenty_two_alphanumerics
+warp query-decode-instructions 4334 ferrox_app::zerotrust::decode_cost::decode_fast
 warp team-registration-fields 8 warp::tests::a_team_registration_posts_the_managed_shape
 warp gateway-ports 2 warp::tests::only_http_and_https_use_the_gateway
 warp gateway-connect-status 200 warp::tests::a_connect_status_line_is_read_not_guessed
@@ -1476,6 +1506,9 @@ engine-keepalive seconds-per-megabyte UNBLESSED CI bench.yml (gate 3)
 engine-config ops-retired-instructions UNBLESSED scripts/count-ops.sh
 engine-config clean-text-strip-allocations 0 ferrox-app-json::tests::a_clean_text_is_never_copied
 engine-config strategy-spelling-allocations 0 ferrox-app-lint::tests::a_strategy_spelling_costs_no_allocation
+engine-config clean-strip-instructions 3959901 ferrox-app-json::tests::clean_strip_probe
+engine-config comment-strip-instructions 4096733 ferrox-app-json::tests::comment_strip_probe
+engine-config abstract-path-decode-instructions 2372 ferrox_app::config::abstract_cost::path_fast
 engine-config syscalls-per-megabyte UNBLESSED scripts/count-ops.sh
 engine-config user-space-copies-per-megabyte UNBLESSED no copy checker yet
 engine-config seconds-per-megabyte UNBLESSED CI bench.yml (gate 3)
@@ -1514,7 +1547,7 @@ shadowtls payload-copies-per-record UNBLESSED scripts/count-ops.sh
 shadowtls relay-buffer-allocations-per-pump 0 ferrox-app-shadowtls::math_order11_frame_cost::the_relay_pump_reuses_its_thread_buffer
 shadowtls relay-window-allocations-per-raw-relay 0 ferrox-app-shadowtls::math_order11_frame_cost::the_raw_relay_takes_the_pooled_window
 shadowtls nanoseconds-per-record UNBLESSED .github/workflows/bench.yml
-ssh ops-retired-instructions 3802 .github/workflows/ops.yml (method-ops)
+ssh ops-retired-instructions 3818 .github/workflows/ops.yml (method-ops)
 ssh syscalls-per-connect UNBLESSED scripts/count-ops.sh
 ssh payload-copies-per-channel-record 0 ferrox-app-ssh::session::tests::the_queued_record_adopts_the_reader_allocation
 ssh nanoseconds-per-channel-record UNBLESSED .github/workflows/bench.yml
@@ -1523,9 +1556,13 @@ shadowsocks entropy-fills-per-64-datagrams 1 ferrox-app-shadowsocks::tests::sixt
 shadowsocks-2022 entropy-fills-per-85-datagrams 1 ferrox-app-shadowsocks2022::tests::eighty_five_chacha_datagrams_cost_one_entropy_fill
 carrier-websocket entropy-fills-per-1000-dials 8 ferrox-app-ws::tests::a_thousand_dials_cost_eight_entropy_fills
 shadowsocks-2022 entropy-fills-per-85-client-datagrams 1 ferrox-app-shadowsocks2022::tests::eighty_five_client_chacha_datagrams_cost_one_entropy_fill
-naive basic-credential-compare-instructions 2457 ferrox-app-naive::math_order14_eq_cost::eq_fast
+shadowsocks-2022 client-inplace-seal-instructions 72881 ferrox_app::shadowsocks2022::seal_cost::client_inplace_probe
+shadowsocks-2022 list-inplace-seal-instructions 106203 ferrox_app::shadowsocks2022::seal_cost::list_inplace_probe
+shadowsocks-2022 reply-inplace-seal-instructions 115118 ferrox_app::shadowsocks2022::seal_cost::reply_inplace_probe
+naive basic-credential-compare-instructions 3227 ferrox-app-naive::math_order14_eq_cost::eq_fast
 tuic uuid-compare-instructions 2844 ferrox-app-tuic::math_order14_eq_cost::eq_fast
 ssh packet-mac-compare-instructions 3614 ferrox-app-ssh::math_order14_eq_cost::eq_fast
+ssh remote-path-expand-instructions 9301 ferrox_app::ssh::wire::expand_env_cost::expand_fast
 carrier-psiphon basic-credential-compare-instructions 2457 ferrox-app-psiphon::math_order14_eq_cost::eq_fast
 carrier-psiphon ssh-packet-mac-compare-instructions 3999 ferrox-app-psiphon-ssh::math_order14_eq_cost::eq_fast
 wireguard cookie-compare-instructions 3227 ferrox-core-wireguard-transport::math_order14_ct_cost::ct_fast
@@ -1542,11 +1579,14 @@ openconnect ops-retired-instructions UNBLESSED scripts/count-ops.sh
 openconnect syscalls-per-connect UNBLESSED scripts/count-ops.sh
 openconnect payload-copies-per-data-record UNBLESSED scripts/count-ops.sh
 openconnect nanoseconds-per-data-record UNBLESSED .github/workflows/bench.yml
+openconnect percent-decode-instructions 13908 ferrox_app::openconnect::percent_cost::percent_fast
+openconnect http-line-decode-instructions 1507 ferrox_app::openconnect::line_cost::line_fast
 sstp ops-retired-instructions UNBLESSED scripts/count-ops.sh
 sstp syscalls-per-connect UNBLESSED scripts/count-ops.sh
 sstp payload-copies-per-data-record UNBLESSED scripts/count-ops.sh
 sstp nanoseconds-per-data-record UNBLESSED .github/workflows/bench.yml
 dnstt ops-retired-instructions UNBLESSED scripts/count-ops.sh
+dnstt query-encode-instructions 84928 ferrox_app::dnstt::dns::write_query
 dnstt syscalls-per-connect UNBLESSED scripts/count-ops.sh
 dnstt payload-copies-per-record UNBLESSED no copy checker yet
 dnstt nanoseconds-per-record UNBLESSED .github/workflows/dnstt.yml (bench)
@@ -1558,6 +1598,8 @@ tailscale ops-retired-instructions UNBLESSED scripts/count-ops.sh
 tailscale syscalls-per-connect UNBLESSED scripts/count-ops.sh
 tailscale payload-copies-per-data-record UNBLESSED scripts/count-ops.sh
 tailscale nanoseconds-per-data-record UNBLESSED .github/workflows/bench.yml
+tailscale percent-decode-instructions 13040 ferrox_app::tailscale::taildrop::percent_cost::percent_fast
+tailscale derp-health-decode-instructions 1296 ferrox_app::tailscale::derp::health_cost::health_fast
 carrier-v2ray-http ops-retired-instructions UNBLESSED scripts/count-ops.sh
 carrier-v2ray-http syscalls-per-relayed-byte UNBLESSED scripts/count-ops.sh
 carrier-v2ray-http memory-copies-per-relayed-byte UNBLESSED no copy checker yet
@@ -1570,3 +1612,6 @@ shadowquic ops-retired-instructions UNBLESSED scripts/count-ops.sh
 shadowquic syscalls-per-connect UNBLESSED scripts/count-ops.sh
 shadowquic udp-control-allocations 0 ferrox-core-shadowquic::tests::udp_control_frame_lands_in_the_callers_buffer
 shadowquic nanoseconds-per-control-frame 10.5 .github/workflows/bench.yml
+shadowquic address-encode-instructions 664487 ferrox-core-shadowquic::tests::address_new
+shadowquic request-encode-instructions 4642877 ferrox-core-shadowquic::tests::request_new
+shadowquic udp-control-encode-instructions 3260893 ferrox-core-shadowquic::tests::udp_control_new

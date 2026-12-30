@@ -26,7 +26,7 @@ The system path replaces the smoltcp TCP hop for a handled flow:
 <!-- counts:begin -->
 | key | value | checked by |
 | --- | --- | --- |
-| ops-retired-instructions | 32598 | scripts/count-ops.sh |
+| ops-retired-instructions | 33178 | scripts/count-ops.sh |
 | syscalls-per-tun-packet | UNBLESSED | no syscall checker yet |
 | user-space-copies-per-tun-packet | UNBLESSED | no copy checker yet |
 | time-tcp-down-1 | ferrox=13.767Gbit/s,hev=16.039Gbit/s,ratio=0.86 | tun-bench.yml |

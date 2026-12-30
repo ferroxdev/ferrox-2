@@ -77,10 +77,44 @@ pub fn encode_underlay_auth_at(
     port: u16,
     out: &mut Vec<u8>,
 ) -> Result<(), FrameError> {
-    out.reserve(UNDERLAY_SALT_LEN + UNDERLAY_KEY_LEN + address.wire_len() + 2);
-    out.extend_from_slice(salt);
-    out.extend_from_slice(psk);
-    address.encode_metadata(port, out)
+    const PREFIX: usize = UNDERLAY_SALT_LEN + UNDERLAY_KEY_LEN;
+    let start = out.len();
+    match address.checked_wire_len() {
+        Ok(address_len) => {
+            out.reserve(PREFIX + address_len + 2);
+            // SAFETY: reserve made room for the salt, key, address and port.
+            unsafe {
+                let dst = out.as_mut_ptr().add(start);
+                std::ptr::copy_nonoverlapping(salt.as_ptr(), dst, UNDERLAY_SALT_LEN);
+                std::ptr::copy_nonoverlapping(
+                    psk.as_ptr(),
+                    dst.add(UNDERLAY_SALT_LEN),
+                    UNDERLAY_KEY_LEN,
+                );
+                write_address(dst.add(PREFIX), address);
+                dst.add(PREFIX + address_len)
+                    .cast::<u16>()
+                    .write_unaligned(port.to_be());
+                out.set_len(start + PREFIX + address_len + 2);
+            }
+            Ok(())
+        }
+        Err(err) => {
+            out.reserve(PREFIX);
+            // SAFETY: reserve made room for the salt and key the old path appended before the address failed.
+            unsafe {
+                let dst = out.as_mut_ptr().add(start);
+                std::ptr::copy_nonoverlapping(salt.as_ptr(), dst, UNDERLAY_SALT_LEN);
+                std::ptr::copy_nonoverlapping(
+                    psk.as_ptr(),
+                    dst.add(UNDERLAY_SALT_LEN),
+                    UNDERLAY_KEY_LEN,
+                );
+                out.set_len(start + PREFIX);
+            }
+            Err(err)
+        }
+    }
 }
 
 pub fn parse_underlay_auth(data: &[u8]) -> Result<(UnderlayAuth<'_>, usize), FrameError> {
@@ -115,13 +149,35 @@ pub fn seal_underlay(
 ) {
     let subkey = underlay_subkey(psk, salt);
     let start = out.len();
-    out.reserve(UNDERLAY_SALT_LEN + payload.len() + UNDERLAY_TAG_LEN);
-    out.extend_from_slice(salt);
-    out.extend_from_slice(payload);
-    let body = start + UNDERLAY_SALT_LEN..start + UNDERLAY_SALT_LEN + payload.len();
-    let tag =
-        crate::aead::chacha20_poly1305_seal_in_place(&subkey, &[0u8; 12], b"", &mut out[body]);
-    out.extend_from_slice(&tag);
+    let total = UNDERLAY_SALT_LEN + payload.len() + UNDERLAY_TAG_LEN;
+    out.reserve(total);
+    {
+        let spare = out.spare_capacity_mut();
+        // SAFETY: reserve made room for the salt; seal_from_uninit wrote every ciphertext byte below.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                salt.as_ptr(),
+                spare.as_mut_ptr().cast::<u8>(),
+                UNDERLAY_SALT_LEN,
+            );
+        }
+        let (body, tail) = spare[UNDERLAY_SALT_LEN..].split_at_mut(payload.len());
+        let tag = crate::aead::chacha20_poly1305_seal_from_uninit(
+            &subkey, &[0u8; 12], b"", payload, body,
+        );
+        // SAFETY: seal_from_uninit wrote the body and reserve left room for the tag.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                tag.as_ptr(),
+                tail.as_mut_ptr().cast::<u8>(),
+                UNDERLAY_TAG_LEN,
+            );
+        }
+    }
+    // SAFETY: the salt, ciphertext and tag wrote every byte in the window.
+    unsafe {
+        out.set_len(start + total);
+    }
 }
 
 pub fn open_underlay<'a>(psk: &[u8; UNDERLAY_KEY_LEN], packet: &'a mut [u8]) -> Option<&'a [u8]> {
@@ -163,6 +219,31 @@ pub enum Address<'a> {
     Name(&'a [u8]),
 }
 
+/// Writes the address tag, length and octets at `dst`.
+///
+/// # Safety
+/// `dst` must be valid for writes of the address's encoded length in bytes.
+unsafe fn write_address(dst: *mut u8, address: Address<'_>) {
+    // SAFETY: the caller guarantees room for the address.
+    unsafe {
+        match address {
+            Address::V4(octets) => {
+                dst.write(1);
+                std::ptr::copy_nonoverlapping(octets.as_ptr(), dst.add(1), 4);
+            }
+            Address::V6(octets) => {
+                dst.write(4);
+                std::ptr::copy_nonoverlapping(octets.as_ptr(), dst.add(1), 16);
+            }
+            Address::Name(bytes) => {
+                dst.write(3);
+                dst.add(1).write(bytes.len() as u8);
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.add(2), bytes.len());
+            }
+        }
+    }
+}
+
 impl<'a> Address<'a> {
     #[must_use]
     pub fn of(host: &'a str) -> Option<Self> {
@@ -197,32 +278,45 @@ impl<'a> Address<'a> {
         }
     }
 
-    pub fn encode(self, out: &mut Vec<u8>) -> Result<(), FrameError> {
+    const fn checked_wire_len(self) -> Result<usize, FrameError> {
         match self {
-            Self::V4(octets) => {
-                out.push(1);
-                out.extend_from_slice(&octets);
-            }
-            Self::V6(octets) => {
-                out.push(4);
-                out.extend_from_slice(&octets);
-            }
+            Self::V4(_) => Ok(5),
+            Self::V6(_) => Ok(17),
             Self::Name(bytes) => {
                 if bytes.is_empty() {
-                    return Err(FrameError::EmptyName);
+                    Err(FrameError::EmptyName)
+                } else if bytes.len() > MAX_ADDRESS {
+                    Err(FrameError::NameTooLong)
+                } else {
+                    Ok(2 + bytes.len())
                 }
-                let len = u8::try_from(bytes.len()).map_err(|_| FrameError::NameTooLong)?;
-                out.push(3);
-                out.push(len);
-                out.extend_from_slice(bytes);
             }
+        }
+    }
+
+    pub fn encode(self, out: &mut Vec<u8>) -> Result<(), FrameError> {
+        let len = self.checked_wire_len()?;
+        let start = out.len();
+        out.reserve(len);
+        // SAFETY: reserve made room for the address.
+        unsafe {
+            write_address(out.as_mut_ptr().add(start), self);
+            out.set_len(start + len);
         }
         Ok(())
     }
 
     pub fn encode_metadata(self, port: u16, out: &mut Vec<u8>) -> Result<(), FrameError> {
-        self.encode(out)?;
-        out.extend_from_slice(&port.to_be_bytes());
+        let len = self.checked_wire_len()?;
+        let start = out.len();
+        out.reserve(len + 2);
+        // SAFETY: reserve made room for the address and port.
+        unsafe {
+            let dst = out.as_mut_ptr().add(start);
+            write_address(dst, self);
+            dst.add(len).cast::<u16>().write_unaligned(port.to_be());
+            out.set_len(start + len + 2);
+        }
         Ok(())
     }
 
@@ -275,11 +369,17 @@ impl<'a> Address<'a> {
 }
 
 pub fn encode_auth(uuid: &[u8; 16], token: &[u8; TOKEN_LEN], out: &mut Vec<u8>) {
+    let start = out.len();
     out.reserve(AUTH_LEN);
-    out.push(VERSION);
-    out.push(AUTHENTICATE);
-    out.extend_from_slice(uuid);
-    out.extend_from_slice(token);
+    // SAFETY: reserve made room for the version, command, UUID and token.
+    unsafe {
+        let dst = out.as_mut_ptr().add(start);
+        dst.write(VERSION);
+        dst.add(1).write(AUTHENTICATE);
+        std::ptr::copy_nonoverlapping(uuid.as_ptr(), dst.add(2), 16);
+        std::ptr::copy_nonoverlapping(token.as_ptr(), dst.add(18), TOKEN_LEN);
+        out.set_len(start + AUTH_LEN);
+    }
 }
 
 pub fn encode_proxy_header(
@@ -298,8 +398,24 @@ pub fn encode_proxy_header_at(
     port: u16,
     out: &mut Vec<u8>,
 ) -> Result<(), FrameError> {
-    out.push(network);
-    address.encode_metadata(port, out)
+    let len = match address.checked_wire_len() {
+        Ok(len) => len,
+        Err(err) => {
+            out.push(network);
+            return Err(err);
+        }
+    };
+    let start = out.len();
+    out.reserve(len + 3);
+    // SAFETY: reserve made room for the network, address and port.
+    unsafe {
+        let dst = out.as_mut_ptr().add(start);
+        dst.write(network);
+        write_address(dst.add(1), address);
+        dst.add(1 + len).cast::<u16>().write_unaligned(port.to_be());
+        out.set_len(start + len + 3);
+    }
+    Ok(())
 }
 
 pub fn parse_proxy_header(data: &[u8]) -> Result<(u8, Address<'_>, u16, usize), FrameError> {
@@ -329,10 +445,22 @@ pub fn encode_udp_frame_at(
     out: &mut Vec<u8>,
 ) -> Result<(), FrameError> {
     let len = u16::try_from(payload.len()).map_err(|_| FrameError::PayloadTooLong)?;
-    out.reserve(address.wire_len() + 4 + payload.len());
-    address.encode_metadata(port, out)?;
-    out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(payload);
+    let address_len = address.checked_wire_len()?;
+    let start = out.len();
+    out.reserve(address_len + 4 + payload.len());
+    // SAFETY: reserve made room for the address, port, length and payload.
+    unsafe {
+        let dst = out.as_mut_ptr().add(start);
+        write_address(dst, address);
+        dst.add(address_len)
+            .cast::<u16>()
+            .write_unaligned(port.to_be());
+        dst.add(address_len + 2)
+            .cast::<u16>()
+            .write_unaligned(len.to_be());
+        std::ptr::copy_nonoverlapping(payload.as_ptr(), dst.add(address_len + 4), payload.len());
+        out.set_len(start + address_len + 4 + payload.len());
+    }
     Ok(())
 }
 
@@ -563,5 +691,458 @@ mod tests {
         assert_eq!(&out[..2], &[VERSION, AUTHENTICATE]);
         assert_eq!(&out[2..18], &uuid);
         assert_eq!(&out[18..], &token);
+    }
+
+    static MAX_NAME: [u8; MAX_ADDRESS] = [b'b'; MAX_ADDRESS];
+    static LONG_NAME: [u8; MAX_ADDRESS + 1] = [b'a'; MAX_ADDRESS + 1];
+
+    fn address_cases() -> [Address<'static>; 6] {
+        [
+            Address::V4([192, 0, 2, 7]),
+            Address::V6([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]),
+            Address::of("example.com").unwrap(),
+            Address::Name(&MAX_NAME),
+            Address::Name(b""),
+            Address::Name(&LONG_NAME),
+        ]
+    }
+
+    #[inline]
+    fn address_encode_old(address: Address<'_>, out: &mut Vec<u8>) -> Result<(), FrameError> {
+        match address {
+            Address::V4(octets) => {
+                out.push(1);
+                out.extend_from_slice(&octets);
+            }
+            Address::V6(octets) => {
+                out.push(4);
+                out.extend_from_slice(&octets);
+            }
+            Address::Name(bytes) => {
+                if bytes.is_empty() {
+                    return Err(FrameError::EmptyName);
+                }
+                let len = u8::try_from(bytes.len()).map_err(|_| FrameError::NameTooLong)?;
+                out.push(3);
+                out.push(len);
+                out.extend_from_slice(bytes);
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn metadata_encode_old(
+        address: Address<'_>,
+        port: u16,
+        out: &mut Vec<u8>,
+    ) -> Result<(), FrameError> {
+        address_encode_old(address, out)?;
+        out.extend_from_slice(&port.to_be_bytes());
+        Ok(())
+    }
+
+    #[inline]
+    fn auth_encode_old(uuid: &[u8; 16], token: &[u8; TOKEN_LEN], out: &mut Vec<u8>) {
+        out.reserve(AUTH_LEN);
+        out.push(VERSION);
+        out.push(AUTHENTICATE);
+        out.extend_from_slice(uuid);
+        out.extend_from_slice(token);
+    }
+
+    #[inline]
+    fn proxy_header_encode_old(
+        network: u8,
+        address: Address<'_>,
+        port: u16,
+        out: &mut Vec<u8>,
+    ) -> Result<(), FrameError> {
+        out.push(network);
+        metadata_encode_old(address, port, out)
+    }
+
+    #[inline]
+    fn udp_frame_encode_old(
+        address: Address<'_>,
+        port: u16,
+        payload: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), FrameError> {
+        let len = u16::try_from(payload.len()).map_err(|_| FrameError::PayloadTooLong)?;
+        out.reserve(address.wire_len() + 4 + payload.len());
+        metadata_encode_old(address, port, out)?;
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(payload);
+        Ok(())
+    }
+
+    #[inline]
+    fn underlay_auth_encode_old(
+        salt: &[u8; UNDERLAY_SALT_LEN],
+        psk: &[u8; UNDERLAY_KEY_LEN],
+        address: Address<'_>,
+        port: u16,
+        out: &mut Vec<u8>,
+    ) -> Result<(), FrameError> {
+        out.reserve(UNDERLAY_SALT_LEN + UNDERLAY_KEY_LEN + address.wire_len() + 2);
+        out.extend_from_slice(salt);
+        out.extend_from_slice(psk);
+        metadata_encode_old(address, port, out)
+    }
+
+    #[inline]
+    fn seal_underlay_encode_old(
+        psk: &[u8; UNDERLAY_KEY_LEN],
+        salt: &[u8; UNDERLAY_SALT_LEN],
+        payload: &[u8],
+        out: &mut Vec<u8>,
+    ) {
+        let subkey = underlay_subkey(psk, salt);
+        let start = out.len();
+        out.reserve(UNDERLAY_SALT_LEN + payload.len() + UNDERLAY_TAG_LEN);
+        out.extend_from_slice(salt);
+        out.extend_from_slice(payload);
+        let body = start + UNDERLAY_SALT_LEN..start + UNDERLAY_SALT_LEN + payload.len();
+        let tag =
+            crate::aead::chacha20_poly1305_seal_in_place(&subkey, &[0u8; 12], b"", &mut out[body]);
+        out.extend_from_slice(&tag);
+    }
+
+    #[inline(never)]
+    fn address_old(address: Address<'_>, out: &mut Vec<u8>) -> Result<(), FrameError> {
+        address_encode_old(address, out)
+    }
+
+    #[inline(never)]
+    fn address_new(address: Address<'_>, out: &mut Vec<u8>) -> Result<(), FrameError> {
+        address.encode(out)
+    }
+
+    #[inline(never)]
+    fn metadata_old(address: Address<'_>, port: u16, out: &mut Vec<u8>) -> Result<(), FrameError> {
+        metadata_encode_old(address, port, out)
+    }
+
+    #[inline(never)]
+    fn metadata_new(address: Address<'_>, port: u16, out: &mut Vec<u8>) -> Result<(), FrameError> {
+        address.encode_metadata(port, out)
+    }
+
+    #[inline(never)]
+    fn auth_old(uuid: &[u8; 16], token: &[u8; TOKEN_LEN], out: &mut Vec<u8>) {
+        auth_encode_old(uuid, token, out);
+    }
+
+    #[inline(never)]
+    fn auth_new(uuid: &[u8; 16], token: &[u8; TOKEN_LEN], out: &mut Vec<u8>) {
+        encode_auth(uuid, token, out);
+    }
+
+    #[inline(never)]
+    fn proxy_header_old(
+        network: u8,
+        address: Address<'_>,
+        port: u16,
+        out: &mut Vec<u8>,
+    ) -> Result<(), FrameError> {
+        proxy_header_encode_old(network, address, port, out)
+    }
+
+    #[inline(never)]
+    fn proxy_header_new(
+        network: u8,
+        address: Address<'_>,
+        port: u16,
+        out: &mut Vec<u8>,
+    ) -> Result<(), FrameError> {
+        encode_proxy_header_at(network, address, port, out)
+    }
+
+    #[inline(never)]
+    fn udp_frame_old(
+        address: Address<'_>,
+        port: u16,
+        payload: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), FrameError> {
+        udp_frame_encode_old(address, port, payload, out)
+    }
+
+    #[inline(never)]
+    fn udp_frame_new(
+        address: Address<'_>,
+        port: u16,
+        payload: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), FrameError> {
+        encode_udp_frame_at(address, port, payload, out)
+    }
+
+    #[inline(never)]
+    fn underlay_auth_old(
+        salt: &[u8; UNDERLAY_SALT_LEN],
+        psk: &[u8; UNDERLAY_KEY_LEN],
+        address: Address<'_>,
+        port: u16,
+        out: &mut Vec<u8>,
+    ) -> Result<(), FrameError> {
+        underlay_auth_encode_old(salt, psk, address, port, out)
+    }
+
+    #[inline(never)]
+    fn underlay_auth_new(
+        salt: &[u8; UNDERLAY_SALT_LEN],
+        psk: &[u8; UNDERLAY_KEY_LEN],
+        address: Address<'_>,
+        port: u16,
+        out: &mut Vec<u8>,
+    ) -> Result<(), FrameError> {
+        encode_underlay_auth_at(salt, psk, address, port, out)
+    }
+
+    #[inline(never)]
+    fn seal_underlay_old(
+        psk: &[u8; UNDERLAY_KEY_LEN],
+        salt: &[u8; UNDERLAY_SALT_LEN],
+        payload: &[u8],
+        out: &mut Vec<u8>,
+    ) {
+        seal_underlay_encode_old(psk, salt, payload, out);
+    }
+
+    #[inline(never)]
+    fn seal_underlay_new(
+        psk: &[u8; UNDERLAY_KEY_LEN],
+        salt: &[u8; UNDERLAY_SALT_LEN],
+        payload: &[u8],
+        out: &mut Vec<u8>,
+    ) {
+        seal_underlay(psk, salt, payload, out);
+    }
+
+    #[test]
+    fn a_trojanc_address_writes_into_one_window() {
+        for address in address_cases() {
+            let mut old = Vec::new();
+            let mut new = Vec::new();
+            old.extend_from_slice(b"prefix");
+            new.extend_from_slice(b"prefix");
+            assert_eq!(
+                address_old(address, &mut old),
+                address_new(address, &mut new)
+            );
+            assert_eq!(old, new);
+            for port in [0u16, 0x1234, u16::MAX] {
+                let mut old = Vec::new();
+                let mut new = Vec::new();
+                old.extend_from_slice(b"prefix");
+                new.extend_from_slice(b"prefix");
+                assert_eq!(
+                    metadata_old(address, port, &mut old),
+                    metadata_new(address, port, &mut new)
+                );
+                assert_eq!(old, new);
+            }
+        }
+        let mut old_fold = 0usize;
+        let mut new_fold = 0usize;
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        for _ in 0..4096 {
+            for address in address_cases().into_iter().take(4) {
+                old.clear();
+                address_old(std::hint::black_box(address), &mut old).unwrap();
+                old_fold = old_fold.wrapping_add(std::hint::black_box(old.len()));
+                new.clear();
+                address_new(std::hint::black_box(address), &mut new).unwrap();
+                new_fold = new_fold.wrapping_add(std::hint::black_box(new.len()));
+                old.clear();
+                metadata_old(std::hint::black_box(address), 443, &mut old).unwrap();
+                old_fold = old_fold.wrapping_add(std::hint::black_box(old.len()));
+                new.clear();
+                metadata_new(std::hint::black_box(address), 443, &mut new).unwrap();
+                new_fold = new_fold.wrapping_add(std::hint::black_box(new.len()));
+            }
+        }
+        assert_eq!(old_fold, new_fold);
+    }
+
+    #[test]
+    fn a_trojanc_auth_and_proxy_header_are_one_write() {
+        let uuid = [7u8; 16];
+        let token = [9u8; TOKEN_LEN];
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        old.extend_from_slice(b"prefix");
+        new.extend_from_slice(b"prefix");
+        auth_old(&uuid, &token, &mut old);
+        auth_new(&uuid, &token, &mut new);
+        assert_eq!(old, new);
+        for address in address_cases() {
+            for network in [NETWORK_TCP, NETWORK_UDP] {
+                let mut old = Vec::new();
+                let mut new = Vec::new();
+                old.extend_from_slice(b"prefix");
+                new.extend_from_slice(b"prefix");
+                assert_eq!(
+                    proxy_header_old(network, address, 0x1234, &mut old),
+                    proxy_header_new(network, address, 0x1234, &mut new)
+                );
+                assert_eq!(old, new);
+            }
+        }
+        let mut old_fold = 0usize;
+        let mut new_fold = 0usize;
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        for _ in 0..4096 {
+            old.clear();
+            auth_old(
+                std::hint::black_box(&uuid),
+                std::hint::black_box(&token),
+                &mut old,
+            );
+            old_fold = old_fold.wrapping_add(std::hint::black_box(old.len()));
+            new.clear();
+            auth_new(
+                std::hint::black_box(&uuid),
+                std::hint::black_box(&token),
+                &mut new,
+            );
+            new_fold = new_fold.wrapping_add(std::hint::black_box(new.len()));
+            for address in address_cases().into_iter().take(4) {
+                old.clear();
+                proxy_header_old(NETWORK_TCP, std::hint::black_box(address), 443, &mut old)
+                    .unwrap();
+                old_fold = old_fold.wrapping_add(std::hint::black_box(old.len()));
+                new.clear();
+                proxy_header_new(NETWORK_TCP, std::hint::black_box(address), 443, &mut new)
+                    .unwrap();
+                new_fold = new_fold.wrapping_add(std::hint::black_box(new.len()));
+            }
+        }
+        assert_eq!(old_fold, new_fold);
+    }
+
+    #[test]
+    fn a_trojanc_udp_frame_writes_into_one_window() {
+        let big = [0x5au8; 1200];
+        for address in address_cases() {
+            for payload in [b"".as_slice(), b"query".as_slice(), big.as_slice()] {
+                let mut old = Vec::new();
+                let mut new = Vec::new();
+                old.extend_from_slice(b"prefix");
+                new.extend_from_slice(b"prefix");
+                assert_eq!(
+                    udp_frame_old(address, 53, payload, &mut old),
+                    udp_frame_new(address, 53, payload, &mut new)
+                );
+                assert_eq!(old, new);
+            }
+        }
+        let oversized = vec![0u8; usize::from(u16::MAX) + 1];
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        assert_eq!(
+            udp_frame_old(address_cases()[0], 53, &oversized, &mut old),
+            udp_frame_new(address_cases()[0], 53, &oversized, &mut new)
+        );
+        assert_eq!(old, new);
+        let mut old_fold = 0usize;
+        let mut new_fold = 0usize;
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        for _ in 0..4096 {
+            for address in address_cases().into_iter().take(4) {
+                for payload in [b"".as_slice(), b"query".as_slice()] {
+                    old.clear();
+                    udp_frame_old(std::hint::black_box(address), 443, payload, &mut old).unwrap();
+                    old_fold = old_fold.wrapping_add(std::hint::black_box(old.len()));
+                    new.clear();
+                    udp_frame_new(std::hint::black_box(address), 443, payload, &mut new).unwrap();
+                    new_fold = new_fold.wrapping_add(std::hint::black_box(new.len()));
+                }
+            }
+        }
+        assert_eq!(old_fold, new_fold);
+    }
+
+    #[test]
+    fn an_underlay_auth_record_writes_into_one_window() {
+        let salt = [0x31u8; UNDERLAY_SALT_LEN];
+        let psk = [0x47u8; UNDERLAY_KEY_LEN];
+        for address in address_cases() {
+            for port in [0u16, 0x1234, u16::MAX] {
+                let mut old = Vec::new();
+                let mut new = Vec::new();
+                old.extend_from_slice(b"prefix");
+                new.extend_from_slice(b"prefix");
+                assert_eq!(
+                    underlay_auth_old(&salt, &psk, address, port, &mut old),
+                    underlay_auth_new(&salt, &psk, address, port, &mut new)
+                );
+                assert_eq!(old, new);
+            }
+        }
+        let mut old_fold = 0usize;
+        let mut new_fold = 0usize;
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        for _ in 0..4096 {
+            for address in address_cases().into_iter().take(4) {
+                old.clear();
+                underlay_auth_old(&salt, &psk, std::hint::black_box(address), 443, &mut old)
+                    .unwrap();
+                old_fold = old_fold.wrapping_add(std::hint::black_box(old.len()));
+                new.clear();
+                underlay_auth_new(&salt, &psk, std::hint::black_box(address), 443, &mut new)
+                    .unwrap();
+                new_fold = new_fold.wrapping_add(std::hint::black_box(new.len()));
+            }
+        }
+        assert_eq!(old_fold, new_fold);
+    }
+
+    #[test]
+    fn an_underlay_packet_seals_into_one_reserved_window() {
+        let psk = [0x53u8; UNDERLAY_KEY_LEN];
+        let salt = [0x29u8; UNDERLAY_SALT_LEN];
+        for len in [0usize, 1, 15, 16, 17, 64, 448, 449, 1200] {
+            let payload: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(73)).collect();
+            let mut old = Vec::new();
+            let mut new = Vec::new();
+            old.extend_from_slice(b"prefix");
+            new.extend_from_slice(b"prefix");
+            seal_underlay_old(&psk, &salt, &payload, &mut old);
+            seal_underlay_new(&psk, &salt, &payload, &mut new);
+            assert_eq!(old, new, "seal length {len}");
+            assert_eq!(open_underlay(&psk, &mut new[6..]), Some(payload.as_slice()));
+        }
+        let mut new = Vec::with_capacity(2048);
+        new.extend_from_slice(b"prefix");
+        let base = new.as_ptr() as usize;
+        let capacity = new.capacity();
+        seal_underlay_new(&psk, &salt, b"query", &mut new);
+        assert_eq!(new.as_ptr() as usize, base);
+        assert_eq!(new.capacity(), capacity);
+        assert_eq!(new.len(), 6 + UNDERLAY_SALT_LEN + 5 + UNDERLAY_TAG_LEN);
+        let small = [0x5au8; 64];
+        let big = [0xa5u8; 1200];
+        let mut old_fold = 0usize;
+        let mut new_fold = 0usize;
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        for _ in 0..64 {
+            for payload in [b"".as_slice(), small.as_slice(), big.as_slice()] {
+                old.clear();
+                seal_underlay_old(&psk, &salt, std::hint::black_box(payload), &mut old);
+                old_fold = old_fold.wrapping_add(std::hint::black_box(old.len()));
+                new.clear();
+                seal_underlay_new(&psk, &salt, std::hint::black_box(payload), &mut new);
+                new_fold = new_fold.wrapping_add(std::hint::black_box(new.len()));
+            }
+        }
+        assert_eq!(old_fold, new_fold);
     }
 }

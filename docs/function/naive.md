@@ -33,14 +33,14 @@ graph TD
 | key | value | checked by |
 | --- | --- | --- |
 | ops-retired-instructions | UNBLESSED | scripts/count-ops.sh |
-| uot-frame-instructions | 160204 | ferrox-app-naive::tests::uot_frame_fast |
-| uot-borrow-instructions | 140094 | ferrox-app-naive::tests::uot_borrow_fast |
+| uot-frame-instructions | 160270 | ferrox-app-naive::tests::uot_frame_fast |
+| uot-borrow-instructions | 139977 | ferrox-app-naive::tests::uot_borrow_fast |
 | uot-frame-allocations | 0 | ferrox-app-naive::tests::a_uot_frame_lands_in_the_reused_buffer |
 | uot-send-allocations | 0 | ferrox-app-naive::tests::a_uot_payload_is_sent_where_it_lies |
 | syscalls-per-connect | UNBLESSED | no per-connect syscall checker yet |
 | user-space-copies-per-byte-relayed | UNBLESSED | no copy checker yet |
 | seconds-per-relayed-megabyte | UNBLESSED | CI bench.yml (no tunnel cell yet) |
-| basic-credential-compare-instructions | 2457 | ferrox-app-naive::math_order14_eq_cost::eq_fast |
+| basic-credential-compare-instructions | 3227 | ferrox-app-naive::math_order14_eq_cost::eq_fast |
 <!-- counts:end -->
 
 2 hot-path quantities gated at exactly 0; 4 still `UNBLESSED` pending CI pricing.

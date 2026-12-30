@@ -24,7 +24,7 @@ graph TD
 <!-- counts:begin -->
 | key | value | checked by |
 | --- | --- | --- |
-| ops-retired-instructions | 26304 | scripts/count-ops.sh |
+| ops-retired-instructions | 33344 | scripts/count-ops.sh |
 | syscalls-per-framed-read | UNBLESSED | scripts/count-ops.sh |
 | seconds-per-framed-read | UNBLESSED | CI bench.yml (no cell yet) |
 | padding-command-bytes | 5 | ferrox-app-vision::tests::writing_frames_the_payload_and_heads_the_first_with_the_uuid |

@@ -220,7 +220,8 @@ fn mint() -> Result<rcgen::CertifiedKey<rcgen::KeyPair>, String> {
     params
         .distinguished_name
         .push(rcgen::DnType::CommonName, HOST);
-    let key_pair = rcgen::KeyPair::generate().map_err(|e| e.to_string())?;
+    let key_pair =
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(|e| e.to_string())?;
     let cert = params.self_signed(&key_pair).map_err(|e| e.to_string())?;
     Ok(rcgen::CertifiedKey {
         cert,

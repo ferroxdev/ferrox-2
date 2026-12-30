@@ -1237,6 +1237,11 @@ mod tests {
                     .any(|lane| matches!(&lane.dest, Dest::Ready(_)))
             })
         }));
+        // Drop the setup poll before draining any reply its dial already sent.
+        if let Some(entry) = server.sessions.get(&sid) {
+            let _session = entry.session.lock().unwrap();
+            entry.held.lock().unwrap().clear();
+        }
         socket.set_nonblocking(true).unwrap();
         while socket.recv_from(&mut buf).is_ok() {}
         socket.set_nonblocking(false).unwrap();

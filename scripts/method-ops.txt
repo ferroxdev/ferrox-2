@@ -65,6 +65,8 @@ cloudflared  cloudflared::tests::the_datagram_queue_drain_moves_bytes_instead_of
 cloudflared  cloudflared::tests::the_datagram_queue_drain_moves_bytes_instead_of_copying_them  cloudflared::tests::datagram_drain_move_probe
 cloudflared  cloudflared::cloudflared_icmp::tests::the_icmpv6_checksum_probe_costs_no_copy  cloudflared::cloudflared_icmp::tests::icmpv6_checksum_old_probe
 cloudflared  cloudflared::cloudflared_icmp::tests::the_icmpv6_checksum_probe_costs_no_copy  cloudflared::cloudflared_icmp::tests::icmpv6_checksum_new_probe
+cloudflared  cloudflared::pem_cost::the_pem_needle_scan_costs_the_word_scan  ferrox_app::cloudflared::pem_cost::pem_old
+cloudflared  cloudflared::pem_cost::the_pem_needle_scan_costs_the_word_scan  ferrox_app::cloudflared::pem_cost::pem_new
 record-layer  record::tests::the_ladder_reports_the_blocks_the_caller_asked_for  ferrox_core::record::fill_exact
 record-layer  record::tests::the_head_is_the_references_own_first_block_and_the_rest_is_unshifted  ferrox_core::record::fill_exact_with_head
 record-layer  record::tests::the_ladder_reports_the_blocks_the_caller_asked_for  ferrox_core::aead::chacha20_poly1305_decrypt_in_place
@@ -106,6 +108,8 @@ carrier-foxy  foxy::hpack::tests::the_huffman_probe_costs_the_decode_and_nothing
 carrier-foxy  foxy::tests::the_head_walk_costs_the_scan_and_nothing_else  ferrox_core::foxy::head_end
 carrier-foxy  foxy::tests::the_head_walk_costs_the_scan_and_nothing_else  ferrox_core::foxy::tests::the_head_walk_costs_the_scan_and_nothing_else
 carrier-foxy  foxy::tests::the_serial_terminator_walk_costs_the_same_answer  ferrox_core::foxy::tests::the_serial_terminator_walk_costs_the_same_answer
+carrier-foxy  foxy::bytes_cost::the_bytes_needle_scan_costs_the_octet_walk  ferrox_core::foxy::bytes_cost::bytes_old
+carrier-foxy  foxy::bytes_cost::the_bytes_needle_scan_costs_the_octet_walk  ferrox_core::foxy::bytes_cost::bytes_new
 # The growing scan and the whole-prefix rewalk it replaced, both over the same
 # head in eleven pieces: one ops job reports both frames, and only their
 # difference is a claim about the resume.
@@ -151,6 +155,9 @@ carrier-websocket  b64::tests::the_alphabet_coder_costs_the_groups_and_nothing_e
 carrier-websocket  b64::tests::the_alphabet_coder_costs_the_groups_and_nothing_else  ferrox_core::b64::tests::the_alphabet_coder_costs_the_groups_and_nothing_else
 carrier-websocket  b64::tests::the_alphabet_decoder_costs_the_groups_and_nothing_else  ferrox_core::b64::decode
 carrier-websocket  b64::tests::the_alphabet_decoder_costs_the_groups_and_nothing_else  ferrox_core::b64::tests::the_alphabet_decoder_costs_the_groups_and_nothing_else
+# The short base64 block: the SSSE3 lane against the old gate's scalar pair loop.
+carrier-websocket  b64::short_decode_cost::the_short_block_costs_the_wide_lane  ferrox_core::b64::short_decode_cost::decode_fast
+carrier-websocket  b64::short_decode_cost::the_short_block_costs_the_wide_lane  ferrox_core::b64::short_decode_cost::decode_short_old
 carrier-websocket  ws::tests::a_read_covers_a_window_not_one_frame_header  ws::WsReader::pull
 carrier-websocket  ws::tests::frames_round_trip_masked_and_plain  ws::write_frame
 carrier-websocket  ws::tests::mask_chunks_match_the_byte_loop  ws::apply_mask
@@ -199,6 +206,10 @@ carrier-hysteria  hysteria::tests::the_linear_scan_costs_the_same_answer  ferrox
 # of 4096 packets: one ops job reports both frames, and their buffers are the caller's own.
 carrier-hysteria  stun::tests::a_binding_exchange_takes_no_heap  ferrox_core::stun::tests::a_binding_exchange_takes_no_heap
 carrier-hysteria  realm::tests::an_encoded_and_decoded_packet_takes_no_heap  ferrox_core::realm::tests::an_encoded_and_decoded_packet_takes_no_heap
+# The punch screen and decode over 256 packets: the old route derives the mask twice per meta,
+# the keyed route derives it once, and both probes must reach the same count.
+carrier-hysteria  realm::tests::a_keyed_decode_matches_the_screening_form  ferrox_core::realm::tests::double_digest_decode_probe
+carrier-hysteria  realm::tests::a_keyed_decode_matches_the_screening_form  ferrox_core::realm::tests::one_digest_decode_probe
 # The UDP fragment's check once per fragment, and the same 512 fragment runs without it: one ops
 # job reports both frames, and only their difference is a claim about the validation.
 carrier-hysteria  hysteria::tests::the_checked_fragment_costs_the_validate_and_nothing_else  ferrox_core::hysteria::tests::the_checked_fragment_costs_the_validate_and_nothing_else
@@ -425,6 +436,9 @@ vless  vless::percent_cost::the_no_escape_path_costs_the_copy  ferrox_core::vles
 vless  vless::percent_cost::the_no_escape_path_costs_the_copy  ferrox_core::vless::percent_cost::percent_byte
 carrier-httpupgrade  httpupgrade::path_cost::the_no_escape_path_is_one_comparison  ferrox_app::httpupgrade::path_cost::path_fast
 carrier-httpupgrade  httpupgrade::path_cost::the_no_escape_path_is_one_comparison  ferrox_app::httpupgrade::path_cost::path_byte
+# The LF end scan: the octet kernel against the per-byte walk it replaced.
+carrier-httpupgrade  httpupgrade::head_cost::the_head_end_costs_the_two_scans  ferrox_app::httpupgrade::head_cost::head_fast
+carrier-httpupgrade  httpupgrade::head_cost::the_head_end_costs_the_two_scans  ferrox_app::httpupgrade::head_cost::head_byte
 engine-config  pq_keys::seed_cost::the_stack_decode_costs_the_bytes_and_nothing_else  ferrox_app::pq_keys::seed_cost::seed_stack
 engine-config  pq_keys::seed_cost::the_stack_decode_costs_the_bytes_and_nothing_else  ferrox_app::pq_keys::seed_cost::seed_vec
 engine-api  webhook::string_cost::the_plain_string_costs_the_copy  ferrox_app::webhook::string_cost::push_fast
@@ -443,18 +457,19 @@ carrier-foxy  json::canonical_cost::the_canonical_string_plain_path_costs_the_co
 carrier-foxy  json::canonical_cost::the_canonical_string_plain_path_costs_the_copy  json::canonical_cost::canonical_old
 carrier-hysteria  hysteria::escape_cost::the_plain_listing_name_costs_the_copy  hysteria::escape_cost::escape_fast
 carrier-hysteria  hysteria::escape_cost::the_plain_listing_name_costs_the_copy  hysteria::escape_cost::escape_old
-carrier-foxy  foxy_browser::percent_cost::the_callback_percent_decode_costs_the_run  foxy_browser::percent_cost::percent_fast
-carrier-foxy  foxy_browser::percent_cost::the_callback_percent_decode_costs_the_run  foxy_browser::percent_cost::percent_old
+carrier-foxy  foxy_browser::percent_cost::the_callback_percent_decode_costs_the_run  ferrox_app::foxy_browser::percent_cost::percent_fast
+carrier-foxy  foxy_browser::percent_cost::the_callback_percent_decode_costs_the_run  ferrox_app::foxy_browser::percent_cost::percent_before
+carrier-foxy  foxy_browser::percent_cost::the_callback_percent_decode_costs_the_run  ferrox_app::foxy_browser::percent_cost::percent_old
 http-proxy  conn::userinfo_cost::the_userinfo_percent_decode_costs_the_run  conn::userinfo_cost::userinfo_fast
 http-proxy  conn::userinfo_cost::the_userinfo_percent_decode_costs_the_run  conn::userinfo_cost::userinfo_old
 carrier-psiphon  psiphon_ssh::percent_cost::the_handshake_percent_decode_costs_the_run  psiphon_ssh::percent_cost::percent_fast
 carrier-psiphon  psiphon_ssh::percent_cost::the_handshake_percent_decode_costs_the_run  psiphon_ssh::percent_cost::percent_old
-carrier-xdrive  xdrive::percent_cost::the_endpoint_percent_decode_costs_the_run  xdrive::percent_cost::percent_fast
-carrier-xdrive  xdrive::percent_cost::the_endpoint_percent_decode_costs_the_run  xdrive::percent_cost::percent_old
+carrier-xdrive  xdrive::percent_cost::the_endpoint_percent_decode_costs_the_run  ferrox_app::xdrive::percent_cost::percent_fast
+carrier-xdrive  xdrive::percent_cost::the_endpoint_percent_decode_costs_the_run  ferrox_app::xdrive::percent_cost::percent_old
 carrier-foxy  foxy::link::percent_cost::the_link_percent_decode_costs_the_run  foxy::link::percent_cost::percent_fast
 carrier-foxy  foxy::link::percent_cost::the_link_percent_decode_costs_the_run  foxy::link::percent_cost::percent_old
-carrier-psiphon  psiphon_dns::casing_cost::the_qname_casing_costs_one_bit_a_byte  psiphon_dns::casing_cost::case_fast
-carrier-psiphon  psiphon_dns::casing_cost::the_qname_casing_costs_one_bit_a_byte  psiphon_dns::casing_cost::case_old
+carrier-psiphon  psiphon_dns::casing_cost::the_qname_casing_costs_one_bit_a_byte  ferrox_app::psiphon_dns::casing_cost::case_fast
+carrier-psiphon  psiphon_dns::casing_cost::the_qname_casing_costs_one_bit_a_byte  ferrox_app::psiphon_dns::casing_cost::case_old
 
 # math-37: finite-field weights once, grouped base64, and the remaining table/plain
 # paths, each paired with the walk it replaced.
@@ -495,8 +510,8 @@ carrier-psiphon  psiphon_webrtc::hex_cost::the_media_ids_cost_the_table  ferrox_
 carrier-psiphon  psiphon_webrtc::hex_cost::the_media_ids_cost_the_table  ferrox_app::psiphon_webrtc::hex_cost::label_old
 engine-api  xray_pb::hex_cost::the_hex_fast_costs_the_table  ferrox_app::xray_pb::hex_cost::the_hex_fast_costs_the_table
 engine-api  xray_pb::hex_cost::the_hex_old_costs_the_table  ferrox_app::xray_pb::hex_cost::the_hex_old_costs_the_table
-engine-api  zerotrust::decode_cost::the_query_decode_costs_the_plain_copy  ferrox_app::zerotrust::decode_cost::decode_fast
-engine-api  zerotrust::decode_cost::the_query_decode_costs_the_plain_copy  ferrox_app::zerotrust::decode_cost::decode_old
+warp  zerotrust::decode_cost::the_query_decode_costs_the_plain_copy  ferrox_app::zerotrust::decode_cost::decode_fast
+warp  zerotrust::decode_cost::the_query_decode_costs_the_plain_copy  ferrox_app::zerotrust::decode_cost::decode_old
 engine-api  accesslog::braced_cost::the_whitespace_codepoint_costs_the_table  ferrox_app::accesslog::braced_cost::braced_fast
 engine-api  accesslog::braced_cost::the_whitespace_codepoint_costs_the_table  ferrox_app::accesslog::braced_cost::braced_old
 hex  hex::tests::the_encode_fast_costs_the_validation  ferrox_core::hex::tests::the_encode_fast_costs_the_validation
@@ -561,6 +576,12 @@ carrier-hysteria  hysteria_v1::tests::a_server_hello_header_is_one_write  ferrox
 carrier-hysteria  hysteria_v1::tests::a_server_hello_header_is_one_write  ferrox_core::hysteria_v1::tests::server_hello_new
 carrier-hysteria  hysteria_v1::tests::a_server_response_header_is_one_write  ferrox_core::hysteria_v1::tests::server_response_old
 carrier-hysteria  hysteria_v1::tests::a_server_response_header_is_one_write  ferrox_core::hysteria_v1::tests::server_response_new
+carrier-hysteria  hysteria_v1::tests::a_client_request_header_is_one_write  ferrox_core::hysteria_v1::tests::client_request_old
+carrier-hysteria  hysteria_v1::tests::a_client_request_header_is_one_write  ferrox_core::hysteria_v1::tests::client_request_new
+carrier-hysteria  hysteria_v1::tests::the_udp_header_writes_in_one_reserved_window  ferrox_core::hysteria_v1::tests::udp_unchecked_old
+carrier-hysteria  hysteria_v1::tests::the_udp_header_writes_in_one_reserved_window  ferrox_core::hysteria_v1::tests::udp_unchecked_new
+carrier-hysteria  hysteria::tests::the_v2_udp_header_writes_in_one_reserved_window  ferrox_core::hysteria::tests::udp_v2_old
+carrier-hysteria  hysteria::tests::the_v2_udp_header_writes_in_one_reserved_window  ferrox_core::hysteria::tests::udp_v2_new
 anytls  anytls::tests::a_frame_header_is_one_write  ferrox_app::anytls::tests::frame_header_previous
 anytls  anytls::tests::a_frame_header_is_one_write  ferrox_app::anytls::tests::frame_header_old
 anytls  anytls::tests::a_frame_header_is_one_write  ferrox_app::anytls::tests::frame_header_new
@@ -569,6 +590,8 @@ anytls  anytls::tests::the_settings_string_is_built_in_order  ferrox_app::anytls
 anytls  anytls::tests::the_settings_string_is_built_in_order  ferrox_app::anytls::tests::settings_bytes_new
 tuic  tuic::tests::a_connect_header_is_one_write  ferrox_core::tuic::tests::connect_header_old
 tuic  tuic::tests::a_connect_header_is_one_write  ferrox_core::tuic::tests::connect_header_new
+tuic  tuic::tests::a_fragment_header_is_one_write  ferrox_core::tuic::tests::fragment_old
+tuic  tuic::tests::a_fragment_header_is_one_write  ferrox_core::tuic::tests::fragment_new
 carrier-hysteria  hysteria_v1::tests::the_ordered_walk_is_a_flag  ferrox_core::hysteria_v1::tests::ordered_scan_old
 carrier-hysteria  hysteria_v1::tests::the_ordered_walk_is_a_flag  ferrox_core::hysteria_v1::tests::ordered_scan_new
 
@@ -600,6 +623,7 @@ engine-sniffing-http-tls-quic-fakedns  sniff::tests::the_quic_varint_costs_one_r
 carrier-foxy  foxy_challenge::header_host_cost::the_cookie_header_does_not_lower_the_host  ferrox_app::foxy_challenge::header_host_cost::header_fast
 carrier-foxy  foxy_challenge::header_host_cost::the_cookie_header_does_not_lower_the_host  ferrox_app::foxy_challenge::header_host_cost::header_old
 carrier-foxy  foxy_challenge::percent_cost::the_query_value_costs_the_hex_table  ferrox_app::foxy_challenge::percent_cost::encode_fast
+carrier-foxy  foxy_challenge::percent_cost::the_query_value_costs_the_hex_table  ferrox_app::foxy_challenge::percent_cost::encode_before
 carrier-foxy  foxy_challenge::percent_cost::the_query_value_costs_the_hex_table  ferrox_app::foxy_challenge::percent_cost::encode_slow
 carrier-foxy  foxy_challenge::absorb_host_cost::a_reply_with_no_cookie_does_not_lower_the_host  ferrox_app::foxy_challenge::absorb_host_cost::absorb_fast
 carrier-foxy  foxy_challenge::absorb_host_cost::a_reply_with_no_cookie_does_not_lower_the_host  ferrox_app::foxy_challenge::absorb_host_cost::absorb_old
@@ -622,6 +646,7 @@ carrier-xdrive  xdrive::chunk_cost::the_chunk_length_costs_the_hex_digits  ferro
 carrier-xdrive  xdrive::contains_case_cost::the_header_word_costs_one_first_octet_walk  ferrox_app::xdrive::contains_case_cost::contains_fast
 carrier-xdrive  xdrive::contains_case_cost::the_header_word_costs_one_first_octet_walk  ferrox_app::xdrive::contains_case_cost::contains_old
 carrier-xdrive  xdrive::s3_escape_cost::the_s3_name_costs_one_escape_table_lookup  ferrox_app::xdrive::s3_escape_cost::escape_fast
+carrier-xdrive  xdrive::s3_escape_cost::the_s3_name_costs_one_escape_table_lookup  ferrox_app::xdrive::s3_escape_cost::escape_before
 carrier-xdrive  xdrive::s3_escape_cost::the_s3_name_costs_one_escape_table_lookup  ferrox_app::xdrive::s3_escape_cost::escape_old
 engine-router  router_script::lua::mask_ip_cost::the_lua_ip_mask_costs_the_stack_words  ferrox_app::router_script::lua::mask_ip_cost::mask_ip_fast
 engine-router  router_script::lua::mask_ip_cost::the_lua_ip_mask_costs_the_stack_words  ferrox_app::router_script::lua::mask_ip_cost::mask_ip_old
@@ -939,6 +964,12 @@ naive  naive::math_order14_eq_cost::the_shared_secret_compare_is_the_same_verdic
 naive  naive::math_order14_eq_cost::the_shared_secret_compare_is_the_same_verdict_for_every_length  ferrox_app::naive::math_order14_eq_cost::eq_old
 tuic  tuic::math_order14_eq_cost::the_shared_uuid_compare_is_the_same_verdict_for_every_length  ferrox_app::tuic::math_order14_eq_cost::eq_fast
 tuic  tuic::math_order14_eq_cost::the_shared_uuid_compare_is_the_same_verdict_for_every_length  ferrox_app::tuic::math_order14_eq_cost::eq_old
+shadowquic  shadowquic::tests::an_address_encodes_into_one_reserved_window  ferrox_core::shadowquic::tests::address_old
+shadowquic  shadowquic::tests::an_address_encodes_into_one_reserved_window  ferrox_core::shadowquic::tests::address_new
+shadowquic  shadowquic::tests::a_request_prefix_and_address_are_one_write  ferrox_core::shadowquic::tests::request_old
+shadowquic  shadowquic::tests::a_request_prefix_and_address_are_one_write  ferrox_core::shadowquic::tests::request_new
+shadowquic  shadowquic::tests::a_control_frame_is_one_write  ferrox_core::shadowquic::tests::udp_control_old
+shadowquic  shadowquic::tests::a_control_frame_is_one_write  ferrox_core::shadowquic::tests::udp_control_new
 ssh  ssh::packet::math_order14_eq_cost::the_packet_mac_compare_is_the_same_verdict_for_every_width  ferrox_app::ssh::packet::math_order14_eq_cost::eq_fast
 ssh  ssh::packet::math_order14_eq_cost::the_packet_mac_compare_is_the_same_verdict_for_every_width  ferrox_app::ssh::packet::math_order14_eq_cost::eq_old
 carrier-psiphon  psiphon::math_order14_eq_cost::the_basic_credential_compare_is_the_same_verdict_for_every_length  ferrox_app::psiphon::math_order14_eq_cost::eq_fast
@@ -986,3 +1017,116 @@ mux-variants  singmux::read_cost::the_frame_read_reads_into_the_owned_buffer  fe
 # dnstt: the DNS hot path encodes into and parses from the caller's room.
 dnstt  dnstt::dns::tests::the_query_encode_probe_costs_the_encode_and_nothing_else  ferrox_app::dnstt::dns::write_query
 dnstt  dnstt::dns::tests::the_response_borrow_probe_costs_the_parse_and_nothing_else  ferrox_app::dnstt::dns::parse_response_fast
+dnstt  dnstt::kcp::tests::the_kcp_flush_queue_probe_costs_the_queue_drain  ferrox_app::dnstt::kcp::tests::flush_queue_probe
+dnstt  dnstt::kcp::tests::the_kcp_flush_queue_probe_costs_the_queue_drain  ferrox_app::dnstt::kcp::Kcp::flush
+dnstt  dnstt::kcp::tests::the_kcp_budget_flush_probe_costs_the_queue_drain  ferrox_app::dnstt::kcp::tests::budget_flush_probe
+dnstt  dnstt::kcp::tests::the_kcp_budget_flush_probe_costs_the_queue_drain  ferrox_app::dnstt::kcp::Kcp::flush_data_budget
+dnstt  dnstt::kcp::tests::the_kcp_recv_queue_probe_costs_the_queue_drain  ferrox_app::dnstt::kcp::tests::recv_queue_probe
+dnstt  dnstt::kcp::tests::the_kcp_recv_queue_probe_costs_the_queue_drain  ferrox_app::dnstt::kcp::Kcp::recv
+dnstt  dnstt::kcp::tests::the_kcp_parse_una_probe_costs_the_buffer_drain  ferrox_app::dnstt::kcp::tests::parse_una_probe
+dnstt  dnstt::kcp::tests::the_kcp_parse_una_probe_costs_the_buffer_drain  ferrox_app::dnstt::kcp::tests::parse_una_old_probe
+dnstt  dnstt::kcp::tests::the_kcp_parse_una_probe_costs_the_buffer_drain  ferrox_app::dnstt::kcp::Kcp::parse_una
+dnstt  dnstt::kcp::tests::the_kcp_idle_flush_probe_costs_no_work  ferrox_app::dnstt::kcp::tests::idle_flush_probe
+dnstt  dnstt::kcp::tests::the_kcp_idle_flush_probe_costs_no_work  ferrox_app::dnstt::kcp::Kcp::flush
+dnstt  dnstt::kcp::tests::the_kcp_header_encode_probe_costs_the_header  ferrox_app::dnstt::kcp::tests::encode_fast_probe
+dnstt  dnstt::kcp::tests::the_kcp_header_encode_probe_costs_the_header  ferrox_app::dnstt::kcp::tests::encode_old_probe
+dnstt  dnstt::kcp::tests::the_kcp_header_encode_probe_costs_the_header  ferrox_app::dnstt::kcp::Segment::encode
+dnstt  dnstt::kcp::tests::the_kcp_queue_front_drain_probes_agree  ferrox_app::dnstt::kcp::tests::snd_queue_old_probe
+dnstt  dnstt::kcp::tests::the_kcp_queue_front_drain_probes_agree  ferrox_app::dnstt::kcp::tests::snd_queue_fast_probe
+dnstt  dnstt::kcp::tests::the_kcp_queue_front_drain_probes_agree  ferrox_app::dnstt::kcp::tests::recv_drain_old_probe
+dnstt  dnstt::kcp::tests::the_kcp_queue_front_drain_probes_agree  ferrox_app::dnstt::kcp::tests::recv_drain_fast_probe
+dnstt  dnstt::kcp::tests::the_kcp_queue_front_drain_probes_agree  ferrox_app::dnstt::kcp::tests::idle_buffer_old_probe
+dnstt  dnstt::kcp::tests::the_kcp_queue_front_drain_probes_agree  ferrox_app::dnstt::kcp::tests::idle_buffer_fast_probe
+openconnect  openconnect::percent_cost::the_anyconnect_percent_decode_costs_the_run  ferrox_app::openconnect::percent_cost::percent_fast
+openconnect  openconnect::percent_cost::the_anyconnect_percent_decode_costs_the_run  ferrox_app::openconnect::percent_cost::percent_old
+tailscale  tailscale::taildrop::percent_cost::the_taildrop_percent_decode_costs_the_run  ferrox_app::tailscale::taildrop::percent_cost::percent_fast
+tailscale  tailscale::taildrop::percent_cost::the_taildrop_percent_decode_costs_the_run  ferrox_app::tailscale::taildrop::percent_cost::percent_old
+tailscale  tailscale::control::head_cost::the_control_head_scan_costs_the_word_scan  ferrox_app::tailscale::control::head_cost::head_old
+tailscale  tailscale::control::head_cost::the_control_head_scan_costs_the_word_scan  ferrox_app::tailscale::control::head_cost::head_new
+tailscale  tailscale::taildrop::head_cost::the_taildrop_head_scan_costs_the_word_scan  ferrox_app::tailscale::taildrop::head_cost::head_old
+tailscale  tailscale::taildrop::head_cost::the_taildrop_head_scan_costs_the_word_scan  ferrox_app::tailscale::taildrop::head_cost::head_new
+slipstream  slipstream::client::http_cost::the_http_complete_scan_costs_the_word_scan  ferrox_app::slipstream::client::http_cost::complete_old
+slipstream  slipstream::client::http_cost::the_http_complete_scan_costs_the_word_scan  ferrox_app::slipstream::client::http_cost::complete_new
+slipstream  slipstream::client::http_cost::the_chunked_decode_scan_costs_the_word_scan  ferrox_app::slipstream::client::http_cost::chunked_old
+slipstream  slipstream::client::http_cost::the_chunked_decode_scan_costs_the_word_scan  ferrox_app::slipstream::client::http_cost::chunked_new
+slipstream  slipstream::client::http_cost::the_http_body_parse_costs_the_header_walk  ferrox_app::slipstream::client::http_cost::parse_old
+slipstream  slipstream::client::http_cost::the_http_body_parse_costs_the_header_walk  ferrox_app::slipstream::client::http_cost::parse_new
+
+# juicity: the trojanc and underlay codecs write into one reserved window.
+juicity  juicity::tests::a_trojanc_address_writes_into_one_window  ferrox_core::juicity::tests::address_old
+juicity  juicity::tests::a_trojanc_address_writes_into_one_window  ferrox_core::juicity::tests::address_new
+juicity  juicity::tests::a_trojanc_address_writes_into_one_window  ferrox_core::juicity::tests::metadata_old
+juicity  juicity::tests::a_trojanc_address_writes_into_one_window  ferrox_core::juicity::tests::metadata_new
+juicity  juicity::tests::a_trojanc_auth_and_proxy_header_are_one_write  ferrox_core::juicity::tests::auth_old
+juicity  juicity::tests::a_trojanc_auth_and_proxy_header_are_one_write  ferrox_core::juicity::tests::auth_new
+juicity  juicity::tests::a_trojanc_auth_and_proxy_header_are_one_write  ferrox_core::juicity::tests::proxy_header_old
+juicity  juicity::tests::a_trojanc_auth_and_proxy_header_are_one_write  ferrox_core::juicity::tests::proxy_header_new
+juicity  juicity::tests::a_trojanc_udp_frame_writes_into_one_window  ferrox_core::juicity::tests::udp_frame_old
+juicity  juicity::tests::a_trojanc_udp_frame_writes_into_one_window  ferrox_core::juicity::tests::udp_frame_new
+juicity  juicity::tests::an_underlay_auth_record_writes_into_one_window  ferrox_core::juicity::tests::underlay_auth_old
+juicity  juicity::tests::an_underlay_auth_record_writes_into_one_window  ferrox_core::juicity::tests::underlay_auth_new
+
+# vless: the request header writes into one window and parses its target once.
+vless  vless::tests::the_request_header_writes_into_one_window  ferrox_core::vless::tests::request_old
+vless  vless::tests::the_request_header_writes_into_one_window  ferrox_core::vless::tests::request_new
+vless  vless::tests::the_request_header_writes_into_one_window  ferrox_core::vless::tests::header_old
+vless  vless::tests::the_request_header_writes_into_one_window  ferrox_core::vless::tests::header_new
+
+# trojan: the request header writes into one window and parses its target once.
+trojan  trojan::tests::the_trojan_header_writes_into_one_window  ferrox_core::trojan::tests::header_old
+trojan  trojan::tests::the_trojan_header_writes_into_one_window  ferrox_core::trojan::tests::header_new
+trojan  trojan::tests::the_trojan_header_writes_into_one_window  ferrox_core::trojan::tests::header_vec_old
+trojan  trojan::tests::the_trojan_header_writes_into_one_window  ferrox_core::trojan::tests::header_vec_new
+
+# sstp: the PPP header and packet frame write into one reserved window.
+sstp  sstp::ppp::tests::the_ppp_packet_frame_is_written_once  ferrox_core::sstp::ppp::tests::framing_old
+sstp  sstp::ppp::tests::the_ppp_packet_frame_is_written_once  ferrox_core::sstp::ppp::tests::framing_new
+sstp  sstp::ppp::tests::the_ppp_packet_frame_is_written_once  ferrox_core::sstp::ppp::tests::packet_old
+sstp  sstp::ppp::tests::the_ppp_packet_frame_is_written_once  ferrox_core::sstp::ppp::tests::packet_new
+sstp  sstp::wire::tests::the_data_records_write_straight_into_the_reserved_window  ferrox_core::sstp::wire::tests::records_old
+sstp  sstp::wire::tests::the_data_records_write_straight_into_the_reserved_window  ferrox_core::sstp::wire::tests::records_new
+sstp  sstp::wire::tests::the_inbound_packet_reads_into_one_persistent_frame  ferrox_core::sstp::wire::tests::read_old
+sstp  sstp::wire::tests::the_inbound_packet_reads_into_one_persistent_frame  ferrox_core::sstp::wire::tests::read_new
+
+# shadowsocks-2022: UDP datagram sealing lands in the caller's buffer, no staging copy.
+shadowsocks-2022  shadowsocks2022::seal_cost::the_in_place_seal_costs_no_copy  ferrox_app::shadowsocks2022::seal_cost::client_stage_probe
+shadowsocks-2022  shadowsocks2022::seal_cost::the_in_place_seal_costs_no_copy  ferrox_app::shadowsocks2022::seal_cost::client_inplace_probe
+shadowsocks-2022  shadowsocks2022::seal_cost::the_in_place_seal_costs_no_copy  ferrox_app::shadowsocks2022::seal_cost::list_stage_probe
+shadowsocks-2022  shadowsocks2022::seal_cost::the_in_place_seal_costs_no_copy  ferrox_app::shadowsocks2022::seal_cost::list_inplace_probe
+shadowsocks-2022  shadowsocks2022::seal_cost::the_in_place_seal_costs_no_copy  ferrox_app::shadowsocks2022::seal_cost::reply_stage_probe
+shadowsocks-2022  shadowsocks2022::seal_cost::the_in_place_seal_costs_no_copy  ferrox_app::shadowsocks2022::seal_cost::reply_inplace_probe
+
+# record-layer: the scalar Poly1305 limb extraction writes cross-word shifts as one funnel_shr,
+# with the old shift-or probe beside the production loop over one fixed 64 KiB buffer.
+record-layer  poly1305::tests::the_funnel_limb_extraction_costs_less_than_shift_or  ferrox_core::poly1305::tests::chain_old_probe
+record-layer  poly1305::tests::the_funnel_limb_extraction_costs_less_than_shift_or  ferrox_core::poly1305::tests::chain_new_probe
+record-layer  poly1305::tests::the_funnel_limb_extraction_costs_less_than_shift_or  ferrox_core::poly1305::Poly1305::absorb_one_block_chain
+record-layer  poly1305::tests::the_funnel_limb_extraction_costs_less_than_shift_or  ferrox_core::poly1305::tests::stride_old_probe
+record-layer  poly1305::tests::the_funnel_limb_extraction_costs_less_than_shift_or  ferrox_core::poly1305::tests::stride_new_probe
+record-layer  poly1305::tests::the_funnel_limb_extraction_costs_less_than_shift_or  ferrox_core::poly1305::Poly1305::absorb_stride2
+
+# The dialer link, SSH path expansion and HTTP front path percent decoders:
+# the decoded Vec moves into the String instead of a lossy copy allocating again.
+juicity  juicity::dialer_percent_cost::the_dialer_percent_decode_costs_one_buffer  ferrox_app::juicity::dialer_percent_cost::dialer_fast
+juicity  juicity::dialer_percent_cost::the_dialer_percent_decode_costs_one_buffer  ferrox_app::juicity::dialer_percent_cost::dialer_before
+juicity  juicity::dialer_percent_cost::the_dialer_percent_decode_costs_one_buffer  ferrox_app::juicity::dialer_percent_cost::dialer_old
+juicity  juicity::host_cost::the_stream_host_costs_one_buffer  ferrox_app::juicity::host_cost::host_fast
+juicity  juicity::host_cost::the_stream_host_costs_one_buffer  ferrox_app::juicity::host_cost::host_old
+ssh  ssh::wire::expand_env_cost::the_remote_path_expand_costs_one_buffer  ferrox_app::ssh::wire::expand_env_cost::expand_fast
+ssh  ssh::wire::expand_env_cost::the_remote_path_expand_costs_one_buffer  ferrox_app::ssh::wire::expand_env_cost::expand_before
+ssh  ssh::wire::expand_env_cost::the_remote_path_expand_costs_one_buffer  ferrox_app::ssh::wire::expand_env_cost::expand_old
+http-proxy  proxy::scan_cost::the_percent_decode_copies_the_run_between_escapes  ferrox_app::proxy::scan_cost::path_fast
+http-proxy  proxy::scan_cost::the_percent_decode_copies_the_run_between_escapes  ferrox_app::proxy::scan_cost::path_old
+
+# The FxA challenge page and AnyConnect HTTP lines move their received bytes into the String:
+# the old lossy copy allocated a second buffer; the probes price the validation and move.
+carrier-foxy  foxy_challenge::page_body_cost::the_challenge_page_costs_one_buffer  ferrox_app::foxy_challenge::page_body_cost::page_fast
+carrier-foxy  foxy_challenge::page_body_cost::the_challenge_page_costs_one_buffer  ferrox_app::foxy_challenge::page_body_cost::page_old
+openconnect  openconnect::line_cost::the_http_head_line_costs_one_buffer  ferrox_app::openconnect::line_cost::line_fast
+openconnect  openconnect::line_cost::the_http_head_line_costs_one_buffer  ferrox_app::openconnect::line_cost::line_old
+cloudflared  cloudflared::socks_host_cost::the_socks_host_costs_one_buffer  ferrox_app::cloudflared::socks_host_cost::host_fast
+cloudflared  cloudflared::socks_host_cost::the_socks_host_costs_one_buffer  ferrox_app::cloudflared::socks_host_cost::host_old
+tailscale  tailscale::derp::health_cost::the_derp_health_body_costs_one_buffer  ferrox_app::tailscale::derp::health_cost::health_fast
+tailscale  tailscale::derp::health_cost::the_derp_health_body_costs_one_buffer  ferrox_app::tailscale::derp::health_cost::health_old
+engine-config  config::abstract_cost::the_abstract_path_costs_one_buffer  ferrox_app::config::abstract_cost::path_fast
+engine-config  config::abstract_cost::the_abstract_path_costs_one_buffer  ferrox_app::config::abstract_cost::path_old

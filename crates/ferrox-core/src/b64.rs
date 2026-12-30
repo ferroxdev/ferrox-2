@@ -21,6 +21,17 @@ fn encode_group(word: u32) -> u32 {
     u32::from(first) | (u32::from(second) << 16)
 }
 
+#[inline]
+fn write_coded_group(ptr: *mut u8, at: usize, word: u32) {
+    let first = ENC12[((word >> 12) & 0xfff) as usize];
+    let second = ENC12[(word & 0xfff) as usize];
+    // SAFETY: the window was checked to hold exactly the coded length and each group writes four of its bytes at `at`.
+    unsafe {
+        ptr.add(at).cast::<u16>().write_unaligned(first);
+        ptr.add(at + 2).cast::<u16>().write_unaligned(second);
+    }
+}
+
 /// The `String`-returning coder, one read a group with no intermediate buffer to zero and no validation pass afterwards.
 ///
 /// [`encode_parts_into`] is the other route to these bytes and the one that writes where the caller already has a window; `the_window_coder_matches_the_alphabet_at_every_length` holds the two byte-identical, which is why this shape survives instead of delegating and paying a fill plus a UTF-8 walk per call.
@@ -159,30 +170,49 @@ pub fn encode_parts_into(parts: &[&[u8]], out: &mut [u8]) -> std::io::Result<usi
     let out = out
         .get_mut(..len)
         .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    let mut source = Gather {
-        parts,
-        part: 0,
-        at: 0,
-    };
-    let groups = total / 3;
     let ptr = out.as_mut_ptr();
-    for group in 0..groups {
-        let word = source.triple();
-        let at = group * 4;
-        let first = ENC12[((word >> 12) & 0xfff) as usize];
-        let second = ENC12[(word & 0xfff) as usize];
-        // SAFETY: the window was checked to hold exactly `len` bytes and each group writes four of them at `group * 4`.
-        unsafe {
-            ptr.add(at).cast::<u16>().write_unaligned(first);
-            ptr.add(at + 2).cast::<u16>().write_unaligned(second);
+    let mut at = 0usize;
+    let mut carry = [0u8; 3];
+    let mut carry_len = 0usize;
+    for part in parts {
+        let mut bytes = *part;
+        if carry_len != 0 && !bytes.is_empty() {
+            if carry_len == 2 {
+                let word =
+                    (u32::from(carry[0]) << 16) | (u32::from(carry[1]) << 8) | u32::from(bytes[0]);
+                write_coded_group(ptr, at, word);
+                at += 4;
+                carry_len = 0;
+                bytes = &bytes[1..];
+            } else if bytes.len() >= 2 {
+                let word =
+                    (u32::from(carry[0]) << 16) | (u32::from(bytes[0]) << 8) | u32::from(bytes[1]);
+                write_coded_group(ptr, at, word);
+                at += 4;
+                carry_len = 0;
+                bytes = &bytes[2..];
+            } else {
+                carry[1] = bytes[0];
+                carry_len = 2;
+                continue;
+            }
+        }
+        let (whole, rest) = bytes.as_chunks::<3>();
+        for [a, b, c] in whole {
+            let word = (u32::from(*a) << 16) | (u32::from(*b) << 8) | u32::from(*c);
+            write_coded_group(ptr, at, word);
+            at += 4;
+        }
+        if !rest.is_empty() {
+            carry[..rest.len()].copy_from_slice(rest);
+            carry_len = rest.len();
         }
     }
     // The 1..=2 bytes that did not fill a group take the padding their empty lanes would have coded.
-    let at = groups * 4;
-    match total - groups * 3 {
+    match carry_len {
         0 => {}
         1 => {
-            let word = u32::from(source.byte().expect("the counted leftover")) << 16;
+            let word = u32::from(carry[0]) << 16;
             out[at..at + 4].copy_from_slice(&[
                 STD[(word >> 18 & 63) as usize],
                 STD[(word >> 12 & 63) as usize],
@@ -191,8 +221,7 @@ pub fn encode_parts_into(parts: &[&[u8]], out: &mut [u8]) -> std::io::Result<usi
             ]);
         }
         _ => {
-            let word = (u32::from(source.byte().expect("the first leftover")) << 16)
-                | (u32::from(source.byte().expect("the second leftover")) << 8);
+            let word = (u32::from(carry[0]) << 16) | (u32::from(carry[1]) << 8);
             out[at..at + 4].copy_from_slice(&[
                 STD[(word >> 18 & 63) as usize],
                 STD[(word >> 12 & 63) as usize],
@@ -202,46 +231,6 @@ pub fn encode_parts_into(parts: &[&[u8]], out: &mut [u8]) -> std::io::Result<usi
         }
     }
     Ok(len)
-}
-
-struct Gather<'a> {
-    parts: &'a [&'a [u8]],
-    part: usize,
-    at: usize,
-}
-
-impl Gather<'_> {
-    fn byte(&mut self) -> Option<u8> {
-        loop {
-            let part = *self.parts.get(self.part)?;
-            if let Some(byte) = part.get(self.at) {
-                self.at += 1;
-                return Some(*byte);
-            }
-            self.part += 1;
-            self.at = 0;
-        }
-    }
-
-    /// The next three bytes as one word; the group count comes from the total, so a caller only asks while the bytes are known to be there. A group the run under the cursor still holds is one read at that cursor; only a group that reaches a run's end walks the cursor a byte at a time.
-    fn triple(&mut self) -> u32 {
-        if let Some(word) = self.whole() {
-            return word;
-        }
-        let mut word = 0u32;
-        for lane in (0..3).rev() {
-            word |= u32::from(self.byte().expect("the counted group")) << (8 * lane);
-        }
-        word
-    }
-
-    fn whole(&mut self) -> Option<u32> {
-        let part = *self.parts.get(self.part)?;
-        let end = self.at + 3;
-        let bytes = part.get(self.at..end)?;
-        self.at = end;
-        Some((u32::from(bytes[0]) << 16) | (u32::from(bytes[1]) << 8) | u32::from(bytes[2]))
-    }
 }
 
 /// One table for both alphabets: a valid digit is below 64, so the invalid sentinel is the only value with bit 6 set.
@@ -529,7 +518,10 @@ mod neon {
         0x10, 0x10, 0x01, 0x02, 0x04, 0x08, 0x04, 0x08, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10,
         0x10,
     ];
-    const PACK: [u8; 16] = [0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 0, 0, 0, 0];
+    const PACK_LEFT: [u8; 16] = [0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 0, 0, 0, 0];
+    const PACK_LEFT_SHIFT: [i8; 16] = [2, 4, 6, 2, 4, 6, 2, 4, 6, 2, 4, 6, 0, 0, 0, 0];
+    const PACK_RIGHT: [u8; 16] = [1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15, 0, 0, 0, 0];
+    const PACK_RIGHT_SHIFT: [i8; 16] = [-4, -2, 0, -4, -2, 0, -4, -2, 0, -4, -2, 0, 0, 0, 0, 0];
     const ENCODE_SHUFFLE: [u8; 16] = [1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10];
 
     #[allow(clippy::inline_always)]
@@ -542,6 +534,47 @@ mod neon {
         }
     }
 
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn decode_parts(
+        raw: uint8x16_t,
+        offsets: uint8x16_t,
+        low_lut: uint8x16_t,
+        high_lut: uint8x16_t,
+    ) -> (uint8x16_t, uint8x16_t) {
+        unsafe {
+            let dash = vceqq_u8(raw, vdupq_n_u8(b'-'));
+            let under = vceqq_u8(raw, vdupq_n_u8(b'_'));
+            let raw = vbslq_u8(dash, vdupq_n_u8(b'+'), raw);
+            let raw = vbslq_u8(under, vdupq_n_u8(b'/'), raw);
+            let high = vshrq_n_u8::<4>(raw);
+            let low = vandq_u8(raw, vdupq_n_u8(0x0f));
+            let slash = vceqq_u8(raw, vdupq_n_u8(b'/'));
+            let hash = vaddq_u8(high, slash);
+            let sextets = vaddq_u8(raw, vqtbl1q_u8(offsets, hash));
+            let low_bits = vqtbl1q_u8(low_lut, low);
+            let high_bits = vqtbl1q_u8(high_lut, high);
+            let valid = vceqq_u8(vandq_u8(low_bits, high_bits), vdupq_n_u8(0));
+            (sextets, valid)
+        }
+    }
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn pack_sextets(
+        sextets: uint8x16_t,
+        left: uint8x16_t,
+        left_shift: int8x16_t,
+        right: uint8x16_t,
+        right_shift: int8x16_t,
+    ) -> uint8x16_t {
+        unsafe {
+            let low = vshlq_u8(vqtbl1q_u8(sextets, left), left_shift);
+            let high = vshlq_u8(vqtbl1q_u8(sextets, right), right_shift);
+            vorrq_u8(low, high)
+        }
+    }
+
     /// Decodes the whole 16-byte blocks of `text` into `out`, returning how much of
     /// each was consumed. The caller has four bytes of output slop.
     pub(super) fn decode_prefix(text: &[u8], out: *mut u8) -> (usize, usize) {
@@ -550,41 +583,42 @@ mod neon {
             let offsets = vld1q_u8(OFFSETS.as_ptr());
             let low_lut = vld1q_u8(LO.as_ptr());
             let high_lut = vld1q_u8(HI.as_ptr());
-            let pack = vld1q_u8(PACK.as_ptr());
-            let low_mask = vdupq_n_u8(0x0f);
+            let left = vld1q_u8(PACK_LEFT.as_ptr());
+            let left_shift = vld1q_s8(PACK_LEFT_SHIFT.as_ptr());
+            let right = vld1q_u8(PACK_RIGHT.as_ptr());
+            let right_shift = vld1q_s8(PACK_RIGHT_SHIFT.as_ptr());
             let mut at = 0usize;
             let mut out_at = 0usize;
+            while at + 32 <= text.len() {
+                let first = vld1q_u8(text.as_ptr().add(at));
+                let second = vld1q_u8(text.as_ptr().add(at + 16));
+                let (first_sextets, first_valid) = decode_parts(first, offsets, low_lut, high_lut);
+                let (second_sextets, second_valid) =
+                    decode_parts(second, offsets, low_lut, high_lut);
+                if vminvq_u8(vandq_u8(first_valid, second_valid)) != 0xff {
+                    break;
+                }
+                vst1q_u8(
+                    out.add(out_at),
+                    pack_sextets(first_sextets, left, left_shift, right, right_shift),
+                );
+                vst1q_u8(
+                    out.add(out_at + 12),
+                    pack_sextets(second_sextets, left, left_shift, right, right_shift),
+                );
+                at += 32;
+                out_at += 24;
+            }
             while at + 16 <= text.len() {
                 let raw = vld1q_u8(text.as_ptr().add(at));
-                let dash = vceqq_u8(raw, vdupq_n_u8(b'-'));
-                let under = vceqq_u8(raw, vdupq_n_u8(b'_'));
-                let raw = vbslq_u8(dash, vdupq_n_u8(b'+'), raw);
-                let raw = vbslq_u8(under, vdupq_n_u8(b'/'), raw);
-                let high = vshrq_n_u8::<4>(raw);
-                let low = vandq_u8(raw, low_mask);
-                let slash = vceqq_u8(raw, vdupq_n_u8(b'/'));
-                let hash = vaddq_u8(high, slash);
-                let sextets = vaddq_u8(raw, vqtbl1q_u8(offsets, hash));
-                let low_bits = vqtbl1q_u8(low_lut, low);
-                let high_bits = vqtbl1q_u8(high_lut, high);
-                let valid = vceqq_u8(vandq_u8(low_bits, high_bits), vdupq_n_u8(0));
+                let (sextets, valid) = decode_parts(raw, offsets, low_lut, high_lut);
                 if vminvq_u8(valid) != 0xff {
                     break;
                 }
-                let even = vuzp1q_u8(sextets, sextets);
-                let odd = vuzp2q_u8(sextets, sextets);
-                let pairs = vorrq_u16(
-                    vshlq_n_u16::<6>(vmovl_u8(vget_low_u8(even))),
-                    vmovl_u8(vget_low_u8(odd)),
+                vst1q_u8(
+                    out.add(out_at),
+                    pack_sextets(sextets, left, left_shift, right, right_shift),
                 );
-                let even_pairs = vuzp1q_u16(pairs, pairs);
-                let odd_pairs = vuzp2q_u16(pairs, pairs);
-                let groups = vorrq_u32(
-                    vshlq_n_u32::<12>(vmovl_u16(vget_low_u16(even_pairs))),
-                    vmovl_u16(vget_low_u16(odd_pairs)),
-                );
-                let bytes = vrev32q_u8(vreinterpretq_u8_u32(vshlq_n_u32::<8>(groups)));
-                vst1q_u8(out.add(out_at), vqtbl1q_u8(bytes, pack));
                 at += 16;
                 out_at += 12;
             }
@@ -680,11 +714,68 @@ fn group_tail(rest: &[u8]) -> Option<[u8; 3]> {
     Some([bytes[1], bytes[2], bytes[3]])
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn decode_sixteen(text: &[u8; 16]) -> Option<[u8; 12]> {
+    let digit = |at: usize| u32::from(DIGITS[usize::from(text[at])]);
+    let t0 = digit(0);
+    let t1 = digit(1);
+    let t2 = digit(2);
+    let t3 = digit(3);
+    let t4 = digit(4);
+    let t5 = digit(5);
+    let t6 = digit(6);
+    let t7 = digit(7);
+    let t8 = digit(8);
+    let t9 = digit(9);
+    let t10 = digit(10);
+    let t11 = digit(11);
+    let t12 = digit(12);
+    let t13 = digit(13);
+    let t14 = digit(14);
+    let t15 = digit(15);
+    if (t0 | t1 | t2 | t3 | t4 | t5 | t6 | t7 | t8 | t9 | t10 | t11 | t12 | t13 | t14 | t15) & 0xc0
+        != 0
+    {
+        return None;
+    }
+    let first = (t0 << 18) | (t1 << 12) | (t2 << 6) | t3;
+    let second = (t4 << 18) | (t5 << 12) | (t6 << 6) | t7;
+    let third = (t8 << 18) | (t9 << 12) | (t10 << 6) | t11;
+    let fourth = (t12 << 18) | (t13 << 12) | (t14 << 6) | t15;
+    Some([
+        (first >> 16) as u8,
+        (first >> 8) as u8,
+        first as u8,
+        (second >> 16) as u8,
+        (second >> 8) as u8,
+        second as u8,
+        (third >> 16) as u8,
+        (third >> 8) as u8,
+        third as u8,
+        (fourth >> 16) as u8,
+        (fourth >> 8) as u8,
+        fourth as u8,
+    ])
+}
+
 /// One pass over the text and one output buffer: a pair of whole groups is eight table loads and one eight-byte store, whitespace is skipped where it lies, padding ends the text, and a 2..=3 digit tail keeps the bytes its padded group would have held.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn decode(text: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() / 4 * 3 + 4);
     let ptr: *mut u8 = out.as_mut_ptr();
+    #[cfg(target_arch = "x86_64")]
+    if let Ok(text) = <&[u8; 16]>::try_from(text)
+        && let Some(bytes) = decode_sixteen(text)
+    {
+        // SAFETY: the twelve decoded octets fit the sixteen-byte capacity, and the length is set only after the copy.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, 12);
+            out.set_len(12);
+        }
+        return Some(out);
+    }
     #[cfg(not(target_arch = "aarch64"))]
     let mut out_at = 0usize;
     #[cfg(target_arch = "aarch64")]
@@ -699,7 +790,7 @@ pub fn decode(text: &[u8]) -> Option<Vec<u8>> {
         let (done, written) = unsafe { x86::decode_prefix_avx2(text, ptr) };
         at = done;
         out_at = written;
-    } else if text.len() >= 32 && std::is_x86_feature_detected!("ssse3") {
+    } else if text.len() >= 20 && std::is_x86_feature_detected!("ssse3") {
         // SAFETY: the feature is present, and the buffer reserves four bytes past the exact decoded length, so the wide store stays inside it.
         let (done, written) = unsafe { x86::decode_prefix(text, ptr) };
         at = done;
@@ -1096,18 +1187,29 @@ mod tests {
     }
 
     /// The wide block and the scalar walk agree on every byte in every lane: a
-    /// 32-byte fill of each value, then each value at each of the thirty-two positions.
+    /// fill of each value and each value at each position, over every length
+    /// around the wide-lane gates, sixteen through thirty-two.
     #[test]
     fn the_wide_block_is_the_scalar_walk_at_every_byte() {
-        for fill in 0..=255u8 {
-            let input = [fill; 32];
-            assert_eq!(decode(&input), decode_staged(&input), "fill {fill}");
-        }
-        for byte in 0..=255u8 {
-            for at in 0..32 {
-                let mut input = *b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-                input[at] = byte;
-                assert_eq!(decode(&input), decode_staged(&input), "byte {byte} at {at}");
+        for len in 16..=32usize {
+            for fill in 0..=255u8 {
+                let input = vec![fill; len];
+                assert_eq!(
+                    decode(&input),
+                    decode_staged(&input),
+                    "len {len} fill {fill}"
+                );
+            }
+            for byte in 0..=255u8 {
+                for at in 0..len {
+                    let mut input = vec![b'A'; len];
+                    input[at] = byte;
+                    assert_eq!(
+                        decode(&input),
+                        decode_staged(&input),
+                        "len {len} byte {byte} at {at}"
+                    );
+                }
             }
         }
     }
@@ -1201,5 +1303,120 @@ mod tests {
         assert!(decode(b"!!!!").is_none());
         assert!(decode(b"   ").is_none());
         assert!(decode(b"Zg==Zg==").is_some());
+    }
+}
+
+#[cfg(test)]
+mod short_decode_cost {
+    use super::*;
+
+    /// The gate as it stood: under thirty-two octets only the scalar pair loop and tail ran.
+    fn decode_old(text: &[u8]) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(text.len() / 4 * 3 + 4);
+        let ptr: *mut u8 = out.as_mut_ptr();
+        let mut out_at = 0usize;
+        let mut at = 0usize;
+        let (pairs, _) = text[at..].as_chunks::<8>();
+        for pair in pairs {
+            let t0 = u32::from(DIGITS[usize::from(pair[0])]);
+            let t1 = u32::from(DIGITS[usize::from(pair[1])]);
+            let t2 = u32::from(DIGITS[usize::from(pair[2])]);
+            let t3 = u32::from(DIGITS[usize::from(pair[3])]);
+            let t4 = u32::from(DIGITS[usize::from(pair[4])]);
+            let t5 = u32::from(DIGITS[usize::from(pair[5])]);
+            let t6 = u32::from(DIGITS[usize::from(pair[6])]);
+            let t7 = u32::from(DIGITS[usize::from(pair[7])]);
+            if (t0 | t1 | t2 | t3 | t4 | t5 | t6 | t7) & 0xc0 != 0 {
+                break;
+            }
+            let first = (t0 << 18) | (t1 << 12) | (t2 << 6) | t3;
+            let second = (t4 << 18) | (t5 << 12) | (t6 << 6) | t7;
+            // SAFETY: a pair writes eight bytes at a six-byte stride, inside the buffer's slack.
+            unsafe {
+                ptr.add(out_at)
+                    .cast::<u64>()
+                    .write_unaligned(u64::from_ne_bytes([
+                        (first >> 16) as u8,
+                        (first >> 8) as u8,
+                        first as u8,
+                        (second >> 16) as u8,
+                        (second >> 8) as u8,
+                        second as u8,
+                        0,
+                        0,
+                    ]));
+            }
+            out_at += 6;
+            at += 8;
+        }
+        // SAFETY: every octet below `out_at` was written by the pair loop.
+        unsafe { out.set_len(out_at) };
+        if at == text.len() {
+            return (!out.is_empty()).then_some(out);
+        }
+        let stopped_early = text.len() - at > 8;
+        let mut group = [0u8; 4];
+        let mut held = 0usize;
+        let mut saw = false;
+        for &byte in &text[at..] {
+            if byte == b'=' {
+                break;
+            }
+            if byte.is_ascii_whitespace() {
+                continue;
+            }
+            group[held] = byte;
+            held += 1;
+            saw = true;
+            if held == 4 {
+                out.extend_from_slice(&group_word(group)?);
+                held = 0;
+            }
+        }
+        if held == 1 {
+            return None;
+        }
+        if held != 0 {
+            out.extend_from_slice(&group_tail(&group[..held])?[..held - 1]);
+        }
+        if out.is_empty() && !saw {
+            return None;
+        }
+        if stopped_early && out.capacity() > out.len().saturating_mul(2).saturating_add(64) {
+            out.shrink_to_fit();
+        }
+        Some(out)
+    }
+
+    #[inline(never)]
+    fn decode_fast(text: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total
+                .wrapping_add(super::decode(std::hint::black_box(text)).map_or(0, |out| out.len()));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn decode_short_old(text: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total
+                .wrapping_add(decode_old(std::hint::black_box(text)).map_or(0, |out| out.len()));
+        }
+        total
+    }
+
+    /// A twenty-four-octet coding is the shortest multiple of four that fills a whole wide block with a pair left over.
+    #[test]
+    fn the_short_block_costs_the_wide_lane() {
+        let coded = encode(&[b'A'; 18]);
+        let text = "A".repeat(24);
+        assert_eq!(coded.len(), 24);
+        for input in [coded.as_bytes(), text.as_bytes()] {
+            assert_eq!(super::decode(input), decode_old(input), "{}", input.len());
+            assert_eq!(decode_fast(input, 4), decode_short_old(input, 4));
+        }
     }
 }

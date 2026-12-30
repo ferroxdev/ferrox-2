@@ -39,6 +39,8 @@ graph TD
 | header-bytes-copied-out-of-the-buffer | 0 | ferrox-app-proxy::tests::the_trojan_header_costs_two_reads_not_seven |
 | key-bytes-compared-early-exit | 0 | ferrox-app-proxy::tests::the_key_compare_reads_every_byte |
 | numeric-domain-header-allocations | 0 | ferrox-app-proxy::tests::the_trojan_numeric_domain_header_allocates_nothing |
+| header-into-instructions | 5083624 | ferrox-core-trojan::tests::header_new |
+| header-vector-instructions | 5927784 | ferrox-core-trojan::tests::header_vec_new |
 <!-- counts:end -->
 
 4 hot-path quantities gated at exactly 0; 1 still `UNBLESSED` pending CI pricing.
@@ -69,6 +71,7 @@ Zero-copy/zero-allocation on the hot path: `numeric-domain-header-allocations` =
 - **An MD5 or SHA-1 chain per connection.** The password arrives as its SHA-224 hex, so there is nothing to derive: 56 bytes on the wire, 56 bytes compared. Contrast Shadowsocks, where the MD5 chain and HKDF are real work and are named in [that page](shadowsocks.md).
 - **The `host:port` `String` a domain header serialised for the resolver.** `resolve_endpoint` did `format!("{host}:{port}").to_socket_addrs()`: it built one owned `String` and the `str` form then re-scanned it for the last `:` to split host and port back apart. The `(&str, u16)` tuple hands the resolver both as separate arguments — no serialisation, no `String`, no port re-scan — and a bracketless IPv6 host is no longer mangled by that split. The tuple still carries a real name to the resolver; see the literal arm below for the numeric form.
 
+- **A zero-filled header vector and a second target parse.** `encode_header` sized itself through `header_len` and then called `encode_into`, which parsed `Addr::of` again and wrote every field through a bounds-checked slice; it allocated the vector zeroed. Both encoders now parse the target once and write the key, command, family, address, port and closing CRLF straight at the destination pointer into the one asserted or reserved window, with no zero fill and no per-field bounds checks. `the_trojan_header_writes_into_one_window` compares the old and new bytes and lengths across both commands, empty, short, IPv4, IPv6, domain and oversized names and boundary ports, and holds the caller buffer's base pointer steady; `the_trojan_header_parses_its_target_once` counts one parse for the vector and slice paths, priced in `scripts/method-ops.txt` as the matching `header_old`/`header_new` and `header_vec_old`/`header_vec_new` pairs.
 - **The UTF-8 check and generic address parser a numeric domain paid for.** The domain form's bytes are already a slice, but the parser turned them into `&str` and then asked `IpAddr::from_str` to try IPv4 and IPv6 before `resolve_name`'s own literal arm. A byte-level IPv4 reader now consumes the same digits with the same leading-zero and three-digit rules, so a numeric host never crosses into UTF-8 validation or the generic parser. `the_trojan_ipv4_reader_matches_the_standard_parser` holds a table of valid and malformed literals against `Ipv4Addr::from_str`; the reads, wire bytes and resolver path for a real name are unchanged.
 
 

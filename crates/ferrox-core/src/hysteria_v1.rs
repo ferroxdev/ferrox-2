@@ -110,14 +110,24 @@ fn take_u64(packet: &[u8], at: &mut usize) -> Result<u64, RequestError> {
 
 pub fn encode_client_hello(hello: &ClientHello<'_>, out: &mut Vec<u8>) -> Result<(), RequestError> {
     let auth_len = u16::try_from(hello.auth.len()).map_err(|_| RequestError::Invalid)?;
+    let start = out.len();
     out.reserve(19 + hello.auth.len());
-    let mut head = [0u8; 19];
-    head[0] = PROTOCOL_VERSION;
-    head[1..9].copy_from_slice(&hello.send_bps.to_be_bytes());
-    head[9..17].copy_from_slice(&hello.recv_bps.to_be_bytes());
-    head[17..19].copy_from_slice(&auth_len.to_be_bytes());
-    out.extend_from_slice(&head);
-    out.extend_from_slice(hello.auth);
+    // SAFETY: reserve made room for the nineteen-byte head and the credential.
+    unsafe {
+        let dst = out.as_mut_ptr().add(start);
+        dst.write(PROTOCOL_VERSION);
+        dst.add(1)
+            .cast::<[u8; 8]>()
+            .write_unaligned(hello.send_bps.to_be_bytes());
+        dst.add(9)
+            .cast::<[u8; 8]>()
+            .write_unaligned(hello.recv_bps.to_be_bytes());
+        dst.add(17)
+            .cast::<[u8; 2]>()
+            .write_unaligned(auth_len.to_be_bytes());
+        std::ptr::copy_nonoverlapping(hello.auth.as_ptr(), dst.add(19), hello.auth.len());
+        out.set_len(start + 19 + hello.auth.len());
+    }
     Ok(())
 }
 
@@ -150,14 +160,24 @@ pub fn decode_client_hello(packet: &[u8]) -> Result<(ClientHello<'_>, usize), Re
 
 pub fn encode_server_hello(hello: &ServerHello<'_>, out: &mut Vec<u8>) -> Result<(), RequestError> {
     let message_len = u16::try_from(hello.message.len()).map_err(|_| RequestError::Invalid)?;
+    let start = out.len();
     out.reserve(19 + hello.message.len());
-    let mut head = [0u8; 19];
-    head[0] = u8::from(hello.ok);
-    head[1..9].copy_from_slice(&hello.send_bps.to_be_bytes());
-    head[9..17].copy_from_slice(&hello.recv_bps.to_be_bytes());
-    head[17..19].copy_from_slice(&message_len.to_be_bytes());
-    out.extend_from_slice(&head);
-    out.extend_from_slice(hello.message);
+    // SAFETY: reserve made room for the nineteen-byte head and the message.
+    unsafe {
+        let dst = out.as_mut_ptr().add(start);
+        dst.write(u8::from(hello.ok));
+        dst.add(1)
+            .cast::<[u8; 8]>()
+            .write_unaligned(hello.send_bps.to_be_bytes());
+        dst.add(9)
+            .cast::<[u8; 8]>()
+            .write_unaligned(hello.recv_bps.to_be_bytes());
+        dst.add(17)
+            .cast::<[u8; 2]>()
+            .write_unaligned(message_len.to_be_bytes());
+        std::ptr::copy_nonoverlapping(hello.message.as_ptr(), dst.add(19), hello.message.len());
+        out.set_len(start + 19 + hello.message.len());
+    }
     Ok(())
 }
 
@@ -188,12 +208,27 @@ pub fn encode_client_request(
     out: &mut Vec<u8>,
 ) -> Result<(), RequestError> {
     let host_len = u16::try_from(request.host.len()).map_err(|_| RequestError::Invalid)?;
-    out.reserve(1 + 2 + request.host.len() + 2 + payload.len());
-    out.push(u8::from(request.udp));
-    out.extend_from_slice(&host_len.to_be_bytes());
-    out.extend_from_slice(request.host.as_bytes());
-    out.extend_from_slice(&request.port.to_be_bytes());
-    out.extend_from_slice(payload);
+    let total = 5 + request.host.len() + payload.len();
+    let start = out.len();
+    out.reserve(total);
+    // SAFETY: reserve made room for the flag, host length, host, port and payload.
+    unsafe {
+        let dst = out.as_mut_ptr().add(start);
+        dst.write(u8::from(request.udp));
+        dst.add(1)
+            .cast::<[u8; 2]>()
+            .write_unaligned(host_len.to_be_bytes());
+        std::ptr::copy_nonoverlapping(request.host.as_ptr(), dst.add(3), request.host.len());
+        dst.add(3 + request.host.len())
+            .cast::<[u8; 2]>()
+            .write_unaligned(request.port.to_be_bytes());
+        std::ptr::copy_nonoverlapping(
+            payload.as_ptr(),
+            dst.add(5 + request.host.len()),
+            payload.len(),
+        );
+        out.set_len(start + total);
+    }
     Ok(())
 }
 
@@ -219,13 +254,25 @@ pub fn encode_server_response(
     out: &mut Vec<u8>,
 ) -> Result<(), RequestError> {
     let message_len = u16::try_from(response.message.len()).map_err(|_| RequestError::Invalid)?;
+    let start = out.len();
     out.reserve(7 + response.message.len());
-    let mut head = [0u8; 7];
-    head[0] = u8::from(response.ok);
-    head[1..5].copy_from_slice(&response.udp_session_id.to_be_bytes());
-    head[5..7].copy_from_slice(&message_len.to_be_bytes());
-    out.extend_from_slice(&head);
-    out.extend_from_slice(response.message);
+    // SAFETY: reserve made room for the seven-byte head and the message.
+    unsafe {
+        let dst = out.as_mut_ptr().add(start);
+        dst.write(u8::from(response.ok));
+        dst.add(1)
+            .cast::<[u8; 4]>()
+            .write_unaligned(response.udp_session_id.to_be_bytes());
+        dst.add(5)
+            .cast::<[u8; 2]>()
+            .write_unaligned(message_len.to_be_bytes());
+        std::ptr::copy_nonoverlapping(
+            response.message.as_ptr(),
+            dst.add(7),
+            response.message.len(),
+        );
+        out.set_len(start + 7 + response.message.len());
+    }
     Ok(())
 }
 
@@ -260,17 +307,30 @@ pub fn encode_udp(message: &UdpMessage<'_>, out: &mut Vec<u8>) -> Result<(), Req
 /// already validated its whole message once — the relay's [`fragments_udp`], whose every fragment
 /// shares the whole's host and slices its payload — must not pay the same check per fragment.
 pub fn encode_udp_unchecked(message: &UdpMessage<'_>, out: &mut Vec<u8>) {
+    let start = out.len();
     out.reserve(message.header_len() + message.payload.len());
-    let head = u64::from(message.session) << 16 | u64::from(message.host.len() as u16);
-    out.extend_from_slice(&head.to_be_bytes()[2..]);
-    out.extend_from_slice(message.host.as_bytes());
+    let head = u64::from(message.session) << 32 | u64::from(message.host.len() as u16) << 16;
     let tail = u64::from(message.port) << 48
         | u64::from(message.packet) << 32
         | u64::from(message.frag) << 24
         | u64::from(message.frags) << 16
         | u64::from(message.payload.len() as u16);
-    out.extend_from_slice(&tail.to_be_bytes());
-    out.extend_from_slice(message.payload);
+    let total = message.header_len() + message.payload.len();
+    // SAFETY: reserve made room for the fourteen-byte head, the host and the payload; the overlapping eight-byte head word stays inside the head and is trimmed by the host or tail.
+    unsafe {
+        let dst = out.as_mut_ptr().add(start);
+        dst.cast::<[u8; 8]>().write_unaligned(head.to_be_bytes());
+        std::ptr::copy_nonoverlapping(message.host.as_ptr(), dst.add(6), message.host.len());
+        dst.add(6 + message.host.len())
+            .cast::<[u8; 8]>()
+            .write_unaligned(tail.to_be_bytes());
+        std::ptr::copy_nonoverlapping(
+            message.payload.as_ptr(),
+            dst.add(14 + message.host.len()),
+            message.payload.len(),
+        );
+        out.set_len(start + total);
+    }
 }
 
 pub fn decode_udp(packet: &[u8]) -> Result<UdpMessage<'_>, RequestError> {
@@ -846,6 +906,58 @@ mod tests {
         assert!(whole, "reassembles exactly once");
     }
 
+    #[inline(never)]
+    fn udp_unchecked_old(message: &UdpMessage<'_>, out: &mut Vec<u8>) {
+        out.reserve(message.header_len() + message.payload.len());
+        let head = u64::from(message.session) << 16 | u64::from(message.host.len() as u16);
+        out.extend_from_slice(&head.to_be_bytes()[2..]);
+        out.extend_from_slice(message.host.as_bytes());
+        let tail = u64::from(message.port) << 48
+            | u64::from(message.packet) << 32
+            | u64::from(message.frag) << 24
+            | u64::from(message.frags) << 16
+            | u64::from(message.payload.len() as u16);
+        out.extend_from_slice(&tail.to_be_bytes());
+        out.extend_from_slice(message.payload);
+    }
+
+    #[inline(never)]
+    fn udp_unchecked_new(message: &UdpMessage<'_>, out: &mut Vec<u8>) {
+        encode_udp_unchecked(message, out);
+    }
+
+    #[test]
+    fn the_udp_header_writes_in_one_reserved_window() {
+        let payload = [0x5a; 96];
+        let message = UdpMessage {
+            session: 0x0102_0304,
+            host: "edge.example",
+            port: 443,
+            packet: 0x1122,
+            frag: 1,
+            frags: 3,
+            payload: &payload,
+        };
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        udp_unchecked_old(&message, &mut old);
+        udp_unchecked_new(&message, &mut new);
+        assert_eq!(old, new);
+        let mut old_fold = 0usize;
+        for _ in 0..4096 {
+            old.clear();
+            udp_unchecked_old(std::hint::black_box(&message), &mut old);
+            old_fold = old_fold.wrapping_add(std::hint::black_box(old.len()));
+        }
+        let mut new_fold = 0usize;
+        for _ in 0..4096 {
+            new.clear();
+            udp_unchecked_new(std::hint::black_box(&message), &mut new);
+            new_fold = new_fold.wrapping_add(std::hint::black_box(new.len()));
+        }
+        assert_eq!(old_fold, new_fold);
+    }
+
     #[test]
     fn the_unchecked_v1_fragment_costs_the_bytes_and_nothing_else() {
         let payload: Vec<u8> = (0..3000).map(|i| (i % 251) as u8).collect();
@@ -1268,6 +1380,157 @@ mod tests {
         let old_spent = server_response_old(&response, &mut old, 4096);
         let new_spent = server_response_new(&response, &mut new, 4096);
         assert_eq!(old_spent, new_spent);
+    }
+
+    #[inline(never)]
+    fn client_request_old(
+        request: &ClientRequest<'_>,
+        payload: &[u8],
+        out: &mut Vec<u8>,
+        rounds: usize,
+    ) -> usize {
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            let host_len = u16::try_from(request.host.len()).expect("host fits");
+            out.reserve(1 + 2 + request.host.len() + 2 + payload.len());
+            out.push(u8::from(request.udp));
+            out.extend_from_slice(&host_len.to_be_bytes());
+            out.extend_from_slice(request.host.as_bytes());
+            out.extend_from_slice(&request.port.to_be_bytes());
+            out.extend_from_slice(payload);
+            spent = spent.wrapping_add(std::hint::black_box(out.len()));
+        }
+        spent
+    }
+
+    #[inline(never)]
+    fn client_request_new(
+        request: &ClientRequest<'_>,
+        payload: &[u8],
+        out: &mut Vec<u8>,
+        rounds: usize,
+    ) -> usize {
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            encode_client_request(request, payload, out).expect("host fits");
+            spent = spent.wrapping_add(std::hint::black_box(out.len()));
+        }
+        spent
+    }
+
+    #[test]
+    fn a_client_request_header_is_one_write() {
+        let request = ClientRequest {
+            udp: false,
+            host: "edge.example",
+            port: 443,
+        };
+        let payload = [0x5a; 96];
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        let old_spent = client_request_old(&request, &payload, &mut old, 1);
+        let new_spent = client_request_new(&request, &payload, &mut new, 1);
+        assert_eq!(old, new);
+        assert_eq!(old_spent, new_spent);
+        let old_spent = client_request_old(&request, &payload, &mut old, 4096);
+        let new_spent = client_request_new(&request, &payload, &mut new, 4096);
+        assert_eq!(old_spent, new_spent);
+    }
+
+    #[test]
+    fn the_reserved_header_writes_append_the_same_bytes_at_every_length() {
+        for len in [0usize, 1, 2, 3, 7, 15, 16, 17, 31, 32, 255, 4096] {
+            let body: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(37)).collect();
+            let hello = ClientHello {
+                send_bps: 0x0102_0304_0506_0708,
+                recv_bps: 0xf1f2_f3f4_f5f6_f7f8,
+                auth: &body,
+            };
+            let mut want = vec![0xaa, 0xbb];
+            want.push(PROTOCOL_VERSION);
+            want.extend_from_slice(&hello.send_bps.to_be_bytes());
+            want.extend_from_slice(&hello.recv_bps.to_be_bytes());
+            want.extend_from_slice(&(len as u16).to_be_bytes());
+            want.extend_from_slice(&body);
+            let mut got = vec![0xaa, 0xbb];
+            encode_client_hello(&hello, &mut got).expect("auth fits");
+            assert_eq!(got, want, "client hello {len}");
+
+            let reply = ServerHello {
+                ok: len % 2 == 0,
+                send_bps: hello.send_bps,
+                recv_bps: hello.recv_bps,
+                message: &body,
+            };
+            let mut want = vec![0xaa, 0xbb];
+            want.push(u8::from(reply.ok));
+            want.extend_from_slice(&reply.send_bps.to_be_bytes());
+            want.extend_from_slice(&reply.recv_bps.to_be_bytes());
+            want.extend_from_slice(&(len as u16).to_be_bytes());
+            want.extend_from_slice(&body);
+            let mut got = vec![0xaa, 0xbb];
+            encode_server_hello(&reply, &mut got).expect("message fits");
+            assert_eq!(got, want, "server hello {len}");
+
+            let response = ServerResponse {
+                ok: reply.ok,
+                udp_session_id: 0x0102_0304,
+                message: &body,
+            };
+            let mut want = vec![0xaa, 0xbb];
+            want.push(u8::from(response.ok));
+            want.extend_from_slice(&response.udp_session_id.to_be_bytes());
+            want.extend_from_slice(&(len as u16).to_be_bytes());
+            want.extend_from_slice(&body);
+            let mut got = vec![0xaa, 0xbb];
+            encode_server_response(&response, &mut got).expect("message fits");
+            assert_eq!(got, want, "server response {len}");
+
+            let datagram = UdpMessage {
+                session: 0x0102_0304,
+                host: "edge.example",
+                port: 443,
+                packet: 0x1122,
+                frag: 1,
+                frags: 3,
+                payload: &body,
+            };
+            let mut want = vec![0xaa, 0xbb];
+            want.extend_from_slice(&datagram.session.to_be_bytes());
+            want.extend_from_slice(&(datagram.host.len() as u16).to_be_bytes());
+            want.extend_from_slice(datagram.host.as_bytes());
+            want.extend_from_slice(&datagram.port.to_be_bytes());
+            want.extend_from_slice(&datagram.packet.to_be_bytes());
+            want.push(datagram.frag);
+            want.push(datagram.frags);
+            want.extend_from_slice(&(len as u16).to_be_bytes());
+            want.extend_from_slice(&body);
+            let mut got = vec![0xaa, 0xbb];
+            encode_udp_unchecked(&datagram, &mut got);
+            assert_eq!(got, want, "udp {len}");
+        }
+        let empty = UdpMessage {
+            session: 0x0102_0304,
+            host: "",
+            port: 0x0102,
+            packet: 0x0304,
+            frag: 0,
+            frags: 1,
+            payload: b"",
+        };
+        let mut want = vec![0xaa];
+        want.extend_from_slice(&empty.session.to_be_bytes());
+        want.extend_from_slice(&0u16.to_be_bytes());
+        want.extend_from_slice(&empty.port.to_be_bytes());
+        want.extend_from_slice(&empty.packet.to_be_bytes());
+        want.push(empty.frag);
+        want.push(empty.frags);
+        want.extend_from_slice(&0u16.to_be_bytes());
+        let mut got = vec![0xaa];
+        encode_udp_unchecked(&empty, &mut got);
+        assert_eq!(got, want, "empty udp");
     }
     #[test]
     fn fragments_out_of_order_still_assemble() {
