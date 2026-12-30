@@ -793,6 +793,7 @@ fn tune_allocator() {
         libc::mallopt(libc::M_TRIM_THRESHOLD, 64 * 1024);
     }
     split_file_fault_around();
+    let _ = COLD_RANGES.get_or_init(cold_file_ranges);
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -801,18 +802,20 @@ fn tune_allocator() {}
 /// Returns clean file-backed code and read-only data pages plus free heap pages to the OS; a cold page faults back from the page cache only when its code or data is next used.
 #[cfg(target_os = "linux")]
 pub(crate) fn trim_cold_pages() {
-    static RANGES: std::sync::OnceLock<Vec<(usize, usize)>> = std::sync::OnceLock::new();
     // SAFETY: malloc_trim takes a pad byte count and only releases free arena pages.
     unsafe {
         libc::malloc_trim(0);
     }
-    for &(start, end) in RANGES.get_or_init(cold_file_ranges) {
+    for &(start, end) in COLD_RANGES.get_or_init(cold_file_ranges) {
         // SAFETY: bounds come from this process's own clean read-only file mappings, page-aligned and not dirty.
         unsafe {
             libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_DONTNEED);
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+static COLD_RANGES: std::sync::OnceLock<Vec<(usize, usize)>> = std::sync::OnceLock::new();
 
 #[cfg(target_os = "linux")]
 fn cold_file_ranges() -> Vec<(usize, usize)> {
@@ -826,7 +829,7 @@ fn cold_file_ranges() -> Vec<(usize, usize)> {
             if let Some((start, end, clean)) = run.take()
                 && clean
             {
-                ranges.push((start, end));
+                push_clean_range(&mut ranges, start, end);
             }
             let file = header.path.starts_with('/');
             let clean = file && header.perms.starts_with('r') && !header.perms.contains('w');
@@ -843,9 +846,21 @@ fn cold_file_ranges() -> Vec<(usize, usize)> {
     if let Some((start, end, clean)) = run
         && clean
     {
-        ranges.push((start, end));
+        push_clean_range(&mut ranges, start, end);
     }
     ranges
+}
+
+/// Coalesces contiguous clean ranges: madvise walks every VMA in one call, so the split fault-around windows cost no extra syscalls at trim time.
+#[cfg(target_os = "linux")]
+fn push_clean_range(ranges: &mut Vec<(usize, usize)>, start: usize, end: usize) {
+    if let Some((_, last_end)) = ranges.last_mut()
+        && *last_end == start
+    {
+        *last_end = end;
+    } else {
+        ranges.push((start, end));
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
