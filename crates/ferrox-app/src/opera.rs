@@ -943,8 +943,8 @@ impl std::fmt::Debug for HealthControl {
     }
 }
 
-impl Drop for HealthControl {
-    fn drop(&mut self) {
+impl HealthControl {
+    fn shutdown(&self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Ok(mut guard) = self.handle.lock() {
             if let Some(handle) = guard.as_ref() {
@@ -954,6 +954,12 @@ impl Drop for HealthControl {
                 let _ = handle.join();
             }
         }
+    }
+}
+
+impl Drop for HealthControl {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -1029,6 +1035,7 @@ pub(crate) struct OperaOut {
     active: Arc<AtomicUsize>,
     trim: Arc<TrimControl>,
     doh: Arc<Mutex<Option<DohSession>>>,
+    blocklist: Arc<Mutex<()>>,
     verifying: Arc<AtomicBool>,
     upstream_proxy: Option<UpstreamProxy>,
     api_proxy_hop: Option<UpstreamProxy>,
@@ -1485,6 +1492,7 @@ impl OperaOut {
             active,
             trim,
             doh: Arc::new(Mutex::new(None)),
+            blocklist: Arc::new(Mutex::new(())),
             verifying: Arc::new(AtomicBool::new(false)),
             upstream_proxy,
             api_proxy_hop,
@@ -1581,6 +1589,13 @@ impl OperaOut {
         self.runtime
             .lock()
             .map_or_default(|runtime| runtime.endpoints.as_ref().clone())
+    }
+
+    #[cfg(test)]
+    fn stop_health(&self) {
+        if let Some(control) = &self._health {
+            control.shutdown();
+        }
     }
 
     #[cfg(test)]
@@ -2315,6 +2330,16 @@ impl OperaOut {
     #[allow(clippy::too_many_lines)]
     pub(crate) fn maybe_refresh_blocklist_until(&self, stop: Option<&AtomicBool>) -> usize {
         if self.settings.dns_block_urls.is_empty() {
+            return 0;
+        }
+        let stopped = || stop.is_some_and(|flag| flag.load(Ordering::Relaxed));
+        if stopped() {
+            return 0;
+        }
+        let Ok(_refresh) = self.blocklist.lock() else {
+            return 0;
+        };
+        if stopped() {
             return 0;
         }
         let now = now_secs();
@@ -5052,6 +5077,7 @@ mod tests {
         };
         let lane = OperaOut::with_settings(settings, ferrox_core::tls::Anchors::from(Vec::new()))
             .expect("lane");
+        lane.stop_health();
         assert_eq!(lane.maybe_refresh_blocklist(), 1);
         assert!(lane.policy().block.iter().any(|rule| rule == "one.example"));
         let cached = std::fs::read_to_string(dir.join("opera-blocklist.txt")).expect("cached");
@@ -5072,9 +5098,8 @@ mod tests {
         let dir = scratch("block-partial");
         let bound = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
         let port = bound.local_addr().expect("addr").port();
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
-        let closed_port = closed.local_addr().expect("addr").port();
-        drop(closed);
+        let bad = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let bad_port = bad.local_addr().expect("addr").port();
         let server = std::thread::spawn(move || {
             let bodies = ["0.0.0.0 one.example\n", "0.0.0.0 two.example\n"];
             for body in bodies {
@@ -5095,11 +5120,21 @@ mod tests {
                 stream.write_all(reply.as_bytes()).expect("writes reply");
             }
         });
+        let bad_server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = bad.accept().expect("accepts");
+                let mut chunk = [0u8; 256];
+                let _ = stream.read(&mut chunk);
+                stream
+                    .write_all(b"HTTP/1.1 500 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .expect("writes reply");
+            }
+        });
         let settings = OperaSettings {
             state_file: Some(dir.join("state")),
             dns_block_urls: vec![
                 format!("http://127.0.0.1:{port}/list.txt"),
-                format!("http://127.0.0.1:{closed_port}/missing.txt"),
+                format!("http://127.0.0.1:{bad_port}/missing.txt"),
             ],
             timeout_secs: 2,
             health_secs: 0,
@@ -5108,11 +5143,13 @@ mod tests {
         };
         let lane = OperaOut::with_settings(settings, ferrox_core::tls::Anchors::from(Vec::new()))
             .expect("lane");
+        lane.stop_health();
         assert_eq!(lane.maybe_refresh_blocklist(), 1);
         assert!(lane.policy().block.iter().any(|rule| rule == "one.example"));
         lane.runtime.lock().expect("lock").next_block_refresh = 0;
         assert_eq!(lane.maybe_refresh_blocklist(), 1);
         server.join().expect("joins");
+        bad_server.join().expect("joins");
         let policy = lane.policy();
         assert!(
             policy.block.iter().any(|rule| rule == "one.example"),
@@ -5526,6 +5563,77 @@ mod tests {
     }
 
     #[test]
+    fn blocklist_refresh_serializes_concurrent_callers() {
+        let dir = scratch("block-concurrent");
+        let bound = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let port = bound.local_addr().expect("addr").port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = hits.clone();
+        let server = std::thread::spawn(move || {
+            let body = "0.0.0.0 one.example\n";
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let (mut first, _) = bound.accept().expect("accepts");
+            server_hits.fetch_add(1, Ordering::Relaxed);
+            bound.set_nonblocking(true).expect("nonblocking");
+            let deadline = Instant::now() + Duration::from_millis(250);
+            while Instant::now() < deadline {
+                match bound.accept() {
+                    Ok((mut extra, _)) => {
+                        server_hits.fetch_add(1, Ordering::Relaxed);
+                        let mut chunk = [0u8; 256];
+                        let _ = extra.read(&mut chunk);
+                        extra.write_all(reply.as_bytes()).expect("writes reply");
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("accept failed: {error}"),
+                }
+            }
+            let mut chunk = [0u8; 256];
+            let _ = first.read(&mut chunk);
+            first.write_all(reply.as_bytes()).expect("writes reply");
+        });
+        let settings = OperaSettings {
+            state_file: Some(dir.join("state")),
+            dns_block_urls: vec![format!("http://127.0.0.1:{port}/list.txt")],
+            dns_block_refresh_secs: 3600,
+            timeout_secs: 5,
+            health_secs: 0,
+            verify: false,
+            ..OperaSettings::default()
+        };
+        let lane = Arc::new(
+            OperaOut::with_settings(settings, ferrox_core::tls::Anchors::from(Vec::new()))
+                .expect("lane"),
+        );
+        lane.stop_health();
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let callers: Vec<_> = (0..2)
+            .map(|_| {
+                let lane = lane.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    lane.maybe_refresh_blocklist()
+                })
+            })
+            .collect();
+        barrier.wait();
+        let mut added: Vec<usize> = callers
+            .into_iter()
+            .map(|caller| caller.join().expect("caller joins"))
+            .collect();
+        server.join().expect("joins");
+        added.sort_unstable();
+        assert_eq!(added, vec![0, 1]);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn blocklist_failure_sets_the_retry_deadline_and_stop_skips_it() {
         let dir = scratch("block-retry");
         let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
@@ -5542,6 +5650,7 @@ mod tests {
         };
         let lane = OperaOut::with_settings(settings, ferrox_core::tls::Anchors::from(Vec::new()))
             .expect("lane");
+        lane.stop_health();
         let before = now_secs();
         assert_eq!(lane.maybe_refresh_blocklist(), 0);
         let retry_at = lane.runtime.lock().expect("lock").next_block_refresh;

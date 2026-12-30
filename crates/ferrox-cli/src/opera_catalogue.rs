@@ -86,9 +86,14 @@ mod tests {
 
     #[test]
     fn the_bundled_edges_match_the_shared_core_fallback() {
-        let source = include_str!("../../ferrox-core/src/opera.rs");
-        let marker = "pub const FALLBACK_SERVERS: &str = \"\\\n";
-        let start = source.find(marker).expect("the core fallback is declared") + marker.len();
+        let source = include_str!("../../ferrox-core/src/opera.rs").replace("\r\n", "\n");
+        let marker = "pub const FALLBACK_SERVERS: &str = \"\\";
+        let after = source.find(marker).expect("the core fallback is declared") + marker.len();
+        let start = source[after..]
+            .find('\n')
+            .expect("the core fallback line ends")
+            + after
+            + 1;
         let end = source[start..].find("\";").expect("the core fallback ends") + start;
         let core: Vec<String> = source[start..end]
             .lines()
