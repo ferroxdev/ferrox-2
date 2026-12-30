@@ -1384,7 +1384,7 @@ fn json_object_field_string(object: &str, name: &str) -> Option<String> {
                 }
                 at += 1;
             }
-            byte if byte < 0x20 || byte >= 0x80 => return None,
+            byte if !(0x20..0x80).contains(&byte) => return None,
             byte => {
                 out.push(byte as char);
                 at += 1;
@@ -1542,7 +1542,7 @@ pub fn public_dns_answer(text: &str) -> Vec<IpAddr> {
     public_dns_answer_inner(text, None)
 }
 
-/// The same DoH parse, additionally binding the question name to the name the resolver was asked for.
+/// The same `DoH` parse, additionally binding the question name to the name the resolver was asked for.
 #[must_use]
 pub fn public_dns_answer_for(text: &str, expected: &str) -> Vec<IpAddr> {
     public_dns_answer_inner(text, Some(expected))
@@ -1913,15 +1913,13 @@ pub fn parse_country_filters(raw: &str) -> (Vec<String>, bool) {
 #[must_use]
 fn sanitize_fixed_proxy_address(line: &str) -> String {
     let line = line.trim();
-    if line.starts_with('[') {
-        if let Some((host, tail)) = line.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
-            if let Some(port) = tail.strip_prefix(':')
-                && port.parse::<u16>().is_ok_and(|port| port != 0)
-            {
-                return line.to_owned();
-            }
-            return join_host_port(host, 443);
+    if let Some((host, tail)) = line.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
+        if let Some(port) = tail.strip_prefix(':')
+            && port.parse::<u16>().is_ok_and(|port| port != 0)
+        {
+            return line.to_owned();
         }
+        return join_host_port(host, 443);
     }
     match line.split_once(':') {
         Some((host, port))
@@ -2097,8 +2095,7 @@ fn split_host_lenient(value: &str) -> Option<String> {
     }
     match value.split_once(':') {
         Some((host, port)) if !host.is_empty() && valid_port_text(port) => Some(host.to_owned()),
-        Some(_) => None,
-        None => None,
+        Some(_) | None => None,
     }
 }
 
@@ -2312,80 +2309,79 @@ pub fn compile_bypass_patterns(raw: &[String]) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+fn validate_proxy_host(host: &str) -> Result<(), String> {
+    if host.is_empty()
+        || host.len() > 253
+        || host
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+        || host.contains(['/', '@', '[', ']'])
+    {
+        return Err("invalid proxy host".to_owned());
+    }
+    if host.parse::<std::net::Ipv6Addr>().is_ok() || host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return Ok(());
+    }
+    if host.contains(':') {
+        return Err("invalid proxy host".to_owned());
+    }
+    let valid = host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    });
+    if valid {
+        Ok(())
+    } else {
+        Err("invalid proxy host".to_owned())
+    }
+}
+
+fn split_proxy_host_port(text: &str) -> Result<(&str, Option<&str>), String> {
+    if let Some(inner) = text.strip_prefix('[') {
+        let (host, tail) = inner
+            .split_once(']')
+            .ok_or_else(|| "invalid proxy IPv6 host".to_owned())?;
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("invalid proxy IPv6 host".to_owned());
+        }
+        if tail.is_empty() {
+            return Ok((host, None));
+        }
+        let port = tail
+            .strip_prefix(':')
+            .ok_or_else(|| "invalid proxy port".to_owned())?;
+        return Ok((host, Some(port)));
+    }
+    if text.contains(['[', ']']) {
+        return Err("invalid proxy host".to_owned());
+    }
+    if let Some((host, port)) = text.split_once(':') {
+        if host.contains(':') {
+            return Err("invalid proxy port".to_owned());
+        }
+        return Ok((host, Some(port)));
+    }
+    Ok((text, None))
+}
+
+fn validate_proxy_userinfo(userinfo: &str) -> Result<(), String> {
+    if userinfo.bytes().any(|byte| byte.is_ascii_control()) {
+        return Err("invalid proxy credentials".to_owned());
+    }
+    let (user, _) = userinfo.split_once(':').unwrap_or((userinfo, ""));
+    if user.is_empty() {
+        return Err("invalid proxy credentials".to_owned());
+    }
+    Ok(())
+}
+
 /// Normalizes one candidate API proxy (`URL`, `user:pass@host:port`, `host:port:user:pass`, `host:port`).
 pub fn normalize_api_proxy(raw: &str) -> Result<String, String> {
-    fn validate_host(host: &str) -> Result<(), String> {
-        if host.is_empty()
-            || host.len() > 253
-            || host
-                .bytes()
-                .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
-            || host.contains(['/', '@', '[', ']'])
-        {
-            return Err("invalid proxy host".to_owned());
-        }
-        if host.parse::<std::net::Ipv6Addr>().is_ok() || host.parse::<std::net::Ipv4Addr>().is_ok()
-        {
-            return Ok(());
-        }
-        if host.contains(':') {
-            return Err("invalid proxy host".to_owned());
-        }
-        let valid = host.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-        });
-        if valid {
-            Ok(())
-        } else {
-            Err("invalid proxy host".to_owned())
-        }
-    }
-    fn split_host_port(text: &str) -> Result<(&str, Option<&str>), String> {
-        if let Some(inner) = text.strip_prefix('[') {
-            let (host, tail) = inner
-                .split_once(']')
-                .ok_or_else(|| "invalid proxy IPv6 host".to_owned())?;
-            if host.parse::<std::net::Ipv6Addr>().is_err() {
-                return Err("invalid proxy IPv6 host".to_owned());
-            }
-            if tail.is_empty() {
-                return Ok((host, None));
-            }
-            let port = tail
-                .strip_prefix(':')
-                .ok_or_else(|| "invalid proxy port".to_owned())?;
-            return Ok((host, Some(port)));
-        }
-        if text.contains(['[', ']']) {
-            return Err("invalid proxy host".to_owned());
-        }
-        if let Some((host, port)) = text.split_once(':') {
-            if host.contains(':') {
-                return Err("invalid proxy port".to_owned());
-            }
-            return Ok((host, Some(port)));
-        }
-        Ok((text, None))
-    }
-    fn validate_userinfo(userinfo: &str) -> Result<(), String> {
-        if userinfo.bytes().any(|byte| byte.is_ascii_control()) {
-            return Err("invalid proxy credentials".to_owned());
-        }
-        let (user, password) = userinfo.split_once(':').unwrap_or((userinfo, ""));
-        if user.is_empty() {
-            return Err("invalid proxy credentials".to_owned());
-        }
-        if password.is_empty() {
-            return Ok(());
-        }
-        Ok(())
-    }
     let raw = raw.trim();
     if raw.is_empty() {
         return Ok(String::new());
@@ -2394,38 +2390,12 @@ pub fn normalize_api_proxy(raw: &str) -> Result<String, String> {
         return Err("invalid proxy entry: control character".to_owned());
     }
     if let Some((scheme, rest)) = raw.split_once("://") {
-        if !matches!(
-            scheme.to_ascii_lowercase().as_str(),
-            "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h"
-        ) {
-            return Err(format!("unsupported proxy scheme in {raw:?}"));
-        }
-        if rest.is_empty() || rest.chars().any(char::is_whitespace) {
-            return Err(format!("invalid proxy entry {raw:?}"));
-        }
-        let (userinfo, hostport) = match rest.rsplit_once('@') {
-            Some((userinfo, hostport)) => (Some(userinfo), hostport),
-            None => (None, rest),
-        };
-        if hostport.contains(['/', '?', '#', '@']) {
-            return Err(format!("invalid proxy entry {raw:?}"));
-        }
-        if let Some(userinfo) = userinfo {
-            validate_userinfo(userinfo)?;
-        }
-        let (host, port) = split_host_port(hostport)?;
-        validate_host(host)?;
-        if let Some(port) = port
-            && !valid_port_text(port)
-        {
-            return Err(format!("invalid proxy port in {raw:?}"));
-        }
-        return Ok(raw.to_owned());
+        return normalize_proxy_url(raw, scheme, rest);
     }
     if let Some((userinfo, hostport)) = raw.rsplit_once('@') {
-        validate_userinfo(userinfo)?;
-        let (host, port) = split_host_port(hostport)?;
-        validate_host(host)?;
+        validate_proxy_userinfo(userinfo)?;
+        let (host, port) = split_proxy_host_port(hostport)?;
+        validate_proxy_host(host)?;
         let Some(port) = port else {
             return Err(format!("invalid proxy entry {raw:?}"));
         };
@@ -2433,18 +2403,61 @@ pub fn normalize_api_proxy(raw: &str) -> Result<String, String> {
             return Err(format!("invalid proxy port in {raw:?}"));
         }
         let (user, password) = userinfo.split_once(':').unwrap_or((userinfo, ""));
-        let host_part = if host.contains(':') {
-            format!("[{host}]")
-        } else {
-            host.to_owned()
-        };
-        return Ok(format!(
-            "http://{}:{}@{host_part}:{port}",
-            percent_userinfo(user),
-            percent_userinfo(password)
-        ));
+        return Ok(http_proxy_url(host, port, user, password));
     }
-    let (host, port, credentials) = if let Some(inner) = raw.strip_prefix('[') {
+    let (host, port, credentials) = parse_proxy_host_port_creds(raw)?;
+    if !valid_port_text(port) {
+        return Err(format!("invalid proxy entry {raw:?}"));
+    }
+    if let Some(credentials) = credentials {
+        let (user, password) = credentials
+            .split_once(':')
+            .ok_or_else(|| format!("invalid proxy entry {raw:?}"))?;
+        if user.is_empty() || credentials.chars().any(char::is_control) {
+            return Err(format!("invalid proxy entry {raw:?}"));
+        }
+        return Ok(http_proxy_url(host, port, user, password));
+    }
+    let host_part = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    Ok(format!("http://{host_part}:{port}"))
+}
+
+fn normalize_proxy_url(raw: &str, scheme: &str, rest: &str) -> Result<String, String> {
+    if !matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h"
+    ) {
+        return Err(format!("unsupported proxy scheme in {raw:?}"));
+    }
+    if rest.is_empty() || rest.chars().any(char::is_whitespace) {
+        return Err(format!("invalid proxy entry {raw:?}"));
+    }
+    let (userinfo, hostport) = match rest.rsplit_once('@') {
+        Some((userinfo, hostport)) => (Some(userinfo), hostport),
+        None => (None, rest),
+    };
+    if hostport.contains(['/', '?', '#', '@']) {
+        return Err(format!("invalid proxy entry {raw:?}"));
+    }
+    if let Some(userinfo) = userinfo {
+        validate_proxy_userinfo(userinfo)?;
+    }
+    let (host, port) = split_proxy_host_port(hostport)?;
+    validate_proxy_host(host)?;
+    if let Some(port) = port
+        && !valid_port_text(port)
+    {
+        return Err(format!("invalid proxy port in {raw:?}"));
+    }
+    Ok(raw.to_owned())
+}
+
+fn parse_proxy_host_port_creds(raw: &str) -> Result<(&str, &str, Option<&str>), String> {
+    if let Some(inner) = raw.strip_prefix('[') {
         let (host, tail) = inner
             .split_once(']')
             .ok_or_else(|| format!("invalid proxy entry {raw:?}"))?;
@@ -2458,40 +2471,38 @@ pub fn normalize_api_proxy(raw: &str) -> Result<String, String> {
             Some((port, credentials)) => (port.trim(), Some(credentials)),
             None => (rest.trim(), None),
         };
-        (host, port, credentials)
-    } else {
-        let (host, rest) = raw
-            .split_once(':')
-            .ok_or_else(|| format!("unsupported proxy entry format {raw:?}"))?;
-        let (port, credentials) = match rest.split_once(':') {
-            Some((port, credentials)) => (port.trim(), Some(credentials)),
-            None => (rest.trim(), None),
-        };
-        (host.trim(), port, credentials)
+        if port.is_empty() {
+            return Err(format!("invalid proxy entry {raw:?}"));
+        }
+        validate_proxy_host(host)?;
+        return Ok((host, port, credentials));
+    }
+    let (host, rest) = raw
+        .split_once(':')
+        .ok_or_else(|| format!("unsupported proxy entry format {raw:?}"))?;
+    let (port, credentials) = match rest.split_once(':') {
+        Some((port, credentials)) => (port.trim(), Some(credentials)),
+        None => (rest.trim(), None),
     };
-    if host.is_empty() || port.is_empty() || !valid_port_text(port) {
+    let host = host.trim();
+    if host.is_empty() || port.is_empty() {
         return Err(format!("invalid proxy entry {raw:?}"));
     }
-    validate_host(host)?;
+    validate_proxy_host(host)?;
+    Ok((host, port, credentials))
+}
+
+fn http_proxy_url(host: &str, port: &str, user: &str, password: &str) -> String {
     let host_part = if host.contains(':') {
         format!("[{host}]")
     } else {
         host.to_owned()
     };
-    if let Some(credentials) = credentials {
-        let (user, password) = credentials
-            .split_once(':')
-            .ok_or_else(|| format!("invalid proxy entry {raw:?}"))?;
-        if user.is_empty() || credentials.chars().any(char::is_control) {
-            return Err(format!("invalid proxy entry {raw:?}"));
-        }
-        return Ok(format!(
-            "http://{}:{}@{host_part}:{port}",
-            percent_userinfo(user),
-            percent_userinfo(password)
-        ));
-    }
-    Ok(format!("http://{host_part}:{port}"))
+    format!(
+        "http://{}:{}@{host_part}:{port}",
+        percent_userinfo(user),
+        percent_userinfo(password)
+    )
 }
 
 fn percent_userinfo(value: &str) -> String {

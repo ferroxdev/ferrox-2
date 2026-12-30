@@ -3720,10 +3720,15 @@ fn userinfo_hex(byte: u8) -> Result<u8, String> {
 
 /// Whether a host names only this machine or its local network as a literal: `localhost`, a loopback/private/link-local/unspecified address, or a v4-mapped one.
 pub(crate) fn host_is_local_literal(host: &str) -> bool {
-    let bare = host.trim_matches(['[', ']']);
-    if bare.eq_ignore_ascii_case("localhost")
+    let bare = host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if bare == "localhost"
         || bare.ends_with(".localhost")
-        || bare.ends_with(".local")
+        || std::path::Path::new(&bare)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("local"))
         || bare.ends_with(".internal")
     {
         return true;

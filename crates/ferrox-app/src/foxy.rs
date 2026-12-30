@@ -217,6 +217,7 @@ fn proxy_host_valid(host: &str) -> bool {
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_proxy(text: &str, allow_auth: bool) -> Option<UpstreamProxy> {
     let text = text.trim();
     if text.is_empty() || text.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
@@ -296,7 +297,7 @@ fn parse_proxy(text: &str, allow_auth: bool) -> Option<UpstreamProxy> {
     }
     let (user, password) = match userinfo {
         Some(raw) => {
-            if raw.is_empty() || raw.chars().any(|ch| ch.is_control()) {
+            if raw.is_empty() || raw.chars().any(char::is_control) {
                 return None;
             }
             let (user, password) = raw.split_once(':').unwrap_or((raw, ""));

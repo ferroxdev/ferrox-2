@@ -2988,7 +2988,7 @@ mod tests {
                 (0x0060_0000, 0x0060_1000),
             ]
         );
-        assert!(crate::clean_cold_ranges(smaps, 0).is_empty());
+        assert_eq!(crate::clean_cold_ranges(smaps, 0), Vec::new());
     }
 
     #[test]

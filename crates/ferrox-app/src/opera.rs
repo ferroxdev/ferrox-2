@@ -1472,7 +1472,7 @@ fn dns_write_all(
         match tunnel.write(data) {
             Ok(0) => return Err(format!("opera UDP DNS {what}: connection closed")),
             Ok(written) => data = &data[written..],
-            Err(error) if crate::proxy::is_timeout(&error) => continue,
+            Err(error) if crate::proxy::is_timeout(&error) => {}
             Err(error) => return Err(format!("opera UDP DNS {what}: {error}")),
         }
     }
@@ -1496,7 +1496,7 @@ fn dns_read_exact(
         match tunnel.read(&mut out[filled..]) {
             Ok(0) => return Err(format!("opera UDP DNS {what}: connection closed")),
             Ok(read) => filled += read,
-            Err(error) if crate::proxy::is_timeout(&error) => continue,
+            Err(error) if crate::proxy::is_timeout(&error) => {}
             Err(error) => return Err(format!("opera UDP DNS {what}: {error}")),
         }
     }
@@ -4746,10 +4746,15 @@ fn fetch_http_text_stopping(
 }
 
 fn redirect_authority_is_public(host: &str, port: u16) -> bool {
-    let host = host.trim_matches(['[', ']']);
-    if host.eq_ignore_ascii_case("localhost")
+    let host = host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host == "localhost"
         || host.ends_with(".localhost")
-        || host.ends_with(".local")
+        || std::path::Path::new(&host)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("local"))
         || host.ends_with(".internal")
     {
         return false;
@@ -4757,7 +4762,7 @@ fn redirect_authority_is_public(host: &str, port: u16) -> bool {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return crate::proxy::is_global_ip(ip);
     }
-    crate::proxy::resolve_edge_addrs(host, port).is_some_and(|addrs| {
+    crate::proxy::resolve_edge_addrs(&host, port).is_some_and(|addrs| {
         !addrs.is_empty()
             && addrs
                 .iter()
