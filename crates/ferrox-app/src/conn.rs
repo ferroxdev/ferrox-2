@@ -76,6 +76,8 @@ pub(crate) enum Connection {
 pub(crate) struct TlsHopState {
     tls: Box<ferrox_core::tls::RustlsProvider<Connection>>,
     prefix: Vec<u8>,
+    chain: Option<std::sync::Arc<std::sync::Mutex<ferrox_core::finalmask::Chain>>>,
+    read_chain: Option<std::sync::Arc<std::sync::Mutex<ferrox_core::finalmask::Chain>>>,
 }
 
 /// A connection under the stats manager: the inner stream keeps its family and mask, while the
@@ -1090,6 +1092,19 @@ impl Connection {
                     ready_mode: std::sync::Arc::new(std::sync::Mutex::new(())),
                 })
             }
+            (Connection::Tls(state), Some(chain)) => {
+                let opened = chain.open(role);
+                {
+                    let mut guard = state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.chain = Some(std::sync::Arc::new(std::sync::Mutex::new(opened.write)));
+                    guard.read_chain = opened
+                        .read
+                        .map(|read| std::sync::Arc::new(std::sync::Mutex::new(read)));
+                }
+                Connection::Tls(state)
+            }
             (Connection::Metered(metered), mask) => Connection::Metered(Metered {
                 inner: Box::new(metered.inner.with_mask_role(mask, role)),
                 meter: metered.meter,
@@ -1391,8 +1406,23 @@ impl Connection {
             TlsHopState {
                 tls: Box::new(provider),
                 prefix: Vec::new(),
+                chain: None,
+                read_chain: None,
             },
         ))))
+    }
+}
+
+fn tls_hop_source_read(state: &mut TlsHopState, buf: &mut [u8]) -> io::Result<usize> {
+    let chain = state.read_chain.as_ref().map(std::sync::Arc::clone);
+    match chain {
+        Some(chain) => {
+            let Ok(mut chain) = chain.lock() else {
+                return Err(io::Error::other("the mask chain is gone"));
+            };
+            chain.read(&mut *state.tls, buf)
+        }
+        None => state.tls.read(buf),
     }
 }
 
@@ -1403,7 +1433,7 @@ fn tls_hop_read(state: &mut TlsHopState, buf: &mut [u8]) -> io::Result<usize> {
         state.prefix.drain(..take);
         return Ok(take);
     }
-    state.tls.read(buf)
+    tls_hop_source_read(state, buf)
 }
 
 fn tls_hop_peek(state: &mut TlsHopState, buf: &mut [u8]) -> io::Result<usize> {
@@ -1411,13 +1441,49 @@ fn tls_hop_peek(state: &mut TlsHopState, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
-        let read = state.tls.read(buf)?;
+        let read = tls_hop_source_read(state, buf)?;
         state.prefix.extend_from_slice(&buf[..read]);
         return Ok(read);
     }
     let take = buf.len().min(state.prefix.len());
     buf[..take].copy_from_slice(&state.prefix[..take]);
     Ok(take)
+}
+
+fn tls_hop_write(state: &mut TlsHopState, buf: &[u8]) -> io::Result<usize> {
+    let chain = state.chain.as_ref().map(std::sync::Arc::clone);
+    match chain {
+        Some(chain) => {
+            let Ok(mut chain) = chain.lock() else {
+                return Err(io::Error::other("the mask chain is gone"));
+            };
+            chain.write(&mut *state.tls, buf)
+        }
+        None => state.tls.write(buf),
+    }
+}
+
+fn tls_hop_write_vectored(
+    state: &mut TlsHopState,
+    bufs: &[std::io::IoSlice<'_>],
+) -> io::Result<usize> {
+    if state.chain.is_some() {
+        return bufs
+            .iter()
+            .find(|part| !part.is_empty())
+            .map_or(Ok(0), |first| tls_hop_write(state, first));
+    }
+    state.tls.write_vectored(bufs)
+}
+
+fn tls_hop_flush(state: &mut TlsHopState) -> io::Result<()> {
+    if let Some(chain) = state.chain.as_ref().map(std::sync::Arc::clone) {
+        let Ok(mut chain) = chain.lock() else {
+            return Err(io::Error::other("the mask chain is gone"));
+        };
+        chain.flush(&mut *state.tls)?;
+    }
+    state.tls.flush()
 }
 
 #[cfg(any(unix, windows))]
@@ -1977,11 +2043,12 @@ impl Write for Connection {
                 inner.write(buf)
             }
             Connection::Codec { codec, .. } => codec.write(buf),
-            Connection::Tls(state) => state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .tls
-                .write(buf),
+            Connection::Tls(state) => tls_hop_write(
+                &mut state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                buf,
+            ),
             #[cfg(any(unix, windows))]
             Connection::Unix(stream) => stream.write(buf),
         }
@@ -2001,11 +2068,12 @@ impl Write for Connection {
                 inner.write_vectored(bufs)
             }
             Connection::Codec { codec, .. } => codec.write_vectored(bufs),
-            Connection::Tls(state) => state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .tls
-                .write_vectored(bufs),
+            Connection::Tls(state) => tls_hop_write_vectored(
+                &mut state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                bufs,
+            ),
             #[cfg(any(unix, windows))]
             Connection::Unix(stream) => stream.write_vectored(bufs),
         }
@@ -2018,11 +2086,11 @@ impl Write for Connection {
             Connection::Metered(metered) => metered.inner.flush(),
             Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => inner.flush(),
             Connection::Codec { codec, .. } => codec.flush(),
-            Connection::Tls(state) => state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .tls
-                .flush(),
+            Connection::Tls(state) => tls_hop_flush(
+                &mut state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            ),
             #[cfg(any(unix, windows))]
             Connection::Unix(stream) => stream.flush(),
         }
@@ -2136,11 +2204,12 @@ impl Write for &Connection {
                 inner.write(buf)
             }
             Connection::Codec { codec, .. } => codec.write(buf),
-            Connection::Tls(state) => state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .tls
-                .write(buf),
+            Connection::Tls(state) => tls_hop_write(
+                &mut state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                buf,
+            ),
             #[cfg(any(unix, windows))]
             Connection::Unix(stream) => {
                 let mut inner = stream;
@@ -2167,11 +2236,12 @@ impl Write for &Connection {
                 inner.write_vectored(bufs)
             }
             Connection::Codec { codec, .. } => codec.write_vectored(bufs),
-            Connection::Tls(state) => state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .tls
-                .write_vectored(bufs),
+            Connection::Tls(state) => tls_hop_write_vectored(
+                &mut state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                bufs,
+            ),
             #[cfg(any(unix, windows))]
             Connection::Unix(stream) => {
                 let mut inner = stream;
@@ -2196,11 +2266,11 @@ impl Write for &Connection {
                 inner.flush()
             }
             Connection::Codec { codec, .. } => codec.flush(),
-            Connection::Tls(state) => state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .tls
-                .flush(),
+            Connection::Tls(state) => tls_hop_flush(
+                &mut state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            ),
             #[cfg(any(unix, windows))]
             Connection::Unix(stream) => {
                 let mut inner = stream;
@@ -2363,6 +2433,7 @@ impl Connection {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if matches!(how, Shutdown::Write | Shutdown::Both) {
                     use ferrox_core::tls::TlsProvider as _;
+                    let _ = tls_hop_flush(&mut state);
                     let _ = state.tls.close_notify();
                 }
                 state.tls.get_ref().shutdown(how)
@@ -8205,5 +8276,67 @@ mod parse_target_cost {
         for text in ["127.0.0.1:443", "[2001:db8::1]:443"] {
             assert_eq!(fast(text, 4), old(text, 4));
         }
+    }
+}
+
+#[cfg(test)]
+mod tls_hop_mask_tests {
+    use super::{Connection, TcpStream};
+    use ferrox_core::finalmask::{Chain, Fragment, Range};
+    use ferrox_core::tls::TlsProvider as _;
+    use std::io::{Read as _, Write as _};
+
+    #[test]
+    fn a_tls_proxy_hop_fragments_the_records_above_it() {
+        let (roots, server) = crate::foxy::loopback::minted_at(b"", "localhost");
+        let listener = super::test_bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("addr");
+        let seen = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accepts");
+            let mut tls =
+                ferrox_core::tls::RustlsServerProvider::accept(server, stream).expect("accepts");
+            tls.handshake().expect("handshakes");
+            let mut wire = Vec::new();
+            tls.read_to_end(&mut wire).expect("reads");
+            wire
+        });
+        let stream = TcpStream::connect(addr).expect("connects");
+        let cfg = ferrox_core::tls::TlsConfig {
+            server_name: "localhost".to_owned(),
+            roots: roots.into(),
+            ..Default::default()
+        };
+        let mut chain = Chain::default();
+        chain.push(
+            Fragment::new(
+                0,
+                1,
+                vec![Range::ordered(4, 4)],
+                vec![Range::ordered(0, 0)],
+                Range::ordered(64, 64),
+            )
+            .expect("fragment"),
+        );
+        let mut hop = Connection::tls_proxy(Connection::Tcp(stream), &cfg)
+            .expect("hop")
+            .with_mask(Some(&chain));
+        let body: Vec<u8> = (0u8..16).collect();
+        let mut record = vec![0x16, 0x03, 0x01, 0x00, 0x10];
+        record.extend_from_slice(&body);
+        hop.write_all(&record).expect("writes");
+        hop.flush().expect("flushes");
+        hop.shutdown(std::net::Shutdown::Write).expect("shutdown");
+        let wire = seen.join().expect("server");
+        assert_ne!(wire, record, "the mask fragmented the record above the hop");
+        let mut at = 0usize;
+        let mut joined = Vec::new();
+        while at < wire.len() {
+            assert_eq!(&wire[at..at + 3], &[0x16, 0x03, 0x01]);
+            let len = usize::from(u16::from_be_bytes([wire[at + 3], wire[at + 4]]));
+            assert!(len <= 4, "piece width {len}");
+            joined.extend_from_slice(&wire[at + 5..at + 5 + len]);
+            at += 5 + len;
+        }
+        assert_eq!(joined, body);
     }
 }

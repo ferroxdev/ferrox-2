@@ -20,6 +20,8 @@ pub enum Action {
     Location,
     Version,
     Supervise,
+    OperaCatalogue,
+    FetchFreeproxy,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -384,9 +386,87 @@ fn env_text(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.is_empty())
 }
 
-fn apply_opera_env(options: &mut Options) {
+#[derive(Default)]
+struct OperaCli {
+    state: bool,
+    no_session: bool,
+    socks_mode: bool,
+    bind_address: bool,
+    verbosity: bool,
+    server_selection: bool,
+    fake_sni: bool,
+    verify: bool,
+    dns_allow: bool,
+    dns_block: bool,
+    split_include: bool,
+    split_exclude: bool,
+    proxy_user: bool,
+    proxy_pass: bool,
+    proxy: bool,
+    api_password: bool,
+    relay_password: bool,
+}
+
+#[derive(Default)]
+struct OperaEnvSecrets {
+    api_password: bool,
+    relay_password: bool,
+    proxy_pass: bool,
+}
+
+fn env_bool(name: &str) -> Option<bool> {
+    let value = env_text(name)?;
+    match value.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => die(&format!(
+            "{name} wants 1/true/yes/on or 0/false/no/off, got '{value}'; nothing was started."
+        )),
+    }
+}
+
+fn env_digits_value(name: &str, hint: &str, minimum: u64, value: &str) -> String {
+    match value.parse::<u64>() {
+        Ok(number) if number >= minimum && number <= 4_294_967_295 => value.to_owned(),
+        _ => die(&format!(
+            "{name} wants {hint}, got '{value}'; nothing was started."
+        )),
+    }
+}
+
+fn env_number(slot: &mut String, name: &str, hint: &str, minimum: u64) {
+    if slot.is_empty()
+        && let Some(value) = env_text(name)
+    {
+        *slot = env_digits_value(name, hint, minimum, &value);
+    }
+}
+
+fn env_string(slot: &mut String, name: &str) {
+    if slot.is_empty()
+        && let Some(value) = env_text(name)
+    {
+        *slot = value;
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn apply_opera_env(options: &mut Options, explicit: &OperaCli) -> OperaEnvSecrets {
+    let mut secrets = OperaEnvSecrets::default();
     if options.outbound != Some(Outbound::Opera) {
-        return;
+        if !options.opera.fetch_freeproxy_out.is_empty() {
+            env_string(
+                &mut options.opera.fetch_freeproxy_url,
+                "OPERA_FETCH_FREEPROXY_URL",
+            );
+            env_number(
+                &mut options.opera.timeout,
+                "OPERA_TIMEOUT",
+                "seconds, at least 1",
+                1,
+            );
+        }
+        return secrets;
     }
     let o = &mut options.opera;
     if !options.country_set
@@ -395,109 +475,191 @@ fn apply_opera_env(options: &mut Options) {
         options.country = value;
         options.country_set = true;
     }
-    let pairs: [(&str, &mut String); 42] = [
-        ("OPERA_STATE", &mut o.state),
+    if !explicit.state && !explicit.no_session {
+        if let Some(value) = env_text("OPERA_STATE") {
+            o.state = value;
+        }
+        if let Some(value) = env_bool("OPERA_NO_SESSION") {
+            o.no_session = value;
+        }
+    }
+    if !explicit.socks_mode
+        && let Some(value) = env_text("OPERA_SOCKS_MODE")
+    {
+        if !matches!(value.as_str(), "both" | "socks" | "http") {
+            die(&format!(
+                "OPERA_SOCKS_MODE wants both, socks or http, got '{value}'; nothing was started."
+            ));
+        }
+        o.socks_mode = value;
+    }
+    if !explicit.bind_address
+        && let Some(value) = env_text("OPERA_BIND_ADDRESS")
+    {
+        o.bind_address = value;
+    }
+    if !explicit.verbosity
+        && let Some(value) = env_text("OPERA_VERBOSITY")
+    {
+        o.verbosity = env_digits_value("OPERA_VERBOSITY", "a verbosity level", 0, &value);
+    }
+    if !explicit.server_selection
+        && let Some(value) = env_text("OPERA_SERVER_SELECTION")
+    {
+        if !matches!(value.as_str(), "first" | "random" | "fastest") {
+            die(&format!(
+                "OPERA_SERVER_SELECTION wants first, random or fastest, got '{value}'; nothing was started."
+            ));
+        }
+        o.server_selection = value;
+    }
+    let pairs = [
         ("OPERA_SNI_HOSTS", &mut o.sni_hosts),
         ("OPERA_RELAY", &mut o.relay),
-        ("OPERA_RELAY_PASSWORD", &mut o.relay_password),
         ("OPERA_API_PROXY", &mut o.api_proxy),
         ("OPERA_API_PROXY_FILE", &mut o.api_proxy_file),
         ("OPERA_API_PROXY_LIST_URL", &mut o.api_proxy_list_url),
-        ("OPERA_API_PROXY_PARALLEL", &mut o.api_proxy_parallel),
         ("OPERA_PROXY_BLACKLIST", &mut o.proxy_blacklist),
         ("OPERA_PROXY_BYPASS", &mut o.proxy_bypass),
-        ("OPERA_DISCOVER_REPEAT", &mut o.discover_repeat),
         ("OPERA_FAKE_SNI_HOST", &mut o.fake_sni_host),
-        (
-            "OPERA_SERVER_SELECTION_TIMEOUT",
-            &mut o.server_selection_timeout,
-        ),
         ("OPERA_FETCH_FREEPROXY_URL", &mut o.fetch_freeproxy_url),
         ("OPERA_API_CACHE", &mut o.api_cache),
         ("OPERA_BOOTSTRAP_DNS", &mut o.bootstrap_dns),
         ("OPERA_SERVER_SELECTION_DL_LIMIT", &mut o.dl_limit),
         ("OPERA_SERVER_SELECTION_TEST_URL", &mut o.test_url),
-        ("OPERA_BIND_ADDRESS", &mut o.bind_address),
-        ("OPERA_SOCKS_MODE", &mut o.socks_mode),
-        ("OPERA_INIT_RETRIES", &mut o.init_retries),
-        ("OPERA_INIT_RETRY_INTERVAL", &mut o.init_retry_interval),
         (
             "OPERA_OVERRIDE_PROXY_ADDRESS",
             &mut o.override_proxy_address,
         ),
-        ("OPERA_PROXY", &mut o.proxy),
-        ("OPERA_REFRESH", &mut o.refresh),
-        ("OPERA_REFRESH_RETRY", &mut o.refresh_retry),
-        ("OPERA_TIMEOUT", &mut o.timeout),
-        ("OPERA_VERBOSITY", &mut o.verbosity),
         ("OPERA_DP_EXPORT", &mut o.dp_export),
         ("OPERA_API_ADDRESS", &mut o.api_address),
         ("OPERA_API_CLIENT_TYPE", &mut o.api_client_type),
         ("OPERA_API_CLIENT_VERSION", &mut o.api_client_version),
         ("OPERA_API_LOGIN", &mut o.api_login),
-        ("OPERA_API_PASSWORD", &mut o.api_password),
         ("OPERA_API_USER_AGENT", &mut o.api_user_agent),
         ("OPERA_CAFILE", &mut o.cafile),
-        ("OPERA_HEALTH_SECS", &mut o.health_secs),
-        ("OPERA_MAX_CYCLES", &mut o.max_cycles),
-        ("OPERA_WORKERS", &mut o.workers),
-        ("OPERA_PROBE_WORKERS", &mut o.probe_workers),
         ("OPERA_DNS_BLOCK_URLS", &mut o.dns_block_urls),
-        ("OPERA_DNS_BLOCK_REFRESH", &mut o.dns_block_refresh),
     ];
     for (name, slot) in pairs {
-        if slot.is_empty()
-            && let Some(value) = env_text(name)
-        {
-            *slot = value;
-        }
+        env_string(slot, name);
     }
-    if let Some(value) = env_text("OPERA_SERVER_SELECTION")
-        && o.server_selection == "fastest"
+    env_number(
+        &mut o.api_proxy_parallel,
+        "OPERA_API_PROXY_PARALLEL",
+        "a candidate count",
+        1,
+    );
+    env_number(
+        &mut o.discover_repeat,
+        "OPERA_DISCOVER_REPEAT",
+        "a pass count",
+        1,
+    );
+    env_number(
+        &mut o.server_selection_timeout,
+        "OPERA_SERVER_SELECTION_TIMEOUT",
+        "seconds, at least 1",
+        1,
+    );
+    env_number(
+        &mut o.init_retries,
+        "OPERA_INIT_RETRIES",
+        "a retry count",
+        2,
+    );
+    env_number(
+        &mut o.init_retry_interval,
+        "OPERA_INIT_RETRY_INTERVAL",
+        "seconds, at least 1",
+        1,
+    );
+    env_number(&mut o.refresh, "OPERA_REFRESH", "refresh seconds", 1);
+    env_number(
+        &mut o.refresh_retry,
+        "OPERA_REFRESH_RETRY",
+        "a retry count",
+        0,
+    );
+    env_number(&mut o.timeout, "OPERA_TIMEOUT", "seconds, at least 1", 1);
+    env_number(
+        &mut o.health_secs,
+        "OPERA_HEALTH_SECS",
+        "seconds, at least 1",
+        1,
+    );
+    env_number(&mut o.max_cycles, "OPERA_MAX_CYCLES", "a cycle count", 0);
+    env_number(&mut o.workers, "OPERA_WORKERS", "a worker count", 2);
+    env_number(
+        &mut o.probe_workers,
+        "OPERA_PROBE_WORKERS",
+        "a worker count",
+        2,
+    );
+    env_number(
+        &mut o.dns_block_refresh,
+        "OPERA_DNS_BLOCK_REFRESH",
+        "seconds, at least 1",
+        1,
+    );
+    if !explicit.dns_allow {
+        env_string(&mut o.dns_allow, "OPERA_DNS_ALLOW");
+    }
+    if !explicit.dns_block {
+        env_string(&mut o.dns_block, "OPERA_DNS_BLOCK");
+    }
+    if !explicit.split_include {
+        env_string(&mut o.split_include, "OPERA_SPLIT_APPS_INCLUDE");
+    }
+    if !explicit.split_exclude {
+        env_string(&mut o.split_exclude, "OPERA_SPLIT_APPS_EXCLUDE");
+    }
+    if !explicit.proxy_user {
+        env_string(&mut o.proxy_user, "OPERA_PROXY_USER");
+    }
+    if !explicit.proxy_pass
+        && let Some(value) = env_text("OPERA_PROXY_PASS")
     {
-        o.server_selection = value;
-    }
-    if let Some(value) = env_text("OPERA_DNS_ALLOW") {
-        o.dns_allow = value;
-    }
-    if let Some(value) = env_text("OPERA_DNS_BLOCK") {
-        o.dns_block = value;
-    }
-    if let Some(value) = env_text("OPERA_SPLIT_APPS_INCLUDE") {
-        o.split_include = value;
-    }
-    if let Some(value) = env_text("OPERA_SPLIT_APPS_EXCLUDE") {
-        o.split_exclude = value;
-    }
-    if let Some(value) = env_text("OPERA_PROXY_USER") {
-        o.proxy_user = value;
-    }
-    if let Some(value) = env_text("OPERA_PROXY_PASS") {
         o.proxy_pass = value;
+        secrets.proxy_pass = true;
     }
-    let flag = |name: &str| {
-        env_text(name).is_some_and(|value| matches!(value.as_str(), "1" | "true" | "yes" | "on"))
-    };
-    o.no_session |= flag("OPERA_NO_SESSION");
-    o.upstream_tunnel |= flag("OPERA_UPSTREAM_TUNNEL");
-    o.no_sni |= flag("OPERA_NO_SNI");
-    o.no_feed |= flag("OPERA_NO_FEED");
-    o.no_relay |= flag("OPERA_NO_RELAY");
-    o.dns_direct |= flag("OPERA_DNS_DIRECT");
-    o.bypass_ir |= flag("OPERA_BYPASS_IR");
-    if env_text("OPERA_FAKE_SNI")
-        .is_some_and(|v| matches!(v.as_str(), "0" | "false" | "no" | "off"))
+    if !explicit.api_password
+        && let Some(value) = env_text("OPERA_API_PASSWORD")
     {
-        o.fake_sni = false;
+        o.api_password = value;
+        secrets.api_password = true;
     }
-    if flag("OPERA_NO_VERIFY") {
-        o.verify = false;
+    if !explicit.relay_password
+        && let Some(value) = env_text("OPERA_RELAY_PASSWORD")
+    {
+        o.relay_password = value;
+        secrets.relay_password = true;
+    }
+    if !explicit.proxy && o.proxy.is_empty() && options.upstream.is_empty() {
+        env_string(&mut o.proxy, "OPERA_PROXY");
+    }
+    let env_flag = |name: &str| env_bool(name) == Some(true);
+    o.upstream_tunnel |= env_flag("OPERA_UPSTREAM_TUNNEL");
+    o.no_sni |= env_flag("OPERA_NO_SNI");
+    o.no_feed |= env_flag("OPERA_NO_FEED");
+    o.no_relay |= env_flag("OPERA_NO_RELAY");
+    o.dns_direct |= env_flag("OPERA_DNS_DIRECT");
+    o.bypass_ir |= env_flag("OPERA_BYPASS_IR");
+    if !explicit.fake_sni
+        && let Some(value) = env_bool("OPERA_FAKE_SNI")
+    {
+        o.fake_sni = value;
+    }
+    if !explicit.verify
+        && let Some(value) = env_bool("OPERA_NO_VERIFY")
+    {
+        o.verify = !value;
     }
     if !options.upstream.is_empty() && options.opera.proxy.is_empty() {
         options.opera.proxy = options.upstream.clone();
     } else if !options.opera.proxy.is_empty() && options.upstream.is_empty() {
         options.upstream = options.opera.proxy.clone();
     }
+    secrets
 }
 
 fn apply_env_ports(options: &mut Options) {
@@ -764,6 +926,14 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
     let mut uuid_file: Option<String> = None;
     let mut password_file: Option<String> = None;
     let mut psiphon_pass_file: Option<String> = None;
+    let mut api_password_arg = false;
+    let mut relay_password_arg = false;
+    let mut proxy_pass_arg = false;
+    let mut api_password_file: Option<String> = None;
+    let mut relay_password_file: Option<String> = None;
+    let mut proxy_pass_file: Option<String> = None;
+    let mut opera_cli = OperaCli::default();
+    let mut opera_flags: Vec<&'static str> = Vec::new();
     while index < args.len() {
         let arg = args[index].as_str();
         match arg {
@@ -852,51 +1022,80 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
                 index += 1;
             }
             "--state" => {
+                opera_cli.state = true;
+                opera_flags.push("--state");
                 options.opera.state =
                     need(&args, index, "state", "a session state path").to_owned();
                 index += 2;
             }
             "--no-session" => {
+                opera_cli.no_session = true;
+                opera_flags.push("--no-session");
                 options.opera.no_session = true;
                 index += 1;
             }
             "--upstream-tunnel" => {
+                opera_flags.push("--upstream-tunnel");
                 options.opera.upstream_tunnel = true;
                 index += 1;
             }
             "--no-sni" => {
+                opera_flags.push("--no-sni");
                 options.opera.no_sni = true;
                 index += 1;
             }
             "--sni-hosts" => {
+                opera_flags.push("--sni-hosts");
                 options.opera.sni_hosts =
                     need(&args, index, "sni-hosts", "comma-separated fake SNI hosts").to_owned();
                 index += 2;
             }
             "--no-feed" => {
+                opera_flags.push("--no-feed");
                 options.opera.no_feed = true;
                 index += 1;
             }
             "--no-relay" => {
+                opera_flags.push("--no-relay");
                 options.opera.no_relay = true;
                 index += 1;
             }
             "--relay" => {
+                opera_flags.push("--relay");
                 options.opera.relay =
                     need(&args, index, "relay", "an http:// or socks5:// relay URL").to_owned();
                 index += 2;
             }
             "--relay-password" => {
+                relay_password_arg = true;
+                opera_cli.relay_password = true;
+                opera_flags.push("--relay-password");
                 options.opera.relay_password =
                     need(&args, index, "relay-password", "a relay password").to_owned();
                 index += 2;
             }
+            "--relay-password-file" => {
+                opera_cli.relay_password = true;
+                opera_flags.push("--relay-password-file");
+                relay_password_file = Some(
+                    need(
+                        &args,
+                        index,
+                        "relay-password-file",
+                        "a relay password file, or -",
+                    )
+                    .to_owned(),
+                );
+                index += 2;
+            }
             "--api-proxy" => {
+                opera_flags.push("--api-proxy");
                 options.opera.api_proxy =
                     need(&args, index, "api-proxy", "an http:// or socks5:// URL").to_owned();
                 index += 2;
             }
             "--api-proxy-file" => {
+                opera_flags.push("--api-proxy-file");
                 options.opera.api_proxy_file = need(
                     &args,
                     index,
@@ -907,6 +1106,7 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
                 index += 2;
             }
             "--api-proxy-list-url" => {
+                opera_flags.push("--api-proxy-list-url");
                 options.opera.api_proxy_list_url = need(
                     &args,
                     index,
@@ -917,21 +1117,25 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
                 index += 2;
             }
             "--api-proxy-parallel" => {
+                opera_flags.push("--api-proxy-parallel");
                 options.opera.api_proxy_parallel =
                     digits(&args, index, "api-proxy-parallel", "a candidate count", 1);
                 index += 2;
             }
             "--discover-repeat" => {
+                opera_flags.push("--discover-repeat");
                 options.opera.discover_repeat =
                     digits(&args, index, "discover-repeat", "a pass count", 1);
                 index += 2;
             }
             "--proxy-blacklist" => {
+                opera_flags.push("--proxy-blacklist");
                 options.opera.proxy_blacklist =
                     need(&args, index, "proxy-blacklist", "a blacklist file path").to_owned();
                 index += 2;
             }
             "--proxy-bypass" => {
+                opera_flags.push("--proxy-bypass");
                 options.opera.proxy_bypass = need(
                     &args,
                     index,
@@ -942,6 +1146,7 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
                 index += 2;
             }
             "--server-selection-timeout" => {
+                opera_flags.push("--server-selection-timeout");
                 options.opera.server_selection_timeout = digits(
                     &args,
                     index,
@@ -952,11 +1157,13 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
                 index += 2;
             }
             "--fetch-freeproxy-out" => {
+                opera_flags.push("--fetch-freeproxy-out");
                 options.opera.fetch_freeproxy_out =
                     need(&args, index, "fetch-freeproxy-out", "an output file path").to_owned();
                 index += 2;
             }
             "--fetch-freeproxy-url" => {
+                opera_flags.push("--fetch-freeproxy-url");
                 options.opera.fetch_freeproxy_url = need(
                     &args,
                     index,
@@ -967,11 +1174,13 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
                 index += 2;
             }
             "--api-cache" => {
+                opera_flags.push("--api-cache");
                 options.opera.api_cache =
                     need(&args, index, "api-cache", "an API address cache path").to_owned();
                 index += 2;
             }
             "--bootstrap-dns" => {
+                opera_flags.push("--bootstrap-dns");
                 options.opera.bootstrap_dns = need(
                     &args,
                     index,
@@ -982,6 +1191,8 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
                 index += 2;
             }
             "--server-selection" => {
+                opera_cli.server_selection = true;
+                opera_flags.push("--server-selection");
                 let value = need(&args, index, "server-selection", "first, random or fastest");
                 if !matches!(value, "first" | "random" | "fastest") {
                     die(&format!(
@@ -992,6 +1203,7 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
                 index += 2;
             }
             "--server-selection-dl-limit" => {
+                opera_flags.push("--server-selection-dl-limit");
                 options.opera.dl_limit = need(
                     &args,
                     index,
@@ -1002,6 +1214,7 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
                 index += 2;
             }
             "--server-selection-test-url" => {
+                opera_flags.push("--server-selection-test-url");
                 options.opera.test_url = need(
                     &args,
                     index,
@@ -1012,11 +1225,15 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
                 index += 2;
             }
             "--bind-address" => {
+                opera_cli.bind_address = true;
+                opera_flags.push("--bind-address");
                 options.opera.bind_address =
                     need(&args, index, "bind-address", "ADDR[:PORT] or localhost").to_owned();
                 index += 2;
             }
             "--socks-mode" => {
+                opera_cli.socks_mode = true;
+                opera_flags.push("--socks-mode");
                 if let Some(value) = value_after(&args, index)
                     && !is_command_word(value)
                 {
@@ -1033,6 +1250,8 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
                 }
             }
             "--fake-SNI" => {
+                opera_cli.fake_sni = true;
+                opera_flags.push("--fake-SNI");
                 options.opera.fake_sni = true;
                 if let Some(value) = value_after(&args, index)
                     && !is_command_word(value)
@@ -1046,15 +1265,19 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
                 }
             }
             "--no-fake-SNI" => {
+                opera_cli.fake_sni = true;
+                opera_flags.push("--no-fake-SNI");
                 options.opera.fake_sni = false;
                 index += 1;
             }
             "--init-retries" => {
+                opera_flags.push("--init-retries");
                 options.opera.init_retries =
                     digits(&args, index, "init-retries", "a retry count", 2);
                 index += 2;
             }
             "--init-retry-interval" => {
+                opera_flags.push("--init-retry-interval");
                 options.opera.init_retry_interval = digits(
                     &args,
                     index,
@@ -1065,117 +1288,169 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
                 index += 2;
             }
             "--list-countries" => {
+                opera_flags.push("--list-countries");
                 options.opera.list_countries = true;
                 index += 1;
             }
             "--list-proxies" => {
+                opera_flags.push("--list-proxies");
                 options.opera.list_proxies = true;
                 index += 1;
             }
             "--override-proxy-address" => {
-                options.opera.override_proxy_address =
-                    need(&args, index, "override-proxy-address", "an IP address").to_owned();
+                opera_flags.push("--override-proxy-address");
+                options.opera.override_proxy_address = need(
+                    &args,
+                    index,
+                    "override-proxy-address",
+                    "a host or host:port",
+                )
+                .to_owned();
                 index += 2;
             }
             "--proxy" => {
+                opera_cli.proxy = true;
+                opera_flags.push("--proxy");
                 options.opera.proxy =
                     need(&args, index, "proxy", "an http:// or socks5:// URL").to_owned();
                 index += 2;
             }
             "--refresh" => {
+                opera_flags.push("--refresh");
                 options.opera.refresh = digits(&args, index, "refresh", "refresh seconds", 1);
                 index += 2;
             }
             "--refresh-retry" => {
+                opera_flags.push("--refresh-retry");
                 options.opera.refresh_retry =
                     digits(&args, index, "refresh-retry", "a retry count", 0);
                 index += 2;
             }
             "--timeout" => {
+                opera_flags.push("--timeout");
                 options.opera.timeout = digits(&args, index, "timeout", "seconds, at least 1", 1);
                 index += 2;
             }
             "--verbosity" => {
+                opera_cli.verbosity = true;
+                opera_flags.push("--verbosity");
                 options.opera.verbosity = digits(&args, index, "verbosity", "a verbosity level", 0);
                 index += 2;
             }
             "--dp-export" => {
+                opera_flags.push("--dp-export");
                 options.opera.dp_export =
                     need(&args, index, "dp-export", "a path for exported diagnostics").to_owned();
                 index += 2;
             }
             "--api-address" => {
+                opera_flags.push("--api-address");
                 options.opera.api_address =
                     need(&args, index, "api-address", "an API IP or host").to_owned();
                 index += 2;
             }
             "--api-client-type" => {
+                opera_flags.push("--api-client-type");
                 options.opera.api_client_type =
                     need(&args, index, "api-client-type", "a client type").to_owned();
                 index += 2;
             }
             "--api-client-version" => {
+                opera_flags.push("--api-client-version");
                 options.opera.api_client_version =
                     need(&args, index, "api-client-version", "a client version").to_owned();
                 index += 2;
             }
             "--api-login" => {
+                opera_flags.push("--api-login");
                 options.opera.api_login =
                     need(&args, index, "api-login", "an API login").to_owned();
                 index += 2;
             }
             "--api-password" => {
+                api_password_arg = true;
+                opera_cli.api_password = true;
+                opera_flags.push("--api-password");
                 options.opera.api_password =
                     need(&args, index, "api-password", "an API password").to_owned();
                 index += 2;
             }
+            "--api-password-file" => {
+                opera_cli.api_password = true;
+                opera_flags.push("--api-password-file");
+                api_password_file = Some(
+                    need(
+                        &args,
+                        index,
+                        "api-password-file",
+                        "an API password file, or -",
+                    )
+                    .to_owned(),
+                );
+                index += 2;
+            }
             "--api-user-agent" => {
+                opera_flags.push("--api-user-agent");
                 options.opera.api_user_agent =
                     need(&args, index, "api-user-agent", "a User-Agent").to_owned();
                 index += 2;
             }
             "--cafile" => {
+                opera_flags.push("--cafile");
                 options.opera.cafile =
                     need(&args, index, "cafile", "a PEM CA bundle path").to_owned();
                 index += 2;
             }
             "--health-secs" => {
+                opera_flags.push("--health-secs");
                 options.opera.health_secs =
                     digits(&args, index, "health-secs", "seconds, at least 1", 1);
                 index += 2;
             }
             "--max-cycles" => {
+                opera_flags.push("--max-cycles");
                 options.opera.max_cycles = digits(&args, index, "max-cycles", "a cycle count", 0);
                 index += 2;
             }
             "--workers" => {
+                opera_flags.push("--workers");
                 options.opera.workers = digits(&args, index, "workers", "a worker count", 2);
                 index += 2;
             }
             "--probe-workers" => {
+                opera_flags.push("--probe-workers");
                 options.opera.probe_workers =
                     digits(&args, index, "probe-workers", "a worker count", 2);
                 index += 2;
             }
             "--no-verify" => {
+                opera_cli.verify = true;
+                opera_flags.push("--no-verify");
                 options.opera.verify = false;
                 index += 1;
             }
             "--verify" => {
+                opera_cli.verify = true;
+                opera_flags.push("--verify");
                 options.opera.verify = true;
                 index += 1;
             }
             "--dns-allow" => {
+                opera_cli.dns_allow = true;
+                opera_flags.push("--dns-allow");
                 options.opera.dns_allow =
                     need(&args, index, "dns-allow", "comma-separated allow domains").to_owned();
                 index += 2;
             }
             "--dns-block" => {
+                opera_cli.dns_block = true;
+                opera_flags.push("--dns-block");
                 options.opera.dns_block =
                     need(&args, index, "dns-block", "comma-separated block domains").to_owned();
                 index += 2;
             }
             "--dns-block-url" | "--dns-block-urls" => {
+                opera_flags.push("--dns-block-url");
                 options.opera.dns_block_urls = need(
                     &args,
                     index,
@@ -1186,19 +1461,24 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
                 index += 2;
             }
             "--dns-block-refresh" => {
+                opera_flags.push("--dns-block-refresh");
                 options.opera.dns_block_refresh =
                     digits(&args, index, "dns-block-refresh", "seconds, at least 1", 1);
                 index += 2;
             }
             "--dns-direct" => {
+                opera_flags.push("--dns-direct");
                 options.opera.dns_direct = true;
                 index += 1;
             }
             "--bypass-ir" => {
+                opera_flags.push("--bypass-ir");
                 options.opera.bypass_ir = true;
                 index += 1;
             }
             "--split-apps-include" => {
+                opera_cli.split_include = true;
+                opera_flags.push("--split-apps-include");
                 options.opera.split_include = need(
                     &args,
                     index,
@@ -1209,6 +1489,8 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
                 index += 2;
             }
             "--split-apps-exclude" => {
+                opera_cli.split_exclude = true;
+                opera_flags.push("--split-apps-exclude");
                 options.opera.split_exclude = need(
                     &args,
                     index,
@@ -1219,13 +1501,32 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
                 index += 2;
             }
             "--proxy-user" => {
+                opera_cli.proxy_user = true;
+                opera_flags.push("--proxy-user");
                 options.opera.proxy_user =
                     need(&args, index, "proxy-user", "a local proxy username").to_owned();
                 index += 2;
             }
             "--proxy-pass" => {
+                proxy_pass_arg = true;
+                opera_cli.proxy_pass = true;
+                opera_flags.push("--proxy-pass");
                 options.opera.proxy_pass =
                     need(&args, index, "proxy-pass", "a local proxy password").to_owned();
+                index += 2;
+            }
+            "--proxy-pass-file" => {
+                opera_cli.proxy_pass = true;
+                opera_flags.push("--proxy-pass-file");
+                proxy_pass_file = Some(
+                    need(
+                        &args,
+                        index,
+                        "proxy-pass-file",
+                        "a local proxy password file, or -",
+                    )
+                    .to_owned(),
+                );
                 index += 2;
             }
             "--psiphon" => {
@@ -1873,6 +2174,15 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
         }
     }
 
+    if options.opera.list_countries || options.opera.list_proxies {
+        if !options.opera.fetch_freeproxy_out.is_empty() {
+            die("mutually exclusive output arguments were provided; nothing was started.");
+        }
+        command(&mut options, Action::OperaCatalogue, &mut command_seen);
+    }
+    if !options.opera.fetch_freeproxy_out.is_empty() {
+        command(&mut options, Action::FetchFreeproxy, &mut command_seen);
+    }
     if options.warp
         && options.outbound.is_none()
         && matches!(options.action, Action::Up | Action::Serve)
@@ -1978,6 +2288,43 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
             "the WARP lane dials Cloudflare directly; --upstream belongs to the foxy, psiphon, veepn or opera lane; nothing was started.",
         );
     }
+    let opera_flag_allowed = |flag: &str| {
+        options.outbound == Some(Outbound::Opera)
+            || (options.action == Action::OperaCatalogue
+                && matches!(flag, "--list-countries" | "--list-proxies"))
+            || (options.action == Action::FetchFreeproxy
+                && matches!(
+                    flag,
+                    "--fetch-freeproxy-out" | "--fetch-freeproxy-url" | "--timeout"
+                ))
+    };
+    if let Some(flag) = opera_flags.iter().find(|flag| !opera_flag_allowed(flag)) {
+        die(&format!(
+            "{flag} belongs to the opera lane (ferrox-cli up --opera); nothing was started."
+        ));
+    }
+    let env_secrets = apply_opera_env(&mut options, &opera_cli);
+    if let Some(value) = secret_value("vless", vless_arg, vless_file) {
+        options.vless = trimmed_link_secret("vless", &value);
+    }
+    if let Some(value) = secret_value("uuid", uuid_arg, uuid_file) {
+        options.vmess_id = trimmed_link_secret("uuid", &value);
+    }
+    if let Some(value) = secret_value("password", password_arg, password_file) {
+        options.password = value;
+    }
+    if let Some(value) = secret_value("psiphon-pass", psiphon_pass_arg, psiphon_pass_file) {
+        options.psiphon.pass = value;
+    }
+    if let Some(value) = secret_value("api-password", api_password_arg, api_password_file) {
+        options.opera.api_password = value;
+    }
+    if let Some(value) = secret_value("relay-password", relay_password_arg, relay_password_file) {
+        options.opera.relay_password = value;
+    }
+    if let Some(value) = secret_value("proxy-pass", proxy_pass_arg, proxy_pass_file) {
+        options.opera.proxy_pass = value;
+    }
     if options.opera.no_session && !options.opera.state.is_empty() {
         die(
             "--state and --no-session both choose the session store; pick one; nothing was started.",
@@ -1997,7 +2344,6 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
     if !options.opera.cafile.is_empty() && !std::path::Path::new(&options.opera.cafile).is_file() {
         die("--cafile names a file that does not exist; nothing was started.");
     }
-    apply_opera_env(&mut options);
     if options.outbound == Some(Outbound::Opera)
         && options.opera.upstream_tunnel
         && options.opera.proxy.is_empty()
@@ -2027,21 +2373,21 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
             "the TUN device is machine-wide and the system proxy covers the current user: run the instance without --vpn or --vpn-proxy and point the app at its fronts, or capture the host on the unnamed lane; nothing was started.",
         );
     }
-    if let Some(value) = secret_value("vless", vless_arg, vless_file) {
-        options.vless = trimmed_link_secret("vless", &value);
-    }
-    if let Some(value) = secret_value("uuid", uuid_arg, uuid_file) {
-        options.vmess_id = trimmed_link_secret("uuid", &value);
-    }
-    if let Some(value) = secret_value("password", password_arg, password_file) {
-        options.password = value;
-    }
-    if let Some(value) = secret_value("psiphon-pass", psiphon_pass_arg, psiphon_pass_file) {
-        options.psiphon.pass = value;
-    }
-    if vless_arg || uuid_arg || password_arg || psiphon_pass_arg {
+    if vless_arg
+        || uuid_arg
+        || password_arg
+        || psiphon_pass_arg
+        || api_password_arg
+        || relay_password_arg
+        || proxy_pass_arg
+    {
         eprintln!(
-            "ferrox-cli: warning: a secret on the command line is visible in the process list; pass --vless-file, --uuid-file, --password-file or --psiphon-pass-file instead (use - for standard input)."
+            "ferrox-cli: warning: a secret on the command line is visible in the process list; pass --vless-file, --uuid-file, --password-file, --psiphon-pass-file, --api-password-file, --relay-password-file or --proxy-pass-file instead (use - for standard input)."
+        );
+    }
+    if env_secrets.api_password || env_secrets.relay_password || env_secrets.proxy_pass {
+        eprintln!(
+            "ferrox-cli: warning: a secret in an environment variable is visible to other processes of this account; pass --api-password-file, --relay-password-file or --proxy-pass-file instead."
         );
     }
     apply_env_ports(&mut options);
@@ -2117,8 +2463,9 @@ commands
   logout     stop the lane, then forget the account and its stored session
   locations  list the countries and cities the catalogue publishes
              (--ping measures the handshake to each edge, fastest first);
-             --psiphon lists the signed Psiphon server-list regions
-  location   remember an exit: location [--foxy|--veepn|--psiphon] CC [CITY]
+             --psiphon lists the signed Psiphon server-list regions;
+             --opera lists the bundled Opera regions
+  location   remember an exit: location [--foxy|--veepn|--psiphon|--opera] CC [CITY]
   up         start the lane in the background, print the port map (default)
   serve      start the lane in this terminal, until Ctrl-C
   down       stop the lane and clear the system proxy it set (--all: every lane)
@@ -2184,22 +2531,24 @@ opera options
   --api-proxy-file FILE / --api-proxy-list-url URL / --api-proxy-parallel N
   --proxy-blacklist FILE / --proxy-bypass LIST / --discover-repeat N
   --no-sni / --sni-hosts LIST / --fake-SNI [HOST]  TLS SNI shaping
-  --no-feed / --no-relay / --relay-password PW  endpoint feed and API relay
+  --no-feed / --no-relay / --relay-password PW / --relay-password-file FILE
+                         endpoint feed and API relay
   --bootstrap-dns LIST / --api-address ADDR / --api-cache FILE
   --api-client-type TYPE / --api-client-version VER / --api-login U
-  --api-password PW / --api-user-agent UA / --cafile FILE
+  --api-password PW / --api-password-file FILE / --api-user-agent UA / --cafile FILE
   --server-selection MODE / --server-selection-dl-limit N
   --server-selection-test-url URL / --server-selection-timeout SECS / --timeout SECS
   --bind-address ADDR[:PORT] / --socks-mode [MODE] / --proxy URL
   --fetch-freeproxy-out FILE / --fetch-freeproxy-url URL
-  --override-proxy-address IP / --init-retries N / --init-retry-interval SECS
+  --override-proxy-address HOST[:PORT] / --init-retries N / --init-retry-interval SECS
   --refresh SECS / --refresh-retry N / --health-secs SECS / --max-cycles N
   --list-countries / --list-proxies  print the offline catalogue
   --verbosity N / --dp-export FILE
   --dns-allow LIST / --dns-block LIST / --dns-direct / --bypass-ir
   --dns-block-url URLS / --dns-block-refresh SECS  subscribed block lists
   --split-apps-include LIST / --split-apps-exclude LIST
-  --proxy-user U / --proxy-pass PW  local front credentials
+  --proxy-user U / --proxy-pass PW / --proxy-pass-file FILE
+                         local front credentials
   --workers N / --probe-workers N / --no-verify / --verify
 
 psiphon options (nothing is required: the signed list names the servers)
@@ -2265,15 +2614,32 @@ vpn (whole-device capture; needs root or Administrator)
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::{Action, parse_from, read_secret, value_after};
 
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
     fn parsed(args: &[&str]) -> super::Options {
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         parse_from(
             args.iter()
                 .map(|arg| std::ffi::OsString::from(*arg))
                 .collect::<Vec<_>>()
                 .into_iter(),
         )
+    }
+
+    fn set_env(name: &str, value: &str) {
+        // SAFETY: every environment mutation and parse in these tests holds ENV_LOCK.
+        unsafe { std::env::set_var(name, value) };
+    }
+
+    fn clear_env(name: &str) {
+        // SAFETY: every environment mutation and parse in these tests holds ENV_LOCK.
+        unsafe { std::env::remove_var(name) };
     }
 
     #[test]
@@ -2310,5 +2676,158 @@ mod tests {
         let value = read_secret("password-file", path.to_str().expect("a utf-8 temp path"));
         std::fs::remove_file(&path).expect("the fixture clears");
         assert_eq!(value, " hunter2 ");
+    }
+
+    #[test]
+    fn opera_env_applies_before_validation_and_cli_flags_win() {
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let envs = [
+            ("OPERA_COUNTRY", "DE"),
+            ("OPERA_STATE", "/tmp/env.state"),
+            ("OPERA_NO_SESSION", "0"),
+            ("OPERA_SOCKS_MODE", "http"),
+            ("OPERA_BIND_ADDRESS", "127.0.0.2"),
+            ("OPERA_VERBOSITY", "2"),
+            ("OPERA_SERVER_SELECTION", "random"),
+            ("OPERA_DNS_ALLOW", "env.allow"),
+            ("OPERA_DNS_BLOCK", "env.block"),
+            ("OPERA_SPLIT_APPS_INCLUDE", "env.inc"),
+            ("OPERA_SPLIT_APPS_EXCLUDE", "env.exc"),
+            ("OPERA_PROXY_USER", "env-user"),
+            ("OPERA_PROXY_PASS", "env-pass"),
+            ("OPERA_PROXY", "socks5://127.0.0.1:9999"),
+            ("OPERA_API_PASSWORD", "env-api"),
+            ("OPERA_RELAY_PASSWORD", "env-relay"),
+            ("OPERA_FAKE_SNI", "0"),
+            ("OPERA_NO_VERIFY", "1"),
+            ("OPERA_API_CACHE", "/tmp/env.api"),
+            ("OPERA_WORKERS", "4"),
+        ];
+        for (name, value) in envs {
+            set_env(name, value);
+        }
+        let options = parse_from(
+            ["ports", "--opera"]
+                .into_iter()
+                .map(std::ffi::OsString::from),
+        );
+        for (name, _) in envs {
+            clear_env(name);
+        }
+        assert_eq!(options.country, "DE");
+        assert!(options.country_set);
+        assert_eq!(options.opera.state, "/tmp/env.state");
+        assert!(!options.opera.no_session);
+        assert_eq!(options.opera.socks_mode, "http");
+        assert_eq!(options.opera.bind_address, "127.0.0.2");
+        assert_eq!(options.opera.verbosity, "2");
+        assert_eq!(options.opera.server_selection, "random");
+        assert_eq!(options.opera.dns_allow, "env.allow");
+        assert_eq!(options.opera.dns_block, "env.block");
+        assert_eq!(options.opera.split_include, "env.inc");
+        assert_eq!(options.opera.split_exclude, "env.exc");
+        assert_eq!(options.opera.proxy_user, "env-user");
+        assert_eq!(options.opera.proxy_pass, "env-pass");
+        assert_eq!(options.opera.proxy, "socks5://127.0.0.1:9999");
+        assert_eq!(options.upstream, "socks5://127.0.0.1:9999");
+        assert_eq!(options.opera.api_password, "env-api");
+        assert_eq!(options.opera.relay_password, "env-relay");
+        assert!(!options.opera.fake_sni);
+        assert!(!options.opera.verify);
+        assert_eq!(options.opera.api_cache, "/tmp/env.api");
+        assert_eq!(options.opera.workers, "4");
+
+        let envs = [
+            ("OPERA_COUNTRY", "DE"),
+            ("OPERA_STATE", "/tmp/env.state"),
+            ("OPERA_NO_SESSION", "1"),
+            ("OPERA_SOCKS_MODE", "http"),
+            ("OPERA_BIND_ADDRESS", "127.0.0.2"),
+            ("OPERA_VERBOSITY", "2"),
+            ("OPERA_SERVER_SELECTION", "random"),
+            ("OPERA_DNS_ALLOW", "env.allow"),
+            ("OPERA_DNS_BLOCK", "env.block"),
+            ("OPERA_SPLIT_APPS_INCLUDE", "env.inc"),
+            ("OPERA_SPLIT_APPS_EXCLUDE", "env.exc"),
+            ("OPERA_PROXY_USER", "env-user"),
+            ("OPERA_PROXY_PASS", "env-pass"),
+            ("OPERA_PROXY", "socks5://127.0.0.1:9999"),
+            ("OPERA_API_PASSWORD", "env-api"),
+            ("OPERA_RELAY_PASSWORD", "env-relay"),
+            ("OPERA_FAKE_SNI", "0"),
+            ("OPERA_NO_VERIFY", "1"),
+            ("OPERA_API_CACHE", "/tmp/env.api"),
+            ("OPERA_WORKERS", "4"),
+        ];
+        for (name, value) in envs {
+            set_env(name, value);
+        }
+        let args = [
+            "ports",
+            "--opera",
+            "--country",
+            "US",
+            "--state",
+            "/tmp/cli.state",
+            "--socks-mode",
+            "socks",
+            "--bind-address",
+            "127.0.0.1",
+            "--verbosity",
+            "1",
+            "--server-selection",
+            "fastest",
+            "--dns-allow",
+            "cli.allow",
+            "--dns-block",
+            "cli.block",
+            "--split-apps-include",
+            "cli.inc",
+            "--split-apps-exclude",
+            "cli.exc",
+            "--proxy-user",
+            "cli-user",
+            "--proxy-pass",
+            "cli-pass",
+            "--proxy",
+            "socks5://127.0.0.1:8888",
+            "--api-password",
+            "cli-api",
+            "--relay-password",
+            "cli-relay",
+            "--fake-SNI",
+            "--verify",
+            "--api-cache",
+            "/tmp/cli.api",
+            "--workers",
+            "5",
+        ];
+        let options = parse_from(args.into_iter().map(std::ffi::OsString::from));
+        for (name, _) in envs {
+            clear_env(name);
+        }
+        assert_eq!(options.country, "US");
+        assert_eq!(options.opera.state, "/tmp/cli.state");
+        assert!(!options.opera.no_session);
+        assert_eq!(options.opera.socks_mode, "socks");
+        assert_eq!(options.opera.bind_address, "127.0.0.1");
+        assert_eq!(options.opera.verbosity, "1");
+        assert_eq!(options.opera.server_selection, "fastest");
+        assert_eq!(options.opera.dns_allow, "cli.allow");
+        assert_eq!(options.opera.dns_block, "cli.block");
+        assert_eq!(options.opera.split_include, "cli.inc");
+        assert_eq!(options.opera.split_exclude, "cli.exc");
+        assert_eq!(options.opera.proxy_user, "cli-user");
+        assert_eq!(options.opera.proxy_pass, "cli-pass");
+        assert_eq!(options.opera.proxy, "socks5://127.0.0.1:8888");
+        assert_eq!(options.upstream, "socks5://127.0.0.1:8888");
+        assert_eq!(options.opera.api_password, "cli-api");
+        assert_eq!(options.opera.relay_password, "cli-relay");
+        assert!(options.opera.fake_sni);
+        assert!(options.opera.verify);
+        assert_eq!(options.opera.api_cache, "/tmp/cli.api");
+        assert_eq!(options.opera.workers, "5");
     }
 }

@@ -24,7 +24,7 @@ pub(crate) const REFRESH_SECS: u64 = 4 * 3600;
 const API_BUDGET_SECS: u64 = 15;
 const API_BUDGET_UPSTREAM_SECS: u64 = 40;
 const PROBE_TIMEOUT_SECS: u64 = 8;
-const PROBE_GRACE_MS: u64 = 250;
+const PROBE_GRACE_MS: u64 = 1200;
 const PROBE_HARD_SECS: u64 = 20;
 const IDLE_TARGET: usize = 10;
 const IDLE_MAX_AGE_SECS: u64 = 20;
@@ -43,6 +43,130 @@ const DOH_PATH: &str = "/dns-query";
 
 fn probe_wait(timeout_secs: u64) -> Duration {
     Duration::from_secs(PROBE_TIMEOUT_SECS.min(timeout_secs.max(1)))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BootstrapScheme {
+    Https,
+    Http,
+    Dot,
+    Udp,
+    Tcp,
+}
+
+#[derive(Debug, Clone)]
+struct BootstrapResolver {
+    ip: IpAddr,
+    host: String,
+    port: u16,
+    path: String,
+    scheme: BootstrapScheme,
+}
+
+fn split_host_port(raw: &str, default_port: u16) -> Option<(String, u16)> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.chars().any(char::is_whitespace) || raw.contains('/') {
+        return None;
+    }
+    if let Ok(ip) = raw.parse::<IpAddr>() {
+        return Some((ip.to_string(), default_port));
+    }
+    if let Some(rest) = raw.strip_prefix('[') {
+        let (host, after) = rest.split_once(']')?;
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
+        if after.is_empty() {
+            return Some((host.to_owned(), default_port));
+        }
+        let port = after.strip_prefix(':')?.parse::<u16>().ok()?;
+        return (port != 0).then(|| (host.to_owned(), port));
+    }
+    if let Some((host, port)) = raw.rsplit_once(':') {
+        if host.is_empty() || host.contains(':') {
+            return None;
+        }
+        let port = port.parse::<u16>().ok()?;
+        return (port != 0).then(|| (host.to_owned(), port));
+    }
+    Some((raw.to_owned(), default_port))
+}
+
+fn parse_bootstrap_spec(raw: &str) -> Result<(&'static str, String, u16, String), String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "opera: bootstrap resolver {raw:?} is not a URL or address"
+        ));
+    }
+    let (scheme, rest) = match raw.split_once("://") {
+        Some((scheme, rest)) => match scheme.to_ascii_lowercase().as_str() {
+            "dns" | "udp" => ("udp", rest),
+            "tcp" => ("tcp", rest),
+            "http" => ("http", rest),
+            "https" | "doh" => ("https", rest),
+            "tls" | "dot" => ("dot", rest),
+            _ => {
+                return Err(format!(
+                    "opera: bootstrap resolver {raw:?} has an unsupported scheme"
+                ));
+            }
+        },
+        None => ("udp", raw),
+    };
+    if matches!(scheme, "http" | "https") {
+        let (authority, path) = match rest.find('/') {
+            Some(at) => (&rest[..at], rest[at..].to_owned()),
+            None => (rest, "/dns-query".to_owned()),
+        };
+        if authority.contains('@') {
+            return Err(format!(
+                "opera: bootstrap resolver {raw:?} carries user information"
+            ));
+        }
+        let default_port = if scheme == "http" { 80 } else { 443 };
+        let (host, port) = split_host_port(authority, default_port)
+            .ok_or_else(|| format!("opera: bootstrap resolver {raw:?} is not a URL"))?;
+        return Ok((scheme, host, port, path));
+    }
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let (host, port) = split_host_port(authority, if scheme == "dot" { 853 } else { 53 })
+        .ok_or_else(|| format!("opera: bootstrap resolver {raw:?} is not a URL or address"))?;
+    Ok((scheme, host, port, String::new()))
+}
+
+fn resolve_override_address(raw: &str) -> Result<SocketAddr, String> {
+    let (host, port) = split_host_port(raw, 443)
+        .ok_or_else(|| format!("opera: override proxy address {raw:?} is not host[:port]"))?;
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, port));
+    }
+    crate::proxy::resolve_edge_addrs(&host, port)
+        .and_then(|addrs| addrs.into_iter().next())
+        .ok_or_else(|| format!("opera: override proxy address {raw:?} did not resolve"))
+}
+
+fn bootstrap_resolver_from(spec: &str) -> Option<BootstrapResolver> {
+    let (scheme, host, port, path) = parse_bootstrap_spec(spec).ok()?;
+    let scheme = match scheme {
+        "https" => BootstrapScheme::Https,
+        "http" => BootstrapScheme::Http,
+        "dot" => BootstrapScheme::Dot,
+        "udp" => BootstrapScheme::Udp,
+        "tcp" => BootstrapScheme::Tcp,
+        _ => return None,
+    };
+    let ip = host.parse::<IpAddr>().ok().or_else(|| {
+        crate::proxy::resolve_edge_addrs(&host, port)
+            .and_then(|addrs| addrs.into_iter().next().map(|addr| addr.ip()))
+    })?;
+    Some(BootstrapResolver {
+        ip,
+        host,
+        port,
+        path,
+        scheme,
+    })
 }
 
 fn valid_bind_address(raw: &str) -> bool {
@@ -277,15 +401,14 @@ impl OperaSettings {
             }
         }
         for url in &self.bootstrap_dns {
-            if !(url.starts_with("https://")
-                || url.starts_with("tls://")
-                || url.starts_with("dot://")
-                || url.parse::<IpAddr>().is_ok())
-            {
-                return Err(format!(
-                    "opera: bootstrap resolver {url:?} is not https://, tls://, dot:// or an address"
-                ));
-            }
+            parse_bootstrap_spec(url)?;
+        }
+        if let Some(raw) = &self.override_proxy_address
+            && split_host_port(raw, 443).is_none()
+        {
+            return Err(format!(
+                "opera: override proxy address {raw:?} is not host[:port]"
+            ));
         }
         for url in &self.dns_block_urls {
             let parsed = url
@@ -476,7 +599,7 @@ struct WarmRefiller {
     warm: Arc<WarmPool>,
     pool: Arc<JobPool>,
     upstream_proxy: Option<UpstreamProxy>,
-    override_ip: Option<IpAddr>,
+    override_addr: Option<SocketAddr>,
 }
 
 impl std::fmt::Debug for WarmRefiller {
@@ -521,7 +644,7 @@ impl WarmRefiller {
         if spread.is_empty() {
             return;
         }
-        let current_addr = endpoint_addr(self.override_ip, &spread[0]);
+        let current_addr = endpoint_addr(self.override_addr, &spread[0]);
         let current_cap = target.saturating_sub(spread.len().saturating_sub(1)).max(1);
         let (wanted, current_slots) = {
             let Ok(mut guard) = self.warm.inner.lock() else {
@@ -545,18 +668,18 @@ impl WarmRefiller {
         // Most slots hold the current endpoint for a burst; the rest prewarm each neighbour for failover.
         for slot in 0..wanted {
             let endpoint = spread[warm_slot_index(slot, current_slots, spread.len())].clone();
-            let addr = endpoint_addr(self.override_ip, &endpoint);
+            let addr = endpoint_addr(self.override_addr, &endpoint);
             let dial = dial_endpoint(&endpoint, addr, &self.roots, self.upstream_proxy.as_ref());
             let (omit, fake) = sni_choice(&self.settings, &self.runtime, &endpoint);
             let name = endpoint.name;
             let warm = Arc::clone(&self.warm);
             let submitted = self.pool.submit(move || {
                 let opened = OperaTls::open(&dial, omit, fake.as_deref());
-                if let Ok(mut inner) = warm.inner.lock() {
+                if let Ok(mut inner) = warm.inner.lock()
+                    && inner.generation == generation
+                {
                     inner.pending = inner.pending.saturating_sub(1);
-                    if inner.generation == generation
-                        && let Ok(tls) = opened
-                    {
+                    if let Ok(tls) = opened {
                         inner.idle.push(WarmEntry {
                             endpoint: name,
                             addr,
@@ -567,7 +690,10 @@ impl WarmRefiller {
                     }
                 }
             });
-            if !submitted && let Ok(mut inner) = self.warm.inner.lock() {
+            if !submitted
+                && let Ok(mut inner) = self.warm.inner.lock()
+                && inner.generation == generation
+            {
                 inner.pending = inner.pending.saturating_sub(1);
             }
         }
@@ -590,6 +716,7 @@ impl WarmPool {
         if let Ok(mut guard) = self.inner.lock() {
             guard.generation = generation;
             guard.idle.clear();
+            guard.pending = 0;
         }
     }
 
@@ -859,7 +986,7 @@ fn dial_endpoint(
 ) -> FoxyDial {
     FoxyDial {
         host: Arc::from(endpoint.name.as_str()),
-        port: endpoint.addr.port(),
+        port: addr.port(),
         address: Some(addr),
         carrier: Carrier::H1,
         upstream: upstream_proxy.cloned(),
@@ -876,10 +1003,8 @@ fn dial_endpoint(
     }
 }
 
-fn endpoint_addr(override_ip: Option<IpAddr>, endpoint: &Endpoint) -> SocketAddr {
-    override_ip.map_or(endpoint.addr, |ip| {
-        SocketAddr::new(ip, endpoint.addr.port())
-    })
+fn endpoint_addr(override_addr: Option<SocketAddr>, endpoint: &Endpoint) -> SocketAddr {
+    override_addr.unwrap_or(endpoint.addr)
 }
 
 fn warm_slot_index(slot: usize, current_slots: usize, width: usize) -> usize {
@@ -911,8 +1036,28 @@ pub(crate) struct OperaOut {
     blacklist: Arc<Vec<String>>,
     bypass_patterns: Arc<Vec<String>>,
     wanted_cc: String,
-    override_ip: Option<IpAddr>,
+    override_addr: Option<SocketAddr>,
+    health_wake: Arc<Mutex<Option<std::thread::Thread>>>,
     _health: Option<Arc<HealthControl>>,
+}
+
+fn health_delay(
+    interval: Option<Duration>,
+    waited: Duration,
+    doh_left: Option<Duration>,
+    block_left: Option<u64>,
+) -> Duration {
+    let floor = Duration::from_millis(1);
+    let mut wait = interval.map_or(Duration::from_secs(3600), |interval| {
+        interval.saturating_sub(waited).max(floor)
+    });
+    if let Some(left) = doh_left {
+        wait = wait.min(left.max(floor));
+    }
+    if let Some(secs) = block_left {
+        wait = wait.min(Duration::from_secs(secs));
+    }
+    wait
 }
 
 fn now_secs() -> u64 {
@@ -927,11 +1072,21 @@ fn basic_credential(user: &str, password: &str) -> String {
 }
 
 fn write_private_atomic(path: &Path, text: &str) -> Result<(), String> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    write_atomic_mode(path, text, 0o600)
+}
+
+fn write_atomic_mode(path: &Path, text: &str, mode: u32) -> Result<(), String> {
+    #[cfg(not(unix))]
+    let _ = mode;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let existed = parent.is_dir();
     std::fs::create_dir_all(parent)
         .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
     #[cfg(unix)]
-    {
+    if !existed {
         use std::os::unix::fs::PermissionsExt as _;
         let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
     }
@@ -945,7 +1100,7 @@ fn write_private_atomic(path: &Path, text: &str) -> Result<(), String> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
+            options.mode(mode);
         }
         let mut file = match options.open(&temp) {
             Ok(file) => file,
@@ -963,7 +1118,7 @@ fn write_private_atomic(path: &Path, text: &str) -> Result<(), String> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let _ = std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600));
+            let _ = std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(mode));
         }
         match std::fs::rename(&temp, path) {
             Ok(()) => {
@@ -1077,19 +1232,20 @@ fn assemble_discovered(
     being_specific: bool,
     allowed: &[String],
 ) -> Vec<Endpoint> {
+    let permitted = |endpoint: &Endpoint| {
+        let region_ok = !being_specific
+            || allowed.is_empty()
+            || allowed
+                .iter()
+                .any(|cc| endpoint.cc.eq_ignore_ascii_case(cc));
+        let country_ok = single_cc.is_none_or(|cc| endpoint.cc.eq_ignore_ascii_case(cc));
+        region_ok && country_ok
+    };
     let mut ordered: Vec<Endpoint> = Vec::new();
     let mut others: Vec<Endpoint> = Vec::new();
     for (geo, endpoints, _) in by_geo {
         for endpoint in endpoints {
-            if being_specific
-                && !allowed.is_empty()
-                && !allowed
-                    .iter()
-                    .any(|cc| endpoint.cc.eq_ignore_ascii_case(cc))
-            {
-                continue;
-            }
-            if single_cc.is_some_and(|cc| !endpoint.cc.eq_ignore_ascii_case(cc)) {
+            if !permitted(endpoint) {
                 continue;
             }
             let target = if wanted_geo.is_empty() || geo.eq_ignore_ascii_case(wanted_geo) {
@@ -1109,7 +1265,8 @@ fn assemble_discovered(
     }
     if ordered.is_empty() {
         for endpoint in catalogue() {
-            if !ordinal_blacklisted(blacklist, endpoint.addr)
+            if permitted(&endpoint)
+                && !ordinal_blacklisted(blacklist, endpoint.addr)
                 && !ordered.iter().any(|seen| seen.addr == endpoint.addr)
             {
                 ordered.push(endpoint);
@@ -1120,6 +1277,21 @@ fn assemble_discovered(
         .into_iter()
         .filter(|endpoint| !ordinal_blacklisted(blacklist, endpoint.addr))
         .collect()
+}
+
+fn saved_state_matches(settings: &OperaSettings, state: &State) -> bool {
+    let (wanted_geo, single_cc) = region_plan(settings);
+    if let Some(cc) = single_cc {
+        return state.cc.eq_ignore_ascii_case(&cc);
+    }
+    if wanted_geo.is_empty() || state.cc.eq_ignore_ascii_case(&wanted_geo) {
+        return true;
+    }
+    if state.region.is_empty() {
+        return false;
+    }
+    let region = region_label(settings);
+    state.region.eq_ignore_ascii_case(&wanted_geo) || state.region.eq_ignore_ascii_case(&region)
 }
 
 fn wanted_cc_settled(endpoints: &[Endpoint], current: usize, wanted: &str) -> bool {
@@ -1189,15 +1361,23 @@ impl OperaOut {
         let workers = opera::pool_workers(settings.workers, 8, 64);
         let probe_workers = opera::pool_workers(settings.probe_workers, 16, 64);
         let mut runtime = Runtime::default();
+        let wanted_region = region_label(&settings);
+        let wanted_cc = region_plan(&settings)
+            .1
+            .unwrap_or_else(|| wanted_region.clone());
         if let Some(path) = &settings.state_file
             && let Some((state, feed)) = read_state_file(path)
         {
             let now = now_secs();
             if state.endpoint().is_some()
+                && state.endpoint_name.ends_with(opera::PROXY_SUFFIX)
                 && !state.assigned_hash.is_empty()
                 && !state.device_password.is_empty()
                 && !state.is_expired(now)
+                && saved_state_matches(&settings, &state)
             {
+                let refresh_at = now.saturating_add(settings.refresh_secs);
+                let expires_at = state.expires_at;
                 runtime.feed = feed;
                 runtime.endpoints = Arc::new(state.endpoint().into_iter().collect());
                 runtime.current = 0;
@@ -1213,7 +1393,11 @@ impl OperaOut {
                 ));
                 runtime.persisted = Some(runtime.state.encode(&runtime.feed));
                 runtime.prepared = true;
-                runtime.next_refresh = now.saturating_add(settings.refresh_secs);
+                runtime.next_refresh = if expires_at == 0 {
+                    refresh_at
+                } else {
+                    refresh_at.min(expires_at)
+                };
                 runtime.api_ip = runtime
                     .state
                     .api_address
@@ -1246,7 +1430,6 @@ impl OperaOut {
         } else {
             0
         };
-        let health_enabled = settings.health_secs > 0;
         let verbosity = settings.verbosity;
         let upstream_tunnel = settings.upstream_tunnel;
         let upstream_proxy = settings
@@ -1260,17 +1443,16 @@ impl OperaOut {
             .relay
             .as_deref()
             .and_then(crate::foxy::upstream_proxy_with_auth);
-        let wanted_cc = region_plan(&settings)
-            .1
-            .unwrap_or_else(|| region_label(&settings));
-        let override_ip = settings
+        let override_addr = settings
             .override_proxy_address
             .as_deref()
-            .and_then(|text| text.parse::<IpAddr>().ok());
+            .map(resolve_override_address)
+            .transpose()?;
         if verbosity > 0 && upstream_tunnel {
             eprintln!("opera: upstream carries the API, bootstrap DNS and the tunnel");
         }
         let initial_generation = runtime.generation;
+        let health_wake: Arc<Mutex<Option<std::thread::Thread>>> = Arc::new(Mutex::new(None));
         let warm = Arc::new(WarmPool::new(target));
         if runtime.prepared {
             warm.set_generation(initial_generation);
@@ -1287,8 +1469,9 @@ impl OperaOut {
             warm: Arc::clone(&warm),
             pool: Arc::clone(&pool),
             upstream_proxy: upstream_proxy.clone(),
-            override_ip,
+            override_addr,
         });
+        let thread_wake = Arc::clone(&health_wake);
         let lane = Self {
             settings,
             roots,
@@ -1308,18 +1491,21 @@ impl OperaOut {
             blacklist,
             bypass_patterns,
             wanted_cc,
-            override_ip,
+            override_addr,
+            health_wake,
             _health: None,
         };
-        if !health_enabled {
-            return Ok(lane);
-        }
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
         let worker = lane.clone();
         let handle = std::thread::Builder::new()
             .name("opera-health".to_owned())
-            .spawn(move || worker.health_loop(&thread_stop))
+            .spawn(move || {
+                if let Ok(mut slot) = thread_wake.lock() {
+                    *slot = Some(std::thread::current());
+                }
+                worker.health_loop(&thread_stop);
+            })
             .ok();
         Ok(Self {
             _health: handle.map(|handle| {
@@ -1341,17 +1527,38 @@ impl OperaOut {
     /// Every endpoint address and API address this lane may dial outside a TUN capture.
     pub(crate) fn edges(&self) -> Vec<SocketAddr> {
         let mut out = Vec::new();
+        let mut push = |addr: SocketAddr| {
+            if !out.contains(&addr) {
+                out.push(addr);
+            }
+        };
         if let Ok(runtime) = self.runtime.lock() {
             for endpoint in runtime.endpoints.iter() {
-                if !out.contains(&endpoint.addr) {
-                    out.push(endpoint.addr);
-                }
+                push(self.endpoint_addr(endpoint));
             }
             if let Some(ip) = runtime.api_ip {
-                let addr = SocketAddr::new(ip, 443);
-                if !out.contains(&addr) {
-                    out.push(addr);
-                }
+                push(SocketAddr::new(ip, 443));
+            }
+        }
+        if let Some(addr) = self.override_addr {
+            push(addr);
+        }
+        if let Some(ip) = self.api_endpoint_ip() {
+            push(SocketAddr::new(ip, 443));
+        }
+        for resolver in self.bootstrap_resolvers() {
+            push(SocketAddr::new(resolver.ip, resolver.port));
+        }
+        for proxy in [
+            self.upstream_proxy.as_ref(),
+            self.api_proxy_hop.as_ref(),
+            self.relay_proxy.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for addr in proxy.edge_addrs() {
+                push(addr);
             }
         }
         out
@@ -1411,14 +1618,21 @@ impl OperaOut {
                 runtime.policy.classify(&name)
             };
             if verdict == DnsVerdict::Block {
+                let rule = runtime
+                    .policy
+                    .block
+                    .iter()
+                    .find(|rule| opera::domain_matches(&name, rule))
+                    .cloned()
+                    .unwrap_or_else(|| name.clone());
                 if let Some(hit) = runtime
                     .block_hits
                     .iter_mut()
-                    .find(|(rule, _)| opera::domain_matches(&name, rule))
+                    .find(|(have, _)| have == &rule)
                 {
                     hit.1 = hit.1.saturating_add(1);
                 } else {
-                    runtime.block_hits.push((name.clone(), 1));
+                    runtime.block_hits.push((rule, 1));
                 }
             } else if let Some(rule) = runtime
                 .policy
@@ -1516,6 +1730,11 @@ impl OperaOut {
         if let Ok(mut guard) = self.doh.lock() {
             *guard = Some(session);
         }
+        if let Ok(slot) = self.health_wake.lock()
+            && let Some(thread) = slot.as_ref()
+        {
+            thread.unpark();
+        }
     }
 
     fn sweep_doh(&self) {
@@ -1596,31 +1815,70 @@ impl OperaOut {
 
     /// DNS over TCP on the same destination: UDP port 53 is bridged through an Opera CONNECT
     /// flow because the edge carries TCP only; other datagram destinations are dropped.
-    fn dns_over_tcp(&self, target: &str, query: &[u8]) -> Result<Vec<u8>, String> {
+    fn dns_over_tcp(
+        &self,
+        target: &str,
+        query: &[u8],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<u8>, String> {
         let timeout = Duration::from_secs(self.settings.timeout_secs.clamp(2, 30));
+        let deadline = Instant::now() + timeout;
+        let stopped = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
+        if stopped() {
+            return Err("opera UDP DNS cancelled".to_owned());
+        }
+        let len =
+            u16::try_from(query.len()).map_err(|_| "opera UDP DNS query too long".to_owned())?;
         let mut tunnel = self.open(target).map_err(|why| why.why)?;
-        tunnel
-            .arm_read_timeout(timeout)
-            .map_err(|error| format!("opera UDP DNS timeout: {error}"))?;
         let mut framed = Vec::with_capacity(2 + query.len());
-        framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
+        framed.extend_from_slice(&len.to_be_bytes());
         framed.extend_from_slice(query);
-        tunnel
-            .write_all(&framed)
-            .and_then(|()| tunnel.flush())
-            .map_err(|error| format!("opera UDP DNS write: {error}"))?;
+        let remaining = |what: &str| -> Result<Duration, String> {
+            if stopped() {
+                return Err("opera UDP DNS cancelled".to_owned());
+            }
+            deadline
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())
+                .ok_or_else(|| format!("opera UDP DNS {what}: timed out"))
+        };
+        {
+            let left = remaining("write")?;
+            tunnel
+                .arm_write_timeout(left)
+                .map_err(|error| format!("opera UDP DNS write timeout: {error}"))?;
+            tunnel
+                .write_all(&framed)
+                .and_then(|()| tunnel.flush())
+                .map_err(|error| format!("opera UDP DNS write: {error}"))?;
+        }
         let mut len = [0u8; 2];
-        tunnel
-            .read_exact(&mut len)
-            .map_err(|error| format!("opera UDP DNS read: {error}"))?;
+        {
+            let left = remaining("read")?;
+            tunnel
+                .arm_read_timeout(left)
+                .map_err(|error| format!("opera UDP DNS timeout: {error}"))?;
+            tunnel
+                .read_exact(&mut len)
+                .map_err(|error| format!("opera UDP DNS read: {error}"))?;
+        }
         let size = usize::from(u16::from_be_bytes(len));
         if size == 0 {
             return Err("opera UDP DNS answered an empty frame".to_owned());
         }
         let mut answer = vec![0u8; size];
-        tunnel
-            .read_exact(&mut answer)
-            .map_err(|error| format!("opera UDP DNS body: {error}"))?;
+        {
+            let left = remaining("body")?;
+            tunnel
+                .arm_read_timeout(left)
+                .map_err(|error| format!("opera UDP DNS timeout: {error}"))?;
+            tunnel
+                .read_exact(&mut answer)
+                .map_err(|error| format!("opera UDP DNS body: {error}"))?;
+        }
+        if stopped() {
+            return Err("opera UDP DNS cancelled".to_owned());
+        }
         Ok(answer)
     }
 
@@ -1641,7 +1899,7 @@ impl OperaOut {
         let mut pinned: Option<SocketAddr> = None;
         let mut last = Instant::now();
         loop {
-            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) || last.elapsed() >= idle {
                 break;
             }
             match relay.recv_from(&mut buf) {
@@ -1658,8 +1916,6 @@ impl OperaOut {
                     if payload.is_empty() {
                         continue;
                     }
-                    pinned = Some(src);
-                    last = Instant::now();
                     let port = match &dest {
                         crate::proxy::Destination::Name(_, port) => *port,
                         crate::proxy::Destination::Address(address) => address.port(),
@@ -1673,8 +1929,10 @@ impl OperaOut {
                         }
                         continue;
                     }
+                    pinned = Some(src);
+                    last = Instant::now();
                     let query = payload.to_vec();
-                    match self.dns_over_tcp(&dest.authority(), &query) {
+                    match self.dns_over_tcp(&dest.authority(), &query, cancel) {
                         Ok(answer) => {
                             if let Some(target) = dest.socket() {
                                 let out =
@@ -1756,7 +2014,7 @@ impl OperaOut {
             .refresh
             .lock()
             .map_err(|_| "opera: the refresh lock is poisoned".to_owned())?;
-        let (ip, mut session) = {
+        let (ip, mut session, generation) = {
             let runtime = self
                 .runtime
                 .lock()
@@ -1767,7 +2025,7 @@ impl OperaOut {
             if runtime.state.assigned_id.is_empty() || runtime.state.email.is_empty() {
                 return Err("opera: no registered subscriber to refresh".to_owned());
             }
-            (ip, runtime.session())
+            (ip, runtime.session(), runtime.generation)
         };
         let login = if self.settings.api_client_type == opera::CLIENT_TYPE {
             opera::login_body(&session.email, &session.password)
@@ -1807,6 +2065,9 @@ impl OperaOut {
                     .runtime
                     .lock()
                     .map_err(|_| "opera: the state lock is poisoned".to_owned())?;
+                if runtime.generation != generation {
+                    return Err("opera: credentials changed during refresh".to_owned());
+                }
                 runtime
                     .state
                     .device_password
@@ -1837,6 +2098,9 @@ impl OperaOut {
                     .runtime
                     .lock()
                     .map_err(|_| "opera: the state lock is poisoned".to_owned())?;
+                if runtime.generation != generation {
+                    return Err("opera: credentials changed during refresh".to_owned());
+                }
                 runtime.refresh_failures = runtime.refresh_failures.saturating_add(1);
                 let cap = 60u64
                     .saturating_mul(u64::from(self.settings.refresh_retry.max(1)))
@@ -1848,33 +2112,14 @@ impl OperaOut {
         }
     }
 
-    /// Registers a fresh subscriber and device pair, re-probes, and forgets the old identity.
+    /// Registers a fresh subscriber and device pair, re-probes, and keeps the old identity until the replacement succeeds.
     pub(crate) fn new_identity(&self) -> Result<(), String> {
-        let mut runtime = self
-            .runtime
-            .lock()
-            .map_err(|_| "opera: the state lock is poisoned".to_owned())?;
-        runtime.prepared = false;
-        runtime.state = State::default();
-        runtime.feed = Feed::default();
-        runtime.endpoints = Arc::new(Vec::new());
-        runtime.credential = Arc::from("");
-        runtime.current = 0;
-        runtime.api_ip = None;
-        runtime.next_refresh = 0;
-        runtime.refresh_failures = 0;
-        runtime.relay_backoff_until = 0;
-        runtime.relay_failures = 0;
-        runtime.generation = runtime.generation.wrapping_add(1);
-        let generation = runtime.generation;
-        self.persist_locked(&mut runtime);
-        drop(runtime);
-        self.warm.set_generation(generation);
         self.prepare_lane(true)
     }
 
     fn health_loop(&self, stop: &AtomicBool) {
-        let interval = Duration::from_secs(self.settings.health_secs.max(1));
+        let interval = (self.settings.health_secs > 0)
+            .then(|| Duration::from_secs(self.settings.health_secs.max(1)));
         let mut waited = Duration::ZERO;
         while !stop.load(Ordering::Relaxed) {
             let wait = self.health_wait(waited, interval);
@@ -1885,43 +2130,49 @@ impl OperaOut {
             }
             waited += before.elapsed();
             self.sweep_doh();
-            self.maybe_refresh_blocklist();
-            if waited >= interval {
+            self.maybe_refresh_blocklist_until(Some(stop));
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            if let Some(interval) = interval
+                && waited >= interval
+            {
                 waited = Duration::ZERO;
-                self.health_tick();
+                self.health_tick_until(Some(stop));
             }
         }
     }
 
     /// Parks exactly until the next health tick, `DoH` sweep or block-list refresh instead of waking every second while idle.
-    fn health_wait(&self, waited: Duration, interval: Duration) -> Duration {
-        let floor = Duration::from_millis(1);
-        let mut wait = interval.saturating_sub(waited).max(floor);
-        if let Ok(guard) = self.doh.lock()
-            && let Some(session) = guard.as_ref()
-        {
-            let left = (session.last_used + Duration::from_secs(DOH_IDLE_SECS))
-                .saturating_duration_since(Instant::now());
-            wait = wait.min(left.max(floor));
-        }
-        if !self.settings.dns_block_urls.is_empty() {
+    fn health_wait(&self, waited: Duration, interval: Option<Duration>) -> Duration {
+        let doh_left = self.doh.lock().ok().and_then(|guard| {
+            guard.as_ref().map(|session| {
+                (session.last_used + Duration::from_secs(DOH_IDLE_SECS))
+                    .saturating_duration_since(Instant::now())
+            })
+        });
+        let block_left = if self.settings.dns_block_urls.is_empty() {
+            None
+        } else {
             let next = self
                 .runtime
                 .lock()
                 .map_or(0, |runtime| runtime.next_block_refresh);
-            wait = wait.min(Duration::from_secs(next.saturating_sub(now_secs()).max(1)));
-        }
-        wait
+            Some(next.saturating_sub(now_secs()).max(1))
+        };
+        health_delay(interval, waited, doh_left, block_left)
     }
 
-    /// One periodic pass: refresh URL block lists, verify the live tunnel and rotate the pool after a dead answer.
-    pub(crate) fn health_tick(&self) {
-        self.maybe_refresh_blocklist();
+    fn health_tick_until(&self, stop: Option<&AtomicBool>) {
+        self.maybe_refresh_blocklist_until(stop);
+        if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return;
+        }
         self.maybe_refresh();
         if !self.settings.verify {
             return;
         }
-        let due = {
+        let generation = {
             let Ok(mut runtime) = self.runtime.lock() else {
                 return;
             };
@@ -1934,25 +2185,40 @@ impl OperaOut {
             }
             runtime.last_health = now;
             runtime.health_running = true;
-            true
+            runtime.generation
         };
-        if !due {
-            return;
-        }
-        let host = parse_test_url(self.settings.test_url.trim())
-            .unwrap_or_else(|| ("cp.cloudflare.com".to_owned(), "/generate_204".to_owned()));
-        let outcome = self.verify_once(&host.0, &host.1);
+        let (host, path, port) =
+            parse_test_url(self.settings.test_url.trim()).unwrap_or_else(|| {
+                (
+                    "cp.cloudflare.com".to_owned(),
+                    "/generate_204".to_owned(),
+                    80,
+                )
+            });
+        let outcome = self.verify_once_until(&host, &path, port, stop);
         if let Ok(mut runtime) = self.runtime.lock() {
             runtime.health_running = false;
         }
         match outcome {
             Ok(()) => {
-                if let Ok(mut runtime) = self.runtime.lock() {
+                if let Ok(mut runtime) = self.runtime.lock()
+                    && runtime.generation == generation
+                {
                     runtime.cycles = 0;
-                    runtime.verified_generation = runtime.generation;
+                    runtime.verified_generation = generation;
                 }
             }
             Err(why) => {
+                if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    return;
+                }
+                if self
+                    .runtime
+                    .lock()
+                    .is_ok_and(|runtime| runtime.generation != generation)
+                {
+                    return;
+                }
                 if self.settings.verbosity > 0 {
                     eprintln!("opera: health check failed: {why}");
                 }
@@ -2040,32 +2306,42 @@ impl OperaOut {
         let _ = std::fs::write(&target, text);
     }
 
+    #[cfg(test)]
     pub(crate) fn maybe_refresh_blocklist(&self) -> usize {
+        self.maybe_refresh_blocklist_until(None)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn maybe_refresh_blocklist_until(&self, stop: Option<&AtomicBool>) -> usize {
         if self.settings.dns_block_urls.is_empty() {
             return 0;
         }
+        let now = now_secs();
         {
-            let Ok(mut runtime) = self.runtime.lock() else {
+            let Ok(runtime) = self.runtime.lock() else {
                 return 0;
             };
-            let now = now_secs();
             if now < runtime.next_block_refresh {
                 return 0;
             }
-            runtime.next_block_refresh =
-                now.saturating_add(self.settings.dns_block_refresh_secs.max(1));
         }
         let mut fresh = Vec::new();
         let mut failed = false;
+        let mut attempted = false;
         let timeout = Duration::from_secs(self.settings.timeout_secs.clamp(2, 30));
         let bootstrap_upstream = self.bootstrap_upstream();
         for url in &self.settings.dns_block_urls {
-            match fetch_http_text(
+            if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                break;
+            }
+            attempted = true;
+            match fetch_http_text_stopping(
                 url,
                 &self.roots,
                 bootstrap_upstream.as_ref(),
                 &self.settings.api_user_agent,
                 timeout,
+                stop,
             ) {
                 Ok(text) => fresh.extend(opera::parse_blocklist(&text)),
                 Err(why) => {
@@ -2075,6 +2351,20 @@ impl OperaOut {
                     }
                 }
             }
+        }
+        if attempted
+            && !stop.is_some_and(|flag| flag.load(Ordering::Relaxed))
+            && let Ok(mut runtime) = self.runtime.lock()
+        {
+            let retry = if failed {
+                60.min(self.settings.dns_block_refresh_secs.max(1))
+            } else {
+                self.settings.dns_block_refresh_secs.max(1)
+            };
+            runtime.next_block_refresh = now.saturating_add(retry);
+        }
+        if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return 0;
         }
         if fresh.is_empty() && failed {
             return 0;
@@ -2273,7 +2563,7 @@ impl OperaOut {
         budget_cap: Option<Duration>,
     ) -> Result<Reply, String> {
         let mut relay = relay_allowed;
-        for _ in 0..2 {
+        'relay: for _ in 0..2 {
             if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                 return Err("opera: cancelled".to_owned());
             }
@@ -2340,7 +2630,7 @@ impl OperaOut {
                     Err(why) => {
                         if via_relay {
                             relay = false;
-                            break;
+                            continue 'relay;
                         }
                         return Err(format!("opera: API {path}: {why}"));
                     }
@@ -2379,9 +2669,9 @@ impl OperaOut {
                     continue;
                 }
                 if reply.status != 200 {
-                    if via_relay && saw_relay_407 {
+                    if via_relay {
                         relay = false;
-                        break;
+                        continue 'relay;
                     }
                     return Err(format!("opera: API {path} answered HTTP {}", reply.status));
                 }
@@ -2395,11 +2685,7 @@ impl OperaOut {
                 }
                 return Ok(reply);
             }
-            if saw_relay_407 {
-                relay = false;
-                continue;
-            }
-            if via_relay && relay {
+            if saw_relay_407 || (via_relay && relay) {
                 relay = false;
                 continue;
             }
@@ -2417,131 +2703,336 @@ impl OperaOut {
             .and_then(|addrs| addrs.first().map(SocketAddr::ip))
     }
 
-    fn doh_resolvers(&self) -> Vec<(IpAddr, String, String)> {
-        let mut out = Vec::new();
-        if !self.settings.bootstrap_dns.is_empty() {
-            for raw in &self.settings.bootstrap_dns {
-                if let Ok(ip) = raw.parse::<IpAddr>() {
-                    out.push((ip, "cloudflare-dns.com".to_owned(), "/dns-query".to_owned()));
-                } else if let Some(rest) = raw.strip_prefix("https://") {
-                    let (authority, path) = match rest.find('/') {
-                        Some(at) => (&rest[..at], &rest[at..]),
-                        None => (rest, "/dns-query"),
-                    };
-                    let (host, port) = match authority.rsplit_once(':') {
-                        Some((host, port)) if port.parse::<u16>().is_ok() => {
-                            (host, port.parse::<u16>().unwrap_or(443))
-                        }
-                        _ => (authority, 443),
-                    };
-                    if let Ok(ip) = host.parse::<IpAddr>() {
-                        out.push((ip, authority.to_owned(), path.to_owned()));
-                    } else if let Some(ip) = crate::proxy::resolve_edge_addrs(host, port)
-                        .and_then(|addrs| addrs.first().map(SocketAddr::ip))
-                    {
-                        out.push((ip, authority.to_owned(), path.to_owned()));
-                    }
-                }
-            }
-            if !out.is_empty() {
-                return out;
-            }
+    fn bootstrap_resolvers(&self) -> Vec<BootstrapResolver> {
+        let mut out: Vec<BootstrapResolver> = self
+            .settings
+            .bootstrap_dns
+            .iter()
+            .filter_map(|raw| bootstrap_resolver_from(raw))
+            .collect();
+        if !out.is_empty() {
+            return out;
         }
-        out.push((
-            IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)),
-            "cloudflare-dns.com".to_owned(),
-            "/dns-query".to_owned(),
-        ));
-        out.push((
-            IpAddr::V4(std::net::Ipv4Addr::new(1, 0, 0, 1)),
-            "cloudflare-dns.com".to_owned(),
-            "/dns-query".to_owned(),
-        ));
-        out.push((
-            IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8)),
-            "dns.google".to_owned(),
-            "/resolve".to_owned(),
-        ));
-        out.push((
-            IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 4, 4)),
-            "dns.google".to_owned(),
-            "/resolve".to_owned(),
-        ));
+        let defaults: [([u8; 4], &str, &str); 4] = [
+            ([1, 1, 1, 1], "cloudflare-dns.com", "/dns-query"),
+            ([1, 0, 0, 1], "cloudflare-dns.com", "/dns-query"),
+            ([8, 8, 8, 8], "dns.google", "/resolve"),
+            ([8, 8, 4, 4], "dns.google", "/resolve"),
+        ];
+        for (octets, host, path) in defaults {
+            out.push(BootstrapResolver {
+                ip: IpAddr::V4(std::net::Ipv4Addr::from(octets)),
+                host: host.to_owned(),
+                port: 443,
+                path: path.to_owned(),
+                scheme: BootstrapScheme::Https,
+            });
+        }
         out
+    }
+
+    fn resolver_query_path(resolver: &BootstrapResolver, name: &str) -> String {
+        let sep = if resolver.path.contains('?') {
+            '&'
+        } else {
+            '?'
+        };
+        format!(
+            "{}{sep}name={}&type=A",
+            resolver.path,
+            opera::urlencode(name)
+        )
+    }
+
+    fn resolver_authority(host: &str, port: u16, default_port: u16) -> String {
+        let host = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            host.to_owned()
+        };
+        if port == default_port {
+            host
+        } else {
+            format!("{host}:{port}")
+        }
+    }
+
+    fn bootstrap_stream(
+        &self,
+        ip: IpAddr,
+        host: &str,
+        port: u16,
+        deadline: Instant,
+    ) -> Option<crate::conn::Connection> {
+        let left = deadline.checked_duration_since(Instant::now())?;
+        if left.is_zero() {
+            return None;
+        }
+        let stream = if let Some(proxy) = self.bootstrap_upstream() {
+            crate::foxy::tcp_via_within(&proxy, &ip.to_string(), port, left).ok()?
+        } else {
+            crate::conn::dial_tcp(&SocketAddr::new(ip, port), left).ok()?
+        };
+        let _ = host;
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())?;
+        let _ = stream.set_read_timeout(Some(left));
+        let _ = stream.set_write_timeout(Some(left));
+        Some(stream)
     }
 
     fn doh_lookup(
         &self,
-        ip: IpAddr,
-        host: &str,
-        path: &str,
+        resolver: &BootstrapResolver,
         name: &str,
         timeout: Duration,
     ) -> Vec<IpAddr> {
-        let Some(mut endpoint) =
-            HttpEndpoint::from_authority(host, path.to_owned(), self.roots.clone())
+        match resolver.scheme {
+            BootstrapScheme::Http => self.http_doh_lookup(resolver, name, timeout),
+            BootstrapScheme::Https => {
+                let authority = Self::resolver_authority(&resolver.host, resolver.port, 443);
+                let Some(mut endpoint) = HttpEndpoint::from_authority(
+                    &authority,
+                    resolver.path.clone(),
+                    self.roots.clone(),
+                ) else {
+                    return Vec::new();
+                };
+                endpoint.address = Some(SocketAddr::new(resolver.ip, resolver.port));
+                endpoint.upstream = self.bootstrap_upstream();
+                let url = Self::resolver_query_path(resolver, name);
+                let headers = [
+                    ("Accept", "application/dns-json"),
+                    ("User-Agent", self.settings.api_user_agent.as_str()),
+                ];
+                let reply = match foxy_account::ask_within(
+                    &endpoint,
+                    "GET",
+                    &url,
+                    &headers,
+                    &[],
+                    timeout,
+                ) {
+                    Ok(reply) if reply.status == 200 => reply,
+                    _ => return Vec::new(),
+                };
+                opera::public_dns_answer(&String::from_utf8_lossy(&reply.body))
+            }
+            BootstrapScheme::Dot => self.dot_lookup(resolver, name, timeout),
+            BootstrapScheme::Udp => self.udp_dns_lookup(resolver, name, timeout),
+            BootstrapScheme::Tcp => self.tcp_dns_lookup(resolver, name, timeout),
+        }
+    }
+
+    fn http_doh_lookup(
+        &self,
+        resolver: &BootstrapResolver,
+        name: &str,
+        timeout: Duration,
+    ) -> Vec<IpAddr> {
+        let deadline = Instant::now() + timeout;
+        let Some(mut stream) =
+            self.bootstrap_stream(resolver.ip, &resolver.host, resolver.port, deadline)
         else {
             return Vec::new();
         };
-        endpoint.address = Some(SocketAddr::new(ip, 443));
-        endpoint.upstream = self.bootstrap_upstream();
-        let url = format!("{}name={}&type=A", endpoint.url(""), opera::urlencode(name));
-        let headers = [
-            ("Accept", "application/dns-json"),
-            ("User-Agent", self.settings.api_user_agent.as_str()),
-        ];
-        let reply = match foxy_account::ask_within(&endpoint, "GET", &url, &headers, &[], timeout) {
-            Ok(reply) if reply.status == 200 => reply,
-            _ => return Vec::new(),
+        let path = Self::resolver_query_path(resolver, name);
+        let authority = Self::resolver_authority(&resolver.host, resolver.port, 80);
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: {authority}\r\nAccept: application/dns-json\r\nUser-Agent: {}\r\nConnection: close\r\n\r\n",
+            self.settings.api_user_agent
+        );
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Vec::new();
+        }
+        let _ = stream.set_write_timeout(Some(remaining));
+        let _ = stream.set_read_timeout(Some(remaining));
+        if stream
+            .write_all(request.as_bytes())
+            .and_then(|()| stream.flush())
+            .is_err()
+        {
+            return Vec::new();
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Vec::new();
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        let Ok(reply) = foxy_account::read_reply_limited(&mut stream, 4096, 1024 * 1024) else {
+            return Vec::new();
         };
+        if reply.status != 200 {
+            return Vec::new();
+        }
         opera::public_dns_answer(&String::from_utf8_lossy(&reply.body))
     }
 
-    fn dot_lookup(&self, host: &str, port: u16, name: &str, timeout: Duration) -> Vec<IpAddr> {
-        let Some(ip) = host.parse::<IpAddr>().ok().or_else(|| {
-            crate::proxy::resolve_edge_addrs(host, port).and_then(|a| a.first().map(SocketAddr::ip))
-        }) else {
+    fn udp_dns_lookup(
+        &self,
+        resolver: &BootstrapResolver,
+        name: &str,
+        timeout: Duration,
+    ) -> Vec<IpAddr> {
+        if self.bootstrap_upstream().is_some() {
             return Vec::new();
-        };
+        }
         let Some(query) = build_dns_a_query(name) else {
             return Vec::new();
         };
-        let upstream = self.bootstrap_upstream();
-        let host_owned = host.to_owned();
-        let roots = self.roots.clone();
-        let deadline = Instant::now() + timeout;
-        let stream = match upstream {
-            Some(proxy) => crate::foxy::tcp_via(&proxy, &host_owned, port).ok(),
-            None => crate::conn::dial_tcp(&SocketAddr::new(ip, port), timeout).ok(),
+        let bind = if resolver.ip.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
         };
-        let Some(stream) = stream else {
+        let Ok(socket) = std::net::UdpSocket::bind(bind) else {
             return Vec::new();
         };
-        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = socket.set_read_timeout(Some(timeout));
+        let _ = socket.set_write_timeout(Some(timeout));
+        let target = SocketAddr::new(resolver.ip, resolver.port);
+        if socket.send_to(&query, target).is_err() {
+            return Vec::new();
+        }
+        let mut answer = [0u8; 4096];
+        match socket.recv(&mut answer) {
+            Ok(read) if read > 2 => parse_dns_answers(&answer[..read]),
+            _ => Vec::new(),
+        }
+    }
+
+    fn tcp_dns_lookup(
+        &self,
+        resolver: &BootstrapResolver,
+        name: &str,
+        timeout: Duration,
+    ) -> Vec<IpAddr> {
+        let Some(query) = build_dns_a_query(name) else {
+            return Vec::new();
+        };
+        let Ok(length) = u16::try_from(query.len()) else {
+            return Vec::new();
+        };
+        let deadline = Instant::now() + timeout;
+        let Some(mut stream) =
+            self.bootstrap_stream(resolver.ip, &resolver.host, resolver.port, deadline)
+        else {
+            return Vec::new();
+        };
+        let mut framed = Vec::with_capacity(2 + query.len());
+        framed.extend_from_slice(&length.to_be_bytes());
+        framed.extend_from_slice(&query);
+        let remaining = |deadline: Instant| {
+            deadline
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())
+        };
+        let Some(left) = remaining(deadline) else {
+            return Vec::new();
+        };
+        let _ = stream.set_write_timeout(Some(left));
+        if stream
+            .write_all(&framed)
+            .and_then(|()| stream.flush())
+            .is_err()
+        {
+            return Vec::new();
+        }
+        let Some(left) = remaining(deadline) else {
+            return Vec::new();
+        };
+        let _ = stream.set_read_timeout(Some(left));
+        let mut len = [0u8; 2];
+        if stream.read_exact(&mut len).is_err() {
+            return Vec::new();
+        }
+        let size = usize::from(u16::from_be_bytes(len));
+        let Some(left) = remaining(deadline) else {
+            return Vec::new();
+        };
+        let _ = stream.set_read_timeout(Some(left));
+        let mut answer = vec![0u8; size];
+        if stream.read_exact(&mut answer).is_ok() {
+            parse_dns_answers(&answer)
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn dot_lookup(
+        &self,
+        resolver: &BootstrapResolver,
+        name: &str,
+        timeout: Duration,
+    ) -> Vec<IpAddr> {
+        let Some(query) = build_dns_a_query(name) else {
+            return Vec::new();
+        };
+        let Ok(length) = u16::try_from(query.len()) else {
+            return Vec::new();
+        };
+        let deadline = Instant::now() + timeout;
+        let Some(stream) =
+            self.bootstrap_stream(resolver.ip, &resolver.host, resolver.port, deadline)
+        else {
+            return Vec::new();
+        };
         let mut cfg = ferrox_core::tls::TlsConfig {
-            server_name: host_owned.clone(),
+            server_name: resolver.host.clone(),
             alpn: vec![].into(),
-            roots,
+            roots: self.roots.clone(),
             ..Default::default()
         };
-        cfg.omit_sni = host_owned.parse::<IpAddr>().is_ok();
+        cfg.omit_sni = resolver.host.parse::<IpAddr>().is_ok();
         let Ok(mut tls) = ferrox_core::tls::RustlsProvider::connect(&cfg, stream) else {
             return Vec::new();
         };
+        if let Some(left) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+        {
+            let _ = tls.get_ref().set_read_timeout(Some(left));
+            let _ = tls.get_ref().set_write_timeout(Some(left));
+        } else {
+            return Vec::new();
+        }
         if tls.handshake().is_err() {
             return Vec::new();
         }
         let mut framed = Vec::with_capacity(2 + query.len());
-        framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
+        framed.extend_from_slice(&length.to_be_bytes());
         framed.extend_from_slice(&query);
+        let Some(left) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+        else {
+            return Vec::new();
+        };
+        let _ = tls.get_ref().set_write_timeout(Some(left));
         if tls.write_all(&framed).is_err() || tls.flush().is_err() {
             return Vec::new();
         }
+        let Some(left) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+        else {
+            return Vec::new();
+        };
+        let _ = tls.get_ref().set_read_timeout(Some(left));
         let mut len = [0u8; 2];
         if tls.read_exact(&mut len).is_err() {
             return Vec::new();
         }
         let size = usize::from(u16::from_be_bytes(len));
+        let Some(left) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+        else {
+            return Vec::new();
+        };
+        let _ = tls.get_ref().set_read_timeout(Some(left));
         let mut answer = vec![0u8; size];
         if tls.read_exact(&mut answer).is_ok() && Instant::now() < deadline {
             parse_dns_answers(&answer)
@@ -2575,8 +3066,7 @@ impl OperaOut {
         };
         let timeout = Duration::from_secs(limit);
         let cancel = Arc::new(AtomicBool::new(false));
-        let resolvers = self.doh_resolvers();
-        for (ip, host, path) in resolvers {
+        for resolver in self.bootstrap_resolvers() {
             let lane = self.clone();
             let tx = tx.clone();
             let cancel = Arc::clone(&cancel);
@@ -2584,31 +3074,7 @@ impl OperaOut {
                 if cancel.load(Ordering::Acquire) {
                     return;
                 }
-                let found = lane.doh_lookup(ip, &host, &path, opera::API_HOST, timeout);
-                let _ = tx.send(found);
-            });
-        }
-        for raw in self.settings.bootstrap_dns.clone() {
-            let Some(rest) = raw
-                .strip_prefix("tls://")
-                .or_else(|| raw.strip_prefix("dot://"))
-            else {
-                continue;
-            };
-            let (host, port) = match rest.rsplit_once(':') {
-                Some((host, port)) if port.parse::<u16>().is_ok() => {
-                    (host.to_owned(), port.parse().unwrap_or(853))
-                }
-                _ => (rest.to_owned(), 853),
-            };
-            let lane = self.clone();
-            let tx = tx.clone();
-            let cancel = Arc::clone(&cancel);
-            let _ = self.pool.submit(move || {
-                if cancel.load(Ordering::Acquire) {
-                    return;
-                }
-                let found = lane.dot_lookup(&host, port, opera::API_HOST, timeout);
+                let found = lane.doh_lookup(&resolver, opera::API_HOST, timeout);
                 let _ = tx.send(found);
             });
         }
@@ -2787,9 +3253,6 @@ impl OperaOut {
             ]);
         }
         geos.truncate(8);
-        if let Ok(mut runtime) = self.runtime.lock() {
-            runtime.country_names.clone_from(&geos);
-        }
         let repeat = self.settings.discover_repeat.max(1);
         let (tx, rx) = mpsc::channel::<(String, Vec<Endpoint>, Option<String>)>();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -2909,6 +3372,7 @@ impl OperaOut {
                 .map(|endpoint| (endpoint, String::new()))
                 .collect(),
             live_error,
+            geos,
         }
     }
 
@@ -2921,11 +3385,11 @@ impl OperaOut {
     }
 
     fn endpoint_addr(&self, endpoint: &Endpoint) -> SocketAddr {
-        endpoint_addr(self.override_ip, endpoint)
+        endpoint_addr(self.override_addr, endpoint)
     }
 
     fn probe_endpoint(&self, endpoint: &Endpoint, credential: &str) -> Result<Duration, String> {
-        let dial = self.dial_for(endpoint, endpoint.addr);
+        let dial = self.dial_for(endpoint, self.endpoint_addr(endpoint));
         let (omit, fake) = self.choose_sni(endpoint);
         let started = Instant::now();
         let urls = [
@@ -2933,17 +3397,18 @@ impl OperaOut {
             ("connectivitycheck.gstatic.com", "/generate_204"),
         ];
         let override_url = self.settings.test_url.trim();
-        let mut candidates: Vec<(String, String)> = Vec::new();
-        if let Some((host, path)) = parse_test_url(override_url) {
-            candidates.push((host, path));
+        let mut candidates: Vec<(String, String, u16)> = Vec::new();
+        if let Some((host, path, port)) = parse_test_url(override_url) {
+            candidates.push((host, path, port));
         }
         for (host, path) in urls {
-            candidates.push((host.to_owned(), path.to_owned()));
+            candidates.push((host.to_owned(), path.to_owned(), 80));
         }
         let mut last = String::from("no probe answered");
         let probe_wait = probe_wait(self.settings.timeout_secs);
-        for (host, path) in candidates {
-            let target = format!("{host}:80");
+        for (host, path, port) in candidates {
+            let target = host_target(&host, port);
+            let deadline = Instant::now() + probe_wait;
             let mut tls = match crate::foxy::opera_open_h1_within(
                 &dial,
                 &target,
@@ -2958,22 +3423,36 @@ impl OperaOut {
                     continue;
                 }
             };
-            let request =
-                format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+            let request = format!(
+                "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                host_header_for(&host, port)
+            );
+            let Some(left) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())
+            else {
+                "the probe timed out".clone_into(&mut last);
+                continue;
+            };
+            let _ = tls.arm_write_timeout(left);
+            let _ = tls.set_read_quantum(left);
             if tls.write_all(request.as_bytes()).is_err() || tls.flush().is_err() {
                 "writing the probe failed".clone_into(&mut last);
                 continue;
             }
+            let Some(left) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())
+            else {
+                "the probe timed out".clone_into(&mut last);
+                continue;
+            };
+            let _ = tls.set_read_quantum(left);
             let mut buf = [0u8; 128];
             match tls.read(&mut buf) {
                 Ok(read) if read > 0 => {
                     let head = String::from_utf8_lossy(&buf[..read]);
                     if http_status_is(&head, 204) {
-                        if let Ok(mut runtime) = self.runtime.lock()
-                            && let Some(fake_host) = fake.as_deref()
-                        {
-                            runtime.sni.succeeded(&endpoint.name, fake_host);
-                        }
                         return Ok(started.elapsed());
                     }
                     last = format!(
@@ -2984,11 +3463,6 @@ impl OperaOut {
                 Ok(_) => "the probe closed the tunnel".clone_into(&mut last),
                 Err(error) => last = error.to_string(),
             }
-        }
-        if let Some(fake_host) = fake.as_deref()
-            && let Ok(mut runtime) = self.runtime.lock()
-        {
-            runtime.sni.failed(&endpoint.name, fake_host);
         }
         Err(format!("{} did not carry traffic: {last}", endpoint.name))
     }
@@ -3008,28 +3482,16 @@ impl OperaOut {
             Ok(runtime) => runtime.feed.order(endpoints, now, selection),
             Err(_) => endpoints,
         };
-        let index = Arc::new(Mutex::new(
-            std::collections::HashMap::<SocketAddr, usize>::new(),
-        ));
-        if let Ok(mut guard) = index.lock() {
-            for (at, endpoint) in ordered.iter().enumerate() {
-                guard.insert(endpoint.addr, at);
-            }
-        }
         let (tx, rx) = mpsc::channel::<(usize, Endpoint, Result<Duration, String>)>();
         let total = ordered.len();
-        for endpoint in &ordered {
+        for (at, endpoint) in ordered.iter().enumerate() {
             let lane = self.clone();
             let endpoint = endpoint.clone();
             let credential = credential.to_owned();
             let tx = tx.clone();
-            let at = index
-                .lock()
-                .ok()
-                .and_then(|guard| guard.get(&endpoint.addr).copied());
             let submitted = self.pool.submit(move || {
                 let result = lane.probe_endpoint(&endpoint, &credential);
-                let _ = tx.send((at.unwrap_or(0), endpoint, result));
+                let _ = tx.send((at, endpoint, result));
             });
             if !submitted {
                 break;
@@ -3069,9 +3531,9 @@ impl OperaOut {
                     match result {
                         Ok(duration) => {
                             ok.push((at, endpoint, duration));
-                            let grace = Instant::now() + Duration::from_millis(PROBE_GRACE_MS);
-                            if grace < cut {
-                                cut = grace.min(hard);
+                            if cut == hard {
+                                cut = (Instant::now() + Duration::from_millis(PROBE_GRACE_MS))
+                                    .min(hard);
                             }
                         }
                         Err(why) => {
@@ -3133,7 +3595,7 @@ impl OperaOut {
         let attempts = self.settings.init_retries.max(1);
         let mut last = String::from("no attempt");
         for attempt in 0..attempts {
-            match self.prepare_once(force) {
+            match self.prepare_once() {
                 Ok(()) => return Ok(()),
                 Err(why) => {
                     last = why;
@@ -3288,10 +3750,10 @@ impl OperaOut {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn prepare_once(&self, force: bool) -> Result<(), String> {
-        let _ = force;
+    fn prepare_once(&self) -> Result<(), String> {
         let ips = self.resolve_api()?;
         let candidates = self.load_api_proxy_candidates()?;
+        let mut discovered_geos: Vec<(String, String)> = Vec::new();
         let (ip, session, endpoints): (IpAddr, Session, Vec<Endpoint>) = if candidates.is_empty() {
             let per = if self.settings.upstream.is_some() || self.settings.api_proxy.is_some() {
                 API_BUDGET_UPSTREAM_SECS + 20
@@ -3344,16 +3806,21 @@ impl OperaOut {
             let Some((ip, session)) = chosen else {
                 return Err(format!("opera: the API did not answer ({last})"));
             };
-            let discovered = self.discover_servers(&session, ip, self.api_proxy_hop.clone());
-            if let Some(why) = &discovered.live_error
+            let Discovery {
+                entries,
+                live_error,
+                geos,
+            } = self.discover_servers(&session, ip, self.api_proxy_hop.clone());
+            if let Some(why) = &live_error
                 && self.settings.verbosity > 0
             {
                 eprintln!("opera: live discovery unavailable ({why}); using the bundled catalogue");
             }
-            if discovered.entries.is_empty() {
+            if entries.is_empty() {
                 return Err("opera: discovery returned no servers".to_owned());
             }
-            let endpoints: Vec<Endpoint> = discovered.entries.into_iter().map(|(e, _)| e).collect();
+            let endpoints: Vec<Endpoint> = entries.into_iter().map(|(e, _)| e).collect();
+            discovered_geos = geos;
             (ip, session, endpoints)
         } else {
             type CandidateResult = Result<(IpAddr, Session, Vec<Endpoint>), String>;
@@ -3437,7 +3904,6 @@ impl OperaOut {
                 }
             }
         };
-        self.save_api_ip(ip);
         let credential = Arc::from(basic_credential(
             &session.assigned_hash,
             &session.device_password,
@@ -3480,6 +3946,9 @@ impl OperaOut {
             runtime.prepared = true;
             runtime.next_refresh = now.saturating_add(self.settings.refresh_secs);
             runtime.refresh_failures = 0;
+            if !discovered_geos.is_empty() {
+                runtime.country_names.clone_from(&discovered_geos);
+            }
             if let Some(fake_host) = fake.as_deref() {
                 runtime.sni.succeeded(&first.name, fake_host);
             }
@@ -3490,6 +3959,7 @@ impl OperaOut {
         self.persist_locked(&mut runtime);
         runtime.prepared = true;
         drop(runtime);
+        self.save_api_ip(ip);
         self.export_diagnostics();
         if self.settings.verbosity > 0 {
             let regions = self.regions();
@@ -3549,8 +4019,9 @@ impl OperaOut {
         }
     }
 
-    fn note_failure(&self, endpoint: &Endpoint) {
+    fn note_failure(&self, endpoint: &Endpoint, generation: u64) {
         if let Ok(mut runtime) = self.runtime.lock()
+            && runtime.generation == generation
             && !self.settings.no_feed
         {
             runtime
@@ -3646,7 +4117,7 @@ impl OperaOut {
                             .connect_within(target, credential.as_ref(), open_timeout)
                         {
                             Ok(lane) => {
-                                self.finish_open(endpoint, at, verify_after, None);
+                                self.finish_open(endpoint, at, generation, verify_after, None);
                                 return Ok(Tunnel::H1(Box::new(lane)));
                             }
                             Err(Failure::Rejected(407)) => {
@@ -3654,7 +4125,7 @@ impl OperaOut {
                                 break;
                             }
                             Err(Failure::Rejected(status)) => {
-                                self.note_failure(endpoint);
+                                self.note_failure(endpoint, generation);
                                 return Err(OperaRefusal {
                                     why: format!("opera: {target} was refused ({status})"),
                                     code: 0x04,
@@ -3670,7 +4141,7 @@ impl OperaOut {
                     .and_then(|tls| tls.connect_within(target, credential.as_ref(), open_timeout))
                 {
                     Ok(lane) => {
-                        self.finish_open(endpoint, at, verify_after, fake.as_deref());
+                        self.finish_open(endpoint, at, generation, verify_after, fake.as_deref());
                         return Ok(Tunnel::H1(Box::new(lane)));
                     }
                     Err(Failure::Rejected(407)) => {
@@ -3678,16 +4149,17 @@ impl OperaOut {
                         last = Some(format!("{} refused the credentials (407)", endpoint.name));
                     }
                     Err(Failure::Rejected(status)) => {
-                        self.note_failure(endpoint);
+                        self.note_failure(endpoint, generation);
                         return Err(OperaRefusal {
                             why: format!("opera: {target} was refused ({status})"),
                             code: 0x04,
                         });
                     }
                     Err(failure) => {
-                        self.note_failure(endpoint);
+                        self.note_failure(endpoint, generation);
                         if let Some(fake_host) = fake.as_deref()
                             && let Ok(mut runtime) = self.runtime.lock()
+                            && runtime.generation == generation
                         {
                             runtime.sni.failed(&endpoint.name, fake_host);
                         }
@@ -3723,11 +4195,27 @@ impl OperaOut {
         ))
     }
 
-    fn finish_open(&self, endpoint: &Endpoint, at: usize, allow_verify: bool, fake: Option<&str>) {
+    fn finish_open(
+        &self,
+        endpoint: &Endpoint,
+        at: usize,
+        generation: u64,
+        allow_verify: bool,
+        fake: Option<&str>,
+    ) {
         let mut verify_after = false;
-        let mut generation = None;
         if let Ok(mut runtime) = self.runtime.lock() {
-            generation = Some(runtime.generation);
+            if runtime.generation != generation {
+                return;
+            }
+            let same_slot = runtime.endpoints.get(at).is_some_and(|current| {
+                current.name == endpoint.name
+                    && current.addr == endpoint.addr
+                    && current.cc == endpoint.cc
+            });
+            if !same_slot {
+                return;
+            }
             let mut changed = runtime.feed.note_success(&endpoint.name, now_secs());
             let chosen = fake
                 .map(str::to_owned)
@@ -3754,7 +4242,7 @@ impl OperaOut {
                 runtime.state.endpoint_port = endpoint.addr.port();
                 changed = true;
             }
-            let needs = self.settings.verify && runtime.verified_generation != runtime.generation;
+            let needs = self.settings.verify && runtime.verified_generation != generation;
             if allow_verify && needs && !self.verifying.swap(true, Ordering::AcqRel) {
                 verify_after = true;
             }
@@ -3765,38 +4253,51 @@ impl OperaOut {
         if self.settings.verbosity > 0 {
             eprintln!("opera: flow via {} ({})", endpoint.name, endpoint.addr);
         }
-        if let Some(generation) = generation {
-            self.refill(generation);
-        }
+        self.refill(generation);
         if verify_after {
-            let host = parse_test_url(self.settings.test_url.trim())
-                .unwrap_or_else(|| ("cp.cloudflare.com".to_owned(), "/generate_204".to_owned()));
-            let outcome = self.verify_once(&host.0, &host.1);
+            let (host, path, port) =
+                parse_test_url(self.settings.test_url.trim()).unwrap_or_else(|| {
+                    (
+                        "cp.cloudflare.com".to_owned(),
+                        "/generate_204".to_owned(),
+                        80,
+                    )
+                });
+            let outcome = self.verify_once_until(&host, &path, port, None);
             match outcome {
                 Ok(()) => {
-                    if let Ok(mut runtime) = self.runtime.lock() {
-                        runtime.verified_generation = runtime.generation;
+                    if let Ok(mut runtime) = self.runtime.lock()
+                        && runtime.generation == generation
+                    {
+                        runtime.verified_generation = generation;
                     }
                 }
                 Err(why) => {
                     if self.settings.verbosity > 0 {
                         eprintln!("opera: post-connect verify: {why}");
                     }
-                    if let Ok(mut runtime) = self.runtime.lock() {
-                        runtime.verified_generation = runtime.generation;
-                    }
-                    self.note_failure(endpoint);
+                    self.note_failure(endpoint, generation);
                 }
             }
             self.verifying.store(false, Ordering::Release);
         }
     }
 
-    /// One request through the pool, used by the verify and health-check budgets.
-    pub(crate) fn verify_once(&self, host: &str, path: &str) -> Result<(), String> {
+    fn verify_once_until(
+        &self,
+        host: &str,
+        path: &str,
+        port: u16,
+        stop: Option<&AtomicBool>,
+    ) -> Result<(), String> {
+        let timeout = Duration::from_secs(self.settings.timeout_secs.clamp(1, 60));
+        let stopped = || stop.is_some_and(|flag| flag.load(Ordering::Relaxed));
         let mut last = String::from("no verify target answered");
-        for (host, path) in verify_targets(host, path) {
-            let target = format!("{host}:80");
+        for (host, path, port) in verify_targets(host, path, port) {
+            if stopped() {
+                return Err("opera: verify cancelled".to_owned());
+            }
+            let target = host_target(&host, port);
             let mut tunnel = match self.open_inner(&target, false) {
                 Ok(tunnel) => tunnel,
                 Err(why) => {
@@ -3804,8 +4305,19 @@ impl OperaOut {
                     continue;
                 }
             };
-            let request =
-                format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+            let deadline = Instant::now() + timeout;
+            let request = format!(
+                "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                host_header_for(&host, port)
+            );
+            {
+                let left = deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|left| !left.is_zero())
+                    .ok_or_else(|| "opera: verify timed out".to_owned())?;
+                let _ = tunnel.arm_write_timeout(left);
+                let _ = tunnel.arm_read_timeout(left);
+            }
             if let Err(error) = tunnel
                 .write_all(request.as_bytes())
                 .and_then(|()| tunnel.flush())
@@ -3813,19 +4325,53 @@ impl OperaOut {
                 last = format!("opera: verify write: {error}");
                 continue;
             }
-            let mut buf = [0u8; 128];
-            let read = match tunnel.read(&mut buf) {
-                Ok(read) => read,
-                Err(error) => {
-                    last = format!("opera: verify read: {error}");
-                    continue;
+            let mut buf = [0u8; 512];
+            let mut filled = 0usize;
+            let mut answered = false;
+            let mut timed_out = false;
+            while filled < buf.len() {
+                if stopped() {
+                    return Err("opera: verify cancelled".to_owned());
                 }
-            };
-            if read == 0 {
+                let Some(left) = deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|left| !left.is_zero())
+                else {
+                    timed_out = true;
+                    break;
+                };
+                let _ = tunnel.arm_read_timeout(left);
+                match tunnel.read(&mut buf[filled..]) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        filled += read;
+                        let head = String::from_utf8_lossy(&buf[..filled]);
+                        if http_head_is_answer(&head)
+                            || head.contains("\r\n\r\n")
+                            || head.contains('\n')
+                        {
+                            answered = http_head_is_answer(&head);
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        last = format!("opera: verify read: {error}");
+                        break;
+                    }
+                }
+            }
+            if timed_out {
+                "opera: verify timed out".clone_into(&mut last);
+                continue;
+            }
+            if filled == 0 {
                 "opera: verify closed without an answer".clone_into(&mut last);
                 continue;
             }
-            let head = String::from_utf8_lossy(&buf[..read]);
+            if answered {
+                return Ok(());
+            }
+            let head = String::from_utf8_lossy(&buf[..filled]);
             if http_head_is_answer(&head) {
                 return Ok(());
             }
@@ -3848,7 +4394,7 @@ pub(crate) fn fetch_freeproxy_to_file(
     let roots = crate::quic::system_roots();
     let mut seen: Vec<String> = Vec::new();
     let mut page = 1u32;
-    loop {
+    while page <= 64 {
         let page_url = opera::freeproxy_page_url(source_url, page);
         let body = fetch_http_text(
             &page_url,
@@ -3863,31 +4409,23 @@ pub(crate) fn fetch_freeproxy_to_file(
         if listed.is_empty() {
             break;
         }
+        let mut added = 0usize;
         for entry in listed {
             if !seen.contains(&entry) {
                 seen.push(entry);
+                added += 1;
             }
         }
-        match page.checked_add(1) {
-            Some(next) => page = next,
-            None => break,
+        if added == 0 {
+            break;
         }
+        page += 1;
     }
     if seen.is_empty() {
         return Err(format!("no proxies found at {source_url}"));
     }
     let text = format!("{}\n", seen.join("\n"));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o644);
-    }
-    let mut file = options
-        .open(out_path)
-        .map_err(|error| format!("write {}: {error}", out_path.display()))?;
-    file.write_all(text.as_bytes())
+    write_atomic_mode(out_path, &text, 0o644)
         .map_err(|error| format!("write {}: {error}", out_path.display()))?;
     Ok(seen.len())
 }
@@ -3943,11 +4481,27 @@ fn fetch_http_text(
     user_agent: &str,
     timeout: Duration,
 ) -> Result<String, String> {
+    fetch_http_text_stopping(url, roots, upstream, user_agent, timeout, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_http_text_stopping(
+    url: &str,
+    roots: &ferrox_core::tls::Anchors,
+    upstream: Option<&UpstreamProxy>,
+    user_agent: &str,
+    timeout: Duration,
+    stop: Option<&AtomicBool>,
+) -> Result<String, String> {
+    let stopped = || stop.is_some_and(|flag| flag.load(Ordering::Relaxed));
     let deadline = Instant::now() + timeout;
     let mut current = url.trim().to_owned();
     let mut redirects = 0usize;
     let mut initial_authority: Option<String> = None;
     loop {
+        if stopped() {
+            return Err("the request was cancelled".to_owned());
+        }
         let parsed = crate::conn::HttpUrl::parse(&current)?;
         let initial = initial_authority.get_or_insert_with(|| parsed.authority.clone());
         if !parsed.authority.eq_ignore_ascii_case(initial)
@@ -3999,6 +4553,9 @@ fn fetch_http_text(
             foxy_account::read_reply_limited(&mut stream, 4096, 4 * 1024 * 1024)
                 .map_err(|failure| format!("read: {failure}"))?
         };
+        if stopped() {
+            return Err("the request was cancelled".to_owned());
+        }
         if matches!(reply.status, 301 | 302 | 303 | 307 | 308)
             && let Some(location) = reply.header("Location")
         {
@@ -4071,41 +4628,99 @@ fn http_head_is_answer(head: &str) -> bool {
     head.starts_with("HTTP/")
 }
 
-fn verify_targets(host: &str, path: &str) -> Vec<(String, String)> {
-    let mut targets = vec![(host.to_owned(), path.to_owned())];
+fn verify_targets(host: &str, path: &str, port: u16) -> Vec<(String, String, u16)> {
+    let mut targets = vec![(host.to_owned(), path.to_owned(), port)];
     for (candidate_host, candidate_path) in [
         ("cp.cloudflare.com", "/generate_204"),
         ("connectivitycheck.gstatic.com", "/generate_204"),
     ] {
-        if !targets.iter().any(|(seen, _)| seen == candidate_host) {
-            targets.push((candidate_host.to_owned(), candidate_path.to_owned()));
+        if !targets.iter().any(|(seen, _, _)| seen == candidate_host) {
+            targets.push((candidate_host.to_owned(), candidate_path.to_owned(), 80));
         }
     }
     targets
 }
 
-fn parse_test_url(url: &str) -> Option<(String, String)> {
+fn host_header_for(host: &str, port: u16) -> String {
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    if port == 80 {
+        host
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn host_target(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn parse_test_url(url: &str) -> Option<(String, String, u16)> {
     let url = url.trim();
-    if url.is_empty() {
+    if url.is_empty() || url.chars().any(char::is_whitespace) {
         return None;
     }
-    let rest = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))
-        .unwrap_or(url);
+    let (tls, rest) = if let Some(rest) = url.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        (false, url)
+    };
     let (authority, path) = match rest.find('/') {
         Some(at) => (&rest[..at], &rest[at..]),
         None => (rest, "/generate_204"),
     };
-    let host = authority.split(':').next()?;
-    if host.is_empty() {
+    if authority.is_empty() || authority.contains('@') {
         return None;
     }
-    Some((host.to_owned(), path.to_owned()))
+    let default_port = if tls { 443 } else { 80 };
+    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
+        let (host, after) = inner.split_once(']')?;
+        host.parse::<std::net::Ipv6Addr>().ok()?;
+        let port = match after {
+            "" => default_port,
+            tail => tail.strip_prefix(':')?.parse::<u16>().ok()?,
+        };
+        (host.to_owned(), port)
+    } else {
+        match authority.split_once(':') {
+            Some((host, port)) if !host.contains(':') => {
+                (host.to_owned(), port.parse::<u16>().ok()?)
+            }
+            Some(_) => return None,
+            None => (authority.to_owned(), default_port),
+        }
+    };
+    if host.is_empty() || port == 0 {
+        return None;
+    }
+    Some((host, path.to_owned(), port))
 }
 
 fn build_dns_a_query(name: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(32 + name.len());
+    let name = name.strip_suffix('.').unwrap_or(name);
+    if name.is_empty() {
+        return None;
+    }
+    let mut wire = 1usize;
+    for label in name.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return None;
+        }
+        wire += 1 + label.len();
+    }
+    if wire > 255 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(12 + wire + 4);
     let id = opera::random_bytes::<2>()?;
     out.extend_from_slice(&id);
     out.extend_from_slice(&0x0100u16.to_be_bytes());
@@ -4113,10 +4728,7 @@ fn build_dns_a_query(name: &str) -> Option<Vec<u8>> {
     out.extend_from_slice(&0u16.to_be_bytes());
     out.extend_from_slice(&0u16.to_be_bytes());
     out.extend_from_slice(&0u16.to_be_bytes());
-    for label in name.trim_end_matches('.').split('.') {
-        if label.len() > 63 {
-            return None;
-        }
+    for label in name.split('.') {
         out.push(u8::try_from(label.len()).ok()?);
         out.extend_from_slice(label.as_bytes());
     }
@@ -4217,6 +4829,7 @@ pub(crate) fn bypass_ir(target: &str) -> bool {
 struct Discovery {
     entries: Vec<(Endpoint, String)>,
     live_error: Option<String>,
+    geos: Vec<(String, String)>,
 }
 
 /// The lane's own flag: `--list-countries` and `--list-proxies` print the catalogue without connecting.
@@ -4305,6 +4918,8 @@ mod tests {
         assert!(settings.validate().is_err());
         settings.workers = 8;
         settings.bootstrap_dns = vec!["192.0.2.53:53".to_owned()];
+        assert!(settings.validate().is_ok());
+        settings.bootstrap_dns = vec!["ftp://192.0.2.53".to_owned()];
         assert!(settings.validate().is_err());
     }
 
@@ -4596,18 +5211,19 @@ mod tests {
             runtime.prepared = true;
             runtime.state.assigned_hash.clear();
         }
-        lane.finish_open(&endpoint, 0, false, None);
+        let generation = lane.runtime.lock().expect("lock").generation;
+        lane.finish_open(&endpoint, 0, generation, false, None);
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt as _;
             let first = std::fs::metadata(&state_path).expect("state exists").ino();
-            lane.finish_open(&endpoint, 0, false, None);
+            lane.finish_open(&endpoint, 0, generation, false, None);
             let second = std::fs::metadata(&state_path).expect("state exists").ino();
             assert_eq!(first, second, "unchanged state skips the atomic rewrite");
         }
         #[cfg(not(unix))]
         {
-            lane.finish_open(&endpoint, 0, false, None);
+            lane.finish_open(&endpoint, 0, generation, false, None);
         }
     }
 
@@ -4700,6 +5316,269 @@ mod tests {
     /// End to end cold start from a state file: no API call, no discovery, one warm TLS leg
     /// to a loopback `SurfEasy` edge that verifies the certificate against the real name while
     /// the hello omits SNI.
+    #[test]
+    fn probe_grace_window_opens_once_at_1200ms_from_the_first_success() {
+        assert_eq!(PROBE_GRACE_MS, 1200);
+        let (roots, server) = crate::foxy::loopback::minted_at(b"http/1.1", "eu5.sec-tunnel.com");
+        let bound = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let port = bound.local_addr().expect("addr").port();
+        let index = Arc::new(AtomicUsize::new(0));
+        let server_thread = std::thread::spawn(move || {
+            let mut handlers = Vec::new();
+            for _ in 0..2 {
+                let (stream, _) = bound.accept().expect("accepts");
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let server = server.clone();
+                let at = index.fetch_add(1, Ordering::AcqRel);
+                handlers.push(std::thread::spawn(move || {
+                    let mut tls = ferrox_core::tls::RustlsServerProvider::accept(server, stream)
+                        .expect("accepts tls");
+                    tls.handshake().expect("handshakes");
+                    let mut buf = [0u8; 4096];
+                    let read = tls.read(&mut buf).expect("reads connect");
+                    assert!(
+                        String::from_utf8_lossy(&buf[..read]).starts_with("CONNECT "),
+                        "{read}"
+                    );
+                    tls.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                        .expect("answers connect");
+                    let read = tls.read(&mut buf).expect("reads probe");
+                    assert!(
+                        String::from_utf8_lossy(&buf[..read]).starts_with("GET "),
+                        "{read}"
+                    );
+                    if at == 0 {
+                        std::thread::sleep(Duration::from_millis(600));
+                    }
+                    tls.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                        .expect("answers probe");
+                }));
+            }
+            for handler in handlers {
+                handler.join().expect("handler");
+            }
+        });
+        let settings = OperaSettings {
+            workers: 2,
+            probe_workers: 2,
+            health_secs: 0,
+            verify: false,
+            no_sni: true,
+            timeout_secs: 15,
+            ..OperaSettings::default()
+        };
+        let lane = OperaOut::with_settings(settings, ferrox_core::tls::Anchors::from(roots))
+            .expect("lane");
+        let endpoint = Endpoint::from_discovery(
+            "127.0.0.1".parse().expect("ip"),
+            port,
+            "EU",
+            "eu5.sec-tunnel.com",
+        );
+        let (ranked, error) = lane.rank_endpoints(vec![endpoint.clone(), endpoint], "user:pass");
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!(
+            ranked.len(),
+            2,
+            "a probe answering 600 ms after the first success stays inside the single 1200 ms grace window"
+        );
+        server_thread.join().expect("joins");
+    }
+
+    #[test]
+    fn override_proxy_address_dials_the_fixed_peer_and_keeps_logical_state() {
+        let dir = scratch("override-open");
+        let (roots, server) = crate::foxy::loopback::minted_at(b"http/1.1", "eu5.sec-tunnel.com");
+        let bound = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let port = bound.local_addr().expect("addr").port();
+        let server_thread = std::thread::spawn(move || {
+            let (stream, _) = bound.accept().expect("accepts");
+            let mut tls = ferrox_core::tls::RustlsServerProvider::accept(server, stream)
+                .expect("accepts tls");
+            tls.handshake().expect("handshakes");
+            let mut buf = [0u8; 4096];
+            let read = tls.read(&mut buf).expect("reads connect");
+            let text = String::from_utf8_lossy(&buf[..read]);
+            assert!(text.starts_with("CONNECT "), "{read}");
+            tls.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .expect("answers connect");
+            let read = tls.read(&mut buf).expect("reads tunnel");
+            tls.write_all(&buf[..read]).expect("echoes");
+        });
+        let mut session = opera::new_session().expect("session");
+        session.register_device("dev-override", "pw-override");
+        let logical = Endpoint::from_discovery(
+            "192.0.2.23".parse().expect("ip"),
+            443,
+            "EU",
+            "eu5.sec-tunnel.com",
+        );
+        let state = State::from_session(
+            &session,
+            &logical,
+            "EU",
+            None,
+            now_secs() + 3600,
+            Some("192.0.2.53"),
+        );
+        let path = dir.join("state");
+        write_private_atomic(&path, &state.encode(&Feed::default())).expect("writes state");
+        let settings = OperaSettings {
+            state_file: Some(path),
+            override_proxy_address: Some(format!("127.0.0.1:{port}")),
+            workers: 1,
+            probe_workers: 1,
+            health_secs: 0,
+            verify: false,
+            ..OperaSettings::default()
+        };
+        let lane = OperaOut::with_settings(settings, ferrox_core::tls::Anchors::from(roots))
+            .expect("lane");
+        assert!(
+            lane.edges()
+                .contains(&SocketAddr::from(([127, 0, 0, 1], port)))
+        );
+        let mut tunnel = lane.open("example.com:443").expect("opens");
+        tunnel.write_all(b"hello").expect("writes");
+        tunnel.flush().expect("flushes");
+        let mut got = [0u8; 16];
+        let read = tunnel.read(&mut got).expect("reads");
+        assert_eq!(&got[..read], b"hello");
+        server_thread.join().expect("joins");
+        {
+            let runtime = lane.runtime.lock().expect("lock");
+            assert_eq!(runtime.state.endpoint_ip, "192.0.2.23");
+            assert_eq!(runtime.state.endpoint_port, 443);
+            assert_eq!(runtime.state.endpoint_name, "eu5.sec-tunnel.com");
+            assert_eq!(runtime.endpoints[0].addr, logical.addr);
+        }
+    }
+
+    #[test]
+    fn bootstrap_specs_map_schemes_ports_and_paths() {
+        assert_eq!(
+            parse_bootstrap_spec("192.0.2.53").expect("bare"),
+            ("udp", "192.0.2.53".to_owned(), 53, String::new())
+        );
+        assert_eq!(
+            parse_bootstrap_spec("dns://192.0.2.53:5353").expect("dns"),
+            ("udp", "192.0.2.53".to_owned(), 5353, String::new())
+        );
+        assert_eq!(
+            parse_bootstrap_spec("tcp://192.0.2.53").expect("tcp"),
+            ("tcp", "192.0.2.53".to_owned(), 53, String::new())
+        );
+        assert_eq!(
+            parse_bootstrap_spec("http://192.0.2.1/custom").expect("http"),
+            ("http", "192.0.2.1".to_owned(), 80, "/custom".to_owned())
+        );
+        assert_eq!(
+            parse_bootstrap_spec("https://192.0.2.1").expect("https"),
+            (
+                "https",
+                "192.0.2.1".to_owned(),
+                443,
+                "/dns-query".to_owned()
+            )
+        );
+        assert_eq!(
+            parse_bootstrap_spec("doh://[2001:db8::1111]/resolve").expect("doh"),
+            (
+                "https",
+                "2001:db8::1111".to_owned(),
+                443,
+                "/resolve".to_owned()
+            )
+        );
+        assert_eq!(
+            parse_bootstrap_spec("tls://192.0.2.53").expect("tls"),
+            ("dot", "192.0.2.53".to_owned(), 853, String::new())
+        );
+        assert_eq!(
+            parse_bootstrap_spec("dot://[2001:db8::1001]:8853").expect("dot"),
+            ("dot", "2001:db8::1001".to_owned(), 8853, String::new())
+        );
+        assert!(parse_bootstrap_spec("ftp://192.0.2.53").is_err());
+        assert!(parse_bootstrap_spec("https://user@192.0.2.53/dns-query").is_err());
+        assert!(parse_bootstrap_spec("192.0.2.53 bad").is_err());
+        let resolver = bootstrap_resolver_from("192.0.2.53").expect("resolver");
+        assert_eq!(resolver.ip, "192.0.2.53".parse::<IpAddr>().expect("ip"));
+        assert_eq!(resolver.port, 53);
+        assert!(matches!(resolver.scheme, BootstrapScheme::Udp));
+        let lane = OperaOut::with_settings(
+            OperaSettings {
+                health_secs: 0,
+                verify: false,
+                ..OperaSettings::default()
+            },
+            ferrox_core::tls::Anchors::from(Vec::new()),
+        )
+        .expect("lane");
+        let defaults = lane.bootstrap_resolvers();
+        assert_eq!(defaults.len(), 4);
+        assert_eq!(defaults[0].host, "cloudflare-dns.com");
+        assert_eq!(defaults[0].path, "/dns-query");
+        assert!(matches!(defaults[0].scheme, BootstrapScheme::Https));
+        assert_eq!(defaults[2].host, "dns.google");
+        assert_eq!(defaults[2].path, "/resolve");
+        assert!(matches!(defaults[2].scheme, BootstrapScheme::Https));
+    }
+
+    #[test]
+    fn blocklist_failure_sets_the_retry_deadline_and_stop_skips_it() {
+        let dir = scratch("block-retry");
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let port = closed.local_addr().expect("addr").port();
+        drop(closed);
+        let settings = OperaSettings {
+            state_file: Some(dir.join("state")),
+            dns_block_urls: vec![format!("http://127.0.0.1:{port}/list.txt")],
+            dns_block_refresh_secs: 30,
+            timeout_secs: 2,
+            health_secs: 0,
+            verify: false,
+            ..OperaSettings::default()
+        };
+        let lane = OperaOut::with_settings(settings, ferrox_core::tls::Anchors::from(Vec::new()))
+            .expect("lane");
+        let before = now_secs();
+        assert_eq!(lane.maybe_refresh_blocklist(), 0);
+        let retry_at = lane.runtime.lock().expect("lock").next_block_refresh;
+        assert!(
+            retry_at >= before + 29 && retry_at <= before + 31,
+            "a refreshed block list retries after min(60, refresh) seconds: {retry_at} vs {before}"
+        );
+        let stop = AtomicBool::new(true);
+        assert_eq!(lane.maybe_refresh_blocklist_until(Some(&stop)), 0);
+        let lane_retry = lane.runtime.lock().expect("lock").next_block_refresh;
+        assert_eq!(lane_retry, retry_at);
+        assert!(matches!(lane.policy().block.as_slice(), []));
+    }
+
+    #[test]
+    fn verify_and_udp_dns_honour_cancellation_before_any_dial() {
+        let dir = scratch("cancel");
+        let settings = OperaSettings {
+            state_file: Some(dir.join("state")),
+            health_secs: 0,
+            verify: false,
+            ..OperaSettings::default()
+        };
+        let lane = OperaOut::with_settings(settings, ferrox_core::tls::Anchors::from(Vec::new()))
+            .expect("lane");
+        let stop = AtomicBool::new(true);
+        assert_eq!(
+            lane.dns_over_tcp("192.0.2.53:53", b"query", Some(&stop))
+                .expect_err("cancelled"),
+            "opera UDP DNS cancelled"
+        );
+        assert_eq!(
+            lane.verify_once_until("cp.cloudflare.com", "/generate_204", 80, Some(&stop))
+                .expect_err("cancelled"),
+            "opera: verify cancelled"
+        );
+    }
+
     #[test]
     fn cold_state_opens_through_an_edge_without_the_api() {
         let dir = scratch("cold-open");
@@ -4997,12 +5876,17 @@ mod tests {
         assert!(!wanted_cc_settled(&[live, eu.clone()], 0, "EU"));
         assert!(wanted_cc_settled(&[eu], 0, "EU"));
         assert_eq!(
-            verify_targets("cp.cloudflare.com", "/generate_204"),
+            verify_targets("cp.cloudflare.com", "/generate_204", 80),
             vec![
-                ("cp.cloudflare.com".to_owned(), "/generate_204".to_owned()),
+                (
+                    "cp.cloudflare.com".to_owned(),
+                    "/generate_204".to_owned(),
+                    80
+                ),
                 (
                     "connectivitycheck.gstatic.com".to_owned(),
-                    "/generate_204".to_owned()
+                    "/generate_204".to_owned(),
+                    80
                 ),
             ]
         );
@@ -5148,5 +6032,276 @@ mod tests {
         assert_eq!(error, "refuses a redirect to a local address");
         server.join().expect("joins");
         drop(target);
+    }
+    #[test]
+    fn probe_requires_204_while_verify_accepts_any_http_head() {
+        assert!(http_status_is("HTTP/1.1 204 No Content\r\n", 204));
+        assert!(!http_status_is("HTTP/1.1 200 OK\r\n", 204));
+        assert!(!http_status_is("HTTP/1.1 503\r\n", 204));
+        assert!(http_head_is_answer("HTTP/1.1 200 OK\r\n"));
+        assert!(http_head_is_answer("HTTP/1.1 503 Unavailable\r\n"));
+        assert!(http_head_is_answer("HTTP/1.0 404\r\n"));
+        assert!(!http_head_is_answer("SSH-2.0"));
+        assert_eq!(
+            verify_targets("edge.example", "/probe", 8443),
+            vec![
+                ("edge.example".to_owned(), "/probe".to_owned(), 8443),
+                (
+                    "cp.cloudflare.com".to_owned(),
+                    "/generate_204".to_owned(),
+                    80
+                ),
+                (
+                    "connectivitycheck.gstatic.com".to_owned(),
+                    "/generate_204".to_owned(),
+                    80
+                ),
+            ]
+        );
+        let duplicate = verify_targets("cp.cloudflare.com", "/custom", 8080);
+        assert_eq!(duplicate.len(), 2);
+        assert_eq!(
+            duplicate[0],
+            ("cp.cloudflare.com".to_owned(), "/custom".to_owned(), 8080)
+        );
+        assert_eq!(duplicate[1].2, 80);
+    }
+
+    #[test]
+    fn parse_test_url_handles_ports_ipv6_and_rejects_bad_authorities() {
+        assert_eq!(
+            parse_test_url("cp.cloudflare.com"),
+            Some((
+                "cp.cloudflare.com".to_owned(),
+                "/generate_204".to_owned(),
+                80
+            ))
+        );
+        assert_eq!(
+            parse_test_url("http://example.com:8080/check?x=1"),
+            Some(("example.com".to_owned(), "/check?x=1".to_owned(), 8080))
+        );
+        assert_eq!(
+            parse_test_url("https://example.com"),
+            Some(("example.com".to_owned(), "/generate_204".to_owned(), 443))
+        );
+        assert_eq!(
+            parse_test_url("https://[2001:db8::1]:8443/p"),
+            Some(("2001:db8::1".to_owned(), "/p".to_owned(), 8443))
+        );
+        assert_eq!(
+            parse_test_url("http://[2001:db8::1]/p"),
+            Some(("2001:db8::1".to_owned(), "/p".to_owned(), 80))
+        );
+        for bad in [
+            "",
+            "http://user@example.com/p",
+            "http://example.com:0/",
+            "example.com:99999",
+            "bad host",
+            "http://[2001:db8::1/p",
+            "http://[not-v6]:80/p",
+        ] {
+            assert!(parse_test_url(bad).is_none(), "{bad}");
+        }
+        assert_eq!(host_header_for("2001:db8::1", 443), "[2001:db8::1]:443");
+        assert_eq!(host_header_for("2001:db8::1", 80), "[2001:db8::1]");
+        assert_eq!(host_header_for("example.com", 80), "example.com");
+        assert_eq!(host_header_for("example.com", 443), "example.com:443");
+        assert_eq!(host_target("2001:db8::1", 443), "[2001:db8::1]:443");
+        assert_eq!(host_target("example.com", 80), "example.com:80");
+    }
+
+    #[test]
+    fn dns_query_name_encoding_rejects_malformed_names() {
+        let wire = build_dns_a_query("example.com").expect("query");
+        assert_eq!(wire[12], 7);
+        assert_eq!(&wire[13..20], b"example");
+        assert_eq!(wire[20], 3);
+        assert_eq!(wire[24], 0);
+        assert!(build_dns_a_query("example.com.").is_some());
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a..b",
+            ".example",
+            "example..",
+            "label-is-far-too-long-to-fit-in-a-single-dns-label-which-is-sixty-three-bytes.com",
+        ] {
+            assert!(build_dns_a_query(bad).is_none(), "{bad}");
+        }
+        let long_name = (0..40).map(|_| "abcdefghij").collect::<Vec<_>>().join(".");
+        assert!(long_name.len() > 255);
+        assert!(build_dns_a_query(&long_name).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_keeps_an_existing_parent_mode_and_locks_a_new_one() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = scratch("atomic-parent");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod parent");
+        let target = dir.join("file");
+        write_atomic_mode(&target, "ok", 0o644).expect("writes");
+        let mode = std::fs::metadata(&dir)
+            .expect("parent")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o755, "an existing parent keeps its mode");
+        let nested = dir.join("new").join("file");
+        write_atomic_mode(&nested, "ok", 0o600).expect("writes nested");
+        let nested_mode = std::fs::metadata(dir.join("new"))
+            .expect("new parent")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(nested_mode, 0o700, "a new parent is private");
+    }
+
+    #[test]
+    fn freeproxy_fetch_stops_when_a_page_adds_nothing_new() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accepts");
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).expect("reads");
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n<tr data-ip=\"MTkyLjAuMi4x\" data-port=\"ODA4MA==\"></tr>",
+                    )
+                    .expect("answers");
+            }
+        });
+        let dir = scratch("freeproxy-repeat");
+        let out = dir.join("proxies.txt");
+        let count = fetch_freeproxy_to_file(&format!("http://{addr}/list"), &out, 5)
+            .expect("repeated page stops");
+        assert_eq!(count, 1);
+        server.join().expect("joins");
+    }
+
+    #[test]
+    fn catalogue_fallback_honours_country_filters() {
+        let eu = assemble_discovered(&[], &[], "EU", Some("EU"), false, &[]);
+        assert!(matches!(eu.as_slice(), [_head, ..]));
+        assert!(eu.iter().all(|endpoint| endpoint.cc == "EU"));
+        let us = assemble_discovered(&[], &[], "AM", Some("US"), true, &["US".to_owned()]);
+        assert!(us.is_empty(), "no catalogue row is US");
+        let jp = assemble_discovered(&[], &[], "AS", Some("JP"), true, &["JP".to_owned()]);
+        assert!(jp.is_empty(), "no catalogue row is JP");
+    }
+
+    #[test]
+    fn saved_state_matching_distinguishes_regions_and_countries() {
+        let mut settings = OperaSettings::default();
+        let mut state = State {
+            cc: "DE".to_owned(),
+            region: "EU".to_owned(),
+            ..State::default()
+        };
+        assert!(saved_state_matches(&settings, &state));
+        state.cc = "US".to_owned();
+        state.region = "AM".to_owned();
+        assert!(!saved_state_matches(&settings, &state));
+        settings.country = "de".to_owned();
+        state.cc = "US".to_owned();
+        state.region = "EU".to_owned();
+        assert!(!saved_state_matches(&settings, &state));
+        state.cc = "DE".to_owned();
+        assert!(saved_state_matches(&settings, &state));
+        settings.country = "us".to_owned();
+        state.cc = "DE".to_owned();
+        state.region = "AM".to_owned();
+        assert!(!saved_state_matches(&settings, &state));
+        state.cc = "US".to_owned();
+        assert!(saved_state_matches(&settings, &state));
+    }
+
+    #[test]
+    fn block_hits_count_the_matching_rule_not_the_query_name() {
+        let dir = scratch("block-rule-hit");
+        let settings = OperaSettings {
+            state_file: Some(dir.join("state")),
+            dns_block: vec!["ads.example".to_owned()],
+            health_secs: 0,
+            verify: false,
+            ..OperaSettings::default()
+        };
+        let lane = OperaOut::with_settings(settings, ferrox_core::tls::Anchors::from(Vec::new()))
+            .expect("lane");
+        let query = |name: &str| {
+            let mut out = vec![0u8; 12];
+            out[2] = 1;
+            for label in name.split('.') {
+                out.push(label.len() as u8);
+                out.extend_from_slice(label.as_bytes());
+            }
+            out.push(0);
+            out.extend_from_slice(&[0, 1, 0, 1]);
+            out
+        };
+        assert!(lane.filter_dns(&query("a.ads.example")).is_some());
+        assert!(lane.filter_dns(&query("b.ads.example")).is_some());
+        assert_eq!(lane.block_hits(), vec![("ads.example".to_owned(), 2)]);
+    }
+
+    #[test]
+    fn health_delay_parks_to_doh_expiry_and_wakes_for_the_sweep() {
+        let hour = Duration::from_secs(3600);
+        assert_eq!(health_delay(None, Duration::ZERO, None, None), hour);
+        assert_eq!(
+            health_delay(None, Duration::ZERO, Some(Duration::from_secs(5)), None),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            health_delay(None, Duration::ZERO, Some(Duration::ZERO), None),
+            Duration::from_millis(1)
+        );
+        assert_eq!(
+            health_delay(
+                Some(Duration::from_secs(60)),
+                Duration::from_secs(10),
+                None,
+                None
+            ),
+            Duration::from_secs(50)
+        );
+        assert_eq!(
+            health_delay(
+                Some(Duration::from_secs(60)),
+                Duration::from_secs(70),
+                None,
+                None
+            ),
+            Duration::from_millis(1)
+        );
+        assert_eq!(
+            health_delay(None, Duration::ZERO, None, Some(7)),
+            Duration::from_secs(7)
+        );
+    }
+
+    #[test]
+    fn health_thread_stops_promptly_when_health_checks_are_disabled() {
+        let dir = scratch("health-stop");
+        let settings = OperaSettings {
+            state_file: Some(dir.join("state")),
+            health_secs: 0,
+            verify: false,
+            ..OperaSettings::default()
+        };
+        let lane = OperaOut::with_settings(settings, ferrox_core::tls::Anchors::from(Vec::new()))
+            .expect("lane");
+        let started = Instant::now();
+        drop(lane);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "dropping the lane unparks and joins the health thread"
+        );
     }
 }

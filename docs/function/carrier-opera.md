@@ -7,10 +7,10 @@ The free Opera browser VPN (SurfEasy): anonymous subscriber and device registrat
 ```mermaid
 graph TD
     A["CLI/config: country, state, upstream/API-proxy hops, relay, SNI, selection,<br/>blacklist, bypass, selection timeout, workers"] --> B["OperaOut::with_settings: validate, load blacklist/bypass,<br/>load 0600 state or register anonymous subscriber + device via Digest"]
-    B --> C["resolve_api: pooled DoH by literal IP + DoT + system fallback<br/>cache chosen API IP in opera_api.txt"]
+    B --> C["resolve_api: pooled DoH by literal IP + DoT + system fallback<br/>cache API IP (--api-cache; CLI $CONF_DIR/opera{suffix}.api, fallback <state dir>/opera_api.txt)"]
     C --> C2["API proxy candidates: URL/file list, parallel race<br/>through HTTP/HTTPS/SOCKS4/4a/SOCKS5 hops with auth"]
     C2 --> D["geo_list then parallel discover/geo (repeatable) -> Endpoint list<br/>country/region/blacklist filters; bundled servers.csv only when no live endpoint survives"]
-    D --> E["rank_endpoints: fixed probe pool, 8 s probe budget,<br/>250 ms quiet grace after the last probe success, first/random/fastest"]
+    D --> E["rank_endpoints: fixed probe pool, 8 s probe budget,<br/>1200 ms grace after the first probe success, first/random/fastest"]
     E --> F["Pool: ordered endpoints + feed cooldown/promotion<br/>WarmPool: idle TLS target 10 spread across the ranked head, max age 20 s, generation guard"]
     F --> G["CONNECT host:port with Proxy-Authorization: Basic<br/>TLS verified against real edge name, SNI omitted or fake"]
     G --> H["Tunnel -> HTTP CONNECT + SOCKS5 front<br/>DNS policy filter, .ir bypass, relay_tunnel"]
@@ -47,9 +47,9 @@ Ledger row `carrier-opera` (carrier, implemented): anonymous SurfEasy subscriber
 - State is written atomically at mode 0600 beside the operator's config directory; malformed or expired state is ignored and re-registered, and a cold start seeds the fake-SNI learner from the saved host so a known-good name is not rotated away.
 - Every registration/refresh/API exchange bounds its wait; retry and relay-407 backoff are bounded and do not tear down live flows.
 - Liveness verification tries the configured target then both bundled 204 hosts and accepts any HTTP status line as carriage, recording the attempt per generation so a blocked plain-HTTP status cannot repeat the probe on every flow.
-- Probe ranking cuts 250 ms after the last success instead of holding the first flow behind slow endpoints, and once no flow has been active for a short debounce, clean read-only file pages and free heap pages return to the OS (and again if late warm handshakes fault pages back) so a burst keeps its working set while steady RSS tracks the live working set. A flow whose endpoint, fake SNI and feed are unchanged skips state encoding entirely, and the background health loop parks until its next health, DoH or block-list deadline instead of waking every second.
+- Probe ranking opens one 1200 ms grace window from the first success (capped by the hard selection timeout) instead of holding the first flow behind every slow endpoint, and once no flow has been active for a short debounce, clean read-only file pages and free heap pages return to the OS (and again if late warm handshakes fault pages back) so a burst keeps its working set while steady RSS tracks the live working set. A flow whose endpoint, fake SNI and feed are unchanged skips state encoding entirely, and the background health loop parks until its next health, DoH or block-list deadline instead of waking every second.
 - DNS policy answers blocked names with a synthetic refusal locally and keeps a 300-entry query log and per-rule hit counts.
-- The local front refuses non-loopback binds without `--proxy-user`/`--proxy-pass`, and `.ir` destinations plus normalized bypass globs (explicit CSV or `proxy-bypass.txt`) bypass the tunnel.
+- The local front refuses non-loopback binds without `--proxy-user`/`--proxy-pass`, and `.ir` destinations plus normalized bypass globs (explicit CSV or `proxy-bypass.txt`) bypass the tunnel. CLI secrets accept `--api-password-file`, `--relay-password-file` or `--proxy-pass-file` (`-` reads standard input), explicit flags win over `OPERA_*` environment values, and invalid environment values are refused with a message before anything starts.
 - HTTP(S) list, block-list and freeproxy fetches share bounded timeouts, redirect resolution with HTTPS-to-HTTP refusal and local-address redirect guard, explicit status reasons, and no credential leak across origins; proxy lists and blocklists accept explicit files, URL loading errors surface without a stealth fallback, and freeproxy output is written atomically at 0644 with trailing newline.
 
 ## Post-quantum (and when RSA is solved)
@@ -83,6 +83,6 @@ Blocking Rust on fixed worker pools with a warm idle TLS pool, parallel probing 
 **Live comparison, no local numbers.** `.github/workflows/opera-live.yml` runs `ferrox-app`, pinned `opera-proxy-cli`, a CI-generated headless adapter around the pinned `x-vpn` engine, and pinned `opera-vpn-proxy` one at a time on the same runner and loopback ports with fresh state; each front carries 3 × 10 MB and the summary reports throughput as native/reference and CPU seconds, RSS, median small-request latency and jitter as reference/native ratios (default gate 1.0x, higher favours native). Native legs and ratios against complete references gate; reference failures are warning lines. No local dial or duration is quoted. The unit tests named in the counts table prove wire and state invariants; ops, syscalls, copies and per-connect nanoseconds stay `UNBLESSED` until CI's `ops.yml` and a bench cell price them. Comparisons live in the [benchmark matrix](../benchmarks/matrix.md).
 
 <!-- scope:begin -->
-- paths: crates/ferrox-core/src/opera.rs, crates/ferrox-app/src/opera.rs, crates/ferrox-cli/src/args.rs, crates/ferrox-cli/src/config.rs, vpn-client/crates/ferrox-client/src/config.rs, vpn-client/crates/ferrox-gui-slint, vpn-client/crates/ferrox-gui-native, vpn-client/android, scripts/opera-live.py, .github/workflows/opera-live.yml
-- symbols: opera, find_opera_outbound, serve_opera_front, OperaFlow, trim_cold_pages, cold_file_ranges, map_header, memory_summary
+- paths: crates/ferrox-core/src/opera.rs, crates/ferrox-app/src/opera.rs, crates/ferrox-cli/src/opera_catalogue.rs, scripts/opera-live.py, .github/workflows/opera-live.yml
+- symbols: opera, Opera, OperaCli, OperaEnvSecrets, fetch_freeproxy, effective_fronts, effective_front_list, find_opera_outbound, serve_opera_front, OperaFlow, trim_cold_pages, cold_file_ranges, map_header, memory_summary
 <!-- scope:end -->

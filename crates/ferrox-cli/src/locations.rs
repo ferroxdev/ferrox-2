@@ -12,6 +12,7 @@ use serde_json::Value;
 use crate::args::{Options, Outbound, die};
 use crate::config::{build_outbound, remembered_city, remembered_country};
 use crate::lane::require_bin;
+use crate::opera_catalogue::COUNTRIES as OPERA_COUNTRIES;
 use crate::paths::{Paths, read_trim, secure_dir, write_private};
 
 fn utf8(bytes: Vec<u8>) -> String {
@@ -385,30 +386,23 @@ fn veepn_regions(paths: &Paths, filter: &str) -> Result<(), String> {
     Ok(())
 }
 
-const OPERA_COUNTRIES: &[(&str, &str)] = &[
-    ("AM", "Americas"),
-    ("EU", "Europe"),
-    ("AS", "Asia"),
-    ("US", "United States"),
-    ("CA", "Canada"),
-    ("GB", "United Kingdom"),
-    ("DE", "Germany"),
-    ("FR", "France"),
-    ("JP", "Japan"),
-    ("SG", "Singapore"),
-    ("AU", "Australia"),
-];
+fn opera_jsonl() -> String {
+    OPERA_COUNTRIES
+        .iter()
+        .map(|(code, name)| serde_json::json!({"code": code, "name": name}).to_string() + "\n")
+        .collect()
+}
 
 fn opera_regions(paths: &Paths, filter: &str) -> Result<(), String> {
     let wanted = filter.trim().to_uppercase();
-    let rows: Vec<String> = OPERA_COUNTRIES
+    let rows: Vec<(&str, &str)> = OPERA_COUNTRIES
         .iter()
+        .copied()
         .filter(|(code, name)| {
             wanted.is_empty()
                 || code.eq_ignore_ascii_case(&wanted)
                 || name.eq_ignore_ascii_case(&wanted)
         })
-        .map(|(code, name)| format!("{code}\t{name}"))
         .collect();
     if rows.is_empty() {
         return Err(format!(
@@ -417,7 +411,7 @@ fn opera_regions(paths: &Paths, filter: &str) -> Result<(), String> {
     }
     secure_dir(&paths.conf_dir)
         .map_err(|error| format!("cannot create the config dir: {error}"))?;
-    write_private(&paths.opera_locations, &format!("{}\n", rows.join("\n")))
+    write_private(&paths.opera_locations, &opera_jsonl())
         .map_err(|error| format!("cannot save the Opera list: {error}"))?;
     let current = read_trim(&paths.opera_location)
         .and_then(|line| line.split_whitespace().next().map(str::to_uppercase))
@@ -426,8 +420,7 @@ fn opera_regions(paths: &Paths, filter: &str) -> Result<(), String> {
         "exit locations from the Opera catalogue: {} entries",
         rows.len()
     );
-    for row in &rows {
-        let (code, name) = row.split_once('\t').unwrap_or((row.as_str(), ""));
+    for (code, name) in &rows {
         let mark = if code.eq_ignore_ascii_case(&current) {
             "*"
         } else {
@@ -526,7 +519,7 @@ pub fn remember(options: &Options, paths: &Paths, country: &str, city: &str) -> 
     let city = city.trim().to_uppercase();
     if country.is_empty() {
         die(
-            "usage: ferrox-cli location [--foxy|--veepn|--psiphon] <CC> [CITY]   (see 'ferrox-cli locations')",
+            "usage: ferrox-cli location [--foxy|--veepn|--psiphon|--opera] <CC> [CITY]   (see 'ferrox-cli locations')",
         );
     }
     if options.outbound == Some(Outbound::Veepn) {
@@ -567,6 +560,23 @@ pub fn remember(options: &Options, paths: &Paths, country: &str, city: &str) -> 
         return Ok(());
     }
     if options.outbound == Some(Outbound::Opera) {
+        let listed = OPERA_COUNTRIES
+            .iter()
+            .any(|(code, _)| code.eq_ignore_ascii_case(&country));
+        let saved = read_trim(&paths.opera_locations).is_some_and(|text| {
+            text.lines().any(|line| {
+                serde_json::from_str::<Value>(line).is_ok_and(|row| {
+                    row.get("code")
+                        .and_then(Value::as_str)
+                        .is_some_and(|code| code.eq_ignore_ascii_case(&country))
+                })
+            })
+        });
+        if !listed && !saved {
+            die(&format!(
+                "'{country}' is not in the Opera country list; run 'ferrox-cli locations --opera' for every code it lists."
+            ));
+        }
         secure_dir(&paths.conf_dir)
             .map_err(|error| format!("cannot create the config dir: {error}"))?;
         write_private(&paths.opera_location, &format!("{country}\n"))

@@ -40,6 +40,7 @@ DEFAULT_JITTER_RATIO = 1.0
 LATENCY_ROUNDS = 8
 SETTLE_SECS = 0.3
 ENGINE_FILES = ("mod.rs", "proxy.rs", "se.rs", "tls.rs", "servers.csv")
+ADAPTER_LOCK = Path(__file__).with_name("xvpn-adapter.lock")
 FRONT_LANES = {
     "socks": ("native", "opera-proxy-cli", "x-vpn"),
     "http": ("native", "opera-proxy-cli", "opera-vpn-proxy"),
@@ -51,16 +52,16 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "net", "process", "io-util", "sync", "signal"] }
-serde_json = "1"
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-webpki-roots = "0.26"
-md-5 = "0.10"
-sha1 = "0.10"
-sha2 = "0.10"
-base64 = "0.22"
-getrandom = "0.2"
+tokio = { version = "=1.54.1", features = ["rt", "rt-multi-thread", "macros", "time", "net", "process", "io-util", "sync", "signal"] }
+serde_json = "=1.0.157"
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "=0.26.11"
+md-5 = "=0.10.6"
+sha1 = "=0.10.7"
+sha2 = "=0.10.9"
+base64 = "=0.22.1"
+getrandom = "=0.2.17"
 
 [profile.release]
 opt-level = "s"
@@ -145,7 +146,10 @@ def write_adapter(source: Path, out: Path) -> None:
     if out.exists():
         shutil.rmtree(out)
     (out / "src" / "engine" / "opera").mkdir(parents=True)
+    if not ADAPTER_LOCK.is_file():
+        raise SystemExit(f"x-vpn adapter lockfile is missing: {ADAPTER_LOCK}")
     (out / "Cargo.toml").write_text(ADAPTER_CARGO, encoding="utf-8")
+    shutil.copyfile(ADAPTER_LOCK, out / "Cargo.lock")
     (out / "src" / "engine" / "mod.rs").write_text(ADAPTER_ENGINE_MOD, encoding="utf-8")
     (out / "src" / "main.rs").write_text(ADAPTER_MAIN, encoding="utf-8")
     for name in ENGINE_FILES:
@@ -307,15 +311,46 @@ def read_mem(pid: int) -> tuple[int | None, int | None]:
 
 def launch(cmd: list[str], cwd: Path, log_path: Path, env: dict[str, str]) -> tuple[subprocess.Popen, object]:
     handle = open(log_path, "w", encoding="utf-8")
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(cwd),
-        stdout=handle,
-        stderr=subprocess.STDOUT,
-        env=clean_env(env),
-        start_new_session=True,
-    )
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd),
+            stdout=handle,
+            stderr=subprocess.STDOUT,
+            env=clean_env(env),
+            start_new_session=True,
+        )
+    except BaseException:
+        handle.close()
+        raise
     return proc, handle
+
+
+SECRET_PATTERNS = (
+    (re.compile(r"(?im)^(\s*[^:=\n]*(?:proxy[- ]?password|device[- ]?password|api[- ]?password|password|secret|token)[^:=\n]*\s*[:=]\s*).*$"), r"\1<redacted>"),
+    (re.compile(r"(?im)^(\s*(?:proxy-)?authorization\s*:\s*).*$"), r"\1<redacted>"),
+    (re.compile(r"(?i)((?:proxy-)?authorization\s*:\s*)[^\r\n]+"), r"\1<redacted>"),
+    (re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"), "<redacted-email>"),
+)
+
+
+def redact_secrets(text: str) -> str:
+    for pattern, replacement in SECRET_PATTERNS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def redact_log(path: Path) -> None:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    cleaned = redact_secrets(text)
+    if cleaned != text:
+        try:
+            path.write_text(cleaned, encoding="utf-8")
+        except OSError:
+            pass
 
 
 def stop(proc: subprocess.Popen | None, handle: object | None) -> None:
@@ -507,6 +542,11 @@ def measure_front(
         finally:
             body.unlink(missing_ok=True)
     time.sleep(SETTLE_SECS)
+    cpu_after = read_cpu(pid)
+    rss, peak = read_mem(pid)
+    cpu_delta = 0.0
+    if cpu_before is not None and cpu_after is not None:
+        cpu_delta = max(0.0, cpu_after - cpu_before)
     for _ in range(LATENCY_ROUNDS):
         body = runtime / f"latency-{lane}-{front}.bin"
         try:
@@ -522,12 +562,6 @@ def measure_front(
             append_row(latency_path, [lane, front, f"{ms:.3f}"])
         finally:
             body.unlink(missing_ok=True)
-    time.sleep(SETTLE_SECS)
-    cpu_after = read_cpu(pid)
-    rss, peak = read_mem(pid)
-    cpu_delta = 0.0
-    if cpu_before is not None and cpu_after is not None:
-        cpu_delta = max(0.0, cpu_after - cpu_before)
     speed = total_bytes / total_seconds if total_seconds > 0 else 0.0
     append_row(
         legs_path,
@@ -636,6 +670,7 @@ def run_lane(
         return ok
     finally:
         stop(proc, handle)
+        redact_log(log_path)
         print(f"stopped {lane}")
 
 
@@ -920,6 +955,7 @@ def build_report(
     expected = bytes_each * rounds
     lines: list[str] = []
     failures: list[str] = []
+    warnings: list[str] = []
     lines.append("### Opera lane, live comparison")
     lines.append("")
     lines.append(
@@ -958,6 +994,16 @@ def build_report(
                 f"| {lane} | {front} | {row['bytes']} | {row['seconds']:.2f} | {speed} | "
                 f"{row['cpu']:.2f} | {row['rss']} | {row['peak']} | {ready_s} |"
             )
+    if control is not None:
+        speed = (
+            f"{control['speed'] / 1048576:.2f}"
+            if control["code"] == 0 and control["bytes"] == bytes_each
+            else "n/a"
+        )
+        lines.append(
+            f"| control no lane | direct | {control['bytes']} | {control['seconds']:.2f} | "
+            f"{speed} | 0.00 | 0 | 0 | n/a |"
+        )
     stats_cache: dict[tuple[str, str], tuple[float, float, float] | None] = {}
     lines.append("")
     lines.append(
@@ -979,23 +1025,13 @@ def build_report(
                     f"| {lane} | {front} | {med:.1f} | {p95:.1f} | {jitter:.1f} | "
                     f"{len(samples)} |"
                 )
-    if control is not None:
-        speed = (
-            f"{control['speed'] / 1048576:.2f}"
-            if control["code"] == 0 and control["bytes"] == bytes_each
-            else "n/a"
-        )
+    if control is not None and (control["code"] != 0 or control["bytes"] != bytes_each):
+        lines.append("")
         lines.append(
-            f"| control no lane | direct | {control['bytes']} | {control['seconds']:.2f} | "
-            f"{speed} | 0.00 | 0 | 0 | n/a |"
+            f"Runner control warning: the direct 10 MB fetch ended with curl exit "
+            f"{control['code']} after {control['bytes']} bytes; a failed leg below may be "
+            "the runner rather than the implementation."
         )
-        if control["code"] != 0 or control["bytes"] != bytes_each:
-            lines.append("")
-            lines.append(
-                f"Runner control warning: the direct 10 MB fetch ended with curl exit "
-                f"{control['code']} after {control['bytes']} bytes; a failed leg below may be "
-                "the runner rather than the implementation."
-            )
     lines.append("")
     lines.append(
         "| front | reference | speed (native / ref) MiB/s | speed ratio | CPU (native / ref) s "
@@ -1043,7 +1079,9 @@ def build_report(
                 if native_latency is None:
                     gates.append("native latency not sampled")
                 elif reference_latency is None:
-                    gates.append("reference latency not sampled")
+                    warnings.append(
+                        f"{front} vs {reference_lane}: reference latency not sampled"
+                    )
                 else:
                     latency_ratio_text, latency_ratio = lower_ratio_text(
                         reference_latency[0], native_latency[0]
@@ -1072,6 +1110,10 @@ def build_report(
                 f"{verdict} |"
             )
     lines.append("")
+    if warnings:
+        for item in warnings:
+            lines.append(f"Warning: {item}")
+        lines.append("")
     if failures:
         lines.append("**Result: FAIL**")
         for item in failures:
@@ -1205,7 +1247,55 @@ def report_selftest() -> int:
     if not any("native http" in item for item in failures):
         print("selftest: a broken native leg was not gated", file=sys.stderr)
         return 1
+    redacted = redact_secrets(
+        "Proxy password: hunter2\n"
+        "Proxy-Authorization: Basic dXNlcjpzZWNyZXQ=\n"
+        "subscriber a@b.vpn password=zzz\n"
+    )
+    if "hunter2" in redacted or "dXNlcjpzZWNyZXQ=" in redacted \
+            or "a@b.vpn" in redacted or "zzz" in redacted:
+        print("selftest: a secret survived redaction", file=sys.stderr)
+        return 1
+    fresh: dict[tuple[str, str], dict[str, float | int]] = {}
+    for front, lanes in FRONT_LANES.items():
+        for lane in lanes:
+            efficient = lane == "native"
+            fresh[(lane, front)] = {
+                "bytes": expected, "seconds": 1.0,
+                "speed": float(expected) * (2.0 if efficient else 1.0),
+                "code": 0, "rss": 500 if efficient else 1000,
+                "peak": 600 if efficient else 1100,
+                "cpu": 0.5 if efficient else 1.0, "rounds": DEFAULT_ROUNDS,
+            }
+    full_latency = {}
+    for front, lanes in FRONT_LANES.items():
+        for lane in lanes:
+            base = 5.0 if lane == "native" else 10.0
+            full_latency[(lane, front)] = [base + index * 0.1 for index in range(8)]
+    control = {"label": "no lane", "bytes": DEFAULT_BYTES, "seconds": 1.0,
+               "speed": float(DEFAULT_BYTES), "code": 0}
+    report, failures = build_report(
+        fresh, {}, control, DEFAULT_BYTES, DEFAULT_ROUNDS, 1.0, 1.0, 1.0,
+        full_latency,
+    )
+    if failures or "control no lane | direct" not in report:
+        print("selftest: control row or latency gate broke", file=sys.stderr)
+        return 1
+    partial = {key: value for key, value in full_latency.items()
+               if key != ("opera-proxy-cli", "socks")}
+    report, failures = build_report(
+        fresh, {}, None, DEFAULT_BYTES, DEFAULT_ROUNDS, 1.0, 1.0, 1.0, partial,
+    )
+    if failures or "Warning: socks vs opera-proxy-cli: reference latency not sampled" not in report:
+        print("selftest: missing reference latency should warn, not gate", file=sys.stderr)
+        return 1
     print("opera-live selftest ok")
+    return 0
+
+
+def redact_command(args: argparse.Namespace) -> int:
+    for raw in args.files:
+        redact_log(Path(raw))
     return 0
 
 
@@ -1227,6 +1317,10 @@ def main() -> int:
     adapter.add_argument("--source", required=True)
     adapter.add_argument("--out", required=True)
     adapter.set_defaults(func=adapter_command)
+
+    redact = sub.add_parser("redact")
+    redact.add_argument("files", nargs="+")
+    redact.set_defaults(func=redact_command)
 
     run = sub.add_parser("run")
     run.add_argument("--ferrox", required=True)
@@ -1258,7 +1352,7 @@ def main() -> int:
     report = sub.add_parser("report")
     report.add_argument("--legs", required=True)
     report.add_argument("--marks", required=True)
-    report.add_argument("--latency", default="")
+    report.add_argument("--latency", default="opera-live-latency.tsv")
     report.add_argument("--control", default="")
     report.add_argument("--out", default="")
     report.add_argument("--bytes", type=int, default=DEFAULT_BYTES)

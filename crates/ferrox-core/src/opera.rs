@@ -1880,40 +1880,49 @@ pub fn normalize_api_proxy(raw: &str) -> Result<String, String> {
     if raw.contains('@') {
         return Ok(format!("http://{raw}"));
     }
-    let parts: Vec<&str> = raw.split(':').collect();
-    if parts.len() == 4 {
-        let host = parts[0].trim();
-        let port = parts[1].trim();
-        let user = parts[2].trim();
-        let password = parts[3].trim();
-        if host.is_empty() || port.is_empty() || user.is_empty() {
+    let (host, rest) = if let Some(after_open) = raw.strip_prefix('[') {
+        let (host, after_close) = after_open
+            .split_once(']')
+            .ok_or_else(|| format!("invalid proxy entry {raw:?}"))?;
+        let rest = after_close
+            .strip_prefix(':')
+            .ok_or_else(|| format!("invalid proxy entry {raw:?}"))?;
+        (host, rest)
+    } else {
+        let (host, rest) = raw
+            .split_once(':')
+            .ok_or_else(|| format!("unsupported proxy entry format {raw:?}"))?;
+        (host, rest)
+    };
+    let (port, credentials) = match rest.split_once(':') {
+        Some((port, credentials)) => (port.trim(), Some(credentials)),
+        None => (rest.trim(), None),
+    };
+    let host = host.trim();
+    if host.is_empty() || port.is_empty() {
+        return Err(format!("invalid proxy entry {raw:?}"));
+    }
+    let host_part = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    if let Some(credentials) = credentials {
+        let (user, password) = credentials
+            .split_once(':')
+            .ok_or_else(|| format!("invalid proxy entry {raw:?}"))?;
+        let user = user.trim();
+        let password = password.trim();
+        if user.is_empty() {
             return Err(format!("invalid proxy entry {raw:?}"));
         }
-        let authority = if host.contains(':') && !host.starts_with('[') {
-            format!("[{host}]:{port}")
-        } else {
-            format!("{host}:{port}")
-        };
         return Ok(format!(
-            "http://{}:{}@{authority}",
+            "http://{}:{}@{host_part}:{port}",
             percent_userinfo(user),
             percent_userinfo(password)
         ));
     }
-    if parts.len() == 2 {
-        let host = parts[0].trim();
-        let port = parts[1].trim();
-        if host.is_empty() || port.is_empty() {
-            return Err(format!("invalid proxy entry {raw:?}"));
-        }
-        let host_part = if host.contains(':') && !host.starts_with('[') {
-            format!("[{host}]")
-        } else {
-            host.to_owned()
-        };
-        return Ok(format!("http://{host_part}:{port}"));
-    }
-    Err(format!("unsupported proxy entry format {raw:?}"))
+    Ok(format!("http://{host_part}:{port}"))
 }
 
 fn percent_userinfo(value: &str) -> String {
@@ -2478,6 +2487,27 @@ mod tests {
             normalize_api_proxy("a b:c@host:8080").unwrap(),
             "http://a b:c@host:8080"
         );
+        assert_eq!(
+            normalize_api_proxy("[2001:db8::1]:8080").unwrap(),
+            "http://[2001:db8::1]:8080"
+        );
+        assert_eq!(
+            normalize_api_proxy("[2001:db8::1]:8080:u:p").unwrap(),
+            "http://u:p@[2001:db8::1]:8080"
+        );
+        assert_eq!(
+            normalize_api_proxy("u:p@[2001:db8::1]:8080").unwrap(),
+            "http://u:p@[2001:db8::1]:8080"
+        );
+        for bad in [
+            "[2001:db8::1]",
+            "[2001:db8::1]:",
+            "[]:8080",
+            "[2001:db8::1:8080",
+            "host:8080:user",
+        ] {
+            assert!(normalize_api_proxy(bad).is_err(), "{bad}");
+        }
         assert_eq!(normalize_api_proxy("  ").unwrap(), "");
         let list = parse_api_proxy_list(
             "# comment\nhost:1:u:p\n\nhttp://u:p@host:1\nhost:2\n",

@@ -527,7 +527,7 @@ topics        = "opera, surfeasy, proxy, python"
 default_branch = "master"
 test_enabled  = false
 ferrox_binary = ""
-note          = "bitstuffing's Python Opera/SurfEasy HTTP proxy (GPLv3, read only), EU-only with a fixed loopback HTTP listener. .github/workflows/opera-live.yml runs it from its pinned checkout in a requests venv for the HTTP comparison leg; it is a reference measurement, not a gate."
+note          = "bitstuffing's Python Opera/SurfEasy HTTP proxy (GPLv3, read only), EU-only with a fixed loopback HTTP listener. .github/workflows/opera-live.yml runs it from its pinned checkout in a requests venv for the HTTP comparison leg, and its speed, CPU, RSS, latency and jitter ratios gate at 1.0x beside the other complete references."
 
 [sources.x-vpn]
 repo          = "https://github.com/amirh00sain/x-vpn"

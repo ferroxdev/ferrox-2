@@ -2,9 +2,10 @@
 """Report whether a lockfile delta can move a proof binary's dependency graph.
 
 Exits 0 when the resolved dependency closure of the named workspace package
-differs between the two lockfiles, 1 when it is identical. A lockfile change
-that only touches another workspace member's dependency list cannot alter the
-proof binary, so its proof job skips instead of failing on benchmark noise.
+differs between the two lockfiles, 1 when it is identical and 2 on any read,
+parse or lookup error. A lockfile change that only touches another workspace
+member's dependency list cannot alter the proof binary, so its proof job skips
+instead of failing on benchmark noise.
 """
 
 import sys
@@ -30,11 +31,11 @@ def load(path, package):
                     return (pkg["name"], pkg["version"])
         elif len(candidates) == 1:
             return (candidates[0]["name"], candidates[0]["version"])
-        raise SystemExit(f"proof-lock-scope: cannot resolve dependency {dep!r}")
+        raise ValueError(f"cannot resolve dependency {dep!r}")
 
     roots = [pkg for pkg in packages if pkg["name"] == package]
     if len(roots) != 1:
-        raise SystemExit(f"proof-lock-scope: expected one {package!r} package, found {len(roots)}")
+        raise ValueError(f"expected one {package!r} package, found {len(roots)}")
     seen = {}
     stack = [(roots[0]["name"], roots[0]["version"])]
     while stack:
@@ -104,9 +105,20 @@ checksum = "bbb"
 
 
 if len(sys.argv) == 2 and sys.argv[1] == "--selftest":
-    selftest()
+    try:
+        selftest()
+    except Exception as error:
+        print(f"proof-lock-scope: selftest failed: {error}", file=sys.stderr)
+        sys.exit(2)
     sys.exit(0)
 if len(sys.argv) != 4:
-    sys.exit("usage: proof-lock-scope.py --selftest | <base.lock> <head.lock> <package>")
+    print("usage: proof-lock-scope.py --selftest | <base.lock> <head.lock> <package>",
+          file=sys.stderr)
+    sys.exit(2)
 base, head, package = sys.argv[1:4]
-sys.exit(0 if load(base, package) != load(head, package) else 1)
+try:
+    changed = load(base, package) != load(head, package)
+except Exception as error:
+    print(f"proof-lock-scope: {error}", file=sys.stderr)
+    sys.exit(2)
+sys.exit(0 if changed else 1)

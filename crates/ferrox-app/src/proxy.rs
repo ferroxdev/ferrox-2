@@ -40486,8 +40486,7 @@ fn serve_opera_dns_tunnel(
             return;
         }
         if let Some(answer) = lane.resolve_dns_query(&query) {
-            let frame = (answer.len() as u16).to_be_bytes();
-            if client.write_all(&frame).is_err() || client.write_all(&answer).is_err() {
+            if write_opera_dns_frame(&mut client, &answer).is_err() {
                 return;
             }
             continue;
@@ -40500,6 +40499,9 @@ fn serve_opera_dns_tunnel(
             return;
         }
         let body_len = usize::from(u16::from_be_bytes(back));
+        if body_len == 0 {
+            return;
+        }
         query.resize(body_len, 0);
         if tunnel.read_exact(&mut query).is_err() {
             return;
@@ -40508,6 +40510,17 @@ fn serve_opera_dns_tunnel(
             return;
         }
     }
+}
+
+fn write_opera_dns_frame(mut out: impl Write, body: &[u8]) -> std::io::Result<()> {
+    let len = u16::try_from(body.len()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "a DNS-over-TCP frame cannot exceed 65535 bytes",
+        )
+    })?;
+    out.write_all(&len.to_be_bytes())?;
+    out.write_all(body)
 }
 
 /// The `VeePN` half of either front: the plane names the upstream, the `Foxy` record lane opens it, and the grant waits for that open as it does for Foxy's.
@@ -57518,6 +57531,46 @@ fn ca_roots(settings: Option<&Json>) -> ferrox_core::tls::Anchors {
     }
 }
 
+fn opera_setting_u64(settings: Option<&Json>, key: &str) -> Result<Option<u64>, String> {
+    let Some(value) = settings.and_then(|s| s.get(key)) else {
+        return Ok(None);
+    };
+    match value {
+        Json::Num(number)
+            if number.is_finite()
+                && number.fract() == 0.0
+                && *number >= 0.0
+                && *number <= 9_007_199_254_740_992.0 =>
+        {
+            Ok(Some(*number as u64))
+        }
+        Json::Str(text) => text
+            .trim()
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| format!("setting {key:?} must be a non-negative integer")),
+        _ => Err(format!("setting {key:?} must be a non-negative integer")),
+    }
+}
+
+fn opera_setting_u32(settings: Option<&Json>, key: &str, fallback: u32) -> Result<u32, String> {
+    opera_setting_u64(settings, key)?.map_or(Ok(fallback), |value| {
+        u32::try_from(value)
+            .map_err(|_| format!("setting {key:?} must fit a 32-bit unsigned integer"))
+    })
+}
+
+fn opera_setting_usize(
+    settings: Option<&Json>,
+    key: &str,
+    fallback: usize,
+) -> Result<usize, String> {
+    opera_setting_u64(settings, key)?.map_or(Ok(fallback), |value| {
+        usize::try_from(value)
+            .map_err(|_| format!("setting {key:?} must fit a pointer-sized unsigned integer"))
+    })
+}
+
 /// The `Opera` lane from its outbound settings: `SurfEasy` API identity, discovery, probing, failover and the local front knobs.
 #[allow(clippy::too_many_lines)]
 fn find_opera_outbound(root: &Json) -> Option<crate::opera::OperaOut> {
@@ -57531,6 +57584,10 @@ fn find_opera_outbound(root: &Json) -> Option<crate::opera::OperaOut> {
             continue;
         }
         let settings = outbound.get("settings");
+        let label = outbound
+            .get("tag")
+            .and_then(Json::as_str)
+            .unwrap_or("opera");
         let mut parsed = crate::opera::OperaSettings::default();
         let text = |key: &str| foxy_text(settings, key);
         let fill = |slot: &mut String, key: &str| {
@@ -57540,166 +57597,171 @@ fn find_opera_outbound(root: &Json) -> Option<crate::opera::OperaOut> {
             }
         };
         let flag = |key: &str| settings.and_then(|s| s.get(key)).and_then(Json::as_bool);
-        let number = |key: &str, fallback: u64| {
-            settings
-                .and_then(|s| s.get(key))
-                .and_then(|value| {
-                    value
-                        .as_u32()
-                        .map(u64::from)
-                        .or_else(|| value.as_i64().and_then(|n| u64::try_from(n).ok()))
-                        .or_else(|| value.as_str().and_then(|text| text.parse::<u64>().ok()))
-                })
-                .unwrap_or(fallback)
+        let number = |key: &str, fallback: u64| -> Result<u64, String> {
+            opera_setting_u64(settings, key).map(|value| value.unwrap_or(fallback))
         };
-        fill(&mut parsed.country, "country");
-        fill(&mut parsed.region, "region");
-        fill(&mut parsed.api_client_type, "apiClientType");
-        fill(&mut parsed.api_client_version, "apiClientVersion");
-        fill(&mut parsed.api_login, "apiLogin");
-        fill(&mut parsed.api_password, "apiPassword");
-        fill(&mut parsed.api_user_agent, "apiUserAgent");
-        fill(&mut parsed.relay_password, "relayPassword");
-        let override_proxy = text("overrideProxyAddress");
-        if !override_proxy.is_empty() {
-            parsed.override_proxy_address = Some(override_proxy);
-        }
-        fill(&mut parsed.test_url, "serverSelectionTestUrl");
-        fill(&mut parsed.dl_limit, "serverSelectionDlLimit");
-        fill(&mut parsed.bind_address, "bindAddress");
-        fill(&mut parsed.socks_mode, "socksMode");
-        fill(&mut parsed.dp_export, "dpExport");
-        let state_file = text("stateFile");
-        if !state_file.is_empty() {
-            parsed.state_file = Some(std::path::PathBuf::from(state_file));
-        }
-        let api_cache = text("apiCacheFile");
-        if !api_cache.is_empty() {
-            parsed.api_cache = Some(std::path::PathBuf::from(api_cache));
-        }
-        let api_address = text("apiAddress");
-        if !api_address.is_empty() {
-            parsed.api_address = Some(api_address);
-        }
-        let upstream = text("upstreamProxy");
-        if !upstream.is_empty() {
-            parsed.upstream = Some(upstream);
-        }
-        let api_proxy = text("apiProxy");
-        if !api_proxy.is_empty() {
-            parsed.api_proxy = Some(api_proxy);
-        }
-        let api_proxy_file = text("apiProxyFile");
-        if !api_proxy_file.is_empty() {
-            parsed.api_proxy_file = Some(std::path::PathBuf::from(api_proxy_file));
-        }
-        let api_proxy_list_url = text("apiProxyListUrl");
-        if !api_proxy_list_url.is_empty() {
-            parsed.api_proxy_list_url = Some(api_proxy_list_url);
-        }
-        let proxy_blacklist = text("proxyBlacklist");
-        if !proxy_blacklist.is_empty() {
-            parsed.proxy_blacklist = Some(std::path::PathBuf::from(proxy_blacklist));
-        }
-        let fake_sni_host = text("fakeSniHost");
-        if !fake_sni_host.is_empty() {
-            parsed.fake_sni_host = Some(fake_sni_host);
-        }
-        let bypass = foxy_strings(settings.and_then(|s| s.get("proxyBypass")));
-        if !bypass.is_empty() {
-            parsed.proxy_bypass = bypass;
-        }
-        parsed.discover_repeat = number("discoverRepeat", u64::from(parsed.discover_repeat)) as u32;
-        parsed.api_proxy_parallel =
-            number("apiProxyParallel", parsed.api_proxy_parallel as u64) as usize;
-        parsed.server_selection_timeout_secs = number(
-            "serverSelectionTimeout",
-            parsed.server_selection_timeout_secs,
-        );
-        let relay = text("relay");
-        if !relay.is_empty() {
-            parsed.relay = Some(relay);
-        }
-        let selection = text("serverSelection");
-        if selection.is_empty() {
-            let selection = text("selection");
-            if !selection.is_empty() {
+        let parsed_settings = (|| -> Result<crate::opera::OperaSettings, String> {
+            fill(&mut parsed.country, "country");
+            fill(&mut parsed.region, "region");
+            fill(&mut parsed.api_client_type, "apiClientType");
+            fill(&mut parsed.api_client_version, "apiClientVersion");
+            fill(&mut parsed.api_login, "apiLogin");
+            fill(&mut parsed.api_password, "apiPassword");
+            fill(&mut parsed.api_user_agent, "apiUserAgent");
+            fill(&mut parsed.relay_password, "relayPassword");
+            let override_proxy = text("overrideProxyAddress");
+            if !override_proxy.is_empty() {
+                parsed.override_proxy_address = Some(override_proxy);
+            }
+            fill(&mut parsed.test_url, "serverSelectionTestUrl");
+            fill(&mut parsed.dl_limit, "serverSelectionDlLimit");
+            fill(&mut parsed.bind_address, "bindAddress");
+            fill(&mut parsed.socks_mode, "socksMode");
+            fill(&mut parsed.dp_export, "dpExport");
+            let state_file = text("stateFile");
+            if !state_file.is_empty() {
+                parsed.state_file = Some(std::path::PathBuf::from(state_file));
+            }
+            let api_cache = text("apiCacheFile");
+            if !api_cache.is_empty() {
+                parsed.api_cache = Some(std::path::PathBuf::from(api_cache));
+            }
+            let api_address = text("apiAddress");
+            if !api_address.is_empty() {
+                parsed.api_address = Some(api_address);
+            }
+            let upstream = text("upstreamProxy");
+            if !upstream.is_empty() {
+                parsed.upstream = Some(upstream);
+            }
+            let api_proxy = text("apiProxy");
+            if !api_proxy.is_empty() {
+                parsed.api_proxy = Some(api_proxy);
+            }
+            let api_proxy_file = text("apiProxyFile");
+            if !api_proxy_file.is_empty() {
+                parsed.api_proxy_file = Some(std::path::PathBuf::from(api_proxy_file));
+            }
+            let api_proxy_list_url = text("apiProxyListUrl");
+            if !api_proxy_list_url.is_empty() {
+                parsed.api_proxy_list_url = Some(api_proxy_list_url);
+            }
+            let proxy_blacklist = text("proxyBlacklist");
+            if !proxy_blacklist.is_empty() {
+                parsed.proxy_blacklist = Some(std::path::PathBuf::from(proxy_blacklist));
+            }
+            let fake_sni_host = text("fakeSniHost");
+            if !fake_sni_host.is_empty() {
+                parsed.fake_sni_host = Some(fake_sni_host);
+            }
+            let bypass = foxy_strings(settings.and_then(|s| s.get("proxyBypass")));
+            if !bypass.is_empty() {
+                parsed.proxy_bypass = bypass;
+            }
+            parsed.discover_repeat =
+                opera_setting_u32(settings, "discoverRepeat", parsed.discover_repeat)?;
+            parsed.api_proxy_parallel =
+                opera_setting_usize(settings, "apiProxyParallel", parsed.api_proxy_parallel)?;
+            parsed.server_selection_timeout_secs = number(
+                "serverSelectionTimeout",
+                parsed.server_selection_timeout_secs,
+            )?;
+            let relay = text("relay");
+            if !relay.is_empty() {
+                parsed.relay = Some(relay);
+            }
+            let selection = text("serverSelection");
+            if selection.is_empty() {
+                let selection = text("selection");
+                if !selection.is_empty() {
+                    parsed.selection = selection;
+                }
+            } else {
                 parsed.selection = selection;
             }
-        } else {
-            parsed.selection = selection;
-        }
-        if flag("upstreamTunnel").is_some_and(|value| value) {
-            parsed.upstream_tunnel = true;
-        }
-        if flag("noRelay").is_some_and(|value| value) {
-            parsed.no_relay = true;
-        }
-        if flag("noSni").is_some_and(|value| value) {
-            parsed.no_sni = true;
-        }
-        if flag("fakeSni").is_some_and(|value| !value) {
-            parsed.fake_sni = false;
-        }
-        if flag("noFeed").is_some_and(|value| value) {
-            parsed.no_feed = true;
-        }
-        if flag("bypassIr").is_some_and(|value| value) {
-            parsed.bypass_ir = true;
-        }
-        if flag("verify").is_some_and(|value| !value) {
-            parsed.verify = false;
-        }
-        if flag("dnsDirect").is_some_and(|value| value) {
-            parsed.dns_direct = true;
-        }
-        if flag("tun").is_some_and(|value| value) {
-            parsed.tun = true;
-        }
-        let hosts = foxy_strings(settings.and_then(|s| s.get("sniHosts")));
-        if !hosts.is_empty() {
-            parsed.sni_hosts = hosts;
-        }
-        let resolvers = foxy_strings(settings.and_then(|s| s.get("bootstrapDns")));
-        if !resolvers.is_empty() {
-            parsed.bootstrap_dns = resolvers;
-        }
-        let allow = foxy_strings(settings.and_then(|s| s.get("dnsAllow")));
-        if !allow.is_empty() {
-            parsed.dns_allow = allow;
-        }
-        let block = foxy_strings(settings.and_then(|s| s.get("dnsBlock")));
-        if !block.is_empty() {
-            parsed.dns_block = block;
-        }
-        let block_urls = foxy_strings(settings.and_then(|s| s.get("dnsBlockUrls")));
-        if !block_urls.is_empty() {
-            parsed.dns_block_urls = block_urls;
-        }
-        let include = foxy_strings(settings.and_then(|s| s.get("splitAppsInclude")));
-        if !include.is_empty() {
-            parsed.split_apps_include = include;
-        }
-        let exclude = foxy_strings(settings.and_then(|s| s.get("splitAppsExclude")));
-        if !exclude.is_empty() {
-            parsed.split_apps_exclude = exclude;
-        }
-        parsed.timeout_secs = number("timeout", parsed.timeout_secs);
-        parsed.init_retries = number("initRetries", u64::from(parsed.init_retries)) as u32;
-        parsed.init_retry_interval = number("initRetryInterval", parsed.init_retry_interval);
-        parsed.refresh_secs = number("refreshSecs", parsed.refresh_secs);
-        parsed.refresh_retry = number("refreshRetry", u64::from(parsed.refresh_retry)) as u32;
-        parsed.max_cycles = number("maxCycles", u64::from(parsed.max_cycles)) as u32;
-        parsed.verbosity = number("verbosity", u64::from(parsed.verbosity)) as u32;
-        parsed.workers = number("workers", parsed.workers as u64) as usize;
-        parsed.probe_workers = number("probeWorkers", parsed.probe_workers as u64) as usize;
-        parsed.health_secs = number("healthSecs", parsed.health_secs);
-        parsed.dns_block_refresh_secs = number("dnsBlockRefresh", parsed.dns_block_refresh_secs);
-        parsed.dns_block_refresh_secs =
-            number("dnsBlockRefreshSecs", parsed.dns_block_refresh_secs);
+            if flag("upstreamTunnel").is_some_and(|value| value) {
+                parsed.upstream_tunnel = true;
+            }
+            if flag("noRelay").is_some_and(|value| value) {
+                parsed.no_relay = true;
+            }
+            if flag("noSni").is_some_and(|value| value) {
+                parsed.no_sni = true;
+            }
+            if flag("fakeSni").is_some_and(|value| !value) {
+                parsed.fake_sni = false;
+            }
+            if flag("noFeed").is_some_and(|value| value) {
+                parsed.no_feed = true;
+            }
+            if flag("bypassIr").is_some_and(|value| value) {
+                parsed.bypass_ir = true;
+            }
+            if flag("verify").is_some_and(|value| !value) {
+                parsed.verify = false;
+            }
+            if flag("dnsDirect").is_some_and(|value| value) {
+                parsed.dns_direct = true;
+            }
+            if flag("tun").is_some_and(|value| value) {
+                parsed.tun = true;
+            }
+            let hosts = foxy_strings(settings.and_then(|s| s.get("sniHosts")));
+            if !hosts.is_empty() {
+                parsed.sni_hosts = hosts;
+            }
+            let resolvers = foxy_strings(settings.and_then(|s| s.get("bootstrapDns")));
+            if !resolvers.is_empty() {
+                parsed.bootstrap_dns = resolvers;
+            }
+            let allow = foxy_strings(settings.and_then(|s| s.get("dnsAllow")));
+            if !allow.is_empty() {
+                parsed.dns_allow = allow;
+            }
+            let block = foxy_strings(settings.and_then(|s| s.get("dnsBlock")));
+            if !block.is_empty() {
+                parsed.dns_block = block;
+            }
+            let block_urls = foxy_strings(settings.and_then(|s| s.get("dnsBlockUrls")));
+            if !block_urls.is_empty() {
+                parsed.dns_block_urls = block_urls;
+            }
+            let include = foxy_strings(settings.and_then(|s| s.get("splitAppsInclude")));
+            if !include.is_empty() {
+                parsed.split_apps_include = include;
+            }
+            let exclude = foxy_strings(settings.and_then(|s| s.get("splitAppsExclude")));
+            if !exclude.is_empty() {
+                parsed.split_apps_exclude = exclude;
+            }
+            parsed.timeout_secs = number("timeout", parsed.timeout_secs)?;
+            parsed.init_retries = opera_setting_u32(settings, "initRetries", parsed.init_retries)?;
+            parsed.init_retry_interval = number("initRetryInterval", parsed.init_retry_interval)?;
+            parsed.refresh_secs = number("refreshSecs", parsed.refresh_secs)?;
+            parsed.refresh_retry =
+                opera_setting_u32(settings, "refreshRetry", parsed.refresh_retry)?;
+            parsed.max_cycles = opera_setting_u32(settings, "maxCycles", parsed.max_cycles)?;
+            parsed.verbosity = opera_setting_u32(settings, "verbosity", parsed.verbosity)?;
+            parsed.workers = opera_setting_usize(settings, "workers", parsed.workers)?;
+            parsed.probe_workers =
+                opera_setting_usize(settings, "probeWorkers", parsed.probe_workers)?;
+            parsed.health_secs = number("healthSecs", parsed.health_secs)?;
+            parsed.dns_block_refresh_secs =
+                number("dnsBlockRefresh", parsed.dns_block_refresh_secs)?;
+            parsed.dns_block_refresh_secs =
+                number("dnsBlockRefreshSecs", parsed.dns_block_refresh_secs)?;
+            Ok(parsed)
+        })();
+        let parsed = match parsed_settings {
+            Ok(parsed) => parsed,
+            Err(why) => {
+                eprintln!("opera: outbound {label}: {why}; serves nothing");
+                continue;
+            }
+        };
         match crate::opera::OperaOut::with_settings(parsed, ca_roots(settings)) {
             Ok(lane) => return Some(lane),
-            Err(why) => eprintln!("{why}: serves nothing"),
+            Err(why) => eprintln!("opera: outbound {label}: {why}; serves nothing"),
         }
     }
     None
@@ -111654,6 +111716,67 @@ mod mux_reactor_tests {
             reads.load(Ordering::Relaxed),
             0,
             "the step read the carrier"
+        );
+    }
+}
+
+#[cfg(test)]
+mod opera_audit_tests {
+    use super::*;
+
+    #[test]
+    fn opera_dns_tunnel_frames_reject_lengths_above_u16_without_writing() {
+        let mut out = Vec::new();
+        write_opera_dns_frame(&mut out, b"abc").expect("writes");
+        assert_eq!(out, [0, 3, b'a', b'b', b'c']);
+
+        let mut out = Vec::new();
+        let error = write_opera_dns_frame(&mut out, &vec![0u8; usize::from(u16::MAX) + 1])
+            .expect_err("oversized DNS-over-TCP frame is refused");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            out.is_empty(),
+            "no truncated length prefix reached the client"
+        );
+    }
+
+    #[test]
+    fn opera_outbound_numbers_parse_without_truncation() {
+        let json = crate::json::parse(
+            r#"{"workers":70000,"discoverRepeat":"3","timeout":12,"bad":-1,"fraction":1.5}"#,
+        )
+        .expect("json");
+        assert_eq!(opera_setting_u64(Some(&json), "timeout").unwrap(), Some(12));
+        assert_eq!(
+            opera_setting_u64(Some(&json), "discoverRepeat").unwrap(),
+            Some(3)
+        );
+        assert!(opera_setting_u64(Some(&json), "bad").is_err());
+        assert!(opera_setting_u64(Some(&json), "fraction").is_err());
+        assert_eq!(
+            opera_setting_usize(Some(&json), "workers", 8).unwrap(),
+            70_000
+        );
+        let overflow =
+            crate::json::parse(r#"{"discoverRepeat":4294967296,"workers":18446744073709551616}"#)
+                .expect("json");
+        assert!(opera_setting_u32(Some(&overflow), "discoverRepeat", 1).is_err());
+
+        let outbound = crate::json::parse(
+            r#"{"outbounds":[{"tag":"opus","protocol":"opera","settings":{"workers":70000}}]}"#,
+        )
+        .expect("json");
+        assert!(
+            find_opera_outbound(&outbound).is_none(),
+            "a worker count outside the validated range is rejected with the outbound named"
+        );
+        let overflow_outbound = crate::json::parse(
+            r#"{"outbounds":[{"tag":"opus","protocol":"opera","settings":{"discoverRepeat":4294967296}}]}"#,
+        )
+        .expect("json");
+        assert!(
+            find_opera_outbound(&overflow_outbound).is_none(),
+            "a numeric setting larger than its field is not truncated"
         );
     }
 }

@@ -5,6 +5,9 @@
 //! builder does not translate, is sent to the optional sing-box sidecar rather
 //! than being dialled as direct: a missing translation is never a silent bypass.
 
+#[path = "../../../../crates/ferrox-cli/src/opera_catalogue.rs"]
+mod opera_catalogue;
+
 use crate::import::{
     ImportError, Share, normalize_xray_document, normalize_xray_outbound, split_share,
 };
@@ -805,25 +808,13 @@ pub fn lane_regions(kind: LaneKind, settings: &Settings) -> Result<Vec<LaneRegio
 }
 
 fn opera_regions() -> Vec<LaneRegion> {
-    [
-        ("AM", "Americas"),
-        ("EU", "Europe"),
-        ("AS", "Asia"),
-        ("US", "United States"),
-        ("CA", "Canada"),
-        ("GB", "United Kingdom"),
-        ("DE", "Germany"),
-        ("FR", "France"),
-        ("JP", "Japan"),
-        ("SG", "Singapore"),
-        ("AU", "Australia"),
-    ]
-    .into_iter()
-    .map(|(code, name)| LaneRegion {
-        code: code.to_owned(),
-        name: name.to_owned(),
-    })
-    .collect()
+    opera_catalogue::COUNTRIES
+        .iter()
+        .map(|(code, name)| LaneRegion {
+            code: (*code).to_owned(),
+            name: (*name).to_owned(),
+        })
+        .collect()
 }
 
 fn foxy_regions(settings: &Settings) -> Result<Vec<LaneRegion>, String> {

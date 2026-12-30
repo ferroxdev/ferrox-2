@@ -53,6 +53,7 @@ jobs:
       wide: ${{ steps.scope.outputs.wide }}
       rust: ${{ steps.scope.outputs.rust }}
       links: ${{ steps.scope.outputs.links }}
+      lockfile_changed: ${{ steps.scope.outputs.lockfile_changed }}
       methods: ${{ steps.scope.outputs.methods }}
       reason: ${{ steps.scope.outputs.reason }}
       hosts: ${{ steps.hosts.outputs.matrix }}
@@ -350,7 +351,7 @@ jobs:
   openvpn-proof:
     name: OpenVPN proof
     needs: plan
-    if: needs.plan.outputs.rust == 'true' && contains(needs.plan.outputs.methods, 'openvpn')
+    if: needs.plan.outputs.rust == 'true' && (contains(needs.plan.outputs.methods, 'openvpn') || needs.plan.outputs.lockfile_changed == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -382,9 +383,15 @@ jobs:
           )
           if ! git diff --quiet "$BASE"...HEAD -- "${files[@]}"; then
             changed=1
-          elif ! git diff --quiet "$BASE"...HEAD -- Cargo.lock \
-            && python3 scripts/proof-lock-scope.py base/Cargo.lock Cargo.lock ferrox-bench; then
-            changed=1
+          elif ! git diff --quiet "$BASE"...HEAD -- Cargo.lock; then
+            rc=0
+            python3 scripts/proof-lock-scope.py base/Cargo.lock Cargo.lock ferrox-bench || rc=$?
+            if [[ "$rc" == 0 ]]; then
+              changed=1
+            elif [[ "$rc" != 1 ]]; then
+              echo "::error::proof-lock-scope failed with exit $rc"
+              exit "$rc"
+            fi
           fi
           if [[ "$changed" == 0 ]]; then
             echo "run=false" >> "$GITHUB_OUTPUT"
@@ -452,7 +459,7 @@ jobs:
   hysteria-proof:
     name: Hysteria proof
     needs: plan
-    if: needs.plan.outputs.rust == 'true' && contains(needs.plan.outputs.methods, 'carrier-hysteria')
+    if: needs.plan.outputs.rust == 'true' && (contains(needs.plan.outputs.methods, 'carrier-hysteria') || needs.plan.outputs.lockfile_changed == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -486,9 +493,15 @@ jobs:
           )
           if ! git diff --quiet "$BASE"...HEAD -- "${files[@]}"; then
             changed=1
-          elif ! git diff --quiet "$BASE"...HEAD -- Cargo.lock \
-            && python3 scripts/proof-lock-scope.py base/Cargo.lock Cargo.lock ferrox-bench; then
-            changed=1
+          elif ! git diff --quiet "$BASE"...HEAD -- Cargo.lock; then
+            rc=0
+            python3 scripts/proof-lock-scope.py base/Cargo.lock Cargo.lock ferrox-bench || rc=$?
+            if [[ "$rc" == 0 ]]; then
+              changed=1
+            elif [[ "$rc" != 1 ]]; then
+              echo "::error::proof-lock-scope failed with exit $rc"
+              exit "$rc"
+            fi
           fi
           if [[ "$changed" == 0 ]]; then
             echo "run=false" >> "$GITHUB_OUTPUT"
@@ -556,7 +569,7 @@ jobs:
   shadowquic-proof:
     name: ShadowQUIC proof
     needs: plan
-    if: needs.plan.outputs.rust == 'true' && contains(needs.plan.outputs.methods, 'shadowquic')
+    if: needs.plan.outputs.rust == 'true' && (contains(needs.plan.outputs.methods, 'shadowquic') || needs.plan.outputs.wide == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:

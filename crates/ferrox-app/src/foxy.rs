@@ -161,6 +161,14 @@ impl UpstreamProxy {
     pub(crate) fn http(&self) -> bool {
         self.http
     }
+
+    /// Every address a dial through this hop may open directly.
+    pub(crate) fn edge_addrs(&self) -> Vec<SocketAddr> {
+        match edge_peer(&self.host, self.port) {
+            Some(peer) => vec![peer],
+            None => crate::proxy::resolve_edge_addrs(&self.host, self.port).unwrap_or_default(),
+        }
+    }
 }
 
 fn percent_decode(text: &str) -> String {
@@ -452,6 +460,145 @@ fn edge_over_hop_with(
     Err(failure)
 }
 
+/// Direct peers under one deadline: each dial and handshake gets only what the deadline has left, and no backoff outlives it.
+fn dial_peers_within<I: Iterator<Item = SocketAddr>>(
+    dial: &FoxyDial,
+    peers: I,
+    cfg: &ferrox_core::tls::TlsConfig,
+    deadline: Instant,
+) -> Result<ferrox_core::tls::RustlsProvider<Connection>, Failure> {
+    let mut tried = 0usize;
+    let mut last = Failure::Io;
+    for peer in peers {
+        tried += 1;
+        for attempt in 0..EDGE_ATTEMPTS {
+            let Some(left) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())
+            else {
+                return Err(last);
+            };
+            let stream = match crate::conn::dial_tcp(&peer, left.min(CONNECT_TIMEOUT)) {
+                Ok(stream) => stream,
+                Err(error) => {
+                    debug_address(peer, || format!("tcp {error}"));
+                    break;
+                }
+            };
+            let Some(left) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())
+            else {
+                return Err(last);
+            };
+            let _ = stream.set_nodelay(true);
+            let hand = left.min(Duration::from_millis(500));
+            let _ = stream.set_read_timeout(Some(hand));
+            let _ = stream.set_write_timeout(Some(hand));
+            match finish_tls_with(dial, stream, cfg) {
+                Ok(tls) => {
+                    let left = deadline
+                        .checked_duration_since(Instant::now())
+                        .filter(|left| !left.is_zero())
+                        .ok_or(Failure::Stream)?;
+                    let _ = tls.get_ref().set_write_timeout(Some(left));
+                    let _ = tls.get_ref().set_read_timeout(Some(left));
+                    return Ok(tls);
+                }
+                Err(failure) => {
+                    last = failure;
+                    let worth = matches!(failure, Failure::Io);
+                    if attempt + 1 < EDGE_ATTEMPTS && worth {
+                        let Some(left) = deadline
+                            .checked_duration_since(Instant::now())
+                            .filter(|left| !left.is_zero())
+                        else {
+                            return Err(last);
+                        };
+                        let pause = after_attempt(attempt);
+                        if pause >= left {
+                            return Err(last);
+                        }
+                        std::thread::sleep(pause);
+                        continue;
+                    }
+                    debug_address(peer, || failure.to_string());
+                    break;
+                }
+            }
+        }
+    }
+    if tried > 1 {
+        eprintln!("foxy: the edge carried the lane on none of its {tried} addresses");
+    }
+    Err(last)
+}
+
+fn edge_over_hop_within(
+    proxy: &UpstreamProxy,
+    dial: &FoxyDial,
+    cfg: &ferrox_core::tls::TlsConfig,
+    deadline: Instant,
+) -> Result<ferrox_core::tls::RustlsProvider<Connection>, Failure> {
+    let mut tried = 0usize;
+    let mut failure = Failure::Io;
+    for attempt in 0..EDGE_ATTEMPTS {
+        tried += 1;
+        let Some(left) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+        else {
+            return Err(failure);
+        };
+        let opened = tcp_via_within(proxy, &dial.host, dial.port, left).and_then(|stream| {
+            let Some(left) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())
+            else {
+                return Err(Failure::Io);
+            };
+            let hand = left.min(Duration::from_millis(500));
+            let _ = stream.set_read_timeout(Some(hand));
+            let _ = stream.set_write_timeout(Some(hand));
+            let tls = finish_tls_with(dial, stream, cfg)?;
+            let left = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())
+                .ok_or(Failure::Stream)?;
+            let _ = tls.get_ref().set_write_timeout(Some(left));
+            let _ = tls.get_ref().set_read_timeout(Some(left));
+            Ok(tls)
+        });
+        match opened {
+            Ok(tls) => return Ok(tls),
+            Err(lost) => {
+                failure = lost;
+                let worth = matches!(failure, Failure::Io | Failure::Stream);
+                if !worth {
+                    break;
+                }
+                if attempt + 1 < EDGE_ATTEMPTS {
+                    let Some(left) = deadline
+                        .checked_duration_since(Instant::now())
+                        .filter(|left| !left.is_zero())
+                    else {
+                        return Err(failure);
+                    };
+                    let pause = after_attempt(attempt);
+                    if pause >= left {
+                        return Err(failure);
+                    }
+                    std::thread::sleep(pause);
+                }
+            }
+        }
+    }
+    debug_loss("the hop refused the edge", || {
+        format!("after {tried} attempts")
+    });
+    Err(failure)
+}
+
 /// The pause before the next attempt at one address: flat, because the edge answers a refusal in ~0.1s, so 8 attempts cost seconds, not a whole budget.
 fn after_attempt(_attempt: usize) -> std::time::Duration {
     Duration::from_millis(EDGE_BACKOFF_MS)
@@ -660,12 +807,41 @@ fn hop_connect(
 /// TCP to a host through one upstream hop: the TLS name stays the destination's, so the hop carries bytes it can neither read nor address.
 pub(crate) fn tcp_via(proxy: &UpstreamProxy, host: &str, port: u16) -> Result<Connection, Failure> {
     let mut stream = tcp_to_proxy(proxy).ok_or(Failure::Io)?;
+    tcp_via_handshake(proxy, &mut stream, host, port)?;
+    Ok(stream)
+}
+
+/// The same hop dial with every stage bounded by one wait, used by bootstrap resolvers whose caller gave a budget.
+pub(crate) fn tcp_via_within(
+    proxy: &UpstreamProxy,
+    host: &str,
+    port: u16,
+    wait: Duration,
+) -> Result<Connection, Failure> {
+    let deadline = Instant::now() + wait;
+    let mut stream = tcp_to_proxy_within(proxy, deadline).ok_or(Failure::Io)?;
+    let left = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+        .ok_or(Failure::Io)?;
+    let _ = stream.set_read_timeout(Some(left));
+    let _ = stream.set_write_timeout(Some(left));
+    tcp_via_handshake(proxy, &mut stream, host, port)?;
+    Ok(stream)
+}
+
+fn tcp_via_handshake(
+    proxy: &UpstreamProxy,
+    stream: &mut Connection,
+    host: &str,
+    port: u16,
+) -> Result<(), Failure> {
     if proxy.http {
-        hop_connect(&mut stream, host, port, proxy.auth_header.as_deref())?;
+        hop_connect(stream, host, port, proxy.auth_header.as_deref())?;
     } else if proxy.socks4 {
-        socks4_connect(&mut stream, proxy, host, port)?;
+        socks4_connect(stream, proxy, host, port)?;
     } else {
-        socks_greeting(&mut stream, proxy)?;
+        socks_greeting(stream, proxy)?;
         let mut request = [0u8; 262];
         let end = match host.parse::<std::net::IpAddr>() {
             Ok(std::net::IpAddr::V4(ip)) => {
@@ -691,11 +867,11 @@ pub(crate) fn tcp_via(proxy: &UpstreamProxy, host: &str, port: u16) -> Result<Co
             .write_all(&request[..end + 2])
             .map_err(|_| Failure::Io)?;
         // The hop's bound address is not the edge's: read past it and drop it, the connection itself is the answer.
-        if matches!(socks_reply(&mut stream)?, SocksReply::Refused) {
+        if matches!(socks_reply(stream)?, SocksReply::Refused) {
             return Err(Failure::Io);
         }
     }
-    Ok(stream)
+    Ok(())
 }
 
 /// One SOCKS4/4a CONNECT: an IPv4 literal rides in the four address bytes, a name rides after the
@@ -761,6 +937,48 @@ fn tcp_to_proxy(proxy: &UpstreamProxy) -> Option<Connection> {
     };
     let stream = stream?;
     if proxy.tls {
+        let cfg = ferrox_core::tls::TlsConfig {
+            server_name: proxy.host.to_string(),
+            alpn: std::sync::Arc::from(Vec::new()),
+            roots: crate::quic::system_roots(),
+            pins: ferrox_core::foxy::pin::Pins::default(),
+            cert_pins: std::sync::Arc::from([[0u8; 32]; 0]),
+            verify_names: std::sync::Arc::from(Vec::new()),
+            cipher_suites: std::sync::Arc::from(Vec::new()),
+            curves: std::sync::Arc::from(Vec::new()),
+            insecure: false,
+            resumption: false,
+            ..Default::default()
+        };
+        Connection::tls_proxy(stream, &cfg).ok()
+    } else {
+        Some(stream)
+    }
+}
+
+fn tcp_to_proxy_within(proxy: &UpstreamProxy, deadline: Instant) -> Option<Connection> {
+    let peers: Vec<SocketAddr> = match edge_peer(&proxy.host, proxy.port) {
+        Some(peer) => vec![peer],
+        None => crate::proxy::resolve_edge_addrs(&proxy.host, proxy.port)?,
+    };
+    let mut stream = None;
+    for addr in peers {
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())?;
+        if let Ok(found) = crate::conn::dial_tcp(&addr, left.min(CONNECT_TIMEOUT)) {
+            let _ = found.set_nodelay(true);
+            stream = Some(found);
+            break;
+        }
+    }
+    let stream = stream?;
+    if proxy.tls {
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())?;
+        let _ = stream.set_read_timeout(Some(left));
+        let _ = stream.set_write_timeout(Some(left));
         let cfg = ferrox_core::tls::TlsConfig {
             server_name: proxy.host.to_string(),
             alpn: std::sync::Arc::from(Vec::new()),
@@ -957,6 +1175,24 @@ impl std::fmt::Debug for OperaTls {
     }
 }
 
+fn opera_tls_config(
+    dial: &FoxyDial,
+    omit_sni: bool,
+    fake_sni: Option<&str>,
+) -> ferrox_core::tls::TlsConfig {
+    let mut cfg = tls_config(dial);
+    // The edge speaks plain HTTP/1.1 CONNECT and selects no ALPN, so the hello offers none.
+    cfg.alpn = std::sync::Arc::from(Vec::<Vec<u8>>::new());
+    if let Some(fake) = fake_sni.filter(|name| !name.is_empty()) {
+        fake.clone_into(&mut cfg.server_name);
+        cfg.omit_sni = false;
+        cfg.verify_names = std::sync::Arc::from([dial.host.to_string()]);
+    } else {
+        cfg.omit_sni = omit_sni;
+    }
+    cfg
+}
+
 impl OperaTls {
     /// Opens the TLS leg to one endpoint, with SNI omitted or a fake host presented while the real certificate name verifies the chain.
     pub(crate) fn open(
@@ -964,16 +1200,7 @@ impl OperaTls {
         omit_sni: bool,
         fake_sni: Option<&str>,
     ) -> Result<Self, Failure> {
-        let mut cfg = tls_config(dial);
-        // The edge speaks plain HTTP/1.1 CONNECT and selects no ALPN, so the hello offers none.
-        cfg.alpn = std::sync::Arc::from(Vec::<Vec<u8>>::new());
-        if let Some(fake) = fake_sni.filter(|name| !name.is_empty()) {
-            fake.clone_into(&mut cfg.server_name);
-            cfg.omit_sni = false;
-            cfg.verify_names = std::sync::Arc::from([dial.host.to_string()]);
-        } else {
-            cfg.omit_sni = omit_sni;
-        }
+        let cfg = opera_tls_config(dial, omit_sni, fake_sni);
         let tls = if let Some(proxy) = dial.upstream.as_ref() {
             edge_over_hop_with(proxy, dial, &cfg)?
         } else {
@@ -985,6 +1212,36 @@ impl OperaTls {
                         .ok_or(Failure::Io)?
                         .into_iter(),
                     &cfg,
+                )?,
+            }
+        };
+        Ok(Self {
+            tls,
+            wait: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// The same open bounded as a whole by `wait`, for probes whose caller's budget must cover dial, TLS and retries.
+    pub(crate) fn open_within(
+        dial: &FoxyDial,
+        omit_sni: bool,
+        fake_sni: Option<&str>,
+        wait: Duration,
+    ) -> Result<Self, Failure> {
+        let deadline = Instant::now() + wait;
+        let cfg = opera_tls_config(dial, omit_sni, fake_sni);
+        let tls = if let Some(proxy) = dial.upstream.as_ref() {
+            edge_over_hop_within(proxy, dial, &cfg, deadline)?
+        } else {
+            match dial.address.or_else(|| edge_peer(&dial.host, dial.port)) {
+                Some(peer) => dial_peers_within(dial, std::iter::once(peer), &cfg, deadline)?,
+                None => dial_peers_within(
+                    dial,
+                    crate::proxy::resolve_edge_addrs(&dial.host, dial.port)
+                        .ok_or(Failure::Io)?
+                        .into_iter(),
+                    &cfg,
+                    deadline,
                 )?,
             }
         };
@@ -1029,7 +1286,13 @@ pub(crate) fn opera_open_h1_within(
     wait: Duration,
 ) -> Result<Tls1, Failure> {
     let _cap = crate::budgets::cap_handshake(wait);
-    OperaTls::open(dial, omit_sni, fake_sni)?.connect_within(target, credential, wait)
+    let deadline = Instant::now() + wait;
+    let tls = OperaTls::open_within(dial, omit_sni, fake_sni, wait)?;
+    let left = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+        .ok_or(Failure::Stream)?;
+    tls.connect_within(target, credential, left)
 }
 
 /// Walks the CONNECT answer a window at a time and parses it where the octets landed: the head never enters a buffer of its own. What the last read took past `\r\n\r\n` is the tunnel's own first byte stream, so it comes back as exactly-sized tail rather than being discarded and re-waited for on the socket.
@@ -3075,6 +3338,10 @@ impl Tls1 {
         self.tls.get_ref().set_read_timeout(Some(quantum))
     }
 
+    pub(crate) fn arm_write_timeout(&self, wait: Duration) -> std::io::Result<()> {
+        self.tls.get_ref().set_write_timeout(Some(wait))
+    }
+
     /// The arm for a lane whose lock both relay directions share: the blocking read takes one grain — `SESSION_POLL`, the cadence a shared lock is armed with elsewhere in the app — and the rest of the quantum is spent outside the lock, parked on the socket `read_wait` hands back. A writer then waits out a grain, not a wait.
     pub(crate) fn set_relay_quantum(&mut self, quantum: Duration) -> std::io::Result<()> {
         self.park = Some(quantum);
@@ -5024,6 +5291,14 @@ impl Tunnel {
     pub(crate) fn arm_read_timeout(&self, wait: Duration) -> std::io::Result<()> {
         match self {
             Self::H1(lane) => lane.set_read_quantum(wait),
+            _ => Ok(()),
+        }
+    }
+
+    /// Bounds one blocking write on carriers that own a socket; a carrier with its own queueing ignores the socket bound.
+    pub(crate) fn arm_write_timeout(&self, wait: Duration) -> std::io::Result<()> {
+        match self {
+            Self::H1(lane) => lane.arm_write_timeout(wait),
             _ => Ok(()),
         }
     }

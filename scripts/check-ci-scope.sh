@@ -14,7 +14,7 @@ if git grep -n -E 'github\.event\.pull_request\.base\.sha' -- .github/workflows;
   exit 1
 fi
 
-if ! grep -Fq "    if: needs.plan.outputs.rust == 'true' && contains(needs.plan.outputs.methods, 'shadowquic')" .github/workflows/ci.yml; then
-  echo "::error::ci.yml must gate ShadowQUIC proof on rust and its own method, not a wide plan" >&2
+if ! grep -Fq "    if: needs.plan.outputs.rust == 'true' && (contains(needs.plan.outputs.methods, 'shadowquic') || needs.plan.outputs.wide == 'true')" .github/workflows/ci.yml; then
+  echo "::error::ci.yml must gate ShadowQUIC proof on rust and its own method or a wide plan" >&2
   exit 1
 fi

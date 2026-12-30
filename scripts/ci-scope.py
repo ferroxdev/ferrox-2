@@ -413,11 +413,14 @@ def classify(changed: list[str], scopes: dict[str, dict[str, list[str]]],
     attributed: list[str] = []
     rust = False
     links = False
+    lockfile_changed = False
     # A plan with nothing to look at has no evidence to narrow on, so it runs wide.
     shared = "" if changed else "no changed-path list to plan against"
     for path in changed:
         if path.startswith(TOOL):
             continue
+        if path == "Cargo.lock":
+            lockfile_changed = True
         if path.startswith(("dist/", "crates/ferrox-app/")) \
                 or path == "scripts/check-share-links.py":
             links = True
@@ -433,14 +436,8 @@ def classify(changed: list[str], scopes: dict[str, dict[str, list[str]]],
             continue
         owners = [name for name, scope in scopes.items()
                   if any(fnmatch.fnmatch(path, g) for g in scope.get("paths", []))]
-        if len(owners) == 1:
-            methods.add(owners[0])
-            continue
-        if len(owners) > 1:
-            unclaimed.add(path)
-            shared = f"{path} is claimed by {' and '.join(sorted(owners))}"
-            continue
-        if is_shared_source(path):
+        always_shared = path.startswith("crates/ferrox-cli/src/")
+        if is_shared_source(path) and (always_shared or not owners):
             found = (names or {}).get(path)
             if found is not None and not found:
                 continue
@@ -460,6 +457,13 @@ def classify(changed: list[str], scopes: dict[str, dict[str, list[str]]],
                     else f"{path} changes rows or items no method page claims")
             unclaimed.add(path)
             continue
+        if len(owners) == 1:
+            methods.add(owners[0])
+            continue
+        if len(owners) > 1:
+            unclaimed.add(path)
+            shared = f"{path} is claimed by {' and '.join(sorted(owners))}"
+            continue
         if path.startswith(("scripts/", ".github/", "upstream/", "crates/", ".cargo/")) \
                 or path in ROOT_RUST_CONFIG \
                 or path.endswith(SHARED_SUFFIXES):
@@ -469,7 +473,8 @@ def classify(changed: list[str], scopes: dict[str, dict[str, list[str]]],
     reason = shared or ("" if methods else "nothing a method page owns")
     return {"wide": wide, "reason": reason, "methods": sorted(methods),
             "unclaimed": sorted(unclaimed), "attributed": attributed,
-            "planned": bool(changed), "rust": rust, "links": links}
+            "planned": bool(changed), "rust": rust, "links": links,
+            "lockfile_changed": lockfile_changed}
 
 
 def is_shared_source(path: str) -> bool:
@@ -607,6 +612,7 @@ def output_flags(plan: dict) -> dict[str, str]:
         "wide": "true" if plan["wide"] else "false",
         "rust": "true" if plan["rust"] or not plan["planned"] else "false",
         "links": "true" if plan["links"] or not plan["planned"] else "false",
+        "lockfile_changed": "true" if plan.get("lockfile_changed") else "false",
         "methods": ",".join(plan["methods"]),
         "cells": ",".join(plan["scenarios"]),
         "engines": ",".join(plan["engines"]),
@@ -926,6 +932,7 @@ FIXTURES = [
     ("a page-owned script and workflow",
      ["scripts/opera-live.py", ".github/workflows/opera-live.yml"],
      False, ["carrier-opera"]),
+    ("a mixed shared CLI file", ["crates/ferrox-cli/src/config.rs"], True, None),
 ]
 
 # The same paths with their hunks attributed: what a shared file owes is the item
@@ -971,6 +978,14 @@ ATTRIBUTED = [
      ["scripts/expected-ops.txt"],
      {"scripts/expected-ops.txt": [("fill_exact", ["record-layer"])]},
      False, ["record-layer"]),
+    ("a shared config file, an Opera item",
+     ["crates/ferrox-cli/src/config.rs"],
+     {"crates/ferrox-cli/src/config.rs": [("opera_outbound", ["carrier-opera"])]},
+     False, ["carrier-opera"]),
+    ("a shared config file, another method's entry",
+     ["crates/ferrox-cli/src/config.rs"],
+     {"crates/ferrox-cli/src/config.rs": [("psiphon_outbound", [])]},
+     True, None),
 ]
 
 RUST_SIDES = """
@@ -1075,6 +1090,9 @@ def cmd_selftest(args: argparse.Namespace) -> int:
         ("a rung of the relay is claimed by its page", "dial_vmess_rung", ["vmess"]),
         ("a relay helper is claimed by nobody", "read_exact", []),
         ("the request decoder is claimed by nobody", "decode_request", []),
+        ("a shared config Opera item belongs to its page", "opera_outbound",
+         ["carrier-opera", "engine-api", "engine-router"]),
+        ("a shared config non-Opera entry is not Opera's", "load_psiphon_location", []),
     ]:
         got = pages_for(name, scopes)
         ok = got == want
@@ -1146,10 +1164,21 @@ def cmd_selftest(args: argparse.Namespace) -> int:
     # has an empty change list and so never sees a .rs path at all.
     scheduled = output_flags(build_plan(root, []))
     ok = scheduled["wide"] == "true" and scheduled["rust"] == "true" \
-        and scheduled["links"] == "true"
+        and scheduled["links"] == "true" and scheduled["lockfile_changed"] == "false"
     failed += 0 if ok else 1
     print(f"selftest: {'ok  ' if ok else 'FAIL'} --wide still owes the build "
           f"and its tests (rust={scheduled['rust']})")
+    lock_only = output_flags(build_plan(root, ["Cargo.lock"]))
+    ok = lock_only["wide"] == "true" and lock_only["rust"] == "true" \
+        and lock_only["lockfile_changed"] == "true" and lock_only["methods"] == ""
+    failed += 0 if ok else 1
+    print(f"selftest: {'ok  ' if ok else 'FAIL'} a lockfile-only move reaches the proofs "
+          f"(lockfile_changed={lock_only['lockfile_changed']}, methods={lock_only['methods']!r})")
+    source_only = output_flags(build_plan(root, ["crates/ferrox-app/src/vmess.rs"]))
+    ok = source_only["lockfile_changed"] == "false"
+    failed += 0 if ok else 1
+    print(f"selftest: {'ok  ' if ok else 'FAIL'} a source edit is not a lockfile move "
+          f"(lockfile_changed={source_only['lockfile_changed']})")
     for label, changed, want in [
         ("a CLI edit owes the share-link gate", ["dist/ferrox-cli.sh"], True),
         ("a script edit owes it too",

@@ -88,6 +88,19 @@ pub fn fronts(list: &str) -> Vec<String> {
         .collect()
 }
 
+/// The fronts the engine will actually listen on: Opera's socks mode drops the one it does not serve.
+pub fn effective_fronts(options: &Options) -> Vec<String> {
+    let opera = options.outbound == Some(Outbound::Opera);
+    fronts(&options.fronts)
+        .into_iter()
+        .filter(|front| {
+            !(opera
+                && (options.opera.socks_mode == "socks" && front == "http"
+                    || options.opera.socks_mode == "http" && front != "http"))
+        })
+        .collect()
+}
+
 pub fn port_of(front: &str, ports: Ports) -> u16 {
     match front {
         "socks" => ports.socks,
@@ -618,9 +631,14 @@ pub fn opera_outbound(options: &Options, paths: &Paths) -> Value {
         };
         settings.insert("stateFile".to_owned(), json!(state.to_string_lossy()));
     }
+    let api_cache = if o.api_cache.is_empty() {
+        paths.opera_api_cache.clone()
+    } else {
+        PathBuf::from(&o.api_cache)
+    };
     settings.insert(
         "apiCacheFile".to_owned(),
-        json!(paths.opera_api_cache.to_string_lossy()),
+        json!(api_cache.to_string_lossy()),
     );
     if !o.api_address.is_empty() {
         settings.insert("apiAddress".to_owned(), json!(o.api_address));
@@ -1687,7 +1705,7 @@ pub fn plan_ports(options: &Options, paths: &Paths, scan: bool) -> Result<Ports,
         http: options.http,
         mixed: options.mixed,
     };
-    let fronts = fronts(&options.fronts);
+    let fronts = effective_fronts(options);
     let mut fixed = [options.socks_set, options.http_set, options.mixed_set];
     if paths.cfg.exists() {
         adopted_ports(&paths.cfg, &fronts, &mut fixed, &mut ports);
@@ -2064,6 +2082,22 @@ mod tests {
     fn fronts_trims_and_drops_empty_entries() {
         assert_eq!(fronts(" socks, ,http , mixed"), ["socks", "http", "mixed"]);
         assert_eq!(fronts(" , "), Vec::<String>::new());
+    }
+
+    #[test]
+    fn effective_fronts_follow_opera_socks_mode() {
+        let mut options = options();
+        assert_eq!(effective_fronts(&options), ["socks", "http", "mixed"]);
+        options.outbound = Some(Outbound::Opera);
+        options.opera.socks_mode = "socks".to_owned();
+        assert_eq!(effective_fronts(&options), ["socks", "mixed"]);
+        options.opera.socks_mode = "http".to_owned();
+        assert_eq!(effective_fronts(&options), ["http"]);
+        options.opera.socks_mode = "both".to_owned();
+        assert_eq!(effective_fronts(&options), ["socks", "http", "mixed"]);
+        options.fronts = "http".to_owned();
+        options.opera.socks_mode = "socks".to_owned();
+        assert_eq!(effective_fronts(&options), Vec::<String>::new());
     }
 
     #[test]
@@ -2827,6 +2861,24 @@ mod tests {
         assert_eq!(split_bind_address("::1"), ("::1", None));
         assert_eq!(split_bind_address("localhost:bad"), ("localhost:bad", None));
         assert_eq!(split_bind_address("127.0.0.1"), ("127.0.0.1", None));
+    }
+
+    #[test]
+    fn opera_settings_use_the_selected_api_cache_path() {
+        let dir = scratch("opera-api-cache");
+        let paths = Paths::with_dirs(dir.clone(), dir.join("state"), None);
+        let mut options = options();
+        options.outbound = Some(Outbound::Opera);
+        assert_eq!(
+            opera_outbound(&options, &paths)["settings"]["apiCacheFile"],
+            Value::String(paths.opera_api_cache.to_string_lossy().into_owned())
+        );
+        options.opera.api_cache = "/tmp/opera-custom.api".to_owned();
+        assert_eq!(
+            opera_outbound(&options, &paths)["settings"]["apiCacheFile"],
+            "/tmp/opera-custom.api"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
