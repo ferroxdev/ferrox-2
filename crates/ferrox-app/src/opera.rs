@@ -1679,15 +1679,16 @@ impl OperaOut {
     }
 
     fn health_loop(&self, stop: &AtomicBool) {
-        let tick = Duration::from_secs(1);
         let interval = Duration::from_secs(self.settings.health_secs.max(1));
         let mut waited = Duration::ZERO;
         while !stop.load(Ordering::Relaxed) {
-            std::thread::park_timeout(tick);
+            let wait = self.health_wait(waited, interval);
+            let before = Instant::now();
+            std::thread::park_timeout(wait);
             if stop.load(Ordering::Relaxed) {
                 return;
             }
-            waited += tick;
+            waited += before.elapsed();
             self.sweep_doh();
             self.maybe_refresh_blocklist();
             if waited >= interval {
@@ -1695,6 +1696,27 @@ impl OperaOut {
                 self.health_tick();
             }
         }
+    }
+
+    /// Parks exactly until the next health tick, `DoH` sweep or block-list refresh instead of waking every second while idle.
+    fn health_wait(&self, waited: Duration, interval: Duration) -> Duration {
+        let floor = Duration::from_millis(1);
+        let mut wait = interval.saturating_sub(waited).max(floor);
+        if let Ok(guard) = self.doh.lock()
+            && let Some(session) = guard.as_ref()
+        {
+            let left = (session.last_used + Duration::from_secs(DOH_IDLE_SECS))
+                .saturating_duration_since(Instant::now());
+            wait = wait.min(left.max(floor));
+        }
+        if !self.settings.dns_block_urls.is_empty() {
+            let next = self
+                .runtime
+                .lock()
+                .map_or(0, |runtime| runtime.next_block_refresh);
+            wait = wait.min(Duration::from_secs(next.saturating_sub(now_secs()).max(1)));
+        }
+        wait
     }
 
     /// One periodic pass: refresh URL block lists, verify the live tunnel and rotate the pool after a dead answer.
