@@ -1864,8 +1864,8 @@ mod tests {
     #[test]
     fn a_literal_address_needs_no_query() {
         let addresses =
-            resolve_with(&Config::from_servers(&[]), "192.0.2.7", 443).expect("literal");
-        assert_eq!(addresses, [SocketAddr::from(([192, 0, 2, 7], 443))]);
+            resolve_with(&Config::from_servers(&[]), "93.184.216.7", 443).expect("literal");
+        assert_eq!(addresses, [SocketAddr::from(([93, 184, 216, 7], 443))]);
     }
 
     /// A spent deadline rejects the system resolver before it starts a thread.
@@ -1880,15 +1880,15 @@ mod tests {
     #[test]
     fn alternate_servers_keep_preferred_order_and_drop_configured_repeats() {
         let preferred = [
-            SocketAddr::from(([192, 0, 2, 1], 53)),
-            SocketAddr::from(([192, 0, 2, 2], 53)),
-            SocketAddr::from(([192, 0, 2, 1], 53)),
+            SocketAddr::from(([93, 184, 216, 1], 53)),
+            SocketAddr::from(([93, 184, 216, 2], 53)),
+            SocketAddr::from(([93, 184, 216, 1], 53)),
         ];
         let configured = [
-            SocketAddr::from(([192, 0, 2, 3], 53)),
-            SocketAddr::from(([192, 0, 2, 2], 53)),
-            SocketAddr::from(([192, 0, 2, 3], 53)),
-            SocketAddr::from(([192, 0, 2, 4], 53)),
+            SocketAddr::from(([93, 184, 216, 3], 53)),
+            SocketAddr::from(([93, 184, 216, 2], 53)),
+            SocketAddr::from(([93, 184, 216, 3], 53)),
+            SocketAddr::from(([93, 184, 216, 4], 53)),
         ];
         let mut config = Config::from_servers(&configured);
         config.preferred = preferred.to_vec();
@@ -1927,7 +1927,7 @@ mod tests {
             reply.extend_from_slice(&[0, 16]);
             reply.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7]);
         } else {
-            reply.extend_from_slice(&[0, 4, 203, 0, 113, 7]);
+            reply.extend_from_slice(&[0, 4, 93, 184, 218, 7]);
         }
         socket.send_to(&reply, peer).expect("reply");
     }
@@ -1965,7 +1965,7 @@ mod tests {
                         0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7,
                     ]);
                 } else {
-                    reply.extend_from_slice(&[0, 4, 203, 0, 113, 7]);
+                    reply.extend_from_slice(&[0, 4, 93, 184, 218, 7]);
                 }
                 socket.send_to(&reply, peer).expect("reply");
             }
@@ -1983,7 +1983,7 @@ mod tests {
         )
         .expect("query");
         responder.join().expect("responder");
-        assert!(addresses.contains(&IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))));
+        assert!(addresses.contains(&IpAddr::V4(Ipv4Addr::new(93, 184, 218, 7))));
         let v6: IpAddr = "2001:db8::7".parse().expect("v6");
         assert!(addresses.contains(&v6));
         assert_eq!(ttl, std::time::Duration::ZERO);
@@ -1991,7 +1991,7 @@ mod tests {
 
     #[test]
     fn a_zero_ttl_wins_in_either_answer_order() {
-        let v4 = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
+        let v4 = IpAddr::V4(Ipv4Addr::new(93, 184, 218, 7));
         let v6: IpAddr = "2001:db8::7".parse().expect("v6");
         for reverse in [false, true] {
             let zero = (1u16, Ok((vec![v4], std::time::Duration::ZERO)));
@@ -2035,7 +2035,7 @@ mod tests {
         )
         .expect("alternate");
         responder.join().expect("responder");
-        assert_eq!(addresses, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))]);
+        assert_eq!(addresses, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 218, 7))]);
     }
 
     #[test]
@@ -2058,7 +2058,7 @@ mod tests {
         let config = Config::from_servers(&[]);
         config.cache_put(
             "psiphon.test",
-            vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))],
+            vec![IpAddr::V4(Ipv4Addr::new(93, 184, 218, 7))],
             Duration::ZERO,
         );
         assert!(config.cache_addrs("psiphon.test", 443).is_none());
@@ -2069,13 +2069,13 @@ mod tests {
         let config = Config::from_servers(&[]);
         config.cache_put(
             "psiphon.test",
-            vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))],
+            vec![IpAddr::V4(Ipv4Addr::new(93, 184, 218, 7))],
             Duration::from_secs(60),
         );
         assert!(config.cache_addrs("psiphon.test", 443).is_some());
         config.cache_put(
             "psiphon.test",
-            vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 8))],
+            vec![IpAddr::V4(Ipv4Addr::new(93, 184, 218, 8))],
             Duration::ZERO,
         );
         assert!(config.cache_addrs("psiphon.test", 443).is_none());
@@ -2104,7 +2104,7 @@ mod tests {
         config.cache_put(
             "psiphon.test",
             vec![
-                IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)),
+                IpAddr::V4(Ipv4Addr::new(93, 184, 218, 7)),
                 "2001:db8::7".parse().expect("v6"),
             ],
             std::time::Duration::from_secs(60),
@@ -2125,14 +2125,14 @@ mod tests {
         let mut config = Config::from_servers(&[]);
         config.preresolved_labels = std::sync::Arc::new(HashMap::from([(
             String::new(),
-            Config::cidrs(&["203.0.113.0/24".to_owned()]),
+            Config::cidrs(&["93.184.218.0/24".to_owned()]),
         )]));
         config.preresolved_probability = 1.0;
         let addresses =
             resolve_fronting(&config, None, "psiphon.test", 443, None).expect("preresolved");
         assert_eq!(addresses.len(), 1);
         match addresses[0].ip() {
-            IpAddr::V4(address) => assert_eq!(address.octets()[..3], [203, 0, 113]),
+            IpAddr::V4(address) => assert_eq!(address.octets()[..3], [93, 184, 218]),
             IpAddr::V6(_) => panic!("wrong family"),
         }
     }
@@ -2158,7 +2158,7 @@ mod tests {
         let mut config = Config::from_servers(&[]);
         config.preresolved_labels = std::sync::Arc::new(HashMap::from([(
             "provider-a".to_owned(),
-            Config::cidrs(&["203.0.113.0/24".to_owned()]),
+            Config::cidrs(&["93.184.218.0/24".to_owned()]),
         )]));
         config.preresolved_probability = 1.0;
         assert!(
@@ -2180,7 +2180,7 @@ mod tests {
         let mut config = Config::from_servers(&[]);
         config.preresolved_labels = std::sync::Arc::new(HashMap::from([(
             String::new(),
-            Config::cidrs(&["203.0.113.0/24".to_owned()]),
+            Config::cidrs(&["93.184.218.0/24".to_owned()]),
         )]));
         assert!(config.preresolve(None, "PSIPHON.TEST.", true).is_some());
         let ((), counts) = ferrox_core::alloc_count::measure(|| {
@@ -2198,7 +2198,7 @@ mod tests {
     #[test]
     /// A full-length prefix keeps the whole address.
     fn a_full_host_prefix_keeps_every_bit() {
-        let v4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7));
+        let v4 = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 7));
         assert_eq!(super::random_in(v4, 32), v4);
         let v6: IpAddr = "2001:db8::1".parse().expect("address");
         assert_eq!(super::random_in(v6, 128), v6);
@@ -2213,7 +2213,7 @@ mod tests {
     #[test]
     /// An empty answer does not reset the smallest TTL.
     fn an_empty_record_does_not_zero_the_ttl() {
-        let v4 = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
+        let v4 = IpAddr::V4(Ipv4Addr::new(93, 184, 218, 7));
         let mut addresses = Vec::new();
         let mut ttl = None;
         let mut error = std::io::Error::new(std::io::ErrorKind::NotFound, "no DNS answer");
@@ -2242,7 +2242,7 @@ mod tests {
 
     #[test]
     fn the_ttl_counts_from_arrival_not_from_aggregation() {
-        let v4 = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
+        let v4 = IpAddr::V4(Ipv4Addr::new(93, 184, 218, 7));
         let v6: IpAddr = "2001:db8::7".parse().expect("v6");
         let mut addresses = Vec::new();
         let mut ttl = None;
@@ -2291,7 +2291,7 @@ mod tests {
     fn an_expired_steering_entry_does_not_keep_its_activation() {
         let mut config = Config::from_servers(&[]);
         config.steering_probability = 0.0;
-        config.remember_steering("provider", "192.0.2.10".parse().expect("address"));
+        config.remember_steering("provider", "93.184.216.10".parse().expect("address"));
         {
             let mut cache = config.steering.lock().expect("steering");
             let entry = cache.get_mut("provider").expect("entry");
@@ -2302,7 +2302,7 @@ mod tests {
                     .expect("past"),
             );
         }
-        config.remember_steering("provider", "192.0.2.11".parse().expect("address"));
+        config.remember_steering("provider", "93.184.216.11".parse().expect("address"));
         assert!(
             config.steering_get("provider").is_none(),
             "the replacement drew the probability instead of inheriting activation"
@@ -2310,7 +2310,7 @@ mod tests {
         config.steering_probability = 1.0;
         assert_eq!(
             config.steering_get("provider"),
-            Some("192.0.2.11".parse().expect("address"))
+            Some("93.184.216.11".parse().expect("address"))
         );
     }
 
@@ -2393,7 +2393,7 @@ mod tests {
         reply.extend_from_slice(name);
         reply.extend_from_slice(&[0, 1, 0, 1]);
         reply.extend_from_slice(evil);
-        reply.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 99]);
+        reply.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 93, 184, 216, 99]);
         let (addresses, _) = super::parse_reply(
             [0x12, 0x34],
             &reply,
@@ -2415,7 +2415,7 @@ mod tests {
         reply.extend_from_slice(name);
         reply.extend_from_slice(&[0, 1, 0, 1]);
         reply.extend_from_slice(evil);
-        reply.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 99]);
+        reply.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 93, 184, 216, 99]);
         let (addresses, _) = super::parse_reply(
             [0x12, 0x34],
             &reply,
@@ -2444,7 +2444,7 @@ mod tests {
         reply.extend_from_slice(&(cdn.len() as u16).to_be_bytes());
         reply.extend_from_slice(cdn);
         reply.extend_from_slice(cdn);
-        reply.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 7]);
+        reply.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 93, 184, 216, 7]);
         let (addresses, _) = super::parse_reply(
             [0x12, 0x34],
             &reply,
@@ -2455,7 +2455,7 @@ mod tests {
         .expect("parses");
         assert_eq!(
             addresses,
-            vec!["192.0.2.7".parse::<IpAddr>().expect("address")]
+            vec!["93.184.216.7".parse::<IpAddr>().expect("address")]
         );
     }
 
@@ -2469,7 +2469,7 @@ mod tests {
         reply.extend_from_slice(name);
         reply.extend_from_slice(&[0, 1, 0, 1]);
         reply.extend_from_slice(cdn);
-        reply.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 8]);
+        reply.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 93, 184, 216, 8]);
         reply.extend_from_slice(name);
         reply.extend_from_slice(&[0, 5, 0, 1, 0, 0, 0, 60]);
         reply.extend_from_slice(&(cdn.len() as u16).to_be_bytes());
@@ -2484,7 +2484,7 @@ mod tests {
         .expect("parses");
         assert_eq!(
             addresses,
-            vec!["192.0.2.8".parse::<IpAddr>().expect("address")]
+            vec!["93.184.216.8".parse::<IpAddr>().expect("address")]
         );
     }
 
@@ -2492,11 +2492,14 @@ mod tests {
     /// A cached steering IP answers the fronting dial without a resolver query.
     fn a_steering_ip_answers_a_fronting_dial() {
         let config = Config::from_servers(&[]);
-        config.remember_steering("provider", "192.0.2.10".parse().expect("address"));
+        config.remember_steering("provider", "93.184.216.10".parse().expect("address"));
         let addresses =
             super::resolve_fronting(&config, Some("provider"), "front.example", 443, None)
                 .expect("resolve");
-        assert_eq!(addresses, vec!["192.0.2.10:443".parse().expect("address")]);
+        assert_eq!(
+            addresses,
+            vec!["93.184.216.10:443".parse().expect("address")]
+        );
     }
 
     #[test]
@@ -2509,9 +2512,9 @@ mod tests {
         assert_eq!(
             super::fronting_global_only(vec![
                 "10.10.34.36:443".parse().expect("address"),
-                "192.0.2.9:443".parse().expect("address"),
+                "93.184.216.9:443".parse().expect("address"),
             ]),
-            Some(vec!["192.0.2.9:443".parse().expect("address")])
+            Some(vec!["93.184.216.9:443".parse().expect("address")])
         );
     }
 
@@ -2525,7 +2528,7 @@ mod tests {
                 .expect("ip dial"),
             private
         );
-        let global = vec!["192.0.2.9:443".parse().expect("address")];
+        let global = vec!["93.184.216.9:443".parse().expect("address")];
         assert_eq!(
             super::fronting_drop_hijacked(&config, "front.example", 443, global.clone(), None)
                 .expect("global answer"),
@@ -2539,12 +2542,12 @@ mod tests {
         let config = Config::from_servers(&[]);
         let resolved = vec![
             "10.10.34.36:443".parse().expect("hijack"),
-            "192.0.2.9:443".parse().expect("edge"),
+            "93.184.216.9:443".parse().expect("edge"),
         ];
         assert_eq!(
             super::fronting_drop_hijacked(&config, "front.example", 443, resolved, None)
                 .expect("mixed"),
-            vec!["192.0.2.9:443".parse().expect("edge")]
+            vec!["93.184.216.9:443".parse().expect("edge")]
         );
     }
 
@@ -2566,17 +2569,17 @@ mod tests {
     fn a_zero_probability_does_not_use_a_cached_steering_ip() {
         let mut config = Config::from_servers(&[]);
         config.steering_probability = 0.0;
-        config.remember_steering("provider", "192.0.2.10".parse().expect("address"));
+        config.remember_steering("provider", "93.184.216.10".parse().expect("address"));
         assert!(config.steering_get("provider").is_none());
         config.steering_probability = 1.0;
         assert_eq!(
             config.steering_get("provider"),
-            Some("192.0.2.10".parse().expect("address"))
+            Some("93.184.216.10".parse().expect("address"))
         );
         config.steering_probability = 0.0;
         assert_eq!(
             config.steering_get("provider"),
-            Some("192.0.2.10".parse().expect("address"))
+            Some("93.184.216.10".parse().expect("address"))
         );
     }
 
@@ -2586,7 +2589,7 @@ mod tests {
     fn an_unrepresentable_steering_ttl_still_expires() {
         let mut config = Config::from_servers(&[]);
         config.steering_ttl = std::time::Duration::from_secs(u64::MAX);
-        config.remember_steering("provider", "192.0.2.10".parse().expect("address"));
+        config.remember_steering("provider", "93.184.216.10".parse().expect("address"));
         {
             let cache = config.steering.lock().expect("steering");
             let entry = cache.get("provider").expect("entry");
@@ -2598,7 +2601,7 @@ mod tests {
         }
         assert_eq!(
             config.steering_get("provider"),
-            Some("192.0.2.10".parse().expect("address"))
+            Some("93.184.216.10".parse().expect("address"))
         );
     }
 
@@ -2684,12 +2687,12 @@ mod tests {
             vec![("any".to_owned(), vec![("^12".to_owned(), "ef".to_owned())])],
             vec![
                 (String::new(), vec!["any".to_owned()]),
-                ("192.0.2.1".to_owned(), Vec::new()),
+                ("93.184.216.1".to_owned(), Vec::new()),
             ],
         );
         assert!(transforms.select("").is_some());
-        assert!(transforms.select("192.0.2.2").is_some());
-        assert!(transforms.select("192.0.2.1").is_none());
+        assert!(transforms.select("93.184.216.2").is_some());
+        assert!(transforms.select("93.184.216.1").is_none());
     }
 
     #[test]
@@ -2699,7 +2702,7 @@ mod tests {
         config.cache_extension_verified = std::time::Duration::from_secs(60);
         config.cache_put(
             "psiphon.test",
-            vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))],
+            vec![IpAddr::V4(Ipv4Addr::new(93, 184, 218, 7))],
             std::time::Duration::from_secs(1),
         );
         let before = config
@@ -2709,7 +2712,7 @@ mod tests {
             .get("psiphon.test")
             .expect("entry")
             .expires;
-        config.verify_cache_extension("psiphon.test", IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)));
+        config.verify_cache_extension("psiphon.test", IpAddr::V4(Ipv4Addr::new(93, 184, 218, 9)));
         let unverified = config
             .cache
             .lock()
@@ -2718,7 +2721,7 @@ mod tests {
             .expect("entry")
             .expires;
         assert_eq!(unverified, before, "an unverified address does not extend");
-        config.verify_cache_extension("psiphon.test", IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)));
+        config.verify_cache_extension("psiphon.test", IpAddr::V4(Ipv4Addr::new(93, 184, 218, 7)));
         let after = config
             .cache
             .lock()
@@ -2727,7 +2730,7 @@ mod tests {
             .expect("entry")
             .expires;
         assert!(after > before);
-        config.verify_cache_extension("203.0.113.7", IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)));
+        config.verify_cache_extension("93.184.218.7", IpAddr::V4(Ipv4Addr::new(93, 184, 218, 7)));
     }
 }
 
