@@ -35,6 +35,9 @@ DEFAULT_ROUNDS = 3
 DEFAULT_SPEED_RATIO = 1.0
 DEFAULT_CPU_RATIO = 1.0
 DEFAULT_MEM_RATIO = 1.0
+DEFAULT_LATENCY_RATIO = 1.0
+DEFAULT_JITTER_RATIO = 1.0
+LATENCY_ROUNDS = 8
 ENGINE_FILES = ("mod.rs", "proxy.rs", "se.rs", "tls.rs", "servers.csv")
 FRONT_LANES = {
     "socks": ("native", "opera-proxy-cli", "x-vpn"),
@@ -211,6 +214,47 @@ def curl(
                 except ValueError:
                     timing = (0.0, 0.0, 0.0)
     return result.returncode, timing[0], timing[1], timing[2], result.stderr
+
+
+def front_curl_args(front: str, port: int | None) -> list[str]:
+    if front == "http":
+        return ["-x", f"http://{LOOPBACK}:{port}"]
+    if front == "socks":
+        return ["--socks5-hostname", f"{LOOPBACK}:{port}"]
+    return ["--noproxy", "*"]
+
+
+def curl_latency(
+    front: str, port: int | None, url: str, out_path: Path, timeout: int = 20
+) -> tuple[float | None, str]:
+    command = [
+        "curl",
+        "-sS",
+        "--fail",
+        "--max-time",
+        str(timeout),
+    ]
+    command += front_curl_args(front, port)
+    command += ["-w", "%{time_starttransfer}", "-o", str(out_path), url]
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            env=clean_env(),
+            timeout=timeout + 30,
+        )
+    except (OSError, subprocess.SubprocessError) as why:
+        return None, str(why)
+    if result.returncode != 0:
+        return None, result.stderr.strip()
+    lines = [line for line in result.stdout.splitlines() if line.strip()]
+    if not lines:
+        return None, "curl printed no timing"
+    try:
+        return float(lines[-1]) * 1000.0, result.stderr
+    except ValueError:
+        return None, f"unparsable curl timing: {lines[-1]!r}"
 
 
 def probe_front(front: str, port: int, work_dir: Path, timeout: int = 20) -> bool:
@@ -423,6 +467,7 @@ def measure_front(
     proc: subprocess.Popen,
     runtime: Path,
     legs_path: Path,
+    latency_path: Path,
     bytes_each: int,
     rounds: int,
     target_url: str,
@@ -481,6 +526,21 @@ def measure_front(
             str(rounds),
         ],
     )
+    for _ in range(LATENCY_ROUNDS):
+        body = runtime / f"latency-{lane}-{front}.bin"
+        try:
+            ms, stderr = curl_latency(front, port, TRACE_URL, body, timeout=20)
+            if ms is not None and b"loc=" not in body.read_bytes():
+                ms, stderr = None, "trace answer missed loc="
+            if ms is None:
+                print(
+                    f"latency {lane} {front} probe failed: {stderr.strip()}",
+                    file=sys.stderr,
+                )
+                continue
+            append_row(latency_path, [lane, front, f"{ms:.3f}"])
+        finally:
+            body.unlink(missing_ok=True)
     complete = code == 0 and total_bytes == bytes_each * rounds and total_seconds > 0
     return complete
 
@@ -506,6 +566,7 @@ def run_lane(
     work_dir: Path,
     legs_path: Path,
     marks_path: Path,
+    latency_path: Path,
     bytes_each: int,
     rounds: int,
     target_url: str,
@@ -552,7 +613,16 @@ def run_lane(
             mark_ready(marks_path, lane, front, proc.pid, time.monotonic() - started)
         for front, port in realized:
             if not measure_front(
-                lane, front, port, proc, runtime, legs_path, bytes_each, rounds, target_url
+                lane,
+                front,
+                port,
+                proc,
+                runtime,
+                legs_path,
+                latency_path,
+                bytes_each,
+                rounds,
+                target_url,
             ):
                 ok = False
                 if lane == "native":
@@ -575,8 +645,10 @@ def run_live(args: argparse.Namespace) -> int:
     work_dir.mkdir(parents=True, exist_ok=True)
     legs_path = Path(args.legs)
     marks_path = Path(args.marks)
+    latency_path = Path(args.latency)
     legs_path.write_text("", encoding="utf-8")
     marks_path.write_text("", encoding="utf-8")
+    latency_path.write_text("", encoding="utf-8")
     native_state = runtime / "native-state"
     native_state.mkdir()
     cli_state = runtime / "cli-state"
@@ -611,6 +683,7 @@ def run_live(args: argparse.Namespace) -> int:
         work_dir,
         legs_path,
         marks_path,
+        latency_path,
         bytes_each,
         rounds,
         target_url,
@@ -639,6 +712,7 @@ def run_live(args: argparse.Namespace) -> int:
         work_dir,
         legs_path,
         marks_path,
+        latency_path,
         bytes_each,
         rounds,
         target_url,
@@ -655,6 +729,7 @@ def run_live(args: argparse.Namespace) -> int:
         work_dir,
         legs_path,
         marks_path,
+        latency_path,
         bytes_each,
         rounds,
         target_url,
@@ -672,6 +747,7 @@ def run_live(args: argparse.Namespace) -> int:
             work_dir,
             legs_path,
             marks_path,
+            latency_path,
             bytes_each,
             rounds,
             target_url,
@@ -733,6 +809,41 @@ def parse_marks(path: Path) -> dict[tuple[str, str, str], dict[str, float | int]
     return rows
 
 
+def parse_latency(path: Path) -> dict[tuple[str, str], list[float]]:
+    samples: dict[tuple[str, str], list[float]] = {}
+    if not path.is_file():
+        return samples
+    for line in path.read_text(encoding="utf-8").splitlines():
+        parts = line.split("\t")
+        if len(parts) != 3:
+            continue
+        try:
+            value = float(parts[2])
+        except ValueError:
+            continue
+        if math.isfinite(value) and value > 0:
+            samples.setdefault((parts[0], parts[1]), []).append(value)
+    return samples
+
+
+def median(values: list[float]) -> float:
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / 2.0
+
+
+def latency_stats(samples: list[float]) -> tuple[float, float, float] | None:
+    if len(samples) < 3:
+        return None
+    ordered = sorted(samples)
+    med = median(ordered)
+    p95 = ordered[min(len(ordered) - 1, max(0, math.ceil(0.95 * len(ordered)) - 1))]
+    jitter = median([abs(value - med) for value in ordered])
+    return med, p95, jitter
+
+
 def parse_control(path: Path | None) -> dict[str, float | int] | None:
     if path is None or not path.is_file():
         return None
@@ -782,6 +893,14 @@ def ratio_text(reference: float, native: float) -> tuple[str, float | None]:
     return f"{value:.2f}x", value
 
 
+def lower_ratio_text(reference: float, native: float) -> tuple[str, float | None]:
+    if native <= 0:
+        if reference <= 0:
+            return "1.00x", 1.0
+        return "inf", math.inf
+    return ratio_text(reference, native)
+
+
 def build_report(
     legs: dict[tuple[str, str], dict[str, float | int]],
     marks: dict[tuple[str, str, str], dict[str, float | int]],
@@ -791,6 +910,9 @@ def build_report(
     min_speed: float,
     min_cpu: float,
     min_mem: float,
+    latency: dict[tuple[str, str], list[float]] | None = None,
+    min_latency: float = DEFAULT_LATENCY_RATIO,
+    min_jitter: float = DEFAULT_JITTER_RATIO,
 ) -> tuple[str, list[str]]:
     expected = bytes_each * rounds
     lines: list[str] = []
@@ -804,11 +926,13 @@ def build_report(
         "`opera-proxy-cli` runs with `-country eu -no-relay -no-feed` so its bootstrap API "
         "path matches the native default; `x-vpn` is a CI-generated headless adapter around "
         "the pinned engine and selects EU; `opera-vpn-proxy` serves HTTP only on its fixed "
-        f"loopback port {PYPROXY_PORT}. Speed ratio is native over reference; CPU and RSS "
-        f"ratios are reference over native; every ratio is higher-is-better for native and "
-        f"gates at speed >= {min_speed:g}x, CPU >= {min_cpu:g}x and RSS >= {min_mem:g}x. "
-        "Reference failures are warning lines, not gates; native legs and ratios against "
-        "complete references gate."
+        f"loopback port {PYPROXY_PORT}. Each leg then takes {LATENCY_ROUNDS} small trace "
+        "probes for median latency, p95 latency and jitter (median absolute deviation). Speed "
+        "ratio is native over reference; CPU, RSS, latency and jitter ratios are reference "
+        "over native; every ratio is higher-is-better for native and gates at speed >= "
+        f"{min_speed:g}x, CPU >= {min_cpu:g}x, RSS >= {min_mem:g}x, latency >= "
+        f"{min_latency:g}x and jitter >= {min_jitter:g}x. Reference failures are warning "
+        "lines, not gates; native legs and ratios against complete references gate."
     )
     lines.append("")
     lines.append(
@@ -831,6 +955,27 @@ def build_report(
                 f"| {lane} | {front} | {row['bytes']} | {row['seconds']:.2f} | {speed} | "
                 f"{row['cpu']:.2f} | {row['rss']} | {row['peak']} | {ready_s} |"
             )
+    stats_cache: dict[tuple[str, str], tuple[float, float, float] | None] = {}
+    lines.append("")
+    lines.append(
+        "| implementation | front | latency median ms | latency p95 ms | jitter MAD ms | samples |"
+    )
+    lines.append("| --- | --- | ---: | ---: | ---: | ---: |")
+    for front, lanes in FRONT_LANES.items():
+        for lane in lanes:
+            samples = (latency or {}).get((lane, front), [])
+            info = latency_stats(samples)
+            stats_cache[(lane, front)] = info
+            if info is None:
+                lines.append(
+                    f"| {lane} | {front} | n/a | n/a | n/a | {len(samples)} |"
+                )
+            else:
+                med, p95, jitter = info
+                lines.append(
+                    f"| {lane} | {front} | {med:.1f} | {p95:.1f} | {jitter:.1f} | "
+                    f"{len(samples)} |"
+                )
     if control is not None:
         speed = (
             f"{control['speed'] / 1048576:.2f}"
@@ -851,31 +996,36 @@ def build_report(
     lines.append("")
     lines.append(
         "| front | reference | speed (native / ref) MiB/s | speed ratio | CPU (native / ref) s "
-        "| CPU ratio | RSS (native / ref) KiB | RSS ratio | gate |"
+        "| CPU ratio | RSS (native / ref) KiB | RSS ratio | latency ratio | jitter ratio | gate |"
     )
-    lines.append("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
+    lines.append(
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |"
+    )
     for front, lanes in FRONT_LANES.items():
         native = legs.get(("native", front))
         native_ok = complete(native, expected)
         if not native_ok:
             failures.append(f"native {front} leg is missing or incomplete")
+        native_latency = stats_cache.get(("native", front)) if latency is not None else None
         for reference_lane in lanes[1:]:
             reference = legs.get((reference_lane, front))
             if not complete(reference, expected):
                 lines.append(
                     f"| {front} | {reference_lane} | n/a | n/a | n/a | n/a | n/a | n/a | "
-                    "not gated (reference unavailable or failed) |"
+                    "n/a | n/a | not gated (reference unavailable or failed) |"
                 )
                 continue
             if not native_ok:
                 lines.append(
                     f"| {front} | {reference_lane} | n/a (native) | n/a | n/a (native) | n/a | "
-                    "n/a (native) | n/a | native missing |"
+                    "n/a (native) | n/a | n/a | n/a | native missing |"
                 )
                 continue
             speed_ratio_text, speed_ratio = ratio_text(native["speed"], reference["speed"])
             cpu_ratio_text, cpu_ratio = ratio_text(reference["cpu"], native["cpu"])
             rss_ratio_text, rss_ratio = ratio_text(reference["rss"], native["rss"])
+            latency_ratio_text = "n/a"
+            jitter_ratio_text = "n/a"
             gates = []
             if speed_ratio is not None and speed_ratio < min_speed:
                 gates.append(f"speed {speed_ratio:.2f}x < {min_speed:g}x")
@@ -885,6 +1035,25 @@ def build_report(
                 gates.append(f"RSS {rss_ratio:.2f}x < {min_mem:g}x")
             if native["cpu"] <= 0 or native["rss"] <= 0:
                 gates.append("native CPU/RSS not sampled")
+            if latency is not None:
+                reference_latency = stats_cache.get((reference_lane, front))
+                if native_latency is None:
+                    gates.append("native latency not sampled")
+                elif reference_latency is None:
+                    gates.append("reference latency not sampled")
+                else:
+                    latency_ratio_text, latency_ratio = lower_ratio_text(
+                        reference_latency[0], native_latency[0]
+                    )
+                    jitter_ratio_text, jitter_ratio = lower_ratio_text(
+                        reference_latency[2], native_latency[2]
+                    )
+                    if latency_ratio is not None and latency_ratio < min_latency:
+                        gates.append(
+                            f"latency {latency_ratio:.2f}x < {min_latency:g}x"
+                        )
+                    if jitter_ratio is not None and jitter_ratio < min_jitter:
+                        gates.append(f"jitter {jitter_ratio:.2f}x < {min_jitter:g}x")
             if gates:
                 for item in gates:
                     failures.append(f"{front} vs {reference_lane}: {item}")
@@ -896,7 +1065,8 @@ def build_report(
                 f"{native['speed'] / 1048576:.2f} / {reference['speed'] / 1048576:.2f} | "
                 f"{speed_ratio_text} | {native['cpu']:.2f} / {reference['cpu']:.2f} | "
                 f"{cpu_ratio_text} | {native['rss']} / {reference['rss']} | "
-                f"{rss_ratio_text} | {verdict} |"
+                f"{rss_ratio_text} | {latency_ratio_text} | {jitter_ratio_text} | "
+                f"{verdict} |"
             )
     lines.append("")
     if failures:
@@ -915,6 +1085,9 @@ def report_command(args: argparse.Namespace) -> int:
     min_speed = threshold(args.min_speed, DEFAULT_SPEED_RATIO, "min_speed")
     min_cpu = threshold(args.min_cpu, DEFAULT_CPU_RATIO, "min_cpu_ratio")
     min_mem = threshold(args.min_mem, DEFAULT_MEM_RATIO, "min_mem_ratio")
+    min_latency = threshold(args.min_latency, DEFAULT_LATENCY_RATIO, "min_latency")
+    min_jitter = threshold(args.min_jitter, DEFAULT_JITTER_RATIO, "min_jitter")
+    latency = parse_latency(Path(args.latency)) if args.latency else None
     report, failures = build_report(
         legs,
         marks,
@@ -924,6 +1097,9 @@ def report_command(args: argparse.Namespace) -> int:
         min_speed,
         min_cpu,
         min_mem,
+        latency,
+        min_latency,
+        min_jitter,
     )
     if args.out:
         Path(args.out).write_text(report, encoding="utf-8")
@@ -963,6 +1139,48 @@ def report_selftest() -> int:
     report, failures = build_report(rows, {}, None, DEFAULT_BYTES, DEFAULT_ROUNDS, 1.0, 1.0, 1.0)
     if failures or "FAIL" in report:
         print("selftest: a faster and leaner native lane was gated", file=sys.stderr)
+        return 1
+    latency: dict[tuple[str, str], list[float]] = {}
+    for front in ("socks", "http"):
+        for lane in ("native", "opera-proxy-cli", "x-vpn", "opera-vpn-proxy"):
+            latency[(lane, front)] = [10.0 + index * 0.2 for index in range(8)]
+        latency[("native", front)] = [5.0 + index * 0.02 for index in range(8)]
+    report, failures = build_report(
+        rows,
+        {},
+        None,
+        DEFAULT_BYTES,
+        DEFAULT_ROUNDS,
+        1.0,
+        1.0,
+        1.0,
+        latency,
+    )
+    if failures or "FAIL" in report:
+        print("selftest: a faster, lower-latency native lane was gated", file=sys.stderr)
+        return 1
+    latency[("native", "socks")] = [
+        20.0 + (0.0 if index % 2 else 8.0) for index in range(8)
+    ]
+    report, failures = build_report(
+        rows,
+        {},
+        None,
+        DEFAULT_BYTES,
+        DEFAULT_ROUNDS,
+        1.0,
+        1.0,
+        1.0,
+        latency,
+    )
+    if not all(
+        needle in report
+        for needle in (
+            "socks vs opera-proxy-cli: latency",
+            "socks vs opera-proxy-cli: jitter",
+        )
+    ):
+        print("selftest: a slower, jitterier native leg was not gated", file=sys.stderr)
         return 1
     rows[("native", "socks")]["speed"] = 50.0
     rows[("native", "socks")]["cpu"] = 2.0
@@ -1020,6 +1238,7 @@ def main() -> int:
     run.add_argument("--work-dir", default=".")
     run.add_argument("--legs", default="opera-live-legs.tsv")
     run.add_argument("--marks", default="opera-live-marks.tsv")
+    run.add_argument("--latency", default="opera-live-latency.tsv")
     run.add_argument("--region", default="EU")
     run.add_argument("--bytes", type=int, default=DEFAULT_BYTES)
     run.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS)
@@ -1036,6 +1255,7 @@ def main() -> int:
     report = sub.add_parser("report")
     report.add_argument("--legs", required=True)
     report.add_argument("--marks", required=True)
+    report.add_argument("--latency", default="")
     report.add_argument("--control", default="")
     report.add_argument("--out", default="")
     report.add_argument("--bytes", type=int, default=DEFAULT_BYTES)
@@ -1043,6 +1263,8 @@ def main() -> int:
     report.add_argument("--min-speed", default="")
     report.add_argument("--min-cpu", default="")
     report.add_argument("--min-mem", default="")
+    report.add_argument("--min-latency", default="")
+    report.add_argument("--min-jitter", default="")
     report.set_defaults(func=report_command)
 
     selftest = sub.add_parser("selftest")

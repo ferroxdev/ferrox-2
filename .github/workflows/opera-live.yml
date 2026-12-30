@@ -6,13 +6,13 @@ name: Opera lane (live comparison)
 # adapter generated from its pinned engine) carries the SOCKS5 legs; and
 # `opera-vpn-proxy` carries the HTTP legs from its fixed loopback listener.
 # Implementations run one at a time with fresh state and the same loopback
-# ports, so throughput, CPU seconds and RSS are compared on one runner instead
-# of local measurements.
+# ports, so throughput, small-request latency and jitter, CPU seconds and RSS
+# are compared on one runner instead of local measurements.
 #
 # Reference failures are warning lines in the summary, not red lanes. The
 # native legs gate, and every ratio gates at the dispatch thresholds (default
-# 1.0x; speed is native/reference and CPU/RSS are reference/native, so a higher
-# ratio always favours native). No account and no
+# 1.0x; speed is native/reference and CPU/RSS/latency/jitter are
+# reference/native, so a higher ratio always favours native). No account and no
 # secrets: registration is anonymous. The schedule is weekly because the
 # service and the runner egress are external; `ci.yml` owns the unit gates.
 on:
@@ -30,6 +30,14 @@ on:
         type: string
       min_mem_ratio:
         description: "fail when a complete reference's RSS over the native lane falls below this (default 1.0)"
+        required: false
+        type: string
+      min_latency_ratio:
+        description: "fail when a complete reference's median latency over the native lane falls below this (default 1.0)"
+        required: false
+        type: string
+      min_jitter_ratio:
+        description: "fail when a complete reference's jitter over the native lane falls below this (default 1.0)"
         required: false
         type: string
       diag:
@@ -311,6 +319,7 @@ jobs:
             --target-file "$RUNNER_TEMP/opera-target.txt" \
             --legs opera-live-legs.tsv \
             --marks opera-live-marks.tsv \
+            --latency opera-live-latency.tsv \
             --region EU \
             --bytes 10000000 \
             --rounds 3
@@ -320,17 +329,22 @@ jobs:
           MIN_SPEED: ${{ inputs.min_speed }}
           MIN_CPU: ${{ inputs.min_cpu_ratio }}
           MIN_MEM: ${{ inputs.min_mem_ratio }}
+          MIN_LATENCY: ${{ inputs.min_latency_ratio }}
+          MIN_JITTER: ${{ inputs.min_jitter_ratio }}
         run: |
           set +e
           python3 scripts/opera-live.py report \
             --legs opera-live-legs.tsv \
             --marks opera-live-marks.tsv \
+            --latency opera-live-latency.tsv \
             --control opera-control.tsv \
             --bytes 10000000 \
             --rounds 3 \
             --min-speed "$MIN_SPEED" \
             --min-cpu "$MIN_CPU" \
             --min-mem "$MIN_MEM" \
+            --min-latency "$MIN_LATENCY" \
+            --min-jitter "$MIN_JITTER" \
             --out opera-live-summary.md > opera-live-report.txt 2>&1
           rc=$?
           cat opera-live-report.txt
@@ -359,6 +373,7 @@ jobs:
           path: |
             opera-live-legs.tsv
             opera-live-marks.tsv
+            opera-live-latency.tsv
             opera-control.tsv
             opera-live-report.txt
             opera-live-summary.md
