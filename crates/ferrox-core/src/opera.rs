@@ -78,7 +78,7 @@ impl Endpoint {
         Self {
             cc: cc_owned,
             name,
-            addr: SocketAddr::new(ip, port),
+            addr: SocketAddr::new(ip, if port == 0 { 443 } else { port }),
         }
     }
 
@@ -91,15 +91,22 @@ impl Endpoint {
     #[must_use]
     pub fn advertised_host(&self) -> String {
         self.name
-            .strip_suffix(&format!(".{PROXY_SUFFIX}"))
-            .or_else(|| self.name.strip_suffix(PROXY_SUFFIX))
-            .unwrap_or(&self.name)
             .trim_end_matches('.')
+            .strip_suffix(&format!(".{PROXY_SUFFIX}"))
+            .filter(|host| !host.is_empty())
+            .unwrap_or(&self.name)
             .to_owned()
     }
 
     #[must_use]
     pub fn authority_for(&self, host: &str) -> String {
+        if host.is_empty()
+            || host
+                .bytes()
+                .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+        {
+            return String::new();
+        }
         if host.contains(':') && !host.starts_with('[') {
             format!("[{host}]:{}", self.addr.port())
         } else {
@@ -212,14 +219,44 @@ impl Session {
     }
 
     pub fn update_cookies(&mut self, set_cookie: &str) {
-        let Some(pair) = set_cookie.split(';').next() else {
-            return;
-        };
-        let Some((name, value)) = pair.split_once('=') else {
+        let mut quoted = false;
+        let mut end = set_cookie.len();
+        for (at, ch) in set_cookie.char_indices() {
+            match ch {
+                '"' => quoted = !quoted,
+                ';' if !quoted => {
+                    end = at;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some((name, value)) = set_cookie[..end].split_once('=') else {
             return;
         };
         let (name, value) = (name.trim(), value.trim());
-        if name.is_empty() {
+        let name_ok = !name.is_empty()
+            && name.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric()
+                    || matches!(
+                        byte,
+                        b'!' | b'#'
+                            | b'$'
+                            | b'%'
+                            | b'&'
+                            | b'\''
+                            | b'*'
+                            | b'+'
+                            | b'-'
+                            | b'.'
+                            | b'^'
+                            | b'_'
+                            | b'`'
+                            | b'|'
+                            | b'~'
+                    )
+            });
+        if !name_ok || value.chars().any(char::is_control) {
             return;
         }
         match self.cookies.iter_mut().find(|(have, _)| have == name) {
@@ -332,7 +369,12 @@ impl DigestChallenge {
         cnonce: &str,
         nc: u32,
     ) -> String {
-        let alg = self.algorithm.as_str();
+        let alg = match self.algorithm.to_ascii_uppercase().as_str() {
+            "MD5-SESS" => "MD5-SESS",
+            "SHA-256" => "SHA-256",
+            "SHA-256-SESS" => "SHA-256-SESS",
+            _ => "MD5",
+        };
         let nc_text = format!("{nc:08x}");
         let mut ha1 = digest_hex(alg, &format!("{username}:{}:{password}", self.realm));
         if alg.ends_with("-SESS") {
@@ -361,12 +403,11 @@ impl DigestChallenge {
             escaped
         };
         let mut out = format!(
-            "Digest username=\"{}\", realm=\"{}\", nonce=\"{}\", uri=\"{}\", algorithm={}, response=\"{response}\"",
+            "Digest username=\"{}\", realm=\"{}\", nonce=\"{}\", uri=\"{}\", algorithm={alg}, response=\"{response}\"",
             quote(username),
             quote(&self.realm),
             quote(&self.nonce),
             quote(uri),
-            self.algorithm
         );
         if self.qop_auth {
             let _ = write!(
@@ -564,9 +605,18 @@ pub fn basic_authorization(user: &str, password: &str) -> String {
     out
 }
 
-/// The exact CONNECT request bytes the `SurfEasy` edge reads.
+/// The exact CONNECT request bytes the `SurfEasy` edge reads; invalid header material answers empty.
 #[must_use]
 pub fn connect_request(target: &str, authorization: &str) -> String {
+    let target_ok = !target.is_empty()
+        && !target
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace());
+    let authorization_ok =
+        !authorization.is_empty() && !authorization.bytes().any(|byte| byte.is_ascii_control());
+    if !target_ok || !authorization_ok {
+        return String::new();
+    }
     format!(
         "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Authorization: {authorization}\r\n\r\n"
     )
@@ -636,7 +686,7 @@ impl State {
     #[must_use]
     pub fn endpoint(&self) -> Option<Endpoint> {
         let ip: IpAddr = self.endpoint_ip.parse().ok()?;
-        if self.endpoint_name.is_empty() || self.endpoint_port == 0 {
+        if !trusted_endpoint_name(&self.endpoint_name) || self.endpoint_port == 0 {
             return None;
         }
         Some(Endpoint {
@@ -801,6 +851,14 @@ fn state_hostname_valid(value: &str) -> bool {
         })
 }
 
+fn trusted_endpoint_name(value: &str) -> bool {
+    state_hostname_valid(value)
+        && value
+            .trim_end_matches('.')
+            .strip_suffix(&format!(".{PROXY_SUFFIX}"))
+            .is_some_and(|host| !host.is_empty())
+}
+
 fn field(out: &mut String, key: &str, value: &str) {
     out.push_str(key);
     out.push('=');
@@ -822,7 +880,7 @@ fn decode_legacy(text: &str) -> Option<(State, Feed)> {
     let parts: Vec<&str> = line.split('\t').collect();
     if parts.len() < 8
         || parts.len() > 32
-        || !state_hostname_valid(parts[1])
+        || !trusted_endpoint_name(parts[1])
         || parts[3].parse::<u16>().ok().is_none_or(|port| port == 0)
         || parts
             .get(4)
@@ -1146,10 +1204,16 @@ pub fn parse_blocklist(text: &str) -> Vec<String> {
     const MAX_INPUT: usize = 32 * 1024 * 1024;
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    if text.len() > MAX_INPUT {
-        return out;
-    }
-    for line in text.lines().take(MAX_RULES.saturating_mul(4)) {
+    let text = if text.len() > MAX_INPUT {
+        let mut end = MAX_INPUT;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        &text[..end]
+    } else {
+        text
+    };
+    for line in text.lines() {
         if out.len() >= MAX_RULES {
             break;
         }
@@ -1158,38 +1222,31 @@ pub fn parse_blocklist(text: &str) -> Vec<String> {
             continue;
         }
         let line = line.split('#').next().unwrap_or(line).trim();
-        let mut fields = line.split_whitespace();
-        let first = fields.next().unwrap_or_default();
-        let candidate = if fields.next().is_some() {
-            // A hosts line is `address name [name ...]`; take the first name after the address.
-            let address = first.parse::<IpAddr>().is_ok();
-            let rest = line.split_whitespace().skip(usize::from(address));
-            rest.into_iter()
-                .find(|name| *name != "localhost" && name.parse::<IpAddr>().is_err())
-        } else {
-            Some(first)
-        };
-        let Some(rule) = candidate else { continue };
-        let rule = rule
-            .trim()
-            .trim_end_matches('.')
-            .trim_start_matches("*.")
-            .to_ascii_lowercase();
-        if rule.is_empty()
-            || rule.len() > 253
-            || !rule.contains('.')
-            || rule.starts_with('.')
-            || rule.starts_with('-')
-            || rule.ends_with('-')
-            || rule.contains(['/', ':', ' ', '\\'])
-            || !rule
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
-        {
-            continue;
-        }
-        if seen.insert(rule.clone()) {
-            out.push(rule);
+        for token in line.split_whitespace() {
+            if token.eq_ignore_ascii_case("localhost") || token.parse::<IpAddr>().is_ok() {
+                continue;
+            }
+            let rule = token
+                .trim()
+                .trim_end_matches('.')
+                .trim_start_matches("*.")
+                .to_ascii_lowercase();
+            if rule.is_empty()
+                || rule.len() > 253
+                || !rule.contains('.')
+                || rule.starts_with('.')
+                || rule.starts_with('-')
+                || rule.ends_with('-')
+                || rule.contains(['/', ':', ' ', '\\'])
+                || !rule
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+            {
+                continue;
+            }
+            if seen.insert(rule.clone()) {
+                out.push(rule);
+            }
         }
     }
     out
@@ -1286,7 +1343,7 @@ pub fn dns_synthetic_refusal(query: &[u8]) -> Option<Vec<u8>> {
     let question_end = at + 4;
     let mut out = Vec::with_capacity(question_end + 32 + name.len());
     out.extend_from_slice(&query[..question_end]);
-    out[2] = 0x81;
+    out[2] = 0x80 | (query[2] & 0x01);
     out[3] = 0x80;
     out[6] = 0;
     out[7] = 1;
@@ -1352,6 +1409,9 @@ pub fn public_ip(ip: IpAddr) -> bool {
                 && !(seg[0] == 0x2001 && seg[1] == 0x0db8)
                 && !(seg[0] == 0x2001 && seg[1] == 0x0000)
                 && !(seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0010)
+                && !(seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0020)
+                && !(seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0)
+                && !(seg[0] == 0x3fff && (seg[1] & 0xf000) == 0)
         }
     }
 }
@@ -1510,7 +1570,7 @@ fn public_dns_answer_inner(text: &str, expected: Option<&str>) -> Vec<IpAddr> {
         let Some(kind) = json_object_field_u64(answer, "type") else {
             continue;
         };
-        if !matches!(kind, 1 | 28) {
+        if kind != question_type {
             continue;
         }
         let Some(name) = json_object_field_string(answer, "name") else {
@@ -1659,11 +1719,12 @@ impl UdpFrame {
     /// Reads exactly one frame from a stream, returning `None` on a clean EOF at frame boundary.
     pub fn read_from<R: std::io::Read>(io: &mut R) -> std::io::Result<Option<Self>> {
         let mut len = [0u8; 2];
-        match io.read_exact(&mut len) {
+        match io.read_exact(&mut len[..1]) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
             Err(error) => return Err(error),
         }
+        io.read_exact(&mut len[1..])?;
         let size = usize::from(u16::from_be_bytes(len));
         if size == 0 || size > MAX_UDP_PAYLOAD {
             return Err(std::io::Error::new(
@@ -1818,6 +1879,9 @@ impl ProxyEntry {
     #[must_use]
     pub fn endpoint(&self, index: usize) -> Option<Endpoint> {
         let ip = self.ip.parse::<IpAddr>().ok()?;
+        if self.port == 0 {
+            return None;
+        }
         let host = if self.host.is_empty() {
             format!("{}{index}.{PROXY_SUFFIX}", self.cc.to_ascii_lowercase())
         } else {
@@ -1911,26 +1975,36 @@ pub fn parse_country_filters(raw: &str) -> (Vec<String>, bool) {
 
 /// Reads a blacklist file: one `host[:port]` per line, `#` comments stripped, default port 443.
 #[must_use]
-fn sanitize_fixed_proxy_address(line: &str) -> String {
+fn sanitize_fixed_proxy_address(line: &str) -> Option<String> {
     let line = line.trim();
-    if let Some((host, tail)) = line.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
-        if let Some(port) = tail.strip_prefix(':')
-            && port.parse::<u16>().is_ok_and(|port| port != 0)
-        {
-            return line.to_owned();
+    if let Some(rest) = line.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
         }
-        return join_host_port(host, 443);
-    }
-    match line.split_once(':') {
-        Some((host, port))
-            if !host.is_empty()
-                && !host.contains(':')
-                && port.parse::<u16>().is_ok_and(|port| port != 0) =>
-        {
-            line.to_owned()
+        if tail.is_empty() {
+            return Some(join_host_port(host, 443));
         }
-        _ => join_host_port(line, 443),
+        let port = tail.strip_prefix(':')?;
+        if !valid_port_text(port) {
+            return None;
+        }
+        return Some(line.to_owned());
     }
+    if let Some((host, port)) = line.split_once(':') {
+        if host.is_empty() || host.contains(':') || !valid_port_text(port) {
+            return None;
+        }
+        return Some(line.to_owned());
+    }
+    if line.is_empty()
+        || line
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+    {
+        return None;
+    }
+    Some(join_host_port(line, 443))
 }
 
 pub fn parse_proxy_blacklist(text: &str) -> Vec<String> {
@@ -1945,7 +2019,9 @@ pub fn parse_proxy_blacklist(text: &str) -> Vec<String> {
         if line.is_empty() || line.chars().any(char::is_control) {
             continue;
         }
-        let entry = sanitize_fixed_proxy_address(line);
+        let Some(entry) = sanitize_fixed_proxy_address(line) else {
+            continue;
+        };
         if seen.insert(entry.clone()) {
             out.push(entry);
         }
@@ -2014,7 +2090,10 @@ pub fn normalize_bypass_pattern(raw: &str) -> Result<String, String> {
     } else {
         pattern.to_owned()
     };
-    host = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    host = host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if host.is_empty() {
         return Err(format!(
             "invalid proxy bypass pattern {raw:?}: empty host pattern"
@@ -2169,7 +2248,11 @@ pub fn normalize_dial_target(address: &str) -> Option<String> {
     } else {
         target.to_owned()
     };
-    Some(host.trim_matches(['[', ']']).to_ascii_lowercase())
+    Some(
+        host.trim_matches(['[', ']'])
+            .trim_end_matches('.')
+            .to_ascii_lowercase(),
+    )
 }
 
 fn glob_matches(pattern: &[u8], text: &[u8]) -> bool {
@@ -2370,12 +2453,60 @@ fn split_proxy_host_port(text: &str) -> Result<(&str, Option<&str>), String> {
 }
 
 fn validate_proxy_userinfo(userinfo: &str) -> Result<(), String> {
-    if userinfo.bytes().any(|byte| byte.is_ascii_control()) {
+    if userinfo.is_empty()
+        || userinfo.bytes().any(|byte| {
+            byte.is_ascii_control() || matches!(byte, b'/' | b'?' | b'#' | b'\\' | b'@')
+        })
+    {
         return Err("invalid proxy credentials".to_owned());
     }
     let (user, _) = userinfo.split_once(':').unwrap_or((userinfo, ""));
     if user.is_empty() {
         return Err("invalid proxy credentials".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_url_userinfo(userinfo: &str) -> Result<(), String> {
+    validate_proxy_userinfo(userinfo)?;
+    let bytes = userinfo.as_bytes();
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if byte == b'%' {
+            let valid = at + 2 < bytes.len()
+                && bytes[at + 1].is_ascii_hexdigit()
+                && bytes[at + 2].is_ascii_hexdigit();
+            if !valid {
+                return Err("invalid proxy credentials".to_owned());
+            }
+            at += 3;
+            continue;
+        }
+        if byte.is_ascii_whitespace()
+            || !(byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'-' | b'.'
+                        | b'_'
+                        | b'~'
+                        | b'!'
+                        | b'$'
+                        | b'&'
+                        | b'\''
+                        | b'('
+                        | b')'
+                        | b'*'
+                        | b'+'
+                        | b','
+                        | b';'
+                        | b'='
+                        | b':'
+                ))
+        {
+            return Err("invalid proxy credentials".to_owned());
+        }
+        at += 1;
     }
     Ok(())
 }
@@ -2427,8 +2558,9 @@ pub fn normalize_api_proxy(raw: &str) -> Result<String, String> {
 }
 
 fn normalize_proxy_url(raw: &str, scheme: &str, rest: &str) -> Result<String, String> {
+    let scheme = scheme.to_ascii_lowercase();
     if !matches!(
-        scheme.to_ascii_lowercase().as_str(),
+        scheme.as_str(),
         "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h"
     ) {
         return Err(format!("unsupported proxy scheme in {raw:?}"));
@@ -2436,7 +2568,7 @@ fn normalize_proxy_url(raw: &str, scheme: &str, rest: &str) -> Result<String, St
     if rest.is_empty() || rest.chars().any(char::is_whitespace) {
         return Err(format!("invalid proxy entry {raw:?}"));
     }
-    let (userinfo, hostport) = match rest.rsplit_once('@') {
+    let (userinfo, hostport) = match rest.split_once('@') {
         Some((userinfo, hostport)) => (Some(userinfo), hostport),
         None => (None, rest),
     };
@@ -2444,7 +2576,7 @@ fn normalize_proxy_url(raw: &str, scheme: &str, rest: &str) -> Result<String, St
         return Err(format!("invalid proxy entry {raw:?}"));
     }
     if let Some(userinfo) = userinfo {
-        validate_proxy_userinfo(userinfo)?;
+        validate_url_userinfo(userinfo)?;
     }
     let (host, port) = split_proxy_host_port(hostport)?;
     validate_proxy_host(host)?;
@@ -2453,7 +2585,22 @@ fn normalize_proxy_url(raw: &str, scheme: &str, rest: &str) -> Result<String, St
     {
         return Err(format!("invalid proxy port in {raw:?}"));
     }
-    Ok(raw.to_owned())
+    let host_part = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    let mut out = format!("{scheme}://");
+    if let Some(userinfo) = userinfo {
+        out.push_str(userinfo);
+        out.push('@');
+    }
+    out.push_str(&host_part);
+    if let Some(port) = port {
+        out.push(':');
+        out.push_str(port);
+    }
+    Ok(out)
 }
 
 fn parse_proxy_host_port_creds(raw: &str) -> Result<(&str, &str, Option<&str>), String> {
@@ -2594,6 +2741,9 @@ pub fn parse_freeproxy_page(body: &str) -> Result<Vec<String>, String> {
         let ip: IpAddr = ip_text
             .parse()
             .map_err(|_| format!("decode ip on row {row}: not an address"))?;
+        if !public_ip(ip) {
+            continue;
+        }
         let port: u16 = port_text
             .parse()
             .ok()
@@ -2695,6 +2845,14 @@ mod tests {
         assert_eq!(header.len(), header.trim().len());
         assert!(header.contains("nc=00000007"));
         assert!(DigestChallenge::parse("Basic abc").is_none());
+        let mut forged = challenge.clone();
+        forged.algorithm = "SHA-256\r\nX-Injected: 1".to_owned();
+        let header = forged.authorization("u", "p", "GET", "/", "00000000", 1);
+        assert!(
+            !header.contains("\r\n"),
+            "algorithm must not inject headers: {header}"
+        );
+        assert!(header.contains("algorithm=MD5"));
     }
 
     #[test]
@@ -2782,6 +2940,19 @@ mod tests {
             connect_status(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n"),
             Some(407)
         );
+        assert!(
+            connect_request("example.com:443\r\nX-Injected: 1", &auth).is_empty(),
+            "a target carrying CRLF must not build a CONNECT request"
+        );
+        assert_eq!(connect_request("example.com:443", "Basic x\r\nX: y"), "");
+        let endpoint = Endpoint::from_discovery(
+            "192.0.2.14".parse().unwrap(),
+            443,
+            "EU",
+            "eu5.sec-tunnel.com",
+        );
+        assert_eq!(endpoint.authority_for("a.example\r\nX: y"), "");
+        assert_eq!(endpoint.authority_for("a.example"), "a.example:443");
     }
 
     #[test]
@@ -2854,6 +3025,23 @@ mod tests {
         assert_eq!(migrated.endpoint().unwrap().name, "eu5.sec-tunnel.com");
         assert_eq!(migrated.assigned_hash, "HASH");
         assert!(State::decode("garbage").is_none());
+        let mut untrusted = state.clone();
+        untrusted.endpoint_name = "evil.example".to_owned();
+        assert!(untrusted.endpoint().is_none());
+        assert!(State::decode(&untrusted.encode(&Feed::default())).is_none());
+        let mut spoofed = state.clone();
+        spoofed.endpoint_name = "evilsec-tunnel.com".to_owned();
+        assert!(State::decode(&spoofed.encode(&Feed::default())).is_none());
+        assert!(
+            State::decode(
+                "EU\tevil.example\t192.0.2.23\t443\twww.opera.com\te@x\tid\tHASH\tPW\tPASS\tDH\teu\t500"
+            )
+            .is_none()
+        );
+        assert_eq!(back.endpoint().unwrap().advertised_host(), "eu5");
+        let bare =
+            Endpoint::from_discovery("192.0.2.14".parse().unwrap(), 443, "EU", "sec-tunnel.com");
+        assert_eq!(bare.name, "eu0.sec-tunnel.com");
     }
 
     #[test]
@@ -2905,13 +3093,15 @@ mod tests {
     #[test]
     fn blocklist_parses_hosts_and_domain_lines() {
         let rules = parse_blocklist(
-            "# comment\n0.0.0.0 Ads.Example.\n127.0.0.1 localhost tracker.example # inline\n*.wild.example\nbad//rule\n\nads.example\n",
+            "# comment\n0.0.0.0 Ads.Example. tracker.example tracker-two.example\n127.0.0.1 localhost tracked.example # inline\n*.wild.example\nbad//rule\n0.0.0.0\n\nads.example\n",
         );
         assert_eq!(
             rules,
             vec![
                 "ads.example".to_owned(),
                 "tracker.example".to_owned(),
+                "tracker-two.example".to_owned(),
+                "tracked.example".to_owned(),
                 "wild.example".to_owned()
             ]
         );
@@ -2944,6 +3134,10 @@ mod tests {
         assert_eq!(dns_query_name(&reply).unwrap().0, "ads.example");
         assert_eq!(&reply[reply.len() - 4..], &[0, 0, 0, 0]);
         assert_eq!(reply[7], 1);
+        let mut no_rd = query;
+        no_rd[2] = 0;
+        let reply = dns_synthetic_refusal(&no_rd).unwrap();
+        assert_eq!(reply[2] & 0x01, 0, "the refusal copies the query's RD bit");
     }
 
     #[test]
@@ -2952,12 +3146,20 @@ mod tests {
         let body = format!(
             r#"{{"Status":0,"Question":[{{"name":"api2.sec-tunnel.com","type":1}}],"Answer":[{{"name":"api2.sec-tunnel.com","type":1,"data":"{public}"}},{{"name":"api2.sec-tunnel.com","type":1,"data":"10.0.0.1"}},{{"name":"api2.sec-tunnel.com","type":28,"data":"2606:4700::1"}},{{"name":"api2.sec-tunnel.com","type":1,"data":"192.0.2.23"}}]}}"#
         );
+        assert_eq!(public_dns_answer(&body), vec![IpAddr::V4(public)]);
         assert_eq!(
-            public_dns_answer(&body),
-            vec![
-                IpAddr::V4(public),
-                "2606:4700::1".parse::<IpAddr>().unwrap()
-            ]
+            public_dns_answer(&body.replace("\"type\":1}", "\"type\":28}")),
+            vec!["2606:4700::1".parse::<IpAddr>().unwrap()],
+            "only answers matching the question family are accepted"
+        );
+        let v6_body = r#"{"Status":0,"Question":[{"name":"api2.sec-tunnel.com","type":28}],"Answer":[{"name":"api2.sec-tunnel.com","type":28,"data":"2606:4700::1"}]}"#;
+        assert_eq!(
+            public_dns_answer_for(v6_body, "API2.sec-tunnel.com."),
+            vec!["2606:4700::1".parse::<IpAddr>().unwrap()]
+        );
+        assert_eq!(
+            public_dns_answer_for(&body, "other.example"),
+            Vec::<std::net::IpAddr>::new()
         );
         assert!(!public_ip("192.168.1.1".parse().unwrap()));
         assert!(!public_ip("192.0.2.1".parse().unwrap()));
@@ -2965,6 +3167,10 @@ mod tests {
             100, 64, 0, 1
         ))));
         assert!(!public_ip("::ffff:10.0.0.1".parse().unwrap()));
+        assert!(!public_ip("2001:20::1".parse().unwrap()));
+        assert!(!public_ip("2001:2::1".parse().unwrap()));
+        assert!(!public_ip("3fff::1".parse().unwrap()));
+        assert!(public_ip("2606:4700::1".parse().unwrap()));
     }
 
     #[test]
@@ -2979,6 +3185,10 @@ mod tests {
         assert!(UdpFrame::decode(&forged).is_none());
         let auth = UdpFrame::auth("u", "p");
         assert_eq!(UdpFrame::decode(&auth.encode().unwrap()), Some(auth));
+        let mut empty = std::io::empty();
+        assert_eq!(UdpFrame::read_from(&mut empty).unwrap(), None);
+        let mut truncated = std::io::Cursor::new(vec![0u8]);
+        assert!(UdpFrame::read_from(&mut truncated).is_err());
     }
 
     #[test]
@@ -2997,10 +3207,16 @@ mod tests {
 
     #[test]
     fn blacklist_entries_normalize_and_filter_api_entries() {
-        let blacklist = parse_proxy_blacklist("# skip\n192.0.2.2\n[2001:db8::1]:8443\n");
+        let blacklist = parse_proxy_blacklist(
+            "# skip\n192.0.2.2\n[2001:db8::1]:8443\n[2001:db8::1]:0\n[2001:db8::1]:bad\n[bad]:443\nproxy.test:bad\nproxy.test:0\nplain.test\n",
+        );
         assert_eq!(
             blacklist,
-            ["192.0.2.2:443".to_owned(), "[2001:db8::1]:8443".to_owned()]
+            [
+                "192.0.2.2:443".to_owned(),
+                "[2001:db8::1]:8443".to_owned(),
+                "plain.test:443".to_owned()
+            ]
         );
         let entries = vec![
             ProxyEntry {
@@ -3040,7 +3256,16 @@ mod tests {
         assert!(bypass_matches(&patterns, "a.example.com:8080"));
         assert!(bypass_matches(&patterns, "DOWNLOAD.TEST.LOCAL:443"));
         assert!(bypass_matches(&patterns, "//A.EXAMPLE.COM:443/ignored"));
+        assert!(bypass_matches(&patterns, "a.example.com.:443"));
         assert!(!bypass_matches(&patterns, "sec-tunnel.com:443"));
+        assert_eq!(
+            normalize_bypass_pattern("example.com.").unwrap(),
+            "example.com"
+        );
+        assert_eq!(
+            normalize_dial_target("example.com.:443").unwrap(),
+            "example.com"
+        );
         assert!(parse_bypass_list("a[b\n").is_err());
         let entries = vec![
             "\"a, b.example\", *.example.com".to_owned(),
@@ -3115,6 +3340,18 @@ mod tests {
         assert!(normalize_api_proxy("http://host:bad").is_err());
         assert!(normalize_api_proxy("http://user@host:80\r\nX: y").is_err());
         assert!(normalize_api_proxy("http://:pass@host:80").is_err());
+        assert_eq!(
+            normalize_api_proxy("HTTP://Host:8080").unwrap(),
+            "http://Host:8080"
+        );
+        for bad in [
+            "http://u/pass@host:8080",
+            "http://evil.com\\@good.com:8080",
+            "http://u@evil.com@host:8080",
+            "http://u%zz:p@host:8080",
+        ] {
+            assert!(normalize_api_proxy(bad).is_err(), "{bad}");
+        }
         assert!(normalize_api_proxy("[::1]").is_err());
         assert!(normalize_api_proxy("host:abc").is_err());
         assert_eq!(
@@ -3150,19 +3387,20 @@ mod tests {
 
     #[test]
     fn freeproxy_pages_decode_base64_rows() {
-        let page = "<tr data-ip=\"MTkyLjAuMi4x\" data-port=\"ODA4MA==\"></tr>\
-<tr data-ip=\"MTkyLjAuMi4y\" data-port=\"NDQ5\"></tr>";
+        let page = "<tr data-ip=\"OTMuMTg0LjIxNi4zNA==\" data-port=\"ODA4MA==\"></tr>\
+<tr data-ip=\"OC44LjguOA==\" data-port=\"NDQ5\"></tr>\
+<tr data-ip=\"MTI3LjAuMC4x\" data-port=\"ODA4MA==\"></tr>";
         assert_eq!(
             parse_freeproxy_page(page).unwrap(),
-            ["192.0.2.1:8080", "192.0.2.2:449"]
+            ["93.184.216.34:8080", "8.8.8.8:449"]
         );
         assert!(parse_freeproxy_page("data-ip=\"%%\" data-port=\"JDQ0Mw==\"").is_err());
         assert_eq!(
             parse_freeproxy_page(
-                "data-ip=\"MTkyLjAuMi4x\" data-port=\"ODA4MA==\" data-port=\"ODQ0Mw==\""
+                "data-ip=\"OTMuMTg0LjIxNi4zNA==\" data-port=\"ODA4MA==\" data-port=\"ODQ0Mw==\""
             )
             .unwrap(),
-            ["192.0.2.1:8080"]
+            ["93.184.216.34:8080"]
         );
         assert_eq!(
             freeproxy_page_url("https://example.test/list", 1),

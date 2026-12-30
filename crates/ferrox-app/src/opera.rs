@@ -3026,7 +3026,7 @@ impl OperaOut {
                     Ok(reply) if reply.status == 200 => reply,
                     _ => return Vec::new(),
                 };
-                opera::public_dns_answer(&String::from_utf8_lossy(&reply.body))
+                opera::public_dns_answer_for(&String::from_utf8_lossy(&reply.body), name)
             }
             BootstrapScheme::Dot => self.dot_lookup(resolver, name, timeout),
             BootstrapScheme::Udp => self.udp_dns_lookup(resolver, name, timeout),
@@ -3066,7 +3066,7 @@ impl OperaOut {
         if reply.status != 200 {
             return Vec::new();
         }
-        opera::public_dns_answer(&String::from_utf8_lossy(&reply.body))
+        opera::public_dns_answer_for(&String::from_utf8_lossy(&reply.body), name)
     }
 
     fn udp_dns_lookup(
