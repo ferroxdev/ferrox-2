@@ -486,13 +486,6 @@ impl std::fmt::Debug for WarmRefiller {
 }
 
 impl WarmRefiller {
-    fn refill_current(&self) {
-        let generation = self.runtime.lock().ok().map(|runtime| runtime.generation);
-        if let Some(generation) = generation {
-            self.refill(generation);
-        }
-    }
-
     fn refill(&self, generation: u64) {
         let target = self.warm.target;
         {
@@ -614,14 +607,13 @@ impl WarmPool {
     }
 }
 
-/// Debounces warm refill and cold-page trimming until a quiet window after the last flow, so a burst keeps its working set and meets no background handshakes while idle RSS still falls back.
+/// Debounces cold-page trimming until a quiet window after the last flow, so a burst keeps its working set while idle RSS still falls back.
 #[derive(Debug)]
 struct TrimControl {
     inner: Mutex<TrimInner>,
     wake: Condvar,
     active: Arc<AtomicUsize>,
     warm: Arc<WarmPool>,
-    refiller: Arc<WarmRefiller>,
     verbose: bool,
 }
 
@@ -633,18 +625,12 @@ struct TrimInner {
 }
 
 impl TrimControl {
-    fn new(
-        active: Arc<AtomicUsize>,
-        warm: Arc<WarmPool>,
-        refiller: Arc<WarmRefiller>,
-        verbose: bool,
-    ) -> Arc<Self> {
+    fn new(active: Arc<AtomicUsize>, warm: Arc<WarmPool>, verbose: bool) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(TrimInner::default()),
             wake: Condvar::new(),
             active,
             warm,
-            refiller,
             verbose,
         })
     }
@@ -706,17 +692,24 @@ impl TrimControl {
             if self.active.load(Ordering::Acquire) != 0 {
                 continue;
             }
-            self.refiller.refill_current();
-            // Let a quiet window's warm handshakes finish before the pages they faulted are dropped.
-            while self.active.load(Ordering::Acquire) == 0 && self.warm.pending() > 0 {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            if self.active.load(Ordering::Acquire) == 0 && self.warm.pending() == 0 {
-                crate::trim_cold_pages();
-                if self.verbose {
-                    eprintln!("opera: mem {stage} {}", crate::memory_summary());
+            let pending = self.warm.pending();
+            self.trim_now(stage);
+            if pending > 0 {
+                // Warm handshakes still in flight fault pages back: drop them again once the pool settles, unless a new flow arrived.
+                while self.active.load(Ordering::Acquire) == 0 && self.warm.pending() > 0 {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if self.active.load(Ordering::Acquire) == 0 && self.warm.pending() == 0 {
+                    self.trim_now(stage);
                 }
             }
+        }
+    }
+
+    fn trim_now(&self, stage: &'static str) {
+        crate::trim_cold_pages();
+        if self.verbose {
+            eprintln!("opera: mem {stage} {}", crate::memory_summary());
         }
     }
 }
@@ -1286,6 +1279,7 @@ impl OperaOut {
         let settings = Arc::new(settings);
         let runtime = Arc::new(Mutex::new(runtime));
         let pool = Arc::new(JobPool::new(workers.max(probe_workers)));
+        let trim = TrimControl::new(Arc::clone(&active), Arc::clone(&warm), verbosity > 0);
         let refiller = Arc::new(WarmRefiller {
             settings: Arc::clone(&settings),
             roots: roots.clone(),
@@ -1295,12 +1289,6 @@ impl OperaOut {
             upstream_proxy: upstream_proxy.clone(),
             override_ip,
         });
-        let trim = TrimControl::new(
-            Arc::clone(&active),
-            Arc::clone(&warm),
-            Arc::clone(&refiller),
-            verbosity > 0,
-        );
         let lane = Self {
             settings,
             roots,
@@ -3737,7 +3725,9 @@ impl OperaOut {
 
     fn finish_open(&self, endpoint: &Endpoint, at: usize, allow_verify: bool, fake: Option<&str>) {
         let mut verify_after = false;
+        let mut generation = None;
         if let Ok(mut runtime) = self.runtime.lock() {
+            generation = Some(runtime.generation);
             let mut changed = runtime.feed.note_success(&endpoint.name, now_secs());
             let chosen = fake
                 .map(str::to_owned)
@@ -3774,6 +3764,9 @@ impl OperaOut {
         }
         if self.settings.verbosity > 0 {
             eprintln!("opera: flow via {} ({})", endpoint.name, endpoint.addr);
+        }
+        if let Some(generation) = generation {
+            self.refill(generation);
         }
         if verify_after {
             let host = parse_test_url(self.settings.test_url.trim())
