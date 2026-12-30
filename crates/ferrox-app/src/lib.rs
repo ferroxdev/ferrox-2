@@ -798,6 +798,101 @@ fn tune_allocator() {
 #[cfg(not(target_os = "linux"))]
 fn tune_allocator() {}
 
+/// Returns clean file-backed code and read-only data pages plus free heap pages to the OS; a cold page faults back from the page cache only when its code or data is next used.
+#[cfg(target_os = "linux")]
+pub(crate) fn trim_cold_pages() {
+    // SAFETY: malloc_trim takes a pad byte count and only releases free arena pages.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+    static RANGES: std::sync::OnceLock<Vec<(usize, usize)>> = std::sync::OnceLock::new();
+    for &(start, end) in RANGES.get_or_init(cold_file_ranges) {
+        // SAFETY: bounds come from this process's own clean read-only file mappings, page-aligned and not dirty.
+        unsafe {
+            libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_DONTNEED);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn cold_file_ranges() -> Vec<(usize, usize)> {
+    let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") else {
+        return Vec::new();
+    };
+    let mut ranges = Vec::new();
+    let mut run: Option<(usize, usize, bool)> = None;
+    for line in smaps.lines() {
+        if let Some((range, perms, path)) = map_header(line) {
+            if let Some((start, end, clean)) = run.take()
+                && clean
+            {
+                ranges.push((start, end));
+            }
+            let file = path.starts_with('/');
+            let clean = file && perms.starts_with('r') && !perms.contains('w');
+            run = range.map(|(start, end)| (start, end, clean));
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("Private_Dirty:")
+            && rest.trim() != "0 kB"
+            && let Some((_, _, clean)) = &mut run
+        {
+            *clean = false;
+        }
+    }
+    if let Some((start, end, clean)) = run
+        && clean
+    {
+        ranges.push((start, end));
+    }
+    ranges
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn trim_cold_pages() {}
+
+#[cfg(target_os = "linux")]
+fn map_header(line: &str) -> Option<(Option<(usize, usize)>, &str, &str)> {
+    let mut fields = line.split_whitespace();
+    let range = fields.next()?;
+    let perms = fields.next()?;
+    if !perms.contains('p') || perms.len() != 4 {
+        return None;
+    }
+    let _offset = fields.next()?;
+    let _dev = fields.next()?;
+    let _inode = fields.next()?;
+    let path = fields.next().unwrap_or_default();
+    let (start, end) = range.split_once('-')?;
+    let start = usize::from_str_radix(start, 16).ok();
+    let end = usize::from_str_radix(end, 16).ok();
+    Some((start.zip(end), perms, path))
+}
+
+/// A compact kernel memory line for verbose Opera diagnostics.
+pub(crate) fn memory_summary() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let mut out = String::new();
+        for line in status.lines() {
+            if line.starts_with("VmRSS:")
+                || line.starts_with("RssAnon:")
+                || line.starts_with("RssFile:")
+                || line.starts_with("Threads:")
+            {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(line.trim());
+            }
+        }
+        return out;
+    }
+    #[cfg(not(target_os = "linux"))]
+    String::new()
+}
+
 #[cfg(target_os = "linux")]
 fn split_file_fault_around() {
     // SAFETY: sysconf reads a process-wide constant.

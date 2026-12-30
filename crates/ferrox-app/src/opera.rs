@@ -24,7 +24,7 @@ pub(crate) const REFRESH_SECS: u64 = 4 * 3600;
 const API_BUDGET_SECS: u64 = 15;
 const API_BUDGET_UPSTREAM_SECS: u64 = 40;
 const PROBE_TIMEOUT_SECS: u64 = 8;
-const PROBE_GRACE_MS: u64 = 1200;
+const PROBE_GRACE_MS: u64 = 250;
 const PROBE_HARD_SECS: u64 = 20;
 const IDLE_TARGET: usize = 10;
 const IDLE_MAX_AGE_SECS: u64 = 20;
@@ -3167,7 +3167,9 @@ impl OperaOut {
             &session.assigned_hash,
             &session.device_password,
         ));
+        self.log_memory("after discovery");
         let (ranked, probe_error) = self.rank_endpoints(endpoints, &credential);
+        self.log_memory("after rank");
         if ranked.is_empty() {
             return Err(match probe_error {
                 Some(why) => format!("opera: none of the servers carried traffic ({why})"),
@@ -3229,7 +3231,22 @@ impl OperaOut {
         }
         self.warm.set_generation(generation);
         self.refill(generation);
+        crate::trim_cold_pages();
+        self.log_memory("after prepare");
         Ok(())
+    }
+
+    /// Writes the kernel memory line when verbose, so CI logs show what the lane holds.
+    pub(crate) fn log_memory(&self, stage: &str) {
+        if self.settings.verbosity > 0 {
+            eprintln!("opera: mem {stage} {}", crate::memory_summary());
+        }
+    }
+
+    /// Releases cold read-only pages once a flow ends so idle and steady-state RSS falls back to the live working set.
+    pub(crate) fn finished_flow(&self) {
+        crate::trim_cold_pages();
+        self.log_memory("after flow");
     }
 
     fn refill(&self, generation: u64) {

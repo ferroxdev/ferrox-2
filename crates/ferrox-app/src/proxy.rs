@@ -40451,6 +40451,7 @@ fn serve_opera_front(
     }
     let _ = tunnel.set_relay_quantum(budgets::relay_quantum());
     relay_tunnel(&client, &std::sync::Arc::new(std::sync::Mutex::new(tunnel)));
+    lane.finished_flow();
 }
 
 /// Length-framed DNS over TCP through an Opera flow, with the lane's block/allow policy and query log in front.
