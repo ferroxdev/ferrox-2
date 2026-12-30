@@ -47,7 +47,7 @@ Ledger row `carrier-opera` (carrier, implemented): anonymous SurfEasy subscriber
 - State is written atomically at mode 0600 beside the operator's config directory; malformed or expired state is ignored and re-registered.
 - Every registration/refresh/API exchange bounds its wait; retry and relay-407 backoff are bounded and do not tear down live flows.
 - Liveness verification tries the configured target then both bundled 204 hosts and accepts any HTTP status line as carriage, recording the attempt per generation so a blocked plain-HTTP status cannot repeat the probe on every flow.
-- Probe ranking cuts 250 ms after the last success instead of holding the first flow behind slow endpoints, and each finished flow returns clean read-only file pages and free heap pages to the OS so steady RSS tracks the live working set.
+- Probe ranking cuts 250 ms after the last success instead of holding the first flow behind slow endpoints, and once no flow or warm refill is active, clean read-only file pages and free heap pages return to the OS so steady RSS tracks the live working set.
 - DNS policy answers blocked names with a synthetic refusal locally and keeps a 300-entry query log and per-rule hit counts.
 - The local front refuses non-loopback binds without `--proxy-user`/`--proxy-pass`, and `.ir` destinations plus normalized bypass globs (explicit CSV or `proxy-bypass.txt`) bypass the tunnel.
 - HTTP(S) list, block-list and freeproxy fetches share bounded timeouts, redirect resolution with HTTPS-to-HTTP refusal and local-address redirect guard, explicit status reasons, and no credential leak across origins; proxy lists and blocklists accept explicit files, URL loading errors surface without a stealth fallback, and freeproxy output is written atomically at 0644 with trailing newline.
@@ -58,11 +58,11 @@ TLS 1.3 with X25519 key exchange protects the edge and API legs; recorded sessio
 
 ## Are we faster than pinned projects?
 
-Blocking Rust on fixed worker pools with a warm idle TLS pool, parallel probing and an in-process HTTP/SOCKS front removes the async runtime and per-flow handshake from the hot path. The live comparison is `.github/workflows/opera-live.yml` (weekly schedule and dispatch): `ferrox-app` and each pinned reference run one at a time on one runner over 3 × 10 MB per front, reporting throughput as native/reference and CPU seconds, RSS, small-request median latency and jitter (median absolute deviation) as reference/native ratios that gate at 1.0x by default; reference failures are warning lines and native legs gate. No local benchmark or connection-dependent run is quoted; comparisons live in the [benchmark matrix](../benchmarks/matrix.md).
+Blocking Rust on fixed worker pools with a warm idle TLS pool, parallel probing and an in-process HTTP/SOCKS front removes the async runtime and per-flow handshake from the hot path. The live comparison is `.github/workflows/opera-live.yml` (weekly schedule and dispatch): `ferrox-app` and each pinned reference run one at a time on one runner over 3 × 10 MB per front, reporting throughput as native/reference and CPU seconds, steady RSS after an idle settle, small-request median latency and jitter (median absolute deviation) as reference/native ratios that gate at 1.0x by default; reference failures are warning lines and native legs gate. No local benchmark or connection-dependent run is quoted; comparisons live in the [benchmark matrix](../benchmarks/matrix.md).
 
 ## What we removed
 
-**The async runtime and duplicate pool state.** The Go/tokio references keep a tokio runtime, a watch channel, separate probe and SOCKS listeners, and per-flow handshake state. This lane runs on bounded blocking `JobPool`s with one shared `OperaOut`, one ordered endpoint pool, one warm TLS pool with a generation guard, and one front path that serves both HTTP CONNECT and SOCKS5.
+**The async runtime and duplicate pool state.** The Go/tokio references keep a tokio runtime, a watch channel, separate probe and SOCKS listeners, and per-flow handshake state. This lane runs on one bounded blocking `JobPool` per lane with one shared `OperaOut`, one ordered endpoint pool, one warm TLS pool with a generation guard, and one front path that serves both HTTP CONNECT and SOCKS5.
 
 **The blocking system resolver on the API path.** The API address is resolved DoH by literal-IP anycast resolvers raced with custom DoT and only then the system resolver, with the chosen address cached; explicit `--api-address` skips the race.
 
@@ -84,5 +84,5 @@ Blocking Rust on fixed worker pools with a warm idle TLS pool, parallel probing 
 
 <!-- scope:begin -->
 - paths: crates/ferrox-core/src/opera.rs, crates/ferrox-app/src/opera.rs, crates/ferrox-cli/src/args.rs, crates/ferrox-cli/src/config.rs, vpn-client/crates/ferrox-client/src/config.rs, vpn-client/crates/ferrox-gui-slint, vpn-client/crates/ferrox-gui-native, vpn-client/android, scripts/opera-live.py, .github/workflows/opera-live.yml
-- symbols: opera, find_opera_outbound, serve_opera_front
+- symbols: opera, find_opera_outbound, serve_opera_front, OperaFlow, trim_cold_pages, cold_file_ranges, map_header, memory_summary
 <!-- scope:end -->

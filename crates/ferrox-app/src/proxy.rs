@@ -40403,6 +40403,15 @@ fn serve_foxy_front(
     }
 }
 
+/// Tracks one Opera flow so the lane trims cold pages only after the last open flow and warm refill settle.
+struct OperaFlow<'a>(&'a crate::opera::OperaOut);
+
+impl Drop for OperaFlow<'_> {
+    fn drop(&mut self) {
+        self.0.finished_flow();
+    }
+}
+
 /// The `Opera` half of either front: the `SurfEasy` pool opens one endpoint's `CONNECT`, and the grant waits for that open.
 fn serve_opera_front(
     mut client: Connection,
@@ -40431,6 +40440,8 @@ fn serve_opera_front(
         relay_handoff(&client, &upstream);
         return;
     }
+    lane.started_flow();
+    let _flow = OperaFlow(lane);
     let mut tunnel = match lane.open(&asked.authority()) {
         Ok(tunnel) => tunnel,
         Err(why) => {
@@ -40451,7 +40462,6 @@ fn serve_opera_front(
     }
     let _ = tunnel.set_relay_quantum(budgets::relay_quantum());
     relay_tunnel(&client, &std::sync::Arc::new(std::sync::Mutex::new(tunnel)));
-    lane.finished_flow();
 }
 
 /// Length-framed DNS over TCP through an Opera flow, with the lane's block/allow policy and query log in front.

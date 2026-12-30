@@ -28,7 +28,6 @@ const PROBE_GRACE_MS: u64 = 250;
 const PROBE_HARD_SECS: u64 = 20;
 const IDLE_TARGET: usize = 10;
 const IDLE_MAX_AGE_SECS: u64 = 20;
-const RESOLVE_WORKERS: usize = 4;
 /// How many of the ranked head the warm pool keeps handshakes for, so a failover to the next
 /// endpoint meets a warm leg instead of paying a cold handshake.
 const WARM_SPREAD: usize = 3;
@@ -465,15 +464,13 @@ struct WarmInner {
 #[derive(Debug)]
 struct WarmPool {
     inner: Mutex<WarmInner>,
-    pool: Arc<JobPool>,
     target: usize,
 }
 
 impl WarmPool {
-    fn new(workers: usize, target: usize) -> Self {
+    fn new(target: usize) -> Self {
         Self {
             inner: Mutex::new(WarmInner::default()),
-            pool: Arc::new(JobPool::new(workers)),
             target,
         }
     }
@@ -624,10 +621,8 @@ pub(crate) struct OperaOut {
     prepare: Arc<Mutex<()>>,
     refresh: Arc<Mutex<()>>,
     warm: Arc<WarmPool>,
-    dial_pool: Arc<JobPool>,
-    resolve_pool: Arc<JobPool>,
-    api_pool: Arc<JobPool>,
-    probe_pool: Arc<JobPool>,
+    pool: Arc<JobPool>,
+    active: Arc<AtomicUsize>,
     doh: Arc<Mutex<Option<DohSession>>>,
     verifying: Arc<AtomicBool>,
     upstream_proxy: Option<UpstreamProxy>,
@@ -913,13 +908,6 @@ impl OperaOut {
         let target = OperaSettings::idle_target();
         let workers = opera::pool_workers(settings.workers, 8, 64);
         let probe_workers = opera::pool_workers(settings.probe_workers, 16, 64);
-        let resolve_workers = RESOLVE_WORKERS.max(
-            if settings.bootstrap_dns.is_empty() {
-                0
-            } else {
-                settings.bootstrap_dns.len()
-            } + 1,
-        );
         let mut runtime = Runtime::default();
         if let Some(path) = &settings.state_file
             && let Some((state, feed)) = read_state_file(path)
@@ -998,7 +986,7 @@ impl OperaOut {
             eprintln!("opera: upstream carries the API, bootstrap DNS and the tunnel");
         }
         let initial_generation = runtime.generation;
-        let warm = Arc::new(WarmPool::new(workers, target));
+        let warm = Arc::new(WarmPool::new(target));
         if runtime.prepared {
             warm.set_generation(initial_generation);
         }
@@ -1009,10 +997,8 @@ impl OperaOut {
             prepare: Arc::new(Mutex::new(())),
             refresh: Arc::new(Mutex::new(())),
             warm,
-            dial_pool: Arc::new(JobPool::new(workers)),
-            resolve_pool: Arc::new(JobPool::new(resolve_workers)),
-            api_pool: Arc::new(JobPool::new(workers)),
-            probe_pool: Arc::new(JobPool::new(probe_workers)),
+            pool: Arc::new(JobPool::new(workers.max(probe_workers))),
+            active: Arc::new(AtomicUsize::new(0)),
             doh: Arc::new(Mutex::new(None)),
             verifying: Arc::new(AtomicBool::new(false)),
             upstream_proxy,
@@ -2271,7 +2257,7 @@ impl OperaOut {
             let lane = self.clone();
             let tx = tx.clone();
             let cancel = Arc::clone(&cancel);
-            let _ = self.resolve_pool.submit(move || {
+            let _ = self.pool.submit(move || {
                 if cancel.load(Ordering::Acquire) {
                     return;
                 }
@@ -2295,7 +2281,7 @@ impl OperaOut {
             let lane = self.clone();
             let tx = tx.clone();
             let cancel = Arc::clone(&cancel);
-            let _ = self.resolve_pool.submit(move || {
+            let _ = self.pool.submit(move || {
                 if cancel.load(Ordering::Acquire) {
                     return;
                 }
@@ -2306,7 +2292,7 @@ impl OperaOut {
         if self.settings.upstream.is_none() {
             let tx = tx.clone();
             let cancel = Arc::clone(&cancel);
-            let _ = self.resolve_pool.submit(move || {
+            let _ = self.pool.submit(move || {
                 if cancel.load(Ordering::Acquire) {
                     return;
                 }
@@ -2491,7 +2477,7 @@ impl OperaOut {
             let geo_owned = geo.clone();
             let forced = forced.clone();
             let cancel = Arc::clone(&cancel);
-            let _ = self.dial_pool.submit(move || {
+            let _ = self.pool.submit(move || {
                 if cancel.load(Ordering::Acquire) {
                     return;
                 }
@@ -2752,7 +2738,7 @@ impl OperaOut {
                 .lock()
                 .ok()
                 .and_then(|guard| guard.get(&endpoint.addr).copied());
-            let submitted = self.probe_pool.submit(move || {
+            let submitted = self.pool.submit(move || {
                 let result = lane.probe_endpoint(&endpoint, &credential);
                 let _ = tx.send((at.unwrap_or(0), endpoint, result));
             });
@@ -3036,7 +3022,7 @@ impl OperaOut {
                 let lane = self.clone();
                 let tx = tx.clone();
                 let cancel = Arc::clone(&cancel);
-                if self.api_pool.submit(move || {
+                if self.pool.submit(move || {
                     if cancel.load(Ordering::Acquire) {
                         return;
                     }
@@ -3101,7 +3087,7 @@ impl OperaOut {
                 let done = Arc::clone(&done);
                 let tx = tx.clone();
                 let ips = ips.clone();
-                let submitted = self.api_pool.submit(move || {
+                let submitted = self.pool.submit(move || {
                     loop {
                         if done.load(Ordering::Acquire) {
                             break;
@@ -3231,7 +3217,6 @@ impl OperaOut {
         }
         self.warm.set_generation(generation);
         self.refill(generation);
-        crate::trim_cold_pages();
         self.log_memory("after prepare");
         Ok(())
     }
@@ -3243,10 +3228,30 @@ impl OperaOut {
         }
     }
 
-    /// Releases cold read-only pages once a flow ends so idle and steady-state RSS falls back to the live working set.
+    pub(crate) fn started_flow(&self) {
+        self.active.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Releases cold read-only pages once the lane is idle so steady-state RSS falls back to the live working set.
     pub(crate) fn finished_flow(&self) {
+        let _ = self
+            .active
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+                Some(active.saturating_sub(1))
+            });
+        self.trim_when_idle("after flow");
+    }
+
+    fn trim_when_idle(&self, stage: &str) {
+        if self.active.load(Ordering::Acquire) != 0 {
+            return;
+        }
+        let pending = self.warm.inner.lock().map_or(1, |guard| guard.pending);
+        if pending != 0 {
+            return;
+        }
         crate::trim_cold_pages();
-        self.log_memory("after flow");
+        self.log_memory(stage);
     }
 
     fn refill(&self, generation: u64) {
@@ -3303,12 +3308,12 @@ impl OperaOut {
             let addr = self.endpoint_addr(&endpoint);
             let lane = self.clone();
             let warm = Arc::clone(&self.warm);
-            let pool = Arc::clone(&warm.pool);
+            let pool = Arc::clone(&self.pool);
             let submitted = pool.submit(move || {
                 let dial = lane.dial_for(&endpoint, addr);
                 let (omit, fake) = lane.choose_sni(&endpoint);
                 let opened = OperaTls::open(&dial, omit, fake.as_deref());
-                if let Ok(mut inner) = warm.inner.lock() {
+                let idle = if let Ok(mut inner) = warm.inner.lock() {
                     inner.pending = inner.pending.saturating_sub(1);
                     if inner.generation == generation
                         && let Ok(tls) = opened
@@ -3321,6 +3326,12 @@ impl OperaOut {
                             tls,
                         });
                     }
+                    inner.pending == 0
+                } else {
+                    false
+                };
+                if idle {
+                    lane.trim_when_idle("after warm");
                 }
             });
             if !submitted && let Ok(mut inner) = self.warm.inner.lock() {
@@ -4163,7 +4174,7 @@ mod tests {
     #[test]
     fn warm_pool_targets_ten_idle_tls_edges() {
         assert_eq!(OperaSettings::idle_target(), 10);
-        let pool = WarmPool::new(1, OperaSettings::idle_target());
+        let pool = WarmPool::new(OperaSettings::idle_target());
         assert_eq!(pool.target, 10);
         assert_eq!(IDLE_TARGET, 10);
     }

@@ -38,6 +38,7 @@ DEFAULT_MEM_RATIO = 1.0
 DEFAULT_LATENCY_RATIO = 1.0
 DEFAULT_JITTER_RATIO = 1.0
 LATENCY_ROUNDS = 8
+SETTLE_SECS = 0.3
 ENGINE_FILES = ("mod.rs", "proxy.rs", "se.rs", "tls.rs", "servers.csv")
 FRONT_LANES = {
     "socks": ("native", "opera-proxy-cli", "x-vpn"),
@@ -505,6 +506,23 @@ def measure_front(
             break
         finally:
             body.unlink(missing_ok=True)
+    time.sleep(SETTLE_SECS)
+    for _ in range(LATENCY_ROUNDS):
+        body = runtime / f"latency-{lane}-{front}.bin"
+        try:
+            ms, stderr = curl_latency(front, port, TRACE_URL, body, timeout=20)
+            if ms is not None and b"loc=" not in body.read_bytes():
+                ms, stderr = None, "trace answer missed loc="
+            if ms is None:
+                print(
+                    f"latency {lane} {front} probe failed: {stderr.strip()}",
+                    file=sys.stderr,
+                )
+                continue
+            append_row(latency_path, [lane, front, f"{ms:.3f}"])
+        finally:
+            body.unlink(missing_ok=True)
+    time.sleep(SETTLE_SECS)
     cpu_after = read_cpu(pid)
     rss, peak = read_mem(pid)
     cpu_delta = 0.0
@@ -526,21 +544,6 @@ def measure_front(
             str(rounds),
         ],
     )
-    for _ in range(LATENCY_ROUNDS):
-        body = runtime / f"latency-{lane}-{front}.bin"
-        try:
-            ms, stderr = curl_latency(front, port, TRACE_URL, body, timeout=20)
-            if ms is not None and b"loc=" not in body.read_bytes():
-                ms, stderr = None, "trace answer missed loc="
-            if ms is None:
-                print(
-                    f"latency {lane} {front} probe failed: {stderr.strip()}",
-                    file=sys.stderr,
-                )
-                continue
-            append_row(latency_path, [lane, front, f"{ms:.3f}"])
-        finally:
-            body.unlink(missing_ok=True)
     complete = code == 0 and total_bytes == bytes_each * rounds and total_seconds > 0
     return complete
 
