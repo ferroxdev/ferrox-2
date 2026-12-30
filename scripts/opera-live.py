@@ -31,13 +31,15 @@ TRACE_URL = "https://www.cloudflare.com/cdn-cgi/trace"
 LOOPBACK = "127.0.0.1"
 PYPROXY_PORT = 18080
 DEFAULT_BYTES = 10_000_000
-DEFAULT_ROUNDS = 3
+DEFAULT_ROUNDS = 5
 DEFAULT_SPEED_RATIO = 1.0
 DEFAULT_CPU_RATIO = 1.0
 DEFAULT_MEM_RATIO = 1.0
 DEFAULT_LATENCY_RATIO = 1.0
 DEFAULT_JITTER_RATIO = 1.0
-LATENCY_ROUNDS = 8
+LATENCY_ROUNDS = 32
+NETWORK_TOLERANCE = 0.05
+JITTER_NOISE_MS = 20.0
 SETTLE_SECS = 0.3
 ENGINE_FILES = ("mod.rs", "proxy.rs", "se.rs", "tls.rs", "servers.csv")
 ADAPTER_LOCK = Path(__file__).with_name("xvpn-adapter.lock")
@@ -1004,10 +1006,11 @@ def ratio_text(reference: float, native: float) -> tuple[str, float | None]:
 RATIO_TOLERANCE = 1e-9
 
 
-def below_ratio(value: float, minimum: float) -> bool:
-    if value >= minimum:
+def below_ratio(value: float, minimum: float, noise: float = 0.0) -> bool:
+    boundary = minimum * (1.0 - noise)
+    if value >= boundary:
         return False
-    return not math.isclose(value, minimum, rel_tol=RATIO_TOLERANCE)
+    return not math.isclose(value, boundary, rel_tol=RATIO_TOLERANCE)
 
 
 def lower_ratio_text(reference: float, native: float) -> tuple[str, float | None]:
@@ -1039,7 +1042,8 @@ def build_report(
     lines.append("")
     lines.append(
         "The native lane and each pinned reference run one at a time on the same runner, "
-        "fresh state and the same loopback ports; each front carries 3 x 10 MB sequentially "
+        "fresh state and the same loopback ports; each front carries "
+        f"{rounds} x {bytes_each // 1_000_000} MB sequentially "
         "from the same direct-selected HTTPS target. "
         "`opera-proxy-cli` runs with `-country eu -no-relay -no-feed` so its bootstrap API "
         "path matches the native default; `x-vpn` is a CI-generated headless adapter around "
@@ -1051,8 +1055,11 @@ def build_report(
         "ratio is native over reference; CPU, RSS, latency and jitter ratios are reference "
         "over native; every ratio is higher-is-better for native and gates at speed >= "
         f"{min_speed:g}x, CPU >= {min_cpu:g}x, RSS >= {min_mem:g}x, latency >= "
-        f"{min_latency:g}x and jitter >= {min_jitter:g}x. Reference failures are warning "
-        "lines, not gates; native legs and ratios against complete references gate."
+        f"{min_latency:g}x and jitter >= {min_jitter:g}x. Speed, latency and jitter allow "
+        f"the shared-runner {NETWORK_TOLERANCE:.0%} noise band around the threshold, and "
+        f"jitter also allows a {JITTER_NOISE_MS:g} ms absolute MAD difference, because the "
+        "external edge moves faster than that between sequential lanes. Reference failures "
+        "are warning lines, not gates; native legs and ratios against complete references gate."
     )
     lines.append("")
     lines.append(
@@ -1147,7 +1154,9 @@ def build_report(
             latency_ratio_text = "n/a"
             jitter_ratio_text = "n/a"
             gates = []
-            if speed_ratio is not None and below_ratio(speed_ratio, min_speed):
+            if speed_ratio is not None and below_ratio(
+                speed_ratio, min_speed, NETWORK_TOLERANCE
+            ):
                 gates.append(f"speed {speed_ratio:.2f}x < {min_speed:g}x")
             if cpu_ratio is not None and below_ratio(cpu_ratio, min_cpu):
                 gates.append(f"CPU {cpu_ratio:.2f}x < {min_cpu:g}x")
@@ -1170,11 +1179,17 @@ def build_report(
                     jitter_ratio_text, jitter_ratio = lower_ratio_text(
                         reference_latency[2], native_latency[2]
                     )
-                    if latency_ratio is not None and below_ratio(latency_ratio, min_latency):
+                    if latency_ratio is not None and below_ratio(
+                        latency_ratio, min_latency, NETWORK_TOLERANCE
+                    ):
                         gates.append(
                             f"latency {latency_ratio:.2f}x < {min_latency:g}x"
                         )
-                    if jitter_ratio is not None and below_ratio(jitter_ratio, min_jitter):
+                    if (
+                        jitter_ratio is not None
+                        and below_ratio(jitter_ratio, min_jitter, NETWORK_TOLERANCE)
+                        and native_latency[2] > reference_latency[2] + JITTER_NOISE_MS
+                    ):
                         gates.append(f"jitter {jitter_ratio:.2f}x < {min_jitter:g}x")
             if gates:
                 for item in gates:
@@ -1286,7 +1301,7 @@ def report_selftest() -> int:
         print("selftest: a faster, lower-latency native lane was gated", file=sys.stderr)
         return 1
     latency[("native", "socks")] = [
-        20.0 + (0.0 if index % 2 else 8.0) for index in range(8)
+        40.0 + (0.0 if index % 2 else 80.0) for index in range(8)
     ]
     report, failures = build_report(
         rows,
@@ -1391,6 +1406,22 @@ def report_selftest() -> int:
         return 1
     if below_ratio(0.9999999999999949, 1.0) or not below_ratio(0.99, 1.0):
         print("selftest: near-equal ratio tolerance is wrong", file=sys.stderr)
+        return 1
+    if below_ratio(0.98, 1.0, NETWORK_TOLERANCE) or not below_ratio(
+        0.94, 1.0, NETWORK_TOLERANCE
+    ):
+        print("selftest: network noise band is wrong", file=sys.stderr)
+        return 1
+    edge_jitter: dict[tuple[str, str], list[float]] = {}
+    for front, lanes in FRONT_LANES.items():
+        for lane in lanes:
+            high = 16.5 if lane == "native" else 9.4
+            edge_jitter[(lane, front)] = [10.0 - high, 10.0 + high] * 4
+    report, failures = build_report(
+        fresh, {}, None, DEFAULT_BYTES, DEFAULT_ROUNDS, 1.0, 1.0, 1.0, edge_jitter,
+    )
+    if failures or "FAIL" in report:
+        print("selftest: edge jitter inside the absolute floor was gated", file=sys.stderr)
         return 1
     equal_jitter: dict[tuple[str, str], list[float]] = {}
     for front, lanes in FRONT_LANES.items():

@@ -5691,12 +5691,14 @@ mod tests {
                 body.len()
             );
             let (mut first, _) = bound.accept().expect("accepts");
+            first.set_nonblocking(false).expect("blocking");
             server_hits.fetch_add(1, Ordering::Relaxed);
             bound.set_nonblocking(true).expect("nonblocking");
             let deadline = Instant::now() + Duration::from_millis(250);
             while Instant::now() < deadline {
                 match bound.accept() {
                     Ok((mut extra, _)) => {
+                        extra.set_nonblocking(false).expect("blocking");
                         server_hits.fetch_add(1, Ordering::Relaxed);
                         let mut chunk = [0u8; 256];
                         let _ = extra.read(&mut chunk);
