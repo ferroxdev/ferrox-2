@@ -1242,13 +1242,13 @@ mod tests {
             let _session = entry.session.lock().unwrap();
             entry.held.lock().unwrap().clear();
         }
-        socket.set_nonblocking(true).unwrap();
-        while socket.recv_from(&mut buf).is_ok() {}
-        socket.set_nonblocking(false).unwrap();
-        socket
+        // A fresh client socket keeps setup replies from arriving as the first held poll.
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client
             .set_read_timeout(Some(Duration::from_secs(1)))
             .unwrap();
-        (server, socket, addr, zone, session)
+        let addr = client.local_addr().unwrap();
+        (server, client, addr, zone, session)
     }
 
     #[test]
@@ -1286,11 +1286,9 @@ mod tests {
         }
         assert_eq!(server.sessions[&sid].held.lock().unwrap().len(), MAX_HELD);
         let mut overflow = Vec::new();
-        socket.set_nonblocking(true).unwrap();
         while let Ok((n, _)) = socket.recv_from(&mut buf) {
             overflow.push(dns::parse_answer(&buf[..n]).unwrap().txn);
         }
-        socket.set_nonblocking(false).unwrap();
         assert_eq!(overflow, last[..2].to_vec());
     }
 

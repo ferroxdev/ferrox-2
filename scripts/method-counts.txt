@@ -1625,3 +1625,10 @@ carrier-opera digest-retries-per-401 2 ferrox-core-opera::tests::digest_retry_bu
 carrier-opera probe-timeout-seconds 8 ferrox-app-opera::tests::probe_timeout_is_eight_seconds_capped_by_the_setting
 carrier-opera warm-idle-connections-target 10 ferrox-app-opera::tests::warm_pool_targets_ten_idle_tls_edges
 carrier-opera query-log-entries-max 300 ferrox-app-opera::tests::dns_policy_blocks_synthetically_and_logs_a_ring
+
+
+# --- IKEv2 ------------------------------------------------------------------
+ikev2 ops-retired-instructions UNBLESSED scripts/count-ops.sh
+ikev2 syscalls-per-connect UNBLESSED scripts/count-ops.sh
+ikev2 payload-copies-per-data-record UNBLESSED scripts/count-ops.sh
+ikev2 nanoseconds-per-data-record UNBLESSED .github/workflows/bench.yml

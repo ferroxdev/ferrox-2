@@ -762,6 +762,9 @@ fn accept_loop(
         flows.retain(|flow| !flow.is_finished());
         match listener.accept() {
             Ok((stream, peer)) => {
+                if stream.set_nonblocking(false).is_err() {
+                    continue;
+                }
                 let destination = match nat.lock() {
                     Ok(mut nat) => nat.accepted(peer),
                     Err(_) => return,

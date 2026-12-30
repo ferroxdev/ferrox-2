@@ -1052,6 +1052,37 @@ impl Resolver {
         self.lookup_with(name, v4, v6, false, false)
     }
 
+    pub(crate) fn lookup_hijacked(self: &Arc<Self>, name: &str, v4: bool, v6: bool) -> Lookup {
+        if !self.hosts.is_empty() && self.servers.iter().all(|server| server.implicit_local) {
+            let mut name = Cow::Borrowed(name.trim_end_matches('.'));
+            if name.is_empty() {
+                return Lookup::Failed;
+            }
+            let mut followed = 0u8;
+            loop {
+                let lower = lowercase_cow(&name);
+                match self.host_lookup(&name, &lower, v4, v6) {
+                    Some(HostAnswer::Ips(ips)) if ips.is_empty() => return Lookup::Empty,
+                    Some(HostAnswer::Ips(ips)) => return Lookup::Records(ips, HOSTS_TTL),
+                    Some(HostAnswer::Rcode(0)) => return Lookup::Empty,
+                    Some(HostAnswer::Rcode(code)) => return Lookup::Rcode(code),
+                    Some(HostAnswer::Alias(next)) if followed < 5 && !next.is_empty() => {
+                        let next = next.trim_end_matches('.');
+                        if next.is_empty() {
+                            break;
+                        }
+                        name = Cow::Owned(next.to_owned());
+                        followed += 1;
+                    }
+                    Some(HostAnswer::Alias(_)) | None => break,
+                }
+            }
+            return Lookup::Rcode(3);
+        }
+        let _guard = LookupGuard::enter();
+        self.lookup_with(name.trim_end_matches('.'), v4, v6, false, false)
+    }
+
     pub(crate) fn families(&self) -> (bool, bool) {
         self.strategy.families()
     }

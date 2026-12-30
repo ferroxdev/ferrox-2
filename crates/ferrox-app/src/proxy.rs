@@ -680,6 +680,16 @@ fn serve_root(label: &str, root: &Json, seed: Option<&crate::xray_pb::Seed>, tes
         &crate::config::budgets(root)
             .unwrap_or_else(|error| exit(&format!("bad config {label}: {error}"))),
     );
+    if let Err(error) = crate::ikev2::cert_provider::CertificateProviders::parse(root) {
+        exit(&format!("bad config {label}: {error}"));
+    }
+    if root
+        .get("certificate")
+        .is_some_and(|node| !matches!(node, crate::json::Json::Null))
+        && let Err(error) = crate::ikev2::CertificateStore::parse(root)
+    {
+        exit(&format!("bad config {label}: {error}"));
+    }
     crate::dnsapp::install(root)
         .unwrap_or_else(|error| exit(&format!("bad config {label}: {error}")));
     crate::policy::install(root)
@@ -1048,7 +1058,7 @@ fn stop_covers_inbound(inbound: &Json, protocol: &str) -> bool {
             Carrier::Xhttp { .. } if inbound_is_xhttp_h3(inbound) => true,
             _ => inbound_ss_networks(inbound).0,
         },
-        "socks" | "http" | "mixed" | "cloudflared" => true,
+        "socks" | "http" | "mixed" | "cloudflared" | "ikev2-server" => true,
         _ => false,
     }
 }
@@ -1103,6 +1113,13 @@ fn serve_inbounds_counted(
         |inbound: &Json, source_known: bool| routed_out(outbound, route, inbound, source_known);
     let detours = Arc::new(Detours::build(root, outbound, route, freedom));
     let redirect_targets = collect_redirect_targets(route, outbound);
+    let providers = match crate::ikev2::cert_provider::CertificateProviders::parse(root) {
+        Ok(providers) => providers,
+        Err(error) => {
+            eprintln!("bad config {label}: {error}");
+            return (0, 0);
+        }
+    };
     let mut inbounds = 0;
     let mut refused = 0;
     let configured = configured_emails(root);
@@ -1643,6 +1660,32 @@ fn serve_inbounds_counted(
                             Err(reason) => eprintln!("masque inbound {address}: {reason}"),
                         }
                     }
+                    "ikev2-server" => {
+                        let Some(out) = routed(inbound, false) else {
+                            if fallible {
+                                bind_failed();
+                                bind_failure = true;
+                                break;
+                            }
+                            continue;
+                        };
+                        match crate::ikev2::serve_inbound(
+                            inbound,
+                            &out,
+                            address,
+                            handler_stop.as_ref(),
+                            Some(&providers),
+                        ) {
+                            Ok(port) => {
+                                inbounds += 1;
+                                wake_address = swapped_port(address, port);
+                                if let Some(stop) = &handler_stop {
+                                    handler_stops.push((Arc::clone(stop), wake_address.clone()));
+                                }
+                            }
+                            Err(reason) => eprintln!("ikev2-server inbound {address}: {reason}"),
+                        }
+                    }
                     "soar" => {
                         let settings = inbound.get("settings");
                         let zone = settings
@@ -2097,6 +2140,18 @@ fn inbound_sockets(inbound: &Json, protocol: &str) -> (bool, bool) {
         "naive" => crate::naive::inbound_sockets(inbound),
         "hysteria" | "tuic" | "shadowquic" | "juicity" | "wireguard" | "soar" | "dnstt"
         | "slipstream" => (false, true),
+        "ikev2-server" => {
+            let tcp = inbound
+                .get("settings")
+                .and_then(|settings| {
+                    settings
+                        .get("tcp_encapsulation")
+                        .or_else(|| settings.get("tcpEncapsulation"))
+                })
+                .and_then(Json::as_bool)
+                .unwrap_or(false);
+            (tcp, true)
+        }
         "masque" => {
             let security = inbound
                 .get("streamSettings")
@@ -2322,7 +2377,7 @@ fn refuse_inbound(protocol: &str, label: &str, inbound: &Json) {
 }
 
 /// Served inbounds; the `tun` device inbound opens a native interface and relays TCP flows.
-const SERVED_INBOUNDS: [&str; 28] = [
+const SERVED_INBOUNDS: [&str; 29] = [
     "vless",
     "trojan",
     "vmess",
@@ -2340,6 +2395,7 @@ const SERVED_INBOUNDS: [&str; 28] = [
     "mixed",
     "tun",
     "wireguard",
+    "ikev2-server",
     "masque",
     "soar",
     "dnstt",
@@ -3695,6 +3751,7 @@ fn udp_lane_supported(out: &Outbound) -> bool {
         | Outbound::OpenConnect(_)
         | Outbound::Tailscale(_)
         | Outbound::Sstp(_)
+        | Outbound::Ikev2(_)
         | Outbound::Masque(_)
         | Outbound::Warp(_)
         | Outbound::Freedom(_)
@@ -4957,6 +5014,8 @@ pub(crate) enum Outbound {
     Tailscale(Arc<crate::tailscale::TailscaleOut>),
     /// The flow rides an SSTP tunnel.
     Sstp(Arc<crate::sstp::SstpOut>),
+    /// The flow rides an `IKEv2` `IPsec` tunnel.
+    Ikev2(Arc<crate::ikev2::Ikev2ClientOut>),
     /// The flow rides a MASQUE CONNECT-IP tunnel: one HTTP/3 conversation carries
     /// every destination as inner IP packets over QUIC datagrams.
     Masque(Arc<crate::masque::MasqueOut>),
@@ -5033,6 +5092,7 @@ impl Outbound {
             | Self::OpenConnect(_)
             | Self::Tailscale(_)
             | Self::Sstp(_)
+            | Self::Ikev2(_)
             | Self::Api(_) => None,
         }
     }
@@ -7132,6 +7192,7 @@ fn chain_hop_can_dial_through(out: &Outbound) -> bool {
         | Outbound::OpenConnect(_)
         | Outbound::Tailscale(_)
         | Outbound::Sstp(_)
+        | Outbound::Ikev2(_)
         | Outbound::Warp(_)
         | Outbound::Soar(_)
         | Outbound::Dnstt(_)
@@ -8785,6 +8846,21 @@ impl FreedomOut {
     fn blocks(&self, network: crate::router::Network, ip: IpAddr, port: u16) -> bool {
         self.final_rule(network, ip, port)
             .is_some_and(|rule| rule.action == FreedomRuleAction::Block)
+    }
+
+    /// A fixed IPv4 or IPv6 destination this outbound can carry over one connected socket
+    /// without the SOCKS relay: no redirect, resolving policy, shaping, noise or blocking rule.
+    pub(crate) fn direct_udp_target(&self, target: SocketAddr) -> Option<SocketAddr> {
+        if self.redirect.is_some()
+            || self.domain != FreedomDomain::AsIs
+            || self.proxy_protocol != 0
+            || self.fragment.is_some()
+            || !self.noises.is_empty()
+            || self.blocks(crate::router::Network::Udp, target.ip(), target.port())
+        {
+            return None;
+        }
+        Some(target)
     }
 
     /// The port a redirect rewrites to, or zero when it names none; the noise writer skips DNS on it.
@@ -38613,6 +38689,20 @@ fn freedom_socket_resolved(
     }
 }
 
+/// A fixed-destination freedom datagram lane that can skip the relay socket pair and its
+/// per-association framing; the caller owns the connected socket and the optional shim stop.
+pub(crate) fn direct_freedom_udp(
+    lane: &Outbound,
+    target: SocketAddr,
+) -> Option<(UdpSocket, Option<Arc<AtomicBool>>)> {
+    let Outbound::Freedom(freedom) = lane else {
+        return None;
+    };
+    let dest = freedom.direct_udp_target(target)?;
+    crate::tun_route::bind_dial(dest.ip());
+    flow_datagram_parts(dest)
+}
+
 /// The address a Freedom datagram lane sends to: its redirect first, then the selected leaf's
 /// strategy, then Freedom's own resolver only if the strategy left a name.
 fn freedom_udp_target(freedom: &FreedomOut, asked: Destination) -> Option<SocketAddr> {
@@ -39007,6 +39097,10 @@ fn serve_connect_at(
     }
     if let Outbound::Sstp(sstp) = out {
         sstp.serve_tcp(client, asked, prefix);
+        return;
+    }
+    if let Outbound::Ikev2(ikev2) = out {
+        ikev2.serve_tcp(client, asked, prefix);
         return;
     }
     if let Outbound::Masque(masque) = out {
@@ -39756,6 +39850,7 @@ fn dial_socks_outbound(
         | Outbound::OpenConnect(_)
         | Outbound::Tailscale(_)
         | Outbound::Sstp(_)
+        | Outbound::Ikev2(_)
         | Outbound::Masque(_)
         | Outbound::Warp(_)
         | Outbound::Metrics { .. }
@@ -42052,6 +42147,9 @@ fn serve_udp_lane_with(
         }
         Outbound::Tailscale(tailscale) => tailscale.serve_udp(relay, associate, peer, stop),
         Outbound::Sstp(sstp) => sstp.serve_udp(relay, associate, peer, stop),
+        Outbound::Ikev2(ikev2) => {
+            ikev2.serve_udp(relay, associate, peer, stop);
+        }
         Outbound::Masque(masque) => masque.serve_udp(relay, associate, peer, stop),
         Outbound::Warp(warp) => warp.serve_udp(relay, associate, peer, stop),
         Outbound::Freedom(out) => {
@@ -46800,6 +46898,14 @@ struct RelayPool {
     idle: Mutex<Vec<(u64, std::sync::mpsc::Sender<RelayTask>)>>,
     next_id: AtomicU64,
     life: Duration,
+    #[cfg(test)]
+    claim_probe: Option<Arc<ClaimProbe>>,
+}
+
+#[cfg(test)]
+struct ClaimProbe {
+    reached: std::sync::Barrier,
+    release: std::sync::Barrier,
 }
 
 static RELAY_POOL: OnceLock<Arc<RelayPool>> = OnceLock::new();
@@ -46811,6 +46917,8 @@ impl RelayPool {
                 idle: Mutex::new(Vec::new()),
                 next_id: AtomicU64::new(1),
                 life: budgets::RELAY_WORKER_LIFE,
+                #[cfg(test)]
+                claim_probe: None,
             })
         }))
     }
@@ -46822,6 +46930,7 @@ impl RelayPool {
             idle: Mutex::new(Vec::new()),
             next_id: AtomicU64::new(1),
             life,
+            claim_probe: None,
         })
     }
 
@@ -46842,10 +46951,21 @@ impl RelayPool {
             }
         });
         let mut task = Some(task);
-        if let Some((_, sender)) = self.idle.lock().ok().and_then(|mut idle| idle.pop()) {
-            // A worker can hand back in the moment between the pop and the send, so a rejected send returns the direction rather than keeping it; a direction dropped here would leave its flow waiting on a hand-back that never comes.
-            if let Err(rejected) = sender.send(task.take().expect("just set")) {
-                task = Some(rejected.0);
+        if let Ok(mut idle) = self.idle.lock() {
+            // Sending under the lock orders each claim against a worker's timeout expiry, which checks and drops its receiver under the same lock.
+            while let Some((_, sender)) = idle.pop() {
+                #[cfg(test)]
+                if let Some(probe) = &self.claim_probe {
+                    probe.reached.wait();
+                    probe.release.wait();
+                }
+                match sender.send(task.take().expect("just set")) {
+                    Ok(()) => {
+                        task = None;
+                        break;
+                    }
+                    Err(rejected) => task = Some(rejected.0),
+                }
             }
         }
         if let Some(orphan) = task {
@@ -46887,7 +47007,7 @@ impl RelayPool {
                 match receiver.recv_timeout(life) {
                     Ok(claimed) => work = claimed,
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
-                    // A claim can pop this worker's sender exactly as its park ends, so one more look at the channel decides: a task that landed here runs, a send into the receiver dropped below fails and is spawned fresh instead.
+                    // The idle lock orders this expiry against a concurrent claim, which cannot pop this sender without sending before this check.
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                         let Ok(mut idle) = pool.idle.lock() else {
                             return;
@@ -46896,7 +47016,6 @@ impl RelayPool {
                             drop(idle);
                             work = claimed;
                         } else {
-                            // The receiver goes first, so nothing can hand work to a thread that is leaving; the parking lot then holds no entry of this worker's.
                             drop(receiver);
                             idle.retain(|(parked, _)| *parked != id);
                             return;
@@ -54829,6 +54948,7 @@ fn outbound_refusal(outbound: &Json, protocol: &str) -> Option<String> {
         "openconnect" => crate::openconnect::refusal(settings),
         "tailscale" => crate::tailscale::refusal(outbound),
         "sstp" => crate::sstp::refusal(outbound),
+        "ikev2" | "ikev2-client" => crate::ikev2::refusal(settings),
         "dokodemo-door" => Some("the `dokodemo-door` outbound is not carried".to_owned()),
         _ => Some(format!("unknown outbound protocol: {protocol}")),
     }
@@ -54933,10 +55053,11 @@ fn find_outbound_with(root: &Json, test: bool) -> Result<Option<Outbound>, Strin
         return Ok(None);
     }
     // The default is the first configured outbound, so the finders below are shown only that entry.
-    let only = Json::Obj(vec![(
-        "outbounds".to_owned(),
-        Json::Arr(vec![first.clone()]),
-    )]);
+    let mut reduced = vec![("outbounds".to_owned(), Json::Arr(vec![first.clone()]))];
+    if let Some(certificate) = root.get("certificate") {
+        reduced.push(("certificate".to_owned(), certificate.clone()));
+    }
+    let only = Json::Obj(reduced);
     let root = &only;
     if let Some(lane) = crate::psiphon::psiphon_outbound(root, test)? {
         return Ok(Some(Outbound::Psiphon(lane)));
@@ -55018,6 +55139,9 @@ fn find_outbound_with(root: &Json, test: bool) -> Result<Option<Outbound>, Strin
         let sstp = crate::sstp::SstpOut::new(outbound)
             .map_err(|reason| format!("sstp outbound: {reason}"))?;
         return Ok(Some(Outbound::Sstp(Arc::new(sstp))));
+    }
+    if let Some(ikev2) = find_ikev2_outbound(root)? {
+        return Ok(Some(Outbound::Ikev2(Arc::new(ikev2))));
     }
     if let Some(wireguard) = find_wireguard_outbound(root)? {
         return Ok(Some(Outbound::WireGuard(Arc::new(wireguard))));
@@ -55134,6 +55258,38 @@ fn find_tailscale_outbound(
 
 /// The `WireGuard` outbound's device config, built once at startup so a bad key or
 /// endpoint refuses the config instead of a flow.
+fn find_ikev2_outbound(root: &Json) -> Result<Option<crate::ikev2::Ikev2ClientOut>, String> {
+    let Some(outbound) = root
+        .get("outbounds")
+        .and_then(Json::as_arr)
+        .and_then(|outbounds| outbounds.first())
+    else {
+        return Ok(None);
+    };
+    if !matches!(
+        canonical_protocol(
+            outbound
+                .get("protocol")
+                .and_then(Json::as_str)
+                .unwrap_or(""),
+        ),
+        "ikev2" | "ikev2-client"
+    ) {
+        return Ok(None);
+    }
+    let settings = outbound
+        .get("settings")
+        .ok_or("ikev2 outbound has no settings")?;
+    let store = if root.get("certificate").is_some() {
+        Some(crate::ikev2::CertificateStore::parse(root)?)
+    } else {
+        None
+    };
+    crate::ikev2::Ikev2ClientOut::new(settings, store.as_ref())
+        .map(Some)
+        .map_err(|reason| format!("ikev2 outbound: {reason}"))
+}
+
 fn find_wireguard_outbound(root: &Json) -> Result<Option<crate::wg::WireGuardOut>, String> {
     let Some(outbound) = root
         .get("outbounds")
@@ -64777,6 +64933,47 @@ mod tests {
         );
     }
 
+    /// A claim between popping a worker and sending its direction must hold the idle lock, so a timeout cannot drop the receiver after an empty check.
+    #[test]
+    fn a_claim_holds_the_idle_lock_until_the_direction_is_sent() {
+        let mut pool = RelayPool::with_life(Duration::from_secs(1));
+        let probe = Arc::new(ClaimProbe {
+            reached: std::sync::Barrier::new(2),
+            release: std::sync::Barrier::new(2),
+        });
+        Arc::get_mut(&mut pool).expect("sole owner").claim_probe = Some(Arc::clone(&probe));
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel::<RelayTask>();
+        pool.idle.lock().expect("locks").push((1, parked_tx));
+        let ran = Arc::new(AtomicBool::new(false));
+        let named = Arc::clone(&ran);
+        let claim = {
+            let pool = Arc::clone(&pool);
+            thread::spawn(move || {
+                pool.run(move || {
+                    named.store(true, Ordering::SeqCst);
+                })
+            })
+        };
+        probe.reached.wait();
+        assert!(
+            pool.idle.try_lock().is_err(),
+            "a timeout expiry must not acquire the idle lock while a claim is between popping and sending"
+        );
+        probe.release.wait();
+        let done = claim.join().expect("join the claimer");
+        let task = {
+            let _idle = pool.idle.lock().expect("locks");
+            parked_rx
+                .try_recv()
+                .expect("the direction was sent before the receiver could expire")
+        };
+        task();
+        done.recv_timeout(RELAY_JOIN)
+            .expect("the direction reports its end")
+            .expect("and did not panic");
+        assert!(ran.load(Ordering::SeqCst), "the direction ran");
+    }
+
     #[test]
     fn a_direction_that_panics_does_not_take_the_worker_with_it() {
         let pool = RelayPool::global();
@@ -69283,6 +69480,7 @@ mod tests {
             while !server_stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).expect("blocking stream");
                         let _ = stream.write_all(
                             b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
                         );
@@ -84281,7 +84479,7 @@ mod tests {
                 worker: None,
             };
             handle_mux_udp_new(
-                new(mux_test_udp_target_name("bad host", 9)),
+                new(mux_test_udp_target_name("bad..invalid", 9)),
                 &mut udp,
                 &mut global,
                 &mut out,
@@ -99801,7 +99999,7 @@ mod tests {
             resolve_target(&address, FreedomDomain::ForceIp4),
             TargetPick::Keep
         ));
-        let unresolvable = Destination::Name("no-such-host.invalid".to_owned(), 80);
+        let unresolvable = Destination::Name("bad..invalid".to_owned(), 80);
         assert!(matches!(
             resolve_target(&unresolvable, FreedomDomain::ForceIp4),
             TargetPick::Refuse

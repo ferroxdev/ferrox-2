@@ -90,7 +90,7 @@ build() {
     sing-box)
       note "building the pinned sing-box at $rev"
       (cd "upstream/$name" && GOENV=off GOWORK=off CGO_ENABLED=0 \
-        go build -tags "with_utls,with_quic,with_wireguard,with_sstp" -o "$OLDPWD/$binary" ./cmd/sing-box) || return 1
+        go build -tags "with_utls,with_quic,with_wireguard,with_sstp,with_ikev2" -o "$OLDPWD/$binary" ./cmd/sing-box) || return 1
       ;;
     xray-rust)
       note "building the pinned xray-rust at $rev (long: aws-lc-rs, quinn, prost)"

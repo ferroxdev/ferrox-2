@@ -10,7 +10,7 @@
 //! datagram lane dials them, so this file builds and parses their packets
 //! directly and leaves their routing to the caller.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, UdpSocket};
 #[cfg(unix)]
@@ -53,6 +53,10 @@ const TCP_SEND_BUFFER: usize = 1024 * 1024;
 /// A tunnelled server flow bounds its queue so one round trip of data fits the
 /// tunnel's client window.
 const SERVER_TCP_SEND_BUFFER: usize = 128 * 1024;
+/// An `IKEv2` TCP server flow holds one client receive window of data.
+const SERVER_IKEV2_TCP_SEND_BUFFER: usize = 512 * 1024;
+/// Tailroom kept past a packet for tunnel trailers.
+const TRAILER_ROOM: usize = 64;
 /// One turn drains at most this many local reads into a flow, so a download
 /// does not wait a whole tick for each buffer when the peer is far ahead.
 const UP_BURST: usize = 64;
@@ -111,6 +115,12 @@ const RX_BURST: usize = 256;
 /// about 212 KiB, so a 128-datagram chunk per flow stays under it and does not
 /// lose tail segments, whose retransmit costs a whole RTO.
 const TX_BURST: usize = 128;
+/// Aggregate egress budget of the server stack so one turn cannot overrun the peer's socket.
+const SERVER_EGRESS_BURST: usize = 112 * 1024;
+/// Sustained aggregate egress rate of the paced server stack.
+const SERVER_EGRESS_RATE: u64 = 544 * 1024 * 1024;
+/// Tokens held back per transmit token so a packet cannot overdraw the bucket.
+const SERVER_EGRESS_PACKET: usize = 2048;
 /// The most server datagram lanes one inbound may hold.
 const UDP_FLOWS: usize = 4096;
 /// The largest inner packet the server's TCP may build, so a read becomes one
@@ -301,6 +311,67 @@ impl Drop for LanePacket {
     }
 }
 
+struct EgressPacer {
+    tokens: usize,
+    capacity: usize,
+    rate: u64,
+    last: StdInstant,
+    carry: u128,
+    blocked: bool,
+    active: Arc<AtomicBool>,
+}
+
+impl EgressPacer {
+    fn new(capacity: usize, rate: u64, active: Arc<AtomicBool>) -> Self {
+        Self {
+            tokens: capacity,
+            capacity,
+            rate,
+            last: StdInstant::now(),
+            carry: 0,
+            blocked: false,
+            active,
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.active.load(Ordering::Relaxed)
+    }
+
+    fn refill(&mut self, now: StdInstant) {
+        let elapsed = now.saturating_duration_since(self.last);
+        if elapsed.is_zero() {
+            return;
+        }
+        self.last = now;
+        let scaled = elapsed.as_nanos().saturating_mul(u128::from(self.rate)) + self.carry;
+        let whole = usize::try_from(scaled / 1_000_000_000).unwrap_or(usize::MAX);
+        let space = self.capacity.saturating_sub(self.tokens);
+        if whole >= space {
+            self.tokens = self.capacity;
+            self.carry = 0;
+        } else {
+            self.tokens += whole;
+            self.carry = scaled % 1_000_000_000;
+        }
+    }
+
+    fn wait(&mut self) -> Option<Duration> {
+        if !self.is_active() || !self.blocked {
+            return None;
+        }
+        self.refill(StdInstant::now());
+        if self.tokens >= self.capacity {
+            return None;
+        }
+        let deficit = u128::try_from(self.capacity - self.tokens).ok()?;
+        let nanos = (deficit * 1_000_000_000).div_ceil(u128::from(self.rate));
+        Some(Duration::from_nanos(
+            u64::try_from(nanos).unwrap_or(u64::MAX).max(1),
+        ))
+    }
+}
+
 /// An in-memory IP device: the reader pushes inner packets into `rx`, and every
 /// packet `smoltcp` emits is left in `tx` for the tunnel writer.
 struct QueueDevice {
@@ -308,8 +379,10 @@ struct QueueDevice {
     tx: VecDeque<Vec<u8>>,
     mtu: usize,
     headroom: usize,
+    tailroom: usize,
     recycle: Option<Sender<Vec<u8>>>,
     tun_recycle: Option<SyncSender<Vec<u8>>>,
+    pacing: Option<EgressPacer>,
 }
 
 impl QueueDevice {
@@ -320,9 +393,18 @@ impl QueueDevice {
             tx: VecDeque::new(),
             mtu,
             headroom,
+            tailroom: WG_TAG_SIZE,
             recycle: None,
             tun_recycle: None,
+            pacing: None,
         }
+    }
+
+    fn pacing_wait(&mut self) -> Option<Duration> {
+        if !self.tx.is_empty() {
+            return None;
+        }
+        self.pacing.as_mut()?.wait()
     }
 
     /// Queue an inner packet, recycling the oldest slot when the queue is full.
@@ -395,6 +477,8 @@ impl Drop for QueueRx {
 struct QueueTx<'a> {
     tx: &'a mut VecDeque<Vec<u8>>,
     headroom: usize,
+    tailroom: usize,
+    pacing: Option<&'a mut EgressPacer>,
 }
 
 /// Build an outgoing segment in one buffer with its tunnel headroom reserved.
@@ -404,10 +488,13 @@ impl TxToken for QueueTx<'_> {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut buffer = Vec::with_capacity(self.headroom + len + WG_TAG_SIZE);
+        let mut buffer = Vec::with_capacity(self.headroom + len + self.tailroom);
         buffer.resize(self.headroom + len, 0);
         let answer = f(&mut buffer[self.headroom..]);
         self.tx.push_back(buffer);
+        if let Some(pacing) = self.pacing {
+            pacing.tokens = pacing.tokens.saturating_sub(len);
+        }
         answer
     }
 }
@@ -443,15 +530,34 @@ impl Device for QueueDevice {
             QueueTx {
                 tx: &mut self.tx,
                 headroom: self.headroom,
+                tailroom: self.tailroom,
+                pacing: None,
             },
         ))
     }
 
     /// Offer a token that appends one segment to the transmit queue.
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
+        if let Some(pacing) = self.pacing.as_mut()
+            && pacing.is_active()
+        {
+            pacing.refill(StdInstant::now());
+            if pacing.tokens < SERVER_EGRESS_PACKET {
+                pacing.blocked = true;
+                return None;
+            }
+            return Some(QueueTx {
+                tx: &mut self.tx,
+                headroom: self.headroom,
+                tailroom: self.tailroom,
+                pacing: Some(pacing),
+            });
+        }
         Some(QueueTx {
             tx: &mut self.tx,
             headroom: self.headroom,
+            tailroom: self.tailroom,
+            pacing: None,
         })
     }
 
@@ -1537,7 +1643,7 @@ fn fragment_ipv4(
         let at = index * piece;
         let length = piece.min(payload_len - at);
         let more = at + length < payload_len;
-        let mut fragment = Vec::with_capacity(headroom + header + length + WG_TAG_SIZE);
+        let mut fragment = Vec::with_capacity(headroom + header + length + TRAILER_ROOM);
         fragment.resize(headroom, 0);
         fragment.extend_from_slice(&packet[headroom..headroom + header]);
         fragment
@@ -1597,7 +1703,7 @@ fn fragment_ipv6(
     while at < payload_len {
         let body = piece.min(payload_len - at);
         let more = at + body < payload_len;
-        let mut fragment = Vec::with_capacity(headroom + IPV6_HEADER + 8 + body + WG_TAG_SIZE);
+        let mut fragment = Vec::with_capacity(headroom + IPV6_HEADER + 8 + body + TRAILER_ROOM);
         fragment.resize(headroom, 0);
         fragment.extend_from_slice(&packet[headroom..headroom + IPV6_HEADER]);
         let length = (8 + body) as u16;
@@ -1630,7 +1736,7 @@ fn fragment_ipv6(
         packet.truncate(payload_at + 8 + body);
         packet
     } else {
-        let mut fragment = Vec::with_capacity(headroom + IPV6_HEADER + 8 + body + WG_TAG_SIZE);
+        let mut fragment = Vec::with_capacity(headroom + IPV6_HEADER + 8 + body + TRAILER_ROOM);
         fragment.resize(headroom, 0);
         fragment.extend_from_slice(&packet[headroom..headroom + IPV6_HEADER]);
         let length = (8 + body) as u16;
@@ -1849,6 +1955,103 @@ pub(crate) fn server_with_tap(
     }
 }
 
+/// Run the server stack over batches of decrypted peer packets.
+#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
+pub(crate) fn server_batched(
+    config: DeviceConfig,
+    to_tunnel: impl Into<ToTunnel>,
+    packets: Receiver<Vec<Packet>>,
+    out: Outbound,
+    headroom: usize,
+    fragment: usize,
+    recycle: Option<Sender<Vec<u8>>>,
+    stop: Option<Arc<AtomicBool>>,
+    loopback_rewrites: bool,
+    answer_dns: bool,
+    udp_idle: Option<Duration>,
+    wake: Option<Arc<crate::masque_h2::Wake>>,
+    pacing: Arc<AtomicBool>,
+) {
+    let mut stack = ServerStack::with_mtu(&config, to_tunnel, out, headroom, INNER_MTU, fragment)
+        .with_loopback_rewrites(loopback_rewrites)
+        .with_dns_answer(answer_dns)
+        .with_udp_idle(udp_idle)
+        .with_ikev2_server_tuning(pacing);
+    stack.device.tailroom = headroom.max(TRAILER_ROOM);
+    stack.device.recycle = recycle;
+    stack.wake.clone_from(&wake);
+    loop {
+        if stop
+            .as_ref()
+            .is_some_and(|stop| stop.load(Ordering::Relaxed))
+        {
+            return;
+        }
+        if server_turn_batched(&mut stack, &packets, TICK, wake.as_deref()) {
+            return;
+        }
+    }
+}
+
+/// One batched server turn, or true once the inbound is closed.
+fn server_turn_batched(
+    stack: &mut ServerStack,
+    packets: &Receiver<Vec<Packet>>,
+    tick: Duration,
+    wake: Option<&crate::masque_h2::Wake>,
+) -> bool {
+    let mut closed = false;
+    let mut queued = 0usize;
+    while queued < RX_BURST {
+        match packets.try_recv() {
+            Ok(batch) => {
+                queued += batch.len();
+                for packet in batch {
+                    stack.receive(packet);
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => break,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                closed = true;
+                break;
+            }
+        }
+    }
+    let progressed = stack.poll();
+    if closed {
+        return true;
+    }
+    if let Some(wait) = stack.pacing_wait() {
+        std::thread::sleep(wait);
+        return false;
+    }
+    if progressed {
+        return false;
+    }
+    if let Some(wake) = wake {
+        #[cfg(unix)]
+        {
+            stack.wait_activity(wake);
+            return false;
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = wake.wait(tick);
+            return false;
+        }
+    }
+    match packets.recv_timeout(tick) {
+        Ok(batch) => {
+            for packet in batch {
+                stack.receive(packet);
+            }
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return true,
+    }
+    false
+}
+
 /// Run the server stack over a TUN until its reader is dropped.
 #[cfg(unix)]
 #[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
@@ -2058,6 +2261,13 @@ fn server_turn(
 }
 
 impl ServerStack {
+    fn pacing_wait(&mut self) -> Option<Duration> {
+        if !self.pending_tx.is_empty() {
+            return None;
+        }
+        self.device.pacing_wait()
+    }
+
     #[cfg(unix)]
     fn wait_activity(&self, wake: &crate::masque_h2::Wake) {
         wait_flows_activity(&self.flows, &self.sockets, wake, None);
@@ -2112,6 +2322,7 @@ impl ClientStack {
             config.mtu
         };
         let mut device = QueueDevice::new(mtu, headroom);
+        device.tailroom = headroom.max(TRAILER_ROOM);
         let mut iface = Interface::new(
             iface_config(0x5eed_1234),
             &mut device,
@@ -2460,13 +2671,17 @@ struct Listener {
 pub(crate) enum UdpUplink {
     Socket(UdpSocket),
     Lane(SyncSender<(SocketAddr, Vec<u8>)>),
+    Direct {
+        socket: UdpSocket,
+        stop: Option<Arc<AtomicBool>>,
+    },
 }
 
 impl UdpUplink {
     #[cfg(test)]
     pub(crate) fn send(&self, payload: &[u8]) -> std::io::Result<usize> {
         match self {
-            Self::Socket(socket) => socket.send(payload),
+            Self::Socket(socket) | Self::Direct { socket, .. } => socket.send(payload),
             Self::Lane(_) => unreachable!("a lane record carries its own endpoint"),
         }
     }
@@ -2484,6 +2699,12 @@ struct UdpLane {
 impl Drop for UdpLane {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let UdpUplink::Direct {
+            stop: Some(stop), ..
+        } = &self.uplink
+        {
+            stop.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -2522,7 +2743,8 @@ struct TcpSegment {
     ack: u32,
     flags: u8,
     payload: usize,
-    sack: bool,
+    sack: [(u32, u32); 4],
+    sack_len: u8,
 }
 
 impl TcpSegment {
@@ -2538,13 +2760,16 @@ impl TcpSegment {
     }
 }
 
-fn tcp_has_sack_option(segment: &[u8]) -> bool {
+fn tcp_sack_blocks(segment: &[u8], ack: u32) -> ([(u32, u32); 4], u8) {
+    let mut blocks = [(0u32, 0u32); 4];
+    let mut count = 0usize;
     let Some(header) = segment.get(12).map(|byte| usize::from(*byte >> 4) * 4) else {
-        return false;
+        return (blocks, 0);
     };
     if header < 20 || header > segment.len() {
-        return false;
+        return (blocks, 0);
     }
+    // Only blocks above the cumulative ACK prove holes; a DSACK block reports a duplicate and must not trigger another retransmit.
     let mut at = 20;
     while at < header {
         match segment[at] {
@@ -2557,14 +2782,36 @@ fn tcp_has_sack_option(segment: &[u8]) -> bool {
                 if length < 2 || at + length > header {
                     break;
                 }
-                if kind == 5 && length >= 10 {
-                    return true;
+                if kind == 5 {
+                    let mut block = at + 2;
+                    while block + 8 <= at + length {
+                        let start = u32::from_be_bytes([
+                            segment[block],
+                            segment[block + 1],
+                            segment[block + 2],
+                            segment[block + 3],
+                        ]);
+                        let end = u32::from_be_bytes([
+                            segment[block + 4],
+                            segment[block + 5],
+                            segment[block + 6],
+                            segment[block + 7],
+                        ]);
+                        if start.wrapping_sub(ack).cast_signed() > 0
+                            && end.wrapping_sub(start).cast_signed() > 0
+                            && count < blocks.len()
+                        {
+                            blocks[count] = (start, end);
+                            count += 1;
+                        }
+                        block += 8;
+                    }
                 }
                 at += length;
             }
         }
     }
-    false
+    (blocks, u8::try_from(count).unwrap_or(0))
 }
 
 fn parse_tcp(packet: &[u8]) -> Option<TcpSegment> {
@@ -2587,6 +2834,13 @@ fn parse_tcp(packet: &[u8]) -> Option<TcpSegment> {
         _ => return None,
     };
     let segment = packet.get(ip_header..total)?;
+    let ack = u32::from_be_bytes([
+        *segment.get(8)?,
+        *segment.get(9)?,
+        *segment.get(10)?,
+        *segment.get(11)?,
+    ]);
+    let (sack, sack_len) = tcp_sack_blocks(segment, ack);
     Some(TcpSegment {
         v6,
         src,
@@ -2599,23 +2853,21 @@ fn parse_tcp(packet: &[u8]) -> Option<TcpSegment> {
             *segment.get(6)?,
             *segment.get(7)?,
         ]),
-        ack: u32::from_be_bytes([
-            *segment.get(8)?,
-            *segment.get(9)?,
-            *segment.get(10)?,
-            *segment.get(11)?,
-        ]),
+        ack,
         flags: *segment.get(13)?,
         payload: total.saturating_sub(ip_header + tcp_header),
-        sack: tcp_has_sack_option(segment),
+        sack,
+        sack_len,
     })
 }
 
-const RETX_INITIAL_RTO: Duration = Duration::from_millis(10);
-const RETX_MIN_RTO: Duration = Duration::from_millis(2);
+// Above the receiver's 25ms delayed-ACK tick so a deferred ACK never triggers a duplicate segment.
+const RETX_INITIAL_RTO: Duration = Duration::from_millis(50);
+const RETX_MIN_RTO: Duration = Duration::from_millis(50);
 const RETX_MAX_RTO: Duration = Duration::from_millis(250);
 const RETX_SEGMENTS: usize = 1024;
 const RETX_FLOWS: usize = 4096;
+const RETX_BATCH: usize = 32;
 const RETX_FLOW_TTL: Duration = Duration::from_secs(60);
 const RETX_EMPTY_TTL: Duration = Duration::from_secs(10);
 const RETX_DUP_ACKS: u32 = 3;
@@ -2627,16 +2879,20 @@ struct RetxKey {
 }
 
 struct RetxSeg {
+    seq: u32,
     end: u32,
+    at: usize,
     packet: Vec<u8>,
     sent_at: StdInstant,
     retransmitted: bool,
+    sacked: bool,
 }
 
 struct RetxFlow {
     una: u32,
     max_seq: u32,
-    segments: BTreeMap<u32, RetxSeg>,
+    highest_sack: u32,
+    segments: VecDeque<RetxSeg>,
     last_progress: StdInstant,
     last_retx: Option<StdInstant>,
     srtt: Option<Duration>,
@@ -2646,12 +2902,90 @@ struct RetxFlow {
     need_retx: bool,
 }
 
+fn recycle_packet(pool: &mut Vec<Vec<u8>>, mut packet: Vec<u8>) {
+    if pool.len() < RETX_SEGMENTS {
+        packet.clear();
+        pool.push(packet);
+    }
+}
+
+/// Rewrite a stored segment so it starts at `ack`, dropping already-acknowledged bytes
+/// and refreshing its lengths and checksums.
+fn trim_segment(packet: &mut Vec<u8>, at: usize, ack: u32) -> bool {
+    let Some((ip_header, tcp_header, total)) = tcp_view(&packet[at..]) else {
+        return false;
+    };
+    let tcp_at = at + ip_header;
+    let payload_at = tcp_at + tcp_header;
+    let payload_len = total - ip_header - tcp_header;
+    let seq = u32::from_be_bytes([
+        packet[tcp_at + 4],
+        packet[tcp_at + 5],
+        packet[tcp_at + 6],
+        packet[tcp_at + 7],
+    ]);
+    let skip = ack.wrapping_sub(seq);
+    if skip == 0 {
+        return true;
+    }
+    if skip >= payload_len as u32 {
+        return false;
+    }
+    let skip = skip as usize;
+    let new_total = total - skip;
+    let new_packet_len = at + new_total;
+    packet.copy_within(payload_at + skip..at + total, payload_at);
+    packet.truncate(new_packet_len);
+    let (source, destination, address_len) = match packet[at] >> 4 {
+        4 => {
+            let mut source = [0u8; 16];
+            let mut destination = [0u8; 16];
+            source[..4].copy_from_slice(&packet[at + 12..at + 16]);
+            destination[..4].copy_from_slice(&packet[at + 16..at + 20]);
+            (source, destination, 4)
+        }
+        6 => {
+            let mut source = [0u8; 16];
+            let mut destination = [0u8; 16];
+            source.copy_from_slice(&packet[at + 8..at + 24]);
+            destination.copy_from_slice(&packet[at + 24..at + 40]);
+            (source, destination, 16)
+        }
+        _ => return false,
+    };
+    match packet[at] >> 4 {
+        4 => {
+            let Ok(total) = u16::try_from(new_total) else {
+                return false;
+            };
+            packet[at + 2..at + 4].copy_from_slice(&total.to_be_bytes());
+            packet[at + 10..at + 12].copy_from_slice(&0u16.to_be_bytes());
+            let checksum = ipv4_checksum(&packet[at..at + ip_header]);
+            packet[at + 10..at + 12].copy_from_slice(&checksum.to_be_bytes());
+        }
+        6 => {
+            let Ok(payload) = u16::try_from(new_total - IPV6_HEADER) else {
+                return false;
+            };
+            packet[at + 4..at + 6].copy_from_slice(&payload.to_be_bytes());
+        }
+        _ => return false,
+    }
+    packet[tcp_at + 4..tcp_at + 8].copy_from_slice(&ack.to_be_bytes());
+    packet[tcp_at + 16..tcp_at + 18].copy_from_slice(&0u16.to_be_bytes());
+    let segment = &packet[tcp_at..new_packet_len];
+    let checksum = tcp_checksum(&source[..address_len], &destination[..address_len], segment);
+    packet[tcp_at + 16..tcp_at + 18].copy_from_slice(&checksum.to_be_bytes());
+    true
+}
+
 impl RetxFlow {
     fn new(now: StdInstant, seq: u32) -> Self {
         Self {
             una: seq,
             max_seq: seq,
-            segments: BTreeMap::new(),
+            highest_sack: seq,
+            segments: VecDeque::new(),
             last_progress: now,
             last_retx: None,
             srtt: None,
@@ -2668,24 +3002,89 @@ impl RetxFlow {
         })
     }
 
-    fn advance(&mut self, ack: u32, now: StdInstant) -> bool {
+    fn fresh_hole(&self) -> bool {
+        self.segments.iter().any(|seg| {
+            !seg.sacked
+                && !seg.retransmitted
+                && seg.end.wrapping_sub(self.una).cast_signed() > 0
+                && seg.seq.wrapping_sub(self.highest_sack).cast_signed() < 0
+        })
+    }
+
+    fn apply_sack(&mut self, blocks: &[(u32, u32)]) {
+        for &(start, end) in blocks {
+            let end = if end.wrapping_sub(self.max_seq).cast_signed() > 0 {
+                self.max_seq
+            } else {
+                end
+            };
+            if end.wrapping_sub(start).cast_signed() <= 0
+                || end.wrapping_sub(self.una).cast_signed() <= 0
+            {
+                continue;
+            }
+            if end.wrapping_sub(self.highest_sack).cast_signed() > 0 {
+                self.highest_sack = end;
+            }
+            for seg in &mut self.segments {
+                if start.wrapping_sub(seg.seq).cast_signed() <= 0
+                    && end.wrapping_sub(seg.end).cast_signed() >= 0
+                {
+                    seg.sacked = true;
+                }
+            }
+        }
+    }
+
+    fn due_kind(&self, now: StdInstant) -> (bool, bool) {
+        if self.segments.is_empty()
+            || !self
+                .segments
+                .iter()
+                .any(|seg| !seg.sacked && seg.end.wrapping_sub(self.una).cast_signed() > 0)
+        {
+            return (false, false);
+        }
+        let since_retx = self
+            .last_retx
+            .map_or(Duration::MAX, |at| now.saturating_duration_since(at));
+        let waited = now.saturating_duration_since(self.last_progress);
+        let dup_due = self.need_retx && since_retx >= Duration::from_millis(1);
+        let time_due = waited >= self.rto && since_retx >= self.rto;
+        (dup_due, time_due)
+    }
+
+    fn advance(&mut self, ack: u32, now: StdInstant, pool: &mut Vec<Vec<u8>>) -> bool {
         let delta = ack.wrapping_sub(self.una);
         if delta == 0 || delta >= 1 << 30 || ack.wrapping_sub(self.max_seq).cast_signed() > 0 {
             return false;
         }
         self.una = ack;
         let mut sample = None;
-        while let Some(&seq) = self.segments.keys().next() {
-            let Some(seg) = self.segments.get(&seq) else {
-                break;
-            };
+        while let Some(seg) = self.segments.front() {
             if seg.end.wrapping_sub(ack).cast_signed() > 0 {
                 break;
             }
+            let seg = self.segments.pop_front().expect("front was just observed");
             if !seg.retransmitted {
                 sample = Some(now.saturating_duration_since(seg.sent_at));
             }
-            self.segments.remove(&seq);
+            recycle_packet(pool, seg.packet);
+        }
+        let mut drop_head = false;
+        if let Some(front) = self.segments.front_mut()
+            && front.seq.wrapping_sub(ack).cast_signed() < 0
+        {
+            if trim_segment(&mut front.packet, front.at, ack) {
+                front.seq = ack;
+                front.sacked = false;
+                front.retransmitted = false;
+            } else {
+                drop_head = true;
+            }
+        }
+        if drop_head && let Some(seg) = self.segments.pop_front() {
+            recycle_packet(pool, seg.packet);
         }
         if let Some(sample) = sample {
             match self.srtt {
@@ -2710,22 +3109,91 @@ impl RetxFlow {
                 }
             }
         }
+        if self.highest_sack.wrapping_sub(ack).cast_signed() < 0 {
+            self.highest_sack = ack;
+        }
         self.last_progress = now;
         self.last_retx = None;
         self.rto = self.base_rto();
         self.dups = 0;
-        self.need_retx = false;
         true
+    }
+
+    fn retransmit(
+        &mut self,
+        now: StdInstant,
+        time_due: bool,
+        limit: usize,
+        out: &mut Vec<Vec<u8>>,
+    ) -> usize {
+        let mut selected = 0usize;
+        if time_due {
+            self.rto = (self.rto * 2).min(RETX_MAX_RTO);
+            self.highest_sack = self.una;
+            for seg in &mut self.segments {
+                seg.sacked = false;
+                seg.retransmitted = false;
+            }
+            let una = self.una;
+            if let Some(seg) = self
+                .segments
+                .iter_mut()
+                .find(|seg| seg.end.wrapping_sub(una).cast_signed() > 0)
+            {
+                out.push(seg.packet.clone());
+                seg.retransmitted = true;
+                selected = 1;
+            }
+            self.need_retx = false;
+        } else {
+            let highest = self.highest_sack;
+            let una = self.una;
+            for seg in &mut self.segments {
+                if selected >= limit {
+                    break;
+                }
+                if seg.end.wrapping_sub(una).cast_signed() <= 0 || seg.sacked || seg.retransmitted {
+                    continue;
+                }
+                if seg.seq.wrapping_sub(highest).cast_signed() >= 0 {
+                    break;
+                }
+                out.push(seg.packet.clone());
+                seg.retransmitted = true;
+                selected += 1;
+            }
+            if selected == 0
+                && self.dups >= RETX_DUP_ACKS
+                && let Some(seg) = self
+                    .segments
+                    .iter_mut()
+                    .find(|seg| !seg.sacked && seg.end.wrapping_sub(una).cast_signed() > 0)
+            {
+                out.push(seg.packet.clone());
+                seg.retransmitted = true;
+                selected = 1;
+            }
+            self.need_retx = selected > 0 && self.fresh_hole();
+        }
+        if selected > 0 {
+            self.last_retx = Some(now);
+            self.dups = 0;
+        }
+        selected
     }
 }
 
 #[derive(Default)]
 struct Retx {
     flows: HashMap<RetxKey, RetxFlow>,
+    pool: Vec<Vec<u8>>,
 }
 
 impl Retx {
     fn observe(&mut self, packet: &[u8], now: StdInstant) {
+        if self.flows.is_empty() {
+            return;
+        }
         let Some(seg) = parse_tcp(packet) else {
             return;
         };
@@ -2738,29 +3206,49 @@ impl Retx {
         if seg.flags & 0x10 == 0 {
             return;
         }
-        let Some(flow) = self.flows.get_mut(&rk) else {
+        let Self { flows, pool } = self;
+        let Some(flow) = flows.get_mut(&rk) else {
             return;
         };
         let dup = seg.payload == 0 && seg.ack == flow.una && !flow.segments.is_empty();
-        if flow.advance(seg.ack, now) {
+        let advanced = flow.advance(seg.ack, now, pool);
+        let blocks = &seg.sack[..usize::from(seg.sack_len)];
+        if !blocks.is_empty() {
+            flow.apply_sack(blocks);
+        }
+        if flow.segments.is_empty() {
+            flow.need_retx = false;
+            flow.highest_sack = seg.ack;
+            return;
+        }
+        if advanced {
+            flow.need_retx = flow.fresh_hole();
             return;
         }
         if dup {
             flow.dups = flow.dups.saturating_add(1);
-            if seg.sack || flow.dups >= RETX_DUP_ACKS {
+            if seg.sack_len > 0 {
+                flow.need_retx = flow.fresh_hole();
+            } else if flow.dups >= RETX_DUP_ACKS {
                 flow.need_retx = true;
             }
-        } else if seg.ack.wrapping_sub(flow.una).cast_signed() < 0 {
-            flow.need_retx = false;
+        } else if seg.sack_len > 0 && flow.fresh_hole() {
+            flow.need_retx = true;
         }
     }
 
-    fn record(&mut self, seg: TcpSegment, packet: Vec<u8>, now: StdInstant) {
+    fn record(
+        &mut self,
+        seg: TcpSegment,
+        packet: &[u8],
+        at: usize,
+        now: StdInstant,
+    ) -> Option<u32> {
         let (key, dir) = seg.key_dir();
         let rk = RetxKey { key, dir };
         if seg.flags & 0x04 != 0 {
             self.flows.remove(&rk);
-            return;
+            return None;
         }
         let data_end = seg.seq.wrapping_add(seg.payload as u32);
         let last_seq = if seg.flags & 0x01 != 0 {
@@ -2768,80 +3256,121 @@ impl Retx {
         } else {
             data_end
         };
-        if !self.flows.contains_key(&rk) {
-            if seg.payload == 0 || self.flows.len() >= RETX_FLOWS {
-                return;
+        let Self { flows, pool } = self;
+        if !flows.contains_key(&rk) {
+            if seg.payload == 0 || flows.len() >= RETX_FLOWS {
+                return None;
             }
-            self.flows.insert(rk, RetxFlow::new(now, seg.seq));
+            flows.insert(rk, RetxFlow::new(now, seg.seq));
         }
-        let Some(flow) = self.flows.get_mut(&rk) else {
-            return;
-        };
+        let flow = flows.get_mut(&rk)?;
         if last_seq.wrapping_sub(flow.max_seq).cast_signed() > 0 {
             flow.max_seq = last_seq;
         }
         if seg.payload == 0 || data_end.wrapping_sub(flow.una).cast_signed() <= 0 {
-            return;
+            return None;
         }
         if flow.segments.len() >= RETX_SEGMENTS {
-            return;
+            return None;
+        }
+        let stored_seq = if seg.seq.wrapping_sub(flow.una).cast_signed() < 0 {
+            flow.una
+        } else {
+            seg.seq
+        };
+        if flow
+            .segments
+            .iter()
+            .any(|existing| existing.seq == stored_seq)
+        {
+            return None;
         }
         if flow.segments.is_empty() {
             flow.last_progress = now;
         }
-        flow.segments.entry(seg.seq).or_insert(RetxSeg {
+        let mut copy = pool.pop().unwrap_or_default();
+        copy.clear();
+        copy.extend_from_slice(packet);
+        if stored_seq != seg.seq && !trim_segment(&mut copy, at, stored_seq) {
+            recycle_packet(pool, copy);
+            return None;
+        }
+        let item = RetxSeg {
+            seq: stored_seq,
             end: data_end,
-            packet,
+            at,
+            packet: copy,
             sent_at: now,
             retransmitted: false,
-        });
+            sacked: false,
+        };
+        if flow
+            .segments
+            .back()
+            .is_none_or(|last| stored_seq.wrapping_sub(last.seq).cast_signed() > 0)
+        {
+            flow.segments.push_back(item);
+        } else {
+            let position = flow
+                .segments
+                .iter()
+                .position(|existing| stored_seq.wrapping_sub(existing.seq).cast_signed() < 0)
+                .unwrap_or(flow.segments.len());
+            flow.segments.insert(position, item);
+        }
+        Some(stored_seq)
+    }
+
+    fn unrecord(&mut self, seg: TcpSegment, stored_seq: u32) {
+        let (key, dir) = seg.key_dir();
+        let rk = RetxKey { key, dir };
+        let Self { flows, pool } = self;
+        let Some(flow) = flows.get_mut(&rk) else {
+            return;
+        };
+        if let Some(position) = flow
+            .segments
+            .iter()
+            .position(|existing| existing.seq == stored_seq)
+            && let Some(seg) = flow.segments.remove(position)
+        {
+            recycle_packet(pool, seg.packet);
+        }
     }
 
     fn due(&mut self, now: StdInstant) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         self.flows.retain(|_, flow| {
-            let age = now.saturating_duration_since(flow.last_progress);
+            let activity = flow
+                .last_retx
+                .map_or(flow.last_progress, |last| last.max(flow.last_progress));
+            let age = now.saturating_duration_since(activity);
             age < RETX_FLOW_TTL && (!flow.segments.is_empty() || age < RETX_EMPTY_TTL)
         });
+        let due_count = self
+            .flows
+            .values()
+            .filter(|flow| {
+                let (dup_due, time_due) = flow.due_kind(now);
+                dup_due || time_due
+            })
+            .count();
+        if due_count == 0 {
+            return out;
+        }
+        let share = (RETX_BATCH / due_count).max(1);
+        let mut budget = RETX_BATCH;
         for flow in self.flows.values_mut() {
-            let Some((&seq, seg)) = flow.segments.iter().next() else {
-                continue;
-            };
-            if seq.wrapping_sub(flow.una).cast_signed() > 0 {
-                continue;
+            if budget == 0 {
+                break;
             }
-            if seg.end.wrapping_sub(flow.una).cast_signed() <= 0 {
-                continue;
-            }
-            let waited = now.saturating_duration_since(flow.last_progress);
-            let dup_due = flow.need_retx
-                && flow
-                    .last_retx
-                    .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_millis(1));
-            let time_due = waited >= flow.rto
-                && flow
-                    .last_retx
-                    .is_none_or(|at| now.saturating_duration_since(at) >= flow.rto);
+            let (dup_due, time_due) = flow.due_kind(now);
             if !dup_due && !time_due {
                 continue;
             }
-            if flow
-                .last_retx
-                .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(1))
-            {
-                continue;
-            }
-            let Some((_, seg)) = flow.segments.iter_mut().next() else {
-                continue;
-            };
-            out.push(seg.packet.clone());
-            seg.retransmitted = true;
-            flow.last_retx = Some(now);
-            flow.need_retx = false;
-            flow.dups = 0;
-            if !dup_due {
-                flow.rto = (flow.rto * 2).min(RETX_MAX_RTO);
-            }
+            let limit = share.min(budget);
+            let selected = flow.retransmit(now, time_due, limit, &mut out);
+            budget = budget.saturating_sub(selected);
         }
         out
     }
@@ -2876,6 +3405,7 @@ struct ServerStack {
     dns_hijack_v4: Option<std::net::Ipv4Addr>,
     dns_hijack_v6: Option<std::net::Ipv6Addr>,
     loopback_rewrites: bool,
+    answers_dns: bool,
     workers: Vec<JoinHandle<()>>,
     stopping: Arc<AtomicBool>,
     dial_tx: std::sync::mpsc::Sender<(SocketHandle, u64, Option<Connection>)>,
@@ -2960,6 +3490,7 @@ impl ServerStack {
             dns_hijack_v4: None,
             dns_hijack_v6: None,
             loopback_rewrites: false,
+            answers_dns: false,
             workers: Vec::new(),
             stopping: Arc::new(AtomicBool::new(false)),
             dial_tx,
@@ -2971,6 +3502,16 @@ impl ServerStack {
             server_send_buffer: SERVER_TCP_SEND_BUFFER,
             wake: None,
         }
+    }
+
+    fn with_ikev2_server_tuning(mut self, pacing: Arc<AtomicBool>) -> Self {
+        self.device.pacing = Some(EgressPacer::new(
+            SERVER_EGRESS_BURST,
+            SERVER_EGRESS_RATE,
+            pacing,
+        ));
+        self.server_send_buffer = SERVER_IKEV2_TCP_SEND_BUFFER;
+        self
     }
 
     /// `dns_mode: hijack`: a port-53 flow dials the resolver while the answer keeps the address the device asked for, rendered from the key's target.
@@ -2987,6 +3528,11 @@ impl ServerStack {
 
     fn with_loopback_rewrites(mut self, enabled: bool) -> Self {
         self.loopback_rewrites = enabled;
+        self
+    }
+
+    fn with_dns_answer(mut self, enabled: bool) -> Self {
+        self.answers_dns = enabled;
         self
     }
 
@@ -3074,7 +3620,9 @@ impl ServerStack {
                 self.device.push(bytes, at);
             }
             Some(PROTOCOL_UDP) => {
-                self.datagram(packet.peer, &bytes[at..]);
+                if !self.answer_dns_packet(&bytes[at..]) {
+                    self.datagram(packet.peer, &bytes[at..]);
+                }
                 self.device.recycle(bytes, at);
             }
             _ => {
@@ -3092,6 +3640,64 @@ impl ServerStack {
     /// Answer an echo aimed at one of the server's own tunnel addresses.
     fn answer_echo(&self, packet: &[u8]) -> bool {
         answer_echo(packet, &self.addresses, &self.to_tunnel, self.headroom)
+    }
+
+    /// Answer a DNS query against the installed resolver before it reaches a UDP lane.
+    fn answer_dns_packet(&self, bytes: &[u8]) -> bool {
+        if !self.answers_dns {
+            return false;
+        }
+        let Some(datagram) = udp_from_packet(bytes) else {
+            return false;
+        };
+        if datagram.destination_port != 53 || !datagram.verified {
+            return false;
+        }
+        let Some(question) = ferrox_core::dns::parse_query(datagram.payload) else {
+            return false;
+        };
+        let Some(resolver) = crate::dnsapp::installed() else {
+            return false;
+        };
+        let name = String::from_utf8_lossy(question.name());
+        let (rcode, ttl, records): (u16, u32, Vec<Vec<u8>>) = match question.qtype {
+            1 | 28 => {
+                let v4 = question.qtype == 1;
+                match resolver.lookup_hijacked(&name, v4, !v4) {
+                    crate::dnsapp::Lookup::Records(ips, ttl) => {
+                        let records = ips
+                            .into_iter()
+                            .filter_map(|ip| match ip {
+                                IpAddr::V4(address) if v4 => Some(address.octets().to_vec()),
+                                IpAddr::V6(address) if !v4 => Some(address.octets().to_vec()),
+                                _ => None,
+                            })
+                            .collect();
+                        (0, ttl, records)
+                    }
+                    crate::dnsapp::Lookup::Empty | crate::dnsapp::Lookup::Skipped => {
+                        (0, 0, Vec::new())
+                    }
+                    crate::dnsapp::Lookup::Rcode(code) => (code, 0, Vec::new()),
+                    crate::dnsapp::Lookup::Failed => (2, 0, Vec::new()),
+                }
+            }
+            _ => (4, 0, Vec::new()),
+        };
+        let Some(answer) = ferrox_core::dns::ip_answer(&question, rcode, ttl, &records) else {
+            return false;
+        };
+        let reply = UdpDatagram {
+            source: datagram.destination,
+            destination: datagram.source,
+            source_port: 53,
+            destination_port: datagram.source_port,
+            payload: &answer,
+        };
+        let mut packet = Vec::with_capacity(self.headroom + answer.len() + 48);
+        packet.resize(self.headroom, 0);
+        udp_datagram(&reply, &mut packet)
+            && send_packet(&self.to_tunnel, packet, self.headroom, self.fragment)
     }
 
     /// Open or reuse the lane a client's inner datagram names.
@@ -3154,6 +3760,9 @@ impl ServerStack {
             UdpUplink::Lane(to_inner) => {
                 let _ = to_inner.try_send((source, datagram.payload.to_vec()));
             }
+            UdpUplink::Direct { socket, .. } => {
+                let _ = socket.send(datagram.payload);
+            }
         }
     }
 
@@ -3173,6 +3782,9 @@ impl ServerStack {
             self.listen(port);
         }
         let now = self.now();
+        if let Some(pacing) = self.device.pacing.as_mut() {
+            pacing.blocked = false;
+        }
         self.iface.poll(now, &mut self.device, &mut self.sockets);
         self.handoff();
         let mut dialed = Vec::new();
@@ -3207,7 +3819,7 @@ impl ServerStack {
         }
         self.iface.poll(now, &mut self.device, &mut self.sockets);
         let retx_at = StdInstant::now();
-        for packet in self.retx.due(retx_at) {
+        for packet in self.retx.due(retx_at).into_iter().rev() {
             self.device.tx.push_front(packet);
         }
         // Finish a stashed fragment tail before any newer packet, so its run stays whole and in order.
@@ -3229,29 +3841,33 @@ impl ServerStack {
                 break;
             };
             lower_syn_ack_mss(&mut packet, self.headroom, self.syn_mss_mtu);
-            let seg = parse_tcp(&packet[self.headroom..]);
-            let copy = seg
-                .filter(|seg| seg.payload > 0 || seg.flags & 0x05 != 0)
-                .map(|seg| (seg, packet.clone()));
+            let seg = parse_tcp(&packet[self.headroom..])
+                .filter(|seg| seg.payload > 0 || seg.flags & 0x05 != 0);
             let sent_at = StdInstant::now();
+            let recorded = seg.and_then(|seg| {
+                self.retx
+                    .record(seg, &packet, self.headroom, sent_at)
+                    .map(|stored_seq| (seg, stored_seq))
+            });
             match try_send_packet(&self.to_tunnel, packet, self.headroom, self.fragment) {
-                Flush::Sent => {
-                    if let Some((seg, copy)) = copy {
-                        self.retx.record(seg, copy, sent_at);
-                    }
-                }
+                Flush::Sent => {}
                 Flush::Blocked(packet) => {
+                    if let Some((seg, stored_seq)) = recorded {
+                        self.retx.unrecord(seg, stored_seq);
+                    }
                     self.device.tx.push_front(packet);
                     break;
                 }
                 Flush::Partial(fragments) => {
-                    if let Some((seg, copy)) = copy {
-                        self.retx.record(seg, copy, sent_at);
-                    }
                     self.pending_tx.extend(fragments);
                     break;
                 }
-                Flush::Closed => return moved,
+                Flush::Closed => {
+                    if let Some((seg, stored_seq)) = recorded {
+                        self.retx.unrecord(seg, stored_seq);
+                    }
+                    return moved;
+                }
             }
         }
         self.flows.retain(|flow| {
@@ -3305,7 +3921,16 @@ impl ServerStack {
     }
 
     fn listen(&mut self, port: u16) {
-        let send_buffer = self.server_send_buffer;
+        let send_buffer = if self
+            .device
+            .pacing
+            .as_ref()
+            .is_some_and(EgressPacer::is_active)
+        {
+            self.server_send_buffer.min(SERVER_TCP_SEND_BUFFER)
+        } else {
+            self.server_send_buffer
+        };
         let total = self.listeners.values().map(Vec::len).sum::<usize>();
         if total >= LISTENERS {
             return;
@@ -3959,6 +4584,68 @@ pub(crate) fn resolve_over_tunnel_within(
     None
 }
 
+/// Resolve a client name with `IKEv2` split-DNS and search-domain rules.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_over_tunnel_split_within(
+    config: &DeviceConfig,
+    to_tunnel: &ToTunnel,
+    routes: &UdpRoutes,
+    servers: &[IpAddr],
+    split_dns: &[String],
+    accept_default_resolvers: bool,
+    accept_search_domain: bool,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Option<SocketAddr> {
+    if host.parse::<IpAddr>().is_ok() {
+        return crate::proxy::resolve_endpoint(host, port);
+    }
+    let canonical = host.trim_end_matches('.').to_ascii_lowercase();
+    if canonical.is_empty() {
+        return None;
+    }
+    let labels = canonical
+        .split('.')
+        .filter(|label| !label.is_empty())
+        .count();
+    if accept_search_domain && labels == 1 {
+        for domain in split_dns {
+            let suffix = domain.trim().trim_matches('.').to_ascii_lowercase();
+            if suffix.is_empty() {
+                continue;
+            }
+            let expanded = format!("{canonical}.{suffix}");
+            if in_split_domain(&expanded, split_dns)
+                && let Some(address) = resolve_over_tunnel_within(
+                    config, to_tunnel, routes, servers, &expanded, port, timeout,
+                )
+            {
+                return Some(address);
+            }
+        }
+    }
+    if in_split_domain(&canonical, split_dns) || (accept_default_resolvers && split_dns.is_empty())
+    {
+        resolve_over_tunnel_within(
+            config, to_tunnel, routes, servers, &canonical, port, timeout,
+        )
+    } else {
+        None
+    }
+}
+
+fn in_split_domain(name: &str, split_dns: &[String]) -> bool {
+    split_dns.iter().any(|domain| {
+        let domain = domain.trim().trim_matches('.').to_ascii_lowercase();
+        !domain.is_empty()
+            && (name == domain
+                || name
+                    .strip_suffix(&domain)
+                    .is_some_and(|prefix| prefix.ends_with('.')))
+    })
+}
+
 /// One question over the tunnel, answered by the first record of its own type:
 /// the route is owned for the whole exchange and removed whether it answered or
 /// timed out, so a lost query leaves no port behind.
@@ -4596,6 +5283,11 @@ fn server_udp_with_idle<T: Clone + Into<ToTunnel>>(
             Arc::new(AtomicBool::new(false)),
         ));
     }
+    if let Some(lane) = direct_udp_lane(
+        &outbound, source, target, dial, started, last_used, to_tunnel, headroom,
+    ) {
+        return Some(lane);
+    }
     let relay = UdpSocket::bind("127.0.0.1:0").ok()?;
     let relay_address = relay.local_addr().ok()?;
     let uplink = UdpSocket::bind("127.0.0.1:0").ok()?;
@@ -4627,30 +5319,10 @@ fn server_udp_with_idle<T: Clone + Into<ToTunnel>>(
                     let Some((_, payload)) = crate::proxy::parse_socks_udp(&buf[..n]) else {
                         continue;
                     };
-                    let mut source_bytes = [0u8; 16];
-                    let mut destination_bytes = [0u8; 16];
-                    let source_bytes = ip_bytes_into(target.ip(), &mut source_bytes);
-                    let destination_bytes = ip_bytes_into(source.ip(), &mut destination_bytes);
-                    let header = if source_bytes.len() == 4 {
-                        IPV4_HEADER
-                    } else {
-                        IPV6_HEADER
-                    };
-                    let mut packet =
-                        Vec::with_capacity(headroom + header + 8 + payload.len() + WG_TAG_SIZE);
-                    packet.resize(headroom, 0);
-                    let datagram = UdpDatagram {
-                        source: source_bytes,
-                        destination: destination_bytes,
-                        source_port: target.port(),
-                        destination_port: source.port(),
-                        payload,
-                    };
-                    if !udp_datagram(&datagram, &mut packet) {
-                        continue;
-                    }
                     reader_activity.store(elapsed_ms(started), Ordering::Relaxed);
-                    if tunnel.send_or_stop(packet, &reader_stop).is_err() {
+                    if send_lane_reply(&tunnel, &reader_stop, headroom, source, target, payload)
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -4664,6 +5336,98 @@ fn server_udp_with_idle<T: Clone + Into<ToTunnel>>(
         }
     });
     Some((UdpUplink::Socket(uplink), stop, dead))
+}
+
+/// Wrap one datagram reply as the inner packet the client expects, and stop when the tunnel closes.
+fn send_lane_reply(
+    tunnel: &ToTunnel,
+    stop: &AtomicBool,
+    headroom: usize,
+    source: SocketAddr,
+    target: SocketAddr,
+    payload: &[u8],
+) -> Result<(), ()> {
+    let mut source_bytes = [0u8; 16];
+    let mut destination_bytes = [0u8; 16];
+    let source_bytes = ip_bytes_into(target.ip(), &mut source_bytes);
+    let destination_bytes = ip_bytes_into(source.ip(), &mut destination_bytes);
+    let header = if source_bytes.len() == 4 {
+        IPV4_HEADER
+    } else {
+        IPV6_HEADER
+    };
+    let mut packet = Vec::with_capacity(headroom + header + 8 + payload.len() + WG_TAG_SIZE);
+    packet.resize(headroom, 0);
+    let datagram = UdpDatagram {
+        source: source_bytes,
+        destination: destination_bytes,
+        source_port: target.port(),
+        destination_port: source.port(),
+        payload,
+    };
+    if !udp_datagram(&datagram, &mut packet) {
+        return Err(());
+    }
+    tunnel.send_or_stop(packet, stop).map_err(|_| ())
+}
+
+/// A fixed freedom destination rides one connected socket and one reply reader, skipping the
+/// relay socket pair and its association framing.
+#[allow(clippy::too_many_arguments)]
+fn direct_udp_lane<T: Clone + Into<ToTunnel>>(
+    outbound: &Outbound,
+    source: SocketAddr,
+    target: SocketAddr,
+    dial: SocketAddr,
+    started: StdInstant,
+    last_used: &Arc<AtomicU64>,
+    to_tunnel: &T,
+    headroom: usize,
+) -> Option<(UdpUplink, Arc<AtomicBool>, Arc<AtomicBool>)> {
+    let (socket, tagged_stop) = crate::proxy::direct_freedom_udp(outbound, dial)?;
+    let Ok(reader_socket) = socket.try_clone() else {
+        if let Some(stop) = tagged_stop {
+            stop.store(true, Ordering::Relaxed);
+        }
+        return None;
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader_stop = Arc::clone(&stop);
+    let dead = Arc::new(AtomicBool::new(false));
+    let reader_dead = Arc::clone(&dead);
+    let reader_activity = Arc::clone(last_used);
+    let tunnel = to_tunnel.clone().into();
+    std::thread::spawn(move || {
+        let mut buf = crate::proxy::udp_buffer();
+        let _ = reader_socket.set_read_timeout(Some(LANE_TICK));
+        while !reader_stop.load(Ordering::Relaxed) {
+            match reader_socket.recv(&mut buf) {
+                Ok(n) => {
+                    reader_activity.store(elapsed_ms(started), Ordering::Relaxed);
+                    if send_lane_reply(&tunnel, &reader_stop, headroom, source, target, &buf[..n])
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => break,
+            }
+        }
+        reader_dead.store(true, Ordering::Relaxed);
+    });
+    Some((
+        UdpUplink::Direct {
+            socket,
+            stop: tagged_stop,
+        },
+        stop,
+        dead,
+    ))
 }
 
 /// Serve a registered inbound lane: raw replies from the inner arrive tagged with the peer they
@@ -5665,7 +6429,7 @@ mod tests {
         assert_eq!(packet, reference, "the stack room writes the same packet");
     }
 
-    /// `dns_mode: hijack` on the smoltcp stack: a port-53 datagram's SOCKS header names the resolver, while its lane key keeps the asked address so the answer is rendered from it, and two asked servers keep two lanes.
+    /// `dns_mode: hijack` on the smoltcp stack: a port-53 datagram's lane dials the resolver (directly or through its SOCKS header), while its lane key keeps the asked address so the answer is rendered from it, and two asked servers keep two lanes.
     #[test]
     fn a_hijacked_datagram_dials_the_resolver_and_keeps_the_asked_address_per_lane() {
         let config = DeviceConfig {
@@ -5707,11 +6471,21 @@ mod tests {
             });
         }
         assert_eq!(stack.udp.len(), 2, "each asked server keeps its own lane");
+        let resolver: SocketAddr = "127.0.0.1:53".parse().expect("resolver");
         for ((_, _, asked), lane) in &stack.udp {
             assert_eq!(asked.port(), 53);
             assert_ne!(asked.ip(), "127.0.0.1".parse::<IpAddr>().unwrap());
-            let (dial, _) = crate::proxy::parse_socks_udp(&lane.head).expect("socks header");
-            assert_eq!(dial, "127.0.0.1:53".parse().expect("resolver"));
+            match &lane.uplink {
+                UdpUplink::Direct { socket, .. } => {
+                    assert_eq!(socket.peer_addr().expect("peer"), resolver);
+                }
+                UdpUplink::Socket(_) => {
+                    let (dial, _) =
+                        crate::proxy::parse_socks_udp(&lane.head).expect("socks header");
+                    assert_eq!(dial, resolver);
+                }
+                UdpUplink::Lane(_) => panic!("expected a direct or relayed lane"),
+            }
         }
         let asked: Vec<_> = stack.udp.keys().map(|(_, _, target)| target.ip()).collect();
         assert!(asked.contains(&"203.0.113.7".parse().unwrap()));
@@ -5811,13 +6585,20 @@ mod tests {
             }
         });
         let (to_tunnel, replies) = std::sync::mpsc::channel();
-        let out = Outbound::Freedom(Arc::new(crate::proxy::FreedomOut::default()));
+        let root = crate::json::parse(
+            r#"{"outbounds":[{"protocol":"freedom","settings":{"finalRules":[{"action":"allow"}]}}]}"#,
+        )
+        .expect("a freedom outbound");
+        let freedom = crate::proxy::find_freedom_outbound(&root)
+            .expect("the outbound reads")
+            .expect("a freedom outbound");
+        let out = Outbound::Freedom(Arc::new(freedom));
         let source: SocketAddr = "10.0.0.2:1234".parse().unwrap();
         let started = StdInstant::now()
             .checked_sub(Duration::from_secs(1))
             .expect("instant");
         let last_used = Arc::new(AtomicU64::new(0));
-        let (uplink, _, _) = server_udp(
+        let (uplink, stop, _) = server_udp(
             ([0x11; 32], source, target),
             target,
             started,
@@ -5827,9 +6608,10 @@ mod tests {
             0,
         )
         .expect("lane");
-        let mut buf = Vec::new();
-        let frame = crate::proxy::socks_udp_frame(&mut buf, &target, b"hi");
-        uplink.send(frame).expect("send");
+        let UdpUplink::Direct { socket, .. } = &uplink else {
+            panic!("an allow-only freedom lane dials its destination directly");
+        };
+        socket.send(b"hi").expect("send");
         let packet = replies.recv_timeout(Duration::from_secs(5)).expect("reply");
         assert!(
             last_used.load(Ordering::Relaxed) > 0,
@@ -5841,6 +6623,7 @@ mod tests {
         assert_eq!(datagram.source_port, target.port());
         assert_eq!(datagram.destination, ip_bytes(source.ip()));
         assert_eq!(datagram.destination_port, source.port());
+        stop.store(true, Ordering::Relaxed);
     }
 
     /// A server datagram reuses the per-lane frame head across a drain.
@@ -5867,7 +6650,14 @@ mod tests {
             dns: Vec::new(),
         };
         let (to_tunnel, replies) = std::sync::mpsc::channel();
-        let out = Outbound::Freedom(Arc::new(crate::proxy::FreedomOut::default()));
+        let root = crate::json::parse(
+            r#"{"outbounds":[{"protocol":"freedom","settings":{"noises":[{"type":"str","packet":"x","applyTo":"ipv6"}]}}]}"#,
+        )
+        .expect("a freedom outbound");
+        let freedom = crate::proxy::find_freedom_outbound(&root)
+            .expect("the outbound reads")
+            .expect("a freedom outbound");
+        let out = Outbound::Freedom(Arc::new(freedom));
         let mut stack = ServerStack::new(&config, to_tunnel.clone(), out, 0);
         let source: SocketAddr = "10.0.0.2:1234".parse().unwrap();
         let send = |stack: &mut ServerStack, payload: &[u8]| {
@@ -5912,6 +6702,10 @@ mod tests {
         };
         send(&mut stack, b"hi");
         let lane = stack.udp.values().next().expect("lane");
+        assert!(
+            matches!(&lane.uplink, UdpUplink::Socket(_)),
+            "noise keeps the relay lane"
+        );
         let first_head = lane.head.as_ptr();
         let first = lane.head.capacity();
         assert!(first > 0, "the head is built once");
@@ -6142,6 +6936,140 @@ mod tests {
             large_segments: false,
             dns: Vec::new(),
         }
+    }
+
+    #[test]
+    fn an_ikev2_client_tx_buffer_holds_the_largest_esp_trailer() {
+        let config = device(&["10.0.0.2"], true);
+        let (to_tunnel, _packets) = std::sync::mpsc::channel();
+        let mut stack = ClientStack::new(&config, to_tunnel, 24, TUNNEL_FRAGMENT);
+        let len = 1380;
+        stack
+            .device
+            .transmit(Instant::from_millis(0))
+            .expect("a transmit token")
+            .consume(len, |_| {});
+        let packet = stack.device.tx.pop_front().expect("one packet");
+        assert_eq!(packet.len(), 24 + len);
+        assert!(
+            packet.capacity() >= packet.len() + 15 + 2 + 32,
+            "AES-CBC with the longest ICV seals in place"
+        );
+    }
+
+    #[test]
+    fn only_a_plain_unblocked_freedom_dials_a_datagram_directly() {
+        let target: SocketAddr = "192.0.2.1:53".parse().unwrap();
+        let direct = |settings: &str| {
+            let text =
+                format!(r#"{{"outbounds":[{{"protocol":"freedom","settings":{settings}}}]}}"#);
+            let root = crate::json::parse(&text).expect("json");
+            let freedom = crate::proxy::find_freedom_outbound(&root)
+                .expect("the outbound reads")
+                .expect("a freedom outbound");
+            freedom.direct_udp_target(target)
+        };
+        assert_eq!(direct("{}"), Some(target));
+        assert_eq!(
+            direct(r#"{"finalRules":[{"action":"allow"}]}"#),
+            Some(target)
+        );
+        assert_eq!(
+            direct(r#"{"finalRules":[{"action":"block","port":"7"}]}"#),
+            Some(target)
+        );
+        assert_eq!(direct(r#"{"redirect":"127.0.0.1:9"}"#), None);
+        assert_eq!(direct(r#"{"domainStrategy":"useIP"}"#), None);
+        assert_eq!(direct(r#"{"proxyProtocol":1}"#), None);
+        assert_eq!(
+            direct(
+                r#"{"fragment":{"packets":"tlshello","length":"10-20","interval":"1-2","maxSplit":4}}"#
+            ),
+            None
+        );
+        assert_eq!(
+            direct(r#"{"noises":[{"type":"str","packet":"x","applyTo":"ipv6"}]}"#),
+            None
+        );
+        assert_eq!(
+            direct(r#"{"finalRules":[{"action":"block","port":"53"}]}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn a_direct_datagram_lane_reader_exits_and_drop_stops_its_shim() {
+        crate::budgets::clear();
+        let echo = UdpSocket::bind("127.0.0.1:0").expect("echo");
+        let target = echo.local_addr().expect("target");
+        let echo_thread = std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            let (n, from) = echo.recv_from(&mut buf).expect("recv");
+            echo.send_to(&buf[..n], from).expect("send");
+        });
+        let root = crate::json::parse(
+            r#"{"outbounds":[{"protocol":"freedom","settings":{"finalRules":[{"action":"allow"}]}}]}"#,
+        )
+        .expect("json");
+        let freedom = crate::proxy::find_freedom_outbound(&root)
+            .expect("the outbound reads")
+            .expect("a freedom outbound");
+        let out = Outbound::Freedom(Arc::new(freedom));
+        let (to_tunnel, replies) = std::sync::mpsc::channel();
+        let source: SocketAddr = "10.0.0.2:1234".parse().unwrap();
+        let started = StdInstant::now();
+        let last_used = Arc::new(AtomicU64::new(0));
+        let (uplink, stop, dead) = server_udp(
+            ([0x11; 32], source, target),
+            target,
+            started,
+            &last_used,
+            &out,
+            &to_tunnel,
+            0,
+        )
+        .expect("lane");
+        let UdpUplink::Direct {
+            socket,
+            stop: tagged,
+        } = &uplink
+        else {
+            panic!("plain freedom dials directly");
+        };
+        assert!(tagged.is_none(), "no proxy shim for plain freedom");
+        socket.send(b"hi").expect("send");
+        let packet = replies.recv_timeout(Duration::from_secs(5)).expect("reply");
+        let datagram = udp_from_packet(&packet).expect("inner datagram");
+        assert_eq!(datagram.payload, b"hi");
+        echo_thread.join().expect("echo thread");
+        stop.store(true, Ordering::Relaxed);
+        let deadline = StdInstant::now() + Duration::from_secs(5);
+        while !dead.load(Ordering::Relaxed) {
+            assert!(StdInstant::now() < deadline, "the reader exits on stop");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(uplink);
+
+        let tagged = Arc::new(AtomicBool::new(false));
+        let lane_stop = Arc::new(AtomicBool::new(false));
+        let socket = UdpSocket::bind("127.0.0.1:0").expect("socket");
+        let lane = UdpLane {
+            uplink: UdpUplink::Direct {
+                socket,
+                stop: Some(Arc::clone(&tagged)),
+            },
+            head: Vec::new(),
+            stop: Arc::clone(&lane_stop),
+            last_used: Arc::new(AtomicU64::new(0)),
+            dead: Arc::new(AtomicBool::new(false)),
+        };
+        drop(lane);
+        assert!(lane_stop.load(Ordering::Relaxed));
+        assert!(
+            tagged.load(Ordering::Relaxed),
+            "dropping the lane stops the tagged shim"
+        );
+        crate::budgets::clear();
     }
 
     /// The interface holds eight addresses, so a config that names more than one per family keeps them instead of losing the tail to a refused slot.
@@ -8830,11 +9758,70 @@ mod retx_tests {
         p[33] = flags;
         p[34..36].copy_from_slice(&65535u16.to_be_bytes());
         p[40..].copy_from_slice(payload);
+        let header = ipv4_checksum(&p[..20]);
+        p[10..12].copy_from_slice(&header.to_be_bytes());
+        p[36..38].copy_from_slice(&0u16.to_be_bytes());
+        let checksum = tcp_checksum(&src, &dst, &p[20..]);
+        p[36..38].copy_from_slice(&checksum.to_be_bytes());
         p
     }
 
     fn ack(src: [u8; 4], dst: [u8; 4], ports: (u16, u16), ack: u32) -> Vec<u8> {
         packet(src, dst, ports, 1, ack, 0x10, &[])
+    }
+
+    fn sack_ack(
+        src: [u8; 4],
+        dst: [u8; 4],
+        ports: (u16, u16),
+        ack: u32,
+        blocks: &[(u32, u32)],
+    ) -> Vec<u8> {
+        let (sport, dport) = ports;
+        let mut options = vec![5u8, (2 + 8 * blocks.len()) as u8];
+        for &(start, end) in blocks {
+            options.extend_from_slice(&start.to_be_bytes());
+            options.extend_from_slice(&end.to_be_bytes());
+        }
+        while options.len() % 4 != 0 {
+            options.push(1);
+        }
+        let tcp_header = 20 + options.len();
+        let total = 20 + tcp_header;
+        let mut p = vec![0u8; total];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        p[8] = 64;
+        p[9] = 6;
+        p[12..16].copy_from_slice(&src);
+        p[16..20].copy_from_slice(&dst);
+        p[20..22].copy_from_slice(&sport.to_be_bytes());
+        p[22..24].copy_from_slice(&dport.to_be_bytes());
+        p[24..28].copy_from_slice(&1u32.to_be_bytes());
+        p[28..32].copy_from_slice(&ack.to_be_bytes());
+        p[32] = ((tcp_header / 4) as u8) << 4;
+        p[33] = 0x10;
+        p[34..36].copy_from_slice(&65535u16.to_be_bytes());
+        p[40..40 + options.len()].copy_from_slice(&options);
+        let header = ipv4_checksum(&p[..20]);
+        p[10..12].copy_from_slice(&header.to_be_bytes());
+        p[36..38].copy_from_slice(&0u16.to_be_bytes());
+        let checksum = tcp_checksum(&src, &dst, &p[20..]);
+        p[36..38].copy_from_slice(&checksum.to_be_bytes());
+        p
+    }
+
+    fn checksum_valid(packet: &[u8]) -> bool {
+        let Some((ip_header, _, total)) = tcp_view(packet) else {
+            return false;
+        };
+        if packet[0] >> 4 == 4 && ipv4_checksum(&packet[..ip_header]) != 0 {
+            return false;
+        }
+        let mut segment = packet[ip_header..total].to_vec();
+        let expected = u16::from_be_bytes([segment[16], segment[17]]);
+        segment[16..18].copy_from_slice(&0u16.to_be_bytes());
+        tcp_checksum(&packet[12..16], &packet[16..20], &segment) == expected
     }
 
     #[test]
@@ -8845,24 +9832,25 @@ mod retx_tests {
         let mut retx = Retx::default();
         let first = packet(local, peer, (80, 40000), 1001, 1, 0x18, &[1; 100]);
         let second = packet(local, peer, (80, 40000), 1101, 1, 0x18, &[2; 100]);
-        retx.record(parse_tcp(&first).unwrap(), first.clone(), now);
-        retx.record(parse_tcp(&second).unwrap(), second.clone(), now);
+        assert!(
+            retx.record(parse_tcp(&first).unwrap(), &first, 0, now)
+                .is_some()
+        );
+        assert!(
+            retx.record(parse_tcp(&second).unwrap(), &second, 0, now)
+                .is_some()
+        );
         assert_eq!(
             retx.due(now + Duration::from_millis(1)),
             Vec::<Vec<u8>>::new()
         );
-        assert_eq!(
-            retx.due(now + Duration::from_millis(20)),
-            vec![first.clone()]
-        );
-        retx.observe(
-            &ack(peer, local, (40000, 80), 1101),
-            now + Duration::from_millis(21),
-        );
+        assert_eq!(retx.due(now + RETX_INITIAL_RTO), vec![first.clone()]);
+        let acked_at = now + RETX_INITIAL_RTO + Duration::from_millis(1);
+        retx.observe(&ack(peer, local, (40000, 80), 1101), acked_at);
         let flow = retx.flows.values().next().expect("flow");
         assert_eq!(flow.una, 1101);
         assert_eq!(flow.segments.len(), 1);
-        assert_eq!(flow.segments.values().next().unwrap().packet, second);
+        assert_eq!(flow.segments.front().unwrap().packet, second);
     }
 
     #[test]
@@ -8872,40 +9860,281 @@ mod retx_tests {
         let local = [10, 0, 0, 1];
         let mut retx = Retx::default();
         let fin = packet(local, peer, (80, 40000), 1001, 1, 0x19, &[3; 10]);
-        retx.record(parse_tcp(&fin).unwrap(), fin, now);
+        assert!(
+            retx.record(parse_tcp(&fin).unwrap(), &fin, 0, now)
+                .is_some()
+        );
         retx.observe(
             &ack(peer, local, (40000, 80), 1012),
             now + Duration::from_millis(1),
         );
         assert!(retx.flows.values().all(|flow| flow.segments.is_empty()));
         let data = packet(local, peer, (80, 40000), 1012, 1, 0x18, &[4; 10]);
-        retx.record(parse_tcp(&data).unwrap(), data, now);
+        assert!(
+            retx.record(parse_tcp(&data).unwrap(), &data, 0, now)
+                .is_some()
+        );
         let rst = packet(peer, local, (40000, 80), 1012, 1, 0x14, &[]);
         retx.observe(&rst, now);
         assert_eq!(retx.flows.len(), 0);
     }
 
     #[test]
-    fn sack_or_three_duplicate_acks_trigger_fast_retransmit() {
+    fn sack_retransmits_the_hole_ahead_of_the_sacked_segment() {
+        let now = StdInstant::now();
+        let peer = [10, 0, 0, 2];
+        let local = [10, 0, 0, 1];
+        let mut retx = Retx::default();
+        let first = packet(local, peer, (80, 40000), 1001, 1, 0x18, &[5; 100]);
+        let second = packet(local, peer, (80, 40000), 1101, 1, 0x18, &[6; 100]);
+        assert!(
+            retx.record(parse_tcp(&first).unwrap(), &first, 0, now)
+                .is_some()
+        );
+        assert!(
+            retx.record(parse_tcp(&second).unwrap(), &second, 0, now)
+                .is_some()
+        );
+        let nr = sack_ack(peer, local, (40000, 80), 1001, &[(1101, 1201)]);
+        retx.observe(&nr, now + Duration::from_millis(1));
+        let flow = retx.flows.values().next().expect("flow");
+        assert!(flow.need_retx);
+        assert!(
+            flow.segments
+                .iter()
+                .any(|seg| seg.seq == 1101 && seg.sacked)
+        );
+        assert_eq!(
+            retx.due(now + Duration::from_millis(2)),
+            vec![first],
+            "sack retransmits the hole without waiting for the rto"
+        );
+        assert_eq!(
+            retx.due(now + Duration::from_millis(3)),
+            Vec::<Vec<u8>>::new(),
+            "a retransmitted hole is not sent again until a timeout"
+        );
+        retx.observe(
+            &ack(peer, local, (40000, 80), 1201),
+            now + Duration::from_millis(5),
+        );
+        assert!(retx.flows.values().all(|flow| flow.segments.is_empty()));
+    }
+
+    #[test]
+    fn multiple_sack_blocks_retransmit_each_hole_and_ignore_the_sacked_spans() {
+        let now = StdInstant::now();
+        let peer = [10, 0, 0, 2];
+        let local = [10, 0, 0, 1];
+        let mut retx = Retx::default();
+        let segs: Vec<Vec<u8>> = (0..4u32)
+            .map(|index| {
+                packet(
+                    local,
+                    peer,
+                    (80, 40000),
+                    1001 + index * 100,
+                    1,
+                    0x18,
+                    &[index as u8; 100],
+                )
+            })
+            .collect();
+        for seg in &segs {
+            assert!(retx.record(parse_tcp(seg).unwrap(), seg, 0, now).is_some());
+        }
+        let nr = sack_ack(
+            peer,
+            local,
+            (40000, 80),
+            1001,
+            &[(1101, 1201), (1301, 1401)],
+        );
+        retx.observe(&nr, now + Duration::from_millis(1));
+        assert_eq!(
+            retx.due(now + Duration::from_millis(2)),
+            vec![segs[0].clone(), segs[2].clone()]
+        );
+        retx.observe(
+            &ack(peer, local, (40000, 80), 1401),
+            now + Duration::from_millis(3),
+        );
+        assert!(retx.flows.values().all(|flow| flow.segments.is_empty()));
+    }
+
+    #[test]
+    fn a_sacked_segment_is_not_retransmitted_on_timeout_before_the_hole_heals() {
+        let now = StdInstant::now();
+        let peer = [10, 0, 0, 2];
+        let local = [10, 0, 0, 1];
+        let mut retx = Retx::default();
+        let first = packet(local, peer, (80, 40000), 1001, 1, 0x18, &[1; 100]);
+        let second = packet(local, peer, (80, 40000), 1101, 1, 0x18, &[2; 100]);
+        assert!(
+            retx.record(parse_tcp(&first).unwrap(), &first, 0, now)
+                .is_some()
+        );
+        assert!(
+            retx.record(parse_tcp(&second).unwrap(), &second, 0, now)
+                .is_some()
+        );
+        let nr = sack_ack(peer, local, (40000, 80), 1001, &[(1101, 1201)]);
+        retx.observe(&nr, now + Duration::from_millis(1));
+        let due = retx.due(now + RETX_INITIAL_RTO);
+        assert_eq!(due, vec![first]);
+    }
+
+    #[test]
+    fn three_duplicate_acks_retransmit_the_head_without_sack() {
         let now = StdInstant::now();
         let peer = [10, 0, 0, 2];
         let local = [10, 0, 0, 1];
         let mut retx = Retx::default();
         let data = packet(local, peer, (80, 40000), 1001, 1, 0x18, &[5; 100]);
-        retx.record(parse_tcp(&data).unwrap(), data, now);
-        let mut nr = packet(peer, local, (40000, 80), 1, 1001, 0x10, &[0; 12]);
-        nr[32] = 8 << 4;
-        nr[40] = 5;
-        nr[41] = 10;
-        nr[42..46].copy_from_slice(&1001u32.to_be_bytes());
-        nr[46..50].copy_from_slice(&1101u32.to_be_bytes());
-        retx.observe(&nr, now + Duration::from_millis(1));
-        let flow = retx.flows.values().next().expect("flow");
-        assert!(flow.need_retx);
-        assert_eq!(
-            retx.due(now + Duration::from_millis(2)).len(),
-            1,
-            "sack retransmits without waiting for the rto"
+        assert!(
+            retx.record(parse_tcp(&data).unwrap(), &data, 0, now)
+                .is_some()
         );
+        for round in 0..3u32 {
+            retx.observe(
+                &ack(peer, local, (40000, 80), 1001),
+                now + Duration::from_millis(u64::from(round) + 1),
+            );
+        }
+        assert_eq!(retx.due(now + Duration::from_millis(5)), vec![data]);
+    }
+
+    #[test]
+    fn due_sends_every_flow_when_more_than_the_batch_is_due() {
+        let now = StdInstant::now();
+        let peer = [10, 0, 0, 2];
+        let local = [10, 0, 0, 1];
+        let mut retx = Retx::default();
+        for index in 0..(RETX_BATCH + 8) as u16 {
+            let data = packet(local, peer, (80, 40000 + index), 1001, 1, 0x18, &[1; 100]);
+            assert!(
+                retx.record(parse_tcp(&data).unwrap(), &data, 0, now)
+                    .is_some()
+            );
+        }
+        let first = retx.due(now + RETX_INITIAL_RTO);
+        assert_eq!(first.len(), RETX_BATCH);
+        let second = retx.due(now + RETX_INITIAL_RTO);
+        assert_eq!(second.len(), 8);
+        assert!(
+            first
+                .iter()
+                .chain(&second)
+                .all(|packet| packet.len() == 40 + 100)
+        );
+    }
+
+    #[test]
+    fn a_dsack_below_the_ack_does_not_retransmit_inside_the_delayed_ack_window() {
+        let now = StdInstant::now();
+        let peer = [10, 0, 0, 2];
+        let local = [10, 0, 0, 1];
+        let mut retx = Retx::default();
+        let data = packet(local, peer, (80, 40000), 1001, 1, 0x18, &[6; 100]);
+        assert!(
+            retx.record(parse_tcp(&data).unwrap(), &data, 0, now)
+                .is_some()
+        );
+        let mut dsack = packet(peer, local, (40000, 80), 1, 1001, 0x10, &[0; 12]);
+        dsack[32] = 8 << 4;
+        dsack[40] = 5;
+        dsack[41] = 10;
+        dsack[42..46].copy_from_slice(&901u32.to_be_bytes());
+        dsack[46..50].copy_from_slice(&1001u32.to_be_bytes());
+        retx.observe(&dsack, now + Duration::from_millis(1));
+        let flow = retx.flows.values().next().expect("flow");
+        assert!(!flow.need_retx);
+        assert_eq!(
+            retx.due(now + Duration::from_millis(25)),
+            Vec::<Vec<u8>>::new()
+        );
+        assert_eq!(retx.due(now + RETX_INITIAL_RTO).len(), 1);
+    }
+
+    #[test]
+    fn a_partial_ack_trims_the_replayed_segment() {
+        let now = StdInstant::now();
+        let peer = [10, 0, 0, 2];
+        let local = [10, 0, 0, 1];
+        let payload: Vec<u8> = (0..100u8).collect();
+        let data = packet(local, peer, (80, 40000), 1001, 1, 0x18, &payload);
+        assert!(checksum_valid(&data));
+        let mut retx = Retx::default();
+        assert!(
+            retx.record(parse_tcp(&data).unwrap(), &data, 0, now)
+                .is_some()
+        );
+        retx.observe(
+            &ack(peer, local, (40000, 80), 1051),
+            now + Duration::from_millis(5),
+        );
+        let flow = retx.flows.values().next().expect("flow");
+        assert_eq!(flow.una, 1051);
+        assert_eq!(flow.segments.len(), 1);
+        assert_eq!(flow.segments.front().unwrap().seq, 1051);
+        let due = retx.due(now + Duration::from_millis(105));
+        assert_eq!(due.len(), 1);
+        let trimmed = &due[0];
+        assert_eq!(trimmed.len(), 20 + 20 + 50);
+        assert!(checksum_valid(trimmed));
+        let parsed = parse_tcp(trimmed).expect("parsed");
+        assert_eq!((parsed.seq, parsed.payload), (1051, 50));
+        assert_eq!(&trimmed[40..], &payload[50..]);
+    }
+
+    #[test]
+    fn a_blocked_send_can_be_unrecorded() {
+        let now = StdInstant::now();
+        let peer = [10, 0, 0, 2];
+        let local = [10, 0, 0, 1];
+        let mut retx = Retx::default();
+        let data = packet(local, peer, (80, 40000), 1001, 1, 0x18, &[7; 100]);
+        let seg = parse_tcp(&data).unwrap();
+        let stored = retx.record(seg, &data, 0, now).expect("recorded");
+        retx.unrecord(seg, stored);
+        assert_eq!(retx.pool.len(), 1);
+        assert_eq!(retx.due(now + RETX_INITIAL_RTO), Vec::<Vec<u8>>::new());
+    }
+
+    #[test]
+    fn a_recorded_segment_reuses_the_pooled_buffer_across_ack_cycles() {
+        let now = StdInstant::now();
+        let peer = [10, 0, 0, 2];
+        let local = [10, 0, 0, 1];
+        let mut retx = Retx::default();
+        let first = packet(local, peer, (80, 40000), 1001, 1, 0x18, &[8; 100]);
+        assert!(
+            retx.record(parse_tcp(&first).unwrap(), &first, 0, now)
+                .is_some()
+        );
+        retx.observe(
+            &ack(peer, local, (40000, 80), 1101),
+            now + Duration::from_millis(1),
+        );
+        assert_eq!(retx.pool.len(), 1);
+        let base = retx.pool[0].as_ptr();
+        let capacity = retx.pool[0].capacity();
+        let pool_capacity = retx.pool.capacity();
+        for round in 0..4u32 {
+            let seq = 1101 + round * 100;
+            let next = packet(local, peer, (80, 40000), seq, 1, 0x18, &[9; 100]);
+            assert!(
+                retx.record(parse_tcp(&next).unwrap(), &next, 0, now)
+                    .is_some()
+            );
+            retx.observe(
+                &ack(peer, local, (40000, 80), seq + 100),
+                now + Duration::from_millis(2),
+            );
+            assert_eq!(retx.pool.len(), 1);
+            assert_eq!(retx.pool.capacity(), pool_capacity);
+            assert_eq!(retx.pool[0].as_ptr(), base);
+            assert_eq!(retx.pool[0].capacity(), capacity);
+        }
     }
 }
