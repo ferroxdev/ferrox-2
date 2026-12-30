@@ -468,6 +468,119 @@ struct WarmPool {
     target: usize,
 }
 
+/// The pieces a background warm refill reads: no lane handle, so the idle controller can hold it without a cycle.
+struct WarmRefiller {
+    settings: Arc<OperaSettings>,
+    roots: ferrox_core::tls::Anchors,
+    runtime: Arc<Mutex<Runtime>>,
+    warm: Arc<WarmPool>,
+    pool: Arc<JobPool>,
+    upstream_proxy: Option<UpstreamProxy>,
+    override_ip: Option<IpAddr>,
+}
+
+impl std::fmt::Debug for WarmRefiller {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.debug_struct("WarmRefiller").finish_non_exhaustive()
+    }
+}
+
+impl WarmRefiller {
+    fn refill_current(&self) {
+        let generation = self.runtime.lock().ok().map(|runtime| runtime.generation);
+        if let Some(generation) = generation {
+            self.refill(generation);
+        }
+    }
+
+    fn refill(&self, generation: u64) {
+        let target = self.warm.target;
+        {
+            let Ok(mut guard) = self.warm.inner.lock() else {
+                return;
+            };
+            if guard.generation != generation {
+                return;
+            }
+            guard.idle.retain(|entry| entry.generation == generation);
+            if guard.idle.len() + guard.pending >= target {
+                return;
+            }
+        }
+        // Warm the head of the ranked pool so a failover meets a warm handshake, not a cold one.
+        let spread = {
+            let Ok(runtime) = self.runtime.lock() else {
+                return;
+            };
+            if runtime.generation != generation || runtime.state.assigned_hash.is_empty() {
+                return;
+            }
+            if runtime.endpoints.is_empty() {
+                return;
+            }
+            let total = runtime.endpoints.len();
+            let start = runtime.current.min(total.saturating_sub(1));
+            let width = total.min(WARM_SPREAD);
+            (0..width)
+                .map(|offset| runtime.endpoints[(start + offset) % total].clone())
+                .collect::<Vec<_>>()
+        };
+        if spread.is_empty() {
+            return;
+        }
+        let current_addr = endpoint_addr(self.override_ip, &spread[0]);
+        let current_cap = target.saturating_sub(spread.len().saturating_sub(1)).max(1);
+        let (wanted, current_slots) = {
+            let Ok(mut guard) = self.warm.inner.lock() else {
+                return;
+            };
+            if guard.generation != generation {
+                return;
+            }
+            guard.idle.retain(|entry| entry.generation == generation);
+            let have = guard.idle.len() + guard.pending;
+            let wanted = target.saturating_sub(have).min(target);
+            guard.pending += wanted;
+            let current_live = guard
+                .idle
+                .iter()
+                .filter(|entry| entry.endpoint == spread[0].name && entry.addr == current_addr)
+                .count();
+            let current_slots = wanted.min(current_cap.saturating_sub(current_live));
+            (wanted, current_slots)
+        };
+        // Most slots hold the current endpoint for a burst; the rest prewarm each neighbour for failover.
+        for slot in 0..wanted {
+            let endpoint = spread[warm_slot_index(slot, current_slots, spread.len())].clone();
+            let addr = endpoint_addr(self.override_ip, &endpoint);
+            let dial = dial_endpoint(&endpoint, addr, &self.roots, self.upstream_proxy.as_ref());
+            let (omit, fake) = sni_choice(&self.settings, &self.runtime, &endpoint);
+            let name = endpoint.name;
+            let warm = Arc::clone(&self.warm);
+            let submitted = self.pool.submit(move || {
+                let opened = OperaTls::open(&dial, omit, fake.as_deref());
+                if let Ok(mut inner) = warm.inner.lock() {
+                    inner.pending = inner.pending.saturating_sub(1);
+                    if inner.generation == generation
+                        && let Ok(tls) = opened
+                    {
+                        inner.idle.push(WarmEntry {
+                            endpoint: name,
+                            addr,
+                            generation,
+                            opened: Instant::now(),
+                            tls,
+                        });
+                    }
+                }
+            });
+            if !submitted && let Ok(mut inner) = self.warm.inner.lock() {
+                inner.pending = inner.pending.saturating_sub(1);
+            }
+        }
+    }
+}
+
 impl WarmPool {
     fn new(target: usize) -> Self {
         Self {
@@ -501,13 +614,14 @@ impl WarmPool {
     }
 }
 
-/// Debounces cold-page trimming until a quiet window after the last flow or warm refill, so a burst keeps its working set while idle RSS still falls back.
+/// Debounces warm refill and cold-page trimming until a quiet window after the last flow, so a burst keeps its working set and meets no background handshakes while idle RSS still falls back.
 #[derive(Debug)]
 struct TrimControl {
     inner: Mutex<TrimInner>,
     wake: Condvar,
     active: Arc<AtomicUsize>,
     warm: Arc<WarmPool>,
+    refiller: Arc<WarmRefiller>,
     verbose: bool,
 }
 
@@ -519,12 +633,18 @@ struct TrimInner {
 }
 
 impl TrimControl {
-    fn new(active: Arc<AtomicUsize>, warm: Arc<WarmPool>, verbose: bool) -> Arc<Self> {
+    fn new(
+        active: Arc<AtomicUsize>,
+        warm: Arc<WarmPool>,
+        refiller: Arc<WarmRefiller>,
+        verbose: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(TrimInner::default()),
             wake: Condvar::new(),
             active,
             warm,
+            refiller,
             verbose,
         })
     }
@@ -583,6 +703,14 @@ impl TrimControl {
                 guard.deadline = None;
                 guard.stage
             };
+            if self.active.load(Ordering::Acquire) != 0 {
+                continue;
+            }
+            self.refiller.refill_current();
+            // Let a quiet window's warm handshakes finish before the pages they faulted are dropped.
+            while self.active.load(Ordering::Acquire) == 0 && self.warm.pending() > 0 {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             if self.active.load(Ordering::Acquire) == 0 && self.warm.pending() == 0 {
                 crate::trim_cold_pages();
                 if self.verbose {
@@ -709,6 +837,66 @@ impl Drop for HealthControl {
     }
 }
 
+fn sni_choice(
+    settings: &OperaSettings,
+    runtime: &Mutex<Runtime>,
+    endpoint: &Endpoint,
+) -> (bool, Option<String>) {
+    if settings.no_sni {
+        return (true, None);
+    }
+    if !settings.fake_sni {
+        return (false, None);
+    }
+    if let Some(host) = &settings.fake_sni_host {
+        return (false, Some(host.trim().to_owned()));
+    }
+    let choice = runtime
+        .lock()
+        .ok()
+        .and_then(|runtime| runtime.sni.choose(&endpoint.name, &settings.sni_hosts));
+    (false, choice)
+}
+
+fn dial_endpoint(
+    endpoint: &Endpoint,
+    addr: SocketAddr,
+    roots: &ferrox_core::tls::Anchors,
+    upstream_proxy: Option<&UpstreamProxy>,
+) -> FoxyDial {
+    FoxyDial {
+        host: Arc::from(endpoint.name.as_str()),
+        port: endpoint.addr.port(),
+        address: Some(addr),
+        carrier: Carrier::H1,
+        upstream: upstream_proxy.cloned(),
+        roots: roots.clone(),
+        pins: ferrox_core::foxy::pin::Pins::default(),
+        pass: Pass {
+            token: Arc::from(""),
+            expires_at: None,
+            quota_remaining: None,
+            quota_reset: None,
+            quota_limit: None,
+        },
+        fragment: None,
+    }
+}
+
+fn endpoint_addr(override_ip: Option<IpAddr>, endpoint: &Endpoint) -> SocketAddr {
+    override_ip.map_or(endpoint.addr, |ip| {
+        SocketAddr::new(ip, endpoint.addr.port())
+    })
+}
+
+fn warm_slot_index(slot: usize, current_slots: usize, width: usize) -> usize {
+    if width <= 1 || slot < current_slots {
+        0
+    } else {
+        1 + (slot - current_slots) % (width - 1)
+    }
+}
+
 /// The Opera lane shared by every flow of the outbound.
 #[derive(Debug, Clone)]
 pub(crate) struct OperaOut {
@@ -719,6 +907,7 @@ pub(crate) struct OperaOut {
     refresh: Arc<Mutex<()>>,
     warm: Arc<WarmPool>,
     pool: Arc<JobPool>,
+    refiller: Arc<WarmRefiller>,
     active: Arc<AtomicUsize>,
     trim: Arc<TrimControl>,
     doh: Arc<Mutex<Option<DohSession>>>,
@@ -1094,15 +1283,33 @@ impl OperaOut {
             warm.set_generation(initial_generation);
         }
         let active = Arc::new(AtomicUsize::new(0));
-        let trim = TrimControl::new(Arc::clone(&active), Arc::clone(&warm), verbosity > 0);
+        let settings = Arc::new(settings);
+        let runtime = Arc::new(Mutex::new(runtime));
+        let pool = Arc::new(JobPool::new(workers.max(probe_workers)));
+        let refiller = Arc::new(WarmRefiller {
+            settings: Arc::clone(&settings),
+            roots: roots.clone(),
+            runtime: Arc::clone(&runtime),
+            warm: Arc::clone(&warm),
+            pool: Arc::clone(&pool),
+            upstream_proxy: upstream_proxy.clone(),
+            override_ip,
+        });
+        let trim = TrimControl::new(
+            Arc::clone(&active),
+            Arc::clone(&warm),
+            Arc::clone(&refiller),
+            verbosity > 0,
+        );
         let lane = Self {
-            settings: Arc::new(settings),
+            settings,
             roots,
-            runtime: Arc::new(Mutex::new(runtime)),
+            runtime,
             prepare: Arc::new(Mutex::new(())),
             refresh: Arc::new(Mutex::new(())),
             warm,
-            pool: Arc::new(JobPool::new(workers.max(probe_workers))),
+            pool,
+            refiller,
             active,
             trim,
             doh: Arc::new(Mutex::new(None)),
@@ -2718,49 +2925,15 @@ impl OperaOut {
     }
 
     fn choose_sni(&self, endpoint: &Endpoint) -> (bool, Option<String>) {
-        let settings = &self.settings;
-        if settings.no_sni {
-            return (true, None);
-        }
-        if !settings.fake_sni {
-            return (false, None);
-        }
-        if let Some(host) = &settings.fake_sni_host {
-            return (false, Some(host.trim().to_owned()));
-        }
-        let hosts = &settings.sni_hosts;
-        let choice = self
-            .runtime
-            .lock()
-            .ok()
-            .and_then(|runtime| runtime.sni.choose(&endpoint.name, hosts));
-        (false, choice)
+        sni_choice(&self.settings, &self.runtime, endpoint)
     }
 
     fn dial_for(&self, endpoint: &Endpoint, addr: SocketAddr) -> FoxyDial {
-        FoxyDial {
-            host: Arc::from(endpoint.name.as_str()),
-            port: endpoint.addr.port(),
-            address: Some(addr),
-            carrier: Carrier::H1,
-            upstream: self.upstream_proxy.clone(),
-            roots: self.roots.clone(),
-            pins: ferrox_core::foxy::pin::Pins::default(),
-            pass: Pass {
-                token: Arc::from(""),
-                expires_at: None,
-                quota_remaining: None,
-                quota_reset: None,
-                quota_limit: None,
-            },
-            fragment: None,
-        }
+        dial_endpoint(endpoint, addr, &self.roots, self.upstream_proxy.as_ref())
     }
 
     fn endpoint_addr(&self, endpoint: &Endpoint) -> SocketAddr {
-        self.override_ip.map_or(endpoint.addr, |ip| {
-            SocketAddr::new(ip, endpoint.addr.port())
-        })
+        endpoint_addr(self.override_ip, endpoint)
     }
 
     fn probe_endpoint(&self, endpoint: &Endpoint, credential: &str) -> Result<Duration, String> {
@@ -3372,89 +3545,7 @@ impl OperaOut {
     }
 
     fn refill(&self, generation: u64) {
-        let target = self.warm.target;
-        {
-            let Ok(mut guard) = self.warm.inner.lock() else {
-                return;
-            };
-            if guard.generation != generation {
-                return;
-            }
-            guard.idle.retain(|entry| entry.generation == generation);
-            if guard.idle.len() + guard.pending >= target {
-                return;
-            }
-        }
-        // Warm the head of the ranked pool so a failover meets a warm handshake, not a cold one.
-        let spread = {
-            let Ok(runtime) = self.runtime.lock() else {
-                return;
-            };
-            if runtime.generation != generation || runtime.state.assigned_hash.is_empty() {
-                return;
-            }
-            if runtime.endpoints.is_empty() {
-                return;
-            }
-            let total = runtime.endpoints.len();
-            let start = runtime.current.min(total.saturating_sub(1));
-            let width = total.min(WARM_SPREAD);
-            (0..width)
-                .map(|offset| runtime.endpoints[(start + offset) % total].clone())
-                .collect::<Vec<_>>()
-        };
-        if spread.is_empty() {
-            return;
-        }
-        let wanted = {
-            let Ok(mut guard) = self.warm.inner.lock() else {
-                return;
-            };
-            if guard.generation != generation {
-                return;
-            }
-            guard.idle.retain(|entry| entry.generation == generation);
-            let have = guard.idle.len() + guard.pending;
-            let wanted = target.saturating_sub(have).min(target);
-            guard.pending += wanted;
-            wanted
-        };
-        // Slots land round-robin on the ranked head so neighbours hold warm legs under the target.
-        for slot in 0..wanted {
-            let endpoint = Arc::new(spread[slot % spread.len()].clone());
-            let addr = self.endpoint_addr(&endpoint);
-            let lane = self.clone();
-            let warm = Arc::clone(&self.warm);
-            let pool = Arc::clone(&self.pool);
-            let submitted = pool.submit(move || {
-                let dial = lane.dial_for(&endpoint, addr);
-                let (omit, fake) = lane.choose_sni(&endpoint);
-                let opened = OperaTls::open(&dial, omit, fake.as_deref());
-                let idle = if let Ok(mut inner) = warm.inner.lock() {
-                    inner.pending = inner.pending.saturating_sub(1);
-                    if inner.generation == generation
-                        && let Ok(tls) = opened
-                    {
-                        inner.idle.push(WarmEntry {
-                            endpoint: endpoint.name.clone(),
-                            addr,
-                            generation,
-                            opened: Instant::now(),
-                            tls,
-                        });
-                    }
-                    inner.pending == 0
-                } else {
-                    false
-                };
-                if idle {
-                    lane.trim.schedule("after warm");
-                }
-            });
-            if !submitted && let Ok(mut inner) = self.warm.inner.lock() {
-                inner.pending = inner.pending.saturating_sub(1);
-            }
-        }
+        self.refiller.refill(generation);
     }
 
     fn maybe_refresh(&self) {
@@ -3646,9 +3737,7 @@ impl OperaOut {
 
     fn finish_open(&self, endpoint: &Endpoint, at: usize, allow_verify: bool, fake: Option<&str>) {
         let mut verify_after = false;
-        let mut generation = None;
         if let Ok(mut runtime) = self.runtime.lock() {
-            generation = Some(runtime.generation);
             let mut changed = runtime.feed.note_success(&endpoint.name, now_secs());
             let chosen = fake
                 .map(str::to_owned)
@@ -3685,9 +3774,6 @@ impl OperaOut {
         }
         if self.settings.verbosity > 0 {
             eprintln!("opera: flow via {} ({})", endpoint.name, endpoint.addr);
-        }
-        if let Some(generation) = generation {
-            self.refill(generation);
         }
         if verify_after {
             let host = parse_test_url(self.settings.test_url.trim())
@@ -4298,6 +4384,11 @@ mod tests {
         let pool = WarmPool::new(OperaSettings::idle_target());
         assert_eq!(pool.target, 10);
         assert_eq!(IDLE_TARGET, 10);
+        let slots: Vec<usize> = (0..10).map(|slot| warm_slot_index(slot, 8, 3)).collect();
+        assert_eq!(slots.iter().filter(|&&at| at == 0).count(), 8);
+        assert_eq!(slots.iter().filter(|&&at| at == 1).count(), 1);
+        assert_eq!(slots.iter().filter(|&&at| at == 2).count(), 1);
+        assert_eq!(warm_slot_index(9, 0, 1), 0);
     }
 
     #[test]
