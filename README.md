@@ -39,7 +39,7 @@ A from-scratch proxy core, **targeting bit-identical output to the implementatio
 | upstream conformance | pinned suites run unmodified against `ferrox-app` |
 | xray-core scenario coverage | `conformance.yml` maps all 74 `testing/scenarios` tests; all 74 gated at this pin |
 | parsers never panic on untrusted bytes | seeded cases over every untrusted entry point |
-| dependency licence and provenance | `deny.toml` + `scripts/check-dependency-policy.sh`; GPL/AGPL refused as dependencies |
+| dependency licence and provenance | `deny.toml` + `scripts/check-dependency-policy.sh`; GPL/AGPL refused as dependencies, tokio and async Rust refused everywhere |
 | roadmap coherence | `ferrox-prompt check`: no duplicate id, no gate-less slice, no cycle |
 | method pages match one manifest | `scripts/check-method-docs.sh` against `scripts/method-counts.txt` |
 | no conflict left half-resolved | `scripts/check-merge-markers.sh` over every tracked file |

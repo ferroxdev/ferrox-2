@@ -2,9 +2,9 @@ name: Opera lane (live comparison)
 
 # Measures the `opera` lane against the pinned Opera implementations on the
 # same runner: `ferrox-app` and `opera-proxy-cli` carry 5 x 10 MB through a
-# SOCKS5 front and through an HTTP CONNECT front; `x-vpn` (a disposable headless
-# adapter generated from its pinned engine) carries the SOCKS5 legs; and
-# `opera-vpn-proxy` carries the HTTP legs from its fixed loopback listener.
+# SOCKS5 front and through an HTTP CONNECT front; `opera-vpn-proxy` carries the
+# HTTP legs from its fixed loopback listener. The pinned `x-vpn` engine is a
+# read-only Rust/tokio reference and is never built or run here.
 # Implementations run one at a time with fresh state and the same loopback
 # ports, so throughput, small-request latency and jitter, CPU seconds and RSS
 # are compared on one runner instead of local measurements.
@@ -180,7 +180,7 @@ jobs:
         with:
           persist-credentials: false
       - run: ./scripts/check-upstream-pins.sh
-      - run: ./scripts/fetch-upstream.sh --only opera-proxy-cli,opera-vpn-proxy,x-vpn
+      - run: ./scripts/fetch-upstream.sh --only opera-proxy-cli,opera-vpn-proxy
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: opera-upstream
@@ -238,16 +238,6 @@ jobs:
             go build -mod=vendor -trimpath -o "$GITHUB_WORKSPACE/opera-proxy-cli" .
           )
           test -x opera-proxy-cli
-      - name: Build the x-vpn headless adapter from its pinned engine
-        run: |
-          rev=$(python3 -c 'import tomllib; print(tomllib.load(open("upstream/pins.toml", "rb"))["sources"]["x-vpn"]["rev"])')
-          test "$(python3 -c 'import tomllib; print(tomllib.load(open("upstream/manifest.toml", "rb"))["checkout"]["x-vpn"]["rev"])')" = "$rev"
-          test "$(git -C upstream/x-vpn rev-parse HEAD)" = "$rev"
-          python3 scripts/opera-live.py adapter \
-            --source upstream/x-vpn \
-            --out "$RUNNER_TEMP/xvpn-adapter"
-          cargo build --locked --release --manifest-path "$RUNNER_TEMP/xvpn-adapter/Cargo.toml"
-          test -x "$RUNNER_TEMP/xvpn-adapter/target/release/x-vpn"
       - name: Prepare the opera-vpn-proxy Python environment
         run: |
           rev=$(python3 -c 'import tomllib; print(tomllib.load(open("upstream/pins.toml", "rb"))["sources"]["opera-vpn-proxy"]["rev"])')
@@ -325,7 +315,6 @@ jobs:
           python3 scripts/opera-live.py run \
             --ferrox "$BIN" \
             --cli "$GITHUB_WORKSPACE/opera-proxy-cli" \
-            --xvpn "$RUNNER_TEMP/xvpn-adapter/target/release/x-vpn" \
             --pyproxy-python "$RUNNER_TEMP/opera-vpn-venv/bin/python" \
             --pyproxy-dir upstream/opera-vpn-proxy \
             --native-config opera-live.json \
@@ -374,10 +363,9 @@ jobs:
         run: |
           pkill -TERM -f 'ferrox-app run -c opera-live.json' 2>/dev/null || true
           pkill -TERM -f 'opera-proxy-cli -country eu' 2>/dev/null || true
-          pkill -TERM -f 'xvpn-adapter/target/release/x-vpn' 2>/dev/null || true
           pkill -TERM -f 'opera-vpn-venv/bin/python proxy.py' 2>/dev/null || true
           logs=()
-          for log in opera-native.log opera-opera-proxy-cli.log opera-x-vpn.log opera-opera-vpn-proxy.log; do
+          for log in opera-native.log opera-opera-proxy-cli.log opera-opera-vpn-proxy.log; do
             if [ -f "$log" ]; then
               logs+=("$log")
             fi
@@ -403,7 +391,6 @@ jobs:
             opera-live-summary.md
             opera-native.log
             opera-opera-proxy-cli.log
-            opera-x-vpn.log
             opera-opera-vpn-proxy.log
           if-no-files-found: ignore
           retention-days: 7

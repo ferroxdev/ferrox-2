@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Opera lane live comparison helpers.
 
-`adapter` writes a disposable headless wrapper around the pinned `x-vpn` Opera
-engine, `run` drives ferrox-app and each pinned reference one at a time on one
-runner, and `report` turns the measured legs into the summary and ratio gates.
+`run` drives ferrox-app and each pinned reference one at a time on one runner,
+and `report` turns the measured legs into the summary and ratio gates.
 """
 
 from __future__ import annotations
@@ -42,209 +41,10 @@ LATENCY_ROUNDS = 32
 SETTLE_SECS = 0.3
 ENDPOINT_ATTEMPTS = 2
 ENDPOINT_TIMEOUT_SECS = 180
-ENGINE_FILES = ("mod.rs", "proxy.rs", "se.rs", "tls.rs", "servers.csv")
-ADAPTER_LOCK = Path(__file__).with_name("xvpn-adapter.lock")
 FRONT_LANES = {
-    "socks": ("native", "opera-proxy-cli", "x-vpn"),
+    "socks": ("native", "opera-proxy-cli"),
     "http": ("native", "opera-proxy-cli", "opera-vpn-proxy"),
 }
-
-ADAPTER_CARGO = """[package]
-name = "x-vpn"
-version = "0.1.0"
-edition = "2021"
-
-[dependencies]
-tokio = { version = "=1.54.1", features = ["rt", "rt-multi-thread", "macros", "time", "net", "process", "io-util", "sync", "signal"] }
-serde_json = "=1.0.157"
-tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
-rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
-webpki-roots = "=0.26.11"
-md-5 = "=0.10.6"
-sha1 = "=0.10.7"
-sha2 = "=0.10.9"
-base64 = "=0.22.1"
-getrandom = "=0.2.17"
-
-[profile.release]
-opt-level = "s"
-lto = true
-codegen-units = 1
-strip = true
-"""
-
-ADAPTER_ENGINE_MOD = """pub(crate) type Say<'a> = &'a (dyn Fn(String) + Sync);
-
-#[derive(Clone, PartialEq, Debug)]
-pub struct Loc {
-    pub id: String,
-    pub name: String,
-}
-
-pub(crate) fn country_name(cc: &str) -> String {
-    cc.to_ascii_uppercase()
-}
-
-pub(crate) mod relay {
-    pub fn port() -> Option<u16> {
-        None
-    }
-}
-
-pub mod opera;
-"""
-
-ADAPTER_PIN = """
-pub fn pin_endpoint(
-    mut prepared: Prepared,
-    endpoint: Option<&str>,
-    region: &str,
-) -> Result<Prepared, String> {
-    let Some(raw) = endpoint.filter(|value| !value.trim().is_empty()) else {
-        return Ok(prepared);
-    };
-    let addr = raw
-        .trim()
-        .parse::<SocketAddr>()
-        .map_err(|why| format!("bad pinned endpoint {raw:?}: {why}"))?;
-    let found = prepared
-        .eps
-        .iter()
-        .find(|entry| entry.addr == addr)
-        .cloned()
-        .unwrap_or_else(|| Endpoint {
-            cc: region.to_ascii_uppercase(),
-            name: format!("{}0.{}", region.to_ascii_lowercase(), se::PROXY_SUFFIX),
-            addr,
-        });
-    eprintln!("adapter endpoint pinned: {}", found.addr);
-    prepared.eps = vec![found];
-    Ok(prepared)
-}
-"""
-
-ADAPTER_MAIN = """mod engine;
-
-use std::io::Write;
-use std::path::Path;
-use std::time::Duration;
-
-const REGION_ATTEMPTS: u32 = 3;
-
-#[tokio::main]
-async fn main() {
-    let store = std::env::args().nth(1).unwrap_or_else(|| ".".to_owned());
-    let region = std::env::var("OPERA_REGION").unwrap_or_else(|_| "EU".to_owned());
-    let endpoint = std::env::var("OPERA_ENDPOINT").ok();
-    let say: engine::Say<'_> = &|line| eprintln!("{line}");
-    let mut last = String::from("no attempt");
-    let mut chosen: Option<engine::opera::Instance> = None;
-    for attempt in 1..=REGION_ATTEMPTS {
-        let prepared = match engine::opera::prepare(Path::new(&store), None, say).await {
-            Ok(prepared) => prepared,
-            Err(why) => {
-                eprintln!("prepared failed (attempt {attempt}/{REGION_ATTEMPTS}): {why}");
-                last = format!("prepare: {why}");
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                continue;
-            }
-        };
-        let prepared = match engine::opera::pin_endpoint(prepared, endpoint.as_deref(), &region) {
-            Ok(prepared) => prepared,
-            Err(why) => {
-                eprintln!("endpoint pin failed: {why}");
-                std::process::exit(1);
-            }
-        };
-        let instance = match engine::opera::Instance::launch(prepared, false, say).await {
-            Ok(instance) => instance,
-            Err(why) => {
-                eprintln!("launch failed (attempt {attempt}/{REGION_ATTEMPTS}): {why}");
-                last = format!("launch: {why}");
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                continue;
-            }
-        };
-        if region.is_empty() {
-            chosen = Some(instance);
-            break;
-        }
-        let locations: Vec<String> = instance
-            .locations()
-            .into_iter()
-            .map(|location| location.id)
-            .collect();
-        let before = instance.current_location();
-        eprintln!(
-            "adapter attempt {attempt}/{REGION_ATTEMPTS}: locations={locations:?} current={before}"
-        );
-        let Some(target) = locations.iter().find(|id| id.eq_ignore_ascii_case(&region)) else {
-            eprintln!(
-                "adapter attempt {attempt}: requested region {region} unavailable; stopping and retrying"
-            );
-            last = format!("requested region {region} missing from {locations:?}");
-            instance.stop().await;
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            continue;
-        };
-        instance.select_location(target);
-        let after = instance.current_location();
-        eprintln!("adapter attempt {attempt}: selected {after} ({})", instance.label());
-        if !after.eq_ignore_ascii_case(target) {
-            eprintln!(
-                "adapter attempt {attempt}: requested region {target} not selected; current={after}; stopping and retrying"
-            );
-            last = format!("select_location({target}) left current={after}");
-            instance.stop().await;
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            continue;
-        }
-        chosen = Some(instance);
-        break;
-    }
-    let Some(instance) = chosen else {
-        eprintln!("failed to select requested region {region}: {last}");
-        std::process::exit(1);
-    };
-    match engine::opera::verify(instance.socks_port).await {
-        Ok(elapsed) => eprintln!("verify ok in {:?}", elapsed),
-        Err(why) => eprintln!("verify failed: {why}"),
-    }
-    println!("SOCKS_PORT={}", instance.socks_port);
-    let _ = std::io::stdout().flush();
-    let mut tick = tokio::time::interval(Duration::from_secs(60));
-    loop {
-        tick.tick().await;
-        if !instance.alive() {
-            eprintln!("instance died");
-            std::process::exit(1);
-        }
-    }
-}
-"""
-
-
-def write_adapter(source: Path, out: Path) -> None:
-    engine_src = source / "src" / "engine" / "opera"
-    missing = [name for name in ENGINE_FILES if not (engine_src / name).is_file()]
-    if missing:
-        raise SystemExit(
-            "x-vpn engine is missing " + ", ".join(missing) + " under " + str(engine_src)
-        )
-    if out.exists():
-        shutil.rmtree(out)
-    (out / "src" / "engine" / "opera").mkdir(parents=True)
-    if not ADAPTER_LOCK.is_file():
-        raise SystemExit(f"x-vpn adapter lockfile is missing: {ADAPTER_LOCK}")
-    (out / "Cargo.toml").write_text(ADAPTER_CARGO, encoding="utf-8")
-    shutil.copyfile(ADAPTER_LOCK, out / "Cargo.lock")
-    (out / "src" / "engine" / "mod.rs").write_text(ADAPTER_ENGINE_MOD, encoding="utf-8")
-    (out / "src" / "main.rs").write_text(ADAPTER_MAIN, encoding="utf-8")
-    for name in ENGINE_FILES:
-        shutil.copyfile(engine_src / name, out / "src" / "engine" / "opera" / name)
-    opera_mod = out / "src" / "engine" / "opera" / "mod.rs"
-    opera_mod.write_text(opera_mod.read_text(encoding="utf-8") + ADAPTER_PIN, encoding="utf-8")
-
 
 def clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = os.environ.copy()
@@ -944,8 +744,6 @@ def run_live(args: argparse.Namespace) -> int:
     cli_state = runtime / "cli-state"
     cli_state.mkdir()
     cli_state_file = cli_state / "state.json"
-    xvpn_store = runtime / "xvpn-store"
-    xvpn_store.mkdir()
 
     bytes_each = args.bytes
     rounds = args.rounds
@@ -1024,32 +822,6 @@ def run_live(args: argparse.Namespace) -> int:
         work_dir / "opera-opera-proxy-cli.log", f"Endpoint override: {endpoint}"
     ):
         print("::error::opera-proxy-cli did not log the pinned endpoint", file=sys.stderr)
-        return 1
-
-    xvpn = Path(args.xvpn)
-    results["x-vpn"] = run_lane(
-        "x-vpn",
-        [str(xvpn), str(xvpn_store)],
-        work_dir,
-        {
-            "OPERA_REGION": args.region.upper(),
-            "OPERA_ENDPOINT": endpoint,
-        },
-        [("socks", 0)],
-        runtime,
-        work_dir,
-        legs_path,
-        marks_path,
-        latency_path,
-        bytes_each,
-        rounds,
-        target_url,
-        port_from_log=True,
-    )
-    if results["x-vpn"] and not log_contains(
-        work_dir / "opera-x-vpn.log", f"adapter endpoint pinned: {endpoint}"
-    ):
-        print("::error::x-vpn adapter did not log the pinned endpoint", file=sys.stderr)
         return 1
 
     pyproxy_wrapper = write_pyproxy_wrapper(runtime)
@@ -1266,11 +1038,8 @@ def build_report(
         "from the same direct-selected HTTPS target. "
         "`opera-proxy-cli` runs with `-country eu -no-relay -no-feed` so its bootstrap API "
         "path matches the native default. Every lane is pinned to the same discovered EU edge "
-        "endpoint (the native override, the CLI endpoint cache, and the CI adapter/wrapper "
-        "endpoint selection) so all ratios compare implementations on one server; `x-vpn` "
-        "is a CI-generated headless adapter around "
-        "the pinned engine that retries bounded sessions until the requested region is "
-        "present, selected and current, failing the reference leg when it is unavailable; "
+        "endpoint (the native override, the CLI endpoint cache, and the Python wrapper "
+        "endpoint selection) so all ratios compare implementations on one server; "
         "`opera-vpn-proxy` serves HTTP only on its fixed "
         f"loopback port {PYPROXY_PORT}. Each leg then takes {LATENCY_ROUNDS} small trace "
         "probes for median latency, p95 latency and jitter (median absolute deviation). Speed "
@@ -1491,7 +1260,6 @@ def report_selftest() -> int:
         rows[("native", front)]["rss"] = 500
     put("opera-proxy-cli", "socks")
     put("opera-proxy-cli", "http")
-    put("x-vpn", "socks")
     put("opera-vpn-proxy", "http")
     report, failures = build_report(rows, {}, None, DEFAULT_BYTES, DEFAULT_ROUNDS, 1.0, 1.0, 1.0)
     if failures or "FAIL" in report:
@@ -1499,7 +1267,7 @@ def report_selftest() -> int:
         return 1
     latency: dict[tuple[str, str], list[float]] = {}
     for front in ("socks", "http"):
-        for lane in ("native", "opera-proxy-cli", "x-vpn", "opera-vpn-proxy"):
+        for lane in ("native", "opera-proxy-cli", "opera-vpn-proxy"):
             latency[(lane, front)] = [10.0 + index * 0.2 for index in range(8)]
         latency[("native", front)] = [5.0 + index * 0.02 for index in range(8)]
     report, failures = build_report(
@@ -1553,7 +1321,6 @@ def report_selftest() -> int:
     ):
         print("selftest: a slower, heavier native leg was not gated", file=sys.stderr)
         return 1
-    del rows[("x-vpn", "socks")]
     rows[("native", "http")]["code"] = 1
     report, failures = build_report(rows, {}, None, DEFAULT_BYTES, DEFAULT_ROUNDS, 1.0, 1.0, 1.0)
     if not any("native http" in item for item in failures):
@@ -1685,21 +1452,6 @@ def report_selftest() -> int:
         if seeded.get("endpoints", {}).get("EU") != ["192.0.2.44:443"]:
             print("selftest: CLI endpoint cache was not seeded", file=sys.stderr)
             return 1
-    for needle in (
-        "REGION_ATTEMPTS",
-        "pin_endpoint",
-        "OPERA_ENDPOINT",
-        "adapter endpoint pinned",
-        ".locations()",
-        ".current_location()",
-        ".select_location(target)",
-        ".stop().await",
-        "requested region {region} unavailable",
-        "select_location({target}) left current={after}",
-    ):
-        if needle not in ADAPTER_MAIN and needle not in ADAPTER_PIN:
-            print(f"selftest: x-vpn adapter lost {needle!r}", file=sys.stderr)
-            return 1
     for needle in ("SEClient.discover", "OPERA_ENDPOINT", "pinned endpoint"):
         if needle not in PYPROXY_WRAPPER:
             print(f"selftest: pyproxy wrapper lost {needle!r}", file=sys.stderr)
@@ -1747,12 +1499,6 @@ def redact_command(args: argparse.Namespace) -> int:
     return 0
 
 
-def adapter_command(args: argparse.Namespace) -> int:
-    write_adapter(Path(args.source), Path(args.out))
-    print(f"x-vpn adapter written to {args.out}")
-    return 0
-
-
 def run_command(args: argparse.Namespace) -> int:
     return run_live(args)
 
@@ -1761,11 +1507,6 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
 
-    adapter = sub.add_parser("adapter")
-    adapter.add_argument("--source", required=True)
-    adapter.add_argument("--out", required=True)
-    adapter.set_defaults(func=adapter_command)
-
     redact = sub.add_parser("redact")
     redact.add_argument("files", nargs="+")
     redact.set_defaults(func=redact_command)
@@ -1773,7 +1514,6 @@ def main() -> int:
     run = sub.add_parser("run")
     run.add_argument("--ferrox", required=True)
     run.add_argument("--cli", required=True)
-    run.add_argument("--xvpn", required=True)
     run.add_argument("--pyproxy-python", required=True)
     run.add_argument("--pyproxy-dir", required=True)
     run.add_argument("--native-config", required=True)
