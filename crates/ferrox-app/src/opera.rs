@@ -28,6 +28,7 @@ const PROBE_GRACE_MS: u64 = 250;
 const PROBE_HARD_SECS: u64 = 20;
 const IDLE_TARGET: usize = 10;
 const IDLE_MAX_AGE_SECS: u64 = 20;
+const TRIM_DEBOUNCE_MS: u64 = 150;
 /// How many of the ranked head the warm pool keeps handshakes for, so a failover to the next
 /// endpoint meets a warm leg instead of paying a cold handshake.
 const WARM_SPREAD: usize = 3;
@@ -475,6 +476,10 @@ impl WarmPool {
         }
     }
 
+    fn pending(&self) -> usize {
+        self.inner.lock().map_or(1, |guard| guard.pending)
+    }
+
     fn set_generation(&self, generation: u64) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.generation = generation;
@@ -493,6 +498,98 @@ impl WarmPool {
             entry.generation == generation && entry.endpoint == endpoint && entry.addr == addr
         })?;
         Some(guard.idle.swap_remove(at))
+    }
+}
+
+/// Debounces cold-page trimming until a quiet window after the last flow or warm refill, so a burst keeps its working set while idle RSS still falls back.
+#[derive(Debug)]
+struct TrimControl {
+    inner: Mutex<TrimInner>,
+    wake: Condvar,
+    active: Arc<AtomicUsize>,
+    warm: Arc<WarmPool>,
+    verbose: bool,
+}
+
+#[derive(Debug, Default)]
+struct TrimInner {
+    deadline: Option<Instant>,
+    stage: &'static str,
+    running: bool,
+}
+
+impl TrimControl {
+    fn new(active: Arc<AtomicUsize>, warm: Arc<WarmPool>, verbose: bool) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(TrimInner::default()),
+            wake: Condvar::new(),
+            active,
+            warm,
+            verbose,
+        })
+    }
+
+    fn schedule(self: &Arc<Self>, stage: &'static str) {
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        guard.deadline = Some(Instant::now() + Duration::from_millis(TRIM_DEBOUNCE_MS));
+        guard.stage = stage;
+        if !guard.running {
+            guard.running = true;
+            let control = Arc::clone(self);
+            let spawned = std::thread::Builder::new()
+                .name("opera-trim".to_owned())
+                .spawn(move || control.run())
+                .is_ok();
+            if !spawned {
+                guard.running = false;
+                guard.deadline = None;
+                return;
+            }
+        }
+        self.wake.notify_all();
+    }
+
+    fn cancel(&self) {
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        if guard.deadline.take().is_some() {
+            self.wake.notify_all();
+        }
+    }
+
+    fn run(self: Arc<Self>) {
+        loop {
+            let stage = {
+                let Ok(mut guard) = self.inner.lock() else {
+                    return;
+                };
+                loop {
+                    let Some(deadline) = guard.deadline else {
+                        guard.running = false;
+                        return;
+                    };
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    match self.wake.wait_timeout(guard, deadline - now) {
+                        Ok((next, _)) => guard = next,
+                        Err(_) => return,
+                    }
+                }
+                guard.deadline = None;
+                guard.stage
+            };
+            if self.active.load(Ordering::Acquire) == 0 && self.warm.pending() == 0 {
+                crate::trim_cold_pages();
+                if self.verbose {
+                    eprintln!("opera: mem {stage} {}", crate::memory_summary());
+                }
+            }
+        }
     }
 }
 
@@ -623,6 +720,7 @@ pub(crate) struct OperaOut {
     warm: Arc<WarmPool>,
     pool: Arc<JobPool>,
     active: Arc<AtomicUsize>,
+    trim: Arc<TrimControl>,
     doh: Arc<Mutex<Option<DohSession>>>,
     verifying: Arc<AtomicBool>,
     upstream_proxy: Option<UpstreamProxy>,
@@ -921,6 +1019,11 @@ impl OperaOut {
                 runtime.feed = feed;
                 runtime.endpoints = Arc::new(state.endpoint().into_iter().collect());
                 runtime.current = 0;
+                if let (Some(fake), Some(endpoint)) =
+                    (state.fake_sni.as_deref(), runtime.endpoints.first())
+                {
+                    runtime.sni.succeeded(&endpoint.name, fake);
+                }
                 runtime.state = state;
                 runtime.credential = Arc::from(basic_credential(
                     &runtime.state.assigned_hash,
@@ -990,6 +1093,8 @@ impl OperaOut {
         if runtime.prepared {
             warm.set_generation(initial_generation);
         }
+        let active = Arc::new(AtomicUsize::new(0));
+        let trim = TrimControl::new(Arc::clone(&active), Arc::clone(&warm), verbosity > 0);
         let lane = Self {
             settings: Arc::new(settings),
             roots,
@@ -998,7 +1103,8 @@ impl OperaOut {
             refresh: Arc::new(Mutex::new(())),
             warm,
             pool: Arc::new(JobPool::new(workers.max(probe_workers))),
-            active: Arc::new(AtomicUsize::new(0)),
+            active,
+            trim,
             doh: Arc::new(Mutex::new(None)),
             verifying: Arc::new(AtomicBool::new(false)),
             upstream_proxy,
@@ -3230,28 +3336,17 @@ impl OperaOut {
 
     pub(crate) fn started_flow(&self) {
         self.active.fetch_add(1, Ordering::AcqRel);
+        self.trim.cancel();
     }
 
-    /// Releases cold read-only pages once the lane is idle so steady-state RSS falls back to the live working set.
+    /// Releases cold read-only pages once the lane has been idle for a short debounce, so a burst keeps its working set while steady-state RSS still falls back.
     pub(crate) fn finished_flow(&self) {
         let _ = self
             .active
             .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
                 Some(active.saturating_sub(1))
             });
-        self.trim_when_idle("after flow");
-    }
-
-    fn trim_when_idle(&self, stage: &str) {
-        if self.active.load(Ordering::Acquire) != 0 {
-            return;
-        }
-        let pending = self.warm.inner.lock().map_or(1, |guard| guard.pending);
-        if pending != 0 {
-            return;
-        }
-        crate::trim_cold_pages();
-        self.log_memory(stage);
+        self.trim.schedule("after flow");
     }
 
     fn refill(&self, generation: u64) {
@@ -3331,7 +3426,7 @@ impl OperaOut {
                     false
                 };
                 if idle {
-                    lane.trim_when_idle("after warm");
+                    lane.trim.schedule("after warm");
                 }
             });
             if !submitted && let Ok(mut inner) = self.warm.inner.lock() {
@@ -3532,7 +3627,7 @@ impl OperaOut {
         let mut generation = None;
         if let Ok(mut runtime) = self.runtime.lock() {
             generation = Some(runtime.generation);
-            runtime.feed.note_success(&endpoint.name, now_secs());
+            let mut changed = runtime.feed.note_success(&endpoint.name, now_secs());
             let chosen = fake
                 .map(str::to_owned)
                 .or_else(|| runtime.sni.choice(&endpoint.name).map(str::to_owned));
@@ -3540,6 +3635,7 @@ impl OperaOut {
                 runtime.sni.succeeded(&endpoint.name, fake_host);
                 if runtime.state.fake_sni.as_deref() != Some(fake_host) {
                     runtime.state.fake_sni = Some(fake_host.to_owned());
+                    changed = true;
                 }
             }
             let same_endpoint = runtime.current == at
@@ -3555,12 +3651,15 @@ impl OperaOut {
                     .endpoint_ip
                     .clone_from(&endpoint.addr.ip().to_string());
                 runtime.state.endpoint_port = endpoint.addr.port();
+                changed = true;
             }
             let needs = self.settings.verify && runtime.verified_generation != runtime.generation;
             if allow_verify && needs && !self.verifying.swap(true, Ordering::AcqRel) {
                 verify_after = true;
             }
-            self.persist_locked(&mut runtime);
+            if changed || runtime.persisted.is_none() {
+                self.persist_locked(&mut runtime);
+            }
         }
         if self.settings.verbosity > 0 {
             eprintln!("opera: flow via {} ({})", endpoint.name, endpoint.addr);
@@ -4325,6 +4424,44 @@ mod tests {
         assert!(settings.validate().is_err());
         settings.health_secs = 60;
         assert!(settings.validate().is_ok());
+    }
+
+    #[test]
+    fn cold_start_reuses_the_learned_fake_sni() {
+        let dir = scratch("state-sni");
+        let endpoint = Endpoint::from_discovery(
+            "192.0.2.23".parse().expect("ip"),
+            443,
+            "EU",
+            "eu5.sec-tunnel.com",
+        );
+        let mut session = opera::new_session().expect("session");
+        session.register_device("dev-sni", "pw-sni");
+        let state = State::from_session(
+            &session,
+            &endpoint,
+            "EU",
+            Some("edge.two"),
+            now_secs() + 3600,
+            Some("192.0.2.53"),
+        );
+        let path = dir.join("state");
+        write_private_atomic(&path, &state.encode(&Feed::default())).expect("writes state");
+        let settings = OperaSettings {
+            state_file: Some(path),
+            fake_sni: true,
+            sni_hosts: vec!["edge.one".to_owned(), "edge.two".to_owned()],
+            workers: 1,
+            verify: false,
+            health_secs: 0,
+            ..OperaSettings::default()
+        };
+        let lane = OperaOut::with_settings(settings, ferrox_core::tls::Anchors::from(Vec::new()))
+            .expect("lane");
+        assert_eq!(
+            lane.choose_sni(&endpoint),
+            (false, Some("edge.two".to_owned()))
+        );
     }
 
     #[test]

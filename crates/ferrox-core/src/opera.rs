@@ -860,16 +860,34 @@ impl Feed {
         entry.survived_since = 0;
     }
 
-    pub fn note_success(&mut self, endpoint: &str, now: u64) {
-        let entry = self.entry(endpoint);
+    /// Records a success and reports whether the persisted feed changed.
+    pub fn note_success(&mut self, endpoint: &str, now: u64) -> bool {
+        let at = self
+            .entries
+            .iter()
+            .position(|entry| entry.endpoint == endpoint);
+        let Some(at) = at else {
+            let mut entry = FeedEntry {
+                endpoint: endpoint.to_owned(),
+                ..FeedEntry::default()
+            };
+            entry.survived_since = now;
+            self.entries.push(entry);
+            return true;
+        };
+        let entry = &mut self.entries[at];
+        let mut changed = entry.failures != 0 || entry.cooldown_until != 0;
         entry.failures = 0;
         entry.cooldown_until = 0;
         if entry.survived_since == 0 {
             entry.survived_since = now;
+            changed = true;
         }
-        if now.saturating_sub(entry.survived_since) >= Self::PROMOTE_SECS {
+        if !entry.promoted && now.saturating_sub(entry.survived_since) >= Self::PROMOTE_SECS {
             entry.promoted = true;
+            changed = true;
         }
+        changed
     }
 
     #[must_use]
@@ -2234,9 +2252,10 @@ mod tests {
         assert_eq!(ordered[0].name, other.name);
         let decoded = Feed::decode(&feed.encode());
         assert_eq!(decoded.entries.len(), 1);
-        feed.note_success("eu5.sec-tunnel.com", 200);
-        feed.note_success("eu5.sec-tunnel.com", 221);
+        assert!(feed.note_success("eu5.sec-tunnel.com", 200));
+        assert!(feed.note_success("eu5.sec-tunnel.com", 221));
         assert!(feed.entry("eu5.sec-tunnel.com").promoted);
+        assert!(!feed.note_success("eu5.sec-tunnel.com", 222));
         let ordered = feed.order(vec![server, other], 221, Selection::Fastest);
         assert_eq!(ordered[0].name, "eu5.sec-tunnel.com");
     }
