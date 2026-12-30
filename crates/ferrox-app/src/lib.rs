@@ -801,11 +801,11 @@ fn tune_allocator() {}
 /// Returns clean file-backed code and read-only data pages plus free heap pages to the OS; a cold page faults back from the page cache only when its code or data is next used.
 #[cfg(target_os = "linux")]
 pub(crate) fn trim_cold_pages() {
+    static RANGES: std::sync::OnceLock<Vec<(usize, usize)>> = std::sync::OnceLock::new();
     // SAFETY: malloc_trim takes a pad byte count and only releases free arena pages.
     unsafe {
         libc::malloc_trim(0);
     }
-    static RANGES: std::sync::OnceLock<Vec<(usize, usize)>> = std::sync::OnceLock::new();
     for &(start, end) in RANGES.get_or_init(cold_file_ranges) {
         // SAFETY: bounds come from this process's own clean read-only file mappings, page-aligned and not dirty.
         unsafe {
@@ -822,15 +822,15 @@ fn cold_file_ranges() -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
     let mut run: Option<(usize, usize, bool)> = None;
     for line in smaps.lines() {
-        if let Some((range, perms, path)) = map_header(line) {
+        if let Some(header) = map_header(line) {
             if let Some((start, end, clean)) = run.take()
                 && clean
             {
                 ranges.push((start, end));
             }
-            let file = path.starts_with('/');
-            let clean = file && perms.starts_with('r') && !perms.contains('w');
-            run = range.map(|(start, end)| (start, end, clean));
+            let file = header.path.starts_with('/');
+            let clean = file && header.perms.starts_with('r') && !header.perms.contains('w');
+            run = header.range.map(|(start, end)| (start, end, clean));
             continue;
         }
         if let Some(rest) = line.strip_prefix("Private_Dirty:")
@@ -852,7 +852,14 @@ fn cold_file_ranges() -> Vec<(usize, usize)> {
 pub(crate) fn trim_cold_pages() {}
 
 #[cfg(target_os = "linux")]
-fn map_header(line: &str) -> Option<(Option<(usize, usize)>, &str, &str)> {
+struct MapHeader<'a> {
+    range: Option<(usize, usize)>,
+    perms: &'a str,
+    path: &'a str,
+}
+
+#[cfg(target_os = "linux")]
+fn map_header(line: &str) -> Option<MapHeader<'_>> {
     let mut fields = line.split_whitespace();
     let range = fields.next()?;
     let perms = fields.next()?;
@@ -866,7 +873,11 @@ fn map_header(line: &str) -> Option<(Option<(usize, usize)>, &str, &str)> {
     let (start, end) = range.split_once('-')?;
     let start = usize::from_str_radix(start, 16).ok();
     let end = usize::from_str_radix(end, 16).ok();
-    Some((start.zip(end), perms, path))
+    Some(MapHeader {
+        range: start.zip(end),
+        perms,
+        path,
+    })
 }
 
 /// A compact kernel memory line for verbose Opera diagnostics.
@@ -887,10 +898,12 @@ pub(crate) fn memory_summary() -> String {
                 out.push_str(line.trim());
             }
         }
-        return out;
+        out
     }
     #[cfg(not(target_os = "linux"))]
-    String::new()
+    {
+        String::new()
+    }
 }
 
 #[cfg(target_os = "linux")]
