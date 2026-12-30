@@ -1592,6 +1592,7 @@ impl OperaOut {
     }
 
     #[cfg(test)]
+    #[allow(clippy::used_underscore_binding)]
     fn stop_health(&self) {
         if let Some(control) = &self._health {
             control.shutdown();
