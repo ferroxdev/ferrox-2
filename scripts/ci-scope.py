@@ -431,16 +431,16 @@ def classify(changed: list[str], scopes: dict[str, dict[str, list[str]]],
         if page and page.group(1) in scopes:
             methods.add(page.group(1))
             continue
+        owners = [name for name, scope in scopes.items()
+                  if any(fnmatch.fnmatch(path, g) for g in scope.get("paths", []))]
+        if len(owners) == 1:
+            methods.add(owners[0])
+            continue
+        if len(owners) > 1:
+            unclaimed.add(path)
+            shared = f"{path} is claimed by {' and '.join(sorted(owners))}"
+            continue
         if is_shared_source(path):
-            owners = [name for name, scope in scopes.items()
-                      if any(fnmatch.fnmatch(path, g) for g in scope.get("paths", []))]
-            if len(owners) == 1:
-                methods.add(owners[0])
-                continue
-            if len(owners) > 1:
-                unclaimed.add(path)
-                shared = f"{path} is claimed by {' and '.join(sorted(owners))}"
-                continue
             found = (names or {}).get(path)
             if found is not None and not found:
                 continue
@@ -923,6 +923,9 @@ FIXTURES = [
     ("prose only", ["README.md"], False, []),
     ("two carriers", ["crates/ferrox-app/src/ws.rs", "crates/ferrox-app/src/grpc.rs"],
      False, ["carrier-grpc", "carrier-websocket"]),
+    ("a page-owned script and workflow",
+     ["scripts/opera-live.py", ".github/workflows/opera-live.yml"],
+     False, ["carrier-opera"]),
 ]
 
 # The same paths with their hunks attributed: what a shared file owes is the item
@@ -1166,11 +1169,12 @@ def cmd_selftest(args: argparse.Namespace) -> int:
     infra = output_flags(build_plan(root, [".github/workflows/ci.yml",
                                             "scripts/check-ci-scope.sh"]))
     ok = infra["wide"] == "true" and infra["rust"] == "false" \
-        and infra["matrix"] == "true" and infra["ops"] == "true"
+        and infra["matrix"] == "true" and infra["ops"] == "true" \
+        and "shadowquic" not in infra["methods"].split(",")
     failed += 0 if ok else 1
     print(f"selftest: {'ok  ' if ok else 'FAIL'} a wide plan that moves no Rust "
-          f"does not owe the test matrix (rust={infra['rust']}, "
-          f"matrix={infra['matrix']})")
+          f"does not owe the test matrix or a ShadowQUIC proof (rust={infra['rust']}, "
+          f"matrix={infra['matrix']}, methods={infra['methods']})")
     prose = output_flags(build_plan(root, ["docs/function/vmess.md"]))
     # The vmess op-row count is asserted twice, once as a plan and once as a flag; a new row moves both.
     ok = prose["rust"] == "false" and prose["matrix"] == "true" \

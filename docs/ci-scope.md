@@ -29,7 +29,7 @@ crates/ferrox-app/src/proxy.rs::decode_request   -> no page claims it
 
 A hunk whose item no page claims, a hunk that sits between two items, or a hunk at or above its item's own indentation keeps the plan wide; attribution may narrow on evidence, never skip a measurement. `decode_request` is the proof the refusal works: every inbound calls it, so a change there plans wide, and it should. `scripts/method-counts.txt` and `scripts/method-ops.txt` need no declaration — each row's first column already *is* the page name — and a blessed count in `scripts/expected-ops.txt` is claimed by the same `symbols` list that claims the function it measures.
 
-`.github/**`, `upstream/**`, `scripts/**` outside those three data files, `Cargo.toml` and `Cargo.lock` are shared for the same reason as ever. `crates/ferrox-prompt/**` and `crates/ferrox-bench/**` are the two exceptions: they plan and measure, they ship no method code, so they owe the workspace build and its tests and nothing else.
+A page may claim a script or workflow its method owns — `scripts/opera-live.py`, `.github/workflows/opera-live.yml`, an oracle script — and a path exactly one page claims is that page's change. Any other `.github/**`, `upstream/**`, `scripts/**` file outside those three data files, `Cargo.toml` and `Cargo.lock` are shared for the same reason as ever. `crates/ferrox-prompt/**` and `crates/ferrox-bench/**` are the two exceptions: they plan and measure, they ship no method code, so they owe the workspace build and its tests and nothing else.
 
 ## The plan
 
@@ -54,6 +54,7 @@ A workflow's first job is a five-line `plan` job that runs `scope` with the pull
 | `conformance.yml`'s `suites`, `interop-baseline.yml`'s `baseline` | `suites` | a pin whose suite holds no test in scope is skipped, and says so; conformance then narrows the suite it keeps to those names, while the baseline runs a suite that stays whole |
 | `xray-baseline.yml`'s `baseline` | `go` | only the reference packages that test the touched methods |
 | `foxy-relay.yml`'s live lane | `wide`, or `methods` naming foxy or quic | the lane dials those carriers; a method it never dials does not owe three runners and real quota |
+| `ci.yml`'s per-method proofs | `rust` and `methods` naming the proof's method | a wide plan from shared or other-method changes does not run a proof for a method the diff never touched |
 
 The benchmark matrix is not in this table: it runs on the nightly standard schedule and on manual dispatch, never on a pull request, so the plan does not choose its cells.
 
