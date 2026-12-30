@@ -581,8 +581,35 @@ struct WarmEntry {
 #[derive(Debug, Default)]
 struct WarmInner {
     generation: u64,
+    epoch: u64,
+    target: Vec<(String, SocketAddr)>,
     idle: Vec<WarmEntry>,
     pending: usize,
+}
+
+impl WarmInner {
+    /// Re-targets the warm pool when the selected endpoint changes, discarding idle and pending slots of the old target.
+    fn retarget(&mut self, generation: u64, target: &[(String, SocketAddr)]) -> Option<()> {
+        if self.generation != generation {
+            return None;
+        }
+        if self.target != target {
+            self.target.clear();
+            self.target.extend_from_slice(target);
+            self.epoch = self.epoch.wrapping_add(1);
+            self.idle.clear();
+            self.pending = 0;
+        }
+        let wanted = &self.target;
+        self.idle.retain(|entry| {
+            entry.generation == generation
+                && entry.opened.elapsed() < Duration::from_secs(IDLE_MAX_AGE_SECS)
+                && wanted
+                    .iter()
+                    .any(|(name, addr)| name == &entry.endpoint && *addr == entry.addr)
+        });
+        Some(())
+    }
 }
 
 #[derive(Debug)]
@@ -611,17 +638,11 @@ impl std::fmt::Debug for WarmRefiller {
 impl WarmRefiller {
     fn refill(&self, generation: u64) {
         let target = self.warm.target;
-        {
-            let Ok(mut guard) = self.warm.inner.lock() else {
-                return;
-            };
-            if guard.generation != generation {
-                return;
-            }
-            guard.idle.retain(|entry| entry.generation == generation);
-            if guard.idle.len() + guard.pending >= target {
-                return;
-            }
+        let Ok(mut guard) = self.warm.inner.lock() else {
+            return;
+        };
+        if guard.generation != generation {
+            return;
         }
         // Warm the head of the ranked pool so a failover meets a warm handshake, not a cold one.
         let spread = {
@@ -641,30 +662,34 @@ impl WarmRefiller {
                 .map(|offset| runtime.endpoints[(start + offset) % total].clone())
                 .collect::<Vec<_>>()
         };
-        if spread.is_empty() {
+        let target_endpoints: Vec<(String, SocketAddr)> = spread
+            .iter()
+            .map(|endpoint| {
+                (
+                    endpoint.name.clone(),
+                    endpoint_addr(self.override_addr, endpoint),
+                )
+            })
+            .collect();
+        let current_addr = target_endpoints[0].1;
+        let current_cap = target.saturating_sub(spread.len().saturating_sub(1)).max(1);
+        if guard.retarget(generation, &target_endpoints).is_none() {
             return;
         }
-        let current_addr = endpoint_addr(self.override_addr, &spread[0]);
-        let current_cap = target.saturating_sub(spread.len().saturating_sub(1)).max(1);
-        let (wanted, current_slots) = {
-            let Ok(mut guard) = self.warm.inner.lock() else {
-                return;
-            };
-            if guard.generation != generation {
-                return;
-            }
-            guard.idle.retain(|entry| entry.generation == generation);
-            let have = guard.idle.len() + guard.pending;
-            let wanted = target.saturating_sub(have).min(target);
-            guard.pending += wanted;
-            let current_live = guard
-                .idle
-                .iter()
-                .filter(|entry| entry.endpoint == spread[0].name && entry.addr == current_addr)
-                .count();
-            let current_slots = wanted.min(current_cap.saturating_sub(current_live));
-            (wanted, current_slots)
-        };
+        let have = guard.idle.len() + guard.pending;
+        if have >= target {
+            return;
+        }
+        let wanted = target.saturating_sub(have).min(target);
+        guard.pending += wanted;
+        let current_live = guard
+            .idle
+            .iter()
+            .filter(|entry| entry.endpoint == spread[0].name && entry.addr == current_addr)
+            .count();
+        let current_slots = wanted.min(current_cap.saturating_sub(current_live));
+        let epoch = guard.epoch;
+        drop(guard);
         // Most slots hold the current endpoint for a burst; the rest prewarm each neighbour for failover.
         for slot in 0..wanted {
             let endpoint = spread[warm_slot_index(slot, current_slots, spread.len())].clone();
@@ -677,6 +702,7 @@ impl WarmRefiller {
                 let opened = OperaTls::open(&dial, omit, fake.as_deref());
                 if let Ok(mut inner) = warm.inner.lock()
                     && inner.generation == generation
+                    && inner.epoch == epoch
                 {
                     inner.pending = inner.pending.saturating_sub(1);
                     if let Ok(tls) = opened {
@@ -693,6 +719,7 @@ impl WarmRefiller {
             if !submitted
                 && let Ok(mut inner) = self.warm.inner.lock()
                 && inner.generation == generation
+                && inner.epoch == epoch
             {
                 inner.pending = inner.pending.saturating_sub(1);
             }
@@ -715,6 +742,8 @@ impl WarmPool {
     fn set_generation(&self, generation: u64) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.generation = generation;
+            guard.epoch = guard.epoch.wrapping_add(1);
+            guard.target.clear();
             guard.idle.clear();
             guard.pending = 0;
         }
@@ -1013,6 +1042,17 @@ fn endpoint_addr(override_addr: Option<SocketAddr>, endpoint: &Endpoint) -> Sock
     override_addr.unwrap_or(endpoint.addr)
 }
 
+/// Index of the first ranked endpoint in the requested region, or the head when the region is absent.
+fn preferred_ranked_index(ranked: &[(Endpoint, Duration)], wanted_cc: &str) -> usize {
+    if wanted_cc.is_empty() {
+        return 0;
+    }
+    ranked
+        .iter()
+        .position(|(endpoint, _)| endpoint.cc.eq_ignore_ascii_case(wanted_cc))
+        .unwrap_or(0)
+}
+
 fn warm_slot_index(slot: usize, current_slots: usize, width: usize) -> usize {
     if width <= 1 || slot < current_slots {
         0
@@ -1228,6 +1268,23 @@ fn append_discovery_endpoints(
             found.push(endpoint);
         }
     }
+}
+
+fn ensure_discovery_geo(geos: &mut Vec<(String, String)>, wanted_geo: &str) {
+    if !wanted_geo.is_empty() {
+        let seen = geos
+            .iter()
+            .position(|(code, _)| code.eq_ignore_ascii_case(wanted_geo));
+        match seen {
+            Some(0) => {}
+            Some(at) => {
+                let wanted = geos.remove(at);
+                geos.insert(0, wanted);
+            }
+            None => geos.insert(0, (wanted_geo.to_ascii_uppercase(), String::new())),
+        }
+    }
+    geos.truncate(8);
 }
 
 /// Orders live discovery results with the requested region first and falls back to the bundled
@@ -3279,7 +3336,7 @@ impl OperaOut {
                 ("AS".to_owned(), String::new()),
             ]);
         }
-        geos.truncate(8);
+        ensure_discovery_geo(&mut geos, &wanted_geo);
         let repeat = self.settings.discover_repeat.max(1);
         let (tx, rx) = mpsc::channel::<(String, Vec<Endpoint>, Option<String>)>();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -3944,8 +4001,9 @@ impl OperaOut {
                 None => "opera: none of the servers carried traffic".to_owned(),
             });
         }
-        let first = ranked[0].0.clone();
-        let best = ranked[0].1;
+        let current = preferred_ranked_index(&ranked, &self.wanted_cc);
+        let first = ranked[current].0.clone();
+        let best = ranked[current].1;
         let (_, fake) = self.choose_sni(&first);
         let fake_label = fake.clone();
         let now = now_secs();
@@ -3968,7 +4026,7 @@ impl OperaOut {
             runtime.credential = Arc::clone(&credential);
             runtime.endpoints =
                 Arc::new(ranked.into_iter().map(|(endpoint, _)| endpoint).collect());
-            runtime.current = 0;
+            runtime.current = current;
             runtime.api_ip = Some(ip);
             runtime.prepared = true;
             runtime.next_refresh = now.saturating_add(self.settings.refresh_secs);
@@ -5027,6 +5085,62 @@ mod tests {
     }
 
     #[test]
+    fn warm_pool_retargets_and_discards_stale_slots() {
+        let target_a = vec![(
+            "eu0.sec-tunnel.com".to_owned(),
+            "192.0.2.1:443".parse().expect("addr"),
+        )];
+        let target_b = vec![(
+            "am0.sec-tunnel.com".to_owned(),
+            "192.0.2.2:443".parse().expect("addr"),
+        )];
+        let mut inner = WarmInner {
+            generation: 4,
+            epoch: 1,
+            target: target_a.clone(),
+            pending: 3,
+            ..WarmInner::default()
+        };
+        assert!(inner.retarget(4, &target_a).is_some());
+        assert_eq!(inner.pending, 3);
+        assert_eq!(inner.epoch, 1);
+        assert!(inner.retarget(4, &target_b).is_some());
+        assert_eq!(inner.pending, 0);
+        assert_eq!(inner.epoch, 2);
+        assert_eq!(inner.target, target_b);
+        assert!(inner.retarget(5, &target_b).is_none());
+    }
+
+    #[test]
+    fn prepare_selects_the_requested_region_before_warming() {
+        let mut ranked = vec![
+            (
+                Endpoint::from_discovery("192.0.2.10".parse().expect("ip"), 443, "AM", ""),
+                Duration::from_millis(20),
+            ),
+            (
+                Endpoint::from_discovery("192.0.2.11".parse().expect("ip"), 443, "EU", ""),
+                Duration::from_millis(90),
+            ),
+            (
+                Endpoint::from_discovery("192.0.2.12".parse().expect("ip"), 443, "EU", ""),
+                Duration::from_millis(110),
+            ),
+            (
+                Endpoint::from_discovery("192.0.2.13".parse().expect("ip"), 443, "AS", ""),
+                Duration::from_millis(300),
+            ),
+        ];
+        let at = preferred_ranked_index(&ranked, "EU");
+        assert_eq!(at, 1);
+        assert_eq!(ranked[at].0.cc, "EU");
+        assert_eq!(preferred_ranked_index(&ranked, "DE"), 0);
+        assert_eq!(preferred_ranked_index(&ranked, ""), 0);
+        ranked.swap(0, 1);
+        assert_eq!(preferred_ranked_index(&ranked, "AM"), 1);
+    }
+
+    #[test]
     fn explicit_api_address_skips_dns() {
         let settings = OperaSettings {
             api_address: Some("127.0.0.1".to_owned()),
@@ -6004,6 +6118,47 @@ mod tests {
         assert!(http_head_is_answer("HTTP/1.1 403 Forbidden\r\n\r\n"));
         assert!(http_head_is_answer("HTTP/1.1 204 No Content\r\n\r\n"));
         assert!(!http_head_is_answer("SSH-2.0-OpenSSH\r\n"));
+    }
+
+    #[test]
+    fn discovery_queries_the_wanted_geo_even_when_geo_list_omits_it() {
+        let mut listed = vec![
+            ("AM".to_owned(), "Americas".to_owned()),
+            ("AS".to_owned(), "Asia".to_owned()),
+        ];
+        ensure_discovery_geo(&mut listed, "EU");
+        assert_eq!(
+            listed,
+            vec![
+                ("EU".to_owned(), String::new()),
+                ("AM".to_owned(), "Americas".to_owned()),
+                ("AS".to_owned(), "Asia".to_owned()),
+            ]
+        );
+        ensure_discovery_geo(&mut listed, "EU");
+        assert_eq!(listed.len(), 3);
+        let mut present = vec![
+            ("AM".to_owned(), String::new()),
+            ("eu".to_owned(), String::new()),
+        ];
+        ensure_discovery_geo(&mut present, "EU");
+        assert_eq!(
+            present,
+            vec![
+                ("eu".to_owned(), String::new()),
+                ("AM".to_owned(), String::new()),
+            ]
+        );
+        let mut wide: Vec<(String, String)> = (0..10)
+            .map(|index| (format!("G{index}"), String::new()))
+            .collect();
+        ensure_discovery_geo(&mut wide, "EU");
+        assert_eq!(wide.len(), 8);
+        assert_eq!(wide[0].0, "EU");
+        assert_eq!(wide[7].0, "G6");
+        let mut everything = vec![("AM".to_owned(), String::new())];
+        ensure_discovery_geo(&mut everything, "");
+        assert_eq!(everything, vec![("AM".to_owned(), String::new())]);
     }
 
     #[test]

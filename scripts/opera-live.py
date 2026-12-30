@@ -95,36 +95,84 @@ ADAPTER_MAIN = """mod engine;
 
 use std::io::Write;
 use std::path::Path;
+use std::time::Duration;
+
+const REGION_ATTEMPTS: u32 = 3;
 
 #[tokio::main]
 async fn main() {
     let store = std::env::args().nth(1).unwrap_or_else(|| ".".to_owned());
     let region = std::env::var("OPERA_REGION").unwrap_or_else(|_| "EU".to_owned());
     let say: engine::Say<'_> = &|line| eprintln!("{line}");
-    let prepared = match engine::opera::prepare(Path::new(&store), None, say).await {
-        Ok(prepared) => prepared,
-        Err(why) => {
-            eprintln!("prepared failed: {why}");
-            std::process::exit(1);
+    let mut last = String::from("no attempt");
+    let mut chosen: Option<engine::opera::Instance> = None;
+    for attempt in 1..=REGION_ATTEMPTS {
+        let prepared = match engine::opera::prepare(Path::new(&store), None, say).await {
+            Ok(prepared) => prepared,
+            Err(why) => {
+                eprintln!("prepared failed (attempt {attempt}/{REGION_ATTEMPTS}): {why}");
+                last = format!("prepare: {why}");
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
+        };
+        let instance = match engine::opera::Instance::launch(prepared, false, say).await {
+            Ok(instance) => instance,
+            Err(why) => {
+                eprintln!("launch failed (attempt {attempt}/{REGION_ATTEMPTS}): {why}");
+                last = format!("launch: {why}");
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
+        };
+        if region.is_empty() {
+            chosen = Some(instance);
+            break;
         }
-    };
-    let instance = match engine::opera::Instance::launch(prepared, false, say).await {
-        Ok(instance) => instance,
-        Err(why) => {
-            eprintln!("launch failed: {why}");
-            std::process::exit(1);
+        let locations: Vec<String> = instance
+            .locations()
+            .into_iter()
+            .map(|location| location.id)
+            .collect();
+        let before = instance.current_location();
+        eprintln!(
+            "adapter attempt {attempt}/{REGION_ATTEMPTS}: locations={locations:?} current={before}"
+        );
+        let Some(target) = locations.iter().find(|id| id.eq_ignore_ascii_case(&region)) else {
+            eprintln!(
+                "adapter attempt {attempt}: requested region {region} unavailable; stopping and retrying"
+            );
+            last = format!("requested region {region} missing from {locations:?}");
+            instance.stop().await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            continue;
+        };
+        instance.select_location(target);
+        let after = instance.current_location();
+        eprintln!("adapter attempt {attempt}: selected {after} ({})", instance.label());
+        if !after.eq_ignore_ascii_case(target) {
+            eprintln!(
+                "adapter attempt {attempt}: requested region {target} not selected; current={after}; stopping and retrying"
+            );
+            last = format!("select_location({target}) left current={after}");
+            instance.stop().await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            continue;
         }
-    };
-    if !region.is_empty() {
-        instance.select_location(&region);
+        chosen = Some(instance);
+        break;
     }
+    let Some(instance) = chosen else {
+        eprintln!("failed to select requested region {region}: {last}");
+        std::process::exit(1);
+    };
     match engine::opera::verify(instance.socks_port).await {
         Ok(elapsed) => eprintln!("verify ok in {:?}", elapsed),
         Err(why) => eprintln!("verify failed: {why}"),
     }
     println!("SOCKS_PORT={}", instance.socks_port);
     let _ = std::io::stdout().flush();
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+    let mut tick = tokio::time::interval(Duration::from_secs(60));
     loop {
         tick.tick().await;
         if !instance.alive() {
@@ -327,9 +375,31 @@ def launch(cmd: list[str], cwd: Path, log_path: Path, env: dict[str, str]) -> tu
 
 
 SECRET_PATTERNS = (
-    (re.compile(r"(?im)^(\s*[^:=\n]*(?:proxy[- ]?password|device[- ]?password|api[- ]?password|password|secret|token)[^:=\n]*\s*[:=]\s*).*$"), r"\1<redacted>"),
-    (re.compile(r"(?im)^(\s*(?:proxy-)?authorization\s*:\s*).*$"), r"\1<redacted>"),
-    (re.compile(r"(?i)((?:proxy-)?authorization\s*:\s*)[^\r\n]+"), r"\1<redacted>"),
+    (
+        re.compile(
+            r"(?i)((?:proxy[-_ ]?)?authorization\s*[\"']?\s*[:=]\s*[\"']?)[^\r\n\"',}]+"
+        ),
+        r"\1<redacted>",
+    ),
+    (
+        re.compile(
+            r"(?i)((?:proxy[-_ ]?|device[-_ ]?|api[-_ ]?)?"
+            r"(?:password|passwd|secret|token|api[-_ ]?key)\s*[\"']?\s*[:=]\s*[\"']?)"
+            r"[^\s\"',}\r\n]+"
+        ),
+        r"\1<redacted>",
+    ),
+    (
+        re.compile(
+            r"(?i)((?:assigned[-_ ]?)?(?:device[-_ ]?(?:id|hash)|username|user[-_ ]?id|"
+            r"assigned[-_ ]?id|email)\s*[\"']?\s*[:=]\s*[\"']?)[^\s\"',}\r\n]+"
+        ),
+        r"\1<redacted>",
+    ),
+    (
+        re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*"),
+        "<redacted-token>",
+    ),
     (re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"), "<redacted-email>"),
 )
 
@@ -931,6 +1001,15 @@ def ratio_text(reference: float, native: float) -> tuple[str, float | None]:
     return f"{value:.2f}x", value
 
 
+RATIO_TOLERANCE = 1e-9
+
+
+def below_ratio(value: float, minimum: float) -> bool:
+    if value >= minimum:
+        return False
+    return not math.isclose(value, minimum, rel_tol=RATIO_TOLERANCE)
+
+
 def lower_ratio_text(reference: float, native: float) -> tuple[str, float | None]:
     if native <= 0:
         if reference <= 0:
@@ -964,7 +1043,9 @@ def build_report(
         "from the same direct-selected HTTPS target. "
         "`opera-proxy-cli` runs with `-country eu -no-relay -no-feed` so its bootstrap API "
         "path matches the native default; `x-vpn` is a CI-generated headless adapter around "
-        "the pinned engine and selects EU; `opera-vpn-proxy` serves HTTP only on its fixed "
+        "the pinned engine that retries bounded sessions until the requested region is "
+        "present, selected and current, failing the reference leg when it is unavailable; "
+        "`opera-vpn-proxy` serves HTTP only on its fixed "
         f"loopback port {PYPROXY_PORT}. Each leg then takes {LATENCY_ROUNDS} small trace "
         "probes for median latency, p95 latency and jitter (median absolute deviation). Speed "
         "ratio is native over reference; CPU, RSS, latency and jitter ratios are reference "
@@ -1066,11 +1147,11 @@ def build_report(
             latency_ratio_text = "n/a"
             jitter_ratio_text = "n/a"
             gates = []
-            if speed_ratio is not None and speed_ratio < min_speed:
+            if speed_ratio is not None and below_ratio(speed_ratio, min_speed):
                 gates.append(f"speed {speed_ratio:.2f}x < {min_speed:g}x")
-            if cpu_ratio is not None and cpu_ratio < min_cpu:
+            if cpu_ratio is not None and below_ratio(cpu_ratio, min_cpu):
                 gates.append(f"CPU {cpu_ratio:.2f}x < {min_cpu:g}x")
-            if rss_ratio is not None and rss_ratio < min_mem:
+            if rss_ratio is not None and below_ratio(rss_ratio, min_mem):
                 gates.append(f"RSS {rss_ratio:.2f}x < {min_mem:g}x")
             if native["cpu"] <= 0 or native["rss"] <= 0:
                 gates.append("native CPU/RSS not sampled")
@@ -1089,11 +1170,11 @@ def build_report(
                     jitter_ratio_text, jitter_ratio = lower_ratio_text(
                         reference_latency[2], native_latency[2]
                     )
-                    if latency_ratio is not None and latency_ratio < min_latency:
+                    if latency_ratio is not None and below_ratio(latency_ratio, min_latency):
                         gates.append(
                             f"latency {latency_ratio:.2f}x < {min_latency:g}x"
                         )
-                    if jitter_ratio is not None and jitter_ratio < min_jitter:
+                    if jitter_ratio is not None and below_ratio(jitter_ratio, min_jitter):
                         gates.append(f"jitter {jitter_ratio:.2f}x < {min_jitter:g}x")
             if gates:
                 for item in gates:
@@ -1251,11 +1332,30 @@ def report_selftest() -> int:
         "Proxy password: hunter2\n"
         "Proxy-Authorization: Basic dXNlcjpzZWNyZXQ=\n"
         "subscriber a@b.vpn password=zzz\n"
+        "2026-12-30 07:38:43,315 - SEClient - INFO - Password: 3816DE6F46889D17\n"
+        "2026-12-30 07:38:43,352 - SEClient - INFO - Assigned Device ID: se0316-deviceid\n"
+        "2026-12-30 07:38:43,352 - SEClient - INFO - Device password: "
+        "eyJhbGciOiJFQ0RILUVTK0EyNTZLVyIsInR5cCI6IkpXVCJ9.payload.sig\n"
+        "2026-12-30 07:38:43,352 - SEClient - INFO - Device hash: A03DB816A5C5BADA\n"
+        "2026-12-30 07:38:43,503 - opera-vpn-proxy - DEBUG - Username: A03DB816A5C5BADA\n"
+        '{"password":"jsonsecret","token":"tok123","device_id":"jsondevice"}\n'
     )
-    if "hunter2" in redacted or "dXNlcjpzZWNyZXQ=" in redacted \
-            or "a@b.vpn" in redacted or "zzz" in redacted:
-        print("selftest: a secret survived redaction", file=sys.stderr)
-        return 1
+    for leaked in (
+        "hunter2",
+        "dXNlcjpzZWNyZXQ=",
+        "a@b.vpn",
+        "zzz",
+        "3816DE6F46889D17",
+        "se0316-deviceid",
+        "A03DB816A5C5BADA",
+        "jsondevice",
+        "eyJhbGci",
+        "jsonsecret",
+        "tok123",
+    ):
+        if leaked in redacted:
+            print(f"selftest: secret {leaked!r} survived redaction", file=sys.stderr)
+            return 1
     fresh: dict[tuple[str, str], dict[str, float | int]] = {}
     for front, lanes in FRONT_LANES.items():
         for lane in lanes:
@@ -1289,6 +1389,35 @@ def report_selftest() -> int:
     if failures or "Warning: socks vs opera-proxy-cli: reference latency not sampled" not in report:
         print("selftest: missing reference latency should warn, not gate", file=sys.stderr)
         return 1
+    if below_ratio(0.9999999999999949, 1.0) or not below_ratio(0.99, 1.0):
+        print("selftest: near-equal ratio tolerance is wrong", file=sys.stderr)
+        return 1
+    equal_jitter: dict[tuple[str, str], list[float]] = {}
+    for front, lanes in FRONT_LANES.items():
+        for lane in lanes:
+            value = 5.618000000000023 if lane == "native" else 5.617999999999995
+            equal_jitter[(lane, front)] = [
+                10.0, 10.0, 10.0, 10.0, 10.0 + 2 * value, 10.0 + 2 * value,
+                10.0 + 2 * value, 10.0 + 2 * value,
+            ]
+    report, failures = build_report(
+        fresh, {}, None, DEFAULT_BYTES, DEFAULT_ROUNDS, 1.0, 1.0, 1.0, equal_jitter,
+    )
+    if failures or "FAIL" in report:
+        print("selftest: equal jitter failed through float rounding", file=sys.stderr)
+        return 1
+    for needle in (
+        "REGION_ATTEMPTS",
+        ".locations()",
+        ".current_location()",
+        ".select_location(target)",
+        ".stop().await",
+        "requested region {region} unavailable",
+        "select_location({target}) left current={after}",
+    ):
+        if needle not in ADAPTER_MAIN:
+            print(f"selftest: x-vpn adapter lost {needle!r}", file=sys.stderr)
+            return 1
     print("opera-live selftest ok")
     return 0
 
