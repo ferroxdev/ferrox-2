@@ -73,6 +73,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           key: opera-live
+          cache-on-failure: true
       - run: cargo build --locked --release -p ferrox-app
       - name: Offline RSS breakdown
         run: |
@@ -196,6 +197,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           key: opera-live
+          cache-on-failure: true
       - id: go
         name: Read the pinned Go toolchain
         run: echo "version=$(sed -n 's/^go //p' upstream/opera-proxy-cli/go.mod | head -n 1)" >> "$GITHUB_OUTPUT"
