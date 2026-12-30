@@ -10,7 +10,7 @@ use ferrox_core::opera::{
     self, DnsPolicy, DnsVerdict, Endpoint, Feed, Selection, Session, SniLearning, State,
 };
 use ferrox_core::tls::TlsProvider as _;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -170,27 +170,63 @@ fn bootstrap_resolver_from(spec: &str) -> Option<BootstrapResolver> {
 }
 
 fn valid_bind_address(raw: &str) -> bool {
+    fn valid_port(text: &str) -> bool {
+        !text.is_empty()
+            && text.bytes().all(|byte| byte.is_ascii_digit())
+            && text.parse::<u16>().is_ok_and(|port| port != 0)
+    }
+    fn valid_hostname(host: &str) -> bool {
+        !host.is_empty()
+            && host.len() <= 253
+            && host.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            })
+    }
     let raw = raw.trim();
-    if raw.is_empty() || raw.contains(char::is_whitespace) || raw.contains('/') {
+    if raw.is_empty()
+        || raw
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '/' || ch == '@')
+    {
         return false;
     }
-    if raw == "localhost" || raw.trim_matches(['[', ']']).parse::<IpAddr>().is_ok() {
+    if raw == "localhost" || raw.parse::<std::net::Ipv4Addr>().is_ok() {
         return true;
     }
-    if let Some(bracketed) = raw.strip_prefix('[')
-        && let Some((host, bind_port)) = bracketed.split_once("]:")
-    {
-        return !host.is_empty() && bind_port.parse::<u16>().is_ok();
+    if raw.parse::<std::net::Ipv6Addr>().is_ok() {
+        return true;
     }
-    if let Some((host, port)) = raw.rsplit_once(':') {
-        if !host.is_empty() && port.parse::<u16>().is_ok() {
-            return true;
-        }
-        if raw.matches(':').count() > 1 {
+    if let Some(rest) = raw.strip_prefix('[') {
+        let Some((host, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
             return false;
         }
+        if tail.is_empty() {
+            return true;
+        }
+        let Some(port) = tail.strip_prefix(':') else {
+            return false;
+        };
+        return valid_port(port);
     }
-    !raw.contains(':')
+    if raw.contains(['[', ']']) {
+        return false;
+    }
+    if let Some((host, port)) = raw.rsplit_once(':') {
+        if host.is_empty() || host.contains(':') {
+            return false;
+        }
+        return valid_hostname(host) && valid_port(port);
+    }
+    valid_hostname(raw)
 }
 
 /// The configuration one Opera outbound carries, as the config file names it.
@@ -493,33 +529,33 @@ impl JobPool {
     }
 
     fn submit(&self, job: impl FnOnce() + Send + 'static) -> bool {
-        let spawn = {
-            let Ok(mut queue) = self.state.queue.lock() else {
-                return false;
-            };
-            if self.state.closed.load(Ordering::Acquire) {
-                return false;
-            }
-            queue.push_back(Box::new(job));
-            self.state.live.load(Ordering::Acquire) < self.workers
+        let Ok(mut queue) = self.state.queue.lock() else {
+            return false;
         };
-        if spawn {
-            self.spawn();
+        if self.state.closed.load(Ordering::Acquire) {
+            return false;
         }
+        if self.state.live.load(Ordering::Acquire) < self.workers && !self.spawn() {
+            return false;
+        }
+        queue.push_back(Box::new(job));
+        drop(queue);
         self.state.ready.notify_one();
         true
     }
 
-    fn spawn(&self) {
-        let Ok(_) = self
+    /// Spawns one worker when the pool is under its limit; a failed spawn leaves the job unqueued rather than stranded.
+    fn spawn(&self) -> bool {
+        if self
             .state
             .live
             .try_update(Ordering::AcqRel, Ordering::Acquire, |live| {
                 (live < self.workers).then_some(live + 1)
             })
-        else {
-            return;
-        };
+            .is_err()
+        {
+            return true;
+        }
         let state = Arc::clone(&self.state);
         let index = state.next.fetch_add(1, Ordering::Relaxed);
         let spawned = std::thread::Builder::new()
@@ -558,7 +594,9 @@ impl JobPool {
             });
         if spawned.is_err() {
             self.state.live.fetch_sub(1, Ordering::AcqRel);
+            return false;
         }
+        true
     }
 }
 
@@ -736,7 +774,7 @@ impl WarmPool {
     }
 
     fn pending(&self) -> usize {
-        self.inner.lock().map_or(1, |guard| guard.pending)
+        self.inner.lock().map_or(0, |guard| guard.pending)
     }
 
     fn set_generation(&self, generation: u64) {
@@ -852,7 +890,11 @@ impl TrimControl {
             self.trim_now(stage);
             if pending > 0 {
                 // Warm handshakes still in flight fault pages back: drop them again once the pool settles, unless a new flow arrived.
-                while self.active.load(Ordering::Acquire) == 0 && self.warm.pending() > 0 {
+                let settle_deadline = Instant::now() + Duration::from_secs(2);
+                while self.active.load(Ordering::Acquire) == 0
+                    && self.warm.pending() > 0
+                    && Instant::now() < settle_deadline
+                {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 if self.active.load(Ordering::Acquire) == 0 && self.warm.pending() == 0 {
@@ -1189,7 +1231,38 @@ fn write_atomic_mode(path: &Path, text: &str, mode: u32) -> Result<(), String> {
 }
 
 fn read_state_file(path: &Path) -> Option<(State, Feed)> {
-    let text = std::fs::read_to_string(path).ok()?;
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+        let mut options = std::fs::OpenOptions::new();
+        options
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        let file = options.open(path).ok()?;
+        let metadata = file.metadata().ok()?;
+        // SAFETY: `geteuid` is a process-wide constant with no arguments.
+        let euid = unsafe { libc::geteuid() };
+        if !metadata.file_type().is_file()
+            || metadata.nlink() != 1
+            || metadata.uid() != euid
+            || metadata.mode() & 0o077 != 0
+            || metadata.len() > 1024 * 1024
+        {
+            return None;
+        }
+        file
+    };
+    #[cfg(not(unix))]
+    let mut file = {
+        let file = std::fs::File::open(path).ok()?;
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() || metadata.len() > 1024 * 1024 {
+            return None;
+        }
+        file
+    };
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut file, &mut text).ok()?;
     State::decode(&text)
 }
 
@@ -1367,6 +1440,67 @@ fn wanted_cc_settled(endpoints: &[Endpoint], current: usize, wanted: &str) -> bo
         || !endpoints
             .iter()
             .any(|endpoint| endpoint.cc.eq_ignore_ascii_case(wanted))
+}
+
+fn dns_remaining(
+    deadline: Instant,
+    stopped: &impl Fn() -> bool,
+    what: &str,
+) -> Result<Duration, String> {
+    if stopped() {
+        return Err("opera UDP DNS cancelled".to_owned());
+    }
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+        .ok_or_else(|| format!("opera UDP DNS {what}: timed out"))
+}
+
+fn dns_write_all(
+    tunnel: &mut Tunnel,
+    mut data: &[u8],
+    deadline: Instant,
+    stopped: &impl Fn() -> bool,
+    what: &str,
+) -> Result<(), String> {
+    while !data.is_empty() {
+        let left = dns_remaining(deadline, stopped, what)?;
+        let wait = left.min(Duration::from_millis(100));
+        tunnel
+            .arm_write_timeout(wait)
+            .map_err(|error| format!("opera UDP DNS {what} timeout: {error}"))?;
+        match tunnel.write(data) {
+            Ok(0) => return Err(format!("opera UDP DNS {what}: connection closed")),
+            Ok(written) => data = &data[written..],
+            Err(error) if crate::proxy::is_timeout(&error) => continue,
+            Err(error) => return Err(format!("opera UDP DNS {what}: {error}")),
+        }
+    }
+    Ok(())
+}
+
+fn dns_read_exact(
+    tunnel: &mut Tunnel,
+    out: &mut [u8],
+    deadline: Instant,
+    stopped: &impl Fn() -> bool,
+    what: &str,
+) -> Result<(), String> {
+    let mut filled = 0usize;
+    while filled < out.len() {
+        let left = dns_remaining(deadline, stopped, what)?;
+        let wait = left.min(Duration::from_millis(100));
+        tunnel
+            .set_read_quantum(wait)
+            .map_err(|error| format!("opera UDP DNS {what} timeout: {error}"))?;
+        match tunnel.read(&mut out[filled..]) {
+            Ok(0) => return Err(format!("opera UDP DNS {what}: connection closed")),
+            Ok(read) => filled += read,
+            Err(error) if crate::proxy::is_timeout(&error) => continue,
+            Err(error) => return Err(format!("opera UDP DNS {what}: {error}")),
+        }
+    }
+    Ok(())
 }
 
 impl OperaOut {
@@ -1909,52 +2043,24 @@ impl OperaOut {
         let len =
             u16::try_from(query.len()).map_err(|_| "opera UDP DNS query too long".to_owned())?;
         let mut tunnel = self.open(target).map_err(|why| why.why)?;
+        tunnel
+            .set_relay_quantum(crate::budgets::relay_quantum())
+            .map_err(|error| format!("opera UDP DNS timeout: {error}"))?;
         let mut framed = Vec::with_capacity(2 + query.len());
         framed.extend_from_slice(&len.to_be_bytes());
         framed.extend_from_slice(query);
-        let remaining = |what: &str| -> Result<Duration, String> {
-            if stopped() {
-                return Err("opera UDP DNS cancelled".to_owned());
-            }
-            deadline
-                .checked_duration_since(Instant::now())
-                .filter(|left| !left.is_zero())
-                .ok_or_else(|| format!("opera UDP DNS {what}: timed out"))
-        };
-        {
-            let left = remaining("write")?;
-            tunnel
-                .arm_write_timeout(left)
-                .map_err(|error| format!("opera UDP DNS write timeout: {error}"))?;
-            tunnel
-                .write_all(&framed)
-                .and_then(|()| tunnel.flush())
-                .map_err(|error| format!("opera UDP DNS write: {error}"))?;
-        }
+        dns_write_all(&mut tunnel, &framed, deadline, &stopped, "write")?;
+        tunnel
+            .flush()
+            .map_err(|error| format!("opera UDP DNS write: {error}"))?;
         let mut len = [0u8; 2];
-        {
-            let left = remaining("read")?;
-            tunnel
-                .arm_read_timeout(left)
-                .map_err(|error| format!("opera UDP DNS timeout: {error}"))?;
-            tunnel
-                .read_exact(&mut len)
-                .map_err(|error| format!("opera UDP DNS read: {error}"))?;
-        }
+        dns_read_exact(&mut tunnel, &mut len, deadline, &stopped, "read")?;
         let size = usize::from(u16::from_be_bytes(len));
         if size == 0 {
             return Err("opera UDP DNS answered an empty frame".to_owned());
         }
         let mut answer = vec![0u8; size];
-        {
-            let left = remaining("body")?;
-            tunnel
-                .arm_read_timeout(left)
-                .map_err(|error| format!("opera UDP DNS timeout: {error}"))?;
-            tunnel
-                .read_exact(&mut answer)
-                .map_err(|error| format!("opera UDP DNS body: {error}"))?;
-        }
+        dns_read_exact(&mut tunnel, &mut answer, deadline, &stopped, "body")?;
         if stopped() {
             return Err("opera UDP DNS cancelled".to_owned());
         }
@@ -1970,22 +2076,28 @@ impl OperaOut {
         peer: Option<IpAddr>,
         cancel: Option<&AtomicBool>,
     ) {
-        let _ = associate;
+        let peer = peer.or_else(|| crate::proxy::control_peer(associate));
         let idle = crate::budgets::udp_idle();
-        let _ = relay.set_read_timeout(Some(Duration::from_millis(100)));
+        let poll = Duration::from_millis(10);
+        let _ = relay.set_read_timeout(Some(poll));
+        if let Some(associate) = associate {
+            let _ = associate.set_read_timeout(Some(poll));
+        }
         let mut buf = vec![0u8; 65_535];
         let mut frame = Vec::with_capacity(512);
         let mut pinned: Option<SocketAddr> = None;
+        let source = Mutex::new(None);
         let mut last = Instant::now();
         loop {
-            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) || last.elapsed() >= idle {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+                || associate.is_some_and(crate::proxy::peer_left)
+                || last.elapsed() >= idle
+            {
                 break;
             }
             match relay.recv_from(&mut buf) {
                 Ok((n, src)) => {
-                    if peer.is_some_and(|allowed| src.ip().to_canonical() != allowed)
-                        || pinned.is_some_and(|held| held != src)
-                    {
+                    if !crate::proxy::source_admitted(peer, pinned, src) {
                         continue;
                     }
                     let Some((dest, payload)) = crate::proxy::parse_socks_udp_dest(&buf[..n])
@@ -2008,10 +2120,11 @@ impl OperaOut {
                         }
                         continue;
                     }
-                    pinned = Some(src);
-                    last = Instant::now();
+                    crate::proxy::pin_source(&mut pinned, &source, src);
                     let query = payload.to_vec();
-                    match self.dns_over_tcp(&dest.authority(), &query, cancel) {
+                    let outcome = self.dns_over_tcp(&dest.authority(), &query, cancel);
+                    last = Instant::now();
+                    match outcome {
                         Ok(answer) => {
                             if let Some(target) = dest.socket() {
                                 let out =
@@ -2027,12 +2140,13 @@ impl OperaOut {
                     }
                 }
                 Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
+                    if crate::proxy::is_timeout(&error) || crate::proxy::is_udp_gone(&error) =>
                 {
+                    if crate::proxy::is_udp_gone(&error) {
+                        std::thread::sleep(poll);
+                    }
                     if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+                        || associate.is_some_and(crate::proxy::peer_left)
                         || last.elapsed() >= idle
                     {
                         break;
@@ -2651,11 +2765,23 @@ impl OperaOut {
         cancel: Option<&AtomicBool>,
         budget_cap: Option<Duration>,
     ) -> Result<Reply, String> {
-        let mut relay = relay_allowed;
-        'relay: for _ in 0..2 {
+        let overall_budget = match budget_cap {
+            Some(cap) => cap.min(self.api_budget(relay_allowed || forced.is_some())),
+            None => self.api_budget(relay_allowed || forced.is_some()),
+        };
+        let deadline = Instant::now() + overall_budget;
+        let remaining = || -> Result<Duration, String> {
             if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                 return Err("opera: cancelled".to_owned());
             }
+            deadline
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())
+                .ok_or_else(|| format!("opera: API {path}: timed out"))
+        };
+        let mut relay = relay_allowed;
+        'relay: for _ in 0..2 {
+            let _ = remaining()?;
             let (upstream, via_relay) = self.api_upstream(relay, forced);
             if relay && via_relay && upstream.is_none() {
                 relay = false;
@@ -2664,16 +2790,10 @@ impl OperaOut {
             let Some(endpoint) = self.api_endpoint(ip, upstream) else {
                 return Err("opera: cannot build the API origin".to_owned());
             };
-            let budget = match budget_cap {
-                Some(cap) => cap.min(self.api_budget(via_relay || forced.is_some())),
-                None => self.api_budget(via_relay || forced.is_some()),
-            };
             let mut auth: Option<String> = None;
             let mut saw_relay_407 = false;
             for attempt in 0..opera::DIGEST_ATTEMPTS {
-                if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-                    return Err("opera: cancelled".to_owned());
-                }
+                let left = remaining()?;
                 let cookie = session.cookie_header();
                 let mut fields: Vec<(&str, String)> = vec![
                     (
@@ -2713,7 +2833,7 @@ impl OperaOut {
                     path,
                     &headers,
                     body.as_bytes(),
-                    budget,
+                    left,
                 ) {
                     Ok(reply) => reply,
                     Err(why) => {
@@ -2921,23 +3041,18 @@ impl OperaOut {
         timeout: Duration,
     ) -> Vec<IpAddr> {
         let deadline = Instant::now() + timeout;
-        let Some(mut stream) =
+        let Some(stream) =
             self.bootstrap_stream(resolver.ip, &resolver.host, resolver.port, deadline)
         else {
             return Vec::new();
         };
+        let mut stream = foxy_account::DeadlineConnection::new(stream, deadline);
         let path = Self::resolver_query_path(resolver, name);
         let authority = Self::resolver_authority(&resolver.host, resolver.port, 80);
         let request = format!(
             "GET {path} HTTP/1.1\r\nHost: {authority}\r\nAccept: application/dns-json\r\nUser-Agent: {}\r\nConnection: close\r\n\r\n",
             self.settings.api_user_agent
         );
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Vec::new();
-        }
-        let _ = stream.set_write_timeout(Some(remaining));
-        let _ = stream.set_read_timeout(Some(remaining));
         if stream
             .write_all(request.as_bytes())
             .and_then(|()| stream.flush())
@@ -2945,11 +3060,6 @@ impl OperaOut {
         {
             return Vec::new();
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Vec::new();
-        }
-        let _ = stream.set_read_timeout(Some(remaining));
         let Ok(reply) = foxy_account::read_reply_limited(&mut stream, 4096, 1024 * 1024) else {
             return Vec::new();
         };
@@ -2982,13 +3092,13 @@ impl OperaOut {
         let _ = socket.set_read_timeout(Some(timeout));
         let _ = socket.set_write_timeout(Some(timeout));
         let target = SocketAddr::new(resolver.ip, resolver.port);
-        if socket.send_to(&query, target).is_err() {
+        if socket.connect(target).is_err() || socket.send(&query).is_err() {
             return Vec::new();
         }
         let mut answer = [0u8; 4096];
         match socket.recv(&mut answer) {
-            Ok(read) if read > 2 => parse_dns_answers(&answer[..read]),
-            _ => Vec::new(),
+            Ok(read) => parse_dns_answers(&answer[..read], &query, name),
+            Err(_) => Vec::new(),
         }
     }
 
@@ -3005,23 +3115,15 @@ impl OperaOut {
             return Vec::new();
         };
         let deadline = Instant::now() + timeout;
-        let Some(mut stream) =
+        let Some(stream) =
             self.bootstrap_stream(resolver.ip, &resolver.host, resolver.port, deadline)
         else {
             return Vec::new();
         };
+        let mut stream = foxy_account::DeadlineConnection::new(stream, deadline);
         let mut framed = Vec::with_capacity(2 + query.len());
         framed.extend_from_slice(&length.to_be_bytes());
         framed.extend_from_slice(&query);
-        let remaining = |deadline: Instant| {
-            deadline
-                .checked_duration_since(Instant::now())
-                .filter(|left| !left.is_zero())
-        };
-        let Some(left) = remaining(deadline) else {
-            return Vec::new();
-        };
-        let _ = stream.set_write_timeout(Some(left));
         if stream
             .write_all(&framed)
             .and_then(|()| stream.flush())
@@ -3029,22 +3131,17 @@ impl OperaOut {
         {
             return Vec::new();
         }
-        let Some(left) = remaining(deadline) else {
-            return Vec::new();
-        };
-        let _ = stream.set_read_timeout(Some(left));
         let mut len = [0u8; 2];
         if stream.read_exact(&mut len).is_err() {
             return Vec::new();
         }
         let size = usize::from(u16::from_be_bytes(len));
-        let Some(left) = remaining(deadline) else {
+        if size == 0 {
             return Vec::new();
-        };
-        let _ = stream.set_read_timeout(Some(left));
+        }
         let mut answer = vec![0u8; size];
         if stream.read_exact(&mut answer).is_ok() {
-            parse_dns_answers(&answer)
+            parse_dns_answers(&answer, &query, name)
         } else {
             Vec::new()
         }
@@ -3068,6 +3165,7 @@ impl OperaOut {
         else {
             return Vec::new();
         };
+        let stream = foxy_account::DeadlineConnection::new(stream, deadline);
         let mut cfg = ferrox_core::tls::TlsConfig {
             server_name: resolver.host.clone(),
             alpn: vec![].into(),
@@ -3078,53 +3176,26 @@ impl OperaOut {
         let Ok(mut tls) = ferrox_core::tls::RustlsProvider::connect(&cfg, stream) else {
             return Vec::new();
         };
-        if let Some(left) = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|left| !left.is_zero())
-        {
-            let _ = tls.get_ref().set_read_timeout(Some(left));
-            let _ = tls.get_ref().set_write_timeout(Some(left));
-        } else {
-            return Vec::new();
-        }
-        if tls.handshake().is_err() {
+        if tls.handshake().is_err() || Instant::now() >= deadline {
             return Vec::new();
         }
         let mut framed = Vec::with_capacity(2 + query.len());
         framed.extend_from_slice(&length.to_be_bytes());
         framed.extend_from_slice(&query);
-        let Some(left) = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|left| !left.is_zero())
-        else {
-            return Vec::new();
-        };
-        let _ = tls.get_ref().set_write_timeout(Some(left));
         if tls.write_all(&framed).is_err() || tls.flush().is_err() {
             return Vec::new();
         }
-        let Some(left) = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|left| !left.is_zero())
-        else {
-            return Vec::new();
-        };
-        let _ = tls.get_ref().set_read_timeout(Some(left));
         let mut len = [0u8; 2];
         if tls.read_exact(&mut len).is_err() {
             return Vec::new();
         }
         let size = usize::from(u16::from_be_bytes(len));
-        let Some(left) = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|left| !left.is_zero())
-        else {
+        if size == 0 {
             return Vec::new();
-        };
-        let _ = tls.get_ref().set_read_timeout(Some(left));
+        }
         let mut answer = vec![0u8; size];
         if tls.read_exact(&mut answer).is_ok() && Instant::now() < deadline {
-            parse_dns_answers(&answer)
+            parse_dns_answers(&answer, &query, name)
         } else {
             Vec::new()
         }
@@ -4480,18 +4551,24 @@ pub(crate) fn fetch_freeproxy_to_file(
     out_path: &std::path::Path,
     timeout_secs: u64,
 ) -> Result<usize, String> {
-    let timeout = Duration::from_secs(timeout_secs.max(1));
+    const MAX_ENTRIES: usize = 4096;
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
     let roots = crate::quic::system_roots();
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen = Vec::new();
+    let mut unique = HashSet::new();
     let mut page = 1u32;
-    while page <= 64 {
+    while page <= 64 && seen.len() < MAX_ENTRIES {
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| "the proxy list fetch timed out".to_owned())?;
         let page_url = opera::freeproxy_page_url(source_url, page);
         let body = fetch_http_text(
             &page_url,
             &roots,
             None,
             "opera-proxy freeproxy fetcher/1.0",
-            timeout,
+            left,
         )
         .map_err(|why| format!("page {page}: {why}"))?;
         let listed =
@@ -4501,7 +4578,10 @@ pub(crate) fn fetch_freeproxy_to_file(
         }
         let mut added = 0usize;
         for entry in listed {
-            if !seen.contains(&entry) {
+            if seen.len() >= MAX_ENTRIES {
+                break;
+            }
+            if unique.insert(entry.clone()) {
                 seen.push(entry);
                 added += 1;
             }
@@ -4595,7 +4675,7 @@ fn fetch_http_text_stopping(
         let parsed = crate::conn::HttpUrl::parse(&current)?;
         let initial = initial_authority.get_or_insert_with(|| parsed.authority.clone());
         if !parsed.authority.eq_ignore_ascii_case(initial)
-            && crate::conn::host_is_local_literal(&parsed.host)
+            && !redirect_authority_is_public(&parsed.host, parsed.port)
         {
             return Err("refuses a redirect to a local address".to_owned());
         }
@@ -4622,8 +4702,12 @@ fn fetch_http_text_stopping(
             endpoint.upstream = upstream.cloned();
             foxy_account::ask_within(&endpoint, "GET", &parsed.path, &headers, &[], left)?
         } else {
+            let left = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())
+                .ok_or_else(|| "the request timed out".to_owned())?;
             let stream = if let Some(proxy) = &upstream {
-                crate::foxy::tcp_via(proxy, &parsed.host, parsed.port)
+                crate::foxy::tcp_via_within(proxy, &parsed.host, parsed.port, left)
                     .map_err(|error| format!("upstream dial: {error}"))?
             } else {
                 let addr = crate::proxy::resolve_edge_addrs(&parsed.host, parsed.port)
@@ -4631,11 +4715,9 @@ fn fetch_http_text_stopping(
                     .ok_or_else(|| format!("cannot resolve {}", parsed.host))?;
                 crate::conn::dial_tcp(&addr, left).map_err(|error| format!("dial: {error}"))?
             };
-            let _ = stream.set_write_timeout(Some(left));
-            let _ = stream.set_read_timeout(Some(left));
+            let mut stream = foxy_account::DeadlineConnection::new(stream, deadline);
             let request =
                 foxy_account::request("GET", &parsed.authority, &parsed.path, &headers, &[]);
-            let mut stream = stream;
             stream
                 .write_all(&request)
                 .and_then(|()| stream.flush())
@@ -4661,6 +4743,26 @@ fn fetch_http_text_stopping(
         }
         return String::from_utf8(reply.body).map_err(|_| "the body is not UTF-8".to_owned());
     }
+}
+
+fn redirect_authority_is_public(host: &str, port: u16) -> bool {
+    let host = host.trim_matches(['[', ']']);
+    if host.eq_ignore_ascii_case("localhost")
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+    {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return crate::proxy::is_global_ip(ip);
+    }
+    crate::proxy::resolve_edge_addrs(host, port).is_some_and(|addrs| {
+        !addrs.is_empty()
+            && addrs
+                .iter()
+                .all(|addr| crate::proxy::is_global_ip(addr.ip()))
+    })
 }
 
 fn region_label(settings: &OperaSettings) -> String {
@@ -4706,16 +4808,40 @@ fn ordinal_blacklisted(blacklist: &[String], addr: SocketAddr) -> bool {
     blacklist.contains(&opera::join_host_port(&addr.ip().to_string(), addr.port()))
 }
 
+fn http_status_code(head: &str) -> Option<u16> {
+    let line = head.lines().next()?;
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    let (version, rest) = line.split_once(' ')?;
+    if !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
+        return None;
+    }
+    let (code, reason) = match rest.split_once(' ') {
+        Some((code, reason)) => (code, Some(reason)),
+        None => (rest, None),
+    };
+    if code.len() != 3 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let code = code.parse::<u16>().ok()?;
+    if !(100..=599).contains(&code) {
+        return None;
+    }
+    let reason = reason.unwrap_or("");
+    if reason
+        .bytes()
+        .any(|byte| byte == b'\r' || byte == b'\n' || byte == 0)
+    {
+        return None;
+    }
+    Some(code)
+}
+
 fn http_status_is(head: &str, want: u16) -> bool {
-    let line = head.lines().next().unwrap_or_default();
-    let mut parts = line.split_ascii_whitespace();
-    let version = parts.next().unwrap_or_default();
-    let code = parts.next().unwrap_or_default();
-    version.starts_with("HTTP/") && code.parse::<u16>().ok() == Some(want)
+    http_status_code(head) == Some(want)
 }
 
 fn http_head_is_answer(head: &str) -> bool {
-    head.starts_with("HTTP/")
+    http_status_code(head).is_some()
 }
 
 fn verify_targets(host: &str, path: &str, port: u16) -> Vec<(String, String, u16)> {
@@ -4797,12 +4923,19 @@ fn parse_test_url(url: &str) -> Option<(String, String, u16)> {
 
 fn build_dns_a_query(name: &str) -> Option<Vec<u8>> {
     let name = name.strip_suffix('.').unwrap_or(name);
-    if name.is_empty() {
+    if name.is_empty() || !name.is_ascii() {
         return None;
     }
     let mut wire = 1usize;
     for label in name.split('.') {
-        if label.is_empty() || label.len() > 63 {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        {
             return None;
         }
         wire += 1 + label.len();
@@ -4828,77 +4961,115 @@ fn build_dns_a_query(name: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn parse_dns_name(bytes: &[u8], at: &mut usize) -> Option<()> {
-    let mut hops = 0usize;
+fn read_dns_name(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+    let mut labels: Vec<String> = Vec::new();
+    let mut at = start;
+    let mut resume: Option<usize> = None;
+    let mut jumps = 0usize;
     loop {
-        let len = *bytes.get(*at)? as usize;
-        *at += 1;
+        let len = *bytes.get(at)?;
         if len == 0 {
-            return Some(());
+            return Some((
+                labels.join(".").to_ascii_lowercase(),
+                resume.unwrap_or(at + 1),
+            ));
         }
         if len & 0xc0 == 0xc0 {
-            *at += 1;
-            return Some(());
+            let low = usize::from(*bytes.get(at + 1)?);
+            let target = (usize::from(len & 0x3f) << 8) | low;
+            if target >= at || target >= bytes.len() {
+                return None;
+            }
+            if resume.is_none() {
+                resume = Some(at + 2);
+            }
+            at = target;
+            jumps += 1;
+            if jumps > 16 {
+                return None;
+            }
+            continue;
         }
-        if len > 63 {
+        if len & 0xc0 != 0 || len > 63 {
             return None;
         }
-        *at = at.checked_add(len)?;
-        if *at > bytes.len() {
+        let len = usize::from(len);
+        let label_start = at + 1;
+        let label_end = label_start.checked_add(len)?;
+        let label = bytes.get(label_start..label_end)?;
+        if label.is_empty()
+            || !label
+                .iter()
+                .all(|byte| byte.is_ascii_graphic() && *byte != b'.')
+        {
             return None;
         }
-        hops += 1;
-        if hops > 128 {
-            return None;
-        }
+        labels.push(String::from_utf8_lossy(label).into_owned());
+        at = label_end;
     }
 }
 
-fn parse_dns_answers(packet: &[u8]) -> Vec<IpAddr> {
-    if packet.len() < 12 {
+fn parse_dns_answers(packet: &[u8], query: &[u8], expected_name: &str) -> Vec<IpAddr> {
+    if packet.len() < 12 || query.len() < 12 {
+        return Vec::new();
+    }
+    if packet[..2] != query[..2] {
+        return Vec::new();
+    }
+    let flags = u16::from_be_bytes([packet[2], packet[3]]);
+    if flags & 0x8000 == 0 || flags & 0x7800 != 0 || flags & 0x000f != 0 {
         return Vec::new();
     }
     let qdcount = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
     let ancount = usize::from(u16::from_be_bytes([packet[6], packet[7]]));
-    let mut at = 12usize;
-    for _ in 0..qdcount {
-        if parse_dns_name(packet, &mut at).is_none() {
-            return Vec::new();
-        }
-        at += 4;
-        if at > packet.len() {
-            return Vec::new();
-        }
+    if qdcount != 1 || ancount > 64 {
+        return Vec::new();
     }
+    let expected = expected_name.trim_end_matches('.').to_ascii_lowercase();
+    let mut at = 12usize;
+    let Some((question, next)) = read_dns_name(packet, at) else {
+        return Vec::new();
+    };
+    at = next;
+    if question != expected
+        || at + 4 > packet.len()
+        || u16::from_be_bytes([packet[at], packet[at + 1]]) != 1
+        || u16::from_be_bytes([packet[at + 2], packet[at + 3]]) != 1
+    {
+        return Vec::new();
+    }
+    at += 4;
     let mut out = Vec::new();
     for _ in 0..ancount {
-        if parse_dns_name(packet, &mut at).is_none() {
-            return out;
-        }
+        let Some((owner, next)) = read_dns_name(packet, at) else {
+            return Vec::new();
+        };
+        at = next;
         if at + 10 > packet.len() {
-            return out;
+            return Vec::new();
         }
         let kind = u16::from_be_bytes([packet[at], packet[at + 1]]);
+        let class = u16::from_be_bytes([packet[at + 2], packet[at + 3]]);
         let size = usize::from(u16::from_be_bytes([packet[at + 8], packet[at + 9]]));
         at += 10;
-        if at + size > packet.len() {
-            return out;
+        let Some(data_end) = at.checked_add(size) else {
+            return Vec::new();
+        };
+        if data_end > packet.len() {
+            return Vec::new();
         }
-        match kind {
-            1 if size == 4 => out.push(IpAddr::from([
+        if kind == 1 {
+            if class != 1 || size != 4 || owner != expected {
+                return Vec::new();
+            }
+            out.push(IpAddr::from([
                 packet[at],
                 packet[at + 1],
                 packet[at + 2],
                 packet[at + 3],
-            ])),
-            28 if size == 16 => {
-                let mut raw = [0u8; 16];
-                raw.copy_from_slice(&packet[at..at + 16]);
-                out.push(IpAddr::from(raw));
-            }
-            _ => {}
+            ]));
         }
-        at += size;
+        at = data_end;
     }
     out
 }
@@ -6576,5 +6747,192 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "dropping the lane unparks and joins the health thread"
         );
+    }
+}
+
+#[cfg(test)]
+mod audit_regression_tests {
+    use super::*;
+    use std::net::UdpSocket;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrox-opera-audit-{name}-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch");
+        dir
+    }
+
+    fn dns_response(query: &[u8], id: [u8; 2], flags: u16, owner: &[u8], ip: [u8; 4]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&id);
+        out.extend_from_slice(&flags.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&query[12..]);
+        out.extend_from_slice(owner);
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&60u32.to_be_bytes());
+        out.extend_from_slice(&4u16.to_be_bytes());
+        out.extend_from_slice(&ip);
+        out
+    }
+
+    #[test]
+    fn valid_bind_address_rejects_malformed_brackets_and_ports() {
+        for bad in [
+            "[]",
+            "[]:1080",
+            "[::1",
+            "::1]",
+            "[::1]junk",
+            "[::1]:0",
+            "[::1]:99999",
+            "127.0.0.1:0",
+            "127.0.0.1:bad",
+            "localhost:0",
+            "[127.0.0.1]:1080",
+            "127.0.0.1]",
+        ] {
+            assert!(!valid_bind_address(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn udp_dns_rejects_unconnected_spoofed_sender() {
+        let victim = UdpSocket::bind("127.0.0.1:0").expect("victim");
+        let victim_addr = victim.local_addr().expect("addr");
+        let attacker = UdpSocket::bind("127.0.0.1:0").expect("attacker");
+        let server = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            let (n, src) = victim.recv_from(&mut buf).expect("query");
+            let reply = dns_response(
+                &buf[..n],
+                [buf[0], buf[1]],
+                0x8180,
+                &[0xc0, 0x0c],
+                [198, 51, 100, 7],
+            );
+            let _ = attacker.send_to(&reply, src);
+        });
+        let dir = scratch("udp-spoof");
+        let settings = OperaSettings {
+            state_file: Some(dir.join("state")),
+            health_secs: 0,
+            verify: false,
+            timeout_secs: 1,
+            ..OperaSettings::default()
+        };
+        let lane = OperaOut::with_settings(settings, ferrox_core::tls::Anchors::from(Vec::new()))
+            .expect("lane");
+        let resolver = BootstrapResolver {
+            ip: victim_addr.ip(),
+            host: "127.0.0.1".to_owned(),
+            port: victim_addr.port(),
+            path: String::new(),
+            scheme: BootstrapScheme::Udp,
+        };
+        let found = lane.udp_dns_lookup(&resolver, "api.example.com", Duration::from_millis(150));
+        server.join().expect("joins");
+        assert!(
+            found.is_empty(),
+            "unconnected UDP accepted spoofed sender: {found:?}"
+        );
+    }
+
+    #[test]
+    fn udp_dns_rejects_mismatched_transaction_question_and_owner() {
+        let cases = [
+            ("wrong-id", [9, 9], 0x8180, b"\xc0\x0c".as_slice()),
+            ("rcode", [0, 0], 0x8183, b"\xc0\x0c".as_slice()),
+            ("not-response", [0, 0], 0x0100, b"\xc0\x0c".as_slice()),
+            (
+                "wrong-owner",
+                [0, 0],
+                0x8180,
+                b"\x04evil\x03com\x00".as_slice(),
+            ),
+        ];
+        for (label, id, flags, owner) in cases {
+            let server_sock = UdpSocket::bind("127.0.0.1:0").expect("server");
+            let addr = server_sock.local_addr().expect("addr");
+            let server = std::thread::spawn(move || {
+                let mut buf = [0u8; 512];
+                let (n, src) = server_sock.recv_from(&mut buf).expect("query");
+                let fixed_id = if id == [0, 0] { [buf[0], buf[1]] } else { id };
+                let reply = dns_response(&buf[..n], fixed_id, flags, owner, [198, 51, 100, 9]);
+                let _ = server_sock.send_to(&reply, src);
+            });
+            let dir = scratch(label);
+            let settings = OperaSettings {
+                state_file: Some(dir.join("state")),
+                health_secs: 0,
+                verify: false,
+                timeout_secs: 1,
+                ..OperaSettings::default()
+            };
+            let lane =
+                OperaOut::with_settings(settings, ferrox_core::tls::Anchors::from(Vec::new()))
+                    .expect("lane");
+            let resolver = BootstrapResolver {
+                ip: addr.ip(),
+                host: "127.0.0.1".to_owned(),
+                port: addr.port(),
+                path: String::new(),
+                scheme: BootstrapScheme::Udp,
+            };
+            let found =
+                lane.udp_dns_lookup(&resolver, "api.example.com", Duration::from_millis(150));
+            server.join().expect("joins");
+            assert!(
+                found.is_empty(),
+                "{label}: accepted invalid DNS reply {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_head_is_answer_requires_a_valid_status_line() {
+        for bad in [
+            "HTTP/garbage",
+            "HTTP/",
+            "HTTP/nope 200 OK",
+            "HTTP/1.1 abc",
+            "HTTP/1.1 999 Nope",
+        ] {
+            assert!(!http_head_is_answer(bad), "{bad}");
+        }
+        assert!(http_head_is_answer("HTTP/1.1 204 No Content\r\n"));
+        assert!(http_head_is_answer("HTTP/1.0 200 OK\r\n"));
+    }
+
+    #[test]
+    fn fetch_http_text_refuses_redirect_to_special_use_address() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf).expect("reads");
+            stream
+                .write_all(b"HTTP/1.1 302 Found\r\nLocation: http://100.64.0.1/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .expect("answers");
+        });
+        let error = fetch_http_text(
+            &format!("http://{addr}/"),
+            &ferrox_core::tls::Anchors::from(Vec::new()),
+            None,
+            "test-agent",
+            Duration::from_millis(300),
+        )
+        .expect_err("special-use redirect must be refused");
+        server.join().expect("joins");
+        assert!(error.contains("refuses"), "{error}");
     }
 }

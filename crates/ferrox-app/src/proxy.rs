@@ -21110,23 +21110,41 @@ pub(crate) fn is_global_ip(ip: std::net::IpAddr) -> bool {
                 || v4.is_link_local()
                 || v4.is_multicast()
                 || v4.is_broadcast()
-                || v4.is_unspecified()
+                || o[0] == 0
                 || (o[0] == 100 && (64..=127).contains(&o[1]))
-                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2))
+                || (o[0] == 192 && o[1] == 88 && o[2] == 99)
                 || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113)
                 || o[0] >= 240)
         }
         std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_global_ip(std::net::IpAddr::V4(v4));
+            }
             if let Some(v4) = nat64_ipv4(v6) {
                 return is_global_ip(std::net::IpAddr::V4(v4));
             }
+            let seg = v6.segments();
+            if seg[0] == 0x2002 {
+                let v4 = std::net::Ipv4Addr::new(
+                    (seg[1] >> 8) as u8,
+                    seg[1] as u8,
+                    (seg[2] >> 8) as u8,
+                    seg[2] as u8,
+                );
+                return is_global_ip(std::net::IpAddr::V4(v4));
+            }
             if let Some(v4) = dns64_decimal_ipv4(v6)
-                && (v4.is_private() || v4.is_loopback())
+                && !is_global_ip(std::net::IpAddr::V4(v4))
             {
                 return false;
             }
-            let seg = v6.segments();
-            seg[0] & 0xe000 == 0x2000 && !(seg[0] == 0x2001 && seg[1] == 0x0db8)
+            seg[0] & 0xe000 == 0x2000
+                && !(seg[0] == 0x2001 && seg[1] == 0x0db8)
+                && !(seg[0] == 0x2001 && seg[1] == 0x0000)
+                && !(seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0010)
         }
     }
 }
@@ -21335,11 +21353,15 @@ mod fallback_merge_tests {
     #[test]
     fn a_global_bootstrap_candidate_outranks_a_private_answer() {
         let mut merged = global_first(vec!["10.10.34.36:443".parse().unwrap()]);
-        merge_unique(&mut merged, vec!["192.0.2.34:443".parse().unwrap()]);
+        merge_unique(&mut merged, vec!["93.184.216.34:443".parse().unwrap()]);
         assert_eq!(
             global_first(merged)[0],
-            "192.0.2.34:443".parse::<SocketAddr>().unwrap()
+            "93.184.216.34:443".parse::<SocketAddr>().unwrap()
         );
+        assert!(!is_global_ip("100.64.0.1".parse().unwrap()));
+        assert!(!is_global_ip("0.1.2.3".parse().unwrap()));
+        assert!(!is_global_ip("192.0.2.34".parse().unwrap()));
+        assert!(!is_global_ip("::ffff:10.0.0.1".parse().unwrap()));
     }
 
     #[test]
@@ -21348,10 +21370,13 @@ mod fallback_merge_tests {
             "edge.example",
             vec![
                 "10.10.34.36:443".parse().unwrap(),
-                "192.0.2.34:443".parse().unwrap(),
+                "93.184.216.34:443".parse().unwrap(),
             ],
         );
-        assert_eq!(kept, vec!["192.0.2.34:443".parse::<SocketAddr>().unwrap()]);
+        assert_eq!(
+            kept,
+            vec!["93.184.216.34:443".parse::<SocketAddr>().unwrap()]
+        );
         assert_eq!(
             public_global_only("edge.example", vec!["10.10.34.36:443".parse().unwrap()]),
             Vec::<SocketAddr>::new()
@@ -40450,18 +40475,38 @@ fn serve_opera_front(
             return;
         }
     };
+    let _ = tunnel.set_relay_quantum(budgets::relay_quantum());
     if prefix.is_empty() && !front_granted && client.write_all(front.grant_line()).is_err() {
         return;
     }
-    if prefix.is_empty() && asked.port() == 53 && !matches!(front, Front::Probe) {
-        serve_opera_dns_tunnel(client, lane, &mut tunnel);
+    if asked.port() == 53 {
+        serve_opera_dns_tunnel(client, lane, &mut tunnel, prefix);
         return;
     }
     if !prefix.is_empty() && tunnel.write_all(prefix).is_err() {
         return;
     }
-    let _ = tunnel.set_relay_quantum(budgets::relay_quantum());
     relay_tunnel(&client, &std::sync::Arc::new(std::sync::Mutex::new(tunnel)));
+}
+
+/// Reads exactly `out.len()` bytes, consuming the front's already-read prefix before the socket.
+fn read_prefixed(
+    client: &mut Connection,
+    prefix: &[u8],
+    prefix_at: &mut usize,
+    out: &mut [u8],
+) -> std::io::Result<()> {
+    let mut filled = 0usize;
+    if *prefix_at < prefix.len() {
+        let take = (prefix.len() - *prefix_at).min(out.len());
+        out[..take].copy_from_slice(&prefix[*prefix_at..*prefix_at + take]);
+        *prefix_at += take;
+        filled = take;
+    }
+    if filled < out.len() {
+        client.read_exact(&mut out[filled..])?;
+    }
+    Ok(())
 }
 
 /// Length-framed DNS over TCP through an Opera flow, with the lane's block/allow policy and query log in front.
@@ -40469,12 +40514,16 @@ fn serve_opera_dns_tunnel(
     mut client: Connection,
     lane: &crate::opera::OperaOut,
     tunnel: &mut crate::foxy::Tunnel,
+    prefix: &[u8],
 ) {
     let _ = client.set_read_timeout(Some(DNS_IDLE));
+    let _ = tunnel.set_read_quantum(DNS_IDLE);
+    let _ = tunnel.arm_write_timeout(DNS_IDLE);
+    let mut prefix_at = 0usize;
     let mut head = [0u8; 2];
     let mut query = Vec::new();
     loop {
-        if client.read_exact(&mut head).is_err() {
+        if read_prefixed(&mut client, prefix, &mut prefix_at, &mut head).is_err() {
             return;
         }
         let len = usize::from(u16::from_be_bytes(head));
@@ -40482,7 +40531,7 @@ fn serve_opera_dns_tunnel(
             return;
         }
         query.resize(len, 0);
-        if client.read_exact(&mut query).is_err() {
+        if read_prefixed(&mut client, prefix, &mut prefix_at, &mut query).is_err() {
             return;
         }
         if let Some(answer) = lane.resolve_dns_query(&query) {
@@ -42761,12 +42810,12 @@ pub(crate) fn source_ip_ok(peer: Option<IpAddr>, datagram: SocketAddr) -> bool {
 }
 
 /// A datagram is admitted before parsing when it comes from the control peer and, after the first, from the same UDP source the client pinned.
-fn source_admitted(peer: Option<IpAddr>, pinned: Option<SocketAddr>, datagram: SocketAddr) -> bool {
+pub(crate) fn source_admitted(peer: Option<IpAddr>, pinned: Option<SocketAddr>, datagram: SocketAddr) -> bool {
     source_ip_ok(peer, datagram) && pinned.is_none_or(|held| held == datagram)
 }
 
 /// The first frame that parses pins the association's reply source.
-fn pin_source(
+pub(crate) fn pin_source(
     pinned: &mut Option<SocketAddr>,
     source: &Mutex<Option<SocketAddr>>,
     datagram: SocketAddr,

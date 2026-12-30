@@ -109,21 +109,60 @@ pub fn port_of(front: &str, ports: Ports) -> u16 {
     }
 }
 
+fn parse_bind_port(text: &str) -> Option<u16> {
+    let port = text.parse::<u16>().ok()?;
+    (port != 0).then_some(port)
+}
+
 /// Splits an optional `:PORT` off `--bind-address`, keeping IPv6 literals intact.
-fn split_bind_address(raw: &str) -> (&str, Option<u16>) {
-    if let Some(rest) = raw.strip_prefix('[')
-        && let Some((host, port)) = rest.split_once("]:")
-        && let Ok(port) = port.parse::<u16>()
+pub(crate) fn split_bind_address(raw: &str) -> Result<(&str, Option<u16>), String> {
+    let raw = raw.trim();
+    let invalid = || format!("bind address '{raw}' wants HOST[:PORT], [IPv6] or [IPv6]:PORT");
+    if raw.is_empty()
+        || raw
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '/')
     {
-        return (&raw[..host.len() + 2], Some(port));
+        return Err(invalid());
     }
-    if raw.matches(':').count() == 1
-        && let Some((host, port)) = raw.rsplit_once(':')
-        && let Ok(port) = port.parse::<u16>()
-    {
-        return (host, Some(port));
+    if let Some(rest) = raw.strip_prefix('[') {
+        let Some((host, tail)) = rest.split_once(']') else {
+            return Err(invalid());
+        };
+        if host.is_empty() || host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(invalid());
+        }
+        let host = &raw[..host.len() + 2];
+        if tail.is_empty() {
+            return Ok((host, None));
+        }
+        let Some(port) = tail.strip_prefix(':') else {
+            return Err(invalid());
+        };
+        let port = parse_bind_port(port).ok_or_else(invalid)?;
+        return Ok((host, Some(port)));
     }
-    (raw, None)
+    if raw.contains(['[', ']']) {
+        return Err(invalid());
+    }
+    let colons = raw.matches(':').count();
+    if colons == 0 {
+        return Ok((raw, None));
+    }
+    if colons == 1 {
+        let Some((host, port)) = raw.rsplit_once(':') else {
+            return Err(invalid());
+        };
+        if host.is_empty() {
+            return Err(invalid());
+        }
+        let port = parse_bind_port(port).ok_or_else(invalid)?;
+        return Ok((host, Some(port)));
+    }
+    if raw.parse::<std::net::Ipv6Addr>().is_err() {
+        return Err(invalid());
+    }
+    Ok((raw, None))
 }
 
 fn split_host_port(value: &str, flag: &str) -> Result<(String, u64), String> {
@@ -1560,7 +1599,7 @@ pub fn write_config(
         .and_then(|s| s.get("socksMode"))
         .and_then(Value::as_str)
         .unwrap_or("both");
-    let (bind_host, bind_port) = split_bind_address(bind);
+    let (bind_host, bind_port) = split_bind_address(bind)?;
     let selected: Vec<String> = self::fronts(fronts)
         .into_iter()
         .filter(|front| {
@@ -2852,15 +2891,86 @@ mod tests {
     }
 
     #[test]
-    fn split_bind_address_keeps_ipv6_and_ignores_a_non_port() {
+    fn split_bind_address_keeps_ipv6_and_rejects_malformed_ports() {
         assert_eq!(
             split_bind_address("127.0.0.1:9000"),
-            ("127.0.0.1", Some(9000))
+            Ok(("127.0.0.1", Some(9000)))
         );
-        assert_eq!(split_bind_address("[::1]:9000"), ("[::1]", Some(9000)));
-        assert_eq!(split_bind_address("::1"), ("::1", None));
-        assert_eq!(split_bind_address("localhost:bad"), ("localhost:bad", None));
-        assert_eq!(split_bind_address("127.0.0.1"), ("127.0.0.1", None));
+        assert_eq!(
+            split_bind_address("[::1]:9000"),
+            Ok(("[::1]", Some(9000)))
+        );
+        assert_eq!(split_bind_address("[::1]"), Ok(("[::1]", None)));
+        assert_eq!(split_bind_address("::1"), Ok(("::1", None)));
+        assert_eq!(
+            split_bind_address("localhost:1080"),
+            Ok(("localhost", Some(1080)))
+        );
+        assert_eq!(split_bind_address("localhost"), Ok(("localhost", None)));
+        assert_eq!(
+            split_bind_address("127.0.0.1"),
+            Ok(("127.0.0.1", None))
+        );
+        assert_eq!(
+            split_bind_address(" 127.0.0.1 "),
+            Ok(("127.0.0.1", None))
+        );
+        for bad in [
+            "127.0.0.1:99999",
+            "127.0.0.1:0",
+            "localhost:bad",
+            "[::1]:bad",
+            "[]:9000",
+            "[::1",
+            "[::1]junk",
+            "127.0.0.1]",
+            "[127.0.0.1]",
+            "::1:not",
+        ] {
+            assert!(split_bind_address(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn write_config_refuses_a_malformed_bind_address() {
+        let ports = Ports {
+            socks: 1,
+            http: 2,
+            mixed: 3,
+        };
+        for bad in [
+            "127.0.0.1:99999",
+            "127.0.0.1:0",
+            "localhost:bad",
+            "localhost:0",
+            "localhost:99999",
+            "[::1]:bad",
+            "[::1]:99999",
+            "[::1]:0",
+            "[]:9000",
+            "[]",
+            "[::1",
+            "[::1]junk",
+            "[::1]]",
+            "127.0.0.1]",
+            "[127.0.0.1]",
+            ":9000",
+            "127.0.0.1:",
+            "host name:9000",
+            "127.0.0.1/path",
+        ] {
+            let dir = scratch("bind-invalid");
+            let paths = Paths::with_dirs(dir.clone(), dir.join("state"), None);
+            let outbound =
+                serde_json::json!({"protocol": "opera", "settings": {"bindAddress": bad}});
+            let result = write_config(&paths.cfg, &outbound, "socks", ports, None, None);
+            let Err(error) = result else {
+                panic!("{bad} was accepted");
+            };
+            assert!(error.contains("bind address"), "{bad}: {error}");
+            assert!(!paths.cfg.exists(), "{bad} wrote a config");
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[test]

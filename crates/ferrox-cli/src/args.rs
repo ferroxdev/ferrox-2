@@ -2333,13 +2333,20 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
     if options.opera.proxy_user.is_empty() != options.opera.proxy_pass.is_empty() {
         die("--proxy-user and --proxy-pass name a pair; nothing was started.");
     }
-    if options.outbound == Some(Outbound::Opera)
-        && !bind_address_is_loopback(&options.opera.bind_address)
-        && options.opera.proxy_user.is_empty()
-    {
-        die(
-            "--bind-address outside loopback needs --proxy-user and --proxy-pass; nothing was started.",
-        );
+    if options.outbound == Some(Outbound::Opera) {
+        if crate::config::split_bind_address(&options.opera.bind_address).is_err() {
+            die(&format!(
+                "--bind-address wants HOST[:PORT], [IPv6] or [IPv6]:PORT, got '{}'; nothing was started.",
+                options.opera.bind_address
+            ));
+        }
+        if !bind_address_is_loopback(&options.opera.bind_address)
+            && options.opera.proxy_user.is_empty()
+        {
+            die(
+                "--bind-address outside loopback needs --proxy-user and --proxy-pass; nothing was started.",
+            );
+        }
     }
     if !options.opera.cafile.is_empty() && !std::path::Path::new(&options.opera.cafile).is_file() {
         die("--cafile names a file that does not exist; nothing was started.");
@@ -2406,31 +2413,14 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
 }
 
 fn bind_address_is_loopback(raw: &str) -> bool {
-    let raw = raw.trim();
-    if raw == "localhost"
-        || raw
-            .trim_matches(['[', ']'])
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
-    {
-        return true;
-    }
-    let host = raw
+    let Ok((host, _)) = crate::config::split_bind_address(raw) else {
+        return false;
+    };
+    let host = host
         .strip_prefix('[')
-        .and_then(|rest| rest.split_once("]:"))
-        .or_else(|| {
-            (raw.matches(':').count() == 1)
-                .then(|| raw.rsplit_once(':'))
-                .flatten()
-        });
-    host.is_some_and(|(host, port)| {
-        port.parse::<u16>().is_ok()
-            && (host == "localhost"
-                || host
-                    .trim_matches(['[', ']'])
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback()))
-    })
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Windows reserves the TUN device for an Administrator and cannot re-execute
@@ -2616,7 +2606,7 @@ vpn (whole-device capture; needs root or Administrator)
 mod tests {
     use std::sync::Mutex;
 
-    use super::{Action, parse_from, read_secret, value_after};
+    use super::{Action, bind_address_is_loopback, parse_from, read_secret, value_after};
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -2667,6 +2657,52 @@ mod tests {
         assert_eq!(value_after(&args("-secret"), 0), Some("-secret"));
         assert_eq!(value_after(&args("--vpn"), 0), None);
         assert_eq!(value_after(&args("-h"), 0), None);
+    }
+
+    #[test]
+    fn bind_address_loopback_requires_exact_forms_and_valid_ports() {
+        for good in [
+            "127.0.0.1",
+            "127.0.0.2:1080",
+            "localhost",
+            "localhost:1080",
+            "::1",
+            "[::1]",
+            "[::1]:1080",
+        ] {
+            assert!(bind_address_is_loopback(good), "{good}");
+        }
+        for bad in [
+            "",
+            "example.com",
+            "localhost.example",
+            "0.0.0.0",
+            "192.168.1.10:1080",
+            "::2",
+            "[::2]",
+            "127.0.0.1:0",
+            "127.0.0.1:99999",
+            "127.0.0.1:bad",
+            "localhost:0",
+            "localhost:99999",
+            "localhost:bad",
+            "[127.0.0.1",
+            "127.0.0.1]",
+            "[127.0.0.1]",
+            "[]",
+            "[]:9000",
+            "[::1",
+            "::1]",
+            "[::1]:0",
+            "[::1]:99999",
+            "[::1]:bad",
+            "[::1]junk",
+            "[::1]]",
+            "[[::1]]",
+            "[localhost]:1080",
+        ] {
+            assert!(!bind_address_is_loopback(bad), "{bad}");
+        }
     }
 
     #[test]

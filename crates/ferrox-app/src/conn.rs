@@ -3721,27 +3721,15 @@ fn userinfo_hex(byte: u8) -> Result<u8, String> {
 /// Whether a host names only this machine or its local network as a literal: `localhost`, a loopback/private/link-local/unspecified address, or a v4-mapped one.
 pub(crate) fn host_is_local_literal(host: &str) -> bool {
     let bare = host.trim_matches(['[', ']']);
-    if bare.eq_ignore_ascii_case("localhost") || bare.ends_with(".localhost") {
+    if bare.eq_ignore_ascii_case("localhost")
+        || bare.ends_with(".localhost")
+        || bare.ends_with(".local")
+        || bare.ends_with(".internal")
+    {
         return true;
     }
-    let v4_local = |ip: &std::net::Ipv4Addr| {
-        ip.is_loopback()
-            || ip.is_private()
-            || ip.is_link_local()
-            || ip.is_unspecified()
-            || ip.is_broadcast()
-    };
     match bare.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(ip)) => v4_local(&ip),
-        Ok(std::net::IpAddr::V6(ip)) => match ip.to_ipv4_mapped() {
-            Some(v4) => v4_local(&v4),
-            None => {
-                ip.is_loopback()
-                    || ip.is_unspecified()
-                    || ip.is_unique_local()
-                    || ip.is_unicast_link_local()
-            }
-        },
+        Ok(ip) => !crate::proxy::is_global_ip(ip),
         Err(_) => false,
     }
 }

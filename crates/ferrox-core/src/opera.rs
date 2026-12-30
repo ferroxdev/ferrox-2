@@ -7,6 +7,7 @@ use crate::hex;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
+use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -52,10 +53,24 @@ impl Endpoint {
     #[must_use]
     pub fn from_discovery(ip: IpAddr, port: u16, cc: &str, host: &str) -> Self {
         let cc = cc.trim().to_ascii_uppercase();
-        let cc_owned = if cc.is_empty() { "EU".to_owned() } else { cc };
+        let cc_owned = if cc.len() == 2 && cc.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+            cc
+        } else {
+            "EU".to_owned()
+        };
         let named = host.trim().trim_end_matches('.').to_ascii_lowercase();
         let suffix = format!(".{PROXY_SUFFIX}");
-        let name = if named.ends_with(&suffix) && named.len() > suffix.len() {
+        let valid_host = named.len() <= 253
+            && named.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            });
+        let name = if valid_host && named.ends_with(&suffix) && named.len() > suffix.len() {
             named
         } else {
             format!("{}0.{PROXY_SUFFIX}", cc_owned.to_ascii_lowercase())
@@ -76,7 +91,9 @@ impl Endpoint {
     #[must_use]
     pub fn advertised_host(&self) -> String {
         self.name
-            .trim_end_matches(PROXY_SUFFIX)
+            .strip_suffix(&format!(".{PROXY_SUFFIX}"))
+            .or_else(|| self.name.strip_suffix(PROXY_SUFFIX))
+            .unwrap_or(&self.name)
             .trim_end_matches('.')
             .to_owned()
     }
@@ -93,18 +110,25 @@ impl Endpoint {
     /// `SurfEasy` refuses CONNECT to its own hosts; the answer is a fact about the target, not the credential.
     #[must_use]
     pub fn refuses_target(target: &str) -> bool {
-        let host = target_host(target).to_ascii_lowercase();
+        let host = target_host(target)
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
         host == PROXY_SUFFIX || host.ends_with(&format!(".{PROXY_SUFFIX}"))
     }
 }
 
 #[must_use]
 pub fn target_host(target: &str) -> &str {
+    let target = target.trim();
     if let Some(rest) = target.strip_prefix('[') {
         return rest.split(']').next().unwrap_or(rest);
     }
+    if target.matches(':').count() > 1 {
+        return target;
+    }
     match target.rsplit_once(':') {
-        Some((host, port)) if port.bytes().all(|byte| byte.is_ascii_digit()) => host,
+        Some((host, _)) if !host.is_empty() => host,
         _ => target,
     }
 }
@@ -257,18 +281,17 @@ impl DigestChallenge {
     #[must_use]
     pub fn parse(header: &str) -> Option<Self> {
         let trimmed = header.trim();
-        let rest = trimmed
-            .strip_prefix("Digest")
-            .or_else(|| trimmed.strip_prefix("digest"))
-            .or_else(|| trimmed.strip_prefix("DIGEST"))?
-            .trim_start();
+        let (scheme, rest) = trimmed.split_once(char::is_whitespace)?;
+        if !scheme.eq_ignore_ascii_case("Digest") {
+            return None;
+        }
         let mut realm = String::new();
         let mut nonce = None;
         let mut opaque = None;
         let mut algorithm = String::from("MD5");
         let mut qop_auth = false;
         let mut stale = false;
-        for (key, value) in parse_digest_params(rest) {
+        for (key, value) in parse_digest_params(rest.trim_start())? {
             match key.as_str() {
                 "realm" => realm = value,
                 "nonce" => nonce = Some(value),
@@ -282,6 +305,12 @@ impl DigestChallenge {
                 "stale" => stale = value.eq_ignore_ascii_case("true"),
                 _ => {}
             }
+        }
+        if !matches!(
+            algorithm.as_str(),
+            "MD5" | "MD5-SESS" | "SHA-256" | "SHA-256-SESS"
+        ) {
+            return None;
         }
         Some(Self {
             realm,
@@ -318,15 +347,32 @@ impl DigestChallenge {
         } else {
             digest_hex(alg, &format!("{ha1}:{}:{ha2}", self.nonce))
         };
+        let quote = |value: &str| {
+            let mut escaped = String::with_capacity(value.len());
+            for ch in value.chars() {
+                if ch.is_control() {
+                    continue;
+                }
+                if matches!(ch, '"' | '\\') {
+                    escaped.push('\\');
+                }
+                escaped.push(ch);
+            }
+            escaped
+        };
         let mut out = format!(
-            "Digest username=\"{username}\", realm=\"{}\", nonce=\"{}\", uri=\"{uri}\", algorithm={}, response=\"{response}\"",
-            self.realm, self.nonce, self.algorithm
+            "Digest username=\"{}\", realm=\"{}\", nonce=\"{}\", uri=\"{}\", algorithm={}, response=\"{response}\"",
+            quote(username),
+            quote(&self.realm),
+            quote(&self.nonce),
+            quote(uri),
+            self.algorithm
         );
         if self.qop_auth {
-            let _ = write!(out, ", qop=auth, nc={nc_text}, cnonce=\"{cnonce}\"");
+            let _ = write!(out, ", qop=auth, nc={nc_text}, cnonce=\"{}\"", quote(cnonce));
         }
         if let Some(opaque) = &self.opaque {
-            let _ = write!(out, ", opaque=\"{opaque}\"");
+            let _ = write!(out, ", opaque=\"{}\"", quote(opaque));
         }
         out
     }
@@ -340,7 +386,7 @@ fn digest_hex(algorithm: &str, text: &str) -> String {
     }
 }
 
-fn parse_digest_params(input: &str) -> Vec<(String, String)> {
+fn parse_digest_params(input: &str) -> Option<Vec<(String, String)>> {
     let mut out = Vec::new();
     let bytes = input.as_bytes();
     let mut at = 0usize;
@@ -352,51 +398,74 @@ fn parse_digest_params(input: &str) -> Vec<(String, String)> {
             break;
         }
         let key_start = at;
-        while at < bytes.len() && bytes[at] != b'=' && bytes[at] != b',' {
+        while at < bytes.len() && !matches!(bytes[at], b'=' | b',' | b' ' | b'\t') {
             at += 1;
         }
-        let key = String::from_utf8_lossy(&bytes[key_start..at])
+        if at == key_start {
+            return None;
+        }
+        let key = std::str::from_utf8(&bytes[key_start..at])
+            .ok()?
             .trim()
             .to_ascii_lowercase();
-        let mut value = String::new();
-        if at < bytes.len() && bytes[at] == b'=' {
+        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
             at += 1;
-            while at < bytes.len() && bytes[at].is_ascii_whitespace() {
-                at += 1;
-            }
-            if at < bytes.len() && bytes[at] == b'"' {
-                at += 1;
-                while at < bytes.len() {
-                    match bytes[at] {
-                        b'\\' if at + 1 < bytes.len() => {
-                            at += 1;
-                            value.push(bytes[at] as char);
-                            at += 1;
+        }
+        if bytes.get(at) != Some(&b'=') {
+            return None;
+        }
+        at += 1;
+        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        let mut raw = Vec::new();
+        if bytes.get(at) == Some(&b'"') {
+            at += 1;
+            let mut closed = false;
+            while at < bytes.len() {
+                match bytes[at] {
+                    b'\\' => {
+                        at += 1;
+                        let escaped = *bytes.get(at)?;
+                        if escaped != b'"' && escaped != b'\\' {
+                            return None;
                         }
-                        b'"' => {
-                            at += 1;
-                            break;
-                        }
-                        byte => {
-                            value.push(byte as char);
-                            at += 1;
-                        }
+                        raw.push(escaped);
+                        at += 1;
+                    }
+                    b'"' => {
+                        at += 1;
+                        closed = true;
+                        break;
+                    }
+                    byte if byte < 0x20 || byte == 0x7f => return None,
+                    byte => {
+                        raw.push(byte);
+                        at += 1;
                     }
                 }
-            } else {
-                let start = at;
-                while at < bytes.len() && bytes[at] != b',' {
-                    at += 1;
-                }
-                value.clear();
-                value.push_str(String::from_utf8_lossy(&bytes[start..at]).trim());
             }
+            if !closed {
+                return None;
+            }
+        } else {
+            let start = at;
+            while at < bytes.len() && bytes[at] != b',' {
+                at += 1;
+            }
+            let token = std::str::from_utf8(&bytes[start..at]).ok()?.trim();
+            if token.is_empty() || token.chars().any(char::is_control) {
+                return None;
+            }
+            raw.extend_from_slice(token.as_bytes());
         }
-        if !key.is_empty() {
-            out.push((key, value));
+        let value = String::from_utf8(raw).ok()?;
+        out.push((key, value));
+        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+            at += 1;
         }
     }
-    out
+    Some(out)
 }
 
 #[must_use]
@@ -626,6 +695,7 @@ impl State {
 
     /// Parses the current `key=value` shape and the legacy tab-separated first shape.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn decode(text: &str) -> Option<(Self, Feed)> {
         let mut state = Self {
             version: Self::CURRENT_VERSION,
@@ -633,14 +703,31 @@ impl State {
         };
         let mut feed = Feed::default();
         let mut seen_any = false;
-        if !text.lines().any(|line| line.starts_with("opera-state=")) {
+        let marked = text.lines().any(|line| line.starts_with("opera-state="));
+        if !marked {
             return decode_legacy(text);
         }
+        let mut declared_version = None;
         for line in text.lines() {
-            if line.trim().is_empty() || line.starts_with('#') || line.starts_with("opera-state=") {
+            let line = line.trim_end_matches('\r');
+            if line.trim().is_empty() || line.starts_with('#') {
                 continue;
             }
+            if let Some(version) = line.strip_prefix("opera-state=") {
+                if declared_version.is_some() || version.parse::<u8>().ok() != Some(Self::CURRENT_VERSION)
+                {
+                    return None;
+                }
+                declared_version = Some(version.to_owned());
+                continue;
+            }
+            if line.chars().any(char::is_control) {
+                return None;
+            }
             let (key, value) = line.split_once('=')?;
+            if value.chars().any(char::is_control) {
+                return None;
+            }
             seen_any = true;
             match key {
                 "cc" => value.clone_into(&mut state.cc),
@@ -662,7 +749,26 @@ impl State {
                 _ => {}
             }
         }
-        if !seen_any || state.endpoint().is_none() || state.assigned_hash.is_empty() {
+        if declared_version.is_none()
+            || !seen_any
+            || state.endpoint().is_none()
+            || !state_hostname_valid(&state.endpoint_name)
+            || state
+                .fake_sni
+                .as_deref()
+                .is_some_and(|sni| !state_hostname_valid(sni))
+            || state
+                .api_address
+                .as_deref()
+                .is_some_and(|address| address.parse::<IpAddr>().is_err())
+            || state.assigned_hash.is_empty()
+            || state.cc.len() > 8
+            || state.assigned_hash.len() > 256
+            || state.device_password.len() > 1024
+            || state.email.len() > 512
+            || state.password.len() > 512
+            || state.region.len() > 64
+        {
             return None;
         }
         Some((state, feed))
@@ -675,11 +781,26 @@ impl State {
     }
 }
 
+fn state_hostname_valid(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 253
+        && !value.starts_with('.')
+        && value.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+}
+
 fn field(out: &mut String, key: &str, value: &str) {
     out.push_str(key);
     out.push('=');
     for ch in value.chars() {
-        if matches!(ch, '\n' | '\r' | '\0') {
+        if ch.is_control() {
             continue;
         }
         out.push(ch);
@@ -690,8 +811,18 @@ fn field(out: &mut String, key: &str, value: &str) {
 /// Legacy state shape: one line of tab-separated fields, before feed and SNI were added.
 fn decode_legacy(text: &str) -> Option<(State, Feed)> {
     let line = text.lines().find(|line| !line.trim().is_empty())?;
+    if line.chars().any(|ch| ch.is_control() && ch != '\t') {
+        return None;
+    }
     let parts: Vec<&str> = line.split('\t').collect();
-    if parts.len() < 8 {
+    if parts.len() < 8
+        || parts.len() > 32
+        || !state_hostname_valid(parts[1])
+        || parts[3].parse::<u16>().ok().is_none_or(|port| port == 0)
+        || parts
+            .get(4)
+            .is_some_and(|sni| !sni.is_empty() && !state_hostname_valid(sni))
+    {
         return None;
     }
     let endpoint = Endpoint {
@@ -761,17 +892,21 @@ impl SniLearning {
             return Some(host.clone());
         }
         let start = self.cursor.fetch_add(1, Ordering::Relaxed) % hosts.len();
+        let failure_count = |candidate: &String| {
+            self.fails
+                .iter()
+                .find(|(name, host, _)| name == endpoint && host == candidate)
+                .map_or(0u32, |(_, _, count)| *count)
+        };
         for offset in 0..hosts.len() {
             let candidate = &hosts[(start + offset) % hosts.len()];
-            let failed = self
-                .fails
-                .iter()
-                .any(|(name, host, count)| name == endpoint && host == candidate && *count >= 3);
-            if !failed {
+            if failure_count(candidate) == 0 {
                 return Some(candidate.clone());
             }
         }
-        Some(hosts[start].clone())
+        let mut ranked: Vec<&String> = hosts.iter().collect();
+        ranked.sort_by_key(|candidate| failure_count(candidate));
+        ranked.first().map(|candidate| (*candidate).clone())
     }
 
     pub fn succeeded(&mut self, endpoint: &str, host: &str) {
@@ -858,6 +993,7 @@ impl Feed {
         let shift = entry.failures.saturating_sub(1).min(6);
         entry.cooldown_until = now.saturating_add(base_cooldown.saturating_mul(1u64 << shift));
         entry.survived_since = 0;
+        entry.promoted = false;
     }
 
     /// Records a success and reports whether the persisted feed changed.
@@ -911,12 +1047,12 @@ impl Feed {
             let seed = now
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1_442_695_040_888_963_407);
-            ordered.sort_by_key(|(_, _, endpoint)| {
+            ordered.sort_by_key(|(cooling, unpromoted, endpoint)| {
                 let mut hash = seed;
                 for byte in endpoint.name.bytes() {
                     hash = hash.wrapping_mul(1_099_511_628_211) ^ u64::from(byte);
                 }
-                hash
+                (*cooling, *unpromoted, hash)
             });
             return ordered.into_iter().map(|(_, _, e)| e).collect();
         }
@@ -956,7 +1092,7 @@ impl Feed {
             ttl: ttl.parse().unwrap_or(0),
             entries: Vec::new(),
         };
-        for part in parts {
+        for part in parts.take(1024) {
             let fields: Vec<&str> = part.rsplitn(5, ':').collect();
             if fields.len() != 5 {
                 continue;
@@ -1001,8 +1137,17 @@ impl DnsPolicy {
 /// Parses a hosts-style or one-domain-per-line block list into normalized rules, skipping comments.
 #[must_use]
 pub fn parse_blocklist(text: &str) -> Vec<String> {
+    const MAX_RULES: usize = 200_000;
+    const MAX_INPUT: usize = 32 * 1024 * 1024;
     let mut out = Vec::new();
-    for line in text.lines() {
+    let mut seen = HashSet::new();
+    if text.len() > MAX_INPUT {
+        return out;
+    }
+    for line in text.lines().take(MAX_RULES.saturating_mul(4)) {
+        if out.len() >= MAX_RULES {
+            break;
+        }
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
             continue;
@@ -1026,14 +1171,21 @@ pub fn parse_blocklist(text: &str) -> Vec<String> {
             .trim_start_matches("*.")
             .to_ascii_lowercase();
         if rule.is_empty()
+            || rule.len() > 253
             || !rule.contains('.')
             || rule.starts_with('.')
-            || rule.contains(['/', ':', ' '])
-            || out.iter().any(|seen| seen == &rule)
+            || rule.starts_with('-')
+            || rule.ends_with('-')
+            || rule.contains(['/', ':', ' ', '\\'])
+            || !rule
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
         {
             continue;
         }
-        out.push(rule);
+        if seen.insert(rule.clone()) {
+            out.push(rule);
+        }
     }
     out
 }
@@ -1066,6 +1218,9 @@ pub fn dns_query_name(query: &[u8]) -> Option<(String, u16)> {
     if query.len() < 12 {
         return None;
     }
+    if u16::from_be_bytes([query[4], query[5]]) != 1 {
+        return None;
+    }
     let mut labels = Vec::new();
     let mut at = 12usize;
     loop {
@@ -1077,10 +1232,17 @@ pub fn dns_query_name(query: &[u8]) -> Option<(String, u16)> {
         if len == 0 {
             break;
         }
-        if len & 0xc0 != 0 || at + len > query.len() {
+        if len & 0xc0 != 0 || len > 63 || at + len > query.len() {
             return None;
         }
-        labels.push(String::from_utf8_lossy(&query[at..at + len]).to_ascii_lowercase());
+        let label = &query[at..at + len];
+        if !label
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return None;
+        }
+        labels.push(String::from_utf8_lossy(label).to_ascii_lowercase());
         at += len;
     }
     if at + 4 > query.len() {
@@ -1093,7 +1255,11 @@ pub fn dns_query_name(query: &[u8]) -> Option<(String, u16)> {
 /// Builds a synthetic refusal answering the query locally: A/AAAA get `0.0.0.0`/`::`, everything else an empty NOERROR answer.
 #[must_use]
 pub fn dns_synthetic_refusal(query: &[u8]) -> Option<Vec<u8>> {
-    if query.len() < 12 || query[2] & 0x80 != 0 {
+    if query.len() < 12
+        || query[2] & 0x80 != 0
+        || query[2] & 0x78 != 0
+        || u16::from_be_bytes([query[4], query[5]]) != 1
+    {
         return None;
     }
     let (name, qtype) = dns_query_name(query)?;
@@ -1136,47 +1302,245 @@ pub fn dns_synthetic_refusal(query: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Leading block of a `DoH` JSON answer: the `data` fields whose `type` is 1 or 28.
-#[must_use]
-pub fn public_dns_answer(text: &str) -> Vec<IpAddr> {
-    let mut out = Vec::new();
-    let mut rest = text;
-    while let Some(at) = rest.find("\"data\"") {
-        rest = &rest[at + 6..];
-        let Some(colon) = rest.find(':') else {
-            break;
-        };
-        let value = rest[colon + 1..].trim_start();
-        let Some(quoted) = value.strip_prefix('"') else {
-            continue;
-        };
-        let Some(end) = quoted.find('"') else {
-            break;
-        };
-        if let Ok(ip) = quoted[..end].parse::<IpAddr>()
-            && public_ip(ip)
-            && !out.contains(&ip)
-        {
-            out.push(ip);
-        }
-        rest = &quoted[end + 1..];
-    }
-    out
-}
-
+/// Whether an address is globally routable enough to carry a bootstrap answer.
 #[must_use]
 pub fn public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
+            let o = v4.octets();
             !(v4.is_private()
                 || v4.is_loopback()
                 || v4.is_unspecified()
                 || v4.is_link_local()
                 || v4.is_broadcast()
-                || v4.octets()[0] == 0)
+                || v4.is_multicast()
+                || o[0] == 0
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2))
+                || (o[0] == 192 && o[1] == 88 && o[2] == 99)
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+                || o[0] >= 240)
         }
-        IpAddr::V6(v6) => !(v6.is_loopback() || v6.is_unspecified()),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return public_ip(IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6].iter().all(|seg| *seg == 0) {
+                let o = v6.octets();
+                return public_ip(IpAddr::V4(std::net::Ipv4Addr::new(
+                    o[12], o[13], o[14], o[15],
+                )));
+            }
+            if seg[0] == 0x2002 {
+                let v4 = std::net::Ipv4Addr::new(
+                    (seg[1] >> 8) as u8,
+                    seg[1] as u8,
+                    (seg[2] >> 8) as u8,
+                    seg[2] as u8,
+                );
+                return public_ip(IpAddr::V4(v4));
+            }
+            seg[0] & 0xe000 == 0x2000
+                && !(seg[0] == 0x2001 && seg[1] == 0x0db8)
+                && !(seg[0] == 0x2001 && seg[1] == 0x0000)
+                && !(seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0010)
+        }
     }
+}
+
+fn json_object_field_string(object: &str, name: &str) -> Option<String> {
+    let needle = format!("\"{name}\"");
+    let at = object.find(&needle)?;
+    let rest = object[at + needle.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let bytes = rest.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut at = 1usize;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'"' => return Some(out),
+            b'\\' => {
+                at += 1;
+                let escaped = *bytes.get(at)?;
+                match escaped {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    _ => return None,
+                }
+                at += 1;
+            }
+            byte if byte < 0x20 || byte >= 0x80 => return None,
+            byte => {
+                out.push(byte as char);
+                at += 1;
+            }
+        }
+    }
+    None
+}
+
+fn json_object_field_u64(object: &str, name: &str) -> Option<u64> {
+    let needle = format!("\"{name}\"");
+    let at = object.find(&needle)?;
+    let rest = object[at + needle.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let end = rest
+        .find(|ch: char| !ch.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    rest[..end].parse().ok()
+}
+
+fn json_array_objects<'a>(text: &'a str, key: &str) -> Option<Vec<&'a str>> {
+    let needle = format!("\"{key}\"");
+    let at = text.find(&needle)?;
+    let rest = &text[at + needle.len()..];
+    let open = rest.find('[')?;
+    let bytes = rest.as_bytes();
+    let mut at = open + 1;
+    let mut objects = Vec::new();
+    while at < bytes.len() {
+        while at < bytes.len() && (bytes[at].is_ascii_whitespace() || bytes[at] == b',') {
+            at += 1;
+        }
+        if at >= bytes.len() || bytes[at] == b']' {
+            return Some(objects);
+        }
+        if bytes[at] != b'{' {
+            return None;
+        }
+        let start = at;
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        while at < bytes.len() {
+            let byte = bytes[at];
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == b'"' {
+                    in_string = false;
+                }
+            } else if byte == b'"' {
+                in_string = true;
+            } else if byte == b'{' {
+                depth += 1;
+            } else if byte == b'}' {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    objects.push(&rest[start..=at]);
+                    at += 1;
+                    break;
+                }
+            }
+            at += 1;
+        }
+        if depth != 0 {
+            return None;
+        }
+    }
+    None
+}
+
+fn public_dns_answer_inner(text: &str, expected: Option<&str>) -> Vec<IpAddr> {
+    if text.len() > 1024 * 1024 {
+        return Vec::new();
+    }
+    let Some(status) = ({
+        let needle = "\"Status\"";
+        text.find(needle).and_then(|at| {
+            let rest = text[at + needle.len()..].trim_start();
+            let rest = rest.strip_prefix(':')?.trim_start();
+            let end = rest
+                .find(|ch: char| !ch.is_ascii_digit())
+                .unwrap_or(rest.len());
+            (end > 0).then(|| rest[..end].parse::<u64>().ok()).flatten()
+        })
+    }) else {
+        return Vec::new();
+    };
+    if status != 0 {
+        return Vec::new();
+    }
+    let Some(questions) = json_array_objects(text, "Question") else {
+        return Vec::new();
+    };
+    let Some(question) = questions.first() else {
+        return Vec::new();
+    };
+    let Some(question_name) = json_object_field_string(question, "name") else {
+        return Vec::new();
+    };
+    let question_name = question_name.trim_end_matches('.').to_ascii_lowercase();
+    if let Some(expected) = expected
+        && question_name != expected.trim_end_matches('.').to_ascii_lowercase()
+    {
+        return Vec::new();
+    }
+    let Some(question_type) = json_object_field_u64(question, "type") else {
+        return Vec::new();
+    };
+    if !matches!(question_type, 1 | 28) {
+        return Vec::new();
+    }
+    let Some(answers) = json_array_objects(text, "Answer") else {
+        return Vec::new();
+    };
+    let mut out: Vec<IpAddr> = Vec::new();
+    for answer in answers {
+        let Some(kind) = json_object_field_u64(answer, "type") else {
+            continue;
+        };
+        if !matches!(kind, 1 | 28) {
+            continue;
+        }
+        let Some(name) = json_object_field_string(answer, "name") else {
+            return Vec::new();
+        };
+        if name.trim_end_matches('.').to_ascii_lowercase() != question_name {
+            return Vec::new();
+        }
+        let Some(data) = json_object_field_string(answer, "data") else {
+            return Vec::new();
+        };
+        let Ok(ip) = data.parse::<IpAddr>() else {
+            return Vec::new();
+        };
+        let family_ok = matches!((kind, ip), (1, IpAddr::V4(_)) | (28, IpAddr::V6(_)));
+        if !family_ok || !public_ip(ip) {
+            continue;
+        }
+        if !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    out
+}
+
+/// Leading block of a `DoH` JSON answer whose `Status` is success and whose A/AAAA records answer the question.
+#[must_use]
+pub fn public_dns_answer(text: &str) -> Vec<IpAddr> {
+    public_dns_answer_inner(text, None)
+}
+
+/// The same DoH parse, additionally binding the question name to the name the resolver was asked for.
+#[must_use]
+pub fn public_dns_answer_for(text: &str, expected: &str) -> Vec<IpAddr> {
+    public_dns_answer_inner(text, Some(expected))
 }
 
 /// Length-prefixed UDP relay frame: a type byte and payload after a 16-bit big-endian length.
@@ -1243,6 +1607,9 @@ impl UdpFrame {
 
     pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), &'static str> {
         let body = 1 + self.target.len() + 1 + self.payload.len();
+        if self.target.as_bytes().contains(&0) {
+            return Err("udp frame target has a NUL byte");
+        }
         if body > MAX_UDP_PAYLOAD || self.target.len() > u16::MAX as usize {
             return Err("udp frame too large");
         }
@@ -1337,6 +1704,7 @@ pub fn icmp_echo_request(identifier: u16, sequence: u16, payload: &[u8]) -> Vec<
 pub fn icmp_echo_reply(packet: &[u8], identifier: u16, sequence: u16) -> bool {
     packet.len() >= 8
         && packet[0] == 0
+        && packet[1] == 0
         && u16::from_be_bytes([packet[4], packet[5]]) == identifier
         && u16::from_be_bytes([packet[6], packet[7]]) == sequence
         && ones_complement_checksum(packet) == 0
@@ -1360,19 +1728,20 @@ fn ones_complement_checksum(bytes: &[u8]) -> u16 {
 /// Exponential retry delay with a ceiling, used for refresh, initial connect and health retries.
 #[must_use]
 pub fn retry_delay(attempt: u32, base_secs: u64, max_secs: u64) -> u64 {
-    let shift = attempt.min(16);
+    let factor = 1u64.checked_shl(attempt.min(63)).unwrap_or(u64::MAX);
     base_secs
-        .saturating_mul(1u64 << shift)
+        .saturating_mul(factor)
         .min(max_secs.max(base_secs))
 }
 
 /// Bounded worker count for each fixed pool.
 #[must_use]
 pub fn pool_workers(setting: usize, default: usize, max: usize) -> usize {
+    let max = max.max(1);
     if setting == 0 {
-        default
+        default.min(max).max(1)
     } else {
-        setting.min(max)
+        setting.min(max).max(1)
     }
 }
 
@@ -1538,20 +1907,23 @@ pub fn parse_country_filters(raw: &str) -> (Vec<String>, bool) {
 /// Reads a blacklist file: one `host[:port]` per line, `#` comments stripped, default port 443.
 #[must_use]
 fn sanitize_fixed_proxy_address(line: &str) -> String {
-    if line.starts_with('[')
-        && let Some(end) = line.find(']')
-    {
-        let rest = &line[end + 1..];
-        if let Some(port) = rest.strip_prefix(':')
-            && !port.is_empty()
-        {
-            return line.to_owned();
+    let line = line.trim();
+    if line.starts_with('[') {
+        if let Some((host, tail)) = line.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
+            if let Some(port) = tail.strip_prefix(':')
+                && port.parse::<u16>().is_ok_and(|port| port != 0)
+            {
+                return line.to_owned();
+            }
+            return join_host_port(host, 443);
         }
-        let host = &line[1..end];
-        return join_host_port(host, 443);
     }
     match line.split_once(':') {
-        Some((host, port)) if !host.is_empty() && !port.is_empty() && !port.contains(':') => {
+        Some((host, port))
+            if !host.is_empty()
+                && !host.contains(':')
+                && port.parse::<u16>().is_ok_and(|port| port != 0) =>
+        {
             line.to_owned()
         }
         _ => join_host_port(line, 443),
@@ -1559,14 +1931,19 @@ fn sanitize_fixed_proxy_address(line: &str) -> String {
 }
 
 pub fn parse_proxy_blacklist(text: &str) -> Vec<String> {
+    const MAX_ENTRIES: usize = 200_000;
     let mut out = Vec::new();
-    for raw in text.lines() {
+    let mut seen = HashSet::new();
+    for raw in text.lines().take(MAX_ENTRIES.saturating_mul(4)) {
+        if out.len() >= MAX_ENTRIES {
+            break;
+        }
         let line = strip_comment(raw);
-        if line.is_empty() {
+        if line.is_empty() || line.chars().any(char::is_control) {
             continue;
         }
         let entry = sanitize_fixed_proxy_address(line);
-        if !out.contains(&entry) {
+        if seen.insert(entry.clone()) {
             out.push(entry);
         }
     }
@@ -1627,7 +2004,7 @@ pub fn normalize_bypass_pattern(raw: &str) -> Result<String, String> {
         url_host(pattern)?
     } else if let Some(rest) = pattern.strip_prefix("//") {
         url_host(&format!("https://{rest}"))?
-    } else if pattern.contains(['/', '?']) {
+    } else if pattern.contains('/') {
         url_host(&format!("https://{}", pattern.trim_start_matches('/')))?
     } else if let Some(host) = split_host_lenient(pattern) {
         host
@@ -1640,11 +2017,25 @@ pub fn normalize_bypass_pattern(raw: &str) -> Result<String, String> {
             "invalid proxy bypass pattern {raw:?}: empty host pattern"
         ));
     }
+    if host.contains(':') && host.parse::<std::net::Ipv6Addr>().is_err() {
+        return Err(format!(
+            "invalid proxy bypass pattern {raw:?}: unexpected colon in host"
+        ));
+    }
     validate_glob(&host).map_err(|why| format!("invalid proxy bypass pattern {raw:?}: {why}"))?;
     Ok(host)
 }
 
+fn valid_port_text(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|port| port != 0)
+}
+
 fn url_host(url: &str) -> Result<String, String> {
+    if url.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return Err(format!("URL contains whitespace or a control character: {url:?}"));
+    }
     let rest = url.split_once("://").map_or(url, |(_, after)| after);
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     let authority = authority
@@ -1654,33 +2045,57 @@ fn url_host(url: &str) -> Result<String, String> {
         return Err(format!("URL does not contain a host: {url:?}"));
     }
     let host = if let Some(inner) = authority.strip_prefix('[') {
-        inner.split(']').next().unwrap_or_default().to_owned()
+        let Some((host, tail)) = inner.split_once(']') else {
+            return Err(format!("URL has an unterminated IPv6 host: {url:?}"));
+        };
+        if host.is_empty()
+            || host.parse::<std::net::Ipv6Addr>().is_err()
+            || !(tail.is_empty()
+                || tail
+                    .strip_prefix(':')
+                    .is_some_and(valid_port_text))
+        {
+            return Err(format!("URL has an invalid host: {url:?}"));
+        }
+        host
     } else {
-        authority.split(':').next().unwrap_or_default().to_owned()
+        if authority.contains(['[', ']']) {
+            return Err(format!("URL has an invalid host: {url:?}"));
+        }
+        match authority.split_once(':') {
+            Some((host, port)) if !host.is_empty() && valid_port_text(port) => host,
+            Some(_) => return Err(format!("URL has an invalid host or port: {url:?}")),
+            None => authority,
+        }
     };
     if host.is_empty() {
         return Err(format!("URL does not contain a host: {url:?}"));
     }
-    Ok(host)
+    Ok(host.to_owned())
 }
 
 fn split_host_lenient(value: &str) -> Option<String> {
     if let Some(inner) = value.strip_prefix('[') {
-        let host = inner.split(']').next().unwrap_or_default();
-        if !host.is_empty() {
-            return Some(host.to_owned());
-        }
-    }
-    let mut parts = value.split(':');
-    let first = parts.next().unwrap_or_default();
-    let second = parts.next();
-    if second.is_some() && parts.next().is_none() {
-        if first.is_empty() {
+        let (host, tail) = inner.split_once(']')?;
+        if host.is_empty()
+            || host.parse::<std::net::Ipv6Addr>().is_err()
+            || !(tail.is_empty() || tail.strip_prefix(':').is_some_and(valid_port_text))
+        {
             return None;
         }
-        return Some(first.to_owned());
+        return Some(host.to_owned());
     }
-    None
+    if value.contains(['[', ']']) {
+        return None;
+    }
+    if value.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Some(value.to_owned());
+    }
+    match value.split_once(':') {
+        Some((host, port)) if !host.is_empty() && valid_port_text(port) => Some(host.to_owned()),
+        Some(_) => None,
+        None => None,
+    }
 }
 
 fn validate_glob(pattern: &str) -> Result<(), String> {
@@ -1701,6 +2116,12 @@ fn validate_glob(pattern: &str) -> Result<(), String> {
                 }
                 let start = end;
                 while end < bytes.len() && bytes[end] != b']' {
+                    if bytes[end] == b'\\' {
+                        end += 1;
+                        if end >= bytes.len() {
+                            return Err("unterminated character class".to_owned());
+                        }
+                    }
                     end += 1;
                 }
                 if end >= bytes.len() || end == start {
@@ -1708,6 +2129,7 @@ fn validate_glob(pattern: &str) -> Result<(), String> {
                 }
                 at = end + 1;
             }
+            b']' => return Err("unmatched character class close".to_owned()),
             _ => at += 1,
         }
     }
@@ -1741,6 +2163,8 @@ pub fn normalize_dial_target(address: &str) -> Option<String> {
         url_host(&format!("https://{rest}")).ok()?
     } else if let Some(host) = split_host_lenient(target) {
         host
+    } else if target.contains(':') && target.parse::<std::net::Ipv6Addr>().is_err() {
+        return None;
     } else {
         target.to_owned()
     };
@@ -1773,7 +2197,7 @@ fn glob_matches(pattern: &[u8], text: &[u8]) -> bool {
             b'?' => t < text.len() && visit(pattern, text, p + 1, t + 1, seen),
             b'\\' if p + 1 < pattern.len() => {
                 t < text.len()
-                    && pattern[p + 1] == text[t]
+                    && pattern[p + 1].eq_ignore_ascii_case(&text[t])
                     && visit(pattern, text, p + 2, t + 1, seen)
             }
             b'[' => {
@@ -1787,16 +2211,35 @@ fn glob_matches(pattern: &[u8], text: &[u8]) -> bool {
                 }
                 let mut matched = false;
                 let ch = text[t];
+                let mut items: Vec<(u8, Option<u8>)> = Vec::new();
                 while end < pattern.len() && pattern[end] != b']' {
-                    if end + 2 < pattern.len() && pattern[end + 1] == b'-' {
-                        let (lo, hi) = (pattern[end], pattern[end + 2]);
-                        if lo <= ch && ch <= hi {
-                            matched = true;
-                        }
-                        end += 3;
-                    } else {
-                        matched |= pattern[end] == ch;
+                    let first = if pattern[end] == b'\\' {
                         end += 1;
+                        *pattern.get(end).unwrap_or(&b']')
+                    } else {
+                        pattern[end]
+                    };
+                    end += 1;
+                    if end + 1 < pattern.len()
+                        && pattern[end] == b'-'
+                        && pattern[end + 1] != b']'
+                    {
+                        end += 1;
+                        let second = if pattern[end] == b'\\' {
+                            end += 1;
+                            *pattern.get(end).unwrap_or(&b']')
+                        } else {
+                            pattern[end]
+                        };
+                        end += 1;
+                        items.push((first, Some(second)));
+                    } else {
+                        items.push((first, None));
+                    }
+                }
+                for (lo, hi) in items {
+                    if hi.map_or(ch == lo, |hi| lo <= ch && ch <= hi) {
+                        matched = true;
                     }
                 }
                 end < pattern.len()
@@ -1870,39 +2313,165 @@ pub fn compile_bypass_patterns(raw: &[String]) -> Result<Vec<String>, String> {
 
 /// Normalizes one candidate API proxy (`URL`, `user:pass@host:port`, `host:port:user:pass`, `host:port`).
 pub fn normalize_api_proxy(raw: &str) -> Result<String, String> {
+    fn validate_host(host: &str) -> Result<(), String> {
+        if host.is_empty()
+            || host.len() > 253
+            || host
+                .bytes()
+                .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+            || host.contains(['/', '@', '[', ']'])
+        {
+            return Err("invalid proxy host".to_owned());
+        }
+        if host.parse::<std::net::Ipv6Addr>().is_ok() || host.parse::<std::net::Ipv4Addr>().is_ok() {
+            return Ok(());
+        }
+        if host.contains(':') {
+            return Err("invalid proxy host".to_owned());
+        }
+        let valid = host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        });
+        if valid {
+            Ok(())
+        } else {
+            Err("invalid proxy host".to_owned())
+        }
+    }
+    fn split_host_port(text: &str) -> Result<(&str, Option<&str>), String> {
+        if let Some(inner) = text.strip_prefix('[') {
+            let (host, tail) = inner
+                .split_once(']')
+                .ok_or_else(|| "invalid proxy IPv6 host".to_owned())?;
+            if host.parse::<std::net::Ipv6Addr>().is_err() {
+                return Err("invalid proxy IPv6 host".to_owned());
+            }
+            if tail.is_empty() {
+                return Ok((host, None));
+            }
+            let port = tail
+                .strip_prefix(':')
+                .ok_or_else(|| "invalid proxy port".to_owned())?;
+            return Ok((host, Some(port)));
+        }
+        if text.contains(['[', ']']) {
+            return Err("invalid proxy host".to_owned());
+        }
+        if let Some((host, port)) = text.split_once(':') {
+            if host.contains(':') {
+                return Err("invalid proxy port".to_owned());
+            }
+            return Ok((host, Some(port)));
+        }
+        Ok((text, None))
+    }
+    fn validate_userinfo(userinfo: &str) -> Result<(), String> {
+        if userinfo.bytes().any(|byte| byte.is_ascii_control()) {
+            return Err("invalid proxy credentials".to_owned());
+        }
+        let (user, password) = userinfo.split_once(':').unwrap_or((userinfo, ""));
+        if user.is_empty() {
+            return Err("invalid proxy credentials".to_owned());
+        }
+        if password.is_empty() {
+            return Ok(());
+        }
+        Ok(())
+    }
     let raw = raw.trim();
     if raw.is_empty() {
         return Ok(String::new());
     }
-    if raw.contains("://") {
+    if raw.chars().any(char::is_control) {
+        return Err("invalid proxy entry: control character".to_owned());
+    }
+    if let Some((scheme, rest)) = raw.split_once("://") {
+        if !matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h"
+        ) {
+            return Err(format!("unsupported proxy scheme in {raw:?}"));
+        }
+        if rest.is_empty() || rest.chars().any(char::is_whitespace) {
+            return Err(format!("invalid proxy entry {raw:?}"));
+        }
+        let (userinfo, hostport) = match rest.rsplit_once('@') {
+            Some((userinfo, hostport)) => (Some(userinfo), hostport),
+            None => (None, rest),
+        };
+        if hostport.contains(['/', '?', '#', '@']) {
+            return Err(format!("invalid proxy entry {raw:?}"));
+        }
+        if let Some(userinfo) = userinfo {
+            validate_userinfo(userinfo)?;
+        }
+        let (host, port) = split_host_port(hostport)?;
+        validate_host(host)?;
+        if let Some(port) = port
+            && !valid_port_text(port)
+        {
+            return Err(format!("invalid proxy port in {raw:?}"));
+        }
         return Ok(raw.to_owned());
     }
-    if raw.contains('@') {
-        return Ok(format!("http://{raw}"));
+    if let Some((userinfo, hostport)) = raw.rsplit_once('@') {
+        validate_userinfo(userinfo)?;
+        let (host, port) = split_host_port(hostport)?;
+        validate_host(host)?;
+        let Some(port) = port else {
+            return Err(format!("invalid proxy entry {raw:?}"));
+        };
+        if !valid_port_text(port) {
+            return Err(format!("invalid proxy port in {raw:?}"));
+        }
+        let (user, password) = userinfo.split_once(':').unwrap_or((userinfo, ""));
+        let host_part = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.to_owned()
+        };
+        return Ok(format!(
+            "http://{}:{}@{host_part}:{port}",
+            percent_userinfo(user),
+            percent_userinfo(password)
+        ));
     }
-    let (host, rest) = if let Some(after_open) = raw.strip_prefix('[') {
-        let (host, after_close) = after_open
+    let (host, port, credentials) = if let Some(inner) = raw.strip_prefix('[') {
+        let (host, tail) = inner
             .split_once(']')
             .ok_or_else(|| format!("invalid proxy entry {raw:?}"))?;
-        let rest = after_close
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(format!("invalid proxy IPv6 host {raw:?}"));
+        }
+        let rest = tail
             .strip_prefix(':')
             .ok_or_else(|| format!("invalid proxy entry {raw:?}"))?;
-        (host, rest)
+        let (port, credentials) = match rest.split_once(':') {
+            Some((port, credentials)) => (port.trim(), Some(credentials)),
+            None => (rest.trim(), None),
+        };
+        (host, port, credentials)
     } else {
         let (host, rest) = raw
             .split_once(':')
             .ok_or_else(|| format!("unsupported proxy entry format {raw:?}"))?;
-        (host, rest)
+        let (port, credentials) = match rest.split_once(':') {
+            Some((port, credentials)) => (port.trim(), Some(credentials)),
+            None => (rest.trim(), None),
+        };
+        (host.trim(), port, credentials)
     };
-    let (port, credentials) = match rest.split_once(':') {
-        Some((port, credentials)) => (port.trim(), Some(credentials)),
-        None => (rest.trim(), None),
-    };
-    let host = host.trim();
-    if host.is_empty() || port.is_empty() {
+    if host.is_empty() || port.is_empty() || !valid_port_text(port) {
         return Err(format!("invalid proxy entry {raw:?}"));
     }
-    let host_part = if host.contains(':') && !host.starts_with('[') {
+    validate_host(host)?;
+    let host_part = if host.contains(':') {
         format!("[{host}]")
     } else {
         host.to_owned()
@@ -1911,9 +2480,7 @@ pub fn normalize_api_proxy(raw: &str) -> Result<String, String> {
         let (user, password) = credentials
             .split_once(':')
             .ok_or_else(|| format!("invalid proxy entry {raw:?}"))?;
-        let user = user.trim();
-        let password = password.trim();
-        if user.is_empty() {
+        if user.is_empty() || credentials.chars().any(char::is_control) {
             return Err(format!("invalid proxy entry {raw:?}"));
         }
         return Ok(format!(
@@ -1939,9 +2506,13 @@ fn percent_userinfo(value: &str) -> String {
 
 /// Parses a newline-delimited API proxy list (`#` comments, blank lines skipped, duplicates removed).
 pub fn parse_api_proxy_list(text: &str, source: &str) -> Result<Vec<String>, String> {
+    const MAX_ENTRIES: usize = 4096;
     let mut out = Vec::new();
-    let mut seen = Vec::new();
-    for raw in text.lines() {
+    let mut seen = HashSet::new();
+    for raw in text.lines().take(MAX_ENTRIES.saturating_mul(4)) {
+        if out.len() >= MAX_ENTRIES {
+            break;
+        }
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -1951,8 +2522,7 @@ pub fn parse_api_proxy_list(text: &str, source: &str) -> Result<Vec<String>, Str
         if proxy.is_empty() {
             return Err(format!("invalid API proxy entry {line:?} from {source}"));
         }
-        if !seen.contains(&proxy) {
-            seen.push(proxy.clone());
+        if seen.insert(proxy.clone()) {
             out.push(proxy);
         }
     }
@@ -1964,33 +2534,63 @@ pub fn parse_api_proxy_list(text: &str, source: &str) -> Result<Vec<String>, Str
 
 /// Extracts one HTML `data-ip`/`data-port` pair list from an advanced.name freeproxy page.
 pub fn parse_freeproxy_page(body: &str) -> Result<Vec<String>, String> {
-    fn attr<'a>(body: &'a str, needle: &str) -> Vec<&'a str> {
-        let mut out = Vec::new();
-        let mut from = 0;
-        while let Some(at) = body[from..].find(needle) {
-            let start = from + at + needle.len();
-            let Some(end) = body[start..].find('"') else {
-                break;
-            };
-            out.push(&body[start..start + end]);
-            from = start + end + 1;
-        }
-        out
+    const MAX_ROWS: usize = 4096;
+    fn attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+        let needle = format!("{name}=\"");
+        let at = tag.find(&needle)?;
+        let start = at + needle.len();
+        let end = tag[start..].find('"')?;
+        Some(&tag[start..start + end])
     }
-    let ips = attr(body, "data-ip=\"");
-    let ports = attr(body, "data-port=\"");
-    let rows = ips.len().min(ports.len());
-    let mut out = Vec::with_capacity(rows);
-    for row in 0..rows {
-        let ip = b64::decode(ips[row].as_bytes())
-            .ok_or_else(|| format!("decode ip on row {}: invalid base64", row + 1))?;
-        let port = b64::decode(ports[row].as_bytes())
-            .ok_or_else(|| format!("decode port on row {}: invalid base64", row + 1))?;
-        let ip = String::from_utf8(ip)
-            .map_err(|_| format!("decode ip on row {}: not UTF-8", row + 1))?;
-        let port = String::from_utf8(port)
-            .map_err(|_| format!("decode port on row {}: not UTF-8", row + 1))?;
-        out.push(format!("{ip}:{port}"));
+    fn decode(value: &str, what: &str, row: usize) -> Result<String, String> {
+        let bytes = b64::decode(value.as_bytes())
+            .ok_or_else(|| format!("decode {what} on row {row}: invalid base64"))?;
+        String::from_utf8(bytes).map_err(|_| format!("decode {what} on row {row}: not UTF-8"))
+    }
+    let mut segments: Vec<&str> = Vec::new();
+    let mut from = 0usize;
+    while let Some(at) = body[from..].find("<tr") {
+        let start = from + at;
+        let after = start + 3;
+        let end = body[after..].find("</tr>").map_or(body.len(), |end| after + end);
+        segments.push(&body[start..end]);
+        from = end.min(body.len());
+        if segments.len() > MAX_ROWS.saturating_mul(4) {
+            break;
+        }
+    }
+    if segments.is_empty() {
+        segments.push(body);
+    }
+    let mut out = Vec::new();
+    for (index, segment) in segments.into_iter().enumerate() {
+        if out.len() >= MAX_ROWS {
+            break;
+        }
+        let Some(ip) = attr(segment, "data-ip") else {
+            continue;
+        };
+        let Some(port) = attr(segment, "data-port") else {
+            continue;
+        };
+        let row = index + 1;
+        let ip_text = decode(ip, "ip", row)?;
+        let port_text = decode(port, "port", row)?;
+        let ip: IpAddr = ip_text
+            .parse()
+            .map_err(|_| format!("decode ip on row {row}: not an address"))?;
+        let port: u16 = port_text
+            .parse()
+            .ok()
+            .filter(|port| *port != 0)
+            .ok_or_else(|| format!("decode port on row {row}: not a port"))?;
+        let address = match ip {
+            IpAddr::V4(ip) => format!("{ip}:{port}"),
+            IpAddr::V6(ip) => format!("[{ip}]:{port}"),
+        };
+        if !out.contains(&address) {
+            out.push(address);
+        }
     }
     Ok(out)
 }
@@ -1998,6 +2598,7 @@ pub fn parse_freeproxy_page(body: &str) -> Result<Vec<String>, String> {
 /// Builds the pagination URL the freeproxy fetcher requests (`page` omitted on the first page).
 #[must_use]
 pub fn freeproxy_page_url(raw: &str, page: u32) -> String {
+    let raw = raw.split('#').next().unwrap_or(raw);
     let (base, query) = raw.split_once('?').unwrap_or((raw, ""));
     let mut pairs: Vec<(String, String)> = Vec::new();
     if !query.is_empty() {
@@ -2332,15 +2933,18 @@ mod tests {
 
     #[test]
     fn doh_answer_parser_keeps_only_public_addresses() {
-        let body = r#"{"Answer":[{"name":"api2.sec-tunnel.com","type":1,"data":"192.0.2.23"},{"type":1,"data":"10.0.0.1"},{"type":28,"data":"2606:4700::1"}]}"#;
+        let body = r#"{"Status":0,"Question":[{"name":"api2.sec-tunnel.com","type":1}],"Answer":[{"name":"api2.sec-tunnel.com","type":1,"data":"93.184.216.34"},{"name":"api2.sec-tunnel.com","type":1,"data":"10.0.0.1"},{"name":"api2.sec-tunnel.com","type":28,"data":"2606:4700::1"},{"name":"api2.sec-tunnel.com","type":1,"data":"192.0.2.23"}]}"#;
         assert_eq!(
             public_dns_answer(body),
             vec![
-                "192.0.2.23".parse::<IpAddr>().unwrap(),
+                "93.184.216.34".parse::<IpAddr>().unwrap(),
                 "2606:4700::1".parse::<IpAddr>().unwrap()
             ]
         );
         assert!(!public_ip("192.168.1.1".parse().unwrap()));
+        assert!(!public_ip("192.0.2.1".parse().unwrap()));
+        assert!(!public_ip("100.64.0.1".parse().unwrap()));
+        assert!(!public_ip("::ffff:10.0.0.1".parse().unwrap()));
     }
 
     #[test]
@@ -2485,8 +3089,14 @@ mod tests {
         );
         assert_eq!(
             normalize_api_proxy("a b:c@host:8080").unwrap(),
-            "http://a b:c@host:8080"
+            "http://a%20b:c@host:8080"
         );
+        assert!(normalize_api_proxy("http://host:0").is_err());
+        assert!(normalize_api_proxy("http://host:bad").is_err());
+        assert!(normalize_api_proxy("http://user@host:80\r\nX: y").is_err());
+        assert!(normalize_api_proxy("http://:pass@host:80").is_err());
+        assert!(normalize_api_proxy("[::1]").is_err());
+        assert!(normalize_api_proxy("host:abc").is_err());
         assert_eq!(
             normalize_api_proxy("[2001:db8::1]:8080").unwrap(),
             "http://[2001:db8::1]:8080"
@@ -2541,6 +3151,17 @@ mod tests {
         assert_eq!(
             freeproxy_page_url("https://example.test/list?b=2&page=4&a=1", 2),
             "https://example.test/list?a=1&b=2&page=2"
+        );
+        assert_eq!(
+            freeproxy_page_url("https://example.test/list?a=1#frag", 2),
+            "https://example.test/list?a=1&page=2"
+        );
+        assert_eq!(
+            parse_freeproxy_page(
+                "<tr data-ip=\"MTkyLjAuMi4x\"></tr><tr data-port=\"ODA4MA==\"></tr>"
+            )
+            .unwrap(),
+            Vec::<String>::new()
         );
     }
 

@@ -1391,6 +1391,7 @@ impl Cursor<'_> {
         if self.bytes.get(self.pos) == Some(&b'-') {
             self.pos += 1;
         }
+        let integer_start = self.pos;
         if self.bytes.get(self.pos) == Some(&b'0') {
             self.pos += 1;
             if self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
@@ -1400,12 +1401,19 @@ impl Cursor<'_> {
             while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
                 self.pos += 1;
             }
+            if self.pos == integer_start {
+                return Err(format!("bad number at offset {from}"));
+            }
         }
         if self.bytes.get(self.pos) == Some(&b'.') {
             integer = false;
             self.pos += 1;
+            let fraction_start = self.pos;
             while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
                 self.pos += 1;
+            }
+            if self.pos == fraction_start {
+                return Err(format!("bad number at offset {from}"));
             }
         }
         if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
@@ -1414,8 +1422,12 @@ impl Cursor<'_> {
             if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
                 self.pos += 1;
             }
+            let exponent_start = self.pos;
             while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
                 self.pos += 1;
+            }
+            if self.pos == exponent_start {
+                return Err(format!("bad number at offset {from}"));
             }
         }
         let text = std::str::from_utf8(&self.bytes[from..self.pos])
@@ -1535,6 +1547,19 @@ mod tests {
             counts.allocs, 0,
             "a one-pair object has nothing to sort: {counts:?}"
         );
+    }
+
+    #[test]
+    fn malformed_json_numbers_are_refused() {
+        for bad in [
+            "-", "--1", "+1", ".5", "-.5", "1.", "-1.", "1.e2", "1e", "1e+", "1e-", "01", "-01",
+            "1e999", "[1.]", "[.5]", "1.2.3", "0x10", "truex", "nul",
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?} was accepted");
+        }
+        for good in ["0", "-0", "1", "-1", "1.0", "-1.5", "1e2", "1E+2", "1e-2", "-0.5"] {
+            assert!(parse(good).is_ok(), "{good:?} was refused");
+        }
     }
 
     #[test]

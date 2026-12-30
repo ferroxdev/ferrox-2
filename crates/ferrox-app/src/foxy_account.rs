@@ -549,7 +549,12 @@ pub(crate) fn read_reply_limited<S: Read>(
 ) -> Result<Reply, Failure> {
     let mut io = BufReader::with_capacity(1024, io);
     let mut reply = read_head(&mut io)?;
+    let mut interim = 0usize;
     while (100..200).contains(&reply.status) && reply.status != 101 {
+        interim += 1;
+        if interim > 16 {
+            return Err(Failure::Frame);
+        }
         reply = read_head(&mut io)?;
     }
     if matches!(reply.status, 101 | 204 | 205 | 304) {
@@ -1226,7 +1231,7 @@ impl Endpoint {
         &self,
         cfg: &TlsConfig,
     ) -> Result<ferrox_core::tls::ClientSession<Connection>, String> {
-        let stream = self.connect_stream(cfg)?;
+        let stream = self.connect_stream(cfg, None)?;
         self.handshake(cfg, stream)
     }
 
@@ -1235,20 +1240,30 @@ impl Endpoint {
         cfg: &TlsConfig,
         deadline: Instant,
     ) -> Result<ferrox_core::tls::ClientSession<DeadlineConnection>, String> {
-        let stream = self.connect_stream(cfg)?;
-        self.handshake(
-            cfg,
-            DeadlineConnection {
-                inner: stream,
-                deadline,
-            },
-        )
+        let stream = self.connect_stream(cfg, Some(deadline))?;
+        self.handshake(cfg, DeadlineConnection::new(stream, deadline))
     }
 
-    fn connect_stream(&self, cfg: &TlsConfig) -> Result<Connection, String> {
+    fn connect_stream(
+        &self,
+        cfg: &TlsConfig,
+        deadline: Option<Instant>,
+    ) -> Result<Connection, String> {
+        let budget = || -> Result<Duration, String> {
+            match deadline {
+                Some(deadline) => deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|left| !left.is_zero())
+                    .ok_or_else(|| {
+                        "the request deadline passed before the connection opened".to_owned()
+                    }),
+                None => Ok(IO_TIMEOUT),
+            }
+        };
         let edge = self.dial_edge();
         let stream = if let Some(proxy) = &self.upstream {
-            crate::foxy::tcp_via(proxy, &edge.0, edge.1)
+            let left = budget()?;
+            crate::foxy::tcp_via_within(proxy, &edge.0, edge.1, left)
                 .map_err(|why| format!("connect {} via the hop: {why:?}", edge.0))?
         } else {
             let mut candidates: Vec<std::net::SocketAddr> = Vec::new();
@@ -1265,7 +1280,8 @@ impl Endpoint {
             let mut connected = None;
             let mut last: Option<(std::net::SocketAddr, std::io::Error)> = None;
             for peer in candidates {
-                match crate::conn::dial_tcp(&peer, IO_TIMEOUT) {
+                let left = budget()?;
+                match crate::conn::dial_tcp(&peer, left) {
                     Ok(stream) => {
                         connected = Some(stream);
                         break;
@@ -1281,8 +1297,9 @@ impl Endpoint {
                 },
             }
         };
-        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+        let left = budget()?;
+        let _ = stream.set_read_timeout(Some(left));
+        let _ = stream.set_write_timeout(Some(left));
         let cut = cfg
             .fragment
             .as_ref()
@@ -1306,12 +1323,16 @@ impl Endpoint {
     }
 }
 
-struct DeadlineConnection {
+pub(crate) struct DeadlineConnection {
     inner: Connection,
     deadline: Instant,
 }
 
 impl DeadlineConnection {
+    pub(crate) fn new(inner: Connection, deadline: Instant) -> Self {
+        Self { inner, deadline }
+    }
+
     fn remaining(&self) -> std::io::Result<Duration> {
         let left = self.deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {

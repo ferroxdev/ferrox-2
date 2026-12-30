@@ -193,8 +193,35 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn proxy_host_valid(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        return true;
+    }
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+    if host.contains(':') || host.contains(['[', ']']) {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    })
+}
+
 fn parse_proxy(text: &str, allow_auth: bool) -> Option<UpstreamProxy> {
     let text = text.trim();
+    if text.is_empty() || text.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return None;
+    }
     let (http, tls, socks4, rest) = text
         .strip_prefix("http://")
         .map(|rest| (true, false, false, rest))
@@ -218,6 +245,9 @@ fn parse_proxy(text: &str, allow_auth: bool) -> Option<UpstreamProxy> {
             text.strip_prefix("socks4a://")
                 .map(|rest| (false, false, true, rest))
         })?;
+    if rest.is_empty() || rest.contains(['/', '?', '#']) {
+        return None;
+    }
     let (userinfo, rest) = match rest.rsplit_once('@') {
         Some((userinfo, rest)) => {
             if !allow_auth {
@@ -227,10 +257,9 @@ fn parse_proxy(text: &str, allow_auth: bool) -> Option<UpstreamProxy> {
         }
         None => (None, rest),
     };
-    if rest.contains('/') || rest.contains('@') {
+    if rest.is_empty() || rest.contains('@') {
         return None;
     }
-    // A bracketed literal keeps the colons an IPv6 address spells; a bare name takes `host:port` or falls back to the scheme's default port.
     let default_port = if tls {
         443
     } else if http {
@@ -240,34 +269,48 @@ fn parse_proxy(text: &str, allow_auth: bool) -> Option<UpstreamProxy> {
     };
     let (host, port) = if let Some(bare) = rest.strip_prefix('[') {
         let (host, tail) = bare.split_once(']')?;
-        if host.is_empty() {
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
             return None;
         }
-        let port = match tail.strip_prefix(':') {
-            Some(port) => port.parse::<u16>().ok()?,
-            None if tail.is_empty() => default_port,
-            None => return None,
+        let port = match tail {
+            "" => default_port,
+            tail => tail.strip_prefix(':')?.parse::<u16>().ok()?,
         };
         (host, port)
     } else {
+        if rest.contains(['[', ']']) {
+            return None;
+        }
         match rest.split_once(':') {
-            Some((host, port)) if !host.is_empty() => (host, port.parse::<u16>().ok()?),
-            _ => (rest, default_port),
+            Some((host, port)) => {
+                if host.contains(':') {
+                    return None;
+                }
+                (host, port.parse::<u16>().ok()?)
+            }
+            None => (rest, default_port),
         }
     };
-    if host.is_empty() {
+    if port == 0 || !proxy_host_valid(host) {
         return None;
     }
     let (user, password) = match userinfo {
         Some(raw) => {
+            if raw.is_empty() || raw.chars().any(|ch| ch.is_control()) {
+                return None;
+            }
             let (user, password) = raw.split_once(':').unwrap_or((raw, ""));
             let user = percent_decode(user);
-            if user.is_empty() {
+            let password = percent_decode(password);
+            if user.is_empty()
+                || user.chars().any(char::is_control)
+                || password.chars().any(char::is_control)
+            {
                 return None;
             }
             (
                 Some(std::sync::Arc::from(user)),
-                Some(std::sync::Arc::from(percent_decode(password))),
+                Some(std::sync::Arc::from(password)),
             )
         }
         None => (None, None),
@@ -308,22 +351,46 @@ pub(crate) fn upstream_proxy_with_auth(text: &str) -> Option<UpstreamProxy> {
 /// A bare `host:port`, `user:pass@host:port` or `host:port:user:pass` explicit hop: the app treats a schemeless `--api-proxy` as SOCKS5.
 pub(crate) fn explicit_proxy(text: &str) -> Option<UpstreamProxy> {
     let text = text.trim();
-    if text.contains("://") {
+    if text.is_empty()
+        || text.contains("://")
+        || text.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+    {
         return None;
     }
     if text.contains('@') {
         return parse_proxy(&format!("socks5://{text}"), true);
     }
-    let parts: Vec<&str> = text.split(':').collect();
+    if let Some(rest) = text.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
+        let tail = tail.strip_prefix(':')?;
+        if let Some((port, credentials)) = tail.split_once(':') {
+            let (user, password) = credentials.split_once(':')?;
+            if user.is_empty() || port.is_empty() || port.parse::<u16>().ok()? == 0 {
+                return None;
+            }
+            return parse_proxy(
+                &format!("socks5://{user}:{password}@[{host}]:{port}"),
+                true,
+            );
+        }
+        return parse_proxy(&format!("socks5://[{host}]:{tail}"), true);
+    }
+    let parts: Vec<&str> = text.splitn(4, ':').collect();
     if parts.len() == 4 {
-        let host = parts[0].trim();
-        let port = parts[1].trim();
-        let user = parts[2].trim();
-        let password = parts[3].trim();
+        let host = parts[0];
+        let port = parts[1];
+        let user = parts[2];
+        let password = parts[3];
         if host.is_empty() || port.is_empty() || user.is_empty() {
             return None;
         }
-        return parse_proxy(&format!("socks5://{user}:{password}@{host}:{port}"), true);
+        return parse_proxy(
+            &format!("socks5://{user}:{password}@{host}:{port}"),
+            true,
+        );
     }
     parse_proxy(&format!("socks5://{text}"), true)
 }
@@ -721,6 +788,12 @@ fn hop_connect(
     port: u16,
     auth_header: Option<&str>,
 ) -> Result<(), Failure> {
+    if !proxy_host_valid(host) {
+        return Err(Failure::Io);
+    }
+    if auth_header.is_some_and(|auth| auth.chars().any(char::is_control)) {
+        return Err(Failure::Io);
+    }
     // The digits land at the end of a stack array, as the masquerade answer puts its status there.
     let mut digits = [0u8; 5];
     let mut at = digits.len();
@@ -5981,6 +6054,55 @@ mod tests {
         ] {
             assert!(upstream_proxy(bad).is_none(), "{bad:?} refuses");
         }
+    }
+
+    #[test]
+    fn malformed_proxy_authorities_and_credentials_are_refused() {
+        for bad in [
+            "http://host:0",
+            "socks5://host:0",
+            "http://host\r\nX-Injected: yes",
+            "http://host name:8080",
+            "http://[::1]:0",
+            "http://[]:8080",
+            "http://[not-ipv6]:8080",
+            "http://host:99999",
+            "socks5://user:pass@host:1080",
+            "http://u:p@host:80\r\n",
+        ] {
+            assert!(upstream_proxy(bad).is_none(), "{bad:?}");
+        }
+        for bad in [
+            "http://u:p%0d%0a@host:80",
+            "http://u%0a:p@host:80",
+            "http://:p@host:80",
+        ] {
+            assert!(upstream_proxy_with_auth(bad).is_none(), "{bad:?}");
+        }
+        for (text, want_host, want_port, want_user) in [
+            ("[::1]:1080", "::1", 1080, None),
+            ("[::1]:1080:u:p", "::1", 1080, Some("u")),
+            ("u:p@[::1]:1080", "::1", 1080, Some("u")),
+            ("host.example:1080:u:p", "host.example", 1080, Some("u")),
+        ] {
+            let proxy = explicit_proxy(text).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!((&*proxy.host, proxy.port, proxy.user.as_deref()), (want_host, want_port, want_user), "{text}");
+        }
+        for bad in ["[::1]:0", "[::1]:1080:u", "host:0", "host name:80"] {
+            assert!(explicit_proxy(bad).is_none(), "{bad:?}");
+        }
+        // A refused authority is rejected before any CONNECT bytes reach the hop.
+        let front = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let addr = front.local_addr().expect("addr");
+        let mut client = Connection::connect(addr).expect("connects");
+        assert_eq!(
+            hop_connect(&mut client, "edge.test\r\nX: y", 2499, None).err(),
+            Some(Failure::Io)
+        );
+        let (mut hop, _) = front.accept().expect("accepts");
+        hop.set_read_timeout(Some(Duration::from_millis(100))).expect("timeout");
+        let mut byte = [0u8; 1];
+        assert!(hop.read(&mut byte).is_err(), "no injected head reached the hop");
     }
 
     #[test]
