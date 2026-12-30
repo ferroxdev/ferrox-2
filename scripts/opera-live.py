@@ -39,8 +39,6 @@ DEFAULT_MEM_RATIO = 1.0
 DEFAULT_LATENCY_RATIO = 1.0
 DEFAULT_JITTER_RATIO = 1.0
 LATENCY_ROUNDS = 32
-NETWORK_TOLERANCE = 0.05
-JITTER_NOISE_MS = 20.0
 SETTLE_SECS = 0.3
 ENDPOINT_ATTEMPTS = 2
 ENDPOINT_TIMEOUT_SECS = 180
@@ -327,7 +325,7 @@ def discover_cli_endpoint(
         last = f"no endpoint in output: {result.stdout.strip()[:300]!r}"
         time.sleep(1.0)
     print(
-        f"::error::could not discover one Opera endpoint to pin both lanes: {last}",
+        f"::error::could not discover one Opera endpoint to pin every lane: {last}",
         file=sys.stderr,
     )
     return None
@@ -367,7 +365,7 @@ def write_pinned_cli_state(path: Path, endpoint: str, region: str = "EU") -> Non
     path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
 
 
-PYPROXY_WRAPPER = """import os
+PYPROXY_WRAPPER = r"""import os
 import runpy
 import sys
 
@@ -1279,11 +1277,9 @@ def build_report(
         "ratio is native over reference; CPU, RSS, latency and jitter ratios are reference "
         "over native; every ratio is higher-is-better for native and gates at speed >= "
         f"{min_speed:g}x, CPU >= {min_cpu:g}x, RSS >= {min_mem:g}x, latency >= "
-        f"{min_latency:g}x and jitter >= {min_jitter:g}x. Speed, latency and jitter allow "
-        f"the shared-runner {NETWORK_TOLERANCE:.0%} noise band around the threshold, and "
-        f"jitter also allows a {JITTER_NOISE_MS:g} ms absolute MAD difference, because the "
-        "external edge moves faster than that between sequential lanes. Reference failures "
-        "are warning lines, not gates; native legs and ratios against complete references gate."
+        f"{min_latency:g}x and jitter >= {min_jitter:g}x, with no noise band. Reference "
+        "failures are warning lines, not gates; native legs and ratios against complete "
+        "references gate."
     )
     lines.append("")
     lines.append(
@@ -1378,9 +1374,7 @@ def build_report(
             latency_ratio_text = "n/a"
             jitter_ratio_text = "n/a"
             gates = []
-            if speed_ratio is not None and below_ratio(
-                speed_ratio, min_speed, NETWORK_TOLERANCE
-            ):
+            if speed_ratio is not None and below_ratio(speed_ratio, min_speed):
                 gates.append(f"speed {speed_ratio:.2f}x < {min_speed:g}x")
             if cpu_ratio is not None and below_ratio(cpu_ratio, min_cpu):
                 gates.append(f"CPU {cpu_ratio:.2f}x < {min_cpu:g}x")
@@ -1404,15 +1398,13 @@ def build_report(
                         reference_latency[2], native_latency[2]
                     )
                     if latency_ratio is not None and below_ratio(
-                        latency_ratio, min_latency, NETWORK_TOLERANCE
+                        latency_ratio, min_latency
                     ):
                         gates.append(
                             f"latency {latency_ratio:.2f}x < {min_latency:g}x"
                         )
-                    if (
-                        jitter_ratio is not None
-                        and below_ratio(jitter_ratio, min_jitter, NETWORK_TOLERANCE)
-                        and native_latency[2] > reference_latency[2] + JITTER_NOISE_MS
+                    if jitter_ratio is not None and below_ratio(
+                        jitter_ratio, min_jitter
                     ):
                         gates.append(f"jitter {jitter_ratio:.2f}x < {min_jitter:g}x")
             if gates:
@@ -1631,11 +1623,6 @@ def report_selftest() -> int:
     if below_ratio(0.9999999999999949, 1.0) or not below_ratio(0.99, 1.0):
         print("selftest: near-equal ratio tolerance is wrong", file=sys.stderr)
         return 1
-    if below_ratio(0.98, 1.0, NETWORK_TOLERANCE) or not below_ratio(
-        0.94, 1.0, NETWORK_TOLERANCE
-    ):
-        print("selftest: network noise band is wrong", file=sys.stderr)
-        return 1
     edge_jitter: dict[tuple[str, str], list[float]] = {}
     for front, lanes in FRONT_LANES.items():
         for lane in lanes:
@@ -1644,8 +1631,8 @@ def report_selftest() -> int:
     report, failures = build_report(
         fresh, {}, None, DEFAULT_BYTES, DEFAULT_ROUNDS, 1.0, 1.0, 1.0, edge_jitter,
     )
-    if failures or "FAIL" in report:
-        print("selftest: edge jitter inside the absolute floor was gated", file=sys.stderr)
+    if not failures or "socks vs opera-proxy-cli: jitter" not in report:
+        print("selftest: a jitterier native leg was not gated", file=sys.stderr)
         return 1
     equal_jitter: dict[tuple[str, str], list[float]] = {}
     for front, lanes in FRONT_LANES.items():
@@ -1716,6 +1703,39 @@ def report_selftest() -> int:
     for needle in ("SEClient.discover", "OPERA_ENDPOINT", "pinned endpoint"):
         if needle not in PYPROXY_WRAPPER:
             print(f"selftest: pyproxy wrapper lost {needle!r}", file=sys.stderr)
+            return 1
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        source = root / "source"
+        (source / "core").mkdir(parents=True)
+        (source / "core" / "__init__.py").write_text("", encoding="utf-8")
+        (source / "core" / "seclient.py").write_text(
+            "class SEClient:\n"
+            "    def discover(self, country_code):\n"
+            "        return [{'ip': '192.0.2.1', 'ports': [443]}]\n",
+            encoding="utf-8",
+        )
+        (source / "proxy.py").write_text(
+            "from core.seclient import SEClient\n"
+            "print(SEClient().discover('EU'))\n",
+            encoding="utf-8",
+        )
+        wrapper = write_pyproxy_wrapper(root)
+        env = os.environ.copy()
+        env["OPERA_ENDPOINT"] = "192.0.2.44:443"
+        result = subprocess.run(
+            [sys.executable, str(wrapper), str(source)],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=30,
+        )
+        if (
+            result.returncode != 0
+            or "192.0.2.44" not in result.stdout
+            or "opera-vpn-proxy pinned endpoint: 192.0.2.44:443" not in result.stderr
+        ):
+            print(f"selftest: pyproxy wrapper did not pin: {result.stderr}", file=sys.stderr)
             return 1
     print("opera-live selftest ok")
     return 0
