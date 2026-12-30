@@ -9,6 +9,7 @@ runner, and `report` turns the measured legs into the summary and ratio gates.
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
 import re
@@ -41,6 +42,8 @@ LATENCY_ROUNDS = 32
 NETWORK_TOLERANCE = 0.05
 JITTER_NOISE_MS = 20.0
 SETTLE_SECS = 0.3
+ENDPOINT_ATTEMPTS = 2
+ENDPOINT_TIMEOUT_SECS = 180
 ENGINE_FILES = ("mod.rs", "proxy.rs", "se.rs", "tls.rs", "servers.csv")
 ADAPTER_LOCK = Path(__file__).with_name("xvpn-adapter.lock")
 FRONT_LANES = {
@@ -222,6 +225,114 @@ def clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     if extra:
         env.update(extra)
     return env
+
+
+def valid_endpoint(value: str) -> bool:
+    host, sep, port = value.rpartition(":")
+    if not sep or not host or not port.isdigit():
+        return False
+    number = int(port)
+    return 1 <= number <= 65535 and not any(ch.isspace() for ch in value)
+
+
+def parse_cli_endpoints(output: str) -> list[str]:
+    endpoints: list[str] = []
+    for line in output.splitlines():
+        value = line.strip()
+        if value.startswith("#") or not valid_endpoint(value):
+            continue
+        if value not in endpoints:
+            endpoints.append(value)
+    return endpoints
+
+
+def discover_cli_endpoint(
+    cli: Path, runtime: Path, work_dir: Path, region: str = "EU"
+) -> str | None:
+    state = runtime / "cli-discover-state.json"
+    last = "no attempt"
+    for attempt in range(1, ENDPOINT_ATTEMPTS + 1):
+        state.write_text(
+            json.dumps({"feed_attempt_at": int(time.time() * 1000)}),
+            encoding="utf-8",
+        )
+        try:
+            result = subprocess.run(
+                [
+                    str(cli),
+                    "-country",
+                    region.lower(),
+                    "-list-proxies",
+                    "-state",
+                    str(state),
+                    "-no-relay",
+                    "-no-feed",
+                ],
+                cwd=work_dir,
+                capture_output=True,
+                text=True,
+                env=clean_env(),
+                timeout=ENDPOINT_TIMEOUT_SECS,
+            )
+        except (OSError, subprocess.SubprocessError) as why:
+            last = str(why)
+            time.sleep(1.0)
+            continue
+        if result.returncode != 0:
+            last = f"exit {result.returncode}: {result.stderr.strip()[-300:]}"
+            time.sleep(1.0)
+            continue
+        endpoints = parse_cli_endpoints(result.stdout)
+        if endpoints:
+            return endpoints[0]
+        last = f"no endpoint in output: {result.stdout.strip()[:300]!r}"
+        time.sleep(1.0)
+    print(
+        f"::error::could not discover one Opera endpoint to pin both lanes: {last}",
+        file=sys.stderr,
+    )
+    return None
+
+
+def write_pinned_native_config(source: Path, target: Path, endpoint: str) -> None:
+    try:
+        document = json.loads(source.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as why:
+        raise SystemExit(f"cannot read native config {source}: {why}")
+    outbounds = document.get("outbounds")
+    if not isinstance(outbounds, list):
+        raise SystemExit(f"native config {source} has no outbounds list")
+    for outbound in outbounds:
+        if isinstance(outbound, dict) and outbound.get("protocol") == "opera":
+            settings = outbound.setdefault("settings", {})
+            if not isinstance(settings, dict):
+                raise SystemExit(f"native config {source} has non-object Opera settings")
+            settings["overrideProxyAddress"] = endpoint
+            target.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+            return
+    raise SystemExit(f"native config {source} has no opera outbound")
+
+
+def write_pinned_cli_state(path: Path, endpoint: str, region: str = "EU") -> None:
+    document = {
+        "endpoints": {region.upper(): [endpoint]},
+        "endpoint_cooldown": {},
+        "api_profile_preferred": {},
+        "api_profile_cooldown": {},
+        "launch_plan_stats": {},
+        "plan_promoted": {},
+        "sni_stats": {},
+        "mask_stats": {},
+        "sessions": {},
+    }
+    path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+
+
+def log_contains(path: Path, needle: str) -> bool:
+    try:
+        return needle in path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
 
 
 def curl(
@@ -782,10 +893,19 @@ def run_live(args: argparse.Namespace) -> int:
     print(f"download target: {target_url}")
     results: dict[str, bool] = {}
 
+    cli = Path(args.cli)
+    endpoint = discover_cli_endpoint(cli, runtime, work_dir, args.region)
+    if endpoint is None:
+        return 1
+    print(f"pinned endpoint: {endpoint}")
+    pinned_native_config = runtime / "native-live.json"
+    write_pinned_native_config(Path(args.native_config), pinned_native_config, endpoint)
+    write_pinned_cli_state(cli_state_file, endpoint, args.region)
+
     native = Path(args.ferrox)
     results["native"] = run_lane(
         "native",
-        [str(native), "run", "-c", str(args.native_config)],
+        [str(native), "run", "-c", str(pinned_native_config)],
         work_dir,
         {"RUST_BACKTRACE": "full"},
         [("socks", args.socks_port), ("http", args.http_port)],
@@ -798,8 +918,12 @@ def run_live(args: argparse.Namespace) -> int:
         rounds,
         target_url,
     )
+    if results["native"] and not log_contains(
+        work_dir / "opera-native.log", f"opera: tunnel pinned to {endpoint}"
+    ):
+        print("::error::native lane did not log the pinned endpoint", file=sys.stderr)
+        return 1
 
-    cli = Path(args.cli)
     results["opera-proxy-cli"] = run_lane(
         "opera-proxy-cli",
         [
@@ -827,6 +951,11 @@ def run_live(args: argparse.Namespace) -> int:
         rounds,
         target_url,
     )
+    if results["opera-proxy-cli"] and not log_contains(
+        work_dir / "opera-opera-proxy-cli.log", f"Endpoint override: {endpoint}"
+    ):
+        print("::error::opera-proxy-cli did not log the pinned endpoint", file=sys.stderr)
+        return 1
 
     xvpn = Path(args.xvpn)
     results["x-vpn"] = run_lane(
@@ -1046,7 +1175,10 @@ def build_report(
         f"{rounds} x {bytes_each // 1_000_000} MB sequentially "
         "from the same direct-selected HTTPS target. "
         "`opera-proxy-cli` runs with `-country eu -no-relay -no-feed` so its bootstrap API "
-        "path matches the native default; `x-vpn` is a CI-generated headless adapter around "
+        "path matches the native default. Both native and `opera-proxy-cli` are pinned to the "
+        "same discovered EU edge endpoint (the native override and the CLI endpoint cache) so "
+        "the throughput and latency ratios compare implementations on one server; `x-vpn` "
+        "is a CI-generated headless adapter around "
         "the pinned engine that retries bounded sessions until the requested region is "
         "present, selected and current, failing the reference leg when it is unavailable; "
         "`opera-vpn-proxy` serves HTTP only on its fixed "
@@ -1437,6 +1569,43 @@ def report_selftest() -> int:
     if failures or "FAIL" in report:
         print("selftest: equal jitter failed through float rounding", file=sys.stderr)
         return 1
+    if parse_cli_endpoints(
+        "log line\n# discovered endpoint for EU\n192.0.2.44:443\n"
+    ) != ["192.0.2.44:443"]:
+        print("selftest: CLI endpoint output was not parsed", file=sys.stderr)
+        return 1
+    if valid_endpoint("192.0.2.44:99999") or valid_endpoint("not an endpoint"):
+        print("selftest: invalid endpoint passed validation", file=sys.stderr)
+        return 1
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        source = root / "native.json"
+        source.write_text(
+            json.dumps(
+                {
+                    "inbounds": [],
+                    "outbounds": [
+                        {"protocol": "opera", "settings": {"country": "eu"}}
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        target = root / "pinned.json"
+        write_pinned_native_config(source, target, "192.0.2.44:443")
+        pinned = json.loads(target.read_text(encoding="utf-8"))
+        if (
+            pinned["outbounds"][0]["settings"].get("overrideProxyAddress")
+            != "192.0.2.44:443"
+        ):
+            print("selftest: native config was not pinned", file=sys.stderr)
+            return 1
+        state = root / "cli-state.json"
+        write_pinned_cli_state(state, "192.0.2.44:443")
+        seeded = json.loads(state.read_text(encoding="utf-8"))
+        if seeded.get("endpoints", {}).get("EU") != ["192.0.2.44:443"]:
+            print("selftest: CLI endpoint cache was not seeded", file=sys.stderr)
+            return 1
     for needle in (
         "REGION_ATTEMPTS",
         ".locations()",

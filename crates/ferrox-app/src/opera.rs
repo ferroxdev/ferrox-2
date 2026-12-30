@@ -1516,6 +1516,11 @@ impl OperaOut {
         if verbosity > 0 && upstream_tunnel {
             eprintln!("opera: upstream carries the API, bootstrap DNS and the tunnel");
         }
+        if verbosity > 0
+            && let Some(raw) = &settings.override_proxy_address
+        {
+            eprintln!("opera: tunnel pinned to {raw}");
+        }
         let initial_generation = runtime.generation;
         let health_wake: Arc<Mutex<Option<std::thread::Thread>>> = Arc::new(Mutex::new(None));
         let warm = Arc::new(WarmPool::new(target));

@@ -12,9 +12,11 @@ name: Opera lane (live comparison)
 # Reference failures are warning lines in the summary, not red lanes. The
 # native legs gate, and every ratio gates at the dispatch thresholds (default
 # 1.0x; speed is native/reference and CPU/RSS/latency/jitter are
-# reference/native, so a higher ratio always favours native). Speed, latency
-# and jitter tolerate the shared runner's 5% noise band; jitter also tolerates
-# a 20 ms absolute MAD difference. No account and no
+# reference/native, so a higher ratio always favours native). Native and
+# opera-proxy-cli are pinned to the same CLI-discovered EU endpoint so their
+# ratios share one edge server. Speed, latency and jitter tolerate the shared
+# runner's 5% noise band; jitter also tolerates a 20 ms absolute MAD
+# difference. No account and no
 # secrets: registration is anonymous. The schedule is weekly because the
 # service and the runner egress are external; `ci.yml` owns the unit gates.
 on:
