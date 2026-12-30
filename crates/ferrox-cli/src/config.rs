@@ -1726,10 +1726,185 @@ pub fn plan_ports(options: &Options, paths: &Paths, scan: bool) -> Result<Ports,
     Ok(ports)
 }
 
+const CONFIG_CONVERT_DEPTH_MAX: usize = 64;
+
+/// Reads a verbatim config in the JSON, YAML or TOML spelling the engine already accepts.
+fn config_document(path: &Path, text: &str) -> Result<Value, String> {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "yaml" | "yml" => {
+            let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(text)
+                .map_err(|error| format!("failed to convert yaml to json: {error}"))?;
+            yaml_value(&value, 0)
+        }
+        "toml" => {
+            let value: toml::Value = toml::from_str(text)
+                .map_err(|error| format!("failed to convert toml to map: {error}"))?;
+            toml_value(&value, 0)
+        }
+        _ => serde_json::from_str(text).map_err(|error| error.to_string()),
+    }
+}
+
+fn yaml_value(value: &serde_yaml_ng::Value, depth: usize) -> Result<Value, String> {
+    use serde_yaml_ng::Value as Yaml;
+    if depth > CONFIG_CONVERT_DEPTH_MAX {
+        return Err("failed to convert yaml to json: nesting too deep".to_owned());
+    }
+    Ok(match value {
+        Yaml::Null => Value::Null,
+        Yaml::Bool(value) => Value::Bool(*value),
+        Yaml::Number(number) => {
+            if let Some(value) = number.as_i64() {
+                Value::Number(value.into())
+            } else if let Some(value) = number.as_u64() {
+                Value::Number(value.into())
+            } else if let Some(value) = number.as_f64().and_then(serde_json::Number::from_f64) {
+                Value::Number(value)
+            } else {
+                return Err(format!(
+                    "failed to convert yaml to json: unsupported number {number:?}"
+                ));
+            }
+        }
+        Yaml::String(value) => Value::String(value.clone()),
+        Yaml::Sequence(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| yaml_value(item, depth + 1))
+                .collect::<Result<_, _>>()?,
+        ),
+        Yaml::Mapping(map) => yaml_mapping(map, depth)?,
+        Yaml::Tagged(tagged) => yaml_value(&tagged.value, depth + 1)?,
+    })
+}
+
+fn yaml_mapping(map: &serde_yaml_ng::Mapping, depth: usize) -> Result<Value, String> {
+    if depth > CONFIG_CONVERT_DEPTH_MAX {
+        return Err("failed to convert yaml to json: nesting too deep".to_owned());
+    }
+    let mut explicit: Vec<(String, Value)> = Vec::new();
+    let mut merge_values = Vec::new();
+    for (key, value) in map {
+        let key = yaml_key(key)?;
+        if key == "<<"
+            && matches!(
+                value,
+                serde_yaml_ng::Value::Mapping(_) | serde_yaml_ng::Value::Sequence(_)
+            )
+        {
+            merge_values.push(value);
+        } else {
+            if explicit.iter().any(|(have, _)| have == &key) {
+                return Err(format!(
+                    "failed to convert yaml to json: duplicate map key {key:?}"
+                ));
+            }
+            explicit.push((key, yaml_value(value, depth + 1)?));
+        }
+    }
+    let mut inherited: Vec<(String, Value)> = Vec::new();
+    for value in merge_values {
+        for source in yaml_merge_sources(value, depth + 1)? {
+            let Value::Object(source) = source else {
+                continue;
+            };
+            for (key, value) in source {
+                if !explicit.iter().any(|(have, _)| have == &key)
+                    && !inherited.iter().any(|(have, _)| have == &key)
+                {
+                    inherited.push((key, value));
+                }
+            }
+        }
+    }
+    explicit.extend(inherited);
+    explicit.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut out = Map::new();
+    for (key, value) in explicit {
+        out.insert(key, value);
+    }
+    Ok(Value::Object(out))
+}
+
+fn yaml_key(key: &serde_yaml_ng::Value) -> Result<String, String> {
+    use serde_yaml_ng::Value as Yaml;
+    match key {
+        Yaml::String(key) => Ok(key.clone()),
+        Yaml::Number(number) => number
+            .as_i64()
+            .map(|value| value.to_string())
+            .or_else(|| number.as_u64().map(|value| value.to_string()))
+            .ok_or_else(|| {
+                format!("failed to convert yaml to json: map key {number:?} is not an integer")
+            }),
+        key => Err(format!(
+            "failed to convert yaml to json: map key {key:?} is not a string"
+        )),
+    }
+}
+
+fn yaml_merge_sources(value: &serde_yaml_ng::Value, depth: usize) -> Result<Vec<Value>, String> {
+    if depth > CONFIG_CONVERT_DEPTH_MAX {
+        return Err("failed to convert yaml to json: nesting too deep".to_owned());
+    }
+    match value {
+        serde_yaml_ng::Value::Mapping(map) => Ok(vec![yaml_mapping(map, depth)?]),
+        serde_yaml_ng::Value::Sequence(items) => items
+            .iter()
+            .map(|item| match item {
+                serde_yaml_ng::Value::Mapping(map) => yaml_mapping(map, depth + 1),
+                _ => Err("failed to convert yaml to json: merge value is not a mapping".to_owned()),
+            })
+            .collect(),
+        _ => Err("failed to convert yaml to json: merge value is not a mapping".to_owned()),
+    }
+}
+
+fn toml_value(value: &toml::Value, depth: usize) -> Result<Value, String> {
+    if depth > CONFIG_CONVERT_DEPTH_MAX {
+        return Err("failed to convert toml to map: nesting too deep".to_owned());
+    }
+    Ok(match value {
+        toml::Value::String(value) => Value::String(value.clone()),
+        toml::Value::Integer(value) => Value::Number((*value).into()),
+        toml::Value::Float(value) => {
+            let Some(number) = value
+                .is_finite()
+                .then(|| serde_json::Number::from_f64(*value))
+                .flatten()
+            else {
+                return Err(format!(
+                    "failed to convert toml to map: unsupported number {value}"
+                ));
+            };
+            Value::Number(number)
+        }
+        toml::Value::Boolean(value) => Value::Bool(*value),
+        toml::Value::Datetime(value) => Value::String(value.to_string()),
+        toml::Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| toml_value(item, depth + 1))
+                .collect::<Result<_, _>>()?,
+        ),
+        toml::Value::Table(table) => Value::Object(
+            table
+                .iter()
+                .map(|(key, value)| Ok((key.clone(), toml_value(value, depth + 1)?)))
+                .collect::<Result<Map<String, Value>, String>>()?,
+        ),
+    })
+}
+
 pub fn front_listeners(path: &Path, list: &str) -> Vec<(String, String)> {
     let document = read_trim_checked(path)
         .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        .and_then(|text| config_document(path, &text).ok());
     let inbounds = document
         .as_ref()
         .and_then(|document| document.get("inbounds"))
@@ -1762,7 +1937,7 @@ pub fn config_fronts(
 ) -> Result<String, String> {
     let text = read_trim_checked(Path::new(path))
         .map_err(|error| format!("cannot read config {path}: {error}"))?;
-    let document: Value = serde_json::from_str(&text)
+    let document = config_document(Path::new(path), &text)
         .map_err(|error| format!("cannot read config {path}: {error}"))?;
     let mut order: Vec<String> = Vec::new();
     if let Some(inbounds) = document.get("inbounds").and_then(Value::as_array) {
@@ -1837,7 +2012,7 @@ pub fn config_fronts(
 pub fn config_has_tun(path: &str) -> Result<bool, String> {
     let text = read_trim_checked(Path::new(path))
         .map_err(|error| format!("cannot read config {path}: {error}"))?;
-    let document: Value = serde_json::from_str(&text)
+    let document = config_document(Path::new(path), &text)
         .map_err(|error| format!("cannot read config {path}: {error}"))?;
     Ok(document
         .get("inbounds")
@@ -2490,6 +2665,44 @@ mod tests {
         .unwrap();
         let error = config_fronts(file.to_str().unwrap(), true, false, "").unwrap_err();
         assert!(error.contains("not loopback"));
+    }
+
+    #[test]
+    fn config_fronts_and_tun_accept_yaml_and_toml() {
+        let dir = scratch("formats");
+        let yaml = dir.join("config.yaml");
+        std::fs::write(
+            &yaml,
+            "base: &base\n  listen: 127.0.0.1\n  port: 1080\ninbounds:\n  - <<: *base\n    protocol: socks\n  - protocol: http\n    listen: 127.0.0.1\n    port: 8080\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config_fronts(yaml.to_str().unwrap(), false, false, "").unwrap(),
+            "socks,http"
+        );
+        assert!(!config_has_tun(yaml.to_str().unwrap()).unwrap());
+        assert_eq!(
+            front_listeners(&yaml, "socks,http"),
+            [
+                ("socks".to_owned(), "127.0.0.1".to_owned()),
+                ("http".to_owned(), "127.0.0.1".to_owned())
+            ]
+        );
+        let yaml_tun = dir.join("tun.yml");
+        std::fs::write(&yaml_tun, "inbounds:\n  - protocol: tun\n").unwrap();
+        assert!(config_has_tun(yaml_tun.to_str().unwrap()).unwrap());
+
+        let toml = dir.join("config.toml");
+        std::fs::write(
+            &toml,
+            "[[inbounds]]\nprotocol = \"mixed\"\nlisten = \"127.0.0.1\"\nport = 1080\n\n[[inbounds]]\nprotocol = \"tun\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config_fronts(toml.to_str().unwrap(), false, false, "").unwrap(),
+            "mixed"
+        );
+        assert!(config_has_tun(toml.to_str().unwrap()).unwrap());
     }
 
     #[test]

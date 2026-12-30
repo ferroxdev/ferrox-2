@@ -1609,7 +1609,7 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
             }
             "--config" => {
                 options.outbound = Some(Outbound::Config);
-                options.config_file = need(&args, index, "config", "a JSON config path").to_owned();
+                options.config_file = need(&args, index, "config", "a config path").to_owned();
                 index += 2;
             }
             "--email" => {
@@ -2151,7 +2151,7 @@ outbound (choose one)
   --link URL             any share link: vless, vmess, trojan, ss/ss2022,
                          hysteria/2, tuic, juicity, anytls, shadowtls, snell, ssh,
                          naive, wireguard, socks or http
-  --config FILE          any JSON config this binary serves, used verbatim
+  --config FILE          any JSON, YAML or TOML config this binary serves, used verbatim
 
 foxy options
   --email ADDR           Firefox account, else FOXY_EMAIL, else the credentials file

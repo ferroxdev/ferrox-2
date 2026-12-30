@@ -957,6 +957,8 @@ dependencies = [
  "libc",
  "rpassword",
  "serde_json",
+ "serde_yaml_ng",
+ "toml",
  "windows-sys 0.101.0",
 ]
 
