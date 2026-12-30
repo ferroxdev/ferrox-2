@@ -1082,6 +1082,7 @@ fn write_atomic_mode(path: &Path, text: &str, mode: u32) -> Result<(), String> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    #[cfg(unix)]
     let existed = parent.is_dir();
     std::fs::create_dir_all(parent)
         .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
