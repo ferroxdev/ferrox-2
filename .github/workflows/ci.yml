@@ -145,6 +145,7 @@ jobs:
           python3 scripts/dns-proof.py --selftest
           python3 scripts/cloudflared-proof.py --selftest
           python3 scripts/hysteria-proof.py --selftest
+          python3 scripts/proof-lock-scope.py --selftest
           python3 scripts/rewrite-depinfo.py --selftest
           ./scripts/run-benchmark-matrix.sh --selftest
           ./scripts/release-plan.sh --selftest
@@ -373,12 +374,19 @@ jobs:
             echo "run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          changed=0
           files=(
-            Cargo.toml Cargo.lock crates/ferrox-core/Cargo.toml crates/ferrox-bench/Cargo.toml
+            Cargo.toml crates/ferrox-core/Cargo.toml crates/ferrox-bench/Cargo.toml
             crates/ferrox-core/src/alloc_count.rs crates/ferrox-core/src/openvpn
             crates/ferrox-bench/src/bin/openvpn-proof.rs scripts/openvpn-proof.py
           )
-          if git diff --quiet "$BASE"...HEAD -- "${files[@]}"; then
+          if ! git diff --quiet "$BASE"...HEAD -- "${files[@]}"; then
+            changed=1
+          elif ! git diff --quiet "$BASE"...HEAD -- Cargo.lock \
+            && python3 scripts/proof-lock-scope.py base/Cargo.lock Cargo.lock ferrox-bench; then
+            changed=1
+          fi
+          if [[ "$changed" == 0 ]]; then
             echo "run=false" >> "$GITHUB_OUTPUT"
             echo "OpenVPN proof skipped: no measured core OpenVPN file changed." >> "$GITHUB_STEP_SUMMARY"
           else
@@ -468,14 +476,21 @@ jobs:
             echo "run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          changed=0
           files=(
-            Cargo.toml Cargo.lock crates/ferrox-core/Cargo.toml crates/ferrox-bench/Cargo.toml
+            Cargo.toml crates/ferrox-core/Cargo.toml crates/ferrox-bench/Cargo.toml
             crates/ferrox-core/src/hysteria.rs crates/ferrox-core/src/hysteria_v1.rs
             crates/ferrox-core/src/foxy crates/ferrox-core/src/keystream.rs
             crates/ferrox-core/src/alloc_count.rs
             crates/ferrox-bench/src/bin/hysteria-proof.rs scripts/hysteria-proof.py
           )
-          if git diff --quiet "$BASE"...HEAD -- "${files[@]}"; then
+          if ! git diff --quiet "$BASE"...HEAD -- "${files[@]}"; then
+            changed=1
+          elif ! git diff --quiet "$BASE"...HEAD -- Cargo.lock \
+            && python3 scripts/proof-lock-scope.py base/Cargo.lock Cargo.lock ferrox-bench; then
+            changed=1
+          fi
+          if [[ "$changed" == 0 ]]; then
             echo "run=false" >> "$GITHUB_OUTPUT"
             echo "Hysteria proof skipped: no measured core Hysteria file changed." >> "$GITHUB_STEP_SUMMARY"
           else
