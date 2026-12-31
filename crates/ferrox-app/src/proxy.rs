@@ -43865,11 +43865,12 @@ fn serve_socks_udp_foxy(
                         streams.insert(dest, Lane { lane, stop, dead });
                     }
                     if let Some(entry) = streams.get(&dest) {
-                        let write = {
-                            let Ok(mut lane) = entry.lane.lock() else {
-                                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "lane"))
-                            };
-                            lane.write(payload)
+                        let write = match entry.lane.lock() {
+                            Ok(mut lane) => lane.write(payload),
+                            Err(_) => Err(std::io::Error::new(
+                                std::io::ErrorKind::BrokenPipe,
+                                "lane",
+                            )),
                         };
                         match write {
                             // A lane whose credit the edge has not granted yet loses the datagram rather than the lane: reading is what earns the grant back, and the reader thread keeps reading.
