@@ -206,45 +206,15 @@ source_patterns = [
 
 
 def package_issues(path, text):
-    # js-sys's tokio edge is cfg(all(target_os = "emscripten", wasm_bindgen_unstable_tokio)) only.
-    packages = []
-    dependents = {}
-    current = None
-    in_deps = False
+    issues = []
     for number, line in enumerate(text.splitlines(), 1):
         match = re.match(r'^name = "([^"]+)"\s*$', line)
-        if match:
-            current = {"name": match.group(1), "line": number, "deps": []}
-            packages.append(current)
-            in_deps = False
+        if not match:
             continue
-        if current is None:
-            continue
-        if line.startswith("dependencies = ["):
-            in_deps = True
-            continue
-        if in_deps:
-            if line.startswith("]"):
-                in_deps = False
-                continue
-            dep = re.match(r'^ *"([^"]+)"', line)
-            if dep:
-                current["deps"].append(dep.group(1).split()[0])
-    for package in packages:
-        for dep in package["deps"]:
-            dependents.setdefault(dep, set()).add(package["name"])
-    issues = []
-    for package in packages:
-        name = package["name"]
-        number = package["line"]
-        emscripten_only = (
-            name == runtime_name
-            and dependents.get(name) == {"js-sys"}
-            and dependents.get("js-sys", set()) <= {"getrandom", "wasm-bindgen"}
-        )
-        if forbidden_package(name) and not emscripten_only:
+        name = match.group(1)
+        if forbidden_package(name):
             issues.append(f"{path}:{number}: forbidden async runtime package `{name}`")
-        elif name.lower() in banned and not emscripten_only:
+        elif name.lower() in banned:
             issues.append(f"{path}:{number}: banned package `{name}` from deny.toml")
     return issues
 
@@ -339,26 +309,6 @@ def selftest_checks():
     bad_lock = '[[package]]\nname = "' + runtime_name + '"\nversion = "1.0.0"\n'
     if not package_issues("Cargo.lock", bad_lock):
         return "lock scan accepted a forbidden package"
-
-    def lock_block(name, deps):
-        lines = ["[[package]]", f'name = "{name}"', 'version = "1.0.0"']
-        if deps:
-            lines.append("dependencies = [")
-            lines += [f' "{dep}",' for dep in deps]
-            lines.append("]")
-        return "\n".join(lines) + "\n"
-
-    good_lock = (
-        lock_block("getrandom", ["js-sys"])
-        + lock_block("js-sys", [runtime_name, "wasm-bindgen"])
-        + lock_block("wasm-bindgen", [])
-        + lock_block(runtime_name, ["pin-project-lite"])
-    )
-    if package_issues("Cargo.lock", good_lock):
-        return "lock scan refused the emscripten-only js-sys edge"
-    bad_lock_with_app = lock_block("ferrox-app", [runtime_name]) + lock_block(runtime_name, [])
-    if not package_issues("Cargo.lock", bad_lock_with_app):
-        return "lock scan accepted a workspace edge to a forbidden package"
     return None
 
 
