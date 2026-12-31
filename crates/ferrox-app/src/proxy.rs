@@ -44306,7 +44306,7 @@ fn foxy_udp_dial(foxy: &FoxyOut, dest: &SocketAddr) -> Option<crate::foxy::Datag
                     };
                     match crate::foxy::H3::open_udp(&dial, &host, dest.port(), lease) {
                         Ok(mut lane) => {
-                            lane.set_read_quantum(UDP_POLL);
+                            let _ = lane.set_relay_quantum(UDP_POLL);
                             debug_lane(edge, carrier, || format!("udp opened for {dest}"));
                             clear_limited(&foxy.limited_strikes, &foxy.limited_until);
                             foxy.carrier_answered(edge, carrier);
@@ -44319,7 +44319,7 @@ fn foxy_udp_dial(foxy: &FoxyOut, dest: &SocketAddr) -> Option<crate::foxy::Datag
                 crate::foxy::Carrier::H1 => {
                     match crate::foxy::open_udp_h1(&dial, &host, dest.port()) {
                         Ok(lane) => {
-                            let _ = lane.set_read_quantum(UDP_POLL);
+                            let _ = lane.set_relay_quantum(UDP_POLL);
                             debug_lane(edge, carrier, || format!("udp opened for {dest}"));
                             clear_limited(&foxy.limited_strikes, &foxy.limited_until);
                             foxy.carrier_answered(edge, carrier);
@@ -44331,7 +44331,7 @@ fn foxy_udp_dial(foxy: &FoxyOut, dest: &SocketAddr) -> Option<crate::foxy::Datag
                 }
                 _ => match crate::foxy::open_udp(&dial, &host, dest.port()) {
                     Ok(lane) => {
-                        let _ = lane.set_read_quantum(UDP_POLL);
+                        let _ = lane.set_relay_quantum(UDP_POLL);
                         debug_lane(edge, carrier, || format!("udp opened for {dest}"));
                         clear_limited(&foxy.limited_strikes, &foxy.limited_until);
                         foxy.carrier_answered(edge, carrier);
