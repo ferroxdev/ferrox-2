@@ -43882,7 +43882,7 @@ fn foxy_udp_wait(
         let mut ready: Vec<SocketAddr> = Vec::new();
         for (dest, lane) in streams {
             match lane.read_wait() {
-                Some((edge, _)) => {
+                Some((edge, _)) if !lane.readable() => {
                     rows.push(libc::pollfd {
                         fd: edge.as_raw_fd(),
                         events: libc::POLLIN,
@@ -43890,7 +43890,7 @@ fn foxy_udp_wait(
                     });
                     owners.push(Some(*dest));
                 }
-                None => ready.push(*dest),
+                _ => ready.push(*dest),
             }
         }
         let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
@@ -43930,7 +43930,7 @@ fn foxy_udp_wait(
         let mut ready: Vec<SocketAddr> = Vec::new();
         for (dest, lane) in streams {
             match lane.read_wait() {
-                Some((edge, _)) => {
+                Some((edge, _)) if !lane.readable() => {
                     rows.push(WSAPOLLFD {
                         fd: edge.as_raw_socket() as SOCKET,
                         events: POLLIN | POLLRDNORM,
@@ -43938,7 +43938,7 @@ fn foxy_udp_wait(
                     });
                     owners.push(Some(*dest));
                 }
-                None => ready.push(*dest),
+                _ => ready.push(*dest),
             }
         }
         let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);

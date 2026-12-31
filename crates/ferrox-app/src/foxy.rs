@@ -4869,6 +4869,15 @@ impl Datagram {
         }
     }
 
+    /// Whether a read now would hand over a datagram without touching the wire: a staged capsule, buffered plaintext or a readable socket.
+    pub(crate) fn readable(&self) -> bool {
+        match self {
+            Self::H1(lane) => lane.capsule_at < lane.capsule_buf.len() || lane.handed > 0,
+            Self::H2(lane) => lane.readable(),
+            Self::H3(lane) => lane.readable(),
+        }
+    }
+
     /// The edge socket a parked relay leg waits on, with how long it may wait.
     pub(crate) fn read_wait(&self) -> Option<(EdgeWait, Duration)> {
         match self {
