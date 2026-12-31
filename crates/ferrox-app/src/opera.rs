@@ -1088,7 +1088,14 @@ fn dial_endpoint(
             quota_limit: None,
         },
         fragment: None,
+        interface: None,
     }
+}
+
+fn time_left(deadline: Instant) -> Option<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
 }
 
 fn endpoint_addr(override_addr: Option<SocketAddr>, endpoint: &Endpoint) -> SocketAddr {
@@ -2214,6 +2221,12 @@ impl OperaOut {
         self.refill(generation);
     }
 
+    fn runtime_lock(&self) -> Result<std::sync::MutexGuard<'_, Runtime>, String> {
+        self.runtime
+            .lock()
+            .map_err(|_| "opera: the state lock is poisoned".to_owned())
+    }
+
     /// A manual credential refresh; the old pair stays in service until a new pair is proven.
     pub(crate) fn refresh(&self) -> Result<(), String> {
         let _guard = self
@@ -2221,10 +2234,7 @@ impl OperaOut {
             .lock()
             .map_err(|_| "opera: the refresh lock is poisoned".to_owned())?;
         let (ip, mut session, generation) = {
-            let runtime = self
-                .runtime
-                .lock()
-                .map_err(|_| "opera: the state lock is poisoned".to_owned())?;
+            let runtime = self.runtime_lock()?;
             let Some(ip) = runtime.api_ip else {
                 return Err("opera: no API address to refresh the credentials".to_owned());
             };
@@ -2267,10 +2277,7 @@ impl OperaOut {
         match result {
             Ok(password) => {
                 session.device_password = password;
-                let mut runtime = self
-                    .runtime
-                    .lock()
-                    .map_err(|_| "opera: the state lock is poisoned".to_owned())?;
+                let mut runtime = self.runtime_lock()?;
                 if runtime.generation != generation {
                     return Err("opera: credentials changed during refresh".to_owned());
                 }
@@ -2301,10 +2308,7 @@ impl OperaOut {
                 Ok(())
             }
             Err(why) => {
-                let mut runtime = self
-                    .runtime
-                    .lock()
-                    .map_err(|_| "opera: the state lock is poisoned".to_owned())?;
+                let mut runtime = self.runtime_lock()?;
                 if runtime.generation != generation {
                     return Err("opera: credentials changed during refresh".to_owned());
                 }
@@ -3622,10 +3626,7 @@ impl OperaOut {
                 "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
                 host_header_for(&host, port)
             );
-            let Some(left) = deadline
-                .checked_duration_since(Instant::now())
-                .filter(|left| !left.is_zero())
-            else {
+            let Some(left) = time_left(deadline) else {
                 "the probe timed out".clone_into(&mut last);
                 continue;
             };
@@ -3634,10 +3635,7 @@ impl OperaOut {
                 "writing the probe failed".clone_into(&mut last);
                 continue;
             }
-            let Some(left) = deadline
-                .checked_duration_since(Instant::now())
-                .filter(|left| !left.is_zero())
-            else {
+            let Some(left) = time_left(deadline) else {
                 "the probe timed out".clone_into(&mut last);
                 continue;
             };
@@ -3646,10 +3644,7 @@ impl OperaOut {
             let mut filled = 0usize;
             let mut status = None;
             while filled < buf.len() {
-                let Some(left) = deadline
-                    .checked_duration_since(Instant::now())
-                    .filter(|left| !left.is_zero())
-                else {
+                let Some(left) = time_left(deadline) else {
                     break;
                 };
                 stream.arm(left);

@@ -1816,9 +1816,9 @@ mod tests {
 
     #[test]
     fn invalid_opera_options_are_refused_before_a_running_lane_is_stopped() {
+        type OptionCase = (&'static str, fn(&mut Options));
         let root = scratch("opera-preflight");
         let paths = Paths::with_dirs(root.join("conf"), root.join("state"), None);
-        type OptionCase = (&'static str, fn(&mut Options));
         let cases: &[OptionCase] = &[
             ("timeout", |o| o.opera.timeout = "0".to_owned()),
             ("server selection timeout", |o| {
