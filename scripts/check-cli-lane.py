@@ -937,6 +937,43 @@ def check_splits(state: pathlib.Path) -> int:
     return 0
 
 
+def check_bind_interface(state: pathlib.Path) -> int:
+    env = env_for(state)
+    env["FERROX_BIN"] = str(snapshot_binary(state))
+    snapshot = state / "lane-snapshot.json"
+
+    def settings_for(*extra: str) -> dict:
+        snapshot.unlink(missing_ok=True)
+        subprocess.run(
+            [*up_argv(free_port()), *extra],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=WATCH,
+            env=env,
+        )
+        if not snapshot.exists():
+            raise AssertionError(f"no config was written for {' '.join(extra)}")
+        return json.loads(snapshot.read_text(encoding="utf-8"))["outbounds"][0]["settings"]
+
+    if settings_for("--bind-interface", "en0").get("bindInterface") != "en0":
+        print(
+            "check-cli-lane: --bind-interface did not reach the lane as bindInterface",
+            file=sys.stderr,
+        )
+        return 1
+    if "bindInterface" in settings_for():
+        print(
+            "check-cli-lane: a lane with no --bind-interface still carried bindInterface",
+            file=sys.stderr,
+        )
+        return 1
+    print(
+        "check-cli-lane: --bind-interface reaches the lane as bindInterface and is absent when unset"
+    )
+    return 0
+
+
 def check_udp_split(state: pathlib.Path) -> int:
     env = env_for(state)
     env["FERROX_BIN"] = str(snapshot_binary(state))
@@ -4013,6 +4050,7 @@ CHECKS = (
     ("status", check_status),
     ("locations", check_locations),
     ("splits", check_splits),
+    ("bind-interface", check_bind_interface),
     ("udp split", check_udp_split),
     ("failed lane", check_failed_lane_is_closed),
     ("interrupted attempt", check_interrupted_attempt_leaves_nothing),

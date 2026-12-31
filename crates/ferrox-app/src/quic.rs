@@ -77,6 +77,8 @@ pub(crate) struct QuicDial {
     pub(crate) default_cc: Option<ferrox_core::hysteria::Congestion>,
     /// The v2 opener: a Foxy h3 dial sends a v2 Initial before the real handshake so a path that filters v1 sees the version it allows; every other dial keeps the wire it had.
     pub(crate) quic_v2: bool,
+    /// The device the datagram socket binds to, when the lane has to leave past a TUN that owns the default route.
+    pub(crate) interface: Option<std::sync::Arc<str>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -88,6 +90,7 @@ pub(crate) struct QuicServer {
     roots: Option<ferrox_core::tls::Anchors>,
     ech_config_list: Option<std::sync::Arc<[u8]>>,
     default_cc: Option<ferrox_core::hysteria::Congestion>,
+    interface: Option<std::sync::Arc<str>>,
 }
 
 impl QuicServer {
@@ -101,8 +104,22 @@ impl QuicServer {
             roots: dial.roots.clone(),
             ech_config_list: dial.ech_config_list.clone(),
             default_cc: dial.default_cc,
+            interface: dial.interface.clone(),
         }
     }
+}
+
+/// The flow's socket options with the dial's interface pinned on top, so a lane past a TUN binds
+/// the same device for its datagram as for its stream and a pool key tells two devices apart.
+fn flow_options(dial: &QuicDial) -> Option<Arc<crate::sockopt::SocketOptions>> {
+    let base = crate::proxy::flow_sockopts();
+    let Some(interface) = dial.interface.as_deref() else {
+        return base;
+    };
+    Some(Arc::new(match base.as_deref() {
+        Some(options) => options.on_interface(interface),
+        None => crate::sockopt::SocketOptions::default().on_interface(interface),
+    }))
 }
 
 /// What a pooled lane is shared by: the edge and its trust, plus the flow's own bind policy. Two flows that differ in source or socket options cannot ride one socket.
@@ -118,7 +135,7 @@ impl PoolKey {
         Some(Self {
             server: QuicServer::of(dial),
             source: crate::proxy::flow_source().ok()?,
-            options: crate::proxy::flow_sockopts(),
+            options: flow_options(dial),
         })
     }
 }
@@ -5904,7 +5921,7 @@ fn build_pooled_peers_within(
         Some(proxy) => Some(crate::foxy::associate_udp(proxy)?),
         None => None,
     };
-    let flow = crate::proxy::flow_sockopts();
+    let flow = flow_options(dial);
     let source = crate::proxy::flow_source().ok()?;
     let deadline = Instant::now() + budget;
     for peer in peers {
@@ -7546,6 +7563,7 @@ mod tests {
             roots: None,
             ech_config_list: None,
             default_cc: None,
+            interface: None,
         };
         let mut entries = ResumptionCache::new();
         for port in 0..=RESUMPTION_CAP as u16 {
@@ -8581,6 +8599,7 @@ mod tests {
             ech_config_list: None,
             default_cc,
             quic_v2: false,
+            interface: None,
         };
         let bbr = Some(ferrox_core::hysteria::Congestion::Bbr);
         assert_eq!(
@@ -8631,6 +8650,7 @@ mod tests {
             ech_config_list: None,
             default_cc: None,
             quic_v2: true,
+            interface: None,
         };
         assert!(build_pooled_within(&dial, Duration::from_millis(300)).is_none());
         responder.join().expect("the responder");
@@ -10540,6 +10560,7 @@ mod tests {
             roots: None,
             ech_config_list: None,
             default_cc: None,
+            interface: None,
         };
         let roots = identity.certs[0].cert_chain.clone();
         let client_one = Datagram::plain(bind_datagram("127.0.0.1:0").expect("binds"));
@@ -10849,6 +10870,7 @@ mod tests {
             ech_config_list: None,
             default_cc: None,
             quic_v2: false,
+            interface: None,
         }
     }
 

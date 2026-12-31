@@ -510,6 +510,9 @@ fn foxy_outbound(
     if !options.upstream.is_empty() {
         settings.insert("upstreamProxy".to_owned(), json!(options.upstream));
     }
+    if !options.bind_interface.is_empty() {
+        settings.insert("bindInterface".to_owned(), json!(options.bind_interface));
+    }
     if !options.code.is_empty() {
         settings.insert("code".to_owned(), json!(options.code));
     }
@@ -1923,6 +1926,25 @@ mod tests {
         assert_eq!(outbound["settings"]["listen"], "127.0.0.1:0");
         assert_eq!(outbound["settings"]["cdnProfile"], "fronted");
         assert_eq!(generated.rules[0]["outboundTag"], "udp-psiphon-cdn");
+    }
+
+    #[test]
+    fn foxy_outbound_carries_the_bind_interface() {
+        let dir = scratch("foxy-bind");
+        let paths = Paths::with_dirs(dir.clone(), dir.join("state"), None);
+        let account = FoxyAccount {
+            email: "lane@example.com".to_owned(),
+            password: "not-a-secret".to_owned(),
+        };
+        let mut options = options();
+        options.outbound = Some(Outbound::Foxy);
+        options.bind_interface = "en0".to_owned();
+        let outbound = build_outbound(&options, &paths, Some(&account)).unwrap();
+        assert_eq!(outbound["settings"]["bindInterface"], "en0");
+        options.bind_interface.clear();
+        let outbound = build_outbound(&options, &paths, Some(&account)).unwrap();
+        assert!(outbound["settings"].get("bindInterface").is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

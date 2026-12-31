@@ -183,6 +183,7 @@ LOC_PING=0
 EXCLUDE_DOMAINS=""
 EXCLUDE_PORTS=""
 UPSTREAM=""
+BIND_INTERFACE=""
 WANT_WARP=0
 WARP_MODE="auto"
 WARP_MODE_SET=0
@@ -401,6 +402,8 @@ foxy options (email + password is the whole setup; there is no server to name)
                          h2 and h1 when the path drops QUIC
   --fxa-user-agent UA    override the pinned desktop Firefox identity for FxA
   --upstream URL         http:// or socks5(h):// hop to reach the edge through
+  --bind-interface NAME  bind the edge dials to a device (en0, eth0) so a TUN
+                         VPN on the default route does not take them
   --udp-via LANE         split egress: TCP stays on foxy, datagrams take a second
                          outbound in the same config. LANE is foxy (default),
                          warp, psiphon, psiphon-cdn, direct or block. warp reuses
@@ -1212,10 +1215,10 @@ load_lane_meta() {
 }
 
 foxy_outbound() {
-  FERROX_FOXY_PASSWORD="$PASSWORD" python3 - "$EMAIL" "" "$CODE" "$COUNTRY" "$CITY" "$CARRIER" "$FXA_USER_AGENT" "$UPSTREAM" "$TOKEN_FILE" "$EXCLUDE_DOMAINS" "$EXCLUDE_PORTS" <<'PY'
+  FERROX_FOXY_PASSWORD="$PASSWORD" python3 - "$EMAIL" "" "$CODE" "$COUNTRY" "$CITY" "$CARRIER" "$FXA_USER_AGENT" "$UPSTREAM" "$TOKEN_FILE" "$EXCLUDE_DOMAINS" "$EXCLUDE_PORTS" "$BIND_INTERFACE" <<'PY'
 import json, os, sys
 
-email, _, code, country, city, carrier, fxa_user_agent, upstream, token_file, domains, ports = sys.argv[1:12]
+email, _, code, country, city, carrier, fxa_user_agent, upstream, token_file, domains, ports, bind_interface = sys.argv[1:13]
 password = os.environ.get("FERROX_FOXY_PASSWORD", "")
 
 def split_domains(raw):
@@ -1271,6 +1274,8 @@ if city:
     settings["city"] = city.upper()
 if upstream:
     settings["upstreamProxy"] = upstream
+if bind_interface:
+    settings["bindInterface"] = bind_interface
 if code:
     settings["code"] = code
 if domains:
@@ -4624,6 +4629,16 @@ while [ $# -gt 0 ]; do
         *) die "--upstream wants an http://, https:// or socks5(h):// URL, got '$2'; nothing was started." ;;
       esac
       shift 2 ;;
+    --bind-interface)
+      need_value --bind-interface "a network interface name" "$#" "${2:-}"
+      case "$2" in
+        *[[:space:]/]*|*[!A-Za-z0-9_.:-]*)
+          die "--bind-interface wants an interface name like en0 or eth0, got '$2'; nothing was started." ;;
+      esac
+      if [ "${#2}" -gt 15 ]; then
+        die "--bind-interface wants an interface name like en0 or eth0, got '$2'; nothing was started."
+      fi
+      BIND_INTERFACE="$2"; shift 2 ;;
     --warp) WANT_WARP=1; shift ;;
     --warp-mode)
       need_value --warp-mode "auto, wireguard, masque, gool, gool-classic or mim" "$#" "${2:-}"
@@ -4731,6 +4746,9 @@ if [ -n "$EXCLUDE_DOMAINS$EXCLUDE_PORTS" ] && [ "$OUTBOUND" != foxy ]; then
 fi
 if [ -n "$FXA_USER_AGENT" ] && [ "$OUTBOUND" != foxy ]; then
   die "--fxa-user-agent belongs to the foxy lane; nothing was started."
+fi
+if [ -n "$BIND_INTERFACE" ] && [ "$OUTBOUND" != foxy ]; then
+  die "--bind-interface belongs to the foxy lane; nothing was started."
 fi
 if [ "$WANT_WARP" = 1 ] && [ "$OUTBOUND" != foxy ] && [ "$OUTBOUND" != psiphon ] && [ "$OUTBOUND" != veepn ] && [ "$OUTBOUND" != warp ]; then
   die "--warp starts the WARP lane by itself, or chains foxy, Psiphon or veepn through it (up --warp, up --foxy --warp, up --psiphon-cdn --warp, up --veepn --warp); nothing was started."

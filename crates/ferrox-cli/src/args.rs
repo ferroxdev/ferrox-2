@@ -110,6 +110,7 @@ pub struct Options {
     pub carrier_set: bool,
     pub fxa_user_agent: String,
     pub upstream: String,
+    pub bind_interface: String,
     pub exclude_domains: String,
     pub exclude_ports: String,
     pub region: String,
@@ -174,6 +175,7 @@ impl Default for Options {
             carrier_set: false,
             fxa_user_agent: String::new(),
             upstream: String::new(),
+            bind_interface: String::new(),
             exclude_domains: String::new(),
             exclude_ports: String::new(),
             region: String::new(),
@@ -1030,6 +1032,19 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
                     need(&args, index, "upstream", "an http:// or socks5:// URL").to_owned();
                 index += 2;
             }
+            "--bind-interface" => {
+                let value = need(&args, index, "bind-interface", "a network interface name");
+                if value.is_empty()
+                    || value.len() > 15
+                    || value.chars().any(|ch| ch.is_whitespace() || ch == '/')
+                {
+                    die(&format!(
+                        "--bind-interface wants an interface name like en0 or eth0, got '{value}'; nothing was started."
+                    ));
+                }
+                options.bind_interface = value.to_owned();
+                index += 2;
+            }
             "--exclude-domains" => {
                 options.exclude_domains = need(
                     &args,
@@ -1219,6 +1234,9 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
         && options.outbound != Some(Outbound::Foxy)
     {
         die("--exclude-domains and --exclude-ports belong to the foxy lane; nothing was started.");
+    }
+    if !options.bind_interface.is_empty() && options.outbound != Some(Outbound::Foxy) {
+        die("--bind-interface belongs to the foxy lane; nothing was started.");
     }
     if !options.fxa_user_agent.is_empty() && options.outbound != Some(Outbound::Foxy) {
         die("--fxa-user-agent belongs to the foxy lane; nothing was started.");
@@ -1417,6 +1435,8 @@ foxy options
   --carrier NAME         auto|h1|h2|h3, default auto
   --fxa-user-agent UA    override the pinned desktop Firefox identity for FxA
   --upstream URL         http:// or socks5(h):// hop to reach the edge through
+  --bind-interface NAME  bind the edge dials to a device (en0, eth0) so a TUN
+                         VPN on the default route does not take them
   --udp-via LANE         foxy (default), warp, psiphon, psiphon-cdn, direct or
                          block; datagrams take a second outbound while TCP stays
                          on foxy

@@ -139,6 +139,8 @@ pub(crate) struct FoxyDial {
     pub(crate) pass: Pass,
     /// The `ClientHello` cut armed on the rustls carriers; the h3 handshake is quiche's own.
     pub(crate) fragment: Option<std::sync::Arc<ferrox_core::finalmask::Fragment>>,
+    /// The device the edge dial binds to, when the lane has to leave past a TUN that owns the default route. The upstream hop is never bound: a loopback hop is not on that device.
+    pub(crate) interface: Option<std::sync::Arc<str>>,
 }
 
 /// One hop before the edge: plain HTTP CONNECT or a no-auth SOCKS5 handshake; anything else, including credentials, refuses.
@@ -208,7 +210,13 @@ fn dial_peers<I: Iterator<Item = SocketAddr>>(
         tried += 1;
         // The edge sometimes closes a handshake it started with no reason, seconds away from carrying the tunnel; 8 quick asks make that a leg, not a flow.
         for attempt in 0..EDGE_ATTEMPTS {
-            let stream = match crate::conn::dial_tcp(&peer, CONNECT_TIMEOUT) {
+            let dialed = match dial.interface.as_deref() {
+                Some(interface) => {
+                    crate::conn::dial_tcp_on_interface(&peer, CONNECT_TIMEOUT, interface)
+                }
+                None => crate::conn::dial_tcp(&peer, CONNECT_TIMEOUT),
+            };
+            let stream = match dialed {
                 Ok(stream) => stream,
                 Err(error) => {
                     debug_address(peer, || format!("tcp {error}"));
@@ -5052,6 +5060,7 @@ mod tests {
                 quota_limit: None,
             },
             fragment: None,
+            interface: None,
         }
     }
 
@@ -5322,6 +5331,7 @@ pub(crate) mod loopback {
                 quota_limit: None,
             },
             fragment: None,
+            interface: None,
         }
     }
 
@@ -5418,6 +5428,7 @@ pub(crate) mod loopback {
                 quota_limit: None,
             },
             fragment: None,
+            interface: None,
         };
         let tls = dial_peers(
             &dial,
@@ -5451,6 +5462,7 @@ pub(crate) mod loopback {
                 quota_limit: None,
             },
             fragment: None,
+            interface: None,
         };
         assert!(
             tls_to_edge(&dial).is_err(),
@@ -5675,6 +5687,7 @@ pub(crate) mod loopback {
                 quota_limit: None,
             },
             fragment: None,
+            interface: None,
         }
     }
 
@@ -11540,6 +11553,7 @@ pub(crate) mod loopback {
             ech_config_list: None,
             default_cc: Some(ferrox_core::hysteria::Congestion::Bbr),
             quic_v2: false,
+            interface: None,
         };
         let first = crate::quic::pooled_stream_within(&dial, crate::quic::HANDSHAKE_TIMEOUT)
             .expect("a pooled stream");
@@ -11615,6 +11629,7 @@ pub(crate) mod loopback {
             ech_config_list: None,
             default_cc: Some(ferrox_core::hysteria::Congestion::Bbr),
             quic_v2: false,
+            interface: None,
         };
         let mut last = None;
         for flow in 1..=crate::quic::MAX_FLOWS_ON_LANE {

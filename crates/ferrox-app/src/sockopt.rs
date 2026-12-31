@@ -1054,6 +1054,14 @@ impl SocketOptions {
         self.apply(socket, target, true, false)
     }
 
+    /// The same options with the dial pinned to a named interface, the way a lane reaches its
+    /// edge past a TUN that owns the default route.
+    pub(crate) fn on_interface(&self, interface: &str) -> Self {
+        let mut options = self.clone();
+        options.interface = Some(interface.to_owned());
+        options
+    }
+
     /// The same options without `TCP_FASTOPEN_CONNECT`, for a retry after a Fast Open setup
     /// failure that the socket options would otherwise repeat.
     pub(crate) fn without_fast_open(&self) -> Self {
@@ -1654,6 +1662,55 @@ pub(crate) fn bind_tcp_address(
             format!("{address} resolves to nothing"),
         )
     }))
+}
+
+/// Bind a dial socket to a named interface before it connects, so the dial leaves through that
+/// device instead of the default route a TUN owns: `IP_BOUND_IF` on macOS, `SO_BINDTODEVICE` on
+/// Linux. A platform without the bind refuses instead of dialing direct.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn bind_interface(
+    socket: &socket2::Socket,
+    interface: &str,
+    addr: SocketAddr,
+) -> io::Result<()> {
+    platform::bind_interface(socket, interface, None, addr)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn bind_interface(
+    _socket: &socket2::Socket,
+    _interface: &str,
+    _addr: SocketAddr,
+) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "bindInterface is only implemented on Linux and macOS",
+    ))
+}
+
+/// Whether a config that names `interface` can be served here: a name this host has on the
+/// platforms that bind one, a refusal elsewhere rather than a silent unbound dial.
+pub(crate) fn interface_check(interface: &str) -> Result<(), String> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let Ok(name) = std::ffi::CString::new(interface) else {
+            return Err(format!(
+                "bindInterface {interface:?} is not an interface name"
+            ));
+        };
+        // SAFETY: the name is a live NUL-terminated string.
+        if unsafe { libc::if_nametoindex(name.as_ptr()) } == 0 {
+            return Err(format!(
+                "bindInterface {interface:?} is not an interface on this host"
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = interface;
+        Err("bindInterface is only implemented on Linux and macOS".to_owned())
+    }
 }
 
 /// Bind a dial socket to the underlay the TUN capture selected, without a host route. A socket
