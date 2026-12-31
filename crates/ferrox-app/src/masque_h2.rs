@@ -25,6 +25,8 @@ use crate::wg_stack::{Packet, UdpRoutes};
 const HANDSHAKE: Duration = Duration::from_secs(10);
 const EDGE_RETRY: Duration = Duration::from_secs(1);
 const READ_WAIT: Duration = Duration::from_millis(10);
+/// The server session's read grain: a datagram reply landing in the lane channel waits out at most one fill, so the server spur is a millisecond, not the client's ten — a ping-pong exchange otherwise pays both quanta per round trip.
+const SERVER_READ_WAIT: Duration = Duration::from_millis(1);
 /// The read a burst takes: shorter than the idle wait, so egress the stack produces right after data lands leaves without it, the same re-arm the QUIC pump takes.
 const READ_TAIL: Duration = Duration::from_micros(250);
 const CLOSE_WAIT: Duration = Duration::from_millis(100);
@@ -633,14 +635,14 @@ fn connection(
     drop(cap);
     deadline.arm(Instant::now() + HANDSHAKE);
     if tls.alpn() == Some(b"http/1.1") {
-        tls.get_ref().get_ref().set_read_timeout(Some(READ_WAIT));
+        tls.get_ref().get_ref().set_read_timeout(Some(SERVER_READ_WAIT));
         crate::masque_h1::serve(tls, shared, spec, stop, deadline);
         return;
     }
     if tls.alpn() != Some(b"h2") {
         return;
     }
-    tls.get_ref().get_ref().set_read_timeout(Some(READ_WAIT));
+    tls.get_ref().get_ref().set_read_timeout(Some(SERVER_READ_WAIT));
     let mut wire = Wire {
         stream: Box::new(tls),
         pending: Vec::new(),
@@ -685,7 +687,7 @@ pub(crate) fn serve_cleartext(
                 continue;
             };
             let _ = stream.set_nodelay(true);
-            let _ = stream.set_read_timeout(Some(READ_WAIT));
+            let _ = stream.set_read_timeout(Some(SERVER_READ_WAIT));
             let _ = stream.set_write_timeout(Some(HANDSHAKE));
             let shared = Arc::clone(&shared);
             let spec = Arc::clone(&spec);
@@ -733,7 +735,7 @@ fn connection_cleartext(
 fn cleartext_wire(stream: Connection, wake: Option<&Arc<Wake>>) -> Wire {
     let (io, deadline) = handshake_stream(stream);
     let io = io.with_wake(wake.cloned());
-    io.set_read_timeout(Some(READ_WAIT));
+    io.set_read_timeout(Some(SERVER_READ_WAIT));
     Wire {
         stream: Box::new(io),
         pending: Vec::new(),
