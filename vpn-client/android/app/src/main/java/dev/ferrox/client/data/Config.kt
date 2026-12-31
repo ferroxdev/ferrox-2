@@ -527,6 +527,7 @@ private fun shareFromSingBox(value: JsonObject): Pair<Protocol, Share>? {
         "ssh" -> Protocol.SSH
         "socks" -> Protocol.SOCKS
         "http" -> Protocol.HTTP
+        "ikev2", "ikev2-client" -> Protocol.IKEV2
         else -> return null
     }
 
@@ -558,7 +559,7 @@ private fun shareFromSingBox(value: JsonObject): Pair<Protocol, Share>? {
         Protocol.SSH -> "${value.str("user") ?: ""}:${value.str("password") ?: ""}"
         Protocol.SOCKS, Protocol.HTTP -> "${value.str("username") ?: ""}:${value.str("password") ?: ""}"
         Protocol.OPENVPN, Protocol.OPENCONNECT, Protocol.SSTP, Protocol.SLIPSTREAM,
-        Protocol.UNKNOWN -> return null
+        Protocol.IKEV2, Protocol.UNKNOWN -> return null
     }
 
     when (protocol) {
@@ -688,6 +689,7 @@ private fun shareFromClash(value: JsonObject): Pair<Protocol, Share>? {
         "ssh" -> Protocol.SSH
         "socks", "socks5", "socks5h" -> Protocol.SOCKS
         "http" -> Protocol.HTTP
+        "ikev2", "ikev2-client" -> Protocol.IKEV2
         else -> return null
     }
 
@@ -718,7 +720,7 @@ private fun shareFromClash(value: JsonObject): Pair<Protocol, Share>? {
         Protocol.SSH -> "${value.str("username") ?: ""}:${value.str("password") ?: ""}"
         Protocol.SOCKS, Protocol.HTTP -> "${value.str("username") ?: ""}:${value.str("password") ?: ""}"
         Protocol.OPENVPN, Protocol.OPENCONNECT, Protocol.SSTP, Protocol.SLIPSTREAM,
-        Protocol.UNKNOWN -> return null
+        Protocol.IKEV2, Protocol.UNKNOWN -> return null
     }
 
     when (protocol) {
@@ -960,8 +962,8 @@ private fun outboundFromShare(share: Share, protocol: Protocol): JsonObject = wh
     Protocol.NAIVE -> naiveOutbound(share)
     Protocol.SNELL -> snellOutbound(share)
     Protocol.WIREGUARD -> wireguardOutbound(share)
-    Protocol.OPENVPN, Protocol.OPENCONNECT, Protocol.SSTP, Protocol.SLIPSTREAM ->
-        throw ConfigException("this protocol needs a raw outbound")
+    Protocol.OPENVPN, Protocol.OPENCONNECT, Protocol.SSTP, Protocol.SLIPSTREAM,
+    Protocol.IKEV2 -> throw ConfigException("this protocol needs a raw outbound")
     Protocol.UNKNOWN -> throw ConfigException("an unknown protocol needs a raw outbound")
 }
 

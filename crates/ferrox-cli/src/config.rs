@@ -464,12 +464,13 @@ pub fn build_outbound(
         Some(Outbound::Trojan) => trojan_outbound(options),
         Some(Outbound::Ss) => ss_outbound(options),
         Some(Outbound::Link) => crate::links::outbound(&options.link),
+        Some(Outbound::Ikev2) => ikev2_outbound(options),
         Some(Outbound::Config) | None => Err("no outbound chosen".to_owned()),
     }
 }
 
 /// The extra outbounds and routing `--warp` and `--udp-via` add to a generated
-/// foxy, psiphon or veepn config. The carrier outbound itself is built after
+/// foxy, psiphon, veepn or opera config. The carrier outbound itself is built after
 /// this runs, so `options.upstream` already names the hidden front it must dial.
 pub fn lane_plan(options: &mut Options, paths: &Paths) -> Result<Generated, String> {
     let mut generated = Generated::default();
@@ -1807,6 +1808,125 @@ fn ss_outbound(options: &Options) -> Result<Value, String> {
         "settings": {"servers": [{"address": host, "port": port,
             "method": options.ss_method, "password": options.password}]},
     }))
+}
+
+fn ikev2_server(raw: &str) -> Result<(String, Option<u16>), String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("--ikev2 wants HOST[:PORT]; nothing was started.".to_owned());
+    }
+    if let Some(rest) = raw.strip_prefix('[') {
+        let Some((host, tail)) = rest.split_once(']') else {
+            return Err(format!("--ikev2 has an unterminated IPv6 host: '{raw}'"));
+        };
+        if host.is_empty() {
+            return Err(format!("--ikev2 has no host: '{raw}'"));
+        }
+        if tail.is_empty() {
+            return Ok((host.to_owned(), None));
+        }
+        let Some(port) = tail.strip_prefix(':') else {
+            return Err(format!("--ikev2 wants HOST[:PORT], got '{raw}'"));
+        };
+        let port = port
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port != 0)
+            .ok_or_else(|| format!("--ikev2 wants a port between 1 and 65535, got '{raw}'"))?;
+        return Ok((host.to_owned(), Some(port)));
+    }
+    if let Some((host, port)) = raw.rsplit_once(':') {
+        if !host.contains(':') {
+            if host.is_empty() {
+                return Err(format!("--ikev2 has no host: '{raw}'"));
+            }
+            let port = port
+                .parse::<u16>()
+                .ok()
+                .filter(|port| *port != 0)
+                .ok_or_else(|| format!("--ikev2 wants a port between 1 and 65535, got '{raw}'"))?;
+            return Ok((host.to_owned(), Some(port)));
+        }
+    }
+    Ok((raw.to_owned(), None))
+}
+
+fn ikev2_file(flag: &str, path: &str) -> Result<String, String> {
+    std::fs::read_to_string(path)
+        .map_err(|error| format!("{flag}: cannot read '{path}': {error}; nothing was started."))
+}
+
+fn ikev2_outbound(options: &Options) -> Result<Value, String> {
+    let (server, port) = ikev2_server(&options.ikev2)?;
+    let transport = options.ikev2_transport.as_str();
+    let transport = if transport == "udp-encapsulation" {
+        "udp_encapsulation"
+    } else {
+        transport
+    };
+    let uses_psk = !options.ikev2_psk.is_empty();
+    let uses_eap = !options.username.is_empty() || !options.password.is_empty();
+    let uses_cert =
+        !options.ikev2_client_cert.is_empty() || !options.ikev2_client_key.is_empty();
+    if usize::from(uses_psk) + usize::from(uses_eap) + usize::from(uses_cert) != 1 {
+        return Err(
+            "--ikev2 needs exactly one authentication method: --ikev2-psk, --username/--password, or --ikev2-client-cert with --ikev2-client-key; nothing was started."
+                .to_owned(),
+        );
+    }
+    if uses_eap && (options.username.is_empty() || options.password.is_empty()) {
+        return Err(
+            "--ikev2 EAP-MSCHAPv2 needs both --username and --password; nothing was started."
+                .to_owned(),
+        );
+    }
+    if uses_cert
+        && (options.ikev2_client_cert.is_empty() || options.ikev2_client_key.is_empty())
+    {
+        return Err(
+            "--ikev2 certificate authentication needs both --ikev2-client-cert and --ikev2-client-key; nothing was started."
+                .to_owned(),
+        );
+    }
+    let mut settings = Map::new();
+    settings.insert("server".to_owned(), json!(server));
+    if let Some(port) = port {
+        settings.insert("server_port".to_owned(), json!(port));
+    }
+    settings.insert("transport".to_owned(), json!(transport));
+    if uses_psk {
+        settings.insert("pre_shared_key".to_owned(), json!(options.ikev2_psk));
+    }
+    if uses_eap {
+        settings.insert("username".to_owned(), json!(options.username));
+        settings.insert("password".to_owned(), json!(options.password));
+    }
+    if !options.ikev2_local_id.is_empty() {
+        settings.insert("local_id".to_owned(), json!(options.ikev2_local_id));
+    }
+    if !options.ikev2_remote_id.is_empty() {
+        settings.insert("remote_id".to_owned(), json!(options.ikev2_remote_id));
+    }
+    if !options.ikev2_ca.is_empty() {
+        settings.insert(
+            "certificate".to_owned(),
+            json!(ikev2_file("--ikev2-ca", &options.ikev2_ca)?),
+        );
+    }
+    if uses_cert {
+        settings.insert(
+            "client_certificate".to_owned(),
+            json!(ikev2_file(
+                "--ikev2-client-cert",
+                &options.ikev2_client_cert
+            )?),
+        );
+        settings.insert(
+            "client_key".to_owned(),
+            json!(ikev2_file("--ikev2-client-key", &options.ikev2_client_key)?),
+        );
+    }
+    Ok(json!({"protocol": "ikev2", "settings": settings}))
 }
 
 pub fn write_config(
@@ -3389,6 +3509,60 @@ mod tests {
         assert_eq!(settings["discoverRepeat"], 3);
         assert_eq!(settings["fakeSniHost"], "edge.example");
         assert_eq!(settings["serverSelectionTimeout"], 25);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ikev2_psk_and_eap_settings_are_validated_and_built() {
+        let dir = scratch("ikev2-settings");
+        let paths = Paths::with_dirs(dir.clone(), dir.join("state"), None);
+        let mut options = options();
+        options.outbound = Some(Outbound::Ikev2);
+        options.ikev2 = "vpn.example.com".to_owned();
+        options.ikev2_psk = "shared secret".to_owned();
+        options.ikev2_transport = "udp_encapsulation".to_owned();
+        options.ikev2_local_id = "client@example.com".to_owned();
+        let outbound = build_outbound(&options, &paths, None).unwrap();
+        let settings = &outbound["settings"];
+        assert_eq!(settings["server"], "vpn.example.com");
+        assert_eq!(settings["transport"], "udp_encapsulation");
+        assert_eq!(settings["pre_shared_key"], "shared secret");
+        assert_eq!(settings["local_id"], "client@example.com");
+        assert!(settings.get("server_port").is_none());
+
+        options.ikev2 = "[2001:db8::1]:4500".to_owned();
+        options.ikev2_psk.clear();
+        options.username = "alice".to_owned();
+        options.password = "pw".to_owned();
+        options.ikev2_remote_id = "vpn.example.com".to_owned();
+        let outbound = build_outbound(&options, &paths, None).unwrap();
+        let settings = &outbound["settings"];
+        assert_eq!(settings["server"], "2001:db8::1");
+        assert_eq!(settings["server_port"], 4500);
+        assert_eq!(settings["username"], "alice");
+        assert_eq!(settings["password"], "pw");
+        assert_eq!(settings["remote_id"], "vpn.example.com");
+        assert!(settings.get("pre_shared_key").is_none());
+
+        options.ikev2_psk = "also-a-key".to_owned();
+        assert!(build_outbound(&options, &paths, None).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ikev2_rejects_partial_credentials_and_bad_authorities() {
+        let dir = scratch("ikev2-invalid");
+        let paths = Paths::with_dirs(dir.clone(), dir.join("state"), None);
+        let mut options = options();
+        options.outbound = Some(Outbound::Ikev2);
+        options.ikev2 = "vpn.example.com".to_owned();
+        assert!(build_outbound(&options, &paths, None).is_err());
+        options.username = "alice".to_owned();
+        assert!(build_outbound(&options, &paths, None).is_err());
+        options.username.clear();
+        options.ikev2 = "vpn.example.com:0".to_owned();
+        options.ikev2_psk = "key".to_owned();
+        assert!(build_outbound(&options, &paths, None).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 

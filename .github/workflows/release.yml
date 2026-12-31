@@ -775,7 +775,8 @@ jobs:
 
             ### This build
 
-            - **Every lane, both launchers.** Foxy, VeePN, Psiphon, Psiphon CDN, WARP, and every engine protocol — VLESS, VMess, Trojan, Shadowsocks / SS2022, Hysteria / Hysteria2, TUIC, AnyTLS, ShadowTLS, Snell, Naive, WireGuard, SOCKS / HTTP — through one `--link`, on `ferrox-cli.sh` and `ferrox-cli.exe`.
+            - **Every lane, both launchers.** Foxy, VeePN, Opera, Psiphon, Psiphon CDN, WARP, and every engine protocol — VLESS, VMess, Trojan, Shadowsocks / SS2022, Hysteria / Hysteria2, TUIC, AnyTLS, ShadowTLS, Snell, Naive, WireGuard, SOCKS / HTTP — through one `--link`, on `ferrox-cli.sh` and `ferrox-cli.exe`.
+            - **Opera and IKEv2 everywhere.** The anonymous Opera free-VPN (SurfEasy) lane works from `--opera`, the shell launcher, and the desktop/Android editors. Native IKEv2 clients (PSK, EAP-MSCHAPv2, X.509) are available with `--ikev2`, `--ikev2-psk`, `--username` / `--password`, `--ikev2-client-cert` / `--ikev2-client-key`, and `--ikev2-ca`. The foxy lane's `--bind-interface` also carries through the launcher and apps.
             - **TUN on every platform.** `--vpn` captures TCP, UDP and ICMP; `--vpn-proxy` keeps the system-proxy mode. `--vpn-engine`, `--vpn-mtu`, `--vpn-ipv6` and `--vpn-dns` tune the device.
             - **Split the lanes.** `--warp` chains a free Cloudflare exit through any carrier; `--udp-via` sends datagrams to a second egress (`warp`, `psiphon`, `psiphon-cdn`, `direct`, `block`).
             - **Apps on every desktop and Android.** The Slint desktop package, the native Linux GTK 4 and macOS AppKit packages, and the Android APKs (arm64-v8a and x86_64) ship the same engine version. The desktop and Android editors import a share link, a raw outbound, or a subscription.

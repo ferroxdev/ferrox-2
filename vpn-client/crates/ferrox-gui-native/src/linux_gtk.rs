@@ -810,7 +810,7 @@ fn combo(options: &[&str], active: usize) -> ComboBoxText {
     combo
 }
 
-const PROTOCOLS: [Protocol; 21] = [
+const PROTOCOLS: [Protocol; 22] = [
     Protocol::Vless,
     Protocol::Vmess,
     Protocol::Trojan,
@@ -832,6 +832,7 @@ const PROTOCOLS: [Protocol; 21] = [
     Protocol::Sstp,
     Protocol::Slipstream,
     Protocol::Juicity,
+    Protocol::Ikev2,
 ];
 
 fn protocol_index(protocol: Protocol) -> u32 {
@@ -3403,6 +3404,14 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
     } else {
         None
     };
+    let ikev2_form = if protocol == Protocol::Ikev2 {
+        existing
+            .as_ref()
+            .and_then(|profile| profile.raw.as_deref())
+            .and_then(ferrox_client::config::ikev2_form_from_raw)
+    } else {
+        None
+    };
     if let Some(form) = &openvpn_form {
         userinfo_entry.set_text(&ferrox_client::config::join_user_pass(
             &form.username,
@@ -3429,6 +3438,15 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
         sni_entry.set_text(&form.server_name);
         transport_entry.set_text(&form.auth_methods);
         path_entry.set_text(&form.identity);
+    }
+    if let Some(form) = &ikev2_form {
+        address_entry.set_text(&form.server);
+        port_spin.set_value(f64::from(form.port));
+        userinfo_entry.set_text(&ferrox_client::config::join_user_pass(
+            &form.username,
+            &form.password,
+        ));
+        transport_entry.set_text(&form.transport);
     }
     if let Some(form) = &slipstream_form {
         address_entry.set_text(&form.domain);
@@ -3651,12 +3669,76 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
         &slipstream_ca_scroll,
     ));
     slipstream_box.set_visible(protocol == Protocol::Slipstream);
+    let ikev2_box = GtkBox::new(Orientation::Vertical, 8);
+    let ikev2_psk_entry = Entry::new();
+    ikev2_psk_entry.set_visibility(false);
+    ikev2_psk_entry.set_text(
+        ikev2_form
+            .as_ref()
+            .map_or_else(String::new, |form| form.pre_shared_key.clone()),
+    );
+    ikev2_box.append(&labeled_row(
+        "Pre-shared key (or username:password above for EAP-MSCHAPv2)",
+        &ikev2_psk_entry,
+    ));
+    let ikev2_local_id_entry = Entry::new();
+    ikev2_local_id_entry.set_text(
+        ikev2_form
+            .as_ref()
+            .map_or_else(String::new, |form| form.local_id.clone()),
+    );
+    ikev2_box.append(&labeled_row("Local ID", &ikev2_local_id_entry));
+    let ikev2_remote_id_entry = Entry::new();
+    ikev2_remote_id_entry.set_text(
+        ikev2_form
+            .as_ref()
+            .map_or_else(String::new, |form| form.remote_id.clone()),
+    );
+    ikev2_box.append(&labeled_row("Remote ID", &ikev2_remote_id_entry));
+    let ikev2_ca_view = TextView::new();
+    ikev2_ca_view.buffer().set_text(
+        ikev2_form
+            .as_ref()
+            .map_or_else(String::new, |form| form.ca_cert.clone()),
+    );
+    ikev2_ca_view.set_wrap_mode(gtk4::WrapMode::Char);
+    let ikev2_ca_scroll = ScrolledWindow::new();
+    ikev2_ca_scroll.set_child(Some(&ikev2_ca_view));
+    ikev2_ca_scroll.set_min_content_height(72);
+    ikev2_box.append(&labeled_row("Server CA certificate (PEM)", &ikev2_ca_scroll));
+    let ikev2_client_cert_view = TextView::new();
+    ikev2_client_cert_view.buffer().set_text(
+        ikev2_form
+            .as_ref()
+            .map_or_else(String::new, |form| form.client_cert.clone()),
+    );
+    ikev2_client_cert_view.set_wrap_mode(gtk4::WrapMode::Char);
+    let ikev2_client_cert_scroll = ScrolledWindow::new();
+    ikev2_client_cert_scroll.set_child(Some(&ikev2_client_cert_view));
+    ikev2_client_cert_scroll.set_min_content_height(64);
+    ikev2_box.append(&labeled_row(
+        "Client certificate (PEM)",
+        &ikev2_client_cert_scroll,
+    ));
+    let ikev2_client_key_view = TextView::new();
+    ikev2_client_key_view.buffer().set_text(
+        ikev2_form
+            .as_ref()
+            .map_or_else(String::new, |form| form.client_key.clone()),
+    );
+    ikev2_client_key_view.set_wrap_mode(gtk4::WrapMode::Char);
+    let ikev2_client_key_scroll = ScrolledWindow::new();
+    ikev2_client_key_scroll.set_child(Some(&ikev2_client_key_view));
+    ikev2_client_key_scroll.set_min_content_height(64);
+    ikev2_box.append(&labeled_row("Client private key (PEM)", &ikev2_client_key_scroll));
+    ikev2_box.set_visible(protocol == Protocol::Ikev2);
     {
         let ssh_box = ssh_box.clone();
         let openvpn_box = openvpn_box.clone();
         let openconnect_box = openconnect_box.clone();
         let sstp_box = sstp_box.clone();
         let slipstream_box = slipstream_box.clone();
+        let ikev2_box = ikev2_box.clone();
         protocol_combo.connect_changed(move |combo| {
             let selected = protocol_at(combo.active().unwrap_or(0));
             ssh_box.set_visible(selected == Protocol::Ssh);
@@ -3664,6 +3746,7 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
             openconnect_box.set_visible(selected == Protocol::OpenConnect);
             sstp_box.set_visible(selected == Protocol::Sstp);
             slipstream_box.set_visible(selected == Protocol::Slipstream);
+            ikev2_box.set_visible(selected == Protocol::Ikev2);
         });
     }
     let enabled_sw = Switch::new();
@@ -3685,6 +3768,7 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
     content.append(&openconnect_box);
     content.append(&sstp_box);
     content.append(&slipstream_box);
+    content.append(&ikev2_box);
     let enabled_row = GtkBox::new(Orientation::Horizontal, 8);
     enabled_row.append(&Label::new(Some("Enabled")));
     enabled_row.append(&enabled_sw);
@@ -3743,6 +3827,12 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
         let slipstream_batch = slipstream_batch.clone();
         let slipstream_tcp_batch = slipstream_tcp_batch.clone();
         let slipstream_ca_view = slipstream_ca_view.clone();
+        let ikev2_psk_entry = ikev2_psk_entry.clone();
+        let ikev2_local_id_entry = ikev2_local_id_entry.clone();
+        let ikev2_remote_id_entry = ikev2_remote_id_entry.clone();
+        let ikev2_ca_view = ikev2_ca_view.clone();
+        let ikev2_client_cert_view = ikev2_client_cert_view.clone();
+        let ikev2_client_key_view = ikev2_client_key_view.clone();
         let enabled_sw = enabled_sw.clone();
         let existing = existing.clone();
         save.connect_clicked(move |_| {
@@ -3751,7 +3841,11 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
             let new_enabled = enabled_sw.is_active();
             if matches!(
                 protocol,
-                Protocol::OpenVpn | Protocol::OpenConnect | Protocol::Sstp | Protocol::Slipstream
+                Protocol::OpenVpn
+                    | Protocol::OpenConnect
+                    | Protocol::Sstp
+                    | Protocol::Slipstream
+                    | Protocol::Ikev2
             ) {
                 if address_entry.text().trim().is_empty() {
                     error_dialog(&window, "a server address is required");
@@ -3826,6 +3920,53 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
                         cert_pins: sstp_cert_pins_entry.text().trim().to_owned(),
                         spki_pins: sstp_spki_pins_entry.text().trim().to_owned(),
                         alpn: sstp_alpn_entry.text().trim().to_owned(),
+                    })
+                } else if protocol == Protocol::Ikev2 {
+                    let view_text = |view: &TextView| {
+                        let buffer = view.buffer();
+                        buffer
+                            .text(&buffer.start_iter(), &buffer.end_iter(), false)
+                            .trim()
+                            .to_owned()
+                    };
+                    let psk = ikev2_psk_entry.text().trim().to_owned();
+                    let has_user = !username.is_empty() || !password.is_empty();
+                    let client_cert = view_text(&ikev2_client_cert_view);
+                    let client_key = view_text(&ikev2_client_key_view);
+                    let has_cert = !client_cert.is_empty() || !client_key.is_empty();
+                    if !psk.is_empty() && (has_user || has_cert) {
+                        error_dialog(&window, "IKEv2 uses one credential: a PSK, username:password (EAP), or a client certificate and key");
+                        return;
+                    }
+                    if psk.is_empty()
+                        && !((!username.is_empty() && !password.is_empty())
+                            || (!client_cert.is_empty() && !client_key.is_empty()))
+                    {
+                        error_dialog(&window, "IKEv2 needs a PSK, username:password (EAP-MSCHAPv2), or a client certificate and key");
+                        return;
+                    }
+                    if has_cert && (client_cert.is_empty() || client_key.is_empty()) {
+                        error_dialog(&window, "IKEv2 client certificate authentication needs both the certificate and the key");
+                        return;
+                    }
+                    let (username, password) = if psk.is_empty() {
+                        (username, password)
+                    } else {
+                        (String::new(), String::new())
+                    };
+                    ferrox_client::config::ikev2_outbound_json(&ferrox_client::config::Ikev2Form {
+                        server: address_entry.text().trim().to_owned(),
+                        port: spin_value(&port_spin),
+                        transport: transport_entry.text().trim().to_owned(),
+                        pre_shared_key: psk,
+                        username,
+                        password,
+                        local_id: ikev2_local_id_entry.text().trim().to_owned(),
+                        remote_id: ikev2_remote_id_entry.text().trim().to_owned(),
+                        mtu: 0,
+                        ca_cert: view_text(&ikev2_ca_view),
+                        client_cert,
+                        client_key,
                     })
                 } else {
                     let view_text = |view: &TextView| {

@@ -37,6 +37,7 @@ pub enum Outbound {
     Ss,
     Link,
     Config,
+    Ikev2,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -228,6 +229,15 @@ pub struct Options {
     pub outbound: Option<Outbound>,
     pub config_file: String,
     pub vless: String,
+    pub ikev2: String,
+    pub ikev2_transport: String,
+    pub ikev2_psk: String,
+    pub ikev2_local_id: String,
+    pub ikev2_remote_id: String,
+    pub ikev2_ca: String,
+    pub ikev2_client_cert: String,
+    pub ikev2_client_key: String,
+    pub username: String,
     pub vmess: String,
     pub vmess_id: String,
     pub vmess_network: String,
@@ -294,6 +304,15 @@ impl Default for Options {
             outbound: None,
             config_file: String::new(),
             vless: String::new(),
+            ikev2: String::new(),
+            ikev2_transport: "udp".to_owned(),
+            ikev2_psk: String::new(),
+            ikev2_local_id: String::new(),
+            ikev2_remote_id: String::new(),
+            ikev2_ca: String::new(),
+            ikev2_client_cert: String::new(),
+            ikev2_client_key: String::new(),
+            username: String::new(),
             vmess: String::new(),
             vmess_id: String::new(),
             vmess_network: "tcp".to_owned(),
@@ -1844,6 +1863,62 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
                 options.psiphon.emit_bytes = true;
                 index += 1;
             }
+            "--ikev2" => {
+                options.outbound = Some(Outbound::Ikev2);
+                options.ikev2 =
+                    need(&args, index, "ikev2", "HOST[:PORT]").to_owned();
+                index += 2;
+            }
+            "--ikev2-psk" | "--psk" => {
+                options.ikev2_psk = need(&args, index, "ikev2-psk", "a pre-shared key").to_owned();
+                index += 2;
+            }
+            "--ikev2-transport" | "--transport" => {
+                let value = need(
+                    &args,
+                    index,
+                    "ikev2-transport",
+                    "udp, udp_encapsulation or tcp",
+                )
+                .to_owned();
+                match value.to_ascii_lowercase().as_str() {
+                    "udp" | "udp_encapsulation" | "udp-encapsulation" | "tcp" => {
+                        options.ikev2_transport = value.to_ascii_lowercase();
+                    }
+                    _ => die(&format!(
+                        "--ikev2-transport wants udp, udp_encapsulation or tcp, got '{value}'; nothing was started."
+                    )),
+                }
+                index += 2;
+            }
+            "--ikev2-local-id" | "--local-id" => {
+                options.ikev2_local_id =
+                    need(&args, index, "ikev2-local-id", "a local identity").to_owned();
+                index += 2;
+            }
+            "--ikev2-remote-id" | "--remote-id" => {
+                options.ikev2_remote_id =
+                    need(&args, index, "ikev2-remote-id", "a remote identity").to_owned();
+                index += 2;
+            }
+            "--ikev2-ca" | "--ca-file" => {
+                options.ikev2_ca = need(&args, index, "ikev2-ca", "a CA certificate file").to_owned();
+                index += 2;
+            }
+            "--ikev2-client-cert" | "--client-cert-file" => {
+                options.ikev2_client_cert =
+                    need(&args, index, "ikev2-client-cert", "a client certificate file").to_owned();
+                index += 2;
+            }
+            "--ikev2-client-key" | "--client-key-file" => {
+                options.ikev2_client_key =
+                    need(&args, index, "ikev2-client-key", "a client key file").to_owned();
+                index += 2;
+            }
+            "--username" => {
+                options.username = need(&args, index, "username", "an IKEv2 username").to_owned();
+                index += 2;
+            }
             "--vless" => {
                 options.outbound = Some(Outbound::Vless);
                 options.vless = need(&args, index, "vless", "a vless:// share link").to_owned();
@@ -2267,6 +2342,24 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
             options.psiphon.dns_alternate = "1.1.1.1,1.0.0.1,8.8.8.8,8.8.4.4".to_owned();
         }
     }
+    if options.outbound != Some(Outbound::Ikev2) {
+        for (flag, used) in [
+            ("--ikev2-psk", !options.ikev2_psk.is_empty()),
+            ("--ikev2-transport", options.ikev2_transport != "udp"),
+            ("--ikev2-local-id", !options.ikev2_local_id.is_empty()),
+            ("--ikev2-remote-id", !options.ikev2_remote_id.is_empty()),
+            ("--ikev2-ca", !options.ikev2_ca.is_empty()),
+            ("--ikev2-client-cert", !options.ikev2_client_cert.is_empty()),
+            ("--ikev2-client-key", !options.ikev2_client_key.is_empty()),
+            ("--username", !options.username.is_empty()),
+        ] {
+            if used {
+                die(&format!(
+                    "{flag} belongs to the ikev2 outbound (ferrox-cli up --ikev2 HOST); nothing was started."
+                ));
+            }
+        }
+    }
     if options.warp
         && !matches!(
             options.outbound,
@@ -2480,7 +2573,7 @@ outbound (choose one)
   --psiphon              native OSSH/SSH lane; no account and no client binary
   --psiphon-cdn          the same lane with CDN fronting and beast mode
   --warp                 the WARP (Aether) lane by itself; with --foxy,
-                         --psiphon or --veepn it chains that carrier through WARP
+                         --psiphon, --veepn or --opera it chains that carrier through WARP
   --vless LINK           a vless:// share link (tcp, ws, grpc, httpupgrade, xhttp)
   --vless-file FILE      the same link from FILE, or - for standard input
   --vmess HOST:PORT --uuid ID
@@ -2491,6 +2584,12 @@ outbound (choose one)
   --link URL             any share link: vless, vmess, trojan, ss/ss2022,
                          hysteria/2, tuic, juicity, anytls, shadowtls, snell, ssh,
                          naive, wireguard, socks or http
+  --ikev2 HOST[:PORT]    IKEv2 client (UDP 500, NAT-T 4500 or TCP encapsulation)
+  --ikev2-psk KEY        pre-shared key; or --username/--password for EAP-MSCHAPv2
+  --ikev2-transport NAME udp, udp_encapsulation or tcp (default udp)
+  --ikev2-local-id ID    initiator identity; --ikev2-remote-id ID for responder
+  --ikev2-ca FILE        server CA certificate; --ikev2-client-cert/--ikev2-client-key
+                         provide X.509 client authentication
   --config FILE          any JSON, YAML or TOML config this binary serves, used verbatim
 
 foxy options
@@ -2573,9 +2672,9 @@ psiphon options (nothing is required: the signed list names the servers)
   --psiphon-bin FILE     a psiphon-tunnel-core path, if one is used
   --psiphon-exchange-key KEY / --psiphon-conduit-timeout SECS
 
-warp options (the lane alone, or chained with foxy, psiphon or veepn)
+warp options (the lane alone, or chained with foxy, psiphon, veepn or opera)
   --warp                 the WARP (Aether) lane by itself, or with --foxy,
-                         --psiphon or --veepn chains that carrier through WARP
+                         --psiphon, --veepn or --opera chains that carrier through WARP
   --warp-mode MODE       auto (default), wireguard, masque, gool (wg-over-masque),
                          gool-classic (WARP in WARP) or mim (MASQUE in MASQUE)
   --warp-identity FILE   the WARP device identity to reuse (default beside the lane)

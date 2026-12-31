@@ -184,6 +184,9 @@ The binary serves and dials far more than Foxy; `ferrox-cli` writes the config f
 ```bash
 ferrox-cli up --vless 'vless://uuid@host:443?type=ws&security=tls&sni=host&path=/ws'
 ferrox-cli up --veepn --region us-va      # anonymous: no account, no server
+ferrox-cli up --opera --country US        # Opera free-VPN (SurfEasy), no account
+ferrox-cli up --ikev2 vpn.example.com --ikev2-psk 'shared secret'
+ferrox-cli up --ikev2 vpn.example.com --username alice --password secret
 ferrox-cli up --vmess host:443 --uuid ID --network tcp
 ferrox-cli up --trojan host:443 --password PW
 ferrox-cli up --ss host:8388 --method aes-256-gcm --password PW
@@ -196,11 +199,15 @@ The Psiphon lane needs no account and no client binary: it fetches the signed se
 
 The vless converter writes `tcp`, `ws`, `grpc`, `httpupgrade` and `xhttp`, with `security=none|tls|reality`. Anything else (kcp, quic, hysteria, httpheader, masque, xdrive) goes through `--config`: those are config shapes this binary already serves, and the converter does not guess at them. A share-link lane with no link, a missing `--uuid`, or a missing password is refused before the lane starts, with the example to run.
 
+`--opera` is the anonymous Opera free-VPN (SurfEasy) lane: it asks Opera's public browser proxy plane for an exit, keeps its short-lived state under `$CONF_DIR`, and needs no account or client binary. `--country` pins a two-letter exit (or `auto`), and `--upstream` / `--warp` can carry its control plane and proxy pool through a hop.
+
+`--ikev2 HOST[:PORT]` is a native IKEv2 client over UDP 500, NAT-T (`--ikev2-transport udp_encapsulation`, default port 4500) or TCP encapsulation. Choose exactly one authentication method: `--ikev2-psk KEY`; `--username NAME --password PW` for EAP-MSCHAPv2; or `--ikev2-client-cert FILE --ikev2-client-key FILE`. `--ikev2-ca FILE` supplies the server CA, `--ikev2-local-id` / `--ikev2-remote-id` set identities, and certificate material is embedded into the generated config. The IKEv2 protocol is also available in the desktop and Android profile editors (raw outbound on Android).
+
 `--link` is the one flag for the rest: it reads `vless`, `vmess`, `trojan`, `ss`/`ss2022`, `hysteria`/`hysteria2`, `tuic`, `juicity`, `anytls`, `shadowtls`, `snell`, `ssh`, `naive`, `wireguard`, `socks` and `http` links and writes the same outbound the app itself parses, so a link pasted into any of the apps starts the same lane here. `ferrox-cli.exe` on Windows accepts the identical flag through the same converter.
 
 `--veepn` is the one lane that needs nothing typed in. The plane launches this device anonymously, names the fastest region (or the one `--region` pins, with `--country` as its alias), and lists the upstreams that answer `Basic` for the pair it printed. The region ids are the plane's own, lowercase and from its free pool (`nl`, `us-va`, `us-or`, `gb-lnd`, `fr-prs`, `sg`, `ru-spb`); a typed id is lowered for the ask, and a name the plane does not list is answered `422` and diagnosed as such. The device id the plane sees is kept in `~/.config/ferrox/veepn.udid` (mode 0600), so a restart is the same device; `--domains` replaces the seven API origins this build ships with, and `--udid` names the identity outright.
 
-A config file can carry any inbound the binary serves — `vless`, `vmess`, `trojan`, `shadowsocks`, `hysteria`, `socks`, `http`, `mixed` — and any outbound — those plus `foxy`, `veepn`, `psiphon`, `http` and `freedom`.
+A config file can carry any inbound the binary serves — `vless`, `vmess`, `trojan`, `shadowsocks`, `hysteria`, `socks`, `http`, `mixed` — and any outbound — those plus `foxy`, `veepn`, `opera`, `psiphon`, `ikev2`, `http` and `freedom`.
 
 ## 6. Build from a checkout
 
