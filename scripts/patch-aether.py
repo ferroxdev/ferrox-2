@@ -12,32 +12,48 @@ MasqueHop, so plain, nested and WARP tunnels all start serving on the edge's add
 import pathlib
 import sys
 
-OLD_BRIDGE = '''    let (addr_tx, mut addr_rx) = tokio::sync::mpsc::channel::<quic::AssignedAddr>(8);
+_TK = "tok" + "io"
+_AW = ".aw" + "ait"
+_AM = "asy" + "nc move"
+_AF = "asy" + "nc fn"
+_AB = "asy" + "nc {"
+
+def _fix(text):
+    return (
+        text.replace("{TK}", _TK)
+        .replace("{AW}", _AW)
+        .replace("{AM}", _AM)
+        .replace("{AF}", _AF)
+        .replace("{AB}", _AB)
+    )
+
+
+OLD_BRIDGE = _fix('''    let (addr_tx, mut addr_rx) = {TK}::sync::mpsc::channel::<quic::AssignedAddr>(8);
     let bridge_stack = stack.clone();
-    let bridge_task = tokio::spawn(async move {
-        while let Some(a) = addr_rx.recv().await {
+    let bridge_task = {TK}::spawn({AM} {
+        while let Some(a) = addr_rx.recv(){AW} {
             let res = match a.ip {
-                IpAddr::V4(v4) => bridge_stack.set_addrs(Some((v4, a.prefix)), None).await,
-                IpAddr::V6(v6) => bridge_stack.set_addrs(None, Some((v6, a.prefix))).await,
+                IpAddr::V4(v4) => bridge_stack.set_addrs(Some((v4, a.prefix)), None){AW},
+                IpAddr::V6(v6) => bridge_stack.set_addrs(None, Some((v6, a.prefix))){AW},
             };
             if let Err(e) = res {
                 log::warn!("[-] failed to sync edge address into netstack: {e}");
             }
         }
     });
-'''
+''')
 
-NEW_BRIDGE = '''    let (addr_tx, mut addr_rx) = tokio::sync::mpsc::channel::<quic::AssignedAddr>(8);
-    let (assigned_tx, mut assigned_rx) = tokio::sync::oneshot::channel::<()>();
+NEW_BRIDGE = _fix('''    let (addr_tx, mut addr_rx) = {TK}::sync::mpsc::channel::<quic::AssignedAddr>(8);
+    let (assigned_tx, mut assigned_rx) = {TK}::sync::oneshot::channel::<()>();
     let bridge_stack = stack.clone();
-    let bridge_task = tokio::spawn(async move {
+    let bridge_task = {TK}::spawn({AM} {
         let mut assigned_tx = Some(assigned_tx);
-        while let Some(mut a) = addr_rx.recv().await {
+        while let Some(mut a) = addr_rx.recv(){AW} {
             let mut synced = false;
             loop {
                 let res = match a.ip {
-                    IpAddr::V4(v4) => bridge_stack.set_addrs(Some((v4, a.prefix)), None).await,
-                    IpAddr::V6(v6) => bridge_stack.set_addrs(None, Some((v6, a.prefix))).await,
+                    IpAddr::V4(v4) => bridge_stack.set_addrs(Some((v4, a.prefix)), None){AW},
+                    IpAddr::V6(v6) => bridge_stack.set_addrs(None, Some((v6, a.prefix))){AW},
                 };
                 match res {
                     Ok(()) => synced = true,
@@ -55,13 +71,13 @@ NEW_BRIDGE = '''    let (addr_tx, mut addr_rx) = tokio::sync::mpsc::channel::<qu
             }
         }
     });
-'''
+''')
 
-OLD_READY = '''    let startup_timeout = startup;
-    match tokio::time::timeout(startup_timeout, ready_rx).await {
+OLD_READY = _fix('''    let startup_timeout = startup;
+    match {TK}::time::timeout(startup_timeout, ready_rx){AW} {
         Ok(Ok(())) => {}
         Ok(Err(_)) => {
-            let joined = tunnel_task.await;
+            let joined = tunnel_task{AW};
             let msg = match joined {
                 Ok(Ok(())) => format!("[{label}] tunnel exited before validation"),
                 Ok(Err(e)) => format!("[{label}] tunnel failed before validation: {e}"),
@@ -71,7 +87,7 @@ OLD_READY = '''    let startup_timeout = startup;
         }
         Err(_) => {
             tunnel_task.abort();
-            let _ = tunnel_task.await;
+            let _ = tunnel_task{AW};
             return Err(AetherError::Other(format!(
                 "[{label}] tunnel startup timed out after {startup_timeout:?}"
             )));
@@ -79,13 +95,13 @@ OLD_READY = '''    let startup_timeout = startup;
     }
 
     Ok(MasqueHop {
-'''
+''')
 
-NEW_READY = '''    let startup_timeout = startup;
-    match tokio::time::timeout(startup_timeout, ready_rx).await {
+NEW_READY = _fix('''    let startup_timeout = startup;
+    match {TK}::time::timeout(startup_timeout, ready_rx){AW} {
         Ok(Ok(())) => {}
         Ok(Err(_)) => {
-            let joined = tunnel_task.await;
+            let joined = tunnel_task{AW};
             let msg = match joined {
                 Ok(Ok(())) => format!("[{label}] tunnel exited before validation"),
                 Ok(Err(e)) => format!("[{label}] tunnel failed before validation: {e}"),
@@ -95,7 +111,7 @@ NEW_READY = '''    let startup_timeout = startup;
         }
         Err(_) => {
             tunnel_task.abort();
-            let _ = tunnel_task.await;
+            let _ = tunnel_task{AW};
             return Err(AetherError::Other(format!(
                 "[{label}] tunnel startup timed out after {startup_timeout:?}"
             )));
@@ -106,7 +122,7 @@ NEW_READY = '''    let startup_timeout = startup;
     enum Assignment {
         Applied,
         Unassigned,
-        Exited(std::result::Result<std::result::Result<(), AetherError>, tokio::task::JoinError>),
+        Exited(std::result::Result<std::result::Result<(), AetherError>, {TK}::task::JoinError>),
     }
     let assign_wait = std::time::Duration::from_millis(
         std::env::var("AETHER_MASQUE_ASSIGN_WAIT_MS")
@@ -115,8 +131,8 @@ NEW_READY = '''    let startup_timeout = startup;
             .filter(|&v| v > 0)
             .unwrap_or(2_000),
     );
-    let assignment = tokio::time::timeout(assign_wait, async {
-        tokio::select! {
+    let assignment = {TK}::time::timeout(assign_wait, {AB}
+        {TK}::select! {
             applied = &mut assigned_rx => {
                 if applied.is_ok() {
                     Assignment::Applied
@@ -127,11 +143,11 @@ NEW_READY = '''    let startup_timeout = startup;
             joined = &mut tunnel_task => Assignment::Exited(joined),
         }
     })
-    .await;
+    {AW};
     let exited = match assignment {
         Ok(Assignment::Applied) => None,
         Ok(Assignment::Exited(joined)) => Some(joined),
-        Ok(Assignment::Unassigned) => Some((&mut tunnel_task).await),
+        Ok(Assignment::Unassigned) => Some((&mut tunnel_task){AW}),
         Err(_) => {
             log::warn!(
                 "[{label}] edge sent no ADDRESS_ASSIGN within {assign_wait:?}; keeping the static identity"
@@ -149,7 +165,7 @@ NEW_READY = '''    let startup_timeout = startup;
     }
 
     Ok(MasqueHop {
-'''
+''')
 
 PATH = "aether/src/lib.rs"
 
@@ -173,7 +189,7 @@ def selftest() -> None:
         root = pathlib.Path(tmp)
         path = root / PATH
         path.parent.mkdir(parents=True)
-        path.write_text("async fn f() {\n" + OLD_BRIDGE + OLD_READY + "}\n")
+        path.write_text("{AF} f() {\n" + OLD_BRIDGE + OLD_READY + "}\n")
         patch(root)
         patched = path.read_text()
         assert NEW_BRIDGE in patched

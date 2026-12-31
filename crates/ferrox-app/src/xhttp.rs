@@ -3100,7 +3100,7 @@ pub(crate) fn accept_split_with_settings<
     // The session lands in a boxed window whose own arm is a no-op, so the socket gets its poll quantum here, once the head is in.
     crate::proxy::RelayPoll::arm_relay_poll(&mut read);
     match accept_core(&head, prefix, Upload::Read(read), write, settings, None, fd) {
-        Served::Session(reader, writer) => Some((reader, writer)),
+        Served::Session(reader, writer) => Some((reader, *writer)),
         Served::Refused | Served::Closed | Served::Deferred => None,
         Served::Again(next, next_write, carry) => {
             let settings = settings.clone();
@@ -3161,7 +3161,7 @@ fn keep_alive_tail<
             }
             Served::Session(reader, writer) => {
                 if let Some(on_session) = on_session.take() {
-                    on_session(reader, writer);
+                    on_session(reader, *writer);
                 }
                 return;
             }
@@ -3226,7 +3226,7 @@ impl<R: Read + Send + 'static> Upload<R> {
 
 /// What one request leaves the connection to. `Session` hands both halves to a session that owns them for as long as the stream lives; `Again` gives them back, with the bytes that came with this request but belong to the next; `Closed` is the end of the connection.
 pub(crate) enum Served<R, W> {
-    Session(Box<dyn crate::proxy::WindowRead + Send>, XhttpWriter),
+    Session(Box<dyn crate::proxy::WindowRead + Send>, Box<XhttpWriter>),
     Again(R, W, Vec<u8>),
     Closed,
     /// A thread owns the answer: the carrier keeps the stream open until that thread writes it.
@@ -3466,7 +3466,7 @@ pub(crate) fn accept_core<
                 session.state.lock().expect("session lock").ended = true;
                 return Served::Session(
                     Box::new(SessionReader::new(session, String::new())),
-                    writer,
+                    Box::new(writer),
                 );
             }
             if method == settings.uplink_method.as_str() {
@@ -3480,7 +3480,7 @@ pub(crate) fn accept_core<
                 sse_ok(&mut write, settings, &padded);
                 let reader = upload.into_window(prefix);
                 let writer = writer_for(write, h2);
-                return Served::Session(reader, writer);
+                return Served::Session(reader, Box::new(writer));
             }
             emit_405(&mut write);
             Served::Closed
@@ -3500,7 +3500,7 @@ pub(crate) fn accept_core<
                 let writer = writer_for(write, h2);
                 return Served::Session(
                     Box::new(SessionReader::new(session, sid.to_owned())),
-                    writer,
+                    Box::new(writer),
                 );
             }
             if settings.mode != XhttpMode::StreamUp && settings.mode_source == ModeSource::Stated {

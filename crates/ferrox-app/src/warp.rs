@@ -6558,7 +6558,7 @@ mod tests {
             var: &quic_v2_on,
             present: &empty_present,
         };
-        let key = rcgen::KeyPair::generate().expect("a MASQUE key");
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("a MASQUE key");
         let identity = Identity {
             masque: Some(MasqueIdentity {
                 private: key.serialize_der(),
