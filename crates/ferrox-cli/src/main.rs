@@ -1815,6 +1815,80 @@ mod tests {
     }
 
     #[test]
+    fn invalid_opera_options_are_refused_before_a_running_lane_is_stopped() {
+        let root = scratch("opera-preflight");
+        let paths = Paths::with_dirs(root.join("conf"), root.join("state"), None);
+        let cases: &[(&str, fn(&mut Options))] = &[
+            ("timeout", |o| o.opera.timeout = "0".to_owned()),
+            ("server selection timeout", |o| {
+                o.opera.server_selection_timeout = "0".to_owned();
+            }),
+            ("discover repeat", |o| {
+                o.opera.discover_repeat = "0".to_owned();
+            }),
+            ("parallelism", |o| {
+                o.opera.api_proxy_parallel = "65".to_owned();
+            }),
+            ("server selection", |o| {
+                o.opera.server_selection = "slowest".to_owned();
+            }),
+            ("socks mode", |o| {
+                o.opera.socks_mode = "ftp".to_owned();
+            }),
+            ("worker count", |o| o.opera.workers = "65".to_owned()),
+            ("probe worker", |o| {
+                o.opera.probe_workers = "0".to_owned();
+            }),
+            ("bind address", |o| {
+                o.opera.bind_address = "bad host".to_owned();
+            }),
+            ("download limit", |o| o.opera.dl_limit = "NaN".to_owned()),
+            ("socks capture", |o| {
+                o.vpn = true;
+                o.opera.socks_mode = "socks".to_owned();
+            }),
+            ("upstream tunnel", |o| {
+                o.opera.upstream_tunnel = true;
+            }),
+            ("fake-SNI host", |o| {
+                o.opera.fake_sni_host = "bad:host".to_owned();
+            }),
+            ("SNI host", |o| {
+                o.opera.sni_hosts = "edge.example,bad/host".to_owned();
+            }),
+            ("bootstrap resolver", |o| {
+                o.opera.bootstrap_dns = "ftp://dns.example".to_owned();
+            }),
+            ("override proxy", |o| {
+                o.opera.override_proxy_address = "host:0".to_owned();
+            }),
+            ("block-list URL", |o| {
+                o.opera.dns_block_urls = "file:///tmp/list".to_owned();
+            }),
+            ("block-list refresh", |o| {
+                o.opera.dns_block_refresh = "0".to_owned();
+            }),
+            ("health interval", |o| o.opera.health_secs = "0".to_owned()),
+        ];
+        for (name, mutate) in cases {
+            let mut options = Options {
+                outbound: Some(Outbound::Opera),
+                ..Options::default()
+            };
+            mutate(&mut options);
+            let error = validate_plan(&options, &paths, None)
+                .expect_err("an invalid opera option must fail validation");
+            assert!(error.starts_with("opera:"), "{name}: {error}");
+        }
+        let options = Options {
+            outbound: Some(Outbound::Opera),
+            ..Options::default()
+        };
+        validate_plan(&options, &paths, None).expect("the default opera lane validates");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn validating_a_warp_chained_lane_leaves_its_hidden_front_for_the_write() {
         let root = scratch("validate-warp-chain");
         let paths = Paths::with_dirs(root.join("conf"), root.join("state"), None);

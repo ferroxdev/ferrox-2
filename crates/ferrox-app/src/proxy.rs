@@ -40451,7 +40451,7 @@ fn serve_opera_front(
 ) {
     if lane.bypasses(&asked.authority()) {
         let failed = || front.refusal(0x04);
-        let Some(target) = asked.socket() else {
+        let Some(target) = asked.socket_client() else {
             let _ = client.write_all(&failed());
             return;
         };
@@ -54955,7 +54955,7 @@ fn find_outbound_with(root: &Json, test: bool) -> Result<Option<Outbound>, Strin
     if let Some(lane) = find_veepn_outbound(root) {
         return Ok(Some(Outbound::Veepn(lane)));
     }
-    if let Some(lane) = find_opera_outbound(root) {
+    if let Some(lane) = find_opera_outbound(root)? {
         return Ok(Some(Outbound::Opera(lane)));
     }
     if let Some(vless) = find_vless_outbound(root) {
@@ -57629,7 +57629,7 @@ fn opera_setting_usize(
 
 /// The `Opera` lane from its outbound settings: `SurfEasy` API identity, discovery, probing, failover and the local front knobs.
 #[allow(clippy::too_many_lines)]
-fn find_opera_outbound(root: &Json) -> Option<crate::opera::OperaOut> {
+fn find_opera_outbound(root: &Json) -> Result<Option<crate::opera::OperaOut>, String> {
     let empty = Vec::new();
     for outbound in root
         .get("outbounds")
@@ -57808,19 +57808,12 @@ fn find_opera_outbound(root: &Json) -> Option<crate::opera::OperaOut> {
                 number("dnsBlockRefreshSecs", parsed.dns_block_refresh_secs)?;
             Ok(parsed)
         })();
-        let parsed = match parsed_settings {
-            Ok(parsed) => parsed,
-            Err(why) => {
-                eprintln!("opera: outbound {label}: {why}; serves nothing");
-                continue;
-            }
-        };
-        match crate::opera::OperaOut::with_settings(parsed, ca_roots(settings)) {
-            Ok(lane) => return Some(lane),
-            Err(why) => eprintln!("opera: outbound {label}: {why}; serves nothing"),
-        }
+        let parsed = parsed_settings.map_err(|why| format!("opera: outbound {label}: {why}"))?;
+        let lane = crate::opera::OperaOut::with_settings(parsed, ca_roots(settings))
+            .map_err(|why| format!("opera: outbound {label}: {why}"))?;
+        return Ok(Some(lane));
     }
-    None
+    Ok(None)
 }
 
 /// The `VeePN` lane: an anonymous launch over a rotation of origins, one region's list, and the upstream that answers `Basic` for the pair it names.
@@ -111781,6 +111774,88 @@ mod opera_audit_tests {
     use super::*;
 
     #[test]
+    fn opera_bypass_dials_the_configured_resolver_answer_not_the_bootstrap_substitute() {
+        if !crate::conn::in_a_quiet_process(
+            "proxy::opera_audit_tests::opera_bypass_dials_the_configured_resolver_answer_not_the_bootstrap_substitute",
+        ) {
+            return;
+        }
+        use ferrox_core::dns::{ip_answer, parse_query};
+
+        let dns = std::net::UdpSocket::bind("127.0.0.1:0").expect("dns binds");
+        let dns_port = dns.local_addr().expect("dns addr").port();
+        let _ = dns.set_read_timeout(Some(Duration::from_secs(5)));
+        std::thread::spawn(move || {
+            let mut query = vec![0u8; 4096];
+            while let Ok((read, from)) = dns.recv_from(&mut query) {
+                let Some(question) = parse_query(&query[..read]) else {
+                    continue;
+                };
+                if let Some(answer) = ip_answer(&question, 0, 60, &[vec![127, 0, 0, 1]]) {
+                    let _ = dns.send_to(&answer, from);
+                }
+            }
+        });
+        let resolver = crate::json::parse(&format!(
+            r#"{{"dns":{{"servers":["udp://127.0.0.1:{dns_port}"]}}}}"#
+        ))
+        .expect("resolver config");
+        crate::dnsapp::install(&resolver).expect("installs the resolver");
+        crate::dnsapp::seed_bootstrap_answer(
+            "example.com",
+            vec!["127.0.0.2".parse().expect("ip")],
+            60,
+        );
+        let destination = Destination::Name("example.com".to_owned(), 0);
+        let edge = destination.socket().expect("edge resolves");
+        let client = destination.socket_client().expect("client resolves");
+        assert_eq!(edge.ip(), "127.0.0.2".parse::<IpAddr>().unwrap());
+        assert_eq!(client.ip(), "127.0.0.1".parse::<IpAddr>().unwrap());
+
+        let echo = crate::conn::test_bind("127.0.0.1:0").expect("echo binds");
+        let echo_port = echo.local_addr().expect("echo addr").port();
+        let echo_thread = std::thread::spawn(move || {
+            let (mut stream, _) = echo.accept().expect("accepts echo");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("echo timeout");
+            let mut ping = [0u8; 4];
+            stream.read_exact(&mut ping).expect("reads ping");
+            stream.write_all(&ping).expect("echoes ping");
+        });
+        let front = crate::conn::test_bind("127.0.0.1:0").expect("front binds");
+        let front_port = front.local_addr().expect("front addr").port();
+        let lane = crate::opera::OperaOut::with_settings(
+            crate::opera::OperaSettings {
+                proxy_bypass: vec!["example.com".to_owned()],
+                health_secs: 0,
+                verify: false,
+                ..crate::opera::OperaSettings::default()
+            },
+            ferrox_core::tls::Anchors::from(Vec::new()),
+        )
+        .expect("lane");
+        let dest = Destination::Name("example.com".to_owned(), echo_port);
+        let served = std::thread::spawn(move || {
+            let (server, _) = front.accept().expect("accepts front");
+            serve_opera_front(server, &lane, &dest, Front::Http, b"ping", true);
+        });
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", front_port)).expect("connects");
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("client timeout");
+        let mut got = [0u8; 4];
+        client.read_exact(&mut got).expect("reads the echo");
+        assert_eq!(&got, b"ping");
+        drop(client);
+        served.join().expect("front joins");
+        echo_thread.join().expect("echo joins");
+        crate::dnsapp::clear_bootstrap_answer("example.com");
+        crate::dnsapp::install(&crate::json::parse("{}").expect("empty config"))
+            .expect("clears the resolver");
+    }
+
+    #[test]
     fn opera_dns_tunnel_frames_reject_lengths_above_u16_without_writing() {
         let mut out = Vec::new();
         write_opera_dns_frame(&mut out, b"abc").expect("writes");
@@ -111822,17 +111897,21 @@ mod opera_audit_tests {
             r#"{"outbounds":[{"tag":"opus","protocol":"opera","settings":{"workers":70000}}]}"#,
         )
         .expect("json");
+        let error = find_opera_outbound(&outbound).err().expect("rejected");
         assert!(
-            find_opera_outbound(&outbound).is_none(),
-            "a worker count outside the validated range is rejected with the outbound named"
+            error.contains("opus") && error.contains("worker count"),
+            "{error}"
         );
         let overflow_outbound = crate::json::parse(
             r#"{"outbounds":[{"tag":"opus","protocol":"opera","settings":{"discoverRepeat":4294967296}}]}"#,
         )
         .expect("json");
+        let error = find_opera_outbound(&overflow_outbound)
+            .err()
+            .expect("rejected");
         assert!(
-            find_opera_outbound(&overflow_outbound).is_none(),
-            "a numeric setting larger than its field is not truncated"
+            error.contains("discoverRepeat") || error.contains("discover repeat"),
+            "{error}"
         );
     }
 }

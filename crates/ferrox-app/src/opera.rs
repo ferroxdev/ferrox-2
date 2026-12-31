@@ -562,6 +562,7 @@ impl JobPool {
             .name(format!("opera-worker-{index}"))
             .stack_size(WORKER_STACK_BYTES)
             .spawn(move || {
+                let _live = LiveGuard(&state.live);
                 loop {
                     let job = {
                         let Ok(mut queue) = state.queue.lock() else {
@@ -578,7 +579,6 @@ impl JobPool {
                                 Ok((guard, waited)) => {
                                     queue = guard;
                                     if waited.timed_out() && queue.is_empty() {
-                                        state.live.fetch_sub(1, Ordering::AcqRel);
                                         break None;
                                     }
                                 }
@@ -587,7 +587,9 @@ impl JobPool {
                         }
                     };
                     match job {
-                        Some(job) => job(),
+                        Some(job) => {
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                        }
                         None => break,
                     }
                 }
@@ -604,6 +606,15 @@ impl Drop for JobPool {
     fn drop(&mut self) {
         self.state.closed.store(true, Ordering::Release);
         self.state.ready.notify_all();
+    }
+}
+
+/// A worker's liveness slot: every exit path, including unwinding or a poisoned queue, releases the worker count so the pool can spawn its replacement.
+struct LiveGuard<'a>(&'a AtomicUsize);
+
+impl Drop for LiveGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -1111,6 +1122,7 @@ pub(crate) struct OperaOut {
     runtime: Arc<Mutex<Runtime>>,
     prepare: Arc<Mutex<()>>,
     refresh: Arc<Mutex<()>>,
+    persist: Arc<Mutex<()>>,
     warm: Arc<WarmPool>,
     pool: Arc<JobPool>,
     refiller: Arc<WarmRefiller>,
@@ -1682,6 +1694,7 @@ impl OperaOut {
             runtime,
             prepare: Arc::new(Mutex::new(())),
             refresh: Arc::new(Mutex::new(())),
+            persist: Arc::new(Mutex::new(())),
             warm,
             pool,
             refiller,
@@ -2195,8 +2208,8 @@ impl OperaOut {
             .endpoint_ip
             .clone_from(&state_endpoint.addr.ip().to_string());
         runtime.state.endpoint_port = state_endpoint.addr.port();
-        self.persist_locked(&mut runtime);
         drop(runtime);
+        self.persist();
         self.warm.set_generation(generation);
         self.refill(generation);
     }
@@ -2283,7 +2296,8 @@ impl OperaOut {
                 ));
                 runtime.refresh_failures = 0;
                 runtime.next_refresh = runtime.state.expires_at;
-                self.persist_locked(&mut runtime);
+                drop(runtime);
+                self.persist();
                 Ok(())
             }
             Err(why) => {
@@ -2380,15 +2394,16 @@ impl OperaOut {
             runtime.health_running = true;
             runtime.generation
         };
-        let (host, path, port) =
+        let (host, path, port, tls) =
             parse_test_url(self.settings.test_url.trim()).unwrap_or_else(|| {
                 (
                     "cp.cloudflare.com".to_owned(),
                     "/generate_204".to_owned(),
                     80,
+                    false,
                 )
             });
-        let outcome = self.verify_once_until(&host, &path, port, stop);
+        let outcome = self.verify_once_until(&host, &path, port, tls, stop);
         if let Ok(mut runtime) = self.runtime.lock() {
             runtime.health_running = false;
         }
@@ -2454,9 +2469,9 @@ impl OperaOut {
             let generation = runtime.generation;
             let prepared = runtime.prepared;
             runtime.verified_generation = 0;
-            self.persist_locked(&mut runtime);
             (generation, prepared)
         };
+        self.persist();
         self.warm.set_generation(generation);
         self.export_diagnostics();
         if prepared {
@@ -2623,16 +2638,29 @@ impl OperaOut {
         added
     }
 
-    fn persist_locked(&self, runtime: &mut Runtime) {
+    fn persist(&self) {
         let Some(path) = &self.settings.state_file else {
             return;
         };
-        let text = runtime.state.encode(&runtime.feed);
-        if runtime.persisted.as_deref() == Some(text.as_str()) {
+        let Ok(_serial) = self.persist.lock() else {
             return;
-        }
+        };
+        let text = {
+            let Ok(runtime) = self.runtime.lock() else {
+                return;
+            };
+            let text = runtime.state.encode(&runtime.feed);
+            if runtime.persisted.as_deref() == Some(text.as_str()) {
+                return;
+            }
+            text
+        };
         match write_private_atomic(path, &text) {
-            Ok(()) => runtime.persisted = Some(text),
+            Ok(()) => {
+                if let Ok(mut runtime) = self.runtime.lock() {
+                    runtime.persisted = Some(text);
+                }
+            }
             Err(error) => eprintln!("opera: {error}"),
         }
     }
@@ -3557,19 +3585,19 @@ impl OperaOut {
             ("connectivitycheck.gstatic.com", "/generate_204"),
         ];
         let override_url = self.settings.test_url.trim();
-        let mut candidates: Vec<(String, String, u16)> = Vec::new();
-        if let Some((host, path, port)) = parse_test_url(override_url) {
-            candidates.push((host, path, port));
+        let mut candidates: Vec<(String, String, u16, bool)> = Vec::new();
+        if let Some((host, path, port, tls)) = parse_test_url(override_url) {
+            candidates.push((host, path, port, tls));
         }
         for (host, path) in urls {
-            candidates.push((host.to_owned(), path.to_owned(), 80));
+            candidates.push((host.to_owned(), path.to_owned(), 80, false));
         }
         let mut last = String::from("no probe answered");
         let probe_wait = probe_wait(self.settings.timeout_secs);
-        for (host, path, port) in candidates {
+        for (host, path, port, secure) in candidates {
             let target = host_target(&host, port);
             let deadline = Instant::now() + probe_wait;
-            let mut tls = match crate::foxy::opera_open_h1_within(
+            let raw = match crate::foxy::opera_open_h1_within(
                 &dial,
                 &target,
                 credential,
@@ -3577,9 +3605,16 @@ impl OperaOut {
                 fake.as_deref(),
                 probe_wait,
             ) {
-                Ok(tls) => tls,
+                Ok(tls) => Tunnel::H1(Box::new(tls)),
                 Err(failure) => {
                     last = failure.to_string();
+                    continue;
+                }
+            };
+            let mut stream = match TestStream::open(raw, &host, secure, &self.roots, deadline) {
+                Ok(stream) => stream,
+                Err(error) => {
+                    last = error;
                     continue;
                 }
             };
@@ -3594,9 +3629,8 @@ impl OperaOut {
                 "the probe timed out".clone_into(&mut last);
                 continue;
             };
-            let _ = tls.arm_write_timeout(left);
-            let _ = tls.set_read_quantum(left);
-            if tls.write_all(request.as_bytes()).is_err() || tls.flush().is_err() {
+            stream.arm(left);
+            if stream.write_all(request.as_bytes()).is_err() || stream.flush().is_err() {
                 "writing the probe failed".clone_into(&mut last);
                 continue;
             }
@@ -3607,21 +3641,42 @@ impl OperaOut {
                 "the probe timed out".clone_into(&mut last);
                 continue;
             };
-            let _ = tls.set_read_quantum(left);
-            let mut buf = [0u8; 128];
-            match tls.read(&mut buf) {
-                Ok(read) if read > 0 => {
-                    let head = String::from_utf8_lossy(&buf[..read]);
-                    if http_status_is(&head, 204) {
-                        return Ok(started.elapsed());
+            stream.arm(left);
+            let mut buf = [0u8; 256];
+            let mut filled = 0usize;
+            let mut status = None;
+            while filled < buf.len() {
+                let Some(left) = deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|left| !left.is_zero())
+                else {
+                    break;
+                };
+                stream.arm(left);
+                match stream.read(&mut buf[filled..]) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        filled += read;
+                        let head = String::from_utf8_lossy(&buf[..filled]);
+                        if head.contains('\n') || filled == buf.len() {
+                            status = Some(head.lines().next().unwrap_or_default().to_owned());
+                            break;
+                        }
                     }
-                    last = format!(
-                        "unexpected answer: {}",
-                        head.lines().next().unwrap_or_default()
-                    );
+                    Err(error) => {
+                        last = error.to_string();
+                        break;
+                    }
                 }
-                Ok(_) => "the probe closed the tunnel".clone_into(&mut last),
-                Err(error) => last = error.to_string(),
+            }
+            match status {
+                Some(line) if http_status_is(&line, 204) => return Ok(started.elapsed()),
+                Some(line) => last = format!("unexpected answer: {line}"),
+                None if filled == 0 => "the probe closed the tunnel".clone_into(&mut last),
+                None if last.is_empty() || last == "no probe answered" => {
+                    "the probe timed out".clone_into(&mut last);
+                }
+                None => {}
             }
         }
         Err(format!("{} did not carry traffic: {last}", endpoint.name))
@@ -4117,9 +4172,9 @@ impl OperaOut {
             runtime.state.fake_sni = state.fake_sni;
             (runtime, generation)
         };
-        self.persist_locked(&mut runtime);
         runtime.prepared = true;
         drop(runtime);
+        self.persist();
         self.save_api_ip(ip);
         self.export_diagnostics();
         if self.settings.verbosity > 0 {
@@ -4181,14 +4236,17 @@ impl OperaOut {
     }
 
     fn note_failure(&self, endpoint: &Endpoint, generation: u64) {
-        if let Ok(mut runtime) = self.runtime.lock()
-            && runtime.generation == generation
-            && !self.settings.no_feed
-        {
+        let changed = self.runtime.lock().is_ok_and(|mut runtime| {
+            if runtime.generation != generation || self.settings.no_feed {
+                return false;
+            }
             runtime
                 .feed
                 .note_failure(&endpoint.name, now_secs(), BASE_COOLDOWN_SECS);
-            self.persist_locked(&mut runtime);
+            true
+        });
+        if changed {
+            self.persist();
         }
     }
 
@@ -4365,6 +4423,7 @@ impl OperaOut {
         fake: Option<&str>,
     ) {
         let mut verify_after = false;
+        let mut persist = false;
         if let Ok(mut runtime) = self.runtime.lock() {
             if runtime.generation != generation {
                 return;
@@ -4407,24 +4466,26 @@ impl OperaOut {
             if allow_verify && needs && !self.verifying.swap(true, Ordering::AcqRel) {
                 verify_after = true;
             }
-            if changed || runtime.persisted.is_none() {
-                self.persist_locked(&mut runtime);
-            }
+            persist = changed || runtime.persisted.is_none();
+        }
+        if persist {
+            self.persist();
         }
         if self.settings.verbosity > 0 {
             eprintln!("opera: flow via {} ({})", endpoint.name, endpoint.addr);
         }
         self.refill(generation);
         if verify_after {
-            let (host, path, port) =
-                parse_test_url(self.settings.test_url.trim()).unwrap_or_else(|| {
+            let (host, path, port, tls) = parse_test_url(self.settings.test_url.trim())
+                .unwrap_or_else(|| {
                     (
                         "cp.cloudflare.com".to_owned(),
                         "/generate_204".to_owned(),
                         80,
+                        false,
                     )
                 });
-            let outcome = self.verify_once_until(&host, &path, port, None);
+            let outcome = self.verify_once_until(&host, &path, port, tls, None);
             match outcome {
                 Ok(()) => {
                     if let Ok(mut runtime) = self.runtime.lock()
@@ -4449,17 +4510,18 @@ impl OperaOut {
         host: &str,
         path: &str,
         port: u16,
+        tls: bool,
         stop: Option<&AtomicBool>,
     ) -> Result<(), String> {
         let timeout = Duration::from_secs(self.settings.timeout_secs.clamp(1, 60));
         let stopped = || stop.is_some_and(|flag| flag.load(Ordering::Relaxed));
         let mut last = String::from("no verify target answered");
-        for (host, path, port) in verify_targets(host, path, port) {
+        for (host, path, port, secure) in verify_targets(host, path, port, tls) {
             if stopped() {
                 return Err("opera: verify cancelled".to_owned());
             }
             let target = host_target(&host, port);
-            let mut tunnel = match self.open_inner(&target, false) {
+            let tunnel = match self.open_inner(&target, false) {
                 Ok(tunnel) => tunnel,
                 Err(why) => {
                     last = why.why;
@@ -4467,6 +4529,13 @@ impl OperaOut {
                 }
             };
             let deadline = Instant::now() + timeout;
+            let mut tunnel = match TestStream::open(tunnel, &host, secure, &self.roots, deadline) {
+                Ok(stream) => stream,
+                Err(error) => {
+                    last = error;
+                    continue;
+                }
+            };
             let request = format!(
                 "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
                 host_header_for(&host, port)
@@ -4476,8 +4545,7 @@ impl OperaOut {
                     .checked_duration_since(Instant::now())
                     .filter(|left| !left.is_zero())
                     .ok_or_else(|| "opera: verify timed out".to_owned())?;
-                let _ = tunnel.arm_write_timeout(left);
-                let _ = tunnel.arm_read_timeout(left);
+                tunnel.arm(left);
             }
             if let Err(error) = tunnel
                 .write_all(request.as_bytes())
@@ -4501,7 +4569,7 @@ impl OperaOut {
                     timed_out = true;
                     break;
                 };
-                let _ = tunnel.arm_read_timeout(left);
+                tunnel.arm(left);
                 match tunnel.read(&mut buf[filled..]) {
                     Ok(0) => break,
                     Ok(read) => {
@@ -4849,17 +4917,102 @@ fn http_head_is_answer(head: &str) -> bool {
     http_status_code(head).is_some()
 }
 
-fn verify_targets(host: &str, path: &str, port: u16) -> Vec<(String, String, u16)> {
-    let mut targets = vec![(host.to_owned(), path.to_owned(), port)];
+fn verify_targets(
+    host: &str,
+    path: &str,
+    port: u16,
+    tls: bool,
+) -> Vec<(String, String, u16, bool)> {
+    let mut targets = vec![(host.to_owned(), path.to_owned(), port, tls)];
     for (candidate_host, candidate_path) in [
         ("cp.cloudflare.com", "/generate_204"),
         ("connectivitycheck.gstatic.com", "/generate_204"),
     ] {
-        if !targets.iter().any(|(seen, _, _)| seen == candidate_host) {
-            targets.push((candidate_host.to_owned(), candidate_path.to_owned(), 80));
+        if !targets.iter().any(|(seen, _, _, _)| seen == candidate_host) {
+            targets.push((
+                candidate_host.to_owned(),
+                candidate_path.to_owned(),
+                80,
+                false,
+            ));
         }
     }
     targets
+}
+
+/// A probe or verify GET over either a plain tunnel or TLS carried inside it: the wrapper keeps the stream timeout arms on the tunnel's own socket so a stalled handshake or reply honours the caller's deadline.
+enum TestStream {
+    Plain(Tunnel),
+    Tls(Box<ferrox_core::tls::RustlsProvider<Tunnel>>),
+}
+
+impl TestStream {
+    fn open(
+        tunnel: Tunnel,
+        host: &str,
+        secure: bool,
+        roots: &ferrox_core::tls::Anchors,
+        deadline: Instant,
+    ) -> Result<Self, String> {
+        if !secure {
+            return Ok(Self::Plain(tunnel));
+        }
+        let cfg = ferrox_core::tls::TlsConfig {
+            server_name: host.to_owned(),
+            alpn: vec![b"http/1.1".to_vec()].into(),
+            roots: roots.clone(),
+            ..Default::default()
+        };
+        let mut tls = ferrox_core::tls::RustlsProvider::connect(&cfg, tunnel)
+            .map_err(|error| format!("opera test TLS: {error}"))?;
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| "opera test timed out".to_owned())?;
+        let _ = tls.get_ref().arm_write_timeout(left);
+        let _ = tls.get_ref().arm_read_timeout(left);
+        tls.handshake()
+            .map_err(|error| format!("opera test TLS handshake: {error}"))?;
+        Ok(Self::Tls(Box::new(tls)))
+    }
+
+    fn arm(&self, wait: Duration) {
+        match self {
+            Self::Plain(tunnel) => {
+                let _ = tunnel.arm_write_timeout(wait);
+                let _ = tunnel.arm_read_timeout(wait);
+            }
+            Self::Tls(tls) => {
+                let _ = tls.get_ref().arm_write_timeout(wait);
+                let _ = tls.get_ref().arm_read_timeout(wait);
+            }
+        }
+    }
+}
+
+impl std::io::Read for TestStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(tunnel) => tunnel.read(buf),
+            Self::Tls(tls) => tls.read(buf),
+        }
+    }
+}
+
+impl std::io::Write for TestStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(tunnel) => tunnel.write(buf),
+            Self::Tls(tls) => tls.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(tunnel) => tunnel.flush(),
+            Self::Tls(tls) => tls.flush(),
+        }
+    }
 }
 
 fn host_header_for(host: &str, port: u16) -> String {
@@ -4883,7 +5036,7 @@ fn host_target(host: &str, port: u16) -> String {
     }
 }
 
-fn parse_test_url(url: &str) -> Option<(String, String, u16)> {
+fn parse_test_url(url: &str) -> Option<(String, String, u16, bool)> {
     let url = url.trim();
     if url.is_empty() || url.chars().any(char::is_whitespace) {
         return None;
@@ -4923,7 +5076,7 @@ fn parse_test_url(url: &str) -> Option<(String, String, u16)> {
     if host.is_empty() || port == 0 {
         return None;
     }
-    Some((host, path.to_owned(), port))
+    Some((host, path.to_owned(), port, tls))
 }
 
 fn build_dns_a_query(name: &str) -> Option<Vec<u8>> {
@@ -5965,6 +6118,40 @@ mod tests {
     }
 
     #[test]
+    fn job_pool_survives_a_panicking_job_and_releases_live_workers() {
+        let pool = Arc::new(JobPool::new(1));
+        let state = Arc::clone(&pool.state);
+        let (tx, rx) = mpsc::channel();
+        let dead_tx = tx.clone();
+        assert!(pool.submit(move || {
+            let _ = dead_tx.send("first");
+            panic!("intentional test panic");
+        }));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).expect("runs"),
+            "first"
+        );
+        assert!(pool.submit(move || {
+            let _ = tx.send("second");
+        }));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("worker survives panic"),
+            "second"
+        );
+        drop(pool);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.live.load(Ordering::Acquire) != 0 && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            state.live.load(Ordering::Acquire),
+            0,
+            "worker slot is released"
+        );
+    }
+
+    #[test]
     fn verify_and_udp_dns_honour_cancellation_before_any_dial() {
         let dir = scratch("cancel");
         let settings = OperaSettings {
@@ -5982,7 +6169,7 @@ mod tests {
             "opera UDP DNS cancelled"
         );
         assert_eq!(
-            lane.verify_once_until("cp.cloudflare.com", "/generate_204", 80, Some(&stop))
+            lane.verify_once_until("cp.cloudflare.com", "/generate_204", 80, false, Some(&stop))
                 .expect_err("cancelled"),
             "opera: verify cancelled"
         );
@@ -6143,8 +6330,8 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
         let addr = listener.local_addr().expect("addr");
         let pages = vec![
-            b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n<tr data-ip=\"MTkyLjAuMi4x\" data-port=\"ODA4MA==\"></tr>".to_vec(),
-            b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n<tr data-ip=\"MTkyLjAuMi4x\" data-port=\"ODA4MA==\"></tr><tr data-ip=\"MTkyLjAuMi4y\" data-port=\"ODQ0Mw==\"></tr>".to_vec(),
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n<tr data-ip=\"OTMuMTg0LjIxNi4zNA==\" data-port=\"ODA4MA==\"></tr>".to_vec(),
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n<tr data-ip=\"OTMuMTg0LjIxNi4zNA==\" data-port=\"ODA4MA==\"></tr><tr data-ip=\"OTMuMTg0LjIxNi4zNQ==\" data-port=\"ODQ0Mw==\"></tr>".to_vec(),
             b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
         ];
         let server = std::thread::spawn(move || {
@@ -6173,7 +6360,7 @@ mod tests {
         assert_eq!(count, 2);
         assert_eq!(
             std::fs::read_to_string(&out).expect("reads"),
-            "192.0.2.1:8080\n192.0.2.2:8443\n"
+            "93.184.216.34:8080\n93.184.216.35:8443\n"
         );
         #[cfg(unix)]
         {
@@ -6285,17 +6472,19 @@ mod tests {
         assert!(!wanted_cc_settled(&[live, eu.clone()], 0, "EU"));
         assert!(wanted_cc_settled(&[eu], 0, "EU"));
         assert_eq!(
-            verify_targets("cp.cloudflare.com", "/generate_204", 80),
+            verify_targets("cp.cloudflare.com", "/generate_204", 80, false),
             vec![
                 (
                     "cp.cloudflare.com".to_owned(),
                     "/generate_204".to_owned(),
-                    80
+                    80,
+                    false
                 ),
                 (
                     "connectivitycheck.gstatic.com".to_owned(),
                     "/generate_204".to_owned(),
-                    80
+                    80,
+                    false
                 ),
             ]
         );
@@ -6493,28 +6682,244 @@ mod tests {
         assert!(http_head_is_answer("HTTP/1.0 404\r\n"));
         assert!(!http_head_is_answer("SSH-2.0"));
         assert_eq!(
-            verify_targets("edge.example", "/probe", 8443),
+            verify_targets("edge.example", "/probe", 8443, true),
             vec![
-                ("edge.example".to_owned(), "/probe".to_owned(), 8443),
+                ("edge.example".to_owned(), "/probe".to_owned(), 8443, true),
                 (
                     "cp.cloudflare.com".to_owned(),
                     "/generate_204".to_owned(),
-                    80
+                    80,
+                    false
                 ),
                 (
                     "connectivitycheck.gstatic.com".to_owned(),
                     "/generate_204".to_owned(),
-                    80
+                    80,
+                    false
                 ),
             ]
         );
-        let duplicate = verify_targets("cp.cloudflare.com", "/custom", 8080);
+        let duplicate = verify_targets("cp.cloudflare.com", "/custom", 8080, false);
         assert_eq!(duplicate.len(), 2);
         assert_eq!(
             duplicate[0],
-            ("cp.cloudflare.com".to_owned(), "/custom".to_owned(), 8080)
+            (
+                "cp.cloudflare.com".to_owned(),
+                "/custom".to_owned(),
+                8080,
+                false
+            )
         );
         assert_eq!(duplicate[1].2, 80);
+    }
+
+    fn https_state_lane(
+        dir: &std::path::Path,
+        port: u16,
+        roots: ferrox_core::tls::Anchors,
+        test_url: &str,
+    ) -> OperaOut {
+        let mut session = opera::new_session().expect("session");
+        session.register_device("dev-https", "pw-https");
+        let endpoint = Endpoint::from_discovery(
+            "127.0.0.1".parse().expect("ip"),
+            port,
+            "EU",
+            "eu5.sec-tunnel.com",
+        );
+        let state = State::from_session(
+            &session,
+            &endpoint,
+            "EU",
+            None,
+            now_secs() + 3600,
+            Some("192.0.2.53"),
+        );
+        let path = dir.join("state");
+        write_private_atomic(&path, &state.encode(&Feed::default())).expect("writes state");
+        let settings = OperaSettings {
+            state_file: Some(path),
+            verify: false,
+            health_secs: 0,
+            timeout_secs: 5,
+            test_url: test_url.to_owned(),
+            workers: 1,
+            probe_workers: 1,
+            no_sni: true,
+            ..OperaSettings::default()
+        };
+        OperaOut::with_settings(settings, roots).expect("lane")
+    }
+
+    fn read_http_head(stream: &mut impl std::io::Read) -> Vec<u8> {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            let got = stream.read(&mut byte).expect("reads a head");
+            assert!(got > 0, "a head ended before its blank line");
+            head.push(byte[0]);
+        }
+        head
+    }
+
+    #[test]
+    fn https_probe_wraps_the_tunnel_in_tls_and_reads_a_fragmented_status_line() {
+        let dir = scratch("https-probe");
+        let (edge_roots, edge_server) =
+            crate::foxy::loopback::minted_at(b"http/1.1", "eu5.sec-tunnel.com");
+        let (target_roots, target_server) =
+            crate::foxy::loopback::minted_at(b"http/1.1", "localhost");
+        let mut roots = edge_roots;
+        roots.extend(target_roots);
+        let bound = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let port = bound.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = bound.accept().expect("accepts");
+            let mut outer = ferrox_core::tls::RustlsServerProvider::accept(edge_server, stream)
+                .expect("accepts edge tls");
+            outer.handshake().expect("edge handshakes");
+            let head = read_http_head(&mut outer);
+            let text = String::from_utf8_lossy(&head);
+            assert!(text.starts_with("CONNECT localhost:443 "), "{text}");
+            outer
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .expect("answers connect");
+            let mut inner = ferrox_core::tls::RustlsServerProvider::accept(target_server, outer)
+                .expect("accepts inner tls");
+            inner.handshake().expect("inner handshakes");
+            let request = read_http_head(&mut inner);
+            let request = String::from_utf8_lossy(&request);
+            assert!(request.starts_with("GET /probe HTTP/1.1\r\n"), "{request}");
+            assert!(request.contains("\r\nHost: localhost:443\r\n"), "{request}");
+            for piece in [
+                &b"HTTP/1.1 20"[..],
+                &b"4 No Content\r\n"[..],
+                &b"Content-Length: 0\r\nConnection: close\r\n\r\n"[..],
+            ] {
+                inner.write_all(piece).expect("writes a fragment");
+                inner.flush().expect("flushes");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let lane = https_state_lane(
+            &dir,
+            port,
+            ferrox_core::tls::Anchors::from(roots),
+            "https://localhost/probe",
+        );
+        let endpoint = Endpoint::from_discovery(
+            "127.0.0.1".parse().expect("ip"),
+            port,
+            "EU",
+            "eu5.sec-tunnel.com",
+        );
+        lane.probe_endpoint(&endpoint, "user:pass")
+            .expect("an https probe verifies its own TLS and accepts a split status line");
+        server.join().expect("joins");
+    }
+
+    #[test]
+    fn https_verify_uses_tls_and_accepts_a_fragmented_status_line() {
+        let dir = scratch("https-verify");
+        let (edge_roots, edge_server) =
+            crate::foxy::loopback::minted_at(b"http/1.1", "eu5.sec-tunnel.com");
+        let (target_roots, target_server) =
+            crate::foxy::loopback::minted_at(b"http/1.1", "localhost");
+        let mut roots = edge_roots;
+        roots.extend(target_roots);
+        let bound = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let port = bound.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = bound.accept().expect("accepts");
+            let mut outer = ferrox_core::tls::RustlsServerProvider::accept(edge_server, stream)
+                .expect("accepts edge tls");
+            outer.handshake().expect("edge handshakes");
+            let head = read_http_head(&mut outer);
+            let text = String::from_utf8_lossy(&head);
+            assert!(text.starts_with("CONNECT localhost:443 "), "{text}");
+            outer
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .expect("answers connect");
+            let mut inner = ferrox_core::tls::RustlsServerProvider::accept(target_server, outer)
+                .expect("accepts inner tls");
+            inner.handshake().expect("inner handshakes");
+            let request = read_http_head(&mut inner);
+            let request = String::from_utf8_lossy(&request);
+            assert!(request.starts_with("GET /probe HTTP/1.1\r\n"), "{request}");
+            for piece in [
+                &b"HTTP/1.1 20"[..],
+                &b"4 No Content\r\n"[..],
+                &b"Content-Length: 0\r\nConnection: close\r\n\r\n"[..],
+            ] {
+                inner.write_all(piece).expect("writes a fragment");
+                inner.flush().expect("flushes");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let lane = https_state_lane(
+            &dir,
+            port,
+            ferrox_core::tls::Anchors::from(roots),
+            "https://localhost/probe",
+        );
+        lane.verify_once_until("localhost", "/probe", 443, true, None)
+            .expect("an https verify handshakes inside the tunnel and accepts a split status");
+        server.join().expect("joins");
+    }
+
+    #[test]
+    fn https_verify_refuses_a_mismatched_target_certificate() {
+        let dir = scratch("https-mismatch");
+        let (edge_roots, edge_server) =
+            crate::foxy::loopback::minted_at(b"http/1.1", "eu5.sec-tunnel.com");
+        let (wrong_roots, wrong_server) =
+            crate::foxy::loopback::minted_at(b"http/1.1", "wrong.example");
+        let mut roots = edge_roots;
+        roots.extend(wrong_roots);
+        let bound = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let port = bound.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = bound.accept().expect("accepts");
+            let mut outer = ferrox_core::tls::RustlsServerProvider::accept(edge_server, stream)
+                .expect("accepts edge tls");
+            outer.handshake().expect("edge handshakes");
+            let _ = read_http_head(&mut outer);
+            outer
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .expect("answers connect");
+            let mut inner = ferrox_core::tls::RustlsServerProvider::accept(wrong_server, outer)
+                .expect("accepts inner tls");
+            assert!(
+                inner.handshake().is_err(),
+                "the client refuses the wrong certificate name"
+            );
+        });
+        let lane = https_state_lane(
+            &dir,
+            port,
+            ferrox_core::tls::Anchors::from(roots),
+            "https://localhost/probe",
+        );
+        let tunnel = lane
+            .open_inner("localhost:443", false)
+            .expect("opens a tunnel");
+        let started = Instant::now();
+        let error = TestStream::open(
+            tunnel,
+            "localhost",
+            true,
+            &lane.roots,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .err()
+        .expect("a wrong target certificate is refused");
+        assert!(error.contains("opera test TLS"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "the refusal ends at the handshake, not at the deadline: {:?}",
+            started.elapsed()
+        );
+        server.join().expect("joins");
     }
 
     #[test]
@@ -6524,24 +6929,35 @@ mod tests {
             Some((
                 "cp.cloudflare.com".to_owned(),
                 "/generate_204".to_owned(),
-                80
+                80,
+                false
             ))
         );
         assert_eq!(
             parse_test_url("http://example.com:8080/check?x=1"),
-            Some(("example.com".to_owned(), "/check?x=1".to_owned(), 8080))
+            Some((
+                "example.com".to_owned(),
+                "/check?x=1".to_owned(),
+                8080,
+                false
+            ))
         );
         assert_eq!(
             parse_test_url("https://example.com"),
-            Some(("example.com".to_owned(), "/generate_204".to_owned(), 443))
+            Some((
+                "example.com".to_owned(),
+                "/generate_204".to_owned(),
+                443,
+                true
+            ))
         );
         assert_eq!(
             parse_test_url("https://[2001:db8::1]:8443/p"),
-            Some(("2001:db8::1".to_owned(), "/p".to_owned(), 8443))
+            Some(("2001:db8::1".to_owned(), "/p".to_owned(), 8443, true))
         );
         assert_eq!(
             parse_test_url("http://[2001:db8::1]/p"),
-            Some(("2001:db8::1".to_owned(), "/p".to_owned(), 80))
+            Some(("2001:db8::1".to_owned(), "/p".to_owned(), 80, false))
         );
         for bad in [
             "",
@@ -6622,7 +7038,7 @@ mod tests {
                 let _ = stream.read(&mut buf).expect("reads");
                 stream
                     .write_all(
-                        b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n<tr data-ip=\"MTkyLjAuMi4x\" data-port=\"ODA4MA==\"></tr>",
+                        b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n<tr data-ip=\"OTMuMTg0LjIxNi4zNA==\" data-port=\"ODA4MA==\"></tr>",
                     )
                     .expect("answers");
             }

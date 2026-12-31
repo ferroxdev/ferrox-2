@@ -453,7 +453,10 @@ pub fn build_outbound(
     match options.outbound {
         Some(Outbound::Foxy) => foxy_outbound(options, paths, account),
         Some(Outbound::Veepn) => veepn_outbound(options, paths),
-        Some(Outbound::Opera) => Ok(opera_outbound(options, paths)),
+        Some(Outbound::Opera) => {
+            validate_opera_options(options)?;
+            Ok(opera_outbound(options, paths))
+        }
         Some(Outbound::Psiphon) => psiphon_outbound(options, paths, false),
         Some(Outbound::Warp) => Ok(warp_outbound(options, paths)),
         Some(Outbound::Vless) => vless_outbound(&options.vless),
@@ -648,6 +651,254 @@ fn veepn_outbound(options: &Options, paths: &Paths) -> Result<Value, String> {
         settings.insert("upstreamProxy".to_owned(), json!(options.upstream));
     }
     Ok(json!({"protocol": "veepn", "settings": settings}))
+}
+
+fn opera_number(raw: &str, name: &str, default: u64) -> Result<u64, String> {
+    if raw.is_empty() {
+        return Ok(default);
+    }
+    raw.parse::<u64>()
+        .map_err(|_| format!("opera: {name} {raw:?} is not a number"))
+}
+
+fn valid_opera_hostname(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+}
+
+fn valid_opera_bind_address(raw: &str) -> bool {
+    let valid_port = |text: &str| {
+        !text.is_empty()
+            && text.bytes().all(|byte| byte.is_ascii_digit())
+            && text.parse::<u16>().is_ok_and(|port| port != 0)
+    };
+    let raw = raw.trim();
+    if raw.is_empty()
+        || raw
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '/' || ch == '@')
+    {
+        return false;
+    }
+    if raw == "localhost" || raw.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+    if raw.parse::<std::net::Ipv6Addr>().is_ok() {
+        return true;
+    }
+    if let Some(rest) = raw.strip_prefix('[') {
+        let Some((host, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        if tail.is_empty() {
+            return true;
+        }
+        let Some(port) = tail.strip_prefix(':') else {
+            return false;
+        };
+        return valid_port(port);
+    }
+    if raw.contains(['[', ']']) {
+        return false;
+    }
+    if let Some((host, port)) = raw.rsplit_once(':') {
+        if host.is_empty() || host.contains(':') {
+            return false;
+        }
+        return valid_opera_hostname(host) && valid_port(port);
+    }
+    valid_opera_hostname(raw)
+}
+
+fn valid_opera_host_port(raw: &str) -> bool {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.chars().any(char::is_whitespace) || raw.contains('/') {
+        return false;
+    }
+    if raw.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    if let Some(rest) = raw.strip_prefix('[') {
+        let Some((host, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        if after.is_empty() {
+            return true;
+        }
+        return after
+            .strip_prefix(':')
+            .and_then(|port| port.parse::<u16>().ok())
+            .is_some_and(|port| port != 0);
+    }
+    if let Some((host, port)) = raw.rsplit_once(':') {
+        if host.is_empty() || host.contains(':') {
+            return false;
+        }
+        return port.parse::<u16>().is_ok_and(|port| port != 0);
+    }
+    true
+}
+
+fn valid_opera_bootstrap_spec(raw: &str) -> bool {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let (scheme, rest) = match raw.split_once("://") {
+        Some((scheme, rest)) => match scheme.to_ascii_lowercase().as_str() {
+            "dns" | "udp" => ("udp", rest),
+            "tcp" => ("tcp", rest),
+            "http" => ("http", rest),
+            "https" | "doh" => ("https", rest),
+            "tls" | "dot" => ("dot", rest),
+            _ => return false,
+        },
+        None => ("udp", raw),
+    };
+    if matches!(scheme, "http" | "https") {
+        let (authority, _) = match rest.find('/') {
+            Some(at) => (&rest[..at], &rest[at..]),
+            None => (rest, "/dns-query"),
+        };
+        if authority.contains('@') {
+            return false;
+        }
+        valid_opera_host_port(authority)
+    } else {
+        let authority = rest.split('/').next().unwrap_or(rest);
+        valid_opera_host_port(authority)
+    }
+}
+
+/// Mirrors the engine's `OperaSettings::validate` so invalid `--opera` options are refused before a running lane is stopped.
+pub(crate) fn validate_opera_options(options: &Options) -> Result<(), String> {
+    let o = &options.opera;
+    if opera_number(&o.timeout, "timeout", 15)? == 0 {
+        return Err("opera: timeout must be at least one second".to_owned());
+    }
+    if opera_number(&o.server_selection_timeout, "server selection timeout", 20)? == 0 {
+        return Err("opera: server selection timeout must be at least one second".to_owned());
+    }
+    let repeat = opera_number(&o.discover_repeat, "discover repeat", 1)?;
+    if repeat == 0 || repeat > u64::from(u32::MAX) {
+        return Err("opera: discover repeat must be between 1 and 4294967295".to_owned());
+    }
+    if !o.fake_sni_host.is_empty()
+        && (o.fake_sni_host.trim().is_empty() || o.fake_sni_host.contains(['/', ':', ' ']))
+    {
+        return Err(format!(
+            "opera: fake-SNI host {:?} is not a hostname",
+            o.fake_sni_host
+        ));
+    }
+    let parallel = opera_number(&o.api_proxy_parallel, "API proxy parallelism", 15)?;
+    if !(1..=64).contains(&parallel) {
+        return Err("opera: API proxy parallelism must be between 1 and 64".to_owned());
+    }
+    if !o.server_selection.is_empty()
+        && !matches!(o.server_selection.as_str(), "first" | "random" | "fastest")
+    {
+        return Err(format!(
+            "opera: server selection {:?} is not first, random or fastest",
+            o.server_selection
+        ));
+    }
+    if !matches!(o.socks_mode.as_str(), "" | "both" | "socks" | "http") {
+        return Err(format!(
+            "opera: socks mode {:?} is not both, socks or http",
+            o.socks_mode
+        ));
+    }
+    let workers = opera_number(&o.workers, "worker count", 8)?;
+    if !(1..=64).contains(&workers) {
+        return Err("opera: worker count must be between 1 and 64".to_owned());
+    }
+    let probe_workers = opera_number(&o.probe_workers, "probe worker count", 16)?;
+    if !(1..=64).contains(&probe_workers) {
+        return Err("opera: probe worker count must be between 1 and 64".to_owned());
+    }
+    if !o.bind_address.is_empty() && !valid_opera_bind_address(&o.bind_address) {
+        return Err(format!(
+            "opera: bind address {:?} is not an address",
+            o.bind_address
+        ));
+    }
+    if !o.dl_limit.is_empty()
+        && o.dl_limit
+            .parse::<f64>()
+            .map_or(true, |limit| !limit.is_finite() || limit < 0.0)
+    {
+        return Err(format!(
+            "opera: download limit {:?} is not a number",
+            o.dl_limit
+        ));
+    }
+    let socks_mode = if o.socks_mode.is_empty() {
+        "both"
+    } else {
+        o.socks_mode.as_str()
+    };
+    if socks_mode == "socks" && options.vpn {
+        return Err("opera: --vpn and --socks-mode socks cannot both own the capture".to_owned());
+    }
+    let upstream = if !o.proxy.is_empty() {
+        o.proxy.as_str()
+    } else {
+        options.upstream.as_str()
+    };
+    if o.upstream_tunnel && upstream.is_empty() {
+        return Err("opera: --upstream-tunnel needs an upstream proxy".to_owned());
+    }
+    for host in listed(&o.sni_hosts) {
+        if host.trim().is_empty() || host.contains(['/', ':']) {
+            return Err(format!("opera: fake-SNI host {host:?} is not a hostname"));
+        }
+    }
+    for url in listed(&o.bootstrap_dns) {
+        if !valid_opera_bootstrap_spec(&url) {
+            return Err(format!(
+                "opera: bootstrap resolver {url:?} is not a URL or address"
+            ));
+        }
+    }
+    if !o.override_proxy_address.is_empty() && !valid_opera_host_port(&o.override_proxy_address) {
+        return Err(format!(
+            "opera: override proxy address {:?} is not host[:port]",
+            o.override_proxy_address
+        ));
+    }
+    for url in listed(&o.dns_block_urls) {
+        let parsed = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"));
+        if !parsed.is_some_and(|rest| rest.contains('/') && !rest.starts_with('/')) {
+            return Err(format!(
+                "opera: DNS block-list URL {url:?} is not an http:// or https:// URL"
+            ));
+        }
+    }
+    if opera_number(&o.dns_block_refresh, "DNS block-list refresh", 6 * 3600)? == 0 {
+        return Err("opera: DNS block-list refresh must be at least one second".to_owned());
+    }
+    if opera_number(&o.health_secs, "health check interval", 60)? == 0 && o.verify {
+        return Err("opera: health check interval must be at least one second".to_owned());
+    }
+    Ok(())
 }
 
 pub fn opera_outbound(options: &Options, paths: &Paths) -> Value {
@@ -1803,7 +2054,100 @@ fn config_document(path: &Path, text: &str) -> Result<Value, String> {
                 .map_err(|error| format!("failed to convert toml to map: {error}"))?;
             toml_value(&value, 0)
         }
-        _ => serde_json::from_str(text).map_err(|error| error.to_string()),
+        _ => serde_json::from_str(&strip_jsonc(text)).map_err(|error| error.to_string()),
+    }
+}
+
+/// Strips the comment and trailing-comma dialect the engine accepts for `.json`, `.jsonc` and `.json5`, so the launcher reads the same file the engine would.
+fn strip_jsonc(text: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = text.as_bytes();
+    let mut cleaned = Vec::with_capacity(bytes.len());
+    let mut at = 0usize;
+    let mut copy = 0usize;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'"' => {
+                at += 1;
+                while at < bytes.len() {
+                    match bytes[at] {
+                        b'\\' => at += 2,
+                        b'"' => {
+                            at += 1;
+                            break;
+                        }
+                        _ => at += 1,
+                    }
+                }
+            }
+            b'#' => {
+                cleaned.extend_from_slice(&bytes[copy..at]);
+                at += 1;
+                while at < bytes.len() && !matches!(bytes[at], b'\n' | b'\r') {
+                    at += 1;
+                }
+                copy = at;
+            }
+            b'/' if bytes.get(at + 1) == Some(&b'/') => {
+                cleaned.extend_from_slice(&bytes[copy..at]);
+                at += 2;
+                while at < bytes.len() && !matches!(bytes[at], b'\n' | b'\r') {
+                    at += 1;
+                }
+                copy = at;
+            }
+            b'/' if bytes.get(at + 1) == Some(&b'*') => {
+                cleaned.extend_from_slice(&bytes[copy..at]);
+                at += 2;
+                while at + 1 < bytes.len() && !(bytes[at] == b'*' && bytes[at + 1] == b'/') {
+                    if bytes[at] == b'\n' {
+                        cleaned.push(b'\n');
+                    }
+                    at += 1;
+                }
+                at = (at + 2).min(bytes.len());
+                copy = at;
+            }
+            _ => at += 1,
+        }
+    }
+    cleaned.extend_from_slice(&bytes[copy..]);
+    let mut out = Vec::with_capacity(cleaned.len());
+    let mut at = 0usize;
+    while at < cleaned.len() {
+        if cleaned[at] == b'"' {
+            let start = at;
+            at += 1;
+            while at < cleaned.len() {
+                match cleaned[at] {
+                    b'\\' => at += 2,
+                    b'"' => {
+                        at += 1;
+                        break;
+                    }
+                    _ => at += 1,
+                }
+            }
+            out.extend_from_slice(&cleaned[start..at.min(cleaned.len())]);
+            continue;
+        }
+        if cleaned[at] == b',' {
+            let mut next = at + 1;
+            while next < cleaned.len() && cleaned[next].is_ascii_whitespace() {
+                next += 1;
+            }
+            if matches!(cleaned.get(next), Some(b'}' | b']')) {
+                at += 1;
+                continue;
+            }
+        }
+        out.push(cleaned[at]);
+        at += 1;
+    }
+    match String::from_utf8(out) {
+        Ok(cleaned) => std::borrow::Cow::Owned(cleaned),
+        Err(error) => {
+            std::borrow::Cow::Owned(String::from_utf8_lossy(error.as_bytes()).into_owned())
+        }
     }
 }
 
@@ -2712,6 +3056,41 @@ mod tests {
         assert_eq!(document["outbounds"][1]["protocol"], "freedom");
         assert_eq!(document["outbounds"][1]["tag"], "udp-direct");
         assert_eq!(document["routing"]["rules"][0]["outboundTag"], "udp-direct");
+    }
+
+    #[test]
+    fn config_fronts_accepts_the_comment_and_trailing_comma_dialect() {
+        let dir = scratch("jsonc");
+        for name in ["mine.jsonc", "mine.json5", "mine.json"] {
+            let file = dir.join(name);
+            std::fs::write(
+                &file,
+                r#"{
+                    # python comment
+                    // line comment
+                    "inbounds": [
+                        /* block comment */
+                        {"protocol": "socks", "listen": "127.0.0.1", "port": 1080,},
+                    ],
+                    "outbounds": [],
+                }"#,
+            )
+            .unwrap();
+            assert_eq!(
+                config_fronts(file.to_str().unwrap(), false, false, "").unwrap(),
+                "socks",
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn strip_jsonc_keeps_delimiters_inside_strings() {
+        let text = r#"{"url": "https://example/x#y", "slash": "a,b]//c", "arr": [1,],}"#;
+        let parsed: Value = serde_json::from_str(&strip_jsonc(text)).expect("valid json");
+        assert_eq!(parsed["url"], "https://example/x#y");
+        assert_eq!(parsed["slash"], "a,b]//c");
+        assert_eq!(parsed["arr"][0], 1);
     }
 
     #[test]

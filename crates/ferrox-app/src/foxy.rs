@@ -1082,33 +1082,27 @@ fn tcp_to_peers<I: Iterator<Item = SocketAddr>>(peers: I) -> Option<Connection> 
 /// No authentication offered, none accepted: a hop that selects anything else is one this lane cannot use.
 fn socks_greeting(stream: &mut Connection, proxy: &UpstreamProxy) -> Result<(), Failure> {
     if let Some(user) = &proxy.user {
-        stream.write_all(&[5, 2, 0, 2]).map_err(|_| Failure::Io)?;
+        stream.write_all(&[5, 1, 2]).map_err(|_| Failure::Io)?;
         let mut method = [0u8; 2];
         read_exact(stream, &mut method).map_err(|_| Failure::Io)?;
-        if method[0] != 5 {
+        if method != [5, 2] {
             return Err(Failure::Io);
         }
-        match method[1] {
-            0 => return Ok(()),
-            2 => {
-                let password = proxy.password.as_deref().unwrap_or("");
-                let user_len = u8::try_from(user.len()).map_err(|_| Failure::Io)?;
-                let pass_len = u8::try_from(password.len()).map_err(|_| Failure::Io)?;
-                let mut auth = Vec::with_capacity(3 + user.len() + password.len());
-                auth.extend_from_slice(&[1, user_len]);
-                auth.extend_from_slice(user.as_bytes());
-                auth.push(pass_len);
-                auth.extend_from_slice(password.as_bytes());
-                stream.write_all(&auth).map_err(|_| Failure::Io)?;
-                let mut reply = [0u8; 2];
-                read_exact(stream, &mut reply).map_err(|_| Failure::Io)?;
-                if reply != [1, 0] {
-                    return Err(Failure::Io);
-                }
-                return Ok(());
-            }
-            _ => return Err(Failure::Io),
+        let password = proxy.password.as_deref().unwrap_or("");
+        let user_len = u8::try_from(user.len()).map_err(|_| Failure::Io)?;
+        let pass_len = u8::try_from(password.len()).map_err(|_| Failure::Io)?;
+        let mut auth = Vec::with_capacity(3 + user.len() + password.len());
+        auth.extend_from_slice(&[1, user_len]);
+        auth.extend_from_slice(user.as_bytes());
+        auth.push(pass_len);
+        auth.extend_from_slice(password.as_bytes());
+        stream.write_all(&auth).map_err(|_| Failure::Io)?;
+        let mut reply = [0u8; 2];
+        read_exact(stream, &mut reply).map_err(|_| Failure::Io)?;
+        if reply != [1, 0] {
+            return Err(Failure::Io);
         }
+        return Ok(());
     }
     stream.write_all(&[5, 1, 0]).map_err(|_| Failure::Io)?;
     let mut method = [0u8; 2];
@@ -6816,6 +6810,73 @@ pub(crate) mod loopback {
         stream.read_exact(&mut back).expect("echoes");
         assert_eq!(back, PAYLOAD);
         assert_eq!(seen.join().expect("joins"), vec![5, 1, 0]);
+    }
+
+    #[test]
+    fn socks5_with_credentials_offers_only_user_auth_and_refuses_no_auth_selection() {
+        let proxy = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let port = proxy.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = proxy.accept().expect("accepts");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .expect("times out");
+            let mut greet = [0u8; 3];
+            read_exact(&mut stream, &mut greet).expect("greets");
+            assert_eq!(greet, [5, 1, 2], "only user auth is offered");
+            stream
+                .write_all(&[5, 0])
+                .expect("attempts a no-auth downgrade");
+            let mut probe = [0u8; 1];
+            let read = stream.read(&mut probe).unwrap_or(0);
+            assert_eq!(read, 0, "the downgrade leaves no request on the wire");
+        });
+        let proxy = upstream_proxy_with_auth(&format!("socks5://user:pass@127.0.0.1:{port}"))
+            .expect("parses");
+        assert!(
+            tcp_via(&proxy, "edge.test", 2499).is_err(),
+            "a hop that selects no-auth after credentials were offered is refused"
+        );
+        server.join().expect("joins");
+    }
+
+    #[test]
+    fn socks5_with_credentials_completes_rfc1929_user_auth() {
+        let proxy = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let port = proxy.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = proxy.accept().expect("accepts");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .expect("times out");
+            let mut greet = [0u8; 3];
+            read_exact(&mut stream, &mut greet).expect("greets");
+            assert_eq!(greet, [5, 1, 2]);
+            stream.write_all(&[5, 2]).expect("selects user auth");
+            let mut auth = [0u8; 11];
+            read_exact(&mut stream, &mut auth).expect("authenticates");
+            assert_eq!(
+                &auth,
+                &[1, 4, b'u', b's', b'e', b'r', 4, b'p', b'a', b's', b's']
+            );
+            stream.write_all(&[1, 0]).expect("accepts auth");
+            let mut request = [0u8; 16];
+            read_exact(&mut stream, &mut request).expect("connects");
+            stream
+                .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+                .expect("grants");
+            let mut buf = [0u8; 64];
+            let read = stream.read(&mut buf).expect("reads");
+            stream.write_all(&buf[..read]).expect("echoes");
+        });
+        let proxy = upstream_proxy_with_auth(&format!("socks5://user:pass@127.0.0.1:{port}"))
+            .expect("parses");
+        let mut stream = hop_stream(&proxy);
+        stream.write_all(PAYLOAD).expect("writes");
+        let mut back = vec![0u8; PAYLOAD.len()];
+        stream.read_exact(&mut back).expect("echoes");
+        assert_eq!(back, PAYLOAD);
+        server.join().expect("joins");
     }
 
     /// A hop that refuses is a failed dial and not a fallback: the edge is never dialed around a proxy the config named, because a lane that bypasses its configured hop is a leak.
