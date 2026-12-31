@@ -119,6 +119,8 @@ On a terminal `up --foxy` also asks which carrier to use — `auto` (h2, then h1
 
 `--exclude-domains` and `--exclude-ports` split the tunnel: a target whose host is one of the named suffixes or a subdomain of one, or whose port is listed, leaves the lane and is dialled directly. Excluded traffic is neither carried nor encrypted by the lane, so keep the list to targets that are already private, such as a LAN printer or a port that must stay on the local network. `*.example.com` and `.example.com` are accepted and mean the same as `example.com`, which covers that name and its subdomains but not `notexample.com`. The list belongs to one launch: it is not remembered, and another lane refuses it by name.
 
+`--bind-interface` pins the foxy lane's edge dials to one device (`en0`, `eth0`): the TCP and QUIC sockets to the MASQUE edge are bound to it before they connect, so a TUN VPN that owns the default route does not take them and the lane still reaches its edge. The flag belongs to the foxy lane only and is refused elsewhere; a name this host does not have refuses the outbound rather than dialing unbound. The upstream hop named by `--upstream` is never bound, since a loopback hop is not on that device. Binding is implemented on Linux (`SO_BINDTODEVICE`) and macOS (`IP_BOUND_IF`).
+
 An `up` that cannot start the lane it names fails before anything starts: `--vless` with no link prints the example, `--vmess` without `--uuid` names the id, every flag missing its value says which flag — and none of them stops a lane that is already carrying traffic. `ferrox-cli version` prints the binary's release.
 
 ## 3. Ports, and what each one serves

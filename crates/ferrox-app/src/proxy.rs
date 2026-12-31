@@ -8448,6 +8448,8 @@ pub(crate) struct FoxyOut {
     pass: ferrox_core::foxy::Pass,
     /// The `ClientHello` cut armed on the rustls carriers; the h3 handshake is quiche's own.
     fragment: Option<std::sync::Arc<ferrox_core::finalmask::Fragment>>,
+    /// The device the lane's edge dials bind to (`bindInterface`), so a TUN that owns the default route does not take them.
+    interface: Option<std::sync::Arc<str>>,
     edge_address: Option<SocketAddr>,
     /// Each ladder edge's first address, taken before the capture: after it, a hijack resolver
     /// the underlay cannot reach would otherwise strand every dial of a name already known.
@@ -23378,6 +23380,7 @@ fn vmess_quic_dial(vmess: &VmessOut) -> crate::quic::QuicDial {
         ech_config_list: vmess.quic_ech.clone(),
         default_cc: None,
         quic_v2: false,
+        interface: None,
     }
 }
 
@@ -27654,6 +27657,7 @@ fn vless_quic_dial(vless: &VlessOut) -> crate::quic::QuicDial {
         ech_config_list: vless.quic_ech.clone(),
         default_cc: None,
         quic_v2: false,
+        interface: None,
     }
 }
 
@@ -28653,6 +28657,7 @@ fn trojan_quic_dial(trojan: &TrojanOut) -> crate::quic::QuicDial {
         ech_config_list: trojan.quic_ech.clone(),
         default_cc: None,
         quic_v2: false,
+        interface: None,
     }
 }
 
@@ -40071,6 +40076,7 @@ fn probe_edge_exit(
             pins: foxy.pins.clone(),
             pass,
             fragment: foxy.fragment.clone(),
+            interface: foxy.interface.clone(),
         };
         let budget = budgets::carrier_probe();
         let mut tunnel = crate::foxy::Tunnel::open(&dial, authority, None).ok()?;
@@ -40089,6 +40095,7 @@ fn probe_edge_exit(
         pins: foxy.pins.clone(),
         pass,
         fragment: foxy.fragment.clone(),
+        interface: foxy.interface.clone(),
     };
     let quic_dial = foxy_quic_dial(foxy, edge);
     let budget = budgets::carrier_probe();
@@ -40244,6 +40251,7 @@ fn foxy_open(foxy: &FoxyOut, asked: &Destination) -> FoxyOpen {
                 pins: foxy.pins.clone(),
                 pass: pass.clone(),
                 fragment: foxy.fragment.clone(),
+                interface: foxy.interface.clone(),
             };
             // A named carrier gets the full budget; an `auto` walk is a probe and gets the probe's.
             let lane_at = crate::foxy::debug_on().then(Instant::now);
@@ -43762,6 +43770,7 @@ fn open_foxy_ip_tunnel(foxy: &FoxyOut, tunnel: &mut Option<crate::foxy::Ip>) -> 
                 pins: foxy.pins.clone(),
                 pass: pass.clone(),
                 fragment: foxy.fragment.clone(),
+                interface: foxy.interface.clone(),
             };
             let quic = match carrier {
                 crate::foxy::Carrier::H3 => crate::quic::pooled_stream_within(
@@ -43853,6 +43862,7 @@ fn foxy_udp_dial(foxy: &FoxyOut, dest: &SocketAddr) -> Option<crate::foxy::Datag
                 pins: foxy.pins.clone(),
                 pass: pass.clone(),
                 fragment: foxy.fragment.clone(),
+                interface: foxy.interface.clone(),
             };
             let host = dest.ip().to_string();
             let failure = match carrier {
@@ -44946,6 +44956,7 @@ fn foxy_quic_dial(foxy: &FoxyOut, edge: &ferrox_core::foxy::Candidate) -> crate:
         ech_config_list: None,
         default_cc: Some(ferrox_core::hysteria::Congestion::Bbr),
         quic_v2: true,
+        interface: foxy.interface.clone(),
     }
 }
 
@@ -56544,6 +56555,17 @@ fn foxy_carrier(
     crate::foxy::carrier(&named)
 }
 
+/// The device the lane's edge dials bind to (`bindInterface`): a name this host has, or the
+/// outbound is refused rather than failing every flow with the same errno.
+fn foxy_interface(settings: Option<&Json>) -> Result<Option<std::sync::Arc<str>>, String> {
+    let named = foxy_text(settings, "bindInterface");
+    if named.is_empty() {
+        return Ok(None);
+    }
+    crate::sockopt::interface_check(&named)?;
+    Ok(Some(std::sync::Arc::from(named.as_str())))
+}
+
 /// The `ClientHello` cut the Foxy lane arms on its rustls carriers. The names are the references':
 /// `tlsFragmentMode` from v2.0.5 (`record`, `packet`, `combined`), v1.0.7's `tlsSplitMode`
 /// (`first_byte`, `sni`), and sing-box's `fragment`/`record_fragment` flags; a bare `tlsFragment`
@@ -57466,6 +57488,13 @@ fn find_foxy_outbound(root: &Json) -> Option<FoxyOut> {
         let edge_address = foxy_edge_address(settings);
         let configured_candidates = foxy_configured_candidates(outbound, &link, &country, &city);
         let carrier = foxy_carrier(settings, &link);
+        let interface = match foxy_interface(settings) {
+            Ok(interface) => interface,
+            Err(reason) => {
+                eprintln!("foxy: {reason}: serves nothing");
+                continue;
+            }
+        };
         let fragment = match foxy_tls_fragment(&link, settings) {
             Ok(fragment) => fragment,
             Err(reason) => {
@@ -57622,6 +57651,7 @@ fn find_foxy_outbound(root: &Json) -> Option<FoxyOut> {
             pins,
             pass,
             fragment,
+            interface,
             edge_address,
             resolved,
             account_edges,
@@ -80613,6 +80643,7 @@ mod tests {
                 quota_limit: None,
             },
             fragment: None,
+            interface: None,
             edge_address: None,
             resolved: Vec::new(),
             account_edges: Vec::new(),
@@ -80900,6 +80931,7 @@ mod tests {
                         pins: foxy.pins.clone(),
                         pass: foxy.pass.clone(),
                         fragment: foxy.fragment.clone(),
+                        interface: foxy.interface.clone(),
                     };
                     std::hint::black_box(dial.port);
                 }
@@ -89513,6 +89545,7 @@ mod tests {
             ech_config_list: None,
             default_cc: None,
             quic_v2: false,
+            interface: None,
         };
         let relay = thread::spawn({
             let dial = dial.clone();
@@ -89606,6 +89639,7 @@ mod tests {
             ech_config_list: None,
             default_cc: None,
             quic_v2: false,
+            interface: None,
         };
         let front = Arc::new(crate::conn::test_bind("127.0.0.1:0").expect("binds"));
         let front_port = front.local_addr().expect("addr").port();
@@ -97561,6 +97595,31 @@ mod tests {
         assert!(foxy.upstream.is_some(), "the hop is dialed, not bypassed");
     }
 
+    /// `bindInterface` pins the edge dials to a device this host has, and a name it does not
+    /// have refuses the outbound instead of failing every flow with the same errno.
+    #[test]
+    fn bind_interface_reaches_the_lane_or_refuses_it() {
+        let parse = |settings: &str| {
+            let root = crate::json::parse(&format!(
+                r#"{{"outbounds":[{{"protocol":"foxy","settings":{{"pass":"a.eyJleHAiOjQwMDAwMDAwMDB9.b","link":"foxy://edge.example:443"{settings}}}}}]}}"#
+            ))
+            .expect("parses");
+            find_foxy_outbound(&root).map(|foxy| foxy.interface)
+        };
+        assert_eq!(parse("").expect("serves"), None);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let loopback = if cfg!(target_os = "macos") {
+                "lo0"
+            } else {
+                "lo"
+            };
+            let named = format!(r#","bindInterface":"{loopback}""#);
+            assert_eq!(parse(&named).expect("serves").as_deref(), Some(loopback));
+            assert!(parse(r#","bindInterface":"ferrox-no-such0""#).is_none());
+        }
+    }
+
     /// The Foxy lane reads both references' fragment vocabularies: v2.0.5's record/packet/combined
     /// modes and v1.0.7's first-byte/sni split, with a bare `tlsFragment` selecting the byte cut.
     #[test]
@@ -98807,6 +98866,7 @@ mod tests {
                 quota_limit: None,
             },
             fragment: None,
+            interface: None,
             edge_address: Some(edge),
             resolved: Vec::new(),
             account_edges: Vec::new(),
@@ -98912,6 +98972,7 @@ mod tests {
                 quota_limit: None,
             },
             fragment: None,
+            interface: None,
             edge_address: Some(edge),
             resolved: Vec::new(),
             account_edges: Vec::new(),

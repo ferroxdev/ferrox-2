@@ -745,6 +745,7 @@ fn servers_of(
                     quota_limit: None,
                 },
                 fragment: None,
+                interface: None,
             });
         }
     }
@@ -1048,6 +1049,7 @@ mod tests {
                 quota_limit: None,
             },
             fragment: None,
+            interface: None,
         }
     }
 

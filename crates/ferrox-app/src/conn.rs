@@ -3704,6 +3704,28 @@ pub(crate) fn dial_tcp_stream(addr: &SocketAddr, timeout: Duration) -> io::Resul
     Ok(stream)
 }
 
+/// The edge dial of a lane pinned to an interface: the socket is bound to that device before it
+/// connects, so a TUN that owns the default route does not take the dial. The bind is the lane's
+/// own choice rather than a capture's, so it never falls back to an unbound dial.
+pub(crate) fn dial_tcp_on_interface(
+    addr: &SocketAddr,
+    timeout: Duration,
+    interface: &str,
+) -> io::Result<Connection> {
+    use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+    let domain = if addr.is_ipv4() {
+        Domain::IPV4
+    } else {
+        Domain::IPV6
+    };
+    let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    crate::sockopt::bind_interface(&socket, interface, *addr)?;
+    connect_bounded(&socket, &SockAddr::from(*addr), timeout)?;
+    let stream = TcpStream::from(socket);
+    let _ = stream.set_nodelay(true);
+    Ok(Connection::Tcp(stream))
+}
+
 #[cfg(test)]
 impl Connection {
     /// A TCP connection to an address, for the suites that dial their own echo servers before

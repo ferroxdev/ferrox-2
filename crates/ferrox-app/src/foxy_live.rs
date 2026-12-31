@@ -155,6 +155,7 @@ fn dial(
         pins: ferrox_core::foxy::pin::Pins::default(),
         pass: pass.clone(),
         fragment: None,
+        interface: None,
     };
     let quic_dial = crate::quic::QuicDial {
         id: [0u8; 16],
@@ -166,6 +167,7 @@ fn dial(
         ech_config_list: None,
         default_cc: Some(ferrox_core::hysteria::Congestion::Bbr),
         quic_v2: true,
+        interface: None,
     };
     (dial, quic_dial)
 }
@@ -634,6 +636,7 @@ fn the_quic_lane_reaches_the_edge_over_udp_or_says_why_not() {
         ech_config_list: None,
         default_cc: Some(ferrox_core::hysteria::Congestion::Bbr),
         quic_v2: true,
+        interface: None,
     };
     // The same authority over TCP (installed-first resolve, so a diagnostic never discloses the edge hostname to the LAN stub).
     let peer = crate::dnsapp::installed()
@@ -702,6 +705,7 @@ fn a_second_connect_stream_on_one_session_names_what_the_edge_does() {
         pins: ferrox_core::foxy::pin::Pins::default(),
         pass: pass.clone(),
         fragment: None,
+        interface: None,
     };
 
     // Both CONNECTs ask the same target, so only the stream the edge answers on differs.
