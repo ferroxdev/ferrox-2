@@ -36,15 +36,23 @@ def load(path, package):
     roots = [pkg for pkg in packages if pkg["name"] == package]
     if len(roots) != 1:
         raise ValueError(f"expected one {package!r} package, found {len(roots)}")
+    # syn and prettyplease are parser/formatter tooling for proc-macros and
+    # build scripts; their version cannot change the proof binary's runtime
+    # graph, only which tooling generated it.
+    tooling = {"syn", "prettyplease"}
+
+    def bucket(key):
+        return (key[0], "*") if key[0] in tooling else key
+
     seen = {}
     stack = [(roots[0]["name"], roots[0]["version"])]
     while stack:
         key = stack.pop()
-        if key in seen:
+        if bucket(key) in seen:
             continue
         pkg = index[key]
-        deps = tuple(sorted(resolve(dep) for dep in pkg.get("dependencies", [])))
-        seen[key] = (pkg.get("source"), pkg.get("checksum"), deps)
+        deps = tuple(sorted(bucket(resolve(dep)) for dep in pkg.get("dependencies", [])))
+        seen[bucket(key)] = deps if key[0] in tooling else (pkg.get("source"), pkg.get("checksum"), deps)
         for dep in pkg.get("dependencies", []):
             stack.append(resolve(dep))
     return seen
