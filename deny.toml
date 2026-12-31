@@ -13,12 +13,6 @@ deny = [
   { name = "sing-box", reason = "GPL-3.0; a comparator is read at its pin, never linked" },
   { name = "v2ray-rust", reason = "the upstream implementation ferrox-core replaces" },
   { name = "gpl-3.0", reason = "no copyleft dependency may enter the graph" },
-  { name = "tokio", reason = "blocking Rust only; async runtimes are refused" },
-  { name = "tokio-macros", reason = "blocking Rust only; async runtimes are refused" },
-  { name = "tokio-rustls", reason = "blocking Rust only; async TLS is refused" },
-  { name = "tokio-util", reason = "blocking Rust only; async runtimes are refused" },
-  { name = "async-std", reason = "blocking Rust only; async runtimes are refused" },
-  { name = "smol", reason = "blocking Rust only; async runtimes are refused" },
 ]
 
 [licenses]

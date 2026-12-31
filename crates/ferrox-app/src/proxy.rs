@@ -111764,6 +111764,7 @@ mod mux_reactor_tests {
 #[cfg(test)]
 mod opera_audit_tests {
     use super::*;
+    use ferrox_core::dns::{ip_answer, parse_query};
 
     #[test]
     fn opera_bypass_dials_the_configured_resolver_answer_not_the_bootstrap_substitute() {
@@ -111772,7 +111773,6 @@ mod opera_audit_tests {
         ) {
             return;
         }
-        use ferrox_core::dns::{ip_answer, parse_query};
 
         let dns = std::net::UdpSocket::bind("127.0.0.1:0").expect("dns binds");
         let dns_port = dns.local_addr().expect("dns addr").port();
@@ -111889,7 +111889,7 @@ mod opera_audit_tests {
             r#"{"outbounds":[{"tag":"opus","protocol":"opera","settings":{"workers":70000}}]}"#,
         )
         .expect("json");
-        let error = find_opera_outbound(&outbound).err().expect("rejected");
+        let error = find_opera_outbound(&outbound).expect_err("rejected");
         assert!(
             error.contains("opus") && error.contains("worker count"),
             "{error}"
@@ -111898,9 +111898,7 @@ mod opera_audit_tests {
             r#"{"outbounds":[{"tag":"opus","protocol":"opera","settings":{"discoverRepeat":4294967296}}]}"#,
         )
         .expect("json");
-        let error = find_opera_outbound(&overflow_outbound)
-            .err()
-            .expect("rejected");
+        let error = find_opera_outbound(&overflow_outbound).expect_err("rejected");
         assert!(
             error.contains("discoverRepeat") || error.contains("discover repeat"),
             "{error}"
