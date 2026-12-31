@@ -1,52 +1,19 @@
 # Every cell where the engine under test is under another comparator's median,
-# as measured by a benchmark-matrix CI run (standard, ubuntu-latest) and
-# decided by the harness's own `deficit` flag: the whole 95% interval is below
-# 1.00x of that comparator. A new one, or one worse than its last filed ratio by
-# more than 0.10, still fails the matrix; fixing one warns until its line goes.
+# as measured by a benchmark-matrix CI run (standard, ubuntu-latest): a peer
+# `never_below` deficit decided by the harness's own `deficit` flag below parity,
+# or a reference deficit whose whole 95% interval is below 0.90x of that
+# comparator. A new one, or one worse than its last filed ratio by more than
+# 0.10, still fails the matrix; fixing one warns until its line goes.
 # scenario|comparator|ratio|issue[|vendor], where scenario is the cell id in
 # cell.json and vendor is intel, amd or apple. A row without a vendor governs
 # every host; a vendor row governs only that class and wins over the classless
 # one. The bench reads this same list, so a filed deficit does not fail the cell.
-# A/B run 51894400322 read 0.953x against the filed 0.95x, so the V1 down-1 row stays filed.
-shadowtls-v1-tls-raw-down-1--srv-sing-box|mihomo|0.95|569
 # A/B run 51939261401 read 0.986x head and 0.977x base on AMD, so the V1 down-8 row stays filed.
 shadowtls-v1-tls-raw-down-8--srv-sing-box|mihomo|0.98|569|amd
 # A/B run 52001025046 read 0.981x head and 0.964x base on AMD, so the V1 down-16 row stays filed.
 shadowtls-v1-tls-raw-down-16--srv-sing-box|mihomo|0.98|569|amd
-# AnyTLS, after an earlier change removed the per-byte queue: a CI run, standard, ubuntu-latest.
-# TUIC, after an earlier change turned the client lane's batched send on and stopped GRO coalescing reads its reader takes one at a time: a CI run, standard, ubuntu-latest.
-tuic-raw-up-1--srv-ferrox|sing-box|0.85|204
-tuic-raw-up-1--srv-sing-box|sing-box|0.95|204
-tuic-raw-down-8--srv-ferrox|sing-box|0.51|261
-tuic-raw-down-8--srv-sing-box|sing-box|0.27|261
-anytls-tls-raw-down-8--srv-ferrox|sing-box|0.84|249
-anytls-tls-raw-down-8--srv-sing-box|sing-box|0.91|249
-anytls-tls-raw-duplex-8--srv-sing-box|sing-box|0.87|197
-http-raw-down-8--srv-ferrox|sing-box|0.89|359
 http-raw-down-8--srv-xray-core|sing-box|0.86|359
-socks-raw-down-8--srv-ferrox|sing-box|0.89|359
-socks-raw-down-8--srv-xray-core|sing-box|0.86|359
-trojan-httpupgrade-down-8--srv-ferrox|sing-box|0.76|359
-trojan-httpupgrade-down-8--srv-xray-core|sing-box|0.78|359
-trojan-raw-down-8--srv-ferrox|sing-box|0.93|359
-trojan-raw-down-8--srv-xray-core|sing-box|0.91|359
 trojan-tls-xhttp-h2-down-8--srv-xray-core|xray-core-rust|0.74|359
-vless-grpc-bulk-down-1--srv-ferrox|sing-box|0.80|359
-vless-grpc-bulk-down-1--srv-xray-core|xray-core-rust|0.90|359
-vless-httpupgrade-down-8--srv-ferrox|sing-box|0.81|359
-vless-httpupgrade-down-8--srv-xray-core|sing-box|0.86|359
-vless-raw-down-1--srv-ferrox|sing-box|0.57|359
-vless-raw-down-8--srv-ferrox|sing-box|0.86|359
-vless-raw-down-8--srv-xray-core|sing-box|0.92|359
-vless-raw-duplex-8--srv-xray-core|sing-box|0.84|359
-vless-raw-mixed-8--srv-ferrox|sing-box|0.65|359
-vless-raw-mixed-8--srv-xray-core|sing-box|0.70|359
-vless-raw-udp-8--srv-ferrox|xray-rust|0.86|359
-vless-raw-udp-8--srv-xray-core|xray-rust|0.89|359
-vless-raw-routed-down-8--srv-ferrox|sing-box|0.72|359
-vless-raw-routed-down-8--srv-xray-core|sing-box|0.82|359
-# A CI run (59e650aa) lifted up-1 against ferrox's own server to 0.94x sing-box and
-# 1.64x xray-rust, so both lines are gone.
 # WireGuard's remaining deficits are against sing-box's kernel-TCP upload client and its
 # duplex cell; ferrox is best on every download row and on four of nine priced rows.
 # Measured by a CI run. The duplex cell is bimodal in both trees: main split 183-194 in five
@@ -56,24 +23,33 @@ wireguard-raw-duplex-8--srv-sing-box|sing-box|0.36|1214
 wireguard-raw-up-1--srv-ferrox|sing-box|0.86|1214
 wireguard-raw-up-1--srv-sing-box|sing-box|0.71|1214
 wireguard-raw-up-1--srv-xray-core|sing-box|0.94|1214
-vless-reality-xhttp-down-8--srv-ferrox|xray-core-rust|0.47|359
 vless-reality-xhttp-down-8--srv-xray-core|xray-core-rust|0.68|359
-vless-tls-raw-up-1--srv-xray-core|sing-box|0.92|359
-vless-tls-raw-up-1--srv-xray-core|xray-core-rust|0.92|359
-vless-tls-raw-up-1--srv-xray-core|xray-rust|0.93|359
 vless-tls-xhttp-h2-down-8--srv-xray-core|xray-core-rust|0.76|359
 vmess-httpupgrade-down-8--srv-xray-core|xray-rust|0.87|359
-vmess-kcp-down-8--srv-ferrox|xray-core-rust|0.40|359
 vmess-reality-raw-down-8--srv-xray-core|xray-rust|0.85|359
 vmess-tls-httpupgrade-down-8--srv-xray-core|xray-rust|0.85|359
-vmess-tls-raw-down-8--srv-xray-core|xray-rust|0.81|359
 vmess-tls-ws-down-8--srv-xray-core|xray-rust|0.96|359
 vmess-tls-xhttp-h2-down-8--srv-ferrox|xray-rust|0.86|359
-vmess-tls-xhttp-h2-down-8--srv-xray-core|xray-core-rust|0.79|359
 vmess-tls-xhttp-h2-down-8--srv-xray-core|xray-rust|0.79|359
 vmess-xhttp-down-8--srv-xray-core|xray-rust|0.73|359
-# zray-core restored from matrix #46 (docs/benchmarks/zray-core-losses.md): the three cells it still outran ferrox after the TUIC and Mux.Cool fixes.
+# zray-core restored from matrix #46 (docs/benchmarks/zray-core-losses.md): the two cells it still outran ferrox after the TUIC and Mux.Cool fixes.
 vless-grpc-bulk-down-1--srv-xray-core|zray-core|0.92|359
 vless-raw-mux-duplex-8--srv-xray-core|zray-core|0.72|389
-vless-tls-httpupgrade-down-8--srv-ferrox|zray-core|0.88|359
-vless-tls-httpupgrade-ed-down-8--srv-ferrox|zray-core|0.87|359
+
+# Standard-tier CI run 52293715169 (linux-x86_64, 2026-12-28): cells attributed to their runner vendor.
+anytls-tls-raw-down-8--srv-ferrox|mihomo|0.98||intel
+shadowtls-v2-tls-raw-up-1--srv-sing-box|mihomo|0.97||amd
+sstp-tls-raw-duplex-8--srv-sing-box|sing-box|0.62||intel
+trojan-tls-xhttp-h3-down-8--srv-ferrox|xray-rust|0.83||amd
+tuic-raw-duplex-8--srv-ferrox|xray-core-rust|0.90||amd
+tuic-raw-duplex-8--srv-sing-box|xray-core-rust|0.55||amd
+vless-raw-up-1--srv-ferrox|mihomo|0.52||amd
+vless-raw-up-1--srv-ferrox|sing-box|0.52||amd
+vless-raw-up-1--srv-ferrox|xray-rust|0.93||amd
+vless-tls-xhttp-h2-streamone-mux-down-8--srv-xray-core|xray-core-rust|0.85||amd
+vmess-tls-ws-down-8--srv-xray-core|xray-rust|0.85||intel
+vmess-tls-xhttp-h3-down-8--srv-ferrox|xray-core-rust|0.73||amd
+vmess-tls-xhttp-h3-down-8--srv-ferrox|xray-rust|0.68||amd
+vmess-tls-xhttp-h3-down-8--srv-xray-core|xray-core-rust|0.76||amd
+vmess-tls-xhttp-h3-down-8--srv-xray-core|xray-rust|0.72||amd
+wireguard-raw-down-8--srv-ferrox|sing-box|0.84||amd

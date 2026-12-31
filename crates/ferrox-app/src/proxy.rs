@@ -17729,7 +17729,7 @@ fn keep_alive_serve<R, W, S>(
             }
             crate::xhttp::Served::Session(reader, writer) => {
                 if let Some(on_session) = on_session.take() {
-                    on_session(reader, writer);
+                    on_session(reader, *writer);
                 }
                 return;
             }

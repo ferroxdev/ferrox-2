@@ -127,11 +127,7 @@ jobs:
               ubuntu-arm) oses='["ubuntu-24.04-arm"]' ;;
               macos) oses='["macos-latest"]' ;;
               windows) oses='["windows-latest"]' ;;
-              *) if [[ "$tier" == "full" ]]; then
-                   oses='["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest"]'
-                 else
-                   oses='["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "windows-latest"]'
-                 fi ;;
+              *) oses='["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "windows-latest"]' ;;
             esac
           fi
           case "$tier" in smoke | standard | full) ;; *) echo "::error::unknown tier $tier" >&2; exit 2 ;; esac
@@ -177,13 +173,8 @@ jobs:
             done
             ids="$kept"
           fi
-          # One scenario per job: a chunk's held-open and reconnect cells run for
-          # minutes, and packing four together puts them on the critical path.
-          cells="["
-          for id in $ids; do cells="$cells\"$id\","; done
-          cells="${cells%,}]"
           # No cell is an error: the filter emptied a tier that has scenarios.
-          if [[ "$cells" == "[]" ]]; then
+          if [[ -z "${ids// /}" ]]; then
             echo "::error::no scenario survived the filter" >&2
             exit 1
           fi
@@ -228,6 +219,30 @@ jobs:
             trees="${trees:+$trees,}$label"
           done
           trees_json="$(python3 -c 'import json,sys; print(json.dumps([x for x in sys.argv[1].split(",") if x] or ["ferrox"]))' "$trees")"
+          cells="$(python3 - "$ids" "$oses" "$trees" <<'BATCHPLAN'
+          import json, math, sys
+          ids = sys.argv[1].split()
+          oses = json.loads(sys.argv[2])
+          trees = [tree for tree in sys.argv[3].split(",") if tree]
+          # Stay under the 256-job GitHub matrix cap: 4 outer jobs plus, per OS,
+          # T engine builds, B cell batches and three fixed jobs.
+          outer = 4
+          budget = max(1, (250 - outer) // max(1, len(oses)) - max(1, len(trees)) - 3)
+          count = min(len(ids), math.ceil(len(ids) / 12), budget)
+          batches = [{"name": f"batch-{index + 1:02d}", "ids": []} for index in range(count)]
+          for index, item in enumerate(ids):
+              batches[index % count]["ids"].append(item)
+          for batch in batches:
+              members = batch["ids"]
+              batch.update({
+                  "ssh": any(member.startswith("ssh-") for member in members),
+                  "warp_mim": any(member.startswith("warp-mim-") for member in members),
+                  "openvpn": any(member.startswith("openvpn-") for member in members),
+                  "wireguard_kernel": any(member.startswith("wireguard-kernel") for member in members),
+              })
+          print(json.dumps(batches, separators=(",", ":")))
+          BATCHPLAN
+          )"
           {
             echo "tier=$tier"
             echo "cells=$cells"
@@ -420,7 +435,7 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: target/parity-engines
-          key: matrix-engines-v3-${{ inputs.runner }}-${{ hashFiles('upstream/pins.toml', 'scripts/lib-engines.sh', 'scripts/patch-sing-box.py', 'scripts/patch-xray-rs.py', 'scripts/run-aether.py', 'scripts/run-openvpn.py', 'scripts/run-juicity.py', 'scripts/run-v2raya.py') }}
+          key: matrix-engines-v3-${{ inputs.runner }}-${{ hashFiles('upstream/pins.toml', 'scripts/lib-engines.sh', 'scripts/patch-sing-box.py', 'scripts/patch-xray-rs.py', 'scripts/patch-xray-rust.py', 'scripts/patch-aether.py', 'scripts/run-aether.py', 'scripts/run-openvpn.py', 'scripts/run-juicity.py', 'scripts/run-v2raya.py') }}
       - name: add the inner hop's loopback address
         if: runner.os == 'macOS'
         shell: bash

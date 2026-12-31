@@ -437,6 +437,11 @@ impl MasqueOut {
         self.queued.load(Ordering::Relaxed)
     }
 
+    #[cfg(test)]
+    pub(crate) fn quic_v2(&self) -> bool {
+        self.spec.quic_v2
+    }
+
     pub(crate) fn edge(&self) -> Option<SocketAddr> {
         crate::proxy::resolve_outbound(&self.spec.address, self.spec.port)
     }

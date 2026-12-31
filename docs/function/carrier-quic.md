@@ -73,6 +73,7 @@ graph TD
 | bbr-profiles | 3 | ferrox-app-quic::tests::the_three_profiles_move_the_gains_and_nothing_else |
 | bbr-knobs-set-by-a-profile | 8 | ferrox-app-quic::tests::the_three_profiles_move_the_gains_and_nothing_else |
 | standard-profile-overrides | 0 | ferrox-app-quic::tests::the_three_profiles_move_the_gains_and_nothing_else |
+| receive-batch-slots-clamped-ceiling | 16 | ferrox-app-quic::tests::a_sized_batch_allocates_and_reuses_matching_slots |
 <!-- counts:end -->
 
 10 hot-path quantities gated at exactly 0; 1 still `UNBLESSED` pending CI pricing.
@@ -109,6 +110,7 @@ Zero-copy/zero-allocation on the hot path: `route-key-copies-per-packet` = 0, `r
 - **A refused datagram dropped.** A refusal that clears is held in quiche's order and retried, bounded at 256; `a_refusal_that_clears_is_the_only_one_held` and `a_held_datagram_is_retried_in_order` are the gates.
 - **A FIN that was a reset.** The server relays through `relay_shared_then`, closes only the TCP uplink, and runs the FIN after both lanes. `quic_serves_vless_echo_over_loopback` reads the FIN and the bytes.
 
+- **A fixed sixteen-slot receive batch on every lane.** A lane's first `recv_batch` allocated a `BatchData` sized for `RECV_SLOTS` (16) regardless of the lane: scatter/gather slots, peers, names, lengths, control buffers and segment tables. `Batch::with_slots` sizes the batch for the lane, clamps the request to `1..=16`, and the thread-local pool only hands back a batch with the same slot count; `a_sized_batch_allocates_and_reuses_matching_slots` asserts both clamps, that a four-slot batch is reused, and that a sixteen-slot request never takes back the four-slot allocation.
 - **A pool buffer taken for every send slot.** A slot holds no bytes until quiche writes it, so n datagrams borrow n buffers and an empty sweep borrows none. Gates: `a_sweep_borrows_a_buffer_only_where_quiche_writes` (`send-slot-buffer-borrows-per-empty-sweep` 0, `...-per-written-slot` 1).
 - **A pool entry pinned by a finished flow, and a wait note per holder.** `PooledStream::Drop` returns the stream id, and one arm record per file description replaces one per handle. Gates: `a_lane_outlives_its_leases_and_the_next_flow_rides_it`, `a_clone_carries_the_socket_it_was_cloned_from_one_arm_record`, `a_wait_undone_by_another_handle_is_armed_again_before_the_read`.
 - **A `dup` per downlink burst and a stream lock between directions.** Flow handles live behind `Arc` and the drain writes through `&Connection`; a stream's two halves are independent handles. The release disassembly and `the_socket_half_reads_on_the_armed_handle` are the checkers.

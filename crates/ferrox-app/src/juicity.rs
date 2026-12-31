@@ -29,6 +29,9 @@ const MAX_SESSIONS: usize = 1024;
 const MAX_UDP_SOCKETS: usize = 2048;
 const MAX_LANES: usize = 64;
 const LANES_PER_KEY: usize = 8;
+/// Slots per client lane: eight lanes keep their batches alive for the lane's lifetime, so a full
+/// sixteen-slot batch costs ~1 MiB each; four slots still take a GSO burst of over a hundred packets.
+const CLIENT_RECV_SLOTS: usize = 4;
 const UDP_BUFFER: usize = 65_535;
 const UDP_FRAME_HEADER_MAX: usize = 2 + wire::MAX_ADDRESS + 2 + 2;
 const MAX_FRAME: usize = UDP_FRAME_HEADER_MAX + u16::MAX as usize;
@@ -2691,7 +2694,7 @@ fn drive_client(weak: &std::sync::Weak<Lane>) {
     }
     drop(lane);
     let mut buf = proxy::udp_buffer();
-    let mut batch = quic::Batch::new();
+    let mut batch = quic::Batch::with_slots(CLIENT_RECV_SLOTS);
     let mut last_ping = Instant::now();
     while let Some(lane) = weak.upgrade() {
         if lane.stop.load(Ordering::Relaxed) {
