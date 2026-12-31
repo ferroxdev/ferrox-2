@@ -1557,6 +1557,7 @@ mod tests {
                 while !stop.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
+                            stream.set_nonblocking(false).expect("blocking stream");
                             accepted.fetch_add(1, Ordering::SeqCst);
                             let release = Arc::clone(&release);
                             handlers.push(std::thread::spawn(move || {

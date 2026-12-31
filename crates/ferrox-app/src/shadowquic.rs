@@ -1757,6 +1757,7 @@ struct ConnShared {
     handle: ConnectionHandle,
     conn: Mutex<QuicConnection>,
     sock: Mutex<Arc<UdpSocket>>,
+    socket_connected: bool,
     stop: Option<Shared>,
     io_seq: Mutex<u64>,
     cv: Condvar,
@@ -1789,11 +1790,13 @@ impl ConnShared {
         max_datagram_frame_size: usize,
         owner: Option<Arc<ServerCtx>>,
     ) -> Arc<Self> {
+        let socket_connected = sock.peer_addr().is_ok();
         Arc::new(Self {
             endpoint,
             handle,
             conn: Mutex::new(conn),
             sock: Mutex::new(sock),
+            socket_connected,
             stop,
             io_seq: Mutex::new(0),
             cv: Condvar::new(),
@@ -1942,12 +1945,19 @@ fn open_stream_on(shared: &Arc<ConnShared>, dir: Dir, deadline: Instant) -> Opti
     }
 }
 
-fn send_packet(sock: &UdpSocket, data: &[u8], tx: &Transmit) {
+fn send_packet(sock: &UdpSocket, data: &[u8], tx: &Transmit, connected: bool) {
+    let send = |bytes: &[u8]| {
+        if connected {
+            let _ = sock.send(bytes);
+        } else {
+            let _ = sock.send_to(bytes, tx.destination);
+        }
+    };
     let Some(segment) = tx
         .segment_size
         .filter(|size| *size > 0 && *size < data.len())
     else {
-        let _ = sock.send_to(data, tx.destination);
+        send(data);
         return;
     };
     #[cfg(target_os = "linux")]
@@ -1955,7 +1965,7 @@ fn send_packet(sock: &UdpSocket, data: &[u8], tx: &Transmit) {
         return;
     }
     for chunk in data.chunks(segment) {
-        let _ = sock.send_to(chunk, tx.destination);
+        send(chunk);
     }
 }
 
@@ -2009,12 +2019,12 @@ fn normalize_transmit(out: &mut [u8], tx: &Transmit) {
     }
 }
 
-fn send_transmit(sock: &UdpSocket, out: &mut [u8], tx: &Transmit) {
+fn send_transmit(sock: &UdpSocket, out: &mut [u8], tx: &Transmit, connected: bool) {
     if tx.size == 0 || tx.size > out.len() {
         return;
     }
     normalize_transmit(out, tx);
-    send_packet(sock, &out[..tx.size], tx);
+    send_packet(sock, &out[..tx.size], tx, connected);
 }
 
 fn flush_locked(shared: &ConnShared, ep: &mut Endpoint, conn: &mut QuicConnection) {
@@ -2060,7 +2070,7 @@ fn flush_locked_from(
         let Some(tx) = conn.poll_transmit(now, 1, out) else {
             break;
         };
-        send_transmit(&sock, out, &tx);
+        send_transmit(&sock, out, &tx, shared.socket_connected);
     }
     let closed_changed = conn.is_closed() != was_closed;
     if conn.generation() != generation || closed_changed || delivered {
@@ -2416,7 +2426,7 @@ fn feed_event(
             shared.with_conn(|conn| conn.handle_event(ev));
         }
         DatagramEvent::Response(tx) => {
-            send_transmit(&shared.socket(), out, &tx);
+            send_transmit(&shared.socket(), out, &tx, shared.socket_connected);
         }
         _ => {
             let _ = server;
@@ -2668,6 +2678,10 @@ fn serve_bind(stream: Arc<ShadowStream>, ctx: &ServerCtx, expected: &SocksAddr) 
         stream.reset(VarInt::from_u32(1));
         return;
     };
+    if socket.set_nonblocking(false).is_err() {
+        stream.reset(VarInt::from_u32(1));
+        return;
+    }
     let socket = Connection::from(socket);
     let slot = stream.conn.stat_slot().cloned();
     if let Some(slot) = &slot {
@@ -5482,7 +5496,7 @@ fn run_server(
                                 for tx in &error.response {
                                     let end = pos.saturating_add(tx.size).min(out.len());
                                     if pos < end {
-                                        send_transmit(sock, &mut out[pos..end], tx);
+                                        send_transmit(sock, &mut out[pos..end], tx, false);
                                     }
                                     pos = end;
                                 }
@@ -5490,7 +5504,7 @@ fn run_server(
                         }
                     }
                     Some(DatagramEvent::Response(tx)) => {
-                        send_transmit(sock, &mut out, &tx);
+                        send_transmit(sock, &mut out, &tx, false);
                     }
                     Some(DatagramEvent::JlsUpstreamMigrate(tx)) => {
                         if let Some(upstream) = jls_upstream
@@ -5926,12 +5940,37 @@ mod tests {
             segment_size: Some(8),
             src_ip: None,
         };
-        send_transmit(&sender, &mut payload, &tx);
+        send_transmit(&sender, &mut payload, &tx, false);
         let mut got = [0u8; 64];
         for expected in [&payload[0..8], &payload[8..16], &payload[16..24]] {
             let (n, _) = receiver.recv_from(&mut got).expect("receives segment");
             assert_eq!(&got[..n], expected);
         }
+    }
+
+    #[test]
+    fn connected_transmit_sends_through_the_connected_socket() {
+        let receiver = UdpSocket::bind(("127.0.0.1", 0)).expect("binds receiver");
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("sets timeout");
+        let sender = UdpSocket::bind(("127.0.0.1", 0)).expect("binds sender");
+        sender
+            .connect(receiver.local_addr().expect("receiver address"))
+            .expect("connects sender");
+        let mut payload = *b"connected transmit payload";
+        let tx = Transmit {
+            destination: receiver.local_addr().expect("receiver address"),
+            ecn: None,
+            size: payload.len(),
+            segment_size: None,
+            src_ip: None,
+        };
+        send_transmit(&sender, &mut payload, &tx, true);
+        let mut got = [0u8; 64];
+        let (n, _) = receiver.recv_from(&mut got).expect("receives payload");
+        assert_eq!(n, payload.len());
+        assert_eq!(&got[..n], &payload[..]);
     }
 
     #[test]

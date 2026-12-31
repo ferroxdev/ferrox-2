@@ -154,6 +154,7 @@ impl CapRule {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DnsState {
     pub(crate) magic_dns: bool,
+    pub(crate) cert_domains: Vec<String>,
     pub(crate) search_domains: Vec<String>,
     pub(crate) routes: Vec<(String, bool)>,
     pub(crate) extra_hosts: HashMap<String, Vec<IpAddr>>,
@@ -570,6 +571,17 @@ fn parse_dns(value: &Json) -> Result<DnsState, String> {
             let domain = normalize_name(text);
             if !domain.is_empty() {
                 dns.search_domains.push(domain);
+            }
+        }
+    }
+    if let Some(domains) = opt_arr(value, "CertDomains")? {
+        for item in domains {
+            let text = item
+                .as_str()
+                .ok_or_else(|| "tailscale: map cert domain is not a string".to_owned())?;
+            let domain = normalize_name(text);
+            if !domain.is_empty() && !dns.cert_domains.contains(&domain) {
+                dns.cert_domains.push(domain);
             }
         }
     }

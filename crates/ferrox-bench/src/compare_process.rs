@@ -1564,6 +1564,7 @@ const SCENARIO_PROTOCOLS: &[&str] = &[
     "shadowsocks2022",
     "hysteria",
     "wireguard",
+    "ikev2",
     "socks",
     "http",
     "tun",

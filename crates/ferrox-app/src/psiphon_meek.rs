@@ -2876,10 +2876,10 @@ mod tests {
         let live = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind the live front");
         let live_port = live.local_addr().expect("live address").port();
         let meek = Meek {
-            dial: "dead.invalid".to_owned(),
+            dial: "bad..invalid".to_owned(),
             port: 443,
             fronts: vec![
-                ("dead.invalid".to_owned(), 443),
+                ("bad..invalid".to_owned(), 443),
                 (Ipv4Addr::LOCALHOST.to_string(), live_port),
             ],
             hosts: vec!["cdn.example".to_owned()],
