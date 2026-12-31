@@ -3327,6 +3327,26 @@ pub(crate) fn installed() -> Option<Arc<Resolver>> {
     INSTALLED.lock().ok().and_then(|held| held.clone())
 }
 
+/// Seeds one cached bootstrap answer so a test can make edge and client resolver semantics disagree without a network bootstrap query.
+#[cfg(test)]
+pub(crate) fn seed_bootstrap_answer(name: &str, ips: Vec<IpAddr>, ttl: u32) {
+    if let Ok(mut cache) = Resolver::bootstrap_cache().lock() {
+        cache.insert(
+            name.trim_end_matches('.').to_ascii_lowercase(),
+            (Some((ips, ttl)), Instant::now() + Duration::from_secs(300)),
+        );
+    }
+}
+
+/// Removes a seeded bootstrap answer once a test finishes.
+#[cfg(test)]
+pub(crate) fn clear_bootstrap_answer(name: &str) {
+    if let Ok(mut cache) = Resolver::bootstrap_cache().lock() {
+        let key = name.trim_end_matches('.').to_ascii_lowercase();
+        cache.remove(&key);
+    }
+}
+
 #[cfg(test)]
 mod resolver_tests {
     use super::*;

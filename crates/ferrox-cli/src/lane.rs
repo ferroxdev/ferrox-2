@@ -1286,6 +1286,8 @@ pub fn session_lanes(conf_dir: &Path) -> Vec<(String, u32)> {
 }
 
 fn stop_session_pid(pid: u32, pid_file: &Path, dir: &Path, name: &str) -> Result<(), String> {
+    #[cfg(not(unix))]
+    let _ = dir;
     #[cfg(unix)]
     {
         let process =

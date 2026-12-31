@@ -390,6 +390,7 @@ impl TokenFile {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Reply {
     pub(crate) status: u16,
+    pub(crate) reason: String,
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) body: Vec<u8>,
 }
@@ -548,7 +549,12 @@ pub(crate) fn read_reply_limited<S: Read>(
 ) -> Result<Reply, Failure> {
     let mut io = BufReader::with_capacity(1024, io);
     let mut reply = read_head(&mut io)?;
+    let mut interim = 0usize;
     while (100..200).contains(&reply.status) && reply.status != 101 {
+        interim += 1;
+        if interim > 16 {
+            return Err(Failure::Frame);
+        }
         reply = read_head(&mut io)?;
     }
     if matches!(reply.status, 101 | 204 | 205 | 304) {
@@ -568,6 +574,7 @@ pub(crate) fn read_head_limited<S: BufRead>(io: &mut S, max_head: usize) -> Resu
     let mut line = String::new();
     let mut total = 0usize;
     let mut status = None;
+    let mut reason = String::new();
     let mut first = true;
     let mut headers = Vec::with_capacity(12);
     loop {
@@ -589,7 +596,10 @@ pub(crate) fn read_head_limited<S: BufRead>(io: &mut S, max_head: usize) -> Resu
         }
         if first {
             first = false;
-            status = status_code(&line);
+            if let Some((code, phrase)) = status_parts(&line) {
+                status = Some(code);
+                reason = phrase;
+            }
             continue;
         }
         if let Some(colon) = line.find(':') {
@@ -601,9 +611,18 @@ pub(crate) fn read_head_limited<S: BufRead>(io: &mut S, max_head: usize) -> Resu
     }
     Ok(Reply {
         status: status.ok_or(Failure::Frame)?,
+        reason,
         headers,
         body: Vec::new(),
     })
+}
+
+fn status_parts(line: &str) -> Option<(u16, String)> {
+    let code = status_code(line)?;
+    let rest = line.strip_prefix("HTTP/1.")?;
+    let space = rest.find(' ')?;
+    let phrase = rest.get(space + 5..).unwrap_or_default().trim();
+    Some((code, phrase.to_owned()))
 }
 
 /// The status line's code, as the reply head spells it.
@@ -612,7 +631,7 @@ fn status_code(line: &str) -> Option<u16> {
     let space = rest.find(' ')?;
     let code = rest.as_bytes().get(space + 1..space + 4)?;
     let end = rest.as_bytes().get(space + 4);
-    if end.is_some_and(|byte| *byte != b' ') {
+    if end.is_some_and(|byte| !(*byte == b' ' || *byte == b'\r' || *byte == b'\n')) {
         return None;
     }
     let hundreds = code[0].checked_sub(b'0')?;
@@ -1212,7 +1231,7 @@ impl Endpoint {
         &self,
         cfg: &TlsConfig,
     ) -> Result<ferrox_core::tls::ClientSession<Connection>, String> {
-        let stream = self.connect_stream(cfg)?;
+        let stream = self.connect_stream(cfg, None)?;
         self.handshake(cfg, stream)
     }
 
@@ -1221,20 +1240,30 @@ impl Endpoint {
         cfg: &TlsConfig,
         deadline: Instant,
     ) -> Result<ferrox_core::tls::ClientSession<DeadlineConnection>, String> {
-        let stream = self.connect_stream(cfg)?;
-        self.handshake(
-            cfg,
-            DeadlineConnection {
-                inner: stream,
-                deadline,
-            },
-        )
+        let stream = self.connect_stream(cfg, Some(deadline))?;
+        self.handshake(cfg, DeadlineConnection::new(stream, deadline))
     }
 
-    fn connect_stream(&self, cfg: &TlsConfig) -> Result<Connection, String> {
+    fn connect_stream(
+        &self,
+        cfg: &TlsConfig,
+        deadline: Option<Instant>,
+    ) -> Result<Connection, String> {
+        let budget = || -> Result<Duration, String> {
+            match deadline {
+                Some(deadline) => deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|left| !left.is_zero())
+                    .ok_or_else(|| {
+                        "the request deadline passed before the connection opened".to_owned()
+                    }),
+                None => Ok(IO_TIMEOUT),
+            }
+        };
         let edge = self.dial_edge();
         let stream = if let Some(proxy) = &self.upstream {
-            crate::foxy::tcp_via(proxy, &edge.0, edge.1)
+            let left = budget()?;
+            crate::foxy::tcp_via_within(proxy, &edge.0, edge.1, left)
                 .map_err(|why| format!("connect {} via the hop: {why:?}", edge.0))?
         } else {
             let mut candidates: Vec<std::net::SocketAddr> = Vec::new();
@@ -1251,7 +1280,8 @@ impl Endpoint {
             let mut connected = None;
             let mut last: Option<(std::net::SocketAddr, std::io::Error)> = None;
             for peer in candidates {
-                match crate::conn::dial_tcp(&peer, IO_TIMEOUT) {
+                let left = budget()?;
+                match crate::conn::dial_tcp(&peer, left) {
                     Ok(stream) => {
                         connected = Some(stream);
                         break;
@@ -1267,8 +1297,9 @@ impl Endpoint {
                 },
             }
         };
-        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+        let left = budget()?;
+        let _ = stream.set_read_timeout(Some(left));
+        let _ = stream.set_write_timeout(Some(left));
         let cut = cfg
             .fragment
             .as_ref()
@@ -1292,12 +1323,16 @@ impl Endpoint {
     }
 }
 
-struct DeadlineConnection {
+pub(crate) struct DeadlineConnection {
     inner: Connection,
     deadline: Instant,
 }
 
 impl DeadlineConnection {
+    pub(crate) fn new(inner: Connection, deadline: Instant) -> Self {
+        Self { inner, deadline }
+    }
+
     fn remaining(&self) -> std::io::Result<Duration> {
         let left = self.deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -1469,6 +1504,7 @@ fn read_h2_reply<R: std::io::Read + std::io::Write>(
     let mut block = Vec::new();
     let mut reply = Reply {
         status: 0,
+        reason: String::new(),
         headers: Vec::new(),
         body: Vec::new(),
     };
@@ -2714,6 +2750,7 @@ mod tests {
     fn a_json_field_is_read_as_a_string_or_a_number_and_nothing_else() {
         let reply = Reply {
             status: 200,
+            reason: String::new(),
             headers: Vec::new(),
             body: br#"{"token":"a.b.c","expires_at":1735689600,"maxBytes":null,"flag":true}"#
                 .to_vec(),
@@ -2745,6 +2782,7 @@ mod tests {
     fn a_rate_limit_carries_the_wait_its_head_names() {
         let with = Reply {
             status: 429,
+            reason: String::new(),
             headers: vec![("Retry-After".to_owned(), " 37 ".to_owned())],
             body: Vec::new(),
         };
@@ -2752,6 +2790,7 @@ mod tests {
         assert_eq!(with.denied().expect("quota").retry_after(), 37);
         let without = Reply {
             status: 429,
+            reason: String::new(),
             headers: vec![("Content-Length".to_owned(), "0".to_owned())],
             body: Vec::new(),
         };
@@ -2762,6 +2801,7 @@ mod tests {
         );
         let date = Reply {
             status: 429,
+            reason: String::new(),
             headers: vec![(
                 "Retry-After".to_owned(),
                 "Wed, 21 Oct 2026 07:28:00 GMT".to_owned(),
@@ -2775,6 +2815,7 @@ mod tests {
         );
         let refused = Reply {
             status: 401,
+            reason: String::new(),
             headers: vec![("Retry-After".to_owned(), "37".to_owned())],
             body: Vec::new(),
         };
@@ -5656,6 +5697,7 @@ mod reply_fields {
     fn a_field_survives_whitespace_around_its_colon() {
         let reply = super::Reply {
             status: 200,
+            reason: String::new(),
             headers: Vec::new(),
             body: br#"{"access_token" : "granted"}"#.to_vec(),
         };
@@ -5983,5 +6025,23 @@ mod math_order_cost {
         let path = url_path();
         assert_eq!(endpoint.url(&path), old_url(&endpoint, &path));
         assert_eq!(url_fast(64), url_old(64));
+    }
+
+    #[test]
+    fn status_parts_keeps_the_reason_and_defaults_when_absent() {
+        assert_eq!(
+            super::status_parts("HTTP/1.1 200 OK\r\n"),
+            Some((200, "OK".to_owned()))
+        );
+        assert_eq!(
+            super::status_parts("HTTP/1.0 204\r\n"),
+            Some((204, String::new()))
+        );
+        assert_eq!(
+            super::status_parts("HTTP/1.1 404 Not Found\r\n"),
+            Some((404, "Not Found".to_owned()))
+        );
+        assert_eq!(super::status_parts("HTTP/1.1  200 OK\r\n"), None);
+        assert_eq!(super::status_parts("HTTP/1.1 200OK\r\n"), None);
     }
 }

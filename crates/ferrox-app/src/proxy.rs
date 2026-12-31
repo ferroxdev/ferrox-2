@@ -3689,6 +3689,7 @@ fn udp_lane_supported(out: &Outbound) -> bool {
         | Outbound::ShadowQuic(_)
         | Outbound::Juicity(_)
         | Outbound::Foxy(_)
+        | Outbound::Opera(_)
         | Outbound::WireGuard(_)
         | Outbound::OpenVpn(_)
         | Outbound::OpenConnect(_)
@@ -4928,6 +4929,7 @@ pub(crate) enum Outbound {
     Socks(SocksOut),
     Foxy(Box<FoxyOut>),
     Veepn(crate::veepn::VeepnOut),
+    Opera(crate::opera::OperaOut),
     Psiphon(crate::psiphon::PsiphonOut),
     Freedom(Arc<FreedomOut>),
     Http(HttpOut),
@@ -5020,6 +5022,7 @@ impl Outbound {
                 .and_then(|(_, out)| out.edge()),
             Self::Foxy(_)
             | Self::Veepn(_)
+            | Self::Opera(_)
             | Self::Freedom(_)
             | Self::Route(_)
             | Self::Loopback(_)
@@ -5058,6 +5061,7 @@ impl Outbound {
     fn defers_edges(&self) -> bool {
         match self {
             Self::Foxy(foxy) => foxy.defers_edges(),
+            Self::Opera(_) => true,
             Self::Route(plan) => plan.defers_edges(),
             Self::Group(group) => group.route_handle().is_some_and(|shared| {
                 outbound_defers_edges(self, shared.as_ref(), &mut HashSet::new())
@@ -7139,6 +7143,7 @@ fn chain_hop_can_dial_through(out: &Outbound) -> bool {
         | Outbound::Naive(_)
         | Outbound::Foxy(_)
         | Outbound::Veepn(_)
+        | Outbound::Opera(_)
         | Outbound::Loopback(_)
         | Outbound::Group(_)
         | Outbound::Route(_)
@@ -8035,7 +8040,10 @@ impl RouteShared {
 
     /// Whether any lane in the plan defers its edge pins to its first flow.
     fn defers_edges(&self) -> bool {
-        self.any_lane(&|out| matches!(out, Outbound::Foxy(foxy) if foxy.defers_edges()))
+        self.any_lane(&|out| {
+            matches!(out, Outbound::Foxy(foxy) if foxy.defers_edges())
+                || matches!(out, Outbound::Opera(_))
+        })
     }
 
     fn any_lane(&self, predicate: &impl Fn(&Outbound) -> bool) -> bool {
@@ -8137,12 +8145,10 @@ fn outbound_dials_directly(out: &Outbound, route: &RouteShared, seen: &mut HashS
 }
 
 fn outbound_defers_edges(out: &Outbound, route: &RouteShared, seen: &mut HashSet<usize>) -> bool {
-    outbound_reaches(
-        Some(route),
-        out,
-        seen,
-        &|lane| matches!(lane, Outbound::Foxy(foxy) if foxy.defers_edges()),
-    )
+    outbound_reaches(Some(route), out, seen, &|lane| {
+        matches!(lane, Outbound::Foxy(foxy) if foxy.defers_edges())
+            || matches!(lane, Outbound::Opera(_))
+    })
 }
 
 /// Add every edge an outbound — or any member a nested group can pick — can dial first.
@@ -8185,6 +8191,11 @@ fn collect_outbound_edges(
         Outbound::Psiphon(lane) => lane.edges(edges),
         Outbound::Veepn(veepn) => {
             for edge in veepn.edges() {
+                push_unique_edge(edges, edge);
+            }
+        }
+        Outbound::Opera(opera) => {
+            for edge in opera.edges() {
                 push_unique_edge(edges, edge);
             }
         }
@@ -21099,23 +21110,39 @@ pub(crate) fn is_global_ip(ip: std::net::IpAddr) -> bool {
                 || v4.is_link_local()
                 || v4.is_multicast()
                 || v4.is_broadcast()
-                || v4.is_unspecified()
+                || o[0] == 0
                 || (o[0] == 100 && (64..=127).contains(&o[1]))
                 || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 192 && o[1] == 88 && o[2] == 99)
                 || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
                 || o[0] >= 240)
         }
         std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_global_ip(std::net::IpAddr::V4(v4));
+            }
             if let Some(v4) = nat64_ipv4(v6) {
                 return is_global_ip(std::net::IpAddr::V4(v4));
             }
+            let seg = v6.segments();
+            if seg[0] == 0x2002 {
+                let v4 = std::net::Ipv4Addr::new(
+                    (seg[1] >> 8) as u8,
+                    seg[1] as u8,
+                    (seg[2] >> 8) as u8,
+                    seg[2] as u8,
+                );
+                return is_global_ip(std::net::IpAddr::V4(v4));
+            }
             if let Some(v4) = dns64_decimal_ipv4(v6)
-                && (v4.is_private() || v4.is_loopback())
+                && !is_global_ip(std::net::IpAddr::V4(v4))
             {
                 return false;
             }
-            let seg = v6.segments();
-            seg[0] & 0xe000 == 0x2000 && !(seg[0] == 0x2001 && seg[1] == 0x0db8)
+            seg[0] & 0xe000 == 0x2000
+                && !(seg[0] == 0x2001 && seg[1] == 0x0db8)
+                && !(seg[0] == 0x2001 && seg[1] == 0x0000)
+                && !(seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0010)
         }
     }
 }
@@ -21323,24 +21350,28 @@ mod fallback_merge_tests {
 
     #[test]
     fn a_global_bootstrap_candidate_outranks_a_private_answer() {
+        let public = "192.0.2.34:443".parse::<std::net::SocketAddr>().unwrap();
         let mut merged = global_first(vec!["10.10.34.36:443".parse().unwrap()]);
-        merge_unique(&mut merged, vec!["192.0.2.34:443".parse().unwrap()]);
-        assert_eq!(
-            global_first(merged)[0],
-            "192.0.2.34:443".parse::<SocketAddr>().unwrap()
-        );
+        merge_unique(&mut merged, vec![public]);
+        assert_eq!(global_first(merged)[0], public);
+        assert!(!is_global_ip(std::net::IpAddr::V4(
+            std::net::Ipv4Addr::new(100, 64, 0, 1)
+        )));
+        assert!(!is_global_ip(std::net::IpAddr::V4(
+            std::net::Ipv4Addr::new(0, 1, 2, 3)
+        )));
+        assert!(!is_global_ip("198.18.0.1".parse().unwrap()));
+        assert!(!is_global_ip("::ffff:10.0.0.1".parse().unwrap()));
     }
 
     #[test]
     fn a_public_name_drops_the_hijacked_answer_beside_the_real_one() {
+        let public = "192.0.2.34:443".parse::<std::net::SocketAddr>().unwrap();
         let kept = public_global_only(
             "edge.example",
-            vec![
-                "10.10.34.36:443".parse().unwrap(),
-                "192.0.2.34:443".parse().unwrap(),
-            ],
+            vec!["10.10.34.36:443".parse().unwrap(), public],
         );
-        assert_eq!(kept, vec!["192.0.2.34:443".parse::<SocketAddr>().unwrap()]);
+        assert_eq!(kept, vec![public]);
         assert_eq!(
             public_global_only("edge.example", vec!["10.10.34.36:443".parse().unwrap()]),
             Vec::<SocketAddr>::new()
@@ -26788,8 +26819,6 @@ const TUN_NOT_APPLIED: &[&str] = &[
     "exclude_uid",
     "exclude_uid_range",
     "include_android_user",
-    "include_package",
-    "exclude_package",
     "include_mac_address",
     "exclude_mac_address",
     "udp_mapping",
@@ -26988,6 +27017,33 @@ pub(crate) fn tun_spec(inbound: &Json) -> Result<crate::tun::Spec, String> {
     let tap = tun_bool(inbound, "tap")?.unwrap_or(false);
     if tap && !cfg!(target_os = "macos") {
         eprintln!("tun inbound: `tap` opens a macOS feth pair; this host opens a TUN instead");
+    }
+    let mut split_include: Vec<String> = tun_addresses(inbound, "splitAppsInclude")?
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    split_include.extend(
+        tun_addresses(inbound, "include_package")?
+            .into_iter()
+            .map(str::to_owned),
+    );
+    let mut split_exclude: Vec<String> = tun_addresses(inbound, "splitAppsExclude")?
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    split_exclude.extend(
+        tun_addresses(inbound, "exclude_package")?
+            .into_iter()
+            .map(str::to_owned),
+    );
+    spec = spec.with_split_apps(split_include, split_exclude);
+    let (split_include, split_exclude) = spec.split_apps();
+    if !split_include.is_empty() || !split_exclude.is_empty() {
+        eprintln!(
+            "tun inbound: per-app split lists ({}+/{}- packages) are carried for a VpnService wrapper; a plain TUN captures every app",
+            split_include.len(),
+            split_exclude.len()
+        );
     }
     let peer = tun_string(inbound, "peer")?.or(tun_string(inbound, "peer_feth")?);
     // The pair's other half is a macOS `feth` name; elsewhere the value is validated and dropped with the one-line warning above.
@@ -37806,7 +37862,7 @@ fn serve_socks_connected(
     };
     let granted = !matches!(
         first.as_ref().map_or(out, |(lane, _)| &**lane),
-        Outbound::Foxy(_) | Outbound::Veepn(_)
+        Outbound::Foxy(_) | Outbound::Veepn(_) | Outbound::Opera(_)
     );
     FRONT_GRANTED.with(|cell| cell.set(granted));
     if granted {
@@ -38967,6 +39023,9 @@ fn serve_connect_at(
     if let Outbound::Veepn(lane) = out {
         return serve_veepn_front(client, lane, asked, front, prefix, front_granted);
     }
+    if let Outbound::Opera(lane) = out {
+        return serve_opera_front(client, lane, asked, front, prefix, front_granted);
+    }
     if let Outbound::Freedom(freedom) = out {
         serve_connect_freedom(&client, freedom, asked, prefix);
         return;
@@ -39684,6 +39743,7 @@ fn dial_socks_outbound(
         }
         Outbound::Foxy(_)
         | Outbound::Veepn(_)
+        | Outbound::Opera(_)
         | Outbound::Freedom(_)
         | Outbound::Group(_)
         | Outbound::Route(_)
@@ -40363,6 +40423,150 @@ fn serve_foxy_front(
     }
 }
 
+/// Tracks one Opera flow so the lane trims cold pages only after the last open flow and warm refill settle.
+struct OperaFlow<'a>(&'a crate::opera::OperaOut);
+
+impl Drop for OperaFlow<'_> {
+    fn drop(&mut self) {
+        self.0.finished_flow();
+    }
+}
+
+/// The `Opera` half of either front: the `SurfEasy` pool opens one endpoint's `CONNECT`, and the grant waits for that open.
+fn serve_opera_front(
+    mut client: Connection,
+    lane: &crate::opera::OperaOut,
+    asked: &Destination,
+    front: Front,
+    prefix: &[u8],
+    front_granted: bool,
+) {
+    if lane.bypasses(&asked.authority()) {
+        let failed = || front.refusal(0x04);
+        let Some(target) = asked.socket_client() else {
+            let _ = client.write_all(&failed());
+            return;
+        };
+        let Some(mut upstream) = dial_or_report(&target) else {
+            let _ = client.write_all(&failed());
+            return;
+        };
+        if prefix.is_empty() && !front_granted && client.write_all(front.grant_line()).is_err() {
+            return;
+        }
+        if !prefix.is_empty() && upstream.write_all(prefix).is_err() {
+            return;
+        }
+        relay_handoff(&client, &upstream);
+        return;
+    }
+    lane.started_flow();
+    let _flow = OperaFlow(lane);
+    let mut tunnel = match lane.open(&asked.authority()) {
+        Ok(tunnel) => tunnel,
+        Err(why) => {
+            eprintln!("opera: {}", why.why);
+            let _ = client.write_all(&front.refusal(why.code));
+            return;
+        }
+    };
+    let _ = tunnel.set_relay_quantum(budgets::relay_quantum());
+    if prefix.is_empty() && !front_granted && client.write_all(front.grant_line()).is_err() {
+        return;
+    }
+    if asked.port() == 53 {
+        serve_opera_dns_tunnel(client, lane, &mut tunnel, prefix);
+        return;
+    }
+    if !prefix.is_empty() && tunnel.write_all(prefix).is_err() {
+        return;
+    }
+    relay_tunnel(&client, &std::sync::Arc::new(std::sync::Mutex::new(tunnel)));
+}
+
+/// Reads exactly `out.len()` bytes, consuming the front's already-read prefix before the socket.
+fn read_prefixed(
+    client: &mut Connection,
+    prefix: &[u8],
+    prefix_at: &mut usize,
+    out: &mut [u8],
+) -> std::io::Result<()> {
+    let mut filled = 0usize;
+    if *prefix_at < prefix.len() {
+        let take = (prefix.len() - *prefix_at).min(out.len());
+        out[..take].copy_from_slice(&prefix[*prefix_at..*prefix_at + take]);
+        *prefix_at += take;
+        filled = take;
+    }
+    if filled < out.len() {
+        client.read_exact(&mut out[filled..])?;
+    }
+    Ok(())
+}
+
+/// Length-framed DNS over TCP through an Opera flow, with the lane's block/allow policy and query log in front.
+fn serve_opera_dns_tunnel(
+    mut client: Connection,
+    lane: &crate::opera::OperaOut,
+    tunnel: &mut crate::foxy::Tunnel,
+    prefix: &[u8],
+) {
+    let _ = client.set_read_timeout(Some(DNS_IDLE));
+    let _ = tunnel.set_read_quantum(DNS_IDLE);
+    let _ = tunnel.arm_write_timeout(DNS_IDLE);
+    let mut prefix_at = 0usize;
+    let mut head = [0u8; 2];
+    let mut query = Vec::new();
+    loop {
+        if read_prefixed(&mut client, prefix, &mut prefix_at, &mut head).is_err() {
+            return;
+        }
+        let len = usize::from(u16::from_be_bytes(head));
+        if len == 0 {
+            return;
+        }
+        query.resize(len, 0);
+        if read_prefixed(&mut client, prefix, &mut prefix_at, &mut query).is_err() {
+            return;
+        }
+        if let Some(answer) = lane.resolve_dns_query(&query) {
+            if write_opera_dns_frame(&mut client, &answer).is_err() {
+                return;
+            }
+            continue;
+        }
+        if tunnel.write_all(&head).is_err() || tunnel.write_all(&query).is_err() {
+            return;
+        }
+        let mut back = [0u8; 2];
+        if tunnel.read_exact(&mut back).is_err() {
+            return;
+        }
+        let body_len = usize::from(u16::from_be_bytes(back));
+        if body_len == 0 {
+            return;
+        }
+        query.resize(body_len, 0);
+        if tunnel.read_exact(&mut query).is_err() {
+            return;
+        }
+        if client.write_all(&back).is_err() || client.write_all(&query).is_err() {
+            return;
+        }
+    }
+}
+
+fn write_opera_dns_frame(mut out: impl Write, body: &[u8]) -> std::io::Result<()> {
+    let len = u16::try_from(body.len()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "a DNS-over-TCP frame cannot exceed 65535 bytes",
+        )
+    })?;
+    out.write_all(&len.to_be_bytes())?;
+    out.write_all(body)
+}
+
 /// The `VeePN` half of either front: the plane names the upstream, the `Foxy` record lane opens it, and the grant waits for that open as it does for Foxy's.
 fn serve_veepn_front(
     mut client: Connection,
@@ -41032,7 +41236,7 @@ fn serve_http(mut client: Connection, out: &Outbound, accounts: &SocksAccounts) 
             };
             let granted = !matches!(
                 first.as_ref().map_or(out, |(lane, _)| &**lane),
-                Outbound::Foxy(_) | Outbound::Veepn(_)
+                Outbound::Foxy(_) | Outbound::Veepn(_) | Outbound::Opera(_)
             );
             FRONT_GRANTED.with(|cell| cell.set(granted));
             if granted && client.write_all(Front::Http.grant_line()).is_err() {
@@ -41835,6 +42039,7 @@ fn serve_udp_lane_with(
         }
         Outbound::Juicity(juicity) => juicity.serve_udp(relay, associate, peer, stop),
         Outbound::Snell(snell) => snell.serve_udp(relay, associate, peer, stop),
+        Outbound::Opera(opera) => opera.serve_udp(relay, associate, peer, stop),
         Outbound::Foxy(foxy) => match foxy.carrier {
             // One tunnel for all destinations: later ones ride the first one opened.
             crate::foxy::Carrier::H3 => serve_socks_udp_foxy_ip(relay, foxy, associate, peer),
@@ -42600,12 +42805,16 @@ pub(crate) fn source_ip_ok(peer: Option<IpAddr>, datagram: SocketAddr) -> bool {
 }
 
 /// A datagram is admitted before parsing when it comes from the control peer and, after the first, from the same UDP source the client pinned.
-fn source_admitted(peer: Option<IpAddr>, pinned: Option<SocketAddr>, datagram: SocketAddr) -> bool {
+pub(crate) fn source_admitted(
+    peer: Option<IpAddr>,
+    pinned: Option<SocketAddr>,
+    datagram: SocketAddr,
+) -> bool {
     source_ip_ok(peer, datagram) && pinned.is_none_or(|held| held == datagram)
 }
 
 /// The first frame that parses pins the association's reply source.
-fn pin_source(
+pub(crate) fn pin_source(
     pinned: &mut Option<SocketAddr>,
     source: &Mutex<Option<SocketAddr>>,
     datagram: SocketAddr,
@@ -54604,8 +54813,8 @@ fn outbound_refusal(outbound: &Json, protocol: &str) -> Option<String> {
             None
         }
         // The chain's refusals carry their one line already; groups resolve before this.
-        "foxy" | "warp" | "veepn" | "psiphon" | "masque" | "shadowtls" | "snell" | "ssh"
-        | "selector" | "urltest" | "dnstt" | "slipstream" => None,
+        "foxy" | "warp" | "veepn" | "opera" | "psiphon" | "masque" | "shadowtls" | "snell"
+        | "ssh" | "selector" | "urltest" | "dnstt" | "slipstream" => None,
         // A lane without an outbound this binary builds: the name is xray's, not a typo to diagnose.
         "hysteria" => hysteria_outbound_refusal(outbound),
         "juicity" => {
@@ -54737,6 +54946,9 @@ fn find_outbound_with(root: &Json, test: bool) -> Result<Option<Outbound>, Strin
     }
     if let Some(lane) = find_veepn_outbound(root) {
         return Ok(Some(Outbound::Veepn(lane)));
+    }
+    if let Some(lane) = find_opera_outbound(root)? {
+        return Ok(Some(Outbound::Opera(lane)));
     }
     if let Some(vless) = find_vless_outbound(root) {
         return Ok(Some(Outbound::Vless(vless)));
@@ -57365,6 +57577,235 @@ fn ca_roots(settings: Option<&Json>) -> ferrox_core::tls::Anchors {
             .unwrap_or_else(|| ferrox_core::tls::Anchors::from(Vec::new())),
         None => crate::quic::system_roots(),
     }
+}
+
+fn opera_setting_u64(settings: Option<&Json>, key: &str) -> Result<Option<u64>, String> {
+    let Some(value) = settings.and_then(|s| s.get(key)) else {
+        return Ok(None);
+    };
+    match value {
+        Json::Num(number)
+            if number.is_finite()
+                && number.fract() == 0.0
+                && *number >= 0.0
+                && *number <= 9_007_199_254_740_992.0 =>
+        {
+            Ok(Some(*number as u64))
+        }
+        Json::Str(text) => text
+            .trim()
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| format!("setting {key:?} must be a non-negative integer")),
+        _ => Err(format!("setting {key:?} must be a non-negative integer")),
+    }
+}
+
+fn opera_setting_u32(settings: Option<&Json>, key: &str, fallback: u32) -> Result<u32, String> {
+    opera_setting_u64(settings, key)?.map_or(Ok(fallback), |value| {
+        u32::try_from(value)
+            .map_err(|_| format!("setting {key:?} must fit a 32-bit unsigned integer"))
+    })
+}
+
+fn opera_setting_usize(
+    settings: Option<&Json>,
+    key: &str,
+    fallback: usize,
+) -> Result<usize, String> {
+    opera_setting_u64(settings, key)?.map_or(Ok(fallback), |value| {
+        usize::try_from(value)
+            .map_err(|_| format!("setting {key:?} must fit a pointer-sized unsigned integer"))
+    })
+}
+
+/// The `Opera` lane from its outbound settings: `SurfEasy` API identity, discovery, probing, failover and the local front knobs.
+#[allow(clippy::too_many_lines)]
+fn find_opera_outbound(root: &Json) -> Result<Option<crate::opera::OperaOut>, String> {
+    let empty = Vec::new();
+    for outbound in root
+        .get("outbounds")
+        .and_then(Json::as_arr)
+        .unwrap_or(&empty)
+    {
+        if outbound.get("protocol").and_then(Json::as_str) != Some("opera") {
+            continue;
+        }
+        let settings = outbound.get("settings");
+        let label = outbound
+            .get("tag")
+            .and_then(Json::as_str)
+            .unwrap_or("opera");
+        let mut parsed = crate::opera::OperaSettings::default();
+        let text = |key: &str| foxy_text(settings, key);
+        let fill = |slot: &mut String, key: &str| {
+            let value = text(key);
+            if !value.is_empty() {
+                *slot = value;
+            }
+        };
+        let flag = |key: &str| settings.and_then(|s| s.get(key)).and_then(Json::as_bool);
+        let number = |key: &str, fallback: u64| -> Result<u64, String> {
+            opera_setting_u64(settings, key).map(|value| value.unwrap_or(fallback))
+        };
+        let parsed_settings = (|| -> Result<crate::opera::OperaSettings, String> {
+            fill(&mut parsed.country, "country");
+            fill(&mut parsed.region, "region");
+            fill(&mut parsed.api_client_type, "apiClientType");
+            fill(&mut parsed.api_client_version, "apiClientVersion");
+            fill(&mut parsed.api_login, "apiLogin");
+            fill(&mut parsed.api_password, "apiPassword");
+            fill(&mut parsed.api_user_agent, "apiUserAgent");
+            fill(&mut parsed.relay_password, "relayPassword");
+            let override_proxy = text("overrideProxyAddress");
+            if !override_proxy.is_empty() {
+                parsed.override_proxy_address = Some(override_proxy);
+            }
+            fill(&mut parsed.test_url, "serverSelectionTestUrl");
+            fill(&mut parsed.dl_limit, "serverSelectionDlLimit");
+            fill(&mut parsed.bind_address, "bindAddress");
+            fill(&mut parsed.socks_mode, "socksMode");
+            fill(&mut parsed.dp_export, "dpExport");
+            let state_file = text("stateFile");
+            if !state_file.is_empty() {
+                parsed.state_file = Some(std::path::PathBuf::from(state_file));
+            }
+            let api_cache = text("apiCacheFile");
+            if !api_cache.is_empty() {
+                parsed.api_cache = Some(std::path::PathBuf::from(api_cache));
+            }
+            let api_address = text("apiAddress");
+            if !api_address.is_empty() {
+                parsed.api_address = Some(api_address);
+            }
+            let upstream = text("upstreamProxy");
+            if !upstream.is_empty() {
+                parsed.upstream = Some(upstream);
+            }
+            let api_proxy = text("apiProxy");
+            if !api_proxy.is_empty() {
+                parsed.api_proxy = Some(api_proxy);
+            }
+            let api_proxy_file = text("apiProxyFile");
+            if !api_proxy_file.is_empty() {
+                parsed.api_proxy_file = Some(std::path::PathBuf::from(api_proxy_file));
+            }
+            let api_proxy_list_url = text("apiProxyListUrl");
+            if !api_proxy_list_url.is_empty() {
+                parsed.api_proxy_list_url = Some(api_proxy_list_url);
+            }
+            let proxy_blacklist = text("proxyBlacklist");
+            if !proxy_blacklist.is_empty() {
+                parsed.proxy_blacklist = Some(std::path::PathBuf::from(proxy_blacklist));
+            }
+            let fake_sni_host = text("fakeSniHost");
+            if !fake_sni_host.is_empty() {
+                parsed.fake_sni_host = Some(fake_sni_host);
+            }
+            let bypass = foxy_strings(settings.and_then(|s| s.get("proxyBypass")));
+            if !bypass.is_empty() {
+                parsed.proxy_bypass = bypass;
+            }
+            parsed.discover_repeat =
+                opera_setting_u32(settings, "discoverRepeat", parsed.discover_repeat)?;
+            parsed.api_proxy_parallel =
+                opera_setting_usize(settings, "apiProxyParallel", parsed.api_proxy_parallel)?;
+            parsed.server_selection_timeout_secs = number(
+                "serverSelectionTimeout",
+                parsed.server_selection_timeout_secs,
+            )?;
+            let relay = text("relay");
+            if !relay.is_empty() {
+                parsed.relay = Some(relay);
+            }
+            let selection = text("serverSelection");
+            if selection.is_empty() {
+                let selection = text("selection");
+                if !selection.is_empty() {
+                    parsed.selection = selection;
+                }
+            } else {
+                parsed.selection = selection;
+            }
+            if flag("upstreamTunnel").is_some_and(|value| value) {
+                parsed.upstream_tunnel = true;
+            }
+            if flag("noRelay").is_some_and(|value| value) {
+                parsed.no_relay = true;
+            }
+            if flag("noSni").is_some_and(|value| value) {
+                parsed.no_sni = true;
+            }
+            if flag("fakeSni").is_some_and(|value| !value) {
+                parsed.fake_sni = false;
+            }
+            if flag("noFeed").is_some_and(|value| value) {
+                parsed.no_feed = true;
+            }
+            if flag("bypassIr").is_some_and(|value| value) {
+                parsed.bypass_ir = true;
+            }
+            if flag("verify").is_some_and(|value| !value) {
+                parsed.verify = false;
+            }
+            if flag("dnsDirect").is_some_and(|value| value) {
+                parsed.dns_direct = true;
+            }
+            if flag("tun").is_some_and(|value| value) {
+                parsed.tun = true;
+            }
+            let hosts = foxy_strings(settings.and_then(|s| s.get("sniHosts")));
+            if !hosts.is_empty() {
+                parsed.sni_hosts = hosts;
+            }
+            let resolvers = foxy_strings(settings.and_then(|s| s.get("bootstrapDns")));
+            if !resolvers.is_empty() {
+                parsed.bootstrap_dns = resolvers;
+            }
+            let allow = foxy_strings(settings.and_then(|s| s.get("dnsAllow")));
+            if !allow.is_empty() {
+                parsed.dns_allow = allow;
+            }
+            let block = foxy_strings(settings.and_then(|s| s.get("dnsBlock")));
+            if !block.is_empty() {
+                parsed.dns_block = block;
+            }
+            let block_urls = foxy_strings(settings.and_then(|s| s.get("dnsBlockUrls")));
+            if !block_urls.is_empty() {
+                parsed.dns_block_urls = block_urls;
+            }
+            let include = foxy_strings(settings.and_then(|s| s.get("splitAppsInclude")));
+            if !include.is_empty() {
+                parsed.split_apps_include = include;
+            }
+            let exclude = foxy_strings(settings.and_then(|s| s.get("splitAppsExclude")));
+            if !exclude.is_empty() {
+                parsed.split_apps_exclude = exclude;
+            }
+            parsed.timeout_secs = number("timeout", parsed.timeout_secs)?;
+            parsed.init_retries = opera_setting_u32(settings, "initRetries", parsed.init_retries)?;
+            parsed.init_retry_interval = number("initRetryInterval", parsed.init_retry_interval)?;
+            parsed.refresh_secs = number("refreshSecs", parsed.refresh_secs)?;
+            parsed.refresh_retry =
+                opera_setting_u32(settings, "refreshRetry", parsed.refresh_retry)?;
+            parsed.max_cycles = opera_setting_u32(settings, "maxCycles", parsed.max_cycles)?;
+            parsed.verbosity = opera_setting_u32(settings, "verbosity", parsed.verbosity)?;
+            parsed.workers = opera_setting_usize(settings, "workers", parsed.workers)?;
+            parsed.probe_workers =
+                opera_setting_usize(settings, "probeWorkers", parsed.probe_workers)?;
+            parsed.health_secs = number("healthSecs", parsed.health_secs)?;
+            parsed.dns_block_refresh_secs =
+                number("dnsBlockRefresh", parsed.dns_block_refresh_secs)?;
+            parsed.dns_block_refresh_secs =
+                number("dnsBlockRefreshSecs", parsed.dns_block_refresh_secs)?;
+            Ok(parsed)
+        })();
+        let parsed = parsed_settings.map_err(|why| format!("opera: outbound {label}: {why}"))?;
+        let lane = crate::opera::OperaOut::with_settings(parsed, ca_roots(settings))
+            .map_err(|why| format!("opera: outbound {label}: {why}"))?;
+        return Ok(Some(lane));
+    }
+    Ok(None)
 }
 
 /// The `VeePN` lane: an anonymous launch over a rotation of origins, one region's list, and the upstream that answers `Basic` for the pair it names.
@@ -80723,13 +81164,15 @@ mod tests {
             .expect("timeout");
         let out = Outbound::Freedom(Arc::new(FreedomOut::default()));
         let serving_relay = std::sync::Arc::clone(&relay);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let serving_stop = std::sync::Arc::clone(&stop);
         let serving = thread::spawn(move || {
             serve_udp_lane(
                 &serving_relay,
                 &out,
                 Some(&associate),
                 Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
-                None,
+                Some(serving_stop.as_ref()),
             );
         });
         let mut head = Vec::new();
@@ -80744,9 +81187,7 @@ mod tests {
             echo.recv_from(&mut back).is_err(),
             "a datagram from another host was forwarded"
         );
-        relay
-            .set_read_timeout(Some(Duration::from_millis(50)))
-            .expect("timeout");
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
         join_thread_within(serving, Duration::from_secs(3), "the UDP lane");
     }
 
@@ -111316,6 +111757,151 @@ mod mux_reactor_tests {
             reads.load(Ordering::Relaxed),
             0,
             "the step read the carrier"
+        );
+    }
+}
+
+#[cfg(test)]
+mod opera_audit_tests {
+    use super::*;
+    use ferrox_core::dns::{ip_answer, parse_query};
+
+    #[test]
+    fn opera_bypass_dials_the_configured_resolver_answer_not_the_bootstrap_substitute() {
+        if !crate::conn::in_a_quiet_process(
+            "proxy::opera_audit_tests::opera_bypass_dials_the_configured_resolver_answer_not_the_bootstrap_substitute",
+        ) {
+            return;
+        }
+
+        let dns = std::net::UdpSocket::bind("127.0.0.1:0").expect("dns binds");
+        let dns_port = dns.local_addr().expect("dns addr").port();
+        let _ = dns.set_read_timeout(Some(Duration::from_secs(5)));
+        std::thread::spawn(move || {
+            let mut query = vec![0u8; 4096];
+            while let Ok((read, from)) = dns.recv_from(&mut query) {
+                let Some(question) = parse_query(&query[..read]) else {
+                    continue;
+                };
+                if let Some(answer) = ip_answer(&question, 0, 60, &[vec![127, 0, 0, 1]]) {
+                    let _ = dns.send_to(&answer, from);
+                }
+            }
+        });
+        let resolver = crate::json::parse(&format!(
+            r#"{{"dns":{{"servers":["udp://127.0.0.1:{dns_port}"]}}}}"#
+        ))
+        .expect("resolver config");
+        crate::dnsapp::install(&resolver).expect("installs the resolver");
+        crate::dnsapp::seed_bootstrap_answer(
+            "example.com",
+            vec!["127.0.0.2".parse().expect("ip")],
+            60,
+        );
+        let destination = Destination::Name("example.com".to_owned(), 0);
+        let edge = destination.socket().expect("edge resolves");
+        let client = destination.socket_client().expect("client resolves");
+        assert_eq!(edge.ip(), "127.0.0.2".parse::<IpAddr>().unwrap());
+        assert_eq!(client.ip(), "127.0.0.1".parse::<IpAddr>().unwrap());
+
+        let echo = crate::conn::test_bind("127.0.0.1:0").expect("echo binds");
+        let echo_port = echo.local_addr().expect("echo addr").port();
+        let echo_thread = std::thread::spawn(move || {
+            let (mut stream, _) = echo.accept().expect("accepts echo");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("echo timeout");
+            let mut ping = [0u8; 4];
+            stream.read_exact(&mut ping).expect("reads ping");
+            stream.write_all(&ping).expect("echoes ping");
+        });
+        let front = crate::conn::test_bind("127.0.0.1:0").expect("front binds");
+        let front_port = front.local_addr().expect("front addr").port();
+        let lane = crate::opera::OperaOut::with_settings(
+            crate::opera::OperaSettings {
+                proxy_bypass: vec!["example.com".to_owned()],
+                health_secs: 0,
+                verify: false,
+                ..crate::opera::OperaSettings::default()
+            },
+            ferrox_core::tls::Anchors::from(Vec::new()),
+        )
+        .expect("lane");
+        let dest = Destination::Name("example.com".to_owned(), echo_port);
+        let served = std::thread::spawn(move || {
+            let (server, _) = front.accept().expect("accepts front");
+            serve_opera_front(server, &lane, &dest, Front::Http, b"ping", true);
+        });
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", front_port)).expect("connects");
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("client timeout");
+        let mut got = [0u8; 4];
+        client.read_exact(&mut got).expect("reads the echo");
+        assert_eq!(&got, b"ping");
+        drop(client);
+        served.join().expect("front joins");
+        echo_thread.join().expect("echo joins");
+        crate::dnsapp::clear_bootstrap_answer("example.com");
+        crate::dnsapp::install(&crate::json::parse("{}").expect("empty config"))
+            .expect("clears the resolver");
+    }
+
+    #[test]
+    fn opera_dns_tunnel_frames_reject_lengths_above_u16_without_writing() {
+        let mut out = Vec::new();
+        write_opera_dns_frame(&mut out, b"abc").expect("writes");
+        assert_eq!(out, [0, 3, b'a', b'b', b'c']);
+
+        let mut out = Vec::new();
+        let error = write_opera_dns_frame(&mut out, &vec![0u8; usize::from(u16::MAX) + 1])
+            .expect_err("oversized DNS-over-TCP frame is refused");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            out.is_empty(),
+            "no truncated length prefix reached the client"
+        );
+    }
+
+    #[test]
+    fn opera_outbound_numbers_parse_without_truncation() {
+        let json = crate::json::parse(
+            r#"{"workers":70000,"discoverRepeat":"3","timeout":12,"bad":-1,"fraction":1.5}"#,
+        )
+        .expect("json");
+        assert_eq!(opera_setting_u64(Some(&json), "timeout").unwrap(), Some(12));
+        assert_eq!(
+            opera_setting_u64(Some(&json), "discoverRepeat").unwrap(),
+            Some(3)
+        );
+        assert!(opera_setting_u64(Some(&json), "bad").is_err());
+        assert!(opera_setting_u64(Some(&json), "fraction").is_err());
+        assert_eq!(
+            opera_setting_usize(Some(&json), "workers", 8).unwrap(),
+            70_000
+        );
+        let overflow =
+            crate::json::parse(r#"{"discoverRepeat":4294967296,"workers":18446744073709551616}"#)
+                .expect("json");
+        assert!(opera_setting_u32(Some(&overflow), "discoverRepeat", 1).is_err());
+
+        let outbound = crate::json::parse(
+            r#"{"outbounds":[{"tag":"opus","protocol":"opera","settings":{"workers":70000}}]}"#,
+        )
+        .expect("json");
+        let error = find_opera_outbound(&outbound).expect_err("rejected");
+        assert!(
+            error.contains("opus") && error.contains("worker count"),
+            "{error}"
+        );
+        let overflow_outbound = crate::json::parse(
+            r#"{"outbounds":[{"tag":"opus","protocol":"opera","settings":{"discoverRepeat":4294967296}}]}"#,
+        )
+        .expect("json");
+        let error = find_opera_outbound(&overflow_outbound).expect_err("rejected");
+        assert!(
+            error.contains("discoverRepeat") || error.contains("discover repeat"),
+            "{error}"
         );
     }
 }

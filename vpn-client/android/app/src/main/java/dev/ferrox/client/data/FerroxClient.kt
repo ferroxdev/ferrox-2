@@ -1411,6 +1411,7 @@ class FerroxClient(context: Context) {
                     LaneKind.FOXY -> foxyRegions(settings)
                     LaneKind.VEEPN -> veepnRegions()
                     LaneKind.PSIPHON, LaneKind.PSIPHON_CDN -> psiphonRegions(settings)
+                    LaneKind.OPERA -> operaRegions()
                     LaneKind.OFF, LaneKind.WARP -> emptyList()
                 }
                 _state.update { it.copy(laneRegions = regions, laneRegionKind = kind) }
@@ -1442,6 +1443,20 @@ class FerroxClient(context: Context) {
             else it.name.removeSuffix(" ms").toLongOrNull() ?: Long.MAX_VALUE
         }
     }
+
+    private fun operaRegions(): List<LaneRegion> = listOf(
+        LaneRegion("AM", "Americas"),
+        LaneRegion("EU", "Europe"),
+        LaneRegion("AS", "Asia"),
+        LaneRegion("US", "United States"),
+        LaneRegion("CA", "Canada"),
+        LaneRegion("GB", "United Kingdom"),
+        LaneRegion("DE", "Germany"),
+        LaneRegion("FR", "France"),
+        LaneRegion("JP", "Japan"),
+        LaneRegion("SG", "Singapore"),
+        LaneRegion("AU", "Australia"),
+    )
 
     private fun veepnRegions(): List<LaneRegion> {
         val text = fetch("https://antpeak.com/v3/location/extension/")

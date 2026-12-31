@@ -6754,15 +6754,32 @@ mod tests {
             while std::time::Instant::now() < deadline {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-                        let mut head = [0u8; 1024];
-                        let _ = stream.read(&mut head);
-                        let _ = write!(
+                        stream
+                            .set_nonblocking(false)
+                            .expect("a blocking accepted socket");
+                        stream
+                            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                            .expect("read timeout");
+                        stream
+                            .set_write_timeout(Some(std::time::Duration::from_secs(5)))
+                            .expect("write timeout");
+                        let mut head = Vec::new();
+                        let mut byte = [0u8; 1];
+                        while !head.ends_with(b"\r\n\r\n") && head.len() < 4096 {
+                            match stream.read(&mut byte) {
+                                Ok(0) => break,
+                                Ok(_) => head.push(byte[0]),
+                                Err(error) => panic!("reads request: {error}"),
+                            }
+                        }
+                        write!(
                             stream,
                             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             gz.len()
-                        );
-                        let _ = stream.write_all(&gz);
+                        )
+                        .expect("writes response head");
+                        stream.write_all(&gz).expect("writes response body");
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
                         return;
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {

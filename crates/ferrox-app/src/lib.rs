@@ -63,6 +63,7 @@ mod noize;
 mod observatory;
 mod openconnect;
 mod openvpn;
+mod opera;
 mod ownership;
 mod policy;
 mod pq_keys;
@@ -736,6 +737,21 @@ fn util_command<I: Iterator<Item = String>>(name: &str, args: &mut I, usage: fn(
         "wg" => wg_keys::wg_command(args, usage),
         "vlessenc" => vlessenc::vlessenc_command(args, usage),
         "tls" => tls_tool::tls_command(args, usage),
+        "opera-freeproxy" => {
+            let url = args.next().unwrap_or_else(|| usage());
+            let out = args.next().unwrap_or_else(|| usage());
+            let timeout = args
+                .next()
+                .and_then(|text| text.parse::<u64>().ok())
+                .unwrap_or_else(|| usage());
+            match opera::fetch_freeproxy_to_file(&url, std::path::Path::new(&out), timeout) {
+                Ok(count) => println!("Saved {count} proxies to {out}"),
+                Err(why) => {
+                    eprintln!("failed to fetch free proxy list: {why}");
+                    std::process::exit(19);
+                }
+            }
+        }
         _ => usage(),
     }
 }
@@ -743,7 +759,7 @@ fn util_command<I: Iterator<Item = String>>(name: &str, args: &mut I, usage: fn(
 fn is_util_command(name: &str) -> bool {
     matches!(
         name,
-        "uuid" | "base64" | "mldsa65" | "mlkem768" | "wg" | "vlessenc" | "tls"
+        "uuid" | "base64" | "mldsa65" | "mlkem768" | "wg" | "vlessenc" | "tls" | "opera-freeproxy"
     )
 }
 
@@ -782,6 +798,209 @@ fn tune_allocator() {
 #[cfg(not(target_os = "linux"))]
 fn tune_allocator() {}
 
+/// Returns clean file-backed code and read-only data pages plus free heap pages to the OS; a cold page faults back from the page cache only when its code or data is next used.
+#[cfg(target_os = "linux")]
+pub(crate) fn trim_cold_pages() {
+    // SAFETY: malloc_trim takes a pad byte count and only releases free arena pages.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+    for (start, end) in cold_file_ranges() {
+        let Some(len) = end.checked_sub(start) else {
+            continue;
+        };
+        // SAFETY: each range is freshly parsed from smaps as a page-aligned clean private read-only file mapping in this process.
+        unsafe {
+            libc::madvise(start as *mut libc::c_void, len, libc::MADV_DONTNEED);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn cold_file_ranges() -> Vec<(usize, usize)> {
+    // SAFETY: sysconf reads a process-wide constant.
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if page_size <= 0 {
+        return Vec::new();
+    }
+    let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") else {
+        return Vec::new();
+    };
+    clean_cold_ranges(&smaps, page_size as usize)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn trim_cold_pages() {}
+
+#[cfg(any(target_os = "linux", test))]
+fn next_map_field<'a>(rest: &mut &'a str) -> Option<&'a str> {
+    let trimmed = rest.trim_start();
+    if trimmed.is_empty() {
+        *rest = trimmed;
+        return None;
+    }
+    let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+    let field = &trimmed[..end];
+    *rest = &trimmed[end..];
+    Some(field)
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, PartialEq, Eq)]
+struct MapHeader<'a> {
+    range: (usize, usize),
+    perms: &'a str,
+    inode: u64,
+    path: &'a str,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn map_header(line: &str) -> Option<MapHeader<'_>> {
+    let mut rest = line;
+    let range = next_map_field(&mut rest)?;
+    let perms = next_map_field(&mut rest)?;
+    let perms_bytes = perms.as_bytes();
+    if perms_bytes.len() != 4
+        || perms_bytes[..3]
+            .iter()
+            .any(|byte| !matches!(byte, b'r' | b'w' | b'x' | b'-'))
+        || !matches!(perms_bytes[3], b'p' | b's')
+    {
+        return None;
+    }
+    let offset = next_map_field(&mut rest)?;
+    u64::from_str_radix(offset, 16).ok()?;
+    let dev = next_map_field(&mut rest)?;
+    let (major, minor) = dev.split_once(':')?;
+    u64::from_str_radix(major, 16).ok()?;
+    u64::from_str_radix(minor, 16).ok()?;
+    let inode = next_map_field(&mut rest)?.parse::<u64>().ok()?;
+    let (start, end) = range.split_once('-')?;
+    let start = usize::from_str_radix(start, 16).ok()?;
+    let end = usize::from_str_radix(end, 16).ok()?;
+    if start >= end {
+        return None;
+    }
+    let path = rest.trim_start().trim_end_matches('\r');
+    Some(MapHeader {
+        range: (start, end),
+        perms,
+        inode,
+        path,
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_valid_readonly_file_mapping(header: &MapHeader<'_>, page_size: usize) -> bool {
+    let (start, end) = header.range;
+    page_size != 0
+        && start % page_size == 0
+        && end % page_size == 0
+        && header.perms.starts_with('r')
+        && !header.perms.contains('w')
+        && header.perms.as_bytes().get(3) == Some(&b'p')
+        && header.inode != 0
+        && header.path.starts_with('/')
+        && !header.path.ends_with(" (deleted)")
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn zero_kilobytes(rest: &str) -> bool {
+    let mut fields = rest.split_whitespace();
+    fields.next().and_then(|value| value.parse::<u64>().ok()) == Some(0)
+        && fields.next() == Some("kB")
+        && fields.next().is_none()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn clean_cold_ranges(smaps: &str, page_size: usize) -> Vec<(usize, usize)> {
+    struct Candidate {
+        range: (usize, usize),
+        eligible: bool,
+        private_dirty_clean: Option<bool>,
+        shared_dirty_clean: Option<bool>,
+    }
+    let mut ranges = Vec::new();
+    let mut current: Option<Candidate> = None;
+    for line in smaps.lines() {
+        if let Some(header) = map_header(line) {
+            if let Some(Candidate {
+                range,
+                eligible: true,
+                private_dirty_clean: Some(true),
+                shared_dirty_clean: Some(true),
+            }) = current.take()
+            {
+                ranges.push(range);
+            }
+            current = Some(Candidate {
+                range: header.range,
+                eligible: is_valid_readonly_file_mapping(&header, page_size),
+                private_dirty_clean: None,
+                shared_dirty_clean: None,
+            });
+            continue;
+        }
+        let Some(candidate) = &mut current else {
+            continue;
+        };
+        if let Some(rest) = line.strip_prefix("Private_Dirty:") {
+            let clean = zero_kilobytes(rest);
+            candidate.private_dirty_clean =
+                Some(candidate.private_dirty_clean.unwrap_or(true) && clean);
+        } else if let Some(rest) = line.strip_prefix("Shared_Dirty:") {
+            let clean = zero_kilobytes(rest);
+            candidate.shared_dirty_clean =
+                Some(candidate.shared_dirty_clean.unwrap_or(true) && clean);
+        }
+    }
+    if let Some(Candidate {
+        range,
+        eligible: true,
+        private_dirty_clean: Some(true),
+        shared_dirty_clean: Some(true),
+    }) = current
+    {
+        ranges.push(range);
+    }
+    ranges
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn readonly_file_ranges(maps: &str, page_size: usize) -> Vec<(usize, usize)> {
+    maps.lines()
+        .filter_map(map_header)
+        .filter(|header| is_valid_readonly_file_mapping(header, page_size))
+        .map(|header| header.range)
+        .collect()
+}
+
+/// A compact kernel memory line for verbose Opera diagnostics.
+pub(crate) fn memory_summary() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let mut out = String::new();
+        for line in status.lines() {
+            if line.starts_with("VmRSS:")
+                || line.starts_with("RssAnon:")
+                || line.starts_with("RssFile:")
+                || line.starts_with("Threads:")
+            {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(line.trim());
+            }
+        }
+        out
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        String::new()
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn split_file_fault_around() {
     // SAFETY: sysconf reads a process-wide constant.
@@ -793,28 +1012,11 @@ fn split_file_fault_around() {
     let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
         return;
     };
-    for line in maps.lines() {
-        let mut fields = line.split_whitespace();
-        let (Some(range), Some(perms)) = (fields.next(), fields.next()) else {
-            continue;
-        };
-        let Some(path) = fields.nth(3) else { continue };
-        if !perms.starts_with('r') || perms.contains('w') || !path.starts_with('/') {
-            continue;
-        }
-        let Some((start, end)) = range.split_once('-') else {
-            continue;
-        };
-        let (Ok(start), Ok(end)) = (
-            usize::from_str_radix(start, 16),
-            usize::from_str_radix(end, 16),
-        ) else {
-            continue;
-        };
+    for (start, end) in readonly_file_ranges(&maps, page as usize) {
         let mut addr = start;
         while addr < end {
             let len = 12288.min(end - addr);
-            // SAFETY: addr is a page-aligned address from this process's own maps.
+            // SAFETY: addr is a page-aligned address inside a validated read-only private file mapping from this process's own maps.
             unsafe {
                 libc::madvise(addr as *mut libc::c_void, len, libc::MADV_NOHUGEPAGE);
             }
@@ -2690,6 +2892,121 @@ mod tests {
             assert_eq!(link, "vless://x");
             assert!(opt.unsafe_fingerprint() && opt.plaintext_to_public());
         }
+    }
+
+    #[test]
+    fn map_header_parses_valid_lines_and_rejects_malformed_ones() {
+        let header =
+            crate::map_header("7f123000-7f125000 r-xp 00000000 08:01 1234 /usr/lib/lib demo.so")
+                .expect("valid header");
+        assert_eq!(header.range, (0x7f12_3000, 0x7f12_5000));
+        assert_eq!(header.perms, "r-xp");
+        assert_eq!(header.inode, 1234);
+        assert_eq!(header.path, "/usr/lib/lib demo.so");
+        assert_eq!(
+            crate::map_header("7f123000-7f125000 r-xp 00000000 08:01 1234")
+                .expect("anonymous header")
+                .path,
+            ""
+        );
+        for line in [
+            "7f125000-7f123000 r-xp 00000000 08:01 1234 /usr/bin/demo",
+            "7f123000-zzzz r-xp 00000000 08:01 1234 /usr/bin/demo",
+            "7f123000-7f125000 r-x 00000000 08:01 1234 /usr/bin/demo",
+            "7f123000-7f125000 r-xq 00000000 08:01 1234 /usr/bin/demo",
+            "7f123000-7f125000 1-xp 00000000 08:01 1234 /usr/bin/demo",
+            "7f123000-7f125000 r-xp nope 08:01 1234 /usr/bin/demo",
+            "7f123000-7f125000 r-xp 00000000 0801 1234 /usr/bin/demo",
+            "7f123000-7f125000 r-xp 00000000 08:01 nope /usr/bin/demo",
+            "not a map line",
+        ] {
+            assert!(crate::map_header(line).is_none(), "{line}");
+        }
+    }
+
+    #[test]
+    fn trim_cold_pages_never_selects_invalid_ranges() {
+        let smaps = concat!(
+            "00400000-00401000 r-xp 00000000 08:01 101 /usr/bin/demo\n",
+            "Private_Dirty: 0 kB\n",
+            "Shared_Dirty: 0 kB\n",
+            "00401000-00402000 r--p 00001000 08:01 101 /usr/bin/demo\n",
+            "Private_Dirty: 0 kB\n",
+            "Shared_Dirty: 0 kB\n",
+            "00500000-00501000 r-xp 00000000 08:01 102 libfoo.so\n",
+            "Private_Dirty: 0 kB\n",
+            "Shared_Dirty: 0 kB\n",
+            "00501000-00502000 r-xp 00000000 08:01 103 /usr/lib/libfoo.so (deleted)\n",
+            "Private_Dirty: 0 kB\n",
+            "Shared_Dirty: 0 kB\n",
+            "00502000-00503000 r-xp 00000000 08:01 104\n",
+            "Private_Dirty: 0 kB\n",
+            "Shared_Dirty: 0 kB\n",
+            "00503000-00504000 rw-p 00000000 08:01 105 /usr/bin/demo\n",
+            "Private_Dirty: 0 kB\n",
+            "Shared_Dirty: 0 kB\n",
+            "00504000-00505000 -w-p 00000000 08:01 106 /usr/bin/demo\n",
+            "Private_Dirty: 0 kB\n",
+            "Shared_Dirty: 0 kB\n",
+            "00505000-00506000 r-xp 00000000 08:01 107 /usr/bin/demo\n",
+            "Private_Dirty: 4 kB\n",
+            "Shared_Dirty: 0 kB\n",
+            "00506000-00507000 r-xp 00000000 08:01 108 /usr/bin/demo\n",
+            "Private_Dirty: 0 kB\n",
+            "Shared_Dirty: 4 kB\n",
+            "00507000-00508000 r-xp 00000000 08:01 109 /usr/bin/demo\n",
+            "Shared_Dirty: 0 kB\n",
+            "00508000-00509000 r-xp 00000000 08:01 110 /usr/bin/demo\n",
+            "Private_Dirty: 0 kB\n",
+            "00509000-0050a000 r-xp 00000000 08:01 111 /usr/bin/demo\n",
+            "Private_Dirty: nope kB\n",
+            "Shared_Dirty: 0 kB\n",
+            "0050a000-0050b000 r-xs 00000000 08:01 112 /usr/lib/libshared.so\n",
+            "Private_Dirty: 0 kB\n",
+            "Shared_Dirty: 0 kB\n",
+            "0050b000-0050c000 r-xp 00000000 00:00 0 /usr/bin/demo\n",
+            "Private_Dirty: 0 kB\n",
+            "Shared_Dirty: 0 kB\n",
+            "0050c001-0050d000 r-xp 00000000 08:01 113 /usr/bin/demo\n",
+            "Private_Dirty: 0 kB\n",
+            "Shared_Dirty: 0 kB\n",
+            "0050d000-0050e001 r-xp 00000000 08:01 114 /usr/bin/demo\n",
+            "Private_Dirty: 0 kB\n",
+            "Shared_Dirty: 0 kB\n",
+            "0050e000-0050f000 r-xp 00000000 08:01 115 [vdso]\n",
+            "Private_Dirty: 0 kB\n",
+            "Shared_Dirty: 0 kB\n",
+            "00600000-00601000 r-xp 00000000 08:01 116 /usr/bin/demo\n",
+            "Private_Dirty: 0 kB\n",
+            "Shared_Dirty: 0 kB\n",
+        );
+        assert_eq!(
+            crate::clean_cold_ranges(smaps, 4096),
+            vec![
+                (0x0040_0000, 0x0040_1000),
+                (0x0040_1000, 0x0040_2000),
+                (0x0060_0000, 0x0060_1000),
+            ]
+        );
+        assert_eq!(crate::clean_cold_ranges(smaps, 0), Vec::new());
+    }
+
+    #[test]
+    fn readonly_file_ranges_rejects_unsafe_map_targets() {
+        let maps = concat!(
+            "00400000-00401000 r-xp 00000000 08:01 101 /usr/bin/demo\n",
+            "00401000-00402000 r--p 00001000 08:01 101 /usr/lib/lib data.so\n",
+            "00402000-00403000 rw-p 00000000 08:01 102 /usr/bin/demo\n",
+            "00403000-00404000 r--p 00000000 08:01 103 librelative.so\n",
+            "00404000-00405000 r--p 00000000 08:01 104 /usr/lib/gone.so (deleted)\n",
+            "00405000-00406000 r--s 00000000 08:01 105 /usr/lib/shared.so\n",
+            "00406000-00407000 r--p 00000000 08:01 106\n",
+            "00407001-00408000 r--p 00000000 08:01 107 /usr/bin/demo\n",
+        );
+        assert_eq!(
+            crate::readonly_file_ranges(maps, 4096),
+            vec![(0x0040_0000, 0x0040_1000), (0x0040_1000, 0x0040_2000),]
+        );
     }
 
     /// The window reaches across the crate boundary: what an app test allocates is counted by core's allocator, so a count taken here measures the app.

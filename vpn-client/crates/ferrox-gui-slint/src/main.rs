@@ -1703,7 +1703,8 @@ fn lane_kind_index(kind: LaneKind) -> i32 {
         LaneKind::Veepn => 2,
         LaneKind::Psiphon => 3,
         LaneKind::PsiphonCdn => 4,
-        LaneKind::Warp => 5,
+        LaneKind::Opera => 5,
+        LaneKind::Warp => 6,
     }
 }
 

@@ -640,10 +640,11 @@ define_class!(
             };
             let kind = match index {
                 0 => LaneKind::Warp,
-                1 => LaneKind::Psiphon,
-                2 => LaneKind::PsiphonCdn,
-                3 => LaneKind::Veepn,
-                4 => LaneKind::Foxy,
+                1 => LaneKind::Opera,
+                2 => LaneKind::Psiphon,
+                3 => LaneKind::PsiphonCdn,
+                4 => LaneKind::Veepn,
+                5 => LaneKind::Foxy,
                 _ => return,
             };
             if kind.needs_region() {
@@ -1323,8 +1324,12 @@ impl Controller {
             })
         };
         let port_default = default_port(protocol);
-        let port_value = if let Some(form) = sstp_form.as_ref().or(slipstream_form.as_ref()) {
-            form.port
+        let port_value = if let Some(port) = sstp_form
+            .as_ref()
+            .map(|form| form.port)
+            .or_else(|| slipstream_form.as_ref().map(|form| form.port))
+        {
+            port
         } else {
             profile.map_or(443, |profile| {
                 if profile.port == 0 {
@@ -2220,6 +2225,7 @@ impl Controller {
             "VeePN",
             "Psiphon",
             "Psiphon CDN",
+            "Opera",
             "WARP",
         ] {
             lane_kind.addItemWithTitle(&NSString::from_str(label));
@@ -3110,11 +3116,12 @@ impl Controller {
         anchor_right(&home_import);
 
         let quick_lanes: Vec<Retained<NSButton>> = [
-            ("WARP", 310.0, 84.0),
-            ("Psiphon", 400.0, 84.0),
-            ("Psiphon CDN", 490.0, 110.0),
-            ("VeePN", 606.0, 84.0),
-            ("Foxy", 696.0, 64.0),
+            ("WARP", 300.0, 62.0),
+            ("Opera", 368.0, 60.0),
+            ("Psiphon", 434.0, 72.0),
+            ("Psiphon CDN", 512.0, 92.0),
+            ("VeePN", 610.0, 62.0),
+            ("Foxy", 678.0, 62.0),
         ]
         .into_iter()
         .map(|(title, x, width)| {
@@ -4931,7 +4938,8 @@ fn lane_kind_index(kind: LaneKind) -> isize {
         LaneKind::Veepn => 2,
         LaneKind::Psiphon => 3,
         LaneKind::PsiphonCdn => 4,
-        LaneKind::Warp => 5,
+        LaneKind::Opera => 5,
+        LaneKind::Warp => 6,
     }
 }
 

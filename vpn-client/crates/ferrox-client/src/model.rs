@@ -426,16 +426,18 @@ pub enum LaneKind {
     Veepn,
     Psiphon,
     PsiphonCdn,
+    Opera,
     Warp,
 }
 
 impl LaneKind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Off,
         Self::Foxy,
         Self::Veepn,
         Self::Psiphon,
         Self::PsiphonCdn,
+        Self::Opera,
         Self::Warp,
     ];
 
@@ -446,6 +448,7 @@ impl LaneKind {
             Self::Veepn => "VeePN",
             Self::Psiphon => "Psiphon",
             Self::PsiphonCdn => "Psiphon CDN",
+            Self::Opera => "Opera",
             Self::Warp => "WARP",
         }
     }
@@ -453,7 +456,7 @@ impl LaneKind {
     pub fn needs_region(self) -> bool {
         matches!(
             self,
-            Self::Foxy | Self::Veepn | Self::Psiphon | Self::PsiphonCdn
+            Self::Foxy | Self::Veepn | Self::Psiphon | Self::PsiphonCdn | Self::Opera
         )
     }
 
@@ -766,12 +769,14 @@ mod tests {
                 "VeePN",
                 "Psiphon",
                 "Psiphon CDN",
+                "Opera",
                 "WARP",
             ]
         );
         assert!(!LaneKind::Off.needs_region());
         assert!(!LaneKind::Warp.needs_region());
         assert!(LaneKind::PsiphonCdn.needs_region());
+        assert!(LaneKind::Opera.needs_region());
     }
 
     #[test]

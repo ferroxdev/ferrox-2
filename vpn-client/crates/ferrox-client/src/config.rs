@@ -5,6 +5,9 @@
 //! builder does not translate, is sent to the optional sing-box sidecar rather
 //! than being dialled as direct: a missing translation is never a silent bypass.
 
+#[path = "../../../../crates/ferrox-cli/src/opera_catalogue.rs"]
+mod opera_catalogue;
+
 use crate::import::{
     ImportError, Share, normalize_xray_document, normalize_xray_outbound, split_share,
 };
@@ -202,6 +205,7 @@ fn lane_outbound(lane: &LaneSettings, upstream: Option<&str>) -> Result<Value, S
         LaneKind::Foxy => foxy_lane(lane, upstream),
         LaneKind::Veepn => veepn_lane(lane, upstream),
         LaneKind::Psiphon | LaneKind::PsiphonCdn => psiphon_lane(lane, upstream, false),
+        LaneKind::Opera => opera_lane(lane, upstream),
         LaneKind::Warp => warp_outbound(lane),
     }
 }
@@ -265,6 +269,32 @@ fn psiphon_lane(lane: &LaneSettings, upstream: Option<&str>, udp: bool) -> Resul
         settings.insert("upstreamProxy".to_owned(), json!(upstream));
     }
     Ok(json!({"protocol": "psiphon", "settings": settings}))
+}
+
+fn opera_lane(lane: &LaneSettings, upstream: Option<&str>) -> Result<Value, String> {
+    let dir = lane_dir()?.join("opera");
+    crate::storage::secure_dir(&dir)
+        .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+    let region = lane.region.trim();
+    let country = if region.is_empty() || region.eq_ignore_ascii_case("auto") {
+        "auto".to_owned()
+    } else {
+        region.to_uppercase()
+    };
+    let mut settings = Map::new();
+    settings.insert("country".to_owned(), json!(country));
+    settings.insert(
+        "stateFile".to_owned(),
+        json!(dir.join("state.json").to_string_lossy().into_owned()),
+    );
+    settings.insert(
+        "apiCacheFile".to_owned(),
+        json!(dir.join("api-cache.json").to_string_lossy().into_owned()),
+    );
+    if let Some(upstream) = upstream {
+        settings.insert("upstreamProxy".to_owned(), json!(upstream));
+    }
+    Ok(json!({"protocol": "opera", "settings": settings}))
 }
 
 fn warp_outbound(lane: &LaneSettings) -> Result<Value, String> {
@@ -773,7 +803,18 @@ pub fn lane_regions(kind: LaneKind, settings: &Settings) -> Result<Vec<LaneRegio
         LaneKind::Foxy => foxy_regions(settings),
         LaneKind::Veepn => veepn_regions(),
         LaneKind::Psiphon | LaneKind::PsiphonCdn => psiphon_regions(settings),
+        LaneKind::Opera => Ok(opera_regions()),
     }
+}
+
+fn opera_regions() -> Vec<LaneRegion> {
+    opera_catalogue::COUNTRIES
+        .iter()
+        .map(|(code, name)| LaneRegion {
+            code: (*code).to_owned(),
+            name: (*name).to_owned(),
+        })
+        .collect()
 }
 
 fn foxy_regions(settings: &Settings) -> Result<Vec<LaneRegion>, String> {
@@ -5293,6 +5334,46 @@ mod tests {
             "cdn_fronting"
         );
         assert_eq!(value["outbounds"][0]["settings"]["region"], "NL");
+    }
+
+    #[test]
+    fn an_opera_lane_uses_the_country_and_private_state_files() {
+        let lane = LaneSettings {
+            kind: LaneKind::Opera,
+            region: "de".to_owned(),
+            ..LaneSettings::default()
+        };
+        let config = build_lane(&lane, &settings(), 1000).expect("lane config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let outbound = &value["outbounds"][0];
+        assert_eq!(outbound["protocol"], "opera");
+        assert_eq!(outbound["settings"]["country"], "DE");
+        let state = outbound["settings"]["stateFile"]
+            .as_str()
+            .expect("stateFile");
+        let cache = outbound["settings"]["apiCacheFile"]
+            .as_str()
+            .expect("apiCacheFile");
+        assert!(state.contains("opera"));
+        assert!(cache.contains("opera"));
+        assert_ne!(state, cache);
+        assert_eq!(
+            crate::config::lane_regions(LaneKind::Opera, &settings())
+                .expect("regions")
+                .len(),
+            11
+        );
+    }
+
+    #[test]
+    fn an_opera_lane_without_a_region_asks_for_automatic_selection() {
+        let lane = LaneSettings {
+            kind: LaneKind::Opera,
+            ..LaneSettings::default()
+        };
+        let config = build_lane(&lane, &settings(), 1000).expect("lane config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(value["outbounds"][0]["settings"]["country"], "auto");
     }
 
     #[test]

@@ -5149,6 +5149,7 @@ mod tests {
         ]);
         Reply {
             status: 200,
+            reason: String::new(),
             headers: Vec::new(),
             body: json_bytes(&root),
         }
@@ -5200,6 +5201,7 @@ mod tests {
         ]);
         Reply {
             status: 200,
+            reason: String::new(),
             headers: Vec::new(),
             body: json_bytes(&root),
         }
@@ -6268,6 +6270,7 @@ mod tests {
             if method == "PATCH" && body == ENABLE_BODY {
                 return Ok::<_, RegisterError>(Reply {
                     status: 403,
+                    reason: String::new(),
                     headers: Vec::new(),
                     body: b"{\"error\":\"refused\"}".to_vec(),
                 });
@@ -6391,6 +6394,7 @@ mod tests {
             let call = move |_: &str, _: &str, _: &[(&str, &str)], _: &[u8]| {
                 Ok::<_, RegisterError>(Reply {
                     status,
+                    reason: String::new(),
                     headers: Vec::new(),
                     body: body.to_vec(),
                 })
@@ -6473,6 +6477,7 @@ mod tests {
         let page = |_: &str, _: &str, _: &[(&str, &str)], _: &[u8]| {
             Ok::<_, RegisterError>(Reply {
                 status: 404,
+                reason: String::new(),
                 headers: Vec::new(),
                 body: b"<html>not the API</html>".to_vec(),
             })
@@ -6482,6 +6487,7 @@ mod tests {
         let envelope = |_: &str, _: &str, _: &[(&str, &str)], _: &[u8]| {
             Ok::<_, RegisterError>(Reply {
                 status: 404,
+                reason: String::new(),
                 headers: Vec::new(),
                 body: b"{\"success\":false,\"errors\":[{\"code\":1000}]}".to_vec(),
             })
@@ -6496,6 +6502,7 @@ mod tests {
         let shaped = |_: &str, _: &str, _: &[(&str, &str)], _: &[u8]| {
             Ok::<_, RegisterError>(Reply {
                 status: 200,
+                reason: String::new(),
                 headers: Vec::new(),
                 body: b"{\"id\":\"a-device\",\"token\":\"a-token\"}".to_vec(),
             })
@@ -6505,6 +6512,7 @@ mod tests {
         let page = |_: &str, _: &str, _: &[(&str, &str)], _: &[u8]| {
             Ok::<_, RegisterError>(Reply {
                 status: 200,
+                reason: String::new(),
                 headers: Vec::new(),
                 body: b"<html>not the API</html>".to_vec(),
             })

@@ -55,7 +55,8 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: stable
+          toolchain: 1.101.0
+          components: rustfmt
       - name: fingerprint the toolchain
         id: rust
         shell: bash
@@ -112,7 +113,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         if: ${{ steps.engine-cache.outputs.cache-hit != 'true' && !contains(fromJSON('["xray-core","sing-box","mihomo","openvpn","openvpn3","xray-core-rust"]'), matrix.engine) }}
         with:
-          toolchain: stable
+          toolchain: 1.101.0
+          components: rustfmt
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         if: ${{ steps.engine-cache.outputs.cache-hit != 'true' && contains(fromJSON('["xray-core","sing-box","mihomo"]'), matrix.engine) }}
         with:

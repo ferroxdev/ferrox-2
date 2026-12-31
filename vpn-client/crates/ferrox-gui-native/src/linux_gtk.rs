@@ -943,6 +943,7 @@ fn home_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, HomeWidget
     let lanes_row = GtkBox::new(Orientation::Horizontal, 8);
     for kind in [
         LaneKind::Warp,
+        LaneKind::Opera,
         LaneKind::Psiphon,
         LaneKind::PsiphonCdn,
         LaneKind::Veepn,
@@ -1932,7 +1933,7 @@ fn lanes_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, LanesWidg
         });
     }
     let note = Label::new(Some(
-        "Profiles carries the selected subscription profile over its own protocol. WARP is the free Cloudflare tunnel; Psiphon dials the free SSH/OSSH network directly, and Psiphon CDN front-loads the same network through a CDN front. A free lane listens on loopback only and never arms the system proxy; arm it from Home when you want the whole device.",
+        "Profiles carries the selected subscription profile over its own protocol. WARP is the free Cloudflare tunnel; Opera runs its public browser proxy pool; Psiphon dials the free SSH/OSSH network directly, and Psiphon CDN front-loads the same network through a CDN front. A free lane listens on loopback only and never arms the system proxy; arm it from Home when you want the whole device.",
     ));
     note.set_wrap(true);
     note.set_halign(gtk4::Align::Start);

@@ -159,7 +159,7 @@ fetch_one() {
         echo BAD >"$verdict"
         return 1
       fi
-      git -C "$dir" checkout --quiet FETCH_HEAD
+      git -C "$dir" checkout --quiet -B pinned FETCH_HEAD
       echo "fetched: $name at $rev from $fetched_from"
     fi
 
@@ -375,6 +375,8 @@ EOF
     notes="$notes alpha does not hold the real checkout;"
   [[ -L upstream/beta && "$(readlink upstream/beta)" == alpha ]] ||
     notes="$notes beta is its own clone of a commit alpha already holds;"
+  [[ -n "$(find upstream/alpha/.git/refs -type f -print -quit)" ]] ||
+    notes="$notes a fetched checkout has no ref file for artifact packaging to preserve;"
   [[ -L upstream/delta && "$(readlink upstream/delta)" == alpha ]] ||
     notes="$notes delta is its own clone of a commit alpha already holds;"
   [[ "$(git -C upstream/beta rev-parse HEAD)" == "$rev" ]] ||

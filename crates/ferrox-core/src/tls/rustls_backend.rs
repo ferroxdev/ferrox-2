@@ -679,7 +679,6 @@ pub(crate) struct MaterialKey {
     pins: crate::foxy::pin::Pins,
     spki_pins: crate::foxy::pin::Pins,
     cert_pins: Arc<[[u8; 32]]>,
-    verify_names: Arc<[String]>,
     cipher_suites: std::sync::Arc<[u16]>,
     curves: Arc<[u16]>,
     /// The mode decides whether a named verifier exists, so it belongs to the material it selects.
@@ -697,7 +696,6 @@ impl PartialEq for MaterialKey {
             && self.pins == other.pins
             && self.spki_pins == other.spki_pins
             && self.cert_pins.as_ref() == other.cert_pins.as_ref()
-            && self.verify_names == other.verify_names
             && self.cipher_suites == other.cipher_suites
             && self.curves == other.curves
             && self.insecure == other.insecure
@@ -711,7 +709,6 @@ impl MaterialKey {
             pins: cfg.pins.clone(),
             spki_pins: cfg.spki_pins.clone(),
             cert_pins: Arc::clone(&cfg.cert_pins),
-            verify_names: Arc::clone(&cfg.verify_names),
             cipher_suites: Arc::clone(&cfg.cipher_suites),
             curves: Arc::clone(&cfg.curves),
             insecure: cfg.insecure,
@@ -748,7 +745,7 @@ fn build_material(cfg: &TlsConfig) -> Result<Material, TlsError> {
     let provider = Arc::new(provider);
 
     let chain = OnceLock::new();
-    let names = Arc::clone(&cfg.verify_names);
+    let names = std::sync::Arc::<[String]>::from(Vec::<String>::new());
     let verifier = if !cfg.spki_pins.is_empty() && !cfg.cert_pins.is_empty() {
         Some(Arc::new(EitherPinned {
             cert_pins: Arc::clone(&cfg.cert_pins),
@@ -776,25 +773,9 @@ fn build_material(cfg: &TlsConfig) -> Result<Material, TlsError> {
             let _ = chain.set(Ok(Arc::clone(&plain)));
             Some(plain)
         };
-        let pinned: Arc<dyn rustls::client::danger::ServerCertVerifier> = Arc::new(Pinned {
+        Some(Arc::new(Pinned {
             inner: plain,
             pins: cfg.pins.clone(),
-        });
-        Some(if names.is_empty() {
-            pinned
-        } else {
-            Arc::new(Named {
-                inner: pinned,
-                names,
-            })
-        })
-    } else if !names.is_empty() {
-        // A named chain is the whole contract the way a pin is: `insecure` skips trust, never the name contract the operator wrote.
-        let plain = build_chain(&roots, &provider)?;
-        let _ = chain.set(Ok(Arc::clone(&plain)));
-        Some(Arc::new(Named {
-            inner: plain,
-            names,
         })
             as Arc<dyn rustls::client::danger::ServerCertVerifier>)
     } else {
@@ -811,6 +792,7 @@ fn build_material(cfg: &TlsConfig) -> Result<Material, TlsError> {
 /// What selects a cached client config: a material, the `ALPN` list the builder writes into it, and whether the verifier is the unverified one. The server name stays out — it reaches the connection, not the config.
 struct ConfigKey {
     material: MaterialKey,
+    verify_names: std::sync::Arc<[String]>,
     /// The `ALPN` list, shared rather than copied: the key is built on every dial, and copying the list into it allocated a vector of vectors per lookup for a list that never changes.
     alpn: std::sync::Arc<[Vec<u8>]>,
     insecure: bool,
@@ -832,6 +814,7 @@ struct ConfigKey {
 impl PartialEq for ConfigKey {
     fn eq(&self, other: &Self) -> bool {
         self.material == other.material
+            && self.verify_names == other.verify_names
             && self.alpn == other.alpn
             && self.insecure == other.insecure
             && self.resumption == other.resumption
@@ -907,14 +890,8 @@ fn build_config(cfg: &TlsConfig, built: &Material) -> Result<rustls::ClientConfi
     } else {
         rustls::client::Resumption::disabled()
     };
-    if let Some(verifier) = &built.verifier {
-        config
-            .dangerous()
-            .set_certificate_verifier(Arc::clone(verifier));
-    } else if cfg.insecure {
-        config
-            .dangerous()
-            .set_certificate_verifier(Arc::new(Unverified));
+    if let Some(verifier) = verifier_for(cfg, built)? {
+        config.dangerous().set_certificate_verifier(verifier);
     }
     if let Some(log) = &cfg.master_key_log {
         let log: Arc<dyn rustls::KeyLog> = log.clone();
@@ -952,17 +929,98 @@ fn material(cfg: &TlsConfig) -> Result<Arc<Material>, TlsError> {
     Ok(built)
 }
 
+const VERIFIERS_MAX: usize = 32;
+
+type NamedVerifiers = Vec<(
+    (MaterialKey, std::sync::Arc<[String]>),
+    Arc<dyn rustls::client::danger::ServerCertVerifier>,
+)>;
+
+static VERIFIERS: OnceLock<Mutex<NamedVerifiers>> = OnceLock::new();
+
+/// The verifier a config reaches with its verify-by-name list: the base material carries roots, provider and chain, and the name-aware verifier is shared per list so two endpoints still share one parsed root store and one chain builder.
+fn verifier_for(
+    cfg: &TlsConfig,
+    built: &Material,
+) -> Result<Option<Arc<dyn rustls::client::danger::ServerCertVerifier>>, TlsError> {
+    let names = &cfg.verify_names;
+    if names.is_empty() {
+        if let Some(verifier) = &built.verifier {
+            return Ok(Some(Arc::clone(verifier)));
+        }
+        if cfg.insecure {
+            return Ok(Some(Arc::new(Unverified)));
+        }
+        return Ok(None);
+    }
+    // A public-key pin is the identity: the key names the edge, so verify-by-name never applies.
+    if cfg.cert_pins.is_empty() && !cfg.spki_pins.is_empty() {
+        return Ok(built.verifier.as_ref().map(Arc::clone));
+    }
+    let key = (MaterialKey::of(cfg), std::sync::Arc::clone(names));
+    let all = VERIFIERS.get_or_init(Default::default);
+    let mut kept = all.lock().expect("one verifier build at a time");
+    if let Some(at) = kept.iter().position(|(k, _)| *k == key) {
+        let entry = kept.remove(at);
+        let hit = Arc::clone(&entry.1);
+        kept.push(entry);
+        return Ok(Some(hit));
+    }
+    drop(kept);
+    let names = std::sync::Arc::clone(names);
+    let built_verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> =
+        if !cfg.spki_pins.is_empty() {
+            // Both pin kinds were set: the certificate pin still anchors a chain, so it takes the names.
+            Arc::new(EitherPinned {
+                cert_pins: Arc::clone(&cfg.cert_pins),
+                spki_pins: cfg.spki_pins.clone(),
+                names,
+            })
+        } else if !cfg.cert_pins.is_empty() {
+            Arc::new(CertPinned {
+                cert_pins: Arc::clone(&cfg.cert_pins),
+                names,
+            })
+        } else if let Some(verifier) = &built.verifier {
+            // A leaf-pin wrapper keeps its inner chain check, and the name list is what it verifies against.
+            Arc::new(Named {
+                inner: Arc::clone(verifier),
+                names,
+            })
+        } else {
+            let chain = built.chain.get_or_init(|| {
+                build_chain(&built.roots, &built.provider).map_err(|error| error.to_string())
+            });
+            match chain {
+                Ok(chain) => Arc::new(Named {
+                    inner: Arc::clone(chain) as Arc<dyn rustls::client::danger::ServerCertVerifier>,
+                    names,
+                }),
+                Err(why) => return Err(TlsError::BadCertificate(why.clone())),
+            }
+        };
+    let mut kept = all.lock().expect("one verifier build at a time");
+    if let Some(at) = kept.iter().position(|(k, _)| *k == key) {
+        let entry = kept.remove(at);
+        let hit = Arc::clone(&entry.1);
+        kept.push(entry);
+        return Ok(Some(hit));
+    }
+    if kept.len() == VERIFIERS_MAX {
+        kept.remove(0);
+    }
+    kept.push((key, Arc::clone(&built_verifier)));
+    Ok(Some(built_verifier))
+}
+
 /// The verifier a shaped session checks a server against: the same `Unverified`, pinned or chain choice a stock config makes, without a `ClientConfig` around it.
 pub(crate) fn verifier(
     cfg: &TlsConfig,
 ) -> Result<Arc<dyn rustls::client::danger::ServerCertVerifier>, TlsError> {
     // A certificate pin is the whole contract, so it outranks `allowInsecure`: the pin check runs and the skip is only what remains of it.
     let built = material(cfg)?;
-    if let Some(verifier) = &built.verifier {
-        return Ok(Arc::clone(verifier));
-    }
-    if cfg.insecure {
-        return Ok(Arc::new(Unverified));
+    if let Some(verifier) = verifier_for(cfg, built.as_ref())? {
+        return Ok(verifier);
     }
     let chain = built.chain.get_or_init(|| {
         build_chain(&built.roots, &built.provider).map_err(|error| error.to_string())
@@ -989,6 +1047,7 @@ fn build_chain(
 pub(crate) fn client_config(cfg: &TlsConfig) -> Result<Arc<rustls::ClientConfig>, TlsError> {
     let key = ConfigKey {
         material: MaterialKey::of(cfg),
+        verify_names: std::sync::Arc::clone(&cfg.verify_names),
         alpn: std::sync::Arc::clone(&cfg.alpn),
         insecure: cfg.insecure,
         resumption: cfg.resumption,
@@ -5251,16 +5310,38 @@ mod tests {
         let mut secure = insecure.clone();
         secure.insecure = false;
 
-        let unchecked = material(&insecure).expect("builds");
-        let checked = material(&secure).expect("builds");
         assert!(
-            unchecked.verifier.is_some(),
+            verifier(&insecure).is_ok(),
             "an insecure config still carries its configured names"
         );
         assert!(
-            checked.verifier.is_some(),
+            verifier(&secure).is_ok(),
             "a secure config keeps its configured names when an insecure config built first"
         );
+    }
+
+    /// A key identity and a leaf digest both stand on their own, so an unparsable name list cannot reject a config that pins.
+    #[test]
+    fn a_pin_stands_on_its_own_with_unparsable_verify_names() {
+        let leaf = rustls::pki_types::CertificateDer::from(ANCHOR);
+        let name = rustls::pki_types::ServerName::try_from("wrong.test".to_owned()).expect("name");
+        let bad_names: Arc<[String]> = ["not a dns name /".to_owned()].into();
+        let mut spki = client("tls.test", &[]);
+        spki.spki_pins = crate::foxy::pin::Pins::parse([
+            crate::foxy::pin::spki_pin(ANCHOR).expect("the anchor's key pin")
+        ]);
+        spki.verify_names = Arc::clone(&bad_names);
+        verifier(&spki)
+            .expect("builds")
+            .verify_server_cert(&leaf, &[], &name, &[], rustls::pki_types::UnixTime::now())
+            .expect("a public-key pin ignores verify-by-name");
+        let mut cert = client("tls.test", &[]);
+        cert.cert_pins = Arc::from(vec![sha2::Sha256::digest(ANCHOR).into()]);
+        cert.verify_names = bad_names;
+        verifier(&cert)
+            .expect("builds")
+            .verify_server_cert(&leaf, &[], &name, &[], rustls::pki_types::UnixTime::now())
+            .expect("a leaf pin ignores verify-by-name");
     }
 
     /// A repeat dial asks the config cache with the suite order it already named: the key must share that list rather than copy it, so a hit costs no heap buffer.

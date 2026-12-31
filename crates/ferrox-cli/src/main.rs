@@ -14,6 +14,7 @@ mod credentials;
 mod lane;
 mod links;
 mod locations;
+mod opera_catalogue;
 mod paths;
 mod probe;
 mod proxy;
@@ -92,6 +93,58 @@ fn drop_sudo() {
 #[cfg(not(unix))]
 fn drop_sudo() {}
 
+fn print_opera_catalogue(countries: bool, proxies: bool) {
+    if countries {
+        println!("exit regions from the Opera catalogue: EU, AM, AS");
+        println!("  EU  Europe (default)");
+        println!("  AM  Americas (us, ca, mx, br, ar, cl, co)");
+        println!("  AS  Asia (jp, sg, hk, kr, in, au, nz, ...)");
+        println!("use --country CC to pick one; the offline list needs no connection.");
+    }
+    if proxies {
+        println!("Opera proxy endpoints (offline fallback list):");
+        for (cc, _, name, addr, port) in opera_catalogue::FALLBACK_SERVERS {
+            println!(
+                "  {cc:<2} {name:<22} {}:{port}",
+                opera_catalogue::ipv4(*addr)
+            );
+        }
+    }
+}
+
+fn effective_front_list(options: &Options) -> String {
+    config::effective_fronts(options).join(",")
+}
+
+fn fetch_freeproxy(options: &Options) -> i32 {
+    let bin = lane::require_bin();
+    let url = if options.opera.fetch_freeproxy_url.is_empty() {
+        "https://advanced.name/freeproxy"
+    } else {
+        &options.opera.fetch_freeproxy_url
+    };
+    let timeout = if options.opera.timeout.is_empty() {
+        "30"
+    } else {
+        &options.opera.timeout
+    };
+    match std::process::Command::new(bin)
+        .args([
+            "opera-freeproxy",
+            url,
+            &options.opera.fetch_freeproxy_out,
+            timeout,
+        ])
+        .status()
+    {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(error) => {
+            eprintln!("ferrox-cli: cannot run the free proxy fetcher: {error}");
+            1
+        }
+    }
+}
+
 fn main() {
     drop_sudo();
     let mut options = args::parse();
@@ -133,6 +186,11 @@ fn main() {
         }
         Action::Version => version(&paths),
         Action::Supervise => supervise(&options, &paths),
+        Action::OperaCatalogue => {
+            print_opera_catalogue(options.opera.list_countries, options.opera.list_proxies);
+            0
+        }
+        Action::FetchFreeproxy => fetch_freeproxy(&options),
     };
     exit(code);
 }
@@ -221,7 +279,7 @@ fn load_saved_fronts(options: &mut Options, paths: &Paths) {
 }
 
 fn duplicate_set_ports(options: &Options) -> Option<String> {
-    let listed = fronts(&options.fronts);
+    let listed = config::effective_fronts(options);
     let mut seen: Vec<(u16, &str)> = Vec::new();
     for (name, port, set) in [
         ("socks", options.socks, options.socks_set),
@@ -252,7 +310,7 @@ fn reject_duplicate_ports(options: &Options) {
 
 fn reject_empty_fronts(options: &Options) -> Result<(), String> {
     if options.outbound != Some(Outbound::Config)
-        && fronts(&options.fronts).is_empty()
+        && config::effective_fronts(options).is_empty()
         && !options.vpn
     {
         return Err(
@@ -291,12 +349,12 @@ fn prepare(options: &mut Options, paths: &mut Paths) -> (Ports, bool) {
         options.mixed_set = false;
         let ports =
             config::plan_ports(options, paths, false).unwrap_or_else(|error| args::die(&error));
-        duplicate_fronts(&options.fronts, ports);
+        duplicate_fronts(&effective_front_list(options), ports);
         (ports, true)
     } else {
         let ports =
             config::plan_ports(options, paths, true).unwrap_or_else(|error| args::die(&error));
-        duplicate_fronts(&options.fronts, ports);
+        duplicate_fronts(&effective_front_list(options), ports);
         (ports, false)
     }
 }
@@ -365,6 +423,8 @@ fn write_lane_config(
         config::save_psiphon_location(options, paths)?;
     } else if options.outbound == Some(Outbound::Veepn) {
         config::save_veepn_location(options, paths)?;
+    } else if options.outbound == Some(Outbound::Opera) {
+        config::save_opera_location(options, paths)?;
     }
     Ok(generated.hidden_socks)
 }
@@ -446,6 +506,7 @@ fn up_once(options: &mut Options, paths: &mut Paths, serve: bool) -> i32 {
     match options.outbound {
         Some(Outbound::Psiphon) => config::load_psiphon_location(options, paths),
         Some(Outbound::Veepn) => config::load_veepn_location(options, paths),
+        Some(Outbound::Opera) => config::load_opera_location(options, paths),
         _ => {}
     }
     reject_duplicate_ports(options);
@@ -473,8 +534,9 @@ fn up_once(options: &mut Options, paths: &mut Paths, serve: bool) -> i32 {
         }
     };
     let (ports, user_config) = prepare(options, paths);
+    let list = effective_front_list(options);
     if options.vpn
-        && let Err(error) = proxy::preflight(&options.fronts, ports)
+        && let Err(error) = proxy::preflight(&list, ports)
     {
         eprintln!("{error}");
         return 1;
@@ -549,8 +611,7 @@ fn up_once(options: &mut Options, paths: &mut Paths, serve: bool) -> i32 {
         }
     });
 
-    let opened =
-        fronts(&options.fronts).is_empty() || lane::wait_fronts(&options.fronts, ports, paths);
+    let opened = list.is_empty() || lane::wait_fronts(&list, ports, paths);
     if !opened {
         println!(
             "the lane did not open its fronts; last lines of {}:",
@@ -600,7 +661,7 @@ fn up_once(options: &mut Options, paths: &mut Paths, serve: bool) -> i32 {
         println!("carrier: {}", options.carrier);
     }
     let mut arm = true;
-    if !fronts(&options.fronts).is_empty() {
+    if !list.is_empty() {
         match verify_flow(options, ports, paths) {
             Flow::Carry => {}
             Flow::Skip => {
@@ -628,7 +689,7 @@ fn up_once(options: &mut Options, paths: &mut Paths, serve: bool) -> i32 {
             drop(state);
             return 130;
         }
-        if let Err(error) = proxy::arm(paths, &options.fronts, ports) {
+        if let Err(error) = proxy::arm(paths, &list, ports) {
             *state = true;
             drop(state);
             eprintln!("{error}");
@@ -778,9 +839,9 @@ enum Flow {
 }
 
 fn verify_flow(options: &Options, ports: Ports, paths: &Paths) -> Flow {
-    let front = fronts(&options.fronts)
-        .first()
-        .cloned()
+    let front = config::effective_fronts(options)
+        .into_iter()
+        .next()
         .unwrap_or_else(|| "socks".to_owned());
     let port = port_of(&front, ports);
     let host = front_host(paths, &front);
@@ -1200,9 +1261,9 @@ fn exit_command(options: &mut Options, paths: &mut Paths) -> i32 {
         return 1;
     }
     let ports = config::plan_ports(options, paths, false).unwrap_or_else(|error| args::die(&error));
-    let front = fronts(&options.fronts)
-        .first()
-        .cloned()
+    let front = config::effective_fronts(options)
+        .into_iter()
+        .next()
         .unwrap_or_else(|| "socks".to_owned());
     let port = port_of(&front, ports);
     let started = Instant::now();
@@ -1416,9 +1477,9 @@ fn status(options: &mut Options, paths: &mut Paths) -> i32 {
             "quota: the plane named no allowance for the pass this lane carries: that is silence, not zero."
         );
     }
-    let front = fronts(&options.fronts)
-        .first()
-        .cloned()
+    let front = config::effective_fronts(options)
+        .into_iter()
+        .next()
         .unwrap_or_else(|| "socks".to_owned());
     let port = port_of(&front, ports);
     println!("exit through {front} ({port}):");
@@ -1442,7 +1503,7 @@ fn ports(options: &mut Options, paths: &mut Paths) {
         options.mixed_set = false;
     }
     let ports = config::plan_ports(options, paths, false).unwrap_or_else(|error| args::die(&error));
-    let routes = proxy::routes(&options.fronts, ports);
+    let routes = proxy::routes(&effective_front_list(options), ports);
     println!("----------------------------------------------------------------");
     println!("local fronts:");
     port_map(options, ports, paths);
@@ -1506,7 +1567,7 @@ fn front_host(paths: &Paths, front: &str) -> String {
 }
 
 fn port_map(options: &Options, ports: Ports, paths: &Paths) {
-    for front in fronts(&options.fronts) {
+    for front in config::effective_fronts(options) {
         let host = front_host(paths, &front);
         match front.as_str() {
             "socks" => println!(
@@ -1751,6 +1812,81 @@ mod tests {
         assert_eq!(allowance_from_log("foxy: allowance 50.00 GiB\n"), None);
         assert_eq!(allowance_from_log("foxy: allowance 2.5 KiB\n"), None);
         assert_eq!(allowance_from_log("foxy: carrier h2\n"), None);
+    }
+
+    #[test]
+    fn invalid_opera_options_are_refused_before_a_running_lane_is_stopped() {
+        type OptionCase = (&'static str, fn(&mut Options));
+        let root = scratch("opera-preflight");
+        let paths = Paths::with_dirs(root.join("conf"), root.join("state"), None);
+        let cases: &[OptionCase] = &[
+            ("timeout", |o| o.opera.timeout = "0".to_owned()),
+            ("server selection timeout", |o| {
+                o.opera.server_selection_timeout = "0".to_owned();
+            }),
+            ("discover repeat", |o| {
+                o.opera.discover_repeat = "0".to_owned();
+            }),
+            ("parallelism", |o| {
+                o.opera.api_proxy_parallel = "65".to_owned();
+            }),
+            ("server selection", |o| {
+                o.opera.server_selection = "slowest".to_owned();
+            }),
+            ("socks mode", |o| {
+                o.opera.socks_mode = "ftp".to_owned();
+            }),
+            ("worker count", |o| o.opera.workers = "65".to_owned()),
+            ("probe worker", |o| {
+                o.opera.probe_workers = "0".to_owned();
+            }),
+            ("bind address", |o| {
+                o.opera.bind_address = "bad host".to_owned();
+            }),
+            ("download limit", |o| o.opera.dl_limit = "NaN".to_owned()),
+            ("socks capture", |o| {
+                o.vpn = true;
+                o.opera.socks_mode = "socks".to_owned();
+            }),
+            ("upstream tunnel", |o| {
+                o.opera.upstream_tunnel = true;
+            }),
+            ("fake-SNI host", |o| {
+                o.opera.fake_sni_host = "bad:host".to_owned();
+            }),
+            ("SNI host", |o| {
+                o.opera.sni_hosts = "edge.example,bad/host".to_owned();
+            }),
+            ("bootstrap resolver", |o| {
+                o.opera.bootstrap_dns = "ftp://dns.example".to_owned();
+            }),
+            ("override proxy", |o| {
+                o.opera.override_proxy_address = "host:0".to_owned();
+            }),
+            ("block-list URL", |o| {
+                o.opera.dns_block_urls = "file:///tmp/list".to_owned();
+            }),
+            ("block-list refresh", |o| {
+                o.opera.dns_block_refresh = "0".to_owned();
+            }),
+            ("health interval", |o| o.opera.health_secs = "0".to_owned()),
+        ];
+        for (name, mutate) in cases {
+            let mut options = Options {
+                outbound: Some(Outbound::Opera),
+                ..Options::default()
+            };
+            mutate(&mut options);
+            let error = validate_plan(&options, &paths, None)
+                .expect_err("an invalid opera option must fail validation");
+            assert!(error.starts_with("opera:"), "{name}: {error}");
+        }
+        let options = Options {
+            outbound: Some(Outbound::Opera),
+            ..Options::default()
+        };
+        validate_plan(&options, &paths, None).expect("the default opera lane validates");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

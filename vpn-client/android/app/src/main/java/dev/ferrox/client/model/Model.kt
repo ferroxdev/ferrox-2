@@ -244,6 +244,7 @@ enum class LaneKind {
     @SerialName("veepn") VEEPN,
     @SerialName("psiphon") PSIPHON,
     @SerialName("psiphon-cdn") PSIPHON_CDN,
+    @SerialName("opera") OPERA,
     @SerialName("warp") WARP;
 
     val label: String
@@ -253,11 +254,12 @@ enum class LaneKind {
             VEEPN -> "VeePN"
             PSIPHON -> "Psiphon"
             PSIPHON_CDN -> "Psiphon CDN"
+            OPERA -> "Opera"
             WARP -> "WARP"
         }
 
     val needsRegion: Boolean
-        get() = this == FOXY || this == VEEPN || this == PSIPHON || this == PSIPHON_CDN
+        get() = this == FOXY || this == VEEPN || this == PSIPHON || this == PSIPHON_CDN || this == OPERA
 
     val isOff: Boolean
         get() = this == OFF

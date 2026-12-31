@@ -88,12 +88,81 @@ pub fn fronts(list: &str) -> Vec<String> {
         .collect()
 }
 
+/// The fronts the engine will actually listen on: Opera's socks mode drops the one it does not serve.
+pub fn effective_fronts(options: &Options) -> Vec<String> {
+    let opera = options.outbound == Some(Outbound::Opera);
+    fronts(&options.fronts)
+        .into_iter()
+        .filter(|front| {
+            !(opera
+                && (options.opera.socks_mode == "socks" && front == "http"
+                    || options.opera.socks_mode == "http" && front != "http"))
+        })
+        .collect()
+}
+
 pub fn port_of(front: &str, ports: Ports) -> u16 {
     match front {
         "socks" => ports.socks,
         "mixed" => ports.mixed,
         _ => ports.http,
     }
+}
+
+fn parse_bind_port(text: &str) -> Option<u16> {
+    let port = text.parse::<u16>().ok()?;
+    (port != 0).then_some(port)
+}
+
+/// Splits an optional `:PORT` off `--bind-address`, keeping IPv6 literals intact.
+pub(crate) fn split_bind_address(raw: &str) -> Result<(&str, Option<u16>), String> {
+    let raw = raw.trim();
+    let invalid = || format!("bind address '{raw}' wants HOST[:PORT], [IPv6] or [IPv6]:PORT");
+    if raw.is_empty()
+        || raw
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '/')
+    {
+        return Err(invalid());
+    }
+    if let Some(rest) = raw.strip_prefix('[') {
+        let Some((host, tail)) = rest.split_once(']') else {
+            return Err(invalid());
+        };
+        if host.is_empty() || host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(invalid());
+        }
+        let host = &raw[..host.len() + 2];
+        if tail.is_empty() {
+            return Ok((host, None));
+        }
+        let Some(port) = tail.strip_prefix(':') else {
+            return Err(invalid());
+        };
+        let port = parse_bind_port(port).ok_or_else(invalid)?;
+        return Ok((host, Some(port)));
+    }
+    if raw.contains(['[', ']']) {
+        return Err(invalid());
+    }
+    let colons = raw.matches(':').count();
+    if colons == 0 {
+        return Ok((raw, None));
+    }
+    if colons == 1 {
+        let Some((host, port)) = raw.rsplit_once(':') else {
+            return Err(invalid());
+        };
+        if host.is_empty() {
+            return Err(invalid());
+        }
+        let port = parse_bind_port(port).ok_or_else(invalid)?;
+        return Ok((host, Some(port)));
+    }
+    if raw.parse::<std::net::Ipv6Addr>().is_err() {
+        return Err(invalid());
+    }
+    Ok((raw, None))
 }
 
 fn split_host_port(value: &str, flag: &str) -> Result<(String, u64), String> {
@@ -304,6 +373,29 @@ pub fn save_veepn_location(options: &Options, paths: &Paths) -> Result<(), Strin
     .map_err(|error| format!("cannot remember the exit: {error}"))
 }
 
+pub fn load_opera_location(options: &mut Options, paths: &Paths) {
+    if options.country_set {
+        return;
+    }
+    if let Some(line) = read_trim(&paths.opera_location)
+        && let Some(country) = line.split_whitespace().next()
+    {
+        options.country = country.to_uppercase();
+        options.country_set = true;
+    }
+}
+
+pub fn save_opera_location(options: &Options, paths: &Paths) -> Result<(), String> {
+    if !options.country_set {
+        return Ok(());
+    }
+    write_private(
+        &paths.opera_location,
+        &format!("{}\n", options.country.to_uppercase()),
+    )
+    .map_err(|error| format!("cannot remember the exit: {error}"))
+}
+
 pub fn load_psiphon_location(options: &mut Options, paths: &Paths) {
     if !options.psiphon.region.is_empty() {
         return;
@@ -361,6 +453,10 @@ pub fn build_outbound(
     match options.outbound {
         Some(Outbound::Foxy) => foxy_outbound(options, paths, account),
         Some(Outbound::Veepn) => veepn_outbound(options, paths),
+        Some(Outbound::Opera) => {
+            validate_opera_options(options)?;
+            Ok(opera_outbound(options, paths))
+        }
         Some(Outbound::Psiphon) => psiphon_outbound(options, paths, false),
         Some(Outbound::Warp) => Ok(warp_outbound(options, paths)),
         Some(Outbound::Vless) => vless_outbound(&options.vless),
@@ -379,7 +475,7 @@ pub fn lane_plan(options: &mut Options, paths: &Paths) -> Result<Generated, Stri
     let mut generated = Generated::default();
     if !matches!(
         options.outbound,
-        Some(Outbound::Foxy | Outbound::Psiphon | Outbound::Veepn)
+        Some(Outbound::Foxy | Outbound::Psiphon | Outbound::Veepn | Outbound::Opera)
     ) {
         return Ok(generated);
     }
@@ -555,6 +651,465 @@ fn veepn_outbound(options: &Options, paths: &Paths) -> Result<Value, String> {
         settings.insert("upstreamProxy".to_owned(), json!(options.upstream));
     }
     Ok(json!({"protocol": "veepn", "settings": settings}))
+}
+
+fn opera_number(raw: &str, name: &str, default: u64) -> Result<u64, String> {
+    if raw.is_empty() {
+        return Ok(default);
+    }
+    raw.parse::<u64>()
+        .map_err(|_| format!("opera: {name} {raw:?} is not a number"))
+}
+
+fn valid_opera_hostname(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+}
+
+fn valid_opera_bind_address(raw: &str) -> bool {
+    let valid_port = |text: &str| {
+        !text.is_empty()
+            && text.bytes().all(|byte| byte.is_ascii_digit())
+            && text.parse::<u16>().is_ok_and(|port| port != 0)
+    };
+    let raw = raw.trim();
+    if raw.is_empty()
+        || raw
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '/' || ch == '@')
+    {
+        return false;
+    }
+    if raw == "localhost" || raw.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+    if raw.parse::<std::net::Ipv6Addr>().is_ok() {
+        return true;
+    }
+    if let Some(rest) = raw.strip_prefix('[') {
+        let Some((host, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        if tail.is_empty() {
+            return true;
+        }
+        let Some(port) = tail.strip_prefix(':') else {
+            return false;
+        };
+        return valid_port(port);
+    }
+    if raw.contains(['[', ']']) {
+        return false;
+    }
+    if let Some((host, port)) = raw.rsplit_once(':') {
+        if host.is_empty() || host.contains(':') {
+            return false;
+        }
+        return valid_opera_hostname(host) && valid_port(port);
+    }
+    valid_opera_hostname(raw)
+}
+
+fn valid_opera_host_port(raw: &str) -> bool {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.chars().any(char::is_whitespace) || raw.contains('/') {
+        return false;
+    }
+    if raw.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    if let Some(rest) = raw.strip_prefix('[') {
+        let Some((host, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        if after.is_empty() {
+            return true;
+        }
+        return after
+            .strip_prefix(':')
+            .and_then(|port| port.parse::<u16>().ok())
+            .is_some_and(|port| port != 0);
+    }
+    if let Some((host, port)) = raw.rsplit_once(':') {
+        if host.is_empty() || host.contains(':') {
+            return false;
+        }
+        return port.parse::<u16>().is_ok_and(|port| port != 0);
+    }
+    true
+}
+
+fn valid_opera_bootstrap_spec(raw: &str) -> bool {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let (scheme, rest) = match raw.split_once("://") {
+        Some((scheme, rest)) => match scheme.to_ascii_lowercase().as_str() {
+            "dns" | "udp" => ("udp", rest),
+            "tcp" => ("tcp", rest),
+            "http" => ("http", rest),
+            "https" | "doh" => ("https", rest),
+            "tls" | "dot" => ("dot", rest),
+            _ => return false,
+        },
+        None => ("udp", raw),
+    };
+    if matches!(scheme, "http" | "https") {
+        let (authority, _) = match rest.find('/') {
+            Some(at) => (&rest[..at], &rest[at..]),
+            None => (rest, "/dns-query"),
+        };
+        if authority.contains('@') {
+            return false;
+        }
+        valid_opera_host_port(authority)
+    } else {
+        let authority = rest.split('/').next().unwrap_or(rest);
+        valid_opera_host_port(authority)
+    }
+}
+
+/// Mirrors the engine's `OperaSettings::validate` so invalid `--opera` options are refused before a running lane is stopped.
+pub(crate) fn validate_opera_options(options: &Options) -> Result<(), String> {
+    let o = &options.opera;
+    if opera_number(&o.timeout, "timeout", 15)? == 0 {
+        return Err("opera: timeout must be at least one second".to_owned());
+    }
+    if opera_number(&o.server_selection_timeout, "server selection timeout", 20)? == 0 {
+        return Err("opera: server selection timeout must be at least one second".to_owned());
+    }
+    let repeat = opera_number(&o.discover_repeat, "discover repeat", 1)?;
+    if repeat == 0 || repeat > u64::from(u32::MAX) {
+        return Err("opera: discover repeat must be between 1 and 4294967295".to_owned());
+    }
+    if !o.fake_sni_host.is_empty()
+        && (o.fake_sni_host.trim().is_empty() || o.fake_sni_host.contains(['/', ':', ' ']))
+    {
+        return Err(format!(
+            "opera: fake-SNI host {:?} is not a hostname",
+            o.fake_sni_host
+        ));
+    }
+    let parallel = opera_number(&o.api_proxy_parallel, "API proxy parallelism", 15)?;
+    if !(1..=64).contains(&parallel) {
+        return Err("opera: API proxy parallelism must be between 1 and 64".to_owned());
+    }
+    if !o.server_selection.is_empty()
+        && !matches!(o.server_selection.as_str(), "first" | "random" | "fastest")
+    {
+        return Err(format!(
+            "opera: server selection {:?} is not first, random or fastest",
+            o.server_selection
+        ));
+    }
+    if !matches!(o.socks_mode.as_str(), "" | "both" | "socks" | "http") {
+        return Err(format!(
+            "opera: socks mode {:?} is not both, socks or http",
+            o.socks_mode
+        ));
+    }
+    let workers = opera_number(&o.workers, "worker count", 8)?;
+    if !(1..=64).contains(&workers) {
+        return Err("opera: worker count must be between 1 and 64".to_owned());
+    }
+    let probe_workers = opera_number(&o.probe_workers, "probe worker count", 16)?;
+    if !(1..=64).contains(&probe_workers) {
+        return Err("opera: probe worker count must be between 1 and 64".to_owned());
+    }
+    if !o.bind_address.is_empty() && !valid_opera_bind_address(&o.bind_address) {
+        return Err(format!(
+            "opera: bind address {:?} is not an address",
+            o.bind_address
+        ));
+    }
+    if !o.dl_limit.is_empty()
+        && o.dl_limit
+            .parse::<f64>()
+            .map_or(true, |limit| !limit.is_finite() || limit < 0.0)
+    {
+        return Err(format!(
+            "opera: download limit {:?} is not a number",
+            o.dl_limit
+        ));
+    }
+    let socks_mode = if o.socks_mode.is_empty() {
+        "both"
+    } else {
+        o.socks_mode.as_str()
+    };
+    if socks_mode == "socks" && options.vpn {
+        return Err("opera: --vpn and --socks-mode socks cannot both own the capture".to_owned());
+    }
+    let upstream = if o.proxy.is_empty() {
+        options.upstream.as_str()
+    } else {
+        o.proxy.as_str()
+    };
+    if o.upstream_tunnel && upstream.is_empty() {
+        return Err("opera: --upstream-tunnel needs an upstream proxy".to_owned());
+    }
+    for host in listed(&o.sni_hosts) {
+        if host.trim().is_empty() || host.contains(['/', ':']) {
+            return Err(format!("opera: fake-SNI host {host:?} is not a hostname"));
+        }
+    }
+    for url in listed(&o.bootstrap_dns) {
+        if !valid_opera_bootstrap_spec(&url) {
+            return Err(format!(
+                "opera: bootstrap resolver {url:?} is not a URL or address"
+            ));
+        }
+    }
+    if !o.override_proxy_address.is_empty() && !valid_opera_host_port(&o.override_proxy_address) {
+        return Err(format!(
+            "opera: override proxy address {:?} is not host[:port]",
+            o.override_proxy_address
+        ));
+    }
+    for url in listed(&o.dns_block_urls) {
+        let parsed = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"));
+        if !parsed.is_some_and(|rest| rest.contains('/') && !rest.starts_with('/')) {
+            return Err(format!(
+                "opera: DNS block-list URL {url:?} is not an http:// or https:// URL"
+            ));
+        }
+    }
+    if opera_number(&o.dns_block_refresh, "DNS block-list refresh", 6 * 3600)? == 0 {
+        return Err("opera: DNS block-list refresh must be at least one second".to_owned());
+    }
+    if opera_number(&o.health_secs, "health check interval", 60)? == 0 && o.verify {
+        return Err("opera: health check interval must be at least one second".to_owned());
+    }
+    Ok(())
+}
+
+pub fn opera_outbound(options: &Options, paths: &Paths) -> Value {
+    let o = &options.opera;
+    let mut settings = Map::new();
+    let country = if options.country_set {
+        options.country.clone()
+    } else {
+        "auto".to_owned()
+    };
+    settings.insert("country".to_owned(), json!(country));
+    if !options.region.is_empty() {
+        settings.insert("region".to_owned(), json!(options.region));
+    }
+    if !o.no_session {
+        let state = if o.state.is_empty() {
+            paths.opera_state.clone()
+        } else {
+            PathBuf::from(&o.state)
+        };
+        settings.insert("stateFile".to_owned(), json!(state.to_string_lossy()));
+    }
+    let api_cache = if o.api_cache.is_empty() {
+        paths.opera_api_cache.clone()
+    } else {
+        PathBuf::from(&o.api_cache)
+    };
+    settings.insert(
+        "apiCacheFile".to_owned(),
+        json!(api_cache.to_string_lossy()),
+    );
+    if !o.api_address.is_empty() {
+        settings.insert("apiAddress".to_owned(), json!(o.api_address));
+    }
+    if !o.api_client_type.is_empty() {
+        settings.insert("apiClientType".to_owned(), json!(o.api_client_type));
+    }
+    if !o.api_client_version.is_empty() {
+        settings.insert("apiClientVersion".to_owned(), json!(o.api_client_version));
+    }
+    if !o.api_login.is_empty() {
+        settings.insert("apiLogin".to_owned(), json!(o.api_login));
+    }
+    if !o.api_password.is_empty() {
+        settings.insert("apiPassword".to_owned(), json!(o.api_password));
+    }
+    if !o.api_user_agent.is_empty() {
+        settings.insert("apiUserAgent".to_owned(), json!(o.api_user_agent));
+    }
+    if !o.cafile.is_empty() {
+        settings.insert("caCertFile".to_owned(), json!(o.cafile));
+    }
+    let proxy = if !o.proxy.is_empty() {
+        o.proxy.clone()
+    } else if !options.upstream.is_empty() {
+        options.upstream.clone()
+    } else {
+        String::new()
+    };
+    if !proxy.is_empty() {
+        settings.insert("upstreamProxy".to_owned(), json!(proxy));
+    }
+    if o.upstream_tunnel {
+        settings.insert("upstreamTunnel".to_owned(), json!(true));
+    }
+    if !o.api_proxy.is_empty() {
+        settings.insert("apiProxy".to_owned(), json!(o.api_proxy));
+    }
+    if !o.api_proxy_file.is_empty() {
+        settings.insert("apiProxyFile".to_owned(), json!(o.api_proxy_file));
+    }
+    if !o.api_proxy_list_url.is_empty() {
+        settings.insert("apiProxyListUrl".to_owned(), json!(o.api_proxy_list_url));
+    }
+    if let Some(n) = number_text(&o.api_proxy_parallel) {
+        settings.insert("apiProxyParallel".to_owned(), json!(n));
+    }
+    if !o.proxy_blacklist.is_empty() {
+        settings.insert("proxyBlacklist".to_owned(), json!(o.proxy_blacklist));
+    }
+    let bypass = &o.proxy_bypass;
+    if !bypass.trim().is_empty() {
+        settings.insert("proxyBypass".to_owned(), json!([bypass]));
+    }
+    if let Some(n) = number_text(&o.discover_repeat) {
+        settings.insert("discoverRepeat".to_owned(), json!(n));
+    }
+    if !o.relay.is_empty() {
+        settings.insert("relay".to_owned(), json!(o.relay));
+    }
+    if !o.relay_password.is_empty() {
+        settings.insert("relayPassword".to_owned(), json!(o.relay_password));
+    }
+    if o.no_relay {
+        settings.insert("noRelay".to_owned(), json!(true));
+    }
+    if o.no_sni {
+        settings.insert("noSni".to_owned(), json!(true));
+    }
+    settings.insert("fakeSni".to_owned(), json!(o.fake_sni));
+    if !o.fake_sni_host.is_empty() {
+        settings.insert("fakeSniHost".to_owned(), json!(o.fake_sni_host));
+    }
+    let hosts = listed(&o.sni_hosts);
+    if !hosts.is_empty() {
+        settings.insert("sniHosts".to_owned(), json!(hosts));
+    }
+    if !o.override_proxy_address.is_empty() {
+        settings.insert(
+            "overrideProxyAddress".to_owned(),
+            json!(o.override_proxy_address),
+        );
+    }
+    if o.no_feed {
+        settings.insert("noFeed".to_owned(), json!(true));
+    }
+    let bootstrap = listed(&o.bootstrap_dns);
+    if !bootstrap.is_empty() {
+        settings.insert("bootstrapDns".to_owned(), json!(bootstrap));
+    }
+    settings.insert("serverSelection".to_owned(), json!(o.server_selection));
+    if !o.test_url.is_empty() {
+        settings.insert("serverSelectionTestUrl".to_owned(), json!(o.test_url));
+    }
+    if !o.dl_limit.is_empty() {
+        settings.insert("serverSelectionDlLimit".to_owned(), json!(o.dl_limit));
+    }
+    if let Some(secs) = number_text(&o.timeout) {
+        settings.insert("timeout".to_owned(), json!(secs));
+    }
+    if let Some(secs) = number_text(&o.server_selection_timeout) {
+        settings.insert("serverSelectionTimeout".to_owned(), json!(secs));
+    }
+    if let Some(n) = number_text(&o.init_retries) {
+        settings.insert("initRetries".to_owned(), json!(n));
+    }
+    if let Some(n) = number_text(&o.init_retry_interval) {
+        settings.insert("initRetryInterval".to_owned(), json!(n));
+    }
+    if let Some(n) = number_text(&o.refresh) {
+        settings.insert("refreshSecs".to_owned(), json!(n));
+    }
+    if let Some(n) = number_text(&o.refresh_retry) {
+        settings.insert("refreshRetry".to_owned(), json!(n));
+    }
+    if let Some(n) = number_text(&o.max_cycles) {
+        settings.insert("maxCycles".to_owned(), json!(n));
+    }
+    if let Ok(n) = o.verbosity.parse::<u64>() {
+        settings.insert("verbosity".to_owned(), json!(n));
+    }
+    settings.insert("bindAddress".to_owned(), json!(o.bind_address));
+    settings.insert("socksMode".to_owned(), json!(o.socks_mode));
+    if o.bypass_ir {
+        settings.insert("bypassIr".to_owned(), json!(true));
+    }
+    if let Some(n) = number_text(&o.workers) {
+        settings.insert("workers".to_owned(), json!(n));
+    }
+    if let Some(n) = number_text(&o.probe_workers) {
+        settings.insert("probeWorkers".to_owned(), json!(n));
+    }
+    settings.insert("verify".to_owned(), json!(o.verify));
+    if let Some(n) = number_text(&o.health_secs) {
+        settings.insert("healthSecs".to_owned(), json!(n));
+    }
+    let include = listed(&o.split_include);
+    if !include.is_empty() {
+        settings.insert("splitAppsInclude".to_owned(), json!(include));
+    }
+    let exclude = listed(&o.split_exclude);
+    if !exclude.is_empty() {
+        settings.insert("splitAppsExclude".to_owned(), json!(exclude));
+    }
+    if !o.dp_export.is_empty() {
+        settings.insert("dpExport".to_owned(), json!(o.dp_export));
+    }
+    let allow = listed(&o.dns_allow);
+    if !allow.is_empty() {
+        settings.insert("dnsAllow".to_owned(), json!(allow));
+    }
+    let block = listed(&o.dns_block);
+    if !block.is_empty() {
+        settings.insert("dnsBlock".to_owned(), json!(block));
+    }
+    let block_urls = listed(&o.dns_block_urls);
+    if !block_urls.is_empty() {
+        settings.insert("dnsBlockUrls".to_owned(), json!(block_urls));
+    }
+    if let Some(n) = number_text(&o.dns_block_refresh) {
+        settings.insert("dnsBlockRefresh".to_owned(), json!(n));
+    }
+    if o.dns_direct {
+        settings.insert("dnsDirect".to_owned(), json!(true));
+    }
+    if options.vpn {
+        settings.insert("tun".to_owned(), json!(true));
+    }
+    if !o.proxy_user.is_empty() {
+        settings.insert("proxyUser".to_owned(), json!(o.proxy_user));
+        settings.insert("proxyPass".to_owned(), json!(o.proxy_pass));
+    }
+    json!({"protocol": "opera", "settings": settings})
+}
+
+fn number_text(value: &str) -> Option<u64> {
+    if value.is_empty() {
+        None
+    } else {
+        value.parse::<u64>().ok()
+    }
 }
 
 fn listed(raw: &str) -> Vec<String> {
@@ -1263,17 +1818,88 @@ pub fn write_config(
     generated: Option<&Generated>,
 ) -> Result<(), String> {
     let mut inbounds = Vec::new();
+    let opera = outbound.get("protocol").and_then(Value::as_str) == Some("opera");
     if let Some(vpn) = vpn {
-        inbounds.push(vpn.inbound());
+        let mut inbound = vpn.inbound();
+        if opera {
+            let mut tun_settings = Map::new();
+            for key in ["splitAppsInclude", "splitAppsExclude"] {
+                if let Some(list) = outbound
+                    .get("settings")
+                    .and_then(|s| s.get(key))
+                    .and_then(Value::as_array)
+                    .filter(|list| !list.is_empty())
+                {
+                    tun_settings.insert(key.to_owned(), Value::Array(list.clone()));
+                }
+            }
+            if !tun_settings.is_empty() {
+                inbound["settings"] = Value::Object(tun_settings);
+            }
+        }
+        inbounds.push(inbound);
     }
-    for front in self::fronts(fronts) {
-        let port = match front.as_str() {
+    let bind = outbound
+        .get("settings")
+        .and_then(|s| s.get("bindAddress"))
+        .and_then(Value::as_str)
+        .filter(|address| !address.is_empty())
+        .unwrap_or("127.0.0.1");
+    let socks_mode = outbound
+        .get("settings")
+        .and_then(|s| s.get("socksMode"))
+        .and_then(Value::as_str)
+        .unwrap_or("both");
+    let (bind_host, bind_port) = split_bind_address(bind)?;
+    let selected: Vec<String> = self::fronts(fronts)
+        .into_iter()
+        .filter(|front| {
+            !(opera
+                && (socks_mode == "socks" && front == "http"
+                    || socks_mode == "http" && front != "http"))
+        })
+        .collect();
+    let bind_owner = bind_port.and_then(|_| {
+        let wanted: &[&str] = match socks_mode {
+            "socks" => &["socks", "mixed"],
+            "http" => &["http", "mixed"],
+            _ => &["mixed", "socks", "http"],
+        };
+        wanted
+            .iter()
+            .find(|name| selected.iter().any(|front| front == *name))
+            .copied()
+    });
+    let proxy_user = outbound
+        .get("settings")
+        .and_then(|s| s.get("proxyUser"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let proxy_pass = outbound
+        .get("settings")
+        .and_then(|s| s.get("proxyPass"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    for front in selected {
+        let mut port = match front.as_str() {
             "socks" => ports.socks,
             "http" => ports.http,
             "mixed" => ports.mixed,
             other => return Err(format!("unknown front `{other}`: socks, http, mixed")),
         };
-        inbounds.push(json!({"protocol": front, "listen": "127.0.0.1", "port": port}));
+        if bind_owner == Some(front.as_str())
+            && let Some(port_override) = bind_port
+        {
+            port = port_override;
+        }
+        let mut inbound = json!({"protocol": front, "listen": bind_host, "port": port});
+        if opera && !proxy_user.is_empty() {
+            inbound["settings"] = json!({
+                "auth": "password",
+                "accounts": [{"user": proxy_user, "pass": proxy_pass}],
+            });
+        }
+        inbounds.push(inbound);
     }
     let mut outbounds = vec![outbound.clone()];
     let mut routing = Vec::new();
@@ -1369,7 +1995,7 @@ pub fn plan_ports(options: &Options, paths: &Paths, scan: bool) -> Result<Ports,
         http: options.http,
         mixed: options.mixed,
     };
-    let fronts = fronts(&options.fronts);
+    let fronts = effective_fronts(options);
     let mut fixed = [options.socks_set, options.http_set, options.mixed_set];
     if paths.cfg.exists() {
         adopted_ports(&paths.cfg, &fronts, &mut fixed, &mut ports);
@@ -1408,10 +2034,278 @@ pub fn plan_ports(options: &Options, paths: &Paths, scan: bool) -> Result<Ports,
     Ok(ports)
 }
 
+const CONFIG_CONVERT_DEPTH_MAX: usize = 64;
+
+/// Reads a verbatim config in the JSON, YAML or TOML spelling the engine already accepts.
+fn config_document(path: &Path, text: &str) -> Result<Value, String> {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "yaml" | "yml" => {
+            let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(text)
+                .map_err(|error| format!("failed to convert yaml to json: {error}"))?;
+            yaml_value(&value, 0)
+        }
+        "toml" => {
+            let value: toml::Value = toml::from_str(text)
+                .map_err(|error| format!("failed to convert toml to map: {error}"))?;
+            toml_value(&value, 0)
+        }
+        _ => serde_json::from_str(&strip_jsonc(text)).map_err(|error| error.to_string()),
+    }
+}
+
+/// Strips the comment and trailing-comma dialect the engine accepts for `.json`, `.jsonc` and `.json5`, so the launcher reads the same file the engine would.
+fn strip_jsonc(text: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = text.as_bytes();
+    let mut cleaned = Vec::with_capacity(bytes.len());
+    let mut at = 0usize;
+    let mut copy = 0usize;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'"' => {
+                at += 1;
+                while at < bytes.len() {
+                    match bytes[at] {
+                        b'\\' => at += 2,
+                        b'"' => {
+                            at += 1;
+                            break;
+                        }
+                        _ => at += 1,
+                    }
+                }
+            }
+            b'#' => {
+                cleaned.extend_from_slice(&bytes[copy..at]);
+                at += 1;
+                while at < bytes.len() && !matches!(bytes[at], b'\n' | b'\r') {
+                    at += 1;
+                }
+                copy = at;
+            }
+            b'/' if bytes.get(at + 1) == Some(&b'/') => {
+                cleaned.extend_from_slice(&bytes[copy..at]);
+                at += 2;
+                while at < bytes.len() && !matches!(bytes[at], b'\n' | b'\r') {
+                    at += 1;
+                }
+                copy = at;
+            }
+            b'/' if bytes.get(at + 1) == Some(&b'*') => {
+                cleaned.extend_from_slice(&bytes[copy..at]);
+                at += 2;
+                while at + 1 < bytes.len() && !(bytes[at] == b'*' && bytes[at + 1] == b'/') {
+                    if bytes[at] == b'\n' {
+                        cleaned.push(b'\n');
+                    }
+                    at += 1;
+                }
+                at = (at + 2).min(bytes.len());
+                copy = at;
+            }
+            _ => at += 1,
+        }
+    }
+    cleaned.extend_from_slice(&bytes[copy..]);
+    let mut out = Vec::with_capacity(cleaned.len());
+    let mut at = 0usize;
+    while at < cleaned.len() {
+        if cleaned[at] == b'"' {
+            let start = at;
+            at += 1;
+            while at < cleaned.len() {
+                match cleaned[at] {
+                    b'\\' => at += 2,
+                    b'"' => {
+                        at += 1;
+                        break;
+                    }
+                    _ => at += 1,
+                }
+            }
+            out.extend_from_slice(&cleaned[start..at.min(cleaned.len())]);
+            continue;
+        }
+        if cleaned[at] == b',' {
+            let mut next = at + 1;
+            while next < cleaned.len() && cleaned[next].is_ascii_whitespace() {
+                next += 1;
+            }
+            if matches!(cleaned.get(next), Some(b'}' | b']')) {
+                at += 1;
+                continue;
+            }
+        }
+        out.push(cleaned[at]);
+        at += 1;
+    }
+    match String::from_utf8(out) {
+        Ok(cleaned) => std::borrow::Cow::Owned(cleaned),
+        Err(error) => {
+            std::borrow::Cow::Owned(String::from_utf8_lossy(error.as_bytes()).into_owned())
+        }
+    }
+}
+
+fn yaml_value(value: &serde_yaml_ng::Value, depth: usize) -> Result<Value, String> {
+    use serde_yaml_ng::Value as Yaml;
+    if depth > CONFIG_CONVERT_DEPTH_MAX {
+        return Err("failed to convert yaml to json: nesting too deep".to_owned());
+    }
+    Ok(match value {
+        Yaml::Null => Value::Null,
+        Yaml::Bool(value) => Value::Bool(*value),
+        Yaml::Number(number) => {
+            if let Some(value) = number.as_i64() {
+                Value::Number(value.into())
+            } else if let Some(value) = number.as_u64() {
+                Value::Number(value.into())
+            } else if let Some(value) = number.as_f64().and_then(serde_json::Number::from_f64) {
+                Value::Number(value)
+            } else {
+                return Err(format!(
+                    "failed to convert yaml to json: unsupported number {number:?}"
+                ));
+            }
+        }
+        Yaml::String(value) => Value::String(value.clone()),
+        Yaml::Sequence(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| yaml_value(item, depth + 1))
+                .collect::<Result<_, _>>()?,
+        ),
+        Yaml::Mapping(map) => yaml_mapping(map, depth)?,
+        Yaml::Tagged(tagged) => yaml_value(&tagged.value, depth + 1)?,
+    })
+}
+
+fn yaml_mapping(map: &serde_yaml_ng::Mapping, depth: usize) -> Result<Value, String> {
+    if depth > CONFIG_CONVERT_DEPTH_MAX {
+        return Err("failed to convert yaml to json: nesting too deep".to_owned());
+    }
+    let mut explicit: Vec<(String, Value)> = Vec::new();
+    let mut merge_values = Vec::new();
+    for (key, value) in map {
+        let key = yaml_key(key)?;
+        if key == "<<"
+            && matches!(
+                value,
+                serde_yaml_ng::Value::Mapping(_) | serde_yaml_ng::Value::Sequence(_)
+            )
+        {
+            merge_values.push(value);
+        } else {
+            if explicit.iter().any(|(have, _)| have == &key) {
+                return Err(format!(
+                    "failed to convert yaml to json: duplicate map key {key:?}"
+                ));
+            }
+            explicit.push((key, yaml_value(value, depth + 1)?));
+        }
+    }
+    let mut inherited: Vec<(String, Value)> = Vec::new();
+    for value in merge_values {
+        for source in yaml_merge_sources(value, depth + 1)? {
+            let Value::Object(source) = source else {
+                continue;
+            };
+            for (key, value) in source {
+                if !explicit.iter().any(|(have, _)| have == &key)
+                    && !inherited.iter().any(|(have, _)| have == &key)
+                {
+                    inherited.push((key, value));
+                }
+            }
+        }
+    }
+    explicit.extend(inherited);
+    explicit.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut out = Map::new();
+    for (key, value) in explicit {
+        out.insert(key, value);
+    }
+    Ok(Value::Object(out))
+}
+
+fn yaml_key(key: &serde_yaml_ng::Value) -> Result<String, String> {
+    use serde_yaml_ng::Value as Yaml;
+    match key {
+        Yaml::String(key) => Ok(key.clone()),
+        Yaml::Number(number) => number
+            .as_i64()
+            .map(|value| value.to_string())
+            .or_else(|| number.as_u64().map(|value| value.to_string()))
+            .ok_or_else(|| {
+                format!("failed to convert yaml to json: map key {number:?} is not an integer")
+            }),
+        key => Err(format!(
+            "failed to convert yaml to json: map key {key:?} is not a string"
+        )),
+    }
+}
+
+fn yaml_merge_sources(value: &serde_yaml_ng::Value, depth: usize) -> Result<Vec<Value>, String> {
+    if depth > CONFIG_CONVERT_DEPTH_MAX {
+        return Err("failed to convert yaml to json: nesting too deep".to_owned());
+    }
+    match value {
+        serde_yaml_ng::Value::Mapping(map) => Ok(vec![yaml_mapping(map, depth)?]),
+        serde_yaml_ng::Value::Sequence(items) => items
+            .iter()
+            .map(|item| match item {
+                serde_yaml_ng::Value::Mapping(map) => yaml_mapping(map, depth + 1),
+                _ => Err("failed to convert yaml to json: merge value is not a mapping".to_owned()),
+            })
+            .collect(),
+        _ => Err("failed to convert yaml to json: merge value is not a mapping".to_owned()),
+    }
+}
+
+fn toml_value(value: &toml::Value, depth: usize) -> Result<Value, String> {
+    if depth > CONFIG_CONVERT_DEPTH_MAX {
+        return Err("failed to convert toml to map: nesting too deep".to_owned());
+    }
+    Ok(match value {
+        toml::Value::String(value) => Value::String(value.clone()),
+        toml::Value::Integer(value) => Value::Number((*value).into()),
+        toml::Value::Float(value) => {
+            let Some(number) = value
+                .is_finite()
+                .then(|| serde_json::Number::from_f64(*value))
+                .flatten()
+            else {
+                return Err(format!(
+                    "failed to convert toml to map: unsupported number {value}"
+                ));
+            };
+            Value::Number(number)
+        }
+        toml::Value::Boolean(value) => Value::Bool(*value),
+        toml::Value::Datetime(value) => Value::String(value.to_string()),
+        toml::Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| toml_value(item, depth + 1))
+                .collect::<Result<_, _>>()?,
+        ),
+        toml::Value::Table(table) => Value::Object(
+            table
+                .iter()
+                .map(|(key, value)| Ok((key.clone(), toml_value(value, depth + 1)?)))
+                .collect::<Result<Map<String, Value>, String>>()?,
+        ),
+    })
+}
+
 pub fn front_listeners(path: &Path, list: &str) -> Vec<(String, String)> {
     let document = read_trim_checked(path)
         .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        .and_then(|text| config_document(path, &text).ok());
     let inbounds = document
         .as_ref()
         .and_then(|document| document.get("inbounds"))
@@ -1444,7 +2338,7 @@ pub fn config_fronts(
 ) -> Result<String, String> {
     let text = read_trim_checked(Path::new(path))
         .map_err(|error| format!("cannot read config {path}: {error}"))?;
-    let document: Value = serde_json::from_str(&text)
+    let document = config_document(Path::new(path), &text)
         .map_err(|error| format!("cannot read config {path}: {error}"))?;
     let mut order: Vec<String> = Vec::new();
     if let Some(inbounds) = document.get("inbounds").and_then(Value::as_array) {
@@ -1519,7 +2413,7 @@ pub fn config_fronts(
 pub fn config_has_tun(path: &str) -> Result<bool, String> {
     let text = read_trim_checked(Path::new(path))
         .map_err(|error| format!("cannot read config {path}: {error}"))?;
-    let document: Value = serde_json::from_str(&text)
+    let document = config_document(Path::new(path), &text)
         .map_err(|error| format!("cannot read config {path}: {error}"))?;
     Ok(document
         .get("inbounds")
@@ -1571,6 +2465,22 @@ mod tests {
     fn fronts_trims_and_drops_empty_entries() {
         assert_eq!(fronts(" socks, ,http , mixed"), ["socks", "http", "mixed"]);
         assert_eq!(fronts(" , "), Vec::<String>::new());
+    }
+
+    #[test]
+    fn effective_fronts_follow_opera_socks_mode() {
+        let mut options = options();
+        assert_eq!(effective_fronts(&options), ["socks", "http", "mixed"]);
+        options.outbound = Some(Outbound::Opera);
+        options.opera.socks_mode = "socks".to_owned();
+        assert_eq!(effective_fronts(&options), ["socks", "mixed"]);
+        options.opera.socks_mode = "http".to_owned();
+        assert_eq!(effective_fronts(&options), ["http"]);
+        options.opera.socks_mode = "both".to_owned();
+        assert_eq!(effective_fronts(&options), ["socks", "http", "mixed"]);
+        options.fronts = "http".to_owned();
+        options.opera.socks_mode = "socks".to_owned();
+        assert_eq!(effective_fronts(&options), Vec::<String>::new());
     }
 
     #[test]
@@ -2149,6 +3059,40 @@ mod tests {
     }
 
     #[test]
+    fn config_fronts_accepts_the_comment_and_trailing_comma_dialect() {
+        let dir = scratch("jsonc");
+        for name in ["mine.jsonc", "mine.json5", "mine.json"] {
+            let file = dir.join(name);
+            std::fs::write(
+                &file,
+                r#"{
+                    # python comment
+                    // line comment
+                    "inbounds": [
+                        {"protocol": "socks", /* block comment */ "listen": "127.0.0.1", "port": 1080,},
+                    ],
+                    "outbounds": [],
+                }"#,
+            )
+            .unwrap();
+            assert_eq!(
+                config_fronts(file.to_str().unwrap(), false, false, "").unwrap(),
+                "socks",
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn strip_jsonc_keeps_delimiters_inside_strings() {
+        let text = r#"{"url": "https://example/x#y", "slash": "a,b]//c", "arr": [1,],}"#;
+        let parsed: Value = serde_json::from_str(&strip_jsonc(text)).expect("valid json");
+        assert_eq!(parsed["url"], "https://example/x#y");
+        assert_eq!(parsed["slash"], "a,b]//c");
+        assert_eq!(parsed["arr"][0], 1);
+    }
+
+    #[test]
     fn config_fronts_refuses_a_vpn_route_that_is_not_loopback() {
         let dir = scratch("fronts");
         let file = dir.join("mine.json");
@@ -2175,6 +3119,44 @@ mod tests {
     }
 
     #[test]
+    fn config_fronts_and_tun_accept_yaml_and_toml() {
+        let dir = scratch("formats");
+        let yaml = dir.join("config.yaml");
+        std::fs::write(
+            &yaml,
+            "base: &base\n  listen: 127.0.0.1\n  port: 1080\ninbounds:\n  - <<: *base\n    protocol: socks\n  - protocol: http\n    listen: 127.0.0.1\n    port: 8080\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config_fronts(yaml.to_str().unwrap(), false, false, "").unwrap(),
+            "socks,http"
+        );
+        assert!(!config_has_tun(yaml.to_str().unwrap()).unwrap());
+        assert_eq!(
+            front_listeners(&yaml, "socks,http"),
+            [
+                ("socks".to_owned(), "127.0.0.1".to_owned()),
+                ("http".to_owned(), "127.0.0.1".to_owned())
+            ]
+        );
+        let yaml_tun = dir.join("tun.yml");
+        std::fs::write(&yaml_tun, "inbounds:\n  - protocol: tun\n").unwrap();
+        assert!(config_has_tun(yaml_tun.to_str().unwrap()).unwrap());
+
+        let toml = dir.join("config.toml");
+        std::fs::write(
+            &toml,
+            "[[inbounds]]\nprotocol = \"mixed\"\nlisten = \"127.0.0.1\"\nport = 1080\n\n[[inbounds]]\nprotocol = \"tun\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config_fronts(toml.to_str().unwrap(), false, false, "").unwrap(),
+            "mixed"
+        );
+        assert!(config_has_tun(toml.to_str().unwrap()).unwrap());
+    }
+
+    #[test]
     fn front_listeners_keep_a_configured_loopback_alias() {
         let dir = scratch("listeners-alias");
         let file = dir.join("mine.json");
@@ -2190,6 +3172,79 @@ mod tests {
                 ("http".to_owned(), String::new())
             ]
         );
+    }
+
+    #[test]
+    fn opera_settings_carry_dns_split_front_and_tun_options() {
+        let dir = scratch("opera");
+        let paths = Paths::with_dirs(dir.clone(), dir.join("state"), None);
+        let mut options = options();
+        options.outbound = Some(Outbound::Opera);
+        options.country = "JP".to_owned();
+        options.country_set = true;
+        options.vpn = true;
+        options.opera.bypass_ir = true;
+        options.opera.dns_direct = true;
+        options.opera.dns_allow = "good.ads.example".to_owned();
+        options.opera.dns_block = "ads.example".to_owned();
+        options.opera.dns_block_urls =
+            "https://a.example/list.txt, https://b.example/list.txt".to_owned();
+        options.opera.dns_block_refresh = "600".to_owned();
+        options.opera.split_include = "com.app.one, com.app.two".to_owned();
+        options.opera.split_exclude = "com.app.three".to_owned();
+        options.opera.proxy_user = "alice".to_owned();
+        options.opera.proxy_pass = "secret".to_owned();
+        let outbound = build_outbound(&options, &paths, None).unwrap();
+        assert_eq!(outbound["protocol"], "opera");
+        let settings = &outbound["settings"];
+        assert_eq!(settings["country"], "JP");
+        assert_eq!(settings["bypassIr"], true);
+        assert_eq!(settings["dnsDirect"], true);
+        assert_eq!(settings["dnsAllow"][0], "good.ads.example");
+        assert_eq!(settings["dnsBlock"][0], "ads.example");
+        assert_eq!(settings["dnsBlockUrls"][1], "https://b.example/list.txt");
+        assert_eq!(settings["dnsBlockRefresh"], 600);
+        assert_eq!(settings["splitAppsInclude"][1], "com.app.two");
+        assert_eq!(settings["splitAppsExclude"][0], "com.app.three");
+        assert_eq!(settings["proxyUser"], "alice");
+        let ports = Ports {
+            socks: 1,
+            http: 2,
+            mixed: 3,
+        };
+        let vpn = Vpn::from_options(&options);
+        write_config(
+            &paths.cfg,
+            &outbound,
+            "socks,http,mixed",
+            ports,
+            Some(&vpn),
+            None,
+        )
+        .unwrap();
+        let document: Value =
+            serde_json::from_str(&std::fs::read_to_string(&paths.cfg).unwrap()).unwrap();
+        assert_eq!(document["inbounds"][0]["protocol"], "tun");
+        assert_eq!(
+            document["inbounds"][0]["settings"]["splitAppsInclude"][1],
+            "com.app.two"
+        );
+        assert_eq!(
+            document["inbounds"][0]["settings"]["splitAppsExclude"][0],
+            "com.app.three"
+        );
+        assert_eq!(document["inbounds"][1]["listen"], "127.0.0.1");
+        assert_eq!(document["inbounds"][1]["settings"]["auth"], "password");
+        assert_eq!(
+            document["inbounds"][1]["settings"]["accounts"][0]["user"],
+            "alice"
+        );
+        assert_eq!(
+            document["inbounds"][1]["settings"]["accounts"][0]["pass"],
+            "secret"
+        );
+        assert_eq!(document["outbounds"][0]["protocol"], "opera");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2211,5 +3266,165 @@ mod tests {
         let second = stable_udid(&options, &paths).unwrap();
         assert_eq!(first, second);
         assert_eq!(first.len(), 36);
+    }
+
+    #[test]
+    fn split_bind_address_keeps_ipv6_and_rejects_malformed_ports() {
+        assert_eq!(
+            split_bind_address("127.0.0.1:9000"),
+            Ok(("127.0.0.1", Some(9000)))
+        );
+        assert_eq!(split_bind_address("[::1]:9000"), Ok(("[::1]", Some(9000))));
+        assert_eq!(split_bind_address("[::1]"), Ok(("[::1]", None)));
+        assert_eq!(split_bind_address("::1"), Ok(("::1", None)));
+        assert_eq!(
+            split_bind_address("localhost:1080"),
+            Ok(("localhost", Some(1080)))
+        );
+        assert_eq!(split_bind_address("localhost"), Ok(("localhost", None)));
+        assert_eq!(split_bind_address("127.0.0.1"), Ok(("127.0.0.1", None)));
+        assert_eq!(split_bind_address(" 127.0.0.1 "), Ok(("127.0.0.1", None)));
+        for bad in [
+            "127.0.0.1:99999",
+            "127.0.0.1:0",
+            "localhost:bad",
+            "[::1]:bad",
+            "[]:9000",
+            "[::1",
+            "[::1]junk",
+            "127.0.0.1]",
+            "[127.0.0.1]",
+            "::1:not",
+        ] {
+            assert!(split_bind_address(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn write_config_refuses_a_malformed_bind_address() {
+        let ports = Ports {
+            socks: 1,
+            http: 2,
+            mixed: 3,
+        };
+        for bad in [
+            "127.0.0.1:99999",
+            "127.0.0.1:0",
+            "localhost:bad",
+            "localhost:0",
+            "localhost:99999",
+            "[::1]:bad",
+            "[::1]:99999",
+            "[::1]:0",
+            "[]:9000",
+            "[]",
+            "[::1",
+            "[::1]junk",
+            "[::1]]",
+            "127.0.0.1]",
+            "[127.0.0.1]",
+            ":9000",
+            "127.0.0.1:",
+            "host name:9000",
+            "127.0.0.1/path",
+        ] {
+            let dir = scratch("bind-invalid");
+            let paths = Paths::with_dirs(dir.clone(), dir.join("state"), None);
+            let outbound =
+                serde_json::json!({"protocol": "opera", "settings": {"bindAddress": bad}});
+            let result = write_config(&paths.cfg, &outbound, "socks", ports, None, None);
+            let Err(error) = result else {
+                panic!("{bad} was accepted");
+            };
+            assert!(error.contains("bind address"), "{bad}: {error}");
+            assert!(!paths.cfg.exists(), "{bad} wrote a config");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn opera_settings_use_the_selected_api_cache_path() {
+        let dir = scratch("opera-api-cache");
+        let paths = Paths::with_dirs(dir.clone(), dir.join("state"), None);
+        let mut options = options();
+        options.outbound = Some(Outbound::Opera);
+        assert_eq!(
+            opera_outbound(&options, &paths)["settings"]["apiCacheFile"],
+            Value::String(paths.opera_api_cache.to_string_lossy().into_owned())
+        );
+        options.opera.api_cache = "/tmp/opera-custom.api".to_owned();
+        assert_eq!(
+            opera_outbound(&options, &paths)["settings"]["apiCacheFile"],
+            "/tmp/opera-custom.api"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn opera_settings_carry_candidate_bypass_and_selection_flags() {
+        let dir = scratch("opera-candidates");
+        let paths = Paths::with_dirs(dir.clone(), dir.join("state"), None);
+        let mut options = options();
+        options.outbound = Some(Outbound::Opera);
+        options.opera.api_proxy = "host:8080".to_owned();
+        options.opera.api_proxy_file = "/tmp/list.txt".to_owned();
+        options.opera.api_proxy_list_url = "https://list.example/api".to_owned();
+        options.opera.api_proxy_parallel = "9".to_owned();
+        options.opera.proxy_blacklist = "/tmp/blacklist.txt".to_owned();
+        options.opera.proxy_bypass = "api.example, *.local".to_owned();
+        options.opera.discover_repeat = "3".to_owned();
+        options.opera.fake_sni_host = "edge.example".to_owned();
+        options.opera.server_selection_timeout = "25".to_owned();
+        let outbound = build_outbound(&options, &paths, None).unwrap();
+        let settings = &outbound["settings"];
+        assert_eq!(settings["apiProxy"], "host:8080");
+        assert_eq!(settings["apiProxyFile"], "/tmp/list.txt");
+        assert_eq!(settings["apiProxyListUrl"], "https://list.example/api");
+        assert_eq!(settings["apiProxyParallel"], 9);
+        assert_eq!(settings["proxyBlacklist"], "/tmp/blacklist.txt");
+        assert_eq!(
+            settings["proxyBypass"],
+            serde_json::json!(["api.example, *.local"])
+        );
+        assert_eq!(settings["discoverRepeat"], 3);
+        assert_eq!(settings["fakeSniHost"], "edge.example");
+        assert_eq!(settings["serverSelectionTimeout"], 25);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bind_address_port_overrides_the_owner_front() {
+        let dir = scratch("bind-port");
+        let paths = Paths::with_dirs(dir.clone(), dir.join("state"), None);
+        let mut options = options();
+        options.outbound = Some(Outbound::Opera);
+        options.opera.bind_address = "[::1]:18080".to_owned();
+        options.opera.socks_mode = "socks".to_owned();
+        let outbound = build_outbound(&options, &paths, None).unwrap();
+        assert_eq!(outbound["settings"]["bindAddress"], "[::1]:18080");
+        write_config(
+            &paths.cfg,
+            &outbound,
+            "socks,http,mixed",
+            Ports {
+                socks: 1,
+                http: 2,
+                mixed: 3,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        let document: Value =
+            serde_json::from_str(&std::fs::read_to_string(&paths.cfg).unwrap()).unwrap();
+        let inbounds = document["inbounds"].as_array().unwrap();
+        assert_eq!(inbounds.len(), 2);
+        assert_eq!(inbounds[0]["protocol"], "socks");
+        assert_eq!(inbounds[0]["listen"], "[::1]");
+        assert_eq!(inbounds[0]["port"], 18080);
+        assert_eq!(inbounds[1]["protocol"], "mixed");
+        assert_eq!(inbounds[1]["listen"], "[::1]");
+        assert_eq!(inbounds[1]["port"], 3);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

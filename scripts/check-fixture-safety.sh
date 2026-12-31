@@ -31,6 +31,10 @@ WARP = {
 }
 SCAN = {"crates/ferrox-app/src/warp_scan.rs"}
 PSIPHON = {"crates/ferrox-app/src/psiphon.rs"}
+OPERA = {
+    "crates/ferrox-core/src/opera.rs",
+    "crates/ferrox-cli/src/main.rs",
+}
 DEFAULT_DNS = {
     "crates/ferrox-app/src/dnsapp.rs",
     "crates/ferrox-app/src/cloudflared.rs",
@@ -114,6 +118,12 @@ def allowed(a, b, c, d, f):
     ):
         # The Android client's CDN edge scan data in psiphon.rs, not test material.
         return f in PSIPHON
+    if a == 77 and b == 111 and c in (245, 246, 247):
+        # The public SurfEasy edge catalogue bundled as runtime fallback data, not proof material.
+        return f in OPERA
+    if (a, b, c, d) in ((128, 0, 0, 0), (114, 0, 0, 0)) and f == "crates/ferrox-core/src/opera.rs":
+        # Browser product versions in the runtime User-Agent constant, not dial targets.
+        return True
     if (a, b) in ((192, 0), (198, 51), (203, 0)) and (
         (c == 2 and a == 192) or (c == 100 and a == 198) or (c == 113 and a == 203)):
         return True

@@ -195,6 +195,7 @@ private fun laneOutbound(
     LaneKind.FOXY -> foxyLane(lane, laneDir, foxy, upstream)
     LaneKind.VEEPN -> veepnLane(lane, laneDir, upstream)
     LaneKind.PSIPHON, LaneKind.PSIPHON_CDN -> psiphonLane(lane, laneDir, upstream)
+    LaneKind.OPERA -> operaLane(lane, laneDir, upstream)
     LaneKind.WARP -> warpOutbound(lane, laneDir)
 }
 
@@ -254,6 +255,26 @@ private fun psiphonLane(
     }
     return buildJsonObject {
         put("protocol", "psiphon")
+        put("settings", settings)
+    }
+}
+
+private fun operaLane(lane: LaneSettings, laneDir: File, upstream: String?): JsonObject {
+    val dir = File(laneDir, "opera").apply { mkdirs() }
+    val region = lane.region.trim()
+    val country = if (region.isEmpty() || region.equals("auto", ignoreCase = true)) {
+        "auto"
+    } else {
+        region.uppercase()
+    }
+    val settings = buildJsonObject {
+        put("country", country)
+        put("stateFile", File(dir, "state.json").absolutePath)
+        put("apiCacheFile", File(dir, "api-cache.json").absolutePath)
+        upstream?.let { put("upstreamProxy", it) }
+    }
+    return buildJsonObject {
+        put("protocol", "opera")
         put("settings", settings)
     }
 }

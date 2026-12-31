@@ -48,6 +48,22 @@ class LaneTest {
     }
 
     @Test
+    fun buildsOperaLaneWithTheCountryAndPrivateStateFiles() {
+        val lane = LaneSettings(kind = LaneKind.OPERA, region = "de")
+        val config = buildLane(lane, Settings(), 1080, null, dir, null)
+        val root = parser.parseToJsonElement(config.json).jsonObject
+        val outbound = root["outbounds"]!!.jsonArray[0].jsonObject
+        assertEquals("opera", outbound["protocol"]!!.jsonPrimitive.content)
+        val settings = outbound["settings"]!!.jsonObject
+        assertEquals("DE", settings["country"]!!.jsonPrimitive.content)
+        assertTrue(settings["stateFile"]!!.jsonPrimitive.content.contains("opera"))
+        assertTrue(settings["apiCacheFile"]!!.jsonPrimitive.content.contains("opera"))
+        assertEquals("auto", buildLane(LaneSettings(kind = LaneKind.OPERA), Settings(), 1080, null, dir, null)
+            .let { parser.parseToJsonElement(it.json).jsonObject }
+            .let { it["outbounds"]!!.jsonArray[0].jsonObject["settings"]!!.jsonObject["country"]!!.jsonPrimitive.content })
+    }
+
+    @Test
     fun chainsANonWarpLaneThroughAHiddenWarpHop() {
         val lane = LaneSettings(kind = LaneKind.VEEPN, chainWarp = true)
         val config = buildLane(lane, Settings(), 1080, null, dir, null)
