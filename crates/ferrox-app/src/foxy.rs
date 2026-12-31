@@ -4772,8 +4772,21 @@ pub(crate) struct H1Datagram {
 }
 
 impl H1Datagram {
+    #[cfg(test)]
     pub(crate) fn set_read_quantum(&self, quantum: Duration) -> std::io::Result<()> {
         self.tls.set_read_quantum(quantum)
+    }
+
+    pub(crate) fn set_relay_quantum(&mut self, quantum: Duration) -> std::io::Result<()> {
+        self.tls.set_relay_quantum(quantum)
+    }
+
+    /// The socket to park on, when no capsule byte is already staged: staged capsule bytes are one read away from the caller, and waiting on the wire for them would park a leg that has work to hand over.
+    pub(crate) fn read_wait(&self) -> Option<(EdgeWait, Duration)> {
+        if self.capsule_at < self.capsule_buf.len() || self.handed > 0 {
+            return None;
+        }
+        self.tls.read_wait()
     }
 
     pub(crate) fn write_datagram(&mut self, payload: &[u8]) -> std::io::Result<()> {
@@ -4841,6 +4854,38 @@ pub(crate) enum Datagram {
     H1(Box<H1Datagram>),
     H2(Box<Tls2>),
     H3(Box<H3>),
+}
+
+impl Datagram {
+    /// The relay arm: one grain of read inside the lock, the rest of the quantum parked on the socket `read_wait` hands back.
+    pub(crate) fn set_relay_quantum(&mut self, quantum: Duration) -> std::io::Result<()> {
+        match self {
+            Self::H1(lane) => lane.set_relay_quantum(quantum),
+            Self::H2(lane) => lane.set_relay_quantum(quantum),
+            Self::H3(lane) => {
+                lane.set_relay_quantum(quantum);
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether a read now would hand over a datagram without touching the wire: a staged capsule, buffered plaintext or a readable socket.
+    pub(crate) fn readable(&self) -> bool {
+        match self {
+            Self::H1(lane) => lane.capsule_at < lane.capsule_buf.len() || lane.handed > 0,
+            Self::H2(lane) => lane.readable(),
+            Self::H3(lane) => lane.readable(),
+        }
+    }
+
+    /// The edge socket a parked relay leg waits on, with how long it may wait.
+    pub(crate) fn read_wait(&self) -> Option<(EdgeWait, Duration)> {
+        match self {
+            Self::H1(lane) => lane.read_wait(),
+            Self::H2(lane) => lane.read_wait(),
+            Self::H3(lane) => lane.read_wait(),
+        }
+    }
 }
 
 /// One CONNECT-IP lane, on whichever carrier the edge answers: there is one tunnel for *every* destination at once, so the lane carries an IP address the proxy assigned it and demultiplexes by the destination in the packet; the tunnel opens by an address request and the assignment, both arriving as capsules on the stream the packets ride.

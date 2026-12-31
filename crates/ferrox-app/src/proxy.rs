@@ -43747,6 +43747,7 @@ fn serve_dns_udp(relay: &UdpSocket, dns: &DnsOut, peer: Option<IpAddr>) {
 }
 
 /// Foxy UDP: one CONNECT-UDP stream per destination, HTTP/2 then HTTP/3; the configured carrier does not apply.
+#[allow(clippy::too_many_lines)]
 fn serve_socks_udp_foxy(
     relay: &UdpSocket,
     foxy: &FoxyOut,
@@ -43765,54 +43766,64 @@ fn serve_socks_udp_foxy(
     let mut client = None;
     let mut quiet = Instant::now();
     loop {
+        // One readiness wait over the relay socket and every lane's edge socket: a reply that lands while the relay thread would otherwise sit in its receive timeout is serviced the moment it lands, instead of pacing each ping-pong leg at a full poll quantum.
+        let (relay_ready, lane_ready) = foxy_udp_wait(relay, &streams, UDP_POLL);
+        if !relay_ready && lane_ready.is_empty() {
+            if associate.is_some_and(peer_left) || quiet.elapsed() >= budgets::udp_idle() {
+                break;
+            }
+            continue;
+        }
         // The client's datagrams go out as a burst: one per pass would pace the upload at the tick, and a burst is what an app sends.
         let mut ended = false;
-        for _ in 0..UDP_BURST {
-            match relay.recv_from(&mut buf) {
-                Ok((n, src)) => {
-                    if !source_admitted(peer, pinned, src) {
-                        if quiet.elapsed() >= budgets::udp_idle() {
-                            ended = true;
-                            break;
-                        }
-                        continue;
-                    }
-                    let Some((dest, payload)) = parse_socks_udp(&buf[..n]) else {
-                        continue;
-                    };
-                    if payload.is_empty() {
-                        continue;
-                    }
-                    quiet = Instant::now();
-                    pin_address(&mut pinned, src);
-                    client = Some(src);
-                    if !streams.contains_key(&dest) && streams.len() >= 256 {
-                        continue;
-                    }
-                    if let std::collections::hash_map::Entry::Vacant(slot) = streams.entry(dest)
-                        && let Some(lane) = foxy_udp_dial(foxy, &dest)
-                    {
-                        slot.insert(lane);
-                    }
-                    if let Some(lane) = streams.get_mut(&dest) {
-                        match lane.write(payload) {
-                            // A lane whose credit the edge has not granted yet loses the datagram rather than the lane: reading is what earns the grant back, and this pass reads for every stream below.
-                            Err(error) if is_timeout(&error) => {}
-                            Err(_) => {
-                                streams.remove(&dest);
+        if relay_ready {
+            for _ in 0..UDP_BURST {
+                match relay.recv_from(&mut buf) {
+                    Ok((n, src)) => {
+                        if !source_admitted(peer, pinned, src) {
+                            if quiet.elapsed() >= budgets::udp_idle() {
+                                ended = true;
+                                break;
                             }
-                            Ok(_) => {}
+                            continue;
+                        }
+                        let Some((dest, payload)) = parse_socks_udp(&buf[..n]) else {
+                            continue;
+                        };
+                        if payload.is_empty() {
+                            continue;
+                        }
+                        quiet = Instant::now();
+                        pin_address(&mut pinned, src);
+                        client = Some(src);
+                        if !streams.contains_key(&dest) && streams.len() >= 256 {
+                            continue;
+                        }
+                        if let std::collections::hash_map::Entry::Vacant(slot) = streams.entry(dest)
+                            && let Some(lane) = foxy_udp_dial(foxy, &dest)
+                        {
+                            slot.insert(lane);
+                        }
+                        if let Some(lane) = streams.get_mut(&dest) {
+                            match lane.write(payload) {
+                                // A lane whose credit the edge has not granted yet loses the datagram rather than the lane: reading is what earns the grant back, and this pass reads for every stream below.
+                                Err(error) if is_timeout(&error) => {}
+                                Err(_) => {
+                                    streams.remove(&dest);
+                                }
+                                Ok(_) => {}
+                            }
                         }
                     }
-                }
-                Err(error) if is_timeout(&error) => {
-                    ended =
-                        associate.is_some_and(peer_left) || quiet.elapsed() >= budgets::udp_idle();
-                    break;
-                }
-                Err(_) => {
-                    ended = true;
-                    break;
+                    Err(error) if is_timeout(&error) => {
+                        ended = associate.is_some_and(peer_left)
+                            || quiet.elapsed() >= budgets::udp_idle();
+                        break;
+                    }
+                    Err(_) => {
+                        ended = true;
+                        break;
+                    }
                 }
             }
         }
@@ -43820,7 +43831,10 @@ fn serve_socks_udp_foxy(
             break;
         }
         let mut dead = Vec::new();
-        for (dest, lane) in &mut streams {
+        for (dest, lane) in streams
+            .iter_mut()
+            .filter(|(dest, _)| lane_ready.contains(dest))
+        {
             for _ in 0..UDP_BURST {
                 match lane.read(&mut datagram) {
                     // A stream the edge closed is gone: the next datagram for that destination dials a fresh one.
@@ -43846,6 +43860,112 @@ fn serve_socks_udp_foxy(
         for dest in dead {
             streams.remove(&dest);
         }
+    }
+}
+
+/// One readiness wait over the relay socket and each lane's edge socket, bounded by `timeout`. A lane with no edge socket to wait on reports ready, so its timed read still runs every pass.
+fn foxy_udp_wait(
+    relay: &UdpSocket,
+    streams: &HashMap<SocketAddr, crate::foxy::Datagram>,
+    timeout: Duration,
+) -> (bool, Vec<SocketAddr>) {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd as _;
+        let mut rows: Vec<libc::pollfd> = Vec::with_capacity(streams.len() + 1);
+        rows.push(libc::pollfd {
+            fd: relay.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        let mut owners: Vec<Option<SocketAddr>> = vec![None];
+        let mut ready: Vec<SocketAddr> = Vec::new();
+        for (dest, lane) in streams {
+            match lane.read_wait() {
+                Some((edge, _)) if !lane.readable() => {
+                    rows.push(libc::pollfd {
+                        fd: edge.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    });
+                    owners.push(Some(*dest));
+                }
+                _ => ready.push(*dest),
+            }
+        }
+        let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+        let wait = unsafe {
+            libc::poll(
+                rows.as_mut_ptr(),
+                libc::nfds_t::try_from(rows.len()).unwrap_or(libc::nfds_t::MAX),
+                millis,
+            )
+        };
+        if wait <= 0 {
+            return (false, ready);
+        }
+        let relay_ready = rows.first().is_some_and(|row| row.revents != 0);
+        for (row, owner) in rows.iter().skip(1).zip(owners.iter().skip(1)) {
+            if row.revents != 0
+                && let Some(dest) = owner
+            {
+                ready.push(*dest);
+            }
+        }
+        (relay_ready, ready)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket as _;
+        use windows_sys::Win32::Networking::WinSock::{
+            POLLIN, POLLRDNORM, SOCKET, WSAPOLLFD, WSAPoll,
+        };
+        let mut rows: Vec<WSAPOLLFD> = Vec::with_capacity(streams.len() + 1);
+        rows.push(WSAPOLLFD {
+            fd: relay.as_raw_socket() as SOCKET,
+            events: POLLIN | POLLRDNORM,
+            revents: 0,
+        });
+        let mut owners: Vec<Option<SocketAddr>> = vec![None];
+        let mut ready: Vec<SocketAddr> = Vec::new();
+        for (dest, lane) in streams {
+            match lane.read_wait() {
+                Some((edge, _)) if !lane.readable() => {
+                    rows.push(WSAPOLLFD {
+                        fd: edge.as_raw_socket() as SOCKET,
+                        events: POLLIN | POLLRDNORM,
+                        revents: 0,
+                    });
+                    owners.push(Some(*dest));
+                }
+                _ => ready.push(*dest),
+            }
+        }
+        let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+        let wait = unsafe {
+            WSAPoll(
+                rows.as_mut_ptr(),
+                u32::try_from(rows.len()).unwrap_or(u32::MAX),
+                millis,
+            )
+        };
+        if wait <= 0 {
+            return (false, ready);
+        }
+        let relay_ready = rows.first().is_some_and(|row| row.revents != 0);
+        for (row, owner) in rows.iter().skip(1).zip(owners.iter().skip(1)) {
+            if row.revents != 0
+                && let Some(dest) = owner
+            {
+                ready.push(*dest);
+            }
+        }
+        (relay_ready, ready)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (relay, streams, timeout);
+        (true, streams.keys().copied().collect())
     }
 }
 
@@ -44130,6 +44250,7 @@ fn open_foxy_ip_tunnel(foxy: &FoxyOut, tunnel: &mut Option<crate::foxy::Ip>) -> 
 }
 
 /// CONNECT-UDP stream, HTTP/3 then HTTP/2; the pass is read fresh per dial so a renewal needs no reopen.
+#[allow(clippy::too_many_lines)]
 fn foxy_udp_dial(foxy: &FoxyOut, dest: &SocketAddr) -> Option<crate::foxy::Datagram> {
     if edge_limited(&foxy.limited_until, now_secs()) {
         return None;
@@ -44185,13 +44306,14 @@ fn foxy_udp_dial(foxy: &FoxyOut, dest: &SocketAddr) -> Option<crate::foxy::Datag
                         continue;
                     };
                     match crate::foxy::H3::open_udp(&dial, &host, dest.port(), lease) {
-                        Ok(mut lane) => {
-                            lane.set_read_quantum(UDP_POLL);
+                        Ok(lane) => {
+                            let mut lane = crate::foxy::Datagram::H3(Box::new(lane));
+                            let _ = lane.set_relay_quantum(UDP_POLL);
                             debug_lane(edge, carrier, || format!("udp opened for {dest}"));
                             clear_limited(&foxy.limited_strikes, &foxy.limited_until);
                             foxy.carrier_answered(edge, carrier);
                             foxy.note_carrier("udp", carrier);
-                            return Some(crate::foxy::Datagram::H3(Box::new(lane)));
+                            return Some(lane);
                         }
                         Err(failure) => failure,
                     }
@@ -44199,24 +44321,26 @@ fn foxy_udp_dial(foxy: &FoxyOut, dest: &SocketAddr) -> Option<crate::foxy::Datag
                 crate::foxy::Carrier::H1 => {
                     match crate::foxy::open_udp_h1(&dial, &host, dest.port()) {
                         Ok(lane) => {
-                            let _ = lane.set_read_quantum(UDP_POLL);
+                            let mut lane = crate::foxy::Datagram::H1(Box::new(lane));
+                            let _ = lane.set_relay_quantum(UDP_POLL);
                             debug_lane(edge, carrier, || format!("udp opened for {dest}"));
                             clear_limited(&foxy.limited_strikes, &foxy.limited_until);
                             foxy.carrier_answered(edge, carrier);
                             foxy.note_carrier("udp", carrier);
-                            return Some(crate::foxy::Datagram::H1(Box::new(lane)));
+                            return Some(lane);
                         }
                         Err(failure) => failure,
                     }
                 }
                 _ => match crate::foxy::open_udp(&dial, &host, dest.port()) {
                     Ok(lane) => {
-                        let _ = lane.set_read_quantum(UDP_POLL);
+                        let mut lane = crate::foxy::Datagram::H2(Box::new(lane));
+                        let _ = lane.set_relay_quantum(UDP_POLL);
                         debug_lane(edge, carrier, || format!("udp opened for {dest}"));
                         clear_limited(&foxy.limited_strikes, &foxy.limited_until);
                         foxy.carrier_answered(edge, carrier);
                         foxy.note_carrier("udp", carrier);
-                        return Some(crate::foxy::Datagram::H2(Box::new(lane)));
+                        return Some(lane);
                     }
                     Err(failure) => failure,
                 },
