@@ -635,14 +635,18 @@ fn connection(
     drop(cap);
     deadline.arm(Instant::now() + HANDSHAKE);
     if tls.alpn() == Some(b"http/1.1") {
-        tls.get_ref().get_ref().set_read_timeout(Some(SERVER_READ_WAIT));
+        tls.get_ref()
+            .get_ref()
+            .set_read_timeout(Some(SERVER_READ_WAIT));
         crate::masque_h1::serve(tls, shared, spec, stop, deadline);
         return;
     }
     if tls.alpn() != Some(b"h2") {
         return;
     }
-    tls.get_ref().get_ref().set_read_timeout(Some(SERVER_READ_WAIT));
+    tls.get_ref()
+        .get_ref()
+        .set_read_timeout(Some(SERVER_READ_WAIT));
     let mut wire = Wire {
         stream: Box::new(tls),
         pending: Vec::new(),
