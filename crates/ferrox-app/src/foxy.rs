@@ -4772,6 +4772,11 @@ pub(crate) struct H1Datagram {
 }
 
 impl H1Datagram {
+    #[cfg(test)]
+    pub(crate) fn set_read_quantum(&self, quantum: Duration) -> std::io::Result<()> {
+        self.tls.set_read_quantum(quantum)
+    }
+
     pub(crate) fn set_relay_quantum(&mut self, quantum: Duration) -> std::io::Result<()> {
         self.tls.set_relay_quantum(quantum)
     }

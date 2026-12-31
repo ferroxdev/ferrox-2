@@ -44250,6 +44250,7 @@ fn open_foxy_ip_tunnel(foxy: &FoxyOut, tunnel: &mut Option<crate::foxy::Ip>) -> 
 }
 
 /// CONNECT-UDP stream, HTTP/3 then HTTP/2; the pass is read fresh per dial so a renewal needs no reopen.
+#[allow(clippy::too_many_lines)]
 fn foxy_udp_dial(foxy: &FoxyOut, dest: &SocketAddr) -> Option<crate::foxy::Datagram> {
     if edge_limited(&foxy.limited_until, now_secs()) {
         return None;
