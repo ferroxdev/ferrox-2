@@ -1569,6 +1569,7 @@ const SCENARIO_PROTOCOLS: &[&str] = &[
     "http",
     "tun",
     "masque",
+    "connect-udp",
     "warp",
     "anytls",
     "tuic",
@@ -1582,6 +1583,9 @@ const SCENARIO_PROTOCOLS: &[&str] = &[
 ];
 
 fn protocol_of(scenario: &str) -> Option<&str> {
+    if scenario.starts_with("connect-udp-") {
+        return Some("connect-udp");
+    }
     let rung = scenario.split('-').next().unwrap_or_default();
     SCENARIO_PROTOCOLS.contains(&rung).then_some(rung)
 }

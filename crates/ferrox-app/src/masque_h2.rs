@@ -2146,10 +2146,15 @@ impl Session {
         };
         let method_ok = field(b":method") == Some(b"CONNECT");
         let protocol_ok = udp || self.spec.accepts_protocol(protocol);
-        let capsules_ok = warp
-            || field(b"capsule-protocol")
-                .and_then(|value| value.strip_prefix(b"?"))
-                .is_some_and(|value| value.split(|byte| *byte == b';').next() == Some(b"1"));
+        let content_ok = !fields.iter().any(|(name, _)| {
+            [
+                b"content-length".as_slice(),
+                b"content-type",
+                b"transfer-encoding",
+            ]
+            .iter()
+            .any(|known| name.eq_ignore_ascii_case(known))
+        });
         if !decoded || overflow {
             self.reply(wire, id, 400, false);
             return;
@@ -2170,7 +2175,7 @@ impl Session {
             self.reply(wire, id, if udp { 400 } else { 404 }, udp);
             return;
         }
-        if !method_ok || !protocol_ok || !capsules_ok {
+        if !method_ok || !protocol_ok || !content_ok {
             self.reply(wire, id, 400, udp);
             return;
         }
@@ -3652,6 +3657,125 @@ mod tests {
             authenticated, 404,
             "authenticated bad path keeps its verdict"
         );
+    }
+
+    /// RFC 9297 §3.4: the Capsule-Protocol field is optional and a non-Boolean, repeated or unknown-parameter value is ignored rather than refused.
+    #[test]
+    fn a_connect_udp_request_does_not_require_capsule_protocol() {
+        for extra in [
+            None,
+            Some(("capsule-protocol", "?0")),
+            Some(("capsule-protocol", "?1")),
+            Some(("capsule-protocol", "true")),
+            Some(("capsule-protocol", "?1; extension=1")),
+        ] {
+            let out = Arc::new(Mutex::new(Vec::new()));
+            let writes = Arc::new(AtomicUsize::new(0));
+            let mut session =
+                Session::new(masque::test_shared(), Arc::new(masque::test_spec()), None);
+            let mut wire = Wire {
+                stream: Box::new(Recorder {
+                    out: Arc::clone(&out),
+                    writes,
+                }),
+                pending: Vec::new(),
+                init: 0,
+                at: 0,
+                closed: false,
+                deadline: Deadline::default(),
+            };
+            let mut fields = vec![
+                (":method", "CONNECT"),
+                (":protocol", "connect-udp"),
+                (":scheme", "https"),
+                (":path", "/.well-known/masque/udp/127.0.0.1/9/"),
+                (":authority", "edge"),
+                ("proxy-authorization", "Bearer b"),
+            ];
+            if let Some(field) = extra {
+                fields.push(field);
+            }
+            let block = h2::block_encode(&fields);
+            session.on(&mut wire, h2::T_HEADERS, h2::F_END_HEADERS, 1, &block);
+            let written = out.lock().expect("the recorded frames");
+            let mut decoder = h2::Decoder::default();
+            let mut status = 0u16;
+            let mut at = 0usize;
+            while at + 9 <= written.len() {
+                let len = usize::from(written[at]) << 16
+                    | usize::from(written[at + 1]) << 8
+                    | usize::from(written[at + 2]);
+                let body = &written[at + 9..(at + 9 + len).min(written.len())];
+                if written[at + 3] == h2::T_HEADERS {
+                    let mut fields = |name: &[u8], value: &[u8]| {
+                        if name == b":status" {
+                            status = std::str::from_utf8(value)
+                                .ok()
+                                .and_then(|value| value.parse().ok())
+                                .unwrap_or(0);
+                        }
+                    };
+                    let _ = decoder.decode(body, &mut fields);
+                    break;
+                }
+                at += 9 + len;
+            }
+            assert_eq!(status, 200, "rejected a valid upgrade with {extra:?}");
+        }
+    }
+
+    /// RFC 9297 §3.2: a capsule stream carries no HTTP content, so Content-Length, Content-Type and Transfer-Encoding are malformed.
+    #[test]
+    fn a_connect_udp_request_rejects_content_headers() {
+        for extra in [
+            ("content-length", "0"),
+            ("content-type", "text/plain"),
+            ("transfer-encoding", "chunked"),
+        ] {
+            let out = Arc::new(Mutex::new(Vec::new()));
+            let writes = Arc::new(AtomicUsize::new(0));
+            let mut session =
+                Session::new(masque::test_shared(), Arc::new(masque::test_spec()), None);
+            let mut wire = Wire {
+                stream: Box::new(Recorder {
+                    out: Arc::clone(&out),
+                    writes,
+                }),
+                pending: Vec::new(),
+                init: 0,
+                at: 0,
+                closed: false,
+                deadline: Deadline::default(),
+            };
+            let block = h2::block_encode(&[
+                (":method", "CONNECT"),
+                (":protocol", "connect-udp"),
+                (":scheme", "https"),
+                (":path", "/.well-known/masque/udp/127.0.0.1/9/"),
+                (":authority", "edge"),
+                ("proxy-authorization", "Bearer b"),
+                ("capsule-protocol", "?1"),
+                extra,
+            ]);
+            session.on(&mut wire, h2::T_HEADERS, h2::F_END_HEADERS, 1, &block);
+            assert!(session.end, "a content header was accepted: {extra:?}");
+            let written = out.lock().expect("the recorded frames");
+            let mut decoder = h2::Decoder::default();
+            let mut status = 0u16;
+            let mut fields = |name: &[u8], value: &[u8]| {
+                if name == b":status" {
+                    status = std::str::from_utf8(value)
+                        .ok()
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or(0);
+                }
+            };
+            let len = usize::from(written[0]) << 16
+                | usize::from(written[1]) << 8
+                | usize::from(written[2]);
+            let _ = decoder.decode(&written[9..9 + len], &mut fields);
+            assert_eq!(status, 400, "a content header was not malformed: {extra:?}");
+        }
     }
 
     struct Recorder {

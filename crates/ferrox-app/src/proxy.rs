@@ -56890,7 +56890,26 @@ fn foxy_edge_address(settings: Option<&Json>) -> Option<SocketAddr> {
     if named.is_empty() {
         return None;
     }
-    resolve_endpoint(&named, 443)
+    if let Ok(addr) = named.parse::<SocketAddr>() {
+        return (addr.port() != 0).then_some(addr);
+    }
+    let (host, port) = if let Some(rest) = named.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((host, "")) => (host, 443),
+            Some((host, tail)) => (host, tail.strip_prefix(':')?.parse().ok()?),
+            None => return None,
+        }
+    } else if let Ok(ip) = named.parse::<std::net::IpAddr>() {
+        return Some(SocketAddr::new(ip, 443));
+    } else if let Some((host, port)) = named.rsplit_once(':') {
+        if host.is_empty() || host.contains(':') {
+            return None;
+        }
+        (host, port.parse().ok()?)
+    } else {
+        (named.as_str(), 443)
+    };
+    (port != 0).then(|| resolve_endpoint(host, port)).flatten()
 }
 
 /// Upstream: config first, link second. A value that does not parse is refused, since going direct would leak.
@@ -58201,21 +58220,25 @@ fn find_foxy_outbound(root: &Json) -> Option<FoxyOut> {
             ),
         };
         // Take each edge's address before the TUN capture, so a dial after it needs no resolver.
-        let resolved: Vec<(std::sync::Arc<str>, SocketAddr)> = ladder
-            .iter()
-            .filter_map(|edge| {
-                resolve_edge_addrs(&edge.host, edge.port)
-                    .and_then(|addrs| {
-                        addrs
-                            .iter()
-                            .find(|addr| addr.is_ipv4())
-                            .or_else(|| addrs.first())
-                            .copied()
-                    })
-                    .map(|address| (std::sync::Arc::clone(&edge.host), address))
-            })
-            .collect();
-        if resolved.is_empty() && !ladder.is_empty() {
+        let resolved: Vec<(std::sync::Arc<str>, SocketAddr)> = if edge_address.is_some() {
+            Vec::new()
+        } else {
+            ladder
+                .iter()
+                .filter_map(|edge| {
+                    resolve_edge_addrs(&edge.host, edge.port)
+                        .and_then(|addrs| {
+                            addrs
+                                .iter()
+                                .find(|addr| addr.is_ipv4())
+                                .or_else(|| addrs.first())
+                                .copied()
+                        })
+                        .map(|address| (std::sync::Arc::clone(&edge.host), address))
+                })
+                .collect()
+        };
+        if resolved.is_empty() && edge_address.is_none() && !ladder.is_empty() {
             let failed: Vec<&str> = ladder
                 .iter()
                 .take(3)
@@ -98427,6 +98450,46 @@ mod tests {
                 .as_ref()
                 .is_some_and(|account| account.can_renew()),
             "a pasted pass has no grant to renew with"
+        );
+    }
+
+    #[test]
+    fn a_configured_edge_address_parses_its_port_without_resolving_a_name() {
+        let address = |value: &str| {
+            let json =
+                crate::json::parse(&format!(r#"{{"edgeAddress":"{value}"}}"#)).expect("parses");
+            foxy_edge_address(Some(&json))
+        };
+        assert_eq!(
+            address("127.0.0.1:42315"),
+            Some("127.0.0.1:42315".parse().expect("an address"))
+        );
+        assert_eq!(
+            address("[::1]:42315"),
+            Some("[::1]:42315".parse().expect("an address"))
+        );
+        assert_eq!(
+            address("127.0.0.1"),
+            Some("127.0.0.1:443".parse().expect("an address"))
+        );
+        assert_eq!(
+            address("[::1]"),
+            Some("[::1]:443".parse().expect("an address"))
+        );
+        assert_eq!(address("127.0.0.1:0"), None);
+        let root = crate::json::parse(
+            r#"{"outbounds":[{"protocol":"foxy","settings":{"pass":"a.eyJleHAiOjQwMDAwMDAwMDB9.b","edgeAddress":"127.0.0.1:42315","link":"foxy://?host=carrier.test&port=42315"}}]}"#,
+        )
+        .expect("parses");
+        let foxy = find_foxy_outbound(&root).expect("serves");
+        let edge = foxy.ladder().first().expect("a configured edge");
+        assert_eq!(
+            foxy.dial_address(edge),
+            Some("127.0.0.1:42315".parse().expect("an address"))
+        );
+        assert!(
+            foxy.resolved.is_empty(),
+            "a configured edge address needs no name resolution"
         );
     }
 

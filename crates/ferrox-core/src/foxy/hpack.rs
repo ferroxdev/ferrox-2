@@ -546,16 +546,77 @@ fn status_of(bytes: &[u8]) -> Option<u16> {
     )
 }
 
+/// Whether a field name is one RFC 9297 §3.2 forbids on a message carrying Capsules.
+fn capsule_content_field(name: &[u8]) -> bool {
+    match name.len() {
+        14 => name.eq_ignore_ascii_case(b"content-length"),
+        12 => name.eq_ignore_ascii_case(b"content-type"),
+        17 => name.eq_ignore_ascii_case(b"transfer-encoding"),
+        _ => false,
+    }
+}
+
+/// Whether an HPACK static index names one of those fields.
+fn hpack_capsule_content(index: usize) -> bool {
+    matches!(index, 28 | 31 | 57)
+}
+
+/// The verdict shared by both codecs after the fields have been walked: a capsule response is a 2xx other than 204, 205 and 206 and carries no content fields; a non-2xx answer is a refusal whose fields are not part of a capsule message.
+fn capsule_status(status: Option<u16>, content: bool) -> Option<u16> {
+    let status = status?;
+    if matches!(status, 204..=206) || (content && (200..300).contains(&status)) {
+        return None;
+    }
+    Some(status)
+}
+
+/// The status and content-field presence of an HPACK literal's name, from its static index or its literal bytes.
+fn hpack_literal_name(
+    block: &[u8],
+    at: &mut usize,
+    index: usize,
+    capsule: bool,
+) -> Option<(bool, bool)> {
+    if index == 0 {
+        let name = string_literal(block, at)?;
+        Some((
+            name.is_status(),
+            capsule && capsule_content_field(name.as_bytes()),
+        ))
+    } else {
+        if index > H2_STATIC {
+            return None;
+        }
+        Some((
+            static_status(index, true).is_some(),
+            capsule && hpack_capsule_content(index),
+        ))
+    }
+}
+
 /// Reads an HPACK block's `:status`: an indexed entry is one integer, so any index inside the static table but outside the `:status` range is skipped; a literal is read only under a `:status` name; a dynamic size update carries no entry and is skipped, the lane keeping no dynamic table. A reference past the static table names a dynamic entry this lane cannot resolve, so the whole block is refused.
 pub fn hpack_status(block: &[u8]) -> Option<u16> {
+    hpack_status_walk(block, false)
+}
+
+/// Reads a capsule response's `:status` and refuses the malformed message RFC 9297 §3.2 names: 204, 205 or 206, or a 2xx carrying Content-Length, Content-Type or Transfer-Encoding.
+pub fn hpack_capsule_status(block: &[u8]) -> Option<u16> {
+    hpack_status_walk(block, true)
+}
+
+fn hpack_status_walk(block: &[u8], capsule: bool) -> Option<u16> {
     let mut at = 0usize;
     let mut status = None;
+    let mut content = false;
     while at < block.len() {
         let first = block[at];
         if first & 0x80 != 0 {
             let index = read_integer(block, &mut at, 7)?;
             if index == 0 || index > H2_STATIC {
                 return None;
+            }
+            if capsule && hpack_capsule_content(index) {
+                content = true;
             }
             if let Some(code) = static_status(index, true) {
                 status = Some(code);
@@ -564,17 +625,14 @@ pub fn hpack_status(block: &[u8]) -> Option<u16> {
         }
         if first & 0xC0 == 0x40 {
             let index = read_integer(block, &mut at, 6)?;
-            let name_is_status = if index == 0 {
-                string_literal(block, &mut at)?.is_status()
-            } else {
-                if index > H2_STATIC {
-                    return None;
-                }
-                static_status(index, true).is_some()
-            };
+            let (name_is_status, name_is_content) =
+                hpack_literal_name(block, &mut at, index, capsule)?;
             let value = string_literal(block, &mut at)?;
             if name_is_status {
                 status = Some(status_of(value.as_bytes())?);
+            }
+            if name_is_content {
+                content = true;
             }
             continue;
         }
@@ -583,20 +641,20 @@ pub fn hpack_status(block: &[u8]) -> Option<u16> {
             continue;
         }
         let index = read_integer(block, &mut at, 4)?;
-        let name_is_status = if index == 0 {
-            string_literal(block, &mut at)?.is_status()
-        } else {
-            if index > H2_STATIC {
-                return None;
-            }
-            static_status(index, true).is_some()
-        };
+        let (name_is_status, name_is_content) = hpack_literal_name(block, &mut at, index, capsule)?;
         let value = string_literal(block, &mut at)?;
         if name_is_status {
             status = Some(status_of(value.as_bytes())?);
         }
+        if name_is_content {
+            content = true;
+        }
     }
-    status
+    if capsule {
+        capsule_status(status, content)
+    } else {
+        status
+    }
 }
 
 /// The field section prefix QPACK puts in front of every block: a required insert count that must be zero, since this lane keeps no dynamic table, and a delta base that must not encode a negative Base. Returns the offset of the first field line.
@@ -616,34 +674,51 @@ fn qpack_prefix(block: &[u8]) -> Option<usize> {
 
 /// Reads a QPACK block's `:status`: a static-only section may still carry a non-zero delta base, whose Base is the required insert count plus that delta; a negative Base and any reference naming dynamic state are refused.
 pub fn qpack_status(block: &[u8]) -> Option<u16> {
+    qpack_status_walk(block, false)
+}
+
+/// Reads a capsule response's `:status` and refuses the malformed message RFC 9297 §3.2 names: 204, 205 or 206, or a 2xx carrying Content-Length, Content-Type or Transfer-Encoding.
+pub fn qpack_capsule_status(block: &[u8]) -> Option<u16> {
+    qpack_status_walk(block, true)
+}
+
+fn qpack_status_walk(block: &[u8], capsule: bool) -> Option<u16> {
     let mut at = qpack_prefix(block)?;
     let mut status = None;
+    let mut content = false;
     while at < block.len() {
         let first = block[at];
-        let name_is_status = if first & 0x80 != 0 {
+        if first & 0x80 != 0 {
             if first & 0x40 == 0 {
                 // The T bit clear names the dynamic table, which this lane never fills.
                 return None;
             }
             let index = read_integer(block, &mut at, 6)?;
-            if index >= QPACK_STATIC.len() {
-                return None;
-            }
+            let (name, value) = QPACK_STATIC.get(index)?;
             // A field the lane does not read is walked past, the way the `h2` reader does: the status is what the block has, not the first line it met.
-            if let Some(code) = static_status(index, false) {
-                status = Some(code);
+            if *name == b":status" {
+                status = Some(status_of(value)?);
+            }
+            if capsule && capsule_content_field(name) {
+                content = true;
             }
             continue;
-        } else if first & 0xC0 == 0x40 {
+        }
+        let (name_is_status, name_is_content) = if first & 0xC0 == 0x40 {
             // The `01` pattern, a literal line naming a field the static table holds: the edge's own answer names `:status` this way, and a reader that does not know the pattern cannot read a status the edge sent.
             if first & 0x10 == 0 {
                 // The T bit clear names the dynamic table, which this lane never fills.
                 return None;
             }
             let index = read_integer(block, &mut at, 4)?;
-            static_name(index)? == b":status"
+            let name = static_name(index)?;
+            (name == b":status", capsule && capsule_content_field(name))
         } else if first & 0xE0 == 0x20 {
-            qpack_name(block, &mut at)?.is_status()
+            let name = qpack_name(block, &mut at)?;
+            (
+                name.is_status(),
+                capsule && capsule_content_field(name.as_bytes()),
+            )
         } else {
             return None;
         };
@@ -651,8 +726,15 @@ pub fn qpack_status(block: &[u8]) -> Option<u16> {
         if name_is_status {
             status = Some(status_of(value.as_bytes())?);
         }
+        if name_is_content {
+            content = true;
+        }
     }
-    status
+    if capsule {
+        capsule_status(status, content)
+    } else {
+        status
+    }
 }
 
 /// Reads a QPACK block's `content-length` without building its field list, so a response reader can check a short body and still keep its zero-allocation walk. A conflicting repeat or a malformed field is an error, distinct from a block that carries no length.
@@ -1468,6 +1550,92 @@ mod tests {
             let mut q3 = vec![0x00, 0x00];
             integer(&mut q3, 6, 0xC0, index);
             assert_eq!(qpack_status(&q3), None, "not a status: {index}");
+        }
+    }
+
+    /// RFC 9297 §3.2: a capsule response is a 2xx other than 204, 205 and 206 and carries no Content-Length, Content-Type or Transfer-Encoding; a refusal keeps its content fields and Capsule-Protocol itself is ignored.
+    #[test]
+    fn a_capsule_response_refuses_forbidden_statuses_and_content_fields_in_both_codecs() {
+        for code in ["204", "205", "206"] {
+            let mut h2 = Vec::new();
+            hpack_literal(&mut h2, ":status", code.as_bytes());
+            assert_eq!(hpack_capsule_status(&h2), None, "hpack literal {code}");
+            let mut q3 = Vec::new();
+            qpack_literal(&mut q3, ":status", code.as_bytes());
+            assert_eq!(qpack_capsule_status(&q3), None, "qpack literal {code}");
+        }
+        for index in [9usize, 10] {
+            let mut h2 = Vec::new();
+            integer(&mut h2, 7, 0x80, index);
+            assert_eq!(hpack_capsule_status(&h2), None, "hpack indexed {index}");
+        }
+        let indexed = QPACK_STATIC
+            .iter()
+            .position(|(name, value)| *name == b":status" && *value == b"204")
+            .expect("a static 204");
+        let mut q3 = vec![0x00, 0x00];
+        integer(&mut q3, 6, 0xC0, indexed);
+        assert_eq!(qpack_capsule_status(&q3), None, "qpack indexed 204");
+
+        for field in ["content-length", "content-type", "transfer-encoding"] {
+            let mut h2 = Vec::new();
+            hpack_literal(&mut h2, ":status", b"200");
+            hpack_literal(&mut h2, field, b"0");
+            assert_eq!(hpack_capsule_status(&h2), None, "hpack {field}");
+            assert_eq!(hpack_status(&h2), Some(200), "hpack non-capsule {field}");
+            let mut q3 = Vec::new();
+            qpack_literal(&mut q3, ":status", b"200");
+            qpack_literal(&mut q3, field, b"0");
+            assert_eq!(qpack_capsule_status(&q3), None, "qpack {field}");
+            assert_eq!(qpack_status(&q3), Some(200), "qpack non-capsule {field}");
+        }
+        let mut h2 = Vec::new();
+        hpack_literal(&mut h2, ":status", b"200");
+        integer(&mut h2, 7, 0x80, 28);
+        assert_eq!(hpack_capsule_status(&h2), None, "hpack indexed length");
+        let mut h2 = Vec::new();
+        hpack_literal(&mut h2, ":status", b"200");
+        integer(&mut h2, 6, 0x40, 31);
+        integer(&mut h2, 7, 0x00, 10);
+        h2.extend_from_slice(b"text/plain");
+        assert_eq!(hpack_capsule_status(&h2), None, "hpack static name");
+        let mut h2 = Vec::new();
+        hpack_literal(&mut h2, ":status", b"200");
+        integer(&mut h2, 7, 0x80, 57);
+        assert_eq!(hpack_capsule_status(&h2), None, "hpack indexed coding");
+
+        let mut q3 = vec![0x00, 0x00];
+        integer(&mut q3, 6, 0xC0, 25);
+        integer(&mut q3, 6, 0xC0, 4);
+        assert_eq!(qpack_capsule_status(&q3), None, "qpack indexed length");
+        assert_eq!(qpack_status(&q3), Some(200), "qpack non-capsule length");
+        let content_type = QPACK_STATIC
+            .iter()
+            .position(|(name, _)| *name == b"content-type")
+            .expect("a static content-type");
+        let mut q3 = vec![0x00, 0x00];
+        integer(&mut q3, 6, 0xC0, 25);
+        integer(&mut q3, 4, 0x40 | 0x10, content_type);
+        integer(&mut q3, 7, 0x00, 10);
+        q3.extend_from_slice(b"text/plain");
+        assert_eq!(qpack_capsule_status(&q3), None, "qpack static name");
+
+        for code in ["200", "404", "101"] {
+            let mut h2 = Vec::new();
+            hpack_literal(&mut h2, ":status", code.as_bytes());
+            hpack_literal(&mut h2, "capsule-protocol", b"?1");
+            if code == "404" {
+                hpack_literal(&mut h2, "content-length", b"0");
+            }
+            let want = code.parse().expect("a status");
+            assert_eq!(hpack_capsule_status(&h2), Some(want), "hpack {code}");
+            let mut q3 = Vec::new();
+            qpack_literal(&mut q3, ":status", code.as_bytes());
+            qpack_literal(&mut q3, "capsule-protocol", b"?1");
+            if code == "404" {
+                qpack_literal(&mut q3, "content-length", b"0");
+            }
+            assert_eq!(qpack_capsule_status(&q3), Some(want), "qpack {code}");
         }
     }
 

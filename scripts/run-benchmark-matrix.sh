@@ -197,7 +197,7 @@ matrix_commit() {
 }
 
 selftest_gaps() {
-  local base ids unfiled filed unreached=0 failed=0 stubborn started port
+  local base ids unfiled filed unreached=0 failed=0 stubborn started port engine
   load_gap_bases
   ((${#gap_bases[@]})) || { echo "selftest: scripts/leg-gaps.txt files no scenario bases" >&2; return 1; }
   ids="$(scenarios full | awk '{print $1}')"
@@ -340,6 +340,45 @@ selftest_gaps() {
     || { echo "selftest: SSTP lost its sing-box reference" >&2; failed=1; }
   [[ "$(matrix_reference_engine warp-masque-down-8)" == aether ]] \
     || { echo "selftest: WARP lost its Aether reference" >&2; failed=1; }
+  [[ "$(matrix_reference_engine connect-udp-h1-udp-8)" == ferrox ]] \
+    || { echo "selftest: CONNECT-UDP h1 lost its ferrox reference" >&2; failed=1; }
+  [[ "$(matrix_reference_engine connect-udp-h2-udp-8)" == ferrox ]] \
+    || { echo "selftest: CONNECT-UDP h2 lost its ferrox reference" >&2; failed=1; }
+  [[ "$(matrix_reference_engine connect-udp-h3-udp-8)" == ferrox ]] \
+    || { echo "selftest: CONNECT-UDP h3 lost its ferrox reference" >&2; failed=1; }
+  matrix_udp_carrier connect-udp-h3-udp-8 \
+    || { echo "selftest: CONNECT-UDP h3 stopped binding a UDP server port" >&2; failed=1; }
+  matrix_udp_carrier connect-udp-h2-udp-8 \
+    && { echo "selftest: CONNECT-UDP h2 was taken for a UDP-only carrier" >&2; failed=1; }
+  matrix_udp_carrier connect-udp-h1-udp-8 \
+    && { echo "selftest: CONNECT-UDP h1 was taken for a UDP-only carrier" >&2; failed=1; }
+  matrix_server_serves ferrox connect-udp-h1-udp-8 \
+    || { echo "selftest: ferrox stopped serving CONNECT-UDP h1" >&2; failed=1; }
+  matrix_server_serves ferrox connect-udp-h2-udp-8 \
+    || { echo "selftest: ferrox stopped serving CONNECT-UDP h2" >&2; failed=1; }
+  matrix_server_serves ferrox connect-udp-h3-udp-8 \
+    || { echo "selftest: ferrox stopped serving CONNECT-UDP h3" >&2; failed=1; }
+  for engine in xray-core sing-box ferrox-splice; do
+    matrix_server_serves "$engine" connect-udp-h3-udp-8 \
+      && { echo "selftest: $engine was taken for a CONNECT-UDP server" >&2; failed=1; }
+    matrix_engine_skip_reason "$engine" connect-udp-h3-udp-8 client \
+      | grep -q "CONNECT-UDP" \
+      || { echo "selftest: $engine lost its CONNECT-UDP client skip" >&2; failed=1; }
+    matrix_engine_skip_reason "$engine" connect-udp-h3-udp-8 server \
+      | grep -q "CONNECT-UDP server" \
+      || { echo "selftest: $engine lost its CONNECT-UDP server skip" >&2; failed=1; }
+  done
+  matrix_engine_skip_reason ferrox connect-udp-h3-udp-8 client >/dev/null \
+    && { echo "selftest: ferrox stopped acting as a CONNECT-UDP client" >&2; failed=1; }
+  matrix_engine_skip_reason ferrox connect-udp-h3-udp-8 server >/dev/null \
+    && { echo "selftest: ferrox stopped acting as a CONNECT-UDP server" >&2; failed=1; }
+  matrix_cell_measures_alone connect-udp-h3-udp-8 ferrox=b \
+    || { echo "selftest: CONNECT-UDP stopped measuring alone" >&2; failed=1; }
+  for id in connect-udp-h1-udp-8 connect-udp-h2-udp-8 connect-udp-h3-udp-8; do
+    grep -qx "$id" <<<"$ids" || { echo "selftest: the full matrix dropped $id" >&2; failed=1; }
+    grep -qx "$id" <<<"$(scenarios standard | awk '{print $1}')" \
+      || { echo "selftest: the standard matrix dropped $id" >&2; failed=1; }
+  done
   [[ "$(matrix_reference_engine vless-http-down-8)" == sing-box ]] \
     || { echo "selftest: v2ray HTTP lost its sing-box reference" >&2; failed=1; }
   [[ "$(matrix_reference_engine vless-tls-http-down-8)" == sing-box ]] \
@@ -1085,6 +1124,7 @@ plan_needed_engines() {
     shard_count="$(matrix_scenario_shards "$id")"
     needs_reference=1
     if [[ "$id" == slipstream-* ]]; then needs_reference=0; fi
+    if [[ "$id" == connect-udp-* ]]; then needs_reference=0; fi
     if [[ "$id" == warp-* ]] && (( shard_count > 1 )); then needs_reference=0; fi
     if matrix_http_h3_carrier "$id"; then needs_reference=0; fi
     reference_engine="$(matrix_reference_engine "$id")"
@@ -1715,6 +1755,9 @@ while read -r id traffic connections iterations payload duration_ms; do
   reference_engine="$(matrix_reference_engine "$id")"
   needs_reference=1
   if [[ "$id" == slipstream-* ]]; then
+    needs_reference=0
+  fi
+  if [[ "$id" == connect-udp-* ]]; then
     needs_reference=0
   fi
   if [[ "$id" == warp-* ]] && (( shard_count > 1 )); then

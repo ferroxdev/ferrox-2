@@ -166,7 +166,7 @@ graph TD
 
 ## Why we're a superset
 
-Ledger row `carrier-foxy` (carrier, partial): this tree's own lane: h1/h2/h3 plus CONNECT-UDP; socket-proven over real QUIC, TCP and TLS; the CONNECT-UDP benchmark matrix cell is not yet generated.
+Ledger row `carrier-foxy` (carrier, implemented): this tree's own lane: h1/h2/h3 plus CONNECT-UDP; socket-proven over real QUIC, TCP and TLS; matrix cells run the ferrox client against the ferrox server.
 
 ## Security, stability and explainability improvements
 

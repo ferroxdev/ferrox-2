@@ -245,17 +245,6 @@ fn refusal_with(status: u16, proxy: bool) -> Vec<u8> {
     out
 }
 
-/// Whether a 101 answer carries the connect-ip switch and none of the
-/// content fields RFC 9297 forbids on a capsule response.
-fn switching_response(text: &str) -> bool {
-    header_has(text, "connection", "upgrade")
-        && header_has(text, "upgrade", "connect-ip")
-        && capsules_ok(text)
-        && crate::proxy::header_value_in(text, "content-length").is_none()
-        && crate::proxy::header_value_in(text, "content-type").is_none()
-        && crate::proxy::header_value_in(text, "transfer-encoding").is_none()
-}
-
 /// True when a comma-separated header names the token in any case.
 fn header_has(text: &str, name: &str, token: &str) -> bool {
     crate::proxy::header_value_in(text, name).is_some_and(|value| {
@@ -263,13 +252,6 @@ fn header_has(text: &str, name: &str, token: &str) -> bool {
             .split(',')
             .any(|entry| entry.trim().eq_ignore_ascii_case(token))
     })
-}
-
-/// True when Capsule-Protocol offers the version `?1`.
-fn capsules_ok(text: &str) -> bool {
-    crate::proxy::header_value_in(text, "capsule-protocol")
-        .and_then(|value| value.strip_prefix('?'))
-        .is_some_and(|value| value.split(';').next() == Some("1"))
 }
 
 /// The path of an absolute-form target, or the target itself.
@@ -376,7 +358,7 @@ impl Client {
         if version != "HTTP/1.1" || status != 101 {
             return Err(format!("the edge answered {status}"));
         }
-        if !switching_response(text) {
+        if !ferrox_core::foxy::masque::switching_response(text.as_bytes(), b"connect-ip") {
             return Err("the edge did not accept connect-ip".to_owned());
         }
         client.wire.pending.drain(..at);
@@ -627,7 +609,6 @@ pub(crate) fn serve(
     }
     if !header_has(text, "connection", "upgrade")
         || (!udp && !ip)
-        || !capsules_ok(text)
         || crate::proxy::header_value_in(text, "host").is_none()
         || crate::proxy::header_value_in(text, "content-length").is_some()
         || crate::proxy::header_value_in(text, "content-type").is_some()
@@ -1027,10 +1008,16 @@ mod tests {
 
     #[test]
     fn an_h1_switch_rejects_forbidden_content_fields() {
-        let good = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-ip\r\nCapsule-Protocol: ?1\r\n\r\n";
-        assert!(switching_response(good));
-        let bad = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-ip\r\nCapsule-Protocol: ?1\r\nContent-Type: application/octet-stream\r\n\r\n";
-        assert!(!switching_response(bad));
+        let good = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-ip\r\nCapsule-Protocol: ?1\r\n\r\n";
+        assert!(ferrox_core::foxy::masque::switching_response(
+            good,
+            b"connect-ip"
+        ));
+        let bad = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-ip\r\nCapsule-Protocol: ?1\r\nContent-Type: application/octet-stream\r\n\r\n";
+        assert!(!ferrox_core::foxy::masque::switching_response(
+            bad,
+            b"connect-ip"
+        ));
     }
 
     #[test]
@@ -1248,6 +1235,41 @@ mod tests {
             "a body framing header is not an upgrade: {}",
             String::from_utf8_lossy(&written[..])
         );
+    }
+
+    /// RFC 9297 §3.4: Capsule-Protocol is a SHOULD for senders and handled as absent when missing, false, non-Boolean, duplicated or carrying unknown parameters.
+    #[test]
+    fn a_masque_upgrade_does_not_require_capsule_protocol() {
+        for extra in [
+            "",
+            "Capsule-Protocol: ?0\r\n",
+            "Capsule-Protocol: ?1\r\nCapsule-Protocol: ?1\r\n",
+            "Capsule-Protocol: true\r\n",
+            "Capsule-Protocol: ?1; extension=1\r\n",
+        ] {
+            let request = format!(
+                "GET https://edge.example/.well-known/masque/udp/127.0.0.1/9/ HTTP/1.1\r\nHost: edge.example\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\nProxy-Authorization: Bearer b\r\n{extra}\r\n"
+            );
+            let out = Arc::new(std::sync::Mutex::new(Vec::new()));
+            serve(
+                Capture {
+                    input: std::io::Cursor::new(request.into_bytes()),
+                    out: Arc::clone(&out),
+                },
+                masque::test_shared(),
+                Arc::new(masque::test_spec()),
+                None,
+                Deadline::default(),
+            );
+            let written = out
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                written.starts_with(b"HTTP/1.1 101"),
+                "a valid upgrade lacked Capsule-Protocol and was refused: {}",
+                String::from_utf8_lossy(&written)
+            );
+        }
     }
 
     /// A UDP lane whose worker exited must end the session, not let the loop keep polling an
