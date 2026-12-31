@@ -43747,6 +43747,7 @@ fn serve_dns_udp(relay: &UdpSocket, dns: &DnsOut, peer: Option<IpAddr>) {
 }
 
 /// Foxy UDP: one CONNECT-UDP stream per destination, HTTP/2 then HTTP/3; the configured carrier does not apply.
+#[allow(clippy::too_many_lines)]
 fn serve_socks_udp_foxy(
     relay: &UdpSocket,
     foxy: &FoxyOut,
