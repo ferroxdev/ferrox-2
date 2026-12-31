@@ -707,7 +707,7 @@ export component AppWindow inherits Window {
         if (protocol == 15) { return 8080; }
         if (protocol == 16) { return 1194; }
         if (protocol == 19) { return 53; }
-        if (protocol == 20) { return 500; }
+        if (protocol == 21) { return 500; }
         return 443;
     }
     in-out property <bool> connected: false;
@@ -2413,7 +2413,7 @@ export component AppWindow inherits Window {
                         FieldLabel { text: "CREDENTIAL (UUID / PASSWORD / METHOD:PASSWORD / PSK)"; }
                         LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-userinfo; placeholder-text: "uuid, password, method:password or PSK"; input-type: password; }
                     }
-                    if (root.edit-protocol != 18 && root.edit-protocol != 19 && root.edit-protocol != 20) : HorizontalLayout {
+                    if (root.edit-protocol != 18 && root.edit-protocol != 19 && root.edit-protocol != 21) : HorizontalLayout {
                         spacing: 12px;
                         VerticalLayout {
                             horizontal-stretch: 1;
@@ -2426,7 +2426,7 @@ export component AppWindow inherits Window {
                             LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-transport; placeholder-text: "ws, grpc, http, h2, kcp, quic"; }
                         }
                     }
-                    if (root.edit-protocol != 18 && root.edit-protocol != 19 && root.edit-protocol != 20) : HorizontalLayout {
+                    if (root.edit-protocol != 18 && root.edit-protocol != 19 && root.edit-protocol != 21) : HorizontalLayout {
                         spacing: 12px;
                         VerticalLayout {
                             horizontal-stretch: 1;
