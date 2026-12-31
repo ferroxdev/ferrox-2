@@ -4531,7 +4531,7 @@ fn open_stream(
             crate::xhttp::Served::Session(ureader, xwriter) => {
                 // The handshake rode the setup lane; the served session is long-lived and takes its own thread, so a companion stream's handshake is not queued behind it.
                 let serve = Arc::clone(&serve);
-                crate::budgets::spawn(move || serve(ureader, xwriter, decryption));
+                crate::budgets::spawn(move || serve(ureader, *xwriter, decryption));
             }
             crate::xhttp::Served::Refused => h2out.reset(),
             crate::xhttp::Served::Deferred => {}

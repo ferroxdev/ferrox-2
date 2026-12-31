@@ -1288,7 +1288,7 @@ fn serve_one(stream: &quic::QuicStream, settings: &XhttpSettings, service: &Arc<
         None,
     ) {
         crate::xhttp::Served::Session(reader, writer) => {
-            service.serve(reader, writer);
+            service.serve(reader, *writer);
         }
         crate::xhttp::Served::Refused => out.reset(),
         _ => {
