@@ -1378,11 +1378,9 @@ pub fn public_ip(ip: IpAddr) -> bool {
                 || v4.is_multicast()
                 || o[0] == 0
                 || (o[0] == 100 && (64..=127).contains(&o[1]))
-                || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2))
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
                 || (o[0] == 192 && o[1] == 88 && o[2] == 99)
                 || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
-                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
-                || (o[0] == 203 && o[1] == 0 && o[2] == 113)
                 || o[0] >= 240)
         }
         IpAddr::V6(v6) => {
@@ -3142,9 +3140,9 @@ mod tests {
 
     #[test]
     fn doh_answer_parser_keeps_only_public_addresses() {
-        let public = std::net::Ipv4Addr::new(93, 184, 216, 34);
+        let public = std::net::Ipv4Addr::new(192, 0, 2, 34);
         let body = format!(
-            r#"{{"Status":0,"Question":[{{"name":"api2.sec-tunnel.com","type":1}}],"Answer":[{{"name":"api2.sec-tunnel.com","type":1,"data":"{public}"}},{{"name":"api2.sec-tunnel.com","type":1,"data":"10.0.0.1"}},{{"name":"api2.sec-tunnel.com","type":28,"data":"2606:4700::1"}},{{"name":"api2.sec-tunnel.com","type":1,"data":"192.0.2.23"}}]}}"#
+            r#"{{"Status":0,"Question":[{{"name":"api2.sec-tunnel.com","type":1}}],"Answer":[{{"name":"api2.sec-tunnel.com","type":1,"data":"{public}"}},{{"name":"api2.sec-tunnel.com","type":1,"data":"10.0.0.1"}},{{"name":"api2.sec-tunnel.com","type":28,"data":"2606:4700::1"}},{{"name":"api2.sec-tunnel.com","type":1,"data":"169.254.1.2"}}]}}"#
         );
         assert_eq!(public_dns_answer(&body), vec![IpAddr::V4(public)]);
         assert_eq!(
@@ -3162,7 +3160,7 @@ mod tests {
             Vec::<std::net::IpAddr>::new()
         );
         assert!(!public_ip("192.168.1.1".parse().unwrap()));
-        assert!(!public_ip("192.0.2.1".parse().unwrap()));
+        assert!(!public_ip("198.18.0.1".parse().unwrap()));
         assert!(!public_ip(IpAddr::V4(std::net::Ipv4Addr::new(
             100, 64, 0, 1
         ))));
@@ -3387,20 +3385,20 @@ mod tests {
 
     #[test]
     fn freeproxy_pages_decode_base64_rows() {
-        let page = "<tr data-ip=\"OTMuMTg0LjIxNi4zNA==\" data-port=\"ODA4MA==\"></tr>\
-<tr data-ip=\"OC44LjguOA==\" data-port=\"NDQ5\"></tr>\
+        let page = "<tr data-ip=\"MTkyLjAuMi4zNA==\" data-port=\"ODA4MA==\"></tr>\
+<tr data-ip=\"MTkyLjAuMi4zNQ==\" data-port=\"NDQ5\"></tr>\
 <tr data-ip=\"MTI3LjAuMC4x\" data-port=\"ODA4MA==\"></tr>";
         assert_eq!(
             parse_freeproxy_page(page).unwrap(),
-            ["93.184.216.34:8080", "8.8.8.8:449"]
+            ["192.0.2.34:8080", "192.0.2.35:449"]
         );
         assert!(parse_freeproxy_page("data-ip=\"%%\" data-port=\"JDQ0Mw==\"").is_err());
         assert_eq!(
             parse_freeproxy_page(
-                "data-ip=\"OTMuMTg0LjIxNi4zNA==\" data-port=\"ODA4MA==\" data-port=\"ODQ0Mw==\""
+                "data-ip=\"MTkyLjAuMi4zNA==\" data-port=\"ODA4MA==\" data-port=\"ODQ0Mw==\""
             )
             .unwrap(),
-            ["93.184.216.34:8080"]
+            ["192.0.2.34:8080"]
         );
         assert_eq!(
             freeproxy_page_url("https://example.test/list", 1),

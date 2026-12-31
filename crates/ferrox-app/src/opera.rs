@@ -6330,8 +6330,8 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
         let addr = listener.local_addr().expect("addr");
         let pages = vec![
-            b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n<tr data-ip=\"OTMuMTg0LjIxNi4zNA==\" data-port=\"ODA4MA==\"></tr>".to_vec(),
-            b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n<tr data-ip=\"OTMuMTg0LjIxNi4zNA==\" data-port=\"ODA4MA==\"></tr><tr data-ip=\"OTMuMTg0LjIxNi4zNQ==\" data-port=\"ODQ0Mw==\"></tr>".to_vec(),
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n<tr data-ip=\"MTkyLjAuMi4zNA==\" data-port=\"ODA4MA==\"></tr>".to_vec(),
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n<tr data-ip=\"MTkyLjAuMi4zNA==\" data-port=\"ODA4MA==\"></tr><tr data-ip=\"MTkyLjAuMi4zNQ==\" data-port=\"ODQ0Mw==\"></tr>".to_vec(),
             b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
         ];
         let server = std::thread::spawn(move || {
@@ -6360,7 +6360,7 @@ mod tests {
         assert_eq!(count, 2);
         assert_eq!(
             std::fs::read_to_string(&out).expect("reads"),
-            "93.184.216.34:8080\n93.184.216.35:8443\n"
+            "192.0.2.34:8080\n192.0.2.35:8443\n"
         );
         #[cfg(unix)]
         {

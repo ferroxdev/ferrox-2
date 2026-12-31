@@ -3425,7 +3425,7 @@ mod resolver_tests {
     #[test]
     fn a_stale_answer_past_its_window_is_not_served() {
         let now = Instant::now();
-        let ip: IpAddr = "93.184.216.9".parse().unwrap();
+        let ip: IpAddr = "192.0.2.9".parse().unwrap();
         let answer = || Lookup::Records(vec![ip], 60);
         assert_eq!(
             Resolver::stale_answer(Some((Some(now + Duration::from_secs(1)), answer())), now),
@@ -3468,10 +3468,10 @@ mod resolver_tests {
     fn bootstrap_records_accept_a_matching_answer() {
         let query = build_query(0xBEEF, b"example.com.", 1, None).expect("query");
         let question = parse_query(&query).expect("question");
-        let answer = ip_answer(&question, 0, 60, &[vec![93, 184, 216, 34]]).expect("answer");
+        let answer = ip_answer(&question, 0, 60, &[vec![192, 0, 2, 34]]).expect("answer");
         let (ips, ttl) = Resolver::bootstrap_records(&answer, b"example.com.", Family::A, 0xBEEF)
             .expect("records");
-        assert_eq!(ips, vec!["93.184.216.34".parse::<IpAddr>().unwrap()]);
+        assert_eq!(ips, vec!["192.0.2.34".parse::<IpAddr>().unwrap()]);
         assert_eq!(ttl, 60);
         assert!(
             Resolver::bootstrap_records(&answer, b"example.com.", Family::A, 0x1234).is_none(),
@@ -3490,7 +3490,7 @@ mod resolver_tests {
     /// The bootstrap substitute obeys the same family strategy as configured answers, on both lookup flavours: a useIP4 policy never dials a bootstrap IPv6 (and vice versa).
     #[test]
     fn a_bootstrap_substitute_respects_the_family_strategy() {
-        let v4: IpAddr = "93.184.216.1".parse().unwrap();
+        let v4: IpAddr = "192.0.2.1".parse().unwrap();
         let v6: IpAddr = "2001:db8::1".parse().unwrap();
         assert_eq!(
             Resolver::family_filtered(vec![v4, v6], true, false),
@@ -3513,7 +3513,7 @@ mod resolver_tests {
     #[test]
     fn a_private_answer_for_a_public_name_yields_to_the_bootstrap() {
         let hijack: IpAddr = "10.10.34.36".parse().unwrap();
-        let global: IpAddr = "93.184.216.34".parse().unwrap();
+        let global: IpAddr = "192.0.2.34".parse().unwrap();
         let found = Some((vec![hijack], 300));
         let preferred = Resolver::prefer_bootstrap("edge.example", found.clone(), false, || {
             Some((vec![global], 60))
@@ -3549,7 +3549,7 @@ mod resolver_tests {
     #[test]
     fn globals_first_puts_a_late_global_answer_ahead_of_an_early_forgery() {
         let hijack: IpAddr = "10.10.34.36".parse().unwrap();
-        let global: IpAddr = "93.184.216.34".parse().unwrap();
+        let global: IpAddr = "192.0.2.34".parse().unwrap();
         assert_eq!(
             Resolver::globals_first(vec![hijack, global]),
             vec![global, hijack]
@@ -3582,7 +3582,7 @@ mod resolver_tests {
             let mut query = vec![0u8; usize::from(u16::from_be_bytes(head))];
             stream.read_exact(&mut query).expect("query");
             let question = parse_query(&query).expect("question");
-            let answer = ip_answer(&question, 0, 60, &[vec![93, 184, 216, 9]]).expect("answer");
+            let answer = ip_answer(&question, 0, 60, &[vec![192, 0, 2, 9]]).expect("answer");
             stream
                 .write_all(&(answer.len() as u16).to_be_bytes())
                 .expect("length");
@@ -3596,7 +3596,7 @@ mod resolver_tests {
             .expect("configured"),
         );
         let (ips, _) = resolver.lookup("example.com").expect("tcp retry answers");
-        assert_eq!(ips, vec!["93.184.216.9".parse::<IpAddr>().unwrap()]);
+        assert_eq!(ips, vec!["192.0.2.9".parse::<IpAddr>().unwrap()]);
         udp_thread.join().expect("udp");
         tcp_thread.join().expect("tcp");
     }
@@ -3609,7 +3609,7 @@ mod resolver_tests {
 
     #[test]
     fn a_tun_hijack_names_the_resolver_its_address_uses() {
-        let resolver = Resolver::from_tun(&tun_root("hijack", "93.184.216.53"))
+        let resolver = Resolver::from_tun(&tun_root("hijack", "192.0.2.53"))
             .expect("config")
             .expect("resolver");
         assert_eq!(resolver.servers.len(), 1);
@@ -3618,7 +3618,7 @@ mod resolver_tests {
         assert!(server.skip_fallback);
         assert_eq!(
             server.endpoint.as_ref().expect("endpoint").host,
-            "93.184.216.53"
+            "192.0.2.53"
         );
         assert_eq!(server.endpoint.as_ref().expect("endpoint").port, 53);
     }
@@ -3626,7 +3626,7 @@ mod resolver_tests {
     #[test]
     fn a_tun_without_hijack_names_no_resolver() {
         assert!(
-            Resolver::from_tun(&tun_root("system", "93.184.216.53"))
+            Resolver::from_tun(&tun_root("system", "192.0.2.53"))
                 .expect("config")
                 .is_none()
         );
@@ -3635,7 +3635,7 @@ mod resolver_tests {
     #[test]
     fn a_root_dns_block_wins_over_a_tun_hijack() {
         let config = root(
-            r#"{"dns":{"servers":["93.184.216.54"]},"inbounds":[{"protocol":"tun","settings":{"dns_mode":"hijack","dns_address":["93.184.216.53"]}}]}"#,
+            r#"{"dns":{"servers":["192.0.2.54"]},"inbounds":[{"protocol":"tun","settings":{"dns_mode":"hijack","dns_address":["192.0.2.53"]}}]}"#,
         );
         let resolver = Resolver::from_root(&config)
             .expect("config")
@@ -3647,7 +3647,7 @@ mod resolver_tests {
                 .as_ref()
                 .expect("endpoint")
                 .host,
-            "93.184.216.54"
+            "192.0.2.54"
         );
     }
 
@@ -3682,7 +3682,7 @@ mod resolver_tests {
             cache.insert(
                 "example.com".to_owned(),
                 (
-                    Some((vec!["93.184.216.34".parse().unwrap()], 60)),
+                    Some((vec!["192.0.2.34".parse().unwrap()], 60)),
                     Instant::now() + Duration::from_secs(300),
                 ),
             );
@@ -3700,7 +3700,7 @@ mod resolver_tests {
         assert_eq!(edge.port(), 443);
         assert_eq!(
             edge.ip(),
-            "93.184.216.34".parse::<IpAddr>().unwrap(),
+            "192.0.2.34".parse::<IpAddr>().unwrap(),
             "edge semantics substitute the bootstrap global answer"
         );
         assert_eq!(
@@ -3717,7 +3717,7 @@ mod resolver_tests {
         ) {
             return;
         }
-        install(&tun_root("hijack", "93.184.216.53")).expect("installs");
+        install(&tun_root("hijack", "192.0.2.53")).expect("installs");
         let resolver = installed().expect("a resolver from the hijacking inbound");
         assert!(resolver.servers[0].local_dial);
     }
@@ -3741,7 +3741,7 @@ mod resolver_tests {
             let (len, peer) = socket.recv_from(&mut buf).expect("query");
             count.fetch_add(1, Ordering::SeqCst);
             let question = parse_query(&buf[..len]).expect("question");
-            let answer = ip_answer(&question, 0, 120, &[vec![93, 184, 216, 7]]).expect("answer");
+            let answer = ip_answer(&question, 0, 120, &[vec![192, 0, 2, 7]]).expect("answer");
             socket.send_to(&answer, peer).expect("reply");
         });
         let resolver = Arc::new(
@@ -3753,7 +3753,7 @@ mod resolver_tests {
         );
         *INSTALLED.lock().expect("lock") = Some(Arc::clone(&resolver));
         let addrs = crate::proxy::resolve_edge_addrs("edge.test", 443).expect("resolves");
-        assert_eq!(addrs, vec![SocketAddr::from(([93, 184, 216, 7], 443))]);
+        assert_eq!(addrs, vec![SocketAddr::from(([192, 0, 2, 7], 443))]);
         assert_eq!(seen.load(Ordering::SeqCst), 1);
     }
 
@@ -3776,7 +3776,7 @@ mod resolver_tests {
                     28 => vec![vec![
                         0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
                     ]],
-                    _ => vec![vec![93, 184, 216, 1]],
+                    _ => vec![vec![192, 0, 2, 1]],
                 };
                 let answer = ip_answer(&question, 0, 120, &records).expect("answer");
                 socket.send_to(&answer, peer).expect("reply");
@@ -3819,7 +3819,7 @@ mod resolver_tests {
                     .expect("lock")
                     .push(u16::from_be_bytes([buf[0], buf[1]]));
                 let question = parse_query(&buf[..len]).expect("question");
-                let answer = ip_answer(&question, 0, 60, &[vec![93, 184, 216, 7]]).expect("answer");
+                let answer = ip_answer(&question, 0, 60, &[vec![192, 0, 2, 7]]).expect("answer");
                 let _ = socket.send_to(&answer, peer);
             }
         });
@@ -3872,7 +3872,7 @@ mod resolver_tests {
                 resp.extend_from_slice(&[0, 1, 0, 1]);
                 resp.extend_from_slice(&60u32.to_be_bytes());
                 resp.extend_from_slice(&[0, 4]);
-                resp.extend_from_slice(&[93, 184, 218, 99]);
+                resp.extend_from_slice(&[203, 0, 113, 99]);
                 let _ = socket.send_to(&resp, peer);
                 let _ = len;
             }
@@ -3901,7 +3901,7 @@ mod resolver_tests {
             let mut buf = [0u8; 512];
             let (len, peer) = socket.recv_from(&mut buf).expect("query");
             let question = parse_query(&buf[..len]).expect("question");
-            let answer = ip_answer(&question, 0, 60, &[vec![93, 184, 216, 9]]).expect("answer");
+            let answer = ip_answer(&question, 0, 60, &[vec![192, 0, 2, 9]]).expect("answer");
             socket.send_to(&answer, peer).expect("reply");
         });
         let resolver = Resolver::from_root(&root(&format!(
@@ -3911,7 +3911,7 @@ mod resolver_tests {
         .expect("configured");
         assert_eq!(
             resolver.script_query(0, "example.com", true, false, false),
-            Lookup::Records(vec!["93.184.216.9".parse().unwrap()], 60)
+            Lookup::Records(vec!["192.0.2.9".parse().unwrap()], 60)
         );
     }
 
@@ -3938,7 +3938,7 @@ mod resolver_tests {
             let mut buf = [0u8; 512];
             let (len, peer) = answer.recv_from(&mut buf).expect("query");
             let question = parse_query(&buf[..len]).expect("question");
-            let reply = ip_answer(&question, 0, 60, &[vec![93, 184, 216, 9]]).expect("answer");
+            let reply = ip_answer(&question, 0, 60, &[vec![192, 0, 2, 9]]).expect("answer");
             answer.send_to(&reply, peer).expect("reply");
         });
         let resolver = Arc::new(
@@ -3950,7 +3950,7 @@ mod resolver_tests {
         );
         assert_eq!(
             resolver.script_lookup("example.com", true, false, false),
-            Lookup::Records(vec!["93.184.216.9".parse().unwrap()], 60)
+            Lookup::Records(vec!["192.0.2.9".parse().unwrap()], 60)
         );
     }
 
@@ -3965,7 +3965,7 @@ mod resolver_tests {
             let mut buf = [0u8; 512];
             let (len, peer) = socket.recv_from(&mut buf).expect("query");
             let question = parse_query(&buf[..len]).expect("question");
-            let answer = ip_answer(&question, 0, 120, &[vec![93, 184, 216, 1]]).expect("answer");
+            let answer = ip_answer(&question, 0, 120, &[vec![192, 0, 2, 1]]).expect("answer");
             socket.send_to(&answer, peer).expect("reply");
         });
         let resolver = Arc::new(
@@ -3979,7 +3979,7 @@ mod resolver_tests {
         let (answer, counts) = ferrox_core::alloc_count::measure(|| resolver.lookup("example.com"));
         assert_eq!(
             answer.expect("cached").0,
-            vec!["93.184.216.1".parse::<IpAddr>().unwrap()]
+            vec!["192.0.2.1".parse::<IpAddr>().unwrap()]
         );
         assert_eq!(
             counts.allocs, 2,
@@ -4397,8 +4397,8 @@ mod resolver_tests {
         let first = std::net::UdpSocket::bind("127.0.0.1:0").expect("first bind");
         let second = std::net::UdpSocket::bind("127.0.0.1:0").expect("second bind");
         for (socket, ip) in [
-            (first.try_clone().expect("first clone"), [93, 184, 216, 1]),
-            (second.try_clone().expect("second clone"), [93, 184, 217, 1]),
+            (first.try_clone().expect("first clone"), [192, 0, 2, 1]),
+            (second.try_clone().expect("second clone"), [198, 51, 100, 1]),
         ] {
             socket
                 .set_read_timeout(Some(Duration::from_secs(5)))
@@ -4416,15 +4416,15 @@ mod resolver_tests {
         let resolver = Arc::new(
             Resolver::from_root(&root(&format!(
                 r#"{{"dns":{{"queryStrategy":"UseIP4","servers":[
-                {{"address":"udp://127.0.0.1:{first_port}","expectedIPs":["93.184.217.0/24"]}},
-                {{"address":"udp://127.0.0.1:{second_port}","expectedIPs":["93.184.217.0/24"]}}
+                {{"address":"udp://127.0.0.1:{first_port}","expectedIPs":["198.51.100.0/24"]}},
+                {{"address":"udp://127.0.0.1:{second_port}","expectedIPs":["198.51.100.0/24"]}}
             ]}}}}"#
             )))
             .expect("resolver")
             .expect("configured"),
         );
         let (ips, _) = resolver.lookup("example.com").expect("filtered");
-        assert_eq!(ips, vec!["93.184.217.1".parse::<IpAddr>().unwrap()]);
+        assert_eq!(ips, vec!["198.51.100.1".parse::<IpAddr>().unwrap()]);
     }
 
     #[test]
@@ -4442,7 +4442,7 @@ mod resolver_tests {
                 &question,
                 0,
                 60,
-                &[vec![93, 184, 217, 1], vec![93, 184, 216, 1]],
+                &[vec![198, 51, 100, 1], vec![192, 0, 2, 1]],
             )
             .expect("answer");
             socket.send_to(&answer, peer).expect("reply");
@@ -4450,14 +4450,14 @@ mod resolver_tests {
         let resolver = Arc::new(
             Resolver::from_root(&root(&format!(
                 r#"{{"dns":{{"queryStrategy":"UseIP4","servers":[
-                {{"address":"udp://127.0.0.1:{port}","expectedIPs":["*","93.184.217.0/24"]}}
+                {{"address":"udp://127.0.0.1:{port}","expectedIPs":["*","198.51.100.0/24"]}}
             ]}}}}"#
             )))
             .expect("resolver")
             .expect("configured"),
         );
         let (ips, _) = resolver.lookup("example.com").expect("prior");
-        assert_eq!(ips, vec!["93.184.217.1".parse::<IpAddr>().unwrap()]);
+        assert_eq!(ips, vec!["198.51.100.1".parse::<IpAddr>().unwrap()]);
     }
 
     #[test]
@@ -4530,7 +4530,7 @@ mod resolver_tests {
             let answer = ip_answer(&question, 3, 60, &[]).expect("answer");
             first_server.send_to(&answer, peer).expect("reply");
         });
-        std::thread::spawn(move || answer_ip(&second_server, [93, 184, 217, 1]));
+        std::thread::spawn(move || answer_ip(&second_server, [198, 51, 100, 1]));
         let resolver = Arc::new(
             Resolver::from_root(&root(&format!(
                 r#"{{"dns":{{"queryStrategy":"UseIP4","servers":[
@@ -4543,7 +4543,7 @@ mod resolver_tests {
         );
         assert_eq!(
             resolver.lookup("example.com"),
-            Some((vec!["93.184.217.1".parse().unwrap()], 60))
+            Some((vec!["198.51.100.1".parse().unwrap()], 60))
         );
     }
 
@@ -4560,10 +4560,10 @@ mod resolver_tests {
             let (len, peer) = slow_server.recv_from(&mut buf).expect("query");
             std::thread::sleep(Duration::from_secs(1));
             let question = parse_query(&buf[..len]).expect("question");
-            let answer = ip_answer(&question, 0, 60, &[vec![93, 184, 216, 1]]).expect("answer");
+            let answer = ip_answer(&question, 0, 60, &[vec![192, 0, 2, 1]]).expect("answer");
             slow_server.send_to(&answer, peer).expect("reply");
         });
-        std::thread::spawn(move || answer_ip(&fast_server, [93, 184, 217, 1]));
+        std::thread::spawn(move || answer_ip(&fast_server, [198, 51, 100, 1]));
         let resolver = Arc::new(
             Resolver::from_root(&root(&format!(
                 r#"{{"dns":{{"enableParallelQuery":true,"queryStrategy":"UseIP4","servers":[
@@ -4576,7 +4576,7 @@ mod resolver_tests {
         );
         assert_eq!(
             resolver.lookup("example.com"),
-            Some((vec!["93.184.217.1".parse().unwrap()], 60))
+            Some((vec!["198.51.100.1".parse().unwrap()], 60))
         );
     }
 
@@ -4594,7 +4594,7 @@ mod resolver_tests {
                     std::thread::sleep(Duration::from_millis(50));
                     let question = parse_query(&buf[..len]).expect("question");
                     let answer =
-                        ip_answer(&question, 0, 60, &[[93, 184, 217, 1].to_vec()]).expect("answer");
+                        ip_answer(&question, 0, 60, &[[198, 51, 100, 1].to_vec()]).expect("answer");
                     let _ = socket.send_to(&answer, peer);
                 }
             });
@@ -4620,7 +4620,7 @@ mod resolver_tests {
         for lookup in lookups {
             assert_eq!(
                 lookup.join().expect("joins"),
-                Some((vec!["93.184.217.1".parse().unwrap()], 60))
+                Some((vec!["198.51.100.1".parse().unwrap()], 60))
             );
         }
         assert_eq!(resolver.pool_workers(), 3, "one worker per server");
@@ -4642,10 +4642,10 @@ mod resolver_tests {
             let (len, peer) = first_server.recv_from(&mut buf).expect("query");
             std::thread::sleep(Duration::from_millis(300));
             let question = parse_query(&buf[..len]).expect("question");
-            let answer = ip_answer(&question, 0, 60, &[vec![93, 184, 216, 1]]).expect("answer");
+            let answer = ip_answer(&question, 0, 60, &[vec![192, 0, 2, 1]]).expect("answer");
             first_server.send_to(&answer, peer).expect("reply");
         });
-        std::thread::spawn(move || answer_ip(&second_server, [93, 184, 217, 1]));
+        std::thread::spawn(move || answer_ip(&second_server, [198, 51, 100, 1]));
         let resolver = Arc::new(
             Resolver::from_root(&root(&format!(
                 r#"{{"dns":{{"enableParallelQuery":true,"queryStrategy":"UseIP4","servers":[
@@ -4658,7 +4658,7 @@ mod resolver_tests {
         );
         assert_eq!(
             resolver.lookup("example.com"),
-            Some((vec!["93.184.216.1".parse().unwrap()], 60))
+            Some((vec!["192.0.2.1".parse().unwrap()], 60))
         );
     }
 
@@ -4667,10 +4667,10 @@ mod resolver_tests {
         let resolver = Arc::new(
             Resolver::from_root(&root(
                 r#"{"dns":{"servers":[
-                    {"address":"udp://93.184.216.1","tag":"same"},
-                    {"address":"udp://93.184.216.2","tag":"same"},
-                    {"address":"udp://93.184.216.3","tag":"other"},
-                    "udp://93.184.216.4"
+                    {"address":"udp://192.0.2.1","tag":"same"},
+                    {"address":"udp://192.0.2.2","tag":"same"},
+                    {"address":"udp://192.0.2.3","tag":"other"},
+                    "udp://192.0.2.4"
                 ]}}"#,
             ))
             .expect("resolver")
@@ -4689,8 +4689,8 @@ mod resolver_tests {
         let resolver = Arc::new(
             Resolver::from_root(&root(
                 r#"{"dns":{"servers":[
-                    {"address":"udp://93.184.216.1","policyID":1},
-                    {"address":"udp://93.184.216.2"}
+                    {"address":"udp://192.0.2.1","policyID":1},
+                    {"address":"udp://192.0.2.2"}
                 ]}}"#,
             ))
             .expect("resolver")
@@ -4709,8 +4709,8 @@ mod resolver_tests {
         let resolver = Arc::new(
             Resolver::from_root(&root(
                 r#"{"dns":{"tag":"dns-in","servers":[
-                    {"address":"udp://93.184.216.1","tag":"server-in"},
-                    {"address":"udp://93.184.216.2"}
+                    {"address":"udp://192.0.2.1","tag":"server-in"},
+                    {"address":"udp://192.0.2.2"}
                 ]}}"#,
             ))
             .expect("resolver")
@@ -4724,8 +4724,8 @@ mod resolver_tests {
     fn a_nameserver_id_is_what_the_script_table_exposes() {
         let resolver = Resolver::from_root(&root(
             r#"{"dns":{"servers":[
-                {"address":"udp://93.184.216.1","id":"primary","tag":"server-in"},
-                {"address":"udp://93.184.216.2"}
+                {"address":"udp://192.0.2.1","id":"primary","tag":"server-in"},
+                {"address":"udp://192.0.2.2"}
             ]}}"#,
         ))
         .expect("resolver")
@@ -4738,15 +4738,15 @@ mod resolver_tests {
 
     #[test]
     fn the_local_spellings_and_doq_keep_the_direct_dial() {
-        for address in ["tcp+local://93.184.216.1", "https+local://93.184.216.1"] {
+        for address in ["tcp+local://192.0.2.1", "https+local://192.0.2.1"] {
             let (_, _, _, _, local) = parse_address(address, None).expect("address");
             assert!(local, "{address} is a local dial");
         }
-        for address in ["tcp://93.184.216.1", "https://93.184.216.1"] {
+        for address in ["tcp://192.0.2.1", "https://192.0.2.1"] {
             let (_, _, _, _, local) = parse_address(address, None).expect("address");
             assert!(!local, "{address} rides the route");
         }
-        for address in ["quic://93.184.216.1", "quic+local://93.184.216.1"] {
+        for address in ["quic://192.0.2.1", "quic+local://192.0.2.1"] {
             let (_, _, _, _, local) = parse_address(address, None).expect("address");
             assert!(local, "{address} is the reference's direct DoQ dial");
         }
@@ -4756,22 +4756,22 @@ mod resolver_tests {
     #[test]
     fn auto_and_the_explicit_carriers_parse_per_resolver() {
         for (address, transport, port) in [
-            ("auto://93.184.216.1", Transport::Auto, 53),
-            ("auto+local://93.184.216.1", Transport::Auto, 53),
-            ("udp://93.184.216.1", Transport::Udp, 53),
-            ("tcp://93.184.216.1", Transport::Tcp, 53),
-            ("tls://93.184.216.1", Transport::Tls, 853),
+            ("auto://192.0.2.1", Transport::Auto, 53),
+            ("auto+local://192.0.2.1", Transport::Auto, 53),
+            ("udp://192.0.2.1", Transport::Udp, 53),
+            ("tcp://192.0.2.1", Transport::Tcp, 53),
+            ("tls://192.0.2.1", Transport::Tls, 853),
             (
-                "https://93.184.216.1/dns-query",
+                "https://192.0.2.1/dns-query",
                 Transport::Doh { cleartext: false },
                 443,
             ),
             (
-                "h2c://93.184.216.1/dns-query",
+                "h2c://192.0.2.1/dns-query",
                 Transport::Doh { cleartext: true },
                 80,
             ),
-            ("quic://93.184.216.1", Transport::Doq, 853),
+            ("quic://192.0.2.1", Transport::Doq, 853),
         ] {
             let (parsed, endpoint, _, _, local) = parse_address(address, None).expect("address");
             assert_eq!(parsed, transport, "{address}");
@@ -4866,12 +4866,12 @@ mod resolver_tests {
             .expect("timeout");
         let hits = std::sync::Arc::new(AtomicUsize::new(0));
         serve_udp(udp, std::sync::Arc::clone(&hits), |query| {
-            answer_with(query, [93, 184, 216, 1])
+            answer_with(query, [192, 0, 2, 1])
         });
         tcp.set_nonblocking(true).expect("nonblocking");
         let resolver = auto_resolver(port, None);
         let (ips, _) = resolver.lookup("example.com").expect("udp answers");
-        assert_eq!(ips, vec!["93.184.216.1".parse::<IpAddr>().unwrap()]);
+        assert_eq!(ips, vec!["192.0.2.1".parse::<IpAddr>().unwrap()]);
         assert_eq!(
             hits.load(Ordering::SeqCst),
             1,
@@ -4892,11 +4892,11 @@ mod resolver_tests {
         let streams = std::sync::Arc::new(AtomicUsize::new(0));
         serve_udp(udp, std::sync::Arc::clone(&datagrams), truncated);
         serve_tcp(tcp, std::sync::Arc::clone(&streams), |query| {
-            answer_with(query, [93, 184, 216, 9])
+            answer_with(query, [192, 0, 2, 9])
         });
         let resolver = auto_resolver(port, None);
         let (ips, _) = resolver.lookup("example.com").expect("tcp answers");
-        assert_eq!(ips, vec!["93.184.216.9".parse::<IpAddr>().unwrap()]);
+        assert_eq!(ips, vec!["192.0.2.9".parse::<IpAddr>().unwrap()]);
         assert_eq!(datagrams.load(Ordering::SeqCst), 1);
         assert_eq!(streams.load(Ordering::SeqCst), 1);
     }
@@ -4906,14 +4906,14 @@ mod resolver_tests {
         let (udp, tcp, port) = same_port();
         let streams = std::sync::Arc::new(AtomicUsize::new(0));
         serve_tcp(tcp, std::sync::Arc::clone(&streams), |query| {
-            answer_with(query, [93, 184, 216, 7])
+            answer_with(query, [192, 0, 2, 7])
         });
         let _silent = udp;
         let resolver = auto_resolver(port, Some(100));
         let (ips, _) = resolver
             .lookup("example.com")
             .expect("tcp answers after the silent UDP");
-        assert_eq!(ips, vec!["93.184.216.7".parse::<IpAddr>().unwrap()]);
+        assert_eq!(ips, vec!["192.0.2.7".parse::<IpAddr>().unwrap()]);
         assert_eq!(streams.load(Ordering::SeqCst), 1);
     }
 
@@ -4926,7 +4926,7 @@ mod resolver_tests {
         let streams = std::sync::Arc::new(AtomicUsize::new(0));
         serve_udp(udp, std::sync::Arc::clone(&datagrams), truncated);
         serve_tcp(tcp, std::sync::Arc::clone(&streams), |query| {
-            answer_with(query, [93, 184, 216, 9])
+            answer_with(query, [192, 0, 2, 9])
         });
         let resolver = auto_resolver(port, None);
         assert!(
@@ -5191,9 +5191,9 @@ mod a_literal_name_never_asks_the_bootstrap_set {
     #[test]
     fn a_literal_name_never_asks_the_bootstrap_set() {
         let asked = Cell::new(false);
-        let found = Resolver::prefer_bootstrap("93.184.216.9", None, false, || {
+        let found = Resolver::prefer_bootstrap("192.0.2.9", None, false, || {
             asked.set(true);
-            Some((vec![std::net::IpAddr::from([93, 184, 216, 1])], 300))
+            Some((vec![std::net::IpAddr::from([192, 0, 2, 1])], 300))
         });
         assert!(!asked.get(), "a literal must not enter the bootstrap set");
         assert!(found.is_none());
@@ -5204,7 +5204,7 @@ mod a_literal_name_never_asks_the_bootstrap_set {
         let asked = Cell::new(false);
         let found = Resolver::prefer_bootstrap("antpeak.com", None, false, || {
             asked.set(true);
-            Some((vec![std::net::IpAddr::from([93, 184, 216, 1])], 300))
+            Some((vec![std::net::IpAddr::from([192, 0, 2, 1])], 300))
         });
         assert!(asked.get(), "a public name still asks the bootstrap set");
         assert!(found.is_some());

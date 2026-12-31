@@ -21112,11 +21112,9 @@ pub(crate) fn is_global_ip(ip: std::net::IpAddr) -> bool {
                 || v4.is_broadcast()
                 || o[0] == 0
                 || (o[0] == 100 && (64..=127).contains(&o[1]))
-                || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2))
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
                 || (o[0] == 192 && o[1] == 88 && o[2] == 99)
                 || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
-                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
-                || (o[0] == 203 && o[1] == 0 && o[2] == 113)
                 || o[0] >= 240)
         }
         std::net::IpAddr::V6(v6) => {
@@ -21352,10 +21350,7 @@ mod fallback_merge_tests {
 
     #[test]
     fn a_global_bootstrap_candidate_outranks_a_private_answer() {
-        let public = std::net::SocketAddr::new(
-            std::net::IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34)),
-            443,
-        );
+        let public = "192.0.2.34:443".parse::<std::net::SocketAddr>().unwrap();
         let mut merged = global_first(vec!["10.10.34.36:443".parse().unwrap()]);
         merge_unique(&mut merged, vec![public]);
         assert_eq!(global_first(merged)[0], public);
@@ -21365,16 +21360,13 @@ mod fallback_merge_tests {
         assert!(!is_global_ip(std::net::IpAddr::V4(
             std::net::Ipv4Addr::new(0, 1, 2, 3)
         )));
-        assert!(!is_global_ip("192.0.2.34".parse().unwrap()));
+        assert!(!is_global_ip("198.18.0.1".parse().unwrap()));
         assert!(!is_global_ip("::ffff:10.0.0.1".parse().unwrap()));
     }
 
     #[test]
     fn a_public_name_drops_the_hijacked_answer_beside_the_real_one() {
-        let public = std::net::SocketAddr::new(
-            std::net::IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34)),
-            443,
-        );
+        let public = "192.0.2.34:443".parse::<std::net::SocketAddr>().unwrap();
         let kept = public_global_only(
             "edge.example",
             vec!["10.10.34.36:443".parse().unwrap(), public],

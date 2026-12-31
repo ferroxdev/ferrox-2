@@ -856,10 +856,10 @@ pub(crate) fn validate_opera_options(options: &Options) -> Result<(), String> {
     if socks_mode == "socks" && options.vpn {
         return Err("opera: --vpn and --socks-mode socks cannot both own the capture".to_owned());
     }
-    let upstream = if !o.proxy.is_empty() {
-        o.proxy.as_str()
-    } else {
+    let upstream = if o.proxy.is_empty() {
         options.upstream.as_str()
+    } else {
+        o.proxy.as_str()
     };
     if o.upstream_tunnel && upstream.is_empty() {
         return Err("opera: --upstream-tunnel needs an upstream proxy".to_owned());
@@ -3069,8 +3069,7 @@ mod tests {
                     # python comment
                     // line comment
                     "inbounds": [
-                        /* block comment */
-                        {"protocol": "socks", "listen": "127.0.0.1", "port": 1080,},
+                        {"protocol": "socks", /* block comment */ "listen": "127.0.0.1", "port": 1080,},
                     ],
                     "outbounds": [],
                 }"#,
