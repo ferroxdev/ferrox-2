@@ -43757,21 +43757,29 @@ fn serve_socks_udp_foxy(
     if let Some(associate) = associate {
         let _ = associate.set_read_timeout(Some(budgets::SESSION_POLL));
     }
-    let mut streams: HashMap<SocketAddr, crate::foxy::Datagram> = HashMap::new();
+    // One reader thread per destination lane, blocking in the lane's own read: the relay thread's receive wait must never pace a reply, or a ping-pong exchange pays a full poll quantum per leg in each direction. Replies leave from the reader the moment the lane hands them over.
+    struct Lane {
+        lane: std::sync::Arc<std::sync::Mutex<crate::foxy::Datagram>>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        dead: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+    let client_src: std::sync::Arc<std::sync::Mutex<Option<SocketAddr>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let activity: std::sync::Arc<std::sync::Mutex<std::time::Instant>> =
+        std::sync::Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
+    let mut streams: HashMap<SocketAddr, Lane> = HashMap::new();
     let mut buf = udp_buffer();
-    let mut datagram = udp_buffer();
-    let mut reply = Vec::with_capacity(UDP_BUF);
     let mut pinned = None;
-    let mut client = None;
-    let mut quiet = Instant::now();
     loop {
+        streams.retain(|_, lane| !lane.dead.load(std::sync::atomic::Ordering::Relaxed));
         // The client's datagrams go out as a burst: one per pass would pace the upload at the tick, and a burst is what an app sends.
         let mut ended = false;
         for _ in 0..UDP_BURST {
             match relay.recv_from(&mut buf) {
                 Ok((n, src)) => {
+                    let idle = activity.lock().map(|at| at.elapsed()).unwrap_or_default();
                     if !source_admitted(peer, pinned, src) {
-                        if quiet.elapsed() >= budgets::udp_idle() {
+                        if idle >= budgets::udp_idle() {
                             ended = true;
                             break;
                         }
@@ -43783,22 +43791,91 @@ fn serve_socks_udp_foxy(
                     if payload.is_empty() {
                         continue;
                     }
-                    quiet = Instant::now();
+                    if let Ok(mut at) = activity.lock() {
+                        *at = std::time::Instant::now();
+                    }
                     pin_address(&mut pinned, src);
-                    client = Some(src);
+                    if let Ok(mut slot) = client_src.lock() {
+                        *slot = Some(src);
+                    }
                     if !streams.contains_key(&dest) && streams.len() >= 256 {
                         continue;
                     }
-                    if let std::collections::hash_map::Entry::Vacant(slot) = streams.entry(dest)
+                    if !streams.contains_key(&dest)
                         && let Some(lane) = foxy_udp_dial(foxy, &dest)
                     {
-                        slot.insert(lane);
+                        let lane = std::sync::Arc::new(std::sync::Mutex::new(lane));
+                        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        let dead = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        let (reader_lane, reader_stop, reader_dead) = (
+                            std::sync::Arc::clone(&lane),
+                            std::sync::Arc::clone(&stop),
+                            std::sync::Arc::clone(&dead),
+                        );
+                        let Ok(reader_relay) = relay.try_clone() else {
+                            continue;
+                        };
+                        let (reader_src, reader_activity) = (
+                            std::sync::Arc::clone(&client_src),
+                            std::sync::Arc::clone(&activity),
+                        );
+                        std::thread::spawn(move || {
+                            let mut datagram = udp_buffer();
+                            let mut reply = Vec::with_capacity(UDP_BUF);
+                            let mut out = Vec::new();
+                            loop {
+                                if reader_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                                    break;
+                                }
+                                let read = {
+                                    let Ok(mut lane) = reader_lane.lock() else {
+                                        break;
+                                    };
+                                    lane.read(&mut datagram)
+                                };
+                                match read {
+                                    Ok(0) => {
+                                        reader_dead
+                                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                                        break;
+                                    }
+                                    Ok(m) => {
+                                        if let Ok(mut at) = reader_activity.lock() {
+                                            *at = std::time::Instant::now();
+                                        }
+                                        let src = reader_src.lock().ok().and_then(|slot| *slot);
+                                        if let Some(src) = src {
+                                            let (head, payload) =
+                                                socks_udp_parts(&mut reply, &dest, &datagram[..m]);
+                                            out.clear();
+                                            out.extend_from_slice(head);
+                                            out.extend_from_slice(payload);
+                                            let _ = reader_relay.send_to(&out, src);
+                                        }
+                                    }
+                                    Err(error) if is_timeout(&error) => {}
+                                    Err(_) => {
+                                        reader_dead
+                                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                                        break;
+                                    }
+                                }
+                            }
+                        });
+                        streams.insert(dest, Lane { lane, stop, dead });
                     }
-                    if let Some(lane) = streams.get_mut(&dest) {
-                        match lane.write(payload) {
-                            // A lane whose credit the edge has not granted yet loses the datagram rather than the lane: reading is what earns the grant back, and this pass reads for every stream below.
+                    if let Some(entry) = streams.get(&dest) {
+                        let write = {
+                            let Ok(mut lane) = entry.lane.lock() else {
+                                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "lane"))
+                            };
+                            lane.write(payload)
+                        };
+                        match write {
+                            // A lane whose credit the edge has not granted yet loses the datagram rather than the lane: reading is what earns the grant back, and the reader thread keeps reading.
                             Err(error) if is_timeout(&error) => {}
                             Err(_) => {
+                                entry.stop.store(true, std::sync::atomic::Ordering::Relaxed);
                                 streams.remove(&dest);
                             }
                             Ok(_) => {}
@@ -43806,8 +43883,8 @@ fn serve_socks_udp_foxy(
                     }
                 }
                 Err(error) if is_timeout(&error) => {
-                    ended =
-                        associate.is_some_and(peer_left) || quiet.elapsed() >= budgets::udp_idle();
+                    let idle = activity.lock().map(|at| at.elapsed()).unwrap_or_default();
+                    ended = associate.is_some_and(peer_left) || idle >= budgets::udp_idle();
                     break;
                 }
                 Err(_) => {
@@ -43819,33 +43896,9 @@ fn serve_socks_udp_foxy(
         if ended {
             break;
         }
-        let mut dead = Vec::new();
-        for (dest, lane) in &mut streams {
-            for _ in 0..UDP_BURST {
-                match lane.read(&mut datagram) {
-                    // A stream the edge closed is gone: the next datagram for that destination dials a fresh one.
-                    Ok(0) => {
-                        dead.push(*dest);
-                        break;
-                    }
-                    Ok(n) => {
-                        quiet = Instant::now();
-                        if let Some(src) = client {
-                            let (head, payload) = socks_udp_parts(&mut reply, dest, &datagram[..n]);
-                            let _ = send_to_two(relay, head, payload, src);
-                        }
-                    }
-                    Err(error) if is_timeout(&error) => break,
-                    Err(_) => {
-                        dead.push(*dest);
-                        break;
-                    }
-                }
-            }
-        }
-        for dest in dead {
-            streams.remove(&dest);
-        }
+    }
+    for entry in streams.values() {
+        entry.stop.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
