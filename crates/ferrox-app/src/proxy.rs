@@ -44305,38 +44305,41 @@ fn foxy_udp_dial(foxy: &FoxyOut, dest: &SocketAddr) -> Option<crate::foxy::Datag
                         continue;
                     };
                     match crate::foxy::H3::open_udp(&dial, &host, dest.port(), lease) {
-                        Ok(mut lane) => {
+                        Ok(lane) => {
+                            let mut lane = crate::foxy::Datagram::H3(Box::new(lane));
                             let _ = lane.set_relay_quantum(UDP_POLL);
                             debug_lane(edge, carrier, || format!("udp opened for {dest}"));
                             clear_limited(&foxy.limited_strikes, &foxy.limited_until);
                             foxy.carrier_answered(edge, carrier);
                             foxy.note_carrier("udp", carrier);
-                            return Some(crate::foxy::Datagram::H3(Box::new(lane)));
+                            return Some(lane);
                         }
                         Err(failure) => failure,
                     }
                 }
                 crate::foxy::Carrier::H1 => {
                     match crate::foxy::open_udp_h1(&dial, &host, dest.port()) {
-                        Ok(mut lane) => {
+                        Ok(lane) => {
+                            let mut lane = crate::foxy::Datagram::H1(Box::new(lane));
                             let _ = lane.set_relay_quantum(UDP_POLL);
                             debug_lane(edge, carrier, || format!("udp opened for {dest}"));
                             clear_limited(&foxy.limited_strikes, &foxy.limited_until);
                             foxy.carrier_answered(edge, carrier);
                             foxy.note_carrier("udp", carrier);
-                            return Some(crate::foxy::Datagram::H1(Box::new(lane)));
+                            return Some(lane);
                         }
                         Err(failure) => failure,
                     }
                 }
                 _ => match crate::foxy::open_udp(&dial, &host, dest.port()) {
-                    Ok(mut lane) => {
+                    Ok(lane) => {
+                        let mut lane = crate::foxy::Datagram::H2(Box::new(lane));
                         let _ = lane.set_relay_quantum(UDP_POLL);
                         debug_lane(edge, carrier, || format!("udp opened for {dest}"));
                         clear_limited(&foxy.limited_strikes, &foxy.limited_until);
                         foxy.carrier_answered(edge, carrier);
                         foxy.note_carrier("udp", carrier);
-                        return Some(crate::foxy::Datagram::H2(Box::new(lane)));
+                        return Some(lane);
                     }
                     Err(failure) => failure,
                 },
