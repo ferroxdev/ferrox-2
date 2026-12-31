@@ -165,9 +165,11 @@ fn listable(options: &Json, key: &str) -> Result<Option<String>, String> {
 fn listable_paths(options: &Json, key: &str) -> Result<Vec<String>, String> {
     match options.get(key) {
         None | Some(Json::Null) => Ok(Vec::new()),
-        Some(Json::Str(value)) => Ok((!value.is_empty())
-            .then(|| vec![value.clone()])
-            .unwrap_or_default()),
+        Some(Json::Str(value)) => Ok(if value.is_empty() {
+            Vec::new()
+        } else {
+            vec![value.clone()]
+        }),
         Some(Json::Arr(values)) => values
             .iter()
             .map(|value| {
