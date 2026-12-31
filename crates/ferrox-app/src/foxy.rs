@@ -1326,7 +1326,7 @@ impl OperaTls {
             .write_all_slices(&foxy::connect_request(target, OPERA_BASIC_HEAD, credential))
             .map_err(|_| Failure::Io)?;
         let _ = self.tls.get_ref().set_write_timeout(None);
-        let (status, carried) = head_within(&mut self.tls, None, wait)?;
+        let (status, carried) = head_within(&mut self.tls, None, wait, &|_, _| Ok(()))?;
         opened(status)?;
         Ok(Tls1 {
             tls: self.tls,
@@ -1362,7 +1362,16 @@ fn head<S: Read>(
     io: &mut S,
     refused_target: Option<(&[u8], &[u8])>,
 ) -> Result<(u16, Vec<u8>), Failure> {
-    head_within(io, refused_target, crate::budgets::head_arrival())
+    head_checked(io, refused_target, |_, _| Ok(()))
+}
+
+/// The head walk with the caller's own verdict on the answer, run where the octets landed so a rejected head costs no tail.
+fn head_checked<S: Read>(
+    io: &mut S,
+    refused_target: Option<(&[u8], &[u8])>,
+    verify: impl Fn(&[u8], u16) -> Result<(), Failure>,
+) -> Result<(u16, Vec<u8>), Failure> {
+    head_within(io, refused_target, crate::budgets::head_arrival(), &verify)
 }
 
 /// The head walk bounded by an explicit wait instead of the lane's configured arrival budget.
@@ -1370,6 +1379,7 @@ fn head_within<S: Read>(
     io: &mut S,
     refused_target: Option<(&[u8], &[u8])>,
     wait: Duration,
+    verify: &impl Fn(&[u8], u16) -> Result<(), Failure>,
 ) -> Result<(u16, Vec<u8>), Failure> {
     // The budget bounds the whole head, not one read of it: a drip that keeps every read inside the socket's arm still ends at the wall.
     let until = Instant::now() + wait;
