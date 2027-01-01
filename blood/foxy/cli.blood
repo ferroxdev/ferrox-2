@@ -2606,7 +2606,7 @@ fn serve(
     country: str,
     city: str,
     pass: Pass,
-    renew_setup: Option<RenewalSetup>,
+    move renew_setup: Option<RenewalSetup>,
     move ladder: Vec<Candidate>,
     move upstream: Option<Upstream>,
     move settings: FoxySettings,
