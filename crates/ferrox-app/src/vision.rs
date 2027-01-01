@@ -1656,6 +1656,55 @@ mod tests {
         assert_eq!(frames, 512, "the walk saw every frame");
     }
 
+    /// The same walk the ops probe prices, timed so `seconds-per-framed-read` reads a
+    /// number. Run by bench.yml's framed-read step, not by `cargo test`.
+    #[test]
+    #[ignore = "timed by bench.yml's framed-read step, not by cargo test"]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "the frame count becomes a float only to divide the elapsed seconds"
+    )]
+    fn the_framed_read_timing() {
+        fn walk(link: &mut Link<Fake>, input: &[u8]) {
+            link.have.clear();
+            link.have.extend_from_slice(input);
+            link.dot = 0;
+            link.walk.framed = true;
+            link.walk.want_header = 5;
+            let tls = link.tls.snapshot();
+            let mut feed = Feeding::new(&tls, Direction::Read);
+            let runs = link.pump(None, Some(&mut feed), false);
+            link.read.padding = true;
+            link.read.raw = false;
+            std::hint::black_box(runs);
+        }
+
+        let mut input = Vec::new();
+        for _ in 0..7 {
+            input.extend(frame(false, 0, b"record", 4));
+        }
+        input.extend(frame(false, 1, b"record", 4));
+        let mut link = link(&[]);
+        link.tls.update(|tls| tls.budget = 0);
+        for _ in 0..64 {
+            walk(&mut link, &input);
+        }
+        let iters = std::env::var("VISION_TIMING_ITERS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(100_000u64);
+        let started = std::time::Instant::now();
+        for _ in 0..iters {
+            walk(&mut link, &input);
+        }
+        let seconds = started.elapsed().as_secs_f64();
+        let frames = iters * 8;
+        let per = seconds / frames as f64;
+        println!("frames: {frames}");
+        println!("seconds-per-framed-read: {per:.3e}");
+        println!("nanoseconds-per-framed-read: {:.2}", per * 1e9);
+    }
+
     /// A split writer can see the server hello while the reader is parked; the reader's
     /// older snapshot must not erase the scan the write already started.
     #[test]
