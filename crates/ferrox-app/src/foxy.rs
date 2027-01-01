@@ -5373,8 +5373,9 @@ impl EdgeWait {
     /// The shared connection's wake descriptor, when this lane rides a pooled connection whose socket can be drained by another lane.
     pub(crate) fn wake_key(&self) -> Option<crate::proxy::WaitFd> {
         match self {
+            Self::Tcp(_) => None,
             Self::Udp(_, Some(wake)) => Some(wake.key()),
-            Self::Tcp(_) | Self::Udp(_, None) => None,
+            Self::Udp(_, None) => None,
         }
     }
 
