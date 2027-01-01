@@ -212,6 +212,7 @@ pub struct Cli {
     pub browser: bool,
     pub no_open: bool,
     pub debug: bool,
+    pub tls_unaudited: bool,
     pub ping: bool,
     pub loc_filter: str,
     pub loc_country: str,
@@ -286,6 +287,7 @@ pub fn default_cli() -> Cli {
         browser: false,
         no_open: false,
         debug: false,
+        tls_unaudited: false,
         ping: false,
         loc_filter: "".clone(),
         loc_country: "".clone(),
@@ -345,6 +347,7 @@ fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     text = std.text.concat(text, "       foxy-blood login --email ADDR --password PASS | logout\n")
     text = std.text.concat(text, "       foxy-blood locations [CC] | location <CC> [CITY]\n")
     text = std.text.concat(text, "       foxy-blood exit | tun\n")
+    text = std.text.concat(text, "       foxy-blood up|serve ... [--tls awslc|unaudited] [--tls-unaudited]\n")
     text = std.text.concat(text, "       foxy-blood edges [--ping]\n")
     text = std.text.concat(text, "       foxy-blood mint-foxy-pass -c CONFIG.json -o PASS.json\n")
     std.sys.Stdio.write_out(text)?
@@ -502,8 +505,12 @@ fn printable_ascii(text: str) -> bool {
     true
 }
 
-fn parse_args(args: Vec<str>) -> Cli needs { std.sys.Stdio, std.sys.Process, std.sys.Fs } {
+fn parse_args(args: Vec<str>) -> Cli needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env } {
     let cli = default_cli()
+    match std.sys.Env.var_non_empty("FOXY_TLS_UNAUDITED") {
+        .Some(v) => if v != "0" && v != "false" && v != "no" { cli.tls_unaudited = true },
+        .None => {},
+    }
     let password_arg = false
     let password_file = ""
     let vless_arg = false
@@ -960,6 +967,25 @@ fn parse_args(args: Vec<str>) -> Cli needs { std.sys.Stdio, std.sys.Process, std
         } else if arg == "--debug" {
             cli.debug = true
             i += 1
+        } else if arg == "--tls-unaudited" || arg == "--tls-native" {
+            cli.tls_unaudited = true
+            i += 1
+        } else if arg == "--tls" || starts_with_text(arg.clone(), "--tls=") {
+            let value = if arg == "--tls" {
+                need_value_hint(args, i + 1, "tls", "awslc or unaudited")
+            } else {
+                let bytes: [u8] = arg
+                std.text.from_utf8_slice(bytes[6..bytes.len()]) ?? ""
+            }
+            if value == "unaudited" || value == "native" {
+                cli.tls_unaudited = true
+            } else if value == "awslc" || value == "safe" {
+                cli.tls_unaudited = false
+            } else {
+                die("--tls wants awslc or unaudited, got '$value'; nothing was started.")
+                return cli
+            }
+            i += if arg == "--tls" { 2 } else { 1 }
         } else if arg == "--instance" {
             let value = need_value_hint(args, i + 1, "instance", "a name of letters, digits, - or _")
             if !valid_instance_name(value.clone()) {
@@ -2454,6 +2480,7 @@ fn announce_pool_allowance(
 struct RenewalJob {
     pub pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
     pub setup: RenewalSetup,
+    pub unaudited: bool,
 }
 
 fn renewal_sleep(
@@ -2530,12 +2557,19 @@ fn renew_loop(
 fn renew_worker(
     move pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
     move setup: RenewalSetup,
+    unaudited: bool,
 ) needs {
     quic.Native, tls.awslc.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random,
     std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, FoxyCrypto,
 } {
-    provide { tls.awslc.Live } {
-        renew_loop(move pool, setup)
+    if unaudited {
+        provide { tls.Unaudited } {
+            renew_loop(move pool, setup)
+        }
+    } else {
+        provide { tls.awslc.Live } {
+            renew_loop(move pool, setup)
+        }
     }
 }
 
@@ -2543,6 +2577,7 @@ fn start_pass_renewal(
     instance: str,
     move pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
     move setup: RenewalSetup,
+    unaudited: bool,
 ) -> Option<std.sys.Thread<()>>
     needs {
         quic.Native, tls.awslc.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random,
@@ -2556,13 +2591,14 @@ fn start_pass_renewal(
     let job = RenewalJob {
         pool,
         setup,
+        unaudited,
     }
     let spawned = std.sys.Thread.spawn(
         job,
         std.sys.Thread.Options { name: .None, stack_bytes: .Some(1024u64 * 1024u64) },
         |move work: RenewalJob| {
-            let RenewalJob { pool, setup } = move work
-            renew_worker(move pool, move setup)
+            let RenewalJob { pool: job_pool, setup: job_setup, unaudited: job_unaudited } = move work
+            renew_worker(move job_pool, move job_setup, job_unaudited)
         },
     )
     match spawned {
@@ -2587,6 +2623,7 @@ struct FrontJob {
     pub kind: u8,
     pub cfg: FrontConfig,
     pub pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
+    pub unaudited: bool,
 }
 
 fn close_listeners(move listeners: Vec<Listener>) needs { std.sys.Net } {
@@ -2606,9 +2643,16 @@ fn handle_client_worker(
     kind: u8,
     move cfg: FrontConfig,
     move pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
+    unaudited: bool,
 ) needs { quic.Native, tls.awslc.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, FoxyNet } {
-    provide { tls.awslc.Live } {
-        handle_client(move fd, kind, move cfg, move pool)
+    if unaudited {
+        provide { tls.Unaudited } {
+            handle_client(move fd, kind, move cfg, move pool)
+        }
+    } else {
+        provide { tls.awslc.Live } {
+            handle_client(move fd, kind, move cfg, move pool)
+        }
     }
 }
 
@@ -2781,8 +2825,9 @@ fn serve(
     let pool_handle = new_h2_pool()
     pool_install_pass(pool_handle, pass.clone())
     announce_pool_allowance(instance.clone(), pool_handle)
+    let tls_unaudited = cli.tls_unaudited
     let renewal_handle: Option<std.sys.Thread<()>> = match move renew_setup {
-        .Some(setup) => start_pass_renewal(instance.clone(), pool_handle.share(), move setup),
+        .Some(setup) => start_pass_renewal(instance.clone(), pool_handle.share(), move setup, tls_unaudited),
         .None => .None,
     }
     let events: Vec<std.sys.PollEvent> = []
@@ -2818,13 +2863,14 @@ fn serve(
                                             kind: l.kind,
                                             cfg: FrontConfig.clone_cfg(cfg),
                                             pool: pool_handle.share(),
+                                            unaudited: tls_unaudited,
                                         }
                                         let spawned = std.sys.Thread.spawn(
                                             job,
                                             std.sys.Thread.Options { name: .None, stack_bytes: .Some(2_097_152u64) },
                                             |move job: FrontJob| {
-                                                let FrontJob { fd, kind, cfg, pool } = move job
-                                                handle_client_worker(fd, kind, cfg, move pool)
+                                                let FrontJob { fd, kind, cfg, pool, unaudited } = move job
+                                                handle_client_worker(fd, kind, cfg, move pool, unaudited)
                                             },
                                         )
                                         match spawned {
@@ -4412,7 +4458,7 @@ fn supervise_lane(cli: Cli, pid: u64) -> bool
     true
 }
 
-fn lane_env(stop_path: str, debug: bool) -> Vec<str> needs { std.sys.Env } {
+fn lane_env(stop_path: str, debug: bool, tls_unaudited: bool) -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = Vec.new()
     let skip_keys: Vec<str> = Vec.new()
     skip_keys.push("HTTP_PROXY".clone()); skip_keys.push("http_proxy".clone())
@@ -4420,6 +4466,7 @@ fn lane_env(stop_path: str, debug: bool) -> Vec<str> needs { std.sys.Env } {
     skip_keys.push("ALL_PROXY".clone()); skip_keys.push("all_proxy".clone())
     skip_keys.push("RUST_BACKTRACE".clone()); skip_keys.push("FERROX_STOP_FILE".clone())
     skip_keys.push("FOXY_DEBUG".clone())
+    skip_keys.push("FOXY_TLS_UNAUDITED".clone())
     let rust_backtrace = "1".clone()
     for entry in std.sys.Env.vars() {
         let skip = false
@@ -4441,6 +4488,9 @@ fn lane_env(stop_path: str, debug: bool) -> Vec<str> needs { std.sys.Env } {
     out.push(std.text.concat("FERROX_STOP_FILE=", stop_path))
     if debug {
         out.push("FOXY_DEBUG=1".clone())
+    }
+    if tls_unaudited {
+        out.push("FOXY_TLS_UNAUDITED=1".clone())
     }
     out
 }
@@ -4553,7 +4603,7 @@ fn launch_lane(cli: Cli, eff: Effective, built: Option<BuiltLane>) -> Result<u64
     std.sys.arg(mut cmd, "run")
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, cfg_path.clone())
-    cmd.env = .Some(lane_env(stop_file_path(instance.clone()), cli.debug))
+    cmd.env = .Some(lane_env(stop_file_path(instance.clone()), cli.debug, cli.tls_unaudited))
     let opts = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Null,
         stdout: std.sys.Stream.File { path: log_file_path(instance.clone()), append: false },

@@ -15,17 +15,29 @@ BLOOD_CPU=native blood build . --release --opt 3 --lto full -o foxy-blood-bin
 
 `./foxy-blood.sh` (or `./foxy-blood`) runs `foxy-blood-bin` and rebuilds it when missing. Release packages ship the compiled `foxy-blood` binary beside `foxy-blood.sh`.
 
-TLS uses the Blood `tls.awslc` package, which links the pinned, symbol-prefixed
-static AWS-LC archives fetched on first build into the shared package cache. The
-Hawk payload digest in `foxy_crypto.c` is a small C FFI shim over OpenSSL
-`libcrypto` (`SHA256_*`), and HTTP/3 (`--carrier h3`, and the fallback after
-HTTP/2 and HTTP/1 in `auto`) links the Blood `http.h3` and `quic` packages
-against native OpenSSL 3.5+ and libngtcp2 1.16+. On macOS install them with
-Homebrew (`libngtcp2`, which pulls `openssl@4`); on Linux CI installs the same
-bottles and links their headers and shared libraries into
+By default TLS uses the Blood `tls.awslc` package, which links the pinned,
+symbol-prefixed static AWS-LC archives fetched on first build into the shared
+package cache. The Hawk payload digest in `foxy_crypto.c` is a small C FFI shim
+over OpenSSL `libcrypto` (`SHA256_*`), and HTTP/3 (`--carrier h3`, and the
+fallback after HTTP/2 and HTTP/1 in `auto`) links the Blood `http.h3` and `quic`
+packages against native OpenSSL 3.5+ and libngtcp2 1.16+. On macOS install them
+with Homebrew (`libngtcp2`, which pulls `openssl@4`); on Linux CI installs the
+same bottles and links their headers and shared libraries into
 `/usr/local/{include,lib}`. The QUIC carrier uses its own UDP socket, so
 `--upstream` applies only to the TCP carriers and `h3` falls back to `auto` when
 it is set or the edge does not answer QUIC.
+
+### Unaudited native TLS
+
+The experimental pure-Blood TLS and crypto implementations are selected at
+runtime with `--tls unaudited` (also `--tls=unaudited`, `--tls-native` or
+`FOXY_TLS_UNAUDITED=1`); `--tls awslc` forces the default safe path. The
+unaudited path replaces the AWS-LC TLS provider with the Blood `tls.Unaudited`
+package for client workers and pass renewal. It is not audited, has no security
+guarantee, and must not be used for untrusted traffic. The native build still
+links the bundled AWS-LC and OpenSSL libraries because the single binary also
+serves the default mode, and QUIC/HTTP/3 and the Hawk digest still use native
+C libraries.
 
 ## CLI
 
@@ -46,11 +58,20 @@ it is set or the edge does not answer QUIC.
 ./foxy-blood-bin checksum <scenario>     # scenario checksum
 ```
 
-The 71 scenarios match `crates/ferrox-bench/src/bin/foxy-proof.rs`. Compare the
-Rust and Blood binaries with alternating runs of each scenario and median the
-per-run `time_ns` (for example `python3` around `proof` and the Rust
-`foxy-proof` binary); compare the `checksum` fields at the same time.
+The 71 Blood scenarios are the subset of `crates/ferrox-bench/src/bin/foxy-proof.rs`
+that currently has a Blood implementation; every shared scenario matches the
+Rust checksum, but the two scenario sets are not identical (40 newer Rust-only
+scenarios remain). Compare the Rust and Blood binaries with alternating runs of
+each scenario and median the per-run `time_ns` (for example `python3` around
+`proof` and the Rust `foxy-proof` binary); compare the `checksum` fields at the
+same time.
 
 ## Status
 
-The implementation is Blood with a sans-I/O TLS layer over static AWS-LC (`tls.awslc`); general hashing and HKDF come from the Blood standard library, the Hawk payload digest uses the OpenSSL `libcrypto` FFI shim described above, and QUIC/HTTP/3 additionally use the Blood `quic`/`http.h3` packages over `libngtcp2` + OpenSSL. All of these are pre-alpha and unaudited.
+The default implementation is Blood with a sans-I/O TLS layer over static
+AWS-LC (`tls.awslc`); general hashing and HKDF come from the Blood standard
+library, the Hawk payload digest uses the OpenSSL `libcrypto` FFI shim
+described above, and QUIC/HTTP/3 additionally use the Blood `quic`/`http.h3`
+packages over `libngtcp2` + OpenSSL. `--tls unaudited` selects the experimental
+pure-Blood TLS provider (`tls.Unaudited`) instead of AWS-LC. All of these are
+pre-alpha and unaudited.
