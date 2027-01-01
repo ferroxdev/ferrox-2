@@ -25,6 +25,8 @@ use crate::wg_stack::{Packet, UdpRoutes};
 const HANDSHAKE: Duration = Duration::from_secs(10);
 const EDGE_RETRY: Duration = Duration::from_secs(1);
 const READ_WAIT: Duration = Duration::from_millis(10);
+/// The HTTP/1.1 server session's read grain: that carrier has no wake pipe, so a datagram reply landing in its lane channel waits out at most one fill; the h2 carriers park on their wake instead.
+const SERVER_READ_WAIT: Duration = Duration::from_millis(1);
 /// The read a burst takes: shorter than the idle wait, so egress the stack produces right after data lands leaves without it, the same re-arm the QUIC pump takes.
 const READ_TAIL: Duration = Duration::from_micros(250);
 const CLOSE_WAIT: Duration = Duration::from_millis(100);
@@ -504,6 +506,11 @@ impl Write for DeadlineStream {
         self.io.write(buf)
     }
 
+    fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        self.prepare_write()?;
+        self.io.write_vectored(bufs)
+    }
+
     fn flush(&mut self) -> std::io::Result<()> {
         self.prepare_write()?;
         self.io.flush()
@@ -633,8 +640,10 @@ fn connection(
     drop(cap);
     deadline.arm(Instant::now() + HANDSHAKE);
     if tls.alpn() == Some(b"http/1.1") {
-        tls.get_ref().get_ref().set_read_timeout(Some(READ_WAIT));
-        crate::masque_h1::serve(tls, shared, spec, stop, deadline);
+        tls.get_ref()
+            .get_ref()
+            .set_read_timeout(Some(SERVER_READ_WAIT));
+        crate::masque_h1::serve(tls, shared, spec, stop, deadline, wake);
         return;
     }
     if tls.alpn() != Some(b"h2") {
@@ -2221,7 +2230,11 @@ impl Session {
             self.reply(wire, id, 400, true);
             return;
         };
-        let Ok(lane) = masque::UdpLane::open(&host, port) else {
+        let lane = match &self.wake {
+            Some(wake) => masque::UdpLane::open_woken(&host, port, wake),
+            None => masque::UdpLane::open(&host, port),
+        };
+        let Ok(lane) = lane else {
             self.reply(wire, id, 503, true);
             return;
         };
@@ -3208,6 +3221,31 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_deadline_stream_writes_every_vectored_piece() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a listener");
+        let address = listener.local_addr().expect("an address");
+        let peer = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(address).expect("connects");
+            let mut seen = [0u8; 6];
+            stream.read_exact(&mut seen).expect("reads every piece");
+            assert_eq!(&seen, b"abcdef", "the peer sees every vector piece");
+        });
+        let (stream, _) = listener.accept().expect("accepts");
+        let mut stream = DeadlineStream::new(stream.into(), Deadline::default());
+        let pieces = [
+            std::io::IoSlice::new(b"ab"),
+            std::io::IoSlice::new(b"cd"),
+            std::io::IoSlice::new(b"ef"),
+        ];
+        assert_eq!(
+            stream.write_vectored(&pieces).expect("writes"),
+            6,
+            "a vectored write hands every piece to the socket"
+        );
+        peer.join().expect("joins");
     }
 
     #[test]

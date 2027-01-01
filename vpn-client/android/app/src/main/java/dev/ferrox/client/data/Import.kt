@@ -454,6 +454,7 @@ private fun defaultPort(protocol: Protocol, scheme: String): Int = when {
     protocol == Protocol.HTTP -> 8080
     protocol == Protocol.OPENVPN -> 1194
     protocol == Protocol.SLIPSTREAM -> 53
+    protocol == Protocol.IKEV2 -> 500
     protocol == Protocol.UNKNOWN -> 0
     else -> 443
 }
@@ -525,6 +526,7 @@ private fun clashProtocol(type: String, cipher: String?): Protocol? = when (type
     "openconnect" -> Protocol.OPENCONNECT
     "sstp", "sstp-client" -> Protocol.SSTP
     "slipstream" -> Protocol.SLIPSTREAM
+    "ikev2", "ikev2-client" -> Protocol.IKEV2
     else -> null
 }
 
@@ -584,7 +586,9 @@ private fun xrayEndpoint(protocol: Protocol, settings: JsonObject?): Pair<String
     }
     if (settings == null) return null
     if (protocol == Protocol.SLIPSTREAM) return slipstreamEndpoint(settings)
-    if (protocol == Protocol.SSTP || protocol == Protocol.OPENVPN || protocol == Protocol.OPENCONNECT) {
+    if (protocol == Protocol.SSTP || protocol == Protocol.OPENVPN ||
+        protocol == Protocol.OPENCONNECT || protocol == Protocol.IKEV2
+    ) {
         return tunnelEndpoint(settings, protocol)
     }
     // A flat `address` on settings is authoritative: without a valid flat port there is no usable endpoint, never a silent fall-through to vnext (identity and dial would disagree).
@@ -597,7 +601,14 @@ private fun xrayEndpoint(protocol: Protocol, settings: JsonObject?): Pair<String
 }
 
 private fun tunnelEndpoint(settings: JsonObject, protocol: Protocol): Pair<String, Int>? {
-    val defaultPort = if (protocol == Protocol.OPENVPN) 1194 else 443
+    val defaultPort = when (protocol) {
+        Protocol.OPENVPN -> 1194
+        Protocol.IKEV2 -> when (settings.string("transport")?.trim()?.lowercase()) {
+            "udp_encapsulation", "udp-encapsulation", "natt", "tcp" -> 4500
+            else -> 500
+        }
+        else -> 443
+    }
     val server = (settings["servers"] as? JsonArray)?.firstOrNull() as? JsonObject
         ?: (settings["server"] as? JsonObject)
     val address = server?.string("address") ?: server?.string("server")
@@ -699,6 +710,7 @@ private fun xrayProtocol(name: String): Protocol? = when (name) {
     "openconnect" -> Protocol.OPENCONNECT
     "sstp", "sstp-client" -> Protocol.SSTP
     "slipstream" -> Protocol.SLIPSTREAM
+    "ikev2", "ikev2-client" -> Protocol.IKEV2
     else -> null
 }
 
@@ -769,7 +781,8 @@ fun parseSingBox(text: String): ImportResult {
             protocol == Protocol.SSTP ||
             protocol == Protocol.SLIPSTREAM ||
             protocol == Protocol.OPENVPN ||
-            protocol == Protocol.OPENCONNECT
+            protocol == Protocol.OPENCONNECT ||
+            protocol == Protocol.IKEV2
         ) {
             xrayEndpoint(protocol, tunnelOptions)
         } else {
@@ -822,6 +835,7 @@ private fun singBoxProtocol(type: String, method: String?): Protocol? = when (ty
     "openconnect" -> Protocol.OPENCONNECT
     "sstp", "sstp-client" -> Protocol.SSTP
     "slipstream" -> Protocol.SLIPSTREAM
+    "ikev2", "ikev2-client" -> Protocol.IKEV2
     else -> null
 }
 

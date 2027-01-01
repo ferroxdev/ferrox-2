@@ -4229,6 +4229,34 @@ impl H3 {
     fn pump(&mut self, wait: Duration) {
         self.turns += 1;
         let local = self.quic.current_local();
+        let id = self.quic.id;
+        // A relay lane is parked on the shared socket by its readiness poll, so it only drains what is already queued and never waits while holding the pooled connection's lock: another lane's pump is then free to run under its own thread instead of queueing behind an idle tail.
+        if self.park.is_some() && self.quic.sock.waits_here().is_some() {
+            if let Ok(mut guard) = self.quic.conn.lock() {
+                if guard.stream_readable(id) {
+                    return;
+                }
+                if crate::quic::pump_ready(&mut guard, &self.quic.sock, local) > 0 {
+                    return;
+                }
+            }
+            if wait.is_zero() {
+                return;
+            }
+            let ready = self.quic.sock.wait_readable(wait).unwrap_or(false);
+            if let Ok(mut guard) = self.quic.conn.lock() {
+                if crate::quic::pump_ready(&mut guard, &self.quic.sock, local) > 0
+                    || guard.stream_readable(id)
+                {
+                    return;
+                }
+                if !ready {
+                    guard.on_timeout();
+                    crate::quic::flush_egress(&mut guard, &self.quic.sock);
+                }
+            }
+            return;
+        }
         if let Ok(mut guard) = self.quic.conn.lock() {
             crate::quic::pump_once(&mut guard, &self.quic.sock, local, wait);
         }
@@ -4772,8 +4800,21 @@ pub(crate) struct H1Datagram {
 }
 
 impl H1Datagram {
+    #[cfg(test)]
     pub(crate) fn set_read_quantum(&self, quantum: Duration) -> std::io::Result<()> {
         self.tls.set_read_quantum(quantum)
+    }
+
+    pub(crate) fn set_relay_quantum(&mut self, quantum: Duration) -> std::io::Result<()> {
+        self.tls.set_relay_quantum(quantum)
+    }
+
+    /// The socket to park on, when no capsule byte is already staged: staged capsule bytes are one read away from the caller, and waiting on the wire for them would park a leg that has work to hand over.
+    pub(crate) fn read_wait(&self) -> Option<(EdgeWait, Duration)> {
+        if self.capsule_at < self.capsule_buf.len() || self.handed > 0 {
+            return None;
+        }
+        self.tls.read_wait()
     }
 
     pub(crate) fn write_datagram(&mut self, payload: &[u8]) -> std::io::Result<()> {
@@ -4843,6 +4884,38 @@ pub(crate) enum Datagram {
     H3(Box<H3>),
 }
 
+impl Datagram {
+    /// The relay arm: one grain of read inside the lock, the rest of the quantum parked on the socket `read_wait` hands back.
+    pub(crate) fn set_relay_quantum(&mut self, quantum: Duration) -> std::io::Result<()> {
+        match self {
+            Self::H1(lane) => lane.set_relay_quantum(quantum),
+            Self::H2(lane) => lane.set_relay_quantum(quantum),
+            Self::H3(lane) => {
+                lane.set_relay_quantum(quantum);
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether a read now would hand over a datagram without touching the wire: a staged capsule, buffered plaintext or a readable socket.
+    pub(crate) fn readable(&self) -> bool {
+        match self {
+            Self::H1(lane) => lane.capsule_at < lane.capsule_buf.len() || lane.handed > 0,
+            Self::H2(lane) => lane.readable(),
+            Self::H3(lane) => lane.readable(),
+        }
+    }
+
+    /// The edge socket a parked relay leg waits on, with how long it may wait.
+    pub(crate) fn read_wait(&self) -> Option<(EdgeWait, Duration)> {
+        match self {
+            Self::H1(lane) => lane.read_wait(),
+            Self::H2(lane) => lane.read_wait(),
+            Self::H3(lane) => lane.read_wait(),
+        }
+    }
+}
+
 /// One CONNECT-IP lane, on whichever carrier the edge answers: there is one tunnel for *every* destination at once, so the lane carries an IP address the proxy assigned it and demultiplexes by the destination in the packet; the tunnel opens by an address request and the assignment, both arriving as capsules on the stream the packets ride.
 pub(crate) enum Ip {
     /// HTTP/2, whose frames carry the capsule stream as their payload.
@@ -4894,6 +4967,14 @@ impl Ip {
         }
     }
 
+    /// The edge socket a parked relay leg waits on, with how long it may wait.
+    pub(crate) fn read_wait(&self) -> Option<(EdgeWait, Duration)> {
+        match self {
+            Self::H2(lane) => lane.read_wait(),
+            Self::H3(lane) => lane.read_wait(),
+        }
+    }
+
     /// One UDP payload out, as one IP packet: the build is the codec's, the frame that carries it is the carrier's.
     pub(crate) fn write(
         &mut self,
@@ -4940,12 +5021,24 @@ impl Ip {
         }
     }
 
-    /// Bounds one blocking read on either carrier, so a tunnel nobody has answered parks its relay on the quantum's tick rather than forever.
+    /// Bounds one blocking read on either carrier for tests that drive the lane without the relay arm.
+    #[cfg(test)]
     pub(crate) fn set_read_quantum(&mut self, quantum: Duration) -> std::io::Result<()> {
         match self {
             Self::H2(lane) => lane.set_read_quantum(quantum),
             Self::H3(lane) => {
                 lane.set_read_quantum(quantum);
+                Ok(())
+            }
+        }
+    }
+
+    /// The relay arm: one grain of read inside the lock, the rest of the quantum parked on the socket `read_wait` hands back.
+    pub(crate) fn set_relay_quantum(&mut self, quantum: Duration) -> std::io::Result<()> {
+        match self {
+            Self::H2(lane) => lane.set_relay_quantum(quantum),
+            Self::H3(lane) => {
+                lane.set_relay_quantum(quantum);
                 Ok(())
             }
         }
@@ -6428,6 +6521,43 @@ pub(crate) mod loopback {
             asked.load(Ordering::SeqCst),
             1,
             "an edge that never had the certificate is not asked eight times"
+        );
+    }
+
+    /// An edge that refuses this carrier's ALPN answered; asking it eight times only pays the backoff, so the ladder moves on after the first refusal.
+    #[test]
+    fn an_alpn_refusal_is_named_and_asked_once() {
+        use ferrox_core::tls::TlsProvider as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (roots, server) = minted(b"http/1.1");
+        let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let port = listener.local_addr().expect("addr").port();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&asked);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let Ok(mut tls) = ferrox_core::tls::accept(&server, stream) else {
+                    continue;
+                };
+                let _ = tls.handshake();
+            }
+        });
+
+        let dial = dial_for(roots, port, Carrier::H2, foxy::pin::Pins::default());
+        let at = Instant::now();
+        let failure = tls_to_edge(&dial).expect_err("the ALPN offer is refused");
+        assert_eq!(failure, Failure::Frame, "{failure}");
+        assert!(
+            at.elapsed() < Duration::from_millis(EDGE_BACKOFF_MS),
+            "one refusal costs no backoff, it took {:?}",
+            at.elapsed()
+        );
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            1,
+            "an edge that refused the ALPN is not asked eight times"
         );
     }
 
@@ -10053,6 +10183,53 @@ pub(crate) mod loopback {
             }
         }
         assert_eq!(&back[..at], b"hello udp");
+        edge.join().expect("joins");
+    }
+
+    /// A lane already holding the tail of a datagram must not wait out the relay poll while the client is quiet: that tail is work in hand, not a reason to park on the relay socket.
+    #[test]
+    fn a_staged_h1_datagram_does_not_wait_out_the_udp_poll() {
+        const BODY: usize = 1_350;
+        const PREFIX: usize = 64;
+        let (roots, server) = minted(b"http/1.1");
+        let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let port = listener.local_addr().expect("addr").port();
+        let (seen_tx, _seen_rx) = std::sync::mpsc::channel();
+        let edge = masque_h1_edge(listener, server, seen_tx);
+        let dial = dial_for(roots, port, Carrier::H1, foxy::pin::Pins::default());
+        let mut lane = open_udp_h1(&dial, "example.com", 443).expect("opens");
+        let wide: Vec<u8> = (0..BODY).map(|i| (i % 251) as u8).collect();
+        lane.write_datagram(&wide).expect("writes");
+        lane.set_read_quantum(Duration::from_secs(5))
+            .expect("bounds a read");
+        let mut piece = [0u8; PREFIX];
+        let mut got = 0;
+        while got < PREFIX {
+            match lane.read_datagram(&mut piece[got..]) {
+                Ok(0) => panic!("the echo ended early"),
+                Ok(read) => got += read,
+                Err(error) => panic!("the echo failed: {error}"),
+            }
+        }
+        assert!(lane.handed > 0, "the rest of the datagram is staged");
+        let mut lane = Datagram::H1(Box::new(lane));
+        lane.set_relay_quantum(Duration::from_millis(50))
+            .expect("arms the relay");
+        let relay = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
+        let dest: SocketAddr = "192.0.2.1:443".parse().expect("address");
+        let mut streams = std::collections::HashMap::new();
+        streams.insert(dest, lane);
+        let started = Instant::now();
+        let (relay_ready, ready) =
+            crate::proxy::foxy_udp_wait(&relay, &streams, Duration::from_millis(50));
+        assert!(!relay_ready, "the relay socket is quiet");
+        assert!(ready.contains(&dest), "the staged lane is reported ready");
+        assert!(
+            started.elapsed() < Duration::from_millis(25),
+            "a ready lane waited out the relay poll: {:?}",
+            started.elapsed()
+        );
+        drop(streams);
         edge.join().expect("joins");
     }
 

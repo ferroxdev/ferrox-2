@@ -47,6 +47,7 @@ pub enum Protocol {
     OpenConnect,
     Sstp,
     Slipstream,
+    Ikev2,
     #[default]
     Unknown,
 }
@@ -75,6 +76,7 @@ impl Protocol {
             Self::OpenConnect => "OpenConnect",
             Self::Sstp => "SSTP",
             Self::Slipstream => "SlipStream",
+            Self::Ikev2 => "IKEv2",
             Self::Unknown => "Custom",
         }
     }
@@ -105,6 +107,7 @@ impl Protocol {
                 | Self::OpenConnect
                 | Self::Sstp
                 | Self::Slipstream
+                | Self::Ikev2
         )
     }
 }
@@ -476,6 +479,7 @@ pub struct LaneSettings {
     pub chain_warp: bool,
     pub udp_via: String,
     pub psiphon_protocol: String,
+    pub bind_interface: String,
 }
 
 impl Default for LaneSettings {
@@ -489,6 +493,7 @@ impl Default for LaneSettings {
             chain_warp: false,
             udp_via: String::new(),
             psiphon_protocol: String::new(),
+            bind_interface: String::new(),
         }
     }
 }

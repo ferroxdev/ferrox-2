@@ -879,6 +879,7 @@ fn parse_clash(text: &str) -> Result<Vec<Profile>, ImportError> {
             "slipstream" => Protocol::Slipstream,
             "openvpn" => Protocol::OpenVpn,
             "openconnect" => Protocol::OpenConnect,
+            "ikev2" | "ikev2-client" => Protocol::Ikev2,
             _ => Protocol::Unknown,
         };
         let mut profile = Profile::new(
@@ -1059,6 +1060,7 @@ fn xray_protocol(name: &str) -> Option<Protocol> {
         "openconnect" => Some(Protocol::OpenConnect),
         "sstp" | "sstp-client" => Some(Protocol::Sstp),
         "slipstream" => Some(Protocol::Slipstream),
+        "ikev2" | "ikev2-client" => Some(Protocol::Ikev2),
         _ => None,
     }
 }
@@ -1081,7 +1083,7 @@ fn xray_endpoint(protocol: Protocol, settings: Option<&Value>) -> Option<(String
     }
     if matches!(
         protocol,
-        Protocol::Sstp | Protocol::OpenVpn | Protocol::OpenConnect
+        Protocol::Sstp | Protocol::OpenVpn | Protocol::OpenConnect | Protocol::Ikev2
     ) {
         return tunnel_endpoint(settings, protocol);
     }
@@ -1121,6 +1123,12 @@ fn host_port_or_default(text: &str, default_port: u16) -> Option<(String, u16)> 
 fn tunnel_endpoint(settings: &Value, protocol: Protocol) -> Option<(String, u16)> {
     let default_port = if protocol == Protocol::OpenVpn {
         1194
+    } else if protocol == Protocol::Ikev2 {
+        let transport = settings
+            .get("transport")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        crate::config::ikev2_default_port(transport)
     } else {
         443
     };
@@ -1291,6 +1299,7 @@ fn parse_singbox(text: &str) -> Result<Vec<Profile>, ImportError> {
             "openconnect" => Protocol::OpenConnect,
             "sstp" | "sstp-client" => Protocol::Sstp,
             "slipstream" => Protocol::Slipstream,
+            "ikev2" | "ikev2-client" => Protocol::Ikev2,
             "direct" | "block" | "dns" | "selector" | "urltest" => continue,
             _ => Protocol::Unknown,
         };
@@ -1310,7 +1319,7 @@ fn parse_singbox(text: &str) -> Result<Vec<Profile>, ImportError> {
             }
         } else if matches!(
             protocol,
-            Protocol::Sstp | Protocol::OpenVpn | Protocol::OpenConnect
+            Protocol::Sstp | Protocol::OpenVpn | Protocol::OpenConnect | Protocol::Ikev2
         ) {
             let settings = outbound.get("settings").unwrap_or(outbound);
             if let Some((address, port)) = tunnel_endpoint(settings, protocol) {
@@ -1392,7 +1401,8 @@ mod tests {
             {"protocol":"sstp","tag":"S","settings":{"server":"sstp.example.com","server_port":444}},
             {"protocol":"openvpn","tag":"O","settings":{"servers":[{"address":"ovpn.example.com:1195"}]}},
             {"protocol":"openconnect","tag":"C","settings":{"server":"https://oc.example.com:8443/group"}},
-            {"protocol":"slipstream","tag":"L","settings":{"domain":"tunnel.example.com","resolvers":["192.0.2.9"]}}
+            {"protocol":"slipstream","tag":"L","settings":{"domain":"tunnel.example.com","resolvers":["192.0.2.9"]}},
+            {"protocol":"ikev2","tag":"I","settings":{"server":"ike.example.com","transport":"udp_encapsulation"}}
         ]}"#;
         let profiles = parse_xray(raw).expect("xray");
         let endpoints: Vec<(Protocol, &str, u16)> = profiles
@@ -1406,6 +1416,7 @@ mod tests {
                 (Protocol::OpenVpn, "ovpn.example.com", 1195),
                 (Protocol::OpenConnect, "oc.example.com", 8443),
                 (Protocol::Slipstream, "192.0.2.9", 53),
+                (Protocol::Ikev2, "ike.example.com", 4500),
             ]
         );
         let fallback =

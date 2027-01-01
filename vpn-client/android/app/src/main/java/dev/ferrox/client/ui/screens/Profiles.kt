@@ -634,6 +634,7 @@ private val RAW_PROTOCOLS = setOf(
     Protocol.OPENCONNECT,
     Protocol.SSTP,
     Protocol.SLIPSTREAM,
+    Protocol.IKEV2,
 )
 
 private fun jsonField(value: String): String =
@@ -644,6 +645,7 @@ private fun rawProtocolTemplate(protocol: Protocol, host: String): String? {
     return when (protocol) {
         Protocol.SSTP -> """{"protocol":"sstp","settings":{"server":"$safeHost","server_port":443,"username":"user","password":"pass","auth_methods":["mschapv2"]},"tls":{"enabled":true}}"""
         Protocol.SLIPSTREAM -> """{"protocol":"slipstream","settings":{"domain":"tunnel.example.com","resolvers":["$safeHost"],"port":53,"encoding":"base32"}}"""
+        Protocol.IKEV2 -> """{"protocol":"ikev2","settings":{"server":"$safeHost","server_port":500,"transport":"udp","pre_shared_key":"change-me"}}"""
         Protocol.OPENVPN -> """{"protocol":"openvpn","settings":{"servers":[{"address":"$safeHost","port":1194}],"username":"user","password":"pass"}}"""
         Protocol.OPENCONNECT -> """{"protocol":"openconnect","settings":{"server":"https://$safeHost","username":"user","password":"pass"}}"""
         else -> null

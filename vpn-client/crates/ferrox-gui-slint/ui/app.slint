@@ -47,6 +47,9 @@ export struct ProfileForm {
     disable-sni: bool,
     client-cert: string,
     client-key: string,
+    ikev2-psk: string,
+    ikev2-local-id: string,
+    ikev2-remote-id: string,
     cert-pins: string,
     spki-pins: string,
     alpn: string,
@@ -660,6 +663,7 @@ export component AppWindow inherits Window {
     in-out property <int> edit-prev-protocol: -1;
     in-out property <string> edit-address: "";
     in-out property <int> edit-port: 443;
+    in-out property <string> lane-bind-interface: "";
     in-out property <string> edit-userinfo: "";
     in-out property <string> edit-sni: "";
     in-out property <string> edit-transport: "";
@@ -683,6 +687,9 @@ export component AppWindow inherits Window {
     in-out property <bool> edit-disable-sni: false;
     in-out property <string> edit-client-cert: "";
     in-out property <string> edit-client-key: "";
+    in-out property <string> edit-ikev2-psk: "";
+    in-out property <string> edit-ikev2-local-id: "";
+    in-out property <string> edit-ikev2-remote-id: "";
     in-out property <string> edit-cert-pins: "";
     in-out property <string> edit-spki-pins: "";
     in-out property <string> edit-alpn: "";
@@ -701,6 +708,7 @@ export component AppWindow inherits Window {
         if (protocol == 15) { return 8080; }
         if (protocol == 16) { return 1194; }
         if (protocol == 19) { return 53; }
+        if (protocol == 21) { return 500; }
         return 443;
     }
     in-out property <bool> connected: false;
@@ -1409,6 +1417,9 @@ export component AppWindow inherits Window {
                                     root.edit-host-key = "";
                         root.edit-host-key-algorithms = "";
                         root.edit-client-version = "";
+                        root.edit-ikev2-psk = "";
+                        root.edit-ikev2-local-id = "";
+                        root.edit-ikev2-remote-id = "";
                         root.edit-enabled = true;
                         root.show-profile = true;
                     }
@@ -2371,7 +2382,7 @@ export component AppWindow inherits Window {
                     ComboBox {
                         vertical-stretch: 0;
                         width: 100%;
-                        model: ["VLESS", "VMess", "Trojan", "Shadowsocks", "Shadowsocks 2022", "Hysteria", "Hysteria2", "TUIC", "AnyTLS", "ShadowTLS", "Snell", "Naive", "WireGuard", "SSH", "SOCKS", "HTTP", "OpenVPN", "OpenConnect", "SSTP", "SlipStream", "Juicity"];
+                        model: ["VLESS", "VMess", "Trojan", "Shadowsocks", "Shadowsocks 2022", "Hysteria", "Hysteria2", "TUIC", "AnyTLS", "ShadowTLS", "Snell", "Naive", "WireGuard", "SSH", "SOCKS", "HTTP", "OpenVPN", "OpenConnect", "SSTP", "SlipStream", "Juicity", "IKEv2"];
                         current-index <=> root.edit-protocol;
                         selected(value) => {
                             if (root.edit-prev-protocol >= 0 && root.edit-port == root.default_port(root.edit-prev-protocol)) {
@@ -2403,7 +2414,7 @@ export component AppWindow inherits Window {
                         FieldLabel { text: "CREDENTIAL (UUID / PASSWORD / METHOD:PASSWORD / PSK)"; }
                         LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-userinfo; placeholder-text: "uuid, password, method:password or PSK"; input-type: password; }
                     }
-                    if (root.edit-protocol != 18 && root.edit-protocol != 19) : HorizontalLayout {
+                    if (root.edit-protocol != 18 && root.edit-protocol != 19 && root.edit-protocol != 21) : HorizontalLayout {
                         spacing: 12px;
                         VerticalLayout {
                             horizontal-stretch: 1;
@@ -2416,7 +2427,7 @@ export component AppWindow inherits Window {
                             LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-transport; placeholder-text: "ws, grpc, http, h2, kcp, quic"; }
                         }
                     }
-                    if (root.edit-protocol != 18 && root.edit-protocol != 19) : HorizontalLayout {
+                    if (root.edit-protocol != 18 && root.edit-protocol != 19 && root.edit-protocol != 21) : HorizontalLayout {
                         spacing: 12px;
                         VerticalLayout {
                             horizontal-stretch: 1;
@@ -2560,6 +2571,51 @@ export component AppWindow inherits Window {
                         FieldLabel { text: "ALPN"; }
                         LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-alpn; placeholder-text: "http/1.1"; }
                     }
+                    if (root.edit-protocol == 21) : VerticalLayout {
+                        spacing: 8px;
+                        HorizontalLayout {
+                            spacing: 12px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                FieldLabel { text: "PRE-SHARED KEY (OR USE USERNAME:PASSWORD BELOW FOR EAP-MSCHAPv2)"; }
+                                LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-ikev2-psk; input-type: password; }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                FieldLabel { text: "TRANSPORT"; }
+                                LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-transport; placeholder-text: "udp, udp_encapsulation or tcp"; }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                FieldLabel { text: "LOCAL ID (OPTIONAL)"; }
+                                LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-ikev2-local-id; }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                FieldLabel { text: "REMOTE ID (OPTIONAL)"; }
+                                LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-ikev2-remote-id; }
+                            }
+                        }
+                        FieldLabel { text: "SERVER CA CERTIFICATE (PEM, OPTIONAL, REQUIRED FOR CERTIFICATE AUTH)"; }
+                        TextEdit { height: 64px; vertical-stretch: 0; text <=> root.edit-ca-cert; }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                FieldLabel { text: "CLIENT CERTIFICATE (OPTIONAL)"; }
+                                TextEdit { height: 56px; vertical-stretch: 0; text <=> root.edit-client-cert; }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                FieldLabel { text: "CLIENT PRIVATE KEY (OPTIONAL)"; }
+                                TextEdit { height: 56px; vertical-stretch: 0; text <=> root.edit-client-key; }
+                            }
+                        }
+                        Text { text: "Use a PSK, a username:password pair for EAP-MSCHAPv2, or a client certificate and key. Leave the PSK empty for EAP or certificate authentication."; color: Theme.muted; font-size: 11px; wrap: word-wrap; }
+                    }
                     if (root.edit-protocol == 19) : VerticalLayout {
                         spacing: 8px;
                         FieldLabel { text: "RESOLVERS (HOST[:PORT], COMMA-SEPARATED)"; }
@@ -2641,6 +2697,9 @@ export component AppWindow inherits Window {
                                     disable-sni: root.edit-disable-sni,
                                     client-cert: root.edit-client-cert,
                                     client-key: root.edit-client-key,
+                                    ikev2-psk: root.edit-ikev2-psk,
+                                    ikev2-local-id: root.edit-ikev2-local-id,
+                                    ikev2-remote-id: root.edit-ikev2-remote-id,
                                     cert-pins: root.edit-cert-pins,
                                     spki-pins: root.edit-spki-pins,
                                     alpn: root.edit-alpn,

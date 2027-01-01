@@ -2041,6 +2041,67 @@ pub(crate) fn pump_once(
     true
 }
 
+/// Drain the datagrams already queued on `sock` without arming a wait or holding the connection lock across one: a relay lane whose readiness poll parked on the socket calls this, so a shared connection's lock is never held through an idle tail and one lane's pump does not stall its peers. Returns how many datagrams were fed to the connection.
+pub(crate) fn pump_ready(conn: &mut QuicheConnection, sock: &Datagram, local: SocketAddr) -> usize {
+    let mut room = Unfilled::<RECV_ROOM>::new();
+    let buf = room.as_mut();
+    let mut taken = 0usize;
+    #[cfg(target_os = "linux")]
+    let mut batch = Batch::new();
+    loop {
+        if sock.waits_here().is_none() || !sock.wait_readable(Duration::ZERO).unwrap_or(false) {
+            break;
+        }
+        #[cfg(target_os = "linux")]
+        match recv_batch(sock, &mut batch) {
+            Drain::Read => {
+                for at in 0..batch.len() {
+                    let Some((bytes, from)) = batch.at(at) else {
+                        continue;
+                    };
+                    let info = quiche::RecvInfo { from, to: local };
+                    let _ = conn.recv(bytes, info);
+                    taken += 1;
+                }
+                if taken >= PUMP_BURST {
+                    break;
+                }
+                continue;
+            }
+            Drain::Empty => break,
+            Drain::Unreadable => return 0,
+            Drain::Unbatchable => {}
+        }
+        match sock.recv_from(buf) {
+            Ok((n, from)) => {
+                let info = quiche::RecvInfo { from, to: local };
+                let _ = conn.recv(&mut buf[..n], info);
+                taken += 1;
+                if taken >= PUMP_BURST {
+                    break;
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                break;
+            }
+            Err(_) => return 0,
+        }
+    }
+    if taken > 0 {
+        if conn.timeout().is_some_and(|left| left.is_zero()) {
+            conn.on_timeout();
+        }
+        flush_egress(conn, sock);
+        drained_lanes(sock);
+    }
+    taken
+}
+
 /// A datagram this pump took cannot fire the descriptor wait a lane armed on the same socket.
 pub(crate) fn drained_lanes(sock: &Datagram) {
     if let Some(here) = sock.waits_here() {

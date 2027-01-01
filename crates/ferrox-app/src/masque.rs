@@ -3780,6 +3780,13 @@ impl TunnelQueue {
             pipe.post();
         }
     }
+
+    fn udp_wake(&self) -> Option<UdpWake> {
+        self.wake.as_ref().map(|wake| UdpWake::Worker {
+            wake: wake.clone(),
+            pending: Arc::clone(&self.pending),
+        })
+    }
 }
 
 pub(crate) struct Shared {
@@ -4807,6 +4814,15 @@ fn percent_decode(bytes: &[u8]) -> Option<Cow<'_, [u8]>> {
     Some(Cow::Owned(out))
 }
 
+#[derive(Clone)]
+enum UdpWake {
+    Pipe(Arc<crate::masque_h2::Wake>),
+    Worker {
+        wake: SyncSender<Arrival>,
+        pending: Arc<AtomicBool>,
+    },
+}
+
 /// One CONNECT-UDP target's socket and the thread draining replies from it: the
 /// lane is per request, so a stream owns one destination and one port.
 pub(crate) struct UdpLane {
@@ -4817,6 +4833,18 @@ pub(crate) struct UdpLane {
 
 impl UdpLane {
     pub(crate) fn open(host: &str, port: u16) -> Result<Self, String> {
+        Self::open_with_wake(host, port, None)
+    }
+
+    pub(crate) fn open_woken(
+        host: &str,
+        port: u16,
+        wake: &Arc<crate::masque_h2::Wake>,
+    ) -> Result<Self, String> {
+        Self::open_with_wake(host, port, Some(&UdpWake::Pipe(Arc::clone(wake))))
+    }
+
+    fn open_with_wake(host: &str, port: u16, wake: Option<&UdpWake>) -> Result<Self, String> {
         let target = crate::proxy::resolve_endpoint(host, port)
             .ok_or_else(|| format!("masque: `{host}:{port}` resolves to no address"))?;
         let bind = if target.is_ipv4() {
@@ -4837,6 +4865,7 @@ impl UdpLane {
             .map_err(|error| format!("masque: cannot clone the UDP socket: {error}"))?;
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
+        let worker_wake = wake.cloned();
         let (sender, outgoing) = mpsc::sync_channel(QUEUE);
         std::thread::Builder::new()
             .name("ferrox-masque-udp".into())
@@ -4845,7 +4874,17 @@ impl UdpLane {
                 while !worker_stop.load(Ordering::Relaxed) {
                     match reader.recv(&mut room) {
                         Ok(read) => {
-                            let _ = sender.try_send(room[..read].to_vec());
+                            if sender.try_send(room[..read].to_vec()).is_ok() {
+                                match &worker_wake {
+                                    Some(UdpWake::Pipe(wake)) => wake.post(),
+                                    Some(UdpWake::Worker { wake, pending })
+                                        if !pending.swap(true, Ordering::Release) =>
+                                    {
+                                        let _ = wake.try_send(Arrival::Ready);
+                                    }
+                                    Some(UdpWake::Worker { .. }) | None => {}
+                                }
+                            }
                         }
                         Err(error)
                             if matches!(
@@ -4925,7 +4964,8 @@ fn accept(
         return;
     };
     if let Some((host, port)) = tunnel.udp_target.take() {
-        let Ok(lane) = UdpLane::open(&host, port) else {
+        let wake = tunnel.queue.udp_wake();
+        let Ok(lane) = UdpLane::open_with_wake(&host, port, wake.as_ref()) else {
             reject(tunnel, 503);
             return;
         };
@@ -7993,6 +8033,55 @@ mod tests {
             tunnel.capsules.is_empty(),
             "the frame body is never buffered"
         );
+    }
+
+    /// A reply landing in a woken UDP lane posts its wake, so an h2 session parked on the socket and
+    /// the wake pipe leaves the poll immediately instead of waiting out the read grain.
+    #[test]
+    fn a_woken_udp_lane_wakes_the_session_on_a_reply() {
+        let target = UdpSocket::bind("127.0.0.1:0").expect("target");
+        let port = target.local_addr().expect("address").port();
+        let wake = crate::masque_h2::Wake::new().expect("wake");
+        let lane = UdpLane::open_woken("127.0.0.1", port, &wake).expect("lane");
+        let local = lane.socket.local_addr().expect("local address");
+        target.send_to(b"reply", local).expect("sends");
+        assert!(
+            matches!(
+                wake.wait(Duration::from_secs(1)),
+                Ok(crate::masque_h2::Readiness::Wake)
+            ),
+            "the reply did not wake the session"
+        );
+        assert_eq!(lane.try_recv().expect("reply"), b"reply");
+    }
+
+    /// An h3 worker is parked on its arrival queue rather than a wake pipe: a lane reply must post
+    /// `Ready` there, or the worker sleeps out its tick before flushing the datagram.
+    #[test]
+    fn a_worker_woken_udp_lane_posts_ready_to_its_queue() {
+        let target = UdpSocket::bind("127.0.0.1:0").expect("target");
+        let port = target.local_addr().expect("address").port();
+        let (wake, arrivals) = mpsc::sync_channel(4);
+        let pending = Arc::new(AtomicBool::new(false));
+        let udp_wake = UdpWake::Worker {
+            wake,
+            pending: Arc::clone(&pending),
+        };
+        let lane = UdpLane::open_with_wake("127.0.0.1", port, Some(&udp_wake)).expect("lane");
+        let local = lane.socket.local_addr().expect("local address");
+        target.send_to(b"reply", local).expect("sends");
+        assert!(
+            matches!(
+                arrivals.recv_timeout(Duration::from_secs(1)),
+                Ok(Arrival::Ready)
+            ),
+            "the reply did not wake the worker"
+        );
+        assert!(
+            pending.load(Ordering::Acquire),
+            "the wake was not marked pending"
+        );
+        assert_eq!(lane.try_recv().expect("reply"), b"reply");
     }
 
     /// A DATAGRAM capsule wider than the tunnel MTU is dropped at parse; one that fits reaches the

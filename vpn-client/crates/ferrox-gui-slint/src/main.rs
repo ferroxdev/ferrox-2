@@ -544,6 +544,9 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
         ui.set_edit_disable_sni(false);
         ui.set_edit_client_cert(String::new().into());
         ui.set_edit_client_key(String::new().into());
+        ui.set_edit_ikev2_psk(String::new().into());
+        ui.set_edit_ikev2_local_id(String::new().into());
+        ui.set_edit_ikev2_remote_id(String::new().into());
         ui.set_edit_cert_pins(String::new().into());
         ui.set_edit_spki_pins(String::new().into());
         ui.set_edit_alpn(String::new().into());
@@ -605,6 +608,25 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
             ui.set_edit_spki_pins(form.spki_pins.into());
             ui.set_edit_alpn(form.alpn.into());
         }
+        if protocol == Protocol::Ikev2
+            && let Some(form) = profile
+                .raw
+                .as_deref()
+                .and_then(ferrox_client::config::ikev2_form_from_raw)
+        {
+            ui.set_edit_address(form.server.into());
+            ui.set_edit_port(i32::from(form.port));
+            ui.set_edit_userinfo(
+                ferrox_client::config::join_user_pass(&form.username, &form.password).into(),
+            );
+            ui.set_edit_transport(form.transport.into());
+            ui.set_edit_ikev2_psk(form.pre_shared_key.into());
+            ui.set_edit_ikev2_local_id(form.local_id.into());
+            ui.set_edit_ikev2_remote_id(form.remote_id.into());
+            ui.set_edit_ca_cert(form.ca_cert.into());
+            ui.set_edit_client_cert(form.client_cert.into());
+            ui.set_edit_client_key(form.client_key.into());
+        }
         if protocol == Protocol::Slipstream
             && let Some(form) = profile
                 .raw
@@ -648,7 +670,11 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
         let selected = protocol_at(form.protocol);
         if matches!(
             selected,
-            Protocol::OpenVpn | Protocol::OpenConnect | Protocol::Sstp | Protocol::Slipstream
+            Protocol::OpenVpn
+                | Protocol::OpenConnect
+                | Protocol::Sstp
+                | Protocol::Slipstream
+                | Protocol::Ikev2
         ) {
             // Tunnel protocols carry a raw outbound (CA/key material, full server URLs): the generic fields map onto the settings document the shared builders in ferrox-client produce.
             if form.address.trim().is_empty() {
@@ -713,6 +739,63 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
                     cert_pins: form.cert_pins.trim().to_owned(),
                     spki_pins: form.spki_pins.trim().to_owned(),
                     alpn: form.alpn.trim().to_owned(),
+                })
+            } else if selected == Protocol::Ikev2 {
+                let psk = form.ikev2_psk.trim();
+                let has_user = !username.is_empty() || !password.is_empty();
+                let has_cert = !form.client_cert.trim().is_empty()
+                    || !form.client_key.trim().is_empty();
+                if !psk.is_empty() && (has_user || has_cert) {
+                    show_toast(
+                        &ui,
+                        "IKEv2 uses one credential: a PSK, username:password (EAP), or a client certificate and key".to_owned(),
+                        2,
+                        &s.toast_seq,
+                    );
+                    return false;
+                }
+                if psk.is_empty()
+                    && !((!username.is_empty() && !password.is_empty())
+                        || (!form.client_cert.trim().is_empty()
+                            && !form.client_key.trim().is_empty()))
+                {
+                    show_toast(
+                        &ui,
+                        "IKEv2 needs a PSK, username:password (EAP-MSCHAPv2), or a client certificate and key".to_owned(),
+                        2,
+                        &s.toast_seq,
+                    );
+                    return false;
+                }
+                if has_cert
+                    && (form.client_cert.trim().is_empty() || form.client_key.trim().is_empty())
+                {
+                    show_toast(
+                        &ui,
+                        "IKEv2 client certificate authentication needs both the certificate and the key".to_owned(),
+                        2,
+                        &s.toast_seq,
+                    );
+                    return false;
+                }
+                let (username, password) = if psk.is_empty() {
+                    (username, password)
+                } else {
+                    (String::new(), String::new())
+                };
+                ferrox_client::config::ikev2_outbound_json(&ferrox_client::config::Ikev2Form {
+                    server: form.address.trim().to_owned(),
+                    port,
+                    transport: form.transport.trim().to_owned(),
+                    pre_shared_key: psk.to_owned(),
+                    username,
+                    password,
+                    local_id: form.ikev2_local_id.trim().to_owned(),
+                    remote_id: form.ikev2_remote_id.trim().to_owned(),
+                    mtu: 0,
+                    ca_cert: form.ca_cert.trim().to_owned(),
+                    client_cert: form.client_cert.trim().to_owned(),
+                    client_key: form.client_key.trim().to_owned(),
                 })
             } else {
                 ferrox_client::config::slipstream_outbound_json(
@@ -1766,6 +1849,7 @@ fn lane_from_ui(ui: &AppWindow) -> LaneSettings {
             [usize::try_from(ui.get_lane_udp_index()).unwrap_or(0).min(5)]
         .to_owned(),
         psiphon_protocol: ui.get_lane_psiphon_protocol().to_string(),
+        bind_interface: ui.get_lane_bind_interface().to_string(),
     }
 }
 
@@ -1809,6 +1893,7 @@ fn apply_settings(ui: &AppWindow, settings: &Settings) {
     ui.set_lane_chain_warp(settings.lane.chain_warp);
     ui.set_lane_udp_index(lane_udp_index(&settings.lane.udp_via));
     ui.set_lane_psiphon_protocol(settings.lane.psiphon_protocol.clone().into());
+    ui.set_lane_bind_interface(settings.lane.bind_interface.clone().into());
     ui.set_dns_servers(settings.dns.servers.join(", ").into());
     ui.set_dns_doh(settings.dns.doh_servers.join(", ").into());
     ui.set_dns_dot(settings.dns.dot_servers.join(", ").into());
@@ -2060,7 +2145,7 @@ fn parse_id(value: &str) -> Option<u64> {
     value.parse().ok()
 }
 
-const PROTOCOLS: [Protocol; 21] = [
+const PROTOCOLS: [Protocol; 22] = [
     Protocol::Vless,
     Protocol::Vmess,
     Protocol::Trojan,
@@ -2082,6 +2167,7 @@ const PROTOCOLS: [Protocol; 21] = [
     Protocol::Sstp,
     Protocol::Slipstream,
     Protocol::Juicity,
+    Protocol::Ikev2,
 ];
 
 fn protocol_at(index: i32) -> Protocol {
