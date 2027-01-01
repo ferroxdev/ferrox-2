@@ -2226,7 +2226,7 @@ impl Session {
             return;
         };
         let lane = match &self.wake {
-            Some(wake) => masque::UdpLane::open_woken(&host, port, Arc::clone(wake)),
+            Some(wake) => masque::UdpLane::open_woken(&host, port, wake),
             None => masque::UdpLane::open(&host, port),
         };
         let Ok(lane) = lane else {

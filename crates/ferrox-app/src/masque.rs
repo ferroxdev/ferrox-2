@@ -4823,9 +4823,9 @@ impl UdpLane {
     pub(crate) fn open_woken(
         host: &str,
         port: u16,
-        wake: Arc<crate::masque_h2::Wake>,
+        wake: &Arc<crate::masque_h2::Wake>,
     ) -> Result<Self, String> {
-        Self::open_with_wake(host, port, Some(&wake))
+        Self::open_with_wake(host, port, Some(wake))
     }
 
     fn open_with_wake(
@@ -8023,7 +8023,7 @@ mod tests {
         let target = UdpSocket::bind("127.0.0.1:0").expect("target");
         let port = target.local_addr().expect("address").port();
         let wake = crate::masque_h2::Wake::new().expect("wake");
-        let lane = UdpLane::open_woken("127.0.0.1", port, wake.clone()).expect("lane");
+        let lane = UdpLane::open_woken("127.0.0.1", port, &wake).expect("lane");
         let local = lane.socket.local_addr().expect("local address");
         let sender = UdpSocket::bind("127.0.0.1:0").expect("sender");
         sender.send_to(b"reply", local).expect("sends");
