@@ -4229,6 +4229,34 @@ impl H3 {
     fn pump(&mut self, wait: Duration) {
         self.turns += 1;
         let local = self.quic.current_local();
+        let id = self.quic.id;
+        // A relay lane is parked on the shared socket by its readiness poll, so it only drains what is already queued and never waits while holding the pooled connection's lock: another lane's pump is then free to run under its own thread instead of queueing behind an idle tail.
+        if self.park.is_some() && self.quic.sock.waits_here().is_some() {
+            if let Ok(mut guard) = self.quic.conn.lock() {
+                if guard.stream_readable(id) {
+                    return;
+                }
+                if crate::quic::pump_ready(&mut guard, &self.quic.sock, local) > 0 {
+                    return;
+                }
+            }
+            if wait.is_zero() {
+                return;
+            }
+            let ready = self.quic.sock.wait_readable(wait).unwrap_or(false);
+            if let Ok(mut guard) = self.quic.conn.lock() {
+                if crate::quic::pump_ready(&mut guard, &self.quic.sock, local) > 0
+                    || guard.stream_readable(id)
+                {
+                    return;
+                }
+                if !ready {
+                    guard.on_timeout();
+                    crate::quic::flush_egress(&mut guard, &self.quic.sock);
+                }
+            }
+            return;
+        }
         if let Ok(mut guard) = self.quic.conn.lock() {
             crate::quic::pump_once(&mut guard, &self.quic.sock, local, wait);
         }
