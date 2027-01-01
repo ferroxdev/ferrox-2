@@ -197,6 +197,7 @@ pub struct Cli {
     pub city_set: bool,
     pub carrier: str,
     pub carrier_set: bool,
+    pub bind_interface: str,
     pub fxa_user_agent: str,
     pub upstream: str,
     pub fronts: str,
@@ -270,6 +271,7 @@ pub fn default_cli() -> Cli {
         city_set: false,
         carrier: "auto".clone(),
         carrier_set: false,
+        bind_interface: "".clone(),
         fxa_user_agent: "".clone(),
         upstream: "".clone(),
         fronts: "socks,http,mixed".clone(),
@@ -336,7 +338,7 @@ fn die(msg: str) needs { std.sys.Stdio, std.sys.Process } {
 }
 
 fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let text = "usage: foxy-blood up --foxy --country CC [--city CITY] [--carrier auto|h1|h2|h3] [--fronts socks,http,mixed]\n"
+    let text = "usage: foxy-blood up --foxy --country CC [--city CITY] [--carrier auto|h1|h2|h3] [--bind-interface NAME] [--fronts socks,http,mixed]\n"
     text = std.text.concat(text, "       foxy-blood serve --foxy --country CC  (foreground lane)\n")
     text = std.text.concat(text, "       foxy-blood serve --config CONFIG.json  (serve a config's foxy outbound)\n")
     text = std.text.concat(text, "       foxy-blood down | status | ports | version\n")
@@ -653,6 +655,24 @@ fn parse_args(args: Vec<str>) -> Cli needs { std.sys.Stdio, std.sys.Process, std
             }
             cli.carrier = value
             cli.carrier_set = true
+            i += 2
+        } else if arg == "--bind-interface" {
+            let value = need_value_hint(args, i + 1, "bind-interface", "a network interface name")
+            let vb: [u8] = value
+            let valid = vb.len() > 0 && vb.len() <= 15
+            if valid {
+                for k in 0..vb.len() {
+                    let c = vb[k]
+                    if c <= ' ' || c == '/' || c == 127 {
+                        valid = false
+                    }
+                }
+            }
+            if !valid {
+                die("--bind-interface wants an interface name like en0 or eth0, got '$value'; nothing was started.")
+                return cli
+            }
+            cli.bind_interface = value
             i += 2
         } else if arg == "--fxa-user-agent" {
             let value = need_value_hint(args, i + 1, "fxa-user-agent", "a printable ASCII User-Agent")
@@ -2416,6 +2436,146 @@ fn emit_log(instance: str, line: str) needs { std.sys.Stdio, std.sys.Env, std.sy
     write_log_line(instance, line)
 }
 
+fn announce_pool_allowance(
+    instance: str,
+    pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
+) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let pass = pool_pass_snapshot(pool)
+    match Pass.allowance_line(pass) {
+        .Some(line) => {
+            if pool_claim_announcement(pool, line.clone()) {
+                emit_log(instance, std.text.concat("foxy: allowance ", line))
+            }
+        },
+        .None => {},
+    }
+}
+
+struct RenewalJob {
+    pub pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
+    pub setup: RenewalSetup,
+}
+
+fn renewal_sleep(
+    pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
+    seconds: u64,
+) -> bool needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let remaining = seconds
+    while remaining > 0 {
+        if pool_renewal_stopped(pool) {
+            return false
+        }
+        let chunk = if remaining > 1 { 1 } else { remaining }
+        std.sys.Clock.sleep(std.time.Duration { ns: (chunk * 1_000_000_000u64).to_i64() })
+        remaining -= chunk
+    }
+    !pool_renewal_stopped(pool)
+}
+
+fn renew_loop(
+    move pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
+    setup: RenewalSetup,
+) needs {
+    quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random,
+    std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls, FoxyCrypto,
+} {
+    let auth = setup.auth.clone()
+    let attempt: u32 = 0
+    loop {
+        let wait = pool_pass_renews_in(pool)
+        if !renewal_sleep(pool, wait) {
+            break
+        }
+        let (next_auth, renewed) = renew_pass(
+            setup.fxa.clone(),
+            setup.guardian.clone(),
+            mut Jar.new(),
+            setup.relay.clone(),
+            setup.fxa_ua.clone(),
+            setup.tf.clone(),
+            auth.clone(),
+        )
+        auth = next_auth
+        match renewed {
+            .Ok(pair) => {
+                pool_install_pass(pool, pair.0)
+                attempt = 0
+                let current = pool_pass_snapshot(pool)
+                match Pass.allowance_line(current) {
+                    .Some(line) => {
+                        if pool_claim_announcement(pool, line.clone()) {
+                            std.sys.Stdio.eprintln(std.text.concat("foxy: allowance ", line))
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .Err(denied) => {
+                if denied.clone().is_final() {
+                    std.sys.Stdio.eprintln("foxy: the pass cannot be replaced ($denied): restart the lane to sign in")
+                    break
+                }
+                let pause = renewal_gap(denied.clone(), attempt, pool_pass_left(pool))
+                attempt += 1
+                std.sys.Stdio.eprintln("foxy: the pass could not be replaced ($denied), asking again in ${pause}s")
+                if !renewal_sleep(pool, pause) {
+                    break
+                }
+            },
+        }
+    }
+    std.sync.Shared.release_mutex_with<H2PoolState>(move pool, drop_pool_state)
+}
+
+fn renew_worker(
+    move pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
+    move setup: RenewalSetup,
+) needs {
+    quic.Native, tls.awslc.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random,
+    std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, FoxyCrypto,
+} {
+    provide { tls.awslc.Live } {
+        renew_loop(move pool, setup)
+    }
+}
+
+fn start_pass_renewal(
+    instance: str,
+    move pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
+    move setup: RenewalSetup,
+) -> Option<std.sys.Thread<()>>
+    needs {
+        quic.Native, tls.awslc.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random,
+        std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls,
+        FoxyCrypto, std.sys.Threads,
+    } {
+    if !pool_claim_renewal(pool) {
+        std.sync.Shared.release_mutex_with<H2PoolState>(move pool, drop_pool_state)
+        return .None
+    }
+    let job = RenewalJob {
+        pool,
+        setup,
+    }
+    let spawned = std.sys.Thread.spawn(
+        job,
+        std.sys.Thread.Options { name: .None, stack_bytes: .Some(1024u64 * 1024u64) },
+        |move work: RenewalJob| {
+            let RenewalJob { pool, setup } = move work
+            renew_worker(move pool, move setup)
+        },
+    )
+    match spawned {
+        .Ok(handle) => .Some(handle),
+        .Err(err) => {
+            let failed = err.arg
+            std.sync.Shared.release_mutex_with<H2PoolState>(move failed.pool, drop_pool_state)
+            emit_log(instance, "foxy: cannot start the pass renewal: ${err.error}")
+            .None
+        },
+    }
+}
+
 struct Listener {
     pub fd: std.os.Fd,
     pub kind: u8,
@@ -2446,7 +2606,7 @@ fn handle_client_worker(
     kind: u8,
     move cfg: FrontConfig,
     move pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
-) needs { quic.Native, tls.awslc.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc } {
+) needs { quic.Native, tls.awslc.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, FoxyNet } {
     provide { tls.awslc.Live } {
         handle_client(move fd, kind, move cfg, move pool)
     }
@@ -2457,7 +2617,8 @@ fn serve(
     kinds: Vec<u8>,
     country: str,
     city: str,
-    pass: str,
+    pass: Pass,
+    move renew_setup: Option<RenewalSetup>,
     move ladder: Vec<Candidate>,
     move upstream: Option<Upstream>,
     move settings: FoxySettings,
@@ -2466,7 +2627,7 @@ fn serve(
 ) -> u8
     needs {
         quic.Native, tls.awslc.Sys, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
-        std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Process, std.sys.Stdio, std.os.Libc, tls.Tls,
+        std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Process, std.sys.Stdio, std.os.Libc, tls.Tls, FoxyNet, FoxyCrypto,
     } fails { std.sys.IoError } {
     let instance = cli.instance.clone()
     for line in logs {
@@ -2543,7 +2704,8 @@ fn serve(
         return 1
     }
     let cfg = FrontConfig {
-        pass: pass.clone(),
+        pass: pass.token.clone(),
+        bind_interface: settings.bind_interface.clone(),
         candidates: ladder,
         upstream,
         carrier: settings.carrier.clone(),
@@ -2617,6 +2779,12 @@ fn serve(
         _ => (),
     }
     let pool_handle = new_h2_pool()
+    pool_install_pass(pool_handle, pass.clone())
+    announce_pool_allowance(instance.clone(), pool_handle)
+    let renewal_handle: Option<std.sys.Thread<()>> = match move renew_setup {
+        .Some(setup) => start_pass_renewal(instance.clone(), pool_handle.share(), move setup),
+        .None => .None,
+    }
     let events: Vec<std.sys.PollEvent> = []
     let handles: Vec<std.sys.Thread<()>> = Vec.new()
     loop {
@@ -2696,6 +2864,13 @@ fn serve(
     std.sys.Poll.close(mut poll) ?? ()
     remove_file_best(pid_file_path(instance.clone()))
     remove_file_best(meta_file_path(instance.clone()))
+    pool_request_renewal_stop(pool_handle)
+    match renewal_handle {
+        .Some(handle) => {
+            let _ = std.sys.Thread.join(move handle)
+        },
+        .None => {},
+    }
     close_handles(move handles)
     close_listeners(move listeners)
     std.sync.Shared.release_mutex_with<H2PoolState>(move pool_handle, drop_pool_state)
@@ -2899,6 +3074,10 @@ fn serve_args(cli: Cli) -> Vec<str> {
     if cli.carrier != "auto" {
         args.push("--carrier")
         args.push(cli.carrier.clone())
+    }
+    if cli.bind_interface.len() > 0 {
+        args.push("--bind-interface")
+        args.push(cli.bind_interface.clone())
     }
     if cli.fxa_user_agent.len() > 0 {
         args.push("--fxa-user-agent")
@@ -3569,9 +3748,29 @@ fn serve_foxy_lane(
     needs {
         quic.Native, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
         std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Process, std.sys.Stdio, std.os.Libc,
-        tls.Tls, tls.awslc.Sys, FoxyCrypto,
+        tls.Tls, tls.awslc.Sys, FoxyCrypto, FoxyNet,
     } fails { std.sys.IoError } {
     let settings = settings_in.clone()
+    if settings.bind_interface.len() > 0 {
+        let interface_bytes: [u8] = settings.bind_interface
+        let checked = FoxyNet.interface_check(interface_bytes)
+        if checked == 1 {
+            die("foxy: bindInterface \"${settings.bind_interface}\" is not an interface name: serves nothing")
+            return 1
+        }
+        if checked == 2 {
+            die("foxy: bindInterface \"${settings.bind_interface}\" is not an interface on this host: serves nothing")
+            return 1
+        }
+        if checked == 5 {
+            die("foxy: bindInterface is only implemented on Linux and macOS: serves nothing")
+            return 1
+        }
+        if settings.carrier == "h3" {
+            die("foxy: bindInterface cannot pin the h3 carrier yet; use auto, h2 or h1: serves nothing")
+            return 1
+        }
+    }
     let country_src: str = if cli.country_set || !true {
         settings.country.clone()
     } else if cli.country.len() > 0 {
@@ -3586,7 +3785,8 @@ fn serve_foxy_lane(
     };
     let country = if country_src.len() > 0 { std.text.ascii_upper_str(country_src.trim()) } else { "US".clone() };
     let city = if city_src.len() > 0 { std.text.ascii_upper_str(city_src.trim()) } else { "".clone() };
-    let pass_token: str = if settings.pass.len() > 0 {
+    let renew_setup: Option<RenewalSetup> = .None
+    let pass_seed: Pass = if settings.pass.len() > 0 {
         let expiry = jwt_expiry(settings.pass.clone())
         emit_log(cli.instance.clone(), "foxy: signed in with the supplied pass")
         match expiry {
@@ -3606,7 +3806,13 @@ fn serve_foxy_lane(
             },
             .None => {},
         }
-        settings.pass.clone()
+        Pass {
+            token: settings.pass.clone(),
+            expires_at: expiry,
+            quota_remaining: .None,
+            quota_reset: .None,
+            quota_limit: .None,
+        }
     } else {
         let token_path = effective_token_path(clone_cli(cli.clone()));
         let acct = resolve_account(settings.email.clone(), settings.password.clone(), token_path.clone(), credentials_path());
@@ -3641,10 +3847,10 @@ fn serve_foxy_lane(
         } else {
             "".clone()
         };
-        let tf = TokenFile.new(token_path, acct_email.clone());
+        let tf = TokenFile.new(token_path.clone(), acct_email.clone());
         let outcome = match ensure_pass(
-            fxa,
-            guardian,
+            fxa.clone(),
+            guardian.clone(),
             mut Jar.new(),
             settings.relay.clone(),
             settings.fxa_user_agent.clone(),
@@ -3662,21 +3868,27 @@ fn serve_foxy_lane(
             },
         };
         let pass = match outcome {
-            .Pass { pass } => pass,
+            .Pass { pass, auth } => {
+                renew_setup = .Some(RenewalSetup {
+                    fxa,
+                    guardian,
+                    relay: settings.relay.clone(),
+                    fxa_ua: settings.fxa_user_agent.clone(),
+                    tf: TokenFile.new(token_path.clone(), acct_email.clone()),
+                    auth,
+                })
+                pass
+            },
             .NeedsCode { email } => {
                 die("foxy: a two-factor code is required for $email; run 'foxy-blood up --foxy --code 123456'")
                 return 1
             },
         };
-        match Pass.allowance_line(pass.clone()) {
-            .Some(line) => emit_log(cli.instance.clone(), std.text.concat("foxy: allowance ", line)),
-            .None => {},
-        }
         if pass.token.len() == 0 {
             die("foxy: the outbound has no pass to dial with: serves nothing")
             return 1
         }
-        pass.token
+        pass
     };
     emit_log(cli.instance.clone(), "foxy: carrier ${settings.carrier}")
     let edge_dial = if settings.edge_address.len() > 0 {
@@ -3720,7 +3932,8 @@ fn serve_foxy_lane(
         kinds,
         country,
         city,
-        pass_token,
+        pass_seed,
+        renew_setup,
         ladder,
         settings.upstream.clone(),
         settings,
@@ -4634,7 +4847,7 @@ fn cmd_run(mut cli: Cli) -> u8
     needs {
         quic.Native, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
         std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Process, std.sys.Stdio, std.os.Libc,
-        tls.Tls, tls.awslc.Sys, FoxyCrypto,
+        tls.Tls, tls.awslc.Sys, FoxyCrypto, FoxyNet,
     } fails { std.sys.IoError } {
     if cli.config_path.len() == 0 {
         die("run needs -c FILE")
@@ -5668,7 +5881,7 @@ fn cmd_down(cli: Cli) -> u8
 pub fn run(args: Vec<str>) needs {
     quic.Native, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
     std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Process, std.sys.Stdio, std.sys.Signals,
-    std.os.Libc, tls.Tls, tls.awslc.Sys, FoxyCrypto,
+    std.os.Libc, tls.Tls, tls.awslc.Sys, FoxyCrypto, FoxyNet,
 } fails { std.sys.IoError } {
     let cli = parse_args(args)
     apply_env_ports(mut cli)

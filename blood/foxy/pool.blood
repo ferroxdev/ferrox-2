@@ -37,6 +37,14 @@ pub struct H2PoolState {
     pub selected_tcp: str,
     pub selected_udp: str,
     pub selected_ip: str,
+    pub pass_token: str,
+    pub pass_expires_at: Option<u64>,
+    pub pass_quota_remaining: Option<u64>,
+    pub pass_quota_reset: Option<u64>,
+    pub pass_quota_limit: Option<u64>,
+    pub announced_allowance: str,
+    pub renewal_started: bool,
+    pub renewal_stop: bool,
 }
 
 const LANE_ENTRY_CAP: u64 = 32
@@ -56,7 +64,147 @@ pub fn new_h2_pool() -> std.sync.Shared<std.sync.Mutex<H2PoolState>> {
         selected_tcp: "".clone(),
         selected_udp: "".clone(),
         selected_ip: "".clone(),
+        pass_token: "".clone(),
+        pass_expires_at: .None,
+        pass_quota_remaining: .None,
+        pass_quota_reset: .None,
+        pass_quota_limit: .None,
+        announced_allowance: "".clone(),
+        renewal_started: false,
+        renewal_stop: false,
     })
+}
+
+pub fn pool_install_pass(
+    pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
+    pass: Pass,
+) needs { quic.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
+    let sh = pool.share()
+    std.sync.Shared.with_mutex<H2PoolState, ()>(sh, |mut state: H2PoolState| -> () {
+        state.pass_token = pass.token.clone()
+        state.pass_expires_at = pass.expires_at
+        state.pass_quota_remaining = pass.quota_remaining
+        state.pass_quota_reset = pass.quota_reset
+        state.pass_quota_limit = pass.quota_limit
+    })
+    std.sync.Shared.release_mutex_with<H2PoolState>(move sh, drop_pool_state)
+}
+
+pub fn pool_pass_token(
+    pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
+    fallback: str,
+) -> str needs { quic.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
+    let sh = pool.share()
+    let token = std.sync.Shared.with_mutex<H2PoolState, str>(sh, |mut state: H2PoolState| -> str {
+        if state.pass_token.len() > 0 { state.pass_token.clone() } else { fallback.clone() }
+    })
+    std.sync.Shared.release_mutex_with<H2PoolState>(move sh, drop_pool_state)
+    token
+}
+
+pub fn pool_pass_snapshot(
+    pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
+) -> Pass needs { quic.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
+    let sh = pool.share()
+    let pass = std.sync.Shared.with_mutex<H2PoolState, Pass>(sh, |mut state: H2PoolState| -> Pass {
+        Pass {
+            token: state.pass_token.clone(),
+            expires_at: state.pass_expires_at,
+            quota_remaining: state.pass_quota_remaining,
+            quota_reset: state.pass_quota_reset,
+            quota_limit: state.pass_quota_limit,
+        }
+    })
+    std.sync.Shared.release_mutex_with<H2PoolState>(move sh, drop_pool_state)
+    pass
+}
+
+pub fn pool_claim_announcement(
+    pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
+    line: str,
+) -> bool needs { quic.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
+    let sh = pool.share()
+    let changed = std.sync.Shared.with_mutex<H2PoolState, bool>(sh, |mut state: H2PoolState| -> bool {
+        if state.announced_allowance == line {
+            false
+        } else {
+            state.announced_allowance = line.clone()
+            true
+        }
+    })
+    std.sync.Shared.release_mutex_with<H2PoolState>(move sh, drop_pool_state)
+    changed
+}
+
+pub fn pool_claim_renewal(
+    pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
+) -> bool needs { quic.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
+    let sh = pool.share()
+    let claimed = std.sync.Shared.with_mutex<H2PoolState, bool>(sh, |mut state: H2PoolState| -> bool {
+        if state.renewal_started {
+            false
+        } else {
+            state.renewal_started = true
+            true
+        }
+    })
+    std.sync.Shared.release_mutex_with<H2PoolState>(move sh, drop_pool_state)
+    claimed
+}
+
+pub fn pool_request_renewal_stop(
+    pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
+) needs { quic.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
+    let sh = pool.share()
+    std.sync.Shared.with_mutex<H2PoolState, ()>(sh, |mut state: H2PoolState| -> () {
+        state.renewal_stop = true
+    })
+    std.sync.Shared.release_mutex_with<H2PoolState>(move sh, drop_pool_state)
+}
+
+pub fn pool_renewal_stopped(
+    pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
+) -> bool needs { quic.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
+    let sh = pool.share()
+    let stopped = std.sync.Shared.with_mutex<H2PoolState, bool>(sh, |mut state: H2PoolState| -> bool {
+        state.renewal_stop
+    })
+    std.sync.Shared.release_mutex_with<H2PoolState>(move sh, drop_pool_state)
+    stopped
+}
+
+pub fn pool_pass_left(
+    pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
+) -> Option<u64> needs { quic.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
+    let now = epoch_secs()
+    let sh = pool.share()
+    let left = std.sync.Shared.with_mutex<H2PoolState, Option<u64>>(sh, |mut state: H2PoolState| -> Option<u64> {
+        match state.pass_expires_at {
+            .Some(at) => if at > now { .Some(at - now) } else { .Some(0) },
+            .None => .None,
+        }
+    })
+    std.sync.Shared.release_mutex_with<H2PoolState>(move sh, drop_pool_state)
+    left
+}
+
+pub fn pool_pass_renews_in(
+    pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
+) -> u64 needs { quic.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
+    let now = epoch_secs()
+    let sh = pool.share()
+    let delay = std.sync.Shared.with_mutex<H2PoolState, u64>(sh, |mut state: H2PoolState| -> u64 {
+        let p = Pass {
+            token: "".clone(),
+            expires_at: state.pass_expires_at,
+            quota_remaining: .None,
+            quota_reset: .None,
+            quota_limit: .None,
+        }
+        Pass.renews_in(p, now)
+    })
+    std.sync.Shared.release_mutex_with<H2PoolState>(move sh, drop_pool_state)
+    delay
 }
 
 fn host_same(a: str, b: str) -> bool {

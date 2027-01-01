@@ -6,6 +6,7 @@ pub const FRONT_MIXED: u8 = 2
 
 pub struct FrontConfig {
     pub pass: str,
+    pub bind_interface: str,
     pub candidates: Vec<Candidate>,
     pub upstream: Option<Upstream>,
     pub carrier: str,
@@ -63,6 +64,7 @@ fn relay_opened(
 pub fn FrontConfig.clone_cfg(c: FrontConfig) -> FrontConfig {
     FrontConfig {
         pass: c.pass.clone(),
+        bind_interface: c.bind_interface.clone(),
         candidates: c.candidates.clone(),
         upstream: c.upstream.clone(),
         carrier: c.carrier.clone(),
@@ -86,6 +88,7 @@ pub fn FrontConfig.clone_cfg(c: FrontConfig) -> FrontConfig {
 pub fn FrontConfig.with_carrier(c: FrontConfig, carrier: str) -> FrontConfig {
     FrontConfig {
         pass: c.pass.clone(),
+        bind_interface: c.bind_interface.clone(),
         candidates: c.candidates.clone(),
         upstream: c.upstream.clone(),
         carrier: carrier.clone(),
@@ -109,6 +112,7 @@ pub fn FrontConfig.with_carrier(c: FrontConfig, carrier: str) -> FrontConfig {
 fn clone_tunnel_config(c: FrontConfig, pass: str) -> FrontConfig {
     FrontConfig {
         pass: pass.clone(),
+        bind_interface: c.bind_interface.clone(),
         candidates: c.candidates.clone(),
         upstream: c.upstream.clone(),
         carrier: c.carrier.clone(),
@@ -393,7 +397,8 @@ fn dial_edge_carrier(
     target: str,
     carrier: str,
 ) -> Result<OpenedTunnel, FoxyError>
-    needs { quic.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, tls.Tls } {
+    needs { quic.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, tls.Tls, FoxyNet } {
+    let current_pass = pool_pass_token(pool, cfg.pass.clone())
     if carrier == "h2" {
         let pooled_tries: u64 = 0
         let last_pooled: FoxyError = FoxyError.Message { text: "pooled h2 failed".clone() }
@@ -405,7 +410,7 @@ fn dial_edge_carrier(
             }
             let deadline = std.sys.Clock.now() + 5_000_000_000u64
             let reopened: Result<Tunnel, FoxyError> = try {
-                Result.Ok(h2_open_stream(candidate, target.clone(), cfg.pass.clone(), deadline)?)
+                Result.Ok(h2_open_stream(candidate, target.clone(), current_pass.clone(), deadline)?)
             } catch {
                 err => Result.Err(err),
             }
@@ -423,7 +428,7 @@ fn dial_edge_carrier(
         }
         let _ = last_pooled
         let fresh: Result<Tunnel, FoxyError> = try {
-            Result.Ok(open_edge_tunnel_h2(edge.host, edge.port, edge.dial, target, cfg.pass, cfg.upstream.clone(), 5000)?)
+            Result.Ok(open_edge_tunnel_h2(edge.host, edge.port, edge.dial, target, current_pass.clone(), cfg.upstream.clone(), 5000, cfg.bind_interface.clone())?)
         } catch {
             err => Result.Err(err),
         };
@@ -434,7 +439,7 @@ fn dial_edge_carrier(
     }
     if carrier == "h1" {
         let fresh: Result<Tunnel, FoxyError> = try {
-            Result.Ok(open_edge_tunnel_h1(edge.host, edge.port, edge.dial, target, cfg.pass, cfg.upstream.clone(), 5000)?)
+            Result.Ok(open_edge_tunnel_h1(edge.host, edge.port, edge.dial, target, current_pass.clone(), cfg.upstream.clone(), 5000, cfg.bind_interface.clone())?)
         } catch {
             err => Result.Err(err),
         };
@@ -453,7 +458,7 @@ fn dial_edge_carrier(
         }
         let deadline = std.sys.Clock.now() + 5_000_000_000u64
         let reopened: Result<H3Tunnel, FoxyError> = try {
-            Result.Ok(h3_open_stream_on(candidate, target.clone(), cfg.pass.clone(), deadline)?)
+            Result.Ok(h3_open_stream_on(candidate, target.clone(), current_pass.clone(), deadline)?)
         } catch {
             err => Result.Err(err),
         }
@@ -471,7 +476,7 @@ fn dial_edge_carrier(
     }
     let _ = last_pooled
     let h3: Result<H3Tunnel, FoxyError> = try {
-        Result.Ok(open_h3_tunnel(edge.host, edge.port, edge.dial, target, cfg.pass, cfg.upstream.clone(), 5000)?)
+        Result.Ok(open_h3_tunnel(edge.host, edge.port, edge.dial, target, current_pass.clone(), cfg.upstream.clone(), 5000)?)
     } catch {
         err => Result.Err(err),
     };
@@ -486,7 +491,7 @@ fn dial_target(
     pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
     target: str,
 ) -> Result<OpenedTunnel, FoxyError>
-    needs { quic.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, tls.Tls } {
+    needs { quic.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, tls.Tls, FoxyNet } {
     let last: FoxyError = FoxyError.Message { text: "no edge".clone() }
     let n = cfg.candidates.len()
     let live: u64 = 0
@@ -510,6 +515,9 @@ fn dial_target(
                 continue
             }
             if carrier == "h3" && cfg.spki_pins.len() > 0 {
+                continue
+            }
+            if carrier == "h3" && cfg.bind_interface.len() > 0 {
                 continue
             }
             let res = dial_edge_carrier(cfg.clone_cfg(), pool, edge.clone(), target.clone(), carrier.clone())
@@ -557,7 +565,7 @@ fn open_front_tunnel(
 ) -> OpenedTunnel
     needs {
         quic.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
-        std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, tls.Tls,
+        std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, tls.Tls, FoxyNet,
     }
     fails { FoxyError } {
     if lane_is_unauthenticated(pool) || lane_is_limited(pool) {
@@ -1210,7 +1218,7 @@ fn handle_socks(
     first: u8,
     cfg: FrontConfig,
     pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
-) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, tls.Tls } {
+) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, tls.Tls, FoxyNet } {
     if first != 5 {
         std.sys.Net.close_quiet(move client)
         return
@@ -1394,7 +1402,7 @@ fn handle_http(
     first: u8,
     cfg: FrontConfig,
     pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
-) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, tls.Tls } {
+) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, tls.Tls, FoxyNet } {
     let read = read_http_head(client, first)
     let parts = match read {
         .Some(v) => v,
@@ -1496,7 +1504,7 @@ pub fn handle_client(
     move cfg: FrontConfig,
     move pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
 )
-    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, tls.Tls } {
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, tls.Tls, FoxyNet } {
     defer std.sync.Shared.release_mutex_with<H2PoolState>(move pool, drop_pool_state)
     let nb: Result<(), std.sys.IoError> = try {
         std.sys.Net.set_nonblocking(fd, false)?

@@ -135,6 +135,7 @@ pub fn cmd_edges(cli: Cli) -> u8
     needs {
         std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Net,
         std.sys.Poll, std.sys.TlsRoots, std.sys.Threads, std.sys.Stdio, std.os.Libc, tls.Tls,
+        FoxyCrypto,
     } fails { std.sys.IoError } {
     let edges = load_edges()
     let readings: Vec<Option<u64>> = if cli.ping {

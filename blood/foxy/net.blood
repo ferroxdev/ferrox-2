@@ -1,5 +1,10 @@
 namespace foxy
 
+shareable extern service FoxyNet {
+    fn interface_check(name: [u8]) -> i32 = "foxy_interface_check"
+    fn bind_interface(fd: i32, family: i32, name: [u8]) -> i32 = "foxy_bind_interface"
+}
+
 @derive(Copy, Eq)
 enum Wait {
     Ready,
@@ -106,6 +111,165 @@ pub fn connect_tcp_addr(addr: std.sys.SocketAddr, timeout_ms: u64) -> std.os.Fd
     fd
 }
 
+pub fn connect_tcp_bound(
+    host: str,
+    port: u16,
+    timeout_ms: u64,
+    interface: str,
+) -> std.os.Fd
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, FoxyNet }
+    fails { FoxyError } {
+    if interface.len() == 0 {
+        return connect_tcp(host, port, timeout_ms)?
+    }
+    let ips: Vec<str> = try {
+        std.sys.Dns.resolve(host)?
+    } catch {
+        err => fail msg("dns $host: $err"),
+    }
+    let addrs: Vec<std.sys.SocketAddr> = try {
+        std.sys.SocketAddr.from_dns(ips, port)?
+    } catch {
+        err => fail msg("dns address $host: $err"),
+    }
+    let addr: std.sys.SocketAddr = match addrs.get_view(0) {
+        .Some(a) => a.clone(),
+        .None => fail msg("dns $host returned no address"),
+    }
+    connect_tcp_addr_bound(addr, timeout_ms, interface)?
+}
+
+pub fn connect_tcp_addr_bound(
+    addr: std.sys.SocketAddr,
+    timeout_ms: u64,
+    interface: str,
+) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, FoxyNet }
+    fails { FoxyError } {
+    if interface.len() == 0 {
+        return connect_tcp_addr(addr, timeout_ms)?
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Net.socket(addr.family(), std.sys.SockKind.Stream)?
+    } catch {
+        err => fail msg("socket ${addr.text()}: $err"),
+    }
+    let family: i32 = if addr.is_v4() { 4i32 } else { 6i32 }
+    let name_bytes: [u8] = interface
+    let bind_rc = FoxyNet.bind_interface(fd.borrow().raw_fd(), family, name_bytes)
+    if bind_rc != 0 {
+        std.sys.Net.close_quiet(move fd)
+        if bind_rc == 1 {
+            fail msg("bindInterface \"${interface}\" is not an interface name")
+        }
+        if bind_rc == 2 {
+            fail msg("bindInterface \"${interface}\" is not an interface on this host")
+        }
+        if bind_rc == 5 {
+            fail msg("bindInterface is not supported on this host")
+        }
+        fail msg("cannot bind ${addr.text()} to interface \"${interface}\"")
+    }
+    let toggled: Result<(), std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.set_nonblocking(fd, true)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    if toggled is .Err(err) {
+        std.sys.Net.close_quiet(move fd)
+        fail msg("connect ${addr.text()}: $err")
+    }
+    let started: Result<(), std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.connect_fd(fd, addr)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    if started is .Err(err) {
+        let pending = match err.kind {
+            .Other { code } => code == std.os.EINPROGRESS,
+            .WouldBlock => true,
+            _ => false,
+        }
+        if !pending {
+            std.sys.Net.close_quiet(move fd)
+            fail msg("connect ${addr.text()}: $err")
+        }
+        let opened: Result<std.sys.Poller, std.sys.IoError> = try {
+            Result.Ok(std.sys.Poll.open()?)
+        } catch {
+            err => Result.Err(err),
+        };
+        let poll = match opened {
+            .Ok(p) => p,
+            .Err(err) => {
+                std.sys.Net.close_quiet(move fd)
+                fail msg("connect ${addr.text()}: $err")
+            },
+        }
+        let events: Vec<std.sys.PollEvent> = []
+        let registered: Result<(), std.sys.IoError> = try {
+            std.sys.Poll.register_fd(
+                mut poll,
+                fd.borrow(),
+                std.sys.Token { raw: 1u64 },
+                std.sys.Interest.of(.Writable),
+            )?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        if registered is .Err(err) {
+            close_poll(mut poll)
+            std.sys.Net.close_quiet(move fd)
+            fail msg("connect ${addr.text()}: $err")
+        }
+        let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+        let waited: Result<Wait, std.sys.IoError> = try {
+            Result.Ok(wait_ready(
+                fd.borrow(),
+                mut poll,
+                mut events,
+                std.sys.Interest.of(.Writable),
+                deadline,
+            )?)
+        } catch {
+            err => Result.Err(err),
+        }
+        close_poll(mut poll)
+        match waited {
+            .Err(err) => {
+                std.sys.Net.close_quiet(move fd)
+                fail msg("connect ${addr.text()}: $err")
+            },
+            .Ok(Wait.TimedOut) => {
+                std.sys.Net.close_quiet(move fd)
+                fail msg("connect ${addr.text()}: timed out")
+            },
+            .Ok(Wait.Ready) => {},
+        }
+    }
+    let finished: Result<(), std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.connect_finish(fd)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    if finished is .Err(err) {
+        std.sys.Net.close_quiet(move fd)
+        fail msg("connect ${addr.text()}: $err")
+    }
+    let blocking: Result<(), std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.set_nonblocking(fd, false)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    if blocking is .Err(err) {
+        std.sys.Net.close_quiet(move fd)
+        fail msg("connect ${addr.text()}: $err")
+    }
+    set_nodelay(fd)
+    fd
+}
+
 pub fn open_tls_addr_mode(
     host: str,
     dial: str,
@@ -124,6 +288,28 @@ pub fn open_tls_addr_mode(
         .Err(_) => fail msg("edge address $dial is not IP:PORT"),
     }
     let fd: std.os.Fd = connect_tcp_addr(addr, timeout_ms)?
+    open_tls_fd_mode(host, timeout_ms, fd, alpn_mode)?
+}
+
+pub fn open_tls_addr_mode_bound(
+    host: str,
+    dial: str,
+    timeout_ms: u64,
+    alpn_mode: u8,
+    interface: str,
+) -> TlsConn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls, FoxyNet }
+    fails { FoxyError } {
+    let addr_raw: Result<std.sys.SocketAddr, std.Malformed> = try {
+        Result.Ok(std.sys.SocketAddr.parse(dial.trim())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let addr = match addr_raw {
+        .Ok(a) => a,
+        .Err(_) => fail msg("edge address $dial is not IP:PORT"),
+    };
+    let fd: std.os.Fd = connect_tcp_addr_bound(addr, timeout_ms, interface)?
     open_tls_fd_mode(host, timeout_ms, fd, alpn_mode)?
 }
 
@@ -154,6 +340,24 @@ pub fn open_tls_mode(host: str, port: u16, timeout_ms: u64, alpn_mode: u8) -> Tl
     fails { FoxyError } {
     let fd: std.os.Fd = try {
         connect_tcp(host, port, timeout_ms)?
+    } catch {
+        err => fail err,
+    }
+    let connected: TlsConn = open_tls_fd_mode(host, timeout_ms, fd, alpn_mode)?
+    connected
+}
+
+pub fn open_tls_mode_bound(
+    host: str,
+    port: u16,
+    timeout_ms: u64,
+    alpn_mode: u8,
+    interface: str,
+) -> TlsConn
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls, FoxyNet }
+    fails { FoxyError } {
+    let fd: std.os.Fd = try {
+        connect_tcp_bound(host, port, timeout_ms, interface)?
     } catch {
         err => fail err,
     }

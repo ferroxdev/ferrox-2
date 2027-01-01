@@ -147,6 +147,9 @@ pub fn build_effective(cli: Cli) -> Result<Effective, str> needs { std.sys.Env, 
     if cli.carrier_set {
         settings.carrier = cli.carrier.clone()
     }
+    if cli.bind_interface.len() > 0 {
+        settings.bind_interface = cli.bind_interface.clone()
+    }
     if cli.fxa_user_agent.len() > 0 {
         settings.fxa_user_agent = cli.fxa_user_agent.clone()
     }
@@ -241,6 +244,7 @@ pub fn clone_cli(c: Cli) -> Cli {
         city_set: c.city_set,
         carrier: c.carrier.clone(),
         carrier_set: c.carrier_set,
+        bind_interface: c.bind_interface.clone(),
         fxa_user_agent: c.fxa_user_agent.clone(),
         upstream: c.upstream.clone(),
         fronts: c.fronts.clone(),

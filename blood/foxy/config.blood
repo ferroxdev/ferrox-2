@@ -1345,6 +1345,9 @@ fn gen_foxy_outbound(
     }
     first = gen_kv_str(mut out, first, "country", std.text.ascii_upper_str(country))
     first = gen_kv_str(mut out, first, "carrier", settings.carrier.clone())
+    if settings.bind_interface.len() > 0 {
+        first = gen_kv_str(mut out, first, "bindInterface", settings.bind_interface.clone())
+    }
     if fxa.len() > 0 {
         first = gen_kv_str(mut out, first, "fxaUserAgent", fxa.clone())
     }

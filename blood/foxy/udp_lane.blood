@@ -436,7 +436,7 @@ fn udp_dest_addr(host: str, port: u16) -> Option<std.sys.SocketAddr>
 }
 
 fn udp_skip_h3(cfg: FrontConfig) -> bool {
-    if cfg.spki_pins.len() > 0 {
+    if cfg.spki_pins.len() > 0 || cfg.bind_interface.len() > 0 {
         return true
     }
     match cfg.upstream.clone() {
@@ -451,8 +451,9 @@ pub fn dial_udp(
     dest_host: str,
     dest_port: u16,
 ) -> Option<UdpLane>
-    needs { quic.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls } {
-    if lane_is_limited(pool) || cfg.pass.len() == 0 || cfg.candidates.len_linear() == 0 {
+    needs { quic.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls, FoxyNet } {
+    let current_pass = pool_pass_token(pool, cfg.pass.clone())
+    if lane_is_limited(pool) || current_pass.len() == 0 || cfg.candidates.len_linear() == 0 {
         return .None
     }
     let skip_h3 = udp_skip_h3(cfg.clone_cfg())
@@ -477,7 +478,7 @@ pub fn dial_udp(
                     edge.dial.clone(),
                     dest_host.clone(),
                     dest_port,
-                    cfg.pass.clone(),
+                    current_pass.clone(),
                     cfg.upstream.clone(),
                     ca_file.clone(),
                     timeout,
@@ -512,9 +513,10 @@ pub fn dial_udp(
                     edge.dial.clone(),
                     dest_host.clone(),
                     dest_port,
-                    cfg.pass.clone(),
+                    current_pass.clone(),
                     cfg.upstream.clone(),
                     5000u64,
+                    cfg.bind_interface.clone(),
                 )?)
             } catch {
                 err => Result.Err(err)
@@ -546,9 +548,10 @@ pub fn dial_udp(
                     edge.dial.clone(),
                     dest_host.clone(),
                     dest_port,
-                    cfg.pass.clone(),
+                    current_pass.clone(),
                     cfg.upstream.clone(),
                     5000u64,
+                    cfg.bind_interface.clone(),
                 )?)
             } catch {
                 err => Result.Err(err)
@@ -584,7 +587,7 @@ fn udp_relay_send(
     payload: [u8],
     now: u64,
     pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
- ) needs { quic.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls } {
+ ) needs { quic.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls, FoxyNet } {
     let total = lanes.len_linear()
     let free_n = free.len()
     let active = if total >= free_n { total - free_n } else { 0u64 }
@@ -712,7 +715,7 @@ fn udp_relay_loop(
     pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
     mut lanes: Vec<Option<UdpLane>>,
     mut free: Vec<u32>,
-) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls } {
+) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls, FoxyNet } {
     let bound_direct: Result<std.os.Fd, std.sys.IoError> = try {
         Result.Ok(std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?)
     } catch {
@@ -973,11 +976,12 @@ fn open_foxy_ip_tunnel(
     pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
     cfg: FrontConfig,
 ) -> Option<IpCarrier>
-    needs { quic.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, tls.Tls } {
+    needs { quic.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, tls.Tls, FoxyNet } {
     if lane_is_limited(pool) {
         return .None
     }
-    if cfg.pass.len() == 0 || cfg.candidates.len_linear() == 0 {
+    let current_pass = pool_pass_token(pool, cfg.pass.clone())
+    if current_pass.len() == 0 || cfg.candidates.len_linear() == 0 {
         return .None
     }
     let n = cfg.candidates.len()
@@ -986,10 +990,10 @@ fn open_foxy_ip_tunnel(
         let edge = cfg.candidates[ci]
         ci += 1
         let skip_h2 = false
-        if !skip_h2 && !carrier_blocked(pool, 2u8, edge.host.clone(), edge.port) && cfg.spki_pins.len() == 0 {
+        if !skip_h2 && !carrier_blocked(pool, 2u8, edge.host.clone(), edge.port) && cfg.spki_pins.len() == 0 && cfg.bind_interface.len() == 0 {
             let timeout = if cfg.carrier == "h3" { 30_000u64 } else { 3_000u64 }
             let opened: Result<(H3IpLane, Vec<Assigned>), FoxyError> = try {
-                Result.Ok(open_h3_ip(edge.host.clone(), edge.port, edge.dial.clone(), cfg.pass.clone(), timeout)?)
+                Result.Ok(open_h3_ip(edge.host.clone(), edge.port, edge.dial.clone(), current_pass.clone(), timeout)?)
             } catch {
                 err => Result.Err(err)
             }
@@ -1025,9 +1029,10 @@ fn open_foxy_ip_tunnel(
                     edge.host.clone(),
                     edge.port,
                     edge.dial.clone(),
-                    cfg.pass.clone(),
+                    current_pass.clone(),
                     cfg.upstream.clone(),
                     5000u64,
+                    cfg.bind_interface.clone(),
                 )?)
             } catch {
                 err => Result.Err(err)
@@ -1127,7 +1132,7 @@ fn udp_relay_loop_ip(
     move udp_fd: std.os.Fd,
     cfg: FrontConfig,
     pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
-) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, tls.Tls } {
+) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, tls.Tls, FoxyNet } {
     let poll_res: Result<std.sys.Poller, std.sys.IoError> = try {
         Result.Ok(std.sys.Poll.open()?)
     } catch {
@@ -1489,7 +1494,7 @@ fn handle_socks_udp(
     move client: std.os.Fd,
     cfg: FrontConfig,
     pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
-) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, tls.Tls } {
+) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, tls.Tls, FoxyNet } {
     let udp_fd_opt: Result<std.os.Fd, std.sys.IoError> = try {
         Result.Ok(std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?)
     } catch {

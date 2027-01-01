@@ -478,6 +478,7 @@ struct UdpTestJob {
 fn udp_test_cfg(udp_via: str) -> FrontConfig {
     FrontConfig {
         pass: "".clone(),
+        bind_interface: "".clone(),
         candidates: Vec.new(),
         upstream: .None,
         carrier: "auto".clone(),
@@ -534,7 +535,7 @@ fn udp_test_associate(client: std.os.Fd) -> Option<u16> needs { std.sys.Net } {
 }
 
 test "socks udp associate replies on loopback and exits when control closes" {
-    provide { quic.Native, std.sys.Host, std.sys.Threads.Live, std.os.Libc, tls.Disabled } {
+    provide { quic.Native, FoxyNet, std.sys.Host, std.sys.Threads.Live, std.os.Libc, tls.Disabled } {
         let listener: std.os.Fd = std.sys.Net.listen(
             std.sys.SocketAddr.localhost(0u16),
             std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8, v6_only: .None },
@@ -631,7 +632,7 @@ fn udp_test_blocked_reply(client: std.os.Fd) -> bool needs { std.sys.Net } {
 }
 
 test "socks udp associate refuses when udp is blocked" {
-    provide { quic.Native, std.sys.Host, std.sys.Threads.Live, std.os.Libc, tls.Disabled } {
+    provide { quic.Native, FoxyNet, std.sys.Host, std.sys.Threads.Live, std.os.Libc, tls.Disabled } {
         let listener: std.os.Fd = std.sys.Net.listen(
             std.sys.SocketAddr.localhost(0u16),
             std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8, v6_only: .None },
@@ -747,6 +748,7 @@ struct TcpTestJob {
 fn tcp_test_cfg(move direct_ports: Vec<u16>, move direct_domains: Vec<str>) -> FrontConfig {
     FrontConfig {
         pass: "".clone(),
+        bind_interface: "".clone(),
         candidates: Vec.new(),
         upstream: .None,
         carrier: "auto".clone(),
@@ -768,7 +770,7 @@ fn tcp_test_cfg(move direct_ports: Vec<u16>, move direct_domains: Vec<str>) -> F
 }
 
 test "socks tcp direct split bypasses an empty lane and echoes" {
-    provide { quic.Native, std.sys.Host, std.sys.Threads.Live, std.os.Libc, tls.Disabled } {
+    provide { quic.Native, FoxyNet, std.sys.Host, std.sys.Threads.Live, std.os.Libc, tls.Disabled } {
         let echo_res: Result<std.os.Fd, std.sys.IoError> = try {
             Result.Ok(std.sys.Net.listen(
                 std.sys.SocketAddr.localhost(0u16),
@@ -908,4 +910,44 @@ test "socks tcp direct split bypasses an empty lane and echoes" {
         std.sys.Net.close_quiet(move front_listener)
         let _ = std.sys.Thread.join(move handle)
     }
+}
+
+test "bind interface validation accepts loopback and refuses unknown names" {
+    provide { FoxyNet } {
+        let missing: [u8] = "zz9nosuch"
+        assert FoxyNet.interface_check(missing) == 2
+        let too_long: [u8] = "abcdefghijklmnop"
+        assert FoxyNet.interface_check(too_long) == 1
+        let empty_name = "".clone()
+        let empty: [u8] = empty_name
+        assert FoxyNet.interface_check(empty) == 1
+        if std.os.target() is .Linux {
+            let loopback: [u8] = "lo"
+            assert FoxyNet.interface_check(loopback) == 0
+        } else if std.os.target() is .MacOs {
+            let loopback: [u8] = "lo0"
+            assert FoxyNet.interface_check(loopback) == 0
+        }
+    }
+}
+
+test "pass renewal clock and retry gap follow the Rust bounds" {
+    let bare = Pass { token: "t".clone(), expires_at: .None, quota_remaining: .None, quota_reset: .None, quota_limit: .None }
+    assert Pass.renews_in(bare.clone(), 1_000) == 240
+    let spent = Pass { token: "t".clone(), expires_at: .Some(1_000), quota_remaining: .None, quota_reset: .None, quota_limit: .None }
+    assert Pass.renews_in(spent, 1_000) == 15
+    let soon = Pass { token: "t".clone(), expires_at: .Some(1_005), quota_remaining: .None, quota_reset: .None, quota_limit: .None }
+    assert Pass.renews_in(soon, 1_000) == 2
+    let later = Pass { token: "t".clone(), expires_at: .Some(1_060), quota_remaining: .None, quota_reset: .None, quota_limit: .None }
+    assert Pass.renews_in(later, 1_000) == 30
+    let long = Pass { token: "t".clone(), expires_at: .Some(100_000), quota_remaining: .None, quota_reset: .None, quota_limit: .None }
+    assert Pass.renews_in(long, 1_000) == 1_800
+
+    assert renewal_gap(Denied.Quota { wait: 600 }, 0, .None) == 600
+    assert renewal_gap(Denied.Quota { wait: 99_999 }, 0, .None) == 43_200
+    assert renewal_gap(Denied.Other { status: 500 }, 0, .None) == 5
+    assert renewal_gap(Denied.Other { status: 500 }, 4, .None) == 80
+    assert renewal_gap(Denied.Other { status: 500 }, 9, .None) == 900
+    assert renewal_gap(Denied.Other { status: 500 }, 0, .Some(2)) == 2
+    assert renewal_gap(Denied.Other { status: 500 }, 0, .Some(0)) == 1
 }
