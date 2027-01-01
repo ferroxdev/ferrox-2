@@ -614,6 +614,8 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
                 .as_deref()
                 .and_then(ferrox_client::config::ikev2_form_from_raw)
         {
+            ui.set_edit_address(form.server.into());
+            ui.set_edit_port(i32::from(form.port));
             ui.set_edit_userinfo(
                 ferrox_client::config::join_user_pass(&form.username, &form.password).into(),
             );
@@ -1847,7 +1849,7 @@ fn lane_from_ui(ui: &AppWindow) -> LaneSettings {
             [usize::try_from(ui.get_lane_udp_index()).unwrap_or(0).min(5)]
         .to_owned(),
         psiphon_protocol: ui.get_lane_psiphon_protocol().to_string(),
-        bind_interface: String::new(),
+        bind_interface: ui.get_lane_bind_interface().to_string(),
     }
 }
 
@@ -1891,6 +1893,7 @@ fn apply_settings(ui: &AppWindow, settings: &Settings) {
     ui.set_lane_chain_warp(settings.lane.chain_warp);
     ui.set_lane_udp_index(lane_udp_index(&settings.lane.udp_via));
     ui.set_lane_psiphon_protocol(settings.lane.psiphon_protocol.clone().into());
+    ui.set_lane_bind_interface(settings.lane.bind_interface.clone().into());
     ui.set_dns_servers(settings.dns.servers.join(", ").into());
     ui.set_dns_doh(settings.dns.doh_servers.join(", ").into());
     ui.set_dns_dot(settings.dns.dot_servers.join(", ").into());

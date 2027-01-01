@@ -1124,7 +1124,11 @@ fn tunnel_endpoint(settings: &Value, protocol: Protocol) -> Option<(String, u16)
     let default_port = if protocol == Protocol::OpenVpn {
         1194
     } else if protocol == Protocol::Ikev2 {
-        500
+        let transport = settings
+            .get("transport")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        crate::config::ikev2_default_port(transport)
     } else {
         443
     };
@@ -1397,7 +1401,8 @@ mod tests {
             {"protocol":"sstp","tag":"S","settings":{"server":"sstp.example.com","server_port":444}},
             {"protocol":"openvpn","tag":"O","settings":{"servers":[{"address":"ovpn.example.com:1195"}]}},
             {"protocol":"openconnect","tag":"C","settings":{"server":"https://oc.example.com:8443/group"}},
-            {"protocol":"slipstream","tag":"L","settings":{"domain":"tunnel.example.com","resolvers":["192.0.2.9"]}}
+            {"protocol":"slipstream","tag":"L","settings":{"domain":"tunnel.example.com","resolvers":["192.0.2.9"]}},
+            {"protocol":"ikev2","tag":"I","settings":{"server":"ike.example.com","transport":"udp_encapsulation"}}
         ]}"#;
         let profiles = parse_xray(raw).expect("xray");
         let endpoints: Vec<(Protocol, &str, u16)> = profiles
@@ -1411,6 +1416,7 @@ mod tests {
                 (Protocol::OpenVpn, "ovpn.example.com", 1195),
                 (Protocol::OpenConnect, "oc.example.com", 8443),
                 (Protocol::Slipstream, "192.0.2.9", 53),
+                (Protocol::Ikev2, "ike.example.com", 4500),
             ]
         );
         let fallback =

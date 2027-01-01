@@ -2585,6 +2585,24 @@ pub struct Ikev2Form {
     pub client_key: String,
 }
 
+fn ikev2_transport_name(transport: &str) -> String {
+    let lowered = transport.trim().to_ascii_lowercase();
+    match lowered.as_str() {
+        "" | "udp" => "udp".to_owned(),
+        "udp_encapsulation" | "udp-encapsulation" | "natt" => "udp_encapsulation".to_owned(),
+        "tcp" => "tcp".to_owned(),
+        _ => lowered,
+    }
+}
+
+/// The engine's default port for an `IKEv2` transport: UDP 500, NAT-T and TCP 4500.
+pub fn ikev2_default_port(transport: &str) -> u16 {
+    match ikev2_transport_name(transport).as_str() {
+        "udp_encapsulation" | "tcp" => 4500,
+        _ => 500,
+    }
+}
+
 /// Build the engine outbound document (`{"protocol":"ikev2",...}`) a form saves into `Profile.raw`.
 pub fn ikev2_outbound_json(form: &Ikev2Form) -> String {
     let mut settings = Map::new();
@@ -2592,13 +2610,7 @@ pub fn ikev2_outbound_json(form: &Ikev2Form) -> String {
     if form.port != 0 {
         settings.insert("server_port".to_owned(), json!(form.port));
     }
-    let transport = form.transport.trim().to_ascii_lowercase();
-    let transport = match transport.as_str() {
-        "" | "udp" => "udp",
-        "udp_encapsulation" | "udp-encapsulation" | "natt" => "udp_encapsulation",
-        "tcp" => "tcp",
-        _ => transport.as_str(),
-    };
+    let transport = ikev2_transport_name(&form.transport);
     settings.insert("transport".to_owned(), json!(transport));
     if !form.pre_shared_key.is_empty() {
         settings.insert("pre_shared_key".to_owned(), json!(form.pre_shared_key));
@@ -2688,6 +2700,7 @@ pub fn ikev2_form_from_raw(raw: &str) -> Option<Ikev2Form> {
             _ => (server, None),
         }
     };
+    let transport = ikev2_transport_name(&text(&["transport"]));
     let port = settings
         .get("server_port")
         .or_else(|| settings.get("serverPort"))
@@ -2696,7 +2709,7 @@ pub fn ikev2_form_from_raw(raw: &str) -> Option<Ikev2Form> {
         .and_then(|port| u16::try_from(port).ok())
         .filter(|port| *port != 0)
         .or(embedded_port)
-        .unwrap_or(500);
+        .unwrap_or_else(|| ikev2_default_port(&transport));
     let material = |keys: &[&str]| -> String {
         match keys.iter().find_map(|key| settings.get(*key)) {
             Some(Value::String(text)) => text.clone(),
@@ -2711,14 +2724,7 @@ pub fn ikev2_form_from_raw(raw: &str) -> Option<Ikev2Form> {
     Some(Ikev2Form {
         server,
         port,
-        transport: {
-            let transport = text(&["transport"]);
-            if transport.is_empty() {
-                "udp".to_owned()
-            } else {
-                transport
-            }
-        },
+        transport,
         pre_shared_key: text(&["pre_shared_key", "preSharedKey", "psk"]),
         username: text(&["username"]),
         password: text(&["password"]),
@@ -5825,6 +5831,41 @@ mod tests {
         )
         .expect("config");
         assert_eq!(config.kind, EngineKind::Ferrox);
+    }
+
+    #[test]
+    fn ikev2_forms_use_the_transport_default_port() {
+        for (raw, port, transport) in [
+            (
+                r#"{"protocol":"ikev2","settings":{"server":"vpn.example.com","transport":"udp_encapsulation"}}"#,
+                4500,
+                "udp_encapsulation",
+            ),
+            (
+                r#"{"protocol":"ikev2","settings":{"server":"vpn.example.com","transport":"natt"}}"#,
+                4500,
+                "udp_encapsulation",
+            ),
+            (
+                r#"{"protocol":"ikev2","settings":{"server":"vpn.example.com","transport":"tcp"}}"#,
+                4500,
+                "tcp",
+            ),
+            (
+                r#"{"protocol":"ikev2","settings":{"server":"vpn.example.com"}}"#,
+                500,
+                "udp",
+            ),
+            (
+                r#"{"protocol":"ikev2","settings":{"server":"vpn.example.com","transport":"udp_encapsulation","server_port":500}}"#,
+                500,
+                "udp_encapsulation",
+            ),
+        ] {
+            let form = ikev2_form_from_raw(raw).expect("an IKEv2 form");
+            assert_eq!(form.port, port, "{raw}");
+            assert_eq!(form.transport, transport, "{raw}");
+        }
     }
 
     #[test]

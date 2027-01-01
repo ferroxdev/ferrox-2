@@ -603,7 +603,10 @@ private fun xrayEndpoint(protocol: Protocol, settings: JsonObject?): Pair<String
 private fun tunnelEndpoint(settings: JsonObject, protocol: Protocol): Pair<String, Int>? {
     val defaultPort = when (protocol) {
         Protocol.OPENVPN -> 1194
-        Protocol.IKEV2 -> 500
+        Protocol.IKEV2 -> when (settings.string("transport")?.trim()?.lowercase()) {
+            "udp_encapsulation", "udp-encapsulation", "natt", "tcp" -> 4500
+            else -> 500
+        }
         else -> 443
     }
     val server = (settings["servers"] as? JsonArray)?.firstOrNull() as? JsonObject
