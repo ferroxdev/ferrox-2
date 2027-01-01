@@ -8025,8 +8025,7 @@ mod tests {
         let wake = crate::masque_h2::Wake::new().expect("wake");
         let lane = UdpLane::open_woken("127.0.0.1", port, &wake).expect("lane");
         let local = lane.socket.local_addr().expect("local address");
-        let sender = UdpSocket::bind("127.0.0.1:0").expect("sender");
-        sender.send_to(b"reply", local).expect("sends");
+        target.send_to(b"reply", local).expect("sends");
         assert!(
             matches!(
                 wake.wait(Duration::from_secs(1)),
