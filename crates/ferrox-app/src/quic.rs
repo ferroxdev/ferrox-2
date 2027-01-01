@@ -210,11 +210,6 @@ impl PooledStream {
             .unwrap_or(self.local)
     }
 
-    /// The wake shared by every lane riding this pooled connection: a pump that drains a datagram posts it so another lane parked on the same socket re-checks its stream instead of waiting out a poll grain.
-    pub(crate) fn wake(&self) -> Option<Arc<crate::masque_h2::Wake>> {
-        self.entry.as_ref().and_then(|entry| entry.wake.clone())
-    }
-
     /// Move this lease's connection to `new_local`: the path the next packet takes carries the new
     /// source, and the peer's path validation makes the old path dead without a new handshake. The
     /// migration issues spare SCIDs first, so a fresh path has IDs to walk on; lanes the pool handed
@@ -272,8 +267,6 @@ struct PooledConn {
     sock: Arc<Datagram>,
     peer: SocketAddr,
     key: Arc<PoolKey>,
-    /// Shared by every lane on this connection so a pump that drains the socket wakes the other lanes' socket polls.
-    wake: Option<Arc<crate::masque_h2::Wake>>,
 }
 
 struct QuicPool {
@@ -6033,7 +6026,6 @@ fn build_pooled_peers_within(
                 source,
                 options: flow,
             }),
-            wake: crate::masque_h2::Wake::new(),
         });
     }
     None
@@ -10958,7 +10950,6 @@ mod tests {
             sock: Arc::new(sock),
             peer,
             key: test_key(dial),
-            wake: crate::masque_h2::Wake::new(),
         }
     }
 

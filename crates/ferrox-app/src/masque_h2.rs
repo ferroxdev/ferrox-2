@@ -156,11 +156,6 @@ impl Wake {
         self.pipe.key()
     }
 
-    #[cfg(windows)]
-    pub(crate) fn key(&self) -> crate::proxy::WaitFd {
-        self.pipe.key()
-    }
-
     #[cfg(any(unix, windows))]
     pub(crate) fn wait_socket(
         &self,
