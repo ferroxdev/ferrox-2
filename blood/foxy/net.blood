@@ -120,7 +120,7 @@ pub fn connect_tcp_bound(
     needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, FoxyNet }
     fails { FoxyError } {
     if interface.len() == 0 {
-        return connect_tcp(host, port, timeout_ms)
+        return connect_tcp(host, port, timeout_ms)?
     }
     let ips: Vec<str> = try {
         std.sys.Dns.resolve(host)?
@@ -136,7 +136,7 @@ pub fn connect_tcp_bound(
         .Some(a) => a.clone(),
         .None => fail msg("dns $host returned no address"),
     }
-    connect_tcp_addr_bound(addr, timeout_ms, interface)
+    connect_tcp_addr_bound(addr, timeout_ms, interface)?
 }
 
 pub fn connect_tcp_addr_bound(
@@ -147,7 +147,7 @@ pub fn connect_tcp_addr_bound(
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, FoxyNet }
     fails { FoxyError } {
     if interface.len() == 0 {
-        return connect_tcp_addr(addr, timeout_ms)
+        return connect_tcp_addr(addr, timeout_ms)?
     }
     let fd: std.os.Fd = try {
         std.sys.Net.socket(addr.family(), std.sys.SockKind.Stream)?
