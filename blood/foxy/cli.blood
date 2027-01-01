@@ -2530,7 +2530,7 @@ fn renew_loop(
 fn start_pass_renewal(
     instance: str,
     move pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
-    setup: RenewalSetup,
+    move setup: RenewalSetup,
 ) -> Option<std.sys.Thread<()>>
     needs {
         quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random,
