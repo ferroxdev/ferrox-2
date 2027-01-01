@@ -4814,6 +4814,7 @@ fn percent_decode(bytes: &[u8]) -> Option<Cow<'_, [u8]>> {
     Some(Cow::Owned(out))
 }
 
+#[derive(Clone)]
 enum UdpWake {
     Pipe(Arc<crate::masque_h2::Wake>),
     Worker {
@@ -4864,7 +4865,7 @@ impl UdpLane {
             .map_err(|error| format!("masque: cannot clone the UDP socket: {error}"))?;
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
-        let worker_wake = wake.cloned();
+        let worker_wake = wake.clone();
         let (sender, outgoing) = mpsc::sync_channel(QUEUE);
         std::thread::Builder::new()
             .name("ferrox-masque-udp".into())
