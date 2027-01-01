@@ -1,0 +1,11 @@
+query-v2 test scope=workspace
+refused request: [load] rejected unbound_name: crypto.awslc.Sys is not bound; did you mean tls.awslc.Sys? (crypto_provider_tests.blood) at crypto_provider_tests.blood:4:27
+ --> crypto_provider_tests.blood:4:27
+  |
+4 |     provide { FoxyCrypto, crypto.awslc.Sys, crypto.awslc.Live } {
+[load] rejected unbound_name: crypto.Unaudited is not bound; did you mean tls.Unaudited? (crypto_provider_tests.blood) at crypto_provider_tests.blood:25:27
+  --> crypto_provider_tests.blood:25:27
+   |
+25 |     provide { FoxyCrypto, crypto.Unaudited } {
+
+listed=0 picked=0 executed=0 passed=0 failed=0 skipped=0 refused=1
