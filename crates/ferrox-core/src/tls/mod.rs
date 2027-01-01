@@ -387,6 +387,8 @@ pub enum TlsError {
     /// The transport ended after part of a TLS record arrived.
     UnexpectedEof,
     NoSharedCipher,
+    /// The server refused the offered ALPN protocol: the carrier asked for one protocol and the edge will not speak it, a fact no retry changes.
+    NoApplicationProtocol,
     /// The server refused the ECH offer and named the list to offer next.
     EchRetry(std::sync::Arc<[u8]>),
     Other(String),
@@ -400,6 +402,9 @@ impl fmt::Display for TlsError {
             Self::Closed => f.write_str("connection closed by peer"),
             Self::UnexpectedEof => f.write_str("connection ended in the middle of a record"),
             Self::NoSharedCipher => f.write_str("no shared cipher suite"),
+            Self::NoApplicationProtocol => {
+                f.write_str("the edge refused the offered ALPN protocol")
+            }
             Self::EchRetry(_) => f.write_str("the server asked for another ECH config"),
             Self::Other(why) => write!(f, "backend error: {why}"),
         }

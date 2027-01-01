@@ -4229,6 +4229,34 @@ impl H3 {
     fn pump(&mut self, wait: Duration) {
         self.turns += 1;
         let local = self.quic.current_local();
+        let id = self.quic.id;
+        // A relay lane is parked on the shared socket by its readiness poll, so it only drains what is already queued and never waits while holding the pooled connection's lock: another lane's pump is then free to run under its own thread instead of queueing behind an idle tail.
+        if self.park.is_some() && self.quic.sock.waits_here().is_some() {
+            if let Ok(mut guard) = self.quic.conn.lock() {
+                if guard.stream_readable(id) {
+                    return;
+                }
+                if crate::quic::pump_ready(&mut guard, &self.quic.sock, local) > 0 {
+                    return;
+                }
+            }
+            if wait.is_zero() {
+                return;
+            }
+            let ready = self.quic.sock.wait_readable(wait).unwrap_or(false);
+            if let Ok(mut guard) = self.quic.conn.lock() {
+                if crate::quic::pump_ready(&mut guard, &self.quic.sock, local) > 0
+                    || guard.stream_readable(id)
+                {
+                    return;
+                }
+                if !ready {
+                    guard.on_timeout();
+                    crate::quic::flush_egress(&mut guard, &self.quic.sock);
+                }
+            }
+            return;
+        }
         if let Ok(mut guard) = self.quic.conn.lock() {
             crate::quic::pump_once(&mut guard, &self.quic.sock, local, wait);
         }
@@ -4939,6 +4967,14 @@ impl Ip {
         }
     }
 
+    /// The edge socket a parked relay leg waits on, with how long it may wait.
+    pub(crate) fn read_wait(&self) -> Option<(EdgeWait, Duration)> {
+        match self {
+            Self::H2(lane) => lane.read_wait(),
+            Self::H3(lane) => lane.read_wait(),
+        }
+    }
+
     /// One UDP payload out, as one IP packet: the build is the codec's, the frame that carries it is the carrier's.
     pub(crate) fn write(
         &mut self,
@@ -4985,12 +5021,24 @@ impl Ip {
         }
     }
 
-    /// Bounds one blocking read on either carrier, so a tunnel nobody has answered parks its relay on the quantum's tick rather than forever.
+    /// Bounds one blocking read on either carrier for tests that drive the lane without the relay arm.
+    #[cfg(test)]
     pub(crate) fn set_read_quantum(&mut self, quantum: Duration) -> std::io::Result<()> {
         match self {
             Self::H2(lane) => lane.set_read_quantum(quantum),
             Self::H3(lane) => {
                 lane.set_read_quantum(quantum);
+                Ok(())
+            }
+        }
+    }
+
+    /// The relay arm: one grain of read inside the lock, the rest of the quantum parked on the socket `read_wait` hands back.
+    pub(crate) fn set_relay_quantum(&mut self, quantum: Duration) -> std::io::Result<()> {
+        match self {
+            Self::H2(lane) => lane.set_relay_quantum(quantum),
+            Self::H3(lane) => {
+                lane.set_relay_quantum(quantum);
                 Ok(())
             }
         }
@@ -6473,6 +6521,43 @@ pub(crate) mod loopback {
             asked.load(Ordering::SeqCst),
             1,
             "an edge that never had the certificate is not asked eight times"
+        );
+    }
+
+    /// An edge that refuses this carrier's ALPN answered; asking it eight times only pays the backoff, so the ladder moves on after the first refusal.
+    #[test]
+    fn an_alpn_refusal_is_named_and_asked_once() {
+        use ferrox_core::tls::TlsProvider as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (roots, server) = minted(b"http/1.1");
+        let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let port = listener.local_addr().expect("addr").port();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&asked);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let Ok(mut tls) = ferrox_core::tls::accept(&server, stream) else {
+                    continue;
+                };
+                let _ = tls.handshake();
+            }
+        });
+
+        let dial = dial_for(roots, port, Carrier::H2, foxy::pin::Pins::default());
+        let at = Instant::now();
+        let failure = tls_to_edge(&dial).expect_err("the ALPN offer is refused");
+        assert_eq!(failure, Failure::Frame, "{failure}");
+        assert!(
+            at.elapsed() < Duration::from_millis(EDGE_BACKOFF_MS),
+            "one refusal costs no backoff, it took {:?}",
+            at.elapsed()
+        );
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            1,
+            "an edge that refused the ALPN is not asked eight times"
         );
     }
 
