@@ -1,6 +1,6 @@
 namespace foxy
 
-extern service FoxyCrypto {
+shareable extern service FoxyCrypto {
     fn hawk_payload_digest(body: [u8], mut out: [u8]) -> i32 = "foxy_hawk_payload_digest"
 }
 
