@@ -4841,10 +4841,10 @@ impl UdpLane {
         port: u16,
         wake: &Arc<crate::masque_h2::Wake>,
     ) -> Result<Self, String> {
-        Self::open_with_wake(host, port, Some(UdpWake::Pipe(Arc::clone(wake))))
+        Self::open_with_wake(host, port, Some(&UdpWake::Pipe(Arc::clone(wake))))
     }
 
-    fn open_with_wake(host: &str, port: u16, wake: Option<UdpWake>) -> Result<Self, String> {
+    fn open_with_wake(host: &str, port: u16, wake: Option<&UdpWake>) -> Result<Self, String> {
         let target = crate::proxy::resolve_endpoint(host, port)
             .ok_or_else(|| format!("masque: `{host}:{port}` resolves to no address"))?;
         let bind = if target.is_ipv4() {
@@ -4865,7 +4865,7 @@ impl UdpLane {
             .map_err(|error| format!("masque: cannot clone the UDP socket: {error}"))?;
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
-        let worker_wake = wake.clone();
+        let worker_wake = wake.cloned();
         let (sender, outgoing) = mpsc::sync_channel(QUEUE);
         std::thread::Builder::new()
             .name("ferrox-masque-udp".into())
@@ -4877,12 +4877,12 @@ impl UdpLane {
                             if sender.try_send(room[..read].to_vec()).is_ok() {
                                 match &worker_wake {
                                     Some(UdpWake::Pipe(wake)) => wake.post(),
-                                    Some(UdpWake::Worker { wake, pending }) => {
-                                        if !pending.swap(true, Ordering::Release) {
-                                            let _ = wake.try_send(Arrival::Ready);
-                                        }
+                                    Some(UdpWake::Worker { wake, pending })
+                                        if !pending.swap(true, Ordering::Release) =>
+                                    {
+                                        let _ = wake.try_send(Arrival::Ready);
                                     }
-                                    None => {}
+                                    Some(UdpWake::Worker { .. }) | None => {}
                                 }
                             }
                         }
@@ -4964,7 +4964,8 @@ fn accept(
         return;
     };
     if let Some((host, port)) = tunnel.udp_target.take() {
-        let Ok(lane) = UdpLane::open_with_wake(&host, port, tunnel.queue.udp_wake()) else {
+        let wake = tunnel.queue.udp_wake();
+        let Ok(lane) = UdpLane::open_with_wake(&host, port, wake.as_ref()) else {
             reject(tunnel, 503);
             return;
         };
@@ -8062,15 +8063,11 @@ mod tests {
         let port = target.local_addr().expect("address").port();
         let (wake, arrivals) = mpsc::sync_channel(4);
         let pending = Arc::new(AtomicBool::new(false));
-        let lane = UdpLane::open_with_wake(
-            "127.0.0.1",
-            port,
-            Some(UdpWake::Worker {
-                wake,
-                pending: Arc::clone(&pending),
-            }),
-        )
-        .expect("lane");
+        let udp_wake = UdpWake::Worker {
+            wake,
+            pending: Arc::clone(&pending),
+        };
+        let lane = UdpLane::open_with_wake("127.0.0.1", port, Some(&udp_wake)).expect("lane");
         let local = lane.socket.local_addr().expect("local address");
         target.send_to(b"reply", local).expect("sends");
         assert!(
