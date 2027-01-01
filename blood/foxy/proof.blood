@@ -269,7 +269,7 @@ fn escape_fixtures() -> (str, str, str, str, str, str, str, str, str, str, str) 
     (ascii, control, unicode, long, sparse, control_long, unicode_long, sparse_long, unicode_short, sparse_short, empty)
 }
 
-pub fn run_scenario(name: str) -> Option<BenchResult> needs { FoxyCrypto } {
+pub fn run_scenario(name: str) -> Option<BenchResult> needs { FoxyCrypto, crypto.Crypto } {
     match name {
         "login_body" => {
             let email = "user@example.test".clone()

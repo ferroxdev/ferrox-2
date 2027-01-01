@@ -76,7 +76,7 @@ test "native hawk payload digest matches sha256" {
 }
 
 test "hawk strings and headers match the rust proof checksums" {
-    provide { FoxyCrypto } {
+    provide { FoxyCrypto, crypto.Unaudited } {
         let body2048: [u8; 2048] = ['b'; 2048]
         let normal = hawk_normalised(
             "post",
@@ -153,6 +153,7 @@ test "hawk strings and headers match the rust proof checksums" {
 }
 
 test "credentials, auth and jwt match the rust proof checksums" {
+    provide { crypto.Unaudited } {
     let token64 = std.text.repeat("0123456789abcdef", 4)
     let token128 = std.text.repeat("0123456789abcdef", 8)
     let token256 = std.text.repeat("0123456789abcdef", 16)
@@ -185,6 +186,7 @@ test "credentials, auth and jwt match the rust proof checksums" {
     payload.push("\"}")
     let token = "header.${base64_encode(std.bytes.of_str(payload))}.signature"
     assert jwt_expiry(token) == .Some(1893456000)
+    }
 }
 
 test "bulk exact hex decode accepts either case and rejects bad digits" {
