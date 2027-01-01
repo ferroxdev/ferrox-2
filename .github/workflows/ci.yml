@@ -912,9 +912,51 @@ jobs:
           path: blood/foxy/foxy-blood-bin
           retention-days: 7
 
+  blood-macos:
+    name: blood foxy (macos)
+    needs: plan
+    if: needs.plan.outputs.blood == 'true' && (github.event_name == 'workflow_dispatch' && inputs.macos || vars.FERROX_MACOS_RUNNERS == 'true')
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: install Blood 0.0.30
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.30
+          "$HOME/.blood/bin/blood" --version
+      - name: install QUIC libraries for Blood HTTP/3
+        run: |
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+          brew install openssl@4 libngtcp2
+          brew link --force --overwrite openssl@4
+          brew link --force --overwrite libngtcp2
+          brew --prefix openssl@4
+          brew --prefix libngtcp2
+      - name: check, test and lint
+        working-directory: blood/foxy
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood check .
+          blood test .
+          blood lint .
+      - name: build the release binary
+        working-directory: blood/foxy
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          BLOOD_CPU=native blood build . --release --opt 3 --lto full -o foxy-blood-bin
+          ./foxy-blood-bin --version
+      - name: upload the Blood binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: foxy-blood-macos
+          path: blood/foxy/foxy-blood-bin
+          retention-days: 7
+
   result:
     name: result
-    needs: [plan, gates, lint, test, links, openvpn-proof, hysteria-proof, shadowquic-proof, foxy-proof, dns-proof, cloudflared-proof, blood]
+    needs: [plan, gates, lint, test, links, openvpn-proof, hysteria-proof, shadowquic-proof, foxy-proof, dns-proof, cloudflared-proof, blood, blood-macos]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
