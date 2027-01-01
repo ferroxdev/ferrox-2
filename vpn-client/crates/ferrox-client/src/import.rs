@@ -879,6 +879,7 @@ fn parse_clash(text: &str) -> Result<Vec<Profile>, ImportError> {
             "slipstream" => Protocol::Slipstream,
             "openvpn" => Protocol::OpenVpn,
             "openconnect" => Protocol::OpenConnect,
+            "ikev2" | "ikev2-client" => Protocol::Ikev2,
             _ => Protocol::Unknown,
         };
         let mut profile = Profile::new(
@@ -1059,6 +1060,7 @@ fn xray_protocol(name: &str) -> Option<Protocol> {
         "openconnect" => Some(Protocol::OpenConnect),
         "sstp" | "sstp-client" => Some(Protocol::Sstp),
         "slipstream" => Some(Protocol::Slipstream),
+        "ikev2" | "ikev2-client" => Some(Protocol::Ikev2),
         _ => None,
     }
 }
@@ -1081,7 +1083,7 @@ fn xray_endpoint(protocol: Protocol, settings: Option<&Value>) -> Option<(String
     }
     if matches!(
         protocol,
-        Protocol::Sstp | Protocol::OpenVpn | Protocol::OpenConnect
+        Protocol::Sstp | Protocol::OpenVpn | Protocol::OpenConnect | Protocol::Ikev2
     ) {
         return tunnel_endpoint(settings, protocol);
     }
@@ -1121,6 +1123,8 @@ fn host_port_or_default(text: &str, default_port: u16) -> Option<(String, u16)> 
 fn tunnel_endpoint(settings: &Value, protocol: Protocol) -> Option<(String, u16)> {
     let default_port = if protocol == Protocol::OpenVpn {
         1194
+    } else if protocol == Protocol::Ikev2 {
+        500
     } else {
         443
     };
@@ -1291,6 +1295,7 @@ fn parse_singbox(text: &str) -> Result<Vec<Profile>, ImportError> {
             "openconnect" => Protocol::OpenConnect,
             "sstp" | "sstp-client" => Protocol::Sstp,
             "slipstream" => Protocol::Slipstream,
+            "ikev2" | "ikev2-client" => Protocol::Ikev2,
             "direct" | "block" | "dns" | "selector" | "urltest" => continue,
             _ => Protocol::Unknown,
         };
@@ -1310,7 +1315,7 @@ fn parse_singbox(text: &str) -> Result<Vec<Profile>, ImportError> {
             }
         } else if matches!(
             protocol,
-            Protocol::Sstp | Protocol::OpenVpn | Protocol::OpenConnect
+            Protocol::Sstp | Protocol::OpenVpn | Protocol::OpenConnect | Protocol::Ikev2
         ) {
             let settings = outbound.get("settings").unwrap_or(outbound);
             if let Some((address, port)) = tunnel_endpoint(settings, protocol) {

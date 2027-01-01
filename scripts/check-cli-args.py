@@ -40,6 +40,11 @@ CASES = [
     ("up --vmess without --uuid", ["up", "--vmess", "host:443"], "--uuid"),
     ("up --trojan without --password", ["up", "--trojan", "host:443"], "--password"),
     ("up --ss without --password", ["up", "--ss", "host:8388"], "--password"),
+    ("up --ikev2 without authentication", ["up", "--ikev2", "vpn.example"], "exactly one authentication method"),
+    ("up --ikev2 with mixed authentication", ["up", "--ikev2", "vpn.example", "--ikev2-psk", "k", "--username", "u"], "exactly one authentication method"),
+    ("up --ikev2 with half of EAP", ["up", "--ikev2", "vpn.example", "--username", "u"], "needs both --username and --password"),
+    ("up --ikev2 with a bad transport", ["up", "--ikev2", "vpn.example", "--ikev2-psk", "k", "--ikev2-transport", "turbo"], "udp, udp_encapsulation or tcp"),
+    ("IKEv2 options outside ikev2", ["up", "--foxy", "--ikev2-psk", "k"], "IKEv2 options belong to the ikev2 outbound"),
     ("up --config without a path", ["up", "--config"], "JSON config path"),
     ("up with an unknown carrier", ["up", "--carrier", "banana"], "h1, h2 or h3"),
     ("an fxa user agent that is not printable ASCII", ["up", "--foxy", "--fxa-user-agent", "Firefox\nInjected: x"], "printable ASCII"),
@@ -207,6 +212,8 @@ def main() -> int:
     accepted = [
         ("a printable fxa user agent", ["version", "--foxy", "--fxa-user-agent", "Firefox/1.0"]),
         ("a blank fxa user agent passes option parsing", ["version", "--foxy", "--fxa-user-agent", "   "]),
+        ("a valid ikev2 command line passes option parsing", ["version", "--ikev2", "vpn.example", "--ikev2-psk", "secret"]),
+        ("a valid opera command line passes option parsing", ["version", "--opera"]),
     ]
     for label, args in accepted:
         run = subprocess.run(

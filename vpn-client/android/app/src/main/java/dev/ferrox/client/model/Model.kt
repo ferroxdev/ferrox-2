@@ -39,6 +39,7 @@ enum class Protocol {
     @SerialName("openconnect") OPENCONNECT,
     @SerialName("sstp") SSTP,
     @SerialName("slipstream") SLIPSTREAM,
+    @SerialName("ikev2") IKEV2,
     @SerialName("unknown") UNKNOWN;
 
     val label: String
@@ -64,6 +65,7 @@ enum class Protocol {
             OPENCONNECT -> "OpenConnect"
             SSTP -> "SSTP"
             SLIPSTREAM -> "SlipStream"
+            IKEV2 -> "IKEv2"
             UNKNOWN -> "Custom"
         }
 

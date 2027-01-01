@@ -226,6 +226,12 @@ fn foxy_lane(lane: &LaneSettings, upstream: Option<&str>) -> Result<Value, Strin
             json!(token.to_string_lossy().into_owned()),
         );
     }
+    if !lane.bind_interface.trim().is_empty() {
+        settings.insert(
+            "bindInterface".to_owned(),
+            json!(lane.bind_interface.trim()),
+        );
+    }
     if let Some(upstream) = upstream {
         settings.insert("upstreamProxy".to_owned(), json!(upstream));
     }
@@ -435,6 +441,13 @@ fn foxy_lane_from(settings: &Value) -> LaneSettings {
     }
     if let Some(carrier) = field(settings, "carrier") {
         lane.carrier = carrier;
+    }
+    if let Some(interface) = settings
+        .get("bindInterface")
+        .or_else(|| settings.get("bind_interface"))
+        .and_then(Value::as_str)
+    {
+        interface.clone_into(&mut lane.bind_interface);
     }
     lane
 }
@@ -2553,6 +2566,175 @@ pub fn slipstream_form_from_raw(raw: &str) -> Option<SlipstreamForm> {
     })
 }
 
+/// The editable `IKEv2` client fields every GUI form shares. Profiles carry the
+/// built outbound in `raw` (there is no share-link spelling for PSK and
+/// certificate material), so the form <-> JSON mapping lives here once.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Ikev2Form {
+    pub server: String,
+    pub port: u16,
+    pub transport: String,
+    pub pre_shared_key: String,
+    pub username: String,
+    pub password: String,
+    pub local_id: String,
+    pub remote_id: String,
+    pub mtu: u16,
+    pub ca_cert: String,
+    pub client_cert: String,
+    pub client_key: String,
+}
+
+/// Build the engine outbound document (`{"protocol":"ikev2",...}`) a form saves into `Profile.raw`.
+pub fn ikev2_outbound_json(form: &Ikev2Form) -> String {
+    let mut settings = Map::new();
+    settings.insert("server".to_owned(), json!(form.server.trim()));
+    if form.port != 0 {
+        settings.insert("server_port".to_owned(), json!(form.port));
+    }
+    let transport = form.transport.trim().to_ascii_lowercase();
+    let transport = match transport.as_str() {
+        "" | "udp" => "udp",
+        "udp_encapsulation" | "udp-encapsulation" | "natt" => "udp_encapsulation",
+        "tcp" => "tcp",
+        _ => transport.as_str(),
+    };
+    settings.insert("transport".to_owned(), json!(transport));
+    if !form.pre_shared_key.is_empty() {
+        settings.insert("pre_shared_key".to_owned(), json!(form.pre_shared_key));
+    }
+    if !form.username.is_empty() {
+        settings.insert("username".to_owned(), json!(form.username));
+    }
+    if !form.password.is_empty() {
+        settings.insert("password".to_owned(), json!(form.password));
+    }
+    if !form.local_id.trim().is_empty() {
+        settings.insert("local_id".to_owned(), json!(form.local_id.trim()));
+    }
+    if !form.remote_id.trim().is_empty() {
+        settings.insert("remote_id".to_owned(), json!(form.remote_id.trim()));
+    }
+    if form.mtu != 0 {
+        settings.insert("mtu".to_owned(), json!(form.mtu));
+    }
+    if !form.ca_cert.trim().is_empty() {
+        settings.insert("certificate".to_owned(), json!(form.ca_cert.trim()));
+    }
+    if !form.client_cert.trim().is_empty() {
+        settings.insert(
+            "client_certificate".to_owned(),
+            json!(form.client_cert.trim()),
+        );
+    }
+    if !form.client_key.trim().is_empty() {
+        settings.insert("client_key".to_owned(), json!(form.client_key.trim()));
+    }
+    json!({"protocol": "ikev2", "settings": settings}).to_string()
+}
+
+/// Read the form back out of an `IKEv2` raw outbound; `None` for any other shape.
+pub fn ikev2_form_from_raw(raw: &str) -> Option<Ikev2Form> {
+    let value: Value = serde_json::from_str(raw).ok()?;
+    let protocol = value
+        .get("protocol")
+        .or_else(|| value.get("type"))
+        .and_then(Value::as_str)?;
+    if !matches!(protocol, "ikev2" | "ikev2-client") {
+        return None;
+    }
+    let settings = value.get("settings").unwrap_or(&value);
+    let text = |keys: &[&str]| -> String {
+        keys.iter()
+            .find_map(|key| settings.get(*key))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let server = match settings.get("server") {
+        Some(Value::String(server)) => server.clone(),
+        Some(Value::Object(object)) => object
+            .get("address")
+            .or_else(|| object.get("host"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        _ => text(&["address", "host"]),
+    };
+    let (server, embedded_port) = if let Some(rest) = server.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((host, tail)) => {
+                let port = tail
+                    .strip_prefix(':')
+                    .filter(|port| port.chars().all(|ch| ch.is_ascii_digit()))
+                    .and_then(|port| port.parse::<u16>().ok())
+                    .filter(|port| *port != 0);
+                (host.to_owned(), port)
+            }
+            None => (server, None),
+        }
+    } else {
+        match server.rsplit_once(':') {
+            Some((host, port))
+                if !host.contains(':')
+                    && !port.is_empty()
+                    && port.chars().all(|ch| ch.is_ascii_digit()) =>
+            {
+                (
+                    host.to_owned(),
+                    port.parse::<u16>().ok().filter(|port| *port != 0),
+                )
+            }
+            _ => (server, None),
+        }
+    };
+    let port = settings
+        .get("server_port")
+        .or_else(|| settings.get("serverPort"))
+        .or_else(|| settings.get("port"))
+        .and_then(Value::as_u64)
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|port| *port != 0)
+        .or(embedded_port)
+        .unwrap_or(500);
+    let material = |keys: &[&str]| -> String {
+        match keys.iter().find_map(|key| settings.get(*key)) {
+            Some(Value::String(text)) => text.clone(),
+            Some(Value::Array(values)) => values
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        }
+    };
+    Some(Ikev2Form {
+        server,
+        port,
+        transport: {
+            let transport = text(&["transport"]);
+            if transport.is_empty() {
+                "udp".to_owned()
+            } else {
+                transport
+            }
+        },
+        pre_shared_key: text(&["pre_shared_key", "preSharedKey", "psk"]),
+        username: text(&["username"]),
+        password: text(&["password"]),
+        local_id: text(&["local_id", "localId"]),
+        remote_id: text(&["remote_id", "remoteId"]),
+        mtu: settings
+            .get("mtu")
+            .and_then(Value::as_u64)
+            .and_then(|mtu| u16::try_from(mtu).ok())
+            .unwrap_or(0),
+        ca_cert: material(&["certificate"]),
+        client_cert: material(&["client_certificate", "clientCertificate"]),
+        client_key: material(&["client_key", "clientKey"]),
+    })
+}
+
 fn fake_dns_block(dns: &DnsSettings) -> Option<Value> {
     dns.fake_dns
         .then(|| json!({"ipPool": "198.18.0.0/15", "poolSize": 32768}))
@@ -2735,7 +2917,11 @@ pub fn outbound_from_link(link: &str, protocol: Protocol) -> Result<Value, Strin
         Protocol::Naive => naive_outbound(&share),
         Protocol::Wireguard => wireguard_outbound(&share)?,
         // Tunnel protocols are carried as raw outbounds; a bare link is refused here rather than misbuilt.
-        Protocol::OpenVpn | Protocol::OpenConnect | Protocol::Sstp | Protocol::Slipstream => {
+        Protocol::OpenVpn
+        | Protocol::OpenConnect
+        | Protocol::Sstp
+        | Protocol::Slipstream
+        | Protocol::Ikev2 => {
             return Err(
                 "this protocol is carried as a raw outbound; import it as a profile".to_owned(),
             );
@@ -5595,6 +5781,42 @@ mod tests {
         let config = build(
             &Profile {
                 protocol: Protocol::Slipstream,
+                raw: Some(raw),
+                ..Profile::default()
+            },
+            &settings(),
+            12345,
+        )
+        .expect("config");
+        assert_eq!(config.kind, EngineKind::Ferrox);
+    }
+
+    #[test]
+    fn ikev2_form_round_trips_and_reads_bracketed_endpoints() {
+        let form = Ikev2Form {
+            server: "vpn.example.com".to_owned(),
+            port: 4500,
+            transport: "udp_encapsulation".to_owned(),
+            pre_shared_key: "secret".to_owned(),
+            local_id: "client@example.com".to_owned(),
+            remote_id: "vpn.example.com".to_owned(),
+            mtu: 1380,
+            ca_cert: "-----BEGIN CERTIFICATE-----".to_owned(),
+            ..Ikev2Form::default()
+        };
+        let raw = ikev2_outbound_json(&form);
+        assert_eq!(ikev2_form_from_raw(&raw).expect("round trip"), form);
+        let bracketed = ikev2_form_from_raw(
+            r#"{"protocol":"ikev2","settings":{"server":"[2001:db8::1]:4500","certificate":["a","b"]}}"#,
+        )
+        .expect("bracketed");
+        assert_eq!(bracketed.server, "2001:db8::1");
+        assert_eq!(bracketed.port, 4500);
+        assert_eq!(bracketed.transport, "udp");
+        assert_eq!(bracketed.ca_cert, "a\nb");
+        let config = build(
+            &Profile {
+                protocol: Protocol::Ikev2,
                 raw: Some(raw),
                 ..Profile::default()
             },

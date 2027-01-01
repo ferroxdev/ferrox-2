@@ -6,6 +6,8 @@
 #   ferrox-cli up --veepn --vpn                the VeePN lane, no account needed
 #   ferrox-cli up --psiphon-cdn --vpn          the Psiphon lane, CDN-fronted OSSH/SSH
 #   ferrox-cli up --psiphon --vpn              direct Psiphon; often blocked in restricted networks
+#   ferrox-cli up --opera --vpn                the Opera free-VPN (SurfEasy) lane
+#   ferrox-cli up --ikev2 host --ikev2-psk KEY the IKEv2 client
 #   ferrox-cli locations --veepn               VeePN region ids
 #   ferrox-cli up --vless 'vless://...'        any vless share link
 #   ferrox-cli up --vmess 'vmess://...'        any vmess share link
@@ -157,6 +159,15 @@ OUTBOUND=""
 INSTANCE=""
 ALL=0
 VLESS=""
+IKEV2=""
+IKEV2_TRANSPORT="udp"
+IKEV2_PSK=""
+IKEV2_USER=""
+IKEV2_LOCAL_ID=""
+IKEV2_REMOTE_ID=""
+IKEV2_CA=""
+IKEV2_CLIENT_CERT=""
+IKEV2_CLIENT_KEY=""
 LINK=""
 VMESS=""
 VMESS_ID=""
@@ -373,12 +384,13 @@ several lanes at once
 outbound (choose one)
   --foxy                 Foxy lane; account from \$FOXY_CREDENTIALS
   --veepn                VeePN lane; anonymous, no account and no server
+  --opera                Opera free-VPN (SurfEasy) lane; anonymous, no account
   --psiphon-cdn          Psiphon lane with CDN fronting + beast mode requested;
                          use this in restricted networks
   --psiphon              Psiphon lane dialled directly; often blocked where
                          Psiphon servers are censored
   --warp                 the WARP (Aether) lane by itself; with --foxy,
-                         --psiphon or --veepn it chains that carrier through WARP
+                         --psiphon, --veepn or --opera it chains that carrier through WARP
   --vless LINK           any vless:// share link
   --vmess LINK|HOST:PORT any vmess:// share link, or HOST:PORT with --uuid ID
   --trojan HOST:PORT --password PW
@@ -386,6 +398,12 @@ outbound (choose one)
   --link URL             any share link: vless, vmess, trojan, ss/ss2022, hysteria/2,
                          tuic, juicity, anytls, shadowtls, snell, ssh, naive,
                          wireguard, socks or http
+  --ikev2 HOST[:PORT]    IKEv2 client over UDP 500, NAT-T 4500 or TCP encapsulation
+  --ikev2-psk KEY        pre-shared key; or --username/--password for EAP-MSCHAPv2
+  --ikev2-transport NAME udp, udp_encapsulation or tcp (default udp)
+  --ikev2-local-id ID    initiator identity; --ikev2-remote-id ID for the responder
+  --ikev2-ca FILE        server CA certificate; --ikev2-client-cert/--ikev2-client-key
+                         provide X.509 client authentication
   --config FILE          any JSON config this binary serves, used verbatim
 
 foxy options (email + password is the whole setup; there is no server to name)
@@ -463,9 +481,9 @@ psiphon options (native OSSH/SSH transport and the lane's local SOCKS; use --psi
   --psiphon-establish-timeout, --psiphon-emit-bytes) are still parsed for script
   compatibility; the native engine names each one as ignored in one line.
 
-warp options (the lane alone, or chained with foxy, psiphon or veepn)
+warp options (the lane alone, or chained with foxy, psiphon, veepn or opera)
   --warp                 the WARP (Aether) lane by itself, or with --foxy,
-                         --psiphon or --veepn chains that carrier through WARP first:
+                         --psiphon, --veepn or --opera chains that carrier through WARP first:
                          register once, then egress the account plane, the signed
                          list and the carrier through it. One process, one config
   --warp-mode MODE       auto (default), wireguard, masque, gool (WG over
@@ -1212,6 +1230,106 @@ load_lane_meta() {
     esac
   done
   FRONTS="$filtered"
+}
+
+# Opera free-VPN (SurfEasy) lane: the public browser proxy pool, no account.
+opera_outbound() {
+  mkdir -p "$CONF_DIR" || die "cannot create $CONF_DIR"
+  OPERA_COUNTRY="${COUNTRY:-auto}" OPERA_STATE="$CONF_DIR/opera-state.json" \
+  OPERA_CACHE="$CONF_DIR/opera-api-cache.json" OPERA_UPSTREAM="$UPSTREAM" python3 <<'PY'
+import json, os, sys
+country = os.environ.get("OPERA_COUNTRY", "").strip()
+country = "auto" if country.lower() in ("", "auto") else country.upper()
+settings = {
+    "country": country,
+    "stateFile": os.environ["OPERA_STATE"],
+    "apiCacheFile": os.environ["OPERA_CACHE"],
+}
+upstream = os.environ.get("OPERA_UPSTREAM", "")
+if upstream:
+    settings["upstreamProxy"] = upstream
+json.dump({"protocol": "opera", "settings": settings}, sys.stdout, separators=(",", ":"))
+PY
+}
+
+# IKEv2 client: one outbound from the command line, with PSK, EAP-MSCHAPv2
+# or X.509 authentication. Certificate files are embedded so the config is
+# self-contained for the engine process.
+ikev2_outbound() {
+  IKEV2_SERVER="$IKEV2" IKEV2_TRANSPORT="$IKEV2_TRANSPORT" IKEV2_PSK="$IKEV2_PSK" \
+  IKEV2_USER="$IKEV2_USER" IKEV2_PASS="$PASSWORD" IKEV2_LOCAL_ID="$IKEV2_LOCAL_ID" \
+  IKEV2_REMOTE_ID="$IKEV2_REMOTE_ID" IKEV2_CA="$IKEV2_CA" \
+  IKEV2_CLIENT_CERT="$IKEV2_CLIENT_CERT" IKEV2_CLIENT_KEY="$IKEV2_CLIENT_KEY" python3 <<'PY'
+import json, os, sys
+
+def fail(message):
+    print(message, file=sys.stderr)
+    sys.exit(1)
+
+raw = os.environ.get("IKEV2_SERVER", "").strip()
+if not raw:
+    fail("--ikev2 wants HOST[:PORT]; nothing was started.")
+server, port = raw, None
+if raw.startswith("["):
+    host, _, tail = raw[1:].partition("]")
+    if not host or (tail and not tail.startswith(":")):
+        fail(f"--ikev2 wants HOST[:PORT], got '{raw}'")
+    server = host
+    if tail:
+        port_text = tail[1:]
+        if not port_text.isdigit() or not 1 <= int(port_text) <= 65535:
+            fail(f"--ikev2 wants a port between 1 and 65535, got '{raw}'")
+        port = int(port_text)
+elif raw.count(":") == 1:
+    host, port_text = raw.rsplit(":", 1)
+    if not host:
+        fail(f"--ikev2 has no host: '{raw}'")
+    if not port_text.isdigit() or not 1 <= int(port_text) <= 65535:
+        fail(f"--ikev2 wants a port between 1 and 65535, got '{raw}'")
+    server, port = host, int(port_text)
+settings = {"server": server, "transport": os.environ.get("IKEV2_TRANSPORT", "udp").replace("udp-encapsulation", "udp_encapsulation")}
+if port is not None:
+    settings["server_port"] = port
+psk = os.environ.get("IKEV2_PSK", "")
+user = os.environ.get("IKEV2_USER", "")
+password = os.environ.get("IKEV2_PASS", "")
+cert = os.environ.get("IKEV2_CLIENT_CERT", "")
+key = os.environ.get("IKEV2_CLIENT_KEY", "")
+methods = int(bool(psk)) + int(bool(user or password)) + int(bool(cert or key))
+if methods != 1:
+    fail("--ikev2 needs exactly one authentication method: --ikev2-psk, --username/--password, or --ikev2-client-cert with --ikev2-client-key; nothing was started.")
+if user or password:
+    if not user or not password:
+        fail("--ikev2 EAP-MSCHAPv2 needs both --username and --password; nothing was started.")
+    settings["username"] = user
+    settings["password"] = password
+elif cert or key:
+    if not cert or not key:
+        fail("--ikev2 certificate authentication needs both --ikev2-client-cert and --ikev2-client-key; nothing was started.")
+for env_name, field in (("IKEV2_LOCAL_ID", "local_id"), ("IKEV2_REMOTE_ID", "remote_id")):
+    value = os.environ.get(env_name, "")
+    if value:
+        settings[field] = value
+
+def read_file(flag, path):
+    if not path:
+        return None
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return handle.read()
+    except OSError as error:
+        fail(f"{flag}: cannot read '{path}': {error}; nothing was started.")
+
+if psk:
+    settings["pre_shared_key"] = psk
+ca = read_file("--ikev2-ca", os.environ.get("IKEV2_CA", ""))
+if ca is not None:
+    settings["certificate"] = ca
+if cert and key:
+    settings["client_certificate"] = read_file("--ikev2-client-cert", cert)
+    settings["client_key"] = read_file("--ikev2-client-key", key)
+json.dump({"protocol": "ikev2", "settings": settings}, sys.stdout, separators=(",", ":"))
+PY
 }
 
 foxy_outbound() {
@@ -3467,6 +3585,23 @@ build_config() {
         fi
       fi
       ;;
+    opera)
+      WARP_IN_CONFIG=0
+      WARP_HIDDEN_PORT=""
+      if [ "$WANT_WARP" = 1 ] && [ -z "$UPSTREAM" ]; then
+        WARP_HIDDEN_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')" ||
+          die "cannot reserve a loopback port for the WARP hop; nothing was started."
+        UPSTREAM="socks5://127.0.0.1:$WARP_HIDDEN_PORT"
+        WARP_IN_CONFIG=1
+        say "warp: the Opera plane and proxy pool ride a WARP exit through a hidden loopback front."
+      elif [ "$WANT_WARP" = 1 ]; then
+        say "--upstream names the hop, so --warp is not applied; WARP rides --udp-via warp only."
+      fi
+      BUILT_OUTBOUND="$(build_outbound opera)" || exit 1
+      ;;
+    ikev2)
+      BUILT_OUTBOUND="$(build_outbound ikev2)" || exit 1
+      ;;
     vless)
       case "$VLESS" in
         vless://*) ;;
@@ -3540,7 +3675,9 @@ build_config() {
 ferrox-cli: no outbound chosen; nothing was started.
   --foxy                 account only, no server to name (asks once)
   --veepn                anonymous: no account and no server
+  --opera                anonymous Opera free-VPN (SurfEasy) lane
   --psiphon              native OSSH/SSH, no client binary
+  --ikev2 HOST[:PORT] --ikev2-psk KEY  IKEv2 client
   --vless 'vless://...'  a share link
   --vmess 'vmess://...'  a share link, or HOST:PORT with --uuid ID
   --trojan HOST:PORT --password PW
@@ -4535,6 +4672,7 @@ while [ $# -gt 0 ]; do
       done ;;
     --foxy) OUTBOUND=foxy; shift ;;
     --veepn) OUTBOUND=veepn; shift ;;
+    --opera) OUTBOUND=opera; shift ;;
     --psiphon) OUTBOUND=psiphon; shift ;;
     --psiphon-bin) need_value --psiphon-bin "the psiphon-tunnel-core path" "$#" "${2:-}"; PSIPHON_BIN="$2"; shift 2 ;;
     --psiphon-region) need_value --psiphon-region "a two-letter region" "$#" "${2:-}"; PSIPHON_REGION="$2"; shift 2 ;;
@@ -4594,6 +4732,20 @@ while [ $# -gt 0 ]; do
     --psiphon-additional-params) need_value --psiphon-additional-params "base64 parameters" "$#" "${2:-}"; PSIPHON_ADDITIONAL_PARAMS="$2"; shift 2 ;;
     --psiphon-establish-timeout) need_value --psiphon-establish-timeout "seconds, at least 1" "$#" "${2:-}"; case "$2" in ''|*[!0-9]*|0) die "--psiphon-establish-timeout wants seconds, at least 1, got '$2'; nothing was started." ;; esac; PSIPHON_ESTABLISH_TIMEOUT="$2"; shift 2 ;;
     --psiphon-emit-bytes) PSIPHON_EMIT_BYTES=1; shift ;;
+    --ikev2) need_value --ikev2 "HOST[:PORT]" "$#" "${2:-}"; OUTBOUND=ikev2; IKEV2="$2"; shift 2 ;;
+    --ikev2-psk|--psk) need_value "$1" "a pre-shared key" "$#" "${2:-}"; IKEV2_PSK="$2"; shift 2 ;;
+    --ikev2-transport|--transport)
+      need_value "$1" "udp, udp_encapsulation or tcp" "$#" "${2:-}"
+      case "$2" in
+        udp|udp_encapsulation|udp-encapsulation|tcp) IKEV2_TRANSPORT="$2" ;;
+        *) die "$1 wants udp, udp_encapsulation or tcp, got '$2'; nothing was started." ;;
+      esac; shift 2 ;;
+    --ikev2-local-id|--local-id) need_value "$1" "a local identity" "$#" "${2:-}"; IKEV2_LOCAL_ID="$2"; shift 2 ;;
+    --ikev2-remote-id|--remote-id) need_value "$1" "a remote identity" "$#" "${2:-}"; IKEV2_REMOTE_ID="$2"; shift 2 ;;
+    --ikev2-ca|--ca-file) need_value "$1" "a CA certificate file" "$#" "${2:-}"; IKEV2_CA="$2"; shift 2 ;;
+    --ikev2-client-cert|--client-cert-file) need_value "$1" "a client certificate file" "$#" "${2:-}"; IKEV2_CLIENT_CERT="$2"; shift 2 ;;
+    --ikev2-client-key|--client-key-file) need_value "$1" "a client key file" "$#" "${2:-}"; IKEV2_CLIENT_KEY="$2"; shift 2 ;;
+    --username) need_value --username "a username" "$#" "${2:-}"; IKEV2_USER="$2"; shift 2 ;;
     --vless) need_value --vless "a vless:// share link" "$#" "${2:-}"; OUTBOUND=vless; VLESS="$2"; shift 2 ;;
     --vmess) need_value --vmess "a vmess:// share link or HOST:PORT" "$#" "${2:-}"; OUTBOUND=vmess; VMESS="$2"; shift 2 ;;
     --uuid) need_value --uuid "the VMess user id" "$#" "${2:-}"; VMESS_ID="$2"; shift 2 ;;
@@ -4750,8 +4902,13 @@ fi
 if [ -n "$BIND_INTERFACE" ] && [ "$OUTBOUND" != foxy ]; then
   die "--bind-interface belongs to the foxy lane; nothing was started."
 fi
-if [ "$WANT_WARP" = 1 ] && [ "$OUTBOUND" != foxy ] && [ "$OUTBOUND" != psiphon ] && [ "$OUTBOUND" != veepn ] && [ "$OUTBOUND" != warp ]; then
-  die "--warp starts the WARP lane by itself, or chains foxy, Psiphon or veepn through it (up --warp, up --foxy --warp, up --psiphon-cdn --warp, up --veepn --warp); nothing was started."
+if [ "$WANT_WARP" = 1 ] && [ "$OUTBOUND" != foxy ] && [ "$OUTBOUND" != psiphon ] && [ "$OUTBOUND" != veepn ] && [ "$OUTBOUND" != opera ] && [ "$OUTBOUND" != warp ]; then
+  die "--warp starts the WARP lane by itself, or chains foxy, Psiphon, veepn or Opera through it (up --warp, up --foxy --warp, up --psiphon-cdn --warp, up --veepn --warp, up --opera --warp); nothing was started."
+fi
+if [ "$OUTBOUND" != ikev2 ]; then
+  if [ -n "$IKEV2_PSK" ] || [ "$IKEV2_TRANSPORT" != udp ] || [ -n "$IKEV2_USER$IKEV2_LOCAL_ID$IKEV2_REMOTE_ID$IKEV2_CA$IKEV2_CLIENT_CERT$IKEV2_CLIENT_KEY" ]; then
+    die "IKEv2 options belong to the ikev2 outbound (up --ikev2 HOST); nothing was started."
+  fi
 fi
 if [ "$WARP_MODE_SET" = 1 ] && [ "$WANT_WARP" != 1 ] && [ "$UDP_VIA" != warp ]; then
   die "--warp-mode belongs to --warp or --udp-via warp; nothing was started."

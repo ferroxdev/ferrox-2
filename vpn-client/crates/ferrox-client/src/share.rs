@@ -64,6 +64,7 @@ pub fn default_port(protocol: Protocol) -> u16 {
         Protocol::Http => 8080,
         Protocol::OpenVpn => 1194,
         Protocol::Slipstream => 53,
+        Protocol::Ikev2 => 500,
         Protocol::Unknown
         | Protocol::Vless
         | Protocol::Vmess
@@ -100,7 +101,7 @@ fn scheme(protocol: Protocol) -> Result<&'static str, String> {
         Protocol::Socks => Ok("socks"),
         Protocol::Http => Ok("http"),
         Protocol::OpenConnect => Ok("openconnect"),
-        Protocol::OpenVpn | Protocol::Sstp | Protocol::Slipstream => {
+        Protocol::OpenVpn | Protocol::Sstp | Protocol::Slipstream | Protocol::Ikev2 => {
             Err("this protocol carries a raw outbound, not a share link".to_owned())
         }
         Protocol::Unknown => Err("an unknown protocol cannot be built from fields".to_owned()),

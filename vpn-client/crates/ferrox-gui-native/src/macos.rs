@@ -1307,8 +1307,17 @@ impl Controller {
         } else {
             None
         };
+        let ikev2_form = if protocol == Protocol::Ikev2 {
+            profile
+                .and_then(|profile| profile.raw.as_deref())
+                .and_then(ferrox_client::config::ikev2_form_from_raw)
+        } else {
+            None
+        };
         let name_value = profile.map_or_else(String::new, |profile| profile.name.clone());
         let address_value = if let Some(form) = &sstp_form {
+            form.server.clone()
+        } else if let Some(form) = &ikev2_form {
             form.server.clone()
         } else if let Some(form) = &slipstream_form {
             form.domain.clone()
@@ -1327,6 +1336,7 @@ impl Controller {
         let port_value = if let Some(port) = sstp_form
             .as_ref()
             .map(|form| form.port)
+            .or_else(|| ikev2_form.as_ref().map(|form| form.port))
             .or_else(|| slipstream_form.as_ref().map(|form| form.port))
         {
             port
@@ -1415,6 +1425,23 @@ impl Controller {
                         form.server_name.clone(),
                         form.auth_methods.clone(),
                         form.identity.clone(),
+                        security_value,
+                    ),
+                    None => (
+                        userinfo_value,
+                        sni_value,
+                        transport_value,
+                        path_value,
+                        security_value,
+                    ),
+                }
+            } else if protocol == Protocol::Ikev2 {
+                match &ikev2_form {
+                    Some(form) => (
+                        ferrox_client::config::join_user_pass(&form.username, &form.password),
+                        sni_value,
+                        form.transport.clone(),
+                        path_value,
                         security_value,
                     ),
                     None => (
@@ -1757,7 +1784,11 @@ impl Controller {
         let selected = protocol_at(protocol_box.indexOfSelectedItem());
         if matches!(
             selected,
-            Protocol::OpenVpn | Protocol::OpenConnect | Protocol::Sstp | Protocol::Slipstream
+            Protocol::OpenVpn
+                | Protocol::OpenConnect
+                | Protocol::Sstp
+                | Protocol::Slipstream
+                | Protocol::Ikev2
         ) {
             if address.stringValue().to_string().trim().is_empty() {
                 show_warning(mtm, "a server address is required");
@@ -1827,6 +1858,19 @@ impl Controller {
                     return;
                 };
                 ferrox_client::config::sstp_outbound_json(&options)
+            } else if selected == Protocol::Ikev2 {
+                let current = ferrox_client::config::Ikev2Form {
+                    server: address.stringValue().to_string().trim().to_owned(),
+                    port: updated_port,
+                    transport: transport.stringValue().to_string().trim().to_owned(),
+                    username: username.clone(),
+                    password: password.clone(),
+                    ..ikev2_form.clone().unwrap_or_default()
+                };
+                let Some(options) = ikev2_options_dialog(mtm, Some(&current)) else {
+                    return;
+                };
+                ferrox_client::config::ikev2_outbound_json(&options)
             } else {
                 let Some(options) = slipstream_options_dialog(mtm, slipstream_form.as_ref()) else {
                     return;
@@ -5189,7 +5233,7 @@ fn route_kind_from_index(index: isize) -> RouteKind {
     }
 }
 
-const PROTOCOLS: [Protocol; 21] = [
+const PROTOCOLS: [Protocol; 22] = [
     Protocol::Vless,
     Protocol::Vmess,
     Protocol::Trojan,
@@ -5211,6 +5255,7 @@ const PROTOCOLS: [Protocol; 21] = [
     Protocol::Sstp,
     Protocol::Slipstream,
     Protocol::Juicity,
+    Protocol::Ikev2,
 ];
 
 fn protocol_index(protocol: Protocol) -> isize {
@@ -5361,6 +5406,127 @@ fn sstp_options_dialog(
         alpn: alpn.stringValue().to_string().trim().to_owned(),
         ..defaults
     })
+}
+
+#[allow(clippy::too_many_lines)]
+fn ikev2_options_dialog(
+    mtm: MainThreadMarker,
+    existing: Option<&ferrox_client::config::Ikev2Form>,
+) -> Option<ferrox_client::config::Ikev2Form> {
+    let defaults = existing.cloned().unwrap_or_default();
+    let accessory = NSView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 600.0, 490.0));
+    let psk_label = NSTextField::labelWithString(
+        &NSString::from_str("Pre-shared key (or use username:password above for EAP-MSCHAPv2)"),
+        mtm,
+    );
+    psk_label.setFrame(rect(0.0, 462.0, 600.0, 18.0));
+    let psk = NSTextField::textFieldWithString(&NSString::from_str(&defaults.pre_shared_key), mtm);
+    psk.setFrame(rect(0.0, 430.0, 600.0, 26.0));
+    let local_label = NSTextField::labelWithString(&NSString::from_str("Local ID"), mtm);
+    local_label.setFrame(rect(0.0, 396.0, 90.0, 18.0));
+    let local_id = NSTextField::textFieldWithString(&NSString::from_str(&defaults.local_id), mtm);
+    local_id.setFrame(rect(100.0, 390.0, 500.0, 26.0));
+    let remote_label = NSTextField::labelWithString(&NSString::from_str("Remote ID"), mtm);
+    remote_label.setFrame(rect(0.0, 358.0, 90.0, 18.0));
+    let remote_id = NSTextField::textFieldWithString(&NSString::from_str(&defaults.remote_id), mtm);
+    remote_id.setFrame(rect(100.0, 352.0, 500.0, 26.0));
+    let ca_label = NSTextField::labelWithString(&NSString::from_str("Server CA certificate"), mtm);
+    ca_label.setFrame(rect(0.0, 320.0, 180.0, 18.0));
+    let ca_scroll = NSScrollView::initWithFrame(mtm.alloc(), rect(0.0, 244.0, 600.0, 68.0));
+    ca_scroll.setHasVerticalScroller(true);
+    let ca_view = NSTextView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 600.0, 68.0));
+    ca_view.setEditable(true);
+    ca_view.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(11.0, 0.0)));
+    ca_view.setString(&NSString::from_str(&defaults.ca_cert));
+    ca_scroll.setDocumentView(Some(&ca_view));
+    let cert_label = NSTextField::labelWithString(&NSString::from_str("Client certificate"), mtm);
+    cert_label.setFrame(rect(0.0, 216.0, 160.0, 18.0));
+    let cert_scroll = NSScrollView::initWithFrame(mtm.alloc(), rect(0.0, 150.0, 600.0, 60.0));
+    cert_scroll.setHasVerticalScroller(true);
+    let cert_view = NSTextView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 600.0, 60.0));
+    cert_view.setEditable(true);
+    cert_view.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(11.0, 0.0)));
+    cert_view.setString(&NSString::from_str(&defaults.client_cert));
+    cert_scroll.setDocumentView(Some(&cert_view));
+    let key_label = NSTextField::labelWithString(&NSString::from_str("Client private key"), mtm);
+    key_label.setFrame(rect(0.0, 122.0, 160.0, 18.0));
+    let key_scroll = NSScrollView::initWithFrame(mtm.alloc(), rect(0.0, 56.0, 600.0, 60.0));
+    key_scroll.setHasVerticalScroller(true);
+    let key_view = NSTextView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 600.0, 60.0));
+    key_view.setEditable(true);
+    key_view.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(11.0, 0.0)));
+    key_view.setString(&NSString::from_str(&defaults.client_key));
+    key_scroll.setDocumentView(Some(&key_view));
+    for view in [
+        &psk_label as &NSView,
+        &psk,
+        &local_label,
+        &local_id,
+        &remote_label,
+        &remote_id,
+        &ca_label,
+        &ca_scroll,
+        &cert_label,
+        &cert_scroll,
+        &key_label,
+        &key_scroll,
+    ] {
+        accessory.addSubview(view);
+    }
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str("IKEv2 client options"));
+    alert.setInformativeText(&NSString::from_str(
+        "Use one credential: a PSK, username:password for EAP-MSCHAPv2, or a client certificate and key.",
+    ));
+    alert.setAccessoryView(Some(&accessory));
+    alert.addButtonWithTitle(&NSString::from_str("Save"));
+    alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+    if alert.runModal() != NSAlertFirstButtonReturn {
+        return None;
+    }
+    let form = ferrox_client::config::Ikev2Form {
+        pre_shared_key: psk.stringValue().to_string().trim().to_owned(),
+        local_id: local_id.stringValue().to_string().trim().to_owned(),
+        remote_id: remote_id.stringValue().to_string().trim().to_owned(),
+        ca_cert: ca_view.string().to_string().trim().to_owned(),
+        client_cert: cert_view.string().to_string().trim().to_owned(),
+        client_key: key_view.string().to_string().trim().to_owned(),
+        ..defaults
+    };
+    let has_user = !form.username.is_empty() || !form.password.is_empty();
+    let has_cert = !form.client_cert.is_empty() || !form.client_key.is_empty();
+    if !form.pre_shared_key.is_empty() && (has_user || has_cert) {
+        show_warning(
+            mtm,
+            "IKEv2 uses one credential: a PSK, username:password (EAP), or a client certificate and key",
+        );
+        return None;
+    }
+    if form.pre_shared_key.is_empty()
+        && !((!form.username.is_empty() && !form.password.is_empty())
+            || (!form.client_cert.is_empty() && !form.client_key.is_empty()))
+    {
+        show_warning(
+            mtm,
+            "IKEv2 needs a PSK, username:password (EAP-MSCHAPv2), or a client certificate and key",
+        );
+        return None;
+    }
+    if has_cert && (form.client_cert.is_empty() || form.client_key.is_empty()) {
+        show_warning(
+            mtm,
+            "IKEv2 client certificate authentication needs both the certificate and the key",
+        );
+        return None;
+    }
+    if !form.pre_shared_key.is_empty() {
+        return Some(ferrox_client::config::Ikev2Form {
+            username: String::new(),
+            password: String::new(),
+            ..form
+        });
+    }
+    Some(form)
 }
 
 fn slipstream_options_dialog(
