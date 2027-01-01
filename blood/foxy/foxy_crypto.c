@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <net/if.h>
@@ -31,6 +32,28 @@ int foxy_hawk_payload_digest(const uint8_t *body, size_t body_len, uint8_t *out,
         return 0;
     }
     return SHA256_Final(out, &ctx) == 1 ? 1 : 0;
+}
+
+int32_t foxy_env_var(const uint8_t *name, size_t name_len, uint8_t *out, size_t out_len) {
+    char key[128];
+    if (name == NULL || out == NULL || name_len == 0 || name_len >= sizeof(key)) {
+        return -1;
+    }
+    if (memchr(name, '\0', name_len) != NULL) {
+        return -1;
+    }
+    memcpy(key, name, name_len);
+    key[name_len] = '\0';
+    const char *value = getenv(key);
+    if (value == NULL) {
+        return -1;
+    }
+    size_t len = strlen(value);
+    if (len == 0 || len > out_len) {
+        return -1;
+    }
+    memcpy(out, value, len);
+    return (int32_t)len;
 }
 
 static int32_t foxy_interface_name(const uint8_t *name, size_t len, char *out) {

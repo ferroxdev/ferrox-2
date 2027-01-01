@@ -855,19 +855,30 @@ struct Vision {
     model: str,
 }
 
-fn ch_vision_from_env() -> Option<Vision> needs { std.sys.Env } {
-    let base_raw = match std.sys.Env.var("VISION_API_BASE_URL") {
-        .Some(v) => v,
-        .None => return .None,
+fn ch_env_text(name: [u8]) -> Option<str> needs { FoxyCrypto } {
+    let buf: [u8; 4096] = [0; 4096]
+    let n = FoxyCrypto.env_var(name, mut buf)
+    if n <= 0 {
+        return .None
+    }
+    let parsed: Result<str, ()> = try {
+        Result.Ok(std.text.from_utf8_slice(buf[0..n.to_u64()])?)
+    } catch {
+        _ => Result.Err(())
     };
-    let key = match std.sys.Env.var("VISION_API_KEY") {
-        .Some(v) => v,
-        .None => return .None,
-    };
-    let model = match std.sys.Env.var("VISION_MODEL") {
-        .Some(v) => v,
-        .None => return .None,
-    };
+    match parsed {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+fn ch_vision_from_env() -> Option<Vision> needs { FoxyCrypto } {
+    let base_name: [u8] = "VISION_API_BASE_URL"
+    let base_raw = ch_env_text(base_name) ?? return .None
+    let key_name: [u8] = "VISION_API_KEY"
+    let key = ch_env_text(key_name) ?? return .None
+    let model_name: [u8] = "VISION_MODEL"
+    let model = ch_env_text(model_name) ?? return .None
     let bb: [u8] = base_raw
     let end = bb.len()
     while end > 0 && bb[end - 1] == '/' {
@@ -927,8 +938,16 @@ fn ch_ask_vision(vision: Vision, image: str) -> Option<str>
     sanitize_captcha(content)
 }
 
+fn ch_temp_dir() -> str needs { FoxyCrypto } {
+    let name: [u8] = "TMPDIR"
+    match ch_env_text(name) {
+        .Some(v) => v,
+        .None => "/tmp".clone(),
+    }
+}
+
 fn ch_ask_human(image: [u8], extension: str) -> Option<str>
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Clock } {
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, FoxyCrypto, std.sys.Clock } {
     if !std.sys.Stdio.is_tty(0i32) {
         return .None
     }
@@ -942,7 +961,7 @@ fn ch_ask_human(image: [u8], extension: str) -> Option<str>
     let leaf = std.text.concat("ferrox-captcha-", name)
     let leaf2 = std.text.concat(leaf, ".")
     let leaf3 = std.text.concat(leaf2, extension)
-    let path = std.path.join(std.sys.temp_dir(), leaf3)
+    let path = std.path.join(ch_temp_dir(), leaf3)
     let os_path = std.path.OsPath.from_str(path.clone())
     let fd = std.sys.Fs.open_mode_os(os_path, .CreateNew, 0o600) ?? return .None
     let wrote: Result<(), std.sys.IoError> = try {
@@ -1027,7 +1046,7 @@ fn ch_read_line() -> Option<str> needs { std.sys.Stdio } {
 }
 
 fn ch_captcha_answer(data: str) -> Result<str, ChallengeError>
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls } {
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, FoxyCrypto, std.os.Libc, tls.Tls } {
     let bytes = captcha_image(data) ?? return Result.Err(ChallengeError.Absent)
     let extension = captcha_extension(data)
     let data_url = captcha_data_url(bytes.view_of(), extension.clone())
@@ -1086,7 +1105,7 @@ fn ch_get_as(
     agent: Agent,
     referer: Option<str>,
 ) -> Result<str, ChallengeError>
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls } {
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, FoxyCrypto, std.os.Libc, tls.Tls } {
     let headers = ch_page_headers(referer)
     let reply_res = client_send(ep, mut jar, relay, fxa_ua, agent, "GET".clone(), path, headers, [], MAX_BODY)
     let reply = match reply_res {
@@ -1121,7 +1140,7 @@ fn ch_fetch_pat(
     token: str,
     agent: Agent,
 ) -> Result<str, ChallengeError>
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls } {
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, FoxyCrypto, std.os.Libc, tls.Tls } {
     let origin = std.text.concat("https://", ep.host.clone())
     let headers: Vec<(str, str)> = Vec.with_capacity(3)
     headers.push(("Content-Type".clone(), JSON_ACCEPT.clone()))
@@ -1179,7 +1198,7 @@ fn ch_answer(
     challenge: std.json.Cursor,
     agent: Agent,
 ) -> Result<str, ChallengeError>
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls } {
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, FoxyCrypto, std.os.Libc, tls.Tls } {
     let kind = ch_str_field(challenge, "ty")
     let data_opt = ch_field(challenge, "data")
     if kind == "pow" {
@@ -1237,7 +1256,7 @@ fn ch_confirm(
     fxa_ua: str,
     agent: Agent,
 ) -> Result<(), ChallengeError>
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls } {
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, FoxyCrypto, std.os.Libc, tls.Tls } {
     let page = ch_get_as(ep, mut jar, relay, fxa_ua, "/".clone(), agent, .None)
     let text = match page {
         .Ok(v) => v,
@@ -1257,7 +1276,7 @@ fn ch_solve_page(
     page: str,
     agent: Agent,
 ) -> Result<(), ChallengeError>
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls } {
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, FoxyCrypto, std.os.Libc, tls.Tls } {
     let prefix = prefix_of(page) ?? return Result.Err(ChallengeError.Absent)
     let referer = std.text.concat("https://", std.text.concat(ep.host.clone(), "/"))
     let script_path = std.text.concat(prefix, "/script.js?reload=true")
@@ -1389,7 +1408,7 @@ fn ch_solve_on(
     fxa_ua: str,
     agents: Vec<Agent>,
 ) -> Result<(), ChallengeError>
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls } {
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, FoxyCrypto, std.os.Libc, tls.Tls } {
     let last: ChallengeError = ChallengeError.Absent
     for agent in agents {
         let page_res = ch_get_as(ep.clone(), mut jar, relay.clone(), fxa_ua, "/".clone(), agent, .None)
@@ -1427,7 +1446,7 @@ fn ch_solve_reply(
     reply: Option<HttpReply>,
     agent: Agent,
 ) -> Result<(), ChallengeError>
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls } {
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, FoxyCrypto, std.os.Libc, tls.Tls } {
     let last: ChallengeError = ChallengeError.Absent
     match reply {
         .Some(r) => {
@@ -1480,7 +1499,7 @@ fn ch_send_as(
     extra: Vec<(str, str)>,
     body: [u8],
 ) -> Result<HttpReply, Denied>
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls } {
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, FoxyCrypto, std.os.Libc, tls.Tls } {
     let attempt: u64 = 1
     while attempt <= CHALLENGE_MAX_ATTEMPTS {
         let reply_res = client_send(ep.clone(), mut jar, relay.clone(), fxa_ua, agent, method.clone(), path.clone(), extra.clone(), body, MAX_BODY)
@@ -1514,7 +1533,7 @@ pub fn send_challenge_fxa(
     extra: Vec<(str, str)>,
     body: [u8],
 ) -> Result<HttpReply, Denied>
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls } {
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, FoxyCrypto, std.os.Libc, tls.Tls } {
     let first = ch_send_as(ep.clone(), mut jar, relay.clone(), fxa_ua, .Fxa, method.clone(), path.clone(), extra.clone(), body)
     match first {
         .Ok(reply) => Result.Ok(reply),
@@ -1537,7 +1556,7 @@ pub fn send_with_challenge(
     body: [u8],
     max_body: u64,
 ) -> Result<HttpReply, Denied>
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls } {
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, FoxyCrypto, std.os.Libc, tls.Tls } {
     let _ = max_body
     if is_fxa_host(ep.host) {
         send_challenge_fxa(ep, mut jar, relay, fxa_ua, method, path, extra, body)
