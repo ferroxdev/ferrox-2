@@ -5003,6 +5003,17 @@ impl Ip {
             }
         }
     }
+
+    /// The relay arm: one grain of read inside the lock, the rest of the quantum parked on the socket `read_wait` hands back.
+    pub(crate) fn set_relay_quantum(&mut self, quantum: Duration) -> std::io::Result<()> {
+        match self {
+            Self::H2(lane) => lane.set_relay_quantum(quantum),
+            Self::H3(lane) => {
+                lane.set_relay_quantum(quantum);
+                Ok(())
+            }
+        }
+    }
 }
 
 /// One CONNECT-IP lane as its own stream on a pooled H2 connection: the tunnel carries UDP datagrams for every destination, so a lane is one tunnel rather than a stream per target.
