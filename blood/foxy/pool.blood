@@ -542,7 +542,7 @@ pub fn pool_take(
     edge_port: u16,
     edge_dial: str,
 ) -> Option<Tunnel>
-    needs { quic.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
+    needs { quic.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls } {
     let sh = pool.share()
     let now = std.sys.Clock.now()
             let picked: Option<Tunnel> = std.sync.Shared.with_mutex<H2PoolState, Option<Tunnel>>(sh, |mut state: H2PoolState| -> Option<Tunnel> {
@@ -579,11 +579,15 @@ pub fn pool_take(
                 found
             })
     std.sync.Shared.release_mutex_with<H2PoolState>(move sh, drop_pool_state)
+    match picked {
+        .Some(_) => std.sys.Stdio.eprintln("foxy-diag: pool found tunnel"),
+        .None => std.sys.Stdio.eprintln("foxy-diag: pool empty"),
+    }
     picked
 }
 
 pub fn pool_put(pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>, move t: Tunnel)
-    needs { quic.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
+    needs { quic.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls } {
     let sh = pool.share()
     let now = std.sys.Clock.now()
     let item = t
@@ -645,6 +649,10 @@ pub fn pool_take_h3(
         found
     })
     std.sync.Shared.release_mutex_with<H2PoolState>(move sh, drop_pool_state)
+    match picked {
+        .Some(_) => std.sys.Stdio.eprintln("foxy-diag: pool found tunnel"),
+        .None => std.sys.Stdio.eprintln("foxy-diag: pool empty"),
+    }
     picked
 }
 

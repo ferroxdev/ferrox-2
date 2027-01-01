@@ -32,7 +32,7 @@ pub linear enum OpenedTunnel {
     Direct(std.os.Fd),
 }
 
-fn close_opened(move opened: OpenedTunnel) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+fn close_opened(move opened: OpenedTunnel) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } {
     match move opened {
         .Tcp(t) => t.conn.close(),
         .H3(h) => h.close(),
@@ -45,7 +45,7 @@ fn relay_opened(
     move opened: OpenedTunnel,
     move prefix: Vec<u8>,
     pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
-) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } {
     match move opened {
         .Tcp(t) => {
             let host = t.edge_host.clone()
@@ -405,8 +405,8 @@ fn dial_edge_carrier(
         while pooled_tries < 4 {
             let reused: Option<Tunnel> = pool_take(pool, edge.host.clone(), edge.port, edge.dial.clone())
             let candidate = match reused {
-                .Some(t) => t,
-                .None => break,
+                .Some(t) => { std.sys.Stdio.eprintln("foxy-diag: pool take hit"); t },
+                .None => { std.sys.Stdio.eprintln("foxy-diag: pool take miss"); break },
             }
             let deadline = std.sys.Clock.now() + 5_000_000_000u64
             let reopened: Result<Tunnel, FoxyError> = try {
@@ -453,8 +453,8 @@ fn dial_edge_carrier(
     while pooled_tries < 4 {
         let reused: Option<H3Tunnel> = pool_take_h3(pool, edge.host.clone(), edge.port, edge.dial.clone())
         let candidate = match reused {
-            .Some(t) => t,
-            .None => break,
+            .Some(t) => { std.sys.Stdio.eprintln("foxy-diag: h3 pool take hit"); t },
+            .None => { std.sys.Stdio.eprintln("foxy-diag: h3 pool take miss"); break },
         }
         let deadline = std.sys.Clock.now() + 5_000_000_000u64
         let reopened: Result<H3Tunnel, FoxyError> = try {
@@ -757,7 +757,7 @@ fn relay_h2(
     move tunnel: Tunnel,
     move prefix: Vec<u8>,
     pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
-) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } {
     let t = tunnel
     if t.tail.len() > 0 {
         if !client_write_all(client, t.tail.view_of()) {
@@ -1016,6 +1016,11 @@ fn relay_h2(
         }
     }
     std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Stdio.eprintln("foxy-diag: h2 end state")
+    if t.h2_failed { std.sys.Stdio.eprintln("foxy-diag: h2_failed") }
+    if t.goaway { std.sys.Stdio.eprintln("foxy-diag: goaway") }
+    if t.local_end { std.sys.Stdio.eprintln("foxy-diag: local_end") }
+    if t.remote_end { std.sys.Stdio.eprintln("foxy-diag: remote_end") }
     if h2_can_reuse(t) {
         let deadline = std.sys.Clock.now() + 5_000_000_000u64
         let prepared: Result<Tunnel, FoxyError> = try {
@@ -1024,8 +1029,8 @@ fn relay_h2(
             err => Result.Err(err),
         }
         match prepared {
-            .Ok(fresh) => pool_put(pool, move fresh),
-            .Err(_) => {},
+            .Ok(fresh) => { std.sys.Stdio.eprintln("foxy-diag: pool put"); pool_put(pool, move fresh) },
+            .Err(_) => { std.sys.Stdio.eprintln("foxy-diag: prepare failed") },
         }
     } else {
         t.conn.close()
@@ -1039,7 +1044,7 @@ fn relay(
     move tunnel: Tunnel,
     move prefix: Vec<u8>,
     pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
-) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } {
     if tunnel.h2 {
         relay_h2(client, tunnel, prefix, pool)
         return
