@@ -2595,7 +2595,7 @@ fn ikev2_transport_name(transport: &str) -> String {
     }
 }
 
-/// The engine's default port for an IKEv2 transport: UDP 500, NAT-T and TCP 4500.
+/// The engine's default port for an `IKEv2` transport: UDP 500, NAT-T and TCP 4500.
 pub fn ikev2_default_port(transport: &str) -> u16 {
     match ikev2_transport_name(transport).as_str() {
         "udp_encapsulation" | "tcp" => 4500,

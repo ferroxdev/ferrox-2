@@ -43873,6 +43873,7 @@ fn foxy_udp_poll_millis(ready: bool, budget: Duration) -> i32 {
 }
 
 /// One readiness wait over the relay socket and each lane's edge socket, bounded by `timeout`. A lane with no edge socket to wait on reports ready, so its timed read still runs every pass. A pass with a ready lane polls with a zero timeout: work already in hand must not wait out another relay quantum while the relay socket is quiet.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn foxy_udp_wait(
     relay: &UdpSocket,
     streams: &HashMap<SocketAddr, crate::foxy::Datagram>,

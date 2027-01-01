@@ -4813,7 +4813,6 @@ pub(crate) struct UdpLane {
     socket: UdpSocket,
     outgoing: Receiver<Vec<u8>>,
     stop: Arc<AtomicBool>,
-    wake: Option<Arc<crate::masque_h2::Wake>>,
 }
 
 impl UdpLane {
@@ -4886,7 +4885,6 @@ impl UdpLane {
             socket,
             outgoing,
             stop,
-            wake,
         })
     }
 
@@ -4906,7 +4904,6 @@ impl UdpLane {
             socket: crate::quic::bind_datagram_plain("127.0.0.1:0").expect("a lane socket"),
             outgoing,
             stop: Arc::new(AtomicBool::new(false)),
-            wake: None,
         }
     }
 }
