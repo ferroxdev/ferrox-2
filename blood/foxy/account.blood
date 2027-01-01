@@ -14,11 +14,11 @@ const SESSION_TOKEN_INFO: str = "identity.mozilla.com/picl/v1/sessionToken"
 const NO_SALT: [u8; 32] = [0u8; 32]
 
 /// The stretched password the login carries: PBKDF2 over the password salted with the account and protocol, then HKDF to a fixed width.
-pub fn auth_pw(email: str, password: str) -> str {
+pub fn auth_pw(email: str, password: str) -> str needs { crypto.Crypto } {
     let salt_text = "${PROTOCOL}quickStretch:${email}"
     let quick: [u8; 32] = [0u8; 32]
     try {
-        std.crypto.pbkdf2_hmac_sha256_into(password, salt_text, STRETCH_ROUNDS, mut quick)?
+        crypto.Crypto.pbkdf2_sha256_into(password, salt_text, STRETCH_ROUNDS, mut quick)?
     } catch {
         _ => {}
     }
@@ -273,81 +273,6 @@ pub fn hawk_normalised(
     out.push_str("\n\n")
     out.into_str() ?? ""
 }
-fn hmac_update_upper(mut ctx: std.crypto.HmacSha256, value: str) {
-    let bytes: [u8] = value
-    let has_lower = false
-    for i in 0..bytes.len() {
-        let b = bytes[i]
-        if b >= 'a' && b <= 'z' {
-            has_lower = true
-            break
-        }
-    }
-    if !has_lower {
-        ctx.update(bytes)
-        return
-    }
-    let buf: [u8; 64] = [0u8; 64]
-    let at: u64 = 0
-    for i in 0..bytes.len() {
-        let b = bytes[i]
-        buf[at] = if b >= 'a' && b <= 'z' { b - 32 } else { b }
-        at += 1
-        if at == 64 {
-            ctx.update(buf)
-            at = 0
-        }
-    }
-    if at > 0 {
-        ctx.update(buf[0..at])
-    }
-}
-
-fn hmac_update_lower(mut ctx: std.crypto.HmacSha256, value: str) {
-    let bytes: [u8] = value
-    let has_upper = false
-    for i in 0..bytes.len() {
-        let b = bytes[i]
-        if b >= 'A' && b <= 'Z' {
-            has_upper = true
-            break
-        }
-    }
-    if !has_upper {
-        ctx.update(bytes)
-        return
-    }
-    let buf: [u8; 64] = [0u8; 64]
-    let at: u64 = 0
-    for i in 0..bytes.len() {
-        let b = bytes[i]
-        buf[at] = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
-        at += 1
-        if at == 64 {
-            ctx.update(buf)
-            at = 0
-        }
-    }
-    if at > 0 {
-        ctx.update(buf[0..at])
-    }
-}
-
-fn hmac_update_u64(mut ctx: std.crypto.HmacSha256, value: u64) {
-    let digits: [u8; 20] = [0u8; 20]
-    let at: u64 = 20
-    let v = value
-    loop {
-        at -= 1
-        digits[at] = '0' + (v % 10).to_u8()
-        v /= 10
-        if v == 0 {
-            break
-        }
-    }
-    ctx.update(digits[at..20])
-}
-
 pub fn signed_header(
     method: str,
     path: str,
@@ -358,7 +283,7 @@ pub fn signed_header(
     nonce: str,
     token_id: str,
     mac_key: [u8; 32],
-) -> str needs { FoxyCrypto } {
+) -> str needs { FoxyCrypto, crypto.Crypto } {
     let hash: [u8; 44] = [0u8; 44]
     let hash_len = hawk_payload_hash_into(body, mut hash)
     let msg_total = 14 + 20 + 1 + nonce.len() + 1 + method.len() + 1 + path.len() + 1 + host.len() + 1 + 5 + 1 + hash_len + 2
@@ -383,27 +308,29 @@ pub fn signed_header(
             at = stack_put(mut msg, at, hash[0..hash_len])
         }
         at = stack_put(mut msg, at, "\n\n")
-        std.crypto.hmac_sha256_into(mac_key, msg[0..at], mut tag)
+        tag = hmac_sha256(mac_key, msg[0..at])
     } else {
-        let ctx = std.crypto.HmacSha256.new(mac_key)
-        ctx.update("hawk.1.header\n")
-        hmac_update_u64(mut ctx, timestamp)
-        ctx.update("\n")
-        ctx.update(nonce)
-        ctx.update("\n")
-        hmac_update_upper(mut ctx, method)
-        ctx.update("\n")
-        ctx.update(path)
-        ctx.update("\n")
-        hmac_update_lower(mut ctx, host)
-        ctx.update("\n")
-        hmac_update_u64(mut ctx, port.to_u64())
-        ctx.update("\n")
+        let msg = std.bytes.Bytes.with_capacity(msg_total)
+        msg.push_str("hawk.1.header\n")
+        msg.push_u64(timestamp)
+        msg.push_byte('\n')
+        msg.push_str(nonce)
+        msg.push_byte('\n')
+        bytes_push_upper(mut msg, method)
+        msg.push_byte('\n')
+        msg.push_str(path)
+        msg.push_byte('\n')
+        bytes_push_lower(mut msg, host)
+        msg.push_byte('\n')
+        msg.push_u64(port.to_u64())
+        msg.push_byte('\n')
         if hash_len > 0 {
-            ctx.update(hash[0..hash_len])
+            msg.push_bytes(hash[0..hash_len])
         }
-        ctx.update("\n\n")
-        tag = ctx.finish()
+        msg.push_str("\n\n")
+        let text = msg.into_str() ?? ""
+        let bytes: [u8] = text
+        tag = hmac_sha256(mac_key, bytes)
     }
     let mac: [u8; 44] = [0u8; 44]
     let mac_len = std.enc.base64_encode_into(tag, .Standard, mut mac)

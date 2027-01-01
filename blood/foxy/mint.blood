@@ -16,7 +16,7 @@ pub fn cmd_mint(cli: Cli) -> u8
     needs {
         std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Net,
         std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, std.os.Libc, tls.Tls, FoxyCrypto,
-    } fails { std.sys.IoError } {
+    crypto.Crypto } fails { std.sys.IoError } {
     let doc = match read_config_doc(cli.mint_config.clone()) {
         .Ok(v) => v,
         .Err(err) => {

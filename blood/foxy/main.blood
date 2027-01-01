@@ -2,15 +2,20 @@ namespace foxy
 
 fn wants_unaudited(args: Vec<str>) -> bool needs { std.sys.Env } {
     let enabled = false
-    match std.sys.Env.var_non_empty("FOXY_TLS_UNAUDITED") {
+    match std.sys.Env.var_non_empty("FOXY_UNAUDITED") {
         .Some(v) => enabled = v != "0" && v != "false" && v != "no",
-        .None => {},
+        .None => match std.sys.Env.var_non_empty("FOXY_TLS_UNAUDITED") {
+            .Some(v) => enabled = v != "0" && v != "false" && v != "no",
+            .None => {},
+        },
     }
     let i: u64 = 0
     while i < args.len() {
         let arg = args[i]
-        if arg == "--tls-unaudited" || arg == "--tls-native" {
+        if arg == "--unaudited" || arg == "--native" || arg == "--tls-unaudited" || arg == "--tls-native" {
             enabled = true
+        } else if arg == "--safe" {
+            enabled = false
         } else if arg == "--tls=unaudited" || arg == "--tls=native" {
             enabled = true
         } else if arg == "--tls=awslc" || arg == "--tls=safe" {
@@ -29,6 +34,21 @@ fn wants_unaudited(args: Vec<str>) -> bool needs { std.sys.Env } {
     enabled
 }
 
+fn proof_entry(name: str) -> bool
+    needs { FoxyCrypto, FoxyNet, crypto.Crypto, std.sys.Stdio } fails { std.sys.IoError } {
+    match run_scenario(name) {
+        .None => {
+            std.sys.Stdio.eprintln("unknown scenario: $name\n")
+            false
+        },
+        .Some(res) => {
+            let line = "{\"scenario\":\"$name\",\"iters\":${res.iters},\"checksum\":${res.checksum},\"time_ns\":${res.time_ns}}\n"
+            std.sys.Stdio.write_out(line)?
+            true
+        },
+    }
+}
+
 pub fn main()
     needs {
         std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
@@ -36,26 +56,24 @@ pub fn main()
     let args = std.os.args()
     if args.len() >= 2 && args[0] == "proof" {
         let name = args[1]
-        provide { FoxyCrypto, FoxyNet } {
-            match run_scenario(name) {
-                .None => {
-                    std.sys.Stdio.eprintln("unknown scenario: $name\n")
-                    return
-                },
-                .Some(res) => {
-                    let line = "{\"scenario\":\"$name\",\"iters\":${res.iters},\"checksum\":${res.checksum},\"time_ns\":${res.time_ns}}\n"
-                    std.sys.Stdio.write_out(line)?
-                    return
-                },
+        let unsafe_crypto = wants_unaudited(args.clone())
+        if unsafe_crypto {
+            provide { FoxyCrypto, FoxyNet, crypto.Unaudited } {
+                let _ = proof_entry(name)?
+            }
+        } else {
+            provide { FoxyCrypto, FoxyNet, crypto.awslc.Sys, crypto.awslc.Live } {
+                let _ = proof_entry(name)?
             }
         }
+        return
     }
     if wants_unaudited(args.clone()) {
-        provide { FoxyCrypto, FoxyNet, quic.Native, tls.awslc.Sys, tls.Unaudited } {
+        provide { FoxyCrypto, FoxyNet, quic.Native, tls.awslc.Sys, tls.Unaudited, crypto.Unaudited } {
             run(args)?
         }
     } else {
-        provide { FoxyCrypto, FoxyNet, quic.Native, tls.awslc.Sys, tls.awslc.Live } {
+        provide { FoxyCrypto, FoxyNet, quic.Native, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live } {
             run(args)?
         }
     }

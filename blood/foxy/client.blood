@@ -616,7 +616,7 @@ pub fn fxa_login(
     email: str,
     password: str,
 ) -> Result<LoginOutcome, Denied>
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls, FoxyCrypto } {
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls, FoxyCrypto , crypto.Crypto } {
     let identity = normalize_identity(email)
     let stretched = auth_pw(identity, password)
     let last: Denied = Denied.Unreachable { why: "no Firefox Accounts host".clone() }
@@ -699,7 +699,7 @@ pub fn fxa_token(
     refresh_token: Option<str>,
     timestamp: u64,
 ) -> Result<Auth, Denied>
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls, FoxyCrypto } {
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls, FoxyCrypto , crypto.Crypto } {
     let body: TokenBody = match session_token {
         .Some(_) => token_body("fxa-credentials".clone(), ""),
         .None => match refresh_token {
@@ -773,7 +773,7 @@ fn fxa_token_renew(
     refresh_token: Option<str>,
     timestamp: u64,
 ) -> Result<Auth, Denied>
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls, FoxyCrypto } {
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls, FoxyCrypto , crypto.Crypto } {
     let body: TokenBody = match session_token {
         .Some(_) => token_body("fxa-credentials".clone(), ""),
         .None => match refresh_token {
@@ -1161,7 +1161,7 @@ fn verify_code_once(
     code: str,
     method: Option<str>,
 ) -> Result<(), Denied>
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls, FoxyCrypto } {
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls, FoxyCrypto , crypto.Crypto } {
     let body = code_body(code)
     let totp = match method.clone() {
         .Some(m) => m == "totp-2fa",
@@ -1252,7 +1252,7 @@ pub fn confirm_code(
     method: Option<str>,
     code_raw: str,
 ) -> Result<(Pass, Auth), Denied>
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.os.Libc, tls.Tls, FoxyCrypto } {
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.os.Libc, tls.Tls, FoxyCrypto , crypto.Crypto } {
     let code = sanitize_code(code_raw)
     if code.len() == 0 {
         return Result.Err(Denied.Token)
@@ -1289,7 +1289,7 @@ fn refresh_auth(
     stale: Auth,
     forced: bool,
 ) -> Result<Auth, Denied>
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.os.Libc, tls.Tls, FoxyCrypto } {
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.os.Libc, tls.Tls, FoxyCrypto , crypto.Crypto } {
     let now = epoch_secs()
     let base = stale.clone()
     match tf {
@@ -1351,7 +1351,7 @@ fn refresh_auth_renew(
     stale: Auth,
     forced: bool,
 ) -> Result<Auth, Denied>
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.os.Libc, tls.Tls, FoxyCrypto } {
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.os.Libc, tls.Tls, FoxyCrypto , crypto.Crypto } {
     let now = epoch_secs()
     let base = stale.clone()
     match tf {
@@ -1415,7 +1415,7 @@ pub fn ensure_pass(
     code: str,
     session_token: str,
 ) -> Result<AccountOutcome, Denied>
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.os.Libc, tls.Tls, FoxyCrypto } {
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.os.Libc, tls.Tls, FoxyCrypto , crypto.Crypto } {
     let session: Option<Session> = match tf {
         .Some(file) => TokenFile.load(file),
         .None => .None,
@@ -1531,7 +1531,7 @@ pub fn renew_pass(
     tf: Option<TokenFile>,
     auth: Auth,
 ) -> (Auth, Result<(Pass, Auth), Denied>)
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.os.Libc, tls.Tls, FoxyCrypto } {
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.os.Libc, tls.Tls, FoxyCrypto , crypto.Crypto } {
     let original = auth.clone()
     let now = epoch_secs()
     let active = if auth.valid_at(now) {

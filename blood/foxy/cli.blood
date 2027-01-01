@@ -347,7 +347,7 @@ fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     text = std.text.concat(text, "       foxy-blood login --email ADDR --password PASS | logout\n")
     text = std.text.concat(text, "       foxy-blood locations [CC] | location <CC> [CITY]\n")
     text = std.text.concat(text, "       foxy-blood exit | tun\n")
-    text = std.text.concat(text, "       foxy-blood up|serve ... [--tls awslc|unaudited] [--tls-unaudited]\n")
+    text = std.text.concat(text, "       foxy-blood up|serve ... [--tls awslc|unaudited] [--unaudited]\n")
     text = std.text.concat(text, "       foxy-blood edges [--ping]\n")
     text = std.text.concat(text, "       foxy-blood mint-foxy-pass -c CONFIG.json -o PASS.json\n")
     std.sys.Stdio.write_out(text)?
@@ -507,9 +507,12 @@ fn printable_ascii(text: str) -> bool {
 
 fn parse_args(args: Vec<str>) -> Cli needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env } {
     let cli = default_cli()
-    match std.sys.Env.var_non_empty("FOXY_TLS_UNAUDITED") {
+    match std.sys.Env.var_non_empty("FOXY_UNAUDITED") {
         .Some(v) => if v != "0" && v != "false" && v != "no" { cli.tls_unaudited = true },
-        .None => {},
+        .None => match std.sys.Env.var_non_empty("FOXY_TLS_UNAUDITED") {
+            .Some(v) => if v != "0" && v != "false" && v != "no" { cli.tls_unaudited = true },
+            .None => {},
+        },
     }
     let password_arg = false
     let password_file = ""
@@ -967,8 +970,11 @@ fn parse_args(args: Vec<str>) -> Cli needs { std.sys.Stdio, std.sys.Process, std
         } else if arg == "--debug" {
             cli.debug = true
             i += 1
-        } else if arg == "--tls-unaudited" || arg == "--tls-native" {
+        } else if arg == "--unaudited" || arg == "--native" || arg == "--tls-unaudited" || arg == "--tls-native" {
             cli.tls_unaudited = true
+            i += 1
+        } else if arg == "--safe" {
+            cli.tls_unaudited = false
             i += 1
         } else if arg == "--tls" || starts_with_text(arg.clone(), "--tls=") {
             let value = if arg == "--tls" {
@@ -2504,8 +2510,7 @@ fn renew_loop(
     setup: RenewalSetup,
 ) needs {
     quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random,
-    std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls, FoxyCrypto,
-} {
+    std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls, FoxyCrypto, crypto.Crypto } {
     let auth = setup.auth.clone()
     let attempt: u32 = 0
     loop {
@@ -2560,8 +2565,7 @@ fn renew_worker(
     unaudited: bool,
 ) needs {
     quic.Native, tls.awslc.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random,
-    std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, FoxyCrypto,
-} {
+    std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, FoxyCrypto, crypto.Crypto } {
     if unaudited {
         provide { tls.Unaudited } {
             renew_loop(move pool, setup)
@@ -2582,8 +2586,7 @@ fn start_pass_renewal(
     needs {
         quic.Native, tls.awslc.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random,
         std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls,
-        FoxyCrypto, std.sys.Threads,
-    } {
+        FoxyCrypto, std.sys.Threads, crypto.Crypto } {
     if !pool_claim_renewal(pool) {
         std.sync.Shared.release_mutex_with<H2PoolState>(move pool, drop_pool_state)
         return .None
@@ -2671,8 +2674,7 @@ fn serve(
 ) -> u8
     needs {
         quic.Native, tls.awslc.Sys, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
-        std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Process, std.sys.Stdio, std.os.Libc, tls.Tls, FoxyNet, FoxyCrypto,
-    } fails { std.sys.IoError } {
+        std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Process, std.sys.Stdio, std.os.Libc, tls.Tls, FoxyNet, FoxyCrypto, crypto.Crypto } fails { std.sys.IoError } {
     let instance = cli.instance.clone()
     for line in logs {
         emit_log(cli.instance.clone(), line)
@@ -3795,7 +3797,7 @@ fn serve_foxy_lane(
         quic.Native, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
         std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Process, std.sys.Stdio, std.os.Libc,
         tls.Tls, tls.awslc.Sys, FoxyCrypto, FoxyNet,
-    } fails { std.sys.IoError } {
+    crypto.Crypto } fails { std.sys.IoError } {
     let settings = settings_in.clone()
     if settings.bind_interface.len() > 0 {
         let interface_bytes: [u8] = settings.bind_interface
@@ -4897,8 +4899,7 @@ fn cmd_run(mut cli: Cli) -> u8
     needs {
         quic.Native, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
         std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Process, std.sys.Stdio, std.os.Libc,
-        tls.Tls, tls.awslc.Sys, FoxyCrypto, FoxyNet,
-    } fails { std.sys.IoError } {
+        tls.Tls, tls.awslc.Sys, FoxyCrypto, FoxyNet, crypto.Crypto } fails { std.sys.IoError } {
     if cli.config_path.len() == 0 {
         die("run needs -c FILE")
         return 1
@@ -5931,15 +5932,14 @@ fn cmd_down(cli: Cli) -> u8
 pub fn run(args: Vec<str>) needs {
     quic.Native, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
     std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Process, std.sys.Stdio, std.sys.Signals,
-    std.os.Libc, tls.Tls, tls.awslc.Sys, FoxyCrypto, FoxyNet,
-} fails { std.sys.IoError } {
+    std.os.Libc, tls.Tls, tls.awslc.Sys, FoxyCrypto, FoxyNet, crypto.Crypto } fails { std.sys.IoError } {
     let cli = parse_args(args)
     apply_env_ports(mut cli)
     let code: u8 = if cli.action == ACTION_HELP {
         print_usage()?
         0
     } else if cli.action == ACTION_VERSION {
-        std.sys.Stdio.write_out("foxy-blood 0.1.0 (Blood pre-alpha lane)\n")?
+        std.sys.Stdio.write_out("foxy-blood 0.2.0 (Blood pre-alpha lane)\n")?
         0
     } else if cli.action == ACTION_UP || cli.action == ACTION_SERVE {
         cmd_up(mut cli)?
