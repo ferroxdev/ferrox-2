@@ -452,7 +452,8 @@ pub fn dial_udp(
     dest_port: u16,
 ) -> Option<UdpLane>
     needs { quic.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls, FoxyNet } {
-    if lane_is_limited(pool) || cfg.pass.len() == 0 || cfg.candidates.len_linear() == 0 {
+    let current_pass = pool_pass_token(pool, cfg.pass.clone())
+    if lane_is_limited(pool) || current_pass.len() == 0 || cfg.candidates.len_linear() == 0 {
         return .None
     }
     let skip_h3 = udp_skip_h3(cfg.clone_cfg())
@@ -477,7 +478,7 @@ pub fn dial_udp(
                     edge.dial.clone(),
                     dest_host.clone(),
                     dest_port,
-                    cfg.pass.clone(),
+                    current_pass.clone(),
                     cfg.upstream.clone(),
                     ca_file.clone(),
                     timeout,
@@ -512,7 +513,7 @@ pub fn dial_udp(
                     edge.dial.clone(),
                     dest_host.clone(),
                     dest_port,
-                    cfg.pass.clone(),
+                    current_pass.clone(),
                     cfg.upstream.clone(),
                     5000u64,
                     cfg.bind_interface.clone(),
@@ -547,7 +548,7 @@ pub fn dial_udp(
                     edge.dial.clone(),
                     dest_host.clone(),
                     dest_port,
-                    cfg.pass.clone(),
+                    current_pass.clone(),
                     cfg.upstream.clone(),
                     5000u64,
                     cfg.bind_interface.clone(),
@@ -979,7 +980,8 @@ fn open_foxy_ip_tunnel(
     if lane_is_limited(pool) {
         return .None
     }
-    if cfg.pass.len() == 0 || cfg.candidates.len_linear() == 0 {
+    let current_pass = pool_pass_token(pool, cfg.pass.clone())
+    if current_pass.len() == 0 || cfg.candidates.len_linear() == 0 {
         return .None
     }
     let n = cfg.candidates.len()
@@ -991,7 +993,7 @@ fn open_foxy_ip_tunnel(
         if !skip_h2 && !carrier_blocked(pool, 2u8, edge.host.clone(), edge.port) && cfg.spki_pins.len() == 0 && cfg.bind_interface.len() == 0 {
             let timeout = if cfg.carrier == "h3" { 30_000u64 } else { 3_000u64 }
             let opened: Result<(H3IpLane, Vec<Assigned>), FoxyError> = try {
-                Result.Ok(open_h3_ip(edge.host.clone(), edge.port, edge.dial.clone(), cfg.pass.clone(), timeout)?)
+                Result.Ok(open_h3_ip(edge.host.clone(), edge.port, edge.dial.clone(), current_pass.clone(), timeout)?)
             } catch {
                 err => Result.Err(err)
             }
@@ -1027,7 +1029,7 @@ fn open_foxy_ip_tunnel(
                     edge.host.clone(),
                     edge.port,
                     edge.dial.clone(),
-                    cfg.pass.clone(),
+                    current_pass.clone(),
                     cfg.upstream.clone(),
                     5000u64,
                     cfg.bind_interface.clone(),

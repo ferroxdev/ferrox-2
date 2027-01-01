@@ -930,3 +930,24 @@ test "bind interface validation accepts loopback and refuses unknown names" {
         }
     }
 }
+
+test "pass renewal clock and retry gap follow the Rust bounds" {
+    let bare = Pass { token: "t".clone(), expires_at: .None, quota_remaining: .None, quota_reset: .None, quota_limit: .None }
+    assert Pass.renews_in(bare.clone(), 1_000) == 240
+    let spent = Pass { token: "t".clone(), expires_at: .Some(1_000), quota_remaining: .None, quota_reset: .None, quota_limit: .None }
+    assert Pass.renews_in(spent, 1_000) == 15
+    let soon = Pass { token: "t".clone(), expires_at: .Some(1_005), quota_remaining: .None, quota_reset: .None, quota_limit: .None }
+    assert Pass.renews_in(soon, 1_000) == 2
+    let later = Pass { token: "t".clone(), expires_at: .Some(1_060), quota_remaining: .None, quota_reset: .None, quota_limit: .None }
+    assert Pass.renews_in(later, 1_000) == 30
+    let long = Pass { token: "t".clone(), expires_at: .Some(100_000), quota_remaining: .None, quota_reset: .None, quota_limit: .None }
+    assert Pass.renews_in(long, 1_000) == 1_800
+
+    assert renewal_gap(Denied.Quota { wait: 600 }, 0, .None) == 600
+    assert renewal_gap(Denied.Quota { wait: 99_999 }, 0, .None) == 43_200
+    assert renewal_gap(Denied.Other { status: 500 }, 0, .None) == 5
+    assert renewal_gap(Denied.Other { status: 500 }, 4, .None) == 80
+    assert renewal_gap(Denied.Other { status: 500 }, 9, .None) == 900
+    assert renewal_gap(Denied.Other { status: 500 }, 0, .Some(2)) == 2
+    assert renewal_gap(Denied.Other { status: 500 }, 0, .Some(0)) == 1
+}

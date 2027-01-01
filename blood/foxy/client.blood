@@ -838,6 +838,51 @@ pub fn Pass.allowance_line(p: Pass) -> Option<str> {
     .Some(out)
 }
 
+pub fn Pass.renews_in(p: Pass, now: u64) -> u64 {
+    let ceiling: u64 = 1_800
+    let floor: u64 = 15
+    let safety: u64 = 30
+    match p.expires_at {
+        .None => 240,
+        .Some(at) => {
+            let remaining = if at > now { at - now } else { 0 }
+            if remaining == 0 {
+                floor
+            } else if remaining <= safety {
+                let half = remaining / 2
+                if half < 1 { 1 } else { half }
+            } else {
+                let half = remaining / 2
+                let before_expiry = remaining - safety
+                let mut delay = if half < before_expiry { half } else { before_expiry }
+                if delay < floor { delay = floor }
+                if delay > ceiling { delay = ceiling }
+                delay
+            }
+        },
+    }
+}
+
+pub fn renewal_gap(d: Denied, attempt: u32, pass_left: Option<u64>) -> u64 {
+    let named = d.retry_after()
+    if named > 0 {
+        if named < 1 { return 1 }
+        if named > 43_200 { return 43_200 }
+        return named
+    }
+    let shift = if attempt > 8 { 8 } else { attempt }
+    let mut guessed = 5u64 << shift.to_u64()
+    if guessed > 900 { guessed = 900 }
+    match pass_left {
+        .Some(left) => {
+            let mut pause = if guessed < left { guessed } else { left }
+            if pause < 1 { pause = 1 }
+            pause
+        },
+        .None => guessed,
+    }
+}
+
 fn bearer_header(access_token: str) -> Vec<(str, str)> {
     let extra: Vec<(str, str)> = Vec.with_capacity(2)
     extra.push(("Authorization".clone(), std.text.concat("Bearer ", access_token)))
@@ -1023,8 +1068,17 @@ fn persist_auth(tf: Option<TokenFile>, auth: Option<Auth>, pending: Option<str>,
 }
 
 pub enum AccountOutcome {
-    Pass { pass: Pass },
+    Pass { pass: Pass, auth: Auth },
     NeedsCode { email: str },
+}
+
+pub struct RenewalSetup {
+    pub fxa: Endpoint,
+    pub guardian: Endpoint,
+    pub relay: Relay,
+    pub fxa_ua: str,
+    pub tf: Option<TokenFile>,
+    pub auth: Auth,
 }
 
 pub fn confirm_code(
@@ -1037,7 +1091,7 @@ pub fn confirm_code(
     session: str,
     method: Option<str>,
     code_raw: str,
-) -> Result<Pass, Denied>
+) -> Result<(Pass, Auth), Denied>
     needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, tls.Tls, FoxyCrypto } {
     let code = sanitize_code(code_raw)
     if code.len() == 0 {
@@ -1059,9 +1113,9 @@ pub fn confirm_code(
         .Err(err) => return Result.Err(err),
     }
     persist_auth(tf, .Some(auth.clone()), .None, .None, .None)
-    let minted = guardian_mint(guardian, mut jar, relay, fxa_ua, auth.access_token)
+    let minted = guardian_mint(guardian, mut jar, relay, fxa_ua, auth.access_token.clone())
     match minted {
-        .Ok(pass) => Result.Ok(pass),
+        .Ok(pass) => Result.Ok((pass, auth)),
         .Err(err) => Result.Err(err.clone()),
     }
 }
@@ -1161,7 +1215,7 @@ pub fn ensure_pass(
     if pending is .Some(session_token) {
         if code.len() > 0 {
             match confirm_code(fxa, guardian, mut jar, relay.clone(), fxa_ua, tf, session_token, pending_method, code) {
-                .Ok(pass) => return Result.Ok(AccountOutcome.Pass { pass }),
+                .Ok(pair) => return Result.Ok(AccountOutcome.Pass { pass: pair.0, auth: pair.1 }),
                 .Err(err) => return Result.Err(err),
             }
         }
@@ -1228,20 +1282,59 @@ pub fn ensure_pass(
         .Ok(a) => a,
         .Err(err) => return Result.Err(err),
     };
-    let mint = guardian_mint(guardian.clone(), mut jar, relay.clone(), fxa_ua, active.access_token)
+    let mint = guardian_mint(guardian.clone(), mut jar, relay.clone(), fxa_ua.clone(), active.access_token.clone())
     match mint {
-        .Ok(pass) => Result.Ok(AccountOutcome.Pass { pass: pass.clone() }),
+        .Ok(pass) => Result.Ok(AccountOutcome.Pass { pass, auth: active }),
         .Err(Denied.Token) if active.refresh_token.len() > 0 => {
-            let fresh = refresh_auth(fxa.clone(), mut jar, relay.clone(), fxa_ua, tf, active, true)
+            let fresh = refresh_auth(fxa.clone(), mut jar, relay.clone(), fxa_ua.clone(), tf, active, true)
             let refreshed = match fresh {
                 .Ok(a) => a,
                 .Err(err) => return Result.Err(err),
             };
-            match guardian_mint(guardian, mut jar, relay, fxa_ua, refreshed.access_token) {
-                .Ok(pass) => Result.Ok(AccountOutcome.Pass { pass: pass.clone() }),
+            match guardian_mint(guardian, mut jar, relay, fxa_ua, refreshed.access_token.clone()) {
+                .Ok(pass) => Result.Ok(AccountOutcome.Pass { pass, auth: refreshed }),
                 .Err(_) => Result.Err(Denied.Pass),
             }
         },
         .Err(err) => Result.Err(err.clone()),
+    }
+}
+
+pub fn renew_pass(
+    fxa: Endpoint,
+    guardian: Endpoint,
+    mut jar: Jar,
+    relay: Relay,
+    fxa_ua: str,
+    tf: Option<TokenFile>,
+    auth: Auth,
+) -> Result<(Pass, Auth), Denied>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, tls.Tls, FoxyCrypto } {
+    let now = epoch_secs()
+    let active = if auth.valid_at(now) {
+        auth.clone()
+    } else if auth.refresh_token.len() > 0 {
+        match refresh_auth(fxa.clone(), mut jar, relay.clone(), fxa_ua.clone(), tf.clone(), auth.clone(), false) {
+            .Ok(a) => a,
+            .Err(err) => return Result.Err(err),
+        }
+    } else {
+        return Result.Err(Denied.Token)
+    };
+    let minted = guardian_mint(guardian.clone(), mut jar, relay.clone(), fxa_ua.clone(), active.access_token.clone())
+    match minted {
+        .Ok(pass) => Result.Ok((pass, active)),
+        .Err(Denied.Token) if active.refresh_token.len() > 0 => {
+            let retry_relay = relay.clone()
+            let fresh = match refresh_auth(fxa, mut jar, relay, fxa_ua.clone(), tf, active, true) {
+                .Ok(a) => a,
+                .Err(err) => return Result.Err(err),
+            };
+            match guardian_mint(guardian, mut jar, retry_relay, fxa_ua, fresh.access_token.clone()) {
+                .Ok(pass) => Result.Ok((pass, fresh)),
+                .Err(_) => Result.Err(Denied.Pass),
+            }
+        },
+        .Err(err) => Result.Err(err),
     }
 }

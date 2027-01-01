@@ -88,7 +88,7 @@ pub fn cmd_mint(cli: Cli) -> u8
             },
         };
         match outcome {
-            .Pass { pass } => pass,
+            .Pass { pass, .. } => pass,
             .NeedsCode { email } => {
                 die("the account wants a two-factor code for $email in settings.code")
                 return 1

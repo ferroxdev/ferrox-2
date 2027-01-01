@@ -636,3 +636,42 @@ test "generated foxy outbound carries a pasted pass for the worker" {
         assert doc.settings.pass == "minted-pass-token"
     }
 }
+
+test "pass allowance is claimed once per distinct line" {
+    provide { quic.Native, FoxyNet, std.sys.Host, tls.Disabled } {
+        let pool = new_h2_pool()
+        let first = Pass {
+            token: "t".clone(),
+            expires_at: .Some(epoch_secs() + 600u64),
+            quota_remaining: .Some(1_000u64),
+            quota_reset: .Some(120u64),
+            quota_limit: .Some(2_000u64),
+        }
+        pool_install_pass(pool, first)
+        let line1 = match Pass.allowance_line(pool_pass_snapshot(pool)) {
+            .Some(v) => v,
+            .None => "".clone(),
+        }
+        assert line1.len() > 0
+        assert pool_claim_announcement(pool, line1.clone())
+        assert !pool_claim_announcement(pool, line1.clone())
+        let second = Pass {
+            token: "t".clone(),
+            expires_at: .Some(epoch_secs() + 600u64),
+            quota_remaining: .Some(100u64),
+            quota_reset: .Some(120u64),
+            quota_limit: .Some(2_000u64),
+        }
+        pool_install_pass(pool, second)
+        let line2 = match Pass.allowance_line(pool_pass_snapshot(pool)) {
+            .Some(v) => v,
+            .None => "".clone(),
+        }
+        assert line2 != line1
+        assert pool_claim_announcement(pool, line2.clone())
+        assert !pool_claim_announcement(pool, line2)
+        assert pool_claim_renewal(pool)
+        assert !pool_claim_renewal(pool)
+        std.sync.Shared.release_mutex_with<H2PoolState>(move pool, drop_pool_state)
+    }
+}

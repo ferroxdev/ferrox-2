@@ -398,6 +398,7 @@ fn dial_edge_carrier(
     carrier: str,
 ) -> Result<OpenedTunnel, FoxyError>
     needs { quic.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, tls.Tls, FoxyNet } {
+    let current_pass = pool_pass_token(pool, cfg.pass.clone())
     if carrier == "h2" {
         let pooled_tries: u64 = 0
         let last_pooled: FoxyError = FoxyError.Message { text: "pooled h2 failed".clone() }
@@ -409,7 +410,7 @@ fn dial_edge_carrier(
             }
             let deadline = std.sys.Clock.now() + 5_000_000_000u64
             let reopened: Result<Tunnel, FoxyError> = try {
-                Result.Ok(h2_open_stream(candidate, target.clone(), cfg.pass.clone(), deadline)?)
+                Result.Ok(h2_open_stream(candidate, target.clone(), current_pass.clone(), deadline)?)
             } catch {
                 err => Result.Err(err),
             }
@@ -427,7 +428,7 @@ fn dial_edge_carrier(
         }
         let _ = last_pooled
         let fresh: Result<Tunnel, FoxyError> = try {
-            Result.Ok(open_edge_tunnel_h2(edge.host, edge.port, edge.dial, target, cfg.pass, cfg.upstream.clone(), 5000, cfg.bind_interface.clone())?)
+            Result.Ok(open_edge_tunnel_h2(edge.host, edge.port, edge.dial, target, current_pass.clone(), cfg.upstream.clone(), 5000, cfg.bind_interface.clone())?)
         } catch {
             err => Result.Err(err),
         };
@@ -438,7 +439,7 @@ fn dial_edge_carrier(
     }
     if carrier == "h1" {
         let fresh: Result<Tunnel, FoxyError> = try {
-            Result.Ok(open_edge_tunnel_h1(edge.host, edge.port, edge.dial, target, cfg.pass, cfg.upstream.clone(), 5000, cfg.bind_interface.clone())?)
+            Result.Ok(open_edge_tunnel_h1(edge.host, edge.port, edge.dial, target, current_pass.clone(), cfg.upstream.clone(), 5000, cfg.bind_interface.clone())?)
         } catch {
             err => Result.Err(err),
         };
@@ -457,7 +458,7 @@ fn dial_edge_carrier(
         }
         let deadline = std.sys.Clock.now() + 5_000_000_000u64
         let reopened: Result<H3Tunnel, FoxyError> = try {
-            Result.Ok(h3_open_stream_on(candidate, target.clone(), cfg.pass.clone(), deadline)?)
+            Result.Ok(h3_open_stream_on(candidate, target.clone(), current_pass.clone(), deadline)?)
         } catch {
             err => Result.Err(err),
         }
@@ -475,7 +476,7 @@ fn dial_edge_carrier(
     }
     let _ = last_pooled
     let h3: Result<H3Tunnel, FoxyError> = try {
-        Result.Ok(open_h3_tunnel(edge.host, edge.port, edge.dial, target, cfg.pass, cfg.upstream.clone(), 5000)?)
+        Result.Ok(open_h3_tunnel(edge.host, edge.port, edge.dial, target, current_pass.clone(), cfg.upstream.clone(), 5000)?)
     } catch {
         err => Result.Err(err),
     };
