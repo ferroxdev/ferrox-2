@@ -670,12 +670,12 @@ fn write_cache(path: str, edges: Vec<Candidate>) needs { std.sys.Fs, std.sys.Ran
 
 /// The known catalogue, refreshed when stale or empty; a failed fetch keeps what was known.
 pub fn load_edges() -> Vec<Candidate>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, tls.Tls } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, tls.Tls, FoxyCrypto } {
     load_edges_with_relay(Relay.disabled())
 }
 
 pub fn load_edges_with_relay(relay: Relay) -> Vec<Candidate>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, tls.Tls } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, tls.Tls, FoxyCrypto } {
     let now = epoch_secs()
     let path = cache_path()
     let (stamp, known): (u64, Vec<Candidate>) = match path {
