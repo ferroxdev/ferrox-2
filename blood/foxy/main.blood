@@ -1,5 +1,34 @@
 namespace foxy
 
+fn wants_unaudited(args: Vec<str>) -> bool needs { std.sys.Env } {
+    let enabled = false
+    match std.sys.Env.var_non_empty("FOXY_TLS_UNAUDITED") {
+        .Some(v) => enabled = v != "0" && v != "false" && v != "no",
+        .None => {},
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--tls-unaudited" || arg == "--tls-native" {
+            enabled = true
+        } else if arg == "--tls=unaudited" || arg == "--tls=native" {
+            enabled = true
+        } else if arg == "--tls=awslc" || arg == "--tls=safe" {
+            enabled = false
+        } else if arg == "--tls" && i + 1 < args.len() {
+            let value = args[i + 1]
+            if value == "unaudited" || value == "native" {
+                enabled = true
+            } else if value == "awslc" || value == "safe" {
+                enabled = false
+            }
+            i += 1
+        }
+        i += 1
+    }
+    enabled
+}
+
 pub fn main()
     needs {
         std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
@@ -21,7 +50,13 @@ pub fn main()
             }
         }
     }
-    provide { FoxyCrypto, FoxyNet, quic.Native, tls.awslc.Sys, tls.awslc.Live } {
-        run(args)?
+    if wants_unaudited(args.clone()) {
+        provide { FoxyCrypto, FoxyNet, quic.Native, tls.awslc.Sys, tls.Unaudited } {
+            run(args)?
+        }
+    } else {
+        provide { FoxyCrypto, FoxyNet, quic.Native, tls.awslc.Sys, tls.awslc.Live } {
+            run(args)?
+        }
     }
 }

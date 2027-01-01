@@ -235,6 +235,10 @@ jobs:
 
           Use the aarch64 Linux archive on arm64 Linux and the aarch64 macOS archive on Apple Silicon. HTTP/3 needs OpenSSL 3.5+ (`libcrypto`) and libngtcp2 1.16+; on macOS install `openssl@4` and `libngtcp2` with Homebrew, and on Linux install the matching system libraries.
 
+          ### TLS modes
+
+          The default TLS path is `tls.awslc` over bundled AWS-LC. `--tls unaudited` (or `FOXY_TLS_UNAUDITED=1`) selects the experimental pure-Blood native TLS provider `tls.Unaudited`; `--tls awslc` forces the default. The native provider is unaudited and has no security guarantee — use it only for experiments and tests, never for untrusted traffic. It still links the native AWS-LC/OpenSSL libraries shared by the single binary, and QUIC/HTTP/3 and the Hawk digest continue to use native C libraries.
+
           ### Verify
 
           ```sh

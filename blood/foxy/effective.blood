@@ -259,6 +259,7 @@ pub fn clone_cli(c: Cli) -> Cli {
         browser: c.browser,
         no_open: c.no_open,
         debug: c.debug,
+        tls_unaudited: c.tls_unaudited,
         ping: c.ping,
         loc_filter: c.loc_filter.clone(),
         loc_country: c.loc_country.clone(),
