@@ -2535,7 +2535,7 @@ fn renew_worker(
     std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, FoxyCrypto,
 } {
     provide { tls.awslc.Live } {
-        renew_loop(move pool, move setup)
+        renew_loop(move pool, setup)
     }
 }
 
