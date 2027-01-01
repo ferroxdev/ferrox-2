@@ -15,7 +15,7 @@ Package {
     ]
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     ffi: Ffi {
-        symbols: ["foxy_hawk_payload_digest", "foxy_interface_check", "foxy_bind_interface"]
+        symbols: ["foxy_hawk_payload_digest", "foxy_env_var", "foxy_interface_check", "foxy_bind_interface"]
         common: Link { c_sources: ["foxy_crypto.c"] }
         macos: Link {
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-Wno-deprecated-declarations", "-I/opt/homebrew/include", "-I/usr/local/include"]
