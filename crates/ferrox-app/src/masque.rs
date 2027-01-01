@@ -4813,10 +4813,27 @@ pub(crate) struct UdpLane {
     socket: UdpSocket,
     outgoing: Receiver<Vec<u8>>,
     stop: Arc<AtomicBool>,
+    wake: Option<Arc<crate::masque_h2::Wake>>,
 }
 
 impl UdpLane {
     pub(crate) fn open(host: &str, port: u16) -> Result<Self, String> {
+        Self::open_with_wake(host, port, None)
+    }
+
+    pub(crate) fn open_woken(
+        host: &str,
+        port: u16,
+        wake: Arc<crate::masque_h2::Wake>,
+    ) -> Result<Self, String> {
+        Self::open_with_wake(host, port, Some(wake))
+    }
+
+    fn open_with_wake(
+        host: &str,
+        port: u16,
+        wake: Option<Arc<crate::masque_h2::Wake>>,
+    ) -> Result<Self, String> {
         let target = crate::proxy::resolve_endpoint(host, port)
             .ok_or_else(|| format!("masque: `{host}:{port}` resolves to no address"))?;
         let bind = if target.is_ipv4() {
@@ -4837,6 +4854,7 @@ impl UdpLane {
             .map_err(|error| format!("masque: cannot clone the UDP socket: {error}"))?;
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
+        let worker_wake = wake.clone();
         let (sender, outgoing) = mpsc::sync_channel(QUEUE);
         std::thread::Builder::new()
             .name("ferrox-masque-udp".into())
@@ -4845,7 +4863,11 @@ impl UdpLane {
                 while !worker_stop.load(Ordering::Relaxed) {
                     match reader.recv(&mut room) {
                         Ok(read) => {
-                            let _ = sender.try_send(room[..read].to_vec());
+                            if sender.try_send(room[..read].to_vec()).is_ok()
+                                && let Some(wake) = &worker_wake
+                            {
+                                wake.post();
+                            }
                         }
                         Err(error)
                             if matches!(
@@ -4864,6 +4886,7 @@ impl UdpLane {
             socket,
             outgoing,
             stop,
+            wake,
         })
     }
 
@@ -4883,6 +4906,7 @@ impl UdpLane {
             socket: crate::quic::bind_datagram_plain("127.0.0.1:0").expect("a lane socket"),
             outgoing,
             stop: Arc::new(AtomicBool::new(false)),
+            wake: None,
         }
     }
 }
@@ -7993,6 +8017,27 @@ mod tests {
             tunnel.capsules.is_empty(),
             "the frame body is never buffered"
         );
+    }
+
+    /// A reply landing in a woken UDP lane posts its wake, so an h2 session parked on the socket and
+    /// the wake pipe leaves the poll immediately instead of waiting out the read grain.
+    #[test]
+    fn a_woken_udp_lane_wakes_the_session_on_a_reply() {
+        let target = UdpSocket::bind("127.0.0.1:0").expect("target");
+        let port = target.local_addr().expect("address").port();
+        let wake = crate::masque_h2::Wake::new().expect("wake");
+        let lane = UdpLane::open_woken("127.0.0.1", port, wake.clone()).expect("lane");
+        let local = lane.socket.local_addr().expect("local address");
+        let sender = UdpSocket::bind("127.0.0.1:0").expect("sender");
+        sender.send_to(b"reply", local).expect("sends");
+        assert!(
+            matches!(
+                wake.wait(Duration::from_secs(1)),
+                Ok(crate::masque_h2::Readiness::Wake)
+            ),
+            "the reply did not wake the session"
+        );
+        assert_eq!(lane.try_recv().expect("reply"), b"reply");
     }
 
     /// A DATAGRAM capsule wider than the tunnel MTU is dropped at parse; one that fits reaches the

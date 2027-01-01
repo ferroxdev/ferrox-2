@@ -179,6 +179,7 @@ struct ControllerIvars {
     lane_chain: Retained<NSButton>,
     lane_udp: Retained<NSPopUpButton>,
     lane_psiphon: Retained<NSTextField>,
+    lane_bind_interface: RefCell<String>,
     lane_refresh: Retained<NSButton>,
     lane_apply: Retained<NSButton>,
     foxy_email: Retained<NSTextField>,
@@ -2002,7 +2003,7 @@ impl Controller {
             chain_warp: controls.lane_chain.state() == NSControlStateValueOn,
             udp_via: lane_udp_from_index(controls.lane_udp.indexOfSelectedItem()),
             psiphon_protocol: controls.lane_psiphon.stringValue().to_string(),
-            bind_interface: String::new(),
+            bind_interface: controls.lane_bind_interface.borrow().clone(),
         }
     }
 
@@ -3594,6 +3595,7 @@ impl Controller {
             lane_chain,
             lane_udp,
             lane_psiphon,
+            lane_bind_interface: RefCell::new(String::new()),
             lane_refresh,
             lane_apply,
             foxy_email,
@@ -4269,6 +4271,8 @@ impl Controller {
                 self.ivars()
                     .lane_psiphon
                     .setStringValue(&NSString::from_str(&settings.lane.psiphon_protocol));
+                *self.ivars().lane_bind_interface.borrow_mut() =
+                    settings.lane.bind_interface.clone();
                 self.ivars()
                     .language_popup
                     .selectItemAtIndex(language_index(settings.language));

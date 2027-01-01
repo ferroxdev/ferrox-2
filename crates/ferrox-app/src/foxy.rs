@@ -10101,6 +10101,53 @@ pub(crate) mod loopback {
         edge.join().expect("joins");
     }
 
+    /// A lane already holding the tail of a datagram must not wait out the relay poll while the client is quiet: that tail is work in hand, not a reason to park on the relay socket.
+    #[test]
+    fn a_staged_h1_datagram_does_not_wait_out_the_udp_poll() {
+        const BODY: usize = 1_350;
+        const PREFIX: usize = 64;
+        let (roots, server) = minted(b"http/1.1");
+        let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let port = listener.local_addr().expect("addr").port();
+        let (seen_tx, _seen_rx) = std::sync::mpsc::channel();
+        let edge = masque_h1_edge(listener, server, seen_tx);
+        let dial = dial_for(roots, port, Carrier::H1, foxy::pin::Pins::default());
+        let mut lane = open_udp_h1(&dial, "example.com", 443).expect("opens");
+        let wide: Vec<u8> = (0..BODY).map(|i| (i % 251) as u8).collect();
+        lane.write_datagram(&wide).expect("writes");
+        lane.set_read_quantum(Duration::from_secs(5))
+            .expect("bounds a read");
+        let mut piece = [0u8; PREFIX];
+        let mut got = 0;
+        while got < PREFIX {
+            match lane.read_datagram(&mut piece[got..]) {
+                Ok(0) => panic!("the echo ended early"),
+                Ok(read) => got += read,
+                Err(error) => panic!("the echo failed: {error}"),
+            }
+        }
+        assert!(lane.handed > 0, "the rest of the datagram is staged");
+        let mut lane = Datagram::H1(Box::new(lane));
+        lane.set_relay_quantum(Duration::from_millis(50))
+            .expect("arms the relay");
+        let relay = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
+        let dest: SocketAddr = "192.0.2.1:443".parse().expect("address");
+        let mut streams = std::collections::HashMap::new();
+        streams.insert(dest, lane);
+        let started = Instant::now();
+        let (relay_ready, ready) =
+            crate::proxy::foxy_udp_wait(&relay, &streams, Duration::from_millis(50));
+        assert!(!relay_ready, "the relay socket is quiet");
+        assert!(ready.contains(&dest), "the staged lane is reported ready");
+        assert!(
+            started.elapsed() < Duration::from_millis(25),
+            "a ready lane waited out the relay poll: {:?}",
+            started.elapsed()
+        );
+        drop(streams);
+        edge.join().expect("joins");
+    }
+
     /// A capsule wider than the caller's buffer keeps its tail on the h1 lane, and the next read resumes at the cursor rather than dropping the rest.
     #[test]
     fn a_h1_datagram_wider_than_the_caller_s_buffer_keeps_its_tail() {

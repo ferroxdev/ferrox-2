@@ -43863,8 +43863,17 @@ fn serve_socks_udp_foxy(
     }
 }
 
-/// One readiness wait over the relay socket and each lane's edge socket, bounded by `timeout`. A lane with no edge socket to wait on reports ready, so its timed read still runs every pass.
-fn foxy_udp_wait(
+/// The poll timeout for one relay pass: `0` when a lane already has work, otherwise
+/// the shortest of the pass budget and each parked lane's own next deadline.
+fn foxy_udp_poll_millis(ready: bool, budget: Duration) -> i32 {
+    if ready || budget.is_zero() {
+        return 0;
+    }
+    i32::try_from(budget.as_micros().div_ceil(1000).max(1)).unwrap_or(i32::MAX)
+}
+
+/// One readiness wait over the relay socket and each lane's edge socket, bounded by `timeout`. A lane with no edge socket to wait on reports ready, so its timed read still runs every pass. A pass with a ready lane polls with a zero timeout: work already in hand must not wait out another relay quantum while the relay socket is quiet.
+pub(crate) fn foxy_udp_wait(
     relay: &UdpSocket,
     streams: &HashMap<SocketAddr, crate::foxy::Datagram>,
     timeout: Duration,
@@ -43879,21 +43888,26 @@ fn foxy_udp_wait(
             revents: 0,
         });
         let mut owners: Vec<Option<SocketAddr>> = vec![None];
+        let mut parked: Vec<(SocketAddr, Duration)> = Vec::new();
         let mut ready: Vec<SocketAddr> = Vec::new();
+        let mut budget = timeout;
+        let started = Instant::now();
         for (dest, lane) in streams {
             match lane.read_wait() {
-                Some((edge, _)) if !lane.readable() => {
+                Some((edge, park)) if !lane.readable() => {
+                    budget = budget.min(park);
                     rows.push(libc::pollfd {
                         fd: edge.as_raw_fd(),
                         events: libc::POLLIN,
                         revents: 0,
                     });
                     owners.push(Some(*dest));
+                    parked.push((*dest, park));
                 }
                 _ => ready.push(*dest),
             }
         }
-        let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+        let millis = foxy_udp_poll_millis(!ready.is_empty(), budget);
         let wait = unsafe {
             libc::poll(
                 rows.as_mut_ptr(),
@@ -43902,6 +43916,11 @@ fn foxy_udp_wait(
             )
         };
         if wait <= 0 {
+            for (dest, park) in parked {
+                if park < timeout && started.elapsed() >= park && !ready.contains(&dest) {
+                    ready.push(dest);
+                }
+            }
             return (false, ready);
         }
         let relay_ready = rows.first().is_some_and(|row| row.revents != 0);
@@ -43910,6 +43929,11 @@ fn foxy_udp_wait(
                 && let Some(dest) = owner
             {
                 ready.push(*dest);
+            }
+        }
+        for (dest, park) in parked {
+            if park < timeout && started.elapsed() >= park && !ready.contains(&dest) {
+                ready.push(dest);
             }
         }
         (relay_ready, ready)
@@ -43927,21 +43951,26 @@ fn foxy_udp_wait(
             revents: 0,
         });
         let mut owners: Vec<Option<SocketAddr>> = vec![None];
+        let mut parked: Vec<(SocketAddr, Duration)> = Vec::new();
         let mut ready: Vec<SocketAddr> = Vec::new();
+        let mut budget = timeout;
+        let started = Instant::now();
         for (dest, lane) in streams {
             match lane.read_wait() {
-                Some((edge, _)) if !lane.readable() => {
+                Some((edge, park)) if !lane.readable() => {
+                    budget = budget.min(park);
                     rows.push(WSAPOLLFD {
                         fd: edge.as_raw_socket() as SOCKET,
                         events: POLLIN | POLLRDNORM,
                         revents: 0,
                     });
                     owners.push(Some(*dest));
+                    parked.push((*dest, park));
                 }
                 _ => ready.push(*dest),
             }
         }
-        let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+        let millis = foxy_udp_poll_millis(!ready.is_empty(), budget);
         let wait = unsafe {
             WSAPoll(
                 rows.as_mut_ptr(),
@@ -43950,6 +43979,11 @@ fn foxy_udp_wait(
             )
         };
         if wait <= 0 {
+            for (dest, park) in parked {
+                if park < timeout && started.elapsed() >= park && !ready.contains(&dest) {
+                    ready.push(dest);
+                }
+            }
             return (false, ready);
         }
         let relay_ready = rows.first().is_some_and(|row| row.revents != 0);
@@ -43958,6 +43992,11 @@ fn foxy_udp_wait(
                 && let Some(dest) = owner
             {
                 ready.push(*dest);
+            }
+        }
+        for (dest, park) in parked {
+            if park < timeout && started.elapsed() >= park && !ready.contains(&dest) {
+                ready.push(dest);
             }
         }
         (relay_ready, ready)
