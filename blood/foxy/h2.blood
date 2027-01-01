@@ -215,10 +215,11 @@ fn h2_new_session(
     dial: str,
     upstream: Option<Upstream>,
     head_timeout_ms: u64,
+    interface: str,
 ) -> Tunnel
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls }
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls, FoxyNet }
     fails { FoxyError } {
-    let conn: TlsConn = open_edge_tls(edge_host, edge_port, dial, head_timeout_ms, 1, upstream)?
+    let conn: TlsConn = open_edge_tls(edge_host, edge_port, dial, head_timeout_ms, 1, upstream, interface)?
     let negotiated = conn.alpn() ?? ""
     if negotiated != "h2" {
         conn.close()
@@ -252,11 +253,12 @@ pub fn open_edge_tunnel_h2(
     pass: str,
     upstream: Option<Upstream>,
     head_timeout_ms: u64,
+    interface: str,
 ) -> Tunnel
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls }
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls, FoxyNet }
     fails { FoxyError } {
     let deadline = std.sys.Clock.now() + head_timeout_ms * 1_000_000u64
-    let t = h2_new_session(edge_host, edge_port, dial, upstream, head_timeout_ms)?
+    let t = h2_new_session(edge_host, edge_port, dial, upstream, head_timeout_ms, interface)?
     h2_send_connect(t, target, pass, deadline)?
 }
 
@@ -269,11 +271,12 @@ pub fn open_edge_tunnel_h2_udp(
     pass: str,
     upstream: Option<Upstream>,
     head_timeout_ms: u64,
+    interface: str,
 ) -> Tunnel
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls }
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls, FoxyNet }
     fails { FoxyError } {
     let deadline = std.sys.Clock.now() + head_timeout_ms * 1_000_000u64
-    let t = h2_new_session(edge_host, edge_port, dial, upstream, head_timeout_ms)?
+    let t = h2_new_session(edge_host, edge_port, dial, upstream, head_timeout_ms, interface)?
     let authority = authority_of(edge_host, edge_port)
     h2_send_connect_udp(t, authority, target_host, target_port, pass, deadline)?
 }
@@ -285,11 +288,12 @@ pub fn open_edge_tunnel_h2_ip(
     pass: str,
     upstream: Option<Upstream>,
     head_timeout_ms: u64,
+    interface: str,
 ) -> Tunnel
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls }
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls, FoxyNet }
     fails { FoxyError } {
     let deadline = std.sys.Clock.now() + head_timeout_ms * 1_000_000u64
-    let t = h2_new_session(edge_host, edge_port, dial, upstream, head_timeout_ms)?
+    let t = h2_new_session(edge_host, edge_port, dial, upstream, head_timeout_ms, interface)?
     let authority = authority_of(edge_host, edge_port)
     h2_send_connect_ip(t, authority, pass, deadline)?
 }

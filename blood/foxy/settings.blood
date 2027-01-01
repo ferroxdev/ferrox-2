@@ -6,6 +6,7 @@ namespace foxy
 
 pub struct FoxySettings {
     pub pass: str,
+    pub bind_interface: str,
     pub email: str,
     pub password: str,
     pub session_token: str,
@@ -49,6 +50,7 @@ pub fn default_settings() -> FoxySettings {
 fn s_default_settings() -> FoxySettings {
     FoxySettings {
         pass: "".clone(),
+        bind_interface: "".clone(),
         email: "".clone(),
         password: "".clone(),
         session_token: "".clone(),
@@ -805,6 +807,7 @@ pub fn find_foxy_settings(root: std.json.Cursor) -> FoxyLookup {
             .Err(_) => FoxyLink { authority: "".clone(), params: Vec.new(), name: "".clone() },
         };
         let configured = s_text_or(link, settings, "pass")
+        let bind_interface = s_text(settings, "bindInterface")
         let email = s_text_or(link, settings, "email")
         let password = s_text_or(link, settings, "password")
         let session_token = s_text_or(link, settings, "sessionToken")
@@ -881,6 +884,7 @@ pub fn find_foxy_settings(root: std.json.Cursor) -> FoxyLookup {
         result.country_explicit = raw_country.len() > 0 || link.country().len() > 0
         result.city_explicit = s_text(settings, "city").len() > 0 || link.param("city").len() > 0
         result.pass = configured
+        result.bind_interface = bind_interface
         result.email = email
         result.password = password
         result.session_token = session_token

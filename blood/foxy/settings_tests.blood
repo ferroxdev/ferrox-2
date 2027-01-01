@@ -178,3 +178,11 @@ test "foxy settings strip jsonc comments and trailing commas" {
     assert quoted == "{\"a\":\"#not /* comment */\"}"
     assert clean_config_text("{bad") is .Err(_)
 }
+
+test "foxy settings reads bindInterface only from the config object" {
+    let named = settings_of("{\"outbounds\":[{\"protocol\":\"foxy\",\"settings\":{\"email\":\"a@b.c\",\"bindInterface\":\"en0\"}}]}")
+    assert named.bind_interface == "en0"
+
+    let linky = settings_of("{\"outbounds\":[{\"protocol\":\"foxy\",\"settings\":{\"link\":\"foxy://guardian.test/base?email=a%40b.c&pass=p\",\"bindInterface\":\"eth0\"}}]}")
+    assert linky.bind_interface == "eth0"
+}

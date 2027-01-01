@@ -255,11 +255,12 @@ pub fn open_ip_h2(
     pass: str,
     upstream: Option<Upstream>,
     head_timeout_ms: u64,
+    interface: str,
 ) -> (IpLane, Vec<Assigned>)
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls }
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls, FoxyNet }
     fails { FoxyError } {
     let deadline = std.sys.Clock.now() + head_timeout_ms * 1_000_000u64
-    let tunnel = open_edge_tunnel_h2_ip(edge_host, edge_port, dial, pass, upstream, head_timeout_ms)?
+    let tunnel = open_edge_tunnel_h2_ip(edge_host, edge_port, dial, pass, upstream, head_timeout_ms, interface)?
     let entries: Vec<AddrRequest> = Vec.with_capacity(2)
     entries.push(AddrRequest { id: 1u64, version: 4u8, address: [0u8; 16] })
     entries.push(AddrRequest { id: 2u64, version: 6u8, address: [0u8; 16] })

@@ -197,6 +197,7 @@ pub struct Cli {
     pub city_set: bool,
     pub carrier: str,
     pub carrier_set: bool,
+    pub bind_interface: str,
     pub fxa_user_agent: str,
     pub upstream: str,
     pub fronts: str,
@@ -270,6 +271,7 @@ pub fn default_cli() -> Cli {
         city_set: false,
         carrier: "auto".clone(),
         carrier_set: false,
+        bind_interface: "".clone(),
         fxa_user_agent: "".clone(),
         upstream: "".clone(),
         fronts: "socks,http,mixed".clone(),
@@ -336,7 +338,7 @@ fn die(msg: str) needs { std.sys.Stdio, std.sys.Process } {
 }
 
 fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let text = "usage: foxy-blood up --foxy --country CC [--city CITY] [--carrier auto|h1|h2|h3] [--fronts socks,http,mixed]\n"
+    let text = "usage: foxy-blood up --foxy --country CC [--city CITY] [--carrier auto|h1|h2|h3] [--bind-interface NAME] [--fronts socks,http,mixed]\n"
     text = std.text.concat(text, "       foxy-blood serve --foxy --country CC  (foreground lane)\n")
     text = std.text.concat(text, "       foxy-blood serve --config CONFIG.json  (serve a config's foxy outbound)\n")
     text = std.text.concat(text, "       foxy-blood down | status | ports | version\n")
@@ -653,6 +655,24 @@ fn parse_args(args: Vec<str>) -> Cli needs { std.sys.Stdio, std.sys.Process, std
             }
             cli.carrier = value
             cli.carrier_set = true
+            i += 2
+        } else if arg == "--bind-interface" {
+            let value = need_value_hint(args, i + 1, "bind-interface", "a network interface name")
+            let vb: [u8] = value
+            let valid = vb.len() > 0 && vb.len() <= 15
+            if valid {
+                for k in 0..vb.len() {
+                    let c = vb[k]
+                    if c <= ' ' || c == '/' || c == 127 {
+                        valid = false
+                    }
+                }
+            }
+            if !valid {
+                die("--bind-interface wants an interface name like en0 or eth0, got '$value'; nothing was started.")
+                return cli
+            }
+            cli.bind_interface = value
             i += 2
         } else if arg == "--fxa-user-agent" {
             let value = need_value_hint(args, i + 1, "fxa-user-agent", "a printable ASCII User-Agent")
@@ -2446,7 +2466,7 @@ fn handle_client_worker(
     kind: u8,
     move cfg: FrontConfig,
     move pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
-) needs { quic.Native, tls.awslc.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc } {
+) needs { quic.Native, tls.awslc.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, FoxyNet } {
     provide { tls.awslc.Live } {
         handle_client(move fd, kind, move cfg, move pool)
     }
@@ -2466,7 +2486,7 @@ fn serve(
 ) -> u8
     needs {
         quic.Native, tls.awslc.Sys, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
-        std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Process, std.sys.Stdio, std.os.Libc, tls.Tls,
+        std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Process, std.sys.Stdio, std.os.Libc, tls.Tls, FoxyNet,
     } fails { std.sys.IoError } {
     let instance = cli.instance.clone()
     for line in logs {
@@ -2544,6 +2564,7 @@ fn serve(
     }
     let cfg = FrontConfig {
         pass: pass.clone(),
+        bind_interface: settings.bind_interface.clone(),
         candidates: ladder,
         upstream,
         carrier: settings.carrier.clone(),
@@ -2899,6 +2920,10 @@ fn serve_args(cli: Cli) -> Vec<str> {
     if cli.carrier != "auto" {
         args.push("--carrier")
         args.push(cli.carrier.clone())
+    }
+    if cli.bind_interface.len() > 0 {
+        args.push("--bind-interface")
+        args.push(cli.bind_interface.clone())
     }
     if cli.fxa_user_agent.len() > 0 {
         args.push("--fxa-user-agent")
@@ -3569,9 +3594,29 @@ fn serve_foxy_lane(
     needs {
         quic.Native, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
         std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Process, std.sys.Stdio, std.os.Libc,
-        tls.Tls, tls.awslc.Sys, FoxyCrypto,
+        tls.Tls, tls.awslc.Sys, FoxyCrypto, FoxyNet,
     } fails { std.sys.IoError } {
     let settings = settings_in.clone()
+    if settings.bind_interface.len() > 0 {
+        let interface_bytes: [u8] = settings.bind_interface
+        let checked = FoxyNet.interface_check(interface_bytes)
+        if checked == 1 {
+            die("foxy: bindInterface \"${settings.bind_interface}\" is not an interface name: serves nothing")
+            return 1
+        }
+        if checked == 2 {
+            die("foxy: bindInterface \"${settings.bind_interface}\" is not an interface on this host: serves nothing")
+            return 1
+        }
+        if checked == 5 {
+            die("foxy: bindInterface is only implemented on Linux and macOS: serves nothing")
+            return 1
+        }
+        if settings.carrier == "h3" {
+            die("foxy: bindInterface cannot pin the h3 carrier yet; use auto, h2 or h1: serves nothing")
+            return 1
+        }
+    }
     let country_src: str = if cli.country_set || !true {
         settings.country.clone()
     } else if cli.country.len() > 0 {
@@ -4634,7 +4679,7 @@ fn cmd_run(mut cli: Cli) -> u8
     needs {
         quic.Native, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
         std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Process, std.sys.Stdio, std.os.Libc,
-        tls.Tls, tls.awslc.Sys, FoxyCrypto,
+        tls.Tls, tls.awslc.Sys, FoxyCrypto, FoxyNet,
     } fails { std.sys.IoError } {
     if cli.config_path.len() == 0 {
         die("run needs -c FILE")
@@ -5668,7 +5713,7 @@ fn cmd_down(cli: Cli) -> u8
 pub fn run(args: Vec<str>) needs {
     quic.Native, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
     std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Process, std.sys.Stdio, std.sys.Signals,
-    std.os.Libc, tls.Tls, tls.awslc.Sys, FoxyCrypto,
+    std.os.Libc, tls.Tls, tls.awslc.Sys, FoxyCrypto, FoxyNet,
 } fails { std.sys.IoError } {
     let cli = parse_args(args)
     apply_env_ports(mut cli)

@@ -54,7 +54,7 @@ fn core_test_limited_state(
 }
 
 test "carrier silence and edge rest state follow windows and windows clear" {
-    provide { quic.Native, std.sys.Host, tls.Disabled } {
+    provide { quic.Native, FoxyNet, std.sys.Host, tls.Disabled } {
         let pool = new_h2_pool()
         let now = epoch_secs()
         assert !carrier_blocked(pool, 1, "edge.test".clone(), 443)
@@ -91,7 +91,7 @@ test "carrier silence and edge rest state follow windows and windows clear" {
 }
 
 test "lane auth latches, rate backoff and selected carrier track transitions" {
-    provide { quic.Native, std.sys.Host, tls.Disabled } {
+    provide { quic.Native, FoxyNet, std.sys.Host, tls.Disabled } {
         let pool = new_h2_pool()
         assert !lane_is_unauthenticated(pool)
         set_unauthenticated(pool, true)

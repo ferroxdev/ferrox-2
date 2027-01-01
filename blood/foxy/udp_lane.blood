@@ -436,7 +436,7 @@ fn udp_dest_addr(host: str, port: u16) -> Option<std.sys.SocketAddr>
 }
 
 fn udp_skip_h3(cfg: FrontConfig) -> bool {
-    if cfg.spki_pins.len() > 0 {
+    if cfg.spki_pins.len() > 0 || cfg.bind_interface.len() > 0 {
         return true
     }
     match cfg.upstream.clone() {
@@ -451,7 +451,7 @@ pub fn dial_udp(
     dest_host: str,
     dest_port: u16,
 ) -> Option<UdpLane>
-    needs { quic.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls } {
+    needs { quic.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls, FoxyNet } {
     if lane_is_limited(pool) || cfg.pass.len() == 0 || cfg.candidates.len_linear() == 0 {
         return .None
     }
@@ -515,6 +515,7 @@ pub fn dial_udp(
                     cfg.pass.clone(),
                     cfg.upstream.clone(),
                     5000u64,
+                    cfg.bind_interface.clone(),
                 )?)
             } catch {
                 err => Result.Err(err)
@@ -549,6 +550,7 @@ pub fn dial_udp(
                     cfg.pass.clone(),
                     cfg.upstream.clone(),
                     5000u64,
+                    cfg.bind_interface.clone(),
                 )?)
             } catch {
                 err => Result.Err(err)
@@ -584,7 +586,7 @@ fn udp_relay_send(
     payload: [u8],
     now: u64,
     pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
- ) needs { quic.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls } {
+ ) needs { quic.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls, FoxyNet } {
     let total = lanes.len_linear()
     let free_n = free.len()
     let active = if total >= free_n { total - free_n } else { 0u64 }
@@ -973,7 +975,7 @@ fn open_foxy_ip_tunnel(
     pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
     cfg: FrontConfig,
 ) -> Option<IpCarrier>
-    needs { quic.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, tls.Tls } {
+    needs { quic.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, tls.Tls, FoxyNet } {
     if lane_is_limited(pool) {
         return .None
     }
@@ -986,7 +988,7 @@ fn open_foxy_ip_tunnel(
         let edge = cfg.candidates[ci]
         ci += 1
         let skip_h2 = false
-        if !skip_h2 && !carrier_blocked(pool, 2u8, edge.host.clone(), edge.port) && cfg.spki_pins.len() == 0 {
+        if !skip_h2 && !carrier_blocked(pool, 2u8, edge.host.clone(), edge.port) && cfg.spki_pins.len() == 0 && cfg.bind_interface.len() == 0 {
             let timeout = if cfg.carrier == "h3" { 30_000u64 } else { 3_000u64 }
             let opened: Result<(H3IpLane, Vec<Assigned>), FoxyError> = try {
                 Result.Ok(open_h3_ip(edge.host.clone(), edge.port, edge.dial.clone(), cfg.pass.clone(), timeout)?)
@@ -1028,6 +1030,7 @@ fn open_foxy_ip_tunnel(
                     cfg.pass.clone(),
                     cfg.upstream.clone(),
                     5000u64,
+                    cfg.bind_interface.clone(),
                 )?)
             } catch {
                 err => Result.Err(err)

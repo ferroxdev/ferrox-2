@@ -233,8 +233,9 @@ pub fn open_edge_tls(
     timeout_ms: u64,
     alpn_mode: u8,
     upstream: Option<Upstream>,
+    interface: str,
 ) -> TlsConn
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls }
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls, FoxyNet }
     fails { FoxyError } {
     match upstream {
         .Some(up) => {
@@ -242,9 +243,9 @@ pub fn open_edge_tls(
             open_tls_fd_mode(host, timeout_ms, fd, alpn_mode)?
         },
         .None => if dial.len() > 0 {
-            open_tls_addr_mode(host, dial, timeout_ms, alpn_mode)?
+            open_tls_addr_mode_bound(host, dial, timeout_ms, alpn_mode, interface)?
         } else {
-            open_tls_mode(host, port, timeout_ms, alpn_mode)?
+            open_tls_mode_bound(host, port, timeout_ms, alpn_mode, interface)?
         },
     }
 }
@@ -320,16 +321,17 @@ pub fn open_edge_tunnel(
     upstream: Option<Upstream>,
     head_timeout_ms: u64,
     carrier: str,
+    interface: str,
 ) -> Tunnel
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls }
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls, FoxyNet }
     fails { FoxyError } {
     if carrier == "h2" {
-        let t = open_edge_tunnel_h2(edge_host, edge_port, dial, target, pass, upstream, head_timeout_ms)?
+        let t = open_edge_tunnel_h2(edge_host, edge_port, dial, target, pass, upstream, head_timeout_ms, interface)?
         return t
     }
     if carrier == "auto" {
         let tried: Result<Tunnel, FoxyError> = try {
-            Result.Ok(open_edge_tunnel_h2(edge_host, edge_port, dial.clone(), target.clone(), pass.clone(), upstream.clone(), head_timeout_ms)?)
+            Result.Ok(open_edge_tunnel_h2(edge_host, edge_port, dial.clone(), target.clone(), pass.clone(), upstream.clone(), head_timeout_ms, interface.clone())?)
         } catch {
             err => Result.Err(err),
         }
@@ -338,7 +340,7 @@ pub fn open_edge_tunnel(
             .Err(_) => {},
         }
     }
-    let t = open_edge_tunnel_h1(edge_host, edge_port, dial, target, pass, upstream, head_timeout_ms)?
+    let t = open_edge_tunnel_h1(edge_host, edge_port, dial, target, pass, upstream, head_timeout_ms, interface)?
     t
 }
 
@@ -351,10 +353,11 @@ pub fn open_edge_tunnel_h1_udp(
     pass: str,
     upstream: Option<Upstream>,
     head_timeout_ms: u64,
+    interface: str,
 ) -> Tunnel
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls }
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls, FoxyNet }
     fails { FoxyError } {
-    let tls = open_edge_tls(edge_host, edge_port, dial, head_timeout_ms, 0, upstream)?
+    let tls = open_edge_tls(edge_host, edge_port, dial, head_timeout_ms, 0, upstream, interface)?
     let deadline_ns: u64 = std.sys.Clock.now() + head_timeout_ms * 1_000_000u64
     let authority = authority_of(edge_host, edge_port)
     let req = udp_connect_h1(authority, target_host, target_port, pass)
@@ -410,10 +413,11 @@ pub fn open_edge_tunnel_h1(
     pass: str,
     upstream: Option<Upstream>,
     head_timeout_ms: u64,
+    interface: str,
 ) -> Tunnel
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls }
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls, FoxyNet }
     fails { FoxyError } {
-    let tls = open_edge_tls(edge_host, edge_port, dial, head_timeout_ms, 0, upstream)?
+    let tls = open_edge_tls(edge_host, edge_port, dial, head_timeout_ms, 0, upstream, interface)?
     let deadline_ns: u64 = std.sys.Clock.now() + head_timeout_ms * 1_000_000u64
     let req = std.text.with_capacity(target.len() * 2 + pass.len() + 96)
     req.push("CONNECT ")
