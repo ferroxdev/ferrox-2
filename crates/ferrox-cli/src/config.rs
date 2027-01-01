@@ -1835,18 +1835,18 @@ fn ikev2_server(raw: &str) -> Result<(String, Option<u16>), String> {
             .ok_or_else(|| format!("--ikev2 wants a port between 1 and 65535, got '{raw}'"))?;
         return Ok((host.to_owned(), Some(port)));
     }
-    if let Some((host, port)) = raw.rsplit_once(':') {
-        if !host.contains(':') {
-            if host.is_empty() {
-                return Err(format!("--ikev2 has no host: '{raw}'"));
-            }
-            let port = port
-                .parse::<u16>()
-                .ok()
-                .filter(|port| *port != 0)
-                .ok_or_else(|| format!("--ikev2 wants a port between 1 and 65535, got '{raw}'"))?;
-            return Ok((host.to_owned(), Some(port)));
+    if let Some((host, port)) = raw.rsplit_once(':')
+        && !host.contains(':')
+    {
+        if host.is_empty() {
+            return Err(format!("--ikev2 has no host: '{raw}'"));
         }
+        let port = port
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port != 0)
+            .ok_or_else(|| format!("--ikev2 wants a port between 1 and 65535, got '{raw}'"))?;
+        return Ok((host.to_owned(), Some(port)));
     }
     Ok((raw.to_owned(), None))
 }

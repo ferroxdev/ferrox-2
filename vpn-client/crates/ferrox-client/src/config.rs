@@ -447,7 +447,7 @@ fn foxy_lane_from(settings: &Value) -> LaneSettings {
         .or_else(|| settings.get("bind_interface"))
         .and_then(Value::as_str)
     {
-        lane.bind_interface = interface.to_owned();
+        interface.clone_into(&mut lane.bind_interface);
     }
     lane
 }
@@ -2594,8 +2594,7 @@ pub fn ikev2_outbound_json(form: &Ikev2Form) -> String {
     }
     let transport = form.transport.trim().to_ascii_lowercase();
     let transport = match transport.as_str() {
-        "" => "udp",
-        "udp" => "udp",
+        "" | "udp" => "udp",
         "udp_encapsulation" | "udp-encapsulation" | "natt" => "udp_encapsulation",
         "tcp" => "tcp",
         _ => transport.as_str(),
