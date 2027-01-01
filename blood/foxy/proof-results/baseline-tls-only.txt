@@ -1,0 +1,100 @@
+blood scenarios 71 shared 71 rust-only 40
+login_body                       same=True rust=    2.763ms blood=    2.111ms speedup= 1.309x
+login_body_short                 same=True rust=    2.497ms blood=    2.004ms speedup= 1.246x
+login_body_no_method             same=True rust=    1.948ms blood=    1.378ms speedup= 1.414x
+login_body_unicode               same=True rust=    2.664ms blood=    1.961ms speedup= 1.358x
+login_body_long                  same=True rust=   16.435ms blood=    9.151ms speedup= 1.796x
+login_body_escape                same=True rust=    5.135ms blood=    3.534ms speedup= 1.453x
+token_body                       same=True rust=    5.485ms blood=    2.384ms speedup= 2.300x
+token_body_short                 same=True rust=    4.810ms blood=    2.301ms speedup= 2.090x
+token_body_long                  same=True rust=   24.101ms blood=   14.035ms speedup= 1.717x
+code_body                        same=True rust=    1.664ms blood=    1.191ms speedup= 1.398x
+body_escape                      same=True rust=    1.749ms blood=    1.450ms speedup= 1.206x
+body_unicode                     same=True rust=    1.595ms blood=    1.265ms speedup= 1.261x
+escape_json_ascii                same=True rust=   24.673ms blood=    9.772ms speedup= 2.525x
+escape_json_control              same=True rust=   40.381ms blood=   10.179ms speedup= 3.967x
+escape_json_unicode              same=True rust=   52.010ms blood=   37.252ms speedup= 1.396x
+escape_json_long                 same=True rust=  171.450ms blood=   73.794ms speedup= 2.323x
+escape_json_sparse               same=True rust=    6.985ms blood=    4.550ms speedup= 1.535x
+escape_json_into_ascii           same=True rust=   22.923ms blood=    9.983ms speedup= 2.296x
+escape_json_into_control         same=True rust=   24.873ms blood=   10.397ms speedup= 2.392x
+escape_json_into_unicode         same=True rust=   63.030ms blood=   36.992ms speedup= 1.704x
+escape_json_into_long            same=True rust=  175.766ms blood=   78.180ms speedup= 2.248x
+escape_json_into_sparse          same=True rust=   14.667ms blood=    4.704ms speedup= 3.118x
+escape_json_control_long         same=True rust=  110.112ms blood=   36.524ms speedup= 3.015x
+escape_json_unicode_long         same=True rust=  192.185ms blood=  127.321ms speedup= 1.509x
+escape_json_sparse_long          same=True rust=   18.470ms blood=   13.886ms speedup= 1.330x
+escape_json_into_control_long    same=True rust=  103.893ms blood=   37.539ms speedup= 2.768x
+escape_json_into_unicode_long    same=True rust=  241.147ms blood=  127.211ms speedup= 1.896x
+escape_json_into_sparse_long     same=True rust=   61.770ms blood=   14.208ms speedup= 4.347x
+escape_json_unicode_short        same=True rust=   19.889ms blood=   17.321ms speedup= 1.148x
+escape_json_into_unicode_short   same=True rust=   24.240ms blood=   16.994ms speedup= 1.426x
+escape_json_sparse_short         same=True rust=    5.983ms blood=    2.767ms speedup= 2.162x
+hawk_normalised                  same=True rust=   98.334ms blood=   88.991ms speedup= 1.105x
+hawk_normalised_ascii            same=True rust=   20.998ms blood=   13.897ms speedup= 1.511x
+hawk_normalised_unicode          same=True rust=   27.624ms blood=   21.359ms speedup= 1.293x
+signed_header                    same=True rust=  204.766ms blood=  190.763ms speedup= 1.073x
+signed_header_short              same=True rust=   55.381ms blood=   36.168ms speedup= 1.531x
+signed_header_long               same=True rust=  183.653ms blood=  175.100ms speedup= 1.049x
+jwt_expiry                       same=True rust=    4.120ms blood=    3.204ms speedup= 1.286x
+hkdf_expand_32                   same=True rust=   23.194ms blood=   11.451ms speedup= 2.025x
+hkdf_expand_64                   same=True rust=   37.256ms blood=   20.116ms speedup= 1.852x
+hkdf_expand_96                   same=True rust=   47.638ms blood=   27.288ms speedup= 1.746x
+hkdf_expand_42                   same=True rust=   35.548ms blood=   21.012ms speedup= 1.692x
+hkdf_expand_256                  same=True rust=   62.979ms blood=   44.161ms speedup= 1.426x
+hkdf_expand_long_info            same=True rust=   14.584ms blood=   10.636ms speedup= 1.371x
+hawk_credentials_64              same=True rust=   48.030ms blood=   34.498ms speedup= 1.392x
+hawk_credentials_128             same=True rust=   55.965ms blood=   38.166ms speedup= 1.466x
+hawk_credentials_256             same=True rust=   56.873ms blood=   42.152ms speedup= 1.349x
+hawk_credentials_300             same=True rust=   33.887ms blood=   26.973ms speedup= 1.256x
+auth_pw_long_email               same=True rust=  126.223ms blood=   90.918ms speedup= 1.388x
+hex_to_bytes_invalid             same=True rust=    6.917ms blood=    4.203ms speedup= 1.646x
+catalog_country                  same=True rust=    7.905ms blood=    2.389ms speedup= 3.309x
+catalog_country_wide             same=True rust=   30.193ms blood=   10.035ms speedup= 3.009x
+catalog_country_huge             same=True rust=   15.646ms blood=    5.658ms speedup= 2.765x
+catalog_tier                     same=True rust=   13.646ms blood=    4.547ms speedup= 3.001x
+catalog_tier_wide                same=True rust=   48.161ms blood=   25.935ms speedup= 1.857x
+catalog_tier_huge                same=True rust=   26.273ms blood=   14.177ms speedup= 1.853x
+authority_port_443               same=True rust=    1.613ms blood=    1.129ms speedup= 1.429x
+link_percent_decode              same=True rust=   88.404ms blood=   64.430ms speedup= 1.372x
+link_parse_plain                 same=True rust=   17.569ms blood=    7.646ms speedup= 2.298x
+link_parse_long                  same=True rust=  148.962ms blood=   14.743ms speedup=10.104x
+link_parse_unicode               same=True rust=   16.131ms blood=   10.909ms speedup= 1.479x
+link_parse_many_params           same=True rust=  186.732ms blood=  123.095ms speedup= 1.517x
+link_parse_authority_escapes     same=True rust=   12.384ms blood=    8.609ms speedup= 1.438x
+link_parse_fragment_escapes      same=True rust=   11.882ms blood=    6.306ms speedup= 1.884x
+link_parse_authority_only        same=True rust=    3.639ms blood=    2.249ms speedup= 1.618x
+link_parse_name_only             same=True rust=   10.908ms blood=    5.606ms speedup= 1.946x
+link_parse_authority_and_name    same=True rust=   13.584ms blood=    9.808ms speedup= 1.385x
+link_parse_plain_params          same=True rust=   81.969ms blood=   34.168ms speedup= 2.399x
+link_parse_long_escapes          same=True rust=   12.310ms blood=    9.496ms speedup= 1.296x
+link_parse_long_escapes_overflow same=True rust=   19.224ms blood=   14.570ms speedup= 1.319x
+link_parse_long_escapes_large    same=True rust=    8.994ms blood=    7.271ms speedup= 1.237x
+
+SUMMARY 71 scenarios, mismatches 0
+geomean Rust/Blood speedup = 1.765x; blood wins 70, rust wins 0, ties 1
+worst signed_header_long: 1.049x (rust 183.653ms blood 175.100ms)
+worst signed_header: 1.073x (rust 204.766ms blood 190.763ms)
+worst hawk_normalised: 1.105x (rust 98.334ms blood 88.991ms)
+worst escape_json_unicode_short: 1.148x (rust 19.889ms blood 17.321ms)
+worst body_escape: 1.206x (rust 1.749ms blood 1.450ms)
+worst link_parse_long_escapes_large: 1.237x (rust 8.994ms blood 7.271ms)
+worst login_body_short: 1.246x (rust 2.497ms blood 2.004ms)
+worst hawk_credentials_300: 1.256x (rust 33.887ms blood 26.973ms)
+worst body_unicode: 1.261x (rust 1.595ms blood 1.265ms)
+worst jwt_expiry: 1.286x (rust 4.120ms blood 3.204ms)
+worst hawk_normalised_unicode: 1.293x (rust 27.624ms blood 21.359ms)
+worst link_parse_long_escapes: 1.296x (rust 12.310ms blood 9.496ms)
+--- best ---
+best link_parse_long: 10.104x (rust 148.962ms blood 14.743ms)
+best escape_json_into_sparse_long: 4.347x (rust 61.770ms blood 14.208ms)
+best escape_json_control: 3.967x (rust 40.381ms blood 10.179ms)
+best catalog_country: 3.309x (rust 7.905ms blood 2.389ms)
+best escape_json_into_sparse: 3.118x (rust 14.667ms blood 4.704ms)
+best escape_json_control_long: 3.015x (rust 110.112ms blood 36.524ms)
+best catalog_country_wide: 3.009x (rust 30.193ms blood 10.035ms)
+best catalog_tier: 3.001x (rust 13.646ms blood 4.547ms)
+best escape_json_into_control_long: 2.768x (rust 103.893ms blood 37.539ms)
+best catalog_country_huge: 2.765x (rust 15.646ms blood 5.658ms)
+best escape_json_ascii: 2.525x (rust 24.673ms blood 9.772ms)
+best link_parse_plain_params: 2.399x (rust 81.969ms blood 34.168ms)

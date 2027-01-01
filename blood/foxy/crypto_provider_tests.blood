@@ -1,0 +1,43 @@
+namespace foxy
+
+test "safe awslc crypto provider matches the rust proof checksums" {
+    provide { FoxyCrypto, crypto.awslc.Sys, crypto.awslc.Live } {
+        let long_email = std.text.concat("a".repeat(300), "@example.test")
+        assert sum_text(auth_pw(long_email, "stretched-password-value")) == 12063032925846273872
+        let key: [u8; 32] = [0x5a; 32]
+        let body4096: [u8; 4096] = ['b'; 4096]
+        let signed = signed_header(
+            "post",
+            "/api/v1/token/refresh/with/some/path/segments/here",
+            "vpn.mozilla.org",
+            443,
+            body4096,
+            18446744073709551615u64,
+            "nonce-0123456789",
+            "token-id-0123456789abcdef0123456789",
+            key,
+        )
+        assert sum_text(signed) == 1856774645188589415
+    }
+}
+
+test "unaudited crypto provider matches the rust proof checksums" {
+    provide { FoxyCrypto, crypto.Unaudited } {
+        let long_email = std.text.concat("a".repeat(300), "@example.test")
+        assert sum_text(auth_pw(long_email, "stretched-password-value")) == 12063032925846273872
+        let key: [u8; 32] = [0x5a; 32]
+        let body4096: [u8; 4096] = ['b'; 4096]
+        let signed = signed_header(
+            "post",
+            "/api/v1/token/refresh/with/some/path/segments/here",
+            "vpn.mozilla.org",
+            443,
+            body4096,
+            18446744073709551615u64,
+            "nonce-0123456789",
+            "token-id-0123456789abcdef0123456789",
+            key,
+        )
+        assert sum_text(signed) == 1856774645188589415
+    }
+}

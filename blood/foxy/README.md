@@ -2,6 +2,8 @@
 
 A separate Blood implementation of the Ferrox `foxy` lane and a side-by-side CLI. The existing Rust `ferrox` binary and `foxy-connect.sh` are unchanged.
 
+See [`PROOF.md`](PROOF.md) for the crypto provider red/green tests and benchmark evidence.
+
 ## Build and test
 
 ```sh
