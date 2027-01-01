@@ -3538,7 +3538,7 @@ impl H3 {
             .flatten()
             .unwrap_or(park);
         Some((
-            EdgeWait::Udp(std::sync::Arc::clone(&self.quic.sock)),
+            EdgeWait::Udp(std::sync::Arc::clone(&self.quic.sock), self.quic.wake()),
             park.min(tick),
         ))
     }
@@ -4229,8 +4229,15 @@ impl H3 {
     fn pump(&mut self, wait: Duration) {
         self.turns += 1;
         let local = self.quic.current_local();
-        if let Ok(mut guard) = self.quic.conn.lock() {
+        let received = if let Ok(mut guard) = self.quic.conn.lock() {
+            let before = guard.stats().recv;
             crate::quic::pump_once(&mut guard, &self.quic.sock, local, wait);
+            guard.stats().recv > before
+        } else {
+            false
+        };
+        if received && let Some(wake) = self.quic.wake() {
+            wake.post();
         }
     }
 
@@ -5345,14 +5352,36 @@ pub(crate) enum Tunnel {
 /// The socket a relay leg parks on after it has handed the lane back: a TCP carrier's edge connection, or an h3 lane's datagram socket. Both answers are readiness only — neither takes a byte, so what wakes the wait is still there for the lane's own reader.
 pub(crate) enum EdgeWait {
     Tcp(Arc<Connection>),
-    Udp(std::sync::Arc<crate::quic::Datagram>),
+    Udp(
+        std::sync::Arc<crate::quic::Datagram>,
+        Option<Arc<crate::masque_h2::Wake>>,
+    ),
 }
 
 impl EdgeWait {
     pub(crate) fn wait_readable(&self, timeout: Duration) -> std::io::Result<bool> {
         match self {
             Self::Tcp(edge) => edge.wait_readable(timeout),
-            Self::Udp(sock) => sock.wait_readable(timeout),
+            Self::Udp(sock, Some(wake)) => {
+                let ready = wake.wait_socket(crate::proxy::wait_key(sock.as_ref()), timeout)?;
+                Ok(!matches!(ready, crate::masque_h2::Readiness::Timeout))
+            }
+            Self::Udp(sock, None) => sock.wait_readable(timeout),
+        }
+    }
+
+    /// The shared connection's wake descriptor, when this lane rides a pooled connection whose socket can be drained by another lane.
+    pub(crate) fn wake_key(&self) -> Option<crate::proxy::WaitFd> {
+        match self {
+            Self::Tcp(_) => None,
+            Self::Udp(_, Some(wake)) => Some(wake.key()),
+            Self::Udp(_, None) => None,
+        }
+    }
+
+    pub(crate) fn take_wake(&self) {
+        if let Self::Udp(_, Some(wake)) = self {
+            wake.take();
         }
     }
 }
@@ -5363,7 +5392,7 @@ impl std::os::fd::AsRawFd for EdgeWait {
     fn as_raw_fd(&self) -> std::os::fd::RawFd {
         match self {
             Self::Tcp(edge) => edge.as_raw_fd(),
-            Self::Udp(sock) => sock.as_raw_fd(),
+            Self::Udp(sock, _) => sock.as_raw_fd(),
         }
     }
 }
@@ -5374,7 +5403,7 @@ impl std::os::windows::io::AsRawSocket for EdgeWait {
     fn as_raw_socket(&self) -> std::os::windows::io::RawSocket {
         match self {
             Self::Tcp(edge) => edge.as_raw_socket(),
-            Self::Udp(sock) => sock.as_raw_socket(),
+            Self::Udp(sock, _) => sock.as_raw_socket(),
         }
     }
 }

@@ -43893,6 +43893,7 @@ pub(crate) fn foxy_udp_wait(
         });
         let mut owners: Vec<Option<SocketAddr>> = vec![None];
         let mut parked: Vec<(SocketAddr, Duration)> = Vec::new();
+        let mut wakes: Vec<(usize, crate::foxy::EdgeWait)> = Vec::new();
         let mut ready: Vec<SocketAddr> = Vec::new();
         let mut budget = timeout;
         let started = Instant::now();
@@ -43906,6 +43907,15 @@ pub(crate) fn foxy_udp_wait(
                         revents: 0,
                     });
                     owners.push(Some(*dest));
+                    if let Some(wake) = edge.wake_key() {
+                        rows.push(libc::pollfd {
+                            fd: wake,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        });
+                        owners.push(Some(*dest));
+                        wakes.push((rows.len() - 1, edge));
+                    }
                     parked.push((*dest, park));
                 }
                 _ => ready.push(*dest),
@@ -43931,8 +43941,14 @@ pub(crate) fn foxy_udp_wait(
         for (row, owner) in rows.iter().skip(1).zip(owners.iter().skip(1)) {
             if row.revents != 0
                 && let Some(dest) = owner
+                && !ready.contains(dest)
             {
                 ready.push(*dest);
+            }
+        }
+        for (index, edge) in &wakes {
+            if rows[*index].revents != 0 {
+                edge.take_wake();
             }
         }
         for (dest, park) in parked {
@@ -43956,6 +43972,7 @@ pub(crate) fn foxy_udp_wait(
         });
         let mut owners: Vec<Option<SocketAddr>> = vec![None];
         let mut parked: Vec<(SocketAddr, Duration)> = Vec::new();
+        let mut wakes: Vec<(usize, crate::foxy::EdgeWait)> = Vec::new();
         let mut ready: Vec<SocketAddr> = Vec::new();
         let mut budget = timeout;
         let started = Instant::now();
@@ -43969,6 +43986,15 @@ pub(crate) fn foxy_udp_wait(
                         revents: 0,
                     });
                     owners.push(Some(*dest));
+                    if let Some(wake) = edge.wake_key() {
+                        rows.push(WSAPOLLFD {
+                            fd: wake as SOCKET,
+                            events: POLLIN | POLLRDNORM,
+                            revents: 0,
+                        });
+                        owners.push(Some(*dest));
+                        wakes.push((rows.len() - 1, edge));
+                    }
                     parked.push((*dest, park));
                 }
                 _ => ready.push(*dest),
@@ -43994,8 +44020,14 @@ pub(crate) fn foxy_udp_wait(
         for (row, owner) in rows.iter().skip(1).zip(owners.iter().skip(1)) {
             if row.revents != 0
                 && let Some(dest) = owner
+                && !ready.contains(dest)
             {
                 ready.push(*dest);
+            }
+        }
+        for (index, edge) in &wakes {
+            if rows[*index].revents != 0 {
+                edge.take_wake();
             }
         }
         for (dest, park) in parked {
