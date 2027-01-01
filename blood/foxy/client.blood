@@ -854,7 +854,7 @@ pub fn Pass.renews_in(p: Pass, now: u64) -> u64 {
             } else {
                 let half = remaining / 2
                 let before_expiry = remaining - safety
-                let mut delay = if half < before_expiry { half } else { before_expiry }
+                let delay = if half < before_expiry { half } else { before_expiry }
                 if delay < floor { delay = floor }
                 if delay > ceiling { delay = ceiling }
                 delay
@@ -871,11 +871,11 @@ pub fn renewal_gap(d: Denied, attempt: u32, pass_left: Option<u64>) -> u64 {
         return named
     }
     let shift = if attempt > 8 { 8 } else { attempt }
-    let mut guessed = 5u64 << shift.to_u64()
+    let guessed = 5u64 << shift.to_u64()
     if guessed > 900 { guessed = 900 }
     match pass_left {
         .Some(left) => {
-            let mut pause = if guessed < left { guessed } else { left }
+            let pause = if guessed < left { guessed } else { left }
             if pause < 1 { pause = 1 }
             pause
         },
