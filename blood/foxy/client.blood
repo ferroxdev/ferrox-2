@@ -514,7 +514,7 @@ fn send_fxa(
     extra: Vec<(str, str)>,
     body: [u8],
 ) -> Result<HttpReply, Denied>
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls } {
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls } {
     send_challenge_fxa(ep, mut jar, relay, fxa_ua, method, path, extra, body)
 }
 
@@ -568,7 +568,7 @@ fn send_api(
     body: [u8],
     max_body: u64,
 ) -> Result<HttpReply, Denied>
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls } {
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls } {
     let _ = max_body
     send_with_challenge(ep, mut jar, relay, fxa_ua, method, path, extra, body, max_body)
 }
@@ -592,7 +592,7 @@ fn login_on(
     email: str,
     stretched: str,
 ) -> Result<LoginOutcome, Denied>
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls } {
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls } {
     let last: Denied = Denied.Token
     let methods: [str; 2] = ["", "email-2fa"]
     let index: u64 = 0
@@ -654,7 +654,7 @@ pub fn fxa_login(
     email: str,
     password: str,
 ) -> Result<LoginOutcome, Denied>
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls } {
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls } {
     let identity = normalize_identity(email)
     let stretched = auth_pw(identity, password)
     let last: Denied = Denied.Unreachable { why: "no Firefox Accounts host".clone() }
@@ -737,7 +737,7 @@ pub fn fxa_token(
     refresh_token: Option<str>,
     timestamp: u64,
 ) -> Result<Auth, Denied>
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls, FoxyCrypto } {
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls, FoxyCrypto } {
     let body: TokenBody = match session_token {
         .Some(_) => token_body("fxa-credentials".clone(), ""),
         .None => match refresh_token {
@@ -1009,7 +1009,7 @@ pub fn guardian_pass(
     fxa_ua: str,
     access_token: str,
 ) -> Result<Pass, Denied>
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls } {
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls } {
     let reply_res = send_api(guardian, mut jar, relay, fxa_ua, "GET".clone(), "/api/v1/fpn/token".clone(), bearer_header(access_token), [], MAX_BODY)
     match reply_res {
         .Err(err) => Result.Err(err),
@@ -1047,7 +1047,7 @@ pub fn guardian_activate(
     fxa_ua: str,
     access_token: str,
 ) -> Result<(), Denied>
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls } {
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls } {
     let reply_res = send_api(guardian, mut jar, relay, fxa_ua, "POST".clone(), "/api/v1/fpn/activate".clone(), bearer_header(access_token), [], MAX_BODY)
     match reply_res {
         .Err(err) => Result.Err(err),
@@ -1064,7 +1064,7 @@ pub fn guardian_activate(
 }
 
 pub fn catalog_fetch(mut jar: Jar, relay: Relay) -> Result<HttpReply, Denied>
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls } {
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls } {
     let ep = Endpoint.parse(CATALOG_URL) ?? return Result.Err(Denied.Other { status: 0 })
     client_send(ep, mut jar, relay, "".clone(), .Api, "GET".clone(), "".clone(), [], [], CATALOG_FILE_CAP)
 }
@@ -1076,7 +1076,7 @@ pub fn guardian_mint(
     fxa_ua: str,
     access_token: str,
 ) -> Result<Pass, Denied>
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls } {
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls } {
     let first = guardian_pass(guardian.clone(), mut jar, relay.clone(), fxa_ua, access_token)
     match first {
         .Err(Denied.Token) => {
@@ -1186,7 +1186,7 @@ fn send_fxa_refresh(
     extra: Vec<(str, str)>,
     body: [u8],
 ) -> Result<HttpReply, Denied>
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls } {
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls } {
     send_fxa(fxa, mut jar, relay, fxa_ua, method, path, extra, body)
 }
 
@@ -1199,7 +1199,7 @@ fn verify_code_once(
     code: str,
     method: Option<str>,
 ) -> Result<(), Denied>
-    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls, FoxyCrypto } {
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls, FoxyCrypto } {
     let body = code_body(code)
     let totp = match method.clone() {
         .Some(m) => m == "totp-2fa",
@@ -1314,7 +1314,7 @@ pub fn confirm_code(
     let minted = guardian_mint(guardian, mut jar, relay, fxa_ua, auth.access_token.clone())
     match minted {
         .Ok(pass) => Result.Ok((pass, auth)),
-        .Err(err) => Result.Err(move err),
+        .Err(err) => Result.Err(err.clone()),
     }
 }
 
@@ -1583,7 +1583,7 @@ pub fn renew_pass(
     };
     let minted = guardian_mint_renew(guardian.clone(), mut jar, relay.clone(), fxa_ua.clone(), active.access_token.clone())
     match move minted {
-        .Ok(pass) => Result.Ok((move pass, move active)),
+        .Ok(pass) => Result.Ok((pass.clone(), active.clone())),
         .Err(Denied.Token) if active.refresh_token.len() > 0 => {
             let retry_relay = relay.clone()
             let fresh = match refresh_auth_renew(fxa, mut jar, relay, fxa_ua.clone(), tf, active, true) {
@@ -1591,7 +1591,7 @@ pub fn renew_pass(
                 .Err(err) => return Result.Err(err),
             };
             match move guardian_mint_renew(guardian, mut jar, retry_relay, fxa_ua, fresh.access_token.clone()) {
-                .Ok(pass) => Result.Ok((move pass, move fresh)),
+                .Ok(pass) => Result.Ok((pass.clone(), fresh.clone())),
                 .Err(_) => Result.Err(Denied.Pass),
             }
         },
