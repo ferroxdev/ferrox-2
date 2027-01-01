@@ -5939,7 +5939,7 @@ pub fn run(args: Vec<str>) needs {
         print_usage()?
         0
     } else if cli.action == ACTION_VERSION {
-        std.sys.Stdio.write_out("foxy-blood 0.2.0 (Blood pre-alpha lane)\n")?
+        std.sys.Stdio.write_out("foxy-blood 0.0.1 (Blood pre-alpha lane)\n")?
         0
     } else if cli.action == ACTION_UP || cli.action == ACTION_SERVE {
         cmd_up(mut cli)?

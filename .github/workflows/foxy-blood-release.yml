@@ -210,48 +210,161 @@ jobs:
           cat > "$notes_file" <<'EOF'
           ## Foxy Blood VERSION_PLACEHOLDER
 
-          Standalone Blood implementation of the Ferrox `foxy` lane and CLI. Every package is built from the same commit by `foxy-blood-release.yml`, gated by `blood check`, `blood test` and `blood lint`, and linked against Blood BLOODTOOLCHAIN for Linux and macOS.
+          Standalone, pre-alpha Blood implementation of the Ferrox `foxy` lane and
+          side-by-side CLI. Every package is built from the same commit by
+          `foxy-blood-release.yml`, gated by `blood check`, `blood test` and
+          `blood lint`, and linked against Blood BLOODTOOLCHAIN.
 
-          ### Packages
+          This is an unaudited experimental release. Use the default safe crypto and
+          TLS providers for normal traffic; the optional pure-Blood providers are for
+          experiments and tests only.
 
-          | package | platform |
-          | --- | --- |
-          | `foxy-blood-VERSION_PLACEHOLDER-x86_64-linux-gnu.tar.gz` | Linux x86_64 |
-          | `foxy-blood-VERSION_PLACEHOLDER-aarch64-linux-gnu.tar.gz` | Linux aarch64 |
-          | `foxy-blood-VERSION_PLACEHOLDER-aarch64-apple-darwin.tar.gz` | macOS Apple Silicon |
+          ### What is in this release
 
-          Each archive contains the `foxy-blood` binary, the `foxy-blood.sh` launcher and `README.md`. A matching `.sha256` file is attached for every archive. The macOS Apple Silicon archive is attached when a macOS runner is available; Linux packages publish without waiting for it.
+          - Standalone `foxy-blood` binary with the `foxy-blood.sh` launcher.
+          - Foxy lane commands: `up`, `serve`, `down`, `status`, `ports`, `locations`,
+            `location`, `login`, `logout`, `exit`, `tun`, `edges`, and
+            `mint-foxy-pass`.
+          - Runtime selection between the default bundled AWS-LC TLS/crypto providers
+            and experimental pure-Blood TLS/crypto providers.
+          - A shared 71-scenario proof harness whose checksums match the Rust
+            `foxy-proof` implementation, with recorded red/green tests and benchmarks.
+          - No change to the existing Rust `ferrox` binary or `foxy-connect.sh`.
+
+          ### Packages and platforms
+
+          | package | platform | notes |
+          | --- | --- | --- |
+          | `foxy-blood-VERSION_PLACEHOLDER-x86_64-linux-gnu.tar.gz` | Linux x86_64 | Built on Ubuntu 24.04 |
+          | `foxy-blood-VERSION_PLACEHOLDER-aarch64-linux-gnu.tar.gz` | Linux aarch64 | Built on Ubuntu 24.04 ARM |
+          | `foxy-blood-VERSION_PLACEHOLDER-aarch64-apple-darwin.tar.gz` | macOS Apple Silicon | Built on GitHub macOS |
+
+          Each archive contains the `foxy-blood` binary, the `foxy-blood.sh` launcher
+          and `README.md`. A matching `.sha256` file is attached for every archive.
+          The macOS archive is attached when the macOS runner succeeds; the Linux
+          packages publish without waiting for it.
+
+          ### Requirements
+
+          - Linux archives target glibc systems on x86_64 or aarch64; the macOS
+            archive targets Apple Silicon.
+          - HTTP/3 / QUIC additionally needs OpenSSL 3.5+ (`libcrypto`) and
+            libngtcp2 1.16+. On macOS install `openssl@4` and `libngtcp2` with
+            Homebrew; on Linux install matching system libraries.
+          - The common binary links the native AWS-LC/OpenSSL libraries required by
+            both TLS/crypto modes. The pure-Blood providers are selected at runtime;
+            this release does not remove native linkage.
 
           ### Quickstart
 
           ```sh
           tar xzf foxy-blood-VERSION_PLACEHOLDER-x86_64-linux-gnu.tar.gz
           cd foxy-blood-VERSION_PLACEHOLDER-x86_64-linux-gnu
+          ./foxy-blood.sh version
           ./foxy-blood.sh up --foxy --country AU
           ./foxy-blood.sh status
+          ./foxy-blood.sh ports
           ./foxy-blood.sh locations --country AU
           ./foxy-blood.sh down
           ```
 
-          Use the aarch64 Linux archive on arm64 Linux and the aarch64 macOS archive on Apple Silicon. HTTP/3 needs OpenSSL 3.5+ (`libcrypto`) and libngtcp2 1.16+; on macOS install `openssl@4` and `libngtcp2` with Homebrew, and on Linux install the matching system libraries.
+          Defaults are SOCKS `10808`, HTTP `8080`, and mixed `10809`; override them
+          with `FOXY_SOCKS_PORT`, `FOXY_HTTP_PORT`, and `FOXY_MIXED_PORT`. State files
+          (`lane.pid`, `lane.meta`, `lane.log`) live under `FERROX_CONF_DIR`, else
+          `XDG_CONFIG_HOME/ferrox`, else `~/.config/ferrox`.
+
+          Additional commands:
+
+          ```sh
+          ./foxy-blood.sh serve --foxy --country CC
+          ./foxy-blood.sh login --email ADDR --password PASS
+          ./foxy-blood.sh login --browser
+          ./foxy-blood.sh logout
+          ./foxy-blood.sh location AU
+          ./foxy-blood.sh exit
+          ./foxy-blood.sh tun
+          ./foxy-blood.sh edges --ping
+          ./foxy-blood.sh mint-foxy-pass -c config.json -o pass.json
+          ./foxy-blood.sh proof signed_header
+          ```
 
           ### TLS and crypto modes
 
-          The default path uses `tls.awslc` and `crypto.awslc` over bundled AWS-LC. `--unaudited` (also `--tls unaudited`; or `FOXY_UNAUDITED=1`, `FOXY_TLS_UNAUDITED=1`) selects the experimental pure-Blood providers `tls.Unaudited` and `crypto.Unaudited`; `--safe` or `--tls awslc` forces the default. The unaudited providers are unaudited and have no security guarantee — use them only for experiments and tests, never for untrusted traffic. The binary still links the native AWS-LC/OpenSSL libraries shared by both modes, and QUIC/HTTP/3 and the Hawk payload digest continue to use native C libraries; general hashing and HKDF use the Blood standard library.
+          | mode | selection | crypto provider | TLS provider | status |
+          | --- | --- | --- | --- | --- |
+          | Safe default | default; `--safe`; `--tls awslc` | `crypto.awslc` | `tls.awslc` | Bundled AWS-LC; recommended |
+          | Unaudited | `--unaudited`; `--native`; `--tls unaudited`; `--tls=unaudited`; `--tls-native`; `FOXY_UNAUDITED=1`; `FOXY_TLS_UNAUDITED=1` | `crypto.Unaudited` | `tls.Unaudited` | Experimental; no security guarantee |
 
-          ### Verify
+          The selected crypto provider backs the Foxy password stretch (`auth_pw`,
+          PBKDF2-SHA256) and the Hawk request MAC (`signed_header`). General hashing,
+          HKDF, the long-token Hawk credential branch, QUIC/HTTP/3, and the Hawk
+          payload digest retain their existing implementations; the payload digest
+          uses the OpenSSL `libcrypto` FFI shim.
+
+          The unaudited providers have no security guarantee. Use them only for
+          experiments and tests, never for untrusted traffic. `--safe` or
+          `--tls awslc` forces the default safe path.
+
+          ### Verification and proof
+
+          The provider regression tests assert the Rust proof checksums through both
+          crypto providers:
+
+          | operation | input | expected checksum |
+          | --- | --- | --- |
+          | `auth_pw` | 300-byte email + `stretched-password-value` | `12063032925846273872` |
+          | `signed_header` | POST 4096-byte body, `nonce-0123456789` | `1856774645188589415` |
+
+          - `blood test .`: 110 tests passed.
+          - Shared proof harness: 71/71 scenarios match Rust checksums, 0 mismatches.
+          - A test-only change on the pre-provider baseline fails to load the
+            providers (`crypto.awslc.Sys` and `crypto.Unaudited` unbound), then passes
+            after the provider wiring; see `blood/foxy/PROOF.md` for the recorded
+            red/green logs, tables, and reproduction commands.
+
+          Measured on Linux aarch64 with 3 alternating repetitions per scenario
+          (median wall time, rust/blood ratio):
+
+          | configuration | shared scenarios | mismatches | geomean speedup | wins / ties / losses |
+          | --- | ---: | ---: | ---: | ---: |
+          | safe `awslc` | 71 | 0 | 1.771x | 69 / 2 / 0 |
+          | unaudited | 71 | 0 | 1.781x | 70 / 1 / 0 |
+
+          Run-to-run geomean variation was about 0.03x; one additional safe rerun
+          measured a noisy `0.921x` `signed_header` loss before the next rerun
+          measured `0.990x` (a tie). All runs preserved 71/71 matching checksums.
+          Full per-scenario results and raw logs are committed under
+          `blood/foxy/proof-results/`; run `scripts/compare-foxy-crypto.py` to repeat
+          the comparison.
+
+          ### Limits
+
+          - This is pre-alpha and unaudited; do not treat it as hardened production
+            software.
+          - The 40 newer Rust-only proof scenarios are not implemented in Blood and
+            are not covered by these results.
+          - The proof harness is synthetic; full CLI RSS/CPU comparison remains
+            blocked on the musl development host. No RSS reduction is claimed.
+          - The unaudited crypto/TLS providers are experimental and have no security
+            guarantee.
+
+          ### Verify the download
 
           ```sh
           sha256sum -c foxy-blood-VERSION_PLACEHOLDER-x86_64-linux-gnu.tar.gz.sha256
+          # macOS:
+          shasum -a 256 -c foxy-blood-VERSION_PLACEHOLDER-aarch64-apple-darwin.tar.gz.sha256
           ```
 
           ### Provenance
 
           - Blood toolchain: BLOODTOOLCHAIN
           - Workflow commit: `COMMIT_PLACEHOLDER`
-          - Release tag: `foxy-blood-vVERSION_PLACEHOLDER` (existing tag, same version)
+          - Release tag: `foxy-blood-vVERSION_PLACEHOLDER`
+          - Source: `https://github.com/ferroxdev/ferrox-2/tree/COMMIT_PLACEHOLDER`
 
-          This is a pre-alpha, unaudited standalone implementation. See `blood/foxy/README.md` for the full CLI, build and proof-harness reference.
+          See `blood/foxy/README.md` for the full CLI, build, and proof-harness
+          reference, and `blood/foxy/PROOF.md` for the evidence tables.
           EOF
           sed -i \
             -e "s/BLOODTOOLCHAIN/${BLOOD_VERSION}/g" \

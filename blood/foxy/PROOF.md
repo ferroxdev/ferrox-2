@@ -63,7 +63,7 @@ mismatch.
 
 ## Performance proof
 
-Environment: Linux `7.0.14-linuxkit` aarch64 container, Blood `0.2.0` release
+Environment: Linux `7.0.14-linuxkit` aarch64 container, Blood `0.0.1` release
 build (`--release --opt 3 --lto full`, `BLOOD_CPU=native`), Rust baseline
 `/workspace/.ferrox-target/release/foxy-proof`. Each scenario runs three times
 per side in alternating order and the table uses the median wall time. Wins are
@@ -75,15 +75,17 @@ per side in alternating order and the table uses the median wall time. Wins are
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | TLS-only baseline (`091e33a5f`, before crypto wiring) | unsafe TLS / std crypto | 71 | 0 | 1.765x | 70 | 1 | 0 |
 | Initial full AWS-LC routing (rejected experiment) | safe | 71 | 0 | 1.597x | 59 | 2 | 10 |
-| Current PR | safe `awslc` | 71 | 0 | 1.798x | 69 | 2 | 0 |
-| Current PR | unaudited | 71 | 0 | 1.782x | 70 | 1 | 0 |
+| Current PR | safe `awslc` | 71 | 0 | 1.771x | 69 | 2 | 0 |
+| Current PR | unaudited | 71 | 0 | 1.781x | 70 | 1 | 0 |
 
 The initial full routing sent HKDF and the long Hawk credential branch through
 `crypto.awslc` as well, causing 10 safe-mode losses. Those hot paths were
 returned to `std.crypto`; only PBKDF2 and the Hawk request MAC use the selectable
-provider. The final safe and unaudited configurations have no losses. Repeated
-runs varied by about 0.02x in geomean (for example safe runs measured 1.779x
-and 1.798x), while preserving zero mismatches and zero losses.
+provider. The recorded safe and unaudited runs have no losses. Repeated runs
+varied by about 0.03x in geomean (safe runs measured 1.771x-1.798x) and host
+noise occasionally affected `signed_header`: one additional safe run measured
+`0.921x` on that scenario (one loss) before the immediate rerun measured `0.990x`
+(a tie). All runs preserved zero checksum mismatches.
 
 Raw logs: `proof-results/baseline-tls-only.txt`,
 `proof-results/experiment-full-aws-lc-safe.txt`,
@@ -94,19 +96,19 @@ Raw logs: `proof-results/baseline-tls-only.txt`,
 
 | Scenario | Rust ms | Safe Blood ms | Safe speedup | Unaudited Blood ms | Unaudited speedup |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `link_parse_long` | 148.073 | 14.261 | 10.383x | 14.554 | 10.210x |
-| `escape_json_into_sparse_long` | 61.283 | 14.406 | 4.254x | 14.203 | 4.343x |
-| `escape_json_control` | 39.330 | 10.217 | 3.849x | 10.105 | 4.019x |
-| `catalog_country` | 7.970 | 2.303 | 3.460x | 2.396 | 3.267x |
-| `auth_pw_long_email` | 124.349 | 86.868 | 1.431x | 98.728 | 1.265x |
-| `signed_header` | 199.778 | 197.926 | 1.009x | 184.694 | 1.077x |
-| `signed_header_long` | 179.646 | 177.116 | 1.014x | 170.886 | 1.041x |
-| `hkdf_expand_32` | 22.229 | 11.210 | 1.983x | 11.184 | 2.083x |
+| `link_parse_long` | 151.453 | 14.454 | 10.478x | 14.153 | 10.486x |
+| `escape_json_into_sparse_long` | 64.164 | 14.796 | 4.336x | 14.375 | 4.311x |
+| `escape_json_control` | 41.154 | 10.583 | 3.889x | 10.328 | 3.963x |
+| `catalog_country` | 7.819 | 2.341 | 3.340x | 2.323 | 3.382x |
+| `auth_pw_long_email` | 128.238 | 88.504 | 1.449x | 90.935 | 1.438x |
+| `signed_header` | 206.113 | 208.128 | 0.990x | 185.160 | 1.104x |
+| `signed_header_long` | 207.956 | 179.407 | 1.159x | 171.399 | 1.042x |
+| `hkdf_expand_32` | 28.678 | 13.012 | 2.204x | 11.501 | 1.965x |
 
-The slowest safe rows are `signed_header` (1.009x), `signed_header_long`
-(1.014x), and `hawk_normalised` (1.095x); the slowest unaudited rows are
-`signed_header_long` (1.041x), `signed_header` (1.077x), and `hawk_normalised`
-(1.090x). No scenario in any accepted configuration is a loss.
+The slowest safe rows are `signed_header` (0.990x, tie), `signed_header_short`
+(1.014x), and `jwt_expiry` (1.054x); the slowest unaudited rows are
+`signed_header_long` (1.042x), `signed_header` (1.104x), and `hawk_normalised`
+(1.112x). No scenario in the recorded safe or unaudited runs is a loss.
 
 ## Reproduction
 
@@ -116,15 +118,15 @@ From this worktree after building the Blood release binary:
 cd blood/foxy
 BLOOD_CC=/tmp/clang-gcompat blood test .
 BLOOD_CC=/tmp/clang-gcompat BLOOD_CPU=native \
-  blood build . --release --opt 3 --lto full -o /tmp/foxy-pr-v020
+  blood build . --release --opt 3 --lto full -o /tmp/foxy-pr-v001
 cd ../..
 
 python3 scripts/compare-foxy-crypto.py \
-  --blood-bin /tmp/foxy-pr-v020 \
+  --blood-bin /tmp/foxy-pr-v001 \
   --rust-bin /workspace/.ferrox-target/release/foxy-proof
 
 FOXY_TLS_UNAUDITED=1 python3 scripts/compare-foxy-crypto.py \
-  --blood-bin /tmp/foxy-pr-v020 \
+  --blood-bin /tmp/foxy-pr-v001 \
   --rust-bin /workspace/.ferrox-target/release/foxy-proof
 ```
 
