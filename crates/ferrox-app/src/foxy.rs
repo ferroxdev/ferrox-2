@@ -4857,6 +4857,18 @@ pub(crate) enum Datagram {
 }
 
 impl Datagram {
+    /// Bounds one blocking read on either carrier for tests that drive the lane without the relay arm.
+    #[cfg(test)]
+    pub(crate) fn set_read_quantum(&mut self, quantum: Duration) -> std::io::Result<()> {
+        match self {
+            Self::H2(lane) => lane.set_read_quantum(quantum),
+            Self::H3(lane) => {
+                lane.set_read_quantum(quantum);
+                Ok(())
+            }
+        }
+    }
+
     /// The relay arm: one grain of read inside the lock, the rest of the quantum parked on the socket `read_wait` hands back.
     pub(crate) fn set_relay_quantum(&mut self, quantum: Duration) -> std::io::Result<()> {
         match self {
