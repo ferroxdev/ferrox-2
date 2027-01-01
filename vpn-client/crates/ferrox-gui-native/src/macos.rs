@@ -2002,6 +2002,7 @@ impl Controller {
             chain_warp: controls.lane_chain.state() == NSControlStateValueOn,
             udp_via: lane_udp_from_index(controls.lane_udp.indexOfSelectedItem()),
             psiphon_protocol: controls.lane_psiphon.stringValue().to_string(),
+            bind_interface: String::new(),
         }
     }
 
