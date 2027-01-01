@@ -4939,6 +4939,14 @@ impl Ip {
         }
     }
 
+    /// The edge socket a parked relay leg waits on, with how long it may wait.
+    pub(crate) fn read_wait(&self) -> Option<(EdgeWait, Duration)> {
+        match self {
+            Self::H2(lane) => lane.read_wait(),
+            Self::H3(lane) => lane.read_wait(),
+        }
+    }
+
     /// One UDP payload out, as one IP packet: the build is the codec's, the frame that carries it is the carrier's.
     pub(crate) fn write(
         &mut self,

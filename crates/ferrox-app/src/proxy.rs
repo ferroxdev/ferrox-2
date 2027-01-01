@@ -43777,7 +43777,10 @@ fn serve_socks_udp_foxy(
         // The client's datagrams go out as a burst: one per pass would pace the upload at the tick, and a burst is what an app sends.
         let mut ended = false;
         if relay_ready {
-            for _ in 0..UDP_BURST {
+            for pass in 0..UDP_BURST {
+                if pass > 0 && !foxy_udp_relay_ready(relay) {
+                    break;
+                }
                 match relay.recv_from(&mut buf) {
                     Ok((n, src)) => {
                         if !source_admitted(peer, pinned, src) {
@@ -44042,6 +44045,19 @@ fn serve_socks_udp_foxy_ip(
             let (n, src) = if let Some((n, src)) = held.take() {
                 (n, src)
             } else {
+                if burst == 0 {
+                    let (relay_ready, tunnel_ready) =
+                        foxy_ip_wait(relay, tunnel.as_ref(), UDP_POLL);
+                    if !relay_ready {
+                        if !tunnel_ready {
+                            ended = associate.is_some_and(peer_left)
+                                || quiet.elapsed() >= budgets::udp_idle();
+                        }
+                        break;
+                    }
+                } else if !foxy_udp_relay_ready(relay) {
+                    break;
+                }
                 burst += 1;
                 match relay.recv_from(&mut buf) {
                     Ok(packet) => packet,
@@ -44150,6 +44166,98 @@ fn serve_socks_udp_foxy_ip(
                 }
             }
         }
+    }
+}
+
+/// The relay socket is readable now, without waiting: after a ready pass drains its first datagram, the rest of a burst must not park on a quiet socket while the tunnel has replies to hand back.
+fn foxy_udp_relay_ready(relay: &UdpSocket) -> bool {
+    foxy_ip_wait(relay, None, Duration::ZERO).0
+}
+
+/// One readiness wait over the relay socket and the CONNECT-IP tunnel's edge: `(relay_ready, tunnel_ready)`. A tunnel with staged work, or whose own park deadline passed, reports ready so its replies leave before another client burst is awaited.
+fn foxy_ip_wait(
+    relay: &UdpSocket,
+    tunnel: Option<&crate::foxy::Ip>,
+    timeout: Duration,
+) -> (bool, bool) {
+    let tunnel_ready = tunnel.is_some_and(crate::foxy::Ip::readable);
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd as _;
+        let mut rows: Vec<libc::pollfd> = Vec::with_capacity(2);
+        rows.push(libc::pollfd {
+            fd: relay.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        let mut parked = None;
+        if !tunnel_ready && let Some((edge, park)) = tunnel.and_then(crate::foxy::Ip::read_wait) {
+            rows.push(libc::pollfd {
+                fd: edge.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            parked = Some(park);
+        }
+        let budget = timeout.min(parked.unwrap_or(timeout));
+        let millis = foxy_udp_poll_millis(tunnel_ready, budget);
+        let started = Instant::now();
+        let wait = unsafe {
+            libc::poll(
+                rows.as_mut_ptr(),
+                libc::nfds_t::try_from(rows.len()).unwrap_or(libc::nfds_t::MAX),
+                millis,
+            )
+        };
+        let relay_ready = wait > 0 && rows.first().is_some_and(|row| row.revents != 0);
+        let edge_ready = wait > 0 && rows.get(1).is_some_and(|row| row.revents != 0);
+        let tunnel_ready = tunnel_ready
+            || edge_ready
+            || parked.is_some_and(|park| park <= timeout && started.elapsed() >= park);
+        (relay_ready, tunnel_ready)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket as _;
+        use windows_sys::Win32::Networking::WinSock::{
+            POLLIN, POLLRDNORM, SOCKET, WSAPOLLFD, WSAPoll,
+        };
+        let mut rows: Vec<WSAPOLLFD> = Vec::with_capacity(2);
+        rows.push(WSAPOLLFD {
+            fd: relay.as_raw_socket() as SOCKET,
+            events: POLLIN | POLLRDNORM,
+            revents: 0,
+        });
+        let mut parked = None;
+        if !tunnel_ready && let Some((edge, park)) = tunnel.and_then(crate::foxy::Ip::read_wait) {
+            rows.push(WSAPOLLFD {
+                fd: edge.as_raw_socket() as SOCKET,
+                events: POLLIN | POLLRDNORM,
+                revents: 0,
+            });
+            parked = Some(park);
+        }
+        let budget = timeout.min(parked.unwrap_or(timeout));
+        let millis = foxy_udp_poll_millis(tunnel_ready, budget);
+        let started = Instant::now();
+        let wait = unsafe {
+            WSAPoll(
+                rows.as_mut_ptr(),
+                u32::try_from(rows.len()).unwrap_or(u32::MAX),
+                millis,
+            )
+        };
+        let relay_ready = wait > 0 && rows.first().is_some_and(|row| row.revents != 0);
+        let edge_ready = wait > 0 && rows.get(1).is_some_and(|row| row.revents != 0);
+        let tunnel_ready = tunnel_ready
+            || edge_ready
+            || parked.is_some_and(|park| park <= timeout && started.elapsed() >= park);
+        (relay_ready, tunnel_ready)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (relay, tunnel, timeout);
+        (true, tunnel_ready)
     }
 }
 
@@ -44262,8 +44370,8 @@ fn open_foxy_ip_tunnel(foxy: &FoxyOut, tunnel: &mut Option<crate::foxy::Ip>) -> 
                         continue;
                     }
                     foxy.note_carrier("ip", carrier);
-                    // The tunnel read waits no longer than the association's own tick: a longer quantum paces every upload at one packet per wait.
-                    let _ = lane.set_read_quantum(UDP_POLL);
+                    // The tunnel read waits no longer than the association's own tick and parks the rest on the edge socket the relay wait includes: a longer quantum paces every upload at one packet per wait.
+                    let _ = lane.set_relay_quantum(UDP_POLL);
                     *tunnel = Some(lane);
                     return true;
                 }
@@ -81767,6 +81875,25 @@ mod tests {
             (counts.allocs, counts.bytes, counts.zeroed),
             (0, 0, 0),
             "4096 flows walk the ladder and build their dials without touching the heap"
+        );
+    }
+
+    /// After a ready pass takes its first datagram, the rest of the burst must not park on a quiet relay while a tunnel reply waits: the zero-wait readiness check returns at once.
+    #[test]
+    fn a_drained_foxy_relay_does_not_wait_out_the_next_burst() {
+        let relay = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
+        let sender = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
+        let at = relay.local_addr().expect("address");
+        sender.send_to(b"one", at).expect("sends");
+        assert!(foxy_udp_relay_ready(&relay), "the queued datagram is ready");
+        let mut buf = [0u8; 8];
+        assert_eq!(relay.recv_from(&mut buf).expect("receives").0, 3);
+        let started = Instant::now();
+        assert!(!foxy_udp_relay_ready(&relay), "the drained relay is quiet");
+        assert!(
+            started.elapsed() < UDP_POLL,
+            "the readiness check parked on a quiet relay: {:?}",
+            started.elapsed()
         );
     }
 
