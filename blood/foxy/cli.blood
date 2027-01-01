@@ -2769,8 +2769,8 @@ fn serve(
     let pool_handle = new_h2_pool()
     pool_install_pass(pool_handle, pass.clone())
     announce_pool_allowance(instance.clone(), pool_handle)
-    let renewal_handle: Option<std.sys.Thread<()>> = match renew_setup {
-        .Some(setup) => start_pass_renewal(instance.clone(), pool_handle.share(), setup),
+    let renewal_handle: Option<std.sys.Thread<()>> = match move renew_setup {
+        .Some(setup) => start_pass_renewal(instance.clone(), pool_handle.share(), move setup),
         .None => .None,
     }
     let events: Vec<std.sys.PollEvent> = []
