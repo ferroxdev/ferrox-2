@@ -1865,8 +1865,7 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
             }
             "--ikev2" => {
                 options.outbound = Some(Outbound::Ikev2);
-                options.ikev2 =
-                    need(&args, index, "ikev2", "HOST[:PORT]").to_owned();
+                options.ikev2 = need(&args, index, "ikev2", "HOST[:PORT]").to_owned();
                 index += 2;
             }
             "--ikev2-psk" | "--psk" => {
@@ -1902,12 +1901,18 @@ pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> O
                 index += 2;
             }
             "--ikev2-ca" | "--ca-file" => {
-                options.ikev2_ca = need(&args, index, "ikev2-ca", "a CA certificate file").to_owned();
+                options.ikev2_ca =
+                    need(&args, index, "ikev2-ca", "a CA certificate file").to_owned();
                 index += 2;
             }
             "--ikev2-client-cert" | "--client-cert-file" => {
-                options.ikev2_client_cert =
-                    need(&args, index, "ikev2-client-cert", "a client certificate file").to_owned();
+                options.ikev2_client_cert = need(
+                    &args,
+                    index,
+                    "ikev2-client-cert",
+                    "a client certificate file",
+                )
+                .to_owned();
                 index += 2;
             }
             "--ikev2-client-key" | "--client-key-file" => {

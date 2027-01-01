@@ -3705,7 +3705,10 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
     let ikev2_ca_scroll = ScrolledWindow::new();
     ikev2_ca_scroll.set_child(Some(&ikev2_ca_view));
     ikev2_ca_scroll.set_min_content_height(72);
-    ikev2_box.append(&labeled_row("Server CA certificate (PEM)", &ikev2_ca_scroll));
+    ikev2_box.append(&labeled_row(
+        "Server CA certificate (PEM)",
+        &ikev2_ca_scroll,
+    ));
     let ikev2_client_cert_view = TextView::new();
     ikev2_client_cert_view.buffer().set_text(
         ikev2_form
@@ -3730,7 +3733,10 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
     let ikev2_client_key_scroll = ScrolledWindow::new();
     ikev2_client_key_scroll.set_child(Some(&ikev2_client_key_view));
     ikev2_client_key_scroll.set_min_content_height(64);
-    ikev2_box.append(&labeled_row("Client private key (PEM)", &ikev2_client_key_scroll));
+    ikev2_box.append(&labeled_row(
+        "Client private key (PEM)",
+        &ikev2_client_key_scroll,
+    ));
     ikev2_box.set_visible(protocol == Protocol::Ikev2);
     {
         let ssh_box = ssh_box.clone();

@@ -5496,18 +5496,27 @@ fn ikev2_options_dialog(
     let has_user = !form.username.is_empty() || !form.password.is_empty();
     let has_cert = !form.client_cert.is_empty() || !form.client_key.is_empty();
     if !form.pre_shared_key.is_empty() && (has_user || has_cert) {
-        show_warning(mtm, "IKEv2 uses one credential: a PSK, username:password (EAP), or a client certificate and key");
+        show_warning(
+            mtm,
+            "IKEv2 uses one credential: a PSK, username:password (EAP), or a client certificate and key",
+        );
         return None;
     }
     if form.pre_shared_key.is_empty()
         && !((!form.username.is_empty() && !form.password.is_empty())
             || (!form.client_cert.is_empty() && !form.client_key.is_empty()))
     {
-        show_warning(mtm, "IKEv2 needs a PSK, username:password (EAP-MSCHAPv2), or a client certificate and key");
+        show_warning(
+            mtm,
+            "IKEv2 needs a PSK, username:password (EAP-MSCHAPv2), or a client certificate and key",
+        );
         return None;
     }
     if has_cert && (form.client_cert.is_empty() || form.client_key.is_empty()) {
-        show_warning(mtm, "IKEv2 client certificate authentication needs both the certificate and the key");
+        show_warning(
+            mtm,
+            "IKEv2 client certificate authentication needs both the certificate and the key",
+        );
         return None;
     }
     if !form.pre_shared_key.is_empty() {

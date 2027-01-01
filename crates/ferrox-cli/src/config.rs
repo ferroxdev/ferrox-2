@@ -1866,8 +1866,7 @@ fn ikev2_outbound(options: &Options) -> Result<Value, String> {
     };
     let uses_psk = !options.ikev2_psk.is_empty();
     let uses_eap = !options.username.is_empty() || !options.password.is_empty();
-    let uses_cert =
-        !options.ikev2_client_cert.is_empty() || !options.ikev2_client_key.is_empty();
+    let uses_cert = !options.ikev2_client_cert.is_empty() || !options.ikev2_client_key.is_empty();
     if usize::from(uses_psk) + usize::from(uses_eap) + usize::from(uses_cert) != 1 {
         return Err(
             "--ikev2 needs exactly one authentication method: --ikev2-psk, --username/--password, or --ikev2-client-cert with --ikev2-client-key; nothing was started."
@@ -1880,9 +1879,7 @@ fn ikev2_outbound(options: &Options) -> Result<Value, String> {
                 .to_owned(),
         );
     }
-    if uses_cert
-        && (options.ikev2_client_cert.is_empty() || options.ikev2_client_key.is_empty())
-    {
+    if uses_cert && (options.ikev2_client_cert.is_empty() || options.ikev2_client_key.is_empty()) {
         return Err(
             "--ikev2 certificate authentication needs both --ikev2-client-cert and --ikev2-client-key; nothing was started."
                 .to_owned(),
