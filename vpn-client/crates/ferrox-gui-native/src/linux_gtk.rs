@@ -3673,7 +3673,7 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
     let ikev2_psk_entry = Entry::new();
     ikev2_psk_entry.set_visibility(false);
     ikev2_psk_entry.set_text(
-        ikev2_form
+        &ikev2_form
             .as_ref()
             .map_or_else(String::new, |form| form.pre_shared_key.clone()),
     );
@@ -3683,21 +3683,21 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
     ));
     let ikev2_local_id_entry = Entry::new();
     ikev2_local_id_entry.set_text(
-        ikev2_form
+        &ikev2_form
             .as_ref()
             .map_or_else(String::new, |form| form.local_id.clone()),
     );
     ikev2_box.append(&labeled_row("Local ID", &ikev2_local_id_entry));
     let ikev2_remote_id_entry = Entry::new();
     ikev2_remote_id_entry.set_text(
-        ikev2_form
+        &ikev2_form
             .as_ref()
             .map_or_else(String::new, |form| form.remote_id.clone()),
     );
     ikev2_box.append(&labeled_row("Remote ID", &ikev2_remote_id_entry));
     let ikev2_ca_view = TextView::new();
     ikev2_ca_view.buffer().set_text(
-        ikev2_form
+        &ikev2_form
             .as_ref()
             .map_or_else(String::new, |form| form.ca_cert.clone()),
     );
@@ -3711,7 +3711,7 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
     ));
     let ikev2_client_cert_view = TextView::new();
     ikev2_client_cert_view.buffer().set_text(
-        ikev2_form
+        &ikev2_form
             .as_ref()
             .map_or_else(String::new, |form| form.client_cert.clone()),
     );
@@ -3725,7 +3725,7 @@ fn open_profile_dialog(shared: &Shared, parent: &ApplicationWindow, existing: Op
     ));
     let ikev2_client_key_view = TextView::new();
     ikev2_client_key_view.buffer().set_text(
-        ikev2_form
+        &ikev2_form
             .as_ref()
             .map_or_else(String::new, |form| form.client_key.clone()),
     );

@@ -2589,27 +2589,27 @@ export component AppWindow inherits Window {
                             spacing: 12px;
                             VerticalLayout {
                                 horizontal-stretch: 1;
-                                FieldLabel { text: "LOCAL ID (OPTIONAL)" }
+                                FieldLabel { text: "LOCAL ID (OPTIONAL)"; }
                                 LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-ikev2-local-id; }
                             }
                             VerticalLayout {
                                 horizontal-stretch: 1;
-                                FieldLabel { text: "REMOTE ID (OPTIONAL)" }
+                                FieldLabel { text: "REMOTE ID (OPTIONAL)"; }
                                 LineEdit { height: 36px; vertical-stretch: 0; text <=> root.edit-ikev2-remote-id; }
                             }
                         }
-                        FieldLabel { text: "SERVER CA CERTIFICATE (PEM, OPTIONAL, REQUIRED FOR CERTIFICATE AUTH)" }
+                        FieldLabel { text: "SERVER CA CERTIFICATE (PEM, OPTIONAL, REQUIRED FOR CERTIFICATE AUTH)"; }
                         TextEdit { height: 64px; vertical-stretch: 0; text <=> root.edit-ca-cert; }
                         HorizontalLayout {
                             spacing: 12px;
                             VerticalLayout {
                                 horizontal-stretch: 1;
-                                FieldLabel { text: "CLIENT CERTIFICATE (OPTIONAL)" }
+                                FieldLabel { text: "CLIENT CERTIFICATE (OPTIONAL)"; }
                                 TextEdit { height: 56px; vertical-stretch: 0; text <=> root.edit-client-cert; }
                             }
                             VerticalLayout {
                                 horizontal-stretch: 1;
-                                FieldLabel { text: "CLIENT PRIVATE KEY (OPTIONAL)" }
+                                FieldLabel { text: "CLIENT PRIVATE KEY (OPTIONAL)"; }
                                 TextEdit { height: 56px; vertical-stretch: 0; text <=> root.edit-client-key; }
                             }
                         }
