@@ -95,7 +95,7 @@ pub fn pool_pass_token(
     fallback: str,
 ) -> str needs { quic.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
     let sh = pool.share()
-    let token = std.sync.Shared.with_mutex<H2PoolState, str>(sh, |state: H2PoolState| -> str {
+    let token = std.sync.Shared.with_mutex<H2PoolState, str>(sh, |mut state: H2PoolState| -> str {
         if state.pass_token.len() > 0 { state.pass_token.clone() } else { fallback.clone() }
     })
     std.sync.Shared.release_mutex_with<H2PoolState>(move sh, drop_pool_state)
@@ -106,7 +106,7 @@ pub fn pool_pass_snapshot(
     pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
 ) -> Pass needs { quic.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
     let sh = pool.share()
-    let pass = std.sync.Shared.with_mutex<H2PoolState, Pass>(sh, |state: H2PoolState| -> Pass {
+    let pass = std.sync.Shared.with_mutex<H2PoolState, Pass>(sh, |mut state: H2PoolState| -> Pass {
         Pass {
             token: state.pass_token.clone(),
             expires_at: state.pass_expires_at,
@@ -166,7 +166,7 @@ pub fn pool_renewal_stopped(
     pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
 ) -> bool needs { quic.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
     let sh = pool.share()
-    let stopped = std.sync.Shared.with_mutex<H2PoolState, bool>(sh, |state: H2PoolState| -> bool {
+    let stopped = std.sync.Shared.with_mutex<H2PoolState, bool>(sh, |mut state: H2PoolState| -> bool {
         state.renewal_stop
     })
     std.sync.Shared.release_mutex_with<H2PoolState>(move sh, drop_pool_state)
@@ -178,7 +178,7 @@ pub fn pool_pass_left(
 ) -> Option<u64> needs { quic.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
     let now = epoch_secs()
     let sh = pool.share()
-    let left = std.sync.Shared.with_mutex<H2PoolState, Option<u64>>(sh, |state: H2PoolState| -> Option<u64> {
+    let left = std.sync.Shared.with_mutex<H2PoolState, Option<u64>>(sh, |mut state: H2PoolState| -> Option<u64> {
         match state.pass_expires_at {
             .Some(at) => if at > now { .Some(at - now) } else { .Some(0) },
             .None => .None,
@@ -193,7 +193,7 @@ pub fn pool_pass_renews_in(
 ) -> u64 needs { quic.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
     let now = epoch_secs()
     let sh = pool.share()
-    let delay = std.sync.Shared.with_mutex<H2PoolState, u64>(sh, |state: H2PoolState| -> u64 {
+    let delay = std.sync.Shared.with_mutex<H2PoolState, u64>(sh, |mut state: H2PoolState| -> u64 {
         let p = Pass {
             token: "".clone(),
             expires_at: state.pass_expires_at,

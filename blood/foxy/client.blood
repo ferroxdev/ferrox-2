@@ -1283,7 +1283,7 @@ pub fn ensure_pass(
         .Err(err) => return Result.Err(err),
     };
     let mint = guardian_mint(guardian.clone(), mut jar, relay.clone(), fxa_ua.clone(), active.access_token.clone())
-    match mint {
+    match move mint {
         .Ok(pass) => Result.Ok(AccountOutcome.Pass { pass, auth: active }),
         .Err(Denied.Token) if active.refresh_token.len() > 0 => {
             let fresh = refresh_auth(fxa.clone(), mut jar, relay.clone(), fxa_ua.clone(), tf, active, true)
@@ -1291,7 +1291,7 @@ pub fn ensure_pass(
                 .Ok(a) => a,
                 .Err(err) => return Result.Err(err),
             };
-            match guardian_mint(guardian, mut jar, relay, fxa_ua, refreshed.access_token.clone()) {
+            match move guardian_mint(guardian, mut jar, relay, fxa_ua, refreshed.access_token.clone()) {
                 .Ok(pass) => Result.Ok(AccountOutcome.Pass { pass, auth: refreshed }),
                 .Err(_) => Result.Err(Denied.Pass),
             }
@@ -1322,7 +1322,7 @@ pub fn renew_pass(
         return Result.Err(Denied.Token)
     };
     let minted = guardian_mint(guardian.clone(), mut jar, relay.clone(), fxa_ua.clone(), active.access_token.clone())
-    match minted {
+    match move minted {
         .Ok(pass) => Result.Ok((pass, active)),
         .Err(Denied.Token) if active.refresh_token.len() > 0 => {
             let retry_relay = relay.clone()
@@ -1330,7 +1330,7 @@ pub fn renew_pass(
                 .Ok(a) => a,
                 .Err(err) => return Result.Err(err),
             };
-            match guardian_mint(guardian, mut jar, retry_relay, fxa_ua, fresh.access_token.clone()) {
+            match move guardian_mint(guardian, mut jar, retry_relay, fxa_ua, fresh.access_token.clone()) {
                 .Ok(pass) => Result.Ok((pass, fresh)),
                 .Err(_) => Result.Err(Denied.Pass),
             }

@@ -2452,7 +2452,6 @@ fn announce_pool_allowance(
 }
 
 struct RenewalJob {
-    pub instance: str,
     pub pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
     pub setup: RenewalSetup,
 }
@@ -2474,12 +2473,11 @@ fn renewal_sleep(
 }
 
 fn renew_loop(
-    instance: str,
     move pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
     setup: RenewalSetup,
 ) needs {
     quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random,
-    std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls, FoxyCrypto,
+    std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, tls.Tls, FoxyCrypto,
 } {
     let auth = setup.auth.clone()
     let attempt: u32 = 0
@@ -2502,16 +2500,24 @@ fn renew_loop(
                 auth = pair.1
                 pool_install_pass(pool, pair.0)
                 attempt = 0
-                announce_pool_allowance(instance.clone(), pool)
+                let current = pool_pass_snapshot(pool)
+                match Pass.allowance_line(current) {
+                    .Some(line) => {
+                        if pool_claim_announcement(pool, line.clone()) {
+                            std.sys.Stdio.eprintln(std.text.concat("foxy: allowance ", line))
+                        }
+                    },
+                    .None => {},
+                }
             },
             .Err(denied) => {
                 if denied.clone().is_final() {
-                    emit_log(instance.clone(), "foxy: the pass cannot be replaced ($denied): restart the lane to sign in")
+                    std.sys.Stdio.eprintln("foxy: the pass cannot be replaced ($denied): restart the lane to sign in")
                     break
                 }
                 let pause = renewal_gap(denied.clone(), attempt, pool_pass_left(pool))
                 attempt += 1
-                emit_log(instance.clone(), "foxy: the pass could not be replaced ($denied), asking again in ${pause}s")
+                std.sys.Stdio.eprintln("foxy: the pass could not be replaced ($denied), asking again in ${pause}s")
                 if !renewal_sleep(pool, pause) {
                     break
                 }
@@ -2536,7 +2542,6 @@ fn start_pass_renewal(
         return .None
     }
     let job = RenewalJob {
-        instance: instance.clone(),
         pool,
         setup,
     }
@@ -2544,8 +2549,8 @@ fn start_pass_renewal(
         job,
         std.sys.Thread.Options { name: .None, stack_bytes: .Some(1024u64 * 1024u64) },
         |move work: RenewalJob| {
-            let RenewalJob { instance, pool, setup } = move work
-            renew_loop(instance, move pool, setup)
+            let RenewalJob { pool, setup } = move work
+            renew_loop(move pool, setup)
         },
     )
     match spawned {
