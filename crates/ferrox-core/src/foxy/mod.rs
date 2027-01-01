@@ -50,6 +50,8 @@ impl From<crate::tls::TlsError> for Failure {
     fn from(error: crate::tls::TlsError) -> Self {
         match error {
             crate::tls::TlsError::BadCertificate(_) => Self::Untrusted,
+            // The edge answered and refused this carrier's ALPN: the same handshake on the same carrier will refuse it again.
+            crate::tls::TlsError::NoApplicationProtocol => Self::Frame,
             _ => Self::Io,
         }
     }
@@ -1192,6 +1194,7 @@ mod tests {
             (crate::tls::TlsError::Timeout, Failure::Io),
             (crate::tls::TlsError::Closed, Failure::Io),
             (crate::tls::TlsError::NoSharedCipher, Failure::Io),
+            (crate::tls::TlsError::NoApplicationProtocol, Failure::Frame),
             (
                 crate::tls::TlsError::Other("peer misbehaved".to_owned()),
                 Failure::Io,

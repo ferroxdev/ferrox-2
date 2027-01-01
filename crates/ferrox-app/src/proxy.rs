@@ -31647,6 +31647,7 @@ fn tls_failure(error: &ferrox_core::tls::TlsError) -> Failure {
         Tls::Closed
         | Tls::UnexpectedEof
         | Tls::NoSharedCipher
+        | Tls::NoApplicationProtocol
         | Tls::EchRetry(_)
         | Tls::Other(_) => Failure::new(Stage::SocketConnected, Kind::Dropped),
     }

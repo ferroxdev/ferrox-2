@@ -3520,10 +3520,12 @@ fn map_error(e: &rustls::Error) -> TlsError {
         E::NoCertificatesPresented => TlsError::BadCertificate("no certificate".to_owned()),
         E::UnsupportedNameType => TlsError::BadCertificate("unsupported name type".to_owned()),
         E::NoApplicationProtocol
-        | E::AlertReceived(rustls::AlertDescription::NoApplicationProtocol)
-        | E::PeerIncompatible(_)
-        | E::PeerMisbehaved(_)
-        | E::BadMaxFragmentSize => TlsError::NoSharedCipher,
+        | E::AlertReceived(rustls::AlertDescription::NoApplicationProtocol) => {
+            TlsError::NoApplicationProtocol
+        }
+        E::PeerIncompatible(_) | E::PeerMisbehaved(_) | E::BadMaxFragmentSize => {
+            TlsError::NoSharedCipher
+        }
 
         E::DecryptError
         | E::EncryptError
@@ -5594,7 +5596,7 @@ mod tests {
                 crate::tls::connect(&client("tls.test", &[b"nope"]), stream).expect("configures");
             let err = client.handshake().expect_err("refused ALPN must fail");
             assert!(
-                matches!(err, TlsError::NoSharedCipher),
+                matches!(err, TlsError::NoApplicationProtocol),
                 "refused ALPN mapped to {err:?}"
             );
         });

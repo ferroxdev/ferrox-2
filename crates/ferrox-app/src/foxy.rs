@@ -6524,6 +6524,45 @@ pub(crate) mod loopback {
         );
     }
 
+    /// An edge that refuses this carrier's ALPN answered; asking it eight times only pays the backoff, so the ladder moves on after the first refusal.
+    #[test]
+    fn an_alpn_refusal_is_named_and_asked_once() {
+        use ferrox_core::tls::TlsProvider as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (roots, server) = minted(b"http/1.1");
+        let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let port = listener.local_addr().expect("addr").port();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&asked);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let Ok(mut tls) =
+                    ferrox_core::tls::RustlsServerProvider::accept(server.clone(), stream)
+                else {
+                    continue;
+                };
+                let _ = tls.handshake();
+            }
+        });
+
+        let dial = dial_for(roots, port, Carrier::H2, foxy::pin::Pins::default());
+        let at = Instant::now();
+        let failure = tls_to_edge(&dial).expect_err("the ALPN offer is refused");
+        assert_eq!(failure, Failure::Frame, "{failure}");
+        assert!(
+            at.elapsed() < Duration::from_millis(EDGE_BACKOFF_MS),
+            "one refusal costs no backoff, it took {:?}",
+            at.elapsed()
+        );
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            1,
+            "an edge that refused the ALPN is not asked eight times"
+        );
+    }
+
     /// An untrusted edge reached through the configured hop is a fact about the certificate, so the hop asks it once instead of replaying the permanent failure for every retry.
     #[test]
     fn an_untrusted_edge_through_a_hop_is_asked_once() {
