@@ -4825,13 +4825,13 @@ impl UdpLane {
         port: u16,
         wake: Arc<crate::masque_h2::Wake>,
     ) -> Result<Self, String> {
-        Self::open_with_wake(host, port, Some(wake))
+        Self::open_with_wake(host, port, Some(&wake))
     }
 
     fn open_with_wake(
         host: &str,
         port: u16,
-        wake: Option<Arc<crate::masque_h2::Wake>>,
+        wake: Option<&Arc<crate::masque_h2::Wake>>,
     ) -> Result<Self, String> {
         let target = crate::proxy::resolve_endpoint(host, port)
             .ok_or_else(|| format!("masque: `{host}:{port}` resolves to no address"))?;
@@ -4853,7 +4853,7 @@ impl UdpLane {
             .map_err(|error| format!("masque: cannot clone the UDP socket: {error}"))?;
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
-        let worker_wake = wake.clone();
+        let worker_wake = wake.cloned();
         let (sender, outgoing) = mpsc::sync_channel(QUEUE);
         std::thread::Builder::new()
             .name("ferrox-masque-udp".into())
