@@ -4993,17 +4993,6 @@ impl Ip {
         }
     }
 
-    /// Bounds one blocking read on either carrier, so a tunnel nobody has answered parks its relay on the quantum's tick rather than forever.
-    pub(crate) fn set_read_quantum(&mut self, quantum: Duration) -> std::io::Result<()> {
-        match self {
-            Self::H2(lane) => lane.set_read_quantum(quantum),
-            Self::H3(lane) => {
-                lane.set_read_quantum(quantum);
-                Ok(())
-            }
-        }
-    }
-
     /// The relay arm: one grain of read inside the lock, the rest of the quantum parked on the socket `read_wait` hands back.
     pub(crate) fn set_relay_quantum(&mut self, quantum: Duration) -> std::io::Result<()> {
         match self {
