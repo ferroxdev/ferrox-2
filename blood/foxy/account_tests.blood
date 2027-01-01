@@ -1,0 +1,202 @@
+namespace foxy
+
+fn sum_bytes(data: [u8]) -> u64 {
+    std.hash.fnv1a(data)
+}
+
+fn sum_text(text: str) -> u64 {
+    std.hash.fnv1a(std.bytes.of_str(text))
+}
+
+test "hkdf matches rfc5869 case one" {
+    let ikm: [u8; 22] = [0x0b; 22]
+    let salt: Vec<u8> = []
+    for i in 0..=12u8 {
+        salt.push(i)
+    }
+    let info: Vec<u8> = []
+    for i in 0xf0u8..=0xf9u8 {
+        info.push(i)
+    }
+    let prk = hkdf_extract(salt, ikm)
+    assert hex_encode(prk) == "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
+    let out = hkdf_expand(prk, info, 42)
+    assert hex_encode(out) == "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+}
+
+test "login and token bodies match the rust proof checksums" {
+    assert sum_bytes(login_body("user@example.test", "stretched-password-value", "email").bytes()) == 11211970002145608903
+    assert sum_bytes(login_body("u@e.test", "pw", "email").bytes()) == 3746660866488782319
+    assert sum_bytes(login_body("u@e.test", "pw", "").bytes()) == 13854662567734800987
+    let long_email = std.text.concat("a".repeat(512), "@example.test")
+    assert sum_bytes(login_body(long_email, "b".repeat(512), "email").bytes()) == 16902187702675737622
+    assert sum_bytes(login_body("usér@example.test", "pässwörd", "email").bytes()) == 3453383315606722767
+    let tricky_email = "u\"s\\er\n@example.test"
+    let tricky_pass = "p\"w\\d"
+    assert sum_bytes(login_body(tricky_email, tricky_pass, "email").bytes()) == 16042944323778646806
+    assert sum_bytes(token_body("fxa-credentials", "refresh-token-value").bytes()) == 17555607052165421586
+    assert sum_bytes(token_body("fxa-credentials", "").bytes()) == 415106253276982946
+    assert sum_bytes(token_body("fxa-credentials", "r".repeat(1024)).bytes()) == 5868762051458620925
+    assert sum_bytes(code_body("123456").bytes()) == 9269659995971003615
+}
+
+test "escape json matches the rust proof checksums" {
+    let ascii = std.text.repeat("a\"b\\c\nd\te\r", 16)
+    let control = std.text.repeat("\u{0}\u{1}\u{1f}\t\n", 32)
+    let unicode = std.text.repeat("plain-€-😀-\"-line\n\t", 24)
+    let long = std.text.repeat("a\"b\\c\nd\te\r", 128)
+    let sparse = std.text.concat("a".repeat(240), std.text.concat("\"", "b".repeat(240)))
+    let sparse_short = std.text.concat("a".repeat(96), std.text.concat("\"", "b".repeat(96)))
+    let control_long = std.text.repeat("\u{0}\u{1}\u{1f}\t\n", 128)
+    let unicode_long = std.text.repeat("plain-€-😀-\"-line\n\t", 96)
+    let sparse_long = std.text.concat("a".repeat(1024), std.text.concat("\"", "b".repeat(1024)))
+    let unicode_short = std.text.repeat("plain-€-😀-\"-line\n\t", 8)
+    assert sum_text(escape_json(ascii)) == 13769881482472849301
+    assert sum_text(escape_json(control)) == 18142154003006624933
+    assert sum_text(escape_json(unicode)) == 10352310764752507941
+    assert sum_text(escape_json(long)) == 15585113742838742949
+    assert sum_text(escape_json(sparse)) == 15053137720392385963
+    assert sum_text(escape_json(control_long)) == 4393143134673758501
+    assert sum_text(escape_json(unicode_long)) == 11352398882879727397
+    assert sum_text(escape_json(sparse_long)) == 2886030975992471643
+    assert sum_text(escape_json(unicode_short)) == 16300106312070192677
+    assert sum_text(escape_json(sparse_short)) == 2376673239209715515
+    let out = std.text.with_capacity(32)
+    escape_json_into(ascii, mut out)
+    assert sum_text(out) == 13769881482472849301
+}
+
+test "native hawk payload digest matches sha256" {
+    provide { FoxyCrypto } {
+        let body: [u8; 128] = ['b'; 128]
+        let digest: [u8; 32] = [0; 32]
+        assert FoxyCrypto.hawk_payload_digest(body, mut digest) == 1
+        assert hex_encode(digest) == "0056b2acea977608fb65c4fc03cbe22de4ee2d6988fcd0b5f72d473d18cbac7b"
+    }
+}
+
+test "hawk strings and headers match the rust proof checksums" {
+    provide { FoxyCrypto } {
+        let body2048: [u8; 2048] = ['b'; 2048]
+        let normal = hawk_normalised(
+            "post",
+            "/api/v1/token/refresh/with/some/path/segments/here",
+            "vpn.mozilla.org",
+            443,
+            body2048,
+            18446744073709551615u64,
+            "nonce-0123456789",
+        )
+        assert sum_text(normal) == 17549188712586795707
+        let body128: [u8; 128] = ['b'; 128]
+        let ascii = hawk_normalised(
+            "get",
+            "/api/v1/token/refresh",
+            "vpn.mozilla.org",
+            443,
+            body128,
+            18446744073709551615u64,
+            "nonce-0123456789",
+        )
+        assert sum_text(ascii) == 10313868339477534281
+        let body256: [u8; 256] = ['b'; 256]
+        let unicode = hawk_normalised(
+            "post",
+            "/api/v1/tökén/refrésh",
+            "vpn.mozilla.org",
+            443,
+            body256,
+            18446744073709551615u64,
+            "nonce-0123456789",
+        )
+        assert sum_text(unicode) == 14710211965326234582
+        let key: [u8; 32] = [0x5a; 32]
+        let body4096: [u8; 4096] = ['b'; 4096]
+        let signed = signed_header(
+            "post",
+            "/api/v1/token/refresh/with/some/path/segments/here",
+            "vpn.mozilla.org",
+            443,
+            body4096,
+            18446744073709551615u64,
+            "nonce-0123456789",
+            "token-id-0123456789abcdef0123456789",
+            key,
+        )
+        assert sum_text(signed) == 1856774645188589415
+        let short = signed_header(
+            "get",
+            "/api/v1/token/refresh",
+            "vpn.mozilla.org",
+            443,
+            body128,
+            18446744073709551615u64,
+            "nonce-0123456789",
+            "token-id-0123456789abcdef0123456789",
+            key,
+        )
+        assert sum_text(short) == 9980281792532412486
+        let body8192: [u8; 8192] = ['b'; 8192]
+        let long = signed_header(
+            "post",
+            "/api/v1/token/refresh/with/a/longer/path/that/keeps/going/for/a/while",
+            "vpn.mozilla.org",
+            443,
+            body8192,
+            18446744073709551615u64,
+            "nonce-0123456789abcdef0123456789abcdef",
+            "token-id-0123456789abcdef0123456789",
+            key,
+        )
+        assert sum_text(long) == 17477823822218377239
+    }
+}
+
+test "credentials, auth and jwt match the rust proof checksums" {
+    let token64 = std.text.repeat("0123456789abcdef", 4)
+    let token128 = std.text.repeat("0123456789abcdef", 8)
+    let token256 = std.text.repeat("0123456789abcdef", 16)
+    let token300 = std.text.repeat("0123456789abcdef", 19)
+    let c64 = hawk_credentials(token64) ?? ("", [0u8; 32])
+    let c128 = hawk_credentials(token128) ?? ("", [0u8; 32])
+    let c256 = hawk_credentials(token256) ?? ("", [0u8; 32])
+    let c300 = hawk_credentials(token300) ?? ("", [0u8; 32])
+    assert c64.0.len() == 64
+    assert c128.0.len() == 64
+    assert c256.0.len() == 64
+    assert c300.0.len() == 64
+    assert c64.0 != c128.0
+    assert c128.0 != c256.0
+    let long_email = std.text.concat("a".repeat(300), "@example.test")
+    assert sum_text(auth_pw(long_email, "stretched-password-value")) == 12063032925846273872
+    let invalid = std.text.concat("zz".repeat(99), "0f")
+    assert sum_bytes(hex_decode_skip(invalid)) == 12638158613253308510
+    let prk = hkdf_extract(std.bytes.of_str("foxy hkdf proof salt"), std.bytes.of_str("foxy hkdf proof ikm"))
+    assert sum_bytes(hkdf_expand(prk, std.bytes.of_str("authPW"), 32)) == 11300148937059090524
+    assert sum_bytes(hkdf_expand(prk, std.bytes.of_str("sessionToken"), 64)) == 4967463789338472365
+    assert sum_bytes(hkdf_expand(prk, std.bytes.of_str("foxy-proof-info"), 96)) == 17729914018047824699
+    assert sum_bytes(hkdf_expand(prk, std.bytes.of_str("f0f1f2f3f4f5f6f7f8f9"), 42)) == 8751142381780365908
+    assert sum_bytes(hkdf_expand(prk, std.bytes.of_str("foxy-proof-info-for-a-wider-expansion"), 256)) == 18416401530174201281
+    assert sum_bytes(hkdf_expand(prk, std.bytes.of_str("i".repeat(200)), 96)) == 2370164656042076073
+    let payload = "{\"exp\":1893456000,\"sub\":\"proof"
+    while (payload.len() + 2) % 3 != 0 {
+        payload.push("x")
+    }
+    payload.push("\"}")
+    let token = "header.${base64_encode(std.bytes.of_str(payload))}.signature"
+    assert jwt_expiry(token) == .Some(1893456000)
+}
+
+test "bulk exact hex decode accepts either case and rejects bad digits" {
+    let upper = "0123456789ABCDEF0123456789ABCDEF"
+    let lower = "0123456789abcdef0123456789abcdef"
+    let a: [u8; 16] = [0; 16]
+    let b: [u8; 16] = [0; 16]
+    assert hex_decode_exact_into(upper, mut a) == .Some(16u64)
+    assert hex_decode_exact_into(lower, mut b) == .Some(16u64)
+    assert hex_encode(a) == "0123456789abcdef0123456789abcdef"
+    assert hex_encode(b) == "0123456789abcdef0123456789abcdef"
+    let bad = "0123456789abcdeZ0123456789abcdef"
+    let c: [u8; 16] = [0; 16]
+    assert hex_decode_exact_into(bad, mut c) is .None
+}

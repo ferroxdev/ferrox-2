@@ -1,0 +1,666 @@
+namespace foxy
+
+pub const TOKEN_FILE_CAP: u64 = 65_536
+
+pub struct Auth {
+    pub access_token: str
+    pub refresh_token: str
+    pub expires_at: u64,
+}
+
+pub fn Auth.valid_at(a: Auth, now: u64) -> bool {
+    if a.expires_at > now {
+        a.expires_at - now > 60
+    } else {
+        false
+    }
+}
+
+pub struct Session {
+    pub email: str
+    pub auth: Option<Auth>
+    pub pending: Option<str>
+    pub pending_method: Option<str>
+}
+
+pub struct TokenFile {
+    pub path: str
+    pub email: str,
+}
+
+@inline
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+pub fn normalize_identity(email: str) -> str {
+    let bytes: [u8] = email
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        // Strip ASCII whitespace and zero-width/BOM UTF-8 sequences from a padded pasted identity.
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0b || b == 0x0c {
+            i += 1
+            continue
+        }
+        if b == 0xe2 && i + 2 < bytes.len() && bytes[i + 1] == 0x80 {
+            let c = bytes[i + 2]
+            if c == 0x8b || c == 0x8c || c == 0x8d || c == 0x8e || c == 0x8f {
+                i += 3
+                continue
+            }
+        }
+        if b == 0xef && i + 2 < bytes.len() && bytes[i + 1] == 0xbb && bytes[i + 2] == 0xbf {
+            i += 3
+            continue
+        }
+        if b >= 'A' && b <= 'Z' {
+            out.push(b + 32)
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn sanitize_code(code: str) -> str {
+    let bytes: [u8] = code
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0b || b == 0x0c {
+            i += 1
+            continue
+        }
+        if b == 0xe2 && i + 2 < bytes.len() && bytes[i + 1] == 0x80 {
+            let c = bytes[i + 2]
+            if c == 0x8b || c == 0x8c || c == 0x8d || c == 0x8e || c == 0x8f {
+                i += 3
+                continue
+            }
+        }
+        if b == 0xef && i + 2 < bytes.len() && bytes[i + 1] == 0xbb && bytes[i + 2] == 0xbf {
+            i += 3
+            continue
+        }
+        out.push(b)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn env_opt(name: str) -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var_non_empty(name)
+}
+
+fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty(name) {
+        .Some(v) => v,
+        .None => fallback.clone(),
+    }
+}
+
+pub fn home_dir() -> str needs { std.sys.Env } {
+    match env_opt("HOME") {
+        .Some(v) => v,
+        .None => ".".clone(),
+    }
+}
+
+pub fn conf_root() -> str needs { std.sys.Env } {
+    match env_opt("FERROX_CONF_DIR") {
+        .Some(v) => if std.path.is_abs(v) { v } else { std.path.join(home_dir(), ".config/ferrox") },
+        .None => match env_opt("XDG_CONFIG_HOME") {
+            .Some(v) => if std.path.is_abs(v) { std.path.join(v, "ferrox") } else { std.path.join(home_dir(), ".config/ferrox") },
+            .None => std.path.join(home_dir(), ".config/ferrox"),
+        },
+    }
+}
+
+pub fn state_root() -> str needs { std.sys.Env, std.sys.Fs } {
+    match env_opt("FERROX_STATE_DIR") {
+        .Some(v) => if std.path.is_abs(v) { v } else { state_fallback() },
+        .None => state_fallback(),
+    }
+}
+
+fn state_fallback() -> str needs { std.sys.Env, std.sys.Fs } {
+    let home = home_dir()
+    let mac = std.path.join(std.path.join(std.path.join(home, "Library"), "Application Support"), "ferrox")
+    // Which state base this host uses is selected by the presence of the Library directory under HOME.
+    let lib: Result<std.sys.Stat, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.lstat(std.path.join(home, "Library"))?)
+    } catch {
+        err => Result.Err(err),
+    }
+    if lib is .Ok(_) {
+        return mac
+    }
+    match env_opt("XDG_STATE_HOME") {
+        .Some(v) => if std.path.is_abs(v) { std.path.join(v, "ferrox") } else { std.path.join(home, ".local/state/ferrox") },
+        .None => std.path.join(home, ".local/state/ferrox"),
+    }
+}
+
+pub fn token_path() -> str needs { std.sys.Env } {
+    std.path.join(conf_root(), "foxy-token.json")
+}
+
+pub fn credentials_path() -> str needs { std.sys.Env } {
+    match env_opt("FOXY_CREDENTIALS") {
+        .Some(v) => if std.path.is_abs(v) { v } else { std.path.join(conf_root(), "credentials") },
+        .None => std.path.join(conf_root(), "credentials"),
+    }
+}
+
+
+pub fn read_text_bounded(path: str, cap: u64) -> Option<str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded(path, cap) ?? return .None
+    if raw.len() > cap {
+        return .None
+    }
+    .Some(std.text.from_utf8_lossy(raw.view_of()))
+}
+
+pub fn write_private_file(path: str, text: str) -> bool
+    needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock } {
+    if !ensure_parent_dir(path) {
+        return false
+    }
+    write_temp_0600(path, std.bytes.of_str(text))
+}
+
+pub fn ensure_conf_dir() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let dir = conf_root()
+    let st: Result<std.sys.Stat, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.lstat(dir)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match st {
+        .Ok(s) => {
+            if s.kind is std.sys.FileKind.Dir {
+                return true
+            }
+            return false
+        },
+        .Err(_) => {},
+    }
+    let made: Result<(), std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.create_dir_mode(dir, 0o700)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match made {
+        .Ok(_) => true,
+        .Err(err) => if err.kind is std.sys.IoKind.Exists {
+            let again: Result<std.sys.Stat, std.sys.IoError> = try {
+                Result.Ok(std.sys.Fs.lstat(dir)?)
+            } catch {
+                _ => Result.Err(err),
+            }
+            match again {
+                .Ok(s) => s.kind is std.sys.FileKind.Dir,
+                .Err(_) => false,
+            }
+        } else {
+            false
+        },
+    }
+}
+
+pub fn remove_file_best(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove_os(std.path.OsPath.from_str(path)) ?? ()
+}
+
+pub fn TokenFile.new(path: str, email: str) -> Option<TokenFile> {
+    let normalized = normalize_identity(email)
+    if path.len() == 0 || normalized.len() == 0 {
+        return .None
+    }
+    .Some(TokenFile { path: path.clone(), email: normalized })
+}
+
+pub fn TokenFile.load(tf: TokenFile) -> Option<Session> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(tf.path, TOKEN_FILE_CAP) ?? return .None
+    if raw.len() > TOKEN_FILE_CAP {
+        return .None
+    }
+    let bytes: [u8] = raw.view_of()
+    let doc = std.json.Cursor.new(bytes)
+    let email_opt: Option<str> = try {
+        doc.opt_str("email")?
+    } catch {
+        err => .None,
+    }
+    let email = match email_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !eq_fold(email, tf.email) {
+        return .None
+    }
+    let access_opt: Option<str> = try { doc.opt_str("access_token")? } catch { err => .None }
+    let access = match access_opt { .Some(v) => v, .None => "".clone() }
+    let refresh_opt: Option<str> = try { doc.opt_str("refresh_token")? } catch { err => .None }
+    let refresh = match refresh_opt { .Some(v) => v, .None => "".clone() }
+    let auth: Option<Auth> = if access.len() > 0 || refresh.len() > 0 {
+        let exp_opt: Option<u64> = try { doc.opt_u64("expires_at")? } catch { err => .None }
+        let expires = match exp_opt { .Some(v) => v, .None => 0 }
+        .Some(Auth { access_token: access, refresh_token: refresh, expires_at: expires })
+    } else {
+        .None
+    }
+    let pending_opt: Option<str> = try { doc.opt_str("pending_session")? } catch { err => .None }
+    let pending_raw = match pending_opt { .Some(v) => v, .None => "".clone() }
+    let pending: Option<str> = if pending_raw.len() > 0 { .Some(pending_raw) } else { .None }
+    let method_opt: Option<str> = try { doc.opt_str("pending_method")? } catch { err => .None }
+    let method_raw = match method_opt { .Some(v) => v, .None => "".clone() }
+    let pending_method: Option<str> = if method_raw.len() > 0 { .Some(method_raw) } else { .None }
+    match auth {
+        .Some(_) => .Some(Session { email, auth, pending, pending_method }),
+        .None => match pending {
+            .Some(p) => .Some(Session { email, auth: .None, pending: .Some(p), pending_method }),
+            .None => .None,
+        },
+    }
+}
+
+fn eq_fold(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() {
+        return false
+    }
+    for i in 0..ab.len() {
+        if ascii_lower(ab[i]) != ascii_lower(bb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn is_system_link(path: str) -> bool needs { std.sys.Fs } {
+    let resolved: Result<str, std.sys.IoError> = try {
+        Result.Ok(std.path.resolve(path)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match resolved {
+        .Ok(real) => real == std.text.concat("/private", path),
+        .Err(_) => false,
+    }
+}
+
+fn ensure_parent_dir(tf_path: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let parent = std.path.parent(tf_path) ?? return true
+    if parent.len() == 0 {
+        return true
+    }
+    let missing: Vec<str> = Vec.new()
+    let cur = parent.clone()
+    let found_dir = false
+    loop {
+        let lr: Result<std.sys.Stat, std.sys.IoError> = try {
+            Result.Ok(std.sys.Fs.lstat(cur)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match lr {
+            .Ok(st) => {
+                if st.kind is std.sys.FileKind.Symlink {
+                    if !is_system_link(cur) {
+                        std.sys.Stdio.eprintln("foxy: refusing to write the session through a symlinked directory: $cur")
+                        return false
+                    }
+                } else if st.kind is std.sys.FileKind.Dir {
+                    found_dir = true
+                    break
+                } else {
+                    return false
+                }
+            },
+            .Err(_) => {
+                missing.push(cur.clone())
+            },
+        }
+        let up = std.path.parent(cur) ?? ""
+        if up.len() == 0 || up == cur {
+            break
+        } else {
+            cur = up
+        }
+    }
+    let _ = found_dir
+    let i = missing.len()
+    while i > 0 {
+        i -= 1
+        let made: Result<(), std.sys.IoError> = try {
+            Result.Ok(std.sys.Fs.create_dir_mode(missing[i], 0o700)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match made {
+            .Ok(_) => {},
+            .Err(err) => {
+                if !(err.kind is std.sys.IoKind.Exists) {
+                    return false
+                }
+            },
+        }
+    }
+    true
+}
+
+fn json_quote_into(mut out: str, value: str) {
+    escape_json_into(value, mut out)
+}
+
+fn render_session(tf: TokenFile, auth: Option<Auth>, pending: Option<str>, pending_method: Option<str>) -> str {
+    let out = std.text.with_capacity(512)
+    out.push("{\"email\":")
+    json_quote_into(mut out, tf.email)
+    match auth {
+        .Some(a) => {
+            out.push(",\"access_token\":")
+            json_quote_into(mut out, a.access_token)
+            out.push(",\"refresh_token\":")
+            json_quote_into(mut out, a.refresh_token)
+            out.push(",\"expires_at\":")
+            std.text.push_u64(mut out, a.expires_at)
+        },
+        .None => {},
+    }
+    match pending {
+        .Some(p) => {
+            out.push(",\"pending_session\":")
+            json_quote_into(mut out, p)
+            match pending_method {
+                .Some(m) => {
+                    out.push(",\"pending_method\":")
+                    json_quote_into(mut out, m)
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    out.push("}")
+    out
+}
+
+fn write_temp_0600(path: str, bytes: [u8]) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let pid: u64 = std.os.current_pid().to_u64()
+    let nonce_opt: Option<Vec<u8>> = try {
+        .Some(random_bytes(8)?)
+    } catch {
+        err => .None,
+    }
+    let nonce: Vec<u8> = match nonce_opt {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let n: [u8; 8] = [0; 8]
+    for i in 0..8 {
+        n[i] = nonce[i]
+    }
+    let pid_s = std.text.with_capacity(20)
+    std.text.push_u64(mut pid_s, pid)
+    let suffix = std.text.concat(".", pid_s)
+    let suffix = std.text.concat(suffix, ".")
+    let suffix = std.text.concat(suffix, hex_encode(n))
+    let suffix = std.text.concat(suffix, ".tmp")
+    let temp = std.text.concat(path, suffix)
+    let temp_os = std.path.OsPath.from_str(temp)
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(temp_os, .CreateNew, 0o600) ?? {
+        std.sys.Fs.remove_os(std.path.OsPath.from_str(temp)) ?? ()
+        return false
+    }
+    let wrote: Result<(), std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.write_all(fd, bytes)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let closed: Result<(), std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.close(move fd)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    if wrote is .Err(_) || closed is .Err(_) {
+        std.sys.Fs.remove_os(std.path.OsPath.from_str(temp)) ?? ()
+        return false
+    }
+    let renamed: Result<(), std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.rename_os(std.path.OsPath.from_str(temp), std.path.OsPath.from_str(path))?)
+    } catch {
+        err => Result.Err(err),
+    }
+    if renamed is .Err(_) {
+        std.sys.Fs.remove_os(std.path.OsPath.from_str(temp)) ?? ()
+        return false
+    }
+    true
+}
+
+fn save_locked(tf: TokenFile, auth: Option<Auth>, pending: Option<str>, pending_method: Option<str>, expected_refresh: Option<str>) -> bool
+    needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    if expected_refresh is .Some(expect) {
+        let current = TokenFile.load(tf)
+        if current is .Some(sess) {
+            if sess.auth is .Some(a) {
+                if a.refresh_token.len() > 0 && a.refresh_token != expect {
+                    return true
+                }
+            }
+        }
+    }
+    let text = render_session(tf, auth, pending, pending_method)
+    if text.len() > TOKEN_FILE_CAP {
+        std.sys.Stdio.eprintln("foxy: the session is too large to store")
+        return false
+    }
+    write_temp_0600(tf.path, std.bytes.of_str(text))
+}
+
+pub fn TokenFile.save(tf: TokenFile, auth: Option<Auth>, pending: Option<str>) -> bool
+    needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock } {
+    TokenFile.save_pending(tf, auth, pending, .None, .None)
+}
+
+pub fn TokenFile.save_pending(tf: TokenFile, auth: Option<Auth>, pending: Option<str>, pending_method: Option<str>, expected_refresh: Option<str>) -> bool
+    needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock } {
+    if !ensure_parent_dir(tf.path) {
+        return false
+    }
+    let lock_path = std.text.concat(tf.path, ".lock")
+    let tries: u64 = 0
+    while tries < 100 {
+        let done = try_lock_and_save(lock_path, tf, auth.clone(), pending.clone(), pending_method.clone(), expected_refresh.clone())
+        if done is .Some(v) {
+            return v
+        }
+        tries += 1
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000i64 })
+    }
+    std.sys.Stdio.eprintln("foxy: cannot lock the session at ${tf.path}")
+    false
+}
+
+fn try_lock_and_save(
+    lock_path: str,
+    tf: TokenFile,
+    auth: Option<Auth>,
+    pending: Option<str>,
+    pending_method: Option<str>,
+    expected_refresh: Option<str>,
+) -> Option<bool> needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let result: Result<bool, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.with_lock(lock_path, .ExclusiveNonBlocking, || {
+            save_locked(tf, auth, pending, pending_method, expected_refresh)
+        })?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(v) => .Some(v),
+        .Err(err) => if err.kind is .WouldBlock { .None } else { .Some(false) },
+    }
+}
+
+pub fn TokenFile.clear_if(tf: TokenFile, refused: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let lock_path = std.text.concat(tf.path, ".lock")
+    let result: Result<bool, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.with_lock(lock_path, .ExclusiveNonBlocking, || {
+            if TokenFile.load(tf) is .Some(sess) {
+                if sess.auth is .Some(a) {
+                    if a.access_token == refused {
+                        std.sys.Fs.remove_os(std.path.OsPath.from_str(tf.path)) ?? ()
+                    }
+                }
+            }
+            true
+        })?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match result {
+        .Ok(v) => if v { true } else { false },
+        .Err(_) => false,
+    }
+}
+
+pub struct Credentials {
+    pub email: str
+    pub password: str,
+}
+
+fn unquote(raw: str) -> Option<str> {
+    let bytes: [u8] = raw
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    let quoted = false
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '\'' {
+            quoted = !quoted
+            i += 1
+        } else if b == '\\' && !quoted {
+            i += 1
+            if i >= bytes.len() {
+                return .None
+            }
+            out.push(bytes[i])
+            i += 1
+        } else {
+            out.push(b)
+            i += 1
+        }
+    }
+    if quoted {
+        .None
+    } else {
+        .Some(std.text.from_utf8_lossy(out.view_of()))
+    }
+}
+
+fn line_value(line: str, prefix: str) -> Option<str> {
+    let lb: [u8] = line
+    let pb: [u8] = prefix
+    if lb.len() < pb.len() {
+        return .None
+    }
+    for i in 0..pb.len() {
+        if lb[i] != pb[i] {
+            return .None
+        }
+    }
+    unquote(std.text.from_utf8_slice(lb[pb.len()..lb.len()]) ?? "")
+}
+
+pub fn read_credentials_file(path: str) -> Credentials needs { std.sys.Fs } {
+    let email = "".clone()
+    let password = "".clone()
+    let raw = std.sys.Fs.read_regular_bounded(path, 65_536) ?? return Credentials { email, password }
+    let text = std.text.from_utf8_lossy(raw.view_of())
+    let bytes: [u8] = text
+    let start: u64 = 0
+    while start <= bytes.len() {
+        let nl = std.bytes.find_byte(bytes, start, bytes.len(), '\n')
+        let end = nl
+        if end > start && bytes[end - 1] == '\r' {
+            end -= 1
+        }
+        let line = std.text.from_utf8_slice(bytes[start..end]) ?? ""
+        if line_value(line, "FOXY_EMAIL=") is .Some(v) {
+            email = v
+        }
+        if line_value(line, "FOXY_PASS=") is .Some(v) {
+            password = v
+        }
+        if nl >= bytes.len() {
+            break
+        }
+        start = nl + 1
+    }
+    Credentials { email, password }
+}
+
+pub struct ResolvedAccount {
+    pub email: str
+    pub password: str,
+}
+
+pub fn stored_email(path: str) -> str needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded(path, TOKEN_FILE_CAP) ?? return ""
+    let doc = std.json.Cursor.new(raw.view_of())
+    let opt: Option<str> = try { doc.opt_str("email")? } catch { err => .None }
+    match opt { .Some(v) => v, .None => "".clone() }
+}
+
+pub fn stored_grant(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let raw = std.sys.Fs.read_regular_bounded(path, TOKEN_FILE_CAP) ?? return false
+    let doc = std.json.Cursor.new(raw.view_of())
+    let tok_opt: Option<str> = try { doc.opt_str("access_token")? } catch { err => .None }
+    let token = match tok_opt { .Some(v) => v, .None => "".clone() }
+    if token.len() == 0 {
+        return false
+    }
+    let exp_opt: Option<u64> = try { doc.opt_u64("expires_at")? } catch { err => .None }
+    let expires = match exp_opt { .Some(v) => v, .None => 0 }
+    let now = epoch_secs()
+    expires == 0 || expires > now + 60
+}
+
+pub fn resolve_account(
+    flag_email: str,
+    flag_password: str,
+    token_file: str,
+    creds_path: str,
+) -> ResolvedAccount needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let file_creds = read_credentials_file(creds_path)
+    let env_email = env_opt("FOXY_EMAIL") ?? ""
+    let env_password = env_opt("FOXY_PASS") ?? ""
+    let stored = stored_email(token_file)
+    let email = flag_email.clone()
+    if email.len() == 0 {
+        if env_email.len() > 0 {
+            email = env_email.clone()
+        } else if file_creds.email.len() > 0 {
+            email = file_creds.email.clone()
+        } else if stored.len() > 0 {
+            email = stored.clone()
+        }
+    }
+    let password = flag_password.clone()
+    if password.len() == 0 {
+        if env_password.len() > 0 {
+            password = env_password.clone()
+        } else if normalize_identity(file_creds.email) == normalize_identity(email) {
+            password = file_creds.password.clone()
+        }
+    }
+    ResolvedAccount { email: email.clone(), password: password.clone() }
+}

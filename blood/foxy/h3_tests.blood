@@ -1,0 +1,829 @@
+namespace foxy
+
+struct H3TestServerJob {
+    cert_pem: str,
+    key_pem: str,
+    target: str,
+    pass: str,
+    port: std.sync.Shared<std.sync.Atomic<u64>>,
+    done: std.sync.Shared<std.sync.Atomic<u64>>,
+    stats: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+fn h3_test_store(box: std.sync.Shared<std.sync.Atomic<u64>>, value: u64) {
+    box.with(|a: std.sync.Atomic<u64>| -> () {
+        a.store(value, std.sync.Ordering.Release)
+    })
+}
+
+fn h3_test_load(box: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    box.with(|a: std.sync.Atomic<u64>| -> u64 {
+        a.load(std.sync.Ordering.Acquire)
+    })
+}
+
+fn h3_test_bump(box: std.sync.Shared<std.sync.Atomic<u64>>, delta: u64) {
+    box.with(|a: std.sync.Atomic<u64>| -> () {
+        let _ = a.fetch_add(delta, std.sync.Ordering.AcqRel)
+    })
+}
+
+fn h3_test_write_cert(dir: str) -> Option<(str, str)> needs { std.sys.Process, std.sys.Fs } {
+    let key = std.path.join(dir, "key.pem")
+    let cert = std.path.join(dir, "cert.pem")
+    let cmd: std.sys.Command = std.sys.command("openssl")
+    std.sys.arg(mut cmd, "req")
+    std.sys.arg(mut cmd, "-x509")
+    std.sys.arg(mut cmd, "-newkey")
+    std.sys.arg(mut cmd, "ec")
+    std.sys.arg(mut cmd, "-pkeyopt")
+    std.sys.arg(mut cmd, "ec_paramgen_curve:prime256v1")
+    std.sys.arg(mut cmd, "-keyout")
+    std.sys.arg(mut cmd, key)
+    std.sys.arg(mut cmd, "-out")
+    std.sys.arg(mut cmd, cert)
+    std.sys.arg(mut cmd, "-days")
+    std.sys.arg(mut cmd, "1")
+    std.sys.arg(mut cmd, "-nodes")
+    std.sys.arg(mut cmd, "-subj")
+    std.sys.arg(mut cmd, "/CN=localhost")
+    std.sys.arg(mut cmd, "-addext")
+    std.sys.arg(mut cmd, "subjectAltName=DNS:localhost,IP:127.0.0.1")
+    let run: Result<std.sys.Output, std.sys.IoError> = try {
+        Result.Ok(std.sys.Process.run_status(cmd)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    let out = match run {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let ok = match out.status {
+        std.sys.Exit.Code { code } => code == 0,
+        _ => false,
+    }
+    if !ok {
+        return .None
+    }
+    let cb: Result<std.bytes.Bytes, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.read_regular_bounded(cert, 65_536u64)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    let kb: Result<std.bytes.Bytes, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.read_regular_bounded(key, 65_536u64)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    match cb {
+        .Ok(c) => match kb {
+            .Ok(k) => .Some((
+                std.text.from_utf8_lossy(c.view_of()),
+                std.text.from_utf8_lossy(k.view_of()),
+            )),
+            .Err(_) => .None,
+        },
+        .Err(_) => .None,
+    }
+}
+
+fn h3_test_headers_ok(headers: Vec<http.h3.Header>, target: str, pass: str) -> bool {
+    let method = ""
+    let authority = ""
+    let auth = ""
+    for h in headers {
+        if h.name == ":method" {
+            method = h.value.clone()
+        } else if h.name == ":authority" {
+            authority = h.value.clone()
+        } else if h.name == "proxy-authorization" {
+            auth = h.value.clone()
+        }
+    }
+    let want = std.text.concat("Bearer ", pass.clone())
+    method == "CONNECT" && authority == target && auth == want
+}
+
+fn h3_test_serve(move job: H3TestServerJob)
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let H3TestServerJob { cert_pem, key_pem, target, pass, port, done, stats } = move job
+    let qcfg = quic.ServerConfig {
+        cert_pem: std.bytes.Bytes.from_vec(std.bytes.of_str(cert_pem)),
+        key_pem: std.bytes.Bytes.from_vec(std.bytes.of_str(key_pem)),
+        alpn: ["h3"],
+        transport: quic.TransportConfig {},
+    }
+    let h3cfg = http.h3.Config {
+        settings: http.h3.Settings { enable_connect_protocol: true },
+    }
+    let bound: Result<http.h3.Server, http.h3.Error> = try {
+        Result.Ok(http.h3.Server.bind(std.sys.SocketAddr.localhost(0u16), qcfg, h3cfg)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    let s = match bound {
+        .Ok(v) => v,
+        .Err(_) => {
+            h3_test_store(port, std.u64.MAX)
+            std.sync.Shared.release_atomic<u64>(move port)
+            std.sync.Shared.release_atomic<u64>(move done)
+            std.sync.Shared.release_atomic<u64>(move stats)
+            return
+        },
+    }
+    h3_test_store(port, s.local_addr().port().to_u64())
+    defer s.close()
+    let deadline = std.sys.Clock.now() + 15_000_000_000u64
+    while h3_test_load(done) == 0u64 && std.sys.Clock.now() < deadline {
+        let drv: Result<(), http.h3.Error> = try {
+            Result.Ok(s.drive_once(5u64)?)
+        } catch {
+            err => Result.Err(err)
+        }
+        if drv is .Err(_) {
+            break
+        }
+        while s.next_event() is .Some(ev) {
+            match ev {
+                .Headers { conn_id, stream_id, headers, .. } => {
+                    if h3_test_headers_ok(headers, target.clone(), pass.clone()) {
+                        h3_test_bump(stats, 1u64)
+                    } else {
+                        h3_test_bump(stats, 8u64)
+                    }
+                    let res: Result<(), http.h3.Error> = try {
+                        s.send_headers(conn_id, stream_id, [http.h3.Header.new(":status", "200")], false)?
+                        Result.Ok(())
+                    } catch {
+                        err => Result.Err(err)
+                    }
+                    let _ = res
+                },
+                .Data { conn_id, stream_id, data, fin } => {
+                    let res: Result<(), http.h3.Error> = try {
+                        s.send_data(conn_id, stream_id, data.view_of(), fin)?
+                        Result.Ok(())
+                    } catch {
+                        err => Result.Err(err)
+                    }
+                    if res is .Ok(_) {
+                        h3_test_bump(stats, 4u64)
+                    }
+                    s.recycle_buf(conn_id, move data)
+                },
+                .Datagram { conn_id, data, .. } => {
+                    s.recycle_buf(conn_id, move data)
+                },
+                .PeerConnected { .. } => {},
+                .SettingsReceived { .. } => {},
+                .Trailers { .. } => {},
+                .Finished { conn_id, stream_id } => {
+                    let fin_res: Result<(), http.h3.Error> = try {
+                        s.send_data(conn_id, stream_id, [], true)?
+                        Result.Ok(())
+                    } catch {
+                        err => Result.Err(err)
+                    }
+                    let _ = fin_res
+                },
+                .StreamReset { .. } => {},
+                .GoAway { .. } => {},
+                .PeerClosed { .. } => {},
+            }
+        }
+        let fl: Result<(), http.h3.Error> = try {
+            Result.Ok(s.flush_all()?)
+        } catch {
+            err => Result.Err(err)
+        }
+        if fl is .Err(_) {
+            break
+        }
+    }
+    h3_test_store(done, 2u64)
+    std.sync.Shared.release_atomic<u64>(move port)
+    std.sync.Shared.release_atomic<u64>(move done)
+    std.sync.Shared.release_atomic<u64>(move stats)
+}
+
+fn h3_test_consume_app(move fd: std.os.Fd) -> u64 needs { std.sys.Net } {
+    if !client_write_all(fd, b"ping-h3-relay") {
+        std.sys.Net.close_quiet(move fd)
+        return 0u64
+    }
+    let got = client_read_exact(fd, 13u64)
+    std.sys.Net.close_quiet(move fd)
+    match got {
+        .Some(v) => {
+            let ok = v.len() == 13u64 && v.view_of().eq(b"ping-h3-relay")
+            if ok { 1u64 } else { 0u64 }
+        },
+        .None => 0u64,
+    }
+}
+
+fn h3_test_flow(
+    move tunnel: H3Tunnel,
+    reuse: bool,
+    target: str,
+    pass: str,
+    deadline: u64,
+) -> (Option<H3Tunnel>, bool)
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Threads } {
+    let opened: Result<H3Tunnel, FoxyError> = if reuse {
+        let res: Result<H3Tunnel, FoxyError> = try {
+            Result.Ok(h3_open_stream_on(tunnel, target, pass, deadline)?)
+        } catch {
+            err => Result.Err(err)
+        }
+        res
+    } else {
+        Result.Ok(tunnel)
+    }
+    let t = match opened {
+        .Ok(t) => t,
+        .Err(_) => return (.None, false),
+    }
+    let listened: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8, v6_only: .None },
+        )?)
+    } catch {
+        err => Result.Err(err)
+    }
+    let listener = match listened {
+        .Ok(fd) => fd,
+        .Err(_) => {
+            t.close()
+            return (.None, false)
+        },
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let port_res: Result<u16, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.local_port(listener)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    let local_port = match port_res {
+        .Ok(p) => p,
+        .Err(_) => {
+            t.close()
+            return (.None, false)
+        },
+    }
+    let connected: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.connect(std.sys.SocketAddr.localhost(local_port), .None)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    let app = match connected {
+        .Ok(fd) => fd,
+        .Err(_) => {
+            t.close()
+            return (.None, false)
+        },
+    }
+    let accepted: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.accept(listener)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    let peer = match accepted {
+        .Ok(fd) => fd,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move app)
+            t.close()
+            return (.None, false)
+        },
+    }
+    let app_handle: Result<std.sys.Thread<u64>, std.sys.Thread.SpawnError<std.os.Fd>> = std.sys.Thread.spawn(
+        app,
+        std.sys.Thread.Options { name: .None, stack_bytes: .None },
+        |move fd: std.os.Fd| {
+            h3_test_consume_app(move fd)
+        },
+    )
+    match app_handle {
+        .Ok(handle) => {
+            let empty: Vec<u8> = Vec.new()
+            let rx = std.bytes.Bytes.new()
+            let out = Vec.new()
+            let back = t.relay_session(peer, empty, mut rx, mut out)
+            let ok = std.sys.Thread.join(move handle) == 1u64
+            (back, ok)
+        },
+        .Err(err) => {
+            std.sys.Net.close_quiet(move err.arg)
+            std.sys.Net.close_quiet(move peer)
+            t.close()
+            (.None, false)
+        },
+    }
+}
+
+fn h3_test_roundtrip(srv_port: u16, cert_pem: str, target: str, pass: str) -> bool
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Threads, tls.Tls } {
+    let qcfg = quic.ClientConfig {
+        server_name: "localhost".clone(),
+        alpn: ["h3"],
+        ca_pem: .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(cert_pem))),
+        ca_file: .None,
+        verify: .VerifyPeer,
+        transport: quic.TransportConfig { handshake_timeout_ms: 5000u64 },
+    }
+    let h3cfg = http.h3.Config {
+        settings: http.h3.Settings { enable_connect_protocol: true },
+    }
+    let deadline = std.sys.Clock.now() + 10_000_000_000u64
+    let opened: Result<H3Tunnel, FoxyError> = try {
+        Result.Ok(open_h3_with_config(
+            std.sys.SocketAddr.localhost(srv_port),
+            "localhost".clone(),
+            qcfg,
+            h3cfg,
+            target.clone(),
+            pass.clone(),
+            deadline,
+            "localhost".clone(),
+            srv_port,
+            "".clone(),
+        )?)
+    } catch {
+        err => Result.Err(err)
+    }
+    let tunnel = match opened {
+        .Ok(t) => t,
+        .Err(_) => return false,
+    }
+    let pool = new_h2_pool()
+    defer std.sync.Shared.release_mutex_with<H2PoolState>(move pool, drop_pool_state)
+    let (b1, ok1) = h3_test_flow(tunnel, false, target.clone(), pass.clone(), deadline)
+    let ok2 = match b1 {
+        .Some(t) => {
+            pool_put_h3(pool, move t)
+            let taken = pool_take_h3(pool, "localhost".clone(), srv_port, "".clone())
+            match taken {
+                .Some(t2) => {
+                    let (b2, reached) = h3_test_flow(t2, true, target, pass, deadline)
+                    match b2 {
+                        .Some(h) => h.close(),
+                        .None => {},
+                    }
+                    reached
+                },
+                .None => false,
+            }
+        },
+        .None => false,
+    }
+    ok1 && ok2
+}
+
+test "h3 tunnel connects through a loopback h3 server and relays a stream" {
+    provide { quic.Native, std.sys.Host, std.sys.Threads.Live, tls.Disabled } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("foxy_h3")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.path(td)
+        let material = h3_test_write_cert(dir)
+        let (cert_pem, key_pem) = match material {
+            .Some(v) => v,
+            .None => {
+                std.sys.Stdio.eprintln("foxy h3 test: openssl could not generate the loopback certificate")
+                return
+            },
+        }
+        let port = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move port)
+        let done = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move done)
+        let stats = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move stats)
+        let job = H3TestServerJob {
+            cert_pem: cert_pem.clone(),
+            key_pem,
+            target: "example.com:443".clone(),
+            pass: "test-pass".clone(),
+            port: port.share(),
+            done: done.share(),
+            stats: stats.share(),
+        }
+        let spawned = std.sys.Thread.spawn(
+            job,
+            std.sys.Thread.Options { name: .None, stack_bytes: .None },
+            |move j: H3TestServerJob| {
+                h3_test_serve(move j)
+            },
+        )
+        let server_handle = match spawned {
+            .Ok(h) => h,
+            .Err(err) => {
+                let H3TestServerJob { cert_pem: _, key_pem: _, target: _, pass: _, port: p, done: d, stats: s } = move err.arg
+                std.sync.Shared.release_atomic<u64>(move p)
+                std.sync.Shared.release_atomic<u64>(move d)
+                std.sync.Shared.release_atomic<u64>(move s)
+                return
+            },
+        }
+        let srv_port = 0u64
+        let spin_deadline = std.sys.Clock.now() + 5_000_000_000u64
+        while srv_port == 0u64 && std.sys.Clock.now() < spin_deadline {
+            srv_port = h3_test_load(port)
+        }
+        let ok_port = srv_port != 0u64 && srv_port != std.u64.MAX
+        let relayed = if ok_port {
+            h3_test_roundtrip(srv_port.to_u16(), cert_pem.clone(), "example.com:443".clone(), "test-pass".clone())
+        } else {
+            false
+        }
+        h3_test_store(done, 1u64)
+        let _ = std.sys.Thread.join(move server_handle)
+        let st = h3_test_load(stats)
+        assert ok_port
+        assert relayed
+        assert st == 10u64
+    }
+}
+
+fn h3_test_loop(
+    move t: H3Tunnel,
+    remaining: u64,
+    first: bool,
+    target: str,
+    pass: str,
+    deadline: u64,
+) -> bool
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.Stdio } {
+    if remaining == 0u64 {
+        t.close()
+        return true
+    }
+    let (back, reached) = h3_test_flow(t, !first, target.clone(), pass.clone(), deadline)
+    if !reached {
+        match back {
+            .Some(h) => h.close(),
+            .None => {},
+        }
+        return false
+    }
+    match back {
+        .Some(next) => {
+            let loop_res = h3_test_loop(next, remaining - 1u64, false, target, pass, deadline)
+            if remaining % 5u64 == 0u64 {
+                std.sys.Stdio.eprintln("h3 loop rss step $remaining")
+            }
+            loop_res
+        },
+        .None => false,
+    }
+}
+
+test "h3 loop rss" {
+    provide { quic.Native, std.sys.Host, std.sys.Threads.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("foxy_h3loop")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.path(td)
+        let material = h3_test_write_cert(dir)
+        let (cert_pem, key_pem) = match material {
+            .Some(v) => v,
+            .None => {
+                std.sys.Stdio.eprintln("foxy h3 test: openssl could not generate the loopback certificate")
+                return
+            },
+        }
+        let port = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move port)
+        let done = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move done)
+        let stats = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move stats)
+        let job = H3TestServerJob {
+            cert_pem: cert_pem.clone(),
+            key_pem,
+            target: "example.com:443".clone(),
+            pass: "test-pass".clone(),
+            port: port.share(),
+            done: done.share(),
+            stats: stats.share(),
+        }
+        let spawned = std.sys.Thread.spawn(
+            job,
+            std.sys.Thread.Options { name: .None, stack_bytes: .None },
+            |move j: H3TestServerJob| { h3_test_serve(move j) },
+        )
+        let server_handle = match spawned {
+            .Ok(h) => h,
+            .Err(err) => {
+                let H3TestServerJob { cert_pem: _, key_pem: _, target: _, pass: _, port: p, done: d, stats: s } = move err.arg
+                std.sync.Shared.release_atomic<u64>(move p)
+                std.sync.Shared.release_atomic<u64>(move d)
+                std.sync.Shared.release_atomic<u64>(move s)
+                return
+            },
+        }
+        let srv_port = 0u64
+        let spin_deadline = std.sys.Clock.now() + 5_000_000_000u64
+        while srv_port == 0u64 && std.sys.Clock.now() < spin_deadline {
+            srv_port = h3_test_load(port)
+        }
+        let qcfg = quic.ClientConfig {
+            server_name: "localhost".clone(),
+            alpn: ["h3"],
+            ca_pem: .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(cert_pem))),
+            ca_file: .None,
+            verify: .VerifyPeer,
+            transport: quic.TransportConfig { handshake_timeout_ms: 5000u64 },
+        }
+        let h3cfg = http.h3.Config {
+            settings: http.h3.Settings { enable_connect_protocol: true },
+        }
+        let deadline = std.sys.Clock.now() + 60_000_000_000u64
+        let opened: Result<H3Tunnel, FoxyError> = try {
+            Result.Ok(open_h3_with_config(
+                std.sys.SocketAddr.localhost(srv_port.to_u16()),
+                "localhost".clone(),
+                qcfg,
+                h3cfg,
+                "example.com:443".clone(),
+                "test-pass".clone(),
+                deadline,
+                "localhost".clone(),
+                srv_port.to_u16(),
+                "".clone(),
+            )?)
+        } catch {
+            err => Result.Err(err)
+        }
+        let tunnel = match opened {
+            .Ok(t) => t,
+            .Err(_) => {
+                h3_test_store(done, 1u64)
+                let _ = std.sys.Thread.join(move server_handle)
+                return
+            },
+        }
+        let ok = h3_test_loop(tunnel, 40u64, true, "example.com:443".clone(), "test-pass".clone(), deadline)
+        h3_test_store(done, 1u64)
+        let _ = std.sys.Thread.join(move server_handle)
+        assert ok
+    }
+}
+
+struct H3BulkJob {
+    fd: std.os.Fd,
+    chunks: u64,
+    chunk: u64,
+}
+
+fn h3_test_consume_bulk(move job: H3BulkJob) -> u64 needs { std.sys.Net } {
+    let H3BulkJob { fd, chunks, chunk } = move job
+    let payload: Vec<u8> = Vec.with_capacity(chunk)
+    for i in 0..chunk {
+        payload.push((i & 255u64).to_u8())
+    }
+    let ok = true
+    let i = 0u64
+    while i < chunks && ok {
+        if !client_write_all(fd, payload.view_of()) {
+            ok = false
+        } else {
+            let got = client_read_exact(fd, chunk)
+            match got {
+                .Some(v) => {
+                    if v.len() != chunk || !v.view_of().eq(payload.view_of()) {
+                        ok = false
+                    }
+                },
+                .None => ok = false,
+            }
+        }
+        i += 1
+    }
+    std.sys.Net.close_quiet(move fd)
+    if ok { 1u64 } else { 0u64 }
+}
+
+fn h3_test_bulk_flow(
+    move tunnel: H3Tunnel,
+    reuse: bool,
+    target: str,
+    pass: str,
+    deadline: u64,
+    chunks: u64,
+    chunk: u64,
+) -> (Option<H3Tunnel>, bool)
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Threads } {
+    let opened: Result<H3Tunnel, FoxyError> = if reuse {
+        let res: Result<H3Tunnel, FoxyError> = try {
+            Result.Ok(h3_open_stream_on(tunnel, target, pass, deadline)?)
+        } catch {
+            err => Result.Err(err)
+        }
+        res
+    } else {
+        Result.Ok(tunnel)
+    }
+    let t = match opened {
+        .Ok(t) => t,
+        .Err(_) => return (.None, false),
+    }
+    let listened: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8, v6_only: .None },
+        )?)
+    } catch {
+        err => Result.Err(err)
+    }
+    let listener = match listened {
+        .Ok(fd) => fd,
+        .Err(_) => {
+            t.close()
+            return (.None, false)
+        },
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let port_res: Result<u16, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.local_port(listener)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    let local_port = match port_res {
+        .Ok(p) => p,
+        .Err(_) => {
+            t.close()
+            return (.None, false)
+        },
+    }
+    let connected: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.connect(std.sys.SocketAddr.localhost(local_port), .None)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    let app = match connected {
+        .Ok(fd) => fd,
+        .Err(_) => {
+            t.close()
+            return (.None, false)
+        },
+    }
+    let accepted: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.accept(listener)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    let peer = match accepted {
+        .Ok(fd) => fd,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move app)
+            t.close()
+            return (.None, false)
+        },
+    }
+    let app_handle: Result<std.sys.Thread<u64>, std.sys.Thread.SpawnError<H3BulkJob>> = std.sys.Thread.spawn(
+        H3BulkJob { fd: app, chunks, chunk },
+        std.sys.Thread.Options { name: .None, stack_bytes: .None },
+        |move job: H3BulkJob| {
+            h3_test_consume_bulk(move job)
+        },
+    )
+    match app_handle {
+        .Ok(handle) => {
+            let empty: Vec<u8> = Vec.new()
+            let rx = std.bytes.Bytes.new()
+            let out = Vec.new()
+            let back = t.relay_session(peer, empty, mut rx, mut out)
+            let ok = std.sys.Thread.join(move handle) == 1u64
+            (back, ok)
+        },
+        .Err(err) => {
+            std.sys.Net.close_quiet(move err.arg.fd)
+            std.sys.Net.close_quiet(move peer)
+            t.close()
+            (.None, false)
+        },
+    }
+}
+
+fn h3_test_bulk_loop(
+    move t: H3Tunnel,
+    remaining: u64,
+    first: bool,
+    target: str,
+    pass: str,
+    deadline: u64,
+    chunks: u64,
+    chunk: u64,
+) -> bool
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.Stdio } {
+    if remaining == 0u64 {
+        t.close()
+        return true
+    }
+    let (back, reached) = h3_test_bulk_flow(t, !first, target.clone(), pass.clone(), deadline, chunks, chunk)
+    if !reached {
+        match back {
+            .Some(h) => h.close(),
+            .None => {},
+        }
+        return false
+    }
+    match back {
+        .Some(next) => {
+            let loop_res = h3_test_bulk_loop(next, remaining - 1u64, false, target, pass, deadline, chunks, chunk)
+            if remaining % 2u64 == 0u64 {
+                std.sys.Stdio.eprintln("h3 bulk loop step $remaining")
+            }
+            loop_res
+        },
+        .None => false,
+    }
+}
+
+test "h3 bulk loop rss" {
+    provide { quic.Native, std.sys.Host, std.sys.Threads.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("foxy_h3bulkloop")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.path(td)
+        let material = h3_test_write_cert(dir)
+        let (cert_pem, key_pem) = match material {
+            .Some(v) => v,
+            .None => return,
+        }
+        let port = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move port)
+        let done = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move done)
+        let stats = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move stats)
+        let job = H3TestServerJob {
+            cert_pem: cert_pem.clone(),
+            key_pem,
+            target: "example.com:443".clone(),
+            pass: "test-pass".clone(),
+            port: port.share(),
+            done: done.share(),
+            stats: stats.share(),
+        }
+        let spawned = std.sys.Thread.spawn(
+            job,
+            std.sys.Thread.Options { name: .None, stack_bytes: .None },
+            |move j: H3TestServerJob| { h3_test_serve(move j) },
+        )
+        let server_handle = match spawned {
+            .Ok(h) => h,
+            .Err(err) => {
+                let H3TestServerJob { cert_pem: _, key_pem: _, target: _, pass: _, port: p, done: d, stats: s } = move err.arg
+                std.sync.Shared.release_atomic<u64>(move p)
+                std.sync.Shared.release_atomic<u64>(move d)
+                std.sync.Shared.release_atomic<u64>(move s)
+                return
+            },
+        }
+        let srv_port = 0u64
+        let spin_deadline = std.sys.Clock.now() + 5_000_000_000u64
+        while srv_port == 0u64 && std.sys.Clock.now() < spin_deadline {
+            srv_port = h3_test_load(port)
+        }
+        let qcfg = quic.ClientConfig {
+            server_name: "localhost".clone(),
+            alpn: ["h3"],
+            ca_pem: .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(cert_pem))),
+            ca_file: .None,
+            verify: .VerifyPeer,
+            transport: quic.TransportConfig { handshake_timeout_ms: 5000u64 },
+        }
+        let h3cfg = http.h3.Config {
+            settings: http.h3.Settings { enable_connect_protocol: true },
+        }
+        let deadline = std.sys.Clock.now() + 120_000_000_000u64
+        let opened: Result<H3Tunnel, FoxyError> = try {
+            Result.Ok(open_h3_with_config(
+                std.sys.SocketAddr.localhost(srv_port.to_u16()),
+                "localhost".clone(),
+                qcfg,
+                h3cfg,
+                "example.com:443".clone(),
+                "test-pass".clone(),
+                deadline,
+                "localhost".clone(),
+                srv_port.to_u16(),
+                "".clone(),
+            )?)
+        } catch {
+            err => Result.Err(err)
+        }
+        let tunnel = match opened {
+            .Ok(t) => t,
+            .Err(_) => {
+                h3_test_store(done, 1u64)
+                let _ = std.sys.Thread.join(move server_handle)
+                return
+            },
+        }
+        let ok = h3_test_bulk_loop(tunnel, 20u64, true, "example.com:443".clone(), "test-pass".clone(), deadline, 16u64, 65_536u64)
+        h3_test_store(done, 1u64)
+        let _ = std.sys.Thread.join(move server_handle)
+        assert ok
+    }
+}

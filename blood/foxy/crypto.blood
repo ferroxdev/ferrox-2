@@ -1,0 +1,225 @@
+namespace foxy
+
+/// A failure with one readable detail; every layer reports through this so callers print one line.
+pub enum FoxyError {
+    Message { text: str }
+    Rejected { status: u16 }
+    BlockedHost { status: u16 }
+    Stream
+    Frame
+    Io
+    Untrusted
+}
+
+pub fn msg(move text: str) -> FoxyError {
+    FoxyError.Message { text }
+}
+
+pub fn error_text(e: FoxyError) -> str {
+    match e {
+        FoxyError.Message { text } => text.clone(),
+        FoxyError.Rejected { status } => "edge answered ${status}",
+        FoxyError.BlockedHost { status } => "edge will not carry this target (${status})",
+        FoxyError.Stream => "the edge closed the stream".clone(),
+        FoxyError.Frame => "the edge sent a frame the carrier cannot read".clone(),
+        FoxyError.Io => "the carrier io failed".clone(),
+        FoxyError.Untrusted => "this device does not trust the edge's certificate".clone(),
+    }
+}
+
+pub fn failure_reply(e: FoxyError) -> u8 {
+    match e {
+        FoxyError.Rejected { status } => if status >= 502u16 && status <= 504u16 { 0x04u8 } else { 0x01u8 },
+        FoxyError.BlockedHost { .. } => 0x04u8,
+        FoxyError.Stream => 0x06u8,
+        FoxyError.Frame => 0x01u8,
+        FoxyError.Io => 0x01u8,
+        FoxyError.Untrusted => 0x01u8,
+        FoxyError.Message { .. } => 0x01u8,
+    }
+}
+
+pub fn foxy_pass_rejected(status: u16) -> bool {
+    status == 401u16 || status == 403u16 || status == 407u16
+}
+
+const HEX_VAL: [u8; 256] = [255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,0,1,2,3,4,5,6,7,8,9,255,255,255,255,255,255,255,10,11,12,13,14,15,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,10,11,12,13,14,15,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255]
+
+pub fn hex_digit(b: u8) -> Option<u8> {
+    let v = HEX_VAL[b.to_u64()]
+    if v == 255 {
+        .None
+    } else {
+        .Some(v)
+    }
+}
+
+pub fn hex_encode(bytes: [u8]) -> str {
+    std.enc.hex_str(bytes)
+}
+
+@inline(always)
+fn hex_decode_chunk32(bytes: [u8], at: u64, mut out: [u8], o: u64) -> bool {
+    let digit_tbl = std.simd.u8x16.from_array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 0, 0, 0, 0, 0])
+    let alpha_tbl = std.simd.u8x16.from_array([0, 10, 11, 12, 13, 14, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    let idx_even = std.simd.u8x16.from_array([0, 2, 4, 6, 8, 10, 12, 14, 0, 0, 0, 0, 0, 0, 0, 0])
+    let idx_odd = std.simd.u8x16.from_array([1, 3, 5, 7, 9, 11, 13, 15, 0, 0, 0, 0, 0, 0, 0, 0])
+    let idx_dup = std.simd.u8x16.from_array([0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7])
+    let mask_lo = std.simd.boolx16.from_bitmask(0x00ffu32)
+    let low_mask = std.simd.u8x16.splat(15)
+    let v0 = std.simd.u8x16.load(bytes, at)
+    let v1 = std.simd.u8x16.load(bytes, at + 16)
+    let l0 = std.simd.u8x16.to_ascii_lower(v0)
+    let l1 = std.simd.u8x16.to_ascii_lower(v1)
+    let d0 = std.simd.u8x16.in_range(l0, '0', '9')
+    let d1 = std.simd.u8x16.in_range(l1, '0', '9')
+    let a0 = std.simd.u8x16.in_range(l0, 'a', 'f')
+    let a1 = std.simd.u8x16.in_range(l1, 'a', 'f')
+    if !std.simd.boolx16.all(d0 | a0) || !std.simd.boolx16.all(d1 | a1) {
+        return false
+    }
+    let n0 = std.simd.u8x16.select(
+        d0,
+        std.simd.u8x16.swizzle(digit_tbl, v0 & low_mask),
+        std.simd.u8x16.swizzle(alpha_tbl, v0 & low_mask)
+    )
+    let n1 = std.simd.u8x16.select(
+        d1,
+        std.simd.u8x16.swizzle(digit_tbl, v1 & low_mask),
+        std.simd.u8x16.swizzle(alpha_tbl, v1 & low_mask)
+    )
+    let e0 = std.simd.u8x16.swizzle(n0, idx_even)
+    let o0 = std.simd.u8x16.swizzle(n0, idx_odd)
+    let e1 = std.simd.u8x16.swizzle(n1, idx_even)
+    let o1 = std.simd.u8x16.swizzle(n1, idx_odd)
+    let twice0 = std.simd.u8x16.wrapping_add(e0, e0)
+    let quad0 = std.simd.u8x16.wrapping_add(twice0, twice0)
+    let eight0 = std.simd.u8x16.wrapping_add(quad0, quad0)
+    let sixteen0 = std.simd.u8x16.wrapping_add(eight0, eight0)
+    let packed0 = std.simd.u8x16.wrapping_add(sixteen0, o0)
+    let twice1 = std.simd.u8x16.wrapping_add(e1, e1)
+    let quad1 = std.simd.u8x16.wrapping_add(twice1, twice1)
+    let eight1 = std.simd.u8x16.wrapping_add(quad1, quad1)
+    let sixteen1 = std.simd.u8x16.wrapping_add(eight1, eight1)
+    let packed1 = std.simd.u8x16.wrapping_add(sixteen1, o1)
+    let d0v = std.simd.u8x16.swizzle(packed0, idx_dup)
+    let d1v = std.simd.u8x16.swizzle(packed1, idx_dup)
+    let combined = std.simd.u8x16.select(mask_lo, d0v, d1v)
+    std.simd.u8x16.store(combined, mut out, o)
+    true
+}
+
+pub fn hex_decode_exact_into(text: str, mut out: [u8]) -> Option<u64> {
+    let bytes: [u8] = text
+    if bytes.len() % 2 != 0 {
+        return .None
+    }
+    let want = bytes.len() / 2
+    if want > out.len() {
+        return .None
+    }
+    let i: u64 = 0
+    while i + 16 <= want && i * 2 + 32 <= bytes.len() {
+        if !hex_decode_chunk32(bytes, i * 2, mut out, i) {
+            return .None
+        }
+        i += 16
+    }
+    while i < want {
+        let h = HEX_VAL[bytes[i * 2].to_u64()]
+        if h == 255 {
+            return .None
+        }
+        let l = HEX_VAL[bytes[i * 2 + 1].to_u64()]
+        if l == 255 {
+            return .None
+        }
+        out[i] = (h << 4) | l
+        i += 1
+    }
+    .Some(want)
+}
+
+/// Strict decode of exactly `want` bytes; any bad digit or wrong length answers None.
+pub fn hex_decode_exact(text: str, want: u64) -> Option<Vec<u8>> {
+    if text.len() != want * 2 {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(want)
+    for i in 0..want {
+        let h = HEX_VAL[text.byte(i * 2).to_u64()]
+        let l = HEX_VAL[text.byte(i * 2 + 1).to_u64()]
+        if h == 255 || l == 255 {
+            return .None
+        }
+        out.push((h << 4) | l)
+    }
+    .Some(out)
+}
+
+/// Pairs that are not hex are skipped, and a trailing odd byte is ignored, as the Rust lane does.
+pub fn hex_decode_skip(text: str) -> Vec<u8> {
+    let bytes: [u8] = text
+    let out: Vec<u8> = Vec.with_capacity(bytes.len() / 2)
+    let pairs = bytes.len() / 2
+    for i in 0..pairs {
+        let h = HEX_VAL[bytes[i * 2].to_u64()]
+        if h == 255 {
+            continue
+        }
+        let l = HEX_VAL[bytes[i * 2 + 1].to_u64()]
+        if l == 255 {
+            continue
+        }
+        out.push((h << 4) | l)
+    }
+    out
+}
+
+pub fn hex_decode_skip_into(text: str, mut out: [u8]) -> u64 {
+    let bytes: [u8] = text
+    let pairs = bytes.len() / 2
+    let len: u64 = 0
+    for i in 0..pairs {
+        let h = HEX_VAL[bytes[i * 2].to_u64()]
+        if h == 255 {
+            continue
+        }
+        let l = HEX_VAL[bytes[i * 2 + 1].to_u64()]
+        if l == 255 {
+            continue
+        }
+        if len < out.len() {
+            out[len] = (h << 4) | l
+            len += 1
+        }
+    }
+    len
+}
+
+pub fn hkdf_extract(salt: [u8], ikm: [u8]) -> [u8; 32] {
+    std.crypto.hkdf_sha256_extract(salt, ikm)
+}
+
+pub fn hkdf_expand(prk: [u8], info: [u8], want: u64) -> Vec<u8> {
+    std.crypto.hkdf_sha256_expand(prk, info, want) ?? Vec.new()
+}
+
+pub fn hmac_sha256(key: [u8], data: [u8]) -> [u8; 32] {
+    std.crypto.hmac_sha256(key, data)
+}
+
+pub fn sha256(data: [u8]) -> [u8; 32] {
+    std.crypto.sha256(data)
+}
+
+pub fn base64_encode(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, .Standard)
+}
+
+/// Decodes standard base64 with padding; returns None on malformed input.
+pub fn base64_decode(text: str) -> Option<Vec<u8>> {
+    let bytes: [u8] = text
+    let raw = std.enc.base64_decode_vec(bytes, .Standard) ?? Vec.new()
+    .Some(raw)
+}

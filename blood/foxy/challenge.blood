@@ -1,0 +1,1547 @@
+namespace foxy
+
+// Cookie jar, HTTP challenge solver and Fastly challenge answers, matching
+// crates/ferrox-app/src/foxy_challenge.rs.
+
+pub const FIREFOX_VERSION: str = "159.0"
+pub const BROWSER_AGENT: str = "Mozilla/5.0 (X11; Linux x86_64; rv:159.0) Gecko/20100101 Firefox/159.0"
+pub const BROWSER_LANGUAGE: str = "en-US,en;q=0.5"
+pub const HTML_ACCEPT: str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+pub const CHALLENGE_MAX_ROUNDS: u64 = 3
+pub const CHALLENGE_MAX_ATTEMPTS: u64 = 5
+pub const POW_BASE_CAP: u64 = 4096
+pub const MAX_COOKIES: u64 = 128
+
+pub enum Agent {
+    Api,
+    Fxa,
+    Page,
+    PageApi,
+    Text,
+    TextApi,
+}
+
+pub fn Agent.user_agent(a: Agent, fxa_ua: str) -> str {
+    match a {
+        .Api | .PageApi | .TextApi => API_USER_AGENT.clone(),
+        .Fxa | .Page | .Text => if fxa_ua.len() > 0 { fxa_ua } else { FXA_USER_AGENT.clone() },
+    }
+}
+
+pub fn Agent.accept(a: Agent) -> str {
+    match a {
+        .Api | .Fxa => JSON_ACCEPT.clone(),
+        .Page | .PageApi => HTML_ACCEPT.clone(),
+        .Text | .TextApi => "text/plain".clone(),
+    }
+}
+
+pub enum ChallengeError {
+    Unsolved,
+    Unsupported,
+    Absent,
+}
+
+pub struct CookieEntry {
+    pub name: str,
+    pub domain: str,
+    pub value: str,
+    pub host_only: bool,
+}
+
+pub struct Jar {
+    pub items: Vec<CookieEntry>,
+}
+
+pub fn Jar.new() -> Jar {
+    Jar { items: Vec.new() }
+}
+
+fn ch_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+fn ch_eq_i(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() {
+        return false
+    }
+    for i in 0..ab.len() {
+        if ch_lower(ab[i]) != ch_lower(bb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn ch_ends_i(a: str, suffix: str) -> bool {
+    let ab: [u8] = a
+    let sb: [u8] = suffix
+    if ab.len() < sb.len() {
+        return false
+    }
+    let off = ab.len() - sb.len()
+    for i in 0..sb.len() {
+        if ch_lower(ab[off + i]) != ch_lower(sb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn ch_slice(text: str, start: u64, end: u64) -> str {
+    let b: [u8] = text
+    std.text.from_utf8_slice(b[start..end]) ?? ""
+}
+
+fn ch_trim(text: str) -> str {
+    std.text.trim(text)
+}
+
+fn ch_find_byte(text: str, c: u8) -> Option<u64> {
+    let b: [u8] = text
+    let at = std.bytes.find_byte(b, 0, b.len(), c)
+    if at >= b.len() { .None } else { .Some(at) }
+}
+
+fn ch_find_byte_from(text: str, c: u8, from: u64) -> Option<u64> {
+    let b: [u8] = text
+    if from >= b.len() {
+        return .None
+    }
+    let at = std.bytes.find_byte(b, from, b.len(), c)
+    if at >= b.len() { .None } else { .Some(at) }
+}
+
+fn ch_find_sub(text: str, needle: str, from: u64) -> Option<u64> {
+    if from > text.len() {
+        return .None
+    }
+    std.text.find_sub_in(text, from, text.len(), needle)
+}
+
+fn ch_host_in_domain(host: str, domain: str) -> bool {
+    if ch_eq_i(host, domain) {
+        return true
+    }
+    let hb: [u8] = host
+    let db: [u8] = domain
+    hb.len() > db.len() && hb[hb.len() - db.len() - 1] == '.' && ch_ends_i(host, domain)
+}
+
+fn ch_domain_contains_dot(domain: str) -> bool {
+    let b: [u8] = domain
+    for i in 0..b.len() {
+        if b[i] == '.' {
+            return true
+        }
+    }
+    false
+}
+
+fn ch_key_cmp(name_a: str, domain_a: str, name_b: str, domain_b: str) -> i64 {
+    let na: [u8] = name_a
+    let nb: [u8] = name_b
+    let n = if na.len() < nb.len() { na.len() } else { nb.len() }
+    let i: u64 = 0
+    while i < n {
+        if na[i] < nb[i] {
+            return -1
+        }
+        if na[i] > nb[i] {
+            return 1
+        }
+        i += 1
+    }
+    if na.len() < nb.len() {
+        return -1
+    }
+    if na.len() > nb.len() {
+        return 1
+    }
+    let da: [u8] = domain_a
+    let db: [u8] = domain_b
+    let m = if da.len() < db.len() { da.len() } else { db.len() }
+    let j: u64 = 0
+    while j < m {
+        if da[j] < db[j] {
+            return -1
+        }
+        if da[j] > db[j] {
+            return 1
+        }
+        j += 1
+    }
+    if da.len() < db.len() {
+        return -1
+    }
+    if da.len() > db.len() {
+        return 1
+    }
+    0
+}
+
+pub fn Jar.header(j: Jar, host: str) -> Option<str> {
+    let out = std.text.with_capacity(64)
+    for entry in j.items {
+        let matches = if entry.host_only {
+            ch_eq_i(host, entry.domain)
+        } else {
+            ch_host_in_domain(host, entry.domain)
+        }
+        if !matches {
+            continue
+        }
+        if out.len() > 0 {
+            out.push("; ")
+        }
+        out.push(entry.name)
+        out.push("=")
+        out.push(entry.value)
+    }
+    if out.len() > 0 { .Some(out) } else { .None }
+}
+
+const CH_I64_MAX: u64 = 9223372036854775807u64
+const CH_I64_MIN_MAG: u64 = 9223372036854775808u64
+
+fn ch_parse_i64_digits(text: str) -> Option<i64> {
+    let b: [u8] = text
+    if b.len() == 0 {
+        return .None
+    }
+    let at: u64 = 0
+    let neg = false
+    if b[0] == '-' {
+        neg = true
+        at = 1
+    } else if b[0] == '+' {
+        at = 1
+    }
+    if at >= b.len() {
+        return .None
+    }
+    let limit = if neg { CH_I64_MIN_MAG } else { CH_I64_MAX }
+    let acc: u64 = 0
+    let i = at
+    while i < b.len() {
+        let c = b[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let d = (c - '0').to_u64()
+        if acc > (limit - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+        i += 1
+    }
+    if neg {
+        if acc == CH_I64_MIN_MAG {
+            .Some(0i64 - 9223372036854775807i64 - 1i64)
+        } else {
+            .Some(0i64 - acc.to_i64())
+        }
+    } else {
+        .Some(acc.to_i64())
+    }
+}
+
+fn ch_parse_u32_digits(text: str) -> Option<u32> {
+    let b: [u8] = text
+    if b.len() == 0 {
+        return .None
+    }
+    let at: u64 = if b[0] == '+' { 1u64 } else { 0u64 }
+    if at >= b.len() {
+        return .None
+    }
+    let acc: u32 = 0
+    let i = at
+    while i < b.len() {
+        let c = b[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let d = (c - '0').to_u32()
+        if acc > 429_496_729u32 || (acc == 429_496_729u32 && d > 5u32) {
+            return .None
+        }
+        acc = acc * 10u32 + d
+        i += 1
+    }
+    .Some(acc)
+}
+
+fn ch_month_number(month: str) -> Option<u32> {
+    let b: [u8] = month
+    if b.len() < 3 {
+        return .None
+    }
+    let head = ch_slice(month, 0, 3)
+    if ch_eq_i(head, "jan") { .Some(1) }
+    else if ch_eq_i(head, "feb") { .Some(2) }
+    else if ch_eq_i(head, "mar") { .Some(3) }
+    else if ch_eq_i(head, "apr") { .Some(4) }
+    else if ch_eq_i(head, "may") { .Some(5) }
+    else if ch_eq_i(head, "jun") { .Some(6) }
+    else if ch_eq_i(head, "jul") { .Some(7) }
+    else if ch_eq_i(head, "aug") { .Some(8) }
+    else if ch_eq_i(head, "sep") { .Some(9) }
+    else if ch_eq_i(head, "oct") { .Some(10) }
+    else if ch_eq_i(head, "nov") { .Some(11) }
+    else if ch_eq_i(head, "dec") { .Some(12) }
+    else { .None }
+}
+
+fn ch_parse_clock(clock: str) -> Option<(u32, u32, u32)> {
+    let b: [u8] = clock
+    let p1 = ch_find_byte(clock, ':') ?? return .None
+    let p2 = ch_find_byte_from(clock, ':', p1 + 1) ?? return .None
+    let p3 = ch_find_byte_from(clock, ':', p2 + 1)
+    if p3 is .Some(_) {
+        return .None
+    }
+    let hs = ch_parse_u32_digits(ch_slice(clock, 0, p1)) ?? return .None
+    let ms = ch_parse_u32_digits(ch_slice(clock, p1 + 1, p2)) ?? return .None
+    let ss = ch_parse_u32_digits(ch_slice(clock, p2 + 1, b.len())) ?? return .None
+    if hs > 23 || ms > 59 || ss > 60 {
+        return .None
+    }
+    .Some((hs, ms, ss))
+}
+
+fn ch_days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era_base = if y >= 0 { y } else { y - 399 }
+    let era = era_base / 400
+    let yoe = y - era * 400
+    let m = month.to_i64()
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + day.to_i64() - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+pub fn http_date(value: str) -> Option<u64> {
+    let parts = std.text.split_whitespace(value)
+    let year: i64 = 0
+    let month: u32 = 0
+    let day: u32 = 0
+    let clock = "".clone()
+    if parts.len() == 6 {
+        if parts[5] != "GMT" {
+            return .None
+        }
+        day = ch_parse_u32_digits(parts[1]) ?? return .None
+        month = ch_month_number(parts[2]) ?? return .None
+        year = ch_parse_i64_digits(parts[3]) ?? return .None
+        clock = parts[4].clone()
+    } else if parts.len() == 4 {
+        if parts[3] != "GMT" {
+            return .None
+        }
+        let date = parts[1]
+        let d1 = ch_find_byte(date, '-') ?? return .None
+        let d2 = ch_find_byte_from(date, '-', d1 + 1) ?? return .None
+        let d3 = ch_find_byte_from(date, '-', d2 + 1)
+        let year_end = match d3 {
+            .Some(v) => v,
+            .None => date.len(),
+        }
+        day = ch_parse_u32_digits(ch_slice(date, 0, d1)) ?? return .None
+        month = ch_month_number(ch_slice(date, d1 + 1, d2)) ?? return .None
+        let ys = ch_slice(date, d2 + 1, year_end)
+        let yb: [u8] = ys
+        if yb.len() == 2 {
+            let short = ch_parse_i64_digits(ys) ?? return .None
+            year = if short >= 70 { 1900 + short } else { 2000 + short }
+        } else {
+            year = ch_parse_i64_digits(ys) ?? return .None
+        }
+        clock = parts[2].clone()
+    } else if parts.len() == 5 {
+        month = ch_month_number(parts[1]) ?? return .None
+        day = ch_parse_u32_digits(parts[2]) ?? return .None
+        clock = parts[3].clone()
+        year = ch_parse_i64_digits(parts[4]) ?? return .None
+    } else {
+        return .None
+    }
+    if year < 1601 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31 {
+        return .None
+    }
+    let parsed_clock = ch_parse_clock(clock) ?? return .None
+    let (hour, minute, second) = parsed_clock
+    let days = ch_days_from_civil(year, month, day)
+    let secs = days * 86400 + hour.to_i64() * 3600 + minute.to_i64() * 60 + second.to_i64()
+    if secs < 0 { .Some(0) } else { .Some(secs.to_u64()) }
+}
+
+fn ch_find_cookie_index(j: Jar, name: str, domain: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < j.items.len() {
+        if j.items[i].name == name && j.items[i].domain == domain {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn Jar.absorb(mut j: Jar, host: str, reply: HttpReply) needs { std.sys.Clock } {
+    let response_host = std.text.ascii_lower_str(host)
+    for pair in reply.headers {
+        if !ch_eq_i(pair.0, "set-cookie") {
+            continue
+        }
+        let raw = pair.1
+        let semi = match ch_find_byte(raw, ';') {
+            .Some(v) => v,
+            .None => raw.len(),
+        }
+        let first = ch_slice(raw, 0, semi)
+        let eq = ch_find_byte(first, '=') ?? continue
+        let raw_name = ch_slice(first, 0, eq)
+        let raw_value = ch_slice(first, eq + 1, first.len())
+        let named_domain: Option<str> = .None
+        let max_age: Option<i64> = .None
+        let expires: Option<str> = .None
+        if semi < raw.len() {
+            let attrs = ch_slice(raw, semi + 1, raw.len())
+            let ab: [u8] = attrs
+            let start: u64 = 0
+            while start <= ab.len() {
+                let sep = std.bytes.find_byte(ab, start, ab.len(), ';')
+                let part = ch_trim(ch_slice(attrs, start, sep))
+                if part.len() > 0 {
+                    match ch_find_byte(part, '=') {
+                        .Some(eq2) => {
+                            let key = ch_trim(ch_slice(part, 0, eq2))
+                            let value = ch_slice(part, eq2 + 1, part.len())
+                            if ch_eq_i(key, "domain") {
+                                let vb: [u8] = value
+                                let at: u64 = 0
+                                while at < vb.len() && vb[at] == '.' {
+                                    at += 1
+                                }
+                                named_domain = .Some(std.text.ascii_lower_str(ch_slice(value, at, vb.len())))
+                            } else if ch_eq_i(key, "max-age") {
+                                max_age = ch_parse_i64_digits(ch_trim(value))
+                            } else if ch_eq_i(key, "expires") {
+                                expires = .Some(ch_trim(value))
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+                if sep >= ab.len() {
+                    break
+                }
+                start = sep + 1
+            }
+        }
+        let remove = match max_age {
+            .Some(seconds) => seconds <= 0,
+            .None => match expires {
+                .Some(exp) => match http_date(exp) {
+                    .Some(at) => at <= epoch_secs(),
+                    .None => false,
+                },
+                .None => false,
+            },
+        }
+        let host_only = named_domain is .None
+        let domain_raw = match named_domain {
+            .Some(d) => d,
+            .None => response_host.clone(),
+        };
+        let domain = domain_raw
+        if domain != response_host {
+            if !(ch_domain_contains_dot(domain) && ch_host_in_domain(response_host, domain)) {
+                continue
+            }
+        }
+        let name = ch_trim(raw_name)
+        if remove {
+            match ch_find_cookie_index(j, name, domain) {
+                .Some(idx) => {
+                    let _ = j.items.remove(idx) ?? CookieEntry { name: "".clone(), domain: "".clone(), value: "".clone(), host_only: true }
+                },
+                .None => {},
+            }
+            continue
+        }
+        let dq = ch_find_byte(raw_value, '"')
+        let value_raw = match dq {
+            .Some(at) => ch_slice(raw_value, 0, at),
+            .None => raw_value.clone(),
+        }
+        if name.len() > 128 || value_raw.len() > 4096 {
+            continue
+        }
+        let existing = ch_find_cookie_index(j, name, domain)
+        if existing is .Some(idx) {
+            j.items[idx].value = value_raw
+            j.items[idx].host_only = host_only
+            continue
+        }
+        if j.items.len() >= MAX_COOKIES {
+            let _ = j.items.remove(0) ?? CookieEntry { name: "".clone(), domain: "".clone(), value: "".clone(), host_only: true }
+        }
+        let entry = CookieEntry { name: name.clone(), domain: domain.clone(), value: value_raw, host_only }
+        if j.items.len() == 0 {
+            j.items.push(entry)
+            continue
+        }
+        let pos: u64 = 0
+        while pos < j.items.len() {
+            let cmp = ch_key_cmp(name, domain, j.items[pos].name, j.items[pos].domain)
+            if cmp < 0 {
+                break
+            }
+            pos += 1
+        }
+        let _ = j.items.insert(pos, entry) ?? ()
+    }
+}
+
+pub fn challenge_encode(text: str) -> str {
+    let HEX: [u8; 16] = ['0','1','2','3','4','5','6','7','8','9','A','B','C','D','E','F']
+    let b: [u8] = text
+    let out = std.text.with_capacity(b.len() * 3)
+    for i in 0..b.len() {
+        let byte = b[i]
+        let safe = (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z') || (byte >= '0' && byte <= '9') || byte == '-' || byte == '_' || byte == '.' || byte == '~'
+        if safe {
+            std.text.push_byte(mut out, byte & 127)
+        } else if byte == ' ' {
+            out.push("%20")
+        } else {
+            out.push("%")
+            std.text.push_byte(mut out, HEX[(byte >> 4).to_u64()] & 127)
+            std.text.push_byte(mut out, HEX[(byte & 15u8).to_u64()] & 127)
+        }
+    }
+    out
+}
+
+fn ch_parse_hex_target(target: str) -> Option<[u8; 32]> {
+    let bytes = hex_decode_skip(target)
+    if bytes.len() != 32 {
+        return .None
+    }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        out[i] = bytes[i]
+    }
+    .Some(out)
+}
+
+pub fn solve_pow(base: str, target: str) -> Option<[u8; 2]> {
+    if base.len() > POW_BASE_CAP {
+        return .None
+    }
+    let want = ch_parse_hex_target(target) ?? return .None
+    let ALPHABET: [u8; 62] = [97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,48,49,50,51,52,53,54,55,56,57]
+    let bb: [u8] = base
+    let input: Vec<u8> = Vec.with_capacity(bb.len() + 2)
+    for i in 0..bb.len() {
+        input.push(bb[i])
+    }
+    input.push(0u8)
+    input.push(0u8)
+    for hi in 0..62 {
+        for lo in 0..62 {
+            input[bb.len()] = ALPHABET[hi]
+            input[bb.len() + 1] = ALPHABET[lo]
+            let digest = sha256(input)
+            let same = true
+            for i in 0..32 {
+                if digest[i] != want[i] {
+                    same = false
+                    break
+                }
+            }
+            if same {
+                let pair: [u8; 2] = [ALPHABET[hi], ALPHABET[lo]]
+                return .Some(pair)
+            }
+        }
+    }
+    .None
+}
+
+fn ch_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try {
+        c.opt_field(key)?
+    } catch {
+        _ => .None,
+    }
+}
+
+fn ch_kind_of(c: std.json.Cursor) -> Option<std.json.Kind> {
+    try {
+        .Some(c.kind()?)
+    } catch {
+        _ => .None,
+    }
+}
+
+fn ch_str_of(c: std.json.Cursor) -> Option<str> {
+    try {
+        .Some(c.as_str()?)
+    } catch {
+        _ => .None,
+    }
+}
+
+fn ch_str_field(c: std.json.Cursor, key: str) -> str {
+    match ch_field(c, key) {
+        .Some(v) => ch_str_of(v) ?? "".clone(),
+        .None => "".clone(),
+    }
+}
+
+fn ch_opt_str_field(c: std.json.Cursor, key: str) -> Option<str> {
+    match ch_field(c, key) {
+        .Some(v) => ch_str_of(v),
+        .None => .None,
+    }
+}
+
+pub fn looks_like_challenge(page: str) -> bool {
+    page.len() <= 2_000_000
+        && std.text.contains(page, "/_fs-ch-")
+        && (std.text.contains(page, "Client Challenge")
+            || std.text.contains(page, "script.js")
+            || std.text.contains(page, "fst-post-back"))
+}
+
+pub fn trusted_origin(origin: str, own: str) -> bool {
+    let host = if std.text.starts_with(origin, "https://") { ch_slice(origin, 8, origin.len()) } else { origin.clone() }
+    for i in 0..host.len() {
+        if host.byte(i) == ':' {
+            return false
+        }
+    }
+    ch_eq_i(host, own) || ch_ends_i(host, ".firefox.com")
+}
+
+pub fn origin_of(page: str) -> Option<str> {
+    let from: u64 = 0
+    loop {
+        let at = ch_find_sub(page, "https://", from) ?? break
+        let rest_start = at + 8
+        let b: [u8] = page
+        let end = rest_start
+        while end < b.len() {
+            let c = b[end]
+            let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == ':'
+            if !ok {
+                break
+            }
+            end += 1
+        }
+        if end > rest_start {
+            let after = ch_slice(page, end, page.len())
+            if std.text.starts_with(after, "/_fs-ch-") {
+                let host = ch_slice(page, rest_start, end)
+                return .Some(std.text.concat("https://", host))
+            }
+        }
+        from = at + 8
+        if from >= page.len() {
+            break
+        }
+    }
+    .None
+}
+
+pub fn prefix_of(page: str) -> Option<str> {
+    let at = ch_find_sub(page, "/_fs-ch-", 0) ?? return .None
+    let rest_start = at + 8
+    let b: [u8] = page
+    let end = rest_start
+    while end < b.len() {
+        let c = b[end]
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+        if !ok {
+            break
+        }
+        end += 1
+    }
+    if end == rest_start {
+        return .None
+    }
+    .Some(ch_slice(page, at, end))
+}
+
+fn ch_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0b || c == 0x0c
+}
+
+fn ch_split_list(script: str, start: u64) -> Option<(str, u64)> {
+    let b: [u8] = script
+    let pos = start
+    while pos < b.len() && ch_ws(b[pos]) {
+        pos += 1
+    }
+    if pos >= b.len() || b[pos] != '[' {
+        return .None
+    }
+    let open = pos
+    let depth: u64 = 0
+    let quoted = false
+    while pos < b.len() {
+        let c = b[pos]
+        if c == '"' {
+            quoted = !quoted
+        } else if !quoted && c == '[' {
+            depth += 1
+        } else if !quoted && c == ']' {
+            depth -= 1
+            if depth == 0 {
+                let list = ch_slice(script, open, pos + 1)
+                return .Some((list, pos + 1))
+            }
+        }
+        pos += 1
+    }
+    .None
+}
+
+fn ch_quoted(script: str, tail_start: u64) -> Option<str> {
+    let b: [u8] = script
+    let pos = tail_start
+    while pos < b.len() && ch_ws(b[pos]) {
+        pos += 1
+    }
+    if pos >= b.len() || b[pos] != ',' {
+        return .None
+    }
+    pos += 1
+    while pos < b.len() && ch_ws(b[pos]) {
+        pos += 1
+    }
+    if pos >= b.len() || b[pos] != '"' {
+        return .None
+    }
+    pos += 1
+    let start = pos
+    while pos < b.len() {
+        if b[pos] == '"' {
+            return .Some(ch_slice(script, start, pos))
+        }
+        pos += 1
+    }
+    .None
+}
+
+fn ch_json_complete(text: str) -> bool {
+    let b: [u8] = text
+    let cur = std.json.Cursor.new(b)
+    let doc: Option<std.json.Cursor> = try {
+        cur.next_doc()?
+    } catch {
+        _ => .None,
+    };
+    if doc is .None {
+        return false
+    }
+    let tail: Result<Option<std.json.Cursor>, std.json.Bad> = try {
+        Result.Ok(cur.next_doc()?)
+    } catch {
+        _ => return false,
+    };
+    match tail {
+        .Ok(.None) => true,
+        _ => false,
+    }
+}
+
+fn ch_valid_json(text: str) -> bool {
+    ch_json_complete(text)
+}
+
+pub fn parse_init(script: str) -> Option<(str, str)> {
+    let found: Option<(str, str)> = .None
+    let from: u64 = 0
+    loop {
+        let at = ch_find_sub(script, "init(", from) ?? break
+        let rest_start = at + 5
+        from = at + 5
+        match ch_split_list(script, rest_start) {
+            .Some(parts) => {
+                let (list, tail_start) = parts
+                match ch_quoted(script, tail_start) {
+                    .Some(token) => {
+                        if ch_valid_json(list) {
+                            found = .Some((list.clone(), token.clone()))
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
+    found
+}
+
+pub fn sanitize_captcha(text: str) -> Option<str> {
+    let b: [u8] = text
+    let out = std.text.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c = b[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if ok {
+            std.text.push_byte(mut out, c & 127)
+        }
+    }
+    if out.len() == 0 { .None } else { .Some(out) }
+}
+
+pub fn captcha_image(data: str) -> Option<Vec<u8>> {
+    let coded_raw = match ch_find_sub(data, "base64,", 0) {
+        .Some(at) => ch_slice(data, at + 7, data.len()),
+        .None => data.clone(),
+    }
+    let coded = ch_trim(coded_raw)
+    let cb: [u8] = coded
+    let bytes = try {
+        std.enc.base64_decode_vec(cb, .Standard)?
+    } catch {
+        _ => return .None,
+    };
+    if bytes.len() == 0 {
+        return .None
+    }
+    .Some(bytes)
+}
+
+pub fn captcha_extension(data: str) -> str {
+    if std.text.starts_with(data, "data:image/png") { "png".clone() } else { "jpg".clone() }
+}
+
+pub fn captcha_data_url(bytes: [u8], extension: str) -> str {
+    let head = std.text.concat("data:image/", extension)
+    let head = std.text.concat(head, ";base64,")
+    std.text.concat(head, base64_encode(bytes))
+}
+
+fn ch_vision_url(base: str) -> str {
+    if std.text.ends_with(base, "/v1") {
+        std.text.concat(base, "/chat/completions")
+    } else {
+        std.text.concat(base, "/v1/chat/completions")
+    }
+}
+
+fn ch_vision_body(model: str, image: str) -> str {
+    let out = std.text.with_capacity(model.len() + image.len() + 320)
+    out.push("{\"model\":\"")
+    escape_json_into(model, mut out)
+    out.push("\",\"temperature\":0,\"max_tokens\":32,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Read CAPTCHA characters exactly. Return only characters, no spaces.\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"")
+    escape_json_into(image, mut out)
+    out.push("\"}}]}]}")
+    out
+}
+
+struct Vision {
+    url: str,
+    key: str,
+    model: str,
+}
+
+fn ch_vision_from_env() -> Option<Vision> needs { std.sys.Env } {
+    let base_raw = match std.sys.Env.var("VISION_API_BASE_URL") {
+        .Some(v) => v,
+        .None => return .None,
+    };
+    let key = match std.sys.Env.var("VISION_API_KEY") {
+        .Some(v) => v,
+        .None => return .None,
+    };
+    let model = match std.sys.Env.var("VISION_MODEL") {
+        .Some(v) => v,
+        .None => return .None,
+    };
+    let bb: [u8] = base_raw
+    let end = bb.len()
+    while end > 0 && bb[end - 1] == '/' {
+        end -= 1
+    }
+    let base = ch_slice(base_raw, 0, end)
+    if base.len() == 0 || key.len() == 0 || model.len() == 0 {
+        return .None
+    }
+    .Some(Vision { url: ch_vision_url(base), key, model })
+}
+
+fn ch_ask_vision(vision: Vision, image: str) -> Option<str>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls } {
+    let ep = Endpoint.parse(vision.url.clone()) ?? return .None
+    if ep.port != 443 {
+        return .None
+    }
+    let auth = std.text.concat("Bearer ", vision.key)
+    let body = ch_vision_body(vision.model, image)
+    let headers: Vec<(str, str)> = Vec.with_capacity(2)
+    headers.push(("Authorization".clone(), auth))
+    headers.push(("Content-Type".clone(), JSON_ACCEPT.clone()))
+    let body_bytes: [u8] = std.bytes.of_str(body)
+    let reply_res: Result<HttpReply, FoxyError> = try {
+        Result.Ok(http_request_tls(ep.host.clone(), ep.port, "POST".clone(), ep.base.clone(), headers, body_bytes, ASK_TIMEOUT_MS, MAX_BODY)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let reply = match reply_res {
+        .Ok(r) => r,
+        .Err(_) => return .None,
+    };
+    if reply.status < 200 || reply.status >= 300 {
+        return .None
+    }
+    let text = HttpReply.text(reply)
+    if !ch_json_complete(text) {
+        return .None
+    }
+    let bytes: [u8] = std.bytes.of_str(text)
+    let doc = std.json.Cursor.new(bytes)
+    let choices = ch_field(doc, "choices") ?? return .None
+    match ch_kind_of(choices) {
+        .Some(.Array) => {},
+        _ => return .None,
+    }
+    let cur = choices
+    let first: Option<std.json.Cursor> = try {
+        cur.next_elem()?
+    } catch {
+        _ => .None,
+    };
+    let choice = first ?? return .None
+    let message = ch_field(choice, "message") ?? return .None
+    let content = ch_opt_str_field(message, "content") ?? return .None
+    sanitize_captcha(content)
+}
+
+fn ch_ask_human(image: [u8], extension: str) -> Option<str>
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Clock } {
+    if !std.sys.Stdio.is_tty(0i32) {
+        return .None
+    }
+    let nonce_opt: Option<Vec<u8>> = try {
+        .Some(random_bytes(6)?)
+    } catch {
+        _ => .None,
+    };
+    let nonce = nonce_opt ?? return .None
+    let name = hex_encode(nonce)
+    let leaf = std.text.concat("ferrox-captcha-", name)
+    let leaf2 = std.text.concat(leaf, ".")
+    let leaf3 = std.text.concat(leaf2, extension)
+    let path = std.path.join(std.sys.temp_dir(), leaf3)
+    let os_path = std.path.OsPath.from_str(path.clone())
+    let fd = std.sys.Fs.open_mode_os(os_path, .CreateNew, 0o600) ?? return .None
+    let wrote: Result<(), std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.write_all(fd, image)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let closed: Result<(), std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.close(move fd)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    if wrote is .Err(_) || closed is .Err(_) {
+        remove_file_best(path)
+        return .None
+    }
+    let prompt = std.text.concat("the edge asks for a captcha: open ", path)
+    let prompt2 = std.text.concat(prompt, "\n")
+    let prompt3 = std.text.concat(prompt2, "captcha characters: ")
+    let wrote: Result<(), std.sys.IoError> = try {
+        Result.Ok(std.sys.Stdio.write_out(prompt3)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    if wrote is .Err(_) {
+        remove_file_best(path)
+        return .None
+    }
+    let line_opt = ch_read_line()
+    remove_file_best(path)
+    let line = line_opt ?? return .None
+    sanitize_captcha(line)
+}
+
+fn ch_read_line() -> Option<str> needs { std.sys.Stdio } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    let done = false
+    while !done && buf.len() < 8192u64 {
+        let before = buf.len()
+        let n: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Stdio.read_in(mut buf)?)
+        } catch {
+            err => Result.Err(err),
+        };
+        let got = match n {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        };
+        if got == 0 {
+            break
+        }
+        let view = buf.view_of()
+        let k = before
+        while k < view.len() {
+            if view[k] == '\n' {
+                done = true
+                break
+            }
+            k += 1
+        }
+    }
+    let view = buf.view_of()
+    let end = view.len()
+    let line_end = end
+    let i: u64 = 0
+    while i < end {
+        if view[i] == '\n' {
+            line_end = i
+            break
+        }
+        i += 1
+    }
+    let parsed: Result<str, ()> = try {
+        Result.Ok(std.text.from_utf8_slice(view[0..line_end])?)
+    } catch {
+        _ => Result.Err(())
+    };
+    match parsed {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+fn ch_captcha_answer(data: str) -> Result<str, ChallengeError>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls } {
+    let bytes = captcha_image(data) ?? return Result.Err(ChallengeError.Absent)
+    let extension = captcha_extension(data)
+    let data_url = captcha_data_url(bytes.view_of(), extension.clone())
+    let answer: Option<str> = .None
+    match ch_vision_from_env() {
+        .Some(vision) => {
+            answer = ch_ask_vision(vision, data_url)
+        },
+        .None => {},
+    }
+    if answer is .None {
+        answer = ch_ask_human(bytes.view_of(), extension)
+    }
+    match answer {
+        .Some(v) => Result.Ok(v),
+        .None => Result.Err(ChallengeError.Unsupported),
+    }
+}
+
+fn ch_page_headers(referer: Option<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity(7)
+    out.push(("Accept-Language".clone(), BROWSER_LANGUAGE.clone()))
+    match referer {
+        .Some(ref_url) => {
+            out.push(("Referer".clone(), ref_url.clone()))
+            out.push(("Sec-Fetch-Dest".clone(), "script".clone()))
+            out.push(("Sec-Fetch-Mode".clone(), "no-cors".clone()))
+            out.push(("Sec-Fetch-Site".clone(), "same-origin".clone()))
+        },
+        .None => {
+            out.push(("Sec-Fetch-Dest".clone(), "document".clone()))
+            out.push(("Sec-Fetch-Mode".clone(), "navigate".clone()))
+            out.push(("Sec-Fetch-Site".clone(), "none".clone()))
+            out.push(("Upgrade-Insecure-Requests".clone(), "1".clone()))
+        },
+    }
+    out
+}
+
+fn ch_cors_headers(referer: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity(7)
+    out.push(("Accept-Language".clone(), BROWSER_LANGUAGE.clone()))
+    out.push(("Referer".clone(), referer.clone()))
+    out.push(("Sec-Fetch-Dest".clone(), "empty".clone()))
+    out.push(("Sec-Fetch-Mode".clone(), "cors".clone()))
+    out.push(("Sec-Fetch-Site".clone(), "same-origin".clone()))
+    out
+}
+
+fn ch_get_as(
+    ep: Endpoint,
+    mut jar: Jar,
+    relay: Relay,
+    fxa_ua: str,
+    path: str,
+    agent: Agent,
+    referer: Option<str>,
+) -> Result<str, ChallengeError>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls } {
+    let headers = ch_page_headers(referer)
+    let reply_res = client_send(ep, mut jar, relay, fxa_ua, agent, "GET".clone(), path, headers, [], MAX_BODY)
+    let reply = match reply_res {
+        .Ok(r) => r,
+        .Err(_) => return Result.Err(ChallengeError.Absent),
+    };
+    if reply.status < 200 || reply.status >= 300 {
+        return Result.Err(ChallengeError.Absent)
+    }
+    Result.Ok(HttpReply.text(reply))
+}
+
+fn ch_solver_page(agent: Agent) -> Agent {
+    if agent is .Fxa { .Page } else { .PageApi }
+}
+
+fn ch_solver_agents(agent: Agent) -> Vec<Agent> {
+    let out: Vec<Agent> = Vec.with_capacity(2)
+    out.push(.Page)
+    if !(agent is .Fxa) {
+        out.push(.PageApi)
+    }
+    out
+}
+
+fn ch_fetch_pat(
+    ep: Endpoint,
+    mut jar: Jar,
+    relay: Relay,
+    fxa_ua: str,
+    prefix: str,
+    token: str,
+    agent: Agent,
+) -> Result<str, ChallengeError>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls } {
+    let origin = std.text.concat("https://", ep.host.clone())
+    let headers: Vec<(str, str)> = Vec.with_capacity(3)
+    headers.push(("Content-Type".clone(), JSON_ACCEPT.clone()))
+    headers.push(("Origin".clone(), origin))
+    headers.push(("Content-Length".clone(), "0".clone()))
+    let text_agent: Agent = if agent is .Page { Agent.Text } else { Agent.TextApi }
+    let path1 = std.text.concat(prefix, "/pat?token=")
+    let path2 = std.text.concat(path1, challenge_encode(token))
+    let reply_res = client_send(ep, mut jar, relay, fxa_ua, text_agent, "POST".clone(), path2, headers, [], MAX_BODY)
+    let reply = match reply_res {
+        .Ok(r) => r,
+        .Err(_) => return Result.Err(ChallengeError.Absent),
+    };
+    if reply.status == 400 || reply.status == 401 {
+        return Result.Ok("".clone())
+    }
+    if reply.status < 200 || reply.status >= 300 {
+        return Result.Err(ChallengeError.Absent)
+    }
+    let text = HttpReply.text(reply)
+    if !ch_json_complete(text) {
+        return Result.Err(ChallengeError.Absent)
+    }
+    let bytes: [u8] = std.bytes.of_str(text)
+    let doc = std.json.Cursor.new(bytes)
+    let kind = ch_kind_of(doc) ?? return Result.Err(ChallengeError.Absent)
+    match kind {
+        .Object => {},
+        _ => return Result.Err(ChallengeError.Absent),
+    }
+    let auth = ch_opt_str_field(doc, "auth") ?? return Result.Err(ChallengeError.Absent)
+    if auth.len() == 0 {
+        return Result.Err(ChallengeError.Absent)
+    }
+    Result.Ok(auth)
+}
+
+fn ch_data_str(data_opt: Option<std.json.Cursor>, key: str) -> str {
+    match data_opt {
+        .Some(data) => match ch_field(data, key) {
+            .Some(v) => ch_str_of(v) ?? "".clone(),
+            .None => "".clone(),
+        },
+        .None => "".clone(),
+    }
+}
+
+fn ch_answer(
+    ep: Endpoint,
+    mut jar: Jar,
+    relay: Relay,
+    fxa_ua: str,
+    prefix: str,
+    token: str,
+    challenge: std.json.Cursor,
+    agent: Agent,
+) -> Result<str, ChallengeError>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls } {
+    let kind = ch_str_field(challenge, "ty")
+    let data_opt = ch_field(challenge, "data")
+    if kind == "pow" {
+        let base = ch_data_str(data_opt, "base")
+        let hash = ch_data_str(data_opt, "hash")
+        let found = solve_pow(base.clone(), hash.clone()) ?? return Result.Err(ChallengeError.Absent)
+        let answer_text = std.text.from_utf8_slice(found) ?? ""
+        let out = std.text.with_capacity(base.len() + answer_text.len() + 96)
+        out.push("{\"ty\":\"pow\",\"base\":\"")
+        escape_json_into(base, mut out)
+        out.push("\",\"answer\":\"")
+        escape_json_into(answer_text, mut out)
+        out.push("\",\"hmac\":\"")
+        escape_json_into(ch_data_str(data_opt, "hmac"), mut out)
+        out.push("\",\"expires\":\"")
+        escape_json_into(ch_data_str(data_opt, "expires"), mut out)
+        out.push("\"}")
+        return Result.Ok(out)
+    }
+    if kind == "pat" {
+        let auth = ch_fetch_pat(ep, mut jar, relay, fxa_ua, prefix, token, agent)
+        let auth_value = match auth {
+            .Ok(v) => v,
+            .Err(e) => return Result.Err(e),
+        };
+        let out = std.text.with_capacity(auth_value.len() + 48)
+        out.push("{\"ty\":\"pat\",\"auth\":\"")
+        escape_json_into(auth_value, mut out)
+        out.push("\"}")
+        return Result.Ok(out)
+    }
+    if kind == "clientmetrics" {
+        return Result.Ok("{\"ty\":\"clientmetrics\",\"webdriver\":false,\"bot_detection_result\":{\"bot_detected\":false,\"bot_kind\":null},\"browser_metrics\":{\"client_data\":\"{}\",\"error_trace\":null}}".clone())
+    }
+    if kind == "captcha" {
+        let image = ch_data_str(data_opt, "image_b64")
+        let answer = ch_captcha_answer(image)
+        let value = match answer {
+            .Ok(v) => v,
+            .Err(e) => return Result.Err(e),
+        };
+        let out = std.text.with_capacity(value.len() + 32)
+        out.push("{\"ty\":\"captcha\",\"answer\":\"")
+        escape_json_into(value, mut out)
+        out.push("\"}")
+        return Result.Ok(out)
+    }
+    Result.Err(ChallengeError.Unsupported)
+}
+
+fn ch_confirm(
+    ep: Endpoint,
+    mut jar: Jar,
+    relay: Relay,
+    fxa_ua: str,
+    agent: Agent,
+) -> Result<(), ChallengeError>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls } {
+    let page = ch_get_as(ep, mut jar, relay, fxa_ua, "/".clone(), agent, .None)
+    let text = match page {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    };
+    if looks_like_challenge(text) {
+        return Result.Err(ChallengeError.Unsolved)
+    }
+    Result.Ok(())
+}
+
+fn ch_solve_page(
+    ep: Endpoint,
+    mut jar: Jar,
+    relay: Relay,
+    fxa_ua: str,
+    page: str,
+    agent: Agent,
+) -> Result<(), ChallengeError>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls } {
+    let prefix = prefix_of(page) ?? return Result.Err(ChallengeError.Absent)
+    let referer = std.text.concat("https://", std.text.concat(ep.host.clone(), "/"))
+    let script_path = std.text.concat(prefix, "/script.js?reload=true")
+    let script_res = ch_get_as(ep.clone(), mut jar, relay.clone(), fxa_ua, script_path, agent, .Some(referer.clone()))
+    let script = match script_res {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    };
+    let parsed = parse_init(script) ?? return Result.Err(ChallengeError.Absent)
+    let challenges0 = parsed.0
+    let token0 = parsed.1
+    let challenges = challenges0
+    let token = token0
+    let round: u64 = 0
+    while round < CHALLENGE_MAX_ROUNDS {
+        let cb: [u8] = std.bytes.of_str(challenges)
+        let array = std.json.Cursor.new(cb)
+        let answers: Vec<str> = Vec.new()
+        if ch_kind_of(array) is .Some(.Array) {
+            let cur = array
+            loop {
+                let next: Option<std.json.Cursor> = try {
+                    cur.next_elem()?
+                } catch {
+                    _ => .None,
+                };
+                match next {
+                    .Some(item) => {
+                        let ans = ch_answer(ep.clone(), mut jar, relay.clone(), fxa_ua, prefix.clone(), token.clone(), item, agent)
+                        match ans {
+                            .Ok(a) => answers.push(a),
+                            .Err(e) => return Result.Err(e),
+                        }
+                    },
+                    .None => break,
+                }
+            }
+        }
+        let post = std.text.with_capacity(token.len() + 128)
+        post.push("{\"token\":\"")
+        escape_json_into(token.clone(), mut post)
+        post.push("\",\"data\":[")
+        let ai: u64 = 0
+        for ans in answers {
+            if ai > 0 {
+                post.push(",")
+            }
+            post.push(ans)
+            ai += 1
+        }
+        post.push("]}")
+        let origin = std.text.concat("https://", ep.host.clone())
+        let referer2 = std.text.concat(origin.clone(), "/")
+        let headers: Vec<(str, str)> = Vec.with_capacity(8)
+        headers.push(("Content-Type".clone(), "application/json".clone()))
+        headers.push(("Origin".clone(), origin))
+        for pair in ch_cors_headers(referer2) {
+            headers.push(pair.clone())
+        }
+        let post_path = std.text.concat(prefix.clone(), "/fst-post-back")
+        let body_bytes: [u8] = std.bytes.of_str(post)
+        let reply_res = client_send(ep.clone(), mut jar, relay.clone(), fxa_ua, agent, "POST".clone(), post_path, headers, body_bytes, MAX_BODY)
+        let reply = match reply_res {
+            .Ok(r) => r,
+            .Err(_) => return Result.Err(ChallengeError.Absent),
+        };
+        if reply.status < 200 || reply.status >= 300 {
+            return Result.Err(ChallengeError.Absent)
+        }
+        let reply_text = HttpReply.text(reply)
+        if !ch_json_complete(reply_text) {
+            return Result.Err(ChallengeError.Absent)
+        }
+        let rb: [u8] = std.bytes.of_str(reply_text)
+        let doc = std.json.Cursor.new(rb)
+        match ch_kind_of(doc) {
+            .Some(.Object) => {},
+            _ => return Result.Err(ChallengeError.Absent),
+        }
+        if ch_str_field(doc, "status") == "success" {
+            return ch_confirm(ep, mut jar, relay, fxa_ua, agent)
+        }
+        let ch_node = ch_field(doc, "ch") ?? return Result.Err(ChallengeError.Absent)
+        match ch_kind_of(ch_node) {
+            .Some(.Array) => {},
+            _ => return Result.Err(ChallengeError.Absent),
+        }
+        let empty = true
+        let check = ch_node
+        let first: Option<std.json.Cursor> = try {
+            check.next_elem()?
+        } catch {
+            _ => .None,
+        };
+        if first is .Some(_) {
+            empty = false
+        }
+        if empty {
+            return Result.Err(ChallengeError.Absent)
+        }
+        let tok_next = ch_opt_str_field(doc, "tok")
+        let new_token = match tok_next {
+            .Some(v) => v,
+            .None => return Result.Err(ChallengeError.Absent),
+        };
+        if new_token.len() == 0 {
+            return Result.Err(ChallengeError.Absent)
+        }
+        let raw_opt: Option<[u8]> = try {
+            .Some(ch_node.raw()?)
+        } catch {
+            _ => .None,
+        };
+        let raw = match raw_opt {
+            .Some(v) => v,
+            .None => return Result.Err(ChallengeError.Absent),
+        };
+        challenges = std.text.from_utf8_slice(raw) ?? ""
+        token = new_token
+        round += 1
+    }
+    Result.Err(ChallengeError.Unsolved)
+}
+
+fn ch_solve_on(
+    ep: Endpoint,
+    mut jar: Jar,
+    relay: Relay,
+    fxa_ua: str,
+    agents: Vec<Agent>,
+) -> Result<(), ChallengeError>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls } {
+    let last: ChallengeError = ChallengeError.Absent
+    for agent in agents {
+        let page_res = ch_get_as(ep.clone(), mut jar, relay.clone(), fxa_ua, "/".clone(), agent, .None)
+        let page = match page_res {
+            .Ok(v) => v,
+            .Err(ChallengeError.Absent) => continue,
+            .Err(other) => return Result.Err(other),
+        };
+        if !looks_like_challenge(page) {
+            continue
+        }
+        match ch_solve_page(ep.clone(), mut jar, relay.clone(), fxa_ua, page, agent) {
+            .Ok(()) => return Result.Ok(()),
+            .Err(ChallengeError.Absent) => last = ChallengeError.Absent,
+            .Err(other) => last = other,
+        }
+    }
+    Result.Err(last)
+}
+
+fn ch_challenged(ep: Endpoint, host: str) -> Endpoint {
+    let same = ch_eq_i(ep.host, host)
+    Endpoint {
+        host: host.clone(),
+        port: if same { ep.port } else { 443u16 },
+        base: "".clone(),
+    }
+}
+
+fn ch_solve_reply(
+    ep: Endpoint,
+    mut jar: Jar,
+    relay: Relay,
+    fxa_ua: str,
+    reply: Option<HttpReply>,
+    agent: Agent,
+) -> Result<(), ChallengeError>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls } {
+    let last: ChallengeError = ChallengeError.Absent
+    match reply {
+        .Some(r) => {
+            let page = HttpReply.text(r)
+            if looks_like_challenge(page) {
+                let origin_host = match origin_of(page) {
+                    .Some(origin) => if trusted_origin(origin, ep.host) {
+                        if std.text.starts_with(origin, "https://") { ch_slice(origin, 8, origin.len()) } else { origin }
+                    } else {
+                        ep.host.clone()
+                    },
+                    .None => ep.host.clone(),
+                };
+                let challenged = ch_challenged(ep.clone(), origin_host)
+                match ch_solve_page(challenged, mut jar, relay.clone(), fxa_ua, page, ch_solver_page(agent)) {
+                    .Ok(()) => return Result.Ok(()),
+                    .Err(other) => last = other,
+                }
+            }
+        },
+        .None => {},
+    }
+    let asked: Vec<Endpoint> = Vec.with_capacity(4)
+    asked.push(ep.clone())
+    let FALLBACKS: [str; 3] = ["accounts.firefox.com", "oauth.accounts.firefox.com", "api.accounts.firefox.com"]
+    for host in FALLBACKS {
+        if host != ep.host {
+            asked.push(ch_challenged(ep.clone(), host))
+        }
+    }
+    let agents = ch_solver_agents(agent)
+    for host in asked {
+        match ch_solve_on(host, mut jar, relay.clone(), fxa_ua, agents.clone()) {
+            .Ok(()) => return Result.Ok(()),
+            .Err(ChallengeError.Absent) => last = ChallengeError.Absent,
+            .Err(other) => last = other,
+        }
+    }
+    Result.Err(last)
+}
+
+fn ch_send_as(
+    ep: Endpoint,
+    mut jar: Jar,
+    relay: Relay,
+    fxa_ua: str,
+    agent: Agent,
+    method: str,
+    path: str,
+    extra: Vec<(str, str)>,
+    body: [u8],
+) -> Result<HttpReply, Denied>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls } {
+    let attempt: u64 = 1
+    while attempt <= CHALLENGE_MAX_ATTEMPTS {
+        let reply_res = client_send(ep.clone(), mut jar, relay.clone(), fxa_ua, agent, method.clone(), path.clone(), extra.clone(), body, MAX_BODY)
+        let reply = match reply_res {
+            .Ok(r) => r,
+            .Err(err) => return Result.Err(err),
+        };
+        if reply.status != 406 {
+            return Result.Ok(reply)
+        }
+        if attempt == CHALLENGE_MAX_ATTEMPTS {
+            break
+        }
+        let solved = ch_solve_reply(ep.clone(), mut jar, relay.clone(), fxa_ua, .Some(reply), agent)
+        match solved {
+            .Ok(()) => {},
+            .Err(_) => return Result.Err(Denied.Challenged { status: 406 }),
+        }
+        attempt += 1
+    }
+    Result.Err(Denied.Challenged { status: 406 })
+}
+
+pub fn send_challenge_fxa(
+    ep: Endpoint,
+    mut jar: Jar,
+    relay: Relay,
+    fxa_ua: str,
+    method: str,
+    path: str,
+    extra: Vec<(str, str)>,
+    body: [u8],
+) -> Result<HttpReply, Denied>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls } {
+    let first = ch_send_as(ep.clone(), mut jar, relay.clone(), fxa_ua, .Fxa, method.clone(), path.clone(), extra.clone(), body)
+    match first {
+        .Ok(reply) => Result.Ok(reply),
+        .Err(err) => if err is .Challenged { 
+            ch_send_as(ep, mut jar, relay, fxa_ua, .Api, method, path, extra, body)
+        } else {
+            Result.Err(err)
+        },
+    }
+}
+
+pub fn send_with_challenge(
+    ep: Endpoint,
+    mut jar: Jar,
+    relay: Relay,
+    fxa_ua: str,
+    method: str,
+    path: str,
+    extra: Vec<(str, str)>,
+    body: [u8],
+    max_body: u64,
+) -> Result<HttpReply, Denied>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls } {
+    let _ = max_body
+    if is_fxa_host(ep.host) {
+        send_challenge_fxa(ep, mut jar, relay, fxa_ua, method, path, extra, body)
+    } else {
+        ch_send_as(ep, mut jar, relay, fxa_ua, .Api, method, path, extra, body)
+    }
+}

@@ -1,0 +1,117 @@
+namespace foxy
+
+// `mint-foxy-pass -c CONFIG -o PASS.json`: sign in with the config's foxy
+// outbound (or use its pasted pass), store the pass compactly with 0600, and
+// print the expiry and allowance line.
+
+fn mint_quote(token: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(token.len() + 16)
+    out.push_str("{\"pass\":")
+    std.json.push_str(mut out, token)
+    out.push_str("}")
+    out.into_str() ?? "{\"pass\":\"\"}"
+}
+
+pub fn cmd_mint(cli: Cli) -> u8
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Net,
+        std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, std.os.Libc, tls.Tls, FoxyCrypto,
+    } fails { std.sys.IoError } {
+    let doc = match read_config_doc(cli.mint_config.clone()) {
+        .Ok(v) => v,
+        .Err(err) => {
+            die(err)
+            return 1
+        },
+    };
+    for line in doc.logs {
+        emit_log(cli.instance.clone(), line)
+    }
+    if !doc.found {
+        die("no foxy outbound with an email or a pass in ${cli.mint_config}")
+        return 1
+    }
+    let settings = doc.settings
+    let pass: Pass = if settings.pass.len() > 0 {
+        let token = settings.pass.clone()
+        Pass {
+            token: token.clone(),
+            expires_at: jwt_expiry(token),
+            quota_remaining: .None,
+            quota_reset: .None,
+            quota_limit: .None,
+        }
+    } else {
+        let token_path = settings.token_file.clone();
+        let fxa = Endpoint.parse(FXA_SERVER) ?? {
+            die("the FxA endpoint is malformed")
+            return 1
+        }
+        let guardian = Endpoint.parse(GUARDIAN_SERVER) ?? {
+            die("the Guardian endpoint is malformed")
+            return 1
+        }
+        let session_token = if settings.session_token.len() > 0 {
+            settings.session_token.clone()
+        } else if settings.session_token_file.len() > 0 {
+            match read_text_bounded(settings.session_token_file.clone(), 65_536) {
+                .Some(raw) => trim_newline(raw.trim()),
+                .None => {
+                    let line = std.text.concat(
+                        "foxy: cannot read sessionTokenFile ",
+                        std.text.concat(debug_str(settings.session_token_file.clone()), ": cannot read")
+                    )
+                    emit_log(cli.instance.clone(), line)
+                    "".clone()
+                },
+            }
+        } else {
+            "".clone()
+        };
+        let tf = TokenFile.new(token_path, settings.email.clone())
+        let outcome = match ensure_pass(
+            fxa,
+            guardian,
+            mut Jar.new(),
+            settings.relay.clone(),
+            settings.fxa_user_agent.clone(),
+            tf,
+            settings.email.clone(),
+            settings.password.clone(),
+            settings.code.clone(),
+            session_token,
+        ) {
+            .Ok(v) => v,
+            .Err(err) => {
+                die("the account did not sign in, so there is no pass to store: $err")
+                return 1
+            },
+        };
+        match outcome {
+            .Pass { pass } => pass,
+            .NeedsCode { email } => {
+                die("the account wants a two-factor code for $email in settings.code")
+                return 1
+            },
+        }
+    };
+    if pass.token.len() == 0 {
+        die("the account did not sign in, so there is no pass to store")
+        return 1
+    }
+    let stored = mint_quote(pass.token.clone())
+    if !write_private_file(cli.mint_out.clone(), stored) {
+        die("cannot write ${cli.mint_out}")
+        return 1
+    }
+    let expiry = opt_u64_debug(pass.expires_at)
+    let line = std.text.concat("minted=1 expires_at=", expiry)
+    let allowance = match Pass.allowance_line(pass) {
+        .Some(a) => std.text.concat(" quota=\"", std.text.concat(a, "\"")),
+        .None => "".clone(),
+    }
+    let full = std.text.concat(line, allowance)
+    std.sys.Stdio.write_out(full)?
+    std.sys.Stdio.write_out("\n")?
+    0
+}

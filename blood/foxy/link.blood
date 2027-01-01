@@ -1,0 +1,517 @@
+namespace foxy
+
+pub const SCHEME: str = "foxy://"
+pub const DEFAULT_GUARDIAN: str = "https://vpn.mozilla.org"
+
+pub enum FoxyLinkError {
+    Scheme
+    Port
+}
+
+pub struct FoxyLink {
+    pub authority: str
+    pub params: Vec<(str, str)>
+    pub name: str
+}
+
+@inline
+@overflow(wrap)
+fn scan_percent_plus(bytes: [u8], from: u64, to: u64) -> bool {
+    if from >= to {
+        return false
+    }
+    let first = bytes[from]
+    if first == '%' || first == '+' {
+        return true
+    }
+    let at = from + 1
+    while at + 16 <= to {
+        let v = std.simd.u8x16.load(bytes, at)
+        let m = std.simd.u8x16.in_range(v, 37, 37) | std.simd.u8x16.in_range(v, 43, 43)
+        if std.simd.boolx16.bitmask(m) != 0 {
+            return true
+        }
+        at += 16
+    }
+    if at < to {
+        let rem = to - at
+        let v = std.simd.u8x16.load_tail(bytes, at, 0)
+        let m = std.simd.u8x16.in_range(v, 37, 37) | std.simd.u8x16.in_range(v, 43, 43)
+        let mask = std.simd.boolx16.bitmask(m) & ((1u32 << rem.to_u32()) - 1u32)
+        if mask != 0 {
+            return true
+        }
+    }
+    false
+}
+@inline
+fn finish_decoded(raw: [u8], high: u8) -> str {
+    if raw.len() == 0 {
+        return ""
+    }
+    if high == 0 {
+        return std.bytes.to_str_ascii(raw) ?? std.text.from_utf8_lossy(raw)
+    }
+    let valid = std.text.from_utf8_slice(raw) ?? ""
+    if valid.len() == 0 {
+        return std.text.from_utf8_lossy(raw)
+    }
+    valid
+}
+
+@inline
+fn decode_scratch(bytes: [u8], from: u64, to: u64, mut scratch: [u8]) -> str {
+    let at = from
+    let out: u64 = 0
+    let high: u8 = 0
+    while at < to {
+        let b = bytes[at]
+        let decoded = 0u8
+        let step = 1u64
+        if b == '%' && at + 2 < to {
+            let hi = HEX_VAL[bytes[at + 1].to_u64()]
+            let lo = HEX_VAL[bytes[at + 2].to_u64()]
+            if hi != 255 && lo != 255 {
+                decoded = (hi << 4) | lo
+                step = 3
+            }
+        }
+        let value = if step == 3 {
+            decoded
+        } else if b == '+' {
+            32
+        } else {
+            b
+        }
+        high |= value
+        scratch[out] = value
+        out += 1
+        at += step
+    }
+    finish_decoded(scratch[0..out], high)
+}
+
+@inline(never)
+fn decode_heap(bytes: [u8], from: u64, to: u64) -> str {
+    let out: Vec<u8> = Vec.with_capacity(to - from)
+    let at = from
+    let high: u8 = 0
+    while at < to {
+        let b = bytes[at]
+        let decoded = 0u8
+        let step = 1u64
+        if b == '%' && at + 2 < to {
+            let hi = HEX_VAL[bytes[at + 1].to_u64()]
+            let lo = HEX_VAL[bytes[at + 2].to_u64()]
+            if hi != 255 && lo != 255 {
+                decoded = (hi << 4) | lo
+                step = 3
+            }
+        }
+        let value = if step == 3 {
+            decoded
+        } else if b == '+' {
+            32
+        } else {
+            b
+        }
+        high |= value
+        out.push(value)
+        at += step
+    }
+    finish_decoded(out.view_of(), high)
+}
+
+@inline(always)
+fn decode_segment(text: view str, bytes: [u8], from: u64, to: u64, mut scratch: [u8]) -> str {
+    if from >= to {
+        return ""
+    }
+    if !scan_percent_plus(bytes, from, to) {
+        return text[from..to].clone()
+    }
+    if to - from <= scratch.len() {
+        decode_scratch(bytes, from, to, mut scratch)
+    } else {
+        decode_heap(bytes, from, to)
+    }
+}
+
+@inline
+fn parse_u16(text: str) -> Option<u16> {
+    let bytes: [u8] = text
+    let len = bytes.len()
+    if len == 0 {
+        return .None
+    }
+    let start: u64 = if bytes[0] == '+' { 1 } else { 0 }
+    if start >= len {
+        return .None
+    }
+    let value: u64 = 0
+    for i in start..len {
+        let b = bytes[i]
+        if b < '0' || b > '9' {
+            return .None
+        }
+        value = value * 10 + (b - '0').to_u64()
+        if value > 65535 {
+            return .None
+        }
+    }
+    if value == 0 {
+        return .None
+    }
+    .Some(value.to_u16())
+}
+
+@inline(always)
+@overflow(wrap)
+fn key_cmp(a: str, b: str) -> i64 {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let alen = ab.len()
+    let blen = bb.len()
+    let n = if alen < blen { alen } else { blen }
+    let i: u64 = 0
+    while i < n {
+        let x = ab[i]
+        let y = bb[i]
+        if x < y {
+            return -1
+        }
+        if x > y {
+            return 1
+        }
+        i += 1
+    }
+    if alen < blen {
+        -1
+    } else if alen > blen {
+        1
+    } else {
+        0
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+fn simd_count_byte(bytes: [u8], from: u64, to: u64, needle: u8) -> u64 {
+    let count: u64 = 0
+    let i = from
+    while i + 16 <= to {
+        let v = std.simd.u8x16.load(bytes, i)
+        let m = std.simd.u8x16.in_range(v, needle, needle)
+        let mask: u32 = std.simd.boolx16.bitmask(m)
+        if mask != 0 {
+            let rest: u32 = mask
+            while rest != 0 {
+                count += 1
+                rest = rest & (rest - 1)
+            }
+        }
+        i += 16
+    }
+    while i < to {
+        if bytes[i] == needle {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+@inline(never)
+fn link_params_for(bytes: [u8], query_start: u64, query_end: u64) -> Vec<(str, str)> {
+    if query_start >= query_end {
+        return Vec.new()
+    }
+    let qlen = query_end - query_start
+    let amps = if qlen >= 48 {
+        simd_count_byte(bytes, query_start, query_end, '&')
+    } else {
+        let c: u64 = 0
+        let qi = query_start
+        while qi < query_end {
+            if bytes[qi] == '&' {
+                c += 1
+            }
+            qi += 1
+        }
+        c
+    }
+    Vec.with_capacity(amps + 1)
+}
+
+@inline(never)
+fn parse_escaped_link(
+    text: view str,
+    bytes: [u8],
+    rest_start: u64,
+    authority_end: u64,
+    name_start: u64,
+    query_start: u64,
+    query_end: u64,
+    total: u64
+) -> FoxyLink fails { FoxyLinkError } {
+    let params = link_params_for(bytes, query_start, query_end)
+    let bad_port = false
+    let scratch: [u8; 256] = [0; 256]
+    let pos = query_start
+    while pos < query_end {
+        let amp = std.bytes.find_byte(bytes, pos, query_end, '&')
+        let seg_start = pos
+        let seg_end = amp
+        pos = if amp < query_end { amp + 1 } else { query_end }
+        if seg_end > seg_start {
+            let eq = std.bytes.find_byte(bytes, seg_start, seg_end, '=')
+            let key_end = if eq < seg_end { eq } else { seg_end }
+            let value_start = if eq < seg_end { eq + 1 } else { seg_end }
+            let value_end = seg_end
+            let key = decode_segment(text, bytes, seg_start, key_end, mut scratch)
+            let value = decode_segment(text, bytes, value_start, value_end, mut scratch)
+            if key == "port" {
+                bad_port = parse_u16(value) is .None
+            }
+            if params.len() == 0 {
+                params.push((key, value))
+            } else {
+                let last_idx = params.len() - 1
+                let ordering = key_cmp(params[last_idx].0, key)
+                if ordering < 0 {
+                    params.push((key, value))
+                } else if ordering == 0 {
+                    params[last_idx] = (key, value)
+                } else {
+                    let lo: u64 = 0
+                    let hi: u64 = params.len()
+                    let found: Option<u64> = .None
+                    while lo < hi {
+                        let mid = lo + (hi - lo) / 2
+                        let ord = key_cmp(params[mid].0, key)
+                        if ord < 0 {
+                            lo = mid + 1
+                        } else if ord > 0 {
+                            hi = mid
+                        } else {
+                            found = .Some(mid)
+                            break
+                        }
+                    }
+                    if found is .Some(idx) {
+                        params[idx] = (key, value)
+                    } else {
+                        let _ = params.insert(lo, (key, value)) ?? ()
+                    }
+                }
+            }
+        }
+    }
+    if bad_port {
+        fail FoxyLinkError.Port
+    }
+    return FoxyLink {
+        authority: decode_segment(text, bytes, rest_start, authority_end, mut scratch),
+        params,
+        name: decode_segment(text, bytes, name_start, total, mut scratch),
+    }
+}
+
+@inline(never)
+fn parse_plain_link(
+    text: view str,
+    bytes: [u8],
+    rest_start: u64,
+    authority_end: u64,
+    name_start: u64,
+    query_start: u64,
+    query_end: u64,
+    total: u64
+) -> FoxyLink fails { FoxyLinkError } {
+    let params = link_params_for(bytes, query_start, query_end)
+    let bad_port = false
+    let pos = query_start
+    while pos < query_end {
+        let amp = std.bytes.find_byte(bytes, pos, query_end, '&')
+        let seg_start = pos
+        let seg_end = amp
+        pos = if amp < query_end { amp + 1 } else { query_end }
+        if seg_end > seg_start {
+            let eq = std.bytes.find_byte(bytes, seg_start, seg_end, '=')
+            let key_end = if eq < seg_end { eq } else { seg_end }
+            let value_start = if eq < seg_end { eq + 1 } else { seg_end }
+            let key = text[seg_start..key_end].clone()
+            let value = if value_start < seg_end { text[value_start..seg_end].clone() } else { "" }
+            if key == "port" {
+                bad_port = parse_u16(value) is .None
+            }
+            if params.len() == 0 {
+                params.push((key, value))
+            } else {
+                let last_idx = params.len() - 1
+                let ordering = key_cmp(params[last_idx].0, key)
+                if ordering < 0 {
+                    params.push((key, value))
+                } else if ordering == 0 {
+                    params[last_idx] = (key, value)
+                } else {
+                    let lo: u64 = 0
+                    let hi: u64 = params.len()
+                    let found: Option<u64> = .None
+                    while lo < hi {
+                        let mid = lo + (hi - lo) / 2
+                        let ord = key_cmp(params[mid].0, key)
+                        if ord < 0 {
+                            lo = mid + 1
+                        } else if ord > 0 {
+                            hi = mid
+                        } else {
+                            found = .Some(mid)
+                            break
+                        }
+                    }
+                    if found is .Some(idx) {
+                        params[idx] = (key, value)
+                    } else {
+                        let _ = params.insert(lo, (key, value)) ?? ()
+                    }
+                }
+            }
+        }
+    }
+    if bad_port {
+        fail FoxyLinkError.Port
+    }
+    FoxyLink {
+        authority: text[rest_start..authority_end].clone(),
+        params,
+        name: text[name_start..total].clone(),
+    }
+}
+
+pub fn FoxyLink.parse(text: view str) -> FoxyLink from {} fails { FoxyLinkError } {
+    let bytes: [u8] = text
+    let total = bytes.len()
+    if total < 7
+        || bytes[0] != 'f'
+        || bytes[1] != 'o'
+        || bytes[2] != 'x'
+        || bytes[3] != 'y'
+        || bytes[4] != ':'
+        || bytes[5] != '/'
+        || bytes[6] != '/'
+    {
+        fail FoxyLinkError.Scheme
+    }
+    let rest_start: u64 = 7
+    let hash = std.bytes.find_byte(bytes, rest_start, total, '#')
+    let rest_end = hash
+    let question = std.bytes.find_byte(bytes, rest_start, rest_end, '?')
+    let name_start = if hash < total { hash + 1 } else { total }
+    let authority_end = if question < rest_end { question } else { rest_start }
+    let query_start = if question < rest_end { question + 1 } else { rest_start }
+    let query_end = rest_end
+    let escaped = scan_percent_plus(bytes, rest_start, total)
+    if query_start >= query_end && !escaped {
+        let name = if name_start < total { text[name_start..total].clone() } else { "" }
+        return FoxyLink {
+            authority: text[rest_start..authority_end].clone(),
+            params: Vec.new(),
+            name,
+        }
+    }
+    if escaped {
+        return parse_escaped_link(
+            text, bytes, rest_start, authority_end, name_start, query_start, query_end, total
+        )?
+    }
+    return parse_plain_link(
+        text, bytes, rest_start, authority_end, name_start, query_start, query_end, total
+    )?
+}
+
+pub fn FoxyLink.param(link: FoxyLink, key: str) -> str {
+    let lo: u64 = 0
+    let hi: u64 = link.params.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let ord = key_cmp(link.params[mid].0, key)
+        if ord < 0 {
+            lo = mid + 1
+        } else if ord > 0 {
+            hi = mid
+        } else {
+            return link.params[mid].1.clone()
+        }
+    }
+    ""
+}
+
+fn first_of(link: FoxyLink, a: str, b: str, c: str) -> str {
+    let va = link.param(a)
+    if va.len() > 0 {
+        return va
+    }
+    let vb = link.param(b)
+    if vb.len() > 0 {
+        return vb
+    }
+    link.param(c)
+}
+
+fn first_two(link: FoxyLink, a: str, b: str) -> str {
+    let va = link.param(a)
+    if va.len() > 0 {
+        return va
+    }
+    link.param(b)
+}
+
+pub fn FoxyLink.email(link: FoxyLink) -> str {
+    first_of(link, "email", "username", "user")
+}
+
+pub fn FoxyLink.password(link: FoxyLink) -> str {
+    first_two(link, "password", "passwd")
+}
+
+pub fn FoxyLink.guardian(link: FoxyLink) -> str {
+    if link.authority.len() == 0 {
+        DEFAULT_GUARDIAN
+    } else {
+        link.authority.clone()
+    }
+}
+
+pub fn FoxyLink.carrier(link: FoxyLink) -> str {
+    first_two(link, "carrier", "type")
+}
+
+pub fn FoxyLink.country(link: FoxyLink) -> str {
+    first_of(link, "country", "cc", "loc")
+}
+
+pub fn FoxyLink.city(link: FoxyLink) -> str {
+    first_of(link, "city", "cityCode", "city_code")
+}
+
+pub fn FoxyLink.upstream_proxy(link: FoxyLink) -> str {
+    first_of(link, "upstreamProxy", "upstream_proxy", "via")
+}
+
+pub fn FoxyLink.host(link: FoxyLink) -> str {
+    let v = first_of(link, "host", "edge", "server")
+    if v.len() > 0 {
+        return v
+    }
+    link.param("hostname")
+}
+
+pub fn FoxyLink.port(link: FoxyLink) -> u16 {
+    let text = link.param("port")
+    parse_u16(text) ?? 443
+}
+
+pub fn FoxyLink.name(link: FoxyLink) -> str {
+    link.name.clone()
+}

@@ -1,0 +1,1985 @@
+namespace foxy
+
+// Exact share/link outbound converters mirroring dist/ferrox-cli.sh.
+
+pub struct ObShare {
+    pub scheme: str,
+    pub user: str,
+    pub host: str,
+    pub port: u64,
+    pub params: Vec<(str, str)>,
+    pub extra_raw: str,
+    pub extra_obj: bool,
+}
+
+fn ob_slice(raw: str, from: u64, to: u64) -> str {
+    let b: [u8] = raw
+    if from >= b.len() || from >= to {
+        return "".clone()
+    }
+    let end = if to > b.len() { b.len() } else { to }
+    std.text.from_utf8_slice(b[from..end]) ?? std.text.from_utf8_lossy(b[from..end])
+}
+
+fn ob_kv_str(mut out: std.bytes.Bytes, first: bool, key: str, value: str) -> bool {
+    if !first { out.push_str(",") }
+    out.push_str(cfg_quote(key))
+    out.push_str(":")
+    out.push_str(cfg_quote(value))
+    false
+}
+
+fn ob_kv_raw(mut out: std.bytes.Bytes, first: bool, key: str, raw: str) -> bool {
+    if !first { out.push_str(",") }
+    out.push_str(cfg_quote(key))
+    out.push_str(":")
+    out.push_str(raw)
+    false
+}
+
+fn ob_kv_u64(mut out: std.bytes.Bytes, first: bool, key: str, value: u64) -> bool {
+    ob_kv_raw(mut out, first, key, decimal_text(value))
+}
+
+fn ob_kv_i64(mut out: std.bytes.Bytes, first: bool, key: str, value: i64) -> bool {
+    ob_kv_raw(mut out, first, key, ob_i64_text(value))
+}
+
+fn ob_kv_bool(mut out: std.bytes.Bytes, first: bool, key: str, value: bool) -> bool {
+    ob_kv_raw(mut out, first, key, if value { "true".clone() } else { "false".clone() })
+}
+
+fn ob_kv_list(mut out: std.bytes.Bytes, first: bool, key: str, items: Vec<str>) -> bool {
+    if !first { out.push_str(",") }
+    out.push_str(cfg_quote(key))
+    out.push_str(":[")
+    let ifirst = true
+    for item in items {
+        if !ifirst { out.push_str(",") }
+        out.push_str(cfg_quote(item))
+        ifirst = false
+    }
+    out.push_str("]")
+    false
+}
+
+fn ob_list_json(items: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_str("[")
+    let first = true
+    for item in items {
+        if !first { out.push_str(",") }
+        out.push_str(cfg_quote(item))
+        first = false
+    }
+    out.push_str("]")
+    out.into_str() ?? "[]"
+}
+
+fn ob_i64_text(v: i64) -> str {
+    if v < 0 {
+        let mag = 0u64 - v.to_u64()
+        std.text.concat("-", decimal_text(mag))
+    } else {
+        decimal_text(v.to_u64())
+    }
+}
+
+fn ob_parse_i64(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    let b: [u8] = s
+    if b.len() == 0 {
+        return .None
+    }
+    let start: u64 = 0
+    let neg = false
+    if b[0] == '-' {
+        neg = true
+        start = 1
+    } else if b[0] == '+' {
+        start = 1
+    }
+    if start >= b.len() {
+        return .None
+    }
+    for i in start..b.len() {
+        if b[i] < '0' || b[i] > '9' {
+            return .None
+        }
+    }
+    let digits = ob_slice(s.clone(), start, b.len())
+    let mag = parse_decimal(digits) ?? return .None
+    if neg {
+        .Some(0i64 - mag.to_i64())
+    } else {
+        .Some(mag.to_i64())
+    }
+}
+
+fn ob_hex_value(b: u8) -> i16 {
+    if b >= '0' && b <= '9' {
+        b.to_i16() - 48
+    } else if b >= 'a' && b <= 'f' {
+        b.to_i16() - 97 + 10
+    } else if b >= 'A' && b <= 'F' {
+        b.to_i16() - 65 + 10
+    } else {
+        -1
+    }
+}
+
+fn ob_percent_decode(raw: str) -> str {
+    let b: [u8] = raw
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    let i: u64 = 0
+    let high = false
+    while i < b.len() {
+        if b[i] == '%' && i + 2 < b.len() {
+            let hi = ob_hex_value(b[i + 1])
+            let lo = ob_hex_value(b[i + 2])
+            if hi >= 0 && lo >= 0 {
+                let value = (hi * 16 + lo).to_u8()
+                if value >= 0x80 { high = true }
+                out.push(value)
+                i += 3
+                continue
+            }
+        }
+        let value = b[i]
+        if value >= 0x80 { high = true }
+        out.push(value)
+        i += 1
+    }
+    if !high {
+        return std.text.from_utf8_slice(out.view_of()) ?? ""
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? std.text.from_utf8_lossy(out.view_of())
+}
+
+fn ob_truthy(value: str) -> bool {
+    let v = std.text.ascii_lower_str(value.trim())
+    v == "1" || v == "true" || v == "yes" || v == "on"
+}
+
+fn ob_is_digits(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 { return false }
+    for i in 0..b.len() {
+        if b[i] < '0' || b[i] > '9' {
+            return false
+        }
+    }
+    true
+}
+
+fn ob_last_colon(s: str) -> Option<u64> {
+    let b: [u8] = s
+    let found: Option<u64> = .None
+    for i in 0..b.len() {
+        if b[i] == ':' {
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+fn ob_parse_digits_u64(text: str) -> Option<u64> {
+    if !ob_is_digits(text.clone()) {
+        return .None
+    }
+    parse_decimal(text)
+}
+
+fn ob_host_port(value: str, who: str) -> Result<(str, u64), str> {
+    let raw0 = value.trim()
+    let slash = std.bytes.find_byte(raw0.clone(), 0, raw0.len(), '/')
+    let raw = ob_slice(raw0.clone(), 0, slash)
+    if starts_with_text(raw.clone(), "[") {
+        let end = std.bytes.find_byte(raw.clone(), 0, raw.len(), ']')
+        if end >= raw.len() {
+            return Result.Err("$who wants [host]:port")
+        }
+        let host = ob_slice(raw.clone(), 1, end)
+        let rest = ob_slice(raw.clone(), end + 1, raw.len())
+        if !starts_with_text(rest.clone(), ":") {
+            return Result.Err("$who wants [host]:port")
+        }
+        let port_text = ob_slice(rest.clone(), 1, rest.len())
+        let port = match ob_parse_digits_u64(port_text) {
+            .Some(p) => p,
+            .None => return Result.Err("$who wants HOST:PORT"),
+        };
+        if host.len() == 0 || port == 0 || port > 65535 {
+            return Result.Err("$who wants HOST:PORT")
+        }
+        return Result.Ok((host, port))
+    }
+    let colon = match ob_last_colon(raw.clone()) {
+        .Some(i) => i,
+        .None => return Result.Err("$who wants HOST:PORT"),
+    };
+    let host = ob_slice(raw.clone(), 0, colon)
+    let port_text = ob_slice(raw.clone(), colon + 1, raw.len())
+    let port = match ob_parse_digits_u64(port_text) {
+        .Some(p) => p,
+        .None => return Result.Err("$who wants HOST:PORT"),
+    };
+    if host.len() == 0 || port == 0 || port > 65535 {
+        return Result.Err("$who wants HOST:PORT")
+    }
+    Result.Ok((host, port))
+}
+
+fn ob_flag_host_port(hostport: str) -> Result<(str, u64), ()> {
+    let colon = match ob_last_colon(hostport.clone()) {
+        .Some(i) => i,
+        .None => return Result.Err(()),
+    };
+    let host = ob_slice(hostport.clone(), 0, colon)
+    let port_text = ob_slice(hostport.clone(), colon + 1, hostport.len())
+    if host.len() == 0 || !ob_is_digits(port_text.clone()) {
+        return Result.Err(())
+    }
+    let port = parse_decimal(port_text) ?? 0
+    Result.Ok((host, port))
+}
+
+fn ob_set_param(params: Vec<(str, str)>, key: str, value: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    let replaced = false
+    for pair in params {
+        if pair.0 == key && !replaced {
+            out.push((key.clone(), value.clone()))
+            replaced = true
+        } else if pair.0 != key {
+            out.push((pair.0.clone(), pair.1.clone()))
+        }
+    }
+    if !replaced {
+        out.push((key.clone(), value.clone()))
+    }
+    out
+}
+
+fn ob_find(s: str, needle: str) -> Option<u64> {
+    try {
+        .Some(std.text.find(s, needle)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+fn ob_split_query(query: str, first_wins: bool) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    let b: [u8] = query
+    let start: u64 = 0
+    while start <= b.len() {
+        let amp = std.bytes.find_byte(b, start, b.len(), '&')
+        let piece = ob_slice(query.clone(), start, amp)
+        if piece.len() > 0 {
+            let eq = std.bytes.find_byte(piece.clone(), 0, piece.len(), '=')
+            let key_raw = ob_slice(piece.clone(), 0, eq)
+            let value_raw = if eq < piece.len() {
+                ob_slice(piece.clone(), eq + 1, piece.len())
+            } else {
+                "".clone()
+            };
+            let key = std.text.ascii_lower_str(ob_percent_decode(key_raw))
+            let value = ob_percent_decode(value_raw)
+            let seen = false
+            for pair in out.clone() {
+                if pair.0 == key {
+                    seen = true
+                }
+            }
+            if first_wins {
+                if !seen {
+                    out.push((key, value))
+                }
+            } else {
+                out = ob_set_param(out, key, value)
+            }
+        }
+        if amp >= b.len() {
+            break
+        }
+        start = amp + 1
+    }
+    out
+}
+
+fn clone_ob_share(s: ObShare) -> ObShare {
+    let params: Vec<(str, str)> = Vec.new()
+    for pair in s.params {
+        params.push((pair.0.clone(), pair.1.clone()))
+    }
+    ObShare {
+        scheme: s.scheme.clone(),
+        user: s.user.clone(),
+        host: s.host.clone(),
+        port: s.port,
+        params,
+        extra_raw: s.extra_raw.clone(),
+        extra_obj: s.extra_obj,
+    }
+}
+
+fn ob_param_raw(params: Vec<(str, str)>, name: str) -> str {
+    for pair in params {
+        if pair.0 == name {
+            return pair.1.clone()
+        }
+    }
+    "".clone()
+}
+
+fn ob_param(share: ObShare, name: str) -> str {
+    ob_param_raw(share.params.clone(), name)
+}
+
+fn ob_param2(share: ObShare, a: str, b: str) -> str {
+    let v = ob_param(clone_ob_share(share.clone()), a)
+    if v.len() > 0 { return v }
+    ob_param(share, b)
+}
+
+fn ob_param3(share: ObShare, a: str, b: str, c: str) -> str {
+    let v = ob_param2(clone_ob_share(share.clone()), a, b)
+    if v.len() > 0 { return v }
+    ob_param(share, c)
+}
+
+fn ob_last_at(s: str) -> Option<u64> {
+    let b: [u8] = s
+    let found: Option<u64> = .None
+    for i in 0..b.len() {
+        if b[i] == '@' {
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+fn ob_parse_uri(link: str, scheme: str) -> Result<ObShare, str> {
+    let prefix = std.text.concat(scheme.clone(), "://")
+    if !starts_with_text(std.text.ascii_lower_str(link.clone()), prefix.clone()) {
+        return Result.Err("--$scheme wants a $scheme:// link")
+    }
+    let rest = ob_slice(link, prefix.len(), link.len())
+    let hash = std.bytes.find_byte(rest.clone(), 0, rest.len(), '#')
+    let body = ob_slice(rest, 0, hash)
+    let q = std.bytes.find_byte(body.clone(), 0, body.len(), '?')
+    let query = if q < body.len() { ob_slice(body.clone(), q + 1, body.len()) } else { "".clone() }
+    let head = ob_slice(body.clone(), 0, q)
+    let at = match ob_last_at(head.clone()) {
+        .Some(v) => v,
+        .None => return Result.Err("a $scheme link is ${scheme}://{uuid}@{host}:{port}?{query}"),
+    };
+    let user_raw = ob_slice(head.clone(), 0, at)
+    let hostport = ob_slice(head.clone(), at + 1, head.len())
+    if user_raw.len() == 0 || hostport.len() == 0 {
+        return Result.Err("a $scheme link is ${scheme}://{uuid}@{host}:{port}?{query}")
+    }
+    let hp = ob_host_port(hostport, std.text.concat("--", scheme.clone()))?
+    Result.Ok(ObShare {
+        scheme: scheme.clone(),
+        user: ob_percent_decode(user_raw),
+        host: hp.0,
+        port: hp.1,
+        params: ob_split_query(query, true),
+        extra_raw: "".clone(),
+        extra_obj: false,
+    })
+}
+
+fn ob_parse_link_share(link: str) -> Result<ObShare, str> {
+    let cut = match ob_find(link.clone(), "://") {
+        .Some(v) => v,
+        .None => return Result.Err("--link wants a share link: vless://, vmess://, trojan://, ss://, tuic://, juicity://, anytls://, shadowtls://, snell://, ssh://, hysteria2://, naive+https://, wireguard:// or socks://"),
+    };
+    let scheme = std.text.ascii_lower_str(ob_slice(link.clone(), 0, cut))
+    let rest = ob_slice(link.clone(), cut + 3, link.len())
+    let hash = std.bytes.find_byte(rest.clone(), 0, rest.len(), '#')
+    let body = ob_slice(rest, 0, hash)
+    let q = std.bytes.find_byte(body.clone(), 0, body.len(), '?')
+    let query = if q < body.len() { ob_slice(body.clone(), q + 1, body.len()) } else { "".clone() }
+    let head = ob_slice(body.clone(), 0, q)
+    let last = ob_last_at(head.clone())
+    let user_raw = match last {
+        .Some(cut2) => ob_slice(head.clone(), 0, cut2),
+        .None => "".clone(),
+    };
+    let hostport = match last {
+        .Some(cut2) => ob_slice(head.clone(), cut2 + 1, head.len()),
+        .None => head.clone(),
+    };
+    let host_val = hostport.clone()
+    let port_text = "".clone()
+    let mut_bracket = starts_with_text(hostport.clone(), "[") && std.bytes.find_byte(hostport.clone(), 0, hostport.len(), ']') < hostport.len()
+    if mut_bracket {
+        let end = std.bytes.find_byte(hostport.clone(), 0, hostport.len(), ']')
+        let inside = ob_slice(hostport.clone(), 1, end)
+        let tail = ob_slice(hostport.clone(), end + 1, hostport.len())
+        host_val = inside
+        if starts_with_text(tail.clone(), ":") {
+            port_text = ob_slice(tail, 1, tail.len())
+        }
+    } else {
+        match ob_last_colon(hostport.clone()) {
+            .Some(c) => {
+                let before = ob_slice(hostport.clone(), 0, c)
+                let after = ob_slice(hostport.clone(), c + 1, hostport.len())
+                if before.len() > 0 && ob_is_digits(after.clone()) {
+                    host_val = before
+                    port_text = after
+                } else {
+                    host_val = hostport.clone()
+                    port_text = "".clone()
+                }
+            },
+            .None => {
+                host_val = hostport.clone()
+                port_text = "".clone()
+            },
+        }
+    }
+    let default_port: u64 = if scheme == "ss" || scheme == "ss2022" || scheme == "shadowsocks" || scheme == "snell" {
+        8388
+    } else if scheme == "ssh" {
+        22
+    } else if scheme == "wg" || scheme == "wireguard" {
+        51820
+    } else if scheme == "socks" || scheme == "socks5" || scheme == "socks5h" {
+        1080
+    } else if scheme == "http" {
+        80
+    } else {
+        443
+    };
+    let port = match ob_parse_digits_u64(port_text) {
+        .Some(p) => p,
+        .None => default_port,
+    };
+    Result.Ok(ObShare {
+        scheme: scheme.clone(),
+        user: ob_percent_decode(user_raw),
+        host: host_val,
+        port,
+        params: ob_split_query(query, false),
+        extra_raw: "".clone(),
+        extra_obj: false,
+    })
+}
+
+fn ob_decode_b64(text: str) -> Option<Vec<u8>> {
+    let b: [u8] = text
+    let out: Vec<u8> = Vec.with_capacity(b.len() + 4)
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 11 || c == 12 {
+            i += 1
+            continue
+        }
+        out.push(c)
+        i += 1
+    }
+    let url: Result<Vec<u8>, std.Malformed> = try { Result.Ok(std.enc.base64_decode_vec_with(out.view_of(), .Url, .Lenient)?) } catch { err => Result.Err(err) };
+    match url {
+        .Ok(v) => return .Some(v),
+        .Err(_) => {},
+    }
+    let stdv: Result<Vec<u8>, std.Malformed> = try { Result.Ok(std.enc.base64_decode_vec_with(out.view_of(), .Standard, .Lenient)?) } catch { err => Result.Err(err) };
+    match stdv {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+fn ob_split_comma_trim(raw: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let b: [u8] = raw
+    let start: u64 = 0
+    while start <= b.len() {
+        let comma = std.bytes.find_byte(b, start, b.len(), ',')
+        let piece = ob_slice(raw.clone(), start, comma)
+        let item = piece.trim()
+        if item.len() > 0 {
+            out.push(item.clone())
+        }
+        if comma >= b.len() { break }
+        start = comma + 1
+    }
+    out
+}
+
+fn ob_split_raw(raw: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let b: [u8] = raw
+    let start: u64 = 0
+    while start <= b.len() {
+        let comma = std.bytes.find_byte(b, start, b.len(), ',')
+        out.push(ob_slice(raw.clone(), start, comma))
+        if comma >= b.len() { break }
+        start = comma + 1
+    }
+    out
+}
+
+fn ob_split_address(raw: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let b: [u8] = raw
+    let start: u64 = 0
+    while start <= b.len() {
+        let comma = std.bytes.find_byte(b, start, b.len(), ',')
+        let piece = ob_slice(raw.clone(), start, comma)
+        if piece.len() > 0 {
+            out.push(piece)
+        }
+        if comma >= b.len() { break }
+        start = comma + 1
+    }
+    out
+}
+
+fn ob_value_text(v: std.json.Value) -> str {
+    match v {
+        .Null => "".clone(),
+        .Bool { value } => if value { "True".clone() } else { "False".clone() },
+        .Number { value } => value.text.clone(),
+        .Str { value } => value.clone(),
+        .List { items } => {
+            if items.len() == 0 {
+                "".clone()
+            } else {
+                ob_value_text(items.get(0).clone())
+            }
+        },
+        .Object { keys, values } => {
+            if std.num.min<u64>(keys.len(), values.len()) == 0 {
+                "{}".clone()
+            } else {
+                "</std.json.Value>".clone()
+            }
+        },
+    }
+}
+
+fn ob_value_or_text(v: std.json.Value) -> str {
+    match v {
+        .Null => "".clone(),
+        .Bool { value } => if value { "True".clone() } else { "".clone() },
+        .Number { value } => {
+            let f: Option<f64> = try { .Some(std.num.parse_f64(value.text.clone())?) } catch { _ => .None };
+            match f {
+                .Some(n) => if n == 0.0 { "".clone() } else { value.text.clone() },
+                .None => value.text.clone(),
+            }
+        },
+        .Str { value } => value.clone(),
+        .List { items } => {
+            if items.len() == 0 { "".clone() } else { "<list>".clone() }
+        },
+        .Object { keys, values } => {
+            if std.num.min<u64>(keys.len(), values.len()) == 0 {
+                "".clone()
+            } else {
+                "<object>".clone()
+            }
+        },
+    }
+}
+
+fn ob_value_i64(v: std.json.Value) -> i64 {
+    match v {
+        .Null => 0,
+        .Bool { value } => if value { 1 } else { 0 },
+        .Number { value } => {
+            let direct: Option<i64> = try { .Some(std.json.decode<i64>(value.text.clone())?) } catch { _ => .None };
+            match direct {
+                .Some(n) => n,
+                .None => {
+                    let f: Option<f64> = try { .Some(std.num.parse_f64(value.text.clone())?) } catch { _ => .None };
+                    match f {
+                        .Some(n) => n.to_i64(),
+                        .None => 0,
+                    }
+                },
+            }
+        },
+        .Str { value } => ob_parse_i64(value) ?? 0,
+        .List { .. } => 0,
+        .Object { .. } => 0,
+    }
+}
+
+fn ob_value_truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Number { value } => {
+            let f: Option<f64> = try { .Some(std.num.parse_f64(value.text.clone())?) } catch { _ => .None };
+            match f {
+                .Some(n) => n != 0.0,
+                .None => true,
+            }
+        },
+        .Str { value } => value.len() > 0,
+        .List { items } => items.len() > 0,
+        .Object { keys, values } => std.num.min<u64>(keys.len(), values.len()) > 0,
+    }
+}
+
+fn ob_value_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let out: Option<std.json.Value> = try {
+        .Some(v.get(key)?)
+    } catch {
+        _ => .None,
+    };
+    out
+}
+
+fn ob_vmess_params(v: std.json.Value) -> (Vec<(str, str)>, str, bool) {
+    let params: Vec<(str, str)> = Vec.new()
+    let extra_raw = "".clone()
+    let extra_obj = false
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let raw_key = keys.get(i).clone()
+                let lk = std.text.ascii_lower_str(raw_key)
+                let value = values.get(i).clone()
+                if lk == "extra" {
+                    if value is .Object { .. } {
+                        extra_obj = true
+                        let encoded = value.encode()
+                        extra_raw = encoded.clone()
+                        params = ob_set_param(params, lk, encoded)
+                    } else {
+                        params = ob_set_param(params, lk, ob_value_text(value))
+                    }
+                } else {
+                    params = ob_set_param(params, lk, ob_value_text(value))
+                }
+            }
+        },
+        _ => {},
+    }
+    (params, extra_raw, extra_obj)
+}
+
+fn ob_utf8_strict(bytes: [u8]) -> Option<str> {
+    try {
+        .Some(std.text.from_utf8_slice(bytes)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+fn ob_json_root(text: str) -> Option<std.json.Value> {
+    try {
+        let v: std.json.Value = std.json.Value.parse(text)?
+        .Some(v)
+    } catch {
+        _ => .None,
+    }
+}
+
+fn ob_alpn_share(raw: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for item in ob_split_raw(raw) {
+        let t = item.trim()
+        if t.len() > 0 {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+fn ob_tls_settings_share(share: ObShare) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    let sni0 = ob_param2(clone_ob_share(share.clone()), "sni", "peer")
+    let name = if sni0.len() > 0 { sni0 } else { share.host.clone() }
+    out.push_str("{\"serverName\":")
+    out.push_str(cfg_quote(name))
+    let ai1 = ob_param(clone_ob_share(share.clone()), "allowinsecure")
+    let ai2 = ob_param(clone_ob_share(share.clone()), "insecure")
+    if ob_truthy(ai1) || ob_truthy(ai2) {
+        out.push_str(",\"allowInsecure\":true")
+    }
+    let fp = ob_param(clone_ob_share(share.clone()), "fp")
+    if fp.len() > 0 {
+        out.push_str(",\"fingerprint\":")
+        out.push_str(cfg_quote(fp))
+    }
+    let alpn = ob_param(clone_ob_share(share.clone()), "alpn")
+    if alpn.len() > 0 {
+        out.push_str(",\"alpn\":")
+        out.push_str(ob_list_json(ob_alpn_share(alpn)))
+    }
+    let cs = ob_param(clone_ob_share(share.clone()), "cs")
+    if cs.len() > 0 {
+        out.push_str(",\"cipherSuites\":")
+        out.push_str(cfg_quote(cs))
+    }
+    let cp = ob_param(clone_ob_share(share.clone()), "cp")
+    if cp.len() > 0 {
+        out.push_str(",\"curvePreferences\":")
+        out.push_str(cfg_quote(cp))
+    }
+    if ob_truthy(ob_param(clone_ob_share(share.clone()), "esr")) {
+        out.push_str(",\"enableSessionResumption\":true")
+    }
+    let vcn = ob_param(clone_ob_share(share.clone()), "vcn")
+    if vcn.len() > 0 {
+        out.push_str(",\"verifyPeerCertByName\":")
+        out.push_str(cfg_quote(vcn))
+    }
+    let pcs = ob_param(clone_ob_share(share.clone()), "pcs")
+    if pcs.len() > 0 {
+        out.push_str(",\"pinnedPeerCertSha256\":")
+        out.push_str(cfg_quote(pcs))
+    }
+    let ech = ob_param(clone_ob_share(share.clone()), "ech")
+    if ech.len() > 0 {
+        out.push_str(",\"echConfigList\":")
+        out.push_str(cfg_quote(ech))
+    }
+    out.push_str("}")
+    out.into_str() ?? "{}"
+}
+
+fn ob_share_stream(share: ObShare, network: str, header: str) -> Result<str, str> {
+    let network_trim = std.text.ascii_lower_str(network.trim())
+    let kind = if network_trim == "" || network_trim == "raw" {
+        "tcp".clone()
+    } else if network_trim == "websocket" {
+        "ws".clone()
+    } else {
+        network_trim.clone()
+    }
+    let security0 = std.text.ascii_lower_str(ob_param2(clone_ob_share(share.clone()), "security", "tls").trim())
+    let security = if security0 == "" || security0 == "none" || security0 == "false" || security0 == "off" {
+        "none".clone()
+    } else if security0 == "xtls" {
+        "tls".clone()
+    } else if security0 == "reality" || ob_param(clone_ob_share(share.clone()), "pbk").len() > 0 {
+        "reality".clone()
+    } else {
+        security0.clone()
+    }
+    let host_header = ob_param(clone_ob_share(share.clone()), "host")
+    let path0 = ob_param(clone_ob_share(share.clone()), "path")
+    let path = if path0.len() > 0 { path0 } else { "/".clone() }
+    let out = std.bytes.Bytes.with_capacity(384)
+    out.push_str("{\"network\":")
+    out.push_str(cfg_quote(kind.clone()))
+    if kind == "tcp" {
+        if std.text.ascii_lower_str(header.trim()) == "http" {
+            out.push_str(",\"tcpSettings\":{\"header\":{\"type\":\"http\",\"request\":{\"version\":\"1.1\",\"method\":\"GET\",\"path\":[")
+            out.push_str(cfg_quote(path.clone()))
+            out.push_str("]")
+            if host_header.len() > 0 {
+                out.push_str(",\"headers\":{\"Host\":[")
+                out.push_str(cfg_quote(host_header.clone()))
+                out.push_str("]}")
+            }
+            out.push_str("}}}")
+        }
+    } else if kind == "ws" {
+        let ed = ob_param(clone_ob_share(share.clone()), "ed")
+        let ed_on = ob_is_digits(ed.clone()) && !std.text.contains(path.clone(), "ed=")
+        let sep = if std.text.contains(path.clone(), "?") { "&" } else { "?" }
+        let ws_path = if ed_on { std.text.concat(path.clone(), std.text.concat(sep, std.text.concat("ed=", ed.clone()))) } else { path.clone() };
+        out.push_str(",\"wsSettings\":{\"path\":")
+        out.push_str(cfg_quote(ws_path))
+        if host_header.len() > 0 {
+            out.push_str(",\"headers\":{\"Host\":")
+            out.push_str(cfg_quote(host_header.clone()))
+            out.push_str("}")
+        }
+        if ed_on {
+            out.push_str(",\"maxEarlyData\":")
+            out.push_str(decimal_text(parse_decimal(ed) ?? 0))
+        }
+        let eh = ob_param(clone_ob_share(share.clone()), "eh")
+        if eh.len() > 0 {
+            out.push_str(",\"earlyDataHeaderName\":")
+            out.push_str(cfg_quote(eh))
+        }
+        out.push_str("}")
+    } else if kind == "grpc" {
+        let service = ob_param3(clone_ob_share(share.clone()), "servicename", "service", "path")
+        out.push_str(",\"grpcSettings\":{\"serviceName\":")
+        out.push_str(cfg_quote(service))
+        let mode = ob_param(clone_ob_share(share.clone()), "mode")
+        let multi_src = if mode.len() > 0 { mode } else { header.clone() }
+        if std.text.ascii_lower_str(multi_src) == "multi" {
+            out.push_str(",\"multiMode\":true")
+        }
+        let authority = ob_param(clone_ob_share(share.clone()), "authority")
+        if authority.len() > 0 || host_header.len() > 0 {
+            out.push_str(",\"authority\":")
+            out.push_str(cfg_quote(if authority.len() > 0 { authority } else { host_header.clone() }))
+        }
+        out.push_str("}")
+    } else if kind == "httpupgrade" {
+        out.push_str(",\"httpupgradeSettings\":{\"path\":")
+        out.push_str(cfg_quote(path.clone()))
+        if host_header.len() > 0 {
+            out.push_str(",\"host\":")
+            out.push_str(cfg_quote(host_header.clone()))
+        }
+        out.push_str("}")
+    } else if kind == "xhttp" || kind == "splithttp" {
+        out.push_str(",\"xhttpSettings\":{\"path\":")
+        out.push_str(cfg_quote(path.clone()))
+        if host_header.len() > 0 {
+            out.push_str(",\"host\":")
+            out.push_str(cfg_quote(host_header.clone()))
+        }
+        let mode = ob_param(clone_ob_share(share.clone()), "mode")
+        if mode.len() > 0 {
+            out.push_str(",\"mode\":")
+            out.push_str(cfg_quote(mode))
+        }
+        if share.extra_obj {
+            let trimmed = share.extra_raw.trim()
+            if trimmed != "{}" {
+                out.push_str(",\"extra\":")
+                out.push_str(share.extra_raw.clone())
+            }
+        } else {
+            let extra = ob_param(clone_ob_share(share.clone()), "extra")
+            if extra.len() > 0 {
+                out.push_str(",\"extra\":")
+                out.push_str(cfg_quote(extra))
+            }
+        }
+        out.push_str("}")
+    } else if kind == "http" || kind == "h2" || kind == "h3" {
+        out.push_str(",\"httpSettings\":{\"path\":")
+        out.push_str(cfg_quote(path.clone()))
+        if host_header.len() > 0 {
+            out.push_str(",\"host\":[")
+            out.push_str(cfg_quote(host_header.clone()))
+            out.push_str("]")
+        }
+        out.push_str("}")
+    } else if kind == "kcp" || kind == "mkcp" {
+        out.push_str(",\"kcpSettings\":{")
+        let first = true
+        let seed = ob_param2(clone_ob_share(share.clone()), "seed", "path")
+        if seed.len() > 0 {
+            first = ob_kv_str(mut out, first, "seed", seed)
+        }
+        if header.len() > 0 {
+            out.push_str(if first { "" } else { "," })
+            out.push_str("\"header\":{\"type\":")
+            out.push_str(cfg_quote(header.clone()))
+            out.push_str("}")
+            first = false
+        }
+        let nums: [str; 7] = ["mtu".clone(), "tti".clone(), "uplinkcapacity".clone(), "downlinkcapacity".clone(), "congestion".clone(), "readbuffersize".clone(), "writebuffersize".clone()]
+        let keys: [str; 7] = ["mtu".clone(), "tti".clone(), "uplinkCapacity".clone(), "downlinkCapacity".clone(), "congestion".clone(), "readBufferSize".clone(), "writeBufferSize".clone()]
+        for i in 0..7 {
+            let raw = ob_param(clone_ob_share(share.clone()), nums[i].clone())
+            if ob_is_digits(raw.clone()) {
+                first = ob_kv_u64(mut out, first, keys[i].clone(), parse_decimal(raw) ?? 0)
+            }
+        }
+        out.push_str("}")
+    } else if kind == "quic" {
+        let qsec = ob_param(clone_ob_share(share.clone()), "quicsecurity")
+        let sec = if qsec.len() > 0 { qsec } else if host_header.len() > 0 { host_header.clone() } else { "none".clone() }
+        let key0 = ob_param(clone_ob_share(share.clone()), "key")
+        let path_key = ob_param(clone_ob_share(share.clone()), "path")
+        let key = if key0.len() > 0 { key0 } else { path_key }
+        let qh = if header.len() > 0 { header.clone() } else { "none".clone() }
+        out.push_str(",\"quicSettings\":{\"security\":")
+        out.push_str(cfg_quote(sec))
+        out.push_str(",\"key\":")
+        out.push_str(cfg_quote(key))
+        out.push_str(",\"header\":{\"type\":")
+        out.push_str(cfg_quote(qh))
+        out.push_str("}}")
+    } else {
+        return Result.Err("`$kind` needs --config: this converter writes tcp, ws, grpc, httpupgrade, xhttp, h2, kcp and quic")
+    }
+    if security == "tls" {
+        out.push_str(",\"security\":\"tls\",\"tlsSettings\":")
+        out.push_str(ob_tls_settings_share(clone_ob_share(share.clone())))
+    } else if security == "reality" {
+        let pbk = ob_param(clone_ob_share(share.clone()), "pbk")
+        if pbk.len() == 0 {
+            return Result.Err("a reality link without `pbk` names no server key")
+        }
+        let sni0 = ob_param2(clone_ob_share(share.clone()), "sni", "peer")
+        let sni = if sni0.len() > 0 { sni0 } else { share.host.clone() }
+        out.push_str(",\"security\":\"reality\",\"realitySettings\":{\"serverName\":")
+        out.push_str(cfg_quote(sni))
+        out.push_str(",\"publicKey\":")
+        out.push_str(cfg_quote(pbk))
+        let sid = ob_param(clone_ob_share(share.clone()), "sid")
+        if sid.len() > 0 {
+            out.push_str(",\"shortId\":")
+            out.push_str(cfg_quote(sid))
+        }
+        let fp = ob_param(clone_ob_share(share.clone()), "fp")
+        if fp.len() > 0 {
+            out.push_str(",\"fingerprint\":")
+            out.push_str(cfg_quote(fp))
+        }
+        let spx = ob_param(clone_ob_share(share.clone()), "spx")
+        if spx.len() > 0 {
+            out.push_str(",\"spiderX\":")
+            out.push_str(cfg_quote(spx))
+        }
+        let pqv = ob_param(clone_ob_share(share.clone()), "pqv")
+        if pqv.len() > 0 {
+            out.push_str(",\"mldsa65Verify\":")
+            out.push_str(cfg_quote(pqv))
+        }
+        out.push_str("}")
+    } else if security == "none" {
+        out.push_str(",\"security\":\"none\"")
+    } else {
+        return Result.Err("security `$security` needs --config")
+    }
+    out.push_str("}")
+    Result.Ok(out.into_str() ?? "{}")
+}
+
+fn ob_tls_settings_link(share: ObShare) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    let sni0 = ob_param2(clone_ob_share(share.clone()), "sni", "host")
+    let name = if sni0.len() > 0 { sni0 } else { share.host.clone() }
+    out.push_str("{\"serverName\":")
+    out.push_str(cfg_quote(name))
+    let ai = ob_param2(clone_ob_share(share.clone()), "allowinsecure", "insecure")
+    if ob_truthy(ai) {
+        out.push_str(",\"allowInsecure\":true")
+    }
+    let alpn = ob_param(clone_ob_share(share.clone()), "alpn")
+    if alpn.len() > 0 {
+        out.push_str(",\"alpn\":")
+        out.push_str(ob_list_json(ob_split_raw(alpn)))
+    }
+    let fp = ob_param2(clone_ob_share(share.clone()), "fp", "fingerprint")
+    if fp.len() > 0 {
+        out.push_str(",\"fingerprint\":")
+        out.push_str(cfg_quote(fp))
+    }
+    out.push_str("}")
+    out.into_str() ?? "{}"
+}
+
+fn ob_link_stream(share: ObShare) -> str {
+    let net0 = ob_param2(clone_ob_share(share.clone()), "type", "network")
+    let network = if net0.len() > 0 { net0 } else { "tcp".clone() }
+    let sec0 = ob_param(clone_ob_share(share.clone()), "security")
+    let security = if sec0.len() > 0 {
+        sec0
+    } else if ob_param(clone_ob_share(share.clone()), "pbk").len() > 0 {
+        "reality".clone()
+    } else if ob_truthy(ob_param(clone_ob_share(share.clone()), "tls")) {
+        "tls".clone()
+    } else {
+        "none".clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(320)
+    out.push_str("{\"network\":")
+    out.push_str(cfg_quote(network.clone()))
+    out.push_str(",\"security\":")
+    out.push_str(cfg_quote(security.clone()))
+    if security == "tls" {
+        out.push_str(",\"tlsSettings\":")
+        out.push_str(ob_tls_settings_link(clone_ob_share(share.clone())))
+    } else if security == "reality" {
+        let sni0 = ob_param2(clone_ob_share(share.clone()), "sni", "host")
+        let sni = if sni0.len() > 0 { sni0 } else { share.host.clone() }
+        out.push_str(",\"realitySettings\":{\"serverName\":")
+        out.push_str(cfg_quote(sni))
+        let pbk = ob_param2(clone_ob_share(share.clone()), "pbk", "publickey")
+        if pbk.len() > 0 {
+            out.push_str(",\"publicKey\":")
+            out.push_str(cfg_quote(pbk))
+        }
+        let sid = ob_param2(clone_ob_share(share.clone()), "sid", "shortid")
+        if sid.len() > 0 {
+            out.push_str(",\"shortId\":")
+            out.push_str(cfg_quote(sid))
+        }
+        let spx = ob_param2(clone_ob_share(share.clone()), "spx", "spiderx")
+        if spx.len() > 0 {
+            out.push_str(",\"spiderX\":")
+            out.push_str(cfg_quote(spx))
+        }
+        let fp = ob_param2(clone_ob_share(share.clone()), "fp", "fingerprint")
+        if fp.len() > 0 {
+            out.push_str(",\"fingerprint\":")
+            out.push_str(cfg_quote(fp))
+        }
+        out.push_str("}")
+    }
+    if network == "ws" || network == "websocket" {
+        out.push_str(",\"wsSettings\":{\"path\":")
+        let p0 = ob_param(clone_ob_share(share.clone()), "path")
+        out.push_str(cfg_quote(if p0.len() > 0 { p0 } else { "/".clone() }))
+        let host = ob_param(clone_ob_share(share.clone()), "host")
+        if host.len() > 0 {
+            out.push_str(",\"headers\":{\"Host\":")
+            out.push_str(cfg_quote(host))
+            out.push_str("}")
+        }
+        out.push_str("}")
+    } else if network == "grpc" {
+        out.push_str(",\"grpcSettings\":{\"serviceName\":")
+        out.push_str(cfg_quote(ob_param2(clone_ob_share(share.clone()), "servicename", "path")))
+        out.push_str("}")
+    } else if network == "httpupgrade" {
+        out.push_str(",\"httpupgradeSettings\":{\"path\":")
+        let p0 = ob_param(clone_ob_share(share.clone()), "path")
+        out.push_str(cfg_quote(if p0.len() > 0 { p0.clone() } else { "/".clone() }))
+        out.push_str(",\"host\":")
+        out.push_str(cfg_quote(ob_param(clone_ob_share(share.clone()), "host")))
+        out.push_str("}")
+    } else if network == "xhttp" || network == "splithttp" {
+        out.push_str(",\"xhttpSettings\":{\"path\":")
+        let p0 = ob_param(clone_ob_share(share.clone()), "path")
+        out.push_str(cfg_quote(if p0.len() > 0 { p0.clone() } else { "/".clone() }))
+        out.push_str(",\"host\":")
+        out.push_str(cfg_quote(ob_param(clone_ob_share(share.clone()), "host")))
+        out.push_str(",\"mode\":")
+        let m0 = ob_param(clone_ob_share(share.clone()), "mode")
+        out.push_str(cfg_quote(if m0.len() > 0 { m0 } else { "auto".clone() }))
+        out.push_str("}")
+    } else if network == "kcp" || network == "mkcp" {
+        let ht = ob_param(clone_ob_share(share.clone()), "headertype")
+        out.push_str(",\"kcpSettings\":{\"header\":{\"type\":")
+        out.push_str(cfg_quote(if ht.len() > 0 { ht } else { "none".clone() }))
+        out.push_str("},\"seed\":")
+        out.push_str(cfg_quote(ob_param(clone_ob_share(share.clone()), "seed")))
+        out.push_str("}")
+    } else if network == "quic" {
+        let qs = ob_param(clone_ob_share(share.clone()), "quicsecurity")
+        out.push_str(",\"quicSettings\":{\"security\":")
+        out.push_str(cfg_quote(if qs.len() > 0 { qs } else { "none".clone() }))
+        out.push_str(",\"key\":")
+        out.push_str(cfg_quote(ob_param(clone_ob_share(share.clone()), "key")))
+        out.push_str(",\"header\":{\"type\":")
+        let ht = ob_param(clone_ob_share(share.clone()), "headertype")
+        out.push_str(cfg_quote(if ht.len() > 0 { ht } else { "none".clone() }))
+        out.push_str("}}")
+    } else if network == "tcp" && ob_param(clone_ob_share(share.clone()), "headertype") == "http" {
+        out.push_str(",\"tcpSettings\":{\"header\":{\"type\":\"http\",\"request\":{\"path\":[")
+        let p0 = ob_param(clone_ob_share(share.clone()), "path")
+        out.push_str(cfg_quote(if p0.len() > 0 { p0 } else { "/".clone() }))
+        out.push_str("],\"headers\":{\"Host\":[")
+        let host = ob_param(clone_ob_share(share.clone()), "host")
+        out.push_str(cfg_quote(if host.len() > 0 { host } else { share.host.clone() }))
+        out.push_str("]}}}}")
+    }
+    out.push_str("}")
+    out.into_str() ?? "{}"
+}
+
+fn ob_vnext(protocol: str, host: str, port: u64, user: str, stream: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"protocol\":")
+    out.push_str(cfg_quote(protocol))
+    out.push_str(",\"settings\":{\"vnext\":[{\"address\":")
+    out.push_str(cfg_quote(host))
+    out.push_str(",\"port\":")
+    out.push_str(decimal_text(port))
+    out.push_str(",\"users\":[")
+    out.push_str(user)
+    out.push_str("]}]},\"streamSettings\":")
+    out.push_str(stream)
+    out.push_str("}")
+    out.into_str() ?? "{}"
+}
+
+fn ob_vnext_signed(protocol: str, host: str, port: i64, user: str, stream: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"protocol\":")
+    out.push_str(cfg_quote(protocol))
+    out.push_str(",\"settings\":{\"vnext\":[{\"address\":")
+    out.push_str(cfg_quote(host))
+    out.push_str(",\"port\":")
+    out.push_str(ob_i64_text(port))
+    out.push_str(",\"users\":[")
+    out.push_str(user)
+    out.push_str("]}]},\"streamSettings\":")
+    out.push_str(stream)
+    out.push_str("}")
+    out.into_str() ?? "{}"
+}
+
+fn ob_vless_flag(link: str) -> Result<str, str> {
+    if !starts_with_text(link.clone(), "vless://") {
+        return Result.Err("--vless wants a vless:// share link, got '$link'; nothing was started.\n  example: ferrox-cli up --vless 'vless://uuid@host:443?type=ws&security=tls&sni=host&path=/ws'")
+    }
+    let share = ob_parse_uri(link, "vless".clone())?
+    let net0 = ob_param2(clone_ob_share(share.clone()), "type", "net")
+    let network = if net0.len() > 0 { std.text.ascii_lower_str(net0.trim()) } else { "tcp".clone() }
+    let header = ob_param(clone_ob_share(share.clone()), "headertype")
+    let stream = ob_share_stream(clone_ob_share(share.clone()), network, header)?
+    let enc0 = ob_param(clone_ob_share(share.clone()), "encryption")
+    let user = std.bytes.Bytes.with_capacity(120)
+    user.push_str("{\"id\":")
+    user.push_str(cfg_quote(share.user.clone()))
+    user.push_str(",\"encryption\":")
+    user.push_str(cfg_quote(if enc0.len() > 0 { enc0 } else { "none".clone() }))
+    let flow = ob_param(clone_ob_share(share.clone()), "flow")
+    if flow.len() > 0 && flow != "none" {
+        user.push_str(",\"flow\":")
+        user.push_str(cfg_quote(flow))
+    }
+    user.push_str("}")
+    Result.Ok(ob_vnext("vless".clone(), share.host.clone(), share.port, user.into_str() ?? "{}", stream))
+}
+
+fn ob_vmess_inner_text(v: std.json.Value, key: str) -> str {
+    match ob_value_field(v, key) {
+        .Some(node) => ob_value_or_text(node),
+        .None => "".clone(),
+    }
+}
+
+fn ob_vmess_outer_text(v: std.json.Value, key: str) -> str {
+    match ob_value_field(v, key) {
+        .Some(node) => ob_value_text(node),
+        .None => "".clone(),
+    }
+}
+
+fn ob_vmess_int_field(v: std.json.Value, key: str) -> i64 {
+    match ob_value_field(v, key) {
+        .Some(node) => ob_value_i64(node),
+        .None => 0,
+    }
+}
+
+fn ob_vmess_flag(cli: Cli) -> Result<str, str> {
+    let link = cli.vmess.clone()
+    let lower = std.text.ascii_lower_str(link.clone())
+    if starts_with_text(lower.clone(), "vmess://") {
+        let body_after = ob_slice(link.clone(), 8, link.len())
+        let hash = std.bytes.find_byte(body_after.clone(), 0, body_after.len(), '#')
+        let head = ob_slice(body_after, 0, hash)
+        let q = std.bytes.find_byte(head.clone(), 0, head.len(), '?')
+        let before_q = ob_slice(head.clone(), 0, q)
+        if ob_last_at(before_q.clone()) is .Some(_) {
+            let share = ob_parse_uri(link, "vmess".clone())?
+            let cipher0 = ob_param2(clone_ob_share(share.clone()), "encryption", "scy")
+            let cipher = if cipher0.len() > 0 { cipher0 } else { "auto".clone() }
+            let net0 = ob_param2(clone_ob_share(share.clone()), "type", "net")
+            let network = if net0.len() > 0 { net0 } else { "tcp".clone() }
+            let header = ob_param(clone_ob_share(share.clone()), "headertype")
+            let stream = ob_share_stream(clone_ob_share(share.clone()), network, header)?
+            let user = std.bytes.Bytes.with_capacity(128)
+            user.push_str("{\"id\":")
+            user.push_str(cfg_quote(share.user.clone()))
+            user.push_str(",\"security\":")
+            user.push_str(cfg_quote(cipher))
+            user.push_str("}")
+            return Result.Ok(ob_vnext("vmess".clone(), share.host.clone(), share.port, user.into_str() ?? "{}", stream))
+        }
+        let decoded_head = ob_percent_decode(head).trim()
+        let decoded = match ob_decode_b64(decoded_head) {
+            .Some(bytes) => bytes,
+            .None => return Result.Err("--vmess could not decode the vmess:// payload as base64 JSON"),
+        };
+        let text = match ob_utf8_strict(decoded.view_of()) {
+            .Some(v) => v,
+            .None => return Result.Err("--vmess could not decode the vmess:// payload as base64 JSON"),
+        };
+        let root = match ob_json_root(text.clone()) {
+            .Some(v) => v,
+            .None => return Result.Err("--vmess could not decode the vmess:// payload as base64 JSON"),
+        };
+        if !(root is .Object { .. }) {
+            return Result.Err("--vmess could not decode the vmess:// payload as base64 JSON")
+        }
+        let add = ob_vmess_outer_text(root.clone(), "add".clone())
+        if add.len() == 0 { return Result.Err("a vmess link needs `add`") }
+        let port_text = ob_vmess_outer_text(root.clone(), "port".clone())
+        if port_text.len() == 0 { return Result.Err("a vmess link needs `port`") }
+        let id = ob_vmess_outer_text(root.clone(), "id".clone())
+        if id.len() == 0 { return Result.Err("a vmess link needs `id`") }
+        let hp = ob_host_port(std.text.concat(add.clone(), std.text.concat(":", port_text)), "--vmess".clone())?
+        let net_raw = ob_vmess_outer_text(root.clone(), "net".clone())
+        let network = if net_raw.len() > 0 { net_raw } else { "tcp".clone() }
+        let header = ob_vmess_outer_text(root.clone(), "type".clone())
+        let cipher0 = ob_vmess_outer_text(root.clone(), "scy".clone())
+        let cipher = if cipher0.len() > 0 { cipher0 } else { "auto".clone() }
+        let tls = ob_vmess_outer_text(root.clone(), "tls".clone())
+        let built = ob_vmess_params(root)
+        let params = built.0
+        let extra_raw = built.1
+        let extra_obj = built.2
+        let sec_now = ob_param_raw(params.clone(), "security".clone())
+        let tls_low = std.text.ascii_lower_str(tls.clone())
+        if sec_now.len() == 0 && tls_low != "" && tls_low != "none" {
+            params = ob_set_param(params, "security".clone(), tls)
+        }
+        let share = ObShare { scheme: "vmess".clone(), user: id, host: hp.0.clone(), port: hp.1, params, extra_raw, extra_obj }
+        let stream = ob_share_stream(clone_ob_share(share.clone()), network, header)?
+        let user = std.bytes.Bytes.with_capacity(64)
+        user.push_str("{\"id\":")
+        user.push_str(cfg_quote(share.user.clone()))
+        user.push_str(",\"security\":")
+        user.push_str(cfg_quote(cipher))
+        user.push_str("}")
+        return Result.Ok(ob_vnext("vmess".clone(), hp.0, hp.1, user.into_str() ?? "{}", stream))
+    }
+    let hp = ob_host_port(link, "--vmess".clone())?
+    if cli.vmess_id.len() == 0 {
+        return Result.Err("--vmess needs --uuid ID as well, e.g. ferrox-cli up --vmess host:443 --uuid UUID")
+    }
+    let network = if cli.network.len() > 0 { cli.network.clone() } else { "tcp".clone() }
+    let empty = ObShare { scheme: "vmess".clone(), user: cli.vmess_id.clone(), host: hp.0.clone(), port: hp.1, params: Vec.new(), extra_raw: "".clone(), extra_obj: false }
+    let stream = ob_share_stream(empty, network, "".clone())?
+    let user = "{\"id\":${cfg_quote(cli.vmess_id.clone())},\"security\":\"auto\"}".clone()
+    Result.Ok(ob_vnext("vmess".clone(), hp.0, hp.1, user, stream))
+}
+
+fn ob_trojan_flag(hostport: str, password: str) -> Result<str, str> {
+    let hp = match ob_flag_host_port(hostport) {
+        .Ok(v) => v,
+        .Err(_) => return Result.Err("--trojan wants HOST:PORT and --password PW"),
+    };
+    if password.len() == 0 {
+        return Result.Err("--trojan needs --password PW as well, e.g. ferrox-cli up --trojan host:443 --password PW")
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"protocol\":\"trojan\",\"settings\":{\"servers\":[{\"address\":")
+    out.push_str(cfg_quote(hp.0.clone()))
+    out.push_str(",\"port\":")
+    out.push_str(decimal_text(hp.1))
+    out.push_str(",\"password\":")
+    out.push_str(cfg_quote(password))
+    out.push_str("}]}}")
+    Result.Ok(out.into_str() ?? "{}")
+}
+
+fn ob_ss_flag(hostport: str, method: str, password: str) -> Result<str, str> {
+    let hp = match ob_flag_host_port(hostport) {
+        .Ok(v) => v,
+        .Err(_) => return Result.Err("--ss wants HOST:PORT, --method and --password"),
+    };
+    if password.len() == 0 {
+        return Result.Err("--ss needs --password PW as well, e.g. ferrox-cli up --ss host:8388 --password PW")
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"protocol\":\"shadowsocks\",\"settings\":{\"servers\":[{\"address\":")
+    out.push_str(cfg_quote(hp.0.clone()))
+    out.push_str(",\"port\":")
+    out.push_str(decimal_text(hp.1))
+    out.push_str(",\"method\":")
+    out.push_str(cfg_quote(method))
+    out.push_str(",\"password\":")
+    out.push_str(cfg_quote(password))
+    out.push_str("}]}}")
+    Result.Ok(out.into_str() ?? "{}")
+}
+
+fn ob_userinfo(share: ObShare) -> (str, str) {
+    let user = share.user.clone()
+    let b: [u8] = user
+    let colon = std.bytes.find_byte(b, 0, b.len(), ':')
+    if colon < b.len() {
+        let first = ob_slice(user.clone(), 0, colon)
+        let rest = ob_slice(user.clone(), colon + 1, user.len())
+        (first, rest)
+    } else {
+        (user, "".clone())
+    }
+}
+
+fn ob_vmess_link(link: str) -> Result<str, str> {
+    let cut = match ob_find(link.clone(), "://") {
+        .Some(v) => v,
+        .None => return Result.Err("--link wants a share link: vless://, vmess://, trojan://, ss://, tuic://, juicity://, anytls://, shadowtls://, snell://, ssh://, hysteria2://, naive+https://, wireguard:// or socks://"),
+    };
+    let rest = ob_slice(link.clone(), cut + 3, link.len())
+    let hash = std.bytes.find_byte(rest.clone(), 0, rest.len(), '#')
+    let body = ob_slice(rest, 0, hash)
+    let q = std.bytes.find_byte(body.clone(), 0, body.len(), '?')
+    let before_q = ob_slice(body.clone(), 0, q)
+    if ob_last_at(before_q.clone()) is .Some(_) {
+        let share = ob_parse_link_share(link)?
+        if share.user.len() == 0 {
+            return Result.Err("a standard vmess link needs a uuid; nothing was started.")
+        }
+        let alter_raw = ob_param3(clone_ob_share(share.clone()), "aid", "alterid", "alter-id")
+        let alter = ob_parse_i64(alter_raw) ?? 0
+        let sec0 = ob_param3(clone_ob_share(share.clone()), "encryption", "scy", "security")
+        let cipher = if sec0.len() > 0 { sec0 } else { "auto".clone() }
+        let user = std.bytes.Bytes.with_capacity(128)
+        user.push_str("{\"id\":")
+        user.push_str(cfg_quote(share.user.clone()))
+        user.push_str(",\"alterId\":")
+        user.push_str(ob_i64_text(alter))
+        user.push_str(",\"security\":")
+        user.push_str(cfg_quote(cipher))
+        user.push_str("}")
+        let stream = ob_link_stream(clone_ob_share(share.clone()))
+        return Result.Ok(ob_vnext("vmess".clone(), share.host.clone(), share.port, user.into_str() ?? "{}", stream))
+    }
+    let decoded = match ob_decode_b64(body) {
+        .Some(bytes) => bytes,
+        .None => return Result.Err("a vmess link body is not base64; nothing was started."),
+    };
+    let text = match ob_utf8_strict(decoded.view_of()) {
+        .Some(v) => v,
+        .None => return Result.Err("a vmess link body is not JSON: invalid UTF-8"),
+    };
+    let root = match ob_json_root(text.clone()) {
+        .Some(v) => v,
+        .None => return Result.Err("a vmess link body is not JSON: invalid JSON"),
+    };
+    if !(root is .Object { .. }) {
+        return Result.Err("a vmess link body is not JSON: invalid JSON")
+    }
+    let port = ob_vmess_int_field(root.clone(), "port".clone())
+    let net = ob_vmess_inner_text(root.clone(), "net".clone())
+    let network = if net.len() > 0 { net.clone() } else { "tcp".clone() }
+    let tls = ob_vmess_inner_text(root.clone(), "tls".clone())
+    let stream = std.bytes.Bytes.with_capacity(180)
+    stream.push_str("{\"network\":")
+    stream.push_str(cfg_quote(network.clone()))
+    stream.push_str(",\"security\":")
+    if tls == "tls" {
+        stream.push_str("\"tls\"")
+        stream.push_str(",\"tlsSettings\":{\"serverName\":")
+        let sni = ob_vmess_inner_text(root.clone(), "sni".clone())
+        let host = ob_vmess_inner_text(root.clone(), "host".clone())
+        stream.push_str(cfg_quote(if sni.len() > 0 { sni } else { host.clone() }))
+        let alpn = ob_vmess_inner_text(root.clone(), "alpn".clone())
+        if alpn.len() > 0 {
+            stream.push_str(",\"alpn\":")
+            stream.push_str(ob_list_json(ob_split_raw(alpn)))
+        }
+        let fp = ob_vmess_inner_text(root.clone(), "fp".clone())
+        if fp.len() > 0 {
+            stream.push_str(",\"fingerprint\":")
+            stream.push_str(cfg_quote(fp))
+        }
+        stream.push_str("}")
+    } else {
+        stream.push_str("\"none\"")
+    }
+    if net == "ws" {
+        stream.push_str(",\"wsSettings\":{\"path\":")
+        let path = ob_vmess_inner_text(root.clone(), "path".clone())
+        stream.push_str(cfg_quote(if path.len() > 0 { path } else { "/".clone() }))
+        stream.push_str(",\"headers\":{\"Host\":")
+        stream.push_str(cfg_quote(ob_vmess_inner_text(root.clone(), "host".clone())))
+        stream.push_str("}}")
+    } else if net == "grpc" {
+        stream.push_str(",\"grpcSettings\":{\"serviceName\":")
+        stream.push_str(cfg_quote(ob_vmess_inner_text(root.clone(), "path".clone())))
+        stream.push_str("}")
+    } else if net == "httpupgrade" {
+        stream.push_str(",\"httpupgradeSettings\":{\"path\":")
+        stream.push_str(cfg_quote(ob_vmess_inner_text(root.clone(), "path".clone())))
+        stream.push_str(",\"host\":")
+        stream.push_str(cfg_quote(ob_vmess_inner_text(root.clone(), "host".clone())))
+        stream.push_str("}")
+    } else if net == "kcp" {
+        stream.push_str(",\"kcpSettings\":{\"header\":{\"type\":")
+        stream.push_str(cfg_quote(ob_vmess_inner_text(root.clone(), "type".clone())))
+        stream.push_str("}}")
+    } else if net == "quic" {
+        stream.push_str(",\"quicSettings\":{\"security\":")
+        stream.push_str(cfg_quote(ob_vmess_inner_text(root.clone(), "host".clone())))
+        stream.push_str(",\"key\":")
+        stream.push_str(cfg_quote(ob_vmess_inner_text(root.clone(), "path".clone())))
+        stream.push_str(",\"header\":{\"type\":")
+        stream.push_str(cfg_quote(ob_vmess_inner_text(root.clone(), "type".clone())))
+        stream.push_str("}}")
+    }
+    stream.push_str("}")
+    let aid = ob_vmess_int_field(root.clone(), "aid".clone())
+    let user = std.bytes.Bytes.with_capacity(128)
+    user.push_str("{\"id\":")
+    user.push_str(cfg_quote(ob_vmess_inner_text(root.clone(), "id".clone())))
+    user.push_str(",\"alterId\":")
+    user.push_str(ob_i64_text(aid))
+    let scy = ob_vmess_inner_text(root.clone(), "scy".clone())
+    user.push_str(",\"security\":")
+    user.push_str(cfg_quote(if scy.len() > 0 { scy } else { "auto".clone() }))
+    user.push_str("}")
+    Result.Ok(ob_vnext_signed("vmess".clone(), ob_vmess_inner_text(root, "add".clone()), port, user.into_str() ?? "{}", stream.into_str() ?? "{}"))
+}
+
+fn ob_shadowsocks_link(share: ObShare) -> Result<str, str> {
+    let credentials = "".clone()
+    let host = share.host.clone()
+    let port: u64 = share.port
+    if share.user.len() == 0 {
+        let decoded = match ob_decode_b64(share.host.clone()) {
+            .Some(b) => std.text.from_utf8_lossy(b.view_of()),
+            .None => "".clone(),
+        };
+        let at = ob_last_at(decoded.clone())
+        let cred = match at { .Some(i) => ob_slice(decoded.clone(), 0, i), .None => "".clone() }
+        let hp = match at { .Some(i) => ob_slice(decoded.clone(), i + 1, decoded.len()), .None => "".clone() }
+        credentials = cred
+        match ob_last_colon(hp.clone()) {
+            .Some(i) => {
+                host = ob_slice(hp.clone(), 0, i)
+                let pstr = ob_slice(hp.clone(), i + 1, hp.len())
+                port = parse_decimal(pstr) ?? 0
+            },
+            .None => {
+                host = "".clone()
+                port = parse_decimal(hp) ?? 0
+            },
+        }
+    } else if std.text.contains(share.user.clone(), ":") {
+        credentials = share.user.clone()
+    } else {
+        match ob_decode_b64(share.user.clone()) {
+            .Some(b) => {
+                if b.len() > 0 {
+                    credentials = std.text.from_utf8_lossy(b.view_of())
+                } else {
+                    credentials = share.user.clone()
+                }
+            },
+            .None => credentials = share.user.clone(),
+        }
+    }
+    if !std.text.contains(credentials.clone(), ":") {
+        return Result.Err("an ss link is ss://method:password@host:port; nothing was started.")
+    }
+    let host2 = if starts_with_text(host.clone(), "[") && std.text.ends_with(host.clone(), "]") {
+        ob_slice(host.clone(), 1, host.len() - 1)
+    } else if starts_with_text(host.clone(), "[") && ends_with_byte(host.clone(), ']') {
+        ob_slice(host.clone(), 1, host.len() - 1)
+    } else {
+        host.clone()
+    }
+    let colon = std.bytes.find_byte(credentials.clone(), 0, credentials.len(), ':')
+    let method = ob_slice(credentials.clone(), 0, colon)
+    let password = ob_slice(credentials.clone(), colon + 1, credentials.len())
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"protocol\":\"shadowsocks\",\"settings\":{\"servers\":[{\"address\":")
+    out.push_str(cfg_quote(host2))
+    out.push_str(",\"port\":")
+    out.push_str(decimal_text(port))
+    out.push_str(",\"method\":")
+    out.push_str(cfg_quote(method))
+    out.push_str(",\"password\":")
+    out.push_str(cfg_quote(password))
+    out.push_str("}]},\"streamSettings\":")
+    out.push_str(ob_link_stream(clone_ob_share(share.clone())))
+    out.push_str("}")
+    Result.Ok(out.into_str() ?? "{}")
+}
+
+fn ends_with_byte(s: str, c: u8) -> bool {
+    let b: [u8] = s
+    b.len() > 0 && b[b.len() - 1] == c
+}
+
+fn ob_server_link(protocol: str, share: ObShare) -> str {
+    let userinfo = ob_userinfo(clone_ob_share(share.clone()))
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_str("{\"protocol\":")
+    out.push_str(cfg_quote(protocol))
+    out.push_str(",\"settings\":{\"servers\":[{\"address\":")
+    out.push_str(cfg_quote(share.host.clone()))
+    out.push_str(",\"port\":")
+    out.push_str(decimal_text(share.port))
+    if userinfo.0.len() > 0 {
+        out.push_str(",\"users\":[{\"user\":")
+        out.push_str(cfg_quote(userinfo.0.clone()))
+        out.push_str(",\"pass\":")
+        out.push_str(cfg_quote(userinfo.1.clone()))
+        out.push_str("}]")
+    }
+    out.push_str("}]}}")
+    out.into_str() ?? "{}"
+}
+
+fn ob_hysteria_link(share: ObShare, version: u64) -> Result<str, str> {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"protocol\":\"hysteria\",\"settings\":{\"version\":")
+    out.push_str(decimal_text(version))
+    out.push_str(",\"address\":")
+    out.push_str(cfg_quote(share.host.clone()))
+    out.push_str(",\"port\":")
+    out.push_str(decimal_text(share.port))
+    out.push_str(",\"auth\":")
+    out.push_str(cfg_quote(share.user.clone()))
+    let up = ob_param(clone_ob_share(share.clone()), "up")
+    if up.len() > 0 {
+        out.push_str(",\"up\":")
+        out.push_str(cfg_quote(up))
+    }
+    let down = ob_param(clone_ob_share(share.clone()), "down")
+    if down.len() > 0 {
+        out.push_str(",\"down\":")
+        out.push_str(cfg_quote(down))
+    }
+    out.push_str("},\"streamSettings\":{\"network\":\"hysteria\",\"security\":\"tls\",\"tlsSettings\":{\"serverName\":")
+    let sni = ob_param2(clone_ob_share(share.clone()), "sni", "peer")
+    out.push_str(cfg_quote(if sni.len() > 0 { sni } else { share.host.clone() }))
+    out.push_str(",\"alpn\":[\"h3\"]")
+    if ob_truthy(ob_param2(clone_ob_share(share.clone()), "insecure", "allowinsecure")) {
+        out.push_str(",\"allowInsecure\":true")
+    }
+    let obfs = ob_param(clone_ob_share(share.clone()), "obfs")
+    if obfs.len() > 0 {
+        out.push_str(",\"obfs\":")
+        out.push_str(cfg_quote(obfs))
+    }
+    let obfspw = ob_param(clone_ob_share(share.clone()), "obfs-password")
+    if obfspw.len() > 0 {
+        out.push_str(",\"obfs-password\":")
+        out.push_str(cfg_quote(obfspw))
+    }
+    out.push_str("},\"hysteriaSettings\":{\"version\":")
+    out.push_str(decimal_text(version))
+    out.push_str("}}}")
+    Result.Ok(out.into_str() ?? "{}")
+}
+
+fn ob_tuic_link(share: ObShare) -> str {
+    let creds = ob_userinfo(clone_ob_share(share.clone()))
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"protocol\":\"tuic\",\"settings\":{\"address\":")
+    out.push_str(cfg_quote(share.host.clone()))
+    out.push_str(",\"port\":")
+    out.push_str(decimal_text(share.port))
+    out.push_str(",\"uuid\":")
+    out.push_str(cfg_quote(creds.0.clone()))
+    out.push_str(",\"password\":")
+    out.push_str(cfg_quote(creds.1.clone()))
+    let mode = ob_param2(clone_ob_share(share.clone()), "udp_relay_mode", "udp-relay-mode")
+    if mode.len() > 0 {
+        out.push_str(",\"udp_relay_mode\":")
+        out.push_str(cfg_quote(mode))
+    }
+    let cong = ob_param2(clone_ob_share(share.clone()), "congestion_control", "congestion")
+    if cong.len() > 0 {
+        out.push_str(",\"congestion_control\":")
+        out.push_str(cfg_quote(cong))
+    }
+    if ob_truthy(ob_param2(clone_ob_share(share.clone()), "zero_rtt_handshake", "zero-rtt")) {
+        out.push_str(",\"zero_rtt_handshake\":true")
+    }
+    out.push_str("},\"streamSettings\":{\"security\":\"tls\",\"tlsSettings\":{\"serverName\":")
+    let sni = ob_param(clone_ob_share(share.clone()), "sni")
+    out.push_str(cfg_quote(if sni.len() > 0 { sni } else { share.host.clone() }))
+    out.push_str(",\"alpn\":[\"h3\"]")
+    if ob_truthy(ob_param2(clone_ob_share(share.clone()), "allow_insecure", "insecure")) {
+        out.push_str(",\"allowInsecure\":true")
+    }
+    out.push_str("}}}")
+    out.into_str() ?? "{}"
+}
+
+fn ob_zero_rtt_on(raw: str) -> bool {
+    let v = std.text.ascii_lower_str(raw.trim())
+    !(v == "0" || v == "f" || v == "false" || v == "no" || v == "off")
+}
+
+fn ob_juicity_link(share: ObShare) -> str {
+    let creds = ob_userinfo(clone_ob_share(share.clone()))
+    let out = std.bytes.Bytes.with_capacity(320)
+    out.push_str("{\"protocol\":\"juicity\",\"settings\":{\"address\":")
+    out.push_str(cfg_quote(share.host.clone()))
+    out.push_str(",\"port\":")
+    out.push_str(decimal_text(share.port))
+    out.push_str(",\"uuid\":")
+    out.push_str(cfg_quote(creds.0.clone()))
+    out.push_str(",\"password\":")
+    out.push_str(cfg_quote(creds.1.clone()))
+    let cong = ob_param2(clone_ob_share(share.clone()), "congestion_control", "congestion")
+    if cong.len() > 0 {
+        out.push_str(",\"congestion_control\":")
+        out.push_str(cfg_quote(cong))
+    }
+    let rtt = ob_param2(clone_ob_share(share.clone()), "enable_0rtt", "zero-rtt")
+    if rtt.len() > 0 {
+        out.push_str(",\"enable_0rtt\":")
+        out.push_str(if ob_zero_rtt_on(rtt) { "true".clone() } else { "false".clone() })
+    }
+    let interval = ob_param2(clone_ob_share(share.clone()), "keep_alive_interval", "heartbeat")
+    if ob_is_digits(interval.clone()) {
+        out.push_str(",\"keep_alive_interval\":")
+        out.push_str(decimal_text(parse_decimal(interval) ?? 0))
+    }
+    let pin = ob_param2(clone_ob_share(share.clone()), "pinned_certchain_sha256", "pinnedcertchainsha256")
+    if pin.len() > 0 {
+        out.push_str(",\"pinned_certchain_sha256\":")
+        out.push_str(cfg_quote(pin))
+    }
+    if ob_truthy(ob_param(clone_ob_share(share.clone()), "underlay")) {
+        out.push_str(",\"underlay\":true")
+    }
+    out.push_str("},\"streamSettings\":{\"security\":\"tls\",\"tlsSettings\":{\"serverName\":")
+    let sni = ob_param2(clone_ob_share(share.clone()), "sni", "peer")
+    out.push_str(cfg_quote(if sni.len() > 0 { sni } else { share.host.clone() }))
+    out.push_str(",\"alpn\":[\"h3\"]")
+    let ai = ob_param(clone_ob_share(share.clone()), "allow_insecure")
+    let ai2 = ob_param(clone_ob_share(share.clone()), "allowinsecure")
+    let ai3 = ob_param(clone_ob_share(share.clone()), "insecure")
+    let ai4 = ob_param(clone_ob_share(share.clone()), "skipverify")
+    if ob_truthy(if ai.len() > 0 { ai } else if ai2.len() > 0 { ai2 } else if ai3.len() > 0 { ai3 } else { ai4 }) {
+        out.push_str(",\"allowInsecure\":true")
+    }
+    let ech = ob_param(clone_ob_share(share.clone()), "ech")
+    if ech.len() > 0 {
+        out.push_str(",\"echConfigList\":")
+        out.push_str(cfg_quote(ech))
+    }
+    let pcs = ob_param2(clone_ob_share(share.clone()), "pinnedpeercertsha256", "pcs")
+    if pcs.len() > 0 {
+        out.push_str(",\"pinnedPeerCertSha256\":")
+        out.push_str(cfg_quote(pcs))
+    }
+    let vcn = ob_param(clone_ob_share(share.clone()), "vcn")
+    if vcn.len() > 0 {
+        out.push_str(",\"verifyPeerCertByName\":")
+        out.push_str(cfg_quote(vcn))
+    }
+    out.push_str("}}}")
+    out.into_str() ?? "{}"
+}
+
+fn ob_tls_settings_link_simple(share: ObShare) -> str {
+    let out = std.bytes.Bytes.with_capacity(96)
+    let sni = ob_param(clone_ob_share(share.clone()), "sni")
+    let name = if sni.len() > 0 { sni } else { share.host.clone() }
+    out.push_str("{\"serverName\":")
+    out.push_str(cfg_quote(name))
+    let ai = ob_param2(clone_ob_share(share.clone()), "insecure", "allow_insecure")
+    if ob_truthy(ai) {
+        out.push_str(",\"allowInsecure\":true")
+    }
+    out.push_str("}")
+    out.into_str() ?? "{}"
+}
+
+fn ob_anytls_link(share: ObShare) -> str {
+    let creds = ob_userinfo(clone_ob_share(share.clone()))
+    let password = if creds.1.len() > 0 { creds.1.clone() } else { creds.0.clone() }
+    let settings = std.bytes.Bytes.with_capacity(160)
+    settings.push_str("{\"servers\":[{\"address\":")
+    settings.push_str(cfg_quote(share.host.clone()))
+    settings.push_str(",\"port\":")
+    settings.push_str(decimal_text(share.port))
+    settings.push_str(",\"password\":")
+    settings.push_str(cfg_quote(password))
+    settings.push_str("}]")
+    let client = ob_param2(clone_ob_share(share.clone()), "client", "client_metadata")
+    if client.len() > 0 {
+        settings.push_str(",\"client\":")
+        settings.push_str(cfg_quote(client))
+    }
+    let padding = ob_param2(clone_ob_share(share.clone()), "padding_scheme", "padding-scheme")
+    if padding.len() > 0 {
+        settings.push_str(",\"padding_scheme\":")
+        settings.push_str(cfg_quote(padding))
+    }
+    settings.push_str("}")
+    let tls = ob_tls_settings_link_simple(clone_ob_share(share.clone()))
+    let settings_json = settings.into_str() ?? "{}"
+    std.text.concat("{\"protocol\":\"anytls\",\"settings\":", std.text.concat(settings_json, std.text.concat(",\"streamSettings\":{\"security\":\"tls\",\"tlsSettings\":", std.text.concat(tls, "}}"))))
+}
+
+fn ob_shadowtls_link(share: ObShare) -> str {
+    let creds = ob_userinfo(clone_ob_share(share.clone()))
+    let password = if creds.1.len() > 0 { creds.1.clone() } else { creds.0.clone() }
+    let settings = std.bytes.Bytes.with_capacity(160)
+    settings.push_str("{\"servers\":[{\"server\":")
+    settings.push_str(cfg_quote(share.host.clone()))
+    settings.push_str(",\"server_port\":")
+    settings.push_str(decimal_text(share.port))
+    settings.push_str(",\"password\":")
+    settings.push_str(cfg_quote(password))
+    let version = ob_param(clone_ob_share(share.clone()), "version")
+    if ob_is_digits(version.clone()) {
+        settings.push_str(",\"version\":")
+        settings.push_str(decimal_text(parse_decimal(version) ?? 0))
+    }
+    settings.push_str("}]")
+    let tls = ob_tls_settings_link_simple(clone_ob_share(share.clone()))
+    let settings_json = settings.into_str() ?? "{}"
+    std.text.concat("{\"protocol\":\"shadowtls\",\"settings\":", std.text.concat(settings_json, std.text.concat(",\"streamSettings\":{\"security\":\"tls\",\"tlsSettings\":", std.text.concat(tls, "}}"))))
+}
+
+fn ob_snell_link(share: ObShare) -> str {
+    let psk = if share.user.len() > 0 { share.user.clone() } else { ob_param(clone_ob_share(share.clone()), "psk") }
+    let version = ob_param(clone_ob_share(share.clone()), "version")
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"protocol\":\"snell\",\"settings\":{\"version\":")
+    if ob_is_digits(version.clone()) {
+        out.push_str(decimal_text(parse_decimal(version) ?? 4))
+    } else {
+        out.push_str("4")
+    }
+    out.push_str(",\"psk\":")
+    out.push_str(cfg_quote(psk))
+    out.push_str(",\"server\":")
+    out.push_str(cfg_quote(share.host.clone()))
+    out.push_str(",\"server_port\":")
+    out.push_str(decimal_text(share.port))
+    let userkey = ob_param2(clone_ob_share(share.clone()), "userkey", "user_key")
+    if userkey.len() > 0 {
+        out.push_str(",\"userkey\":")
+        out.push_str(cfg_quote(userkey))
+    }
+    if ob_truthy(ob_param(clone_ob_share(share.clone()), "reuse")) {
+        out.push_str(",\"reuse\":true")
+    }
+    let obfs = ob_param2(clone_ob_share(share.clone()), "obfs", "obfs_mode")
+    if obfs.len() > 0 {
+        out.push_str(",\"obfs_mode\":")
+        out.push_str(cfg_quote(obfs))
+    }
+    let obfs_host = ob_param2(clone_ob_share(share.clone()), "obfs-host", "obfs_host")
+    if obfs_host.len() > 0 {
+        out.push_str(",\"obfs_host\":")
+        out.push_str(cfg_quote(obfs_host))
+    }
+    let obfs_uri = ob_param2(clone_ob_share(share.clone()), "obfs-uri", "obfs_uri")
+    if obfs_uri.len() > 0 {
+        out.push_str(",\"obfs_uri\":")
+        out.push_str(cfg_quote(obfs_uri))
+    }
+    let mode = ob_param(clone_ob_share(share.clone()), "mode")
+    if mode.len() > 0 {
+        out.push_str(",\"mode\":")
+        out.push_str(cfg_quote(mode))
+    }
+    out.push_str("}}")
+    out.into_str() ?? "{}"
+}
+
+fn ob_ssh_link(share: ObShare) -> Result<str, str> needs { std.sys.Stdio } {
+    let creds = ob_userinfo(clone_ob_share(share.clone()))
+    if creds.0.len() == 0 {
+        return Result.Err("an ssh link needs a user; nothing was started.")
+    }
+    if share.host.len() == 0 {
+        return Result.Err("an ssh link needs a host; nothing was started.")
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"protocol\":\"ssh\",\"settings\":{\"address\":")
+    out.push_str(cfg_quote(share.host.clone()))
+    out.push_str(",\"port\":")
+    out.push_str(decimal_text(share.port))
+    out.push_str(",\"user\":")
+    out.push_str(cfg_quote(creds.0.clone()))
+    if creds.1.len() > 0 {
+        out.push_str(",\"password\":")
+        out.push_str(cfg_quote(creds.1.clone()))
+    }
+    for name in ["private_key".clone(), "private_key_path".clone(), "private_key_passphrase".clone()] {
+        let v = ob_param(clone_ob_share(share.clone()), name.clone())
+        if v.len() > 0 {
+            out.push_str(",")
+            out.push_str(cfg_quote(name))
+            out.push_str(":")
+            out.push_str(cfg_quote(v))
+        }
+    }
+    let host_key = ob_param(clone_ob_share(share.clone()), "host_key")
+    if host_key.len() > 0 {
+        out.push_str(",\"host_key\":")
+        out.push_str(ob_list_json(ob_split_comma_trim(host_key)))
+    } else {
+        std.sys.Stdio.eprintln("warning: ssh link carries no host_key pin; the SSH host is unauthenticated encryption only")
+    }
+    let hka = ob_param(clone_ob_share(share.clone()), "host_key_algorithms")
+    if hka.len() > 0 {
+        out.push_str(",\"host_key_algorithms\":")
+        out.push_str(ob_list_json(ob_split_comma_trim(hka)))
+    }
+    for name in ["client_version".clone(), "cipher".clone(), "mac".clone(), "kex_algorithm".clone()] {
+        let v = ob_param(clone_ob_share(share.clone()), name.clone())
+        if v.len() > 0 {
+            out.push_str(",")
+            out.push_str(cfg_quote(name))
+            out.push_str(":")
+            out.push_str(cfg_quote(v))
+        }
+    }
+    out.push_str("}}")
+    Result.Ok(out.into_str() ?? "{}")
+}
+
+fn ob_wireguard_link(share: ObShare) -> Result<str, str> {
+    if share.user.len() == 0 {
+        return Result.Err("a wireguard link needs a private key; nothing was started.")
+    }
+    let public = ob_param3(clone_ob_share(share.clone()), "publickey", "public-key", "peer")
+    if public.len() == 0 {
+        return Result.Err("a wireguard link needs `publickey`; nothing was started.")
+    }
+    let colons: u64 = 0
+    let hb: [u8] = share.host
+    for i in 0..hb.len() {
+        if hb[i] == ':' { colons += 1 }
+    }
+    let fallback = if colons > 1 {
+        std.text.concat("[", std.text.concat(share.host.clone(), std.text.concat("]:", decimal_text(share.port))))
+    } else {
+        std.text.concat(share.host.clone(), std.text.concat(":", decimal_text(share.port)))
+    };
+    let endpoint_raw = ob_param(clone_ob_share(share.clone()), "endpoint")
+    let endpoint = if endpoint_raw.len() > 0 { endpoint_raw } else { fallback }
+    let addr_raw = ob_param(clone_ob_share(share.clone()), "address")
+    let address = ob_split_address(addr_raw)
+    if address.len() == 0 {
+        address.push("10.0.0.2/32".clone())
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"protocol\":\"wireguard\",\"settings\":{\"secretKey\":")
+    out.push_str(cfg_quote(share.user.clone()))
+    out.push_str(",\"address\":")
+    out.push_str(ob_list_json(address))
+    out.push_str(",\"peers\":[{\"publicKey\":")
+    out.push_str(cfg_quote(public))
+    out.push_str(",\"endpoint\":")
+    out.push_str(cfg_quote(endpoint))
+    let keepalive = ob_param2(clone_ob_share(share.clone()), "persistentkeepalive", "keepalive")
+    if ob_is_digits(keepalive.clone()) {
+        out.push_str(",\"keepAlive\":")
+        out.push_str(decimal_text(parse_decimal(keepalive) ?? 0))
+    }
+    out.push_str("}]")
+    let mtu = ob_param(clone_ob_share(share.clone()), "mtu")
+    if ob_is_digits(mtu.clone()) {
+        out.push_str(",\"mtu\":")
+        out.push_str(decimal_text(parse_decimal(mtu) ?? 0))
+    }
+    out.push_str("}}")
+    Result.Ok(out.into_str() ?? "{}")
+}
+
+fn ob_naive_link(share: ObShare) -> str {
+    let creds = ob_userinfo(clone_ob_share(share.clone()))
+    let settings = std.bytes.Bytes.with_capacity(160)
+    settings.push_str("{\"servers\":[{\"address\":")
+    settings.push_str(cfg_quote(share.host.clone()))
+    settings.push_str(",\"port\":")
+    settings.push_str(decimal_text(share.port))
+    settings.push_str(",\"username\":")
+    settings.push_str(cfg_quote(creds.0.clone()))
+    settings.push_str(",\"password\":")
+    settings.push_str(cfg_quote(creds.1.clone()))
+    settings.push_str("}]}")
+    let tls = ob_tls_settings_link_simple(clone_ob_share(share.clone()))
+    let settings_json = settings.into_str() ?? "{}"
+    std.text.concat("{\"protocol\":\"naive\",\"settings\":", std.text.concat(settings_json, std.text.concat(",\"streamSettings\":{\"security\":\"tls\",\"tlsSettings\":", std.text.concat(tls, "}}"))))
+}
+
+fn ob_link_outbound(link_raw: str) -> Result<str, str> needs { std.sys.Stdio } {
+    let link = link_raw.trim()
+    let cut = match ob_find(link.clone(), "://") {
+        .Some(v) => v,
+        .None => return Result.Err("--link wants a share link: vless://, vmess://, trojan://, ss://, tuic://, juicity://, anytls://, shadowtls://, snell://, ssh://, hysteria2://, naive+https://, wireguard:// or socks://"),
+    };
+    let scheme = std.text.ascii_lower_str(ob_slice(link.clone(), 0, cut))
+    if scheme == "vmess" {
+        return ob_vmess_link(link)
+    }
+    let share = ob_parse_link_share(link)?
+    if scheme == "vless" {
+        let enc = ob_param(clone_ob_share(share.clone()), "encryption")
+        let user = std.bytes.Bytes.with_capacity(120)
+        user.push_str("{\"id\":")
+        user.push_str(cfg_quote(share.user.clone()))
+        user.push_str(",\"encryption\":")
+        user.push_str(cfg_quote(if enc.len() > 0 { enc } else { "none".clone() }))
+        let flow = ob_param(clone_ob_share(share.clone()), "flow")
+        if flow.len() > 0 {
+            user.push_str(",\"flow\":")
+            user.push_str(cfg_quote(flow))
+        }
+        user.push_str("}")
+        let stream = ob_link_stream(clone_ob_share(share.clone()))
+        return Result.Ok(ob_vnext("vless".clone(), share.host.clone(), share.port, user.into_str() ?? "{}", stream))
+    } else if scheme == "trojan" {
+        let has_sec = ob_param(clone_ob_share(share.clone()), "security").len() > 0 || ob_param(clone_ob_share(share.clone()), "tls").len() > 0 || ob_param(clone_ob_share(share.clone()), "pbk").len() > 0
+        let sh = clone_ob_share(share.clone())
+        if !has_sec {
+            sh.params = ob_set_param(sh.params, "security".clone(), "tls".clone())
+        }
+        let stream = ob_link_stream(clone_ob_share(sh.clone()))
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("{\"protocol\":\"trojan\",\"settings\":{\"servers\":[{\"address\":")
+        out.push_str(cfg_quote(sh.host.clone()))
+        out.push_str(",\"port\":")
+        out.push_str(decimal_text(sh.port))
+        out.push_str(",\"password\":")
+        out.push_str(cfg_quote(sh.user.clone()))
+        out.push_str("}]},\"streamSettings\":")
+        out.push_str(stream)
+        out.push_str("}")
+        return Result.Ok(out.into_str() ?? "{}")
+    } else if scheme == "ss" || scheme == "shadowsocks" || scheme == "ss2022" {
+        return ob_shadowsocks_link(share)
+    } else if scheme == "hysteria" || scheme == "hy" {
+        return ob_hysteria_link(share, 1)
+    } else if scheme == "hysteria2" || scheme == "hy2" {
+        return ob_hysteria_link(share, 2)
+    } else if scheme == "tuic" {
+        return Result.Ok(ob_tuic_link(share))
+    } else if scheme == "juicity" {
+        return Result.Ok(ob_juicity_link(share))
+    } else if scheme == "anytls" {
+        return Result.Ok(ob_anytls_link(share))
+    } else if scheme == "shadowtls" {
+        return Result.Ok(ob_shadowtls_link(share))
+    } else if scheme == "snell" {
+        return Result.Ok(ob_snell_link(share))
+    } else if scheme == "ssh" {
+        return ob_ssh_link(share)
+    } else if scheme == "naive" || scheme == "naive+https" || scheme == "naive+http" {
+        return Result.Ok(ob_naive_link(share))
+    } else if scheme == "wireguard" || scheme == "wg" {
+        return ob_wireguard_link(share)
+    } else if scheme == "socks" || scheme == "socks5" || scheme == "socks5h" {
+        return Result.Ok(ob_server_link("socks".clone(), share))
+    } else if scheme == "http" || scheme == "https" {
+        return Result.Ok(ob_server_link("http".clone(), share))
+    }
+    Result.Err("`$scheme://` is not a scheme --link converts (vless, vmess, trojan, ss, ss2022, hysteria, hysteria2, tuic, juicity, anytls, shadowtls, snell, ssh, naive, wireguard, socks, http); nothing was started.")
+}
+
+pub fn build_link_outbound(cli: Cli) -> Result<str, str> needs { std.sys.Stdio } {
+    if cli.outbound == OUT_VLESS {
+        ob_vless_flag(cli.vless.clone())
+    } else if cli.outbound == OUT_VMESS {
+        let link = cli.vmess.clone()
+        if starts_with_text(link.clone(), "vmess://") {
+            ob_vmess_flag(cli)
+        } else if std.text.contains(link.clone(), ":") {
+            if cli.vmess_id.len() == 0 {
+                Result.Err("--vmess wants a vmess:// share link, or HOST:PORT with --uuid ID; nothing was started.")
+            } else {
+                ob_vmess_flag(cli)
+            }
+        } else {
+            Result.Err("--vmess wants a vmess:// share link, or HOST:PORT with --uuid ID, got '$link'; nothing was started.\n  example: ferrox-cli up --vmess 'vmess://base64-json'\n  or: ferrox-cli up --vmess host:443 --uuid UUID")
+        }
+    } else if cli.outbound == OUT_TROJAN {
+        ob_trojan_flag(cli.trojan.clone(), cli.password.clone())
+    } else if cli.outbound == OUT_SS {
+        ob_ss_flag(cli.ss.clone(), cli.method.clone(), cli.password.clone())
+    } else if cli.outbound == OUT_LINK {
+        ob_link_outbound(cli.link.clone())
+    } else {
+        Result.Err("no outbound chosen")
+    }
+}

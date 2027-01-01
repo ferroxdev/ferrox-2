@@ -1,0 +1,911 @@
+namespace foxy
+
+fn test_vec_of(text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let bytes: [u8] = text
+    for i in 0..bytes.len() {
+        out.push(bytes[i])
+    }
+    out
+}
+
+fn test_text_of(vec: Vec<u8>) -> str {
+    let bytes: [u8] = vec.view_of()
+    std.text.from_utf8_lossy(bytes)
+}
+
+test "catalogue parse filters catchall and quarantined edges" {
+    let body = "{\"data\":[{\"country\":{\"code\":\"US\",\"name\":\"United States\",\"cities\":[{\"code\":\"SFO\",\"servers\":[{\"hostname\":\"edge.sfo\",\"port\":8443,\"protocols\":[{\"name\":\"connect\",\"host\":\"edge.sfo\",\"port\":8443}]},{\"hostname\":\"quar\",\"port\":443,\"quarantined\":true},{\"hostname\":\"noport\",\"port\":0},{\"hostname\":\"h3only\",\"port\":443,\"protocols\":[{\"name\":\"h3\"}]},{\"hostname\":\"edge.sfo2\",\"port\":8443}]},{\"code\":\"NYC\",\"servers\":[{\"hostname\":\"us-nyc\",\"port\":443}]}]}},{\"country\":{\"code\":\"REC\",\"name\":\"Recommended\",\"cities\":[{\"code\":\"ANY\",\"servers\":[{\"hostname\":\"rec\",\"port\":443}]}]}},{\"country\":{\"code\":\"DE\",\"name\":\"Germany\",\"cities\":[{\"code\":\"BER\",\"servers\":[{\"hostname\":\"de-ber\",\"port\":443}]}]}},{\"country\":{\"code\":\"XX\",\"name\":\"Catchall Anycast\",\"cities\":[{\"code\":\"ANY\",\"servers\":[{\"hostname\":\"skip\",\"port\":443}]}]}}]}"
+    let edges = parse_edges(std.bytes.of_str(body))
+    assert edges.len() == 5
+    assert edges[0].host == "edge.sfo"
+    assert edges[0].port == 8443
+    assert edges[0].country == "US"
+    assert edges[0].city == "SFO"
+    assert edges[1].host == "edge.sfo2"
+    assert edges[1].port == 8443
+    assert edges[2].host == "us-nyc"
+    assert edges[2].port == 443
+    assert edges[2].city == "NYC"
+    assert edges[3].host == "rec"
+    assert edges[3].country == "REC"
+    assert edges[4].host == "de-ber"
+    assert edges[4].country == "DE"
+    assert edges[0].authority() == "edge.sfo:8443"
+    let v6 = Candidate.new("2001:db8::1".clone(), 443, "US".clone(), "X".clone())
+    assert v6.authority() == "[2001:db8::1]:443"
+}
+
+test "catalogue tier orders city first and caps duplicates" {
+    let body = "{\"data\":[{\"country\":{\"code\":\"US\",\"name\":\"United States\",\"cities\":[{\"code\":\"SFO\",\"servers\":[{\"hostname\":\"edge.sfo\",\"port\":8443},{\"hostname\":\"edge.sfo2\",\"port\":8443}]},{\"code\":\"NYC\",\"servers\":[{\"hostname\":\"us-nyc\",\"port\":443},{\"hostname\":\"us-nyc2\",\"port\":443}]}]}},{\"country\":{\"code\":\"REC\",\"name\":\"Recommended\",\"cities\":[{\"code\":\"ANY\",\"servers\":[{\"hostname\":\"rec\",\"port\":443}]}]}}]}"
+    let edges = parse_edges(std.bytes.of_str(body))
+    assert edges.len() == 5
+    let no_city = tier(edges.clone(), "us", "", 2)
+    assert no_city.len() == 3
+    assert no_city[0].host == "edge.sfo"
+    assert no_city[1].host == "edge.sfo2"
+    assert no_city[2].host == "us-nyc"
+    let sfo_cap = tier(edges.clone(), "US", "sfo", 1)
+    assert sfo_cap.len() == 2
+    assert sfo_cap[0].host == "edge.sfo"
+    assert sfo_cap[1].host == "edge.sfo2"
+    let sfo_wide = tier(edges.clone(), "US", "SFO", 2)
+    assert sfo_wide.len() == 3
+    assert sfo_wide[2].host == "us-nyc"
+    let rec = tier(edges.clone(), "rec", "", 3)
+    assert rec.len() == 1
+    assert rec[0].host == "rec"
+    assert tier(edges.clone(), "FR", "", 3).len() == 0
+    let pinned_us = pinned(edges.clone(), "us")
+    assert pinned_us.len() == 4
+    assert pinned_us[0].host == "edge.sfo"
+    assert pinned(edges.clone(), "zz").len() == 0
+}
+
+test "empty or malformed catalogue bodies yield no edges" {
+    let empty = parse_edges(std.bytes.of_str("{\"data\":[]}"))
+    assert empty.len() == 0
+    let missing = parse_edges(std.bytes.of_str("{\"nope\":1}"))
+    assert missing.len() == 0
+    let wrong = parse_edges(std.bytes.of_str("{\"data\":{}}"))
+    assert wrong.len() == 0
+    let junk = parse_edges(std.bytes.of_str("not json"))
+    assert junk.len() == 0
+}
+
+test "upstream parser accepts http and socks5 with ports" {
+    let http = parse_upstream("http://127.0.0.1:3128") ?? Upstream { http: false, host: "".clone(), port: 0 }
+    assert http.http
+    assert http.host == "127.0.0.1"
+    assert http.port == 3128
+    let socks = parse_upstream("  socks5://proxy.local:1080  ") ?? Upstream { http: true, host: "".clone(), port: 0 }
+    assert !socks.http
+    assert socks.host == "proxy.local"
+    assert socks.port == 1080
+    let socksh = parse_upstream("socks5h://[::1]:1081") ?? Upstream { http: true, host: "".clone(), port: 0 }
+    assert !socksh.http
+    assert socksh.host == "::1"
+    assert socksh.port == 1081
+    assert parse_upstream("https://host:443") is .None
+    assert parse_upstream("http://host") is .None
+    assert parse_upstream("http://user@host:3128") is .None
+    let zero = parse_upstream("http://host:0") ?? Upstream { http: false, host: "".clone(), port: 1 }
+    assert zero.port == 0
+    let padded = parse_upstream("http://host:+0080") ?? Upstream { http: false, host: "".clone(), port: 0 }
+    assert padded.port == 80
+    assert parse_upstream("http://host:65536") is .None
+    assert parse_upstream("http://host:-1") is .None
+    assert parse_upstream("http://host:+") is .None
+    assert parse_upstream("http://host:80/path") is .None
+    assert parse_upstream("http://:80") is .None
+    assert parse_upstream("") is .None
+}
+
+test "http fronts parse request lines headers and absolute origins" {
+    let head = std.bytes.of_str("GET http://example.com/a?b=1 HTTP/1.1\r\nHost: Example.com:80\r\nProxy-Connection: keep-alive\r\n\r\n")
+    let end = header_end(head) ?? 0
+    assert end > 0
+    let line = split_request_line(head, end) ?? ("".clone(), "".clone(), "".clone())
+    assert line.0 == "GET"
+    assert line.1 == "http://example.com/a?b=1"
+    assert line.2 == "HTTP/1.1"
+    assert (find_case(head, "host") ?? "") == "Example.com:80"
+    assert (find_case(head, "proxy-connection") ?? "") == "keep-alive"
+    assert find_case(head, "missing") is .None
+    assert (canonical_target("Example.com:8080", 80) ?? "") == "Example.com:8080"
+    assert (canonical_target("Example.com", 443) ?? "") == "Example.com:443"
+    assert (canonical_target("[::1]:8443", 80) ?? "") == "[::1]:8443"
+    assert (canonical_target("[::1]", 80) ?? "") == "[::1]:80"
+    assert canonical_target("", 80) is .None
+    assert canonical_target("host:bad", 80) is .None
+    assert make_authority("::1", 443) == "[::1]:443"
+    assert make_authority("edge.sfo", 8443) == "edge.sfo:8443"
+    let ip = ipv4_text([127, 0, 0, 1])
+    assert ip == "127.0.0.1"
+    assert strip_scheme_authority("http://example.com/a?b=1") == "example.com"
+    assert strip_scheme_authority("https://example.com:8443/x") == "example.com:8443"
+    assert strip_scheme_authority("example.com:443") == "example.com:443"
+    let origin = test_text_of(origin_from_absolute(head, end, "GET", "/a?b=1", "HTTP/1.1"))
+    assert origin == "GET /a?b=1 HTTP/1.1\r\nHost: Example.com:80\r\nProxy-Connection: keep-alive\r\n\r\n"
+    let bad = std.bytes.of_str("GARBAGE\r\n\r\n")
+    assert split_request_line(bad, header_end(bad) ?? 0) is .None
+}
+
+test "net replies parse status headers and chunked bodies" {
+    assert (header_end(std.bytes.of_str("HTTP/1.1 200 OK\r\n\r\n")) ?? 0u64) == 15u64
+    assert header_end(std.bytes.of_str("short")) is .None
+    assert (reply_status(std.bytes.of_str("HTTP/1.1 204 No Content")) ?? 0u16) == 204u16
+    assert (reply_status(std.bytes.of_str("HTTP/1.1 429 Too Many")) ?? 0u16) == 429u16
+    assert reply_status(std.bytes.of_str("bad")) is .None
+    assert (parse_decimal("12345") ?? 0u64) == 12345u64
+    assert parse_decimal("") is .None
+    assert parse_decimal("12x") is .None
+    let fallback = HttpReply { status: 0, headers: Vec.new(), body: Vec.new() }
+    let chunked = test_vec_of("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Quota: 7\r\nRetry-After: 15\r\n\r\n4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n")
+    let reply = parse_reply(chunked, 1024) ?? fallback
+    assert reply.status == 200
+    assert (reply.header("transfer-encoding") ?? "") == "chunked"
+    assert (reply.header("retry-after") ?? "") == "15"
+    assert (reply.header_number("x-quota") ?? 0u64) == 7u64
+    assert reply.text() == "Wikipedia"
+    let json = HttpReply { status: 200, headers: Vec.new(), body: test_vec_of("{\"access_token\":\"abc\",\"expires_in\":3600,\"nested\":{\"x\":1}}") }
+    assert (json.field("access_token") ?? "") == "abc"
+    assert (json.field("expires_in") ?? "") == "3600"
+    assert json.field("missing") is .None
+    let denied = HttpReply { status: 429, headers: Vec.new(), body: Vec.new() }
+    assert denied.denied_status() == 429
+    assert (reply_status(std.bytes.of_str("HTTP/1.1 401")) ?? 0u16) == 401u16
+}
+
+test "foxy links decode params and reject bad scheme or port" {
+    let link = FoxyLink.parse("foxy://vpn.example.test/base?country=AU&city=SYD&port=8443&email=a%40b.c&host=ysbk106.m1.fastly-masque.net#My%20Edge") ?? FoxyLink { authority: "".clone(), params: Vec.new(), name: "".clone() }
+    assert link.authority == "vpn.example.test/base"
+    assert link.country() == "AU"
+    assert link.city() == "SYD"
+    assert link.port() == 8443
+    assert link.email() == "a@b.c"
+    assert link.host() == "ysbk106.m1.fastly-masque.net"
+    assert link.name() == "My Edge"
+    assert link.guardian() == "vpn.example.test/base"
+    let defaults = FoxyLink.parse("foxy://?country=de#with+space") ?? FoxyLink { authority: "".clone(), params: Vec.new(), name: "".clone() }
+    assert defaults.guardian() == DEFAULT_GUARDIAN
+    assert defaults.port() == 443
+    assert defaults.country() == "de"
+    assert defaults.name() == "with space"
+    assert defaults.carrier() == ""
+    let scheme_err = try {
+        let _ = FoxyLink.parse("http://vpn.example/?country=AU")?
+        FoxyLinkError.Port
+    } catch {
+        err => err
+    }
+    assert scheme_err is FoxyLinkError.Scheme
+    let port_err = try {
+        let _ = FoxyLink.parse("foxy://?port=99999")?
+        FoxyLinkError.Scheme
+    } catch {
+        err => err
+    }
+    assert port_err is FoxyLinkError.Port
+    let zero_err = try {
+        let _ = FoxyLink.parse("foxy://?port=0")?
+        FoxyLinkError.Scheme
+    } catch {
+        err => err
+    }
+    assert zero_err is FoxyLinkError.Port
+    let dup = FoxyLink.parse("foxy://?country=US&country=AU#n") ?? FoxyLink { authority: "".clone(), params: Vec.new(), name: "".clone() }
+    assert dup.country() == "AU"
+    assert dup.params.len() == 1
+}
+
+test "client endpoints and denied classifications" {
+    let ep = Endpoint.parse("https://oauth.accounts.firefox.com/v1") ?? Endpoint { host: "".clone(), port: 0, base: "".clone() }
+    assert ep.host == "oauth.accounts.firefox.com"
+    assert ep.port == 443
+    assert ep.base == "/v1"
+    assert endpoint_url(ep, "/token") == "/v1/token"
+    let explicit = Endpoint.parse("https://vpn.mozilla.org:8443/api/?x=1") ?? Endpoint { host: "".clone(), port: 0, base: "".clone() }
+    assert explicit.host == "vpn.mozilla.org"
+    assert explicit.port == 8443
+    assert explicit.base == "/api/?x=1"
+    let v6 = Endpoint.parse("https://[2001:db8::1]:9443/base/") ?? Endpoint { host: "".clone(), port: 0, base: "".clone() }
+    assert v6.host == "2001:db8::1"
+    assert v6.port == 9443
+    assert v6.base == "/base"
+    assert Endpoint.parse("http://insecure.test") is .None
+    assert Endpoint.parse("https://host:0") is .Some(_)
+    let zero = Endpoint.parse("https://host:0") ?? explicit
+    assert zero.port == 0
+    let plus = Endpoint.parse("https://host:+008443").unwrap_or(ep.clone())
+    assert plus.port == 8443
+    let last = Endpoint.parse("https://a:b:443").unwrap_or(ep.clone())
+    assert last.host == "a:b"
+    assert last.port == 443
+    let attempts = fxa_attempts(ep.clone())
+    assert attempts.len() == 2
+    assert attempts[0].host == "oauth.accounts.firefox.com"
+    assert attempts[1].host == "api.accounts.firefox.com"
+    assert attempts[1].base == "/v1"
+    let custom = Endpoint.parse("https://vpn.mozilla.org/base") ?? explicit
+    let custom_attempts = fxa_attempts(custom.clone())
+    assert custom_attempts.len() == 3
+    assert custom_attempts[0].host == "vpn.mozilla.org"
+    assert custom_attempts[1].host == "oauth.accounts.firefox.com"
+    assert custom_attempts[2].host == "api.accounts.firefox.com"
+    assert denied_of_status(401, 0) is .Some(Denied.Token)
+    assert denied_of_status(403, 0) is .Some(Denied.Token)
+    assert denied_of_status(429, 12) is .Some(Denied.Quota { wait: 12 })
+    assert denied_of_status(406, 0) is .Some(Denied.Challenged { status: 406 })
+    assert denied_of_status(500, 0) is .None
+    let token = Denied.Token
+    assert token.is_final()
+    assert !token.is_retryable()
+    let quota = Denied.Quota { wait: 5 }
+    assert quota.retry_after() == 5
+    assert quota.is_retryable()
+}
+
+test "pass allowance and token reply parse oauth bodies" {
+    let pass = Pass { token: "t".clone(), expires_at: .Some(100), quota_remaining: .Some(8), quota_reset: .Some(60), quota_limit: .Some(10) }
+    assert pass.allowance_line() == .Some("8 B of 10 B, resets in 1m".clone())
+    let only = Pass { token: "t".clone(), expires_at: .None, quota_remaining: .None, quota_reset: .None, quota_limit: .None }
+    assert only.allowance_line() is .None
+    let big = Pass { token: "t".clone(), expires_at: .None, quota_remaining: .Some(1073741824 * 3 / 2), quota_reset: .Some(3720), quota_limit: .Some(3221225472) }
+    assert big.allowance_line() == .Some("1.5 GiB of 3.0 GiB, resets in 1h 2m".clone())
+    let ok_body = test_vec_of("{\"access_token\":\"at\",\"refresh_token\":\"rt\",\"expires_in\":7200}")
+    let ok = HttpReply { status: 200, headers: Vec.new(), body: ok_body }
+    let auth = match token_reply(ok, .Some("old".clone()), 1000, false) {
+        .Ok(a) => a,
+        .Err(_) => Auth { access_token: "".clone(), refresh_token: "".clone(), expires_at: 0 },
+    }
+    assert auth.access_token == "at"
+    assert auth.refresh_token == "rt"
+    assert auth.expires_at == 8200
+    let no_refresh_body = test_vec_of("{\"access_token\":\"at\",\"expires_in\":30}")
+    let no_refresh = HttpReply { status: 200, headers: Vec.new(), body: no_refresh_body }
+    let reused = match token_reply(no_refresh.clone(), .Some("kept".clone()), 100, true) {
+        .Ok(a) => a,
+        .Err(_) => Auth { access_token: "".clone(), refresh_token: "".clone(), expires_at: 0 },
+    }
+    assert reused.refresh_token == "kept"
+    assert reused.expires_at == 130
+    assert match token_reply(no_refresh.clone(), .None, 100, true) { .Err(Denied.Token) => true, _ => false }
+    let bad_grant = HttpReply { status: 400, headers: Vec.new(), body: Vec.new() }
+    assert match token_reply(bad_grant, .None, 100, false) { .Err(Denied.Token) => true, _ => false }
+    let limited = HttpReply { status: 429, headers: Vec.new(), body: Vec.new() }
+    assert match token_reply(limited, .None, 100, false) { .Err(Denied.Quota { wait }) => wait == 0, _ => false }
+}
+
+test "store auth validity and identity normalisation" {
+    let auth = Auth { access_token: "a".clone(), refresh_token: "r".clone(), expires_at: 1000 }
+    assert auth.valid_at(900)
+    assert !auth.valid_at(940)
+    assert !auth.valid_at(1000)
+    assert !auth.valid_at(2000)
+    assert normalize_identity("  UsEr@Example.COM \t\n\u{200b}\u{feff}\r") == "user@example.com"
+    assert normalize_identity("É@Example.com") == "É@example.com"
+    assert sanitize_code(" 12 34\t\n\u{200b}56\r") == "123456"
+    assert sanitize_code("\u{feff}007 ") == "007"
+}
+
+test "cli defaults front lists and argument helpers" {
+    let cli = default_cli()
+    assert cli.action == ACTION_UP
+    assert cli.country == "US"
+    assert cli.carrier == "auto"
+    assert cli.socks == 10808
+    assert cli.http == 8080
+    assert cli.mixed == 10809
+    assert cli.fronts == "socks,http,mixed"
+    let kinds = front_kinds("socks, mixed,http,socks") ?? Vec.new()
+    assert kinds.len() == 4
+    assert kinds[0] == FRONT_SOCKS
+    assert kinds[1] == FRONT_MIXED
+    assert kinds[2] == FRONT_HTTP
+    assert kinds[3] == FRONT_SOCKS
+    assert front_kinds("socks,bogus") is .None
+    let empty_kinds = front_kinds("") ?? Vec.new()
+    assert empty_kinds.len() == 0
+    assert port_for(cli.clone(), FRONT_SOCKS) == 10808
+    assert port_for(cli.clone(), FRONT_HTTP) == 8080
+    assert port_for(cli.clone(), FRONT_MIXED) == 10809
+    assert printable_ascii("hello world")
+    assert !printable_ascii("tab\there")
+    assert !printable_ascii("é")
+    assert trim_newline("abc\r\n\n") == "abc"
+    assert escape_credential("a'b\\c") == "'a'\\''b\\c'"
+    assert has_line_break("a\nb")
+    assert !has_line_break("abc")
+    assert (last_line_with("foxy: a\nfoxy: b\nother\n", "foxy: ") ?? "") == "b"
+    assert last_line_with("x", "foxy: ") is .None
+}
+
+test "browser pkce challenge, start path and pasted-code parsing" {
+    assert pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    assert std.text.contains(pkce_login_path("ch"), "code_challenge=ch")
+    assert std.text.contains(pkce_login_path("ch"), "code_challenge_method=S256")
+    assert std.text.contains(pkce_login_path("ch"), "MozillaVPN%2F2.35.0")
+    assert std.text.contains(pkce_login_path("ch"), "utm_medium=vpn-client")
+    assert (parse_pkce_code("https://vpn.mozilla.org/oauth/success?code=abcDEF123&state=pkce-x") ?? "") == "abcDEF123"
+    assert (parse_pkce_code("abcDEF123") ?? "") == "abcDEF123"
+    assert (parse_pkce_code("abc%2DDEF123") ?? "") == "abc-DEF123"
+    assert parse_pkce_code("  ") is .None
+    assert (parse_pkce_code("https://vpn.mozilla.org/oauth/success?response_code=wrong&code=abcDEF123&state=x") ?? "") == "abcDEF123"
+    assert parse_pkce_code("https://vpn.mozilla.org/oauth/success?response_code=abcDEF123") is .None
+    assert parse_pkce_code("vpn.mozilla.org/oauth/success?response_code=abcDEF123") is .None
+    assert (parse_pkce_code("code=abcDEF123") ?? "") == "abcDEF123"
+    assert (parse_pkce_code("?code=abcDEF123") ?? "") == "abcDEF123"
+    assert (parse_pkce_code("https://vpn.mozilla.org/oauth/success?state=x#code=abcDEF123") ?? "") == "abcDEF123"
+    assert (parse_pkce_code("https://vpn.mozilla.org/oauth/success#/cb?code=abcDEF123") ?? "") == "abcDEF123"
+    assert (parse_pkce_code("https://vpn.mozilla.org/oauth/success?state=x#/cb?code=abcDEF123") ?? "") == "abcDEF123"
+    assert parse_pkce_code("state=x") is .None
+    let body = pkce_verify_body("c", "v").text()
+    assert std.text.contains(body, "\"code\":\"c\"")
+    assert std.text.contains(body, "\"code_verifier\":\"v\"")
+}
+
+test "masque udp path requests and capsule split match the edge protocol" {
+    assert udp_path("example.com", 443) == "/.well-known/masque/udp/example.com/443/"
+    assert udp_path("192.0.2.6", 53) == "/.well-known/masque/udp/192.0.2.6/53/"
+    assert udp_path("2001:db8::42", 443) == "/.well-known/masque/udp/2001%3Adb8%3A%3A42/443/"
+    let h1 = test_text_of(udp_connect_h1("edge.example:2499", "example.com", 443, "the-pass"))
+    assert h1 == "GET https://edge.example:2499/.well-known/masque/udp/example.com/443/ HTTP/1.1\r\nHost: edge.example:2499\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\nCapsule-Protocol: ?1\r\nProxy-Authorization: Bearer the-pass\r\n\r\n"
+    let h2 = test_text_of(udp_connect_block("edge.example:2499", "2001:db8::42", 65535, "a.longer.pass"))
+    assert std.text.contains(h2, ":method")
+    assert std.text.contains(h2, "CONNECT")
+    assert std.text.contains(h2, ":protocol")
+    assert std.text.contains(h2, "connect-udp")
+    assert std.text.contains(h2, ":path")
+    assert std.text.contains(h2, "/.well-known/masque/udp/2001%3Adb8%3A%3A42/65535/")
+    assert std.text.contains(h2, "Bearer a.longer.pass")
+    assert std.text.contains(h2, "capsule-protocol")
+    assert std.text.contains(h2, "?1")
+
+    let small = udp_capsule(test_vec_of("hello").view_of())
+    assert small.len() == 8
+    let split = udp_capsule_split(small.view_of()) ?? (0u64, Vec.new())
+    assert split.0 == 8
+    assert test_text_of(split.1) == "hello"
+    assert udp_capsule_split(small.view_of()[0..1]) is .None
+    assert udp_capsule_split(small.view_of()[0..4]) is .None
+
+    let long = test_vec_of("abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz0123456789ab")
+    let coded = udp_capsule(long.view_of())
+    assert coded.len() == long.len() + 4
+    let back = udp_capsule_split(coded.view_of()) ?? (0u64, Vec.new())
+    assert back.0 == coded.len()
+    assert test_text_of(back.1) == "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz0123456789ab"
+
+    let skipped: Vec<u8> = Vec.new()
+    skipped.push(0x17u8)
+    skipped.push(3u8)
+    skipped.push_bytes(std.bytes.of_str("abc"))
+    skipped.push(0u8)
+    skipped.push(3u8)
+    skipped.push(2u8)
+    skipped.push_bytes(std.bytes.of_str("xy"))
+    let ok = udp_capsule(test_vec_of("ok").view_of())
+    skipped.push_bytes(ok.view_of())
+    let found = udp_capsule_split(skipped.view_of()) ?? (0u64, Vec.new())
+    assert found.0 == skipped.len()
+    assert test_text_of(found.1) == "ok"
+
+    let pad: Vec<u8> = Vec.new()
+    pad.push(0u8)
+    pad.push(0u8)
+    let consumed = udp_capsule_split(pad.view_of()) ?? (0u64, Vec.new())
+    assert consumed.0 == 2
+    assert consumed.1.len() == 0
+    pad.push(0u8)
+    pad.push(0u8)
+    pad.push(0u8)
+    let partial_tail = udp_capsule_split(pad.view_of()) ?? (0u64, Vec.new())
+    assert partial_tail.0 == 4
+    assert partial_tail.1.len() == 0
+}
+
+test "socks udp frames parse and rebuild ipv4 domain and ipv6 destinations" {
+    let v4: Vec<u8> = Vec.new()
+    v4.push_bytes([0u8, 0u8, 0u8, 1u8, 192u8, 0u8, 2u8, 34u8, 0u8, 53u8, 7u8, 8u8])
+    let f4 = udp_parse_socks(v4.view_of()) ?? SocksUdpFrame { host: "".clone(), port: 0u16, payload_at: 0u64 }
+    assert f4.host == "192.0.2.34"
+    assert f4.port == 53
+    assert f4.payload_at == 10
+    let r4 = udp_socks_frame(f4.host, f4.port, [7u8, 8u8])
+    assert r4.len() == 12
+    assert r4[4] == 192
+    assert r4[8] == 0
+    assert r4[9] == 53
+    assert r4[10] == 7
+
+    let dom: Vec<u8> = Vec.new()
+    dom.push_bytes([0u8, 0u8, 0u8, 3u8, 11u8])
+    dom.push_bytes(std.bytes.of_str("example.com"))
+    dom.push_bytes([0u8, 80u8, 9u8])
+    let fd = udp_parse_socks(dom.view_of()) ?? SocksUdpFrame { host: "".clone(), port: 0u16, payload_at: 0u64 }
+    assert fd.host == "example.com"
+    assert fd.port == 80
+    assert fd.payload_at == 18
+    let rd = udp_socks_frame("example.com", 80, [9u8])
+    assert rd.len() == 19
+    assert rd[3] == 3
+    assert rd[4] == 11
+    assert rd[16] == 0
+    assert rd[17] == 80
+
+    let a6 = std.sys.IpAddr.parse("2001:db8::1") ?? return
+    let oct = match a6 {
+        .V6(v6) => v6.octets(),
+        .V4(_) => return,
+    }
+    let v6: Vec<u8> = Vec.new()
+    v6.push_bytes([0u8, 0u8, 0u8, 4u8])
+    for i in 0..16 {
+        v6.push(oct[i])
+    }
+    v6.push_bytes([0u8, 53u8, 5u8])
+    let f6 = udp_parse_socks(v6.view_of()) ?? SocksUdpFrame { host: "".clone(), port: 0u16, payload_at: 0u64 }
+    assert f6.host == "2001:db8::1"
+    assert f6.port == 53
+    assert f6.payload_at == 22
+    let r6 = udp_socks_frame(f6.host, f6.port, [5u8])
+    assert r6.len() == 23
+    assert r6[3] == 4
+    assert r6[20] == 0
+    assert r6[21] == 53
+
+    assert udp_parse_socks([0u8, 0u8, 0u8]) is .None
+    assert udp_parse_socks([0u8, 0u8, 1u8, 1u8, 1u8, 2u8, 3u8, 4u8, 0u8, 53u8]) is .None
+    assert udp_parse_socks([0u8, 0u8, 0u8, 2u8]) is .None
+    let bad_dom: Vec<u8> = Vec.new()
+    bad_dom.push_bytes([0u8, 0u8, 0u8, 3u8, 3u8])
+    bad_dom.push_bytes(std.bytes.of_str("a/b"))
+    bad_dom.push_bytes([0u8, 53u8])
+    assert udp_parse_socks(bad_dom.view_of()) is .None
+    let short_dom: Vec<u8> = Vec.new()
+    short_dom.push_bytes([0u8, 0u8, 0u8, 3u8, 12u8])
+    short_dom.push_bytes(std.bytes.of_str("example"))
+    assert udp_parse_socks(short_dom.view_of()) is .None
+}
+
+struct UdpTestJob {
+    fd: std.os.Fd,
+    cfg: FrontConfig,
+    pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
+}
+
+fn udp_test_cfg(udp_via: str) -> FrontConfig {
+    FrontConfig {
+        pass: "".clone(),
+        candidates: Vec.new(),
+        upstream: .None,
+        carrier: "auto".clone(),
+        udp_via: udp_via.clone(),
+        direct_ports: Vec.new(),
+        direct_domains: Vec.new(),
+        ca_cert_file: "".clone(),
+        spki_pins: Vec.new(),
+        fragment_mode: "".clone(),
+        fragment_wait_ms: 0,
+        exit_probe: "".clone(),
+        email: "".clone(),
+        session_token: "".clone(),
+        token_file: "".clone(),
+        fxa_user_agent: "".clone(),
+        country: "".clone(),
+        city: "".clone(),
+    }
+}
+
+fn udp_test_associate(client: std.os.Fd) -> Option<u16> needs { std.sys.Net } {
+    let greeting_ok: Result<(), std.sys.IoError> = try {
+        std.sys.Net.send(client, [5u8, 1u8, 0u8])?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if greeting_ok is .Err(_) {
+        return .None
+    }
+    let greeting = client_read_exact(client, 2) ?? return .None
+    if greeting.len() != 2 || greeting[0] != 5 || greeting[1] != 0 {
+        return .None
+    }
+    let assoc_ok: Result<(), std.sys.IoError> = try {
+        std.sys.Net.send(client, [5u8, 3u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if assoc_ok is .Err(_) {
+        return .None
+    }
+    let reply = client_read_exact(client, 10) ?? return .None
+    if reply.len() != 10 || reply[0] != 5 || reply[1] != 0 || reply[2] != 0 || reply[3] != 1 {
+        return .None
+    }
+    if reply[4] != 127 || reply[5] != 0 || reply[6] != 0 || reply[7] != 1 {
+        return .None
+    }
+    let port = (reply[8].to_u64() * 256 + reply[9].to_u64()).to_u16()
+    if port == 0u16 { return .None }
+    .Some(port)
+}
+
+test "socks udp associate replies on loopback and exits when control closes" {
+    provide { quic.Native, std.sys.Host, std.sys.Threads.Live, std.os.Libc, tls.Disabled } {
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8, v6_only: .None },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        let accepted: Result<std.os.Fd, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.accept(listener)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let server = match accepted {
+            .Ok(fd) => fd,
+            .Err(_) => {
+                std.sys.Net.close_quiet(move client)
+                return
+            },
+        }
+        let job = UdpTestJob {
+            fd: server,
+            cfg: udp_test_cfg("foxy"),
+            pool: new_h2_pool(),
+        }
+        let spawned = std.sys.Thread.spawn(
+            job,
+            std.sys.Thread.Options { name: .None, stack_bytes: .None },
+            |move job: UdpTestJob| {
+                let UdpTestJob { fd, cfg, pool } = move job
+                handle_client(fd, FRONT_SOCKS, move cfg, move pool)
+            },
+        )
+        let handle = match spawned {
+            .Ok(h) => h,
+            .Err(err) => {
+                let failed = err.arg
+                std.sys.Net.close_quiet(move failed.fd)
+                std.sync.Shared.release_mutex_with<H2PoolState>(move failed.pool, drop_pool_state)
+                std.sys.Net.close_quiet(move client)
+                return
+            },
+        }
+        let relay_port = udp_test_associate(client)
+        match relay_port {
+            .Some(udp_port) => {
+                let bound: Result<std.os.Fd, std.sys.IoError> = try {
+                    Result.Ok(std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                match bound {
+                    .Ok(udp_client) => {
+                        let pkt: [u8; 13] = [0, 0, 0, 1, 127, 0, 0, 1, 0, 9, 1, 2, 3]
+                        let send_res: Result<u64, std.sys.IoError> = try {
+                            Result.Ok(std.sys.Net.send_to(udp_client, std.sys.SocketAddr.localhost(udp_port), pkt)?)
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        match send_res {
+                            .Ok(_) => {},
+                            .Err(_) => {},
+                        }
+                        std.sys.Net.close_quiet(move udp_client)
+                    },
+                    .Err(_) => {},
+                }
+            },
+            .None => {},
+        }
+        std.sys.Net.close_quiet(move client)
+        let _ = std.sys.Thread.join(move handle)
+    }
+}
+
+fn udp_test_blocked_reply(client: std.os.Fd) -> bool needs { std.sys.Net } {
+    let sent: Result<(), std.sys.IoError> = try {
+        std.sys.Net.send(client, [5u8, 1u8, 0u8])?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if sent is .Err(_) { return false }
+    let greeting = client_read_exact(client, 2) ?? return false
+    if greeting.len() != 2 || greeting[0] != 5 || greeting[1] != 0 { return false }
+    let assoc: Result<(), std.sys.IoError> = try {
+        std.sys.Net.send(client, [5u8, 3u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if assoc is .Err(_) { return false }
+    let reply = client_read_exact(client, 10) ?? return false
+    reply.len() == 10 && reply[1] == 7
+}
+
+test "socks udp associate refuses when udp is blocked" {
+    provide { quic.Native, std.sys.Host, std.sys.Threads.Live, std.os.Libc, tls.Disabled } {
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8, v6_only: .None },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        let accepted: Result<std.os.Fd, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.accept(listener)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let server = match accepted {
+            .Ok(fd) => fd,
+            .Err(_) => {
+                std.sys.Net.close_quiet(move client)
+                return
+            },
+        }
+        let job = UdpTestJob {
+            fd: server,
+            cfg: udp_test_cfg("block"),
+            pool: new_h2_pool(),
+        }
+        let spawned = std.sys.Thread.spawn(
+            job,
+            std.sys.Thread.Options { name: .None, stack_bytes: .None },
+            |move job: UdpTestJob| {
+                let UdpTestJob { fd, cfg, pool } = move job
+                handle_client(fd, FRONT_SOCKS, move cfg, move pool)
+            },
+        )
+        let handle = match spawned {
+            .Ok(h) => h,
+            .Err(err) => {
+                let failed = err.arg
+                std.sys.Net.close_quiet(move failed.fd)
+                std.sync.Shared.release_mutex_with<H2PoolState>(move failed.pool, drop_pool_state)
+                std.sys.Net.close_quiet(move client)
+                return
+            },
+        }
+        let refused = udp_test_blocked_reply(client)
+        std.sys.Net.close_quiet(move client)
+        let _ = std.sys.Thread.join(move handle)
+        assert refused
+    }
+}
+
+test "exclusion parsers normalize domains and ports like the reference" {
+    let domains = match split_domains(" *.Example.COM, .lan, example.org. ") {
+        .Ok(v) => v,
+        .Err(_) => Vec.new(),
+    }
+    assert domains.len() == 3
+    assert domains[0] == "example.com"
+    assert domains[1] == "lan"
+    assert domains[2] == "example.org"
+    assert split_domains("*.test.") is .Ok(_)
+    assert split_domains("a/b") is .Err(_)
+    assert split_domains("a:b") is .Err(_)
+    assert split_domains("a*b") is .Err(_)
+    assert split_domains("a..b") is .Err(_)
+    let dot_a = match split_domains(".a") {
+        .Ok(v) => v,
+        .Err(_) => Vec.new(),
+    }
+    assert dot_a.len() == 1 && dot_a[0] == "a"
+    assert split_domains("..a") is .Err(_)
+    assert split_domains("a b") is .Err(_)
+    assert split_domains(", . ") is .Err(_)
+    let ports = match split_ports("22, 443,") {
+        .Ok(v) => v,
+        .Err(_) => Vec.new(),
+    }
+    assert ports.len() == 2
+    assert ports[0] == 22u16
+    assert ports[1] == 443u16
+    assert split_ports("0") is .Err(_)
+    assert split_ports("65536") is .Err(_)
+    assert split_ports("nope") is .Err(_)
+    assert split_ports(", ") is .Err(_)
+}
+
+test "split matcher checks ports, domain suffixes and leaves raw addresses to ports" {
+    let ports = match split_ports("22,443") {
+        .Ok(v) => v,
+        .Err(_) => Vec.new(),
+    }
+    let domains = match split_domains("*.Example.COM, .lan, example.org.") {
+        .Ok(v) => v,
+        .Err(_) => Vec.new(),
+    }
+    assert foxy_split_direct(ports.view_of(), domains.view_of(), "api.example.com", 80)
+    assert foxy_split_direct(ports.view_of(), domains.view_of(), "EXAMPLE.COM", 80)
+    assert foxy_split_direct(ports.view_of(), domains.view_of(), "host.lan", 80)
+    assert !foxy_split_direct(ports.view_of(), domains.view_of(), "notexample.com", 80)
+    assert !foxy_split_direct(ports.view_of(), domains.view_of(), "example.com.evil", 80)
+    assert foxy_split_direct(ports.view_of(), domains.view_of(), "192.0.2.1", 443)
+    assert !foxy_split_direct(ports.view_of(), domains.view_of(), "192.0.2.1", 80)
+    assert !foxy_split_direct(ports.view_of(), domains.view_of(), "2001:db8::1", 80)
+    let none_ports: Vec<u16> = Vec.new()
+    let none_domains: Vec<str> = Vec.new()
+    assert !foxy_split_direct(none_ports.view_of(), none_domains.view_of(), "example.com", 80)
+}
+
+struct TcpTestJob {
+    fd: std.os.Fd,
+    cfg: FrontConfig,
+    pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
+}
+
+fn tcp_test_cfg(move direct_ports: Vec<u16>, move direct_domains: Vec<str>) -> FrontConfig {
+    FrontConfig {
+        pass: "".clone(),
+        candidates: Vec.new(),
+        upstream: .None,
+        carrier: "auto".clone(),
+        udp_via: "".clone(),
+        direct_ports,
+        direct_domains,
+        ca_cert_file: "".clone(),
+        spki_pins: Vec.new(),
+        fragment_mode: "".clone(),
+        fragment_wait_ms: 0,
+        exit_probe: "".clone(),
+        email: "".clone(),
+        session_token: "".clone(),
+        token_file: "".clone(),
+        fxa_user_agent: "".clone(),
+        country: "".clone(),
+        city: "".clone(),
+    }
+}
+
+test "socks tcp direct split bypasses an empty lane and echoes" {
+    provide { quic.Native, std.sys.Host, std.sys.Threads.Live, std.os.Libc, tls.Disabled } {
+        let echo_res: Result<std.os.Fd, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.listen(
+                std.sys.SocketAddr.localhost(0u16),
+                std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8, v6_only: .None },
+            )?)
+        } catch {
+            err => Result.Err(err)
+        }
+        let echo_listener = match echo_res {
+            .Ok(fd) => fd,
+            .Err(_) => return,
+        }
+        let echo_port_res: Result<u16, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.local_port(echo_listener)?)
+        } catch {
+            err => Result.Err(err)
+        }
+        let echo_port = match echo_port_res {
+            .Ok(p) => p,
+            .Err(_) => {
+                std.sys.Net.close_quiet(move echo_listener)
+                return
+            },
+        }
+        let front_res: Result<std.os.Fd, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.listen(
+                std.sys.SocketAddr.localhost(0u16),
+                std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8, v6_only: .None },
+            )?)
+        } catch {
+            err => Result.Err(err)
+        }
+        let front_listener = match front_res {
+            .Ok(fd) => fd,
+            .Err(_) => {
+                std.sys.Net.close_quiet(move echo_listener)
+                return
+            },
+        }
+        let front_port_res: Result<u16, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.local_port(front_listener)?)
+        } catch {
+            err => Result.Err(err)
+        }
+        let front_port = match front_port_res {
+            .Ok(p) => p,
+            .Err(_) => {
+                std.sys.Net.close_quiet(move echo_listener)
+                std.sys.Net.close_quiet(move front_listener)
+                return
+            },
+        }
+        let client_res: Result<std.os.Fd, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.connect(std.sys.SocketAddr.localhost(front_port), .None)?)
+        } catch {
+            err => Result.Err(err)
+        }
+        let client = match client_res {
+            .Ok(fd) => fd,
+            .Err(_) => {
+                std.sys.Net.close_quiet(move echo_listener)
+                std.sys.Net.close_quiet(move front_listener)
+                return
+            },
+        }
+        let accepted: Result<std.os.Fd, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.accept(front_listener)?)
+        } catch {
+            err => Result.Err(err)
+        }
+        let server = match accepted {
+            .Ok(fd) => fd,
+            .Err(_) => {
+                std.sys.Net.close_quiet(move client)
+                std.sys.Net.close_quiet(move echo_listener)
+                std.sys.Net.close_quiet(move front_listener)
+                return
+            },
+        }
+        let ports: Vec<u16> = Vec.new()
+        ports.push(echo_port)
+        let job = TcpTestJob {
+            fd: server,
+            cfg: tcp_test_cfg(ports, Vec.new()),
+            pool: new_h2_pool(),
+        }
+        let spawned = std.sys.Thread.spawn(
+            job,
+            std.sys.Thread.Options { name: .None, stack_bytes: .None },
+            |move job: TcpTestJob| {
+                let TcpTestJob { fd, cfg, pool } = move job
+                handle_client(fd, FRONT_SOCKS, move cfg, move pool)
+            },
+        )
+        let handle = match spawned {
+            .Ok(h) => h,
+            .Err(err) => {
+                let failed = err.arg
+                std.sys.Net.close_quiet(move failed.fd)
+                std.sync.Shared.release_mutex_with<H2PoolState>(move failed.pool, drop_pool_state)
+                std.sys.Net.close_quiet(move client)
+                std.sys.Net.close_quiet(move echo_listener)
+                std.sys.Net.close_quiet(move front_listener)
+                return
+            },
+        }
+        let greet_ok = client_write_all(client, [5u8, 1u8, 0u8])
+        assert greet_ok
+        let g = client_read_exact(client, 2) ?? Vec.new()
+        assert g.len() == 2 && g[1] == 0
+        let hib = (echo_port >> 8).to_u8()
+        let lob = (echo_port & 255u16).to_u8()
+        let req: [u8; 10] = [5u8, 1u8, 0u8, 1u8, 127u8, 0u8, 0u8, 1u8, hib, lob]
+        assert client_write_all(client, req)
+        let rep = client_read_exact(client, 10) ?? Vec.new()
+        assert rep.len() == 10
+        assert rep[0] == 5 && rep[1] == 0
+        assert client_write_all(client, [112u8, 105u8, 110u8, 103u8])
+        let echo_acc: Result<std.os.Fd, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.accept(echo_listener)?)
+        } catch {
+            err => Result.Err(err)
+        }
+        match echo_acc {
+            .Ok(remote) => {
+                let got = recv_some(remote, 64) ?? Vec.new()
+                let _ = client_write_all(remote, got.view_of())
+                std.sys.Net.close_quiet(move remote)
+            },
+            .Err(_) => {},
+        }
+        let echoed = client_read_exact(client, 4) ?? Vec.new()
+        assert echoed.len() == 4
+        assert echoed[0] == 112 && echoed[1] == 105 && echoed[2] == 110 && echoed[3] == 103
+        std.sys.Net.close_quiet(move client)
+        std.sys.Net.close_quiet(move echo_listener)
+        std.sys.Net.close_quiet(move front_listener)
+        let _ = std.sys.Thread.join(move handle)
+    }
+}

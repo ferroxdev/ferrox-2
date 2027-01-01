@@ -1,0 +1,1539 @@
+namespace foxy
+
+pub const FRONT_SOCKS: u8 = 0
+pub const FRONT_HTTP: u8 = 1
+pub const FRONT_MIXED: u8 = 2
+
+pub struct FrontConfig {
+    pub pass: str,
+    pub candidates: Vec<Candidate>,
+    pub upstream: Option<Upstream>,
+    pub carrier: str,
+    pub udp_via: str,
+    pub direct_ports: Vec<u16>,
+    pub direct_domains: Vec<str>,
+    pub ca_cert_file: str,
+    pub spki_pins: Vec<str>,
+    pub fragment_mode: str,
+    pub fragment_wait_ms: i64,
+    pub exit_probe: str,
+    pub email: str,
+    pub session_token: str,
+    pub token_file: str,
+    pub fxa_user_agent: str,
+    pub country: str,
+    pub city: str,
+}
+
+pub linear enum OpenedTunnel {
+    Tcp(Tunnel),
+    H3(H3Tunnel),
+    Direct(std.os.Fd),
+}
+
+fn close_opened(move opened: OpenedTunnel) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    match move opened {
+        .Tcp(t) => t.conn.close(),
+        .H3(h) => h.close(),
+        .Direct(fd) => std.sys.Net.close_quiet(move fd),
+    }
+}
+
+fn relay_opened(
+    move client: std.os.Fd,
+    move opened: OpenedTunnel,
+    move prefix: Vec<u8>,
+    pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
+) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    match move opened {
+        .Tcp(t) => {
+            let host = t.edge_host.clone()
+            let port = t.edge_port
+            let started = std.sys.Clock.now()
+            relay(client, t, prefix, pool)
+            let ended = std.sys.Clock.now()
+            let lasted = if ended >= started { ended - started } else { 0u64 }
+            note_edge_end(pool, host, port, lasted)
+        },
+        .H3(h) => h.relay_pooled(client, prefix, pool),
+        .Direct(fd) => relay_direct(client, fd, prefix),
+    }
+}
+
+pub fn FrontConfig.clone_cfg(c: FrontConfig) -> FrontConfig {
+    FrontConfig {
+        pass: c.pass.clone(),
+        candidates: c.candidates.clone(),
+        upstream: c.upstream.clone(),
+        carrier: c.carrier.clone(),
+        udp_via: c.udp_via.clone(),
+        direct_ports: c.direct_ports.clone(),
+        direct_domains: c.direct_domains.clone(),
+        ca_cert_file: c.ca_cert_file.clone(),
+        spki_pins: c.spki_pins.clone(),
+        fragment_mode: c.fragment_mode.clone(),
+        fragment_wait_ms: c.fragment_wait_ms,
+        exit_probe: c.exit_probe.clone(),
+        email: c.email.clone(),
+        session_token: c.session_token.clone(),
+        token_file: c.token_file.clone(),
+        fxa_user_agent: c.fxa_user_agent.clone(),
+        country: c.country.clone(),
+        city: c.city.clone(),
+    }
+}
+
+pub fn FrontConfig.with_carrier(c: FrontConfig, carrier: str) -> FrontConfig {
+    FrontConfig {
+        pass: c.pass.clone(),
+        candidates: c.candidates.clone(),
+        upstream: c.upstream.clone(),
+        carrier: carrier.clone(),
+        udp_via: c.udp_via.clone(),
+        direct_ports: c.direct_ports.clone(),
+        direct_domains: c.direct_domains.clone(),
+        ca_cert_file: c.ca_cert_file.clone(),
+        spki_pins: c.spki_pins.clone(),
+        fragment_mode: c.fragment_mode.clone(),
+        fragment_wait_ms: c.fragment_wait_ms,
+        exit_probe: c.exit_probe.clone(),
+        email: c.email.clone(),
+        session_token: c.session_token.clone(),
+        token_file: c.token_file.clone(),
+        fxa_user_agent: c.fxa_user_agent.clone(),
+        country: c.country.clone(),
+        city: c.city.clone(),
+    }
+}
+
+fn clone_tunnel_config(c: FrontConfig, pass: str) -> FrontConfig {
+    FrontConfig {
+        pass: pass.clone(),
+        candidates: c.candidates.clone(),
+        upstream: c.upstream.clone(),
+        carrier: c.carrier.clone(),
+        udp_via: c.udp_via.clone(),
+        direct_ports: c.direct_ports.clone(),
+        direct_domains: c.direct_domains.clone(),
+        ca_cert_file: c.ca_cert_file.clone(),
+        spki_pins: c.spki_pins.clone(),
+        fragment_mode: c.fragment_mode.clone(),
+        fragment_wait_ms: c.fragment_wait_ms,
+        exit_probe: c.exit_probe.clone(),
+        email: c.email.clone(),
+        session_token: c.session_token.clone(),
+        token_file: c.token_file.clone(),
+        fxa_user_agent: c.fxa_user_agent.clone(),
+        country: c.country.clone(),
+        city: c.city.clone(),
+    }
+}
+
+fn relay_direct(move client: std.os.Fd, move remote: std.os.Fd, move prefix: Vec<u8>)
+    needs { std.sys.Net, std.sys.Poll } {
+    if prefix.len() > 0 {
+        let sent: Result<(), std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.send(remote, prefix.view_of())?)
+        } catch {
+            err => Result.Err(err)
+        }
+        if sent is .Err(_) {
+            std.sys.Net.close_quiet(move remote)
+            std.sys.Net.close_quiet(move client)
+            return
+        }
+    }
+    let poll_res: Result<std.sys.Poller, std.sys.IoError> = try {
+        Result.Ok(std.sys.Poll.open()?)
+    } catch {
+        err => Result.Err(err)
+    }
+    let poll = match poll_res {
+        .Ok(p) => p,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move remote)
+            std.sys.Net.close_quiet(move client)
+            return
+        },
+    }
+    let r1: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.register_fd(mut poll, client.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err)
+    }
+    let r2: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.register_fd(mut poll, remote.borrow(), std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Readable))?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err)
+    }
+    if r1 is .Err(_) || r2 is .Err(_) {
+        std.sys.Poll.close(mut poll) ?? ()
+        std.sys.Net.close_quiet(move remote)
+        std.sys.Net.close_quiet(move client)
+        return
+    }
+    let client_open = true
+    let remote_open = true
+    let events: Vec<std.sys.PollEvent> = []
+    while client_open || remote_open {
+        let waited: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Poll.wait(mut poll, mut events, .Some(30_000_000_000u64))?)
+        } catch {
+            err => Result.Err(err)
+        }
+        let n = match waited {
+            .Ok(v) => v,
+            .Err(_) => break,
+        }
+        if n == 0 {
+            break
+        }
+        for ev in events {
+            if ev.token.raw == 1 && client_open {
+                let got = recv_some(client, 65_536)
+                match got {
+                    .None => {
+                        client_open = false
+                    },
+                    .Some(bytes) => {
+                        if bytes.len() == 0 {
+                            client_open = false
+                            let _shut: Result<(), std.sys.IoError> = try {
+                                Result.Ok(std.sys.Net.shutdown_write(remote)?)
+                            } catch {
+                                err => Result.Err(err)
+                            }
+                            let _dereg: Result<(), std.sys.IoError> = try {
+                                Result.Ok(std.sys.Poll.deregister_fd(mut poll, client.borrow())?)
+                            } catch {
+                                err => Result.Err(err)
+                            }
+                        } else {
+                            let sent: Result<(), std.sys.IoError> = try {
+                                Result.Ok(std.sys.Net.send(remote, bytes.view_of())?)
+                            } catch {
+                                err => Result.Err(err)
+                            }
+                            if sent is .Err(_) {
+                                client_open = false
+                                remote_open = false
+                            }
+                        }
+                    },
+                }
+            } else if ev.token.raw == 2 && remote_open {
+                let got = recv_some(remote, 65_536)
+                match got {
+                    .None => {
+                        remote_open = false
+                    },
+                    .Some(bytes) => {
+                        if bytes.len() == 0 {
+                            remote_open = false
+                            let _shut: Result<(), std.sys.IoError> = try {
+                                Result.Ok(std.sys.Net.shutdown_write(client)?)
+                            } catch {
+                                err => Result.Err(err)
+                            }
+                            let _dereg: Result<(), std.sys.IoError> = try {
+                                Result.Ok(std.sys.Poll.deregister_fd(mut poll, remote.borrow())?)
+                            } catch {
+                                err => Result.Err(err)
+                            }
+                        } else {
+                            let sent: Result<(), std.sys.IoError> = try {
+                                Result.Ok(std.sys.Net.send(client, bytes.view_of())?)
+                            } catch {
+                                err => Result.Err(err)
+                            }
+                            if sent is .Err(_) {
+                                client_open = false
+                                remote_open = false
+                            }
+                        }
+                    },
+                }
+            }
+        }
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Net.close_quiet(move remote)
+    std.sys.Net.close_quiet(move client)
+}
+
+fn recv_some(fd: std.os.Fd, max: u64) -> Option<Vec<u8>> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(max)
+    let got: Result<u64, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.recv_upto(fd, mut buf, max)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match got {
+        .Ok(_) => .Some(buf.into_vec()),
+        .Err(_) => .None,
+    }
+}
+
+fn client_read_exact(fd: std.os.Fd, n: u64) -> Option<Vec<u8>> needs { std.sys.Net } {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let need = n
+    while need > 0 {
+        let chunk = recv_some(fd, need) ?? return .None
+        if chunk.len() == 0 {
+            return .None
+        }
+        out.push_bytes(chunk.view_of())
+        need -= chunk.len()
+    }
+    .Some(out)
+}
+
+fn client_write_all(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
+    let res: Result<(), std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.send(fd, data)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn make_authority(host: str, port: u16) -> str {
+    let out = std.text.with_capacity(host.len() + 8)
+    let hb: [u8] = host
+    let bracketed = hb.len() > 0 && std.bytes.find_byte(hb, 0, hb.len(), ':') < hb.len()
+    if bracketed {
+        out.push("[")
+    }
+    out.push(host)
+    if bracketed {
+        out.push("]")
+    }
+    out.push(":")
+    std.text.push_u64(mut out, port.to_u64())
+    out
+}
+
+fn ipv4_text(b: [u8]) -> str {
+    let out = std.text.with_capacity(16)
+    for i in 0..4 {
+        if i > 0 {
+            out.push(".")
+        }
+        std.text.push_u64(mut out, b[i].to_u64())
+    }
+    out
+}
+
+fn carrier_key(carrier: str) -> u8 {
+    if carrier == "h1" {
+        0
+    } else if carrier == "h2" {
+        1
+    } else if carrier == "h3" {
+        2
+    } else {
+        3
+    }
+}
+
+pub fn carrier_order(carrier: str) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(3)
+    if carrier == "h3" {
+        out.push("h3".clone())
+        out.push("h2".clone())
+        out.push("h1".clone())
+    } else if carrier == "h2" {
+        out.push("h2".clone())
+        out.push("h2".clone())
+        out.push("h2".clone())
+    } else if carrier == "h1" {
+        out.push("h1".clone())
+        out.push("h1".clone())
+        out.push("h1".clone())
+    } else {
+        out.push("h2".clone())
+        out.push("h1".clone())
+        out.push("h3".clone())
+    }
+    out
+}
+
+pub fn error_remembers_silence(e: FoxyError) -> bool {
+    match e {
+        FoxyError.Io => true,
+        FoxyError.Stream => true,
+        FoxyError.Frame => true,
+        _ => false,
+    }
+}
+
+fn error_is_untrusted(e: FoxyError) -> bool {
+    match e {
+        FoxyError.Untrusted => true,
+        _ => false,
+    }
+}
+
+pub fn error_rejected_status(e: FoxyError) -> u16 {
+    match e {
+        FoxyError.Rejected { status } => status,
+        _ => 0u16,
+    }
+}
+
+fn dial_edge_carrier(
+    cfg: FrontConfig,
+    pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
+    edge: Candidate,
+    target: str,
+    carrier: str,
+) -> Result<OpenedTunnel, FoxyError>
+    needs { quic.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, tls.Tls } {
+    if carrier == "h2" {
+        let pooled_tries: u64 = 0
+        let last_pooled: FoxyError = FoxyError.Message { text: "pooled h2 failed".clone() }
+        while pooled_tries < 4 {
+            let reused: Option<Tunnel> = pool_take(pool, edge.host.clone(), edge.port, edge.dial.clone())
+            let candidate = match reused {
+                .Some(t) => t,
+                .None => break,
+            }
+            let deadline = std.sys.Clock.now() + 5_000_000_000u64
+            let reopened: Result<Tunnel, FoxyError> = try {
+                Result.Ok(h2_open_stream(candidate, target.clone(), cfg.pass.clone(), deadline)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match reopened {
+                .Ok(t) => return Result.Ok(OpenedTunnel.Tcp(t)),
+                .Err(err) => {
+                    let st = error_rejected_status(err)
+                    if st != 0u16 || error_is_untrusted(err) {
+                        return Result.Err(err)
+                    }
+                    last_pooled = err
+                },
+            }
+            pooled_tries += 1
+        }
+        let _ = last_pooled
+        let fresh: Result<Tunnel, FoxyError> = try {
+            Result.Ok(open_edge_tunnel_h2(edge.host, edge.port, edge.dial, target, cfg.pass, cfg.upstream.clone(), 5000)?)
+        } catch {
+            err => Result.Err(err),
+        };
+        return match fresh {
+            .Ok(t) => Result.Ok(OpenedTunnel.Tcp(t)),
+            .Err(err) => Result.Err(err),
+        }
+    }
+    if carrier == "h1" {
+        let fresh: Result<Tunnel, FoxyError> = try {
+            Result.Ok(open_edge_tunnel_h1(edge.host, edge.port, edge.dial, target, cfg.pass, cfg.upstream.clone(), 5000)?)
+        } catch {
+            err => Result.Err(err),
+        };
+        return match fresh {
+            .Ok(t) => Result.Ok(OpenedTunnel.Tcp(t)),
+            .Err(err) => Result.Err(err),
+        }
+    }
+    let pooled_tries: u64 = 0
+    let last_pooled: FoxyError = FoxyError.Message { text: "pooled h3 failed".clone() }
+    while pooled_tries < 4 {
+        let reused: Option<H3Tunnel> = pool_take_h3(pool, edge.host.clone(), edge.port, edge.dial.clone())
+        let candidate = match reused {
+            .Some(t) => t,
+            .None => break,
+        }
+        let deadline = std.sys.Clock.now() + 5_000_000_000u64
+        let reopened: Result<H3Tunnel, FoxyError> = try {
+            Result.Ok(h3_open_stream_on(candidate, target.clone(), cfg.pass.clone(), deadline)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match reopened {
+            .Ok(t) => return Result.Ok(OpenedTunnel.H3(t)),
+            .Err(err) => {
+                let st = error_rejected_status(err)
+                if st != 0u16 || error_is_untrusted(err) {
+                    return Result.Err(err)
+                }
+                last_pooled = err
+            },
+        }
+        pooled_tries += 1
+    }
+    let _ = last_pooled
+    let h3: Result<H3Tunnel, FoxyError> = try {
+        Result.Ok(open_h3_tunnel(edge.host, edge.port, edge.dial, target, cfg.pass, cfg.upstream.clone(), 5000)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match h3 {
+        .Ok(t) => Result.Ok(OpenedTunnel.H3(t)),
+        .Err(err) => Result.Err(err),
+    }
+}
+
+fn dial_target(
+    cfg: FrontConfig,
+    pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
+    target: str,
+) -> Result<OpenedTunnel, FoxyError>
+    needs { quic.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, tls.Tls } {
+    let last: FoxyError = FoxyError.Message { text: "no edge".clone() }
+    let n = cfg.candidates.len()
+    let live: u64 = 0
+    for i in 0..n {
+        let edge = cfg.candidates[i]
+        if !edge_resting(pool, edge.host.clone(), edge.port) {
+            live += 1
+        }
+    }
+    let ci: u64 = 0
+    while ci < n {
+        let edge = cfg.candidates[ci]
+        ci += 1
+        if live > 0 && edge_resting(pool, edge.host.clone(), edge.port) {
+            continue
+        }
+        let carriers = carrier_order(cfg.carrier.clone())
+        for carrier in carriers {
+            let key = carrier_key(carrier.clone())
+            if carrier_blocked(pool, key, edge.host.clone(), edge.port) {
+                continue
+            }
+            if carrier == "h3" && cfg.spki_pins.len() > 0 {
+                continue
+            }
+            let res = dial_edge_carrier(cfg.clone_cfg(), pool, edge.clone(), target.clone(), carrier.clone())
+            match res {
+                .Ok(opened) => {
+                    set_unauthenticated(pool, false)
+                    clear_limited(pool)
+                    carrier_answered(pool, key, edge.host.clone(), edge.port)
+                    if note_tcp_carrier(pool, carrier.clone()) {
+                        std.sys.Stdio.eprintln("foxy: carrier tcp $carrier")
+                    }
+                    return Result.Ok(opened)
+                },
+                .Err(err) => {
+                    let status = error_rejected_status(err)
+                    let untrusted = error_is_untrusted(err)
+                    if error_remembers_silence(err) {
+                        remember_unanswered(pool, key, edge.host.clone(), edge.port, epoch_secs() + 60)
+                    }
+                    last = err
+                    if status != 0u16 && foxy_pass_rejected(status) {
+                        set_unauthenticated(pool, true)
+                        break
+                    }
+                    if status == 429u16 {
+                        note_limited(pool)
+                        break
+                    }
+                    if untrusted {
+                        break
+                    }
+                },
+            }
+        }
+    }
+    let text = error_text(last)
+    std.sys.Stdio.eprintln("foxy: dial $target failed: $text")
+    Result.Err(last)
+}
+
+fn open_front_tunnel(
+    cfg: FrontConfig,
+    pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
+    target: str,
+) -> OpenedTunnel
+    needs {
+        quic.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, tls.Tls,
+    }
+    fails { FoxyError } {
+    if lane_is_unauthenticated(pool) || lane_is_limited(pool) {
+        fail FoxyError.Rejected { status: 401 }
+    }
+    let split_target = pinned_candidate(target.clone(), "".clone(), "".clone(), "".clone())
+    match split_target {
+        .Some(c) => {
+            if foxy_split_direct(cfg.direct_ports.view_of(), cfg.direct_domains.view_of(), c.host, c.port) {
+                let fd_res: Result<std.os.Fd, FoxyError> = try {
+                    Result.Ok(connect_tcp(c.host, c.port, 10_000)?)
+                } catch {
+                    err => Result.Err(err)
+                }
+                match fd_res {
+                    .Ok(fd) => return OpenedTunnel.Direct(fd),
+                    .Err(e) => fail e,
+                }
+            }
+        },
+        .None => {},
+    }
+    let opened = match dial_target(cfg, pool, target) {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    };
+    opened
+}
+
+fn split_request_line(head: [u8], end: u64) -> Option<(str, str, str)> {
+    let line_end = end
+    let i: u64 = 0
+    while i < end {
+        if head[i] == '\r' || head[i] == '\n' {
+            line_end = i
+            break
+        }
+        i += 1
+    }
+    let line = head[0..line_end]
+    let s1: u64 = line.len()
+    let s2: u64 = line.len()
+    let j: u64 = 0
+    while j < line.len() {
+        if line[j] == ' ' {
+            if s1 == line.len() {
+                s1 = j
+            } else if s2 == line.len() {
+                s2 = j
+            }
+            j += 1
+        } else {
+            j += 1
+        }
+    }
+    if s1 >= line.len() || s2 >= line.len() {
+        return .None
+    }
+    let method = std.text.from_utf8_slice(line[0..s1]) ?? ""
+    let target = std.text.from_utf8_slice(line[s1 + 1..s2]) ?? ""
+    let version = std.text.from_utf8_slice(line[s2 + 1..line.len()]) ?? ""
+    if method.len() == 0 || target.len() == 0 {
+        return .None
+    }
+    .Some((method, target, version))
+}
+
+fn find_case(head: [u8], name: str) -> Option<str> {
+    let nb: [u8] = name
+    let n = head.len()
+    let at: u64 = 0
+    while at < n {
+        let nl = std.bytes.find_byte(head, at, n, '\n')
+        let line_end = if nl < n { nl } else { n }
+        let e = line_end
+        if e > at && head[e - 1] == '\r' {
+            e -= 1
+        }
+        if e > at + nb.len() && head[at + nb.len()] == ':' {
+            let same = true
+            for i in 0..nb.len() {
+                let a = head[at + i]
+                let b = nb[i]
+                let la = if a >= 'A' && a <= 'Z' { a + 32 } else { a }
+                let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+                if la != lb {
+                    same = false
+                    break
+                }
+            }
+            if same {
+                let vstart = at + nb.len() + 1
+                while vstart < e && (head[vstart] == ' ' || head[vstart] == '\t') {
+                    vstart += 1
+                }
+                return .Some(std.text.from_utf8_slice(head[vstart..e]) ?? "")
+            }
+        }
+        if nl >= n {
+            break
+        }
+        at = nl + 1
+    }
+    .None
+}
+
+fn canonical_target(host: str, default_port: u16) -> Option<str> {
+    let hb: [u8] = host
+    if hb.len() == 0 {
+        return .None
+    }
+    if hb[0] == '[' {
+        let close = std.bytes.find_byte(hb, 0, hb.len(), ']')
+        if close >= hb.len() {
+            return .None
+        }
+        let h = std.text.from_utf8_slice(hb[1..close]) ?? ""
+        if close + 1 < hb.len() && hb[close + 1] == ':' {
+            let port_s = std.text.from_utf8_slice(hb[close + 2..hb.len()]) ?? ""
+            let port = parse_port_text(port_s) ?? return .None
+            return .Some(make_authority(h, port))
+        }
+        return .Some(make_authority(h, default_port))
+    }
+    let colon = std.bytes.find_byte(hb, 0, hb.len(), ':')
+    if colon < hb.len() {
+        let h = std.text.from_utf8_slice(hb[0..colon]) ?? ""
+        let port_s = std.text.from_utf8_slice(hb[colon + 1..hb.len()]) ?? ""
+        let port = parse_port_text(port_s) ?? return .None
+        return .Some(make_authority(h, port))
+    }
+    .Some(make_authority(host, default_port))
+}
+
+fn strip_scheme_authority(target: str) -> str {
+    let rest = if starts_with_text(target, "http://") {
+        slice_from(target, 7)
+    } else if starts_with_text(target, "https://") {
+        slice_from(target, 8)
+    } else {
+        target.clone()
+    };
+    let rb: [u8] = rest
+    let slash = std.bytes.find_byte(rb, 0, rb.len(), '/')
+    if slash < rb.len() {
+        slice_range(rest, 0, slash)
+    } else {
+        rest
+    }
+}
+
+fn origin_from_absolute(head: [u8], end: u64, method: str, path: str, version: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(head.len() + 8)
+    out.push_bytes(std.bytes.of_str(method))
+    out.push(32)
+    out.push_bytes(std.bytes.of_str(path))
+    out.push(32)
+    out.push_bytes(std.bytes.of_str(version))
+    out.push_bytes([13, 10])
+    // Headers start after the request line's newline.
+    let at: u64 = 0
+    while at < head.len() && head[at] != '\n' {
+        at += 1
+    }
+    if at < head.len() {
+        at += 1
+    }
+    while at < head.len() {
+        out.push(head[at])
+        at += 1
+    }
+    out
+}
+
+fn client_finish(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } {
+    if data.len() > 0 {
+        let _ = client_write_all(fd, data)
+    }
+    let shut: Result<(), std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.shutdown_write(fd)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    let _ = shut
+}
+
+fn relay_h2(
+    move client: std.os.Fd,
+    move tunnel: Tunnel,
+    move prefix: Vec<u8>,
+    pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
+) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let t = tunnel
+    if t.tail.len() > 0 {
+        if !client_write_all(client, t.tail.view_of()) {
+            t.conn.close()
+            std.sys.Net.close_quiet(move client)
+            return
+        }
+    }
+    if prefix.len() > 0 {
+        let deadline = std.sys.Clock.now() + 30_000_000_000u64
+        let wr: Result<Tunnel, FoxyError> = try {
+            Result.Ok(h2_write(t, prefix.view_of(), deadline)?)
+        } catch {
+            err => Result.Err(err)
+        }
+        match wr {
+            .Ok(next) => t = next,
+            .Err(_) => {
+                std.sys.Net.close_quiet(move client)
+                return
+            },
+        }
+    }
+    let poll_res: Result<std.sys.Poller, std.sys.IoError> = try {
+        Result.Ok(std.sys.Poll.open()?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let poll = match poll_res {
+        .Ok(p) => p,
+        .Err(_) => {
+            t.conn.close()
+            std.sys.Net.close_quiet(move client)
+            return
+        },
+    }
+    let r1: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.register_fd(mut poll, client.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    let r2: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.register_fd(mut poll, t.conn.borrow_fd(), std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Readable))?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if r1 is .Err(_) || r2 is .Err(_) {
+        std.sys.Poll.close(mut poll) ?? ()
+        t.conn.close()
+        std.sys.Net.close_quiet(move client)
+        return
+    }
+    let client_open = true
+    let tls_open = true
+    let tls_closed_at = 0u64
+    let events: Vec<std.sys.PollEvent> = []
+    let RelayBufs { rx, out, scratch } = pool_take_bufs(pool)
+    out.reserve(524_288u64)
+    while client_open || tls_open {
+        if !tls_open && client_open && tls_closed_at != 0 && std.sys.Clock.now() >= tls_closed_at + 2_000_000_000u64 {
+            break
+        }
+        let timeout: u64 = if client_open { 250_000_000u64 } else { 5_000_000_000u64 }
+        let waited: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Poll.wait(mut poll, mut events, .Some(timeout))?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let n = match waited {
+            .Ok(v) => v,
+            .Err(_) => break,
+        }
+        if n == 0 {
+            if !client_open && !tls_open {
+                break
+            }
+            continue
+        }
+        let client_dead = false
+        let tls_dead = false
+        for ev in events {
+            if ev.token.raw == 1 && client_open {
+                rx.clear()
+                let got: Result<u64, std.sys.IoError> = try {
+                    Result.Ok(std.sys.Net.recv_upto(client, mut rx, 524_288)?)
+                } catch {
+                    err => Result.Err(err)
+                }
+                match got {
+                    .Err(_) => {
+                        client_dead = true
+                    },
+                    .Ok(n) => {
+                        if n == 0 {
+                            let deadline = std.sys.Clock.now() + 30_000_000_000u64
+                            let wr: Result<Tunnel, FoxyError> = try {
+                                Result.Ok(h2_end(t, deadline)?)
+                            } catch {
+                                err => Result.Err(err)
+                            }
+                            match wr {
+                                .Ok(next) => {
+                                    t = next
+                                    client_dead = true
+                                },
+                                .Err(_) => {
+                                    client_finish(client, out.view_of())
+                                    std.sys.Poll.close(mut poll) ?? ()
+                                    std.sys.Net.close_quiet(move client)
+                                    return
+                                },
+                            }
+                        } else {
+                            let deadline = std.sys.Clock.now() + 30_000_000_000u64
+                            let wr: Result<(Tunnel, Vec<u8>), FoxyError> = try {
+                                Result.Ok(h2_write_scratch(t, rx.view_of(), deadline, scratch)?)
+                            } catch {
+                                err => Result.Err(err)
+                            }
+                            match wr {
+                                .Ok(pair) => {
+                                    let (next, next_scratch) = pair
+                                    t = next
+                                    scratch = next_scratch
+                                    scratch.clear()
+                                },
+                                .Err(_) => {
+                                    client_finish(client, out.view_of())
+                                    std.sys.Poll.close(mut poll) ?? ()
+                                    std.sys.Net.close_quiet(move client)
+                                    return
+                                },
+                            }
+                        }
+                    },
+                }
+            } else if ev.token.raw == 2 && tls_open {
+                let draining = true
+                while draining {
+                    let now = std.sys.Clock.now()
+                    let room: u64 = if out.len() < 524_288 { 524_288u64 - out.len() } else { 1u64 }
+                    let rd: Result<(Tunnel, ReadStep, u64, Vec<u8>), FoxyError> = try {
+                        let outcome = h2_read_into(t, room, now, now + 30_000_000_000u64, out)?
+                        Result.Ok(outcome)
+                    } catch {
+                        err => Result.Err(err)
+                    }
+                    match rd {
+                        .Ok(outcome) => {
+                            let (next, step, added, buf) = outcome
+                            t = next
+                            out = buf
+                            let _ = added
+                            match step {
+                                ReadStep.Data => {
+                                    if out.len() >= 524_288 {
+                                        if !client_write_all(client, out.view_of()) {
+                                            client_dead = true
+                                            tls_dead = true
+                                            draining = false
+                                        }
+                                        out.clear()
+                                    }
+                                    if t.remote_end && t.pending.len() == t.pending_at {
+                                        if out.len() > 0 {
+                                            if !client_write_all(client, out.view_of()) {
+                                                client_dead = true
+                                                tls_dead = true
+                                            }
+                                            out.clear()
+                                        }
+                                        let _dereg_tls: Result<(), std.sys.IoError> = try {
+                                            Result.Ok(std.sys.Poll.deregister_fd(mut poll, t.conn.borrow_fd())?)
+                                        } catch {
+                                            err => Result.Err(err),
+                                        }
+                                        let _shut: Result<(), std.sys.IoError> = try {
+                                            Result.Ok(std.sys.Net.shutdown_write(client)?)
+                                        } catch {
+                                            err => Result.Err(err),
+                                        }
+                                        tls_open = false
+                                        tls_closed_at = std.sys.Clock.now()
+                                        draining = false
+                                    }
+                                },
+                                ReadStep.Ended => {
+                                    if out.len() > 0 {
+                                        if !client_write_all(client, out.view_of()) {
+                                            client_dead = true
+                                            tls_dead = true
+                                        }
+                                        out.clear()
+                                    }
+                                    tls_open = false
+                                    draining = false
+                                    tls_closed_at = std.sys.Clock.now()
+                                    let _dereg_tls: Result<(), std.sys.IoError> = try {
+                                        Result.Ok(std.sys.Poll.deregister_fd(mut poll, t.conn.borrow_fd())?)
+                                    } catch {
+                                        err => Result.Err(err),
+                                    }
+                                    let _shut: Result<(), std.sys.IoError> = try {
+                                        Result.Ok(std.sys.Net.shutdown_write(client)?)
+                                    } catch {
+                                        err => Result.Err(err),
+                                    }
+                                },
+                                ReadStep.TimedOut => {
+                                    if out.len() > 0 {
+                                        if !client_write_all(client, out.view_of()) {
+                                            client_dead = true
+                                            tls_dead = true
+                                        }
+                                        out.clear()
+                                    }
+                                    if t.remote_end && t.pending.len() == t.pending_at {
+                                        let _dereg_tls: Result<(), std.sys.IoError> = try {
+                                            Result.Ok(std.sys.Poll.deregister_fd(mut poll, t.conn.borrow_fd())?)
+                                        } catch {
+                                            err => Result.Err(err),
+                                        }
+                                        let _shut: Result<(), std.sys.IoError> = try {
+                                            Result.Ok(std.sys.Net.shutdown_write(client)?)
+                                        } catch {
+                                            err => Result.Err(err),
+                                        }
+                                        tls_open = false
+                                        tls_closed_at = std.sys.Clock.now()
+                                    }
+                                    draining = false
+                                },
+                            }
+                        },
+                        .Err(_) => {
+                            std.sys.Poll.close(mut poll) ?? ()
+                            std.sys.Net.close_quiet(move client)
+                            return
+                        },
+                    }
+                }
+            }
+        }
+        if tls_dead {
+            break
+        }
+        if client_dead && client_open {
+            client_open = false
+            let _dereg: Result<(), std.sys.IoError> = try {
+                Result.Ok(std.sys.Poll.deregister_fd(mut poll, client.borrow())?)
+            } catch {
+                err => Result.Err(err),
+            }
+        }
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    if h2_can_reuse(t) {
+        let deadline = std.sys.Clock.now() + 5_000_000_000u64
+        let prepared: Result<Tunnel, FoxyError> = try {
+            Result.Ok(h2_prepare_reuse(t, deadline)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match prepared {
+            .Ok(fresh) => pool_put(pool, move fresh),
+            .Err(_) => {},
+        }
+    } else {
+        t.conn.close()
+    }
+    std.sys.Net.close_quiet(move client)
+    pool_put_bufs(pool, RelayBufs { rx, out, scratch })
+}
+
+fn relay(
+    move client: std.os.Fd,
+    move tunnel: Tunnel,
+    move prefix: Vec<u8>,
+    pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
+) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    if tunnel.h2 {
+        relay_h2(client, tunnel, prefix, pool)
+        return
+    }
+    let Tunnel { conn, tail } = tunnel
+    if tail.len() > 0 {
+        if !client_write_all(client, tail.view_of()) {
+            conn.close()
+            std.sys.Net.close_quiet(move client)
+            return
+        }
+    }
+    if prefix.len() > 0 {
+        let deadline = std.sys.Clock.now() + 30_000_000_000u64
+        let res: Result<TlsConn, FoxyError> = try {
+            Result.Ok(conn.write_all(prefix.view_of(), deadline)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match res {
+            .Ok(c) => conn = c,
+            .Err(_) => {
+                std.sys.Net.close_quiet(move client)
+                return
+            },
+        }
+    }
+    let poll_res: Result<std.sys.Poller, std.sys.IoError> = try {
+        Result.Ok(std.sys.Poll.open()?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let poll = match poll_res {
+        .Ok(p) => p,
+        .Err(_) => {
+            conn.close()
+            std.sys.Net.close_quiet(move client)
+            return
+        },
+    }
+    let r1: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.register_fd(mut poll, client.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    let r2: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.register_fd(mut poll, conn.borrow_fd(), std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Readable))?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if r1 is .Err(_) || r2 is .Err(_) {
+        std.sys.Poll.close(mut poll) ?? ()
+        conn.close()
+        std.sys.Net.close_quiet(move client)
+        return
+    }
+    let client_open = true
+    let tls_open = true
+    let events: Vec<std.sys.PollEvent> = []
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(131_072u64)
+    let inbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_536u64)
+    while client_open || tls_open {
+        let timeout: u64 = if client_open { 250_000_000u64 } else { 5_000_000_000u64 }
+        let waited: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Poll.wait(mut poll, mut events, .Some(timeout))?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let n = match waited {
+            .Ok(v) => v,
+            .Err(_) => break,
+        }
+        if n == 0 {
+            if !client_open {
+                break
+            }
+            continue
+        }
+        let client_dead = false
+        let tls_dead = false
+        for ev in events {
+            if ev.token.raw == 1 && client_open {
+                rx.clear()
+                let got: Result<u64, std.sys.IoError> = try {
+                    Result.Ok(std.sys.Net.recv_upto(client, mut rx, 131_072)?)
+                } catch {
+                    err => Result.Err(err)
+                }
+                match got {
+                    .Err(_) => {
+                        client_dead = true
+                    },
+                    .Ok(n) => {
+                        if n == 0 {
+                            client_dead = true
+                        } else {
+                            let deadline = std.sys.Clock.now() + 30_000_000_000u64
+                            let wr: Result<TlsConn, FoxyError> = try {
+                                Result.Ok(conn.write_all(rx.view_of(), deadline)?)
+                            } catch {
+                                err => Result.Err(err),
+                            }
+                            match wr {
+                                .Ok(c) => conn = c,
+                                .Err(_) => {
+                                    std.sys.Poll.close(mut poll) ?? ()
+                                    std.sys.Net.close_quiet(move client)
+                                    return
+                                },
+                            }
+                        }
+                    },
+                }
+            } else if ev.token.raw == 2 && tls_open {
+                let draining = true
+                while draining {
+                    let deadline = std.sys.Clock.now()
+                    inbuf.clear()
+                    let rd: Result<(TlsConn, ReadStep, u64), FoxyError> = try {
+                        let outcome = conn.read_into(mut inbuf, 65_536, deadline)?
+                        Result.Ok(outcome)
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    match rd {
+                        .Ok(outcome) => {
+                            let (next, step, added) = outcome
+                            conn = next
+                            match step {
+                                ReadStep.Data => {
+                                    if added > 0 && !client_write_all(client, inbuf.view_of()) {
+                                        client_dead = true
+                                        tls_dead = true
+                                        draining = false
+                                    }
+                                },
+                                ReadStep.Ended => {
+                                    tls_dead = true
+                                    draining = false
+                                },
+                                ReadStep.TimedOut => {
+                                    draining = false
+                                },
+                            }
+                        },
+                        .Err(_) => {
+                            std.sys.Poll.close(mut poll) ?? ()
+                            std.sys.Net.close_quiet(move client)
+                            return
+                        },
+                    }
+                }
+            }
+        }
+        if client_dead && client_open {
+            client_open = false
+            let _dereg: Result<(), std.sys.IoError> = try {
+                Result.Ok(std.sys.Poll.deregister_fd(mut poll, client.borrow())?)
+            } catch {
+                err => Result.Err(err),
+            }
+        }
+        if tls_dead {
+            break
+        }
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    conn.close()
+    std.sys.Net.close_quiet(move client)
+}
+
+fn handle_socks(
+    move client: std.os.Fd,
+    first: u8,
+    cfg: FrontConfig,
+    pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
+) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, tls.Tls } {
+    if first != 5 {
+        std.sys.Net.close_quiet(move client)
+        return
+    }
+    let nm = client_read_exact(client, 1)
+    let nmethods = match nm {
+        .Some(v) => if v.len() == 1 { v[0].to_u64() } else { 0 },
+        .None => {
+            std.sys.Net.close_quiet(move client)
+            return
+        },
+    };
+    let methods = client_read_exact(client, nmethods)
+    if methods is .None {
+        std.sys.Net.close_quiet(move client)
+        return
+    }
+    let greeting: [u8; 2] = [5, 0]
+    if !client_write_all(client, greeting) {
+        std.sys.Net.close_quiet(move client)
+        return
+    }
+    let head = client_read_exact(client, 4)
+    let h = match head {
+        .Some(v) => v,
+        .None => {
+            std.sys.Net.close_quiet(move client)
+            return
+        },
+    };
+    if h.len() != 4 || h[0] != 5 || (h[1] != 1 && h[1] != 3) {
+        let fail_reply: [u8; 10] = [5, 7, 0, 1, 0, 0, 0, 0, 0, 0]
+        let _ = client_write_all(client, fail_reply)
+        std.sys.Net.close_quiet(move client)
+        return
+    }
+    let cmd = h[1]
+    let atyp = h[3]
+    let host: str = ""
+    if atyp == 1 {
+        let ipb = client_read_exact(client, 4)
+        match ipb {
+            .Some(v) => if v.len() == 4 { host = ipv4_text(v.view_of()) },
+            .None => {
+                std.sys.Net.close_quiet(move client)
+                return
+            },
+        }
+    } else if atyp == 3 {
+        let lb = client_read_exact(client, 1)
+        let l = match lb {
+            .Some(v) => if v.len() == 1 { v[0].to_u64() } else { 0 },
+            .None => {
+                std.sys.Net.close_quiet(move client)
+                return
+            },
+        };
+        let hb = client_read_exact(client, l)
+        match hb {
+            .Some(v) => {
+                host = std.text.from_utf8_lossy(v.view_of())
+            },
+            .None => {
+                std.sys.Net.close_quiet(move client)
+                return
+            },
+        }
+    } else if atyp == 4 {
+        let ipb = client_read_exact(client, 16)
+        match ipb {
+            .Some(v) => {
+                if v.len() == 16 {
+                    let oct: [u8; 16] = [0u8; 16]
+                    for i in 0..16 {
+                        oct[i] = v[i]
+                    }
+                    host = std.sys.Ipv6Addr.from_octets(oct).text()
+                }
+            },
+            .None => {
+                std.sys.Net.close_quiet(move client)
+                return
+            },
+        }
+    } else {
+        let fail_reply: [u8; 10] = [5, 8, 0, 1, 0, 0, 0, 0, 0, 0]
+        let _ = client_write_all(client, fail_reply)
+        std.sys.Net.close_quiet(move client)
+        return
+    }
+    let pb = client_read_exact(client, 2)
+    let port: u16 = match pb {
+        .Some(v) => if v.len() == 2 {
+            (v[0].to_u64() * 256 + v[1].to_u64()).to_u16()
+        } else {
+            0
+        },
+        .None => {
+            std.sys.Net.close_quiet(move client)
+            return
+        },
+    };
+    if cmd == 3 {
+        if cfg.udp_via == "block" {
+            let fail_reply: [u8; 10] = [5, 7, 0, 1, 0, 0, 0, 0, 0, 0]
+            let _ = client_write_all(client, fail_reply)
+            std.sys.Net.close_quiet(move client)
+            return
+        }
+        handle_socks_udp(client, cfg, pool)
+        return
+    }
+    if host.len() == 0 || port == 0 {
+        let fail_reply: [u8; 10] = [5, 1, 0, 1, 0, 0, 0, 0, 0, 0]
+        let _ = client_write_all(client, fail_reply)
+        std.sys.Net.close_quiet(move client)
+        return
+    }
+    let target = make_authority(host, port)
+    let opened: Result<OpenedTunnel, FoxyError> = try {
+        Result.Ok(open_front_tunnel(cfg.clone_cfg(), pool, target)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match opened {
+        .Err(err) => {
+            let code = failure_reply(err)
+            let fail_reply: [u8; 10] = [5, code, 0, 1, 0, 0, 0, 0, 0, 0]
+            let _ = client_write_all(client, fail_reply)
+            std.sys.Net.close_quiet(move client)
+        },
+        .Ok(tunnel) => {
+            let ok: [u8; 10] = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+            if !client_write_all(client, ok) {
+                close_opened(tunnel)
+                std.sys.Net.close_quiet(move client)
+                return
+            }
+            let none_prefix: Vec<u8> = Vec.new()
+            relay_opened(client, tunnel, none_prefix, pool)
+        },
+    }
+}
+
+fn read_http_head(fd: std.os.Fd, first: u8) -> Option<(Vec<u8>, Vec<u8>)> needs { std.sys.Net } {
+    let buf: Vec<u8> = Vec.with_capacity(1024)
+    buf.push(first)
+    loop {
+        match header_end(buf.view_of()) {
+            .Some(end) => {
+                let total = end + 4
+                let head: Vec<u8> = Vec.with_capacity(total)
+                let tail: Vec<u8> = Vec.with_capacity(if buf.len() > total { buf.len() - total } else { 0 })
+                let i: u64 = 0
+                while i < total {
+                    head.push(buf[i])
+                    i += 1
+                }
+                while i < buf.len() {
+                    tail.push(buf[i])
+                    i += 1
+                }
+                return .Some((head, tail))
+            },
+            .None => {
+                if buf.len() > 8192 {
+                    return .None
+                }
+                let chunk = recv_some(fd, 4096) ?? return .None
+                if chunk.len() == 0 {
+                    return .None
+                }
+                buf.push_bytes(chunk.view_of())
+            },
+        }
+    }
+}
+
+fn handle_http(
+    move client: std.os.Fd,
+    first: u8,
+    cfg: FrontConfig,
+    pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
+) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, tls.Tls } {
+    let read = read_http_head(client, first)
+    let parts = match read {
+        .Some(v) => v,
+        .None => {
+            std.sys.Net.close_quiet(move client)
+            return
+        },
+    };
+    let head = parts.0
+    let prefix = parts.1
+    let end = header_end(head.view_of()) ?? {
+        std.sys.Net.close_quiet(move client)
+        return
+    };
+    let parsed = split_request_line(head.view_of(), end)
+    let (method, target, version) = match parsed {
+        .Some(v) => v,
+        .None => {
+            let bad = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"
+            let _ = client_write_all(client, bad)
+            std.sys.Net.close_quiet(move client)
+            return
+        },
+    };
+    if method == "CONNECT" {
+        let authority = strip_scheme_authority(target)
+        let opened: Result<OpenedTunnel, FoxyError> = try {
+            Result.Ok(open_front_tunnel(cfg.clone_cfg(), pool, authority)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match opened {
+            .Err(_) => {
+                let bad = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"
+                let _ = client_write_all(client, bad)
+                std.sys.Net.close_quiet(move client)
+            },
+            .Ok(tunnel) => {
+                let ok = "HTTP/1.1 200 Connection established\r\n\r\n"
+                if !client_write_all(client, ok) {
+                    close_opened(tunnel)
+                    std.sys.Net.close_quiet(move client)
+                    return
+                }
+                relay_opened(client, tunnel, prefix, pool)
+            },
+        }
+        return
+    }
+    let destination: str = ""
+    let out_head: Vec<u8> = Vec.new()
+    if starts_with_text(target, "http://") {
+        let rest = slice_from(target, 7)
+        let rb: [u8] = rest
+        let slash = std.bytes.find_byte(rb, 0, rb.len(), '/')
+        let authority_raw = if slash < rb.len() { slice_range(rest, 0, slash) } else { rest.clone() }
+        let path = if slash < rb.len() { slice_range(rest, slash, rest.len()) } else { "/".clone() }
+        destination = canonical_target(authority_raw, 80) ?? ""
+        out_head = origin_from_absolute(head.view_of(), end, method, path, version)
+    } else if starts_with_text(target, "/") {
+        let host = find_case(head.view_of(), "Host") ?? ""
+        destination = canonical_target(host, 80) ?? ""
+        out_head = head.clone()
+    } else {
+        let bad = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"
+        let _ = client_write_all(client, bad)
+        std.sys.Net.close_quiet(move client)
+        return
+    }
+    if destination.len() == 0 {
+        let bad = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"
+        let _ = client_write_all(client, bad)
+        std.sys.Net.close_quiet(move client)
+        return
+    }
+    let opened: Result<OpenedTunnel, FoxyError> = try {
+        Result.Ok(open_front_tunnel(cfg.clone_cfg(), pool, destination)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match opened {
+        .Err(_) => {
+            let bad = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"
+            let _ = client_write_all(client, bad)
+            std.sys.Net.close_quiet(move client)
+        },
+        .Ok(tunnel) => {
+            let combined: Vec<u8> = Vec.with_capacity(out_head.len() + prefix.len())
+            combined.push_bytes(out_head.view_of())
+            combined.push_bytes(prefix.view_of())
+            relay_opened(client, tunnel, combined, pool)
+        },
+    }
+}
+
+pub fn handle_client(
+    move fd: std.os.Fd,
+    kind: u8,
+    move cfg: FrontConfig,
+    move pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
+)
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, tls.Tls } {
+    defer std.sync.Shared.release_mutex_with<H2PoolState>(move pool, drop_pool_state)
+    let nb: Result<(), std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, false)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if nb is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    set_nodelay(fd)
+    let first_opt = recv_some(fd, 1)
+    let first = match first_opt {
+        .Some(v) => if v.len() == 1 { v[0] } else { 0 },
+        .None => {
+            std.sys.Net.close_quiet(move fd)
+            return
+        },
+    }
+    if first == 0 {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    if kind == FRONT_HTTP {
+        handle_http(fd, first, cfg, pool)
+    } else if kind == FRONT_SOCKS {
+        if first == 5 {
+            handle_socks(fd, first, cfg, pool)
+        } else {
+            std.sys.Net.close_quiet(move fd)
+        }
+    } else {
+        if first == 5 {
+            handle_socks(fd, first, cfg, pool)
+        } else {
+            handle_http(fd, first, cfg, pool)
+        }
+    }
+}

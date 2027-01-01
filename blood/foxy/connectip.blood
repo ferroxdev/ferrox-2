@@ -1,0 +1,1404 @@
+namespace foxy
+
+// MASQUE CONNECT-IP (RFC 9484) codec and IP/UDP/ICMP helpers, matching
+// crates/ferrox-core/src/foxy/connectip.rs.
+
+const CI_PREFIX: str = "/.well-known/masque/ip/"
+const CI_BEARER: str = "Bearer "
+const CI_ADDRESS_ASSIGN: u64 = 1u64
+const CI_ADDRESS_REQUEST: u64 = 2u64
+const CI_ROUTE_ADVERTISEMENT: u64 = 3u64
+
+pub const CI_IPV4_HEADER: u64 = 20u64
+pub const CI_IPV6_HEADER: u64 = 40u64
+pub const CI_UDP_HEADER: u64 = 8u64
+pub const CI_PROTOCOL_UDP: u8 = 17u8
+const CI_PROTOCOL_TCP: u8 = 6u8
+pub const CI_HOP_LIMIT: u8 = 64u8
+pub const CI_MAX_DATAGRAM: u64 = 65_535u64 - CI_UDP_HEADER
+const CI_IPV4_MIN_MTU: u64 = 68u64
+const CI_IPV6_MIN_MTU: u64 = 1280u64
+const CI_ICMP_PROTOCOL: u8 = 1u8
+const CI_ICMPV6_PROTOCOL: u8 = 58u8
+const CI_ICMP_DESTINATION_UNREACHABLE: u8 = 3u8
+const CI_ICMP_FRAGMENTATION_NEEDED: u8 = 4u8
+const CI_ICMPV6_PACKET_TOO_BIG: u8 = 2u8
+const CI_ICMP_ECHO_REQUEST: u8 = 8u8
+const CI_ICMP_ECHO_REPLY: u8 = 0u8
+const CI_ICMPV6_ECHO_REQUEST: u8 = 128u8
+const CI_ICMPV6_ECHO_REPLY: u8 = 129u8
+
+pub struct Assigned {
+    pub request_id: u64,
+    pub version: u8,
+    pub address: [u8; 16],
+    pub prefix: u8,
+}
+
+pub struct Route {
+    pub first: [u8; 16],
+    pub last: [u8; 16],
+    pub version: u8,
+    pub protocol: u8,
+}
+
+pub enum IpProto {
+    Any,
+    Number { value: u8 },
+}
+
+pub enum Capsule {
+    Datagram { start: u64, end: u64 },
+    AddressAssign { start: u64, end: u64 },
+    AddressRequest { start: u64, end: u64 },
+    RouteAdvert { start: u64, end: u64 },
+    Other { kind: u64 },
+}
+
+pub struct AddrRequest {
+    pub id: u64,
+    pub version: u8,
+    pub address: [u8; 16],
+}
+
+pub struct Ipv4Head {
+    pub length: u16,
+    pub protocol: u8,
+    pub hop: u8,
+    pub fragment: u16,
+    pub source: [u8; 4],
+    pub destination: [u8; 4],
+    pub body_start: u64,
+    pub body_end: u64,
+}
+
+pub struct Ipv6Head {
+    pub length: u16,
+    pub next_header: u8,
+    pub hop: u8,
+    pub source: [u8; 16],
+    pub destination: [u8; 16],
+    pub body_start: u64,
+    pub body_end: u64,
+}
+
+pub struct UdpHead {
+    pub source_port: u16,
+    pub destination_port: u16,
+    pub length: u16,
+}
+
+pub struct DatagramView {
+    pub version: u8,
+    pub width: u64,
+    pub source: [u8; 16],
+    pub destination: [u8; 16],
+    pub source_port: u16,
+    pub destination_port: u16,
+    pub payload_start: u64,
+    pub payload_end: u64,
+    pub verified: bool,
+}
+
+pub fn Assigned.refused(a: Assigned) -> bool {
+    if a.version == 4u8 {
+        if a.prefix != 32u8 {
+            return false
+        }
+        return a.address[0] == 0u8 && a.address[1] == 0u8 && a.address[2] == 0u8 && a.address[3] == 0u8
+    }
+    if a.version == 6u8 {
+        if a.prefix != 128u8 {
+            return false
+        }
+        let i: u64 = 0u64
+        while i < 16u64 {
+            if a.address[i] != 0u8 {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+    true
+}
+
+pub fn Assigned.width(a: Assigned) -> u64 {
+    if a.version == 4u8 { 4u64 } else { 16u64 }
+}
+
+pub fn Route.width(r: Route) -> u64 {
+    if r.version == 4u8 { 4u64 } else { 16u64 }
+}
+
+fn ci_bytes(text: str, mut out: Vec<u8>) {
+    let b: [u8] = text
+    out.push_bytes(b)
+}
+
+fn ci_put_text(mut out: Vec<u8>, text: str) {
+    ci_bytes(text, mut out)
+}
+
+fn ci_ip_path_into(mut out: Vec<u8>, host: str, proto: IpProto) {
+    ci_put_text(mut out, CI_PREFIX)
+    let hb: [u8] = host
+    let i: u64 = 0u64
+    while i < hb.len() {
+        let b = hb[i]
+        if b == ':' {
+            ci_put_text(mut out, "%3A")
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    out.push('/')
+    match proto {
+        .Any => out.push('*'),
+        .Number { value } => {
+            let text = std.text.with_capacity(5)
+            std.text.push_u64(mut text, value.to_u64())
+            ci_put_text(mut out, text)
+        },
+    }
+    out.push('/')
+}
+
+fn ci_ip_path_len(host: str, proto: IpProto) -> u64 {
+    let hb: [u8] = host
+    let colons: u64 = 0u64
+    let i: u64 = 0u64
+    while i < hb.len() {
+        if hb[i] == ':' {
+            colons += 1u64
+        }
+        i += 1
+    }
+    let proto_len = match proto {
+        .Any => 1u64,
+        .Number { value } => {
+            let v = value.to_u64()
+            if v >= 100u64 { 3u64 } else if v >= 10u64 { 2u64 } else { 1u64 }
+        },
+    }
+    CI_PREFIX.len() + hb.len() + 2u64 * colons + 1u64 + proto_len + 1u64
+}
+
+pub fn ip_path(host: str, proto: IpProto) -> str {
+    let out: Vec<u8> = Vec.with_capacity(ci_ip_path_len(host, proto))
+    ci_ip_path_into(mut out, host, proto)
+    std.text.from_utf8(out) ?? ""
+}
+
+fn ci_qpack_field_prefix(mut out: Vec<u8>, len: u64) {
+    if len < 7u64 {
+        out.push(0x30u8 | len.to_u8())
+        return
+    }
+    out.push(0x37u8)
+    let rest = len - 7u64
+    let value = rest
+    while value >= 128u64 {
+        out.push(((value & 127u64).to_u8()) | 128u8)
+        value = value >> 7u64
+    }
+    out.push(value.to_u8())
+}
+
+fn ci_qpack_field(mut out: Vec<u8>, name: [u8], value: [u8]) {
+    ci_qpack_field_prefix(mut out, name.len())
+    out.push_bytes(name)
+    h2_hpack_int(mut out, 7u8, 0u8, value.len())
+    out.push_bytes(value)
+}
+
+fn ci_qpack_field_lower(mut out: Vec<u8>, name: [u8], value: [u8]) {
+    ci_qpack_field_prefix(mut out, name.len())
+    let i: u64 = 0u64
+    while i < name.len() {
+        let b = name[i]
+        if b >= 'A' && b <= 'Z' {
+            out.push(b + 32u8)
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    h2_hpack_int(mut out, 7u8, 0u8, value.len())
+    out.push_bytes(value)
+}
+
+fn ci_bearer_field(mut out: Vec<u8>, bearer: str) {
+    h2_literal(mut out, "proxy-authorization", std.text.concat(CI_BEARER, bearer))
+}
+
+fn ci_qpack_bearer_field(mut out: Vec<u8>, bearer: str) {
+    let auth = std.text.concat(CI_BEARER, bearer)
+    let ab: [u8] = auth
+    ci_qpack_field(mut out, std.bytes.of_str("proxy-authorization").view_of(), ab)
+}
+
+pub fn connect_ip(edge_authority: str, host: str, proto: IpProto, bearer: str) -> Vec<u8> {
+    let path = ip_path(host, proto)
+    let out: Vec<u8> = Vec.with_capacity(edge_authority.len() + path.len() + bearer.len() + 160u64)
+    h2_literal(mut out, ":method", "CONNECT")
+    h2_literal(mut out, ":protocol", "connect-ip")
+    h2_literal(mut out, ":scheme", "https")
+    h2_literal(mut out, ":authority", edge_authority)
+    h2_literal(mut out, ":path", path)
+    ci_bearer_field(mut out, bearer)
+    h2_literal(mut out, "capsule-protocol", "?1")
+    out
+}
+
+pub fn connect_ip_qpack(edge_authority: str, host: str, proto: IpProto, bearer: str) -> Vec<u8> {
+    let path = ip_path(host, proto)
+    let out: Vec<u8> = Vec.with_capacity(edge_authority.len() + path.len() + bearer.len() + 180u64)
+    out.push(0u8)
+    out.push(0u8)
+    let method: [u8] = "CONNECT"
+    let protocol: [u8] = "connect-ip"
+    let scheme: [u8] = "https"
+    let path_bytes: [u8] = path
+    let cap_name: [u8] = "capsule-protocol"
+    let cap_value: [u8] = "?1"
+    ci_qpack_field(mut out, std.bytes.of_str(":method").view_of(), method)
+    ci_qpack_field(mut out, std.bytes.of_str(":protocol").view_of(), protocol)
+    ci_qpack_field(mut out, std.bytes.of_str(":scheme").view_of(), scheme)
+    let ea: [u8] = edge_authority
+    ci_qpack_field(mut out, std.bytes.of_str(":authority").view_of(), ea)
+    ci_qpack_field(mut out, std.bytes.of_str(":path").view_of(), path_bytes)
+    ci_qpack_bearer_field(mut out, bearer)
+    ci_qpack_field(mut out, cap_name, cap_value)
+    out
+}
+
+pub fn connect_ip_qpack_named(authority: str, path: str, headers: Vec<(str, str)>) -> Vec<u8> {
+    connect_ip_qpack_named_protocol(authority, path, "connect-ip", headers)
+}
+
+pub fn connect_ip_qpack_named_protocol(
+    authority: str,
+    path: str,
+    protocol: str,
+    headers: Vec<(str, str)>,
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(authority.len() + path.len() + protocol.len() + headers.len() * 64u64 + 128u64)
+    out.push(0u8)
+    out.push(0u8)
+    let method: [u8] = "CONNECT"
+    let protocol_bytes: [u8] = protocol
+    let scheme: [u8] = "https"
+    let authority_bytes: [u8] = authority
+    let path_bytes: [u8] = path
+    ci_qpack_field(mut out, std.bytes.of_str(":method").view_of(), method)
+    ci_qpack_field(mut out, std.bytes.of_str(":protocol").view_of(), protocol_bytes)
+    ci_qpack_field(mut out, std.bytes.of_str(":scheme").view_of(), scheme)
+    ci_qpack_field(mut out, std.bytes.of_str(":authority").view_of(), authority_bytes)
+    ci_qpack_field(mut out, std.bytes.of_str(":path").view_of(), path_bytes)
+    let i: u64 = 0u64
+    while i < headers.len() {
+        let pair = headers[i]
+        let nb: [u8] = pair.0
+        let vb: [u8] = pair.1
+        ci_qpack_field_lower(mut out, nb, vb)
+        i += 1
+    }
+    ci_qpack_field(mut out, std.bytes.of_str("capsule-protocol").view_of(), std.bytes.of_str("?1").view_of())
+    out
+}
+
+pub const CI_DATAGRAM_PREFIX_MAX: u64 = 9u64
+
+fn ci_varint_len(value: u64) -> u64 {
+    if value < 64u64 { 1u64 }
+    else if value < 16_384u64 { 2u64 }
+    else if value < 1_073_741_824u64 { 4u64 }
+    else { 8u64 }
+}
+
+pub fn datagram_prefix(stream: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(10u64)
+    udp_varint_into(mut out, stream / 4u64)
+    out.push(0u8)
+    out
+}
+
+pub fn datagram_prefix_into(stream: u64, mut out: [u8]) -> u64 {
+    let value = stream / 4u64
+    let width = ci_varint_len(value)
+    if width == 1u64 {
+        out[0] = value.to_u8()
+    } else if width == 2u64 {
+        out[0] = (0x40u64 | ((value >> 8u64) & 0x3fu64)).to_u8()
+        out[1] = (value & 0xffu64).to_u8()
+    } else if width == 4u64 {
+        out[0] = (0x80u64 | ((value >> 24u64) & 0x3fu64)).to_u8()
+        out[1] = ((value >> 16u64) & 0xffu64).to_u8()
+        out[2] = ((value >> 8u64) & 0xffu64).to_u8()
+        out[3] = (value & 0xffu64).to_u8()
+    } else {
+        out[0] = (0xc0u64 | ((value >> 56u64) & 0x3fu64)).to_u8()
+        out[1] = ((value >> 48u64) & 0xffu64).to_u8()
+        out[2] = ((value >> 40u64) & 0xffu64).to_u8()
+        out[3] = ((value >> 32u64) & 0xffu64).to_u8()
+        out[4] = ((value >> 24u64) & 0xffu64).to_u8()
+        out[5] = ((value >> 16u64) & 0xffu64).to_u8()
+        out[6] = ((value >> 8u64) & 0xffu64).to_u8()
+        out[7] = (value & 0xffu64).to_u8()
+    }
+    out[width] = 0u8
+    width + 1u64
+}
+
+pub fn datagram_split(datagram: [u8]) -> Option<(u64, u64)> {
+    let first = match udp_varint_read(datagram, 0u64) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let second = match udp_varint_read(datagram, first.1) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if second.0 != 0u64 {
+        return .None
+    }
+    .Some((first.0 * 4u64, second.1))
+}
+
+fn ci_request_valid(entries: Vec<AddrRequest>) -> bool {
+    if entries.len() == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        if e.id == 0u64 {
+            return false
+        }
+        if e.version != 4u8 && e.version != 6u8 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn ci_request_body_len(entries: Vec<AddrRequest>) -> u64 {
+    let body: u64 = 0u64
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        let width = if e.version == 4u8 { 4u64 } else { 16u64 }
+        body += ci_varint_len(e.id) + 1u64 + width + 1u64
+        i += 1
+    }
+    body
+}
+
+pub fn address_requests(entries: Vec<AddrRequest>) -> Option<Vec<u8>> {
+    if !ci_request_valid(entries.clone()) {
+        return .None
+    }
+    let body = ci_request_body_len(entries.clone())
+    let out: Vec<u8> = Vec.with_capacity(ci_varint_len(CI_ADDRESS_REQUEST) + ci_varint_len(body) + body)
+    udp_varint_into(mut out, CI_ADDRESS_REQUEST)
+    udp_varint_into(mut out, body)
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        let width = if e.version == 4u8 { 4u64 } else { 16u64 }
+        udp_varint_into(mut out, e.id)
+        out.push(e.version)
+        out.push_bytes(e.address[0..width])
+        out.push((width * 8u64).to_u8())
+        i += 1
+    }
+    .Some(out)
+}
+
+pub fn address_request(id: u64, version: u8, address: [u8]) -> Option<Vec<u8>> {
+    let width: u64 = if version == 4u8 { 4u64 } else if version == 6u8 { 16u64 } else { return .None }
+    if id == 0u64 || address.len() != width {
+        return .None
+    }
+    let addr: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < width {
+        addr[i] = address[i]
+        i += 1
+    }
+    let entries: Vec<AddrRequest> = []
+    entries.push(AddrRequest { id, version, address: addr })
+    address_requests(entries)
+}
+
+pub fn address_requests_into(entries: Vec<AddrRequest>, mut out: [u8]) -> Option<u64> {
+    if !ci_request_valid(entries.clone()) {
+        return .None
+    }
+    let body = ci_request_body_len(entries.clone())
+    let need = ci_varint_len(CI_ADDRESS_REQUEST) + ci_varint_len(body) + body
+    if out.len() < need {
+        return .None
+    }
+    let at: u64 = 0u64
+    at += ci_varint_slice(mut out, at, CI_ADDRESS_REQUEST)
+    at += ci_varint_slice(mut out, at, body)
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        let width = if e.version == 4u8 { 4u64 } else { 16u64 }
+        at += ci_varint_slice(mut out, at, e.id)
+        out[at] = e.version
+        at += 1u64
+        let j: u64 = 0u64
+        while j < width {
+            out[at + j] = e.address[j]
+            j += 1u64
+        }
+        at += width
+        out[at] = (width * 8u64).to_u8()
+        at += 1u64
+        i += 1u64
+    }
+    .Some(at)
+}
+
+fn ci_varint_slice(mut out: [u8], at: u64, value: u64) -> u64 {
+    let width = ci_varint_len(value)
+    if width == 1u64 {
+        out[at] = value.to_u8()
+    } else if width == 2u64 {
+        out[at] = (0x40u64 | ((value >> 8u64) & 0x3fu64)).to_u8()
+        out[at + 1u64] = (value & 0xffu64).to_u8()
+    } else if width == 4u64 {
+        out[at] = (0x80u64 | ((value >> 24u64) & 0x3fu64)).to_u8()
+        out[at + 1u64] = ((value >> 16u64) & 0xffu64).to_u8()
+        out[at + 2u64] = ((value >> 8u64) & 0xffu64).to_u8()
+        out[at + 3u64] = (value & 0xffu64).to_u8()
+    } else {
+        out[at] = (0xc0u64 | ((value >> 56u64) & 0x3fu64)).to_u8()
+        out[at + 1u64] = ((value >> 48u64) & 0xffu64).to_u8()
+        out[at + 2u64] = ((value >> 40u64) & 0xffu64).to_u8()
+        out[at + 3u64] = ((value >> 32u64) & 0xffu64).to_u8()
+        out[at + 4u64] = ((value >> 24u64) & 0xffu64).to_u8()
+        out[at + 5u64] = ((value >> 16u64) & 0xffu64).to_u8()
+        out[at + 6u64] = ((value >> 8u64) & 0xffu64).to_u8()
+        out[at + 7u64] = (value & 0xffu64).to_u8()
+    }
+    width
+}
+
+pub fn packet_len(packet_len: u64) -> u64 {
+    1u64 + ci_varint_len(1u64 + packet_len) + 1u64 + packet_len
+}
+
+pub fn packet_encode(packet: [u8], mut out: Vec<u8>) {
+    out.push(0u8)
+    udp_varint_into(mut out, 1u64 + packet.len())
+    out.push(0u8)
+    out.push_bytes(packet)
+}
+
+pub fn packet_encode_bare(packet: [u8], mut out: Vec<u8>) {
+    out.push(0u8)
+    udp_varint_into(mut out, packet.len())
+    out.push_bytes(packet)
+}
+
+pub fn packet_header(capsule: [u8]) -> Option<(u64, u64)> {
+    let kind = match udp_varint_read(capsule, 0u64) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if kind.0 != 0u64 {
+        return .None
+    }
+    let length_pair = match udp_varint_read(capsule, kind.1) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let length = length_pair.0
+    let context_at = length_pair.1
+    let context = match udp_varint_read(capsule, context_at) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if context.0 != 0u64 {
+        return .None
+    }
+    if length < context.1 - context_at {
+        return .None
+    }
+    .Some((context.1, length - (context.1 - context_at)))
+}
+
+pub fn capsule_header(buf: [u8]) -> Option<(u64, u64)> {
+    let kind = match udp_varint_read(buf, 0u64) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let length = match udp_varint_read(buf, kind.1) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    .Some((kind.0, length.0))
+}
+
+pub fn capsule_split(buf: [u8]) -> Option<(u64, Capsule)> {
+    if buf.len() == 0u64 {
+        return .None
+    }
+    let kind = match udp_varint_read(buf, 0u64) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let length = match udp_varint_read(buf, kind.1) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if length.0 > buf.len() - length.1 {
+        return .None
+    }
+    let end = length.1 + length.0
+    let start_of_body = length.1
+    if kind.0 == 0u64 {
+        let ctx = match udp_varint_read(buf[start_of_body..end], 0u64) {
+            .Some(v) => v,
+            .None => return .Some((end, Capsule.Other { kind: 0u64 })),
+        }
+        if ctx.0 == 0u64 {
+            return .Some((end, Capsule.Datagram { start: start_of_body + ctx.1, end }))
+        }
+        return .Some((end, Capsule.Other { kind: 0u64 }))
+    }
+    if kind.0 == CI_ADDRESS_ASSIGN {
+        return .Some((end, Capsule.AddressAssign { start: start_of_body, end }))
+    }
+    if kind.0 == CI_ADDRESS_REQUEST {
+        return .Some((end, Capsule.AddressRequest { start: start_of_body, end }))
+    }
+    if kind.0 == CI_ROUTE_ADVERTISEMENT {
+        return .Some((end, Capsule.RouteAdvert { start: start_of_body, end }))
+    }
+    .Some((end, Capsule.Other { kind: kind.0 }))
+}
+
+pub fn capsule_split_bare(buf: [u8]) -> Option<(u64, Capsule)> {
+    if buf.len() == 0u64 {
+        return .None
+    }
+    let kind = match udp_varint_read(buf, 0u64) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let length = match udp_varint_read(buf, kind.1) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if length.0 > buf.len() - length.1 {
+        return .None
+    }
+    let end = length.1 + length.0
+    let start_of_body = length.1
+    if kind.0 == 0u64 {
+        return .Some((end, Capsule.Datagram { start: start_of_body, end }))
+    }
+    if kind.0 == CI_ADDRESS_ASSIGN {
+        return .Some((end, Capsule.AddressAssign { start: start_of_body, end }))
+    }
+    if kind.0 == CI_ADDRESS_REQUEST {
+        return .Some((end, Capsule.AddressRequest { start: start_of_body, end }))
+    }
+    if kind.0 == CI_ROUTE_ADVERTISEMENT {
+        return .Some((end, Capsule.RouteAdvert { start: start_of_body, end }))
+    }
+    .Some((end, Capsule.Other { kind: kind.0 }))
+}
+
+fn ci_host_bits_clear(address: [u8], prefix: u8) -> bool {
+    let p = prefix.to_u64()
+    let full = p / 8u64
+    let rem = p % 8u64
+    if rem != 0u64 {
+        let mask = (0xffu64 >> rem).to_u8()
+        if full >= address.len() || (address[full] & mask) != 0u8 {
+            return false
+        }
+    }
+    let rest = full + if rem != 0u64 { 1u64 } else { 0u64 }
+    let i = rest
+    while i < address.len() {
+        if address[i] != 0u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn ci_mask_host_bits(mut address: [u8; 16], width: u64, prefix: u8) {
+    let p = prefix.to_u64()
+    let full = p / 8u64
+    let rem = p % 8u64
+    if rem != 0u64 && full < width {
+        let shift = (8u64 - rem).to_u8()
+        let mask = (0xffu8 << shift)
+        address[full] = address[full] & mask
+        let i = full + 1u64
+        while i < width {
+            address[i] = 0u8
+            i += 1u64
+        }
+        return
+    }
+    let start = if full < width { full } else { width }
+    let i = start
+    while i < width {
+        address[i] = 0u8
+        i += 1u64
+    }
+}
+
+pub fn address_assign(body: [u8]) -> Option<Vec<Assigned>> {
+    let into: Vec<Assigned> = Vec.new()
+    let at: u64 = 0u64
+    while at < body.len() {
+        let id_pair = match udp_varint_read(body, at) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let request_id = id_pair.0
+        at = id_pair.1
+        if at >= body.len() {
+            return .None
+        }
+        let version = body[at]
+        at += 1u64
+        let width: u64 = if version == 4u8 { 4u64 } else if version == 6u8 { 16u64 } else { return .None }
+        if at + width + 1u64 > body.len() {
+            return .None
+        }
+        let address: [u8; 16] = [0u8; 16]
+        let j: u64 = 0u64
+        while j < width {
+            address[j] = body[at + j]
+            j += 1u64
+        }
+        at += width
+        let prefix = body[at]
+        at += 1u64
+        if prefix.to_u64() > width * 8u64 || !ci_host_bits_clear(address[0..width], prefix) {
+            return .None
+        }
+        into.push(Assigned { request_id, version, address, prefix })
+    }
+    .Some(into)
+}
+
+fn ci_addr_gt(first: [u8; 16], last: [u8; 16], width: u64) -> bool {
+    let i: u64 = 0u64
+    while i < width {
+        if first[i] != last[i] {
+            return first[i] > last[i]
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn ci_addr_ge(first: [u8; 16], last: [u8; 16], width: u64) -> bool {
+    let i: u64 = 0u64
+    while i < width {
+        if first[i] != last[i] {
+            return first[i] > last[i]
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn ci_route_order_ok(routes: Vec<Route>) -> bool {
+    let i: u64 = 0u64
+    while i < routes.len() {
+        let r = routes[i]
+        let width: u64 = if r.version == 4u8 { 4u64 } else if r.version == 6u8 { 16u64 } else { return false }
+        if ci_addr_gt(r.first, r.last, width) {
+            return false
+        }
+        if i > 0u64 {
+            let prev = routes[i - 1u64]
+            if r.version < prev.version {
+                return false
+            }
+            if r.version == prev.version {
+                if r.protocol < prev.protocol {
+                    return false
+                }
+                if r.protocol == prev.protocol && ci_addr_ge(prev.last, r.first, width) {
+                    return false
+                }
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn route_advert(body: [u8]) -> Option<Vec<Route>> {
+    let into: Vec<Route> = Vec.new()
+    let at: u64 = 0u64
+    while at < body.len() {
+        let version = body[at]
+        at += 1u64
+        let width: u64 = if version == 4u8 { 4u64 } else if version == 6u8 { 16u64 } else { return .None }
+        if at + 2u64 * width + 1u64 > body.len() {
+            return .None
+        }
+        let first: [u8; 16] = [0u8; 16]
+        let last: [u8; 16] = [0u8; 16]
+        let j: u64 = 0u64
+        while j < width {
+            first[j] = body[at + j]
+            j += 1u64
+        }
+        at += width
+        let j2: u64 = 0u64
+        while j2 < width {
+            last[j2] = body[at + j2]
+            j2 += 1u64
+        }
+        at += width
+        let protocol = body[at]
+        at += 1u64
+        into.push(Route { first, last, version, protocol })
+    }
+    if !ci_route_order_ok(into.clone()) {
+        return .None
+    }
+    .Some(into)
+}
+
+pub fn address_assign_encode(assignments: Vec<Assigned>) -> Vec<u8> {
+    let body_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < assignments.len() {
+        let a = assignments[i]
+        body_len += ci_varint_len(a.request_id) + 1u64 + a.width() + 1u64
+        i += 1u64
+    }
+    let out: Vec<u8> = Vec.with_capacity(ci_varint_len(CI_ADDRESS_ASSIGN) + ci_varint_len(body_len) + body_len)
+    udp_varint_into(mut out, CI_ADDRESS_ASSIGN)
+    udp_varint_into(mut out, body_len)
+    let k: u64 = 0u64
+    while k < assignments.len() {
+        let a = assignments[k]
+        let width = a.width()
+        udp_varint_into(mut out, a.request_id)
+        out.push(a.version)
+        let addr: [u8; 16] = a.address
+        ci_mask_host_bits(mut addr, width, a.prefix)
+        out.push_bytes(addr[0..width])
+        out.push(a.prefix)
+        k += 1u64
+    }
+    out
+}
+
+pub fn route_advert_encode(routes: Vec<Route>) -> Vec<u8> {
+    if !ci_route_order_ok(routes.clone()) {
+        return Vec.new()
+    }
+    let body_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < routes.len() {
+        let r = routes[i]
+        body_len += 2u64 + 2u64 * r.width()
+        i += 1u64
+    }
+    let out: Vec<u8> = Vec.with_capacity(ci_varint_len(CI_ROUTE_ADVERTISEMENT) + ci_varint_len(body_len) + body_len)
+    udp_varint_into(mut out, CI_ROUTE_ADVERTISEMENT)
+    udp_varint_into(mut out, body_len)
+    let k: u64 = 0u64
+    while k < routes.len() {
+        let r = routes[k]
+        let width = r.width()
+        out.push(r.version)
+        out.push_bytes(r.first[0..width])
+        out.push_bytes(r.last[0..width])
+        out.push(r.protocol)
+        k += 1u64
+    }
+    out
+}
+
+fn ci_be16(bytes: [u8], at: u64) -> u16 {
+    (bytes[at].to_u16() << 8u16) | bytes[at + 1u64].to_u16()
+}
+
+pub fn ipv4_head(packet: [u8]) -> Option<Ipv4Head> {
+    if packet.len() < 1u64 {
+        return .None
+    }
+    let first = packet[0]
+    if (first >> 4u8) != 4u8 {
+        return .None
+    }
+    let header = (first & 0x0fu8).to_u64() * 4u64
+    if header != CI_IPV4_HEADER {
+        return .None
+    }
+    if packet.len() < CI_IPV4_HEADER {
+        return .None
+    }
+    let length = ci_be16(packet, 2u64)
+    let total = length.to_u64()
+    if total < header || total > packet.len() {
+        return .None
+    }
+    let source: [u8; 4] = [0u8; 4]
+    let destination: [u8; 4] = [0u8; 4]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        source[i] = packet[12u64 + i]
+        destination[i] = packet[16u64 + i]
+        i += 1u64
+    }
+    .Some(Ipv4Head {
+        length,
+        protocol: packet[9],
+        hop: packet[8],
+        fragment: ci_be16(packet, 6u64),
+        source,
+        destination,
+        body_start: header,
+        body_end: total,
+    })
+}
+
+pub fn ipv6_head(packet: [u8]) -> Option<Ipv6Head> {
+    if packet.len() < CI_IPV6_HEADER {
+        return .None
+    }
+    if (packet[0] >> 4u8) != 6u8 {
+        return .None
+    }
+    let length = ci_be16(packet, 4u64)
+    if CI_IPV6_HEADER + length.to_u64() > packet.len() {
+        return .None
+    }
+    let source: [u8; 16] = [0u8; 16]
+    let destination: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        source[i] = packet[8u64 + i]
+        destination[i] = packet[24u64 + i]
+        i += 1u64
+    }
+    .Some(Ipv6Head {
+        length,
+        next_header: packet[6],
+        hop: packet[7],
+        source,
+        destination,
+        body_start: CI_IPV6_HEADER,
+        body_end: CI_IPV6_HEADER + length.to_u64(),
+    })
+}
+
+pub fn udp_head(body: [u8]) -> Option<UdpHead> {
+    if body.len() < CI_UDP_HEADER {
+        return .None
+    }
+    let source_port = ci_be16(body, 0u64)
+    let destination_port = ci_be16(body, 2u64)
+    let length = ci_be16(body, 4u64)
+    if length.to_u64() != body.len() {
+        return .None
+    }
+    .Some(UdpHead { source_port, destination_port, length })
+}
+
+fn ci_fold(sum: u32) -> u16 {
+    let acc = sum
+    while (acc >> 16u32) != 0u32 {
+        acc = (acc & 0xffffu32) + (acc >> 16u32)
+    }
+    acc.to_u16()
+}
+
+@overflow(wrap)
+fn ci_word_sum(bytes: [u8]) -> u32 {
+    let n = bytes.len()
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        acc += (bytes[i].to_u64() << 8u64) | bytes[i + 1u64].to_u64()
+        i += 2u64
+    }
+    if i < n {
+        acc += bytes[i].to_u64() << 8u64
+    }
+    let sum: u64 = (acc >> 32u64) + (acc & 0xffff_ffffu64)
+    let s1 = (sum >> 16u64) + (sum & 0xffffu64)
+    let s2 = (s1 >> 16u64) + (s1 & 0xffffu64)
+    s2.to_u32()
+}
+
+pub fn checksum(bytes: [u8]) -> u16 {
+    ~ci_fold(ci_word_sum(bytes))
+}
+
+pub fn ipv4_checksum(header: [u8]) -> u16 {
+    ~ci_fold(ci_word_sum(header))
+}
+
+pub fn checksum_update(csum: u16, old: [u8], new: [u8]) -> u16 {
+    let delta: i64 = ci_word_sum(new).to_i64() - ci_word_sum(old).to_i64()
+    let sum: i64 = (~csum).to_i64() + delta
+    while sum < 0i64 || sum > 0xffffi64 {
+        sum = (sum & 0xffffi64) + (sum >> 16i64)
+    }
+    if sum == 0i64 {
+        sum = 0xffffi64
+    }
+    ~(sum.to_u16())
+}
+
+@overflow(wrap)
+fn ci_pseudo_term(source: [u8], destination: [u8], protocol: u8, length: u64) -> u32 {
+    let sum = ci_word_sum(source)
+        + ci_word_sum(destination)
+        + length.to_u32()
+        + protocol.to_u32()
+    (sum & 0xffffu32) + (sum >> 16u32)
+}
+
+pub fn pseudo_header_checksum(source: [u8], destination: [u8], protocol: u8, segment_len: u64) -> u16 {
+    ci_fold(ci_pseudo_term(source, destination, protocol, segment_len))
+}
+
+@overflow(wrap)
+pub fn tcp_checksum(source: [u8], destination: [u8], segment: [u8]) -> u16 {
+    ~ci_fold(ci_pseudo_term(source, destination, CI_PROTOCOL_TCP, segment.len()) + ci_word_sum(segment))
+}
+
+@overflow(wrap)
+fn ci_pseudo_sum(source: [u8], destination: [u8], payload_len: u64) -> u32 {
+    ci_pseudo_term(source, destination, CI_PROTOCOL_UDP, CI_UDP_HEADER + payload_len)
+}
+
+@overflow(wrap)
+pub fn udp_checksum(
+    source: [u8],
+    destination: [u8],
+    source_port: u16,
+    destination_port: u16,
+    payload: [u8],
+) -> u16 {
+    let sum: u32 = source_port.to_u32() + destination_port.to_u32() + (CI_UDP_HEADER + payload.len()).to_u32()
+    sum = (sum & 0xffffu32) + (sum >> 16u32)
+    sum = (sum & 0xffffu32) + (sum >> 16u32)
+    sum += ci_pseudo_sum(source, destination, payload.len())
+    sum = (sum & 0xffffu32) + (sum >> 16u32)
+    sum += ci_word_sum(payload)
+    let answer = ~ci_fold(sum)
+    if answer == 0u16 { 0xffffu16 } else { answer }
+}
+
+fn ci_pseudo_checksum(source: [u8], destination: [u8], protocol: u8, payload: [u8]) -> u16 {
+    ~ci_fold(ci_pseudo_term(source, destination, protocol, payload.len()) + ci_word_sum(payload))
+}
+
+fn ci_checksum_holds(source: [u8], destination: [u8], datagram: [u8], optional: bool) -> Option<bool> {
+    if datagram.len() < CI_UDP_HEADER {
+        return .None
+    }
+    let field = ci_be16(datagram, 6u64)
+    if field == 0u16 {
+        return .Some(optional)
+    }
+    let sum = ci_pseudo_sum(source, destination, datagram.len() - CI_UDP_HEADER)
+    sum = (sum & 0xffffu32) + (sum >> 16u32)
+    sum += ci_word_sum(datagram)
+    .Some(ci_fold(sum) == 0xffffu16)
+}
+
+pub fn datagram_fits(payload_len: u64) -> bool {
+    payload_len <= CI_MAX_DATAGRAM
+}
+
+pub fn udp_datagram(
+    mut out: Vec<u8>,
+    source: [u8],
+    destination: [u8],
+    source_port: u16,
+    destination_port: u16,
+    payload: [u8],
+) -> bool {
+    let slen = source.len()
+    let dlen = destination.len()
+    if !((slen == 4u64 && dlen == 4u64) || (slen == 16u64 && dlen == 16u64)) {
+        return false
+    }
+    if !datagram_fits(payload.len()) {
+        return false
+    }
+    let udp_len = CI_UDP_HEADER + payload.len()
+    if slen == 4u64 && CI_IPV4_HEADER + udp_len > 65_535u64 {
+        return false
+    }
+    if udp_len > 65_535u64 {
+        return false
+    }
+    if slen == 4u64 {
+        let header: [u8; 20] = [0u8; 20]
+        header[0] = 0x45u8
+        let total = CI_IPV4_HEADER + udp_len
+        header[2] = ((total >> 8u64) & 0xffu64).to_u8()
+        header[3] = (total & 0xffu64).to_u8()
+        header[8] = CI_HOP_LIMIT
+        header[9] = CI_PROTOCOL_UDP
+        let i: u64 = 0u64
+        while i < 4u64 {
+            header[12u64 + i] = source[i]
+            header[16u64 + i] = destination[i]
+            i += 1u64
+        }
+        let sum = ipv4_checksum(header)
+        header[10] = ((sum >> 8u16) & 0xffu16).to_u8()
+        header[11] = (sum & 0xffu16).to_u8()
+        out.push_bytes(header)
+    } else {
+        let header: [u8; 40] = [0u8; 40]
+        header[0] = 0x60u8
+        header[4] = ((udp_len >> 8u64) & 0xffu64).to_u8()
+        header[5] = (udp_len & 0xffu64).to_u8()
+        header[6] = CI_PROTOCOL_UDP
+        header[7] = CI_HOP_LIMIT
+        let i: u64 = 0u64
+        while i < 16u64 {
+            header[8u64 + i] = source[i]
+            header[24u64 + i] = destination[i]
+            i += 1u64
+        }
+        out.push_bytes(header)
+    }
+    let sum = udp_checksum(source, destination, source_port, destination_port, payload)
+    let udp: [u8; 8] = [0u8; 8]
+    udp[0] = ((source_port >> 8u16) & 0xffu16).to_u8()
+    udp[1] = (source_port & 0xffu16).to_u8()
+    udp[2] = ((destination_port >> 8u16) & 0xffu16).to_u8()
+    udp[3] = (destination_port & 0xffu16).to_u8()
+    udp[4] = ((udp_len >> 8u64) & 0xffu64).to_u8()
+    udp[5] = (udp_len & 0xffu64).to_u8()
+    udp[6] = ((sum >> 8u16) & 0xffu16).to_u8()
+    udp[7] = (sum & 0xffu16).to_u8()
+    out.push_bytes(udp)
+    out.push_bytes(payload)
+    true
+}
+
+pub fn udp_from_packet(packet: [u8]) -> Option<DatagramView> {
+    if packet.len() < 1u64 {
+        return .None
+    }
+    let version = packet[0] >> 4u8
+    let source: [u8; 16] = [0u8; 16]
+    let destination: [u8; 16] = [0u8; 16]
+    let width: u64 = if version == 4u8 { 4u64 } else if version == 6u8 { 16u64 } else { return .None }
+    let body_start: u64 = 0u64
+    let body_end: u64 = 0u64
+    let optional = version == 4u8
+    if version == 4u8 {
+        let head = match ipv4_head(packet) {
+            .Some(h) => h,
+            .None => return .None,
+        }
+        if head.protocol != CI_PROTOCOL_UDP || (head.fragment & 0x3fffu16) != 0u16 {
+            return .None
+        }
+        let i: u64 = 0u64
+        while i < 4u64 {
+            source[i] = packet[12u64 + i]
+            destination[i] = packet[16u64 + i]
+            i += 1u64
+        }
+        body_start = head.body_start
+        body_end = head.body_end
+    } else {
+        let head = match ipv6_head(packet) {
+            .Some(h) => h,
+            .None => return .None,
+        }
+        let i: u64 = 0u64
+        while i < 16u64 {
+            source[i] = packet[8u64 + i]
+            destination[i] = packet[24u64 + i]
+            i += 1u64
+        }
+        let at: u64 = head.body_start
+        let end: u64 = head.body_end
+        let next: u8 = head.next_header
+        let walking = true
+        while walking {
+            if next == 0u8 || next == 43u8 || next == 60u8 {
+                if at + 2u64 > end {
+                    return .None
+                }
+                let ext_len = (packet[at + 1u64].to_u64() + 1u64) * 8u64
+                let new_next = packet[at]
+                at += ext_len
+                if at > end {
+                    return .None
+                }
+                next = new_next
+            } else if next == 44u8 {
+                if at + 8u64 > end {
+                    return .None
+                }
+                let frag = (packet[at + 2u64].to_u16() << 8u16) | packet[at + 3u64].to_u16()
+                if (frag & 0xfff9u16) != 0u16 {
+                    return .None
+                }
+                let new_next = packet[at]
+                at += 8u64
+                next = new_next
+            } else {
+                break
+            }
+        }
+        if next != CI_PROTOCOL_UDP {
+            return .None
+        }
+        body_start = at
+        body_end = end
+    }
+    let body = packet[body_start..body_end]
+    let udp = match udp_head(body) {
+        .Some(h) => h,
+        .None => return .None,
+    }
+    let verified = match ci_checksum_holds(source[0..width], destination[0..width], body, optional) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    .Some(DatagramView {
+        version,
+        width,
+        source,
+        destination,
+        source_port: udp.source_port,
+        destination_port: udp.destination_port,
+        payload_start: body_start + CI_UDP_HEADER,
+        payload_end: body_end,
+        verified,
+    })
+}
+
+pub fn icmp_too_large(packet: [u8], mtu: u64) -> Option<Vec<u8>> {
+    if packet.len() < 1u64 {
+        return .None
+    }
+    let version = packet[0] >> 4u8
+    if version == 4u8 {
+        if packet.len() < CI_IPV4_HEADER || mtu < CI_IPV4_MIN_MTU || mtu > 65_535u64 {
+            return .None
+        }
+        let header = (packet[0] & 0x0fu8).to_u64() * 4u64
+        if header < CI_IPV4_HEADER || header > packet.len() {
+            return .None
+        }
+        let data_end = if packet.len() < header + 8u64 { packet.len() } else { header + 8u64 }
+        let data_len = data_end
+        let message_len = 8u64 + data_len
+        let total = CI_IPV4_HEADER + message_len
+        if total > 65_535u64 {
+            return .None
+        }
+        let head: [u8; 20] = [0u8; 20]
+        head[0] = 0x45u8
+        head[2] = ((total >> 8u64) & 0xffu64).to_u8()
+        head[3] = (total & 0xffu64).to_u8()
+        head[8] = CI_HOP_LIMIT
+        head[9] = CI_ICMP_PROTOCOL
+        let i: u64 = 0u64
+        while i < 4u64 {
+            head[12u64 + i] = packet[16u64 + i]
+            head[16u64 + i] = packet[12u64 + i]
+            i += 1u64
+        }
+        let hsum = ipv4_checksum(head)
+        head[10] = ((hsum >> 8u16) & 0xffu16).to_u8()
+        head[11] = (hsum & 0xffu16).to_u8()
+        let message: Vec<u8> = Vec.with_capacity(message_len)
+        message.push(CI_ICMP_DESTINATION_UNREACHABLE)
+        message.push(CI_ICMP_FRAGMENTATION_NEEDED)
+        message.push(0u8)
+        message.push(0u8)
+        message.push(0u8)
+        message.push(0u8)
+        message.push(((mtu >> 8u64) & 0xffu64).to_u8())
+        message.push((mtu & 0xffu64).to_u8())
+        message.push_bytes(packet[0..data_len])
+        let sum = checksum(message.view_of())
+        let msg_bytes: [u8] = message.view_of()
+        let final_message: Vec<u8> = Vec.with_capacity(message_len)
+        final_message.push(msg_bytes[0])
+        final_message.push(msg_bytes[1])
+        final_message.push(((sum >> 8u16) & 0xffu16).to_u8())
+        final_message.push((sum & 0xffu16).to_u8())
+        final_message.push_bytes(msg_bytes[4..msg_bytes.len()])
+        let out: Vec<u8> = Vec.with_capacity(total)
+        out.push_bytes(head)
+        out.push_bytes(final_message.view_of())
+        return .Some(out)
+    }
+    if version == 6u8 {
+        if packet.len() < CI_IPV6_HEADER || mtu < CI_IPV6_MIN_MTU || mtu > 0xffff_ffffu64 {
+            return .None
+        }
+        let data_end = if packet.len() < 1232u64 { packet.len() } else { 1232u64 }
+        let message_len = 8u64 + data_end
+        let head: [u8; 40] = [0u8; 40]
+        head[0] = 0x60u8
+        head[4] = ((message_len >> 8u64) & 0xffu64).to_u8()
+        head[5] = (message_len & 0xffu64).to_u8()
+        head[6] = CI_ICMPV6_PROTOCOL
+        head[7] = CI_HOP_LIMIT
+        let i: u64 = 0u64
+        while i < 16u64 {
+            head[8u64 + i] = packet[24u64 + i]
+            head[24u64 + i] = packet[8u64 + i]
+            i += 1u64
+        }
+        let message: Vec<u8> = Vec.with_capacity(message_len)
+        message.push(CI_ICMPV6_PACKET_TOO_BIG)
+        message.push(0u8)
+        message.push(0u8)
+        message.push(0u8)
+        message.push(((mtu >> 24u64) & 0xffu64).to_u8())
+        message.push(((mtu >> 16u64) & 0xffu64).to_u8())
+        message.push(((mtu >> 8u64) & 0xffu64).to_u8())
+        message.push((mtu & 0xffu64).to_u8())
+        message.push_bytes(packet[0..data_end])
+        let sum = ci_pseudo_checksum(packet[24u64..40u64], packet[8u64..24u64], CI_ICMPV6_PROTOCOL, message.view_of())
+        let msg_bytes: [u8] = message.view_of()
+        let final_message: Vec<u8> = Vec.with_capacity(message_len)
+        final_message.push(msg_bytes[0])
+        final_message.push(msg_bytes[1])
+        final_message.push(((sum >> 8u16) & 0xffu16).to_u8())
+        final_message.push((sum & 0xffu16).to_u8())
+        final_message.push_bytes(msg_bytes[4..msg_bytes.len()])
+        let out: Vec<u8> = Vec.with_capacity(CI_IPV6_HEADER + message_len)
+        out.push_bytes(head)
+        out.push_bytes(final_message.view_of())
+        return .Some(out)
+    }
+    .None
+}
+
+pub fn icmp_echo_reply(source: [u8], destination: [u8], message: [u8], mut out: Vec<u8>) -> bool {
+    if message.len() < 8u64 || message[1] != 0u8 {
+        return false
+    }
+    let slen = source.len()
+    let dlen = destination.len()
+    if slen != dlen || (slen != 4u64 && slen != 16u64) {
+        return false
+    }
+    if slen == 4u64 {
+        if message[0] != CI_ICMP_ECHO_REQUEST {
+            return false
+        }
+        if checksum(message) != 0u16 {
+            return false
+        }
+        let total = CI_IPV4_HEADER + message.len()
+        if total > 65_535u64 {
+            return false
+        }
+        let head: [u8; 20] = [0u8; 20]
+        head[0] = 0x45u8
+        head[2] = ((total >> 8u64) & 0xffu64).to_u8()
+        head[3] = (total & 0xffu64).to_u8()
+        head[6] = 0x40u8
+        head[8] = CI_HOP_LIMIT
+        head[9] = CI_ICMP_PROTOCOL
+        let i: u64 = 0u64
+        while i < 4u64 {
+            head[12u64 + i] = destination[i]
+            head[16u64 + i] = source[i]
+            i += 1u64
+        }
+        let hsum = ipv4_checksum(head)
+        head[10] = ((hsum >> 8u16) & 0xffu16).to_u8()
+        head[11] = (hsum & 0xffu16).to_u8()
+        let sized = message.len()
+        let new_message: Vec<u8> = Vec.with_capacity(sized)
+        new_message.push(CI_ICMP_ECHO_REPLY)
+        new_message.push(message[1])
+        new_message.push(0u8)
+        new_message.push(0u8)
+        if sized > 4u64 {
+            new_message.push_bytes(message[4..sized])
+        }
+        let sum = checksum(new_message.view_of())
+        let nm: [u8] = new_message.view_of()
+        let final_msg: Vec<u8> = Vec.with_capacity(sized)
+        final_msg.push(nm[0])
+        final_msg.push(nm[1])
+        final_msg.push(((sum >> 8u16) & 0xffu16).to_u8())
+        final_msg.push((sum & 0xffu16).to_u8())
+        if sized > 4u64 {
+            final_msg.push_bytes(nm[4..sized])
+        }
+        out.push_bytes(head)
+        out.push_bytes(final_msg.view_of())
+        return true
+    }
+    if message[0] != CI_ICMPV6_ECHO_REQUEST {
+        return false
+    }
+    if ci_pseudo_checksum(source, destination, CI_ICMPV6_PROTOCOL, message) != 0u16 {
+        return false
+    }
+    if message.len() > 65_535u64 {
+        return false
+    }
+    let head: [u8; 40] = [0u8; 40]
+    head[0] = 0x60u8
+    head[4] = ((message.len() >> 8u64) & 0xffu64).to_u8()
+    head[5] = (message.len() & 0xffu64).to_u8()
+    head[6] = CI_ICMPV6_PROTOCOL
+    head[7] = CI_HOP_LIMIT
+    let i: u64 = 0u64
+    while i < 16u64 {
+        head[8u64 + i] = destination[i]
+        head[24u64 + i] = source[i]
+        i += 1u64
+    }
+    let new_message: Vec<u8> = Vec.with_capacity(message.len())
+    new_message.push(CI_ICMPV6_ECHO_REPLY)
+    new_message.push(message[1])
+    new_message.push(0u8)
+    new_message.push(0u8)
+    if message.len() > 4u64 {
+        new_message.push_bytes(message[4..message.len()])
+    }
+    let sum = ci_pseudo_checksum(destination, source, CI_ICMPV6_PROTOCOL, new_message.view_of())
+    let nm: [u8] = new_message.view_of()
+    let final_msg: Vec<u8> = Vec.with_capacity(message.len())
+    final_msg.push(nm[0])
+    final_msg.push(nm[1])
+    final_msg.push(((sum >> 8u16) & 0xffu16).to_u8())
+    final_msg.push((sum & 0xffu16).to_u8())
+    if message.len() > 4u64 {
+        final_msg.push_bytes(nm[4..message.len()])
+    }
+    out.push_bytes(head)
+    out.push_bytes(final_msg.view_of())
+    true
+}

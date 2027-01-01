@@ -1,0 +1,331 @@
+namespace foxy
+
+// MASQUE CONNECT-UDP over the foxy edge: RFC 9298's default URI template, RFC 9297's
+// DATAGRAM capsules and SOCKS5 UDP framing. Bytes here match crates/ferrox-core/src/foxy/masque.rs.
+
+const UDP_PREFIX: str = "/.well-known/masque/udp/"
+const UDP_BEARER: str = "Bearer "
+const UDP_DATAGRAM_MAX: u64 = 262_144u64
+const UDP_BURST: u64 = 64u64
+const UDP_LANE_MAX: u64 = 256u64
+const UDP_IDLE_NS: u64 = 120_000_000_000u64
+
+fn udp_push_text(mut out: Vec<u8>, text: str) {
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len() {
+        out.push(b[i])
+        i += 1
+    }
+}
+
+fn udp_push_u16_text(mut out: Vec<u8>, port: u16) {
+    let text = std.text.with_capacity(6)
+    std.text.push_u64(mut text, port.to_u64())
+    udp_push_text(mut out, text)
+}
+
+/// The default template path for one target, with only colons percent-encoded.
+pub fn udp_path(host: str, port: u16) -> str {
+    let encoded = std.text.replace(host, ":", "%3A")
+    let out = std.text.with_capacity(UDP_PREFIX.len() + encoded.len() + 8)
+    out.push(UDP_PREFIX)
+    out.push(encoded)
+    out.push("/")
+    std.text.push_u64(mut out, port.to_u64())
+    out.push("/")
+    out
+}
+
+fn udp_path_into(mut out: Vec<u8>, host: str, port: u16) {
+    udp_push_text(mut out, UDP_PREFIX)
+    let hb: [u8] = host
+    let i: u64 = 0
+    while i < hb.len() {
+        if hb[i] == ':' {
+            udp_push_text(mut out, "%3A")
+        } else {
+            out.push(hb[i])
+        }
+        i += 1
+    }
+    out.push('/')
+    udp_push_u16_text(mut out, port)
+    out.push('/')
+}
+
+pub fn udp_connect_block(edge_authority: str, host: str, port: u16, pass: str) -> Vec<u8> {
+    let path = udp_path(host, port)
+    let auth = std.text.concat(UDP_BEARER, pass)
+    let out: Vec<u8> = Vec.with_capacity(edge_authority.len() + path.len() + auth.len() + 128)
+    h2_literal(mut out, ":method", "CONNECT")
+    h2_literal(mut out, ":protocol", "connect-udp")
+    h2_literal(mut out, ":scheme", "https")
+    h2_literal(mut out, ":authority", edge_authority)
+    h2_literal(mut out, ":path", path)
+    h2_literal(mut out, "proxy-authorization", auth)
+    h2_literal(mut out, "capsule-protocol", "?1")
+    out
+}
+
+pub fn udp_connect_h1(edge_authority: str, host: str, port: u16, pass: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(edge_authority.len() * 2 + host.len() + pass.len() + 192)
+    udp_push_text(mut out, "GET https://")
+    udp_push_text(mut out, edge_authority)
+    udp_path_into(mut out, host, port)
+    udp_push_text(mut out, " HTTP/1.1\r\nHost: ")
+    udp_push_text(mut out, edge_authority)
+    udp_push_text(mut out, "\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\nCapsule-Protocol: ?1\r\nProxy-Authorization: ")
+    udp_push_text(mut out, UDP_BEARER)
+    udp_push_text(mut out, pass)
+    udp_push_text(mut out, "\r\n\r\n")
+    out
+}
+
+fn udp_varint_into(mut out: Vec<u8>, value: u64) {
+    if value < 64u64 {
+        out.push(value.to_u8())
+    } else if value < 16_384u64 {
+        out.push((0x40u64 | ((value >> 8) & 0x3fu64)).to_u8())
+        out.push((value & 0xffu64).to_u8())
+    } else if value < 1_073_741_824u64 {
+        out.push((0x80u64 | ((value >> 24) & 0x3fu64)).to_u8())
+        out.push(((value >> 16) & 0xffu64).to_u8())
+        out.push(((value >> 8) & 0xffu64).to_u8())
+        out.push((value & 0xffu64).to_u8())
+    } else {
+        out.push((0xc0u64 | ((value >> 56) & 0x3fu64)).to_u8())
+        out.push(((value >> 48) & 0xffu64).to_u8())
+        out.push(((value >> 40) & 0xffu64).to_u8())
+        out.push(((value >> 32) & 0xffu64).to_u8())
+        out.push(((value >> 24) & 0xffu64).to_u8())
+        out.push(((value >> 16) & 0xffu64).to_u8())
+        out.push(((value >> 8) & 0xffu64).to_u8())
+        out.push((value & 0xffu64).to_u8())
+    }
+}
+
+fn udp_varint_read(bytes: [u8], at: u64) -> Option<(u64, u64)> {
+    if at >= bytes.len() {
+        return .None
+    }
+    let first = bytes[at]
+    let width: u64 = if first < 0x40u8 {
+        1u64
+    } else if first < 0x80u8 {
+        2u64
+    } else if first < 0xc0u8 {
+        4u64
+    } else {
+        8u64
+    }
+    if at + width > bytes.len() {
+        return .None
+    }
+    let value: u64 = (first & 0x3fu8).to_u64()
+    let i: u64 = 1u64
+    while i < width {
+        value = (value << 8) | bytes[at + i].to_u64()
+        i += 1
+    }
+    .Some((value, at + width))
+}
+
+/// One UDP payload as one DATAGRAM capsule: type zero, the length varint, context zero, bytes.
+pub fn udp_capsule(payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(payload.len() + 10u64)
+    out.push(0u8)
+    udp_varint_into(mut out, payload.len() + 1u64)
+    out.push(0u8)
+    out.push_bytes(payload)
+    out
+}
+
+/// The first complete DATAGRAM capsule in `buf`: total bytes consumed and its payload bytes.
+/// Unknown capsule types and nonzero contexts are skipped; padding yields an empty payload.
+pub fn udp_capsule_split(buf: [u8]) -> Option<(u64, Vec<u8>)> {
+    let n = buf.len()
+    let at: u64 = 0u64
+    while at < n {
+        let start = at
+        let ctype_pair = match udp_varint_read(buf, at) {
+            .Some(v) => v,
+            .None => {
+                if start > 0u64 {
+                    return .Some((start, Vec.new()))
+                }
+                return .None
+            },
+        }
+        let ctype = ctype_pair.0
+        at = ctype_pair.1
+        let length_pair = match udp_varint_read(buf, at) {
+            .Some(v) => v,
+            .None => {
+                if start > 0u64 {
+                    return .Some((start, Vec.new()))
+                }
+                return .None
+            },
+        }
+        let length = length_pair.0
+        at = length_pair.1
+        if length > n - at {
+            if start > 0u64 {
+                return .Some((start, Vec.new()))
+            }
+            return .None
+        }
+        let body_start = at
+        let end = at + length
+        if ctype == 0u64 && end > body_start {
+            let ctx_pair = match udp_varint_read(buf[body_start..end], 0u64) {
+                .Some(v) => v,
+                .None => (0u64, 0u64),
+            }
+            if ctx_pair.0 == 0u64 && ctx_pair.1 > 0u64 {
+                let pstart = body_start + ctx_pair.1
+                let plen = end - pstart
+                let payload: Vec<u8> = Vec.with_capacity(plen)
+                let i = pstart
+                while i < end {
+                    payload.push(buf[i])
+                    i += 1
+                }
+                return .Some((end, payload))
+            }
+        }
+        at = end
+    }
+    if at > 0u64 {
+        .Some((at, Vec.new()))
+    } else {
+        .None
+    }
+}
+
+/// Parsed SOCKS5 UDP request: target host, port and the payload's offset in the packet.
+pub struct SocksUdpFrame {
+    pub host: str,
+    pub port: u16,
+    pub payload_at: u64,
+}
+
+fn udp_socks_name_ok(host: str) -> bool {
+    let b: [u8] = host
+    if b.len() == 0 {
+        return false
+    }
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c <= 0x20u8 || c == 0x7fu8 || c == '/' || c == '\\' || c == '?' || c == '#' || c == '@' || c == '[' || c == ']' || c == ':' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn udp_parse_socks(packet: [u8]) -> Option<SocksUdpFrame> {
+    let n = packet.len()
+    if n < 4u64 || packet[2] != 0u8 {
+        return .None
+    }
+    let atyp = packet[3]
+    let host: str = ""
+    let port: u16 = 0u16
+    let payload_at: u64 = 0u64
+    if atyp == 1u8 {
+        if n < 10u64 {
+            return .None
+        }
+        host = ipv4_text(packet[4..8])
+        port = (packet[8].to_u16() << 8) | packet[9].to_u16()
+        payload_at = 10u64
+    } else if atyp == 3u8 {
+        if n < 5u64 {
+            return .None
+        }
+        let len = packet[4].to_u64()
+        if n < 7u64 + len {
+            return .None
+        }
+        let h = std.text.from_utf8_slice(packet[5..5u64 + len]) ?? return .None
+        if !udp_socks_name_ok(h) {
+            return .None
+        }
+        host = h
+        port = (packet[5u64 + len].to_u16() << 8) | packet[6u64 + len].to_u16()
+        payload_at = 7u64 + len
+    } else if atyp == 4u8 {
+        if n < 22u64 {
+            return .None
+        }
+        let oct: [u8; 16] = [0u8; 16]
+        let i: u64 = 0u64
+        while i < 16u64 {
+            oct[i] = packet[4u64 + i]
+            i += 1
+        }
+        host = std.sys.Ipv6Addr.from_octets(oct).text()
+        port = (packet[20].to_u16() << 8) | packet[21].to_u16()
+        payload_at = 22u64
+    } else {
+        return .None
+    }
+    .Some(SocksUdpFrame { host, port, payload_at })
+}
+
+fn udp_ip_opt(text: str) -> Option<std.sys.IpAddr> {
+    try {
+        .Some(std.sys.IpAddr.parse(text)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+/// A SOCKS5 UDP reply frame addressed to `host:port`.
+pub fn udp_socks_frame(host: str, port: u16, payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(payload.len() + 23u64)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    match udp_ip_opt(host) {
+        .Some(ip) => match ip {
+            .V4(v4) => {
+                out.push(1u8)
+                let oct = v4.octets()
+                let i: u64 = 0u64
+                while i < 4u64 {
+                    out.push(oct[i])
+                    i += 1
+                }
+            },
+            .V6(v6) => {
+                out.push(4u8)
+                let oct = v6.octets()
+                let i: u64 = 0u64
+                while i < 16u64 {
+                    out.push(oct[i])
+                    i += 1
+                }
+            },
+        },
+        .None => {
+            let hb: [u8] = host
+            let len = if hb.len() > 255u64 { 255u64 } else { hb.len() }
+            out.push(3u8)
+            out.push(len.to_u8())
+            let i: u64 = 0u64
+            while i < len {
+                out.push(hb[i])
+                i += 1
+            }
+        },
+    }
+    out.push((port >> 8).to_u8())
+    out.push((port & 0xffu16).to_u8())
+    out.push_bytes(payload)
+    out
+}

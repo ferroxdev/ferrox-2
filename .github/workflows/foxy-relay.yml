@@ -54,6 +54,22 @@ on:
         description: also run the ferrox-vs-arman A/B on ubuntu (same pass, same edge and edge IP)
         type: boolean
         default: false
+      ab_only:
+        description: run only the A/B job (skip the live OS matrix)
+        type: boolean
+        default: false
+      sessions:
+        description: A/B sessions per carrier (empty means 5)
+        required: false
+        default: ""
+      rounds:
+        description: A/B measured rounds per session (empty means 3)
+        required: false
+        default: ""
+      latency_probes:
+        description: A/B latency probes per engine per session (empty means 20)
+        required: false
+        default: ""
       shared:
         description: run the A/B through one shared tunnel so both relays share one egress
         type: boolean
@@ -104,9 +120,11 @@ jobs:
     # material here; a method the lane never dials is not, and this job otherwise
     # costs three runners and real quota for it.
     if: >-
-      needs.plan.outputs.wide == 'true'
-      || contains(needs.plan.outputs.methods, 'foxy')
-      || contains(needs.plan.outputs.methods, 'quic')
+      !inputs.ab_only && (
+        needs.plan.outputs.wide == 'true'
+        || contains(needs.plan.outputs.methods, 'foxy')
+        || contains(needs.plan.outputs.methods, 'quic')
+      )
     runs-on: ${{ matrix.os }}
     # The backstop, not the clock: every step carries its own budget, so a stall
     # fails its step in minutes; a warm windows build is six of the twenty.
@@ -1028,7 +1046,7 @@ jobs:
     # client downloading would be charged to the relay's bracketed transfer.
     if: always() && inputs.ab == true && needs.plan.result == 'success'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 90
     steps:
       # The mint hands this job the account secrets, so never build a pull-request ref.
       - name: Refuse a pull-request ref
@@ -1046,9 +1064,6 @@ jobs:
             echo "::error::ref carries a character a branch or tag may not"
             exit 1
           fi
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
       - name: Check secrets present
         id: secrets
         env:
@@ -1074,13 +1089,23 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.event.repository.default_branch }}
-          path: trusted
+          fetch-depth: 0
       - name: Build the mint binary from the default branch
         if: steps.secrets.outputs.present == 'true'
-        working-directory: trusted
-        env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/target-trusted
         run: cargo build --locked --release -p ferrox-app
+      - name: Preserve the trusted mint binary
+        if: steps.secrets.outputs.present == 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/ferrox-mint"
+          cp target/release/ferrox-app "$RUNNER_TEMP/ferrox-mint/ferrox-app"
+      # Both builds share the one source path and cargo target, so only crates that
+      # actually changed between the default branch and the requested ref rebuild.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.ref || github.sha }}
+          clean: false
+          fetch-depth: 0
       - name: Build ferrox-app (release)
         if: steps.secrets.outputs.present == 'true'
         run: cargo build --locked --release -p ferrox-app
@@ -1100,6 +1125,32 @@ jobs:
             upstream/arman-vpn-client/core/internal/proxy/
           cd upstream/arman-vpn-client/core
           GOTOOLCHAIN=auto go test -c -o "$GITHUB_WORKSPACE/target/foxy-ab/arman.test" ./internal/proxy
+      - name: Install Blood 0.0.30
+        if: steps.secrets.outputs.present == 'true'
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.30
+          "$HOME/.blood/bin/blood" --version
+      - name: Install QUIC libraries for Blood HTTP/3
+        if: steps.secrets.outputs.present == 'true'
+        run: |
+          eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+          brew install openssl@4 libngtcp2
+          BREW=$(brew --prefix)
+          sudo mkdir -p /usr/local/include /usr/local/lib
+          sudo rm -rf /usr/local/include/openssl /usr/local/include/ngtcp2
+          sudo cp -aL "$BREW/opt/openssl@4/include/openssl" /usr/local/include/openssl
+          sudo cp -aL "$BREW/opt/libngtcp2/include/ngtcp2" /usr/local/include/ngtcp2
+          sudo cp -aL "$BREW/opt/openssl@4/lib/"libssl.so* /usr/local/lib/
+          sudo cp -aL "$BREW/opt/openssl@4/lib/"libcrypto.so* /usr/local/lib/
+          sudo cp -aL "$BREW/opt/libngtcp2/lib/"libngtcp2*.so* /usr/local/lib/
+          sudo ldconfig
+      - name: Build the Blood foxy binary
+        if: steps.secrets.outputs.present == 'true'
+        working-directory: blood/foxy
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          BLOOD_CPU=native blood build . --release --opt 3 --lto full -o foxy-blood-bin
       - name: A/B h2 and h3 on the same edge
         if: steps.secrets.outputs.present == 'true'
         env:
@@ -1109,8 +1160,9 @@ jobs:
           FOXY_COUNTRY: ${{ inputs.country || vars.FOXY_COUNTRY || 'US' }}
           FOXY_AB_TIMEOUT: '30'
           MAX_EDGES: '3'
-          SESSIONS: '5'
-          ROUNDS: '3'
+          SESSIONS: ${{ inputs.sessions || '5' }}
+          ROUNDS: ${{ inputs.rounds || '3' }}
+          LATENCY_PROBES: ${{ inputs.latency_probes || '20' }}
           DOWN_BYTES: '20971520'
           UP_BYTES: '16777216'
           SHARED: ${{ inputs.shared }}
@@ -1118,7 +1170,7 @@ jobs:
           MODE: ${{ inputs.shared && 'shared' || 'direct' }}
         run: |
           BIN="$PWD/target/release/ferrox-app"
-          MINT="$PWD/target-trusted/release/ferrox-app"
+          MINT="$RUNNER_TEMP/ferrox-mint/ferrox-app"
           : > target/foxy-ab/legs.tsv
           : > target/foxy-ab/resources.tsv
           : > target/foxy-ab/probes.tsv
@@ -1130,9 +1182,14 @@ jobs:
             chmod 600 target/foxy-ab/foxy-pass.json
             rm -f foxy-mint.json
             EDGE_USED=""
+            BLOOD_ENGINE=""
+            if [ "$SHARED" != "true" ]; then
+              BLOOD_ENGINE="$PWD/blood/foxy/foxy-blood-bin"
+            fi
             for session in $(seq 1 "$SESSIONS"); do
               FERROX_BIN="$BIN" \
               ARMAN_TEST="$PWD/target/foxy-ab/arman.test" \
+              BLOOD_BIN="$BLOOD_ENGINE" \
               PASS_FILE="$PWD/target/foxy-ab/foxy-pass.json" \
               CARRIER="$carrier" COUNTRY="$FOXY_COUNTRY" EDGE="$EDGE_USED" \
               OUT="$PWD/target/foxy-ab/legs.tsv" \
@@ -1140,7 +1197,7 @@ jobs:
               PROBES_OUT="$PWD/target/foxy-ab/probes.tsv" \
               SESS_OUT="$PWD/target/foxy-ab/sessions.tsv" \
               SHARED="$SHARED" \
-              ROUNDS="$ROUNDS" LATENCY_PROBES=20 \
+              ROUNDS="$ROUNDS" LATENCY_PROBES="$LATENCY_PROBES" \
               scripts/foxy-ab/run.sh || echo "::warning::the $carrier session $session did not finish"
               if [ -z "$EDGE_USED" ]; then
                 EDGE_USED=$(awk -F'\t' -v c="$carrier" '$1==c && $2=="ferrox"{print $5; exit}' target/foxy-ab/resources.tsv)
@@ -1168,6 +1225,7 @@ jobs:
             target/foxy-ab/summary.json
             target/foxy-ab/work-*/ferrox.log
             target/foxy-ab/work-*/arman.log
+            target/foxy-ab/work-*/blood.log
             target/foxy-ab/work-*/owner.log
           if-no-files-found: ignore
 

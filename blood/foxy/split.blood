@@ -1,0 +1,220 @@
+namespace foxy
+
+// Direct split tunneling: normalized domain suffixes and ports that leave the lane on the plain dial,
+// matching crates/ferrox-cli/src/config.rs and foxy_splits in crates/ferrox-app/src/proxy.rs.
+
+fn split_trim_dots(text: str) -> str {
+    let b: [u8] = text
+    let end = b.len()
+    while end > 0 && b[end - 1] == '.' {
+        end -= 1
+    }
+    std.text.from_utf8_slice(b[0..end]) ?? ""
+}
+
+fn split_ascii_lower(text: str) -> str {
+    let b: [u8] = text
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 'A' && c <= 'Z' {
+            out.push(c + 32)
+        } else {
+            out.push(c)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn split_has_byte(text: str, needle: u8) -> bool {
+    let b: [u8] = text
+    std.bytes.find_byte(b, 0, b.len(), needle) < b.len()
+}
+
+fn split_has_space(text: str) -> bool {
+    let b: [u8] = text
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0b || c == 0x0c {
+            return true
+        }
+    }
+    false
+}
+
+fn split_has_double_dot(text: str) -> bool {
+    let b: [u8] = text
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        if b[i] == '.' && b[i + 1] == '.' {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn split_strip_prefix(text: str, prefix: str) -> Option<str> {
+    let t: [u8] = text
+    let p: [u8] = prefix
+    if t.len() < p.len() {
+        return .None
+    }
+    for i in 0..p.len() {
+        if t[i] != p[i] {
+            return .None
+        }
+    }
+    .Some(std.text.from_utf8_slice(t[p.len()..t.len()]) ?? "")
+}
+
+pub fn split_domains(raw: str) -> Result<Vec<str>, str> {
+    let names: Vec<str> = Vec.new()
+    let b: [u8] = raw
+    let start: u64 = 0
+    let failed: Option<str> = .None
+    while start <= b.len() {
+        let comma = std.bytes.find_byte(b, start, b.len(), ',')
+        let piece = std.text.from_utf8_slice(b[start..comma]) ?? ""
+        let item = piece.trim()
+        let name = split_trim_dots(split_ascii_lower(item))
+        match split_strip_prefix(name, "*.") {
+            .Some(v) => name = v,
+            .None => {},
+        }
+        match split_strip_prefix(name, ".") {
+            .Some(v) => name = v,
+            .None => {},
+        }
+        if name.len() > 0 {
+            let starts_dot = std.bytes.find_byte(name, 0, name.len(), '.') == 0
+            let bad = split_has_byte(name, '/')
+                || split_has_byte(name, ':')
+                || split_has_byte(name, '*')
+                || split_has_double_dot(name)
+                || starts_dot
+                || split_has_space(name)
+            if bad {
+                failed = .Some(std.text.concat(
+                    std.text.concat("--exclude-domains wants domain suffixes like example.com, got '", item),
+                    "'; nothing was started.",
+                ))
+                break
+            }
+            names.push(name)
+        }
+        if comma >= b.len() {
+            break
+        }
+        start = comma + 1
+    }
+    match failed {
+        .Some(err) => Result.Err(err),
+        .None => {
+            if names.len() == 0 {
+                Result.Err("--exclude-domains wants at least one domain suffix; nothing was started.")
+            } else {
+                Result.Ok(names)
+            }
+        },
+    }
+}
+
+pub fn split_ports(raw: str) -> Result<Vec<u16>, str> {
+    let ports: Vec<u16> = Vec.new()
+    let b: [u8] = raw
+    let start: u64 = 0
+    let failed: Option<str> = .None
+    while start <= b.len() {
+        let comma = std.bytes.find_byte(b, start, b.len(), ',')
+        let piece = std.text.from_utf8_slice(b[start..comma]) ?? ""
+        let item = piece.trim()
+        if item.len() > 0 {
+            match parse_decimal(item) {
+                .Some(value) => {
+                    if value == 0 || value > 65535 {
+                        failed = .Some(std.text.concat(
+                            std.text.concat("--exclude-ports wants ports 1-65535, got '", item),
+                            "'; nothing was started.",
+                        ))
+                        break
+                    }
+                    ports.push(value.to_u16())
+                },
+                .None => {
+                    failed = .Some(std.text.concat(
+                        std.text.concat("--exclude-ports wants ports 1-65535, got '", item),
+                        "'; nothing was started.",
+                    ))
+                    break
+                },
+            }
+        }
+        if comma >= b.len() {
+            break
+        }
+        start = comma + 1
+    }
+    match failed {
+        .Some(err) => Result.Err(err),
+        .None => {
+            if ports.len() == 0 {
+                Result.Err("--exclude-ports wants at least one port; nothing was started.")
+            } else {
+                Result.Ok(ports)
+            }
+        },
+    }
+}
+
+fn split_host_is_ip(host: str) -> bool {
+    let parsed: Option<std.sys.IpAddr> = try {
+        .Some(std.sys.IpAddr.parse(host)?)
+    } catch {
+        _ => .None
+    }
+    parsed is .Some(_)
+}
+
+fn split_domain_matches(host: str, suffix: str) -> bool {
+    if suffix.len() == 0 || host.len() < suffix.len() {
+        return false
+    }
+    let hb: [u8] = host
+    let sb: [u8] = suffix
+    let off = hb.len() - sb.len()
+    if off > 0 && hb[off - 1] != '.' {
+        return false
+    }
+    let i: u64 = 0
+    while i < sb.len() {
+        let a = hb[off + i]
+        let b = sb[i]
+        let la = if a >= 'A' && a <= 'Z' { a + 32 } else { a }
+        let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if la != lb {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn foxy_split_direct(ports: [u16], domains: [str], host: str, port: u16) -> bool {
+    for i in 0..ports.len() {
+        if ports[i] == port {
+            return true
+        }
+    }
+    if split_host_is_ip(host) {
+        return false
+    }
+    for i in 0..domains.len() {
+        let raw = domains[i]
+        let suffix = split_trim_dots(raw)
+        if split_domain_matches(host, suffix) {
+            return true
+        }
+    }
+    false
+}
