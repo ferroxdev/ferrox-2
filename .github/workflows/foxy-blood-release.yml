@@ -1,0 +1,123 @@
+name: foxy-blood-release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (foxy-blood-vX.Y.Z)"
+        required: true
+        type: string
+
+concurrency:
+  group: foxy-blood-release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: 0.0.30
+
+jobs:
+  build:
+    name: build foxy-blood (linux x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
+          "$HOME/.blood/bin/blood" --version
+      - name: install QUIC libraries for Blood HTTP/3
+        run: |
+          eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+          brew install openssl@4 libngtcp2
+          BREW=$(brew --prefix)
+          sudo mkdir -p /usr/local/include /usr/local/lib
+          sudo rm -rf /usr/local/include/openssl /usr/local/include/ngtcp2
+          sudo cp -aL "$BREW/opt/openssl@4/include/openssl" /usr/local/include/openssl
+          sudo cp -aL "$BREW/opt/libngtcp2/include/ngtcp2" /usr/local/include/ngtcp2
+          sudo cp -aL "$BREW/opt/openssl@4/lib/"libssl.so* /usr/local/lib/
+          sudo cp -aL "$BREW/opt/openssl@4/lib/"libcrypto.so* /usr/local/lib/
+          sudo cp -aL "$BREW/opt/libngtcp2/lib/"libngtcp2*.so* /usr/local/lib/
+          sudo ldconfig
+      - name: check, test and lint
+        working-directory: blood/foxy
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood check .
+          blood test .
+          blood lint .
+      - name: build and package
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$TAG" =~ ^foxy-blood-v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::tag must look like foxy-blood-v1.2.3"
+            exit 1
+          fi
+          version="${TAG#foxy-blood-v}"
+          export PATH="$HOME/.blood/bin:$PATH"
+          (
+            cd blood/foxy
+            BLOOD_CPU=native blood build . --release --opt 3 --lto full -o foxy-blood-bin
+            ./foxy-blood-bin --version
+          )
+          stage="dist/foxy-blood-${version}-x86_64-linux-gnu"
+          mkdir -p "$stage"
+          install -m 0755 blood/foxy/foxy-blood-bin "$stage/foxy-blood"
+          install -m 0644 blood/foxy/README.md "$stage/README.md"
+          tar -C dist -czf "dist/foxy-blood-${version}-x86_64-linux-gnu.tar.gz" "foxy-blood-${version}-x86_64-linux-gnu"
+          (
+            cd dist
+            sha256sum "foxy-blood-${version}-x86_64-linux-gnu.tar.gz" > "foxy-blood-${version}-x86_64-linux-gnu.tar.gz.sha256"
+          )
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: foxy-blood-dist
+          path: dist/*
+          retention-days: 7
+
+  publish:
+    name: publish ${{ inputs.tag }}
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: foxy-blood-dist
+          path: dist
+      - name: create the release and attach the binary
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$TAG" =~ ^foxy-blood-v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::tag must look like foxy-blood-v1.2.3"
+            exit 1
+          fi
+          version="${TAG#foxy-blood-v}"
+          title="Foxy Blood v${version}"
+          notes="Standalone Blood foxy build for Linux x86_64, built with Blood ${BLOOD_VERSION} and the foxy check, test and lint gates."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$title" --prerelease
+          elif gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --title "$title" --notes "$notes" --prerelease
+          else
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "$title" --notes "$notes" --prerelease
+          fi
+          gh release upload "$TAG" dist/* --clobber
