@@ -506,6 +506,11 @@ impl Write for DeadlineStream {
         self.io.write(buf)
     }
 
+    fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        self.prepare_write()?;
+        self.io.write_vectored(bufs)
+    }
+
     fn flush(&mut self) -> std::io::Result<()> {
         self.prepare_write()?;
         self.io.flush()
@@ -3216,6 +3221,31 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_deadline_stream_writes_every_vectored_piece() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a listener");
+        let address = listener.local_addr().expect("an address");
+        let peer = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(address).expect("connects");
+            let mut seen = [0u8; 6];
+            stream.read_exact(&mut seen).expect("reads every piece");
+            assert_eq!(&seen, b"abcdef", "the peer sees every vector piece");
+        });
+        let (stream, _) = listener.accept().expect("accepts");
+        let mut stream = DeadlineStream::new(stream.into(), Deadline::default());
+        let pieces = [
+            std::io::IoSlice::new(b"ab"),
+            std::io::IoSlice::new(b"cd"),
+            std::io::IoSlice::new(b"ef"),
+        ];
+        assert_eq!(
+            stream.write_vectored(&pieces).expect("writes"),
+            6,
+            "a vectored write hands every piece to the socket"
+        );
+        peer.join().expect("joins");
     }
 
     #[test]

@@ -548,6 +548,10 @@ impl<S: Write> Write for Replay<S> {
         self.io.write(buf)
     }
 
+    fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        self.io.write_vectored(bufs)
+    }
+
     fn flush(&mut self) -> std::io::Result<()> {
         self.io.flush()
     }
@@ -670,6 +674,10 @@ impl<S: Read> Read for RecordLimiter<S> {
 impl<S: Write> Write for RecordLimiter<S> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.io.write(buf)
+    }
+
+    fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        self.io.write_vectored(bufs)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {

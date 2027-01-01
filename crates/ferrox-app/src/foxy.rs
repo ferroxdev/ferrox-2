@@ -6538,9 +6538,7 @@ pub(crate) mod loopback {
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 counter.fetch_add(1, Ordering::SeqCst);
-                let Ok(mut tls) =
-                    ferrox_core::tls::RustlsServerProvider::accept(server.clone(), stream)
-                else {
+                let Ok(mut tls) = ferrox_core::tls::accept(&server, stream) else {
                     continue;
                 };
                 let _ = tls.handshake();
