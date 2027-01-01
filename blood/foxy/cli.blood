@@ -2477,7 +2477,7 @@ fn renew_loop(
     setup: RenewalSetup,
 ) needs {
     quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random,
-    std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls, FoxyCrypto,
+    std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, tls.Tls, FoxyCrypto,
 } {
     let auth = setup.auth.clone()
     let attempt: u32 = 0
@@ -2486,7 +2486,7 @@ fn renew_loop(
         if !renewal_sleep(pool, wait) {
             break
         }
-        let renewed = renew_pass(
+        let (next_auth, renewed) = renew_pass(
             setup.fxa.clone(),
             setup.guardian.clone(),
             mut Jar.new(),
@@ -2495,9 +2495,9 @@ fn renew_loop(
             setup.tf.clone(),
             auth.clone(),
         )
+        auth = next_auth
         match renewed {
             .Ok(pair) => {
-                auth = pair.1
                 pool_install_pass(pool, pair.0)
                 attempt = 0
                 let current = pool_pass_snapshot(pool)
@@ -2532,7 +2532,7 @@ fn renew_worker(
     move setup: RenewalSetup,
 ) needs {
     quic.Native, tls.awslc.Sys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random,
-    std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, FoxyCrypto,
+    std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, FoxyCrypto,
 } {
     provide { tls.awslc.Live } {
         renew_loop(move pool, setup)
