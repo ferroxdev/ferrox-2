@@ -1,0 +1,751 @@
+namespace foxy
+
+// Relay parsing, routing and request paths, matching crates/ferrox-app/src/foxy_relay.rs.
+
+pub const RELAY_GUARDIAN: u8 = 1
+pub const RELAY_FXA: u8 = 2
+pub const RELAY_CONFIG: u8 = 4
+pub const RELAY_SERVER_LIST: u8 = 8
+pub const ALL_ROUTES: u8 = 15
+
+pub struct Relay {
+    pub candidates: Vec<Endpoint>,
+    pub routes: u8,
+    pub failover_codes: Vec<u16>,
+}
+
+pub fn Relay.disabled() -> Relay {
+    Relay { candidates: Vec.new(), routes: 0, failover_codes: Vec.new() }
+}
+
+pub fn Relay.is_on(r: Relay) -> bool {
+    r.candidates.len() > 0 && r.routes != 0
+}
+
+fn r_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+fn r_eq_i(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() {
+        return false
+    }
+    for i in 0..ab.len() {
+        if r_lower(ab[i]) != r_lower(bb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn r_starts_i(a: str, prefix: str) -> bool {
+    let ab: [u8] = a
+    let pb: [u8] = prefix
+    if ab.len() < pb.len() {
+        return false
+    }
+    for i in 0..pb.len() {
+        if r_lower(ab[i]) != r_lower(pb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn r_ends_i(a: str, suffix: str) -> bool {
+    let ab: [u8] = a
+    let sb: [u8] = suffix
+    if ab.len() < sb.len() {
+        return false
+    }
+    let off = ab.len() - sb.len()
+    for i in 0..sb.len() {
+        if r_lower(ab[off + i]) != r_lower(sb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn r_find_byte(text: str, c: u8) -> Option<u64> {
+    let b: [u8] = text
+    let at = std.bytes.find_byte(b, 0, b.len(), c)
+    if at >= b.len() { .None } else { .Some(at) }
+}
+
+fn r_slice(text: str, start: u64, end: u64) -> str {
+    let b: [u8] = text
+    std.text.from_utf8_slice(b[start..end]) ?? ""
+}
+
+fn r_trim(text: str) -> str {
+    std.text.trim(text)
+}
+
+fn r_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try {
+        c.opt_field(key)?
+    } catch {
+        _ => .None,
+    }
+}
+
+fn r_kind_of(c: std.json.Cursor) -> Option<std.json.Kind> {
+    try {
+        .Some(c.kind()?)
+    } catch {
+        _ => .None,
+    }
+}
+
+fn r_str_of(c: std.json.Cursor) -> Option<str> {
+    try {
+        .Some(c.as_str()?)
+    } catch {
+        _ => .None,
+    }
+}
+
+fn r_u64_of(c: std.json.Cursor) -> Option<u64> {
+    try {
+        .Some(c.as_u64()?)
+    } catch {
+        _ => .None,
+    }
+}
+
+fn r_text(settings: Option<std.json.Cursor>, link: FoxyLink, keys: [str; 2]) -> str {
+    for i in 0..2 {
+        let key = keys[i]
+        if settings is .Some(s) {
+            match r_field(s, key) {
+                .Some(node) => match r_str_of(node) {
+                    .Some(text) => if r_trim(text).len() > 0 { return text },
+                    .None => {},
+                },
+                .None => {},
+            }
+        }
+        let inline = link.param(key)
+        if r_trim(inline).len() > 0 {
+            return inline
+        }
+    }
+    ""
+}
+
+fn r_text3(settings: Option<std.json.Cursor>, link: FoxyLink, keys: [str; 3]) -> str {
+    for i in 0..3 {
+        let key = keys[i]
+        if settings is .Some(s) {
+            match r_field(s, key) {
+                .Some(node) => match r_str_of(node) {
+                    .Some(text) => if r_trim(text).len() > 0 { return text },
+                    .None => {},
+                },
+                .None => {},
+            }
+        }
+        let inline = link.param(key)
+        if r_trim(inline).len() > 0 {
+            return inline
+        }
+    }
+    ""
+}
+
+fn r_relayers(settings: Option<std.json.Cursor>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    let s = match settings {
+        .Some(v) => v,
+        .None => return out,
+    };
+    let node = match r_field(s, "relayers") {
+        .Some(v) => v,
+        .None => return out,
+    };
+    match r_kind_of(node) {
+        .Some(.Object) => {},
+        _ => return out,
+    }
+    let cur = node
+    loop {
+        let next: Result<Option<std.json.Field>, std.json.Bad> = try {
+            Result.Ok(cur.next_field()?)
+        } catch {
+            err => Result.Err(err),
+        };
+        let field = match next {
+            .Ok(.Some(f)) => f,
+            .Ok(.None) => break,
+            .Err(_) => break,
+        };
+        let name_opt: Option<str> = try {
+            .Some(std.json.key_str(field.key_raw)?)
+        } catch {
+            _ => .None,
+        };
+        let name = name_opt ?? continue
+        let url_opt = r_str_of(field.value)
+        match url_opt {
+            .Some(url_raw) => {
+                let url = r_trim(url_raw)
+                if r_trim(name).len() > 0 && url.len() > 0 {
+                    out.push((name.clone(), url.clone()))
+                }
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+fn r_array_strings(node: std.json.Cursor) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match r_kind_of(node) {
+        .Some(.Array) => {},
+        _ => return out,
+    }
+    let cur = node
+    loop {
+        let next: Option<std.json.Cursor> = try {
+            cur.next_elem()?
+        } catch {
+            _ => .None,
+        };
+        match next {
+            .None => break,
+            .Some(elem) => match r_kind_of(elem) {
+                .Some(.Str) => match r_str_of(elem) {
+                    .Some(text) => out.push(text),
+                    .None => {},
+                },
+                _ => {},
+            },
+        }
+    }
+    out
+}
+
+fn r_csv(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let b: [u8] = text
+    let start: u64 = 0
+    while start <= b.len() {
+        let comma = std.bytes.find_byte(b, start, b.len(), ',')
+        let piece = r_trim(r_slice(text, start, comma))
+        if piece.len() > 0 {
+            out.push(piece)
+        }
+        if comma >= b.len() {
+            break
+        }
+        start = comma + 1
+    }
+    out
+}
+
+fn r_routes(settings: Option<std.json.Cursor>, link: FoxyLink, mut logs: Vec<str>) -> u8 {
+    let named: Vec<str> = Vec.new()
+    let keys: [str; 2] = ["relayerRoutes", "relayedEndpoints"]
+    for i in 0..2 {
+        let key = keys[i]
+        if settings is .Some(s) {
+            match r_field(s, key) {
+                .Some(n) => {
+                    let items = r_array_strings(n)
+                    for item in items {
+                        named.push(item.clone())
+                    }
+                },
+                .None => {},
+            }
+        }
+        if named.len() == 0 {
+            let inline = link.param(key)
+            let items = r_csv(inline)
+            for item in items {
+                named.push(item.clone())
+            }
+        }
+        if named.len() > 0 {
+            break
+        }
+    }
+    if named.len() == 0 {
+        return ALL_ROUTES
+    }
+    let routes: u8 = 0
+    for name in named {
+        let lower = std.text.ascii_lower_str(name)
+        if lower == "guardian" {
+            routes = routes | RELAY_GUARDIAN
+        } else if lower == "fxa" {
+            routes = routes | RELAY_FXA
+        } else if lower == "config" {
+            routes = routes | RELAY_CONFIG
+        } else if lower == "server_list" || lower == "server-list" {
+            routes = routes | RELAY_SERVER_LIST
+        } else {
+            logs.push("foxy: relayedEndpoints names an unknown route ${debug_str(lower)}")
+        }
+    }
+    if routes == 0 {
+        logs.push("foxy: relayedEndpoints names no known route, so the relay is off".clone())
+    }
+    routes
+}
+
+fn r_parse_u16_rust(text: str) -> Option<u16> {
+    let b: [u8] = text
+    if b.len() == 0 {
+        return .None
+    }
+    let at: u64 = if b[0] == '+' { 1u64 } else { 0u64 }
+    if at >= b.len() {
+        return .None
+    }
+    let acc: u32 = 0
+    let i = at
+    while i < b.len() {
+        let c = b[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let d = (c - '0').to_u32()
+        if acc > 6553u32 || (acc == 6553u32 && d > 5u32) {
+            return .None
+        }
+        acc = acc * 10u32 + d
+        i += 1
+    }
+    .Some(acc.to_u16())
+}
+
+fn r_parse_code(text: str) -> Option<u16> {
+    let t = r_trim(text)
+    let code = r_parse_u16_rust(t) ?? return .None
+    if code < 100u16 || code > 599u16 {
+        return .None
+    }
+    .Some(code)
+}
+
+fn r_push_unique(mut codes: Vec<u16>, code: u16) {
+    for seen in codes {
+        if seen == code {
+            return
+        }
+    }
+    codes.push(code)
+}
+
+fn r_failover(settings: Option<std.json.Cursor>, link: FoxyLink) -> Vec<u16> {
+    let codes: Vec<u16> = Vec.new()
+    if settings is .Some(s) {
+        match r_field(s, "failoverCodes") {
+            .Some(n) => {
+                if r_kind_of(n) is .Some(.Array) {
+                    let cur = n
+                    loop {
+                        let next: Option<std.json.Cursor> = try {
+                            cur.next_elem()?
+                        } catch {
+                            _ => .None,
+                        };
+                        match next {
+                            .None => break,
+                            .Some(elem) => match r_u64_of(elem) {
+                                .Some(raw) => {
+                                    if raw >= 100 && raw <= 599 {
+                                        r_push_unique(mut codes, raw.to_u16())
+                                    }
+                                },
+                                .None => {},
+                            },
+                        }
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    if codes.len() == 0 {
+        let items = r_csv(link.param("failoverCodes"))
+        for item in items {
+            match r_parse_code(item) {
+                .Some(code) => r_push_unique(mut codes, code),
+                .None => {},
+            }
+        }
+    }
+    if codes.len() == 0 {
+        codes.push(406u16)
+        codes.push(451u16)
+    }
+    codes
+}
+
+fn r_looks_like_url(provider: str) -> bool {
+    let b: [u8] = provider
+    for i in 0..b.len() {
+        if b[i] == '.' || b[i] == ':' {
+            return true
+        }
+    }
+    false
+}
+
+fn r_has_whitespace(text: str) -> bool {
+    let b: [u8] = text
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0c {
+            return true
+        }
+    }
+    false
+}
+
+fn r_parse_port(text: str) -> Option<u16> {
+    r_parse_u16_rust(text)
+}
+
+fn r_parse_authority(authority: str) -> Option<(str, u16)> {
+    let ab: [u8] = authority
+    if ab.len() == 0 {
+        return .None
+    }
+    let host = "".clone()
+    let port: u16 = 443
+    if ab[0] == '[' {
+        let close = r_find_byte(authority, ']') ?? return .None
+        host = std.text.from_utf8_slice(ab[1..close]) ?? return .None
+        if close + 1 < ab.len() {
+            if ab[close + 1] != ':' {
+                return .None
+            }
+            let tail = std.text.from_utf8_slice(ab[close + 2..ab.len()]) ?? return .None
+            port = r_parse_port(tail) ?? return .None
+        }
+    } else {
+        let last: Option<u64> = .None
+        let j: u64 = 0
+        while j < ab.len() {
+            if ab[j] == ':' {
+                last = .Some(j)
+            }
+            j += 1
+        }
+        match last {
+            .Some(at) => {
+                host = std.text.from_utf8_slice(ab[0..at]) ?? return .None
+                let tail = std.text.from_utf8_slice(ab[at + 1..ab.len()]) ?? return .None
+                port = r_parse_port(tail) ?? return .None
+            },
+            .None => {
+                host = authority.clone()
+            },
+        }
+    }
+    if host.len() == 0 {
+        return .None
+    }
+    .Some((host, port))
+}
+
+fn r_candidate(raw: str) -> Result<Endpoint, str> {
+    let text = r_trim(raw)
+    if r_has_whitespace(text) {
+        return Result.Err("a URL cannot carry whitespace")
+    }
+    let tb: [u8] = text
+    let scheme: Option<u64> = try {
+        .Some(std.text.find(text, "://")?)
+    } catch {
+        _ => .None,
+    };
+    match scheme {
+        .Some(at) => {
+            let delim = text.len()
+            for i in 0..tb.len() {
+                if tb[i] == '/' || tb[i] == '?' {
+                    delim = i
+                    break
+                }
+            }
+            if at < delim && !r_eq_i(r_slice(text, 0, at), "https") {
+                return Result.Err("only https:// relays carry the account credentials")
+            }
+        },
+        .None => {},
+    }
+    if std.text.contains(text, "#") {
+        return Result.Err("a URL cannot carry a fragment")
+    }
+    let body = if r_starts_i(text, "https://") {
+        r_slice(text, 8, text.len())
+    } else {
+        text.clone()
+    };
+    let b: [u8] = body
+    let end: u64 = 0
+    while end < b.len() {
+        if b[end] == '/' || b[end] == '?' {
+            break
+        }
+        end += 1
+    }
+    let authority = r_slice(body, 0, end)
+    let rest = r_slice(body, end, body.len())
+    if authority.len() == 0 || std.text.contains(authority, "@") {
+        return Result.Err("the URL needs a host and no user information")
+    }
+    let base = if std.text.starts_with(rest, "/") {
+        rest.clone()
+    } else if rest.len() == 0 {
+        "".clone()
+    } else {
+        std.text.concat("/", rest)
+    }
+    let parsed = match r_parse_authority(authority) {
+        .Some(v) => v,
+        .None => return Result.Err("the URL is not an origin"),
+    };
+    if parsed.1 == 0 {
+        return Result.Err("port 0 is not a relay")
+    }
+    Result.Ok(Endpoint { host: parsed.0, port: parsed.1, base })
+}
+
+pub fn relay_parse_logs(settings: Option<std.json.Cursor>, link: FoxyLink, mut logs: Vec<str>) -> Relay {
+    let provider_raw = r_text(settings, link.clone(), ["relayerProvider", "relayProvider"])
+    let provider = if r_trim(provider_raw).len() == 0 {
+        "AUTOMATIC".clone()
+    } else {
+        r_trim(provider_raw)
+    }
+    if r_eq_i(provider, "DIRECT") {
+        return Relay.disabled()
+    }
+    let custom = r_text3(settings, link.clone(), ["customRelayerUrl", "customRelayUrl", "relay"])
+    let relayers = r_relayers(settings)
+    let urls: Vec<str> = Vec.new()
+    if r_eq_i(provider, "AUTOMATIC") {
+        for entry in relayers {
+            urls.push(entry.1.clone())
+        }
+        if urls.len() == 0 && r_trim(custom).len() > 0 {
+            urls.push(custom)
+        }
+    } else if r_eq_i(provider, "CUSTOM") {
+        urls.push(custom)
+    } else {
+        let found = "".clone()
+        for entry in relayers {
+            if r_eq_i(entry.0, provider) {
+                found = entry.1.clone()
+                break
+            }
+        }
+        if found.len() > 0 {
+            urls.push(found)
+        } else if r_looks_like_url(provider) {
+            urls.push(provider.clone())
+        }
+    }
+    let candidates: Vec<Endpoint> = Vec.with_capacity(urls.len())
+    for raw in urls {
+        let text = r_trim(raw)
+        if text.len() == 0 {
+            continue
+        }
+        match r_candidate(text.clone()) {
+            .Ok(ep) => {
+                let dupe = false
+                for seen in candidates {
+                    if seen.host == ep.host && seen.port == ep.port && seen.base == ep.base {
+                        dupe = true
+                        break
+                    }
+                }
+                if !dupe {
+                    candidates.push(ep)
+                }
+            },
+            .Err(why) => {
+                logs.push(std.text.concat("foxy: relay ", std.text.concat(debug_str(text), std.text.concat(" is ignored: ", why))))
+            },
+        }
+    }
+    if candidates.len() == 0 {
+        return Relay.disabled()
+    }
+    let routes = r_routes(settings, link.clone(), mut logs)
+    if routes == 0 {
+        return Relay.disabled()
+    }
+    Relay { candidates, routes, failover_codes: r_failover(settings, link) }
+}
+
+pub fn parse_relay(settings: Option<std.json.Cursor>, link: FoxyLink) -> Relay needs { std.sys.Stdio } {
+    let logs: Vec<str> = Vec.new()
+    let relay = relay_parse_logs(settings, link, mut logs)
+    for line in logs {
+        std.sys.Stdio.eprintln(line)
+    }
+    relay
+}
+
+pub fn relay_failover(r: Relay, status: u16) -> bool {
+    for code in r.failover_codes {
+        if code == status {
+            return true
+        }
+    }
+    false
+}
+
+fn r_is_suffix(hn: str, suffix: str) -> bool {
+    if r_eq_i(hn, suffix) {
+        return true
+    }
+    let hb: [u8] = hn
+    let sb: [u8] = suffix
+    hb.len() > sb.len() + 1 && hb[hb.len() - sb.len() - 1] == '.' && r_ends_i(hn, suffix)
+}
+
+fn r_has_label(hn: str, label: str) -> bool {
+    let b: [u8] = hn
+    let start: u64 = 0
+    while start <= b.len() {
+        let dot = std.bytes.find_byte(b, start, b.len(), '.')
+        let part = r_slice(hn, start, dot)
+        if r_eq_i(part, label) {
+            return true
+        }
+        if dot >= b.len() {
+            break
+        }
+        start = dot + 1
+    }
+    false
+}
+
+fn r_route_host(host: str) -> str {
+    let b: [u8] = host
+    let last: Option<u64> = .None
+    let j: u64 = 0
+    while j < b.len() {
+        if b[j] == ':' {
+            last = .Some(j)
+        }
+        j += 1
+    }
+    match last {
+        .Some(at) => {
+            let port_text = std.text.from_utf8_slice(b[at + 1..b.len()]) ?? ""
+            if r_parse_port(port_text) is .Some(_) {
+                std.text.from_utf8_slice(b[0..at]) ?? host.clone()
+            } else {
+                host.clone()
+            }
+        },
+        .None => host.clone(),
+    }
+}
+
+fn r_route_of(host: str, path: str) -> u8 {
+    let hostname = if std.text.starts_with(host, "[") {
+        match r_find_byte(host, ']') {
+            .Some(end) => {
+                let b: [u8] = host
+                std.text.from_utf8_slice(b[1..end]) ?? ""
+            },
+            .None => r_route_host(host),
+        }
+    } else {
+        r_route_host(host)
+    };
+    let hn = if std.text.ends_with(hostname, ".") {
+        let b: [u8] = hostname
+        std.text.from_utf8_slice(b[0..b.len() - 1]) ?? hostname
+    } else {
+        hostname
+    };
+    let route: u8 = 0
+    if std.text.contains(path, "/api/v1/fpn/") {
+        route = route | RELAY_GUARDIAN
+    }
+    if r_is_suffix(hn, "accounts.firefox.com") || std.text.contains(path, "accounts.firefox.com") {
+        route = route | RELAY_FXA
+    }
+    if r_has_label(hn, "foxyconfig") || std.text.contains(path, "FoxyConfig") || std.text.contains(path, "foxy_config") {
+        route = route | RELAY_CONFIG
+    }
+    if r_eq_i(hn, "firefox.settings.services.mozilla.com") || r_has_label(hn, "vpn-serverlist") || std.text.contains(path, "vpn-serverlist") {
+        route = route | RELAY_SERVER_LIST
+    }
+    route
+}
+
+pub fn relay_route_matches(r: Relay, host: str, path: str) -> bool {
+    (r_route_of(host, path) & r.routes) != 0
+}
+
+fn relay_encode_into(text: str, mut out: str) {
+    let HEX: [u8; 16] = ['0','1','2','3','4','5','6','7','8','9','A','B','C','D','E','F']
+    let b: [u8] = text
+    for i in 0..b.len() {
+        let c = b[i]
+        let safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~'
+        if safe {
+            std.text.push_byte(mut out, c & 127)
+        } else {
+            out.push("%")
+            std.text.push_byte(mut out, HEX[(c >> 4).to_u64()] & 127)
+            std.text.push_byte(mut out, HEX[(c & 15u8).to_u64()] & 127)
+        }
+    }
+}
+
+pub fn relay_request_path(candidate: Endpoint, target: str) -> str {
+    let base = if candidate.base.len() == 0 { "/".clone() } else { candidate.base.clone() }
+    let q = match r_find_byte(base, '?') {
+        .Some(at) => at,
+        .None => base.len(),
+    };
+    let path = r_slice(base, 0, q)
+    let out = std.text.with_capacity(base.len() + target.len() * 3 + 16)
+    out.push(path)
+    out.push("?")
+    if q < base.len() {
+        let query = r_slice(base, q + 1, base.len())
+        let qb: [u8] = query
+        let start: u64 = 0
+        while start <= qb.len() {
+            let amp = std.bytes.find_byte(qb, start, qb.len(), '&')
+            let pair = r_slice(query, start, amp)
+            if pair.len() > 0 {
+                let eq = match r_find_byte(pair, '=') {
+                    .Some(at) => at,
+                    .None => pair.len(),
+                };
+                let name = r_slice(pair, 0, eq)
+                if name != "url" {
+                    out.push(pair)
+                    out.push("&")
+                }
+            }
+            if amp >= qb.len() {
+                break
+            }
+            start = amp + 1
+        }
+    }
+    out.push("url=")
+    relay_encode_into(target, mut out)
+    out
+}

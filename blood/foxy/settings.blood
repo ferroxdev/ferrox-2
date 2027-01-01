@@ -1,0 +1,1127 @@
+namespace foxy
+
+// Config-side Foxy outbound reader, matching find_foxy_outbound and its helpers in
+// crates/ferrox-app/src/proxy.rs (link precedence, flag/port/list coercions, TLS
+// fragment mode/delay, upstream/carrier/pins validation and refusal logs).
+
+pub struct FoxySettings {
+    pub pass: str,
+    pub email: str,
+    pub password: str,
+    pub session_token: str,
+    pub session_token_file: str,
+    pub code: str,
+    pub token_file: str,
+    pub country: str,
+    pub country_explicit: bool,
+    pub city: str,
+    pub city_explicit: bool,
+    pub carrier: str,
+    pub upstream: Option<Upstream>,
+    pub ca_cert_file: str,
+    pub spki_pins: Vec<str>,
+    pub edge_address: str,
+    pub configured: Vec<Candidate>,
+    pub has_configured: bool,
+    pub direct_ports: Vec<u16>,
+    pub direct_domains: Vec<str>,
+    pub exit_probe: str,
+    pub fxa_user_agent: str,
+    pub fragment_mode: str,
+    pub fragment_wait_ms: i64,
+    pub relay: Relay,
+}
+
+pub struct FoxyLookup {
+    pub found: bool,
+    pub settings: FoxySettings,
+    pub logs: Vec<str>,
+}
+
+pub fn debug_str(text: str) -> str {
+    s_quote_debug(text)
+}
+
+pub fn default_settings() -> FoxySettings {
+    s_default_settings()
+}
+
+fn s_default_settings() -> FoxySettings {
+    FoxySettings {
+        pass: "".clone(),
+        email: "".clone(),
+        password: "".clone(),
+        session_token: "".clone(),
+        session_token_file: "".clone(),
+        code: "".clone(),
+        token_file: "".clone(),
+        country: "US".clone(),
+        country_explicit: false,
+        city: "".clone(),
+        city_explicit: false,
+        carrier: "auto".clone(),
+        upstream: .None,
+        ca_cert_file: "".clone(),
+        spki_pins: Vec.new(),
+        edge_address: "".clone(),
+        configured: Vec.new(),
+        has_configured: false,
+        direct_ports: Vec.new(),
+        direct_domains: Vec.new(),
+        exit_probe: "".clone(),
+        fxa_user_agent: "".clone(),
+        fragment_mode: "".clone(),
+        fragment_wait_ms: 0,
+        relay: Relay.disabled(),
+    }
+}
+
+fn s_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try {
+        c.opt_field(key)?
+    } catch {
+        _ => .None,
+    }
+}
+
+fn s_kind_of(c: std.json.Cursor) -> Option<std.json.Kind> {
+    try {
+        .Some(c.kind()?)
+    } catch {
+        _ => .None,
+    }
+}
+
+fn s_str_of(c: std.json.Cursor) -> Option<str> {
+    try {
+        .Some(c.as_str()?)
+    } catch {
+        _ => .None,
+    }
+}
+
+fn s_f64_of(c: std.json.Cursor) -> Option<f64> {
+    try {
+        .Some(c.as_f64()?)
+    } catch {
+        _ => .None,
+    }
+}
+
+fn s_bool_of(c: std.json.Cursor) -> Option<bool> {
+    try {
+        .Some(c.as_bool()?)
+    } catch {
+        _ => .None,
+    }
+}
+
+pub fn s_opt_str_pub(c: std.json.Cursor, key: str) -> Option<str> {
+    s_opt_str(c, key)
+}
+
+fn s_opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    match s_field(c, key) {
+        .Some(v) => s_str_of(v),
+        .None => .None,
+    }
+}
+
+fn s_text(settings: Option<std.json.Cursor>, key: str) -> str {
+    match settings {
+        .Some(s) => s_opt_str(s, key) ?? "",
+        .None => "",
+    }
+}
+
+fn s_text_or(link: FoxyLink, settings: Option<std.json.Cursor>, key: str) -> str {
+    let inline = s_text(settings, key)
+    if inline.len() > 0 {
+        inline
+    } else {
+        link.param(key)
+    }
+}
+
+fn s_trim_ascii(text: str) -> str {
+    let b: [u8] = text
+    let start: u64 = 0
+    let end = b.len()
+    while start < end && (b[start] == ' ' || b[start] == '\t' || b[start] == '\n' || b[start] == '\r' || b[start] == 0x0b || b[start] == 0x0c) {
+        start += 1
+    }
+    while end > start && (b[end - 1] == ' ' || b[end - 1] == '\t' || b[end - 1] == '\n' || b[end - 1] == '\r' || b[end - 1] == 0x0b || b[end - 1] == 0x0c) {
+        end -= 1
+    }
+    std.text.from_utf8_slice(b[start..end]) ?? ""
+}
+
+fn s_ascii_eq_i(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() {
+        return false
+    }
+    for i in 0..ab.len() {
+        let x = ab[i]
+        let y = bb[i]
+        let lx = if x >= 'A' && x <= 'Z' { x + 32 } else { x }
+        let ly = if y >= 'A' && y <= 'Z' { y + 32 } else { y }
+        if lx != ly {
+            return false
+        }
+    }
+    true
+}
+
+fn s_ascii_lower(text: str) -> str {
+    let b: [u8] = text
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 'A' && c <= 'Z' {
+            out.push(c + 32)
+        } else {
+            out.push(c)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn s_truthy(text: str) -> bool {
+    let t = s_trim_ascii(text)
+    t == "1"
+        || s_ascii_eq_i(t, "true")
+        || s_ascii_eq_i(t, "on")
+        || s_ascii_eq_i(t, "yes")
+        || s_ascii_eq_i(t, "enabled")
+}
+
+fn s_flag_one(settings: Option<std.json.Cursor>, key: str) -> Option<bool> {
+    let s = match settings {
+        .Some(v) => v,
+        .None => return .None,
+    };
+    let raw = match s_field(s, key) {
+        .Some(v) => v,
+        .None => return .None,
+    };
+    match s_kind_of(raw) {
+        .Some(.Null) => .None,
+        .Some(.Bool) => match s_bool_of(raw) {
+            .Some(v) => .Some(v),
+            .None => .Some(false),
+        },
+        .Some(.Number) => match s_f64_of(raw) {
+            .Some(v) => .Some(v != 0.0),
+            .None => .Some(false),
+        },
+        .Some(.Str) => match s_str_of(raw) {
+            .Some(v) => .Some(s_truthy(v)),
+            .None => .Some(false),
+        },
+        _ => .Some(false),
+    }
+}
+
+fn s_flag(link: FoxyLink, settings: Option<std.json.Cursor>, keys: [str; 2]) -> bool {
+    for i in 0..keys.len() {
+        match s_flag_one(settings, keys[i]) {
+            .Some(v) => return v,
+            .None => {},
+        }
+    }
+    for i in 0..keys.len() {
+        if s_truthy(link.param(keys[i])) {
+            return true
+        }
+    }
+    false
+}
+
+fn s_flag1(link: FoxyLink, settings: Option<std.json.Cursor>, key: str) -> bool {
+    match s_flag_one(settings, key) {
+        .Some(v) => v,
+        .None => s_truthy(link.param(key)),
+    }
+}
+
+fn s_array_strings(value: Option<std.json.Cursor>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let arr = match value {
+        .Some(v) => v,
+        .None => return out,
+    };
+    match s_kind_of(arr) {
+        .Some(.Array) => {},
+        _ => return out,
+    }
+    let cur = arr
+    loop {
+        let next: Option<std.json.Cursor> = try {
+            cur.next_elem()?
+        } catch {
+            _ => .None,
+        };
+        match next {
+            .None => break,
+            .Some(elem) => match s_kind_of(elem) {
+                .Some(.Str) => match s_str_of(elem) {
+                    .Some(text) => out.push(text),
+                    .None => {},
+                },
+                _ => {},
+            },
+        }
+    }
+    out
+}
+
+fn s_list_or(link: FoxyLink, settings: Option<std.json.Cursor>, key: str) -> Vec<str> {
+    let listed = match settings {
+        .Some(s) => s_array_strings(s_field(s, key)),
+        .None => Vec.new(),
+    };
+    if listed.len() > 0 {
+        return listed
+    }
+    let out: Vec<str> = Vec.new()
+    let raw = link.param(key)
+    let b: [u8] = raw
+    let start: u64 = 0
+    while start <= b.len() {
+        let comma = std.bytes.find_byte(b, start, b.len(), ',')
+        let piece = std.text.from_utf8_slice(b[start..comma]) ?? ""
+        let item = s_trim_ascii(piece)
+        if item.len() > 0 {
+            out.push(item.clone())
+        }
+        if comma >= b.len() {
+            break
+        }
+        start = comma + 1
+    }
+    out
+}
+
+fn s_as_port(c: std.json.Cursor) -> Option<u16> {
+    let v = s_f64_of(c) ?? return .None
+    if !(v >= 0.0 && v <= 4_294_967_295.0) {
+        return .None
+    }
+    let whole = v.to_u64()
+    if whole.to_f64() != v {
+        return .None
+    }
+    if whole > 65535 {
+        return .None
+    }
+    .Some(whole.to_u16())
+}
+
+fn s_ports(value: Option<std.json.Cursor>) -> Vec<u16> {
+    let out: Vec<u16> = Vec.new()
+    let arr = match value {
+        .Some(v) => v,
+        .None => return out,
+    };
+    match s_kind_of(arr) {
+        .Some(.Array) => {},
+        _ => return out,
+    }
+    let cur = arr
+    loop {
+        let next: Option<std.json.Cursor> = try {
+            cur.next_elem()?
+        } catch {
+            _ => .None,
+        };
+        match next {
+            .None => break,
+            .Some(elem) => match s_as_port(elem) {
+                .Some(p) => out.push(p),
+                .None => {},
+            },
+        }
+    }
+    out
+}
+
+fn s_split_server_host_port(edge: std.json.Cursor) -> Option<(str, u16)> {
+    let host = s_opt_str(edge, "host") ?? return .None
+    let port_raw = s_field(edge, "port") ?? return .None
+    let port = s_as_port(port_raw) ?? return .None
+    .Some((host, port))
+}
+
+fn s_edges(outbound: std.json.Cursor, country: str, city: str) -> Vec<Candidate> {
+    let out: Vec<Candidate> = Vec.new()
+    let settings = match s_field(outbound, "settings") {
+        .Some(s) => s,
+        .None => return out,
+    };
+    let servers = match s_field(settings, "servers") {
+        .Some(s) => s,
+        .None => return out,
+    };
+    match s_kind_of(servers) {
+        .Some(.Array) => {},
+        _ => return out,
+    }
+    let cur = servers
+    loop {
+        let next: Option<std.json.Cursor> = try {
+            cur.next_elem()?
+        } catch {
+            _ => .None,
+        };
+        match next {
+            .None => break,
+            .Some(edge) => match s_split_server_host_port(edge) {
+                .Some(pair) => {
+                    let code = s_opt_str(edge, "country") ?? country.clone()
+                    let name = s_opt_str(edge, "city") ?? city.clone()
+                    out.push(Candidate.new(pair.0, pair.1, code, name))
+                },
+                .None => {},
+            },
+        }
+    }
+    out
+}
+
+fn s_configured_candidates(
+    outbound: std.json.Cursor,
+    link: FoxyLink,
+    country: str,
+    city: str,
+) -> (bool, Vec<Candidate>) {
+    let named = link.host()
+    if named.len() > 0 {
+        let one: Vec<Candidate> = Vec.with_capacity(1)
+        one.push(Candidate.new(named, link.port(), country.clone(), city.clone()))
+        return (true, one)
+    }
+    let configured = s_edges(outbound, country, city)
+    if configured.len() > 0 {
+        (true, configured)
+    } else {
+        (false, Vec.new())
+    }
+}
+
+fn s_normalize_carrier(name: str) -> str {
+    if name == "h1" || name == "http/1.1" {
+        "h1".clone()
+    } else if name == "h2" || name == "http/2" {
+        "h2".clone()
+    } else if name == "h3" || name == "quic" {
+        "h3".clone()
+    } else {
+        "auto".clone()
+    }
+}
+
+fn s_carrier(settings: Option<std.json.Cursor>, link: FoxyLink) -> str {
+    let named = s_text(settings, "carrier")
+    let resolved = if named.len() > 0 { named } else { link.carrier() }
+    s_normalize_carrier(resolved)
+}
+
+fn s_upstream_value(settings: Option<std.json.Cursor>, link: FoxyLink) -> str {
+    let named = s_text(settings, "upstreamProxy")
+    if named.len() > 0 { named } else { link.upstream_proxy() }
+}
+
+fn s_is_whitespace(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0b || b == 0x0c
+}
+
+fn s_duration_number(v: f64) -> Option<u64> {
+    let nan = v != v
+    let inf = v == (1.0 / 0.0) || v == (-1.0 / 0.0)
+    if nan || inf || v < 0.0 || v >= 18_446_744_073_709_551_616.0 {
+        return .None
+    }
+    .Some(v.to_u64())
+}
+
+fn s_parse_f64_trim(text: str) -> Option<f64> {
+    let t = s_trim_ascii(text)
+    if t.len() == 0 {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_f64(t)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+fn s_parse_duration_ms(text: str) -> Option<u64> {
+    let t = s_trim_ascii(text)
+    let suffixes: [str; 4] = ["ms", "s", "m", "h"]
+    let scales: [f64; 4] = [1.0, 1000.0, 60_000.0, 3_600_000.0]
+    for i in 0..4 {
+        let suffix = suffixes[i]
+        if std.text.ends_with(t, suffix) {
+            let n = t.len() - suffix.len()
+            let head = std.text.from_utf8_slice(std.bytes.of_str(t)[0..n]) ?? ""
+            let value = match s_parse_f64_trim(head) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let scaled = value * scales[i]
+            let nan = scaled != scaled
+            let inf = scaled == (1.0 / 0.0) || scaled == (-1.0 / 0.0)
+            if value < 0.0 || nan || inf || scaled >= 18_446_744_073_709_551_616.0 {
+                return .None
+            }
+            return .Some(scaled.to_u64())
+        }
+    }
+    let value = s_parse_f64_trim(t) ?? return .None
+    s_duration_number(value)
+}
+
+fn s_duration_ms(node: std.json.Cursor) -> Option<u64> {
+    match s_kind_of(node) {
+        .Some(.Number) => match s_f64_of(node) {
+            .Some(v) => s_duration_number(v),
+            .None => .None,
+        },
+        .Some(.Str) => match s_str_of(node) {
+            .Some(text) => s_parse_duration_ms(text),
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+fn s_fragment_delay(
+    link: FoxyLink,
+    settings: Option<std.json.Cursor>,
+) -> Result<Option<u64>, str> {
+    let keys: [str; 4] = [
+        "fragmentFallbackDelay",
+        "fragment_fallback_delay",
+        "tlsFragmentFallbackDelay",
+        "tls_fragment_fallback_delay",
+    ]
+    match settings {
+        .Some(s) => {
+            for i in 0..4 {
+                let key = keys[i]
+                match s_field(s, key) {
+                    .Some(node) => {
+                        let skip = match s_kind_of(node) {
+                            .Some(.Null) => true,
+                            .Some(.Str) => match s_str_of(node) {
+                                .Some(text) => s_trim_ascii(text).len() == 0,
+                                .None => false,
+                            },
+                            _ => false,
+                        }
+                        if skip {
+                            continue
+                        }
+                        match s_duration_ms(node) {
+                            .Some(ms) => return Result.Ok(.Some(ms)),
+                            .None => {
+                                let msg = std.text.concat(key, " must be a non-negative duration")
+                                return Result.Err(msg)
+                            },
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    for i in 0..4 {
+        let key = keys[i]
+        let text = link.param(key)
+        if text.len() > 0 {
+            match s_parse_duration_ms(text) {
+                .Some(ms) => return Result.Ok(.Some(ms)),
+                .None => {
+                    let msg = std.text.concat(key, " must be a non-negative duration")
+                    return Result.Err(msg)
+                },
+            }
+        }
+    }
+    Result.Ok(.None)
+}
+
+fn s_fragment_wait(mode: str, delay: Option<u64>) -> i64 {
+    if mode == "record" || mode == "recordfragment" {
+        return 0
+    }
+    if mode == "packet" || mode == "combined" {
+        let raw = match delay {
+            .Some(ms) => ms,
+            .None => 300u64,
+        }
+        let clamped = if raw < 50 { 50 } else if raw > 2000 { 2000 } else { raw }
+        return clamped.to_i64()
+    }
+    match delay {
+        .Some(ms) => {
+            let clamped = if ms < 50 { 50 } else if ms > 2000 { 2000 } else { ms }
+            clamped.to_i64()
+        },
+        .None => 0,
+    }
+}
+
+fn s_fragment_mode_only(text: str) -> str {
+    let b: [u8] = text
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c = b[i]
+        let alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if alnum {
+            if c >= 'A' && c <= 'Z' {
+                out.push(c + 32)
+            } else {
+                out.push(c)
+            }
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn s_fragment(
+    link: FoxyLink,
+    settings: Option<std.json.Cursor>,
+) -> Result<(str, i64), str> {
+    let source_keys: [str; 6] = [
+        "tlsFragmentMode",
+        "tls_fragment_mode",
+        "tlsSplitMode",
+        "tls_split_mode",
+        "tlsFragment",
+        "tls_fragment",
+    ]
+    let raw_named = "".clone()
+    for i in 0..6 {
+        let v = s_text_or(link, settings, source_keys[i])
+        if v.len() > 0 {
+            raw_named = v
+            break
+        }
+    }
+    let named = s_ascii_lower(raw_named)
+    if named.len() == 0 {
+        let record = s_flag(link, settings, ["recordFragment", "record_fragment"])
+        let packet = s_flag1(link, settings, "fragment")
+        if record && packet {
+            named = "combined".clone()
+        } else if record {
+            named = "record".clone()
+        } else if packet {
+            named = "packet".clone()
+        } else if s_flag(link, settings, ["tlsFragment", "tls_fragment"]) {
+            named = "firstbyte".clone()
+        } else {
+            named = "".clone()
+        }
+    }
+    let cleaned = s_fragment_mode_only(named)
+    if cleaned.len() == 0
+        || cleaned == "off"
+        || cleaned == "none"
+        || cleaned == "disabled"
+        || cleaned == "false"
+    {
+        return Result.Ok(("".clone(), 0))
+    }
+    let valid = cleaned == "firstbyte"
+        || cleaned == "first"
+        || cleaned == "true"
+        || cleaned == "1"
+        || cleaned == "on"
+        || cleaned == "yes"
+        || cleaned == "enabled"
+        || cleaned == "sni"
+        || cleaned == "tlssni"
+        || cleaned == "packet"
+        || cleaned == "record"
+        || cleaned == "recordfragment"
+        || cleaned == "combined"
+    if !valid {
+        let msg = std.text.concat(
+            "tlsFragmentMode must be off, first-byte, sni, record, packet or combined, not \"",
+            std.text.concat(cleaned, "\"")
+        )
+        return Result.Err(msg)
+    }
+    let delay_opt: Option<u64> = if cleaned == "record" || cleaned == "recordfragment" {
+        .None
+    } else {
+        match s_fragment_delay(link, settings) {
+            .Ok(v) => v,
+            .Err(e) => return Result.Err(e),
+        }
+    }
+    let wait = s_fragment_wait(cleaned, delay_opt)
+    Result.Ok((cleaned, wait))
+}
+
+fn s_pin_decode_ok(pin: str) -> bool {
+    let raw = if std.text.starts_with(pin, "sha256/") {
+        let b: [u8] = pin
+        std.text.from_utf8_slice(b[7..b.len()]) ?? ""
+    } else {
+        pin.clone()
+    }
+    let compact = s_strip_ascii_ws(raw)
+    let b: [u8] = compact
+    if b.len() == 44 && b[43] == '=' {
+        try {
+            let decoded = std.enc.base64_decode_vec(b, std.enc.Base64.Standard)?
+            return decoded.len() == 32
+        } catch {
+            _ => return false,
+        }
+    }
+    if b.len() == 43 {
+        try {
+            let decoded = std.enc.base64_decode_vec(b, std.enc.Base64.StandardNoPad)?
+            return decoded.len() == 32
+        } catch {
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn s_strip_ascii_ws(text: str) -> str {
+    let b: [u8] = text
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0..b.len() {
+        if !s_is_whitespace(b[i]) {
+            out.push(b[i])
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn s_parse_pins(items: Vec<str>) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for item in items {
+        if !s_pin_decode_ok(item) {
+            return .None
+        }
+        out.push(item.clone())
+    }
+    .Some(out)
+}
+
+fn s_push_byte(mut out: Vec<u8>, b: u8) {
+    out.push(b)
+}
+
+fn s_quote_debug(text: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity(text.len() + 2)
+    out.push('"')
+    let b: [u8] = text
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == '"' || c == '\\' {
+            out.push('\\')
+            out.push(c)
+        } else if c == '\n' {
+            out.push('\\')
+            out.push('n')
+        } else if c == '\r' {
+            out.push('\\')
+            out.push('r')
+        } else if c == '\t' {
+            out.push('\\')
+            out.push('t')
+        } else {
+            out.push(c)
+        }
+    }
+    out.push('"')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn s_configured_edge_address(settings: Option<std.json.Cursor>) -> str {
+    let named = s_text(settings, "edgeAddress")
+    if named.len() == 0 {
+        "".clone()
+    } else {
+        s_trim_ascii(named)
+    }
+}
+
+fn s_setting_ca(settings: Option<std.json.Cursor>) -> str {
+    match settings {
+        .Some(s) => s_opt_str(s, "caCertFile") ?? "",
+        .None => "",
+    }
+}
+
+pub fn find_foxy_settings(root: std.json.Cursor) -> FoxyLookup {
+    let logs: Vec<str> = Vec.new()
+    let empty = s_default_settings()
+    let outbounds = match s_field(root, "outbounds") {
+        .Some(v) => v,
+        .None => return FoxyLookup { found: false, settings: empty, logs },
+    };
+    match s_kind_of(outbounds) {
+        .Some(.Array) => {},
+        _ => return FoxyLookup { found: false, settings: empty, logs },
+    }
+    let cur = outbounds
+    loop {
+        let next: Option<std.json.Cursor> = try {
+            cur.next_elem()?
+        } catch {
+            _ => .None,
+        };
+        let outbound = match next {
+            .Some(v) => v,
+            .None => break,
+        };
+        let protocol = s_opt_str(outbound, "protocol") ?? ""
+        if protocol != "foxy" {
+            continue
+        }
+        let settings_cursor = s_field(outbound, "settings")
+        let settings = section_cursor(settings_cursor)
+        let link_text = s_text(settings, "link")
+        let parsed_link: Result<FoxyLink, FoxyLinkError> = try {
+            Result.Ok(FoxyLink.parse(link_text)?)
+        } catch {
+            err => Result.Err(err),
+        };
+        let link = match parsed_link {
+            .Ok(v) => v,
+            .Err(_) => FoxyLink { authority: "".clone(), params: Vec.new(), name: "".clone() },
+        };
+        let configured = s_text_or(link, settings, "pass")
+        let email = s_text_or(link, settings, "email")
+        let password = s_text_or(link, settings, "password")
+        let session_token = s_text_or(link, settings, "sessionToken")
+        let session_token_file = s_text_or(link, settings, "sessionTokenFile")
+        let code = s_text_or(link, settings, "code")
+        let token_file = s_text_or(link, settings, "tokenFile")
+        if configured.len() == 0 && email.len() == 0 {
+            continue
+        }
+        let raw_country = s_text(settings, "country")
+        let country_source = if raw_country.len() > 0 {
+            raw_country
+        } else {
+            let lc = link.country()
+            if lc.len() > 0 { lc } else { "US".clone() }
+        }
+        let country = std.text.ascii_upper_str(country_source)
+        let city = std.text.ascii_upper_str(s_text_or(link, settings, "city"))
+        let upstream_named = s_upstream_value(settings, link.clone())
+        let upstream: Option<Upstream> = if upstream_named.len() == 0 {
+            .None
+        } else {
+            match parse_upstream(upstream_named) {
+                .Some(u) => .Some(u),
+                .None => {
+                    let line = std.text.concat(
+                        std.text.concat("foxy: upstreamProxy ", s_quote_debug(upstream_named)),
+                        " is not http:// or socks5(h)://host:port: serves nothing"
+                    )
+                    logs.push(line)
+                    continue
+                },
+            }
+        };
+        let pins_list = s_list_or(link.clone(), settings, "spkiPins")
+        let pins = match s_parse_pins(pins_list) {
+            .Some(v) => v,
+            .None => {
+                logs.push("foxy: spkiPins names a pin that is not base64 over 32 bytes: serves nothing".clone())
+                continue
+            },
+        };
+        let (has_configured, configured_candidates) =
+            s_configured_candidates(outbound, link.clone(), country.clone(), city.clone())
+        let carrier = s_carrier(settings, link.clone())
+        let fragment_pair = match s_fragment(link.clone(), settings) {
+            .Ok(v) => v,
+            .Err(reason) => {
+                let line = std.text.concat(
+                    std.text.concat("foxy: ", reason),
+                    ": serves nothing"
+                )
+                logs.push(line)
+                continue
+            },
+        };
+        let h3_over_http = match upstream {
+            .Some(u) => u.http && carrier == "h3",
+            .None => false,
+        };
+        if h3_over_http {
+            logs.push("foxy: carrier h3 cannot ride an http upstreamProxy: use socks5(h)://, h1, h2 or auto".clone())
+            continue
+        }
+        let direct_ports = match settings {
+            .Some(s) => s_ports(s_field(s, "directPorts")),
+            .None => Vec.new(),
+        };
+        let direct_domains = s_list_or(link.clone(), settings, "directDomains")
+        let exit_probe = s_text_or(link.clone(), settings, "exitProbe")
+        let fxa_user_agent = s_text(settings, "fxaUserAgent")
+        let relay = relay_parse_logs(settings, link.clone(), mut logs)
+        let result = s_default_settings()
+        result.country_explicit = raw_country.len() > 0 || link.country().len() > 0
+        result.city_explicit = s_text(settings, "city").len() > 0 || link.param("city").len() > 0
+        result.pass = configured
+        result.email = email
+        result.password = password
+        result.session_token = session_token
+        result.session_token_file = session_token_file
+        result.code = code
+        result.token_file = token_file
+        result.country = country
+        result.city = city
+        result.carrier = carrier
+        result.upstream = upstream
+        result.ca_cert_file = s_setting_ca(settings)
+        result.spki_pins = pins
+        result.edge_address = s_configured_edge_address(settings)
+        result.configured = configured_candidates
+        result.has_configured = has_configured
+        result.direct_ports = direct_ports
+        result.direct_domains = direct_domains
+        result.exit_probe = exit_probe
+        result.fxa_user_agent = fxa_user_agent
+        result.fragment_mode = fragment_pair.0
+        result.fragment_wait_ms = fragment_pair.1
+        result.relay = relay
+        return FoxyLookup { found: true, settings: result, logs }
+    }
+    FoxyLookup { found: false, settings: empty, logs }
+}
+
+pub fn settings_from_link(link: FoxyLink) -> FoxyLookup {
+    let logs: Vec<str> = Vec.new()
+    let empty = s_default_settings()
+    let configured = link.param("pass")
+    let email = link.param("email")
+    if configured.len() == 0 && email.len() == 0 {
+        return FoxyLookup { found: false, settings: empty, logs }
+    }
+    let password = link.param("password")
+    let session_token = link.param("sessionToken")
+    let session_token_file = link.param("sessionTokenFile")
+    let code = link.param("code")
+    let token_file = link.param("tokenFile")
+    let country_source = {
+        let lc = link.country()
+        if lc.len() > 0 { lc } else { "US".clone() }
+    }
+    let country_explicit = link.country().len() > 0
+    let city_explicit = link.param("city").len() > 0
+    let country = std.text.ascii_upper_str(country_source)
+    let city = std.text.ascii_upper_str(link.param("city"))
+    let upstream_named = link.upstream_proxy()
+    let upstream: Option<Upstream> = if upstream_named.len() == 0 {
+        .None
+    } else {
+        match parse_upstream(upstream_named) {
+            .Some(u) => .Some(u),
+            .None => {
+                let line = std.text.concat(
+                    std.text.concat("foxy: upstreamProxy ", s_quote_debug(upstream_named)),
+                    " is not http:// or socks5(h)://host:port: serves nothing"
+                )
+                logs.push(line)
+                return FoxyLookup { found: false, settings: empty, logs }
+            },
+        }
+    }
+    let pins_list = s_list_or(link.clone(), .None, "spkiPins")
+    let pins = match s_parse_pins(pins_list) {
+        .Some(v) => v,
+        .None => {
+            logs.push("foxy: spkiPins names a pin that is not base64 over 32 bytes: serves nothing".clone())
+            return FoxyLookup { found: false, settings: empty, logs }
+        },
+    }
+    let carrier = s_carrier(.None, link.clone())
+    let fragment_pair = match s_fragment(link.clone(), .None) {
+        .Ok(v) => v,
+        .Err(reason) => {
+            let line = std.text.concat(std.text.concat("foxy: ", reason), ": serves nothing")
+            logs.push(line)
+            return FoxyLookup { found: false, settings: empty, logs }
+        },
+    }
+    let h3_over_http = match upstream {
+        .Some(u) => u.http && carrier == "h3",
+        .None => false,
+    };
+    if h3_over_http {
+        logs.push("foxy: carrier h3 cannot ride an http upstreamProxy: use socks5(h)://, h1, h2 or auto".clone())
+        return FoxyLookup { found: false, settings: empty, logs }
+    }
+    let has_configured = link.host().len() > 0
+    let configured_candidates: Vec<Candidate> = if has_configured {
+        let one: Vec<Candidate> = Vec.with_capacity(1)
+        one.push(Candidate.new(link.host(), link.port(), country.clone(), city.clone()))
+        one
+    } else {
+        Vec.new()
+    }
+    let direct_domains = s_list_or(link.clone(), .None, "directDomains")
+    let exit_probe = link.param("exitProbe")
+    let relay = relay_parse_logs(.None, link.clone(), mut logs)
+    let result = s_default_settings()
+    result.pass = configured
+    result.email = email
+    result.password = password
+    result.session_token = session_token
+    result.session_token_file = session_token_file
+    result.code = code
+    result.token_file = token_file
+    result.country = country
+    result.country_explicit = country_explicit
+    result.city = city
+    result.city_explicit = city_explicit
+    result.carrier = carrier
+    result.upstream = upstream
+    result.spki_pins = pins
+    result.configured = configured_candidates
+    result.has_configured = has_configured
+    result.direct_domains = direct_domains
+    result.exit_probe = exit_probe
+    result.fragment_mode = fragment_pair.0
+    result.fragment_wait_ms = fragment_pair.1
+    result.relay = relay
+    FoxyLookup { found: true, settings: result, logs }
+}
+
+fn section_cursor(c: Option<std.json.Cursor>) -> Option<std.json.Cursor> {
+    match c {
+        .Some(v) => match s_kind_of(v) {
+            .Some(.Object) => .Some(v),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn s_is_json_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+pub fn strip_jsonc_text(text: str) -> str {
+    let src: [u8] = text
+    let out: Vec<u8> = Vec.with_capacity(src.len() + 1)
+    let i: u64 = 0
+    let quote: u8 = 0
+    let escaped = false
+    while i < src.len() {
+        let c = src[i]
+        if quote != 0 {
+            out.push(c)
+            if escaped {
+                escaped = false
+            } else if c == '\\' {
+                escaped = true
+            } else if c == quote {
+                quote = 0
+            }
+            i += 1
+            continue
+        }
+        if c == '"' || c == '\'' {
+            quote = c
+            out.push(c)
+            i += 1
+            continue
+        }
+        if c == '#' || (c == '/' && i + 1 < src.len() && src[i + 1] == '/') {
+            if c == '/' {
+                i += 2
+            } else {
+                i += 1
+            }
+            while i < src.len() && src[i] != '\n' {
+                i += 1
+            }
+            continue
+        }
+        if c == '/' && i + 1 < src.len() && src[i + 1] == '*' {
+            i += 2
+            while i + 1 < src.len() && !(src[i] == '*' && src[i + 1] == '/') {
+                if src[i] == '\n' {
+                    out.push('\n')
+                }
+                i += 1
+            }
+            if i + 1 < src.len() {
+                i += 2
+            }
+            continue
+        }
+        out.push(c)
+        i += 1
+    }
+    let without_comments: Vec<u8> = out
+    let cleaned: Vec<u8> = Vec.with_capacity(without_comments.len())
+    let j: u64 = 0
+    let q2: u8 = 0
+    let esc2 = false
+    while j < without_comments.len() {
+        let c = without_comments[j]
+        if q2 != 0 {
+            cleaned.push(c)
+            if esc2 {
+                esc2 = false
+            } else if c == '\\' {
+                esc2 = true
+            } else if c == q2 {
+                q2 = 0
+            }
+            j += 1
+            continue
+        }
+        if c == '"' || c == '\'' {
+            q2 = c
+            cleaned.push(c)
+            j += 1
+            continue
+        }
+        if c == ',' {
+            let k = j + 1
+            while k < without_comments.len() && s_is_json_ws(without_comments[k]) {
+                k += 1
+            }
+            if k < without_comments.len() && (without_comments[k] == '}' || without_comments[k] == ']') {
+                j += 1
+                continue
+            }
+        }
+        cleaned.push(c)
+        j += 1
+    }
+    std.text.from_utf8_lossy(cleaned.view_of())
+}
+
+pub fn clean_config_text(text: str) -> Result<str, str> {
+    let stripped = strip_jsonc_text(text)
+    let bytes = std.bytes.of_str(stripped)
+    let doc = std.json.Cursor.new(bytes)
+    try {
+        let _ = doc.skip_value()?
+        Result.Ok(stripped)
+    } catch {
+        err => Result.Err("bad json: $err")
+    }
+}

@@ -1,0 +1,711 @@
+namespace foxy
+
+pub const RECOMMENDED: str = "REC"
+
+pub struct Candidate {
+    pub host: str
+    pub port: u16
+    pub country: str
+    pub city: str
+    pub dial: str
+}
+
+pub fn Candidate.new(move host: str, port: u16, move country: str, move city: str) -> Candidate {
+    Candidate { host, port, country, city, dial: "".clone() }
+}
+
+pub fn pinned_candidate(edge: str, dial: str, country: str, city: str) -> Option<Candidate> {
+    let raw = edge.trim()
+    let colon = cat_last_colon(raw) ?? return .None
+    let host_raw = cat_slice(raw, 0, colon)
+    let port_text = cat_slice(raw, colon + 1, raw.len())
+    if host_raw.len() == 0 || port_text.len() == 0 {
+        return .None
+    }
+    let host = if host_raw.len() >= 2 && cat_starts_with(host_raw, "[") && cat_ends_with(host_raw, "]") {
+        cat_slice(host_raw, 1, host_raw.len() - 1)
+    } else {
+        host_raw
+    }
+    if host.len() == 0 || cat_has_slash(host) {
+        return .None
+    }
+    let port = parse_u16_cache(port_text) ?? return .None
+    if port == 0 {
+        return .None
+    }
+    .Some(Candidate { host, port, country: upper_ascii(country), city: upper_ascii(city), dial: dial.trim() })
+}
+
+fn cat_starts_with(text: str, prefix: str) -> bool {
+    let t: [u8] = text
+    let p: [u8] = prefix
+    if t.len() < p.len() { return false }
+    for i in 0..p.len() {
+        if t[i] != p[i] { return false }
+    }
+    true
+}
+
+fn cat_ends_with(text: str, suffix: str) -> bool {
+    let t: [u8] = text
+    let p: [u8] = suffix
+    if t.len() < p.len() { return false }
+    let off = t.len() - p.len()
+    for i in 0..p.len() {
+        if t[off + i] != p[i] { return false }
+    }
+    true
+}
+
+fn cat_slice(text: str, start: u64, end: u64) -> str {
+    let b: [u8] = text
+    std.text.from_utf8_slice(b[start..end]) ?? ""
+}
+
+fn cat_last_colon(text: str) -> Option<u64> {
+    let b: [u8] = text
+    let i = b.len()
+    while i > 0 {
+        i -= 1
+        if b[i] == ':' { return .Some(i) }
+    }
+    .None
+}
+
+fn cat_has_slash(text: str) -> bool {
+    let b: [u8] = text
+    std.bytes.find_byte(b, 0, b.len(), '/') < b.len()
+}
+
+@overflow(wrap)
+pub fn Candidate.authority(c: Candidate) -> str {
+    let host: [u8] = c.host
+    let n = host.len()
+    let bracketed = std.bytes.find_byte(host, 0, n, ':') < n
+    if n + 8 <= 64 {
+        let buf: [u8; 64] = [0; 64]
+        let at: u64 = 0
+        if bracketed {
+            buf[0] = '['
+            at = 1
+        }
+        for i in 0..n {
+            buf[at + i] = host[i]
+        }
+        at += n
+        if bracketed {
+            buf[at] = ']'
+            at += 1
+        }
+        buf[at] = ':'
+        at += 1
+        let value = c.port.to_u64()
+        if value < 10 {
+            buf[at] = '0' + value.to_u8()
+            at += 1
+        } else if value < 100 {
+            buf[at] = '0' + (value / 10).to_u8()
+            buf[at + 1] = '0' + (value % 10).to_u8()
+            at += 2
+        } else if value < 1000 {
+            buf[at] = '0' + (value / 100).to_u8()
+            buf[at + 1] = '0' + ((value / 10) % 10).to_u8()
+            buf[at + 2] = '0' + (value % 10).to_u8()
+            at += 3
+        } else if value < 10000 {
+            buf[at] = '0' + (value / 1000).to_u8()
+            buf[at + 1] = '0' + ((value / 100) % 10).to_u8()
+            buf[at + 2] = '0' + ((value / 10) % 10).to_u8()
+            buf[at + 3] = '0' + (value % 10).to_u8()
+            at += 4
+        } else {
+            buf[at] = '0' + (value / 10000).to_u8()
+            buf[at + 1] = '0' + ((value / 1000) % 10).to_u8()
+            buf[at + 2] = '0' + ((value / 100) % 10).to_u8()
+            buf[at + 3] = '0' + ((value / 10) % 10).to_u8()
+            buf[at + 4] = '0' + (value % 10).to_u8()
+            at += 5
+        }
+        return std.text.from_utf8_slice(buf[0..at]) ?? ""
+    }
+    let out = std.text.with_capacity(n + 8)
+    if bracketed {
+        out.push("[")
+        out.push(c.host)
+        out.push("]")
+    } else {
+        out.push(c.host)
+    }
+    out.push(":")
+    std.text.push_u64(mut out, c.port.to_u64())
+    out
+}
+
+pub fn FoxyLink.candidate(link: FoxyLink) -> Candidate {
+    Candidate {
+        host: link.host(),
+        port: link.port(),
+        country: upper_ascii(link.country()),
+        city: link.city(),
+        dial: "".clone(),
+    }
+}
+
+fn upper_ascii(text: str) -> str {
+    let bytes: [u8] = text
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b >= 'a' && b <= 'z' {
+            out.push(b - 32)
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+const ASCII_LOWER: [u8; 256] = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129,130,131,132,133,134,135,136,137,138,139,140,141,142,143,144,145,146,147,148,149,150,151,152,153,154,155,156,157,158,159,160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,208,209,210,211,212,213,214,215,216,217,218,219,220,221,222,223,224,225,226,227,228,229,230,231,232,233,234,235,236,237,238,239,240,241,242,243,244,245,246,247,248,249,250,251,252,253,254,255]
+
+@inline
+fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let len = ab.len()
+    if len != bb.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < len {
+        if ASCII_LOWER[ab[i].to_u64()] != ASCII_LOWER[bb[i].to_u64()] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn pinned(edges: Vec<Candidate>, country: str) -> Vec<Candidate> {
+    let out: Vec<Candidate> = if edges.len() == 0 {
+        Vec.new()
+    } else {
+        Vec.with_capacity(edges.len() / 16 + 1)
+    }
+    for edge in edges {
+        if eq_ignore_ascii_case(edge.country, country) {
+            out.push(edge.clone())
+        }
+    }
+    out
+}
+
+pub fn tier(
+    edges: Vec<Candidate>,
+    country: str,
+    city: str,
+    max_alternates: u64,
+) -> Vec<Candidate> {
+    let cap = max_alternates + 1
+    let has_city = city.len() > 0
+    let out: Vec<Candidate> = Vec.with_capacity(cap)
+    if has_city {
+        for want_city in [true, false] {
+            if out.len() >= cap {
+                break
+            }
+            for edge in edges {
+                if out.len() >= cap {
+                    break
+                }
+                if !eq_ignore_ascii_case(edge.country, country) {
+                    continue
+                }
+                if eq_ignore_ascii_case(edge.city, city) != want_city {
+                    continue
+                }
+                let dup = false
+                for kept in out {
+                    if kept.host == edge.host && kept.port == edge.port {
+                        dup = true
+                        break
+                    }
+                }
+                if dup {
+                    continue
+                }
+                out.push(edge.clone())
+            }
+        }
+    } else {
+        for edge in edges {
+            if out.len() >= cap {
+                break
+            }
+            if !eq_ignore_ascii_case(edge.country, country) {
+                continue
+            }
+            let dup = false
+            for kept in out {
+                if kept.host == edge.host && kept.port == edge.port {
+                    dup = true
+                    break
+                }
+            }
+            if dup {
+                continue
+            }
+            out.push(edge.clone())
+        }
+    }
+    out
+}
+
+pub fn candidates_for_country(edges: Vec<Candidate>, country: str) -> Vec<Candidate> {
+    pinned(edges, country)
+}
+
+pub const CATALOG_URL: str = "https://firefox.settings.services.mozilla.com/v1/buckets/main/collections/vpn-serverlist/records"
+pub const CATALOG_FILE_CAP: u64 = 8 * 1024 * 1024
+const CATALOG_FILE: str = "ferrox-foxy-catalogue"
+const CATALOG_FRESH: u64 = 300
+
+fn c_opt_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try {
+        c.opt_field(key)?
+    } catch {
+        _ => .None,
+    }
+}
+
+fn c_opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    try {
+        c.opt_str(key)?
+    } catch {
+        _ => .None,
+    }
+}
+
+fn c_opt_u64(c: std.json.Cursor, key: str) -> Option<u64> {
+    try {
+        c.opt_u64(key)?
+    } catch {
+        _ => .None,
+    }
+}
+
+fn c_opt_bool(c: std.json.Cursor, key: str) -> Option<bool> {
+    try {
+        c.opt_bool(key)?
+    } catch {
+        _ => .None,
+    }
+}
+
+fn c_kind(c: std.json.Cursor) -> Option<std.json.Kind> {
+    try {
+        .Some(c.kind()?)
+    } catch {
+        _ => .None,
+    }
+}
+
+fn is_array(c: std.json.Cursor) -> bool {
+    match c_kind(c) {
+        .Some(.Array) => true,
+        _ => false,
+    }
+}
+
+fn lower_ascii(text: str) -> str {
+    let bytes: [u8] = text
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b >= 'A' && b <= 'Z' {
+            out.push(b + 32)
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn target_of(server: std.json.Cursor) -> Option<(str, u16)> {
+    let hostname = c_opt_str(server, "hostname") ?? ""
+    let server_port_u64 = c_opt_u64(server, "port") ?? 0
+    let server_port = if server_port_u64 > 65535 { 0 } else { server_port_u64.to_u16() }
+    let protocols = c_opt_field(server, "protocols")
+    let entries: u64 = 0
+    match protocols {
+        .Some(p) => {
+            let arr = p
+            if is_array(arr) {
+                loop {
+                    let elem = try {
+                        arr.next_elem()?
+                    } catch {
+                        _ => .None,
+                    }
+                    match elem {
+                        .None => break,
+                        .Some(entry) => {
+                            entries += 1
+                            let name = c_opt_str(entry, "name") ?? ""
+                            if name == "connect" {
+                                let host_raw = c_opt_str(entry, "host") ?? ""
+                                let enter_port_u64 = c_opt_u64(entry, "port") ?? 0
+                                let port = if enter_port_u64 > 0 && enter_port_u64 <= 65535 {
+                                    enter_port_u64.to_u16()
+                                } else {
+                                    server_port
+                                }
+                                let host = if host_raw.len() > 0 { host_raw } else { hostname.clone() }
+                                if host.len() > 0 && port != 0 {
+                                    return .Some((host, port))
+                                }
+                                return .None
+                            }
+                        },
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    if entries == 0 && hostname.len() > 0 && server_port != 0 {
+        return .Some((hostname, server_port))
+    }
+    .None
+}
+
+/// Every dialable edge in a published server list envelope.
+pub fn parse_edges(body: [u8]) -> Vec<Candidate> {
+    let out: Vec<Candidate> = Vec.new()
+    let doc = std.json.Cursor.new(body)
+    let data = match c_opt_field(doc, "data") {
+        .Some(v) => v,
+        .None => return out,
+    };
+    if !is_array(data) {
+        return out
+    }
+    loop {
+        let record = try {
+            data.next_elem()?
+        } catch {
+            _ => .None,
+        }
+        match record {
+            .None => break,
+            .Some(rec) => {
+                let country = match c_opt_field(rec, "country") {
+                    .Some(v) => v,
+                    .None => rec,
+                };
+                let code = c_opt_str(country, "code") ?? ""
+                if code.len() == 0 || lower_ascii(c_opt_str(country, "name") ?? "") == "catchall anycast" {
+                    continue
+                }
+                let cities = match c_opt_field(country, "cities") {
+                    .Some(v) => v,
+                    .None => continue,
+                };
+                if !is_array(cities) {
+                    continue
+                }
+                loop {
+                    let city = try {
+                        cities.next_elem()?
+                    } catch {
+                        _ => .None,
+                    }
+                    match city {
+                        .None => break,
+                        .Some(ct) => {
+                            let city_code = c_opt_str(ct, "code") ?? ""
+                            let servers = match c_opt_field(ct, "servers") {
+                                .Some(v) => v,
+                                .None => continue,
+                            };
+                            if !is_array(servers) {
+                                continue
+                            }
+                            loop {
+                                let server = try {
+                                    servers.next_elem()?
+                                } catch {
+                                    _ => .None,
+                                }
+                                match server {
+                                    .None => break,
+                                    .Some(sv) => {
+                                        if c_opt_bool(sv, "quarantined") is .Some(true) {
+                                            continue
+                                        }
+                                        let target = target_of(sv) ?? continue
+                                        out.push(Candidate {
+                                            host: target.0.clone(),
+                                            port: target.1,
+                                            country: code.clone(),
+                                            city: city_code.clone(),
+                                            dial: "".clone(),
+                                        })
+                                    },
+                                }
+                            }
+                        },
+                    }
+                }
+            },
+        }
+    }
+    out
+}
+
+fn uid_text(uid: u32) -> str {
+    let out = std.text.with_capacity(12)
+    std.text.push_u64(mut out, uid.to_u64())
+    out
+}
+
+pub fn cache_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let uid = match std.os.current_euid() {
+        .Some(v) => v,
+        .None => return .None,
+    };
+    let dir = std.path.join(std.sys.temp_dir(), std.text.concat("ferrox-", uid_text(uid)))
+    let created: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    match created {
+        .Ok(_) => {},
+        .Err(err) => if err.kind is .Exists {
+        } else {
+            return .None
+        },
+    }
+    let stat: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(dir)?)
+    } catch {
+        _ => .None,
+    }
+    match stat {
+        .Some(st) => {
+            if !(st.kind is .Dir) {
+                return .None
+            }
+            if (st.mode & 0o077u16) != 0 {
+                return .None
+            }
+        },
+        .None => return .None,
+    }
+    .Some(std.path.join(dir, CATALOG_FILE))
+}
+
+fn parse_cache(text: str) -> Vec<Candidate> {
+    let out: Vec<Candidate> = Vec.new()
+    let bytes: [u8] = text
+    let start: u64 = 0
+    while start <= bytes.len() {
+        let nl = std.bytes.find_byte(bytes, start, bytes.len(), '\n')
+        let end = nl
+        if end > start && bytes[end - 1] == '\r' {
+            end -= 1
+        }
+        let line = bytes[start..end]
+        let tabs: [u64; 3] = [0; 3]
+        let count: u64 = 0
+        let extra = false
+        for i in 0..line.len() {
+            if line[i] == '\t' {
+                if count < 3 {
+                    tabs[count] = i
+                    count += 1
+                } else {
+                    extra = true
+                }
+            }
+        }
+        if count == 3 && !extra {
+            let host = std.text.from_utf8_slice(line[0..tabs[0]]) ?? ""
+            let port_s = std.text.from_utf8_slice(line[tabs[0] + 1..tabs[1]]) ?? ""
+            let country = std.text.from_utf8_slice(line[tabs[1] + 1..tabs[2]]) ?? ""
+            let city = std.text.from_utf8_slice(line[tabs[2] + 1..line.len()]) ?? ""
+            let port = parse_u16_cache(port_s)
+            if host.len() > 0 && country.len() > 0 && port is .Some(p) {
+                out.push(Candidate { host: host.clone(), port: p, country: country.clone(), city: city.clone(), dial: "".clone() })
+            }
+        }
+        if nl >= bytes.len() {
+            break
+        }
+        start = nl + 1
+    }
+    out
+}
+
+fn parse_u16_cache(text: str) -> Option<u16> {
+    let b: [u8] = text
+    if b.len() == 0 || b.len() > 5 {
+        return .None
+    }
+    let v: u64 = 0
+    for i in 0..b.len() {
+        if b[i] < '0' || b[i] > '9' {
+            return .None
+        }
+        v = v * 10 + (b[i] - '0').to_u64()
+    }
+    if v == 0 || v > 65535 {
+        return .None
+    }
+    .Some(v.to_u16())
+}
+
+fn read_cache(path: str) -> (u64, Vec<Candidate>) needs { std.sys.Fs } {
+    let raw: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded(path, CATALOG_FILE_CAP)?)
+    } catch {
+        _ => .None,
+    }
+    let bytes = match raw {
+        .Some(v) => v,
+        .None => return (0, Vec.new()),
+    };
+    if bytes.len() > CATALOG_FILE_CAP {
+        return (0, Vec.new())
+    }
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    let edges = parse_cache(text)
+    if edges.len() == 0 {
+        return (0, edges)
+    }
+    let stat: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        _ => .None,
+    };
+    let stamp = match stat {
+        .Some(st) => if st.modified.ns > 0i64 { (st.modified.ns / 1_000_000_000i64).to_u64() } else { 0 },
+        .None => 0,
+    };
+    (stamp, edges)
+}
+
+fn encode_cache(edges: Vec<Candidate>) -> Vec<u8> {
+    let out = std.text.with_capacity(edges.len() * 32 + 16)
+    for edge in edges {
+        out.push(edge.host)
+        out.push("\t")
+        std.text.push_u64(mut out, edge.port.to_u64())
+        out.push("\t")
+        out.push(edge.country)
+        out.push("\t")
+        out.push(edge.city)
+        out.push("\n")
+    }
+    std.bytes.of_str(out)
+}
+
+fn write_cache(path: str, edges: Vec<Candidate>) needs { std.sys.Fs, std.sys.Random } {
+    let nonce_opt: Option<Vec<u8>> = try {
+        .Some(random_bytes(8)?)
+    } catch {
+        err => .None,
+    }
+    let nonce = match nonce_opt {
+        .Some(v) => v,
+        .None => return,
+    };
+    let n: [u8; 8] = [0; 8]
+    for i in 0..8 {
+        n[i] = nonce[i]
+    }
+    let pid = std.text.with_capacity(20)
+    std.text.push_u64(mut pid, std.os.current_pid().to_u64())
+    let suffix = std.text.concat(".", pid)
+    let full_suffix = std.text.concat(suffix, ".")
+    let suffix2 = std.text.concat(full_suffix, hex_encode(n))
+    let suffix3 = std.text.concat(suffix2, ".tmp")
+    let temp = std.text.concat(path, suffix3)
+    let bytes = encode_cache(edges)
+    let temp_os = std.path.OsPath.from_str(temp)
+    let fd: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.open_mode_os(temp_os, .CreateNew, 0o600)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let opened = match fd {
+        .Ok(v) => v,
+        .Err(_) => return,
+    };
+    let wrote: Result<(), std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.write_all(opened, bytes)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let closed: Result<(), std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.close(move opened)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    if wrote is .Err(_) || closed is .Err(_) {
+        std.sys.Fs.remove_os(std.path.OsPath.from_str(temp)) ?? ()
+        return
+    }
+    let renamed: Result<(), std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.rename_os(std.path.OsPath.from_str(temp), std.path.OsPath.from_str(path))?)
+    } catch {
+        err => Result.Err(err),
+    }
+    if renamed is .Err(_) {
+        std.sys.Fs.remove_os(std.path.OsPath.from_str(temp)) ?? ()
+    }
+}
+
+/// The known catalogue, refreshed when stale or empty; a failed fetch keeps what was known.
+pub fn load_edges() -> Vec<Candidate>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, tls.Tls } {
+    load_edges_with_relay(Relay.disabled())
+}
+
+pub fn load_edges_with_relay(relay: Relay) -> Vec<Candidate>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc, tls.Tls } {
+    let now = epoch_secs()
+    let path = cache_path()
+    let (stamp, known): (u64, Vec<Candidate>) = match path {
+        .Some(p) => read_cache(p),
+        .None => (0, Vec.new()),
+    };
+    if known.len() > 0 && now >= stamp && now - stamp < CATALOG_FRESH {
+        return known
+    }
+    let reply_res = catalog_fetch(mut Jar.new(), relay)
+    match reply_res {
+        .Ok(reply) => {
+            if reply.status < 200 || reply.status >= 300 {
+                std.sys.Stdio.eprintln("foxy: the catalogue answered ${reply.status}")
+                return known
+            }
+            let fresh = parse_edges(reply.body.view_of())
+            if fresh.len() == 0 {
+                std.sys.Stdio.eprintln("foxy: the catalogue listed no dialable edge")
+                return known
+            }
+            match path {
+                .Some(p) => write_cache(p, fresh.clone()),
+                .None => {},
+            }
+            fresh
+        },
+        .Err(err) => {
+            std.sys.Stdio.eprintln("foxy: the catalogue fetch failed: $err")
+            known
+        },
+    }
+}

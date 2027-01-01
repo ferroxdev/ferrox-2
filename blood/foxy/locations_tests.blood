@@ -1,0 +1,84 @@
+namespace foxy
+
+test "location catalogue groups, sorts, strips ms and keeps invalid lines" {
+    let text = "{\"country\":\"us\",\"city\":\"sfo\",\"ms\":21}\n{\"country\":\"US\",\"city\":\"IAD\",\"ms\":null}\n{\"country\":\"US\",\"city\":\"IAD\",\"ms\":9}\nnot json\n"
+    let cat = parse_location_catalogue(text.clone(), "".clone())
+    assert cat.countries.len() == 1
+    assert cat.total == 3
+    assert cat.measured
+    let us = cat.countries[0]
+    assert us.country == "US"
+    assert us.cities.len() == 2
+    assert us.cities[0].city == "IAD"
+    assert us.cities[0].place.edges == 2
+    assert us.cities[0].place.best == .Some(9)
+    assert us.cities[1].city == "SFO"
+    assert us.cities[1].place.edges == 1
+    assert us.cities[1].place.best == .Some(21)
+    assert loc_country_best(us.cities.clone()) == .Some(9)
+    let lines = count_lines(cat.saved.clone())
+    assert lines == 4
+    assert !contains_ascii_ignore_case(cat.saved.clone(), "\"ms\"".clone())
+    assert std.text.ends_with(cat.saved.clone(), "not json\n")
+}
+
+fn count_lines(text: str) -> u64 {
+    let b: [u8] = text
+    let n: u64 = 0
+    for i in 0..b.len() {
+        if b[i] == '\n' {
+            n += 1
+        }
+    }
+    n
+}
+
+test "location listing prints REC first, sorted countries and exact columns" {
+    let text = "{\"country\":\"US\",\"city\":\"sfo\",\"ms\":21}\n{\"country\":\"REC\",\"city\":\"\",\"ms\":null}\n{\"country\":\"AU\",\"city\":\"syd\",\"ms\":7}\n"
+    let cat = parse_location_catalogue(text.clone(), "".clone())
+    let out = render_location_listing(cat, "AU".clone(), "SYD".clone(), true, "/tmp/foxy-locations.jsonl".clone())
+    let expected = "exit locations from Mozilla's catalogue: 3 countries, 3 edges\n"
+    expected = std.text.concat(expected, "country and city are the codes --country and --city take; * is what this machine remembers.\n")
+    expected = std.text.concat(expected, "ms is one TCP handshake from this machine to the edge (1.5 s budget); 'no answer' is an edge that did not take it.\n")
+    expected = std.text.concat(expected, "   REC    1 edges   no answer\n")
+    expected = std.text.concat(expected, "       any      1   no answer\n")
+    expected = std.text.concat(expected, " * AU     1 edges        7 ms\n")
+    expected = std.text.concat(expected, "   *   SYD      1        7 ms\n")
+    expected = std.text.concat(expected, "   US     1 edges       21 ms\n")
+    expected = std.text.concat(expected, "       SFO      1       21 ms\n")
+    expected = std.text.concat(expected, "\nremember one:  foxy-blood location <CC> [CITY]\n")
+    expected = std.text.concat(expected, "the list is saved in /tmp/foxy-locations.jsonl\n")
+    assert out == expected
+}
+
+test "offline ping listing omits latency columns and says so" {
+    let text = "{\"country\":\"US\",\"city\":\"sfo\"}\n"
+    let cat = parse_location_catalogue(text.clone(), "".clone())
+    assert !cat.measured
+    let out = render_location_listing(cat, "".clone(), "".clone(), true, "/tmp/list".clone())
+    assert contains_ascii_ignore_case(out.clone(), "latency not measured: this listing came from the offline copy".clone())
+    assert !contains_ascii_ignore_case(out, " ms\n".clone())
+}
+
+test "location saved validation and case-insensitive helpers match the reference" {
+    assert contains_ascii_ignore_case("{\"country\":\"US\",\"city\":\"SFO\"}".clone(), "\"country\":\"us\"".clone())
+    assert !contains_ascii_ignore_case("{\"country\":\"GB\",\"city\":\"LHR\"}".clone(), "\"country\":\"US\"".clone())
+    let saved = "{\"country\":\"US\",\"city\":\"SFO\"}\nnot json\n"
+    assert location_catalogue_lists_city(saved.clone(), "us".clone(), "sfo".clone())
+    assert !location_catalogue_lists_city(saved.clone(), "US".clone(), "IAD".clone())
+    assert !location_catalogue_lists_city("not json\n".clone(), "".clone(), "".clone())
+    assert location_readable(.None, true, false) == ""
+    assert location_readable(.Some(21), true, false) == ""
+    assert location_readable(.None, true, true) == "   no answer"
+    assert location_readable(.Some(21), true, true) == "       21 ms"
+}
+
+test "location filter counts only matching rows and measured only among them" {
+    let text = "{\"country\":\"US\",\"city\":\"sfo\",\"ms\":21}\n{\"country\":\"AU\",\"city\":\"syd\"}\n"
+    let only_au = parse_location_catalogue(text.clone(), "AU".clone())
+    assert only_au.countries.len() == 1 && only_au.total == 1 && !only_au.measured
+    let only_us = parse_location_catalogue(text.clone(), "US".clone())
+    assert only_us.countries.len() == 1 && only_us.total == 1 && only_us.measured
+    let none = parse_location_catalogue(text, "NZ".clone())
+    assert none.countries.len() == 0
+}

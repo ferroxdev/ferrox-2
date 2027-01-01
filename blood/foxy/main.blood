@@ -1,0 +1,27 @@
+namespace foxy
+
+pub fn main()
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.os.Libc } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() >= 2 && args[0] == "proof" {
+        let name = args[1]
+        provide { FoxyCrypto } {
+            match run_scenario(name) {
+                .None => {
+                    std.sys.Stdio.eprintln("unknown scenario: $name\n")
+                    return
+                },
+                .Some(res) => {
+                    let line = "{\"scenario\":\"$name\",\"iters\":${res.iters},\"checksum\":${res.checksum},\"time_ns\":${res.time_ns}}\n"
+                    std.sys.Stdio.write_out(line)?
+                    return
+                },
+            }
+        }
+    }
+    provide { FoxyCrypto, quic.Native, tls.awslc.Sys, tls.awslc.Live } {
+        run(args)?
+    }
+}

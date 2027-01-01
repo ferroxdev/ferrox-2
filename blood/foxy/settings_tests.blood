@@ -1,0 +1,180 @@
+namespace foxy
+
+fn settings_lookup(text: str) -> FoxyLookup {
+    let clean = match clean_config_text(text) {
+        .Ok(v) => v,
+        .Err(_) => "".clone(),
+    }
+    let doc = std.json.Cursor.new(std.bytes.of_str(clean))
+    find_foxy_settings(doc)
+}
+
+fn settings_of(text: str) -> FoxySettings {
+    let lookup = settings_lookup(text)
+    lookup.settings
+}
+
+test "foxy settings picks first valid outbound and applies link precedence" {
+    let lookup = settings_lookup("{\"outbounds\":[{\"protocol\":\"vless\"},{\"protocol\":\"foxy\",\"settings\":{\"email\":\"a@b.c\",\"pass\":\"p1\"}},{\"protocol\":\"foxy\",\"settings\":{\"email\":\"z@b.c\",\"pass\":\"p2\"}}]}")
+    assert lookup.found
+    assert lookup.logs.len() == 0
+    let s = lookup.settings
+    assert s.email == "a@b.c"
+    assert s.pass == "p1"
+    assert s.country == "US"
+    assert s.carrier == "auto"
+    assert !s.has_configured
+
+    let linky = settings_of("{\"outbounds\":[{\"protocol\":\"foxy\",\"settings\":{\"link\":\"foxy://guardian.test/base?country=au&city=syd&email=link%40b.c&password=lp&pass=linkpass&carrier=h2&upstream_proxy=http%3A%2F%2F127.0.0.1%3A3128&directDomains=a.com%2Cb.com&spkiPins=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&exitProbe=x.com%2Fp&host=edge.test&port=8443\",\"email\":\"inline@b.c\",\"country\":\"de\",\"edgeAddress\":\"127.0.0.1:2499\"}}]}")
+    assert linky.email == "inline@b.c"
+    assert linky.password == "lp"
+    assert linky.pass == "linkpass"
+    assert linky.country == "DE"
+    assert linky.city == "SYD"
+    assert linky.carrier == "h2"
+    assert linky.upstream is .Some(_)
+    assert linky.direct_domains.len() == 2
+    assert linky.direct_domains[0] == "a.com"
+    assert linky.spki_pins.len() == 1
+    assert linky.exit_probe == "x.com/p"
+    assert linky.edge_address == "127.0.0.1:2499"
+    assert linky.has_configured
+    assert linky.configured.len() == 1
+    assert linky.configured[0].host == "edge.test"
+    assert linky.configured[0].port == 8443
+    assert linky.configured[0].country == "DE"
+    assert linky.configured[0].city == "SYD"
+}
+
+test "foxy settings skips accounts without pass or email and rejects bad fields with logs" {
+    let none = settings_lookup("{\"outbounds\":[{\"protocol\":\"foxy\",\"settings\":{\"password\":\"only\"}}]}")
+    assert !none.found
+    assert none.logs.len() == 0
+
+    let bad_up = settings_lookup("{\"outbounds\":[{\"protocol\":\"foxy\",\"settings\":{\"email\":\"a@b.c\",\"upstreamProxy\":\"https://hop:443\"}},{\"protocol\":\"foxy\",\"settings\":{\"email\":\"good@b.c\"}}]}")
+    assert bad_up.found
+    assert bad_up.settings.email == "good@b.c"
+    assert bad_up.logs.len() == 1
+    assert bad_up.logs[0] == "foxy: upstreamProxy \"https://hop:443\" is not http:// or socks5(h)://host:port: serves nothing"
+
+    let bad_pin = settings_lookup("{\"outbounds\":[{\"protocol\":\"foxy\",\"settings\":{\"email\":\"a@b.c\",\"spkiPins\":[\"not-a-pin\"]}},{\"protocol\":\"foxy\",\"settings\":{\"email\":\"good@b.c\"}}]}")
+    assert bad_pin.found
+    assert bad_pin.settings.email == "good@b.c"
+    assert bad_pin.logs.len() == 1
+    assert bad_pin.logs[0] == "foxy: spkiPins names a pin that is not base64 over 32 bytes: serves nothing"
+
+    let h3_http = settings_lookup("{\"outbounds\":[{\"protocol\":\"foxy\",\"settings\":{\"email\":\"a@b.c\",\"carrier\":\"h3\",\"upstreamProxy\":\"http://127.0.0.1:3128\"}},{\"protocol\":\"foxy\",\"settings\":{\"email\":\"good@b.c\"}}]}")
+    assert h3_http.found
+    assert h3_http.settings.email == "good@b.c"
+    assert h3_http.logs.len() == 1
+    assert h3_http.logs[0] == "foxy: carrier h3 cannot ride an http upstreamProxy: use socks5(h)://, h1, h2 or auto"
+
+    let h3_socks = settings_lookup("{\"outbounds\":[{\"protocol\":\"foxy\",\"settings\":{\"email\":\"a@b.c\",\"carrier\":\"quic\",\"upstreamProxy\":\"socks5://127.0.0.1:1080\"}}]}")
+    assert h3_socks.found
+    assert h3_socks.settings.carrier == "h3"
+    assert h3_socks.logs.len() == 0
+}
+
+test "foxy settings parses servers, direct ports, tokens and edge address" {
+    let s = settings_of("{\"outbounds\":[{\"protocol\":\"foxy\",\"settings\":{\"email\":\"a@b.c\",\"servers\":[{\"host\":\"e1.test\",\"port\":443,\"city\":\"NYC\"},{\"host\":\"e2.test\",\"port\":8443.0,\"country\":\"ca\"},{\"host\":\"noport\"},{\"host\":7,\"port\":443}],\"directPorts\":[53,443.0,\"x\",70000],\"directDomains\":[\"a.com\",\"b.com\",\"c.com\"],\"exitProbe\":\"probe.test/path\",\"caCertFile\":\"ca.pem\",\"sessionToken\":\"tok\",\"sessionTokenFile\":\"tokfile\",\"code\":\"123\",\"tokenFile\":\"/tmp/tf\",\"edgeAddress\":\" 127.0.0.1:2499 \",\"fxaUserAgent\":\"UA/1\"}}]}")
+    assert s.configured.len() == 2
+    assert s.configured[0].host == "e1.test"
+    assert s.configured[0].country == "US"
+    assert s.configured[0].city == "NYC"
+    assert s.configured[1].port == 8443
+    assert s.configured[1].country == "ca"
+    assert s.configured[1].city == ""
+    assert s.direct_ports.len() == 2
+    assert s.direct_ports[0] == 53 && s.direct_ports[1] == 443
+    assert s.direct_domains.len() == 3
+    assert s.direct_domains[2] == "c.com"
+    assert s.exit_probe == "probe.test/path"
+    assert s.ca_cert_file == "ca.pem"
+    assert s.session_token == "tok"
+    assert s.session_token_file == "tokfile"
+    assert s.code == "123"
+    assert s.token_file == "/tmp/tf"
+    assert s.edge_address == "127.0.0.1:2499"
+    assert s.fxa_user_agent == "UA/1"
+}
+
+test "foxy tls fragment mode delay clamping and refusals match the reference" {
+    let combined = settings_of("{\"outbounds\":[{\"protocol\":\"foxy\",\"settings\":{\"email\":\"a@b.c\",\"tlsFragmentMode\":\"Combined\"}}]}")
+    assert combined.fragment_mode == "combined"
+    assert combined.fragment_wait_ms == 300
+
+    let packet = settings_of("{\"outbounds\":[{\"protocol\":\"foxy\",\"settings\":{\"email\":\"a@b.c\",\"tlsFragmentMode\":\"packet\",\"fragmentFallbackDelay\":\"2s\"}}]}")
+    assert packet.fragment_mode == "packet"
+    assert packet.fragment_wait_ms == 2000
+
+    let sni = settings_of("{\"outbounds\":[{\"protocol\":\"foxy\",\"settings\":{\"email\":\"a@b.c\",\"tlsSplitMode\":\"sni\",\"fragmentFallbackDelay\":10}}]}")
+    assert sni.fragment_mode == "sni"
+    assert sni.fragment_wait_ms == 50
+
+    let record = settings_of("{\"outbounds\":[{\"protocol\":\"foxy\",\"settings\":{\"email\":\"a@b.c\",\"tlsFragmentMode\":\"record\",\"fragmentFallbackDelay\":\"bad\"}}]}")
+    assert record.fragment_mode == "record"
+    assert record.fragment_wait_ms == 0
+
+    let flags = settings_of("{\"outbounds\":[{\"protocol\":\"foxy\",\"settings\":{\"email\":\"a@b.c\",\"recordFragment\":true,\"fragment\":\"on\"}}]}")
+    assert flags.fragment_mode == "combined"
+    assert flags.fragment_wait_ms == 300
+
+    let first = settings_of("{\"outbounds\":[{\"protocol\":\"foxy\",\"settings\":{\"email\":\"a@b.c\",\"tlsFragment\":true}}]}")
+    assert first.fragment_mode == "firstbyte"
+    assert first.fragment_wait_ms == 0
+
+    let off = settings_of("{\"outbounds\":[{\"protocol\":\"foxy\",\"settings\":{\"email\":\"a@b.c\",\"tlsFragmentMode\":\"off\"}}]}")
+    assert off.fragment_mode == ""
+
+    let bad = settings_lookup("{\"outbounds\":[{\"protocol\":\"foxy\",\"settings\":{\"email\":\"a@b.c\",\"tlsFragmentMode\":\"sideways\"}},{\"protocol\":\"foxy\",\"settings\":{\"email\":\"good@b.c\"}}]}")
+    assert bad.found
+    assert bad.settings.email == "good@b.c"
+    assert bad.logs.len() == 1
+    assert bad.logs[0] == "foxy: tlsFragmentMode must be off, first-byte, sni, record, packet or combined, not \"sideways\": serves nothing"
+
+    let bad_delay = settings_lookup("{\"outbounds\":[{\"protocol\":\"foxy\",\"settings\":{\"email\":\"a@b.c\",\"tlsFragmentMode\":\"packet\",\"fragmentFallbackDelay\":-5}},{\"protocol\":\"foxy\",\"settings\":{\"email\":\"good@b.c\"}}]}")
+    assert bad_delay.found
+    assert bad_delay.settings.email == "good@b.c"
+    assert bad_delay.logs.len() == 1
+    assert bad_delay.logs[0] == "foxy: fragmentFallbackDelay must be a non-negative duration: serves nothing"
+}
+
+test "foxy settings flags truthy coercions and duration parser" {
+    assert s_truthy(" 1 ")
+    assert s_truthy("TRUE")
+    assert s_truthy("On")
+    assert s_truthy("yes")
+    assert s_truthy("Enabled")
+    assert !s_truthy("0")
+    assert !s_truthy("no")
+    assert (s_parse_duration_ms("1500ms") ?? 0u64) == 1500u64
+    assert (s_parse_duration_ms(" 1.5s ") ?? 0u64) == 1500u64
+    assert (s_parse_duration_ms("2m") ?? 0u64) == 120000u64
+    assert (s_parse_duration_ms("0.5h") ?? 0u64) == 1800000u64
+    assert (s_parse_duration_ms("42") ?? 0u64) == 42u64
+    assert s_parse_duration_ms("-1") is .None
+    assert s_parse_duration_ms("abc") is .None
+    assert s_parse_duration_ms("999999999999999999999999") is .None
+
+    let flags = settings_of("{\"outbounds\":[{\"protocol\":\"foxy\",\"settings\":{\"email\":\"a@b.c\",\"tlsFragmentMode\":\"packet\",\"fragmentFallbackDelay\":\"1.5s\",\"directPorts\":[1,2]}}]}")
+    assert flags.fragment_wait_ms == 1500
+}
+
+test "foxy settings strip jsonc comments and trailing commas" {
+    let text = "{\n // comment\n \"outbounds\": [\n  {\"protocol\":\"foxy\", \"settings\": {\"email\":\"a@b.c\", \"pass\":\"p\",},},\n ],\n}"
+    let clean = match clean_config_text(text) {
+        .Ok(v) => v,
+        .Err(_) => "".clone(),
+    }
+    let doc = std.json.Cursor.new(std.bytes.of_str(clean))
+    let lookup = find_foxy_settings(doc)
+    assert lookup.found
+    assert lookup.settings.email == "a@b.c"
+    assert lookup.settings.pass == "p"
+    let quoted = match clean_config_text("{\"a\":\"#not /* comment */\"}") {
+        .Ok(v) => v,
+        .Err(_) => "".clone(),
+    }
+    assert quoted == "{\"a\":\"#not /* comment */\"}"
+    assert clean_config_text("{bad") is .Err(_)
+}

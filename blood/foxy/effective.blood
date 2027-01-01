@@ -1,0 +1,315 @@
+namespace foxy
+
+// The effective lane options: config/link settings overlaid with explicit CLI
+// flags, plus the fronts and ports a config's inbounds name.
+
+pub struct Effective {
+    pub kinds: Vec<u8>,
+    pub socks: u16,
+    pub http: u16,
+    pub mixed: u16,
+    pub settings: FoxySettings,
+    pub logs: Vec<str>,
+    pub found: bool,
+    pub config_mode: bool,
+    pub config_path: str,
+    pub remember: bool,
+}
+
+fn eff_parse_ports_text(text: str) -> Option<u16> {
+    let v = parse_decimal(text.trim()) ?? return .None
+    if v == 0 || v > 65535 {
+        return .None
+    }
+    .Some(v.to_u16())
+}
+
+fn split_front_names(raw: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let b: [u8] = raw
+    let start: u64 = 0
+    while start <= b.len() {
+        let comma = std.bytes.find_byte(b, start, b.len(), ',')
+        let piece = std.text.from_utf8_slice(b[start..comma]) ?? ""
+        let name = piece.trim()
+        if name.len() > 0 {
+            out.push(name.clone())
+        }
+        if comma >= b.len() {
+            break
+        }
+        start = comma + 1
+    }
+    out
+}
+
+fn front_name_kind(name: str) -> Option<u8> {
+    if name == "socks" {
+        .Some(FRONT_SOCKS)
+    } else if name == "http" {
+        .Some(FRONT_HTTP)
+    } else if name == "mixed" {
+        .Some(FRONT_MIXED)
+    } else {
+        .None
+    }
+}
+
+fn names_to_kinds(raw: str) -> Result<Vec<u8>, str> {
+    let names = split_front_names(raw)
+    let out: Vec<u8> = Vec.new()
+    for name in names {
+        match front_name_kind(name.clone()) {
+            .Some(k) => out.push(k),
+            .None => return Result.Err("unknown front `$name`: socks, http, mixed"),
+        }
+    }
+    Result.Ok(out)
+}
+
+fn names_select(names: Vec<str>, kind: u8) -> bool {
+    let target = kind_name(kind)
+    for name in names {
+        if name == target {
+            return true
+        }
+    }
+    false
+}
+
+pub fn build_effective(cli: Cli) -> Result<Effective, str> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Process } {
+    let settings = default_settings()
+    let logs: Vec<str> = Vec.new()
+    let found = true
+    let kinds: Vec<u8> = Vec.new()
+    let socks: u16 = cli.socks
+    let http: u16 = cli.http
+    let mixed: u16 = cli.mixed
+    let config_mode = cli.config_mode
+    let config_path = cli.config_path.clone()
+    let remember = !config_mode && (cli.outbound == OUT_FOXY || cli.outbound == OUT_VEEPN || cli.outbound == OUT_PSIPHON)
+    if config_mode {
+        let doc = match read_config_doc(config_path.clone()) {
+            .Ok(v) => v,
+            .Err(err) => return Result.Err(err),
+        };
+        let selected = match select_doc_fronts(move doc.clone(), cli.vpn_proxy, cli.fronts_set, cli.fronts.clone(), cli.vpn) {
+            .Ok(v) => v,
+            .Err(err) => return Result.Err(err),
+        };
+        settings = doc.settings
+        logs = doc.logs.clone()
+        found = doc.found
+        for kind in selected.clone() {
+            kinds.push(kind)
+        }
+        match doc.socks {
+            .Some(p) => socks = p,
+            .None => {},
+        }
+        match doc.http {
+            .Some(p) => http = p,
+            .None => {},
+        }
+        match doc.mixed {
+            .Some(p) => mixed = p,
+            .None => {},
+        }
+    } else {
+        let fk = match names_to_kinds(cli.fronts.clone()) {
+            .Ok(v) => v,
+            .Err(err) => return Result.Err(err),
+        };
+        if fk.len() == 0 && !cli.vpn {
+            return Result.Err("--fronts names no front; give socks, http, mixed, a combination, or --vpn; nothing was started.".clone())
+        }
+        for kind in fk {
+            kinds.push(kind)
+        }
+    }
+    if cli.email.len() > 0 {
+        settings.email = cli.email.clone()
+    }
+    if cli.password.len() > 0 {
+        settings.password = cli.password.clone()
+    }
+    if cli.code.len() > 0 {
+        settings.code = cli.code.clone()
+    }
+    if cli.country_set {
+        settings.country = std.text.ascii_upper_str(cli.country.clone())
+        settings.country_explicit = true
+    }
+    if cli.city_set {
+        settings.city = std.text.ascii_upper_str(cli.city.clone())
+        settings.city_explicit = true
+    }
+    if cli.carrier_set {
+        settings.carrier = cli.carrier.clone()
+    }
+    if cli.fxa_user_agent.len() > 0 {
+        settings.fxa_user_agent = cli.fxa_user_agent.clone()
+    }
+    if cli.upstream.len() > 0 {
+        match parse_upstream(cli.upstream.clone()) {
+            .Some(u) => settings.upstream = .Some(u),
+            .None => {
+                let line = std.text.concat(
+                    std.text.concat("foxy: upstreamProxy ", debug_str(cli.upstream.clone())),
+                    " is not http:// or socks5(h)://host:port: serves nothing",
+                )
+                logs.push(line)
+                found = false
+            },
+        }
+    }
+    if cli.exclude_domains.len() > 0 {
+        match split_domains(cli.exclude_domains.clone()) {
+            .Ok(v) => settings.direct_domains = v,
+            .Err(err) => return Result.Err(err),
+        }
+    }
+    if cli.exclude_ports.len() > 0 {
+        match split_ports(cli.exclude_ports.clone()) {
+            .Ok(v) => settings.direct_ports = v,
+            .Err(err) => return Result.Err(err),
+        }
+    }
+    if cli.edge_address.len() > 0 {
+        settings.edge_address = cli.edge_address.clone()
+    }
+    if cli.pass.len() > 0 {
+        settings.pass = trim_newline(cli.pass.trim())
+    }
+    if cli.pass_file.len() > 0 {
+        let raw = read_secret("pass-file", cli.pass_file.clone())
+        settings.pass = pass_from_file_text(raw)
+    }
+    let plan_cfg = if config_mode { config_path.clone() } else { lane_cfg_path(cli.instance.clone()) }
+    let planned = match plan_ports(
+        kinds.clone(),
+        cli.socks,
+        cli.http,
+        cli.mixed,
+        if config_mode { false } else { cli.socks_set },
+        if config_mode { false } else { cli.http_set },
+        if config_mode { false } else { cli.mixed_set },
+        plan_cfg,
+        !config_mode,
+    ) {
+        .Ok(v) => v,
+        .Err(err) => return Result.Err(err),
+    };
+    socks = planned.socks
+    http = planned.http
+    mixed = planned.mixed
+    Result.Ok(Effective {
+        kinds,
+        socks,
+        http,
+        mixed,
+        settings,
+        logs,
+        found,
+        config_mode,
+        config_path,
+        remember,
+    })
+}
+
+pub fn kind_name(kind: u8) -> str {
+    if kind == FRONT_SOCKS {
+        "socks".clone()
+    } else if kind == FRONT_HTTP {
+        "http".clone()
+    } else {
+        "mixed".clone()
+    }
+}
+
+pub fn clone_cli(c: Cli) -> Cli {
+    Cli {
+        action: c.action,
+        outbound: c.outbound,
+        foxy: c.foxy,
+        email: c.email.clone(),
+        password: c.password.clone(),
+        code: c.code.clone(),
+        country: c.country.clone(),
+        country_set: c.country_set,
+        city: c.city.clone(),
+        city_set: c.city_set,
+        carrier: c.carrier.clone(),
+        carrier_set: c.carrier_set,
+        fxa_user_agent: c.fxa_user_agent.clone(),
+        upstream: c.upstream.clone(),
+        fronts: c.fronts.clone(),
+        fronts_set: c.fronts_set,
+        socks: c.socks,
+        http: c.http,
+        mixed: c.mixed,
+        socks_set: c.socks_set,
+        http_set: c.http_set,
+        mixed_set: c.mixed_set,
+        token_file: c.token_file.clone(),
+        browser: c.browser,
+        no_open: c.no_open,
+        debug: c.debug,
+        ping: c.ping,
+        loc_filter: c.loc_filter.clone(),
+        loc_country: c.loc_country.clone(),
+        loc_city: c.loc_city.clone(),
+        exclude_domains: c.exclude_domains.clone(),
+        exclude_ports: c.exclude_ports.clone(),
+        udp_via: c.udp_via.clone(),
+        edge: c.edge.clone(),
+        edge_address: c.edge_address.clone(),
+        pass: c.pass.clone(),
+        pass_file: c.pass_file.clone(),
+        config_mode: c.config_mode,
+        config_path: c.config_path.clone(),
+        link: c.link.clone(),
+        vless: c.vless.clone(),
+        vmess: c.vmess.clone(),
+        vmess_id: c.vmess_id.clone(),
+        trojan: c.trojan.clone(),
+        ss: c.ss.clone(),
+        mint_config: c.mint_config.clone(),
+        mint_out: c.mint_out.clone(),
+        vpn: c.vpn,
+        vpn_proxy: c.vpn_proxy,
+        vpn_engine: c.vpn_engine.clone(),
+        vpn_engine_set: c.vpn_engine_set,
+        vpn_ipv6: c.vpn_ipv6,
+        vpn_mtu: c.vpn_mtu,
+        vpn_name: c.vpn_name.clone(),
+        vpn_dns: c.vpn_dns.clone(),
+        vpn_tuned: c.vpn_tuned,
+        instance: c.instance.clone(),
+        all: c.all,
+        region_name: c.region_name.clone(),
+        domains: c.domains.clone(),
+        udid: c.udid.clone(),
+        network: c.network.clone(),
+        method: c.method.clone(),
+        supervise_pid: c.supervise_pid,
+        warp: c.warp,
+        warp_mode: c.warp_mode.clone(),
+        warp_mode_set: c.warp_mode_set,
+        warp_identity: c.warp_identity.clone(),
+        psiphon: clone_psiphon(c.psiphon),
+    }
+}
+
+pub fn fronts_csv(kinds: Vec<u8>) -> str {
+    let out = std.text.with_capacity(24)
+    let first = true
+    for kind in kinds {
+        if !first {
+            out.push(",")
+        }
+        out.push(kind_name(kind))
+        first = false
+    }
+    out
+}

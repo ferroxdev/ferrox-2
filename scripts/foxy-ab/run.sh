@@ -21,6 +21,7 @@ set -euo pipefail
 : "${ARMAN_TEST:?set ARMAN_TEST to the compiled arman TestFoxyAB binary}"
 : "${PASS_FILE:?set PASS_FILE to the minted foxy-pass.json}"
 : "${CARRIER:?set CARRIER to h2 or h3}"
+BLOOD_BIN="${BLOOD_BIN:-}"
 : "${COUNTRY:?set COUNTRY to the pinned country code}"
 
 OUT="${OUT:-target/foxy-ab/legs.tsv}"
@@ -31,6 +32,7 @@ WORK="${WORK:-target/foxy-ab/work-$CARRIER}"
 GROUP_OUT="${GROUP_OUT:-$WORK/group-legs.tsv}"
 FERROX_PORT="${FERROX_PORT:-11901}"
 ARMAN_PORT="${ARMAN_PORT:-11902}"
+BLOOD_PORT="${BLOOD_PORT:-11904}"
 # Shared mode: the OWNER engine owns the one Foxy session and serves SOCKS; both
 # relays dial it, so the cell compares the local relay and holds the Foxy
 # transport constant at one session and one egress.
@@ -41,6 +43,11 @@ case "$SHARED" in
   1|true|yes) SHARED=1 ;;
   *) SHARED=0 ;;
 esac
+HAS_BLOOD=0
+if [ -n "$BLOOD_BIN" ] && [ "$SHARED" != 1 ]; then HAS_BLOOD=1; fi
+if [ -n "$BLOOD_BIN" ] && [ "$SHARED" = 1 ]; then
+  echo "foxy-ab($CARRIER): BLOOD_BIN is measured in direct mode; shared mode keeps ferrox and arman" >&2
+fi
 case "$OWNER" in
   arman|ferrox) ;;
   *) echo "foxy-ab: OWNER must be arman or ferrox" >&2; exit 2 ;;
@@ -75,22 +82,29 @@ UP_URL="${UP_URL:-https://speed.cloudflare.com/__up}"
 PROBE_URL="${PROBE_URL:-$TRACE_URL}"
 
 mkdir -p "$WORK" "$(dirname "$OUT")" "$(dirname "$RES_OUT")" "$(dirname "$PROBES_OUT")" "$(dirname "$SESS_OUT")"
+WORK="$(cd "$WORK" && pwd)"
+GROUP_OUT="${GROUP_OUT:-$WORK/group-legs.tsv}"
 touch "$OUT" "$RES_OUT" "$PROBES_OUT" "$SESS_OUT"
 
 FERROX_LOG="$WORK/ferrox.log"
 ARMAN_LOG="$WORK/arman.log"
+BLOOD_LOG="$WORK/blood.log"
 OWNER_LOG="$WORK/owner.log"
 : >"$FERROX_LOG"
 : >"$ARMAN_LOG"
+: >"$BLOOD_LOG"
 : >"$OWNER_LOG"
 
 FERROX_PID=""
 ARMAN_PID=""
+BLOOD_PID=""
+BLOOD_CLI_PID=""
 OWNER_PID=""
 EDGE=""
 EDGE_IP=""
 IP_F=""
 IP_A=""
+IP_B=""
 
 stop() {
   local pid="$1"
@@ -113,12 +127,22 @@ stop_arman() {
   ARMAN_PID=""
 }
 
+stop_blood() {
+  if [ -n "$BLOOD_CLI_PID" ]; then
+    stop "$BLOOD_CLI_PID"
+    BLOOD_CLI_PID=""
+  fi
+  stop "$BLOOD_PID"
+  BLOOD_PID=""
+}
+
 stop_owner() {
   stop "$OWNER_PID"
   OWNER_PID=""
 }
 
 cleanup() {
+  stop_blood
   stop_arman
   stop_ferrox
   stop_owner
@@ -270,6 +294,35 @@ start_arman() {
   wait_tcp "$ARMAN_PORT" "$ARMAN_PID"
 }
 
+start_blood() {
+  local edge="$1" edge_ip="$2" edge_addr
+  edge_addr=$(edge_address "$edge" "$edge_ip")
+  local conf="$WORK/blood-conf-$CARRIER"
+  mkdir -p "$conf"
+  rm -f "$conf/lane.pid" "$conf/lane.meta"
+  # FERROX_BIN points at the comparator ferrox-app for the other engines; the Blood CLI must spawn its own worker.
+  FERROX_BIN="$BLOOD_BIN" FERROX_CONF_DIR="$conf" "$BLOOD_BIN" serve --foxy \
+    --edge "$edge" --edge-address "$edge_addr" \
+    --pass-file "$PASS_FILE" --country "$COUNTRY" --carrier "$CARRIER" \
+    --fronts socks --socks "$BLOOD_PORT" >>"$BLOOD_LOG" 2>&1 &
+  BLOOD_CLI_PID=$!
+  if ! wait_tcp "$BLOOD_PORT" "$BLOOD_CLI_PID"; then
+    return 1
+  fi
+  BLOOD_PID=""
+  for _ in $(seq 1 50); do
+    if [ -s "$conf/lane.pid" ]; then
+      read -r BLOOD_PID < "$conf/lane.pid" || true
+      if [ -n "$BLOOD_PID" ] && kill -0 "$BLOOD_PID" 2>/dev/null; then
+        return 0
+      fi
+    fi
+    sleep 0.1
+  done
+  BLOOD_PID="$BLOOD_CLI_PID"
+  return 0
+}
+
 write_ferrox_relay_config() {
   PORT="$FERROX_PORT" UPSTREAM="$OWNER_PORT" OUT_JSON="$WORK/ferrox.json" python3 -c '
 import json, os
@@ -383,6 +436,7 @@ while IFS= read -r candidate; do
   fi
   landed=0
   for try in $(seq 1 "$SAME_IP_TRIES"); do
+    stop_blood
     stop_arman
     stop_ferrox
     stop_owner
@@ -477,25 +531,59 @@ while IFS= read -r candidate; do
         stop_ferrox
         continue 2
       fi
+      if [ "$HAS_BLOOD" = 1 ]; then
+        if ! start_blood "$candidate" "$edge_ip"; then
+          echo "foxy-ab($CARRIER): blood did not serve on $candidate; see $BLOOD_LOG" >&2
+          stop_blood
+          stop_arman
+          stop_ferrox
+          continue 2
+        fi
+        if ! read -r loc_b ip_b colo_b <<<"$(trace_meta "$BLOOD_PORT" "$WORK/blood-trace.txt")"; then
+          echo "foxy-ab($CARRIER): blood trace through $candidate failed" >&2
+          stop_blood
+          stop_arman
+          stop_ferrox
+          continue 2
+        fi
+        if [ -z "$ip_b" ] || [ "$loc_b" != "$COUNTRY" ]; then
+          echo "foxy-ab($CARRIER): blood exits $loc_b at $ip_b through $candidate" >&2
+          stop_blood
+          stop_arman
+          stop_ferrox
+          continue 2
+        fi
+      fi
     fi
     ttfb_f=$(probe "$FERROX_PORT" | awk '{print $3}')
     ttfb_a=$(probe "$ARMAN_PORT" | awk '{print $3}')
-    if awk -v f="$ttfb_f" -v a="$ttfb_a" 'BEGIN{exit !(f==0 || a==0)}'; then
-      echo "::warning::foxy-ab($CARRIER): $candidate exits $COUNTRY but a probe is lost (ferrox ${ttfb_f}s, arman ${ttfb_a}s); trying the next edge" >&2
+    ttfb_b=0
+    if [ "$HAS_BLOOD" = 1 ]; then ttfb_b=$(probe "$BLOOD_PORT" | awk '{print $3}'); fi
+    if awk -v f="$ttfb_f" -v a="$ttfb_a" -v b="$ttfb_b" -v hb="$HAS_BLOOD" 'BEGIN{exit !(f==0 || a==0 || (hb==1 && b==0))}'; then
+      echo "::warning::foxy-ab($CARRIER): $candidate exits $COUNTRY but a probe is lost (ferrox ${ttfb_f}s, arman ${ttfb_a}s, blood ${ttfb_b}s); trying the next edge" >&2
+      stop_blood
       stop_arman
       stop_ferrox
       stop_owner
       continue 2
     fi
-    if awk -v f="$ttfb_f" -v a="$ttfb_a" -v m="$EDGE_TTFB_MAX" 'BEGIN{exit !(f>m || a>m)}'; then
-      echo "::warning::foxy-ab($CARRIER): $candidate exits $COUNTRY above ${EDGE_TTFB_MAX}s (ferrox ${ttfb_f}s, arman ${ttfb_a}s); keeping it so a slow runner still produces a cell" >&2
+    if awk -v f="$ttfb_f" -v a="$ttfb_a" -v b="$ttfb_b" -v hb="$HAS_BLOOD" -v m="$EDGE_TTFB_MAX" 'BEGIN{exit !(f>m || a>m || (hb==1 && b>m))}' ; then
+      echo "::warning::foxy-ab($CARRIER): $candidate exits $COUNTRY above ${EDGE_TTFB_MAX}s (ferrox ${ttfb_f}s, arman ${ttfb_a}s, blood ${ttfb_b}s); keeping it so a slow runner still produces a cell" >&2
     fi
-    if [ "$ip_f" = "$ip_a" ]; then
+    same_all=0
+    if [ "$ip_f" = "$ip_a" ]; then same_all=1; fi
+    if [ "$HAS_BLOOD" = 1 ] && [ "$ip_b" != "$ip_f" ]; then same_all=0; fi
+    if [ "$same_all" = 1 ]; then
       landed=1
       break
     fi
     if [ "$try" -lt "$SAME_IP_TRIES" ]; then
-      echo "foxy-ab($CARRIER): try $try/$SAME_IP_TRIES exits $ip_f (ferrox) / $ip_a (arman); re-dialing for a shared egress" >&2
+      if [ "$HAS_BLOOD" = 1 ]; then
+        echo "foxy-ab($CARRIER): try $try/$SAME_IP_TRIES exits $ip_f (ferrox) / $ip_a (arman) / $ip_b (blood); re-dialing for a shared egress" >&2
+      else
+        echo "foxy-ab($CARRIER): try $try/$SAME_IP_TRIES exits $ip_f (ferrox) / $ip_a (arman); re-dialing for a shared egress" >&2
+      fi
+      stop_blood
       continue
     fi
   done
@@ -504,6 +592,7 @@ while IFS= read -r candidate; do
     EDGE_IP="$edge_ip"
     IP_F="$ip_f"
     IP_A="$ip_a"
+    if [ "$HAS_BLOOD" = 1 ]; then IP_B="$ip_b"; fi
     FOUND=1
     break
   fi
@@ -520,6 +609,7 @@ while IFS= read -r candidate; do
   EDGE_IP="$edge_ip"
   IP_F="$ip_f"
   IP_A="$ip_a"
+  if [ "$HAS_BLOOD" = 1 ]; then IP_B="$ip_b"; fi
   FOUND=1
   break
 done < <(edges_in_country)
@@ -536,13 +626,15 @@ if [ -n "$colo_f" ] && [ -n "$colo_a" ]; then
 fi
 if [ "$SHARED" = 1 ]; then
   echo "foxy-ab($CARRIER): shared mode: one $OWNER session dials $EDGE_IP through $EDGE; both relays exit $IP_F, same_ip=$SAME_IP, colo $colo_f/$colo_a"
+elif [ "$HAS_BLOOD" = 1 ]; then
+  echo "foxy-ab($CARRIER): three engines dial $EDGE_IP through $EDGE; exit $IP_F (ferrox) / $IP_A (arman) / $IP_B (blood), same_ip=$SAME_IP, colo $colo_f/$colo_a"
 else
   echo "foxy-ab($CARRIER): both engines dial $EDGE_IP through $EDGE; exit $IP_F (ferrox) / $IP_A (arman), same_ip=$SAME_IP, colo $colo_f/$colo_a"
 fi
 
 if [ "$SAME_SESSION_PROBES" -gt 0 ]; then
-  for engine in ferrox arman; do
-    if [ "$engine" = ferrox ]; then port="$FERROX_PORT"; else port="$ARMAN_PORT"; fi
+  for engine in ferrox arman $( [ "$HAS_BLOOD" = 1 ] && echo blood ); do
+    if [ "$engine" = ferrox ]; then port="$FERROX_PORT"; elif [ "$engine" = arman ]; then port="$ARMAN_PORT"; else port="$BLOOD_PORT"; fi
     for sample in $(seq 1 "$SAME_SESSION_PROBES"); do
       read -r _ sip scolo <<<"$(trace_meta "$port" "$WORK/$engine-spread.txt" || echo "")"
       if [ -n "$sip" ]; then
@@ -560,16 +652,28 @@ head -c 4194304 /dev/urandom >"$WORK/warm.bin"
 HZ=$(getconf CLK_TCK 2>/dev/null || echo 100)
 f_ticks=0
 a_ticks=0
+b_ticks=0
 
 for round in $(seq 1 "$ROUNDS"); do
-  if ((round % 2 == 1)); then order="ferrox arman"; else order="arman ferrox"; fi
+  if [ "$HAS_BLOOD" = 1 ]; then
+    case $((round % 3)) in
+      1) order="ferrox arman blood" ;;
+      2) order="arman blood ferrox" ;;
+      *) order="blood ferrox arman" ;;
+    esac
+  else
+    if ((round % 2 == 1)); then order="ferrox arman"; else order="arman ferrox"; fi
+  fi
   for engine in $order; do
     if [ "$engine" = ferrox ]; then
       port="$FERROX_PORT"
       pid="$FERROX_PID"
-    else
+    elif [ "$engine" = arman ]; then
       port="$ARMAN_PORT"
       pid="$ARMAN_PID"
+    else
+      port="$BLOOD_PORT"
+      pid="$BLOOD_PID"
     fi
     # Each measured flow is preceded by a same-direction warm-up: the edge's connection window and TCP slow start are per direction, so whichever engine is measured first would otherwise carry that cold start alone. The warm-ups' CPU is taken back out.
     before=$(cpu_ticks "$pid")
@@ -596,16 +700,26 @@ for round in $(seq 1 "$ROUNDS"); do
     after=$((after - warm_ticks))
     if [ "$engine" = ferrox ]; then
       f_ticks=$((f_ticks + after - before))
-    else
+    elif [ "$engine" = arman ]; then
       a_ticks=$((a_ticks + after - before))
+    else
+      b_ticks=$((b_ticks + after - before))
     fi
   done
 done
 
 for i in $(seq 1 "$LATENCY_PROBES"); do
-  if ((i % 2 == 1)); then order="ferrox arman"; else order="arman ferrox"; fi
+  if [ "$HAS_BLOOD" = 1 ]; then
+    case $((i % 3)) in
+      1) order="ferrox arman blood" ;;
+      2) order="arman blood ferrox" ;;
+      *) order="blood ferrox arman" ;;
+    esac
+  else
+    if ((i % 2 == 1)); then order="ferrox arman"; else order="arman ferrox"; fi
+  fi
   for engine in $order; do
-    if [ "$engine" = ferrox ]; then port="$FERROX_PORT"; else port="$ARMAN_PORT"; fi
+    if [ "$engine" = ferrox ]; then port="$FERROX_PORT"; elif [ "$engine" = arman ]; then port="$ARMAN_PORT"; else port="$BLOOD_PORT"; fi
     read -r ok connect ttfb total <<<"$(probe "$port")"
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
       "$CARRIER" "$engine" "$i" "$ok" "$connect" "$ttfb" "$total" >>"$PROBES_OUT"
@@ -615,6 +729,9 @@ done
 same_ip="$SAME_IP"
 read -r _ ip_f colo_f_end <<<"$(trace_meta "$FERROX_PORT" "$WORK/ferrox-trace-end.txt" || echo "")"
 read -r _ ip_a colo_a_end <<<"$(trace_meta "$ARMAN_PORT" "$WORK/arman-trace-end.txt" || echo "")"
+ip_b=""
+colo_b_end=""
+if [ "$HAS_BLOOD" = 1 ]; then read -r _ ip_b colo_b_end <<<"$(trace_meta "$BLOOD_PORT" "$WORK/blood-trace-end.txt" || echo "")"; fi
 if [ -n "$ip_f" ] && [ "$ip_f" != "$IP_F" ]; then
   same_ip=no
   echo "::warning::foxy-ab($CARRIER): ferrox moved from $IP_F to $ip_f during the rounds"
@@ -635,6 +752,24 @@ if [ -n "$colo_a" ] && [ -n "$colo_a_end" ] && [ "$colo_a_end" != "$colo_a" ]; t
   same_colo=no
   echo "::warning::foxy-ab($CARRIER): arman moved from colo $colo_a to $colo_a_end during the rounds"
 fi
+if [ "$HAS_BLOOD" = 1 ]; then
+  if [ -n "$ip_b" ] && [ "$ip_b" != "$IP_B" ]; then
+    same_ip=no
+    echo "::warning::foxy-ab($CARRIER): blood moved from $IP_B to $ip_b during the rounds"
+  fi
+  if [ -n "$ip_b" ] && [ -n "$ip_f" ] && [ "$ip_b" != "$ip_f" ]; then
+    same_ip=no
+    echo "::warning::foxy-ab($CARRIER): ferrox exits $ip_f and blood $ip_b after the rounds"
+  fi
+  if [ -n "$ip_b" ] && [ -n "$ip_a" ] && [ "$ip_b" != "$ip_a" ]; then
+    same_ip=no
+    echo "::warning::foxy-ab($CARRIER): arman exits $ip_a and blood $ip_b after the rounds"
+  fi
+  if [ -n "$colo_b_end" ] && [ -n "$colo_f_end" ] && [ "$colo_b_end" != "$colo_f_end" ]; then
+    same_colo=no
+    echo "::warning::foxy-ab($CARRIER): ferrox colo $colo_f_end and blood colo $colo_b_end after the rounds"
+  fi
+fi
 if [ -n "$colo_f_end" ] && [ -n "$colo_a_end" ] && [ "$colo_f_end" != "$colo_a_end" ]; then
   same_colo=no
   echo "::warning::foxy-ab($CARRIER): ferrox colo $colo_f_end and arman colo $colo_a_end after the rounds"
@@ -648,5 +783,11 @@ f_rss=$(peak_rss_kib "$FERROX_PID")
 a_rss=$(peak_rss_kib "$ARMAN_PID")
 printf '%s\tferrox\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$CARRIER" "$f_ms" "$f_rss" "$EDGE" "$same_ip" "$IP_F" "$same_colo" "$colo_f" >>"$RES_OUT"
 printf '%s\tarman\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$CARRIER" "$a_ms" "$a_rss" "$EDGE" "$same_ip" "$IP_A" "$same_colo" "$colo_a" >>"$RES_OUT"
-
-echo "foxy-ab($CARRIER): ferrox cpu ${f_ms}ms rss ${f_rss}KiB, arman cpu ${a_ms}ms rss ${a_rss}KiB on $EDGE (${EDGE_IP}) exit $IP_F (ferrox) / $IP_A (arman) same_ip=$same_ip same_colo=$same_colo"
+if [ "$HAS_BLOOD" = 1 ]; then
+  b_ms=$((b_ticks * 1000 / HZ))
+  b_rss=$(peak_rss_kib "$BLOOD_PID")
+  printf '%s\tblood\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$CARRIER" "$b_ms" "$b_rss" "$EDGE" "$same_ip" "$IP_B" "$same_colo" "$colo_b_end" >>"$RES_OUT"
+  echo "foxy-ab($CARRIER): ferrox cpu ${f_ms}ms rss ${f_rss}KiB, arman cpu ${a_ms}ms rss ${a_rss}KiB, blood cpu ${b_ms}ms rss ${b_rss}KiB on $EDGE (${EDGE_IP}) exit $IP_F (ferrox) / $IP_A (arman) / $IP_B (blood) same_ip=$same_ip same_colo=$same_colo"
+else
+  echo "foxy-ab($CARRIER): ferrox cpu ${f_ms}ms rss ${f_rss}KiB, arman cpu ${a_ms}ms rss ${a_rss}KiB on $EDGE (${EDGE_IP}) exit $IP_F (ferrox) / $IP_A (arman) same_ip=$same_ip same_colo=$same_colo"
+fi

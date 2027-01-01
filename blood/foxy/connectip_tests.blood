@@ -1,0 +1,798 @@
+namespace foxy
+
+fn ci_test_vec(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    out.push_bytes(bytes)
+    out
+}
+
+fn ci_test_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn ci_test_decode_assign(capsule_bytes: [u8]) -> Vec<Assigned> {
+    match capsule_split(capsule_bytes) {
+        .Some((_used, capsule)) => {
+            match capsule {
+                .AddressAssign { start, end } => address_assign(capsule_bytes[start..end]) ?? Vec.new(),
+                _ => { assert false; Vec.new() }
+            }
+        },
+        .None => { assert false; Vec.new() }
+    }
+}
+
+fn ci_test_decode_route(capsule_bytes: [u8]) -> Vec<Route> {
+    match capsule_split(capsule_bytes) {
+        .Some((_used, capsule)) => {
+            match capsule {
+                .RouteAdvert { start, end } => route_advert(capsule_bytes[start..end]) ?? Vec.new(),
+                _ => { assert false; Vec.new() }
+            }
+        },
+        .None => { assert false; Vec.new() }
+    }
+}
+
+fn ci_test_addr4(bytes: [u8; 4]) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    out[0] = bytes[0]
+    out[1] = bytes[1]
+    out[2] = bytes[2]
+    out[3] = bytes[3]
+    out
+}
+
+fn ci_test_addr16(bytes: [u8; 16]) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out[i] = bytes[i]
+        i += 1u64
+    }
+    out
+}
+
+fn ci_test_assign_body(id: u64, version: u8, address: [u8], prefix: u8) -> Vec<u8> {
+    let body: Vec<u8> = Vec.new()
+    udp_varint_into(mut body, id)
+    body.push(version)
+    body.push_bytes(address)
+    body.push(prefix)
+    body
+}
+
+test "connectip one request capsule names every family" {
+    let empty4: [u8; 4] = [0, 0, 0, 0]
+    let empty16: [u8; 16] = [0; 16]
+    let entries: Vec<AddrRequest> = []
+    entries.push(AddrRequest { id: 1, version: 4, address: ci_test_addr4(empty4) })
+    entries.push(AddrRequest { id: 2, version: 6, address: ci_test_addr16(empty16) })
+    let out = address_requests(entries.clone()) ?? Vec.new()
+    let used = match capsule_split(out.view_of()) {
+        .Some((used, capsule)) => {
+            let body_len = match capsule {
+                .AddressRequest { start, end } => end - start,
+                _ => 0u64,
+            }
+            assert body_len == 7u64 + 19u64
+            used
+        },
+        .None => { assert false; 0u64 },
+    }
+    assert used == out.len()
+    let one: Vec<AddrRequest> = []
+    one.push(AddrRequest { id: 1, version: 4, address: ci_test_addr4(empty4) })
+    let single = address_requests(one) ?? Vec.new()
+    assert single.len() == 9u64
+    let raw = address_request(1u64, 4u8, empty4)
+    let raw_vec: Vec<u8> = match raw { .Some(v) => v, .None => { assert false; Vec.new() } }
+    let expected: [u8; 9] = [2, 7, 1, 4, 0, 0, 0, 0, 32]
+    assert ci_test_eq(raw_vec.view_of(), expected)
+}
+
+test "connectip fixed buffer request matches vec and refuses cleanly" {
+    let empty4: [u8; 4] = [0, 0, 0, 0]
+    let empty16: [u8; 16] = [0; 16]
+    let entries: Vec<AddrRequest> = []
+    entries.push(AddrRequest { id: 1, version: 4, address: ci_test_addr4(empty4) })
+    entries.push(AddrRequest { id: 2, version: 6, address: ci_test_addr16(empty16) })
+    let wanted = address_requests(entries.clone()) ?? Vec.new()
+    let fixed: [u8; 64] = [0xa5u8; 64]
+    let wrote = match address_requests_into(entries.clone(), mut fixed) {
+        .Some(n) => n,
+        .None => { assert false; 0u64 },
+    }
+    assert wrote == wanted.len()
+    assert ci_test_eq(fixed[0..wrote], wanted.view_of())
+    let short: [u8; 64] = [0xa5u8; 64]
+    let short_res = address_requests_into(entries.clone(), mut short[0..wanted.len() - 1u64])
+    match short_res {
+        .Some(_) => assert false,
+        .None => {},
+    }
+    let i: u64 = 0u64
+    while i < 64u64 {
+        assert short[i] == 0xa5u8
+        i += 1u64
+    }
+    let invalid: Vec<AddrRequest> = []
+    invalid.push(AddrRequest { id: 0u64, version: 4, address: ci_test_addr4(empty4) })
+    let kept: [u8; 64] = [0xa5u8; 64]
+    match address_requests_into(invalid, mut kept) {
+        .Some(_) => assert false,
+        .None => {},
+    }
+    let j: u64 = 0u64
+    while j < 64u64 {
+        assert kept[j] == 0xa5u8
+        j += 1u64
+    }
+}
+
+test "connectip assignment refusal grants and host bits" {
+    let zero4: [u8; 4] = [0, 0, 0, 0]
+    let body = ci_test_assign_body(1u64, 4u8, zero4[0..4], 32u8)
+    let parsed = address_assign(body.view_of()) ?? Vec.new()
+    assert parsed.len() == 1u64
+    assert parsed[0].refused()
+    let v6zero: [u8; 16] = [0; 16]
+    let body6 = ci_test_assign_body(2u64, 6u8, v6zero[0..16], 128u8)
+    let parsed6 = address_assign(body6.view_of()) ?? Vec.new()
+    assert parsed6.len() == 1u64
+    assert parsed6[0].refused()
+    let addr4: [u8; 4] = [192, 0, 2, 7]
+    let granted_body = ci_test_assign_body(1u64, 4u8, addr4[0..4], 32u8)
+    let granted = address_assign(granted_body.view_of()) ?? Vec.new()
+    assert !granted[0].refused()
+    assert granted[0].request_id == 1u64
+    assert ci_test_eq(granted[0].address[0..4], addr4)
+    // /64 with zero host bits.
+    let v6net: [u8; 16] = [0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let g6 = ci_test_assign_body(1u64, 6u8, v6net[0..16], 64u8)
+    let p6 = address_assign(g6.view_of()) ?? Vec.new()
+    assert p6.len() == 1u64 && p6[0].prefix == 64u8
+    let host6: [u8; 16] = [0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    let bad6 = ci_test_assign_body(1u64, 6u8, host6[0..16], 64u8)
+    match address_assign(bad6.view_of()) {
+        .Some(_) => assert false,
+        .None => {},
+    }
+    let bad4 = ci_test_assign_body(1u64, 4u8, addr4[0..4], 33u8)
+    match address_assign(bad4.view_of()) {
+        .Some(_) => assert false,
+        .None => {},
+    }
+    let bad6len = ci_test_assign_body(1u64, 6u8, v6net[0..16], 129u8)
+    match address_assign(bad6len.view_of()) {
+        .Some(_) => assert false,
+        .None => {},
+    }
+    let badver = ci_test_assign_body(1u64, 5u8, v6zero[0..16], 64u8)
+    match address_assign(badver.view_of()) {
+        .Some(_) => assert false,
+        .None => {},
+    }
+}
+
+test "connectip assignment encode and read back" {
+    let one: Vec<Assigned> = []
+    one.push(Assigned { request_id: 1u64, version: 4u8, address: ci_test_addr4([198, 51, 100, 9]), prefix: 32u8 })
+    let wire = address_assign_encode(one.clone())
+    let expected: [u8; 9] = [0x01, 0x07, 0x01, 0x04, 198, 51, 100, 9, 32]
+    assert ci_test_eq(wire.view_of(), expected)
+    let back = ci_test_decode_assign(wire.view_of())
+    assert back.len() == 1u64
+    assert back[0].request_id == 1u64 && back[0].version == 4u8 && back[0].prefix == 32u8
+    // host bits masked in encode
+    let host_bits: Vec<Assigned> = []
+    host_bits.push(Assigned {
+        request_id: 2u64,
+        version: 6u8,
+        address: [0x20, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        prefix: 64u8,
+    })
+    let masked = address_assign_encode(host_bits)
+    let back2 = ci_test_decode_assign(masked.view_of())
+    assert back2.len() == 1u64
+    assert back2[0].address[15] == 0u8
+    let refused: Vec<Assigned> = []
+    refused.push(Assigned { request_id: 3u64, version: 4u8, address: ci_test_addr4([0, 0, 0, 0]), prefix: 32u8 })
+    let refused_wire = address_assign_encode(refused)
+    let refused_back = ci_test_decode_assign(refused_wire.view_of())
+    assert refused_back[0].refused()
+    let both: Vec<Assigned> = []
+    both.push(Assigned { request_id: 1u64, version: 4u8, address: ci_test_addr4([10, 0, 0, 0]), prefix: 24u8 })
+    both.push(Assigned {
+        request_id: 2u64,
+        version: 6u8,
+        address: [0x20, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        prefix: 64u8,
+    })
+    let both_wire = address_assign_encode(both)
+    let both_back = ci_test_decode_assign(both_wire.view_of())
+    assert both_back.len() == 2u64
+    let empty: Vec<Assigned> = []
+    let empty_wire = address_assign_encode(empty)
+    let empty_expected: [u8; 2] = [0x01, 0x00]
+    assert ci_test_eq(empty_wire.view_of(), empty_expected)
+}
+
+fn ci_test_route(version: u8, first: [u8], last: [u8], protocol: u8) -> Route {
+    let f: [u8; 16] = [0; 16]
+    let l: [u8; 16] = [0; 16]
+    let i: u64 = 0u64
+    while i < first.len() {
+        f[i] = first[i]
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < last.len() {
+        l[j] = last[j]
+        j += 1u64
+    }
+    Route { first: f, last: l, version, protocol }
+}
+
+test "connectip route advert roundtrip and order rules" {
+    let f4: [u8; 4] = [192, 0, 2, 0]
+    let l4: [u8; 4] = [192, 0, 2, 255]
+    let routes: Vec<Route> = []
+    routes.push(ci_test_route(4u8, f4[0..4], l4[0..4], 0u8))
+    let wire = route_advert_encode(routes.clone())
+    let expected: [u8; 12] = [0x03, 0x0a, 4, 192, 0, 2, 0, 192, 0, 2, 255, 0]
+    assert ci_test_eq(wire.view_of(), expected)
+    let back = ci_test_decode_route(wire.view_of())
+    assert back.len() == 1u64 && back[0].protocol == 0u8
+    let bad = route_advert([5u8, 0, 0])
+    match bad {
+        .Some(_) => assert false,
+        .None => {},
+    }
+    // reversed range refused by both sides
+    let rev: Vec<Route> = []
+    let f5: [u8; 4] = [10, 0, 0, 5]
+    let l5: [u8; 4] = [10, 0, 0, 4]
+    rev.push(ci_test_route(4u8, f5[0..4], l5[0..4], 0u8))
+    let rev_wire = route_advert_encode(rev)
+    assert rev_wire.len() == 0u64
+    let body: Vec<u8> = Vec.new()
+    body.push(4u8)
+    body.push_bytes(f5)
+    body.push_bytes(l5)
+    body.push(0u8)
+    match route_advert(body.view_of()) {
+        .Some(_) => assert false,
+        .None => {},
+    }
+    // touching ranges overlap; disjoint are fine
+    let start: [u8; 4] = [10, 0, 0, 10]
+    let touching: Vec<Route> = []
+    touching.push(ci_test_route(4u8, f4[0..4], [10u8, 0, 0, 9][0..4], 0u8))
+    touching.push(ci_test_route(4u8, [10u8, 0, 0, 9][0..4], [10u8, 0, 0, 20][0..4], 0u8))
+    let touch_wire = route_advert_encode(touching)
+    assert touch_wire.len() == 0u64
+    let disjoint: Vec<Route> = []
+    disjoint.push(ci_test_route(4u8, [10u8, 0, 0, 0][0..4], [10u8, 0, 0, 9][0..4], 0u8))
+    disjoint.push(ci_test_route(4u8, start[0..4], [10u8, 0, 0, 20][0..4], 0u8))
+    let disj_wire = route_advert_encode(disjoint)
+    assert disj_wire.len() > 0u64
+    // empty advert
+    let none: Vec<Route> = []
+    let none_wire = route_advert_encode(none)
+    let none_expected: [u8; 2] = [0x03, 0x00]
+    assert ci_test_eq(none_wire.view_of(), none_expected)
+}
+
+test "connectip capsule split other datagram and bare" {
+    let buf: Vec<u8> = Vec.new()
+    udp_varint_into(mut buf, 0x1cu64)
+    udp_varint_into(mut buf, 3u64)
+    buf.push_bytes([97u8, 98, 99])
+    let pkt: [u8; 2] = [0x45, 0x00]
+    packet_encode(pkt, mut buf)
+    let first_len = match capsule_split(buf.view_of()) {
+        .Some((used, capsule)) => {
+            match capsule {
+                .Other { kind } => assert kind == 0x1cu64,
+                _ => assert false,
+            }
+            used
+        },
+        .None => { assert false; 0u64 },
+    }
+    assert first_len == 5u64
+    match capsule_split(buf.view_of()[first_len..]) {
+        .Some((used, capsule)) => {
+            match capsule {
+                .Datagram { start, end } => assert end - start == 2u64 && buf[first_len + start] == 0x45u8,
+                _ => assert false,
+            }
+            assert used == buf.len() - first_len
+        },
+        .None => assert false,
+    }
+    match capsule_split(buf.view_of()[0..2]) {
+        .Some(_) => assert false,
+        .None => {},
+    }
+    match capsule_split([]) {
+        .Some(_) => assert false,
+        .None => {},
+    }
+    let bare: Vec<u8> = Vec.new()
+    let pkt4: [u8; 4] = [0x45, 0x00, 0x00, 0x14]
+    packet_encode_bare(pkt4, mut bare)
+    let bare_expected: [u8; 6] = [0x00, 0x04, 0x45, 0x00, 0x00, 0x14]
+    assert ci_test_eq(bare.view_of(), bare_expected)
+    match capsule_split_bare(bare.view_of()) {
+        .Some((used, capsule)) => {
+            assert used == bare.len()
+            match capsule {
+                .Datagram { start, end } => assert end - start == 4u64 && bare[start] == 0x45u8,
+                _ => assert false,
+            }
+        },
+        .None => assert false,
+    }
+}
+
+test "connectip packet header names the packet" {
+    let pkt: [u8; 2] = [0x45, 0x00]
+    let buf: Vec<u8> = Vec.new()
+    packet_encode(pkt, mut buf)
+    let head_only = buf.view_of()[0..buf.len() - 2u64]
+    match packet_header(head_only) {
+        .Some((head, length)) => {
+            assert head + length == buf.len()
+            assert length == 2u64
+        },
+        .None => assert false,
+    }
+    match packet_header(head_only[0..head_only.len() - 1u64]) {
+        .Some(_) => assert false,
+        .None => {},
+    }
+    let wide: [u8; 7] = [0x00, 0x05, 0x40, 0x00, 0xaa, 0xbb, 0xcc]
+    match packet_header(wide) {
+        .Some((head, length)) => {
+            assert head == 4u64 && length == 3u64
+        },
+        .None => assert false,
+    }
+    let bad_ctx: [u8; 4] = [0x00, 0x02, 0x01, 0xaa]
+    match packet_header(bad_ctx) {
+        .Some(_) => assert false,
+        .None => {},
+    }
+    let bad_wide: [u8; 7] = [0x00, 0x05, 0x41, 0x00, 0xaa, 0xbb, 0xcc]
+    match packet_header(bad_wide) {
+        .Some(_) => assert false,
+        .None => {},
+    }
+    let not_dgram: [u8; 3] = [0x01, 0x01, 0x00]
+    match packet_header(not_dgram) {
+        .Some(_) => assert false,
+        .None => {},
+    }
+    let empty: [u8; 0] = []
+    let full: Vec<u8> = Vec.new()
+    packet_encode(empty, mut full)
+    assert full.len() == 3u64
+}
+
+test "connectip datagram builds and walks both families" {
+    let src4: [u8; 4] = [192, 0, 2, 7]
+    let dst4: [u8; 4] = [203, 0, 113, 9]
+    let payload: [u8; 8] = [104, 101, 108, 108, 111, 32, 105, 112]
+    let packet: Vec<u8> = Vec.new()
+    let ok = udp_datagram(mut packet, src4[0..4], dst4[0..4], 1000u16, 2000u16, payload[0..8])
+    assert ok
+    match udp_from_packet(packet.view_of()) {
+        .Some(d) => {
+            assert d.version == 4u8
+            assert d.width == 4u64
+            assert ci_test_eq(d.source[0..4], src4)
+            assert ci_test_eq(d.destination[0..4], dst4)
+            assert d.source_port == 1000u16
+            assert d.destination_port == 2000u16
+            assert ci_test_eq(packet.view_of()[d.payload_start..d.payload_end], payload)
+            assert d.verified
+        },
+        .None => assert false,
+    }
+    let src6: [u8; 16] = [0x20, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    let dst6: [u8; 16] = [0x20, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+    let packet6: Vec<u8> = Vec.new()
+    assert udp_datagram(mut packet6, src6[0..16], dst6[0..16], 1000u16, 2000u16, payload[0..8])
+    match udp_from_packet(packet6.view_of()) {
+        .Some(d) => {
+            assert d.version == 6u8
+            assert d.width == 16u64
+            assert ci_test_eq(d.source[0..16], src6)
+            assert ci_test_eq(d.destination[0..16], dst6)
+            assert d.source_port == 1000u16 && d.destination_port == 2000u16
+            assert ci_test_eq(packet6.view_of()[d.payload_start..d.payload_end], payload)
+            assert d.verified
+        },
+        .None => assert false,
+    }
+}
+
+test "connectip datagram refuses widths lengths and bad headers" {
+    let payload: [u8; 2] = [104, 105]
+    let out: Vec<u8> = Vec.new()
+    let bad1 = udp_datagram(mut out, [10u8, 0, 0, 1][0..4], [0u8; 16][0..16], 1u16, 2u16, payload[0..2])
+    assert !bad1 && out.len() == 0u64
+    let out2: Vec<u8> = Vec.new()
+    assert !udp_datagram(mut out2, [10u8, 0, 0, 1][0..4], [10u8, 0, 0, 2][0..4], 1u16, 2u16, [0u8; 65528][0..65528])
+    assert out2.len() == 0u64
+    assert !datagram_fits(65528u64)
+    assert datagram_fits(65527u64)
+    // ipv4 total length overflow: payload 65528 already > max, and max payload gives total 65535 exactly
+    let max_out: Vec<u8> = Vec.new()
+    let max_payload: [u8; 65527] = [0u8; 65527]
+    assert udp_datagram(mut max_out, [0x20u8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1][0..16], [0x20u8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2][0..16], 1u16, 2u16, max_payload[0..65527])
+    assert max_out.len() == 40u64 + 8u64 + 65527u64
+    let max4_out: Vec<u8> = Vec.new()
+    assert udp_datagram(mut max4_out, [10u8, 0, 0, 1][0..4], [10u8, 0, 0, 2][0..4], 1u16, 2u16, max_payload[0..65507])
+    assert max4_out.len() == 65535u64
+    let over4: Vec<u8> = Vec.new()
+    assert !udp_datagram(mut over4, [10u8, 0, 0, 1][0..4], [10u8, 0, 0, 2][0..4], 1u16, 2u16, max_payload[0..65508])
+    assert over4.len() == 0u64
+    // A TCP packet is refused; fragment flags handled.
+    let src: [u8; 4] = [192, 0, 2, 7]
+    let dst: [u8; 4] = [203, 0, 113, 9]
+    let pkt: Vec<u8> = Vec.new()
+    assert udp_datagram(mut pkt, src[0..4], dst[0..4], 1u16, 2u16, payload[0..2])
+    pkt.set(9u64, 6u8) ?? assert false
+    match udp_from_packet(pkt.view_of()) {
+        .Some(_) => assert false,
+        .None => {},
+    }
+    pkt.set(9u64, 17u8) ?? assert false
+    pkt.set(6u64, 0x20u8) ?? assert false
+    match udp_from_packet(pkt.view_of()) {
+        .Some(_) => assert false,
+        .None => {},
+    }
+    pkt.set(6u64, 0x00u8) ?? assert false
+    pkt.set(7u64, 0x08u8) ?? assert false
+    match udp_from_packet(pkt.view_of()) {
+        .Some(_) => assert false,
+        .None => {},
+    }
+    pkt.set(7u64, 0x00u8) ?? assert false
+    pkt.set(6u64, 0x40u8) ?? assert false
+    match udp_from_packet(pkt.view_of()) {
+        .Some(_) => assert true,
+        .None => assert false,
+    }
+    match udp_from_packet([]) {
+        .Some(_) => assert false,
+        .None => {},
+    }
+    let short: [u8; 1] = [0x45]
+    match udp_from_packet(short) {
+        .Some(_) => assert false,
+        .None => {},
+    }
+}
+
+test "connectip tampered checksum and hop by hop extension" {
+    let src: [u8; 4] = [192, 0, 2, 7]
+    let dst: [u8; 4] = [203, 0, 113, 9]
+    let payload: [u8; 8] = [104, 101, 108, 108, 111, 32, 105, 112]
+    let packet: Vec<u8> = Vec.new()
+    assert udp_datagram(mut packet, src[0..4], dst[0..4], 1000u16, 2000u16, payload[0..8])
+    let last = packet.len() - 1u64
+    let old = packet.byte(last)
+    packet.set(last, old ^ 1u8) ?? assert false
+    match udp_from_packet(packet.view_of()) {
+        .Some(d) => assert !d.verified,
+        .None => assert false,
+    }
+    packet.set(last, old) ?? assert false
+    packet.put_u16_be(26u64, 0u16)
+    match udp_from_packet(packet.view_of()) {
+        .Some(d) => assert d.verified,
+        .None => assert false,
+    }
+    // IPv6 zero checksum is not optional.
+    let src6: [u8; 16] = [0x20, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    let dst6: [u8; 16] = [0x20, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+    let p6: Vec<u8> = Vec.new()
+    let p2: [u8; 2] = [0x12, 0x34]
+    assert udp_datagram(mut p6, src6[0..16], dst6[0..16], 53u16, 53u16, p2[0..2])
+    p6.put_u16_be(46u64, 0u16)
+    match udp_from_packet(p6.view_of()) {
+        .Some(d) => assert !d.verified,
+        .None => assert false,
+    }
+    // Hop-by-hop extension header carrying UDP.
+    let p6b: Vec<u8> = Vec.new()
+    let payload2: [u8; 10] = [98, 101, 104, 105, 110, 100, 32, 104, 98, 104]
+    assert udp_datagram(mut p6b, src6[0..16], dst6[0..16], 1234u16, 53u16, payload2[0..10])
+    let extended: Vec<u8> = Vec.with_capacity(p6b.len() + 8u64)
+    extended.push_bytes(p6b.view_of()[0..40])
+    extended.put_u16_be(4u64, 26u16)
+    let ext: [u8; 8] = [17, 0, 0, 0, 0, 0, 0, 0]
+    extended.push_bytes(ext)
+    extended.push_bytes(p6b.view_of()[40..p6b.len()])
+    extended.set(6u64, 0u8) ?? assert false
+    match udp_from_packet(extended.view_of()) {
+        .Some(d) => {
+            assert d.source_port == 1234u16
+            assert d.destination_port == 53u16
+            assert d.verified
+            assert d.payload_end - d.payload_start == 10u64
+            assert ci_test_eq(extended.view_of()[d.payload_start..d.payload_end], payload2)
+        },
+        .None => assert false,
+    }
+}
+
+test "connectip checksums match materialised forms" {
+    let header: [u8; 20] = [0; 20]
+    header[0] = 0x45u8
+    header[2] = 0u8
+    header[3] = 28u8
+    header[8] = 64u8
+    header[9] = 17u8
+    header[12] = 192u8
+    header[13] = 0u8
+    header[14] = 2u8
+    header[15] = 7u8
+    header[16] = 203u8
+    header[17] = 0u8
+    header[18] = 113u8
+    header[19] = 9u8
+    let sum = ipv4_checksum(header)
+    header[10] = ((sum >> 8u16) & 0xffu16).to_u8()
+    header[11] = (sum & 0xffu16).to_u8()
+    assert checksum(header) == 0u16
+    // checksum_update on moved words
+    let old_words: [u8; 6] = [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc]
+    let new_words: [u8; 6] = [0x12, 0x34, 0x99, 0x99, 0x9a, 0xbc]
+    let covered: Vec<u8> = Vec.new()
+    covered.push_bytes([0x11u8, 0x22])
+    covered.push_bytes(old_words)
+    let _ = covered
+    let base: [u8; 8] = [0x11, 0x22, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc]
+    let updated_only: [u8; 8] = [0x11, 0x22, 0x12, 0x34, 0x99, 0x99, 0x9a, 0xbc]
+    let csum = checksum(base)
+    let next = checksum_update(csum, old_words, new_words)
+    assert next == checksum(updated_only)
+    // Pseudo-header term matches materialised UDP length/protocol words.
+    let src4: [u8; 4] = [198, 51, 100, 7]
+    let dst4: [u8; 4] = [203, 0, 113, 9]
+    let phead: [u8; 12] = [198, 51, 100, 7, 203, 0, 113, 9, 0, 17, 0, 8]
+    let term = pseudo_header_checksum(src4[0..4], dst4[0..4], 17u8, 8u64)
+    assert term == ~checksum(phead)
+    // UDP checksum verifies by folding the constructed datagram with checksum field set.
+    let payload: [u8; 35] = [97, 32, 108, 111, 110, 103, 101, 114, 32, 112, 97, 121, 108, 111, 97, 100, 32, 116, 104, 97, 116, 32, 115, 112, 97, 110, 115, 32, 119, 111, 114, 100, 115, 33, 33]
+    let c = udp_checksum(src4[0..4], dst4[0..4], 1000u16, 2000u16, payload[0..35])
+    assert c != 0u16
+    let udp: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    udp[0] = 3u8
+    udp[1] = 0xe8u8
+    udp[2] = 7u8
+    udp[3] = 0xd0u8
+    udp[4] = 0u8
+    udp[5] = 43u8
+    udp[6] = ((c >> 8u16) & 0xffu16).to_u8()
+    udp[7] = (c & 0xffu16).to_u8()
+    let pkt: Vec<u8> = Vec.new()
+    pkt.push_bytes(src4)
+    pkt.push_bytes(dst4)
+    pkt.push_bytes([0u8, 17u8, 0, 43u8])
+    pkt.push_bytes(udp)
+    pkt.push_bytes(payload)
+    assert checksum(pkt.view_of()) == 0u16
+    // TCP checksum equals materialised pseudo-header + segment.
+    let segment: [u8; 20] = [0, 80, 0, 80, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let tcp = tcp_checksum(src4[0..4], dst4[0..4], segment)
+    let full: Vec<u8> = Vec.new()
+    full.push_bytes(src4)
+    full.push_bytes(dst4)
+    full.push_bytes([0u8, 6u8, 0, 20u8])
+    full.push_bytes(segment)
+    assert tcp == checksum(full.view_of())
+}
+
+test "connectip connect ip request h2 and qpack shapes" {
+    let path17 = ip_path("example.com", IpProto.Number { value: 17u8 })
+    assert path17 == "/.well-known/masque/ip/example.com/17/"
+    let pathany = ip_path("2001:db8::1", IpProto.Any)
+    assert pathany == "/.well-known/masque/ip/2001%3Adb8%3A%3A1/*/"
+    let h2 = connect_ip("edge.example:2499", "example.com", IpProto.Number { value: 17u8 }, "the-pass")
+    let text2 = std.text.from_utf8_lossy(h2.view_of())
+    assert std.text.contains(text2.clone(), "CONNECT")
+    assert std.text.contains(text2.clone(), "connect-ip")
+    assert std.text.contains(text2.clone(), "https")
+    assert std.text.contains(text2.clone(), "edge.example:2499")
+    assert std.text.contains(text2.clone(), "/.well-known/masque/ip/example.com/17/")
+    assert std.text.contains(text2.clone(), "Bearer the-pass")
+    assert std.text.contains(text2.clone(), "capsule-protocol")
+    assert std.text.contains(text2.clone(), "?1")
+    let q3 = connect_ip_qpack("edge.example:2499", "example.com", IpProto.Number { value: 17u8 }, "the-pass")
+    let text3 = std.text.from_utf8_lossy(q3.view_of())
+    assert std.text.contains(text3.clone(), "CONNECT")
+    assert std.text.contains(text3.clone(), "connect-ip")
+    assert std.text.contains(text3.clone(), "/.well-known/masque/ip/example.com/17/")
+    assert std.text.contains(text3.clone(), "Bearer the-pass")
+    let headers: Vec<(str, str)> = [("User-Agent".clone(), "ferrox".clone())]
+    let named = connect_ip_qpack_named_protocol("edge.example:2499", "/.well-known/masque/ip/*/*/", "connect-ip", headers)
+    let named_text = std.text.from_utf8_lossy(named.view_of())
+    assert std.text.contains(named_text.clone(), "user-agent")
+    assert !std.text.contains(named_text.clone(), "User-Agent")
+    assert std.text.contains(named_text.clone(), "ferrox")
+    assert std.text.contains(named_text, "capsule-protocol")
+    // datagram prefix and split
+    let dg: Vec<u8> = Vec.new()
+    udp_varint_into(mut dg, 5u64)
+    dg.push(0u8)
+    dg.push_bytes([1u8, 2, 3])
+    match datagram_split(dg.view_of()) {
+        .Some((stream, offset)) => {
+            assert stream == 20u64
+            assert offset == 2u64
+            assert ci_test_eq(dg.view_of()[offset..dg.len()], [1u8, 2, 3])
+        },
+        .None => assert false,
+    }
+    let prefix: [u8; 10] = [0; 10]
+    let width = datagram_prefix_into(20u64, mut prefix)
+    assert width == 2u64 && prefix[0] == 5u8 && prefix[1] == 0u8
+    let dp = datagram_prefix(20u64)
+    assert ci_test_eq(dp.view_of(), prefix[0..2])
+}
+
+test "connectip icmp too large and echo replies" {
+    let src: [u8; 4] = [10, 13, 0, 2]
+    let dst: [u8; 4] = [198, 51, 100, 7]
+    let packet: [u8; 28] = [0; 28]
+    packet[0] = 0x45u8
+    packet[2] = 0u8
+    packet[3] = 28u8
+    packet[8] = 64u8
+    packet[9] = 17u8
+    packet[12] = 10u8
+    packet[13] = 13u8
+    packet[14] = 0u8
+    packet[15] = 2u8
+    packet[16] = 198u8
+    packet[17] = 51u8
+    packet[18] = 100u8
+    packet[19] = 7u8
+    let answer = icmp_too_large(packet, 1170u64) ?? Vec.new()
+    assert answer.len() == 20u64 + 8u64 + 28u64
+    assert answer.byte(0u64) == 0x45u8
+    assert answer.byte(8u64) == 64u8
+    assert answer.byte(9u64) == 1u8
+    assert ci_test_eq(answer.view_of()[12..16], dst)
+    assert ci_test_eq(answer.view_of()[16..20], src)
+    assert ((answer.byte(2u64).to_u64() << 8u64) | answer.byte(3u64).to_u64()) == answer.len()
+    assert answer.byte(20u64) == 3u8 && answer.byte(21u64) == 4u8
+    assert ((answer.byte(26u64).to_u64() << 8u64) | answer.byte(27u64).to_u64()) == 1170u64
+    assert ci_test_eq(answer.view_of()[28..answer.len()], packet)
+    assert checksum(answer.view_of()[0..20]) == 0u16
+    assert checksum(answer.view_of()[20..answer.len()]) == 0u16
+    // options are copied
+    let opt: [u8; 32] = [0; 32]
+    opt[0] = 0x46u8
+    opt[2] = 0u8
+    opt[3] = 32u8
+    opt[8] = 64u8
+    opt[9] = 17u8
+    let ans_opt = icmp_too_large(opt, 1170u64) ?? Vec.new()
+    assert ans_opt.len() == 20u64 + 8u64 + 32u64
+    assert ci_test_eq(ans_opt.view_of()[28..ans_opt.len()], opt)
+    match icmp_too_large(opt, 67u64) {
+        .Some(_) => assert false,
+        .None => {},
+    }
+    let v6pkt: [u8; 48] = [0; 48]
+    v6pkt[0] = 0x60u8
+    v6pkt[4] = 0u8
+    v6pkt[5] = 8u8
+    v6pkt[6] = 17u8
+    v6pkt[7] = 64u8
+    let src6: [u8; 16] = [0xfd, 0x13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+    let dst6: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7]
+    v6pkt[8] = src6[0]
+    let k: u64 = 0u64
+    while k < 16u64 {
+        v6pkt[8 + k] = src6[k]
+        v6pkt[24 + k] = dst6[k]
+        k += 1u64
+    }
+    let ans6 = icmp_too_large(v6pkt, 1280u64) ?? Vec.new()
+    assert ans6.len() == 40u64 + 8u64 + 48u64
+    assert ans6.byte(0u64) == 0x60u8
+    assert ans6.byte(6u64) == 58u8
+    assert ans6.byte(7u64) == 64u8
+    assert ci_test_eq(ans6.view_of()[8..24], dst6)
+    assert ci_test_eq(ans6.view_of()[24..40], src6)
+    assert ((ans6.byte(4u64).to_u64() << 8u64) | ans6.byte(5u64).to_u64()) == ans6.len() - 40u64
+    assert ans6.byte(40u64) == 2u8 && ans6.byte(41u64) == 0u8
+    assert ((ans6.byte(44u64).to_u64() << 24u64) | (ans6.byte(45u64).to_u64() << 16u64) | (ans6.byte(46u64).to_u64() << 8u64) | ans6.byte(47u64).to_u64()) == 1280u64
+    assert ci_test_eq(ans6.view_of()[48..ans6.len()], v6pkt)
+    match icmp_too_large(v6pkt, 1279u64) {
+        .Some(_) => assert false,
+        .None => {},
+    }
+    match icmp_too_large([0x45u8, 0, 0][0..3], 1280u64) {
+        .Some(_) => assert false,
+        .None => {},
+    }
+    // Echo reply v4
+    let req: [u8; 12] = [8, 0, 0, 0, 0x12, 0x34, 0, 7, 112, 105, 110, 103]
+    let cs = checksum(req)
+    req[2] = ((cs >> 8u16) & 0xffu16).to_u8()
+    req[3] = (cs & 0xffu16).to_u8()
+    let src_arr: [u8; 4] = [10, 13, 0, 2]
+    let dst_arr: [u8; 4] = [10, 13, 0, 1]
+    let out: Vec<u8> = Vec.new()
+    assert icmp_echo_reply(src_arr[0..4], dst_arr[0..4], req, mut out)
+    assert out.len() == 20u64 + 12u64
+    assert out.byte(0u64) == 0x45u8
+    assert out.byte(8u64) == 64u8 && out.byte(9u64) == 1u8
+    assert ci_test_eq(out.view_of()[12..16], dst_arr)
+    assert ci_test_eq(out.view_of()[16..20], src_arr)
+    assert out.byte(20u64) == 0u8 && out.byte(21u64) == 0u8
+    assert ci_test_eq(out.view_of()[24..out.len()], req[4..12])
+    assert checksum(out.view_of()[0..20]) == 0u16
+    assert checksum(out.view_of()[20..out.len()]) == 0u16
+    // Echo reply v6
+    let src6b: [u8; 16] = [0xfd, 0x13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+    let dst6b: [u8; 16] = [0xfd, 0x13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    let req6: [u8; 12] = [128, 0, 0, 0, 0x12, 0x34, 0, 7, 112, 105, 110, 103]
+    let cs6 = pseudo_header_checksum(src6b[0..16], dst6b[0..16], 58u8, 12u64) + 0u16
+    let full6: Vec<u8> = Vec.new()
+    full6.push_bytes(req6)
+    let _ = checksum_update(cs6, req6[2..4], [0u8, 0u8][0..2])
+    // direct: clear checksum field, sum pseudo + payload
+    let zero_req: [u8; 12] = req6
+    let tail: Vec<u8> = Vec.new()
+    tail.push_bytes(zero_req[4..12])
+    let pseudo_payload: Vec<u8> = Vec.new()
+    pseudo_payload.push_bytes(src6b)
+    pseudo_payload.push_bytes(dst6b)
+    pseudo_payload.push_bytes([0u8, 0u8, 0, 12, 0, 0, 0, 58])
+    pseudo_payload.push_bytes(zero_req)
+    let sum6 = checksum(pseudo_payload.view_of())
+    let req6_ready: [u8; 12] = [128, 0, ((sum6 >> 8u16) & 0xffu16).to_u8(), (sum6 & 0xffu16).to_u8(), 0x12, 0x34, 0, 7, 112, 105, 110, 103]
+    let out6: Vec<u8> = Vec.new()
+    assert icmp_echo_reply(src6b[0..16], dst6b[0..16], req6_ready, mut out6)
+    assert out6.len() == 40u64 + 12u64
+    assert out6.byte(0u64) == 0x60u8
+    assert out6.byte(6u64) == 58u8 && out6.byte(7u64) == 64u8
+    assert ci_test_eq(out6.view_of()[8..24], dst6b)
+    assert ci_test_eq(out6.view_of()[24..40], src6b)
+    assert out6.byte(40u64) == 129u8 && out6.byte(41u64) == 0u8
+    let verify6: Vec<u8> = Vec.new()
+    verify6.push_bytes(dst6b)
+    verify6.push_bytes(src6b)
+    verify6.push_bytes([0u8, 0u8, 0, 12, 0, 0, 0, 58])
+    verify6.push_bytes(out6.view_of()[40..out6.len()])
+    assert checksum(verify6.view_of()) == 0u16
+    // Refusals leave out untouched
+    let kept: Vec<u8> = Vec.new()
+    kept.push_bytes([107u8, 101, 112, 116])
+    let bad_msg: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    assert !icmp_echo_reply(src_arr[0..4], dst_arr[0..4], bad_msg, mut kept)
+    assert ci_test_eq(kept.view_of(), [107u8, 101, 112, 116])
+    assert !icmp_echo_reply(src_arr[0..4], dst6b[0..16], bad_msg, mut kept)
+    assert kept.len() == 4u64
+}

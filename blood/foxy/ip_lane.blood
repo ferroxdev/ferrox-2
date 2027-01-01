@@ -1,0 +1,1110 @@
+namespace foxy
+
+// CONNECT-IP over HTTP/2: one tunnel carries every destination, the control capsules
+// ride DATA frames, and each packet is one DATAGRAM capsule on the same stream.
+
+const IP_CAP_CAP: u64 = 262_144u64;
+const IP_DATAGRAM_MAX: u64 = 262_144u64;
+
+pub struct AddressSet {
+    pub v4: [u8; 4],
+    pub v6: [u8; 16],
+    pub width4: u64,
+    pub width6: u64,
+}
+
+pub fn address_set_none() -> AddressSet {
+    let empty4: [u8; 4] = [0u8; 4]
+    let empty6: [u8; 16] = [0u8; 16]
+    AddressSet { v4: empty4, v6: empty6, width4: 0u64, width6: 0u64 }
+}
+
+fn ip_asked_for(grant: Assigned) -> bool {
+    if grant.refused() {
+        return false
+    }
+    (grant.request_id == 1u64 && grant.version == 4u8) || (grant.request_id == 2u64 && grant.version == 6u8)
+}
+
+pub fn address_set_merge(cur: AddressSet, grants: Vec<Assigned>) -> AddressSet {
+    let _ = cur
+    let next = address_set_none()
+    let zero4: [u8; 4] = [0u8; 4]
+    let zero6: [u8; 16] = [0u8; 16]
+    next.v4 = zero4
+    next.v6 = zero6
+    for grant in grants {
+        if !ip_asked_for(grant.clone()) {
+            continue
+        }
+        if grant.version == 4u8 {
+            next.v4[0] = grant.address[0]
+            next.v4[1] = grant.address[1]
+            next.v4[2] = grant.address[2]
+            next.v4[3] = grant.address[3]
+            next.width4 = grant.width()
+        } else if grant.version == 6u8 {
+            for i in 0..16 {
+                next.v6[i] = grant.address[i]
+            }
+            next.width6 = grant.width()
+        }
+    }
+    next
+}
+
+pub fn address_set_has_v4(a: AddressSet) -> bool {
+    a.width4 == 4u64
+}
+
+pub fn address_set_has_v6(a: AddressSet) -> bool {
+    a.width6 == 16u64
+}
+
+fn ip_rx_tail(src: [u8], at: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len() - at)
+    let i = at
+    while i < src.len() {
+        out.push(src[i])
+        i += 1
+    }
+    out
+}
+
+fn ip_compact_caps(mut lane: IpLane) {
+    if lane.caps_at >= lane.caps.len() {
+        lane.caps = Vec.new()
+        lane.caps_at = 0
+    } else if lane.caps_at >= 8192u64 {
+        let src = lane.caps.view_of()
+        lane.caps = ip_rx_tail(src, lane.caps_at)
+        lane.caps_at = 0
+    }
+}
+
+pub struct IpLane {
+    pub tunnel: Tunnel,
+    pub caps: Vec<u8>,
+    pub caps_at: u64,
+    pub assigned: AddressSet,
+    pub last_ns: u64,
+}
+
+pub fn ip_lane_new(move tunnel: Tunnel, move assigned: AddressSet) -> IpLane {
+    let caps = move tunnel.tail
+    tunnel.tail = Vec.new()
+    IpLane { tunnel, caps, caps_at: 0, assigned, last_ns: 0 }
+}
+
+pub fn ip_lane_close(move lane: IpLane) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let IpLane { tunnel, .. } = move lane
+    let Tunnel { conn, .. } = move tunnel
+    conn.close()
+}
+
+pub fn ip_lane_write_packet(move lane: IpLane, packet: [u8], deadline: u64) -> Option<IpLane>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let IpLane { tunnel, caps, caps_at, assigned, last_ns } = move lane
+    let cap: Vec<u8> = Vec.with_capacity(packet.len() + 10u64)
+    packet_encode(packet, mut cap)
+    let (after, _outcome) = h2_write_soft(tunnel, cap.view_of(), deadline)
+    match after {
+        .Some(next) => .Some(IpLane { tunnel: next, caps, caps_at, assigned, last_ns }),
+        .None => .None,
+    }
+}
+
+pub fn ip_lane_write_udp(
+    move lane: IpLane,
+    source: [u8],
+    destination: [u8],
+    source_port: u16,
+    destination_port: u16,
+    payload: [u8],
+    deadline: u64,
+) -> Option<IpLane>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let packet: Vec<u8> = Vec.with_capacity(payload.len() + 48u64)
+    let built = udp_datagram(mut packet, source, destination, source_port, destination_port, payload)
+    if !built {
+        ip_lane_close(move lane)
+        return .None
+    }
+    ip_lane_write_packet(move lane, packet.view_of(), deadline)
+}
+
+// Returns (next lane, outcome): 0 bytes arrived and caller parses again,
+// 1 idle alive, 2 closed or failed.
+fn ip_lane_fill(move lane: IpLane, now: u64, wait_ns: u64) -> (Option<IpLane>, u8)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let IpLane { tunnel, caps, caps_at, assigned, last_ns } = move lane
+    let res: Result<(Tunnel, ReadStep, Vec<u8>), FoxyError> = try {
+        Result.Ok(h2_read(tunnel, 65_536, now + wait_ns, now + wait_ns)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    match res {
+        .Err(_) => (.None, 2u8),
+        .Ok(triple) => {
+            let (ntunnel, step, chunk) = triple
+            let next = IpLane { tunnel: ntunnel, caps, caps_at, assigned, last_ns }
+            match step {
+                ReadStep.Data => {
+                    next.caps.push_bytes(chunk.view_of())
+                    (.Some(move next), 0u8)
+                },
+                ReadStep.TimedOut => (.Some(move next), 1u8),
+                ReadStep.Ended => {
+                    ip_lane_close(move next)
+                    (.None, 2u8)
+                },
+            }
+        },
+    }
+}
+
+pub fn ip_lane_read_packet(move lane: IpLane, now: u64, wait_ns: u64) -> (Option<IpLane>, Vec<u8>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    loop (cur: IpLane = lane) {
+        let parsing = true
+        let broken = false
+        while parsing {
+            let data = cur.caps.view_of()
+            let slice = data[cur.caps_at..cur.caps.len()]
+            match capsule_split(slice) {
+                .Some(pair) => {
+                    cur.caps_at += pair.0
+                    match pair.1 {
+                        .Datagram { start, end } => {
+                            if end > start {
+                                let out: Vec<u8> = Vec.with_capacity(end - start)
+                                out.push_bytes(slice[start..end])
+                                if cur.caps_at >= cur.caps.len() {
+                                    cur.caps = Vec.new()
+                                    cur.caps_at = 0
+                                } else if cur.caps_at >= 8192u64 {
+                                    let src = cur.caps.view_of()
+                                    cur.caps = ip_rx_tail(src, cur.caps_at)
+                                    cur.caps_at = 0
+                                }
+                                return (.Some(move cur), out)
+                            }
+                        },
+                        .AddressAssign { start, end } => {
+                            match address_assign(slice[start..end]) {
+                                .Some(grants) => {
+                                    cur.assigned = address_set_merge(cur.assigned, grants)
+                                },
+                                .None => {
+                                    broken = true
+                                    parsing = false
+                                },
+                            }
+                        },
+                        _ => {},
+                    }
+                    if !broken {
+                        if cur.caps_at >= cur.caps.len() {
+                            cur.caps = Vec.new()
+                            cur.caps_at = 0
+                        } else if cur.caps_at >= 8192u64 {
+                            let src = cur.caps.view_of()
+                            cur.caps = ip_rx_tail(src, cur.caps_at)
+                            cur.caps_at = 0
+                        }
+                    }
+                },
+                .None => {
+                    parsing = false
+                },
+            }
+        }
+        if broken {
+            ip_lane_close(move cur)
+            return (.None, Vec.new())
+        }
+        if cur.caps_at >= cur.caps.len() {
+            cur.caps = Vec.new()
+            cur.caps_at = 0
+        } else if cur.caps_at > 0 {
+            let src = cur.caps.view_of()
+            cur.caps = ip_rx_tail(src, cur.caps_at)
+            cur.caps_at = 0
+        }
+        if cur.caps.len() > IP_CAP_CAP {
+            ip_lane_close(move cur)
+            return (.None, Vec.new())
+        }
+        let (filled, outcome) = ip_lane_fill(move cur, now, wait_ns)
+        match filled {
+            .None => return (.None, Vec.new()),
+            .Some(next) => {
+                if outcome == 0u8 {
+                    continue(next)
+                }
+                return (.Some(move next), Vec.new())
+            },
+        }
+    }
+}
+
+pub fn open_ip_h2(
+    edge_host: str,
+    edge_port: u16,
+    dial: str,
+    pass: str,
+    upstream: Option<Upstream>,
+    head_timeout_ms: u64,
+) -> (IpLane, Vec<Assigned>)
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls }
+    fails { FoxyError } {
+    let deadline = std.sys.Clock.now() + head_timeout_ms * 1_000_000u64
+    let tunnel = open_edge_tunnel_h2_ip(edge_host, edge_port, dial, pass, upstream, head_timeout_ms)?
+    let entries: Vec<AddrRequest> = Vec.with_capacity(2)
+    entries.push(AddrRequest { id: 1u64, version: 4u8, address: [0u8; 16] })
+    entries.push(AddrRequest { id: 2u64, version: 6u8, address: [0u8; 16] })
+    let req = match address_requests(entries) {
+        .Some(v) => v,
+        .None => {
+            tunnel.conn.close()
+            fail FoxyError.Frame
+        },
+    }
+    let sent: Result<Tunnel, FoxyError> = try {
+        Result.Ok(h2_write(tunnel, req.view_of(), deadline)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    let t = match sent {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+    let lane = IpLane { tunnel: t, caps: Vec.new(), caps_at: 0, assigned: address_set_none(), last_ns: 0 }
+    open_ip_h2_wait(lane, deadline)?
+}
+
+fn open_ip_h2_wait(move lane: IpLane, deadline: u64) -> (IpLane, Vec<Assigned>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { FoxyError } {
+    loop (cur: IpLane = lane) {
+        let parsing = true
+        let broken = false
+        let got: Vec<Assigned> = Vec.new()
+        let done = false
+        while parsing {
+            let data = cur.caps.view_of()
+            let slice = data[cur.caps_at..cur.caps.len()]
+            match capsule_split(slice) {
+                .Some(pair) => {
+                    cur.caps_at += pair.0
+                    match pair.1 {
+                        .AddressAssign { start, end } => {
+                            match address_assign(slice[start..end]) {
+                                .Some(grants) => {
+                                    cur.assigned = address_set_merge(cur.assigned, grants.clone())
+                                    for g in grants {
+                                        if ip_asked_for(g.clone()) {
+                                            got.push(g.clone())
+                                        }
+                                    }
+                                    if got.len() > 0 {
+                                        done = true
+                                        parsing = false
+                                    }
+                                },
+                                .None => {
+                                    broken = true
+                                    parsing = false
+                                },
+                            }
+                        },
+                        _ => {},
+                    }
+                    if parsing {
+                        if cur.caps_at >= cur.caps.len() {
+                            cur.caps = Vec.new()
+                            cur.caps_at = 0
+                        } else if cur.caps_at >= 8192u64 {
+                            let src = cur.caps.view_of()
+                            cur.caps = ip_rx_tail(src, cur.caps_at)
+                            cur.caps_at = 0
+                        }
+                    }
+                },
+                .None => {
+                    parsing = false
+                },
+            }
+        }
+        if broken {
+            ip_lane_close(move cur)
+            fail FoxyError.Frame
+        }
+        if done {
+            if cur.caps_at >= cur.caps.len() {
+                cur.caps = Vec.new()
+                cur.caps_at = 0
+            } else if cur.caps_at > 0 {
+                let src = cur.caps.view_of()
+                cur.caps = ip_rx_tail(src, cur.caps_at)
+                cur.caps_at = 0
+            }
+            return (cur, got)
+        }
+        if std.sys.Clock.now() >= deadline {
+            ip_lane_close(move cur)
+            fail FoxyError.Io
+        }
+        if cur.caps_at > 0 {
+            let src = cur.caps.view_of()
+            cur.caps = ip_rx_tail(src, cur.caps_at)
+            cur.caps_at = 0
+        }
+        if cur.caps.len() > IP_CAP_CAP {
+            ip_lane_close(move cur)
+            fail FoxyError.Frame
+        }
+        let now = std.sys.Clock.now()
+        let (filled, outcome) = ip_lane_fill(move cur, now, 250_000_000u64)
+        match filled {
+            .None => fail FoxyError.Stream,
+            .Some(next) => {
+                if outcome == 2u8 {
+                    ip_lane_close(move next)
+                    fail FoxyError.Stream
+                }
+                continue(next)
+            },
+        }
+    }
+}
+
+
+// CONNECT-IP over HTTP/3: control capsules and DATAGRAM capsules ride the request
+// stream as HTTP/3 DATA frames, with the address request sent once after the
+// response headers open the tunnel.
+
+pub linear struct H3IpLane {
+    pub cli: http.h3.Client,
+    pub sid: u64,
+    pub caps: Vec<u8>,
+    pub caps_at: u64,
+    pub assigned: AddressSet,
+    pub last_ns: u64,
+    pub remote_end: bool,
+}
+
+fn h3_ip_close(move lane: H3IpLane)
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let H3IpLane { cli, .. } = move lane
+    cli.close(http.h3.ERR_NO_ERROR, "done")
+}
+
+fn h3_ip_read_fill(move lane: H3IpLane, wait_ms: u64) -> (Option<H3IpLane>, u8)
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let H3IpLane { cli, sid, caps, caps_at, assigned, last_ns, remote_end } = move lane
+    let driven: Result<(), http.h3.Error> = try {
+        Result.Ok(cli.drive_once(wait_ms)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    if driven is .Err(_) {
+        cli.close(http.h3.ERR_NO_ERROR, "drive")
+        return (.None, 2u8)
+    }
+    let data_arrived = false
+    let failed = false
+    while cli.next_event() is .Some(ev) {
+        match ev {
+            .Data { stream_id, data, fin } => {
+                let same = stream_id.raw() == sid
+                if same && !failed {
+                    caps.push_bytes(data.view_of())
+                    if fin {
+                        remote_end = true
+                    }
+                    data_arrived = true
+                }
+                cli.recycle_buf(move data)
+            },
+            .Headers { stream_id, fin, .. } => {
+                if stream_id.raw() == sid && fin {
+                    remote_end = true
+                }
+            },
+            .Trailers { stream_id, .. } => {
+                if stream_id.raw() == sid {
+                    remote_end = true
+                }
+            },
+            .Finished { stream_id } => {
+                if stream_id.raw() == sid {
+                    remote_end = true
+                }
+            },
+            .StreamReset { stream_id, .. } => {
+                if stream_id.raw() == sid {
+                    failed = true
+                }
+            },
+            .Closed { .. } => {
+                failed = true
+            },
+            .Datagram { data, .. } => {
+                cli.recycle_buf(move data)
+            },
+            .SettingsReceived { .. } => {},
+            .InformationalHeaders { .. } => {},
+            .GoAway { .. } => {
+                failed = true
+            },
+        }
+    }
+    if failed {
+        cli.close(http.h3.ERR_NO_ERROR, "failed")
+        return (.None, 2u8)
+    }
+    let next = H3IpLane { cli, sid, caps, caps_at, assigned, last_ns, remote_end }
+    if data_arrived {
+        (.Some(move next), 0u8)
+    } else if remote_end {
+        h3_ip_close(move next)
+        (.None, 2u8)
+    } else {
+        (.Some(move next), 1u8)
+    }
+}
+
+fn open_h3_ip_client(
+    edge_host: str,
+    edge_port: u16,
+    dial: str,
+    pass: str,
+    head_timeout_ms: u64,
+) -> (http.h3.Client, u64)
+    needs { quic.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { FoxyError } {
+    let addr = match h3_edge_addr(edge_host, edge_port, dial) {
+        .Ok(a) => a,
+        .Err(e) => fail e,
+    }
+    let qcfg = quic.ClientConfig {
+        server_name: edge_host.clone(),
+        alpn: ["h3"],
+        ca_pem: .None,
+        ca_file: .None,
+        verify: .VerifyPeer,
+        transport: quic.TransportConfig {
+            handshake_timeout_ms: head_timeout_ms,
+            max_idle_timeout_ms: 300_000u64,
+            max_udp_payload_size: 1350u64,
+        },
+    }
+    let h3cfg = http.h3.Config {
+        settings: http.h3.Settings { enable_connect_protocol: true },
+    }
+    let deadline = std.sys.Clock.now() + head_timeout_ms * 1_000_000u64
+    let cli = http.h3.Client.connect(addr, qcfg, h3cfg) catch {
+        e => fail FoxyError.Io
+    }
+    errdefer cli.destroy()
+    let edge = authority_of(edge_host, edge_port)
+    let path = ip_path("*", IpProto.Any)
+    let auth = std.text.concat("Bearer ", pass.clone())
+    let headers: Vec<http.h3.Header> = [
+        http.h3.Header.new(":method", "CONNECT"),
+        http.h3.Header.new(":protocol", "connect-ip"),
+        http.h3.Header.new(":scheme", "https"),
+        http.h3.Header.new(":authority", edge),
+        http.h3.Header.new(":path", path),
+        http.h3.Header.new("proxy-authorization", auth),
+        http.h3.Header.new("capsule-protocol", "?1"),
+    ]
+    let sid_q0 = cli.send_headers(headers, false) catch {
+        e => fail FoxyError.Io
+    }
+    let sid_raw = sid_q0.raw()
+    cli.flush() catch {
+        e => fail FoxyError.Io
+    }
+    let status: u16 = 0u16
+    let got_headers = false
+    while !got_headers {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            fail FoxyError.Io
+        }
+        let rem_ms = (deadline - now) / 1_000_000u64
+        let wait_ms = if rem_ms > 50u64 { 50u64 } else if rem_ms == 0u64 { 1u64 } else { rem_ms }
+        cli.drive_once(wait_ms) catch {
+            e => fail FoxyError.Io
+        }
+        while cli.next_event() is .Some(ev) {
+            match ev {
+                .Headers { stream_id, headers, .. } => {
+                    if stream_id.raw() == sid_raw {
+                        let s = h3_status_of(headers)
+                        if s != 0u16 {
+                            status = s
+                            got_headers = true
+                        }
+                    }
+                },
+                .Data { stream_id, data, .. } => {
+                    let same = stream_id.raw() == sid_raw
+                    cli.recycle_buf(move data)
+                    if same && !got_headers {
+                        fail FoxyError.Frame
+                    }
+                },
+                .Closed { is_application, code } => {
+                    let _ = is_application
+                    let _ = code
+                    fail FoxyError.Stream
+                },
+                .StreamReset { stream_id, error_code } => {
+                    if stream_id.raw() == sid_raw {
+                        fail FoxyError.Stream
+                    }
+                },
+                .Datagram { data, .. } => {
+                    cli.recycle_buf(move data)
+                },
+                .Finished { stream_id } => {
+                    if stream_id.raw() == sid_raw && !got_headers {
+                        fail FoxyError.Stream
+                    }
+                },
+                .SettingsReceived { .. } => {},
+                .InformationalHeaders { .. } => {},
+                .Trailers { .. } => {},
+                .GoAway { id } => {
+                    if sid_raw >= id {
+                        fail FoxyError.Stream
+                    }
+                },
+            }
+        }
+    }
+    if status < 200u16 || status >= 300u16 {
+        fail FoxyError.Rejected { status }
+    }
+    let entries: Vec<AddrRequest> = Vec.with_capacity(2)
+    entries.push(AddrRequest { id: 1u64, version: 4u8, address: [0u8; 16] })
+    entries.push(AddrRequest { id: 2u64, version: 6u8, address: [0u8; 16] })
+    let req = match address_requests(entries) {
+        .Some(v) => v,
+        .None => fail FoxyError.Frame,
+    }
+    let sid_res: Result<quic.StreamId, quic.Error> = try {
+        Result.Ok(quic.StreamId.from_raw(sid_raw)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let sid = match sid_res {
+        .Ok(v) => v,
+        .Err(_) => fail FoxyError.Io,
+    }
+    cli.send_data(sid, req.view_of(), false) catch {
+        e => fail FoxyError.Io
+    }
+    cli.flush() catch {
+        e => fail FoxyError.Io
+    }
+    (cli, sid_raw)
+}
+
+pub fn open_h3_ip(
+    edge_host: str,
+    edge_port: u16,
+    dial: str,
+    pass: str,
+    head_timeout_ms: u64,
+) -> (H3IpLane, Vec<Assigned>)
+    needs { quic.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { FoxyError } {
+    let deadline = std.sys.Clock.now() + head_timeout_ms * 1_000_000u64
+    let (cli, sid_raw) = open_h3_ip_client(edge_host, edge_port, dial, pass, head_timeout_ms)?
+    let lane = H3IpLane {
+        cli,
+        sid: sid_raw,
+        caps: Vec.new(),
+        caps_at: 0,
+        assigned: address_set_none(),
+        last_ns: 0,
+        remote_end: false,
+    }
+    open_h3_ip_wait(lane, deadline)?
+}
+
+fn open_h3_ip_wait(move lane: H3IpLane, deadline: u64) -> (H3IpLane, Vec<Assigned>)
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { FoxyError } {
+    loop (cur: H3IpLane = lane) {
+        let parsing = true
+        let broken = false
+        let got: Vec<Assigned> = Vec.new()
+        let done = false
+        while parsing {
+            let data = cur.caps.view_of()
+            let slice = data[cur.caps_at..cur.caps.len()]
+            match capsule_split(slice) {
+                .Some(pair) => {
+                    cur.caps_at += pair.0
+                    match pair.1 {
+                        .AddressAssign { start, end } => {
+                            match address_assign(slice[start..end]) {
+                                .Some(grants) => {
+                                    cur.assigned = address_set_merge(cur.assigned, grants.clone())
+                                    for g in grants {
+                                        if ip_asked_for(g.clone()) {
+                                            got.push(g.clone())
+                                        }
+                                    }
+                                    if got.len() > 0 {
+                                        done = true
+                                        parsing = false
+                                    }
+                                },
+                                .None => {
+                                    broken = true
+                                    parsing = false
+                                },
+                            }
+                        },
+                        _ => {},
+                    }
+                    if parsing {
+                        if cur.caps_at >= cur.caps.len() {
+                            cur.caps = Vec.new()
+                            cur.caps_at = 0
+                        }
+                    }
+                },
+                .None => {
+                    parsing = false
+                },
+            }
+        }
+        if broken {
+            h3_ip_close(move cur)
+            fail FoxyError.Frame
+        }
+        if done {
+            if cur.caps_at >= cur.caps.len() {
+                cur.caps = Vec.new()
+                cur.caps_at = 0
+            } else if cur.caps_at > 0 {
+                let src = cur.caps.view_of()
+                cur.caps = ip_rx_tail(src, cur.caps_at)
+                cur.caps_at = 0
+            }
+            return (cur, got)
+        }
+        if std.sys.Clock.now() >= deadline {
+            h3_ip_close(move cur)
+            fail FoxyError.Io
+        }
+        if cur.caps.len() > IP_CAP_CAP {
+            h3_ip_close(move cur)
+            fail FoxyError.Frame
+        }
+        let wait_ms: u64 = 50u64
+        let (filled, outcome) = h3_ip_read_fill(move cur, wait_ms)
+        match filled {
+            .None => fail FoxyError.Stream,
+            .Some(next) => {
+                if outcome == 2u8 {
+                    h3_ip_close(move next)
+                    fail FoxyError.Stream
+                }
+                continue(next)
+            },
+        }
+    }
+}
+
+pub fn h3_ip_lane_write_packet(move lane: H3IpLane, packet: [u8]) -> Option<H3IpLane>
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let H3IpLane { cli, sid, caps, caps_at, assigned, last_ns, remote_end } = move lane
+    if remote_end {
+        h3_ip_close(move H3IpLane { cli, sid, caps, caps_at, assigned, last_ns, remote_end })
+        return .None
+    }
+    let sid_res: Result<quic.StreamId, quic.Error> = try {
+        Result.Ok(quic.StreamId.from_raw(sid)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let sid_q = match sid_res {
+        .Ok(v) => v,
+        .Err(_) => {
+            h3_ip_close(move H3IpLane { cli, sid, caps, caps_at, assigned, last_ns, remote_end })
+            return .None
+        },
+    }
+    let cap: Vec<u8> = Vec.with_capacity(packet.len() + 10u64)
+    packet_encode(packet, mut cap)
+    let sent: Result<(), http.h3.Error> = try {
+        cli.send_data(sid_q, cap.view_of(), false)?
+        cli.flush()?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e)
+    }
+    match sent {
+        .Ok(_) => {
+            let next = H3IpLane { cli, sid, caps, caps_at, assigned, last_ns, remote_end }
+            .Some(next)
+        },
+        .Err(e) => {
+            if e is http.h3.Error.Timeout {
+                .Some(H3IpLane { cli, sid, caps, caps_at, assigned, last_ns, remote_end })
+            } else {
+                h3_ip_close(move H3IpLane { cli, sid, caps, caps_at, assigned, last_ns, remote_end })
+                .None
+            }
+        },
+    }
+}
+
+pub fn h3_ip_lane_write_udp(
+    move lane: H3IpLane,
+    source: [u8],
+    destination: [u8],
+    source_port: u16,
+    destination_port: u16,
+    payload: [u8],
+) -> Option<H3IpLane>
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let packet: Vec<u8> = Vec.with_capacity(payload.len() + 48u64)
+    let built = udp_datagram(mut packet, source, destination, source_port, destination_port, payload)
+    if !built {
+        h3_ip_close(move lane)
+        return .None
+    }
+    let sid_raw = lane.sid
+    let H3IpLane { cli, sid, caps, caps_at, assigned, last_ns, remote_end } = move lane
+    if remote_end {
+        h3_ip_close(move H3IpLane { cli, sid, caps, caps_at, assigned, last_ns, remote_end })
+        return .None
+    }
+    let sid_res: Result<quic.StreamId, quic.Error> = try {
+        Result.Ok(quic.StreamId.from_raw(sid_raw)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let sid_q = match sid_res {
+        .Ok(v) => v,
+        .Err(_) => {
+            h3_ip_close(move H3IpLane { cli, sid, caps, caps_at, assigned, last_ns, remote_end })
+            return .None
+        },
+    }
+    let cap: Vec<u8> = Vec.with_capacity(packet.len() + 10u64)
+    packet_encode(packet.view_of(), mut cap)
+    let sent: Result<(), http.h3.Error> = try {
+        cli.send_data(sid_q, cap.view_of(), false)?
+        cli.flush()?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e)
+    }
+    match sent {
+        .Ok(_) => .Some(H3IpLane { cli, sid, caps, caps_at, assigned, last_ns, remote_end }),
+        .Err(e) => {
+            if e is http.h3.Error.Timeout {
+                .Some(H3IpLane { cli, sid, caps, caps_at, assigned, last_ns, remote_end })
+            } else {
+                h3_ip_close(move H3IpLane { cli, sid, caps, caps_at, assigned, last_ns, remote_end })
+                .None
+            }
+        },
+    }
+}
+
+// Returns (next lane, packet): a packet may be empty, and an empty packet with
+// a live lane means the wait elapsed with nothing to hand back.
+pub fn h3_ip_lane_read_packet(move lane: H3IpLane, wait_ms: u64) -> (Option<H3IpLane>, Vec<u8>)
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop (cur: H3IpLane = lane) {
+        let parsing = true
+        let broken = false
+        while parsing {
+            let data = cur.caps.view_of()
+            let slice = data[cur.caps_at..cur.caps.len()]
+            match capsule_split(slice) {
+                .Some(pair) => {
+                    cur.caps_at += pair.0
+                    match pair.1 {
+                        .Datagram { start, end } => {
+                            if end > start {
+                                let out: Vec<u8> = Vec.with_capacity(end - start)
+                                out.push_bytes(slice[start..end])
+                                if cur.caps_at >= cur.caps.len() {
+                                    cur.caps = Vec.new()
+                                    cur.caps_at = 0
+                                } else if cur.caps_at >= 8192u64 {
+                                    let src = cur.caps.view_of()
+                                    cur.caps = ip_rx_tail(src, cur.caps_at)
+                                    cur.caps_at = 0
+                                }
+                                return (.Some(move cur), out)
+                            }
+                        },
+                        .AddressAssign { start, end } => {
+                            match address_assign(slice[start..end]) {
+                                .Some(grants) => {
+                                    cur.assigned = address_set_merge(cur.assigned, grants)
+                                },
+                                .None => {
+                                    broken = true
+                                    parsing = false
+                                },
+                            }
+                        },
+                        _ => {},
+                    }
+                    if !broken {
+                        if cur.caps_at >= cur.caps.len() {
+                            cur.caps = Vec.new()
+                            cur.caps_at = 0
+                        } else if cur.caps_at >= 8192u64 {
+                            let src = cur.caps.view_of()
+                            cur.caps = ip_rx_tail(src, cur.caps_at)
+                            cur.caps_at = 0
+                        }
+                    }
+                },
+                .None => {
+                    parsing = false
+                },
+            }
+        }
+        if broken {
+            h3_ip_close(move cur)
+            return (.None, Vec.new())
+        }
+        if cur.caps_at >= cur.caps.len() {
+            cur.caps = Vec.new()
+            cur.caps_at = 0
+        } else if cur.caps_at > 0 {
+            let src = cur.caps.view_of()
+            cur.caps = ip_rx_tail(src, cur.caps_at)
+            cur.caps_at = 0
+        }
+        if cur.caps.len() > IP_CAP_CAP {
+            h3_ip_close(move cur)
+            return (.None, Vec.new())
+        }
+        let has_buffered = cur.caps.len() > 0
+        if has_buffered {
+            continue(cur)
+        }
+        let (filled, outcome) = h3_ip_read_fill(move cur, wait_ms)
+        match filled {
+            .None => return (.None, Vec.new()),
+            .Some(next) => {
+                if outcome == 0u8 {
+                    continue(next)
+                }
+                return (.Some(move next), Vec.new())
+            },
+        }
+    }
+}
+
+pub fn address_set_has_any(a: AddressSet) -> bool {
+    address_set_has_v4(a) || address_set_has_v6(a)
+}
+
+// One CONNECT-IP tunnel on whichever carrier answered for this association: the
+// relay holds it across destinations and sends every packet on the same lane.
+pub linear enum IpCarrier {
+    H3(H3IpLane),
+    H2(IpLane),
+}
+
+pub fn ip_carrier_close(move c: IpCarrier)
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    match move c {
+        .H3(l) => h3_ip_close(l),
+        .H2(l) => ip_lane_close(l),
+    }
+}
+
+pub fn ip_carrier_assigned(move c: IpCarrier) -> (IpCarrier, AddressSet) {
+    match move c {
+        .H3(l) => {
+            let assigned = l.assigned
+            (IpCarrier.H3(l), assigned)
+        },
+        .H2(l) => {
+            let assigned = l.assigned
+            (IpCarrier.H2(l), assigned)
+        },
+    }
+}
+
+pub fn ip_carrier_read_packet(move c: IpCarrier, now: u64, wait_ms: u64) -> (Option<IpCarrier>, Vec<u8>)
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    match move c {
+        .H2(l) => {
+            let (next, packet) = ip_lane_read_packet(l, now, wait_ms * 1_000_000u64)
+            match next {
+                .Some(back) => (.Some(IpCarrier.H2(back)), packet),
+                .None => (.None, packet),
+            }
+        },
+        .H3(l) => {
+            let (next, packet) = h3_ip_lane_read_packet(l, wait_ms)
+            match next {
+                .Some(back) => (.Some(IpCarrier.H3(back)), packet),
+                .None => (.None, packet),
+            }
+        },
+    }
+}
+
+fn ip_lane_readable(lane: IpLane) -> bool needs { std.sys.Net, tls.Tls } {
+    let data = lane.caps.view_of()
+    if capsule_split(data[lane.caps_at..lane.caps.len()]).is_some() {
+        return true
+    }
+    if lane.tunnel.pending.len() > lane.tunnel.pending_at {
+        return true
+    }
+    if lane.tunnel.remote_end || lane.tunnel.h2_failed {
+        return true
+    }
+    TlsConn.pending_readable(lane.tunnel.conn)
+}
+
+pub fn h3_ip_lane_probe_readable(move lane: H3IpLane) -> (Option<H3IpLane>, bool)
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let H3IpLane { cli, sid, caps, caps_at, assigned, last_ns, remote_end } = move lane
+    let data = caps.view_of()
+    if capsule_split(data[caps_at..caps.len()]).is_some() {
+        return (.Some(H3IpLane { cli, sid, caps, caps_at, assigned, last_ns, remote_end }), true)
+    }
+    if remote_end {
+        return (.Some(H3IpLane { cli, sid, caps, caps_at, assigned, last_ns, remote_end }), true)
+    }
+    let driven: Result<(), http.h3.Error> = try {
+        Result.Ok(cli.drive_once(0u64)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    if driven is .Err(_) {
+        cli.close(http.h3.ERR_NO_ERROR, "probe")
+        return (.None, false)
+    }
+    let arrived = false
+    let failed = false
+    while cli.next_event() is .Some(ev) {
+        match ev {
+            .Data { stream_id, data, fin } => {
+                let same = stream_id.raw() == sid
+                if same {
+                    caps.push_bytes(data.view_of())
+                    if fin {
+                        remote_end = true
+                    }
+                    arrived = true
+                }
+                cli.recycle_buf(move data)
+            },
+            .Headers { stream_id, fin, .. } => {
+                if stream_id.raw() == sid && fin {
+                    remote_end = true
+                }
+            },
+            .Trailers { stream_id, .. } => {
+                if stream_id.raw() == sid {
+                    remote_end = true
+                }
+            },
+            .Finished { stream_id } => {
+                if stream_id.raw() == sid {
+                    remote_end = true
+                }
+            },
+            .StreamReset { stream_id, .. } => {
+                if stream_id.raw() == sid {
+                    failed = true
+                }
+            },
+            .Closed { .. } => {
+                failed = true
+            },
+            .Datagram { data, .. } => {
+                cli.recycle_buf(move data)
+            },
+            .SettingsReceived { .. } => {},
+            .InformationalHeaders { .. } => {},
+            .GoAway { .. } => {
+                failed = true
+            },
+        }
+    }
+    if failed {
+        cli.close(http.h3.ERR_NO_ERROR, "probe failed")
+        return (.None, false)
+    }
+    let next = H3IpLane { cli, sid, caps, caps_at, assigned, last_ns, remote_end }
+    let readable = arrived || remote_end
+    (.Some(move next), readable)
+}
+
+pub fn ip_carrier_probe_readable(move c: IpCarrier) -> (Option<IpCarrier>, bool)
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    match move c {
+        .H2(l) => {
+            let r = ip_lane_readable(l)
+            (.Some(IpCarrier.H2(l)), r)
+        },
+        .H3(l) => {
+            let (next, r) = h3_ip_lane_probe_readable(l)
+            match next {
+                .Some(back) => (.Some(IpCarrier.H3(back)), r),
+                .None => (.None, false),
+            }
+        },
+    }
+}
+
+pub fn ip_carrier_write_packet(move c: IpCarrier, packet: [u8], deadline: u64) -> Option<IpCarrier>
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    match move c {
+        .H2(l) => match ip_lane_write_packet(l, packet, deadline) {
+            .Some(back) => .Some(IpCarrier.H2(back)),
+            .None => .None,
+        },
+        .H3(l) => match h3_ip_lane_write_packet(l, packet) {
+            .Some(back) => .Some(IpCarrier.H3(back)),
+            .None => .None,
+        },
+    }
+}
+
+pub fn ip_carrier_write_udp(
+    move c: IpCarrier,
+    source: [u8],
+    destination: [u8],
+    source_port: u16,
+    destination_port: u16,
+    payload: [u8],
+    deadline: u64,
+) -> Option<IpCarrier>
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    match move c {
+        .H2(l) => match ip_lane_write_udp(l, source, destination, source_port, destination_port, payload, deadline) {
+            .Some(back) => .Some(IpCarrier.H2(back)),
+            .None => .None,
+        },
+        .H3(l) => match h3_ip_lane_write_udp(l, source, destination, source_port, destination_port, payload) {
+            .Some(back) => .Some(IpCarrier.H3(back)),
+            .None => .None,
+        },
+    }
+}

@@ -1,0 +1,408 @@
+namespace foxy
+
+/// One CONNECT-UDP target as its own stream on an HTTP/3 connection.
+pub linear struct H3UdpLane {
+    pub cli: http.h3.Client,
+    pub sid: u64,
+    pub caps: Vec<u8>,
+    pub caps_at: u64,
+    pub last_ns: u64,
+    pub remote_end: bool,
+}
+
+pub fn h3_udp_close(move lane: H3UdpLane)
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let H3UdpLane { cli, .. } = move lane
+    cli.close(http.h3.ERR_NO_ERROR, "done")
+}
+
+pub fn open_h3_udp(
+    edge_host: str,
+    edge_port: u16,
+    dial: str,
+    target_host: str,
+    target_port: u16,
+    pass: str,
+    upstream: Option<Upstream>,
+    ca_file: Option<str>,
+    head_timeout_ms: u64,
+) -> H3UdpLane
+    needs { quic.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { FoxyError } {
+    if upstream is .Some(_) {
+        fail msg("h3: --upstream is not carried by QUIC")
+    }
+    let addr = match h3_edge_addr(edge_host, edge_port, dial) {
+        .Ok(a) => a,
+        .Err(e) => fail e,
+    }
+    let qcfg = quic.ClientConfig {
+        server_name: edge_host.clone(),
+        alpn: ["h3"],
+        ca_pem: .None,
+        ca_file: ca_file.clone(),
+        verify: .VerifyPeer,
+        transport: quic.TransportConfig {
+            handshake_timeout_ms: head_timeout_ms,
+            max_idle_timeout_ms: 300_000u64,
+            max_udp_payload_size: 1350u64,
+        },
+    }
+    let h3cfg = http.h3.Config {
+        settings: http.h3.Settings { enable_connect_protocol: true },
+    }
+    let deadline = std.sys.Clock.now() + head_timeout_ms * 1_000_000u64
+    let cli = http.h3.Client.connect(addr, qcfg, h3cfg) catch {
+        e => fail FoxyError.Io
+    }
+    errdefer cli.destroy()
+    let edge = authority_of(edge_host, edge_port)
+    let path = udp_path(target_host, target_port)
+    let auth = std.text.concat("Bearer ", pass.clone())
+    let headers: Vec<http.h3.Header> = [
+        http.h3.Header.new(":method", "CONNECT"),
+        http.h3.Header.new(":protocol", "connect-udp"),
+        http.h3.Header.new(":scheme", "https"),
+        http.h3.Header.new(":authority", edge),
+        http.h3.Header.new(":path", path),
+        http.h3.Header.new("proxy-authorization", auth),
+        http.h3.Header.new("capsule-protocol", "?1"),
+    ]
+    let sid_q0 = cli.send_headers(headers, false) catch {
+        e => fail FoxyError.Io
+    }
+    let sid_raw = sid_q0.raw()
+    cli.flush() catch {
+        e => fail FoxyError.Io
+    }
+    let status: u16 = 0u16
+    let got_headers = false
+    while !got_headers {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            fail FoxyError.Io
+        }
+        let rem_ms = (deadline - now) / 1_000_000u64
+        let wait_ms = if rem_ms > 50u64 { 50u64 } else if rem_ms == 0u64 { 1u64 } else { rem_ms }
+        let driven: Result<(), http.h3.Error> = try {
+            cli.drive_once(wait_ms)?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e)
+        }
+        match driven {
+            .Ok(_) => {},
+            .Err(e) => {
+                if e is http.h3.Error.Timeout {
+                    continue
+                }
+                fail FoxyError.Io
+            },
+        }
+        while cli.next_event() is .Some(ev) {
+            match ev {
+                .Headers { stream_id, headers, .. } => {
+                    if stream_id.raw() == sid_raw {
+                        let s = h3_status_of(headers)
+                        if s != 0u16 {
+                            status = s
+                            got_headers = true
+                        }
+                    }
+                },
+                .Data { stream_id, data, .. } => {
+                    let same = stream_id.raw() == sid_raw
+                    cli.recycle_buf(move data)
+                    if same && !got_headers {
+                        fail FoxyError.Frame
+                    }
+                },
+                .Closed { is_application, code } => {
+                    let _ = is_application
+                    let _ = code
+                    fail FoxyError.Stream
+                },
+                .StreamReset { stream_id, error_code } => {
+                    let _ = error_code
+                    if stream_id.raw() == sid_raw {
+                        fail FoxyError.Stream
+                    }
+                },
+                .Datagram { data, .. } => {
+                    cli.recycle_buf(move data)
+                },
+                .Finished { stream_id } => {
+                    if stream_id.raw() == sid_raw && !got_headers {
+                        fail FoxyError.Stream
+                    }
+                },
+                .SettingsReceived { .. } => {},
+                .InformationalHeaders { .. } => {},
+                .Trailers { .. } => {},
+                .GoAway { id } => {
+                    if sid_raw >= id {
+                        fail FoxyError.Stream
+                    }
+                },
+            }
+        }
+    }
+    if status < 200u16 || status >= 300u16 {
+        fail FoxyError.Rejected { status }
+    }
+    H3UdpLane {
+        cli,
+        sid: sid_raw,
+        caps: Vec.new(),
+        caps_at: 0,
+        last_ns: 0,
+        remote_end: false,
+    }
+}
+
+pub fn h3_udp_lane_write(move lane: H3UdpLane, payload: [u8], deadline: u64) -> Option<H3UdpLane>
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = deadline
+    let H3UdpLane { cli, sid, caps, caps_at, last_ns, remote_end } = move lane
+    if remote_end {
+        h3_udp_close(move H3UdpLane { cli, sid, caps, caps_at, last_ns, remote_end })
+        return .None
+    }
+    let sid_res: Result<quic.StreamId, quic.Error> = try {
+        Result.Ok(quic.StreamId.from_raw(sid)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let sid_q = match sid_res {
+        .Ok(v) => v,
+        .Err(_) => {
+            h3_udp_close(move H3UdpLane { cli, sid, caps, caps_at, last_ns, remote_end })
+            return .None
+        },
+    }
+    let cap = udp_capsule(payload)
+    let sent: Result<(), http.h3.Error> = try {
+        cli.send_data(sid_q, cap.view_of(), false)?
+        cli.flush()?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e)
+    }
+    match sent {
+        .Ok(_) => .Some(H3UdpLane { cli, sid, caps, caps_at, last_ns, remote_end }),
+        .Err(e) => {
+            // A timeout is flow control, not a dead stream: keep the lane for
+            // the next datagram, the way the TLS carriers do.
+            if e is http.h3.Error.Timeout {
+                .Some(H3UdpLane { cli, sid, caps, caps_at, last_ns, remote_end })
+            } else {
+                h3_udp_close(move H3UdpLane { cli, sid, caps, caps_at, last_ns, remote_end })
+                .None
+            }
+        },
+    }
+}
+
+fn h3_udp_fill(move lane: H3UdpLane, wait_ms: u64) -> (Option<H3UdpLane>, u8)
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let H3UdpLane { cli, sid, caps, caps_at, last_ns, remote_end } = move lane
+    let driven: Result<(), http.h3.Error> = try {
+        Result.Ok(cli.drive_once(wait_ms)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    if driven is .Err(_) {
+        cli.close(http.h3.ERR_NO_ERROR, "drive")
+        return (.None, 2u8)
+    }
+    let data_arrived = false
+    let failed = false
+    while cli.next_event() is .Some(ev) {
+        match ev {
+            .Data { stream_id, data, fin } => {
+                let same = stream_id.raw() == sid
+                if same && !failed {
+                    caps.push_bytes(data.view_of())
+                    if fin {
+                        remote_end = true
+                    }
+                    data_arrived = true
+                }
+                cli.recycle_buf(move data)
+            },
+            .Headers { stream_id, fin, .. } => {
+                if stream_id.raw() == sid && fin {
+                    remote_end = true
+                }
+            },
+            .Trailers { stream_id, .. } => {
+                if stream_id.raw() == sid {
+                    remote_end = true
+                }
+            },
+            .Finished { stream_id } => {
+                if stream_id.raw() == sid {
+                    remote_end = true
+                }
+            },
+            .StreamReset { stream_id, .. } => {
+                if stream_id.raw() == sid {
+                    failed = true
+                }
+            },
+            .Closed { .. } => {
+                failed = true
+            },
+            .Datagram { data, .. } => {
+                cli.recycle_buf(move data)
+            },
+            .SettingsReceived { .. } => {},
+            .InformationalHeaders { .. } => {},
+            .GoAway { .. } => {
+                failed = true
+            },
+        }
+    }
+    if failed {
+        cli.close(http.h3.ERR_NO_ERROR, "failed")
+        return (.None, 2u8)
+    }
+    let next = H3UdpLane { cli, sid, caps, caps_at, last_ns, remote_end }
+    if data_arrived {
+        (.Some(move next), 0u8)
+    } else if remote_end {
+        h3_udp_close(move next)
+        (.None, 2u8)
+    } else {
+        (.Some(move next), 1u8)
+    }
+}
+
+pub fn h3_udp_lane_read(move lane: H3UdpLane, now: u64, wait_ms: u64) -> (Option<H3UdpLane>, Vec<u8>)
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop (cur: H3UdpLane = lane) {
+        let parsing = true
+        while parsing {
+            let data = cur.caps.view_of()
+            let slice = data[cur.caps_at..cur.caps.len()]
+            match udp_capsule_split(slice) {
+                .Some(pair) => {
+                    cur.caps_at += pair.0
+                    if pair.1.len() > 0 {
+                        cur.last_ns = now
+                        if cur.caps_at >= cur.caps.len() {
+                            cur.caps = Vec.new()
+                            cur.caps_at = 0
+                        } else if cur.caps_at >= 8192u64 {
+                            let src = cur.caps.view_of()
+                            cur.caps = udp_rx_tail(src, cur.caps_at)
+                            cur.caps_at = 0
+                        }
+                        return (.Some(move cur), pair.1)
+                    }
+                },
+                .None => {
+                    parsing = false
+                },
+            }
+        }
+        if cur.caps_at >= cur.caps.len() {
+            cur.caps = Vec.new()
+            cur.caps_at = 0
+        } else if cur.caps_at > 0 {
+            let src = cur.caps.view_of()
+            cur.caps = udp_rx_tail(src, cur.caps_at)
+            cur.caps_at = 0
+        }
+        if cur.caps.len() > UDP_DATAGRAM_MAX {
+            h3_udp_close(move cur)
+            return (.None, Vec.new())
+        }
+        let (filled, outcome) = h3_udp_fill(move cur, wait_ms)
+        match filled {
+            .None => return (.None, Vec.new()),
+            .Some(next) => {
+                if outcome == 0u8 {
+                    continue(next)
+                }
+                return (.Some(move next), Vec.new())
+            },
+        }
+    }
+}
+
+pub fn h3_udp_lane_probe_readable(move lane: H3UdpLane) -> (Option<H3UdpLane>, bool)
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let H3UdpLane { cli, sid, caps, caps_at, last_ns, remote_end } = move lane
+    let data = caps.view_of()
+    if udp_capsule_split(data[caps_at..caps.len()]).is_some() {
+        return (.Some(H3UdpLane { cli, sid, caps, caps_at, last_ns, remote_end }), true)
+    }
+    if remote_end {
+        return (.Some(H3UdpLane { cli, sid, caps, caps_at, last_ns, remote_end }), true)
+    }
+    let driven: Result<(), http.h3.Error> = try {
+        Result.Ok(cli.drive_once(0u64)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    if driven is .Err(_) {
+        cli.close(http.h3.ERR_NO_ERROR, "probe")
+        return (.None, false)
+    }
+    let arrived = false
+    let failed = false
+    while cli.next_event() is .Some(ev) {
+        match ev {
+            .Data { stream_id, data, fin } => {
+                let same = stream_id.raw() == sid
+                if same {
+                    caps.push_bytes(data.view_of())
+                    if fin {
+                        remote_end = true
+                    }
+                    arrived = true
+                }
+                cli.recycle_buf(move data)
+            },
+            .Headers { stream_id, fin, .. } => {
+                if stream_id.raw() == sid && fin {
+                    remote_end = true
+                }
+            },
+            .Trailers { stream_id, .. } => {
+                if stream_id.raw() == sid {
+                    remote_end = true
+                }
+            },
+            .Finished { stream_id } => {
+                if stream_id.raw() == sid {
+                    remote_end = true
+                }
+            },
+            .StreamReset { stream_id, .. } => {
+                if stream_id.raw() == sid {
+                    failed = true
+                }
+            },
+            .Closed { .. } => {
+                failed = true
+            },
+            .Datagram { data, .. } => {
+                cli.recycle_buf(move data)
+            },
+            .SettingsReceived { .. } => {},
+            .InformationalHeaders { .. } => {},
+            .GoAway { .. } => {
+                failed = true
+            },
+        }
+    }
+    if failed {
+        cli.close(http.h3.ERR_NO_ERROR, "probe failed")
+        return (.None, false)
+    }
+    let next = H3UdpLane { cli, sid, caps, caps_at, last_ns, remote_end }
+    let readable = arrived || remote_end
+    (.Some(move next), readable)
+}

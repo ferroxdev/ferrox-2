@@ -1,0 +1,458 @@
+namespace foxy
+
+/// Guardian's PKCE flow: the browser registers the code and this binary only verifies it.
+pub const PKCE_LOGIN_PATH: str = "/api/v2/vpn/login/android"
+pub const PKCE_VERIFY_PATH: str = "/api/v2/vpn/login/verify"
+const PKCE_VERIFIER_LEN: u64 = 128
+const PKCE_VERIFIER_ALPHABET: [u8; 66] = [
+    'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M',
+    'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z',
+    'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm',
+    'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z',
+    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '-', '.', '_', '~',
+]
+const PKCE_LANGUAGE: str = "en-US,en;q=0.5"
+
+pub fn pkce_verifier() -> Option<str> needs { std.sys.Random } {
+    let out = std.text.with_capacity(PKCE_VERIFIER_LEN)
+    while out.len() < PKCE_VERIFIER_LEN {
+        let raw: Option<Vec<u8>> = try {
+            .Some(random_bytes(PKCE_VERIFIER_LEN)?)
+        } catch {
+            err => .None,
+        }
+        let bytes = match raw {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let i: u64 = 0
+        while i < bytes.len() && out.len() < PKCE_VERIFIER_LEN {
+            let value = bytes[i].to_u64()
+            if value < 198u64 {
+                out.push_byte(PKCE_VERIFIER_ALPHABET[value % 66u64] & 127u8)
+            }
+            i += 1
+        }
+    }
+    .Some(out)
+}
+
+pub fn pkce_challenge(verifier: str) -> str {
+    let digest: [u8; 32] = sha256(std.bytes.of_str(verifier))
+    let out = std.text.with_capacity(64)
+    std.enc.push_base64(mut out, digest, 32u64, .UrlNoPad)
+    out
+}
+
+pub fn pkce_login_path(challenge: str) -> str {
+    let ua_enc = std.text.with_capacity(96)
+    std.enc.push_percent(mut ua_enc, API_USER_AGENT, .Component)
+    let out = std.text.with_capacity(256)
+    out.push(PKCE_LOGIN_PATH)
+    out.push("?code_challenge=")
+    out.push(challenge)
+    out.push("&code_challenge_method=S256&user_agent=")
+    out.push(ua_enc)
+    out.push("&utm_medium=vpn-client&utm_source=cli&iap=true")
+    out
+}
+
+pub fn pkce_start_url(guardian: Endpoint, verifier: str) -> str {
+    let url = std.text.with_capacity(128)
+    url.push("https://")
+    url.push(guardian.host)
+    url.push(pkce_login_path(pkce_challenge(verifier)))
+    url
+}
+
+pub fn pkce_verify_body(code: str, verifier: str) -> Body {
+    let fields: Vec<(str, str)> = Vec.with_capacity(2)
+    fields.push(("code".clone(), code.clone()))
+    fields.push(("code_verifier".clone(), verifier.clone()))
+    json_body(fields)
+}
+
+fn pkce_hex(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) }
+    else { .None }
+}
+
+fn pkce_percent_decode(text: str) -> str {
+    let bytes: [u8] = text
+    let has = false
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '%' {
+            has = true
+            break
+        }
+        i += 1
+    }
+    if !has {
+        return text.clone()
+    }
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    let at: u64 = 0
+    while at < bytes.len() {
+        if bytes[at] == '%' && at + 2 < bytes.len() {
+            let high = pkce_hex(bytes[at + 1])
+            let low = pkce_hex(bytes[at + 2])
+            if high is .Some(h) && low is .Some(l) {
+                let hv = match high { .Some(v) => v, .None => 0 }
+                let lv = match low { .Some(v) => v, .None => 0 }
+                out.push((hv << 4) | lv)
+                at += 3
+                continue
+            }
+        }
+        out.push(bytes[at])
+        at += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn pkce_slice(text: str, start: u64, end: u64) -> str {
+    let b: [u8] = text
+    std.text.from_utf8_lossy(b[start..end])
+}
+
+fn pkce_equals(text: str, expected: str) -> bool {
+    let a: [u8] = text
+    let b: [u8] = expected
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn pkce_exact_code(query: str) -> Option<str> {
+    let b: [u8] = query
+    let start: u64 = 0
+    while start <= b.len() {
+        let end = start
+        while end < b.len() && b[end] != '&' {
+            end += 1
+        }
+        let eq: Option<u64> = .None
+        let j: u64 = start
+        while j < end {
+            if b[j] == '=' {
+                eq = .Some(j)
+                break
+            }
+            j += 1
+        }
+        match eq {
+            .Some(at) => {
+                if pkce_equals(pkce_slice(query, start, at), "code") {
+                    return .Some(pkce_slice(query, at + 1, end))
+                }
+            },
+            .None => {},
+        }
+        if end >= b.len() {
+            break
+        }
+        start = end + 1
+    }
+    .None
+}
+
+fn pkce_find(text: str, needle: u8) -> Option<u64> {
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == needle {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn pkce_code_in(part: str) -> Option<str> {
+    match pkce_exact_code(part) {
+        .Some(v) => .Some(v),
+        .None => match pkce_find(part, '?') {
+            .Some(at) => pkce_exact_code(pkce_slice(part, at + 1, part.len())),
+            .None => .None,
+        },
+    }
+}
+
+pub fn parse_pkce_code(input: str) -> Option<str> {
+    let text = input.trim()
+    if text.len() == 0 {
+        return .None
+    }
+    let coded: Option<str> = match pkce_find(text, '?') {
+        .Some(at) => match pkce_code_in(pkce_slice(text, at + 1, text.len())) {
+            .Some(v) => .Some(v),
+            .None => match pkce_find(text, '#') {
+                .Some(h) => pkce_code_in(pkce_slice(text, h + 1, text.len())),
+                .None => .None,
+            },
+        },
+        .None => match pkce_find(text, '#') {
+            .Some(h) => match pkce_code_in(pkce_slice(text, h + 1, text.len())) {
+                .Some(v) => .Some(v),
+                .None => .None,
+            },
+            .None => match pkce_find(text, '=') {
+                .Some(at) => if pkce_equals(pkce_slice(text, 0, at), "code") {
+                    .Some(pkce_slice(text, at + 1, text.len()))
+                } else {
+                    .None
+                },
+                .None => .Some(text.clone()),
+            },
+        },
+    }
+    let raw = match coded {
+        .Some(v) => v,
+        .None => return .None,
+    };
+    let cut = pkce_trim_at(raw)
+    let decoded = pkce_percent_decode(cut)
+    let clean: std.bytes.Bytes = std.bytes.Bytes.with_capacity(decoded.len())
+    let db: [u8] = decoded
+    for i in 0..db.len() {
+        let c = db[i]
+        let ok = c < 128u8 && ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '_' || c == '.' || c == '~')
+        if ok {
+            clean.push_byte(c)
+        }
+    }
+    if clean.len() >= 8 { .Some(std.text.from_utf8_lossy(clean.view_of())) } else { .None }
+}
+
+fn pkce_trim_at(raw: str) -> str {
+    let b: [u8] = raw
+    let end = b.len()
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '&' || c == '#' || c == ' ' || c == '\n' || c == '\r' || c == '\t' {
+            end = i
+            break
+        }
+        i += 1
+    }
+    // K&R-style leading/trailing quote trim.
+    let start: u64 = 0
+    while start < end && (b[start] == '"' || b[start] == '\'') {
+        start += 1
+    }
+    while end > start && (b[end - 1] == '"' || b[end - 1] == '\'') {
+        end -= 1
+    }
+    pkce_slice(raw, start, end)
+}
+
+fn browser_say(text: str) needs { std.sys.Stdio } {
+    let r: Result<(), std.sys.IoError> = try {
+        std.sys.Stdio.write_out(text)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    let _ = r
+}
+
+fn browser_open_command(program: str, url: str) -> bool
+    needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, url)
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: true,
+    }
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try {
+        Result.Ok(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match spawned {
+        .Err(_) => false,
+        .Ok(child) => {
+            let detached = child.detach()
+            match move detached {
+                .Ok(_) => true,
+                .Err(std.sys.IoDetachError { child: worker, error: _ }) => {
+                    std.sys.IoChild.abort(move worker)
+                    false
+                },
+            }
+        },
+    }
+}
+
+fn browser_open(url: str) needs { std.sys.Process, std.sys.Stdio } {
+    let program = if std.os.target() is .MacOs {
+        "open"
+    } else if std.os.target() is .Windows {
+        "explorer"
+    } else {
+        "xdg-open"
+    }
+    if !browser_open_command(program, url) {
+        let line = std.text.concat("open this in a browser: ", url)
+        browser_say(std.text.concat(line, "\n"))
+    }
+}
+
+fn browser_ask(prompt: str) -> Option<str> needs { std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(0i32) {
+        return .None
+    }
+    browser_say(prompt)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    let done = false
+    while !done && buf.len() < 8192u64 {
+        let before = buf.len()
+        let n: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Stdio.read_in(mut buf)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let got = match n {
+            .Ok(v) => v,
+            .Err(_) => break,
+        }
+        if got == 0 {
+            break
+        }
+        let view = buf.view_of()
+        let k = before
+        while k < view.len() {
+            if view[k] == '\n' {
+                done = true
+                break
+            }
+            k += 1
+        }
+    }
+    if buf.len() == 0 {
+        return .None
+    }
+    let text = std.text.from_utf8_lossy(buf.view_of())
+    .Some(text)
+}
+
+pub fn browser_login(
+    email: str,
+    token_file_path: str,
+    code_arg: Option<str>,
+    no_open: bool,
+) -> Result<str, str>
+    needs {
+        std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc, tls.Tls } {
+    let guardian = match Endpoint.parse(GUARDIAN_SERVER) {
+        .Some(v) => v,
+        .None => return Result.Err("the Guardian endpoint did not parse"),
+    }
+    let verifier = match pkce_verifier() {
+        .Some(v) => v,
+        .None => return Result.Err("no randomness for the sign-in verifier"),
+    }
+    let tf = match TokenFile.new(token_file_path.clone(), email.clone()) {
+        .Some(v) => v,
+        .None => return Result.Err("the browser sign-in needs an account email and a token file path"),
+    }
+    let location = pkce_start_url(guardian.clone(), verifier.clone())
+    if no_open {
+        browser_say(std.text.concat(std.text.concat("open this in a browser: ", location), "\n"))
+    } else {
+        browser_say("opening the Firefox sign-in in your browser\n")
+        browser_open(location.clone())
+    }
+    let picked: Option<str> = match code_arg {
+        .Some(v) => {
+            if v.len() > 0 { .Some(v.clone()) } else { .None }
+        },
+        .None => browser_ask("after signing in, paste the code from the address bar: "),
+    }
+    let raw_code = match picked {
+        .Some(v) => v,
+        .None => return Result.Err("no terminal to ask for the code: pass --code or run from a terminal"),
+    }
+    let code = match parse_pkce_code(raw_code) {
+        .Some(v) => v,
+        .None => return Result.Err("the sign-in did not hand over a usable authorization code"),
+    }
+    let body = pkce_verify_body(code, verifier.clone())
+    let headers: Vec<(str, str)> = Vec.with_capacity(5)
+    headers.push(("User-Agent".clone(), API_USER_AGENT.clone()))
+    headers.push(("Accept".clone(), JSON_ACCEPT.clone()))
+    headers.push(("Connection".clone(), "close".clone()))
+    headers.push(("Content-Type".clone(), JSON_ACCEPT.clone()))
+    headers.push(("Accept-Language".clone(), PKCE_LANGUAGE.clone()))
+    let reply_res: Result<HttpReply, FoxyError> = try {
+        Result.Ok(http_request_tls(
+            guardian.host.clone(),
+            guardian.port,
+            "POST".clone(),
+            endpoint_url(guardian.clone(), PKCE_VERIFY_PATH.clone()),
+            headers,
+            body.bytes(),
+            20_000u64,
+            1_048_576u64,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let reply = match reply_res {
+        .Ok(v) => v,
+        .Err(err) => {
+            let text = error_text(err)
+            return Result.Err(std.text.concat("the sign-in could not be verified: ", text))
+        },
+    };
+    if reply.status != 200u16 {
+        let text = std.text.from_utf8_lossy(reply.body.view_of())
+        let b: [u8] = text
+        let take = if b.len() > 200u64 { 200u64 } else { b.len() }
+        let short = std.text.from_utf8_lossy(b[0..take])
+        let msg = std.text.with_capacity(128)
+        msg.push("the sign-in was not verified: HTTP ")
+        std.text.push_u64(mut msg, reply.status.to_u64())
+        msg.push(" ")
+        msg.push(short)
+        return Result.Err(msg)
+    }
+    let token = match reply.field("token") {
+        .Some(v) => if v.len() > 0 { v } else { return Result.Err("the sign-in returned no access token") },
+        .None => return Result.Err("the sign-in returned no access token"),
+    };
+    let expires_at = match jwt_expiry(token.clone()) {
+        .Some(v) => v,
+        .None => epoch_secs() + 86_400u64,
+    }
+    let auth = Auth {
+        access_token: token,
+        refresh_token: "".clone(),
+        expires_at,
+    }
+    if !TokenFile.save(tf, .Some(auth), .None) {
+        return Result.Err("the grant could not be written to the token file");
+    }
+    let done = std.text.with_capacity(128)
+    done.push("signed in; the grant is stored in ")
+    done.push(token_file_path)
+    done.push(", expires_at=")
+    std.text.push_u64(mut done, expires_at)
+    Result.Ok(done)
+}

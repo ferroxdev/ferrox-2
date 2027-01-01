@@ -1,0 +1,521 @@
+namespace foxy
+
+const H2_POOL_TTL_NS: u64 = 20_000_000_000u64
+const H2_POOL_MAX: u64 = 8u64
+const H3_POOL_MAX: u64 = 8u64
+const BUFS_POOL_MAX: u64 = 4u64
+
+pub struct CarrierDead {
+    pub key: u8,
+    pub host: str,
+    pub port: u16,
+    pub until: u64,
+}
+
+pub struct EdgeStrike {
+    pub host: str,
+    pub port: u16,
+    pub count: u32,
+    pub until: u64,
+}
+
+pub struct RelayBufs {
+    pub rx: std.bytes.Bytes,
+    pub out: Vec<u8>,
+    pub scratch: Vec<u8>,
+}
+
+pub struct H2PoolState {
+    pub idle: Vec<Tunnel>,
+    pub idle_h3: Vec<H3Tunnel>,
+    pub bufs: Vec<RelayBufs>,
+    pub carrier_dead: Vec<CarrierDead>,
+    pub edge_strikes: Vec<EdgeStrike>,
+    pub unauthenticated: bool,
+    pub limited_strikes: u32,
+    pub limited_until: u64,
+    pub selected_tcp: str,
+    pub selected_udp: str,
+    pub selected_ip: str,
+}
+
+const LANE_ENTRY_CAP: u64 = 32
+const EDGE_REST_SECS: u64 = 300
+const TUNNEL_STAYED_UP_NS: u64 = 300_000_000_000
+
+pub fn new_h2_pool() -> std.sync.Shared<std.sync.Mutex<H2PoolState>> {
+    std.sync.Shared.new_mutex<H2PoolState>(H2PoolState {
+        idle: Vec.new(),
+        idle_h3: Vec.new(),
+        bufs: Vec.new(),
+        carrier_dead: Vec.new(),
+        edge_strikes: Vec.new(),
+        unauthenticated: false,
+        limited_strikes: 0,
+        limited_until: 0,
+        selected_tcp: "".clone(),
+        selected_udp: "".clone(),
+        selected_ip: "".clone(),
+    })
+}
+
+fn host_same(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() {
+        return false
+    }
+    for i in 0..ab.len() {
+        let x = if ab[i] >= 'A' && ab[i] <= 'Z' { ab[i] + 32 } else { ab[i] }
+        let y = if bb[i] >= 'A' && bb[i] <= 'Z' { bb[i] + 32 } else { bb[i] }
+        if x != y {
+            return false
+        }
+    }
+    true
+}
+
+pub fn carrier_blocked(
+    pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
+    key: u8,
+    host: str,
+    port: u16,
+) -> bool needs { quic.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
+    let sh = pool.share()
+    let now = epoch_secs()
+    let blocked = std.sync.Shared.with_mutex<H2PoolState, bool>(sh, |mut state: H2PoolState| -> bool {
+        let hit = false
+        for entry in state.carrier_dead {
+            if entry.key == key && entry.port == port && entry.until > now && host_same(entry.host.clone(), host.clone()) {
+                hit = true
+            }
+        }
+        hit
+    })
+    std.sync.Shared.release_mutex_with<H2PoolState>(move sh, drop_pool_state)
+    blocked
+}
+
+pub fn remember_unanswered(
+    pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
+    key: u8,
+    host: str,
+    port: u16,
+    until: u64,
+) needs { quic.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
+    let sh = pool.share()
+    std.sync.Shared.with_mutex<H2PoolState, bool>(sh, |mut state: H2PoolState| -> bool {
+        let old = state.carrier_dead
+        state.carrier_dead = Vec.new()
+        let kept = false
+        for entry in move old {
+            if entry.key == key && entry.port == port && host_same(entry.host.clone(), host.clone()) {
+                state.carrier_dead.push(CarrierDead { key, host: host.clone(), port, until })
+                kept = true
+            } else {
+                state.carrier_dead.push(move entry)
+            }
+        }
+        if !kept {
+            if state.carrier_dead.len_linear() >= LANE_ENTRY_CAP {
+                let struck = false
+                let trimmed: Vec<CarrierDead> = Vec.new()
+                let stale = state.carrier_dead
+                state.carrier_dead = Vec.new()
+                for entry in move stale {
+                    if !struck {
+                        struck = true
+                    } else {
+                        trimmed.push(move entry)
+                    }
+                }
+                state.carrier_dead = trimmed
+            }
+            state.carrier_dead.push(CarrierDead { key, host: host.clone(), port, until })
+        }
+        true
+    })
+    std.sync.Shared.release_mutex_with<H2PoolState>(move sh, drop_pool_state)
+}
+
+pub fn carrier_answered(
+    pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
+    key: u8,
+    host: str,
+    port: u16,
+) needs { quic.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
+    let sh = pool.share()
+    std.sync.Shared.with_mutex<H2PoolState, bool>(sh, |mut state: H2PoolState| -> bool {
+        let old = state.carrier_dead
+        state.carrier_dead = Vec.new()
+        for entry in move old {
+            if !(entry.key == key && entry.port == port && host_same(entry.host.clone(), host.clone())) {
+                state.carrier_dead.push(move entry)
+            }
+        }
+        true
+    })
+    std.sync.Shared.release_mutex_with<H2PoolState>(move sh, drop_pool_state)
+}
+
+pub fn edge_resting(
+    pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
+    host: str,
+    port: u16,
+) -> bool needs { quic.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
+    let sh = pool.share()
+    let now = epoch_secs()
+    let resting = std.sync.Shared.with_mutex<H2PoolState, bool>(sh, |mut state: H2PoolState| -> bool {
+        let hit = false
+        for entry in state.edge_strikes {
+            if entry.port == port && entry.until > now && host_same(entry.host.clone(), host.clone()) {
+                hit = true
+            }
+        }
+        hit
+    })
+    std.sync.Shared.release_mutex_with<H2PoolState>(move sh, drop_pool_state)
+    resting
+}
+
+pub fn note_edge_end(
+    pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
+    host: str,
+    port: u16,
+    lasted_ns: u64,
+) needs { quic.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
+    let sh = pool.share()
+    let now = epoch_secs()
+    std.sync.Shared.with_mutex<H2PoolState, bool>(sh, |mut state: H2PoolState| -> bool {
+        let old = state.edge_strikes
+        state.edge_strikes = Vec.new()
+        let found = false
+        for entry in move old {
+            if entry.port == port && host_same(entry.host.clone(), host.clone()) {
+                found = true
+                if lasted_ns >= TUNNEL_STAYED_UP_NS {
+                    // a steady tunnel clears the streak
+                } else {
+                    let next = entry.count + 1
+                    let until = if next >= 2 { now + EDGE_REST_SECS } else { 0 }
+                    state.edge_strikes.push(EdgeStrike { host: entry.host.clone(), port, count: next, until })
+                }
+            } else {
+                state.edge_strikes.push(move entry)
+            }
+        }
+        if !found {
+            if lasted_ns < TUNNEL_STAYED_UP_NS {
+                if state.edge_strikes.len_linear() >= LANE_ENTRY_CAP {
+                    let trimmed: Vec<EdgeStrike> = Vec.new()
+                    let skipped = false
+                    let stale = state.edge_strikes
+                    state.edge_strikes = Vec.new()
+                    for entry in move stale {
+                        if !skipped {
+                            skipped = true
+                        } else {
+                            trimmed.push(move entry)
+                        }
+                    }
+                    state.edge_strikes = trimmed
+                }
+                state.edge_strikes.push(EdgeStrike { host: host.clone(), port, count: 1, until: 0 })
+            }
+        }
+        true
+    })
+    std.sync.Shared.release_mutex_with<H2PoolState>(move sh, drop_pool_state)
+}
+
+pub fn lane_is_unauthenticated(pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>) -> bool needs { quic.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
+    let sh = pool.share()
+    let flag = std.sync.Shared.with_mutex<H2PoolState, bool>(sh, |mut state: H2PoolState| -> bool { state.unauthenticated })
+    std.sync.Shared.release_mutex_with<H2PoolState>(move sh, drop_pool_state)
+    flag
+}
+
+pub fn lane_is_limited(pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>) -> bool needs { quic.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
+    let sh = pool.share()
+    let now = epoch_secs()
+    let flag = std.sync.Shared.with_mutex<H2PoolState, bool>(sh, |mut state: H2PoolState| -> bool { state.limited_until > now })
+    std.sync.Shared.release_mutex_with<H2PoolState>(move sh, drop_pool_state)
+    flag
+}
+
+pub fn refusal_backoff_secs(strikes: u32) -> u64 {
+    let shift = if strikes == 0 { 0 } else {
+        let s = strikes - 1
+        if s > 16 { 16 } else { s }
+    }
+    let wait: u64 = 30
+    let k: u32 = 0
+    while k < shift {
+        if wait >= 600 {
+            break
+        }
+        wait = wait * 2
+        k += 1
+    }
+    if wait > 600 { 600 } else { wait }
+}
+
+pub fn note_limited(pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>) needs { quic.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
+    let sh = pool.share()
+    let now = epoch_secs()
+    std.sync.Shared.with_mutex<H2PoolState, bool>(sh, |mut state: H2PoolState| -> bool {
+        let old_count = state.limited_strikes
+        state.limited_strikes = old_count + 1
+        state.limited_until = now + refusal_backoff_secs(old_count)
+        true
+    })
+    std.sync.Shared.release_mutex_with<H2PoolState>(move sh, drop_pool_state)
+}
+
+pub fn clear_limited(pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>) needs { quic.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
+    let sh = pool.share()
+    std.sync.Shared.with_mutex<H2PoolState, bool>(sh, |mut state: H2PoolState| -> bool {
+        state.limited_strikes = 0
+        state.limited_until = 0
+        true
+    })
+    std.sync.Shared.release_mutex_with<H2PoolState>(move sh, drop_pool_state)
+}
+
+pub fn set_unauthenticated(pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>, flag: bool) needs { quic.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
+    let sh = pool.share()
+    std.sync.Shared.with_mutex<H2PoolState, bool>(sh, |mut state: H2PoolState| -> bool {
+        state.unauthenticated = flag
+        true
+    })
+    std.sync.Shared.release_mutex_with<H2PoolState>(move sh, drop_pool_state)
+}
+
+pub fn note_tcp_carrier(pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>, carrier: str) -> bool needs { quic.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
+    note_carrier(pool, "tcp", carrier)
+}
+
+pub fn note_carrier(pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>, kind: str, carrier: str) -> bool needs { quic.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
+    let sh = pool.share()
+    let changed = std.sync.Shared.with_mutex<H2PoolState, bool>(sh, |mut state: H2PoolState| -> bool {
+        if kind == "tcp" {
+            if state.selected_tcp == carrier {
+                return false
+            }
+            state.selected_tcp = carrier.clone()
+            return true
+        }
+        if kind == "udp" {
+            if state.selected_udp == carrier {
+                return false
+            }
+            state.selected_udp = carrier.clone()
+            return true
+        }
+        if kind == "ip" {
+            if state.selected_ip == carrier {
+                return false
+            }
+            state.selected_ip = carrier.clone()
+            return true
+        }
+        false
+    })
+    std.sync.Shared.release_mutex_with<H2PoolState>(move sh, drop_pool_state)
+    changed
+}
+
+fn drop_pool_tunnel(move t: Tunnel) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
+    let Tunnel { conn, .. } = move t
+    conn.close()
+}
+
+fn drop_pool_h3(move h: H3Tunnel) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let H3Tunnel { cli, .. } = move h
+    cli.close(http.h3.ERR_NO_ERROR, "pool drop")
+}
+
+pub fn pool_take_bufs(pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>) -> RelayBufs
+    needs { quic.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
+    let sh = pool.share()
+    let taken: Option<RelayBufs> = std.sync.Shared.with_mutex<H2PoolState, Option<RelayBufs>>(sh, |mut state: H2PoolState| -> Option<RelayBufs> {
+        let res: Result<RelayBufs, std.NotFound> = try {
+            Result.Ok(state.bufs.pop()?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match res {
+            .Ok(b) => .Some(move b),
+            .Err(_) => .None,
+        }
+    })
+    std.sync.Shared.release_mutex_with<H2PoolState>(move sh, drop_pool_state)
+    match taken {
+        .Some(b) => {
+            b.rx.clear()
+            b.out.clear()
+            b.scratch.clear()
+            b
+        },
+        .None => RelayBufs {
+            rx: std.bytes.Bytes.with_capacity(131_072u64),
+            out: Vec.with_capacity(131_072u64),
+            scratch: Vec.with_capacity(262_144u64),
+        },
+    }
+}
+
+pub fn pool_put_bufs(pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>, move b: RelayBufs)
+    needs { quic.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
+    let sh = pool.share()
+    let overflow: Option<RelayBufs> = std.sync.Shared.with_mutex<H2PoolState, Option<RelayBufs>>(sh, |mut state: H2PoolState| -> Option<RelayBufs> {
+        if state.bufs.len() >= BUFS_POOL_MAX {
+            return .Some(move b)
+        }
+        state.bufs.push(move b)
+        .None
+    })
+    std.sync.Shared.release_mutex_with<H2PoolState>(move sh, drop_pool_state)
+    match overflow {
+        .Some(_) => {},
+        .None => {},
+    }
+}
+
+pub fn drop_pool_state(move state: H2PoolState) needs { quic.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
+    let H2PoolState { idle, idle_h3, .. } = move state
+    idle.drain_with(|move t: Tunnel| { drop_pool_tunnel(move t) })
+    idle_h3.drain_with(|move h: H3Tunnel| { drop_pool_h3(move h) })
+}
+
+pub fn pool_take(
+    pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
+    edge_host: str,
+    edge_port: u16,
+    edge_dial: str,
+) -> Option<Tunnel>
+    needs { quic.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
+    let sh = pool.share()
+    let now = std.sys.Clock.now()
+            let picked: Option<Tunnel> = std.sync.Shared.with_mutex<H2PoolState, Option<Tunnel>>(sh, |mut state: H2PoolState| -> Option<Tunnel> {
+                let keep: Vec<Tunnel> = Vec.with_capacity(state.idle.len_linear())
+                let found: Option<Tunnel> = .None
+                let has_found = false
+                while state.idle.len_linear() > 0 {
+                    let res: Result<Tunnel, std.NotFound> = try {
+                        Result.Ok(state.idle.pop_linear()?)
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    match res {
+                        .Ok(t) => {
+                            let idle_ok = now >= t.idle_ns && now - t.idle_ns < H2_POOL_TTL_NS
+                            if !idle_ok {
+                                drop_pool_tunnel(move t)
+                            } else if !has_found && t.edge_host == edge_host && t.edge_port == edge_port && t.edge_dial == edge_dial {
+                                let old = found
+                                found = .Some(move t)
+                                match old {
+                                    .Some(prev) => drop_pool_tunnel(move prev),
+                                    .None => {},
+                                }
+                                has_found = true
+                            } else {
+                                keep.push_linear(move t)
+                            }
+                        },
+                        .Err(_) => break,
+                    }
+                }
+                keep.drain_with(|move t2: Tunnel| { state.idle.push_linear(move t2) })
+                found
+            })
+    std.sync.Shared.release_mutex_with<H2PoolState>(move sh, drop_pool_state)
+    picked
+}
+
+pub fn pool_put(pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>, move t: Tunnel)
+    needs { quic.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
+    let sh = pool.share()
+    let now = std.sys.Clock.now()
+    let item = t
+    item.idle_ns = now
+    let overflow: Option<Tunnel> = std.sync.Shared.with_mutex<H2PoolState, Option<Tunnel>>(sh, |mut state: H2PoolState| -> Option<Tunnel> {
+        if state.idle.len_linear() >= H2_POOL_MAX {
+            return .Some(move item)
+        }
+        state.idle.push_linear(move item)
+        .None
+    })
+    std.sync.Shared.release_mutex_with<H2PoolState>(move sh, drop_pool_state)
+    match overflow {
+        .Some(bad) => drop_pool_tunnel(move bad),
+        .None => {},
+    }
+}
+
+pub fn pool_take_h3(
+    pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
+    edge_host: str,
+    edge_port: u16,
+    edge_dial: str,
+) -> Option<H3Tunnel>
+    needs { quic.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
+    let sh = pool.share()
+    let now = std.sys.Clock.now()
+    let picked: Option<H3Tunnel> = std.sync.Shared.with_mutex<H2PoolState, Option<H3Tunnel>>(sh, |mut state: H2PoolState| -> Option<H3Tunnel> {
+        let keep: Vec<H3Tunnel> = Vec.with_capacity(state.idle_h3.len_linear())
+        let found: Option<H3Tunnel> = .None
+        let has_found = false
+        while state.idle_h3.len_linear() > 0 {
+            let res: Result<H3Tunnel, std.NotFound> = try {
+                Result.Ok(state.idle_h3.pop_linear()?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match res {
+                .Ok(h) => {
+                    let idle_ok = now >= h.idle_ns && now - h.idle_ns < H2_POOL_TTL_NS
+                    if !idle_ok {
+                        drop_pool_h3(move h)
+                    } else if !has_found && h.edge_host == edge_host && h.edge_port == edge_port && h.edge_dial == edge_dial {
+                        let old = found
+                        found = .Some(move h)
+                        match old {
+                            .Some(prev) => drop_pool_h3(move prev),
+                            .None => {},
+                        }
+                        has_found = true
+                    } else {
+                        keep.push_linear(move h)
+                    }
+                },
+                .Err(_) => break,
+            }
+        }
+        keep.drain_with(|move h2: H3Tunnel| { state.idle_h3.push_linear(move h2) })
+        found
+    })
+    std.sync.Shared.release_mutex_with<H2PoolState>(move sh, drop_pool_state)
+    picked
+}
+
+pub fn pool_put_h3(pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>, move h: H3Tunnel)
+    needs { quic.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
+    let sh = pool.share()
+    let now = std.sys.Clock.now()
+    let item = h
+    item.idle_ns = now
+    let overflow: Option<H3Tunnel> = std.sync.Shared.with_mutex<H2PoolState, Option<H3Tunnel>>(sh, |mut state: H2PoolState| -> Option<H3Tunnel> {
+        if state.idle_h3.len_linear() >= H3_POOL_MAX {
+            return .Some(move item)
+        }
+        state.idle_h3.push_linear(move item)
+        .None
+    })
+    std.sync.Shared.release_mutex_with<H2PoolState>(move sh, drop_pool_state)
+    match overflow {
+        .Some(bad) => drop_pool_h3(move bad),
+        .None => {},
+    }
+}

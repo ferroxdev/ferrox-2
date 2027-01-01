@@ -1,0 +1,57 @@
+namespace foxy
+
+fn il_test_v4(id: u64, a: u8, b: u8, c: u8, d: u8) -> Assigned {
+    let addr: [u8; 16] = [0u8; 16]
+    addr[0] = a
+    addr[1] = b
+    addr[2] = c
+    addr[3] = d
+    Assigned { request_id: id, version: 4u8, address: addr, prefix: 32u8 }
+}
+
+fn il_test_v6(id: u64, tail: u8) -> Assigned {
+    let addr: [u8; 16] = [0u8; 16]
+    addr[0] = 0x20u8
+    addr[1] = 0x01u8
+    addr[15] = tail
+    Assigned { request_id: id, version: 6u8, address: addr, prefix: 128u8 }
+}
+
+fn il_test_v4_vec(id: u64, a: u8, b: u8, c: u8, d: u8) -> Vec<Assigned> {
+    let out: Vec<Assigned> = Vec.with_capacity(1)
+    out.push(il_test_v4(id, a, b, c, d))
+    out
+}
+
+test "ip lane address set keeps both asked families and rejects the rest" {
+    let grants: Vec<Assigned> = Vec.with_capacity(4)
+    grants.push(il_test_v4(1u64, 10u8, 0u8, 0u8, 2u8))
+    grants.push(il_test_v6(2u64, 7u8))
+    grants.push(il_test_v4(0u64, 10u8, 9u8, 9u8, 9u8))
+    grants.push(il_test_v4(2u64, 10u8, 8u8, 8u8, 8u8))
+    let set = address_set_merge(address_set_none(), grants)
+    assert set.width4 == 4u64
+    assert set.width6 == 16u64
+    assert set.v4[0] == 10u8 && set.v4[1] == 0u8 && set.v4[2] == 0u8 && set.v4[3] == 2u8
+    assert set.v6[0] == 0x20u8 && set.v6[1] == 0x01u8 && set.v6[15] == 7u8
+    assert address_set_has_any(set)
+    assert address_set_has_v4(set)
+    assert address_set_has_v6(set)
+}
+
+test "ip lane address set replacement revokes the omitted family" {
+    let first: Vec<Assigned> = Vec.with_capacity(2)
+    first.push(il_test_v4(1u64, 10u8, 0u8, 0u8, 2u8))
+    first.push(il_test_v6(2u64, 7u8))
+    let both = address_set_merge(address_set_none(), first)
+    let only_v4 = address_set_merge(both, il_test_v4_vec(1u64, 10u8, 0u8, 0u8, 3u8))
+    assert only_v4.width4 == 4u64
+    assert only_v4.width6 == 0u64
+    assert only_v4.v4[3] == 3u8
+    assert only_v4.v6[0] == 0u8 && only_v4.v6[15] == 0u8
+    assert address_set_has_any(only_v4)
+    let empty: Vec<Assigned> = Vec.new()
+    let none = address_set_merge(only_v4, empty)
+    assert none.width4 == 0u64 && none.width6 == 0u64
+    assert !address_set_has_any(none)
+}

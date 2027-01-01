@@ -1,0 +1,1362 @@
+namespace foxy
+
+const H2_PREFACE: [u8; 24] = [
+    'P', 'R', 'I', ' ', '*', ' ', 'H', 'T', 'T', 'P', '/', '2', '.', '0', 13, 10,
+    13, 10, 'S', 'M', 13, 10, 13, 10,
+]
+
+const H2_DATA: u8 = 0
+const H2_HEADERS: u8 = 1
+const H2_RST_STREAM: u8 = 3
+const H2_SETTINGS: u8 = 4
+const H2_PUSH_PROMISE: u8 = 5
+const H2_PING: u8 = 6
+const H2_GOAWAY: u8 = 7
+const H2_WINDOW_UPDATE: u8 = 8
+const H2_CONTINUATION: u8 = 9
+const H2_END_STREAM: u8 = 1
+const H2_ACK: u8 = 1
+const H2_END_HEADERS: u8 = 4
+const H2_PADDED: u8 = 8
+const H2_PRIORITY: u8 = 32
+
+const H2_WINDOW: i64 = 16 * 1024 * 1024
+const H2_DEFAULT_WINDOW: i64 = 65_535
+const H2_MAX_FRAME: u64 = 256 * 1024
+const H2_DEFAULT_MAX_FRAME: u64 = 16 * 1024
+const H2_CREDIT_FLOOR: u64 = 1_048_576
+
+const H2_EV_NONE: u8 = 0
+const H2_EV_DATA: u8 = 1
+const H2_EV_END: u8 = 2
+const H2_EV_STATUS: u8 = 3
+const H2_EV_TIMEOUT: u8 = 4
+const H2_EV_FAILED: u8 = 5
+
+const H2_STATE_FRAME: u8 = 0
+const H2_STATE_TIMEOUT: u8 = 1
+const H2_STATE_ENDED: u8 = 2
+const H2_STATE_ERROR: u8 = 3
+
+struct H2Raw {
+    pub state: u8,
+    pub kind: u8,
+    pub flags: u8,
+    pub stream: u32,
+    pub payload: Vec<u8>,
+}
+
+fn h2_push_u32(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24) & 255u32).to_u8())
+    out.push(((v >> 16) & 255u32).to_u8())
+    out.push(((v >> 8) & 255u32).to_u8())
+    out.push((v & 255u32).to_u8())
+}
+
+fn h2_push_u24(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 16) & 255u32).to_u8())
+    out.push(((v >> 8) & 255u32).to_u8())
+    out.push((v & 255u32).to_u8())
+}
+
+fn h2_be32(data: [u8]) -> u32 {
+    if data.len() < 4 {
+        return 0
+    }
+    (data[0].to_u32() << 24) | (data[1].to_u32() << 16) | (data[2].to_u32() << 8) | data[3].to_u32()
+}
+
+fn h2_be16(data: [u8]) -> u16 {
+    if data.len() < 2 {
+        return 0
+    }
+    (data[0].to_u16() << 8) | data[1].to_u16()
+}
+
+fn h2_frame(mut out: Vec<u8>, kind: u8, flags: u8, stream: u32, payload: [u8]) {
+    let len = payload.len().to_u32() & 0x00ff_ffffu32
+    h2_push_u24(mut out, len)
+    out.push(kind)
+    out.push(flags)
+    h2_push_u32(mut out, stream & 0x7fff_ffffu32)
+    out.push_bytes(payload)
+}
+
+fn h2_hpack_int(mut out: Vec<u8>, prefix: u8, mask: u8, value: u64) {
+    let max = (1u64 << prefix) - 1
+    if value < max {
+        out.push(mask | (value.to_u8() & max.to_u8()))
+        return
+    }
+    out.push(mask | max.to_u8())
+    let rest = value - max
+    while rest >= 128 {
+        out.push(((rest & 127u64).to_u8()) | 128u8)
+        rest = rest >> 7
+    }
+    out.push(rest.to_u8())
+}
+
+fn h2_literal(mut out: Vec<u8>, name: str, value: str) {
+    let nb: [u8] = name
+    let vb: [u8] = value
+    out.push(0u8)
+    h2_hpack_int(mut out, 7u8, 0u8, nb.len())
+    out.push_bytes(nb)
+    h2_hpack_int(mut out, 7u8, 0u8, vb.len())
+    out.push_bytes(vb)
+}
+
+fn h2_connect_block(target: str, pass: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(target.len() * 2 + pass.len() + 64)
+    h2_literal(mut out, ":method", "CONNECT")
+    h2_literal(mut out, ":authority", target)
+    let auth = std.text.concat("Bearer ", pass)
+    h2_literal(mut out, "proxy-authorization", auth)
+    out
+}
+
+fn h2_ubytes_eq(data: [u8], text: str) -> bool {
+    let tb: [u8] = text
+    if data.len() != tb.len() {
+        return false
+    }
+    for i in 0..tb.len() {
+        if data[i] != tb[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn h2_status_from_fields(fields: Vec<http.H2Field>) -> Option<u16> {
+    for f in fields {
+        let nb: [u8] = f.name.view_of()
+        if h2_ubytes_eq(nb, ":status") {
+            let vb: [u8] = f.value.view_of()
+            if vb.len() != 3 {
+                return .None
+            }
+            if vb[0] < '0' || vb[0] > '9' || vb[1] < '0' || vb[1] > '9' || vb[2] < '0' || vb[2] > '9' {
+                return .None
+            }
+            let code = (vb[0] - '0').to_u64() * 100 + (vb[1] - '0').to_u64() * 10 + (vb[2] - '0').to_u64()
+            return .Some(code.to_u16())
+        }
+    }
+    .None
+}
+
+fn h2_new_tunnel(move conn: TlsConn, edge_host: str, edge_port: u16, edge_dial: str, opened_ns: u64) -> Tunnel {
+    Tunnel {
+        conn,
+        tail: Vec.new(),
+        h2: true,
+        hp: http.Hpack.new(),
+        wire: std.bytes.Bytes.new(),
+        wire_at: 0,
+        pending: Vec.new(),
+        pending_at: 0,
+        stream_id: 1,
+        conn_window: H2_DEFAULT_WINDOW,
+        stream_window: H2_DEFAULT_WINDOW,
+        peer_initial: H2_DEFAULT_WINDOW,
+        max_frame: H2_DEFAULT_MAX_FRAME,
+        credit: 0,
+        remote_end: false,
+        head_block: Vec.new(),
+        head_active: false,
+        status_done: false,
+        status_code: 0,
+        local_end: false,
+        h2_failed: false,
+        goaway: false,
+        edge_host: edge_host.clone(),
+        edge_port,
+        edge_dial: edge_dial.clone(),
+        opened_ns,
+        idle_ns: 0,
+    }
+}
+
+// The tunnel is threaded by value: its TlsConn is linear, so each I/O step consumes it
+// and hands back the next one; a failed step closes it before the failure escapes.
+fn h2_write_raw(move t: Tunnel, data: [u8], deadline: u64) -> Tunnel
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { FoxyError } {
+    let old = move t.conn
+    let next = old.write_all(data, deadline)?
+    Tunnel { conn: next, ..t }
+}
+
+fn h2_send_frame(move t: Tunnel, deadline: u64, kind: u8, flags: u8, stream: u32, payload: [u8]) -> Tunnel
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { FoxyError } {
+    let len = payload.len().to_u32() & 0x00ff_ffffu32
+    let head: [u8; 9] = [0u8; 9]
+    head[0] = ((len >> 16) & 255u32).to_u8()
+    head[1] = ((len >> 8) & 255u32).to_u8()
+    head[2] = (len & 255u32).to_u8()
+    head[3] = kind
+    head[4] = flags
+    let s = stream & 0x7fff_ffffu32
+    head[5] = ((s >> 24) & 255u32).to_u8()
+    head[6] = ((s >> 16) & 255u32).to_u8()
+    head[7] = ((s >> 8) & 255u32).to_u8()
+    head[8] = (s & 255u32).to_u8()
+    let old = move t.conn
+    let next = old.write_pair(head, payload, deadline)?
+    Tunnel { conn: next, ..t }
+}
+
+fn h2_new_session(
+    edge_host: str,
+    edge_port: u16,
+    dial: str,
+    upstream: Option<Upstream>,
+    head_timeout_ms: u64,
+) -> Tunnel
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls }
+    fails { FoxyError } {
+    let conn: TlsConn = open_edge_tls(edge_host, edge_port, dial, head_timeout_ms, 1, upstream)?
+    let negotiated = conn.alpn() ?? ""
+    if negotiated != "h2" {
+        conn.close()
+        fail msg("edge: TLS did not negotiate h2 (got '$negotiated')")
+    }
+    let deadline = std.sys.Clock.now() + head_timeout_ms * 1_000_000u64
+    let opening: Vec<u8> = Vec.with_capacity(160)
+    opening.push_bytes(H2_PREFACE)
+    let settings: [u8; 30] = [
+        0, 4, 1, 0, 0, 0,
+        0, 5, 0, 4, 0, 0,
+        0, 2, 0, 0, 0, 0,
+        0, 1, 0, 0, 0, 0,
+        0, 8, 0, 0, 0, 1,
+    ]
+    h2_frame(mut opening, H2_SETTINGS, 0u8, 0u32, settings)
+    let inc = (H2_WINDOW - H2_DEFAULT_WINDOW).to_u32()
+    let inc_bytes: Vec<u8> = Vec.with_capacity(4)
+    h2_push_u32(mut inc_bytes, inc)
+    h2_frame(mut opening, H2_WINDOW_UPDATE, 0u8, 0u32, inc_bytes.view_of())
+    let opened_ns = std.sys.Clock.now()
+    let t = h2_new_tunnel(conn, edge_host.clone(), edge_port, dial.clone(), opened_ns)
+    h2_write_raw(t, opening.view_of(), deadline)?
+}
+
+pub fn open_edge_tunnel_h2(
+    edge_host: str,
+    edge_port: u16,
+    dial: str,
+    target: str,
+    pass: str,
+    upstream: Option<Upstream>,
+    head_timeout_ms: u64,
+) -> Tunnel
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls }
+    fails { FoxyError } {
+    let deadline = std.sys.Clock.now() + head_timeout_ms * 1_000_000u64
+    let t = h2_new_session(edge_host, edge_port, dial, upstream, head_timeout_ms)?
+    h2_send_connect(t, target, pass, deadline)?
+}
+
+pub fn open_edge_tunnel_h2_udp(
+    edge_host: str,
+    edge_port: u16,
+    dial: str,
+    target_host: str,
+    target_port: u16,
+    pass: str,
+    upstream: Option<Upstream>,
+    head_timeout_ms: u64,
+) -> Tunnel
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls }
+    fails { FoxyError } {
+    let deadline = std.sys.Clock.now() + head_timeout_ms * 1_000_000u64
+    let t = h2_new_session(edge_host, edge_port, dial, upstream, head_timeout_ms)?
+    let authority = authority_of(edge_host, edge_port)
+    h2_send_connect_udp(t, authority, target_host, target_port, pass, deadline)?
+}
+
+pub fn open_edge_tunnel_h2_ip(
+    edge_host: str,
+    edge_port: u16,
+    dial: str,
+    pass: str,
+    upstream: Option<Upstream>,
+    head_timeout_ms: u64,
+) -> Tunnel
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls }
+    fails { FoxyError } {
+    let deadline = std.sys.Clock.now() + head_timeout_ms * 1_000_000u64
+    let t = h2_new_session(edge_host, edge_port, dial, upstream, head_timeout_ms)?
+    let authority = authority_of(edge_host, edge_port)
+    h2_send_connect_ip(t, authority, pass, deadline)?
+}
+
+fn h2_send_connect_ip(
+    move session: Tunnel,
+    edge_authority: str,
+    pass: str,
+    deadline: u64,
+) -> Tunnel
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { FoxyError } {
+    let t = session
+    t.pending = Vec.new()
+    t.pending_at = 0
+    t.head_block = Vec.new()
+    t.head_active = false
+    t.remote_end = false
+    t.local_end = false
+    t.status_done = false
+    t.status_code = 0
+    t.stream_window = t.peer_initial
+    let block = connect_ip(edge_authority, "*", IpProto.Any, pass)
+    let sid = t.stream_id
+    let sent = h2_send_frame(t, deadline, H2_HEADERS, H2_END_HEADERS, sid, block.view_of())?
+    let (opened, ev, status) = h2_pump(sent, deadline, deadline, 1u8)?
+    if ev == H2_EV_STATUS {
+        if status < 200 || status >= 300 {
+            opened.conn.close()
+            fail FoxyError.Rejected { status }
+        }
+        return opened
+    }
+    if ev == H2_EV_FAILED {
+        opened.conn.close()
+        fail FoxyError.Frame
+    }
+    opened.conn.close()
+    fail FoxyError.Io
+}
+
+pub fn h2_open_ip_stream(move t: Tunnel, pass: str, deadline: u64) -> Tunnel
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { FoxyError } {
+    if !t.h2 {
+        t.conn.close()
+        fail msg("h2: tunnel is not HTTP/2")
+    }
+    if t.h2_failed || !t.local_end || !t.remote_end {
+        t.conn.close()
+        fail msg("h2: session is not idle")
+    }
+    let sid = t.stream_id
+    if sid >= 0x7fff_fffeu32 {
+        t.conn.close()
+        fail msg("h2: stream ids exhausted")
+    }
+    t.stream_id = sid + 2
+    let authority = authority_of(t.edge_host, t.edge_port)
+    h2_send_connect_ip(t, authority, pass, deadline)?
+}
+
+fn h2_send_connect(move session: Tunnel, target: str, pass: str, deadline: u64) -> Tunnel
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { FoxyError } {
+    let t = session
+    t.pending = Vec.new()
+    t.pending_at = 0
+    t.head_block = Vec.new()
+    t.head_active = false
+    t.remote_end = false
+    t.local_end = false
+    t.status_done = false
+    t.status_code = 0
+    t.stream_window = t.peer_initial
+    let block = h2_connect_block(target, pass)
+    let sid = t.stream_id
+    let sent = h2_send_frame(t, deadline, H2_HEADERS, H2_END_HEADERS, sid, block.view_of())?
+    let (opened, ev, status) = h2_pump(sent, deadline, deadline, 1u8)?
+    if ev == H2_EV_STATUS {
+        if status < 200 || status >= 300 {
+            opened.conn.close()
+            fail FoxyError.Rejected { status }
+        }
+        return opened
+    }
+    if ev == H2_EV_FAILED {
+        opened.conn.close()
+        fail FoxyError.Frame
+    }
+    opened.conn.close()
+    fail FoxyError.Io
+}
+
+fn h2_send_connect_udp(
+    move session: Tunnel,
+    edge_authority: str,
+    target_host: str,
+    target_port: u16,
+    pass: str,
+    deadline: u64,
+) -> Tunnel
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { FoxyError } {
+    let t = session
+    t.pending = Vec.new()
+    t.pending_at = 0
+    t.head_block = Vec.new()
+    t.head_active = false
+    t.remote_end = false
+    t.local_end = false
+    t.status_done = false
+    t.status_code = 0
+    t.stream_window = t.peer_initial
+    let block = udp_connect_block(edge_authority, target_host, target_port, pass)
+    let sid = t.stream_id
+    let sent = h2_send_frame(t, deadline, H2_HEADERS, H2_END_HEADERS, sid, block.view_of())?
+    let (opened, ev, status) = h2_pump(sent, deadline, deadline, 1u8)?
+    if ev == H2_EV_STATUS {
+        if status < 200 || status >= 300 {
+            opened.conn.close()
+            fail FoxyError.Rejected { status }
+        }
+        return opened
+    }
+    if ev == H2_EV_FAILED {
+        opened.conn.close()
+        fail FoxyError.Frame
+    }
+    opened.conn.close()
+    fail FoxyError.Io
+}
+
+pub fn h2_can_reuse(t: Tunnel) -> bool {
+    t.h2 && !t.h2_failed && !t.goaway && t.local_end && t.remote_end
+}
+
+pub fn h2_open_stream(move t: Tunnel, target: str, pass: str, deadline: u64) -> Tunnel
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { FoxyError } {
+    if !t.h2 {
+        t.conn.close()
+        fail msg("h2: tunnel is not HTTP/2")
+    }
+    if t.h2_failed || !t.local_end || !t.remote_end {
+        t.conn.close()
+        fail msg("h2: session is not idle")
+    }
+    let sid = t.stream_id
+    if sid >= 0x7fff_fffeu32 {
+        t.conn.close()
+        fail msg("h2: stream ids exhausted")
+    }
+    t.stream_id = sid + 2
+    h2_send_connect(t, target, pass, deadline)?
+}
+
+pub fn h2_open_udp_stream(
+    move t: Tunnel,
+    target_host: str,
+    target_port: u16,
+    pass: str,
+    deadline: u64,
+) -> Tunnel
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { FoxyError } {
+    if !t.h2 {
+        t.conn.close()
+        fail msg("h2: tunnel is not HTTP/2")
+    }
+    if t.h2_failed || !t.local_end || !t.remote_end {
+        t.conn.close()
+        fail msg("h2: session is not idle")
+    }
+    let sid = t.stream_id
+    if sid >= 0x7fff_fffeu32 {
+        t.conn.close()
+        fail msg("h2: stream ids exhausted")
+    }
+    t.stream_id = sid + 2
+    let authority = authority_of(t.edge_host, t.edge_port)
+    h2_send_connect_udp(t, authority, target_host, target_port, pass, deadline)?
+}
+
+pub fn h2_prepare_reuse(move t: Tunnel, deadline: u64) -> Tunnel
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { FoxyError } {
+    if t.h2_failed || t.credit == 0 {
+        return t
+    }
+    let grant = t.credit.to_u32()
+    t.credit = 0
+    let frame: [u8; 13] = [0u8; 13]
+    frame[2] = 4u8
+    frame[3] = H2_WINDOW_UPDATE
+    frame[9] = ((grant >> 24) & 255u32).to_u8()
+    frame[10] = ((grant >> 16) & 255u32).to_u8()
+    frame[11] = ((grant >> 8) & 255u32).to_u8()
+    frame[12] = (grant & 255u32).to_u8()
+    h2_write_raw(t, frame, deadline)?
+}
+
+fn h2_wire_consume(mut t: Tunnel, at: u64) {
+    t.wire_at = at
+    if t.wire_at >= t.wire.len() {
+        t.wire.clear()
+        t.wire_at = 0
+    }
+}
+
+fn h2_next_raw(move t: Tunnel, deadline: u64) -> (Tunnel, H2Raw)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { FoxyError } {
+    loop (cur: Tunnel = t) {
+        let avail = cur.wire.len() - cur.wire_at
+        if avail >= 9 {
+            let at = cur.wire_at
+            let h = cur.wire.view_of()
+            let len = (h[at].to_u64() << 16) | (h[at + 1].to_u64() << 8) | h[at + 2].to_u64()
+            if len > H2_MAX_FRAME {
+                return (cur, H2Raw { state: H2_STATE_ERROR, kind: 0, flags: 0, stream: 0, payload: Vec.new() })
+            }
+            if avail >= 9 + len {
+                let kind = h[at + 3]
+                let flags = h[at + 4]
+                let stream = ((h[at + 5].to_u32() << 24) | (h[at + 6].to_u32() << 16) | (h[at + 7].to_u32() << 8) | h[at + 8].to_u32()) & 0x7fff_ffffu32
+                let payload: Vec<u8> = Vec.with_capacity(len)
+                let pstart = at + 9
+                let pend = pstart + len
+                payload.push_bytes(h[pstart..pend])
+                h2_wire_consume(mut cur, pend)
+                return (cur, H2Raw { state: H2_STATE_FRAME, kind, flags, stream, payload })
+            }
+        }
+        if cur.wire_at > 0 {
+            cur.wire.consume(cur.wire_at)
+            cur.wire_at = 0
+        }
+        let old = move cur.conn
+        let (next, step, added) = old.read_into(mut cur.wire, 262_144, deadline)?
+        let _ = added
+        let t2 = Tunnel { conn: next, ..cur }
+        match step {
+            ReadStep.Data => {
+                continue(t2)
+            },
+            ReadStep.Ended => {
+                return (t2, H2Raw { state: H2_STATE_ENDED, kind: 0, flags: 0, stream: 0, payload: Vec.new() })
+            },
+            ReadStep.TimedOut => {
+                return (t2, H2Raw { state: H2_STATE_TIMEOUT, kind: 0, flags: 0, stream: 0, payload: Vec.new() })
+            },
+        }
+    }
+}
+
+fn h2_data_range(flags: u8, raw: [u8]) -> (u64, u64) {
+    if (flags & H2_PADDED) == 0 {
+        return (0u64, raw.len())
+    }
+    if raw.len() == 0 {
+        return (0u64, 0u64)
+    }
+    let pad = raw[0].to_u64()
+    if 1 + pad > raw.len() {
+        return (0u64, 0u64)
+    }
+    (1u64, raw.len() - pad)
+}
+
+fn h2_headers_slice(flags: u8, raw: [u8]) -> (u64, u64) {
+    let start: u64 = 0
+    let end: u64 = raw.len()
+    if (flags & H2_PADDED) != 0 {
+        if raw.len() == 0 {
+            return (0u64, 0u64)
+        }
+        let pad = raw[0].to_u64()
+        if 1 + pad > raw.len() {
+            return (0u64, 0u64)
+        }
+        start = 1
+        end = raw.len() - pad
+    }
+    if (flags & H2_PRIORITY) != 0 {
+        if start + 5 > end {
+            return (0u64, 0u64)
+        }
+        start += 5
+    }
+    (start, end)
+}
+
+fn h2_append_range(mut out: Vec<u8>, raw: [u8], start: u64, end: u64) {
+    if end > start {
+        out.push_bytes(raw[start..end])
+    }
+}
+
+fn h2_decode_status(mut t: Tunnel, block: [u8]) -> Option<u16> {
+    let fields: Result<Vec<http.H2Field>, http.HpackError> = try {
+        Result.Ok(t.hp.decode(block)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    match fields {
+        .Ok(fs) => h2_status_from_fields(fs),
+        .Err(_) => .None,
+    }
+}
+
+fn h2_apply_settings(mut t: Tunnel, payload: [u8]) {
+    let data = payload
+    let at: u64 = 0
+    while at + 6 <= data.len() {
+        let id = h2_be16(data[at..at + 2])
+        let val = h2_be32(data[at + 2..at + 6])
+        if id == 4u16 && val <= 0x7fff_ffffu32 {
+            let new_initial = val.to_i64()
+            let delta = new_initial - t.peer_initial
+            t.peer_initial = new_initial
+            t.stream_window += delta
+        } else if id == 5u16 && val >= H2_DEFAULT_MAX_FRAME.to_u32() && val <= H2_MAX_FRAME.to_u32() {
+            t.max_frame = val.to_u64()
+        }
+        at += 6
+    }
+}
+
+fn h2_flush_credit(move t: Tunnel, deadline: u64) -> Tunnel
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { FoxyError } {
+    if t.credit < H2_CREDIT_FLOOR {
+        return t
+    }
+    let grant = t.credit.to_u32()
+    t.credit = 0
+    if t.h2_failed {
+        return t
+    }
+    let g0 = ((grant >> 24) & 255u32).to_u8()
+    let g1 = ((grant >> 16) & 255u32).to_u8()
+    let g2 = ((grant >> 8) & 255u32).to_u8()
+    let g3 = (grant & 255u32).to_u8()
+    if !t.remote_end {
+        let sid = t.stream_id
+        let pair: [u8; 26] = [0u8; 26]
+        pair[2] = 4u8
+        pair[3] = H2_WINDOW_UPDATE
+        pair[5] = ((sid >> 24) & 255u32).to_u8()
+        pair[6] = ((sid >> 16) & 255u32).to_u8()
+        pair[7] = ((sid >> 8) & 255u32).to_u8()
+        pair[8] = (sid & 255u32).to_u8()
+        pair[9] = g0
+        pair[10] = g1
+        pair[11] = g2
+        pair[12] = g3
+        pair[15] = 4u8
+        pair[16] = H2_WINDOW_UPDATE
+        pair[22] = g0
+        pair[23] = g1
+        pair[24] = g2
+        pair[25] = g3
+        return h2_write_raw(t, pair, deadline)?
+    }
+    let one: [u8; 13] = [0u8; 13]
+    one[2] = 4u8
+    one[3] = H2_WINDOW_UPDATE
+    one[9] = g0
+    one[10] = g1
+    one[11] = g2
+    one[12] = g3
+    h2_write_raw(t, one, deadline)?
+}
+
+fn h2_handle_headers(mut t: Tunnel, flags: u8, block: [u8], want_status: u8) -> (u8, u16) {
+    if (flags & H2_END_STREAM) != 0 {
+        t.remote_end = true
+    }
+    if (flags & H2_END_HEADERS) == 0 {
+        h2_append_range(mut t.head_block, block, 0u64, block.len())
+        t.head_active = true
+        return (H2_EV_NONE, 0u16)
+    }
+    let status_opt = h2_decode_status(mut t, block)
+    match status_opt {
+        .Some(code) => {
+            if !t.status_done {
+                t.status_done = true
+                t.status_code = code
+                if want_status == 1 {
+                    return (H2_EV_STATUS, code)
+                }
+            }
+            if t.remote_end && t.pending.len() == t.pending_at {
+                return (H2_EV_END, 0u16)
+            }
+            (H2_EV_NONE, 0u16)
+        },
+        .None => {
+            if t.remote_end && t.pending.len() == t.pending_at {
+                return (H2_EV_END, 0u16)
+            }
+            (H2_EV_NONE, 0u16)
+        },
+    }
+}
+
+fn h2_pump(move t: Tunnel, read_deadline: u64, write_deadline: u64, want_status: u8) -> (Tunnel, u8, u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { FoxyError } {
+    loop (cur: Tunnel = t) {
+        if cur.h2_failed {
+            return (cur, H2_EV_FAILED, 0u16)
+        }
+        let next = h2_next_raw(cur, read_deadline)?
+        cur = next.0
+        let raw = next.1
+        if raw.state == H2_STATE_TIMEOUT {
+            return (cur, H2_EV_TIMEOUT, 0u16)
+        }
+        if raw.state == H2_STATE_ENDED {
+            return (cur, H2_EV_END, 0u16)
+        }
+        if raw.state == H2_STATE_ERROR {
+            cur.h2_failed = true
+            return (cur, H2_EV_FAILED, 0u16)
+        }
+        let kind = raw.kind
+        let flags = raw.flags
+        let stream = raw.stream
+        if kind == H2_DATA {
+            if stream == cur.stream_id {
+                let pv = raw.payload.view_of()
+                let range = h2_data_range(flags, pv)
+                if (flags & H2_END_STREAM) != 0 {
+                    cur.remote_end = true
+                }
+                if range.1 > range.0 {
+                    if cur.pending.len() == cur.pending_at && range.0 == 0 && range.1 == raw.payload.len() {
+                        cur.pending = raw.payload
+                        cur.pending_at = 0
+                    } else {
+                        h2_append_range(mut cur.pending, pv, range.0, range.1)
+                    }
+                    return (cur, H2_EV_DATA, 0u16)
+                }
+                if cur.remote_end {
+                    return (cur, H2_EV_END, 0u16)
+                }
+            }
+        } else if kind == H2_HEADERS {
+            if stream == cur.stream_id {
+                let pv = raw.payload.view_of()
+                let range = h2_headers_slice(flags, pv)
+                if cur.head_active {
+                    h2_append_range(mut cur.head_block, pv, range.0, range.1)
+                    if (flags & H2_END_HEADERS) != 0 {
+                        cur.head_active = false
+                        let whole = cur.head_block
+                        cur.head_block = Vec.new()
+                        let handled = h2_handle_headers(mut cur, flags, whole.view_of(), want_status)
+                        if handled.0 != H2_EV_NONE {
+                            return (cur, handled.0, handled.1)
+                        }
+                    }
+                } else {
+                    let block: Vec<u8> = Vec.with_capacity(range.1 - range.0)
+                    h2_append_range(mut block, pv, range.0, range.1)
+                    if (flags & H2_END_HEADERS) == 0 {
+                        cur.head_block = block
+                        cur.head_active = true
+                    } else {
+                        let handled = h2_handle_headers(mut cur, flags, block.view_of(), want_status)
+                        if handled.0 != H2_EV_NONE {
+                            return (cur, handled.0, handled.1)
+                        }
+                    }
+                }
+            }
+        } else if kind == H2_CONTINUATION {
+            if stream == cur.stream_id && cur.head_active {
+                h2_append_range(mut cur.head_block, raw.payload.view_of(), 0u64, raw.payload.len())
+                if (flags & H2_END_HEADERS) != 0 {
+                    cur.head_active = false
+                    let whole = cur.head_block
+                    cur.head_block = Vec.new()
+                    let handled = h2_handle_headers(mut cur, flags, whole.view_of(), want_status)
+                    if handled.0 != H2_EV_NONE {
+                        return (cur, handled.0, handled.1)
+                    }
+                }
+            }
+        } else if kind == H2_SETTINGS {
+            if (flags & H2_ACK) == 0 && stream == 0 {
+                h2_apply_settings(mut cur, raw.payload.view_of())
+                cur = h2_send_frame(cur, write_deadline, H2_SETTINGS, H2_ACK, 0u32, [])?
+            }
+        } else if kind == H2_PING {
+            if (flags & H2_ACK) == 0 && stream == 0 && raw.payload.len() == 8 {
+                cur = h2_send_frame(cur, write_deadline, H2_PING, H2_ACK, 0u32, raw.payload.view_of())?
+            }
+        } else if kind == H2_WINDOW_UPDATE {
+            if raw.payload.len() >= 4 {
+                let inc = h2_be32(raw.payload.view_of()) & 0x7fff_ffffu32
+                if stream == 0 {
+                    cur.conn_window += inc.to_i64()
+                } else if stream == cur.stream_id {
+                    cur.stream_window += inc.to_i64()
+                }
+            }
+            if want_status == 0 && cur.conn_window > 0 && cur.stream_window > 0 {
+                return (cur, H2_EV_NONE, 0u16)
+            }
+        } else if kind == H2_RST_STREAM {
+            if stream == cur.stream_id {
+                cur.h2_failed = true
+                return (cur, H2_EV_FAILED, 0u16)
+            }
+        } else if kind == H2_GOAWAY {
+            let pv = raw.payload.view_of()
+            let last: u32 = if pv.len() >= 4 { h2_be32(pv) & 0x7fff_ffffu32 } else { 0u32 }
+            cur.goaway = true
+            if cur.stream_id > last {
+                cur.h2_failed = true
+                cur.remote_end = true
+                return (cur, H2_EV_FAILED, 0u16)
+            }
+            continue(cur)
+        } else if kind == H2_PUSH_PROMISE {
+            cur.h2_failed = true
+            return (cur, H2_EV_FAILED, 0u16)
+        }
+        continue(cur)
+    }
+}
+
+pub fn h2_read_into(
+    move t: Tunnel,
+    max: u64,
+    read_deadline: u64,
+    write_deadline: u64,
+    move out: Vec<u8>,
+) -> (Tunnel, ReadStep, u64, Vec<u8>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { FoxyError } {
+    loop (cur: Tunnel = t) {
+        if cur.pending.len() > cur.pending_at {
+            let avail = cur.pending.len() - cur.pending_at
+            let take = if avail < max { avail } else { max }
+            if take == 0 {
+                return (cur, ReadStep.Data, 0u64, out)
+            }
+            if cur.pending_at == 0 && take == cur.pending.len() && out.len() == 0 {
+                let whole = cur.pending
+                let added = whole.len()
+                cur.pending = Vec.new()
+                cur.pending_at = 0
+                out = whole
+                cur.credit += take
+                let credited = h2_flush_credit(cur, write_deadline)?
+                return (credited, ReadStep.Data, added, out)
+            }
+            let data = cur.pending.view_of()
+            let start = cur.pending_at
+            let end = start + take
+            out.push_bytes(data[start..end])
+            cur.pending_at = end
+            if cur.pending_at >= cur.pending.len() {
+                cur.pending.clear()
+                cur.pending_at = 0
+            } else if cur.pending_at >= 65_536 {
+                let rest = cur.pending.len() - cur.pending_at
+                let next: Vec<u8> = Vec.with_capacity(rest)
+                let old = cur.pending.view_of()
+                next.push_bytes(old[cur.pending_at..cur.pending.len()])
+                cur.pending = next
+                cur.pending_at = 0
+            }
+            cur.credit += take
+            let credited = h2_flush_credit(cur, write_deadline)?
+            return (credited, ReadStep.Data, take, out)
+        }
+        if cur.h2_failed || cur.remote_end {
+            return (cur, ReadStep.Ended, 0u64, out)
+        }
+        let avail = cur.wire.len() - cur.wire_at
+        if avail >= 9 {
+            let at = cur.wire_at
+            let h = cur.wire.view_of()
+            let len = (h[at].to_u64() << 16) | (h[at + 1].to_u64() << 8) | h[at + 2].to_u64()
+            if len > H2_MAX_FRAME {
+                cur.h2_failed = true
+                return (cur, ReadStep.Ended, 0u64, out)
+            }
+            let kind = h[at + 3]
+            let flags = h[at + 4]
+            let stream = ((h[at + 5].to_u32() << 24) | (h[at + 6].to_u32() << 16) | (h[at + 7].to_u32() << 8) | h[at + 8].to_u32()) & 0x7fff_ffffu32
+            if kind == H2_DATA && stream == cur.stream_id && (flags & H2_PADDED) == 0 && len <= max {
+                if avail >= 9 + len {
+                    let pstart = at + 9
+                    let pend = pstart + len
+                    if (flags & H2_END_STREAM) != 0 {
+                        cur.remote_end = true
+                    }
+                    if len > 0 {
+                        out.push_bytes(h[pstart..pend])
+                    }
+                    h2_wire_consume(mut cur, pend)
+                    if len > 0 {
+                        cur.credit += len
+                        let credited = h2_flush_credit(cur, write_deadline)?
+                        return (credited, ReadStep.Data, len, out)
+                    }
+                    if cur.remote_end {
+                        return (cur, ReadStep.Ended, 0u64, out)
+                    }
+                    continue(cur)
+                }
+                if cur.wire_at > 0 {
+                    cur.wire.consume(cur.wire_at)
+                    cur.wire_at = 0
+                }
+                let old = move cur.conn
+                let (next, step, added) = old.read_into(mut cur.wire, 262_144, read_deadline)?
+                let _ = added
+                let t2 = Tunnel { conn: next, ..cur }
+                match step {
+                    ReadStep.Data => continue(t2),
+                    ReadStep.Ended => return (t2, ReadStep.Ended, 0u64, out),
+                    ReadStep.TimedOut => return (t2, ReadStep.TimedOut, 0u64, out),
+                }
+            }
+        }
+        let pumped = h2_pump(cur, read_deadline, write_deadline, 0u8)?
+        let cur = pumped.0
+        let ev = pumped.1
+        if ev == H2_EV_TIMEOUT {
+            return (cur, ReadStep.TimedOut, 0u64, out)
+        }
+        if ev == H2_EV_FAILED || ev == H2_EV_END {
+            if cur.pending.len() > cur.pending_at {
+                continue(cur)
+            }
+            return (cur, ReadStep.Ended, 0u64, out)
+        }
+        continue(cur)
+    }
+}
+
+pub fn h2_read(move t: Tunnel, max: u64, read_deadline: u64, write_deadline: u64) -> (Tunnel, ReadStep, Vec<u8>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { FoxyError } {
+    let out: Vec<u8> = Vec.new()
+    let (next, step, added, buf) = h2_read_into(t, max, read_deadline, write_deadline, out)?
+    let _ = added
+    (next, step, buf)
+}
+
+const H2_WRITE_BATCH: u64 = 524_288u64
+
+pub fn h2_write_scratch(move t: Tunnel, data: [u8], deadline: u64, move out: Vec<u8>) -> (Tunnel, Vec<u8>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { FoxyError } {
+    let total = data.len()
+    loop (cur: Tunnel = t, at: u64 = 0) {
+        if at >= total {
+            return (cur, out)
+        }
+        if cur.h2_failed || cur.local_end {
+            cur.conn.close()
+            fail FoxyError.Stream
+        }
+        let spend = if cur.conn_window < cur.stream_window { cur.conn_window } else { cur.stream_window }
+        if spend <= 0 {
+            let pumped = h2_pump(cur, deadline, deadline, 0u8)?
+            let cur = pumped.0
+            let ev = pumped.1
+            if ev == H2_EV_TIMEOUT {
+                cur.conn.close()
+                fail msg("h2: write timed out waiting for window")
+            }
+            if ev == H2_EV_FAILED || ev == H2_EV_END {
+                cur.conn.close()
+                fail msg("h2: stream ended while writing")
+            }
+            continue(cur, at)
+        }
+        let remain = total - at
+        let spend_u = spend.to_u64()
+        let cap = if remain < spend_u { remain } else { spend_u }
+        let send = if cap < H2_WRITE_BATCH { cap } else { H2_WRITE_BATCH }
+        let sid = cur.stream_id
+        let max_frame = cur.max_frame
+        if send <= max_frame {
+            let framed = h2_send_frame(cur, deadline, H2_DATA, 0u8, sid, data[at..at + send])?
+            let next = Tunnel {
+                conn_window: framed.conn_window - send.to_i64(),
+                stream_window: framed.stream_window - send.to_i64(),
+                ..framed
+            }
+            continue(next, at + send)
+        }
+        out.clear()
+        out.reserve(send + 9u64)
+        loop (pos: u64 = 0) {
+            if pos >= send {
+                break
+            }
+            let left = send - pos
+            let piece = if left < max_frame { left } else { max_frame }
+            h2_frame(mut out, H2_DATA, 0u8, sid, data[at + pos..at + pos + piece])
+            continue(pos + piece)
+        }
+        let cur = h2_write_raw(cur, out.view_of(), deadline)?
+        let cur = Tunnel {
+            conn_window: cur.conn_window - send.to_i64(),
+            stream_window: cur.stream_window - send.to_i64(),
+            ..cur
+        }
+        continue(cur, at + send)
+    }
+}
+
+pub fn h2_write(move t: Tunnel, data: [u8], deadline: u64) -> Tunnel
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { FoxyError } {
+    let out: Vec<u8> = Vec.new()
+    let (next, _scratch) = h2_write_scratch(t, data, deadline, out)?
+    next
+}
+
+// Write that reports a zero-credit wait separately from a broken lane: the caller keeps a lane whose window is merely exhausted and drops only a broken one.
+pub fn h2_write_soft(move t: Tunnel, data: [u8], deadline: u64) -> (Option<Tunnel>, u8)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let total = data.len()
+    loop (cur: Tunnel = t, at: u64 = 0) {
+        if at >= total {
+            return (.Some(cur), 0u8)
+        }
+        if cur.h2_failed || cur.local_end {
+            return (.Some(cur), 2u8)
+        }
+        let spend = if cur.conn_window < cur.stream_window { cur.conn_window } else { cur.stream_window }
+        if spend <= 0 {
+            let pumped: Result<(Tunnel, u8, u16), FoxyError> = try {
+                Result.Ok(h2_pump(cur, deadline, deadline, 0u8)?)
+            } catch {
+                err => Result.Err(err)
+            }
+            match pumped {
+                .Err(_) => return (.None, 2u8),
+                .Ok(triple) => {
+                    let (next, ev, _) = triple
+                    if ev == H2_EV_TIMEOUT {
+                        return (.Some(next), 1u8)
+                    }
+                    if ev == H2_EV_FAILED || ev == H2_EV_END {
+                        return (.Some(next), 2u8)
+                    }
+                    continue(next, at)
+                },
+            }
+        }
+        let remain = total - at
+        let chunk: u64 = if remain < cur.max_frame {
+            if remain < spend.to_u64() { remain } else { spend.to_u64() }
+        } else if cur.max_frame < spend.to_u64() {
+            cur.max_frame
+        } else {
+            spend.to_u64()
+        }
+        let end = at + chunk
+        let sid = cur.stream_id
+        let sent: Result<Tunnel, FoxyError> = try {
+            Result.Ok(h2_send_frame(cur, deadline, H2_DATA, 0u8, sid, data[at..end])?)
+        } catch {
+            err => Result.Err(err)
+        }
+        match sent {
+            .Ok(next) => {
+                next.conn_window -= chunk.to_i64()
+                next.stream_window -= chunk.to_i64()
+                continue(next, end)
+            },
+            .Err(_) => return (.None, 2u8),
+        }
+    }
+}
+
+pub fn h2_end(move t: Tunnel, deadline: u64) -> Tunnel
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { FoxyError } {
+    if t.h2_failed || t.local_end {
+        return t
+    }
+    t.local_end = true
+    let sid = t.stream_id
+    h2_send_frame(t, deadline, H2_DATA, H2_END_STREAM, sid, [])?
+}
+
+
+fn h2_lower_str(text: str) -> str {
+    std.text.ascii_lower_str(text)
+}
+
+fn h2_u16_decimal(value: u64) -> str {
+    let out = std.text.with_capacity(8)
+    std.text.push_u64(mut out, value)
+    out
+}
+
+/// One HTTP/2 request and reply (the browser challenge plane), over a fresh connection per call.
+pub fn h2_http_ask(
+    host: str,
+    port: u16,
+    authority: str,
+    method: str,
+    path: str,
+    headers: Vec<(str, str)>,
+    body: [u8],
+    timeout_ms: u64,
+    max_body: u64,
+) -> HttpReply
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls }
+    fails { FoxyError } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let conn: TlsConn = open_tls_mode(host, port, timeout_ms, 1)?
+    match conn.alpn() {
+        .Some(v) => if v != "h2" {
+            conn.close()
+            fail msg(std.text.concat("edge: TLS did not negotiate h2 (got '", std.text.concat(v, "'")))
+        },
+        .None => {
+            conn.close()
+            fail msg("edge: TLS did not negotiate h2 (got '')")
+        },
+    }
+    let opening: Vec<u8> = Vec.with_capacity(256 + body.len())
+    opening.push_bytes(H2_PREFACE)
+    let settings: [u8; 12] = [0, 2, 0, 0, 0, 0, 0, 6, 0, 4, 0, 0]
+    h2_frame(mut opening, H2_SETTINGS, 0u8, 0u32, settings)
+    let block: Vec<u8> = Vec.with_capacity(256)
+    h2_literal(mut block, ":method", method)
+    h2_literal(mut block, ":scheme", "https")
+    h2_literal(mut block, ":authority", authority)
+    h2_literal(mut block, ":path", path)
+    for pair in headers {
+        let lname = h2_lower_str(pair.0)
+        if lname == "connection" || lname == "host" {
+            continue
+        }
+        h2_literal(mut block, lname, pair.1)
+    }
+    if body.len() > 0 {
+        h2_literal(mut block, "content-length", h2_u16_decimal(body.len()))
+    }
+    let hflags: u8 = if body.len() == 0 { H2_END_HEADERS | H2_END_STREAM } else { H2_END_HEADERS }
+    h2_frame(mut opening, H2_HEADERS, hflags, 1u32, block.view_of())
+    if body.len() > 0 {
+        h2_frame(mut opening, H2_DATA, H2_END_STREAM, 1u32, body)
+    }
+    let conn = conn.write_all(opening.view_of(), deadline)?
+    let hp = http.Hpack.new()
+    let wire: Vec<u8> = Vec.new()
+    let at: u64 = 0
+    let block2: Vec<u8> = Vec.new()
+    let headers_out: Vec<(str, str)> = Vec.new()
+    let body_out: Vec<u8> = Vec.new()
+    let status: u16 = 0
+    let end_stream = false
+    let headers_done = false
+    let ended = false
+    let err_head = std.text.concat("reading ", std.text.concat(host, std.text.concat(" ", path)))
+    while !ended {
+        let flen: u64 = 0
+        let fkind: u8 = 0
+        let fflags: u8 = 0
+        let fstream: u32 = 0
+        loop {
+            let avail = wire.len() - at
+            if avail >= 9 {
+                let v = wire.view_of()
+                flen = (v[at].to_u64() << 16) | (v[at + 1].to_u64() << 8) | v[at + 2].to_u64()
+                if flen > max_body {
+                    conn.close()
+                    fail msg(std.text.concat(err_head, std.text.concat(": frame above ", std.text.concat(h2_u16_decimal(max_body), " bytes"))))
+                }
+                if avail >= 9 + flen {
+                    fkind = v[at + 3]
+                    fflags = v[at + 4]
+                    fstream = ((v[at + 5].to_u32() << 24) | (v[at + 6].to_u32() << 16) | (v[at + 7].to_u32() << 8) | v[at + 8].to_u32()) & 0x7fff_ffffu32
+                    break
+                }
+            }
+            let (next, step, chunk) = conn.read_chunk(65_536, deadline)?
+            conn = next
+            match step {
+                ReadStep.Data => wire.push_bytes(chunk.view_of()),
+                ReadStep.Ended => {
+                    conn.close()
+                    fail msg(std.text.concat(err_head, ": frame head"))
+                },
+                ReadStep.TimedOut => {
+                    conn.close()
+                    fail msg(std.text.concat(err_head, ": timed out"))
+                },
+            }
+        }
+        let pv = wire.view_of()
+        let pstart = at + 9
+        let pend = pstart + flen
+        let payload = pv[pstart..pend]
+        at = pend
+        if fkind == H2_SETTINGS {
+            if (fflags & H2_ACK) == 0 && fstream == 0 {
+                let ack: Vec<u8> = Vec.with_capacity(9)
+                h2_frame(mut ack, H2_SETTINGS, H2_ACK, 0u32, [])
+                conn = conn.write_all(ack.view_of(), deadline)?
+            }
+        } else if fkind == H2_PING {
+            if (fflags & H2_ACK) == 0 && fstream == 0 && payload.len() == 8 {
+                let pong: Vec<u8> = Vec.with_capacity(17)
+                h2_frame(mut pong, H2_PING, H2_ACK, 0u32, payload)
+                conn = conn.write_all(pong.view_of(), deadline)?
+            }
+        } else if fkind == H2_HEADERS || fkind == H2_CONTINUATION {
+            if fstream == 1u32 {
+                let start: u64 = 0
+                let end: u64 = payload.len()
+                let bad = false
+                if fkind == H2_HEADERS {
+                    if (fflags & H2_PADDED) != 0 {
+                        if payload.len() == 0 {
+                            bad = true
+                        } else {
+                            start = 1
+                        }
+                    }
+                    if !bad && (fflags & H2_PRIORITY) != 0 {
+                        if start + 5 > end {
+                            bad = true
+                        } else {
+                            start += 5
+                        }
+                    }
+                    if !bad && (fflags & H2_PADDED) != 0 {
+                        let pad = payload[0].to_u64()
+                        if pad > end {
+                            bad = true
+                        } else {
+                            end -= pad
+                        }
+                    }
+                }
+                if bad || end < start {
+                    conn.close()
+                    fail msg(std.text.concat(err_head, ": invalid frame padding"))
+                }
+                let part = end - start
+                if block2.len() + part > 262_144u64 {
+                    conn.close()
+                    fail msg(std.text.concat(err_head, ": header block above 262144"))
+                }
+                if part > 0 {
+                    block2.push_bytes(payload[start..end])
+                }
+                if (fflags & H2_END_STREAM) != 0 {
+                    end_stream = true
+                }
+                if (fflags & H2_END_HEADERS) != 0 {
+                    let decoded: Result<Vec<http.H2Field>, http.HpackError> = try {
+                        Result.Ok(hp.decode(block2.view_of())?)
+                    } catch {
+                        err => Result.Err(err),
+                    };
+                    match decoded {
+                        .Err(_) => {
+                            conn.close()
+                            fail msg(std.text.concat(err_head, ": header block"))
+                        },
+                        .Ok(fields) => {
+                            for f in fields {
+                                let nb = f.name.view_of()
+                                if h2_ubytes_eq(nb, ":status") {
+                                    let vb = f.value.view_of()
+                                    if vb.len() == 3 && vb[0] >= '0' && vb[0] <= '9' && vb[1] >= '0' && vb[1] <= '9' && vb[2] >= '0' && vb[2] <= '9' {
+                                        status = ((vb[0] - '0').to_u16() * 100u16) + ((vb[1] - '0').to_u16() * 10u16) + (vb[2] - '0').to_u16()
+                                    } else {
+                                        status = 0
+                                    }
+                                } else if nb.len() == 0 || nb[0] != ':' {
+                                    let name_s = std.text.from_utf8_slice(nb) ?? ""
+                                    let val_s = std.text.from_utf8_slice(f.value.view_of()) ?? ""
+                                    headers_out.push((name_s, val_s))
+                                }
+                            }
+                        },
+                    }
+                    block2.clear()
+                    headers_done = true
+                    if end_stream {
+                        ended = true
+                    }
+                }
+            }
+        } else if fkind == H2_DATA {
+            if fstream == 1u32 {
+                if !headers_done {
+                    conn.close()
+                    fail msg(std.text.concat(err_head, ": data before headers"))
+                }
+                let start: u64 = 0
+                let end: u64 = payload.len()
+                let bad = false
+                if (fflags & H2_PADDED) != 0 {
+                    if payload.len() == 0 {
+                        bad = true
+                    } else {
+                        start = 1
+                        let pad = payload[0].to_u64()
+                        if pad > end {
+                            bad = true
+                        } else {
+                            end -= pad
+                        }
+                    }
+                }
+                if bad || end < start {
+                    conn.close()
+                    fail msg(std.text.concat(err_head, ": invalid frame padding"))
+                }
+                let add = end - start
+                if body_out.len() + add > max_body {
+                    conn.close()
+                    fail msg(std.text.concat(err_head, std.text.concat(": body above ", std.text.concat(h2_u16_decimal(max_body), " bytes"))))
+                }
+                if add > 0 {
+                    body_out.push_bytes(payload[start..end])
+                }
+                if (fflags & H2_END_STREAM) != 0 {
+                    ended = true
+                }
+                if !ended && payload.len() > 0 {
+                    let increment = payload.len().to_u32()
+                    let updates: Vec<u8> = Vec.with_capacity(36)
+                    let incb: Vec<u8> = Vec.with_capacity(4)
+                    h2_push_u32(mut incb, increment)
+                    h2_frame(mut updates, H2_WINDOW_UPDATE, 0u8, 1u32, incb.view_of())
+                    h2_frame(mut updates, H2_WINDOW_UPDATE, 0u8, 0u32, incb.view_of())
+                    conn = conn.write_all(updates.view_of(), deadline)?
+                }
+            }
+        } else if fkind == H2_RST_STREAM {
+            if fstream == 1u32 {
+                conn.close()
+                fail msg(std.text.concat(err_head, ": stream reset"))
+            }
+        } else if fkind == H2_GOAWAY {
+            conn.close()
+            fail msg(std.text.concat(err_head, ": connection closed"))
+        }
+    }
+    if status == 0 {
+        conn.close()
+        fail msg(std.text.concat(err_head, ": no status"))
+    }
+    conn.close()
+    HttpReply { status, headers: headers_out, body: body_out }
+}

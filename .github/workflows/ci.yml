@@ -13,6 +13,7 @@ on:
       - "crates/ferrox-app/**"
       - "crates/ferrox-prompt/**"
       - "crates/ferrox-bench/**"
+      - "blood/**"
       - "scripts/**"
       - "dist/**"
       - "docs/**"
@@ -56,6 +57,7 @@ jobs:
       lockfile_changed: ${{ steps.scope.outputs.lockfile_changed }}
       methods: ${{ steps.scope.outputs.methods }}
       reason: ${{ steps.scope.outputs.reason }}
+      blood: ${{ steps.blood.outputs.changed }}
       hosts: ${{ steps.hosts.outputs.matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -85,6 +87,20 @@ jobs:
             python3 scripts/ci-scope.py scope --base "$BASE"
           else
             python3 scripts/ci-scope.py scope --wide
+          fi
+      - name: detect Blood changes
+        id: blood
+        shell: bash
+        env:
+          BASE: ${{ steps.base.outputs.sha }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [[ "$EVENT" != "pull_request" ]]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          elif git diff --name-only "$BASE" HEAD -- blood | grep -q .; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
           fi
       - name: choose the test hosts
         id: hosts
@@ -848,9 +864,57 @@ jobs:
           path: target/release/ferrox-app
           retention-days: 7
 
+  blood:
+    name: blood foxy
+    needs: plan
+    if: needs.plan.outputs.blood == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: install Blood 0.0.30
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.30
+          "$HOME/.blood/bin/blood" --version
+      - name: install QUIC libraries for Blood HTTP/3
+        run: |
+          eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+          brew install openssl@4 libngtcp2
+          BREW=$(brew --prefix)
+          sudo mkdir -p /usr/local/include /usr/local/lib
+          sudo rm -rf /usr/local/include/openssl /usr/local/include/ngtcp2
+          sudo cp -aL "$BREW/opt/openssl@4/include/openssl" /usr/local/include/openssl
+          sudo cp -aL "$BREW/opt/libngtcp2/include/ngtcp2" /usr/local/include/ngtcp2
+          sudo cp -aL "$BREW/opt/openssl@4/lib/"libssl.so* /usr/local/lib/
+          sudo cp -aL "$BREW/opt/openssl@4/lib/"libcrypto.so* /usr/local/lib/
+          sudo cp -aL "$BREW/opt/libngtcp2/lib/"libngtcp2*.so* /usr/local/lib/
+          sudo ldconfig
+      - name: check, test and lint
+        working-directory: blood/foxy
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood check .
+          blood test .
+          blood lint .
+      - name: build the release binary
+        working-directory: blood/foxy
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          BLOOD_CPU=native blood build . --release --opt 3 --lto full -o foxy-blood-bin
+          ./foxy-blood-bin --version
+      - name: upload the Blood binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: foxy-blood-linux
+          path: blood/foxy/foxy-blood-bin
+          retention-days: 7
+
   result:
     name: result
-    needs: [plan, gates, lint, test, links, openvpn-proof, hysteria-proof, shadowquic-proof, foxy-proof, dns-proof, cloudflared-proof]
+    needs: [plan, gates, lint, test, links, openvpn-proof, hysteria-proof, shadowquic-proof, foxy-proof, dns-proof, cloudflared-proof, blood]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

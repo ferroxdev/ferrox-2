@@ -1,0 +1,1397 @@
+namespace foxy
+
+@derive(Copy, Eq)
+enum Wait {
+    Ready,
+    TimedOut,
+}
+
+priv fn wait_ready(
+    fd: std.os.BorrowedFd,
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    want: std.sys.Interest,
+    deadline_ns: u64,
+) -> Wait needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let now: u64 = std.sys.Clock.now()
+    if now >= deadline_ns {
+        return Wait.TimedOut
+    }
+    std.sys.Poll.modify_fd(mut poll, fd, std.sys.Token { raw: 1u64 }, want)?
+    let remain: u64 = deadline_ns - now
+    let n: u64 = std.sys.Poll.wait(mut poll, mut events, .Some(remain))?
+    if n > 0 {
+        Wait.Ready
+    } else {
+        Wait.TimedOut
+    }
+}
+
+priv fn close_poll(mut poll: std.sys.Poller) needs { std.sys.Poll } {
+    std.sys.Poll.close(mut poll) ?? ()
+}
+
+pub fn draw_seed() -> [u8; 32] needs { std.sys.Random } fails { FoxyError } {
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes(32)?
+    } catch {
+        err => fail msg("random: $err"),
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        seed[i] = raw[i]
+    }
+    seed
+}
+
+pub fn epoch_secs() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
+}
+
+pub fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { FoxyError } {
+    try {
+        std.sys.Random.bytes(n)?
+    } catch {
+        err => fail msg("random: $err"),
+    }
+}
+
+pub fn set_nodelay(fd: std.os.Fd) needs { std.os.Libc } {
+    std.os.set_option(fd, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, 1) ?? ()
+}
+
+pub fn connect_tcp(host: str, port: u16, timeout_ms: u64) -> std.os.Fd
+    needs { std.sys.Dns, std.sys.Net, std.os.Libc }
+    fails { FoxyError } {
+    let ips: Vec<str> = try {
+        std.sys.Dns.resolve(host)?
+    } catch {
+        err => fail msg("dns $host: $err"),
+    }
+    let addrs: Vec<std.sys.SocketAddr> = try {
+        std.sys.SocketAddr.from_dns(ips, port)?
+    } catch {
+        err => fail msg("dns address $host: $err"),
+    }
+    let addr: std.sys.SocketAddr = match addrs.get_view(0) {
+        .Some(a) => a.clone(),
+        .None => fail msg("dns $host returned no address"),
+    }
+    let ts: std.os.Timespec = std.os.Timespec {
+        sec: (timeout_ms / 1000u64).to_i64(),
+        nsec: ((timeout_ms % 1000u64) * 1_000_000u64).to_i64(),
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Net.connect(addr, .Some(ts))?
+    } catch {
+        err => fail msg("connect $host:$port: $err"),
+    }
+    set_nodelay(fd)
+    fd
+}
+
+pub fn connect_tcp_addr(addr: std.sys.SocketAddr, timeout_ms: u64) -> std.os.Fd
+    needs { std.sys.Net, std.os.Libc }
+    fails { FoxyError } {
+    let ts: std.os.Timespec = std.os.Timespec {
+        sec: (timeout_ms / 1000u64).to_i64(),
+        nsec: ((timeout_ms % 1000u64) * 1_000_000u64).to_i64(),
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Net.connect(addr, .Some(ts))?
+    } catch {
+        err => fail msg("connect ${addr.text()}: $err"),
+    }
+    set_nodelay(fd)
+    fd
+}
+
+pub fn open_tls_addr_mode(
+    host: str,
+    dial: str,
+    timeout_ms: u64,
+    alpn_mode: u8,
+) -> TlsConn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls }
+    fails { FoxyError } {
+    let addr_raw: Result<std.sys.SocketAddr, std.Malformed> = try {
+        Result.Ok(std.sys.SocketAddr.parse(dial.trim())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let addr = match addr_raw {
+        .Ok(a) => a,
+        .Err(_) => fail msg("edge address $dial is not IP:PORT"),
+    }
+    let fd: std.os.Fd = connect_tcp_addr(addr, timeout_ms)?
+    open_tls_fd_mode(host, timeout_ms, fd, alpn_mode)?
+}
+
+pub struct TlsConn {
+    fd: std.os.Fd,
+    conn: tls.Conn,
+    rx: std.bytes.Bytes,
+    tx: std.bytes.Bytes,
+    tx_at: u64,
+    alpn: Option<str>,
+    poll: std.sys.Poller,
+    events: Vec<std.sys.PollEvent>
+}
+
+const TLS_RX_BATCH: u64 = 262_144u64
+const TLS_RX_CAP: u64 = 262_144u64
+const TLS_TX_CAP: u64 = 1_024u64
+const TLS_APPDATA_OVERHEAD: u64 = 17u64
+
+pub fn open_tls(host: str, port: u16, timeout_ms: u64) -> TlsConn
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls }
+    fails { FoxyError } {
+    open_tls_mode(host, port, timeout_ms, 0)?
+}
+
+pub fn open_tls_mode(host: str, port: u16, timeout_ms: u64, alpn_mode: u8) -> TlsConn
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls }
+    fails { FoxyError } {
+    let fd: std.os.Fd = try {
+        connect_tcp(host, port, timeout_ms)?
+    } catch {
+        err => fail err,
+    }
+    let connected: TlsConn = open_tls_fd_mode(host, timeout_ms, fd, alpn_mode)?
+    connected
+}
+
+pub fn open_tls_fd(host: str, timeout_ms: u64, move fd: std.os.Fd) -> TlsConn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls }
+    fails { FoxyError } {
+    open_tls_fd_mode(host, timeout_ms, fd, 0)?
+}
+
+fn tls_needs_recv(bytes: [u8]) -> bool {
+    if bytes.len() == 0 {
+        return true
+    }
+    let frame: Result<tls.Frame, tls.RuleBroken> = try {
+        Result.Ok(tls.record_frame(bytes)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    frame is .Ok(tls.Frame.Partial)
+}
+
+priv fn tls_step(
+    conn: tls.Conn,
+    mut rx: std.bytes.Bytes,
+    mut tx: std.bytes.Bytes,
+) -> Result<tls.Step, tls.Error> needs { tls.Tls } {
+    rx.with_vec { mut rx_vec =>
+        tx.with_vec { mut tx_vec =>
+            try tls.Tls.step(conn, mut rx_vec, mut tx_vec)
+        }
+    }
+}
+
+priv fn tls_open_record(
+    conn: tls.Conn,
+    mut rx: std.bytes.Bytes,
+    mut plain: std.bytes.Bytes,
+    mut tx: std.bytes.Bytes,
+) -> Result<tls.Opened, tls.Error> needs { tls.Tls } {
+    rx.with_vec { mut rx_vec =>
+        plain.with_vec { mut plain_vec =>
+            tx.with_vec { mut tx_vec =>
+                try tls.Tls.open_record(conn, mut rx_vec, mut plain_vec, mut tx_vec)
+            }
+        }
+    }
+}
+
+priv fn tls_seal_into(
+    conn: tls.Conn,
+    data: [u8],
+    mut tx: std.bytes.Bytes,
+) -> Result<(), tls.Error> needs { tls.Tls } {
+    tx.with_vec { mut tx_vec =>
+        try tls.Tls.seal(conn, data, mut tx_vec)
+    }
+}
+
+priv fn tls_seal_pair_into(
+    conn: tls.Conn,
+    head: [u8],
+    body: [u8],
+    mut tx: std.bytes.Bytes,
+) -> Result<(), tls.Error> needs { tls.Tls } {
+    tx.with_vec { mut tx_vec =>
+        try tls.Tls.seal_pair(conn, head, body, mut tx_vec)
+    }
+}
+
+fn tls_try_drain(fd: std.os.Fd, mut tx: std.bytes.Bytes, mut tx_at: u64) -> u8 needs { std.sys.Net } {
+    while tx_at < tx.len() {
+        let sent: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.send_from(fd, tx, tx_at)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match sent {
+            .Err(err) => {
+                if err.kind is std.sys.IoKind.WouldBlock {
+                    return 1u8
+                }
+                return 2u8
+            },
+            .Ok(0) => return 2u8,
+            .Ok(n) => tx_at += n,
+        }
+    }
+    if tx_at > 0 {
+        tx.clear()
+        tx_at = 0
+    }
+    0u8
+}
+
+fn tls_flush_wait(
+    fd: std.os.Fd,
+    mut tx: std.bytes.Bytes,
+    mut tx_at: u64,
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    deadline_ns: u64,
+) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let rc = tls_try_drain(fd, mut tx, mut tx_at)
+        if rc == 0 {
+            return 0u8
+        }
+        if rc == 2 {
+            return 2u8
+        }
+        let got: Result<Wait, std.sys.IoError> = try {
+            Result.Ok(wait_ready(fd.borrow(), mut poll, mut events, std.sys.Interest.of(.Writable), deadline_ns)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match got {
+            .Err(_) => return 2u8,
+            .Ok(Wait.TimedOut) => return 1u8,
+            .Ok(Wait.Ready) => continue,
+        }
+    }
+}
+
+fn tls_abort(
+    move fd: std.os.Fd,
+    move conn: tls.Conn,
+    move rx: std.bytes.Bytes,
+    move tx: std.bytes.Bytes,
+    move poll: std.sys.Poller,
+    move text: str,
+) -> FoxyError needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    tls.Tls.close(move conn)
+    rx.zeroize()
+    tx.zeroize()
+    std.sys.Net.close_quiet(move fd)
+    close_poll(mut poll)
+    msg(text)
+}
+
+pub fn open_tls_fd_mode(host: str, timeout_ms: u64, move fd: std.os.Fd, alpn_mode: u8) -> TlsConn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls }
+    fails { FoxyError } {
+    let deadline_ns: u64 = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let seed: [u8; 32] = try {
+        draw_seed()?
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move fd)
+            fail err
+        },
+    }
+    let nb: Result<(), std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if nb is .Err(err) {
+        std.sys.Net.close_quiet(move fd)
+        fail msg("nonblocking: $err")
+    }
+    let server_name: tls.ServerName = try {
+        tls.ServerName.parse(host)?
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move fd)
+            fail msg("tls name $host: $err")
+        },
+    }
+    let roots: tls.TrustStore = try {
+        tls.TrustStore.system()?
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move fd)
+            fail msg("tls roots: $err")
+        },
+    }
+    let alpn_list: Vec<str> = if alpn_mode == 1 {
+        ["h2"]
+    } else if alpn_mode == 2 {
+        ["h2", "http/1.1"]
+    } else {
+        ["http/1.1"]
+    }
+    let shared_roots = std.sync.Shared.new<tls.TrustStore>(move roots)
+    let no_sigs: [tls.SigScheme] = []
+    let no_groups: [tls.Group] = []
+    let opened: Result<tls.Conn, tls.Error> = try tls.Tls.open_client(
+        server_name,
+        shared_roots,
+        alpn_list.view_of(),
+        no_sigs,
+        no_groups,
+        seed,
+        std.sys.Clock.wall(),
+    )
+    std.sync.Shared.release<tls.TrustStore>(move shared_roots)
+    let conn = match opened {
+        .Ok(conn) => conn,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move fd)
+            fail msg("tls handshake $host: $err")
+        },
+    }
+    let poll: std.sys.Poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        err => {
+            tls.Tls.close(move conn)
+            std.sys.Net.close_quiet(move fd)
+            fail msg("poll open: $err")
+        },
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    let reg: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.register_fd(
+            mut poll,
+            fd.borrow(),
+            std.sys.Token { raw: 1u64 },
+            std.sys.Interest.of(.Readable).with(.Writable),
+        )?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if reg is .Err(err) {
+        tls.Tls.close(move conn)
+        std.sys.Net.close_quiet(move fd)
+        close_poll(mut poll)
+        fail msg("poll register: $err")
+    }
+    let finished: (u8, str, Option<tls.Conn>, Option<str>, std.bytes.Bytes, std.bytes.Bytes, u64) =
+        loop (
+            cur: tls.Conn = conn,
+            rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(TLS_RX_CAP),
+            tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(TLS_TX_CAP),
+            tx_at: u64 = 0u64,
+        ) {
+            let stepped: Result<tls.Step, tls.Error> = tls_step(cur, mut rx, mut tx)
+            match stepped {
+                .Err(err) => {
+                    let _ = tls_try_drain(fd, mut tx, mut tx_at)
+                    let outcome = match err {
+                        tls.Error.Cert { .. } => "tls handshake certificate refused".clone(),
+                        _ => "tls handshake $host: $err",
+                    }
+                    tls.Tls.close(move cur)
+                    break (3u8, outcome, .None, .None, rx, tx, tx_at)
+                },
+                .Ok(progress) => match progress {
+                    tls.Step.Established { peer } => {
+                        let rc = tls_flush_wait(fd, mut tx, mut tx_at, mut poll, mut events, deadline_ns)
+                        if rc == 1 {
+                            tls.Tls.close(move cur)
+                            break (2u8, "tls handshake timed out".clone(), .None, .None, rx, tx, tx_at)
+                        }
+                        if rc != 0 {
+                            tls.Tls.close(move cur)
+                            break (3u8, "tls handshake write failed".clone(), .None, .None, rx, tx, tx_at)
+                        }
+                        let alpn = peer.alpn.clone()
+                        break (0u8, "".clone(), .Some(cur), alpn, rx, tx, tx_at)
+                    },
+                    tls.Step.NeedMore => {
+                        let rc = tls_try_drain(fd, mut tx, mut tx_at)
+                        if rc == 2 {
+                            tls.Tls.close(move cur)
+                            break (3u8, "tls handshake write failed".clone(), .None, .None, rx, tx, tx_at)
+                        }
+                        let needs = tls_needs_recv(rx.view_of())
+                        if needs {
+                            let recvd: Result<u64, std.sys.IoError> = try {
+                                Result.Ok(std.sys.Net.recv_upto(fd, mut rx, TLS_RX_BATCH)?)
+                            } catch {
+                                err => Result.Err(err),
+                            }
+                            match recvd {
+                                .Ok(0) => {
+                                    tls.Tls.close(move cur)
+                                    break (3u8, "tls handshake connection closed".clone(), .None, .None, rx, tx, tx_at)
+                                },
+                                .Ok(_) => continue(cur, rx, tx, tx_at),
+                                .Err(err) => {
+                                    if err.kind is std.sys.IoKind.WouldBlock {
+                                        let want = if tx_at < tx.len() {
+                                            std.sys.Interest.of(.Readable).with(.Writable)
+                                        } else {
+                                            std.sys.Interest.of(.Readable)
+                                        }
+                                        let got: Result<Wait, std.sys.IoError> = try {
+                                            Result.Ok(wait_ready(fd.borrow(), mut poll, mut events, want, deadline_ns)?)
+                                        } catch {
+                                            e => Result.Err(e),
+                                        }
+                                        match got {
+                                            .Err(_) => {
+                                                tls.Tls.close(move cur)
+                                                break (3u8, "tls handshake poll failed".clone(), .None, .None, rx, tx, tx_at)
+                                            },
+                                            .Ok(Wait.TimedOut) => {
+                                                tls.Tls.close(move cur)
+                                                break (2u8, "tls handshake timed out".clone(), .None, .None, rx, tx, tx_at)
+                                            },
+                                            .Ok(Wait.Ready) => continue(cur, rx, tx, tx_at),
+                                        }
+                                    } else {
+                                        tls.Tls.close(move cur)
+                                        break (3u8, "tls handshake recv failed".clone(), .None, .None, rx, tx, tx_at)
+                                    }
+                                },
+                            }
+                        } else if rc == 1 {
+                            let got: Result<Wait, std.sys.IoError> = try {
+                                Result.Ok(wait_ready(fd.borrow(), mut poll, mut events, std.sys.Interest.of(.Writable), deadline_ns)?)
+                            } catch {
+                                e => Result.Err(e),
+                            }
+                            match got {
+                                .Err(_) => {
+                                    tls.Tls.close(move cur)
+                                    break (3u8, "tls handshake poll failed".clone(), .None, .None, rx, tx, tx_at)
+                                },
+                                .Ok(Wait.TimedOut) => {
+                                    tls.Tls.close(move cur)
+                                    break (2u8, "tls handshake timed out".clone(), .None, .None, rx, tx, tx_at)
+                                },
+                                .Ok(Wait.Ready) => continue(cur, rx, tx, tx_at),
+                            }
+                        } else {
+                            continue(cur, rx, tx, tx_at)
+                        }
+                    },
+                    tls.Step.ServerEstablished { .. } => {
+                        tls.Tls.close(move cur)
+                        break (3u8, "tls handshake returned a server step".clone(), .None, .None, rx, tx, tx_at)
+                    },
+                },
+            }
+        }
+    let (code, text, conn_opt, alpn, rx, tx, tx_at) = finished
+    match conn_opt {
+        .Some(conn) => {
+            if code != 0 {
+                fail tls_abort(fd, conn, rx, tx, poll, text)
+            }
+            TlsConn { fd, conn, rx, tx, tx_at, alpn, poll, events }
+        },
+        .None => {
+            rx.zeroize()
+            tx.zeroize()
+            std.sys.Net.close_quiet(move fd)
+            close_poll(mut poll)
+            fail msg(text)
+        },
+    }
+}
+
+pub fn TlsConn.borrow_fd(c: TlsConn) -> std.os.BorrowedFd from { c } {
+    c.fd.borrow()
+}
+
+pub fn TlsConn.close(move c: TlsConn) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let TlsConn { fd, conn, rx, tx, tx_at: _, alpn: _, poll, events: _ } = move c
+    let _ = tls_abort(fd, conn, rx, tx, poll, "")
+}
+
+pub fn TlsConn.alpn(c: TlsConn) -> Option<str> {
+    c.alpn.clone()
+}
+
+pub fn TlsConn.write_all(move c: TlsConn, data: [u8], deadline_ns: u64) -> TlsConn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { FoxyError } {
+    let TlsConn { fd, conn, rx, tx, tx_at, alpn, poll, events } = c
+    let rc = tls_flush_wait(fd, mut tx, mut tx_at, mut poll, mut events, deadline_ns)
+    if rc == 1 {
+        fail tls_abort(fd, conn, rx, tx, poll, "write timed out")
+    }
+    if rc == 2 {
+        fail tls_abort(fd, conn, rx, tx, poll, "write tls: socket write failed")
+    }
+    tx.reserve(tls.sealed_len(data.len()))
+    let sealed = tls_seal_into(conn, data, mut tx)
+    match sealed {
+        .Err(err) => fail tls_abort(fd, conn, rx, tx, poll, "write tls: $err"),
+        .Ok(_) => {},
+    }
+    let rc2 = tls_flush_wait(fd, mut tx, mut tx_at, mut poll, mut events, deadline_ns)
+    if rc2 == 1 {
+        fail tls_abort(fd, conn, rx, tx, poll, "write timed out")
+    }
+    if rc2 == 2 {
+        fail tls_abort(fd, conn, rx, tx, poll, "write tls: socket write failed")
+    }
+    TlsConn { fd, conn, rx, tx, tx_at, alpn, poll, events }
+}
+
+pub fn TlsConn.write_all_soft(move c: TlsConn, data: [u8], deadline_ns: u64) -> (Option<TlsConn>, u8)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let TlsConn { fd, conn, rx, tx, tx_at, alpn, poll, events } = c
+    let rc = tls_flush_wait(fd, mut tx, mut tx_at, mut poll, mut events, deadline_ns)
+    if rc == 1 {
+        return (.Some(TlsConn { fd, conn, rx, tx, tx_at, alpn, poll, events }), 1u8)
+    }
+    if rc == 2 {
+        let _ = tls_abort(fd, conn, rx, tx, poll, "");
+        return (.None, 2u8)
+    }
+    tx.reserve(tls.sealed_len(data.len()))
+    let sealed = tls_seal_into(conn, data, mut tx)
+    if sealed is .Err(_) {
+        let _ = tls_abort(fd, conn, rx, tx, poll, "");
+        return (.None, 2u8)
+    }
+    let rc2 = tls_flush_wait(fd, mut tx, mut tx_at, mut poll, mut events, deadline_ns)
+    if rc2 != 0 {
+        let _ = tls_abort(fd, conn, rx, tx, poll, "");
+        return (.None, 2u8)
+    }
+    (.Some(TlsConn { fd, conn, rx, tx, tx_at, alpn, poll, events }), 0u8)
+}
+
+pub fn TlsConn.write_pair(move c: TlsConn, head: [u8], body: [u8], deadline_ns: u64) -> TlsConn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { FoxyError } {
+    let TlsConn { fd, conn, rx, tx, tx_at, alpn, poll, events } = c
+    let rc = tls_flush_wait(fd, mut tx, mut tx_at, mut poll, mut events, deadline_ns)
+    if rc == 1 {
+        fail tls_abort(fd, conn, rx, tx, poll, "write timed out")
+    }
+    if rc == 2 {
+        fail tls_abort(fd, conn, rx, tx, poll, "write tls: socket write failed")
+    }
+    let total = head.len() + body.len()
+    tx.reserve(tls.sealed_len(total))
+    let sealed = tls_seal_pair_into(conn, head, body, mut tx)
+    match sealed {
+        .Err(err) => fail tls_abort(fd, conn, rx, tx, poll, "write tls: $err"),
+        .Ok(_) => {},
+    }
+    let rc2 = tls_flush_wait(fd, mut tx, mut tx_at, mut poll, mut events, deadline_ns)
+    if rc2 == 1 {
+        fail tls_abort(fd, conn, rx, tx, poll, "write timed out")
+    }
+    if rc2 == 2 {
+        fail tls_abort(fd, conn, rx, tx, poll, "write tls: socket write failed")
+    }
+    TlsConn { fd, conn, rx, tx, tx_at, alpn, poll, events }
+}
+
+@derive(Copy, Eq)
+pub enum ReadStep {
+    Data,
+    Ended,
+    TimedOut,
+}
+
+/// Whether plaintext or a complete record is already waiting, without consuming it.
+pub fn TlsConn.pending_readable(c: TlsConn) -> bool needs { std.sys.Net, tls.Tls } {
+    if tls.Tls.peer_closed(c.conn) {
+        return true
+    }
+    if !tls_needs_recv(c.rx.view_of()) {
+        return true
+    }
+    let res: Result<u64, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.readable(c.fd)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Ok(n) => n > 0,
+        .Err(_) => false,
+    }
+}
+
+/// Appends up to `max_bytes` of plaintext to `buf`, decrypting every complete record already
+/// buffered after one large ciphertext read.
+pub fn TlsConn.read_into(
+    move c: TlsConn,
+    mut buf: std.bytes.Bytes,
+    max_bytes: u64,
+    deadline_ns: u64,
+) -> (TlsConn, ReadStep, u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { FoxyError } {
+    let TlsConn { fd, conn, rx, tx, tx_at, alpn, poll, events } = c
+    let mark = buf.len()
+    let finished: (u8, str, u64, tls.Conn, std.bytes.Bytes, std.bytes.Bytes, u64) =
+        loop (
+            cur: tls.Conn = conn,
+            rx: std.bytes.Bytes = rx,
+            tx: std.bytes.Bytes = tx,
+            tx_at: u64 = tx_at,
+        ) {
+            if !tls.Tls.is_alive(cur) {
+                break (3u8, "read tls: session failed".clone(), 0u64, cur, rx, tx, tx_at)
+            }
+            if tls.Tls.peer_closed(cur) {
+                rx.clear()
+                let drc = tls_try_drain(fd, mut tx, mut tx_at)
+                if drc == 2 {
+                    break (3u8, "read tls: write failed".clone(), 0u64, cur, rx, tx, tx_at)
+                }
+                break (1u8, "".clone(), 0u64, cur, rx, tx, tx_at)
+            }
+            let drc = tls_try_drain(fd, mut tx, mut tx_at)
+            if drc == 2 {
+                break (3u8, "read tls: write failed".clone(), 0u64, cur, rx, tx, tx_at)
+            }
+            let peer_closed_now = false
+            let done_reading = false
+            let open_error = ""
+            while !done_reading && !tls_needs_recv(rx.view_of()) && (buf.len() - mark) < max_bytes {
+                let frame_res: Result<tls.Frame, tls.RuleBroken> = try {
+                    Result.Ok(tls.record_frame(rx.view_of())?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                let proceed = false
+                match frame_res {
+                    .Ok(tls.Frame.Partial) => {},
+                    .Ok(tls.Frame.Whole { len, .. }) => {
+                        let est = if len > TLS_APPDATA_OVERHEAD { len - TLS_APPDATA_OVERHEAD } else { 0u64 }
+                        let added = buf.len() - mark
+                        if added > 0 && added + est > max_bytes {
+                            done_reading = true
+                        } else {
+                            proceed = true
+                        }
+                    },
+                    .Err(_) => {
+                        proceed = true
+                    },
+                }
+                if proceed {
+                    let opened = tls_open_record(cur, mut rx, mut buf, mut tx)
+                    match opened {
+                        .Err(err) => {
+                            open_error = "read tls: $err".clone()
+                            done_reading = true
+                        },
+                        .Ok(v) => match v {
+                            tls.Opened.Data => {},
+                            tls.Opened.Handled => {},
+                            tls.Opened.NeedMore => {
+                                done_reading = true
+                            },
+                            tls.Opened.PeerClosed => {
+                                peer_closed_now = true
+                                done_reading = true
+                            },
+                        },
+                    }
+                }
+            }
+            if open_error.len() > 0 {
+                let _ = tls_try_drain(fd, mut tx, mut tx_at)
+                break (3u8, open_error, 0u64, cur, rx, tx, tx_at)
+            }
+            let added = buf.len() - mark
+            if peer_closed_now {
+                if added > 0 {
+                    break (0u8, "".clone(), added, cur, rx, tx, tx_at)
+                }
+                rx.clear()
+                let drc2 = tls_try_drain(fd, mut tx, mut tx_at)
+                if drc2 == 2 {
+                    break (3u8, "read tls: write failed".clone(), 0u64, cur, rx, tx, tx_at)
+                }
+                break (1u8, "".clone(), 0u64, cur, rx, tx, tx_at)
+            }
+            if added > 0 {
+                break (0u8, "".clone(), added, cur, rx, tx, tx_at)
+            }
+            if !tls_needs_recv(rx.view_of()) {
+                continue(cur, rx, tx, tx_at)
+            }
+            let recvd: Result<u64, std.sys.IoError> = try {
+                Result.Ok(std.sys.Net.recv_upto(fd, mut rx, TLS_RX_BATCH)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match recvd {
+                .Ok(0) => break (3u8, "read tls: truncated".clone(), 0u64, cur, rx, tx, tx_at),
+                .Ok(_) => continue(cur, rx, tx, tx_at),
+                .Err(err) => {
+                    if err.kind is std.sys.IoKind.WouldBlock {
+                        let want = if tx_at < tx.len() {
+                            std.sys.Interest.of(.Readable).with(.Writable)
+                        } else {
+                            std.sys.Interest.of(.Readable)
+                        }
+                        let got: Result<Wait, std.sys.IoError> = try {
+                            Result.Ok(wait_ready(fd.borrow(), mut poll, mut events, want, deadline_ns)?)
+                        } catch {
+                            e => Result.Err(e),
+                        }
+                        match got {
+                            .Err(_) => break (3u8, "read tls: poll failed".clone(), 0u64, cur, rx, tx, tx_at),
+                            .Ok(Wait.TimedOut) => break (2u8, "".clone(), 0u64, cur, rx, tx, tx_at),
+                            .Ok(Wait.Ready) => continue(cur, rx, tx, tx_at),
+                        }
+                    } else {
+                        break (3u8, "read tls: recv failed".clone(), 0u64, cur, rx, tx, tx_at)
+                    }
+                },
+            }
+        }
+    let (code, text, added, cur, rx, tx, tx_at) = finished
+    if code == 3 {
+        fail tls_abort(fd, cur, rx, tx, poll, text)
+    }
+    let conn = TlsConn { fd, conn: cur, rx, tx, tx_at, alpn, poll, events }
+    if code == 0 {
+        (conn, ReadStep.Data, added)
+    } else if code == 1 {
+        (conn, ReadStep.Ended, 0u64)
+    } else {
+        (conn, ReadStep.TimedOut, 0u64)
+    }
+}
+
+/// Reads one chunk of plaintext into fresh bytes; an empty Data cannot be returned.
+pub fn TlsConn.read_chunk(move c: TlsConn, max_bytes: u64, deadline_ns: u64) -> (TlsConn, ReadStep, Vec<u8>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { FoxyError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let (next, step, added) = c.read_into(mut buf, max_bytes, deadline_ns)?
+    let chunk: Vec<u8> = buf.into_vec()
+    if step is ReadStep.Data && added > 0 {
+        (next, step, chunk)
+    } else {
+        chunk.clear()
+        (next, step, chunk)
+    }
+}
+
+pub struct HttpReply {
+    pub status: u16,
+    pub headers: Vec<(str, str)>,
+    pub body: Vec<u8>,
+}
+
+@inline
+fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+pub fn HttpReply.header(r: HttpReply, name: str) -> Option<str> {
+    let want: [u8] = name
+    for pair in r.headers {
+        let got: [u8] = pair.0
+        if got.len() != want.len() {
+            continue
+        }
+        let same = true
+        for i in 0..want.len() {
+            if ascii_lower_byte(got[i]) != ascii_lower_byte(want[i]) {
+                same = false
+                break
+            }
+        }
+        if same {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+pub fn HttpReply.header_number(r: HttpReply, name: str) -> Option<u64> {
+    let raw = r.header(name) ?? return .None
+    parse_decimal(raw.trim())
+}
+
+pub fn parse_decimal(text: str) -> Option<u64> {
+    let bytes: [u8] = text
+    if bytes.len() == 0 {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < '0' || b > '9' {
+            return .None
+        }
+        value = value * 10 + (b - '0').to_u64()
+        if value > 1_000_000_000_000_000_000u64 {
+            return .None
+        }
+    }
+    .Some(value)
+}
+
+pub fn HttpReply.text(r: HttpReply) -> str {
+    std.text.from_utf8_lossy(r.body)
+}
+
+/// A JSON string or scalar field, matching the reference's shallow scan.
+pub fn HttpReply.field(r: HttpReply, name: str) -> Option<str> {
+    let text: [u8] = std.text.from_utf8_lossy(r.body)
+    let needle = "\"${name}\""
+    let nb: [u8] = needle
+    let n = text.len()
+    let mutfrom: u64 = 0
+    while mutfrom + nb.len() <= n {
+        let at = std.bytes.find(text, mutfrom, n, nb)
+        if at >= n {
+            return .None
+        }
+        let p = at + nb.len()
+        // skip JSON whitespace
+        while p < n && (text[p] == ' ' || text[p] == '\n' || text[p] == '\r' || text[p] == '\t') {
+            p += 1
+        }
+        if p >= n || text[p] != ':' {
+            mutfrom = at + nb.len()
+            continue
+        }
+        p += 1
+        while p < n && (text[p] == ' ' || text[p] == '\n' || text[p] == '\r' || text[p] == '\t') {
+            p += 1
+        }
+        if p >= n {
+            return .None
+        }
+        if text[p] == '"' {
+            p += 1
+            let start = p
+            while p < n && text[p] != '"' {
+                p += 1
+            }
+            if p >= n {
+                return .None
+            }
+            let value = std.text.from_utf8_slice(text[start..p]) ?? ""
+            if value.len() == 0 || value == "null" {
+                return .None
+            }
+            return .Some(value)
+        }
+        let start = p
+        while p < n {
+            let b = text[p]
+            if b == ',' || b == '}' || b == ']' || b == ' ' || b == '\n' || b == '\r' || b == '\t' {
+                break
+            }
+            p += 1
+        }
+        let value = std.text.from_utf8_slice(text[start..p]) ?? ""
+        if value.len() == 0 || value == "null" {
+            return .None
+        }
+        return .Some(value)
+    }
+    .None
+}
+
+pub fn HttpReply.denied_status(r: HttpReply) -> u16 {
+    if r.status == 401 || r.status == 403 || r.status == 406 || r.status == 429 {
+        r.status
+    } else {
+        0
+    }
+}
+
+pub fn header_end(bytes: [u8]) -> Option<u64> {
+    let n = bytes.len()
+    if n < 4 {
+        return .None
+    }
+    let i: u64 = 0
+    while i + 4 <= n {
+        if bytes[i] == '\r' && bytes[i + 1] == '\n' && bytes[i + 2] == '\r' && bytes[i + 3] == '\n' {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn reply_status(head: [u8]) -> Option<u16> {
+    let n = head.len()
+    let i: u64 = 0
+    while i < n && head[i] != ' ' && head[i] != '\r' && head[i] != '\n' {
+        i += 1
+    }
+    if i >= n || head[i] != ' ' {
+        return .None
+    }
+    i += 1
+    if i + 3 > n {
+        return .None
+    }
+    let a = head[i]
+    let b = head[i + 1]
+    let c = head[i + 2]
+    if a < '0' || a > '9' || b < '0' || b > '9' || c < '0' || c > '9' {
+        return .None
+    }
+    let code = (a - '0').to_u64() * 100 + (b - '0').to_u64() * 10 + (c - '0').to_u64()
+    .Some(code.to_u16())
+}
+
+fn find_head_end(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    if n < 4 {
+        return n
+    }
+    loop (i: u64 = 0) {
+        if i + 4 > n {
+            break n
+        }
+        if bytes[i] == '\r' && bytes[i + 1] == '\n' && bytes[i + 2] == '\r' && bytes[i + 3] == '\n' {
+            break i
+        }
+        if i + 2 <= n && bytes[i] == '\n' && bytes[i + 1] == '\n' {
+            break i
+        }
+        continue(i + 1)
+    }
+}
+
+fn trim_slice(bytes: [u8]) -> str {
+    let start: u64 = 0
+    let end: u64 = bytes.len()
+    while start < end && (bytes[start] == ' ' || bytes[start] == '\t' || bytes[start] == '\r' || bytes[start] == '\n') {
+        start += 1
+    }
+    while end > start && (bytes[end - 1] == ' ' || bytes[end - 1] == '\t' || bytes[end - 1] == '\r' || bytes[end - 1] == '\n') {
+        end -= 1
+    }
+    std.text.from_utf8_slice(bytes[start..end]) ?? ""
+}
+
+fn has_token(value: str, token: str) -> bool {
+    let v: [u8] = value
+    let t: [u8] = token
+    if t.len() == 0 || t.len() > v.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i + t.len() <= v.len() {
+        let same = true
+        for j in 0..t.len() {
+            if ascii_lower_byte(v[i + j]) != ascii_lower_byte(t[j]) {
+                same = false
+                break
+            }
+        }
+        if same {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn decode_chunked(bytes: [u8], max_body: u64) -> Vec<u8> fails { FoxyError } {
+    let n = bytes.len()
+    let out: Vec<u8> = Vec.with_capacity(if n > max_body { max_body } else { n })
+    let at: u64 = 0
+    loop {
+        if at >= n {
+            break
+        }
+        let line_end = std.bytes.find_byte(bytes, at, n, '\n')
+        if line_end >= n {
+            fail msg("chunked: missing size line")
+        }
+        let size_end = line_end
+        if size_end > at && bytes[size_end - 1] == '\r' {
+            size_end -= 1
+        }
+        let semi = at
+        while semi < size_end && bytes[semi] != ';' {
+            semi += 1
+        }
+        let size = parse_hex_slice(bytes[at..semi]) ?? fail msg("chunked: bad size")
+        at = line_end + 1
+        if size == 0 {
+            break
+        }
+        if out.len() + size > max_body {
+            fail msg("chunked body over cap")
+        }
+        if at + size > n {
+            fail msg("chunked: truncated chunk")
+        }
+        for i in 0..size {
+            out.push(bytes[at + i])
+        }
+        at += size
+        if at + 2 <= n && bytes[at] == '\r' && bytes[at + 1] == '\n' {
+            at += 2
+        } else if at < n && bytes[at] == '\n' {
+            at += 1
+        }
+    }
+    out
+}
+
+fn parse_hex_slice(bytes: [u8]) -> Option<u64> {
+    if bytes.len() == 0 {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let digit = if b >= '0' && b <= '9' {
+            b - '0'
+        } else if b >= 'a' && b <= 'f' {
+            b - 'a' + 10
+        } else if b >= 'A' && b <= 'F' {
+            b - 'A' + 10
+        } else {
+            return .None
+        }
+        value = value * 16 + digit.to_u64()
+        if value > 1_000_000_000_000_000_000u64 {
+            return .None
+        }
+    }
+    .Some(value)
+}
+
+pub fn parse_reply(bytes: [u8], max_body: u64) -> HttpReply fails { FoxyError } {
+    let base: u64 = 0
+    let total = bytes.len()
+    loop {
+        let rest = bytes[base..total]
+        let end = find_head_end(rest)
+        if end >= rest.len() {
+            fail msg("http: incomplete head")
+        }
+        // Determine the head terminator length.
+        let sep = if end + 4 <= rest.len() && rest[end] == '\r' && rest[end + 1] == '\n' && rest[end + 2] == '\r' && rest[end + 3] == '\n' {
+            4u64
+        } else {
+            2u64
+        }
+        let head = rest[0..end]
+        let first = true
+        let status: u16 = 0
+        let headers: Vec<(str, str)> = Vec.with_capacity(8)
+        let scan: u64 = 0
+        while scan <= head.len() {
+            let line_end = if scan < head.len() {
+                std.bytes.find_byte(head, scan, head.len(), '\n')
+            } else {
+                head.len()
+            };
+            let stop = line_end
+            if stop > scan && head[stop - 1] == '\r' {
+                stop -= 1
+            }
+            let line = head[scan..stop]
+            if line.len() > 0 {
+                if first {
+                    first = false
+                    let text = std.text.from_utf8_lossy(line)
+                    let lb: [u8] = text
+                    let sp = std.bytes.find_byte(lb, 0, lb.len(), ' ')
+                    if sp < lb.len() && sp + 4 <= lb.len() {
+                        let code = parse_decimal(std.text.from_utf8_slice(lb[sp + 1..sp + 4]) ?? "") ?? 0
+                        status = code.to_u16()
+                    }
+                } else {
+                    let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+                    if colon < line.len() {
+                        let name = trim_slice(line[0..colon])
+                        let value = trim_slice(line[colon + 1..line.len()])
+                        headers.push((name, value))
+                    }
+                }
+            }
+            if line_end >= head.len() {
+                break
+            }
+            scan = line_end + 1
+        }
+        let body_start = base + end + sep
+        if status >= 100 && status < 200 && status != 101 {
+            base = body_start
+            if base >= total {
+                fail msg("http: informational only")
+            }
+            continue
+        }
+        let reply = HttpReply { status, headers, body: Vec.new() }
+        if status == 101 || status == 204 || status == 205 || status == 304 || status < 100 {
+            return reply
+        }
+        let te = reply.header("Transfer-Encoding") ?? ""
+        let body_bytes = bytes[body_start..total]
+        if has_token(te, "chunked") {
+            let decoded = decode_chunked(body_bytes, max_body)?
+            reply.body = decoded
+        } else {
+            let length = reply.header_number("Content-Length")
+            let take: u64 = match length {
+                .Some(n) => if n < body_bytes.len() { n } else { body_bytes.len() },
+                .None => body_bytes.len(),
+            }
+            if take > max_body {
+                fail msg("http: body over cap")
+            }
+            let out: Vec<u8> = Vec.with_capacity(take)
+            for i in 0..take {
+                out.push(body_bytes[i])
+            }
+            reply.body = out
+        }
+        return reply
+    }
+    fail msg("http: unreachable")
+}
+
+pub fn build_request_head(
+    method: str,
+    host: str,
+    path: str,
+    headers: Vec<(str, str)>,
+    body_len: u64,
+) -> str {
+    let out = std.text.with_capacity(256)
+    out.push(method)
+    out.push(" ")
+    out.push(path)
+    out.push(" HTTP/1.1\r\nHost: ")
+    out.push(host)
+    out.push("\r\n")
+    for pair in headers {
+        out.push(pair.0)
+        out.push(": ")
+        out.push(pair.1)
+        out.push("\r\n")
+    }
+    out.push("Content-Length: ")
+    std.text.push_u64(mut out, body_len)
+    out.push("\r\n\r\n")
+    out
+}
+
+pub fn http_request_tls(
+    host: str,
+    port: u16,
+    method: str,
+    path: str,
+    headers: Vec<(str, str)>,
+    body: [u8],
+    timeout_ms: u64,
+    max_body: u64,
+) -> HttpReply
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls }
+    fails { FoxyError } {
+    let deadline_ns: u64 = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let conn: TlsConn = try {
+        open_tls(host, port, timeout_ms)?
+    } catch {
+        err => fail err,
+    }
+    let head: str = build_request_head(method, host, path, headers, body.len())
+    let conn: TlsConn = try {
+        conn.write_all(head, deadline_ns)?
+    } catch {
+        err => fail err,
+    }
+    let conn: TlsConn = if body.len() > 0 {
+        try {
+            conn.write_all(body, deadline_ns)?
+        } catch {
+            err => fail err,
+        }
+    } else {
+        conn
+    }
+    let cap: u64 = max_body + 65_536
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16_384)
+    let cur: TlsConn = conn
+    let done = false
+    while !done {
+        let (next, step, chunk) = try {
+            cur.read_chunk(1_048_576, deadline_ns)?
+        } catch {
+            err => fail err,
+        }
+        cur = next
+        match step {
+            ReadStep.Data => {
+                if raw.len() + chunk.len() > cap {
+                    cur.close()
+                    fail msg("http: reply over cap")
+                }
+                raw.push_bytes(chunk)
+            },
+            ReadStep.Ended => {
+                done = true
+            },
+            ReadStep.TimedOut => {
+                cur.close()
+                fail msg("http: reply timed out")
+            },
+        }
+    }
+    let raw_view = raw.view_of()
+    let parsed = try {
+        parse_reply(raw_view, max_body)?
+    } catch {
+        err => {
+            cur.close()
+            fail err
+        },
+    }
+    cur.close()
+    parsed
+}
+
+/// A blocking plain TCP connection to an upstream hop or a test server.
+pub struct PlainConn {
+    fd: std.os.Fd,
+}
+
+pub fn PlainConn.connect(host: str, port: u16, timeout_ms: u64) -> PlainConn
+    needs { std.sys.Dns, std.sys.Net, std.os.Libc }
+    fails { FoxyError } {
+    PlainConn { fd: connect_tcp(host, port, timeout_ms)? }
+}
+
+pub fn PlainConn.write_all(move c: PlainConn, data: [u8]) -> PlainConn
+    needs { std.sys.Net }
+    fails { FoxyError } {
+    try {
+        std.sys.Net.send(c.fd, data)?
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move c.fd)
+            fail msg("plain send: $err")
+        },
+    }
+    c
+}
+
+pub fn PlainConn.read_upto(move c: PlainConn, max: u64) -> (PlainConn, Vec<u8>)
+    needs { std.sys.Net }
+    fails { FoxyError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let n: u64 = try {
+        std.sys.Net.recv_upto(c.fd, mut buf, max)?
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move c.fd)
+            fail msg("plain recv: $err")
+        },
+    }
+    let _ = n
+    (c, buf.into_vec())
+}
+
+pub fn PlainConn.close(move c: PlainConn) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move c.fd)
+}
+
+pub fn PlainConn.into_fd(move c: PlainConn) -> std.os.Fd {
+    c.fd
+}
+
+pub fn PlainConn.read_exact(move c: PlainConn, n: u64) -> (PlainConn, Vec<u8>)
+    needs { std.sys.Net }
+    fails { FoxyError } {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    loop (cur: PlainConn = c, need: u64 = n) {
+        if need == 0 {
+            break (cur, out)
+        }
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(need)
+        let got: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.recv_upto(cur.fd, mut buf, need)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let count = match got {
+            .Ok(v) => v,
+            .Err(err) => {
+                std.sys.Net.close_quiet(move cur.fd)
+                fail msg("plain recv: $err")
+            },
+        }
+        if count == 0 {
+            std.sys.Net.close_quiet(move cur.fd)
+            fail msg("plain peer closed")
+        }
+        let chunk = buf.into_vec()
+        for i in 0..chunk.len() {
+            out.push(chunk[i])
+        }
+        continue(cur, need - count)
+    }
+}
+
+pub fn PlainConn.read_head(move c: PlainConn, cap: u64) -> (PlainConn, Vec<u8>)
+    needs { std.sys.Net }
+    fails { FoxyError } {
+    let out: Vec<u8> = Vec.with_capacity(256)
+    loop (cur: PlainConn = c) {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+        let got: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.recv_upto(cur.fd, mut buf, 512)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let count = match got {
+            .Ok(v) => v,
+            .Err(err) => {
+                std.sys.Net.close_quiet(move cur.fd)
+                fail msg("hop recv: $err")
+            },
+        }
+        if count == 0 {
+            std.sys.Net.close_quiet(move cur.fd)
+            fail msg("hop peer closed")
+        }
+        let chunk = buf.into_vec()
+        for i in 0..chunk.len() {
+            out.push(chunk[i])
+        }
+        if out.len() > cap {
+            std.sys.Net.close_quiet(move cur.fd)
+            fail msg("hop head over cap")
+        }
+        let head = find_head_end(out.view_of())
+        if head < out.len() {
+            break (cur, out)
+        }
+        continue(cur)
+    }
+}

@@ -1,0 +1,2048 @@
+namespace foxy
+
+// Reads a user JSON config: fronts/ports from `inbounds` and the first servable
+// Foxy outbound from `outbounds`. Mirrors config_fronts/engine_port/plan_ports
+// and find_foxy_outbound in the reference CLI.
+
+pub struct ConfigInbound {
+    pub kind: u8,
+    pub listen: Option<str>,
+    pub port: u16,
+}
+
+pub struct ConfigListener {
+    pub kind: u8,
+    pub listen: Option<str>,
+}
+
+pub struct PlannedPorts {
+    pub socks: u16,
+    pub http: u16,
+    pub mixed: u16,
+}
+
+pub struct ConfigDoc {
+    pub found: bool,
+    pub settings: FoxySettings,
+    pub logs: Vec<str>,
+    pub fronts: Vec<u8>,
+    pub socks: Option<u16>,
+    pub http: Option<u16>,
+    pub mixed: Option<u16>,
+    pub has_tun: bool,
+    pub has_inbounds: bool,
+    pub port_error: Option<str>,
+    pub inbounds: Vec<ConfigInbound>,
+    pub listeners: Vec<ConfigListener>,
+}
+
+fn cfg_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try {
+        c.opt_field(key)?
+    } catch {
+        _ => .None,
+    }
+}
+
+fn cfg_kind(c: std.json.Cursor) -> Option<std.json.Kind> {
+    try {
+        .Some(c.kind()?)
+    } catch {
+        _ => .None,
+    }
+}
+
+fn cfg_str(c: std.json.Cursor) -> Option<str> {
+    try {
+        .Some(c.as_str()?)
+    } catch {
+        _ => .None,
+    }
+}
+
+fn cfg_u64(c: std.json.Cursor) -> Option<u64> {
+    try {
+        .Some(c.as_u64()?)
+    } catch {
+        _ => .None,
+    }
+}
+
+fn cfg_port(node: std.json.Cursor) -> Option<u16> {
+    cfg_int_port(node)
+}
+
+fn cfg_empty() -> ConfigDoc {
+    ConfigDoc {
+        found: false,
+        settings: default_settings(),
+        logs: Vec.new(),
+        fronts: Vec.new(),
+        socks: .None,
+        http: .None,
+        mixed: .None,
+        has_tun: false,
+        has_inbounds: false,
+        port_error: .None,
+        inbounds: Vec.new(),
+        listeners: Vec.new(),
+    }
+}
+
+fn cfg_push_front(fronts: Vec<u8>, kind: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let seen = false
+    for k in fronts {
+        out.push(k)
+        if k == kind {
+            seen = true
+        }
+    }
+    if !seen {
+        out.push(kind)
+    }
+    out
+}
+
+fn cfg_kind_for(protocol: str) -> Option<u8> {
+    if protocol == "socks" {
+        .Some(FRONT_SOCKS)
+    } else if protocol == "http" {
+        .Some(FRONT_HTTP)
+    } else if protocol == "mixed" {
+        .Some(FRONT_MIXED)
+    } else {
+        .None
+    }
+}
+
+fn cfg_has_single_quote(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0..b.len() {
+        if b[i] == '\'' {
+            return true
+        }
+    }
+    false
+}
+
+fn cfg_has_double_quote(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0..b.len() {
+        if b[i] == '"' {
+            return true
+        }
+    }
+    false
+}
+
+fn cfg_repr_hex_byte(mut out: str, c: u8) {
+    let hex = "0123456789abcdef"
+    out.push("\\x")
+    let hi: u64 = (c >> 4).to_u64()
+    let lo: u64 = (c & 0x0f).to_u64()
+    out.push(hex[hi..hi + 1])
+    out.push(hex[lo..lo + 1])
+}
+
+fn cfg_repr_hex_one(mut out: str, v: u32) {
+    let hex = "0123456789abcdef"
+    let idx: u64 = (v & 0xf).to_u64()
+    out.push(hex[idx..idx + 1])
+}
+
+fn cfg_repr_unicode_escape(mut out: str, cp: u32) {
+    if cp <= 0xff {
+        cfg_repr_hex_byte(mut out, cp.to_u8())
+    } else if cp <= 0xffff {
+        out.push("\\u")
+        cfg_repr_hex_one(mut out, (cp >> 12) & 0xf)
+        cfg_repr_hex_one(mut out, (cp >> 8) & 0xf)
+        cfg_repr_hex_one(mut out, (cp >> 4) & 0xf)
+        cfg_repr_hex_one(mut out, cp & 0xf)
+    } else {
+        out.push("\\U")
+        cfg_repr_hex_one(mut out, (cp >> 28) & 0xf)
+        cfg_repr_hex_one(mut out, (cp >> 24) & 0xf)
+        cfg_repr_hex_one(mut out, (cp >> 20) & 0xf)
+        cfg_repr_hex_one(mut out, (cp >> 16) & 0xf)
+        cfg_repr_hex_one(mut out, (cp >> 12) & 0xf)
+        cfg_repr_hex_one(mut out, (cp >> 8) & 0xf)
+        cfg_repr_hex_one(mut out, (cp >> 4) & 0xf)
+        cfg_repr_hex_one(mut out, cp & 0xf)
+    }
+}
+
+fn cfg_repr_printable_cp(cp: u32) -> bool {
+    if cp < 0x20 || cp == 0x7f {
+        return false
+    }
+    if cp <= 0x7e {
+        return true
+    }
+    if cp >= 0x80 && cp <= 0x9f {
+        return false
+    }
+    if cp == 0xad || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200f) || cp == 0x2028 || cp == 0x2029 || cp == 0x202f || cp == 0x205f || cp == 0x3000 || cp == 0xfeff {
+        return false
+    }
+    true
+}
+
+fn cfg_py_repr(s: str) -> str {
+    let quote: u8 = 0x27
+    let quote_text = "'".clone()
+    if cfg_has_single_quote(s.clone()) && !cfg_has_double_quote(s.clone()) {
+        quote = 0x22
+        quote_text = "\"".clone()
+    }
+    let out = std.text.with_capacity(s.len() + 8)
+    out.push(quote_text.clone())
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == 0x5c {
+            out.push("\\\\")
+            i += 1
+        } else if c == quote {
+            out.push("\\")
+            out.push(quote_text.clone())
+            i += 1
+        } else if c == 0x0a {
+            out.push("\\n")
+            i += 1
+        } else if c == 0x0d {
+            out.push("\\r")
+            i += 1
+        } else if c == 0x09 {
+            out.push("\\t")
+            i += 1
+        } else if c < 0x20 || c == 0x7f {
+            cfg_repr_hex_byte(mut out, c)
+            i += 1
+        } else if c < 0x80 {
+            out.push(std.text.from_utf8_slice(b[i..i + 1]) ?? "?")
+            i += 1
+        } else {
+            let dec = std.text.decode_char(s.clone(), i)
+            if cfg_repr_printable_cp(dec.c) {
+                out.push_char(dec.c)
+            } else {
+                cfg_repr_unicode_escape(mut out, dec.c)
+            }
+            i += dec.len
+        }
+    }
+    out.push(quote_text)
+    out
+}
+
+fn cfg_py_errno(kind: std.sys.IoKind) -> i32 {
+    match kind {
+        .NotFound => 2,
+        .Denied => 13,
+        .Exists => 17,
+        .NotDir => 20,
+        .IsDir => 21,
+        .Invalid => 22,
+        .NotEmpty => if std.os.macos() { 66 } else { 39 },
+        .TimedOut => 110,
+        .BrokenPipe => 32,
+        .UnexpectedEof => 5,
+        .WouldBlock => if std.os.macos() { 35 } else { 11 },
+        .NotPermitted => 1,
+        .Other { code } => code,
+    }
+}
+
+fn cfg_py_os_message(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "No such file or directory",
+        .Denied => "Permission denied",
+        .Exists => "File exists",
+        .NotDir => "Not a directory",
+        .IsDir => "Is a directory",
+        .Invalid => "Invalid argument",
+        .NotEmpty => if std.os.macos() { "Directory not empty" } else { "Directory not empty" },
+        .TimedOut => "Connection timed out",
+        .BrokenPipe => "Broken pipe",
+        .UnexpectedEof => "Input/output error",
+        .WouldBlock => "Resource temporarily unavailable",
+        .NotPermitted => "Operation not permitted",
+        .Other { code } => std.sys.IoKind.message(kind),
+    }
+}
+
+fn cfg_py_os_error(err: std.sys.IoError, path: str) -> str {
+    let code = cfg_py_errno(err.kind)
+    let msg = cfg_py_os_message(err.kind)
+    let out = "cannot read config $path: [Errno $code] $msg: "
+    std.text.concat(out, cfg_py_repr(path))
+}
+
+fn cfg_read_strict(path: str) -> Result<std.bytes.Bytes, str> needs { std.sys.Fs } {
+    let got: Result<Vec<u8>, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.read(path.clone())?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match got {
+        .Ok(v) => Result.Ok(std.bytes.Bytes.from_vec(v)),
+        .Err(err) => Result.Err(cfg_py_os_error(err, path)),
+    }
+}
+
+fn cfg_check_strict_json(bytes: std.bytes.Bytes) -> Result<(), str> {
+    let b = std.bytes.Bytes.view_of(bytes)
+    let utf8: Result<str, std.Malformed> = try {
+        Result.Ok(std.text.from_utf8_slice(b)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match utf8 {
+        .Ok(_) => {},
+        .Err(_) => return Result.Err("invalid utf-8"),
+    }
+    let c = std.json.Cursor.new(b)
+    let bad_res: Result<(), std.json.Bad> = try {
+        c.skip_value()?
+        Result.Ok(())
+    } catch {
+        bad => Result.Err(bad),
+    };
+    match bad_res {
+        .Ok(_) => {},
+        .Err(bad) => return Result.Err(bad.format_in(b)),
+    }
+    let end = c.offset()
+    let i = end
+    while i < b.len() && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') {
+        i += 1
+    }
+    if i < b.len() {
+        let line: u64 = 1
+        let col: u64 = 1
+        for j in 0..i {
+            if b[j] == '\n' {
+                line += 1
+                col = 1
+            } else {
+                col += 1
+            }
+        }
+        return Result.Err("Extra data: line $line column $col (char $i)")
+    }
+    Result.Ok(())
+}
+
+fn cfg_load_strict(path: str) -> Result<std.bytes.Bytes, str> needs { std.sys.Fs } {
+    let bytes = cfg_read_strict(path)?
+    match cfg_check_strict_json(bytes.clone()) {
+        .Ok(_) => Result.Ok(bytes),
+        .Err(err) => Result.Err("cannot read config $path: $err"),
+    }
+}
+
+fn cfg_is_int_kind(kind: std.json.Kind) -> bool {
+    match kind {
+        .Number => true,
+        _ => false,
+    }
+}
+
+fn cfg_number_is_int(node: std.json.Cursor) -> bool {
+    let raw: Option<[u8]> = try {
+        .Some(node.raw()?)
+    } catch {
+        _ => .None
+    };
+    let r = match raw {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if r.len() == 0 {
+        return false
+    }
+    for i in 0..r.len() {
+        let c = r[i]
+        if c == '.' || c == 'e' || c == 'E' {
+            return false
+        }
+    }
+    true
+}
+
+fn cfg_int_port(node: std.json.Cursor) -> Option<u16> {
+    if !cfg_number_is_int(node) {
+        return .None
+    }
+    match cfg_u64(node) {
+        .Some(value) => if value >= 1 && value <= 65535 {
+            .Some(value.to_u16())
+        } else {
+            .None
+        },
+        .None => .None,
+    }
+}
+
+fn cfg_doc_is_object(c: std.json.Cursor) -> bool {
+    match cfg_kind(c) {
+        .Some(.Object) => true,
+        _ => false,
+    }
+}
+
+pub fn read_config_doc(path: str) -> Result<ConfigDoc, str> needs { std.sys.Fs } {
+    let bytes = cfg_load_strict(path)?
+    let b = std.bytes.Bytes.view_of(bytes)
+    let root = std.json.Cursor.new(b)
+    if !cfg_doc_is_object(root) {
+        return Result.Err("cannot read config $path: config root is not an object")
+    }
+    let lookup = find_foxy_settings(root)
+    let doc = cfg_empty()
+    doc.found = lookup.found
+    doc.settings = lookup.settings
+    doc.logs = lookup.logs
+    let inbounds = match cfg_field(root, "inbounds") {
+        .Some(v) => v,
+        .None => return Result.Ok(doc),
+    };
+    doc.has_inbounds = true
+    match cfg_kind(inbounds) {
+        .Some(.Array) => {},
+        .Some(.Object) => return Result.Ok(doc),
+        .Some(.Str) => return Result.Ok(doc),
+        .Some(.Null) => return Result.Err("cannot read config $path: inbounds is not iterable"),
+        .Some(.Bool) => return Result.Err("cannot read config $path: inbounds is not iterable"),
+        .Some(.Number) => return Result.Err("cannot read config $path: inbounds is not iterable"),
+        .None => return Result.Err("cannot read config $path: inbounds is not iterable"),
+    }
+    let cur = inbounds
+    loop {
+        let next: Option<std.json.Cursor> = try {
+            cur.next_elem()?
+        } catch {
+            _ => .None,
+        };
+        let inbound = match next {
+            .Some(v) => v,
+            .None => break,
+        };
+        if !cfg_doc_is_object(inbound) {
+            continue
+        }
+        let tag = s_opt_str_pub(inbound, "tag")
+        let hidden = match tag {
+            .Some(t) => t == "ferrox-warp-hop",
+            .None => false,
+        }
+        let protocol = s_opt_str_pub(inbound, "protocol") ?? ""
+        if protocol == "tun" || protocol == "utun" || protocol == "wintun" || protocol == "tun2socks" {
+            doc.has_tun = true
+        }
+        if hidden {
+            continue
+        }
+        let kind: u8 = match cfg_kind_for(protocol) {
+            .Some(k) => k,
+            .None => continue,
+        };
+        let listen_opt = s_opt_str_pub(inbound, "listen")
+        doc.listeners.push(ConfigListener { kind, listen: listen_opt.clone() })
+        let port_node = match cfg_field(inbound, "port") {
+            .Some(v) => v,
+            .None => {
+                if doc.port_error is .None {
+                    doc.port_error = .Some("inbound `$protocol` has no port in 1-65535".clone())
+                }
+                continue
+            },
+        };
+        let port = match cfg_port(port_node) {
+            .Some(p) => p,
+            .None => {
+                if doc.port_error is .None {
+                    doc.port_error = .Some("inbound `$protocol` has no port in 1-65535".clone())
+                }
+                continue
+            },
+        };
+        doc.inbounds.push(ConfigInbound { kind, listen: listen_opt, port })
+        doc.fronts = cfg_push_front(doc.fronts, kind)
+        if kind == FRONT_SOCKS {
+            if doc.socks is .None {
+                doc.socks = .Some(port)
+            }
+        } else if kind == FRONT_HTTP {
+            if doc.http is .None {
+                doc.http = .Some(port)
+            }
+        } else {
+            if doc.mixed is .None {
+                doc.mixed = .Some(port)
+            }
+        }
+    }
+    Result.Ok(doc)
+}
+
+pub fn doc_front_listeners(move doc: ConfigDoc, kinds: Vec<u8>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for kind in kinds {
+        let listen = "".clone()
+        for item in doc.listeners.clone() {
+            if item.kind == kind {
+                match item.listen {
+                    .Some(v) => {
+                        listen = v.clone()
+                    },
+                    .None => {
+                        listen = "".clone()
+                    },
+                }
+                break
+            }
+        }
+        out.push(listen)
+    }
+    out
+}
+
+pub fn config_front_listeners(path: str, kinds: Vec<u8>) -> Vec<str> needs { std.sys.Fs } {
+    match read_config_doc(path) {
+        .Ok(doc) => doc_front_listeners(doc, kinds),
+        .Err(_) => {
+            let out: Vec<str> = Vec.new()
+            for _kind in kinds {
+                out.push("".clone())
+            }
+            out
+        },
+    }
+}
+
+pub fn front_host_from_listen(listen: str) -> str {
+    let trimmed = listen.trim()
+    let host = trimmed.clone()
+    let b: [u8] = trimmed
+    if b.len() >= 2 && b[0] == '[' && b[b.len() - 1] == ']' {
+        host = std.text.from_utf8_slice(b[1..b.len() - 1]) ?? ""
+    }
+    let parsed: Option<std.sys.IpAddr> = try {
+        .Some(std.sys.IpAddr.parse(host)?)
+    } catch {
+        _ => .None
+    };
+    match parsed {
+        .Some(ip) => match ip {
+            .V4(v4) => {
+                if v4 == std.sys.Ipv4Addr.UNSPECIFIED {
+                    "127.0.0.1".clone()
+                } else {
+                    std.sys.Ipv4Addr.text(v4)
+                }
+            },
+            .V6(v6) => {
+                if v6 == std.sys.Ipv6Addr.UNSPECIFIED {
+                    "[::1]".clone()
+                } else {
+                    let out = std.text.with_capacity(48)
+                    out.push("[")
+                    out.push(std.sys.Ipv6Addr.text(v6))
+                    out.push("]")
+                    out
+                }
+            },
+        },
+        .None => if host.len() == 0 {
+            "127.0.0.1".clone()
+        } else {
+            host
+        },
+    }
+}
+
+pub fn config_front_hosts(path: str, kinds: Vec<u8>) -> Vec<str> needs { std.sys.Fs } {
+    let listens = config_front_listeners(path, kinds)
+    let out: Vec<str> = Vec.new()
+    for listen in listens {
+        out.push(front_host_from_listen(listen))
+    }
+    out
+}
+
+fn config_kind_present(kinds: Vec<u8>, kind: u8) -> bool {
+    for item in kinds {
+        if item == kind {
+            return true
+        }
+    }
+    false
+}
+
+fn loopback_port_available(port: u16) -> bool needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)
+    let opts = std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: false,
+        backlog: 8,
+        v6_only: .None,
+    }
+    let got: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.listen(addr, opts)?)
+    } catch {
+        _ => .None
+    }
+    match got {
+        .Some(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            true
+        },
+        .None => false,
+    }
+}
+
+fn port_in_list(port: u16, taken: Vec<u16>) -> bool {
+    for item in taken {
+        if item == port {
+            return true
+        }
+    }
+    false
+}
+
+pub fn free_loopback_port(start: u16, taken: Vec<u16>) -> Option<u16> needs { std.sys.Net } {
+    let p: u64 = start.to_u64()
+    while p <= 65535u64 {
+        let port = p.to_u16()
+        if !port_in_list(port, taken.clone()) && loopback_port_available(port) {
+            return .Some(port)
+        }
+        p += 1
+    }
+    .None
+}
+
+fn cfg_ports_int(node: std.json.Cursor) -> Option<i64> {
+    match cfg_kind(node) {
+        .Some(.Bool) => {
+            let b: Option<bool> = try {
+                .Some(node.as_bool()?)
+            } catch {
+                _ => .None
+            };
+            match b {
+                .Some(true) => .Some(1),
+                .Some(false) => .Some(0),
+                .None => .None,
+            }
+        },
+        .Some(.Number) => {
+            if !cfg_number_is_int(node) {
+                return .None
+            }
+            let v: Option<i64> = try {
+                .Some(node.as_i64()?)
+            } catch {
+                _ => .None
+            };
+            v
+        },
+        .Some(.Null) => .None,
+        .Some(.Str) => .None,
+        .Some(.Array) => .None,
+        .Some(.Object) => .None,
+        .None => .None,
+    }
+}
+
+// Ok list are adoptable inbounds; Err(false) is an unreadable/invalid document
+// that plan_ports treats as empty; Err(true) is a structure Python would trip on.
+fn cfg_ports_scan(path: str) -> Result<Vec<ConfigInbound>, bool> needs { std.sys.Fs } {
+    let got: Result<Vec<u8>, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.read(path)?)
+    } catch {
+        _ => return Result.Err(false),
+    };
+    let raw_vec = match move got {
+        .Ok(v) => v,
+        .Err(_) => return Result.Err(false),
+    };
+    let bytes = std.bytes.Bytes.from_vec(move raw_vec)
+    match cfg_check_strict_json(bytes.clone()) {
+        .Ok(_) => {},
+        .Err(_) => return Result.Err(false),
+    }
+    let b = std.bytes.Bytes.view_of(bytes)
+    let root = std.json.Cursor.new(b)
+    if !cfg_doc_is_object(root) {
+        return Result.Err(true)
+    }
+    let inbounds = match cfg_field(root, "inbounds") {
+        .Some(v) => v,
+        .None => return Result.Ok(Vec.new()),
+    };
+    let array = match cfg_kind(inbounds) {
+        .Some(.Array) => true,
+        .Some(.Object) => false,
+        .Some(.Str) => false,
+        .Some(.Null) => return Result.Err(true),
+        .Some(.Bool) => return Result.Err(true),
+        .Some(.Number) => return Result.Err(true),
+        .None => return Result.Err(true),
+    };
+    if !array {
+        return Result.Err(true)
+    }
+    let out: Vec<ConfigInbound> = Vec.new()
+    let cur = inbounds
+    loop {
+        let next: Option<std.json.Cursor> = try {
+            cur.next_elem()?
+        } catch {
+            _ => .None,
+        };
+        let inbound = match next {
+            .Some(v) => v,
+            .None => break,
+        };
+        if !cfg_doc_is_object(inbound) {
+            return Result.Err(true)
+        }
+        let hidden = match s_opt_str_pub(inbound, "tag") {
+            .Some(t) => t == "ferrox-warp-hop",
+            .None => false,
+        };
+        if hidden {
+            continue
+        }
+        let protocol = s_opt_str_pub(inbound, "protocol") ?? ""
+        let kind: u8 = match cfg_kind_for(protocol) {
+            .Some(k) => k,
+            .None => continue,
+        };
+        let port = match cfg_field(inbound, "port") {
+            .Some(node) => match cfg_ports_int(node) {
+                .Some(v) => v,
+                .None => continue,
+            },
+            .None => continue,
+        };
+        if port < 0 || port > 65535 {
+            continue
+        }
+        let listen_opt = s_opt_str_pub(inbound, "listen")
+        out.push(ConfigInbound { kind, listen: listen_opt, port: port.to_u16() })
+    }
+    Result.Ok(out)
+}
+
+pub fn plan_ports(
+    kinds: Vec<u8>,
+    socks_in: u16,
+    http_in: u16,
+    mixed_in: u16,
+    socks_fixed: bool,
+    http_fixed: bool,
+    mixed_fixed: bool,
+    cfg: str,
+    scan: bool,
+) -> Result<PlannedPorts, str> needs { std.sys.Fs, std.sys.Net } {
+    let socks = socks_in
+    let http = http_in
+    let mixed = mixed_in
+    let present: Vec<bool> = Vec.new()
+    present.push(config_kind_present(kinds.clone(), FRONT_SOCKS))
+    present.push(config_kind_present(kinds.clone(), FRONT_HTTP))
+    present.push(config_kind_present(kinds.clone(), FRONT_MIXED))
+    let fixed: Vec<bool> = Vec.new()
+    fixed.push(socks_fixed)
+    fixed.push(http_fixed)
+    fixed.push(mixed_fixed)
+    let adopted: Vec<u8> = Vec.new()
+    if cfg.len() > 0 {
+        match cfg_ports_scan(cfg) {
+            .Ok(inbounds) => {
+                for inbound in inbounds {
+                    let index: u8 = if inbound.kind == FRONT_SOCKS {
+                        0
+                    } else if inbound.kind == FRONT_HTTP {
+                        1
+                    } else {
+                        2
+                    };
+                    if !present[index] || fixed[index] || config_kind_present(adopted.clone(), index) {
+                        continue
+                    }
+                    if index == 0 {
+                        socks = inbound.port
+                    } else if index == 1 {
+                        http = inbound.port
+                    } else {
+                        mixed = inbound.port
+                    }
+                    fixed[index] = true
+                    adopted.push(index)
+                }
+            },
+            .Err(broken) => if broken {
+                return Result.Err("the lane's ports could not be chosen; nothing was started.".clone())
+            },
+        }
+    }
+    let taken: Vec<u16> = Vec.new()
+    if present[0] && fixed[0] { taken.push(socks) }
+    if present[1] && fixed[1] { taken.push(http) }
+    if present[2] && fixed[2] { taken.push(mixed) }
+    if scan {
+        for index in 0..3 {
+            if !present[index] || fixed[index] {
+                continue
+            }
+            let start = if index == 0 {
+                socks
+            } else if index == 1 {
+                http
+            } else {
+                mixed
+            };
+            match free_loopback_port(start, taken.clone()) {
+                .Some(port) => {
+                    if index == 0 {
+                        socks = port
+                    } else if index == 1 {
+                        http = port
+                    } else {
+                        mixed = port
+                    }
+                    taken.push(port)
+                },
+                .None => return Result.Err("the lane's ports could not be chosen; nothing was started.".clone()),
+            }
+        }
+    }
+    Result.Ok(PlannedPorts { socks, http, mixed })
+}
+
+pub fn select_doc_fronts(
+    move doc: ConfigDoc,
+    vpn_proxy: bool,
+    fronts_set: bool,
+    fronts_raw: str,
+    want_vpn: bool,
+) -> Result<Vec<u8>, str> {
+    match doc.port_error.clone() {
+        .Some(err) => return Result.Err(err),
+        .None => {},
+    }
+    let selected: Vec<u8> = Vec.new()
+    if fronts_set {
+        let wanted = split_front_names(fronts_raw)
+        for name in wanted.clone() {
+            let present = match front_name_kind(name.clone()) {
+                .Some(k) => has_kind(doc.fronts.clone(), k),
+                .None => false,
+            }
+            if !present {
+                return Result.Err("the config serves no $name inbound; --fronts names it")
+            }
+        }
+        for kind in doc.fronts.clone() {
+            if names_select(wanted.clone(), kind) {
+                selected.push(kind)
+            }
+        }
+    } else {
+        for kind in doc.fronts.clone() {
+            selected.push(kind)
+        }
+    }
+    if vpn_proxy && selected.len() == 0 {
+        return Result.Err("the config serves no socks, http or mixed inbound; --vpn-proxy needs one".clone())
+    }
+    if want_vpn && !doc.has_tun {
+        return Result.Err("--vpn adds a TUN inbound to a generated config; this --config has none. Add a `tun` inbound to it, or drop --config and let the launcher generate one".clone())
+    }
+    let checked: Vec<u8> = Vec.new()
+    for rec in doc.inbounds.clone() {
+        if !has_kind(selected.clone(), rec.kind) || has_kind(checked.clone(), rec.kind) {
+            continue
+        }
+        checked.push(rec.kind)
+        let name = kind_name(rec.kind)
+        match rec.listen {
+            .Some(listen) => {
+                let loopback = listen == "localhost" || listen == "127.0.0.1"
+                if !loopback {
+                    let where = if listen.len() > 0 { listen.clone() } else { "all interfaces".clone() }
+                    return Result.Err("inbound `$name` listens on $where, not loopback; this launcher reaches a front on 127.0.0.1, so use 127.0.0.1 or localhost")
+                }
+            },
+            .None => return Result.Err("inbound `$name` listens on all interfaces, not loopback; this launcher reaches a front on 127.0.0.1, so use 127.0.0.1 or localhost"),
+        }
+    }
+    Result.Ok(selected)
+}
+
+pub fn cfg_u_escape(mut out: std.bytes.Bytes, v: u32) {
+    let hex: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+    out.push_str("\\u")
+    out.push_byte(hex[((v >> 12) & 15).to_u64()])
+    out.push_byte(hex[((v >> 8) & 15).to_u64()])
+    out.push_byte(hex[((v >> 4) & 15).to_u64()])
+    out.push_byte(hex[(v & 15).to_u64()])
+}
+
+pub fn cfg_quote(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 2)
+    out.push_byte('"')
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c < 0x80 {
+            if c == '"' {
+                out.push_str("\\\"")
+                i += 1
+            } else if c == '\\' {
+                out.push_str("\\\\")
+                i += 1
+            } else if c == 0x08 {
+                out.push_str("\\b")
+                i += 1
+            } else if c == 0x0c {
+                out.push_str("\\f")
+                i += 1
+            } else if c == 0x0a {
+                out.push_str("\\n")
+                i += 1
+            } else if c == 0x0d {
+                out.push_str("\\r")
+                i += 1
+            } else if c == 0x09 {
+                out.push_str("\\t")
+                i += 1
+            } else if c >= 0x20 && c <= 0x7e {
+                out.push_byte(c)
+                i += 1
+            } else {
+                cfg_u_escape(mut out, c.to_u32())
+                i += 1
+            }
+        } else {
+            let cp: u32 = 0xfffd
+            let len: u64 = 1
+            if (c & 0xE0) == 0xC0 && i + 1 < b.len() {
+                cp = ((c & 0x1f).to_u32() << 6) | (b[i + 1] & 0x3f).to_u32()
+                len = 2
+            } else if (c & 0xF0) == 0xE0 && i + 2 < b.len() {
+                cp = ((c & 0x0f).to_u32() << 12)
+                    | ((b[i + 1] & 0x3f).to_u32() << 6)
+                    | (b[i + 2] & 0x3f).to_u32()
+                len = 3
+            } else if (c & 0xF8) == 0xF0 && i + 3 < b.len() {
+                cp = ((c & 0x07).to_u32() << 18)
+                    | ((b[i + 1] & 0x3f).to_u32() << 12)
+                    | ((b[i + 2] & 0x3f).to_u32() << 6)
+                    | (b[i + 3] & 0x3f).to_u32()
+                len = 4
+            }
+            if cp >= 0x10000 {
+                let v = cp - 0x10000
+                let hi = 0xd800 + (v >> 10)
+                let lo = 0xdc00 + (v & 0x3ff)
+                cfg_u_escape(mut out, hi)
+                cfg_u_escape(mut out, lo)
+            } else {
+                cfg_u_escape(mut out, cp)
+            }
+            i += len
+        }
+    }
+    out.push_byte('"')
+    out.into_str() ?? "\"\""
+}
+
+fn gen_float_text(raw: str) -> str {
+    let trimmed = raw.trim()
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    let b: [u8] = trimmed
+    for i in 0..b.len() {
+        if b[i] == '_' {
+            let left_ok = i > 0 && b[i - 1] >= '0' && b[i - 1] <= '9'
+            let right_ok = i + 1 < b.len() && b[i + 1] >= '0' && b[i + 1] <= '9'
+            if left_ok && right_ok {
+                continue
+            }
+        }
+        out.push_byte(b[i])
+    }
+    out.into_str() ?? trimmed
+}
+
+fn gen_py_f64(v: f64) -> str {
+    if v != v {
+        return "NaN".clone()
+    }
+    if v == (1.0 / 0.0) {
+        return "Infinity".clone()
+    }
+    if v == (-1.0 / 0.0) {
+        return "-Infinity".clone()
+    }
+    let s = "".clone()
+    std.text.push_f64_shortest(mut s, v)
+    let b: [u8] = s
+    let epos = std.bytes.find_byte(b, 0, b.len(), 'e')
+    if epos >= b.len() {
+        return s
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len() + 5)
+    out.push_bytes(b[0..epos])
+    out.push_byte('e')
+    let p = epos + 1
+    if p < b.len() && (b[p] == '-' || b[p] == '+') {
+        out.push_byte(b[p])
+        p += 1
+    } else {
+        out.push_byte('+')
+    }
+    let digits = b.len() - p
+    if digits < 2 {
+        out.push_byte('0')
+        if digits == 1 {
+            out.push_byte(b[p])
+        }
+    } else {
+        out.push_bytes(b[p..b.len()])
+    }
+    out.into_str() ?? s
+}
+
+fn gen_kv_str(mut out: std.bytes.Bytes, first: bool, key: str, value: str) -> bool {
+    if !first {
+        out.push_str(",")
+    }
+    out.push_byte('"')
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_str(cfg_quote(value))
+    false
+}
+
+fn gen_kv_raw(mut out: std.bytes.Bytes, first: bool, key: str, raw: str) -> bool {
+    if !first {
+        out.push_str(",")
+    }
+    out.push_byte('"')
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_str(raw)
+    false
+}
+
+fn gen_kv_u64(mut out: std.bytes.Bytes, first: bool, key: str, value: u64) -> bool {
+    gen_kv_raw(mut out, first, key, decimal_text(value))
+}
+
+fn gen_kv_bool(mut out: std.bytes.Bytes, first: bool, key: str, value: bool) -> bool {
+    if value {
+        gen_kv_raw(mut out, first, key, "true".clone())
+    } else {
+        gen_kv_raw(mut out, first, key, "false".clone())
+    }
+}
+
+fn gen_kv_list(mut out: std.bytes.Bytes, first: bool, key: str, items: Vec<str>) -> bool {
+    if !first {
+        out.push_str(",")
+    }
+    out.push_byte('"')
+    out.push_str(key)
+    out.push_str("\":[")
+    let item_first = true
+    for item in items {
+        if !item_first {
+            out.push_str(",")
+        }
+        out.push_str(cfg_quote(item))
+        item_first = false
+    }
+    out.push_str("]")
+    false
+}
+
+fn gen_kv_ports(mut out: std.bytes.Bytes, first: bool, key: str, items: Vec<u16>) -> bool {
+    if !first {
+        out.push_str(",")
+    }
+    out.push_byte('"')
+    out.push_str(key)
+    out.push_str("\":[")
+    let item_first = true
+    for item in items {
+        if !item_first {
+            out.push_str(",")
+        }
+        out.push_str(decimal_text(item.to_u64()))
+        item_first = false
+    }
+    out.push_str("]")
+    false
+}
+
+fn gen_suffix(instance: str) -> str {
+    if instance.len() > 0 {
+        std.text.concat("-", instance)
+    } else {
+        "".clone()
+    }
+}
+
+fn gen_listed(raw: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let b: [u8] = raw
+    let start: u64 = 0
+    while start <= b.len() {
+        let comma = std.bytes.find_byte(b, start, b.len(), ',')
+        let piece = std.text.from_utf8_slice(b[start..comma]) ?? ""
+        let item = piece.trim()
+        if item.len() > 0 {
+            out.push(item.clone())
+        }
+        if comma >= b.len() {
+            break
+        }
+        start = comma + 1
+    }
+    out
+}
+
+fn gen_digits_u64(raw: str) -> Option<u64> {
+    let b: [u8] = raw
+    if b.len() == 0 {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..b.len() {
+        if b[i] < '0' || b[i] > '9' {
+            return .None
+        }
+        if value > 18_446_744_073_709_551_615u64 / 10 {
+            return .None
+        }
+        value = value * 10 + (b[i] - '0').to_u64()
+    }
+    .Some(value)
+}
+
+fn gen_listed_has(items: Vec<str>, needle: str) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+fn gen_path_components(path: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let b: [u8] = path
+    let start: u64 = 0
+    while start <= b.len() {
+        let slash = std.bytes.find_byte(b, start, b.len(), '/')
+        let piece = std.text.from_utf8_slice(b[start..slash]) ?? ""
+        if piece.len() > 0 {
+            out.push(piece.clone())
+        }
+        if slash >= b.len() {
+            break
+        }
+        start = slash + 1
+    }
+    out
+}
+
+fn gen_join_seg(base: str, seg: str) -> str {
+    let b: [u8] = base
+    if b.len() > 0 && b[b.len() - 1] == '/' {
+        std.text.concat(base, seg)
+    } else {
+        let out = std.text.with_capacity(base.len() + seg.len() + 1)
+        out.push(base)
+        out.push("/")
+        out.push(seg)
+        out
+    }
+}
+
+fn gen_path_parent(path: str) -> str {
+    let b: [u8] = path
+    let end: u64 = b.len()
+    let i = end
+    while i > 0 {
+        i -= 1
+        if b[i] == '/' {
+            if i == 0 {
+                return "/".clone()
+            }
+            return std.text.from_utf8_slice(b[0..i]) ?? "/"
+        }
+    }
+    "/".clone()
+}
+
+fn gen_real_cwd() -> str needs { std.sys.Fs } {
+    let got: Result<str, std.sys.IoError> = try { Result.Ok(std.sys.Fs.resolve(".")?) } catch { e => Result.Err(e) }
+    match got {
+        .Ok(v) => v,
+        .Err(_) => "/".clone(),
+    }
+}
+
+pub fn gen_resolve_real(path: str) -> str needs { std.sys.Fs } {
+    let b: [u8] = path
+    let absolute = b.len() > 0 && b[0] == '/'
+    let resolved = if absolute { "/".clone() } else { gen_real_cwd() }
+    for comp in gen_path_components(path) {
+        if comp == "." {
+            continue
+        }
+        if comp == ".." {
+            resolved = gen_path_parent(resolved)
+            continue
+        }
+        let cand = gen_join_seg(resolved.clone(), comp)
+        let got: Result<str, std.sys.IoError> = try { Result.Ok(std.sys.Fs.resolve(cand.clone())?) } catch { e => Result.Err(e) }
+        resolved = match got {
+            .Ok(v) => v,
+            .Err(_) => cand,
+        }
+    }
+    resolved
+}
+
+pub fn gen_abspath(path: str) -> str needs { std.sys.Fs } {
+    let b: [u8] = path
+    let absolute = b.len() > 0 && b[0] == '/'
+    let resolved = if absolute { "/".clone() } else { gen_real_cwd() }
+    for comp in gen_path_components(path) {
+        if comp == "." {
+            continue
+        }
+        if comp == ".." {
+            resolved = gen_path_parent(resolved)
+            continue
+        }
+        resolved = gen_join_seg(resolved, comp)
+    }
+    resolved
+}
+
+fn gen_strip_all_space(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let b: [u8] = raw
+    for i in 0..b.len() {
+        let c = b[i]
+        let space = c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0b || c == 0x0c
+        if !space {
+            out.push_byte(c)
+        }
+    }
+    out.into_str() ?? ""
+}
+
+fn gen_warp_identity_path(cli: Cli, conf: str) -> str {
+    if cli.warp_identity.len() > 0 {
+        cli.warp_identity.clone()
+    } else {
+        std.path.join(
+            conf,
+            std.text.concat("warp-identity", std.text.concat(gen_suffix(cli.instance.clone()), ".json")),
+        )
+    }
+}
+
+fn gen_warp_object(tag: str, identity: str, mode: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_byte('{')
+    if tag.len() > 0 {
+        out.push_str("\"tag\":")
+        out.push_str(cfg_quote(tag))
+        out.push_str(",")
+    }
+    out.push_str("\"protocol\":\"warp\",\"settings\":{")
+    let first = true
+    first = gen_kv_str(mut out, first, "identityFile", identity)
+    first = gen_kv_bool(mut out, first, "register", true)
+    first = gen_kv_str(mut out, first, "mode", mode.clone())
+    if mode == "gool-classic" || mode == "wiw" || mode == "warp-in-warp" {
+        first = gen_kv_str(mut out, first, "scan", "balanced".clone())
+    }
+    out.push_str("}}")
+    out.into_str() ?? "{}"
+}
+
+fn gen_append_tag(move obj: str, tag: str) -> str {
+    if tag.len() == 0 {
+        return obj
+    }
+    let b: [u8] = obj
+    if b.len() == 0 {
+        return obj
+    }
+    let out = std.bytes.Bytes.with_capacity(obj.len() + tag.len() + 16)
+    out.push_bytes(b[0..b.len() - 1])
+    out.push_str(",\"tag\":")
+    out.push_str(cfg_quote(tag))
+    out.push_str("}")
+    out.into_str() ?? obj
+}
+
+fn gen_psiphon_dir(cli: Cli, conf: str, udp: bool) -> str needs { std.sys.Env } {
+    if cli.psiphon.dir.len() > 0 {
+        return cli.psiphon.dir.clone()
+    }
+    if udp {
+        return std.path.join(conf, std.text.concat("psiphon-udp", gen_suffix(cli.instance.clone())))
+    }
+    match std.sys.Env.var_non_empty("AETHER_PSIPHON_DIR") {
+        .Some(v) => v,
+        .None => std.path.join(conf, std.text.concat("psiphon", gen_suffix(cli.instance.clone()))),
+    }
+}
+
+fn gen_warp_outbound(cli: Cli, conf: str) -> str needs { std.sys.Fs } {
+    let identity = gen_resolve_real(gen_warp_identity_path(clone_cli(cli.clone()), conf))
+    gen_warp_object("".clone(), identity, cli.warp_mode.clone())
+}
+
+fn gen_foxy_outbound(
+    settings: FoxySettings,
+    country: str,
+    city: str,
+    token_path: str,
+    upstream_text: str,
+) -> Result<str, str> {
+    let fxa_raw = settings.fxa_user_agent.clone()
+    let fb: [u8] = fxa_raw
+    for i in 0..fb.len() {
+        if fb[i] < 0x20 || fb[i] > 0x7e {
+            return Result.Err("--fxa-user-agent wants printable ASCII only; nothing was started.".clone())
+        }
+    }
+    let fxa = fxa_raw.trim()
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"protocol\":\"foxy\",\"settings\":{")
+    let first = true
+    first = gen_kv_str(mut out, first, "email", settings.email.clone())
+    first = gen_kv_str(mut out, first, "password", settings.password.clone())
+    if settings.pass.len() > 0 {
+        first = gen_kv_str(mut out, first, "pass", settings.pass.clone())
+    }
+    first = gen_kv_str(mut out, first, "country", std.text.ascii_upper_str(country))
+    first = gen_kv_str(mut out, first, "carrier", settings.carrier.clone())
+    if fxa.len() > 0 {
+        first = gen_kv_str(mut out, first, "fxaUserAgent", fxa.clone())
+    }
+    if token_path.len() > 0 {
+        first = gen_kv_str(mut out, first, "tokenFile", token_path)
+    }
+    if city.len() > 0 {
+        first = gen_kv_str(mut out, first, "city", std.text.ascii_upper_str(city))
+    }
+    if upstream_text.len() > 0 {
+        first = gen_kv_str(mut out, first, "upstreamProxy", upstream_text)
+    }
+    if settings.code.len() > 0 {
+        first = gen_kv_str(mut out, first, "code", settings.code.clone())
+    }
+    if settings.direct_domains.len() > 0 {
+        first = gen_kv_list(mut out, first, "directDomains", settings.direct_domains.clone())
+    }
+    if settings.direct_ports.len() > 0 {
+        first = gen_kv_ports(mut out, first, "directPorts", settings.direct_ports.clone())
+    }
+    out.push_str("}}")
+    Result.Ok(out.into_str() ?? "{}")
+}
+
+fn gen_stable_udid(cli: Cli) -> Result<str, str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    if cli.udid.len() > 0 {
+        return Result.Ok(cli.udid.clone())
+    }
+    let conf = conf_root()
+    if !ensure_conf_dir() {
+        return Result.Err("cannot mint a device id".clone())
+    }
+    let file = std.path.join(conf, "veepn.udid")
+    match read_text_bounded(file.clone(), 4096) {
+        .Some(raw) => {
+            let cleaned = gen_strip_all_space(raw)
+            if cleaned.len() > 0 {
+                return Result.Ok(cleaned)
+            }
+        },
+        .None => {},
+    }
+    let bytes: Vec<u8> = try { random_bytes(16)? } catch { _ => return Result.Err("cannot mint a device id".clone()) };
+    let hex0 = std.text.ascii_lower_str(hex_encode(bytes.view_of()))
+    let hb: [u8] = hex0
+    if hb.len() < 32 {
+        return Result.Err("cannot mint a device id".clone())
+    }
+    let variant_raw = hb[16]
+    let variant_val: u8 = if variant_raw >= 'a' && variant_raw <= 'f' {
+        variant_raw - 'a' + 10
+    } else if variant_raw >= '0' && variant_raw <= '9' {
+        variant_raw - '0'
+    } else {
+        0
+    }
+    let variant_n: u8 = (variant_val & 3) | 8
+    let variant_ch: u8 = if variant_n < 10 { '0' + variant_n } else { 'a' + variant_n - 10 }
+    let vbuf: [u8] = [variant_ch]
+    let variant_s = std.text.from_utf8_slice(vbuf[0..1]) ?? ""
+    let final_id = std.text.with_capacity(36)
+    final_id.push(std.text.from_utf8_slice(hb[0..8]) ?? "")
+    final_id.push("-")
+    final_id.push(std.text.from_utf8_slice(hb[8..12]) ?? "")
+    final_id.push("-4")
+    final_id.push(std.text.from_utf8_slice(hb[13..16]) ?? "")
+    final_id.push("-")
+    final_id.push(variant_s.clone())
+    final_id.push(std.text.from_utf8_slice(hb[17..20]) ?? "")
+    final_id.push("-")
+    final_id.push(std.text.from_utf8_slice(hb[20..32]) ?? "")
+    let text = std.text.concat(final_id.clone(), "\n")
+    if !write_private_file(file, text) {
+        return Result.Err("cannot mint a device id".clone())
+    }
+    Result.Ok(final_id)
+}
+
+fn gen_veepn_outbound(cli: Cli, region_raw: str, upstream_text: str) -> Result<str, str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"protocol\":\"veepn\",\"settings\":{")
+    let first = true
+    let region_text = std.text.ascii_lower_str(region_raw)
+    if region_text.len() > 0 {
+        first = gen_kv_str(mut out, first, "region", region_text)
+    }
+    let domains = gen_listed(cli.domains.clone())
+    if domains.len() > 0 {
+        first = gen_kv_list(mut out, first, "domains", domains)
+    }
+    let udid = gen_stable_udid(clone_cli(cli.clone()))?
+    if udid.len() > 0 {
+        first = gen_kv_str(mut out, first, "udid", udid)
+    }
+    if upstream_text.len() > 0 {
+        first = gen_kv_str(mut out, first, "upstreamProxy", upstream_text)
+    }
+    out.push_str("}}")
+    Result.Ok(out.into_str() ?? "{}")
+}
+
+fn gen_psiphon_outbound(
+    state: str,
+    listen: str,
+    p: PsiphonOpts,
+    upstream_text: str,
+) -> Result<str, str> {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"protocol\":\"psiphon\",\"settings\":{")
+    let first = true
+    first = gen_kv_str(mut out, first, "dataRootDirectory", state)
+    if p.bin.len() > 0 {
+        first = gen_kv_str(mut out, first, "binary", p.bin.clone())
+    }
+    if listen.len() > 0 {
+        first = gen_kv_str(mut out, first, "listen", listen)
+    }
+    if p.http.len() > 0 {
+        first = gen_kv_str(mut out, first, "httpListen", p.http.clone())
+    }
+    if p.ps_region.len() > 0 {
+        first = gen_kv_str(mut out, first, "region", p.ps_region.clone())
+    }
+    let selection = if p.conduit_mode == "private" || p.conduit_mode == "public" {
+        "conduit".clone()
+    } else {
+        "".clone()
+    }
+    if p.shape == "cdn" {
+        selection = "cdn_fronting".clone()
+    } else if p.shape == "auto" {
+        selection = "auto".clone()
+    }
+    if selection.len() > 0 {
+        first = gen_kv_str(mut out, first, "protocolSelection", selection)
+    }
+    if p.ready.len() > 0 {
+        first = gen_kv_u64(mut out, first, "readySeconds", parse_decimal(p.ready.clone()) ?? 0)
+    }
+    if p.base.len() > 0 {
+        first = gen_kv_str(mut out, first, "baseConfig", p.base.clone())
+    }
+    if p.entries.len() > 0 {
+        first = gen_kv_str(mut out, first, "serverList", p.entries.clone())
+    }
+    if upstream_text.len() > 0 {
+        first = gen_kv_str(mut out, first, "upstreamProxy", upstream_text)
+    }
+    if p.split {
+        first = gen_kv_bool(mut out, first, "splitTunnelOwnRegion", true)
+    }
+    let split_regions = gen_listed(p.split_regions.clone())
+    if split_regions.len() > 0 {
+        first = gen_kv_list(mut out, first, "splitTunnelRegions", split_regions)
+    }
+    if p.user.len() > 0 {
+        first = gen_kv_str(mut out, first, "localProxyUsername", p.user.clone())
+    }
+    if p.pass.len() > 0 {
+        first = gen_kv_str(mut out, first, "localProxyPassword", p.pass.clone())
+    }
+    match gen_digits_u64(p.pool.clone()) {
+        .Some(n) => first = gen_kv_u64(mut out, first, "tunnelPoolSize", n),
+        .None => {},
+    }
+    match gen_digits_u64(p.workers.clone()) {
+        .Some(n) => first = gen_kv_u64(mut out, first, "ConnectionWorkerPoolSize", n),
+        .None => {},
+    }
+    if p.aggressive_set || p.aggressive {
+        first = gen_kv_bool(mut out, first, "aggressiveEstablishment", p.aggressive)
+    }
+    let features = gen_listed(p.features.clone())
+    if p.unsafe_alerts && !gen_listed_has(features.clone(), "unsafe-traffic-alerts".clone()) {
+        features.push("unsafe-traffic-alerts".clone())
+    }
+    let precision_ok = match gen_digits_u64(p.location_precision.clone()) {
+        .Some(n) => n > 0,
+        .None => false,
+    }
+    if precision_ok && !gen_listed_has(features.clone(), "coarse-location".clone()) {
+        features.push("coarse-location".clone())
+    }
+    if features.len() > 0 {
+        first = gen_kv_list(mut out, first, "ClientFeatures", features)
+    }
+    if p.latency.len() > 0 {
+        // Python float() accepts underscores between digits and surrounding whitespace.
+        let cleaned = gen_float_text(p.latency.clone())
+        let parsed: Option<f64> = try {
+            .Some(std.num.parse_f64(cleaned)?)
+        } catch {
+            _ => .None,
+        };
+        let v = match parsed {
+            .Some(x) => x,
+            .None => return Result.Err(
+                std.text.concat(
+                    std.text.concat("--psiphon-latency wants a finite multiplier, got '", p.latency),
+                    "'; nothing was started.",
+                ),
+            ),
+        };
+        first = gen_kv_raw(mut out, first, "NetworkLatencyMultiplier", gen_py_f64(v))
+    }
+    if p.cdn_profile.len() > 0 {
+        first = gen_kv_str(mut out, first, "cdnProfile", p.cdn_profile.clone())
+    }
+    let cdn_ips = gen_listed(p.cdn_ips.clone())
+    if cdn_ips.len() > 0 {
+        first = gen_kv_list(mut out, first, "cdnIps", cdn_ips)
+    }
+    let cdn_sni = gen_listed(p.cdn_sni.clone())
+    if cdn_sni.len() > 0 {
+        first = gen_kv_list(mut out, first, "cdnSni", cdn_sni)
+    }
+    let cdn_sets = gen_listed(p.cdn_sets.clone())
+    if cdn_sets.len() > 0 {
+        first = gen_kv_list(mut out, first, "cdnSets", cdn_sets)
+    }
+    match gen_digits_u64(p.share_port.clone()) {
+        .Some(n) => first = gen_kv_u64(mut out, first, "shareProxyOnNetworkSocksPort", n),
+        .None => {},
+    }
+    match gen_digits_u64(p.share_http.clone()) {
+        .Some(n) => first = gen_kv_u64(mut out, first, "shareProxyOnNetworkHttpPort", n),
+        .None => {},
+    }
+    if p.geoip.len() > 0 {
+        first = gen_kv_str(mut out, first, "GeoIPDatabasePath", p.geoip.clone())
+    }
+    if p.reject_censored {
+        first = gen_kv_bool(mut out, first, "rejectCensoredProxies", true)
+    }
+    let reject_countries = gen_listed(p.reject_countries.clone())
+    if reject_countries.len() > 0 {
+        first = gen_kv_list(mut out, first, "rejectProxyCountries", reject_countries)
+    }
+    if p.compartment.len() > 0 {
+        first = gen_kv_str(mut out, first, "inproxyCompartment", p.compartment.clone())
+    }
+    if p.disable_timeouts {
+        first = gen_kv_bool(mut out, first, "DisableTimeouts", true)
+    }
+    let dns = gen_listed(p.dns_alternate.clone())
+    if dns.len() > 0 {
+        first = gen_kv_list(mut out, first, "DNSResolverAlternateServers", dns)
+    }
+    if p.device_location.len() > 0 {
+        first = gen_kv_str(mut out, first, "deviceLocation", p.device_location.clone())
+    }
+    if p.device_region.len() > 0 {
+        first = gen_kv_str(mut out, first, "deviceRegion", p.device_region.clone())
+    }
+    if p.network_id.len() > 0 {
+        first = gen_kv_str(mut out, first, "networkId", p.network_id.clone())
+    }
+    if p.additional_params.len() > 0 {
+        first = gen_kv_str(mut out, first, "additionalParameters", p.additional_params.clone())
+    }
+    match gen_digits_u64(p.establish_timeout.clone()) {
+        .Some(n) => first = gen_kv_u64(mut out, first, "EstablishTunnelTimeoutSeconds", n),
+        .None => {},
+    }
+    if p.emit_bytes {
+        first = gen_kv_bool(mut out, first, "emitBytesTransferred", true)
+    }
+    if p.conduit_mode.len() > 0 {
+        first = gen_kv_str(mut out, first, "conduitMode", p.conduit_mode.clone())
+    }
+    match gen_digits_u64(p.conduit_timeout.clone()) {
+        .Some(n) => first = gen_kv_u64(mut out, first, "conduitTimeout", n),
+        .None => {},
+    }
+    if p.share {
+        first = gen_kv_bool(mut out, first, "shareProxyOnNetwork", true)
+    }
+    let server_lists = gen_listed(p.server_lists.clone())
+    if server_lists.len() > 0 {
+        first = gen_kv_list(mut out, first, "serverListURLs", server_lists)
+    }
+    let osl = gen_listed(p.osl.clone())
+    if osl.len() > 0 {
+        first = gen_kv_list(mut out, first, "ObfuscatedServerListRootURLs", osl)
+    }
+    if p.entry_key.len() > 0 {
+        first = gen_kv_str(mut out, first, "ServerEntrySignaturePublicKey", p.entry_key.clone())
+    }
+    if p.list_key.len() > 0 {
+        first = gen_kv_str(mut out, first, "serverListSignaturePublicKey", p.list_key.clone())
+    }
+    if p.exchange_key.len() > 0 {
+        first = gen_kv_str(mut out, first, "ExchangeObfuscationKey", p.exchange_key.clone())
+    }
+    out.push_str("}}")
+    Result.Ok(out.into_str() ?? "{}")
+}
+
+fn gen_rule_udp(tag: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(96)
+    out.push_str("{\"type\":\"field\",\"network\":\"udp\",\"outboundTag\":")
+    out.push_str(cfg_quote(tag))
+    out.push_str("}")
+    out.into_str() ?? "{}"
+}
+
+fn gen_rule_hop() -> str {
+    "{\"type\":\"field\",\"inboundTag\":[\"ferrox-warp-hop\"],\"outboundTag\":\"warp\"}".clone()
+}
+
+fn gen_free_loopback_port() -> Result<u16, str> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16)
+    let opts = std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: false,
+        backlog: 1,
+        v6_only: .None,
+    }
+    let got: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.listen(addr, opts)?)
+    } catch {
+        _ => .None,
+    };
+    let fd = match got {
+        .Some(v) => v,
+        .None => return Result.Err("cannot reserve a loopback port for the WARP hop; nothing was started.".clone()),
+    };
+    let p: Result<u16, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.local_port(fd)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    std.sys.Net.close_quiet(move fd)
+    match p {
+        .Ok(port) => {
+            if port == 0 {
+                Result.Err("cannot reserve a loopback port for the WARP hop; nothing was started.".clone())
+            } else {
+                Result.Ok(port)
+            }
+        },
+        .Err(_) => Result.Err("cannot reserve a loopback port for the WARP hop; nothing was started.".clone()),
+    }
+}
+
+pub struct GenPlan {
+    pub hidden_port: Option<u16>,
+    pub extra: Vec<str>,
+    pub rules: Vec<str>,
+    pub logs: Vec<str>,
+    pub udp_logs: Vec<str>,
+    pub upstream_text: str,
+}
+
+pub fn empty_gen_plan() -> GenPlan {
+    GenPlan {
+        hidden_port: .None,
+        extra: Vec.new(),
+        rules: Vec.new(),
+        logs: Vec.new(),
+        udp_logs: Vec.new(),
+        upstream_text: "".clone(),
+    }
+}
+
+fn gen_clone_upstream(u: Upstream) -> Upstream {
+    Upstream {
+        http: u.http,
+        host: u.host.clone(),
+        port: u.port,
+    }
+}
+
+fn cfg_upstream_text(u: Upstream) -> str {
+    let out = std.text.with_capacity(u.host.len() + 16)
+    if u.http {
+        out.push("http://")
+    } else {
+        out.push("socks5://")
+    }
+    let hb: [u8] = u.host
+    if std.bytes.find_byte(hb, 0, hb.len(), ':') < hb.len() {
+        out.push("[")
+        out.push(u.host.clone())
+        out.push("]")
+    } else {
+        out.push(u.host.clone())
+    }
+    out.push(":")
+    std.text.push_u64(mut out, u.port.to_u64())
+    out
+}
+
+pub fn begin_lane_plan(
+    cli: Cli,
+    upstream_in: Option<Upstream>,
+) -> Result<(Option<Upstream>, GenPlan), str> needs { std.sys.Env, std.sys.Fs, std.sys.Net } {
+    let conf = conf_root()
+    let parsed_in: Option<Upstream> = match upstream_in {
+        .Some(u) => .Some(gen_clone_upstream(u)),
+        .None => .None,
+    };
+    let plan = empty_gen_plan()
+    plan.upstream_text = if cli.upstream.len() > 0 {
+        cli.upstream.clone()
+    } else {
+        match parsed_in {
+            .Some(u) => cfg_upstream_text(gen_clone_upstream(u)),
+            .None => "".clone(),
+        }
+    };
+    let chainable = cli.outbound == OUT_FOXY || cli.outbound == OUT_PSIPHON || cli.outbound == OUT_VEEPN
+    if !chainable {
+        return Result.Ok((parsed_in, plan))
+    }
+    let warp_chain = cli.warp && cli.upstream.len() == 0
+    let upstream: Option<Upstream> = if warp_chain {
+        let port = gen_free_loopback_port()?
+        let hidden = Upstream { http: false, host: "127.0.0.1".clone(), port }
+        plan.hidden_port = .Some(port)
+        plan.upstream_text = std.text.concat("socks5://127.0.0.1:", decimal_text(port.to_u64()))
+        let identity = gen_abspath(gen_warp_identity_path(clone_cli(cli.clone()), conf.clone()))
+        plan.extra.push(gen_warp_object("warp".clone(), identity, cli.warp_mode.clone()))
+        plan.rules.push(gen_rule_hop())
+        if cli.outbound == OUT_FOXY {
+            plan.logs.push("warp: the foxy plane and carrier ride a WARP exit through a hidden loopback front.".clone())
+        } else if cli.outbound == OUT_VEEPN {
+            plan.logs.push("warp: the Veepn plane and its edges ride a WARP exit through a hidden loopback front.".clone())
+        } else {
+            plan.logs.push("warp: Psiphon rides a WARP exit through a hidden loopback front.".clone())
+        }
+        .Some(hidden)
+    } else {
+        if cli.warp {
+            plan.logs.push("--upstream names the hop, so --warp is not applied; WARP rides --udp-via warp only.".clone())
+        }
+        parsed_in
+    }
+    Result.Ok((upstream, plan))
+}
+
+pub fn finish_lane_plan(cli: Cli, move plan: GenPlan) -> Result<GenPlan, str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net } {
+    if cli.outbound != OUT_FOXY {
+        return Result.Ok(plan)
+    }
+    let udp = cli.udp_via.clone()
+    if udp.len() == 0 || udp == "foxy" {
+        return Result.Ok(plan)
+    }
+    let conf = conf_root()
+    let warp_in_config = plan.hidden_port is .Some(_)
+    if udp == "warp" && warp_in_config {
+        plan.rules.insert(0u64, gen_rule_udp("warp".clone())) ?? ()
+        plan.udp_logs.push("udp: the same WARP outbound carries datagrams; TCP stays on foxy.".clone())
+        return Result.Ok(plan)
+    }
+    let tag = std.text.concat("udp-", udp.clone())
+    if udp == "warp" {
+        let identity = gen_resolve_real(gen_warp_identity_path(clone_cli(cli.clone()), conf))
+        let lane = gen_append_tag(gen_warp_object("".clone(), identity, cli.warp_mode.clone()), tag.clone())
+        plan.extra.push(lane)
+        plan.udp_logs.push("udp: WARP is a second outbound in this config; TCP stays on foxy.".clone())
+    } else if udp == "psiphon" || udp == "psiphon-cdn" {
+        let base = if cli.psiphon.dir.len() > 0 {
+            cli.psiphon.dir.clone()
+        } else {
+            std.path.join(conf.clone(), std.text.concat("psiphon-udp", gen_suffix(cli.instance.clone())))
+        };
+        let state = gen_resolve_real(base)
+        let listen = if cli.psiphon.listen.len() > 0 {
+            cli.psiphon.listen.clone()
+        } else {
+            "127.0.0.1:0".clone()
+        };
+        let obj = match gen_psiphon_outbound(
+            state,
+            listen,
+            clone_psiphon(cli.psiphon),
+            plan.upstream_text.clone(),
+        ) {
+            .Ok(v) => v,
+            .Err(err) => return Result.Err(err),
+        };
+        plan.extra.push(gen_append_tag(obj, tag.clone()))
+        plan.udp_logs.push("udp: Psiphon's udpgw is a second lane in this config; TCP stays on foxy.".clone())
+    } else if udp == "direct" {
+        plan.extra.push(gen_append_tag("{\"protocol\":\"freedom\"}".clone(), tag.clone()))
+        plan.udp_logs.push("udp: direct egress (unencrypted) for datagrams; TCP stays on foxy.".clone())
+    } else if udp == "block" {
+        plan.extra.push(gen_append_tag("{\"protocol\":\"blackhole\"}".clone(), tag.clone()))
+        plan.udp_logs.push("udp: dropped at the lane; TCP stays on foxy.".clone())
+    } else {
+        return Result.Err(std.text.concat("unknown --udp-via lane `", std.text.concat(udp, "`")))
+    }
+    plan.rules.insert(0u64, gen_rule_udp(tag)) ?? ()
+    Result.Ok(plan)
+}
+
+pub fn build_lane_plan(
+    cli: Cli,
+    upstream_in: Option<Upstream>,
+) -> Result<(Option<Upstream>, GenPlan), str> needs { std.sys.Env, std.sys.Fs, std.sys.Net } {
+    let begun = begin_lane_plan(clone_cli(cli.clone()), upstream_in)?
+    let plan = finish_lane_plan(cli, begun.1)?
+    Result.Ok((begun.0, plan))
+}
+
+pub fn build_outbound_json(
+    cli: Cli,
+    settings: FoxySettings,
+    country: str,
+    city: str,
+    region_raw: str,
+    token_path: str,
+    upstream_text: str,
+) -> Result<str, str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let conf = conf_root()
+    if cli.outbound == OUT_FOXY {
+        gen_foxy_outbound(settings, country, city, token_path, upstream_text)
+    } else if cli.outbound == OUT_VEEPN {
+        gen_veepn_outbound(cli, region_raw, upstream_text)
+    } else if cli.outbound == OUT_PSIPHON {
+        let state = gen_psiphon_dir(clone_cli(cli.clone()), conf, false)
+        gen_psiphon_outbound(state, cli.psiphon.listen.clone(), clone_psiphon(cli.psiphon), upstream_text)
+    } else if cli.outbound == OUT_WARP {
+        Result.Ok(gen_warp_outbound(clone_cli(cli.clone()), conf))
+    } else {
+        build_link_outbound(cli)
+    }
+}
+
+pub fn write_generated_document(
+    path: str,
+    kinds: Vec<u8>,
+    socks: u16,
+    http: u16,
+    mixed: u16,
+    vpn: bool,
+    vpn_engine: str,
+    vpn_ipv6: bool,
+    vpn_mtu: u16,
+    vpn_name: str,
+    vpn_dns: str,
+    outbound: str,
+    plan: GenPlan,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("{\"inbounds\":[")
+    let wrote_any = false
+    if vpn {
+        out.push_str("{\"protocol\":\"tun\",\"tag\":\"tun-in\",\"stack\":")
+        out.push_str(cfg_quote(vpn_engine))
+        out.push_str(",\"auto_route\":true,\"mtu\":")
+        out.push_str(decimal_text(vpn_mtu.to_u64()))
+        out.push_str(",\"address\":[\"198.18.0.1/15\"")
+        if vpn_ipv6 {
+            out.push_str(",\"fdfe:dcba:9876::1/64\"")
+        }
+        out.push_str("]")
+        if vpn_name.len() > 0 {
+            out.push_str(",\"name\":")
+            out.push_str(cfg_quote(vpn_name))
+        }
+        if vpn_dns.len() > 0 && vpn_dns != "none" {
+            out.push_str(",\"dns_mode\":\"hijack\",\"dns_address\":[")
+            out.push_str(cfg_quote(vpn_dns))
+            out.push_str("]")
+        }
+        out.push_str("}")
+        wrote_any = true
+    }
+    for kind in kinds {
+        if wrote_any {
+            out.push_str(",")
+        }
+        let port = if kind == FRONT_SOCKS {
+            socks
+        } else if kind == FRONT_HTTP {
+            http
+        } else {
+            mixed
+        };
+        out.push_str("{\"protocol\":")
+        out.push_str(cfg_quote(kind_name(kind)))
+        out.push_str(",\"listen\":\"127.0.0.1\",\"port\":")
+        out.push_str(decimal_text(port.to_u64()))
+        out.push_str("}")
+        wrote_any = true
+    }
+    match plan.hidden_port {
+        .Some(port) => {
+            if wrote_any {
+                out.push_str(",")
+            }
+            out.push_str("{\"protocol\":\"socks\",\"tag\":\"ferrox-warp-hop\",\"listen\":\"127.0.0.1\",\"port\":")
+            out.push_str(decimal_text(port.to_u64()))
+            out.push_str("}")
+            wrote_any = true
+        },
+        .None => {},
+    }
+    out.push_str("],\"outbounds\":[")
+    out.push_str(outbound)
+    for extra in plan.extra {
+        out.push_str(",")
+        out.push_str(extra)
+    }
+    out.push_str("]")
+    if plan.rules.len() > 0 {
+        out.push_str(",\"routing\":{\"rules\":[")
+        let rfirst = true
+        for rule in plan.rules {
+            if !rfirst {
+                out.push_str(",")
+            }
+            out.push_str(rule)
+            rfirst = false
+        }
+        out.push_str("]}")
+    }
+    out.push_str("}")
+    let compact = out.into_str() ?? "{\"inbounds\":[],\"outbounds\":[]}"
+    let opts = std.json.PrettyOptions { indent: 2, max_output: 0, escape_non_ascii: true }
+    let formatted: Result<str, std.json.Bad> = try {
+        Result.Ok(std.json.format_pretty_with(compact, opts)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let text = match formatted {
+        .Ok(v) => v,
+        .Err(_) => return Result.Err("cannot write $path: cannot write"),
+    };
+    if !write_private_file(path.clone(), text) {
+        return Result.Err("cannot write $path: cannot write")
+    }
+    Result.Ok(())
+}
+
+pub fn write_generated_config(
+    path: str,
+    kinds: Vec<u8>,
+    socks: u16,
+    http: u16,
+    mixed: u16,
+    email: str,
+    password: str,
+    carrier: str,
+    fxa_user_agent: str,
+    code: str,
+    direct_domains: Vec<str>,
+    direct_ports: Vec<u16>,
+    upstream: Option<Upstream>,
+    country: str,
+    city: str,
+    token_path: str,
+    vpn: bool,
+    vpn_engine: str,
+    vpn_ipv6: bool,
+    vpn_mtu: u16,
+    vpn_name: str,
+    vpn_dns: str,
+    plan: GenPlan,
+) -> Result<(), str>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock } {
+    let settings = default_settings()
+    settings.email = email.clone()
+    settings.password = password.clone()
+    settings.carrier = carrier.clone()
+    settings.fxa_user_agent = fxa_user_agent.clone()
+    settings.code = code.clone()
+    settings.direct_domains = direct_domains.clone()
+    settings.direct_ports = direct_ports.clone()
+    let upstream_text = match upstream {
+        .Some(u) => cfg_upstream_text(u),
+        .None => "".clone(),
+    };
+    let outbound = match gen_foxy_outbound(settings, country, city, token_path, upstream_text) {
+        .Ok(v) => v,
+        .Err(err) => return Result.Err(err),
+    };
+    write_generated_document(
+        path,
+        kinds,
+        socks,
+        http,
+        mixed,
+        vpn,
+        vpn_engine,
+        vpn_ipv6,
+        vpn_mtu,
+        vpn_name,
+        vpn_dns,
+        outbound,
+        plan,
+    )
+}
