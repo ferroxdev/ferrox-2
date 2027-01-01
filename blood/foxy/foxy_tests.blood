@@ -914,7 +914,7 @@ test "socks tcp direct split bypasses an empty lane and echoes" {
 
 test "bind interface validation accepts loopback and refuses unknown names" {
     provide { FoxyNet } {
-        let missing: [u8] = "ferrox-no-such-interface"
+        let missing: [u8] = "zz9nosuch"
         assert FoxyNet.interface_check(missing) == 2
         let too_long: [u8] = "abcdefghijklmnop"
         assert FoxyNet.interface_check(too_long) == 1
