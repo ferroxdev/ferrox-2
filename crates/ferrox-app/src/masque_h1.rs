@@ -571,6 +571,7 @@ pub(crate) fn serve(
     spec: Arc<ServerSpec>,
     stop: Option<Arc<AtomicBool>>,
     deadline: Deadline,
+    wake: Option<Arc<crate::masque_h2::Wake>>,
 ) {
     let mut wire = Wire {
         stream: Box::new(stream),
@@ -648,8 +649,8 @@ pub(crate) fn serve(
         return;
     }
     match target {
-        Some((host, port)) => serve_udp(&mut wire, shared, spec, &host, port, stop),
-        None => serve_ip(&mut wire, shared, spec, stop),
+        Some((host, port)) => serve_udp(&mut wire, shared, spec, &host, port, stop, wake),
+        None => serve_ip(&mut wire, shared, spec, stop, wake),
     }
 }
 
@@ -660,8 +661,13 @@ fn serve_udp(
     host: &str,
     port: u16,
     stop: Option<Arc<AtomicBool>>,
+    wake: Option<Arc<crate::masque_h2::Wake>>,
 ) {
-    let Ok(lane) = masque::UdpLane::open(host, port) else {
+    let lane = match wake {
+        Some(wake) => masque::UdpLane::open_woken(host, port, &wake),
+        None => masque::UdpLane::open(host, port),
+    };
+    let Ok(lane) = lane else {
         wire.send(&refusal_proxy(503));
         return;
     };
@@ -687,13 +693,17 @@ fn serve_ip(
     shared: Arc<Shared>,
     spec: Arc<ServerSpec>,
     stop: Option<Arc<AtomicBool>>,
+    wake: Option<Arc<crate::masque_h2::Wake>>,
 ) {
     let Some(addrs) = masque::assign(&shared) else {
         wire.send(&refusal(503));
         return;
     };
     let (sender, outgoing) = mpsc::sync_channel::<Vec<u8>>(masque::QUEUE);
-    let queue = masque::TunnelQueue::new(sender, None);
+    let queue = match wake {
+        Some(wake) => masque::TunnelQueue::new_woken(sender, wake),
+        None => masque::TunnelQueue::new(sender, None),
+    };
     let Some(_granted) = masque::register(&shared, &addrs, &queue) else {
         masque::release(&shared, &addrs);
         wire.send(&refusal(503));
@@ -1226,6 +1236,7 @@ mod tests {
             Arc::new(masque::test_spec()),
             None,
             Deadline::default(),
+            None,
         );
         let written = out
             .lock()
@@ -1260,6 +1271,7 @@ mod tests {
                 Arc::new(masque::test_spec()),
                 None,
                 Deadline::default(),
+                None,
             );
             let written = out
                 .lock()

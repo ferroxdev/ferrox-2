@@ -638,7 +638,7 @@ fn connection(
         tls.get_ref()
             .get_ref()
             .set_read_timeout(Some(SERVER_READ_WAIT));
-        crate::masque_h1::serve(tls, shared, spec, stop, deadline);
+        crate::masque_h1::serve(tls, shared, spec, stop, deadline, wake);
         return;
     }
     if tls.alpn() != Some(b"h2") {
