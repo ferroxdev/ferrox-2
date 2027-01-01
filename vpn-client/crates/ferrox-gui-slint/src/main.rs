@@ -1847,6 +1847,7 @@ fn lane_from_ui(ui: &AppWindow) -> LaneSettings {
             [usize::try_from(ui.get_lane_udp_index()).unwrap_or(0).min(5)]
         .to_owned(),
         psiphon_protocol: ui.get_lane_psiphon_protocol().to_string(),
+        bind_interface: String::new(),
     }
 }
 
