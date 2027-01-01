@@ -251,7 +251,6 @@ jobs:
         shell: bash
         env:
           FERROX_UPSTREAM_HANDOFF: "1"
-          FOXY_DEBUG: "1"
           TIER: ${{ inputs.tier }}
           FLAGS: ${{ inputs.flags }}
           CELL_IDS: ${{ join(matrix.cell.ids, ' ') }}
